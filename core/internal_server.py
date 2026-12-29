@@ -476,7 +476,7 @@ def create_app(
             return StreamingResponse(device_stream(), media_type="application/x-ndjson")
         live_waiter = payload.get("operation") == "vault.fetch.await" or (
             payload.get("operation") == "device.voice" and isinstance(arguments, dict)
-            and arguments.get("action") in {"transcribe", "speech", "chat", "open"}
+            and arguments.get("action") in {"transcribe", "speech", "chat", "open", "idle_wait"}
         )
         if not live_waiter:
             response = await handle_control_request(controller, payload, run_sync=_run_store_step, peer=peer)

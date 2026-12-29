@@ -13,6 +13,7 @@ from sqlalchemy import select
 from core import surface_v1 as wire
 from core.bots import bot_from_agent, bot_session_id, voice_target_refusal
 from core.handlers.device_chat import identifier
+from core.handlers.device_idle import QuietHours, resolve_quiet_hours
 from core.handlers.device_voice_fallback import direct_reply, normalized_utterance
 from core.handlers.surface_text import sentences, spoken_text, transcript
 from core.runtime_work import land_step
@@ -68,10 +69,20 @@ class Envelope:
     parts: tuple[str, ...]
     phase: str = "prepared"
     result: device_pending.Result | None = None
+    news: device_pending.Result | None = None
+    playback_id: str | None = None
+    notify: bool = False
 
     @property
     def segments(self):
         return [f"s{i + 1}" for i in range(len(self.parts))]
+
+
+@dataclass
+class LiveTurn:
+    daytime: tuple | None
+    committed_ns: int
+    attempted: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -84,13 +95,22 @@ class Conversation:
     unheard_request: str | None = None
     retry_cued: bool = False
     display_name: str | None = None
-    unavailable_outputs: set[tuple[str, str]] = field(default_factory=set)
+    unavailable_outputs: dict[tuple[str, str], str] = field(default_factory=dict)
+    epoch: str | None = None
+    idle_link: bool = False
+    idle: bool = False
+    online: bool = False
+    quiet_policy: QuietHours | None = None
+    loop: asyncio.AbstractEventLoop | None = None
+    signal: asyncio.Event = field(default_factory=asyncio.Event)
+    live_turns: dict[str, LiveTurn] = field(default_factory=dict)
 
 
 class DeviceSessions:
     def __init__(self, controller, listeners, wakes):
         self.controller, self.listeners, self.wakes = controller, listeners, wakes
         self.conversations: dict[str, Conversation] = {}
+        self._owners_lock = threading.RLock()
 
     def _agent(self, conn, bot):
         from core.vibe_agents import VibeAgentStore
@@ -103,7 +123,8 @@ class DeviceSessions:
         return aid
 
     @contextmanager
-    def _bound(self, peer, binding=None, *, binding_id=None, generation=None, write=False, deadline=None, conversation=None, after_read=None, cancelled=None):
+    def _bound(self, peer, binding=None, *, binding_id=None, generation=None, write=False, deadline=None,
+               conversation=None, after_read=None, cancelled=None):
         """Lock order: plugin binding lock, then SQLite. Management never waits on IPC.
 
         The launcher verifier performs no inverse management-lock acquisition.
@@ -116,6 +137,7 @@ class DeviceSessions:
             if binding.launch != launch:
                 raise ValueError("device_session_unavailable")
             binding_id, generation = binding.binding_id, binding.generation
+        epoch = conversation.epoch if conversation is not None else None
         store = Store(launch.root)
         # Pool checkout, engine initialization and PRAGMA setup happen before
         # holding the plugin's lock. Only a short writer attempt is made inside.
@@ -133,8 +155,10 @@ class DeviceSessions:
                         raise ValueError("device_session_unavailable")
                     row = store._read()
                     current = row["binding"]
+                    owner = current.get("connection") if current else None
                     if (not current or current.get("confirmed_at") is None
-                            or current["binding_id"] != binding_id or row["generation"] != generation):
+                            or current["binding_id"] != binding_id or row["generation"] != generation
+                            or (epoch is not None and (not isinstance(owner, dict) or owner.get("epoch") != epoch))):
                         raise ValueError("device_session_unavailable")
                     with conn.begin():
                         try:
@@ -169,16 +193,26 @@ class DeviceSessions:
                         conn.invalidate()
 
     async def open(self, peer, args):
-        if (set(args) != {"action", "device_id", "binding_id", "generation"}
-                or args["device_id"] != args["binding_id"] or type(args["generation"]) is not int):
+        from avibe_device.v2 import Store
+
+        base = {"action", "device_id", "binding_id", "generation"}
+        modern = set(args) == base | {"epoch", "counter", "idle"}
+        if (set(args) != base and not modern or args["device_id"] != args["binding_id"]
+                or type(args["generation"]) is not int
+                or (modern and (type(args["counter"]) is not int or type(args["idle"]) is not bool))):
             raise ValueError("invalid_device_request")
+        epoch = identifier(args["epoch"]) if modern else None
+        idle = modern and args["idle"]
+        policy = await asyncio.to_thread(resolve_quiet_hours, self.controller.config) if idle else None
+        loop = asyncio.get_running_loop()
         cancelled = threading.Event()
         publishing = threading.Lock()
         candidate = None
+        acquiring = False
         published = False
 
         def publish():
-            nonlocal published
+            nonlocal acquiring, published
             if cancelled.is_set():
                 return
             if self.listeners.verify_peer(peer) != candidate.binding.launch:
@@ -186,27 +220,52 @@ class DeviceSessions:
             with publishing:
                 if cancelled.is_set():
                     return
-                for key, old in list(self.conversations.items()):
-                    if old.binding.launch.model == candidate.binding.launch.model:
-                        old.closed = True
-                        self.conversations.pop(key)
-                self.conversations[candidate.id] = candidate
-                published = True
+                acquiring = modern
+            try:
+                if modern:
+                    # Still under _bound's Store flock. The last cancellation
+                    # fence is before the atomic owner-file replacement.
+                    binding = candidate.binding
+                    Store(binding.launch.root)._activate_locked({
+                        "binding_id": binding.binding_id, "generation": binding.generation,
+                        "bot": binding.bot, "counter": args["counter"]}, epoch, cancelled=cancelled)
+                with publishing, self._owners_lock:
+                    if not modern and cancelled.is_set():
+                        return
+                    if not modern and any(old.epoch is not None and old.binding.launch == candidate.binding.launch
+                                          and not old.closed for old in self.conversations.values()):
+                        raise ValueError("device_session_unavailable")
+                    # The modern Store epoch is now authoritative, even if the
+                    # caller lost its response. Never resurrect the old epoch.
+                    for key, old in list(self.conversations.items()):
+                        if old.binding.launch.model == candidate.binding.launch.model:
+                            old.closed = True
+                            old.online = False
+                            self.conversations.pop(key)
+                    if not cancelled.is_set():
+                        self.conversations[candidate.id] = candidate
+                        published = True
+                    else:
+                        candidate.closed = True
+            finally:
+                with publishing:
+                    acquiring = False
 
         def resolve():
             nonlocal candidate
             with self._bound(peer, binding_id=args["binding_id"], generation=args["generation"],
                              after_read=publish, cancelled=cancelled) as (conn, binding):
-                candidate = Conversation(str(uuid4()), binding, display_name=self._display_name(conn, binding))
+                candidate = Conversation(str(uuid4()), binding, display_name=self._display_name(conn, binding),
+                                         epoch=epoch, idle_link=idle, quiet_policy=policy, loop=loop)
             return candidate
 
         def revoke():
-            from avibe_device.v2 import Store
-
             with Store(candidate.binding.launch.root)._locked():
-                if self.conversations.get(candidate.id) is candidate:
-                    candidate.closed = True
-                    self.conversations.pop(candidate.id)
+                with self._owners_lock:
+                    if self.conversations.get(candidate.id) is candidate:
+                        candidate.closed = True
+                        candidate.online = False
+                        self.conversations.pop(candidate.id)
 
         task = asyncio.create_task(asyncio.to_thread(resolve))
         try:
@@ -214,15 +273,17 @@ class DeviceSessions:
         except BaseException:
             with publishing:
                 cancelled.set()
-                acquired = published
+                committing = acquiring
             task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            if committing:
+                # Only an owner-file acquisition already in progress must
+                # finish its cancellation/commit decision on the worker.
+                await land_step(task)
+            with publishing:
+                acquired = published
             if acquired:
-                # Only a published candidate needs a landed cleanup. A newer
-                # owner is never touched, even if it wins the Store lock first.
                 step, _ = await land_step(asyncio.to_thread(revoke))
                 step.result()
-            # A blocked read that never published can finish on its worker.
-            # The cancellation fence prevents it from replacing the owner.
             raise
         return {"conversation_id": conversation.id, "execution_policy": POLICY, "device_control": True}
 
@@ -241,12 +302,31 @@ class DeviceSessions:
             raise ValueError("device_session_unavailable")
 
     async def close(self, peer, cid):
+        from avibe_device.v2 import Store
+
         conversation = self._conversation(cid)
+
         def close():
-            with self._bound(peer, conversation.binding, conversation=conversation):
-                conversation.closed = True
-                self.conversations.pop(cid, None)
+            # Cleanup can still remove its own memory after unpair or off.
+            # No current binding or SQLite access is needed to revoke it.
+            launch = self.listeners.verify_peer(peer)
+            if launch != conversation.binding.launch:
+                raise ValueError("device_session_unavailable")
+            with Store(launch.root)._locked():
+                with self._owners_lock:
+                    if self.conversations.get(cid) is conversation:
+                        conversation.closed = True
+                        conversation.online = False
+                        self.conversations.pop(cid)
         await asyncio.to_thread(close)
+
+    async def close_epoch(self, peer, device_id, epoch):
+        identifier(epoch)
+        with self._owners_lock:
+            candidates = [c for c in self.conversations.values()
+                          if c.binding.binding_id == device_id and c.epoch == epoch]
+        for conversation in candidates:
+            await self.close(peer, conversation.id)
 
     async def device_control(self, peer, cid, rid, text, output):
         """Own only this capture's confirmation; no partner work or durable history."""
@@ -308,35 +388,41 @@ class DeviceSessions:
         return t("device." + key, self._language(), **values)
 
     @staticmethod
-    def _project(outputs, name, bot, unavailable=frozenset()):
+    def _project(outputs, name, bot, unavailable=None):
         import hashlib
         from avibe_device.sentence import is_complete_sentence
 
         parts, covered, skipped = [], [], []
+        over_budget = False
+        unavailable = unavailable or {}
         for output in outputs:
             prose = spoken_text(output["text"], name, bot)
             key = output["output_id"], hashlib.sha256(output["text"].encode("utf-8")).hexdigest()
             if not prose:
                 skipped.append(key)
                 continue
-            if key in unavailable:
+            if unavailable.get(key) == "invalid_speech":
                 return None
             chunks = [part for _, _, part in sentences(prose)]
-            if (not chunks or any(len(part) > 120 or not is_complete_sentence(part) for part in chunks)
-                    or len(parts) + len(chunks) > 2 or sum(map(len, parts + chunks)) > 120):
+            if not chunks or any(not is_complete_sentence(part) for part in chunks):
                 return None
+            if unavailable.get(key) == "audio_too_long":
+                over_budget = True
             parts.extend(chunks)
             covered.append(key)
-        return device_pending.Projection(tuple(parts), tuple(covered), tuple(skipped)) if parts else None
+        over_budget = over_budget or len(parts) > 2 or sum(map(len, parts)) > 120
+        return device_pending.Projection(tuple(parts) if not over_budget else (), tuple(covered),
+                                         tuple(skipped), over_budget) if covered else None
 
-    async def recovery_results(self, peer, conversation):
+    async def recovery_results(self, peer, conversation, *, include_news=False):
         def read():
             from avibe_device.v2 import Store
 
             with self._bound(peer, conversation.binding, conversation=conversation) as (conn, binding):
                 name = self._display_name(conn, binding)
                 return device_pending.awaiting_wake(conn, Store(binding.launch.root), binding,
-                    lambda outputs: self._project(outputs, name, binding.bot, conversation.unavailable_outputs))
+                    lambda outputs: self._project(outputs, name, binding.bot, conversation.unavailable_outputs),
+                    include_news=include_news)
         results = await asyncio.to_thread(read)
         if conversation.closed:
             raise ValueError("device_session_unavailable")
@@ -412,17 +498,28 @@ class DeviceSessions:
         if envelope.phase != "prepared" or reason not in {"audio_too_long", "invalid_speech"}:
             raise ValueError("device_playback_mismatch")
         if envelope.source_request_id:
-            conversation.unavailable_outputs.update(envelope.outputs)
+            conversation.unavailable_outputs.update(dict.fromkeys(envelope.outputs, reason))
+        if envelope.notify:
+            if envelope.news is not None or reason == "invalid_speech":
+                self._retire(conversation, envelope.result or envelope.news)
+            conversation.signal.set()
         conversation.envelope = None
 
-    async def playback(self, peer, cid, rid, segments, *, phase="drained", deadline=None):
+    async def playback(self, peer, cid, rid, segments, *, phase="drained", deadline=None, playback_id=None):
         conversation, envelope = await self._envelope(peer, cid, rid, segments)
         if phase == "started" and envelope.phase == "prepared":
             # This freezes eligibility before wire playback, never a heard receipt.
+            if conversation.epoch is not None:
+                playback_id = identifier(playback_id)
+            if envelope.notify and not await self.idle_validate(peer, cid, rid):
+                raise ValueError("device_playback_mismatch")
+            envelope.playback_id = playback_id
             envelope.phase = "started"
             return
-        if phase != "drained" or envelope.phase != "started":
+        if (phase != "drained" or envelope.phase != "started"
+                or envelope.playback_id != playback_id):
             raise ValueError("device_playback_mismatch")
+        settled = False
         if envelope.result is not None:
             def settle(until):
                 from avibe_device.v2 import Store
@@ -432,9 +529,13 @@ class DeviceSessions:
                         raise ValueError("deadline_expired")
                     if conversation.envelope is not envelope or envelope.phase != "started":
                         return False
-                    active = device_pending.Envelope(envelope.result, conversation.id, "", envelope.request_id,
+                    epoch = conversation.epoch or conversation.id
+                    notification = envelope.request_id if envelope.notify else ""
+                    active = device_pending.Envelope(envelope.result, epoch, notification,
+                                                     envelope.playback_id or envelope.request_id,
                                                      envelope.request_id, tuple(envelope.segments))
-                    receipt = device_pending.Envelope(envelope.result, cid, "", rid, rid, tuple(segments))
+                    receipt = device_pending.Envelope(envelope.result, conversation.epoch or cid,
+                                                       rid if envelope.notify else "", playback_id or rid, rid, tuple(segments))
                     name = self._display_name(conn, binding)
                     # The deadline bounds writer admission, not the commit of
                     # an acquired and fully verified drain receipt.
@@ -443,7 +544,7 @@ class DeviceSessions:
                                                                             conversation.unavailable_outputs))
             try:
                 step, cancelled = await land_step(asyncio.to_thread(_retry_writer, settle, deadline))
-                step.result()
+                settled = step.result()
                 if cancelled:
                     raise asyncio.CancelledError
             finally:
@@ -451,3 +552,154 @@ class DeviceSessions:
                     conversation.envelope = None
         else:
             conversation.envelope = None
+        selected = envelope.result or envelope.news
+        if selected is not None:
+            self._retire(conversation, selected)
+        if conversation.idle_link:
+            conversation.signal.set()
+        return settled
+
+    def _daytime(self, conversation):
+        policy = conversation.quiet_policy
+        return policy.daytime(self.controller.config) if policy is not None else None
+
+    def before_terminal(self, session_id):
+        """Snapshot a positively online epoch before the terminal write."""
+        with self._owners_lock:
+            for conversation in self.conversations.values():
+                if (conversation.online and not conversation.closed
+                        and bot_session_id(conversation.binding.bot) == session_id):
+                    return conversation, self._daytime(conversation)
+        return None
+
+    def after_terminal(self, token, turn_id):
+        """Memory only. Loss of this signal leaves the result awaiting wake."""
+        if token is None:
+            return
+        conversation, window = token
+        with self._owners_lock:
+            if (conversation.closed or not conversation.online
+                    or self.conversations.get(conversation.id) is not conversation):
+                return
+            # A day opportunity cannot survive an intervening quiet interval.
+            # A recent same-device result may instead qualify in quiet hours.
+            if self._daytime(conversation) != window:
+                window = None
+            conversation.live_turns[turn_id] = LiveTurn(window, time.monotonic_ns())
+            if len(conversation.live_turns) > device_pending.MAX_PENDING:
+                conversation.live_turns.pop(next(iter(conversation.live_turns)))
+        conversation.loop.call_soon_threadsafe(conversation.signal.set)
+
+    def _allowed(self, conversation, selected, opportunity):
+        day = self._daytime(conversation)
+        return (selected.recent_same_device or day is not None and day == opportunity.daytime)
+
+    def _retire(self, conversation, selected):
+        with self._owners_lock:
+            opportunity = conversation.live_turns.get(selected.turn_id)
+            if opportunity is not None:
+                opportunity.attempted.add(selected.request_id)
+
+    async def idle_connected(self, peer, cid):
+        conversation = self._conversation(cid)
+        await self.check(peer, conversation)
+        with self._owners_lock:
+            if not conversation.idle_link or conversation.online or conversation.closed:
+                raise ValueError("device_session_unavailable")
+            conversation.online = True
+            conversation.idle = True
+        conversation.signal.set()
+
+    async def idle_transition(self, peer, cid, *, idle):
+        conversation = self._conversation(cid)
+        await self.check(peer, conversation)
+        if not conversation.online or conversation.idle == idle or conversation.envelope is not None:
+            raise ValueError("device_session_unavailable")
+        conversation.idle = idle
+        conversation.requests.clear()
+        conversation.unheard_request = None
+        conversation.retry_cued = False
+        if idle:
+            conversation.signal.set()
+
+    async def idle_wait(self, peer, cid):
+        conversation = self._conversation(cid)
+        await self.check(peer, conversation)
+        if not conversation.online or not conversation.idle:
+            raise ValueError("device_session_unavailable")
+        # The commit signal is immediate; the periodic read also handles TTL,
+        # edits and lost signals. No dispatch poll or durable notification queue.
+        try:
+            await asyncio.wait_for(conversation.signal.wait(), 5)
+        except asyncio.TimeoutError:
+            pass
+        conversation.signal.clear()
+
+    async def idle_status(self, peer, cid, *, allow_offer=True):
+        conversation = self._conversation(cid)
+        if not conversation.online or (allow_offer and not conversation.idle) or conversation.envelope is not None:
+            raise ValueError("device_session_unavailable")
+        results = await self.recovery_results(peer, conversation, include_news=True)
+        selected = opportunity = None
+        with self._owners_lock:
+            for item in results:
+                live = conversation.live_turns.get(item.turn_id)
+                if not live or item.request_id in live.attempted:
+                    continue
+                if not self._allowed(conversation, item, live):
+                    live.attempted.add(item.request_id)
+                elif allow_offer and selected is None:
+                    selected, opportunity = item, live
+        if selected is None:
+            return {"count": len(results)}
+        rid = str(uuid4())
+        if not selected.over_budget and len(selected.parts) == 1:
+            envelope = Envelope(rid, selected.request_id, selected.outputs, selected.parts, result=selected, notify=True)
+            kind = "result"
+        else:
+            from avibe_device.sentence import is_complete_sentence
+
+            name = " ".join((conversation.display_name or "").split())
+            notice = self._copy("sessionCompletedNotice", name=name)
+            if not name or len(notice) > 120 or len(list(sentences(notice))) != 1 or not is_complete_sentence(notice):
+                notice = self._copy("sessionCompletedNoticeGeneric")
+            envelope = Envelope(rid, None, (), (notice,), news=selected, notify=True)
+            kind = "notice"
+        conversation.envelope = envelope
+        return {"count": len(results), "offer": {"notify_id": rid, "kind": kind, "text": envelope.parts[0],
+                                                  "segment_ids": envelope.segments, "committed_ns": opportunity.committed_ns}}
+
+    async def idle_validate(self, peer, cid, rid):
+        from avibe_device.v2 import Store
+
+        conversation = self._conversation(cid)
+        envelope = conversation.envelope
+        if not conversation.online or not conversation.idle or not envelope or not envelope.notify or envelope.request_id != rid:
+            return False
+        selected = envelope.result or envelope.news
+        with self._owners_lock:
+            live = conversation.live_turns.get(selected.turn_id)
+            if live is None or selected.request_id in live.attempted or not self._allowed(conversation, selected, live):
+                return False
+
+        def read():
+            with self._bound(peer, conversation.binding, conversation=conversation) as (conn, binding):
+                name = self._display_name(conn, binding)
+                return device_pending.current_result(conn, Store(binding.launch.root), binding, selected.request_id,
+                    lambda outputs: self._project(outputs, name, binding.bot, conversation.unavailable_outputs))
+        current = await asyncio.to_thread(read)
+        return (not conversation.closed and conversation.envelope is envelope and current == selected
+                and self._allowed(conversation, selected, live))
+
+    async def idle_release(self, peer, cid, rid, *, retire=False):
+        conversation = self._conversation(cid)
+        await self.check(peer, conversation)
+        envelope = conversation.envelope
+        if not envelope or not envelope.notify or envelope.request_id != rid:
+            raise ValueError("device_playback_mismatch")
+        if retire:
+            self._retire(conversation, envelope.result or envelope.news)
+            conversation.signal.set()
+        # The listener has not sent tts/start, even if it obtained the host's
+        # pre-playback marker. Releasing never settles any output.
+        conversation.envelope = None

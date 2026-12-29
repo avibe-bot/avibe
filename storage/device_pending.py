@@ -12,10 +12,11 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
+import sqlite3
 
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from config.json_time import utc_now
 from core.surface_v1 import SurfaceError
@@ -32,12 +33,14 @@ OutputKey = tuple[str, str]
 class Projection:
     """The speech owner must classify every unreceived revision in page order.
 
-    Only empty spoken_text may be skipped. A budget failure, incomplete page
-    or temporarily unavailable output withholds the whole projection.
+    Only empty spoken_text may be skipped. A complete, attributable result
+    beyond the playback budget can signal news, but has no speech parts.
+    Missing coverage, incomplete pages and invalid output withhold news too.
     """
     parts: tuple[str, ...]
     covered: tuple[OutputKey, ...]
     skipped: tuple[OutputKey, ...]
+    over_budget: bool = False
 
 
 @dataclass(frozen=True)
@@ -45,10 +48,13 @@ class Result:
     scope: tuple
     request_id: str
     delivery_id: str
+    turn_id: str
     outputs: tuple[OutputKey, ...]
     skipped: tuple[OutputKey, ...]
     # Transient projection, never saved or compared for receipt identity.
     parts: tuple[str, ...] = field(compare=False, repr=False)
+    over_budget: bool = False
+    recent_same_device: bool = False
 
 
 @dataclass(frozen=True)
@@ -144,18 +150,36 @@ def contains(conn, store, binding, request_id):
         return False
 
 
+def _instant(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        instant = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return instant if instant.utcoffset() is not None else None
+    except (ValueError, OverflowError):
+        return None
+
+
 def _within_retention(terminal_at: str | None) -> bool:
     """Use the original completion instant on every read, including at drain."""
-    if not isinstance(terminal_at, str):
+    completed = _instant(terminal_at)
+    if completed is None:
         return False
     try:
-        completed = datetime.fromisoformat(terminal_at.replace('Z', '+00:00'))
-        if completed.tzinfo is None:
-            return False
         age = utc_now() - completed
     except (ValueError, OverflowError):
         return False
     return timedelta(0) <= age < RETENTION
+
+
+def _recent_same_device(admitted_at, terminal_at):
+    admitted, completed = _instant(admitted_at), _instant(terminal_at)
+    if admitted is None or completed is None:
+        return False
+    try:
+        return timedelta(0) <= completed - admitted <= timedelta(seconds=180)
+    except (ValueError, OverflowError):
+        return False
 
 
 def _result(conn, binding, scope, rid, entry, playable):
@@ -191,7 +215,9 @@ def _result(conn, binding, scope, rid, entry, playable):
     if not outputs:
         return None
     projection = playable(outputs)
-    if not projection or not projection.parts or not projection.covered:
+    if (not isinstance(projection, Projection) or not projection.covered
+            or type(projection.over_budget) is not bool
+            or bool(projection.parts) == projection.over_budget):
         return None
     # Check an exact ordered partition of the current page. A duplicate, stale
     # revision, omission or extra key cannot become a partial receipt.
@@ -199,36 +225,60 @@ def _result(conn, binding, scope, rid, entry, playable):
     if (projection.skipped != tuple(key for key in keys if key in skipped)
             or projection.covered != tuple(key for key in keys if key not in skipped)):
         return None
-    return Result(scope, rid, delivery_id, projection.covered, projection.skipped, projection.parts)
+    return Result(scope, rid, delivery_id, state["turn_id"], projection.covered, projection.skipped,
+                  projection.parts, projection.over_budget, _recent_same_device(event.get("at"), terminal_at))
 
 
-def awaiting_wake(conn, store, binding, playable):
-    """Count and recover the same set. The projector returns a complete Projection.
+def _safe_result(conn, binding, scope, rid, entry, playable):
+    try:
+        return _result(conn, binding, scope, rid, entry, playable)
+    except (SurfaceError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return None
+    except OperationalError as error:
+        # JSON extraction can discover a corrupt persisted optional fact before
+        # Python sees its shape. Recognize that read failure alone; never hide
+        # a busy database, IO error or a failed receipt write.
+        if isinstance(error.orig, sqlite3.OperationalError) and str(error.orig) == "malformed JSON":
+            return None
+        raise
+
+
+def _window(conn, store, binding):
+    try:
+        scope = _scope(conn, store, binding)
+        if scope:
+            return scope, _load(conn, scope)
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OSError):
+        pass
+    return None, {}
+
+
+def awaiting_wake(conn, store, binding, playable, *, include_news=False):
+    """Recover complete speech, or include attributable over-budget news.
 
     Every durable entry defaults to awaiting wake. A live opportunity is never
     reconstructed from a timestamp, badge ack, restart or notification tick.
     """
-    try:
-        scope = _scope(conn, store, binding)
-        if not scope:
-            return ()
-        entries = _load(conn, scope)
-    except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OSError):
-        return ()
+    scope, entries = _window(conn, store, binding)
     results = []
     for rid, entry in entries.items():
-        try:
-            result = _result(conn, binding, scope, rid, entry, playable)
-        except (SurfaceError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
-            continue
-        if result:
+        result = _safe_result(conn, binding, scope, rid, entry, playable)
+        if result and (include_news or not result.over_budget):
             results.append(result)
     return tuple(results)
 
 
+def current_result(conn, store, binding, request_id, playable):
+    """Revalidate one offered revision rather than scanning the entire badge."""
+    scope, entries = _window(conn, store, binding)
+    entry = entries.get(request_id)
+    return _safe_result(conn, binding, scope, request_id, entry, playable) if entry else None
+
+
 def settle(conn, store, binding, active, receipt, *, phase, playable):
     """Only the current owner's full drain can advance these exact revisions."""
-    if phase != 'drained' or active is None or active != receipt or not active.segments:
+    if (phase != 'drained' or active is None or active != receipt or not active.segments
+            or active.result.over_budget):
         return False
     result = active.result
     try:
@@ -241,11 +291,8 @@ def settle(conn, store, binding, active, receipt, *, phase, playable):
     entry = entries.get(result.request_id)
     if not entry:
         return False
-    try:
-        current = _result(conn, binding, scope, result.request_id, entry, playable)
-    except (SurfaceError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
-        # The original request or its attested carry can disappear mid-playback.
-        return False
+    # The original request or its attested carry can disappear mid-playback.
+    current = _safe_result(conn, binding, scope, result.request_id, entry, playable)
     if current != result:
         return False
     entry['settled'].update(result.outputs)

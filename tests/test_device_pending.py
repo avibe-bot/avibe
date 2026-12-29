@@ -340,7 +340,10 @@ def test_retired_target_never_reappears_after_new_write(receipt_owner, monkeypat
                 raise OSError('hard links unsupported')
 
             patch.setattr(os, 'link', fail_link)
-            assert admit(h) == h.bound
+            admitted = admit(h)
+            assert {key: admitted[key] for key in ("binding_id", "generation", "bot")} == {
+                key: h.bound[key] for key in ("binding_id", "generation", "bot")}
+            assert admitted["counter"] > h.bound["counter"]
     # No notification tick or SQLite cleanup may be needed to fence the
     # previous target. The original window can still be physically present.
     with transaction(h) as conn:

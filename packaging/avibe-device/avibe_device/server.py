@@ -32,7 +32,7 @@ ACK_SECONDS = 5  # Each control echo.
 PLAYBACK_SECONDS = 40  # tts/start to playback/drained, both echoes included.
 MAX_PLAYBACK_FRAMES = int((PLAYBACK_SECONDS - 2 * ACK_SECONDS) * 1000 // FRAME_MS)  # 30 s of speech.
 # Fixed vocabularies for diagnostics: nothing else is ever written.
-PHASES = ("hello", "trigger", "open", "start", "capture", "stop", "realtime", "stt", "answer", "tts", "playback", "settle")
+PHASES = ("hello", "trigger", "open", "start", "capture", "stop", "realtime", "stt", "answer", "tts", "playback", "settle", "notify", "conversation_end")
 OUTCOMES = ("ok", "no_trigger", "no_speech", "silent", "not_heard", "farewell", "timeout", "deadline", "failed", "rejected",
             "disconnected", "aborted", "ended", "cancelled", "interrupted")
 CODES = {"voice_capability_required", "invalid_wake", "control_mismatch", "invalid_drain_evidence",
@@ -43,7 +43,7 @@ CODES = {"voice_capability_required", "invalid_wake", "control_mismatch", "inval
          "device_target_missing", "device_target_disabled", "device_target_not_bot", "device_target_backend",
          "device_target_model", "device_target_invalid", "invalid_audio", "truncated_cloud_wav", "deadline"}
 AUDIO_PHASES = {"start", "capture", "stop"}  # Audio may arrive around the listen echoes.
-CONTROL_PHASES = {"hello", "trigger", "start", "stop", "playback"}  # Where an echo or event is due.
+CONTROL_PHASES = {"hello", "trigger", "start", "stop", "playback", "notify", "conversation_end"}  # Where an echo or event is due.
 AUDIO = {"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60}
 
 
@@ -66,7 +66,7 @@ class _PlaybackUnavailable(ValueError):
 class ConnectionScope:
     """One connection owns its guarded effects, tasks and host cleanup."""
 
-    def __init__(self, pairing, generation, device_id, authorization, ws, host):
+    def __init__(self, pairing, generation, device_id, authorization, ws, host, *, owner_lock=None):
         self.pairing = pairing
         self.generation = generation
         self.device_id = device_id
@@ -77,6 +77,11 @@ class ConnectionScope:
         self.ended = False
         self.conversation_id = None
         self.cleanup_task = None
+        self.owner_lock = owner_lock or asyncio.Lock()
+        self.activate = None
+        self.acquired = False
+        self.idle_owner = False
+        self.open_epoch = None
 
     def spawn(self, coroutine):
         task = asyncio.create_task(coroutine)
@@ -92,18 +97,20 @@ class ConnectionScope:
 
     async def _effect(self, factory):
         async def invoke():
-            if self.ended or not self.pairing.accepts(
+            if self.ended or not await asyncio.to_thread(self.pairing.accepts,
                 self.device_id, self.authorization, generation=self.generation
-            ):
+            ) or self.ended:
                 raise ScopeEnded("device_scope_ended")
             return await factory()
         return await self.spawn(invoke())
 
     async def call(self, action, **arguments):
-        if action not in {"status", "open", "transcribe", "speech", "playback", "playback_unavailable", "chat_stream", "device_control"}:
+        if action not in {"status", "open", "transcribe", "speech", "playback", "playback_unavailable", "chat_stream", "device_control", "idle_connected", "idle_begin", "idle_end", "idle_wait", "idle_status", "idle_validate", "idle_release"}:
             raise ValueError("invalid_scope_operation")
 
         async def invoke():
+            if self.activate is not None and not self.acquired and action not in {"status", "open"}:
+                raise ScopeEnded("device_scope_ended")
             if action == "open":
                 self.open_attempted = True
             result = await self.host.call(action, **arguments)
@@ -122,20 +129,32 @@ class ConnectionScope:
     async def prepare(self, request):
         return await self._effect(lambda: self.ws.prepare(request))
 
-    async def send_json(self, value, *, deadline=None):
+    async def send_json(self, value, *, deadline=None, authorize=None):
         async def write():
-            # Pairing validation may block past the timer before asyncio can fire it.
+            if self.activate is not None and not self.acquired and value.get("type") != "hello":
+                raise ScopeEnded("device_scope_ended")
+            # The final offer validation runs under the same listener lock as
+            # takeover and immediately before the corresponding wire control.
+            if authorize is not None and not await authorize():
+                return False
+            if self.ended:
+                raise ScopeEnded("device_scope_ended")
             if deadline is not None and asyncio.get_running_loop().time() >= deadline:
                 raise asyncio.TimeoutError
             await self.ws.send_json(value)
-        await self._effect(write)
+            return True
+        async with self.owner_lock:
+            return await self._effect(write)
 
     async def send_bytes(self, value):
-        await self._effect(lambda: self.ws.send_bytes(value))
+        if self.activate is not None and not self.acquired:
+            raise ScopeEnded("device_scope_ended")
+        async with self.owner_lock:
+            await self._effect(lambda: self.ws.send_bytes(value))
 
     async def watch(self):
         while True:
-            if self.ended or not self.pairing.active(self.generation):
+            if self.ended or not await asyncio.to_thread(self.pairing.active, self.generation):
                 raise ScopeEnded("device_scope_ended")
             await asyncio.sleep(0.25)
 
@@ -157,7 +176,11 @@ class ConnectionScope:
                 await asyncio.wait_for(self.host.call("close", conversation_id=conversation_id), 2)
         elif self.open_attempted:
             with contextlib.suppress(Exception):
-                await asyncio.wait_for(self.host.call("close_device", device_id=self.device_id), 2)
+                if self.open_epoch is not None:
+                    await asyncio.wait_for(self.host.call("close_epoch", device_id=self.device_id,
+                                                          epoch=self.open_epoch), 2)
+                else:
+                    await asyncio.wait_for(self.host.call("close_device", device_id=self.device_id), 2)
         if self.ws.prepared:
             await self.ws.close()
 
@@ -194,6 +217,17 @@ class Conversation:
         self.room = room
         self.conversation_id = None
         self.session_mode = False
+        self.idle_link = False
+        self.epoch_receipts = False
+        self.badge_count = None
+        self.badge_ack = None
+        self.badge_expected = None
+        self.notify_busy = False
+        self.end_ack_seen = False
+        self.notify_playing = False
+        self.notify_drain_seen = False
+        self.playback_gate = None
+        self.badge_refresh = False
         self.session_id = str(uuid4())
         self.controls = DeviceControls(self.session_id, scope.send_json)
         self.request_id = ""
@@ -223,16 +257,40 @@ class Conversation:
                 if kind == "mcp" and self.controls.enabled:
                     self.controls.receive(payload)
                     continue
+                if self.idle_link and kind == "badge":
+                    if (payload.get("session_id", self.session_id) != self.session_id
+                            or type(payload.get("count")) is not int
+                            or self.badge_ack is None or self.badge_ack.done()
+                            or (payload.get("state"), payload["count"]) != self.badge_expected):
+                        self._reject("invalid_control")
+                    self.badge_ack.set_result(None)
+                    continue
                 if kind == "abort":
                     self._reject("device_aborted")
                 if kind == "hello":
                     if self.hello_seen:
                         self._reject("unexpected_hello")
                     self.hello_seen = True
-                elif kind == "listen" and payload.get("state") == "detect" and self.phase != "trigger":
-                    self._reject("unexpected_detect")
+                elif kind == "listen" and payload.get("state") == "detect":
+                    if not (self.phase == "trigger" or self.idle_link and (
+                            self.phase == "notify" or self.phase == "conversation_end" and self.end_ack_seen
+                            or self.phase == "playback" and self.notify_playing and self.notify_drain_seen)):
+                        self._reject("unexpected_detect")
                 elif self.phase not in CONTROL_PHASES:
                     self._reject("unexpected_control")
+                if self.idle_link and kind == "playback":
+                    expected = {"start": "started", "stop": "drained"}.get(self.playback_gate)
+                    if expected is None or payload.get("state") != expected:
+                        self._reject("control_mismatch")
+                    self.playback_gate = None  # One acknowledgment per emitted control.
+                if self.phase == "conversation_end" and payload == {"type": "conversation", "state": "end", "session_id": self.session_id}:
+                    self.end_ack_seen = True
+                if (self.phase == "playback" and self.notify_playing and kind == "playback"
+                        and payload.get("state") == "drained" and payload.get("session_id") == self.session_id
+                        and payload.get("request_id") == self.request_id and payload.get("playback_id") == self.playback_id
+                        and payload.get("boundary") == "queues_empty_after_output_write"
+                        and type(payload.get("tail_guard_ms")) is int and payload["tail_guard_ms"] >= 80):
+                    self.notify_drain_seen = True
             elif message.type == WSMsgType.BINARY:
                 if self.phase not in AUDIO_PHASES:
                     self._reject("unexpected_audio")
@@ -249,10 +307,11 @@ class Conversation:
     async def event(self, timeout: float):
         return await asyncio.wait_for(self.incoming.get(), timeout)
 
-    async def send(self, kind: str, state: str, *, playback=False):
+    async def send(self, kind: str, state: str, *, playback=False, deadline=None):
         await self.scope.send_json({"type": kind, "state": state, "session_id": self.session_id,
                                  "request_id": self.request_id,
-                                 **({"playback_id": self.playback_id} if playback else {})})
+                                 **({"playback_id": self.playback_id} if playback else {})},
+                                 **({"deadline": deadline} if deadline is not None else {}))
 
     async def ack(self, kind: str, state: str, *, playback=False, discard_audio=False):
         deadline = time.monotonic() + ACK_SECONDS
@@ -295,7 +354,9 @@ class Conversation:
         trigger = None
         try:
             trigger = await self._start()
-            if trigger is not None:
+            if self.idle_link:
+                await self._idle_loop()
+            elif trigger is not None:
                 await self._turns()
         except BaseException as caught:
             error = caught
@@ -317,49 +378,305 @@ class Conversation:
             or hello["features"]["avibe_voice"] != 1
         ):
             raise ValueError("voice_capability_required")
-        self.phase = "trigger"  # Before the reply: the wake event may follow it at once.
+        # Authentication precedes this method. A malformed hello never acquires
+        # the Store's connection epoch or displaces an existing owner.
+        binding = self.scope.pairing.read()
+        modern = "binding_id" in binding and self.scope.activate is not None
+        status = None
+        if modern and type(hello["features"].get("avibe_voice_idle")) is int and hello["features"]["avibe_voice_idle"] == 1:
+            async with asyncio.timeout(OPEN_SECONDS):
+                status = await self.host.call("status")
+            self.idle_link = status.get("execution_policy") == "device_voice_session_v1" and status.get("idle_link") is True
+        if self.idle_link:
+            await self._open_host(binding, hello, status)
+        self.phase = "trigger"
         await self.scope.send_json({"type": "hello", "version": 2, "transport": "websocket",
                                  "session_id": self.session_id, "audio_params": AUDIO,
-                                 "avibe_voice": {"version": 1, "route_revision": 4}})
+                                 "avibe_voice": {"version": 1, "route_revision": 4,
+                                                 **({"idle": 1} if self.idle_link else {})}})
+        if self.idle_link:
+            await self.host.call("idle_connected", conversation_id=self.conversation_id)
+            return "idle"
         try:
             wake = await self.event(self.trigger_timeout)
         except asyncio.TimeoutError:
-            return None  # No explicit trigger: close without ever opening the microphone.
-        if (
-            not isinstance(wake, dict) or wake.get("type") != "listen" or wake.get("state") != "detect"
-            or type(wake.get("protocol_version")) is not int or wake["protocol_version"] != 1
-            or type(wake.get("route_revision")) is not int or wake["route_revision"] != 4
-            or wake.get("wakeword_id") not in WAKE_IDS
-            or wake.get("session_id") != self.session_id
-        ):
+            return None
+        self._wake(wake)
+        await self._open_host(binding, hello, status)
+        return "wake"
+
+    def _wake(self, wake):
+        if (not isinstance(wake, dict) or wake.get("type") != "listen" or wake.get("state") != "detect"
+                or type(wake.get("protocol_version")) is not int or wake["protocol_version"] != 1
+                or type(wake.get("route_revision")) is not int or wake["route_revision"] != 4
+                or wake.get("wakeword_id") not in WAKE_IDS or wake.get("session_id") != self.session_id):
             raise ValueError("invalid_wake")
         self.diagnostics("conversation", trigger="wake")
+
+    async def _open_host(self, binding, hello, status):
         self.phase = "open"
         async with asyncio.timeout(OPEN_SECONDS):
-            binding = self.scope.pairing.read()
             if "binding_id" in binding:
-                status = await self.host.call("status")
+                status = status or await self.host.call("status")
                 policy = status.get("execution_policy")
             else:
-                # Released v1 peers keep their old-host contract. A new host
-                # still refuses them at the managed Session admission gate.
                 policy = "device_voice_chat_v2"
             if policy == "device_voice_session_v1":
-                opened = await self.host.call("open", device_id=self.device_id,
-                    binding_id=binding.get("binding_id"), generation=binding.get("generation"))
+                self.epoch_receipts = status.get("idle_link") is True and self.scope.activate is not None
+                if self.epoch_receipts:
+                    self.scope.open_epoch = self.session_id
+                    async def acquire():
+                        return await self.host.call("open", device_id=self.device_id,
+                            binding_id=binding["binding_id"], generation=binding["generation"],
+                            epoch=self.session_id, counter=self.scope.pairing.admitted["counter"], idle=self.idle_link)
+                    opened = await self.scope.activate(self.session_id, acquire, idle=self.idle_link)
+                else:
+                    if self.scope.activate is not None:
+                        await self.scope.activate(self.session_id, idle=False)
+                    opened = await self.host.call("open", device_id=self.device_id,
+                        binding_id=binding.get("binding_id"), generation=binding.get("generation"))
                 if opened.get("execution_policy") != policy:
                     raise ValueError("host_voice_unavailable")
             elif policy == "device_voice_chat_v2":
+                if self.scope.activate is not None:
+                    await self.scope.activate(self.session_id, idle=False)
                 opened = await self.host.call("open", device_id=self.device_id, bot=binding.get("bot", "main"))
             else:
                 raise ValueError("host_voice_unavailable")
             self.session_mode = policy == "device_voice_session_v1"
         self.conversation_id = opened["conversation_id"]
-        # Older controllers cannot own the confirmation. Never send a tool
-        # before both ends have opted into the complete control turn.
         if opened.get("device_control") is True:
             self.controls.negotiate(hello["features"])
-        return "wake"
+
+    async def _keepalive(self):
+        try:
+            while True:
+                await asyncio.sleep(25)
+                await self.scope.send_json({"type": "link", "state": "alive", "session_id": self.session_id})
+        except Exception:
+            self.scope.ended = True
+            raise
+
+    async def _wake_or(self, operation):
+        """Race read-only waiting or audio preparation against a device wake."""
+        task = asyncio.create_task(operation)
+        event = asyncio.create_task(self.incoming.get())
+        try:
+            await asyncio.wait({task, event}, return_when=asyncio.FIRST_COMPLETED)
+            if event.done():
+                return event.result(), None
+            return None, task.result()
+        finally:
+            for pending in (task, event):
+                if not pending.done():
+                    pending.cancel()
+            await asyncio.gather(task, event, return_exceptions=True)
+
+    def _queued(self):
+        return self.incoming.get_nowait() if not self.incoming.empty() else None
+
+    async def _idle_loop(self):
+        keepalive = self.scope.spawn(self._keepalive())
+        wake = None
+        try:
+            while True:
+                self.phase = "trigger"
+                if wake is None:
+                    wake = self._queued()
+                if wake is None:
+                    wake, _ = await self._wake_or(self.host.call("idle_wait", conversation_id=self.conversation_id))
+                    if wake is None:
+                        wake = await self._idle_tick()
+                if wake is None:
+                    continue
+                self._wake(wake)
+                wake = None
+                await self.host.call("idle_begin", conversation_id=self.conversation_id)
+                if not await self._turns():
+                    return  # Local farewell, fault or request limit closes the link.
+                self.phase = "conversation_end"
+                self.end_ack_seen = False
+                end = {"type": "conversation", "state": "end", "session_id": self.session_id}
+                await self.scope.send_json(end)
+                if await self.event(3) != end:
+                    raise ValueError("control_mismatch")
+                await self.host.call("idle_end", conversation_id=self.conversation_id)
+                self.notify_busy = False
+        finally:
+            keepalive.cancel()
+            await asyncio.gather(keepalive, return_exceptions=True)
+
+    async def _badge(self, count):
+        if self.badge_count == count:
+            return
+        self.badge_expected = ("shown" if count else "cleared", count)
+        self.badge_ack = asyncio.get_running_loop().create_future()
+        try:
+            await self.scope.send_json({"type": "badge", "state": "set" if count else "clear",
+                                       "session_id": self.session_id, **({"count": count} if count else {})})
+            await asyncio.wait_for(self.badge_ack, ACK_SECONDS)
+            self.badge_count = count
+        finally:
+            self.badge_ack = None
+            self.badge_expected = None
+
+    async def _idle_tick(self):
+        cid = self.conversation_id
+        snapshot = await self.host.call("idle_status", conversation_id=cid, allow_offer=not self.notify_busy)
+        count = snapshot.get("count")
+        if type(count) is not int or not 0 <= count <= 128:
+            raise ValueError("invalid_control")
+        offer = snapshot.get("offer")
+        if offer is None:
+            if (wake := self._queued()) is not None:
+                return wake
+            await self._badge(count)
+            return self._queued()
+        rid = offer["notify_id"]
+        self.request_id = rid
+        segments = offer["segment_ids"]
+        self.processing_started_ns = offer["committed_ns"]
+        self.turn_log = log = {"kind": offer["kind"]}
+        self._timing("selection")
+
+        async def release(retire=False):
+            await self.host.call("idle_release", conversation_id=cid, request_id=rid, retire=retire)
+
+        async def valid():
+            reply = await self.host.call("idle_validate", conversation_id=cid, request_id=rid)
+            return reply.get("valid") is True
+
+        async def prepare():
+            async with asyncio.timeout(10):
+                response = await self.host.call("speech", text=offer["text"])
+                frames = self.codec.output_frames(base64.b64decode(response["audio"], validate=True), reset=True)
+                if not frames:
+                    raise ValueError("invalid_audio")
+                if len(frames) > MAX_PLAYBACK_FRAMES:
+                    raise _PlaybackUnavailable("audio_too_long")
+                return frames
+
+        if (wake := self._queued()) is not None:
+            await release()
+            return wake
+        await self._badge(count)
+        if (wake := self._queued()) is not None:
+            await release()
+            return wake
+        try:
+            wake, frames = await self._wake_or(prepare())
+        except _PlaybackUnavailable:
+            await self.host.call("playback_unavailable", conversation_id=cid, request_id=rid,
+                                 segment_ids=segments, reason="audio_too_long")
+            return None
+        except HostFailure as error:
+            if error.reason == "invalid_speech":
+                await self.host.call("playback_unavailable", conversation_id=cid, request_id=rid,
+                                     segment_ids=segments, reason="invalid_speech")
+            else:
+                await release(retire=True)
+            return None
+        except (ValueError, asyncio.TimeoutError):
+            await release(retire=True)
+            return None
+        if wake is not None:
+            await release()
+            return wake
+        self._timing("first_audio_validated")
+        withdrawn = False
+        async def may_notify():
+            nonlocal withdrawn
+            if not self.incoming.empty():
+                return False
+            withdrawn = not await valid()
+            return not withdrawn and self.incoming.empty()
+
+        self.phase = "notify"
+        control = {"type": "notify", "session_id": self.session_id, "notify_id": rid}
+        async with asyncio.timeout(5):
+            if not await self.scope.send_json({**control, "state": "start", "mode": "speak"}, authorize=may_notify):
+                await release(retire=withdrawn)
+                return self._queued()
+            self._timing("notify_start")
+            wake = None
+            while True:
+                message = await self.incoming.get()
+                if isinstance(message, dict) and message.get("type") == "listen" and message.get("state") == "detect" and wake is None:
+                    self._wake(message)
+                    wake = message
+                    continue
+                if not isinstance(message, dict) or any(message.get(k) != v for k, v in control.items()):
+                    raise ValueError("control_mismatch")
+                if message.get("state") == "busy":
+                    self.notify_busy = True
+                    await release()
+                    return wake
+                if message.get("state") != "ready" or wake is not None:
+                    raise ValueError("control_mismatch")
+                self._timing("notify_ready")
+                break
+        self.playback_id = str(uuid4())
+        # Revalidate after the chime under the listener's wire/takeover lock.
+        # No scheduling or ownership wait separates the marker and tts/start.
+        ready_deadline = time.monotonic() + 5
+        playback_deadline = None
+
+        async def may_play():
+            nonlocal playback_deadline
+            if not self.incoming.empty():
+                return False
+            try:
+                await self.host.call("playback", conversation_id=cid, request_id=rid, segment_ids=segments,
+                                     phase="started", playback_id=self.playback_id)
+            except HostFailure:
+                return False
+            if not self.incoming.empty():
+                return False
+            playback_deadline = time.monotonic() + 35
+            self.playback_gate = "start"
+            return True
+
+        try:
+            async with asyncio.timeout(4.5):
+                sent = await self.scope.send_json({"type": "tts", "state": "start", "session_id": self.session_id,
+                    "request_id": rid, "playback_id": self.playback_id}, deadline=ready_deadline, authorize=may_play)
+        except asyncio.TimeoutError:
+            # The device has its own ready deadline. A late abandonment is
+            # still safe to consume; an unresponsive peer closes the link.
+            response = await self.event(max(.1, ready_deadline - time.monotonic() + .5))
+            if not isinstance(response, dict) or any(response.get(k) != v for k, v in {**control, "state": "abandoned"}.items()):
+                raise ValueError("control_mismatch")
+            await release(retire=True)
+            return self._queued()
+        if not sent:
+            if (queued := self._queued()) is not None:
+                if not isinstance(queued, dict) or any(queued.get(k) != v for k, v in {**control, "state": "abandoned"}.items()):
+                    raise ValueError("control_mismatch")
+            else:
+                await self.scope.send_json({**control, "state": "cancel"})
+                response = await self.event(2)
+                if not isinstance(response, dict) or any(response.get(k) != v for k, v in {**control, "state": "cancelled"}.items()):
+                    raise ValueError("control_mismatch")
+            await release(retire=True)
+            return self._queued()
+        played = []
+
+        async def stream():
+            for frame in frames:
+                yield frame
+            played.extend(segments)
+
+        self.phase = "playback"
+        self.notify_playing = True
+        self.notify_drain_seen = False
+        try:
+            await asyncio.wait_for(self._play(stream(), log, played, started_deadline=playback_deadline),
+                                   max(0, playback_deadline - time.monotonic()))
+            self.phase = "trigger"
+            self.diagnostics("notify", outcome="ok", **log)
+        finally:
+            self.notify_playing = False
+        return self._queued()
 
     async def _turns(self):
         quiet = list(self.room) if self.room else None
@@ -395,21 +712,28 @@ class Conversation:
                 if not utterance.started and not self.session_mode:  # Released isolated host behavior.
                     enter("settle")
                     log["outcome"] = "no_speech"
-                    return  # Nobody spoke: the round ends quietly and the device returns to idle.
+                    return True  # Nobody spoke: the round ends quietly and the device returns to idle.
                 deadline = time.monotonic() + PROCESS_SECONDS
                 frames = await self._reply(utterance, deadline, enter, log)
                 if frames is None:
                     log["outcome"] = "farewell"
-                    return
+                    return False
                 if frames == "silent":
                     log["outcome"] = "silent" if utterance.started else "no_speech"
-                    return
+                    return True
                 if frames == "not_heard":
                     enter("settle")
                     log["outcome"] = "not_heard"
                     continue  # Nothing to answer: listen again; five quiet seconds end it as usual.
                 enter("settle")
                 log["outcome"] = "interrupted" if frames == "interrupted" else "ok"
+                if self.idle_link and self.badge_refresh:
+                    self.badge_refresh = False
+                    snapshot = await self.host.call("idle_status", conversation_id=self.conversation_id, allow_offer=False)
+                    count = snapshot.get("count")
+                    if type(count) is not int or not 0 <= count <= 128:
+                        raise ValueError("invalid_control")
+                    await self._badge(count)
                 await asyncio.sleep(self.settling)
             except BaseException as caught:
                 error = caught
@@ -426,6 +750,7 @@ class Conversation:
                 enter(self.phase if error is not None else "settle")
                 log.setdefault("outcome", "ok")
                 self.diagnostics("turn", phase=self.phase, **log, **utterance.stats())
+        return False
 
     async def _capture(self, utterance: Utterance) -> str:
         listening_since = time.monotonic()
@@ -578,9 +903,11 @@ class Conversation:
         if count > MAX_PLAYBACK_FRAMES:
             raise _PlaybackUnavailable("audio_too_long")
         self._timing("first_audio_validated")
+        self.playback_id = str(uuid4())
         await asyncio.wait_for(self.host.call("playback",
             conversation_id=self.conversation_id, request_id=self.request_id,
-            segment_ids=[segment_id for segment_id, _ in encoded], phase="started"),
+            segment_ids=[segment_id for segment_id, _ in encoded], phase="started",
+            **({"playback_id": self.playback_id} if self.epoch_receipts else {})),
             max(0.0, deadline - time.monotonic()))
         if time.monotonic() >= deadline:
             raise ValueError("deadline")
@@ -788,10 +1115,21 @@ class Conversation:
         enter("playback")
         await asyncio.wait_for(self._play(frame_stream(), log, played), PLAYBACK_SECONDS)
 
-    async def _play(self, frames, log, played):
-        deadline = time.monotonic() + PLAYBACK_SECONDS
-        self.playback_id = str(uuid4())
-        await self.send("tts", "start", playback=True)
+    async def _play(self, frames, log, played, *, started_deadline=None):
+        deadline = started_deadline if started_deadline is not None else time.monotonic() + PLAYBACK_SECONDS
+        if not self.session_mode:
+            self.playback_id = str(uuid4())
+        async def control(state):
+            if self.idle_link:
+                async def permit():
+                    self.playback_gate = state
+                    return True
+                await self.scope.send_json({"type": "tts", "state": state, "session_id": self.session_id,
+                    "request_id": self.request_id, "playback_id": self.playback_id}, authorize=permit)
+            else:
+                await self.send("tts", state, playback=True)
+        if started_deadline is None:
+            await control("start")
         await self.ack("playback", "started", playback=True)
         self._timing("playback_started")
         due = time.monotonic()
@@ -805,13 +1143,16 @@ class Conversation:
             log["speech_frames"] += 1
             due += FRAME_MS / 1000
             await asyncio.sleep(max(0.0, due - time.monotonic()))
-        await self.send("tts", "stop", playback=True)
+        await control("stop")
         await self.ack("playback", "drained", playback=True)
         if played:
-            await self.host.call("playback", conversation_id=self.conversation_id,
+            receipt = await self.host.call("playback", conversation_id=self.conversation_id,
                                  request_id=self.request_id, segment_ids=played,
                                  **({"_admission_deadline": time.time() + max(0, deadline - time.monotonic())}
-                                    if self.session_mode else {}))
+                                    if self.session_mode else {}),
+                                 **({"phase": "drained", "playback_id": self.playback_id} if self.epoch_receipts else {}))
+            if self.idle_link and started_deadline is None and receipt.get("result_settled") is True:
+                self.badge_refresh = True
 
 
 def create_app(pairing: Pairing, host=None, *, inactivity=20, threshold=600, settling=0.2,

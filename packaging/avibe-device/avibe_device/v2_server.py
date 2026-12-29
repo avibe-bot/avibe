@@ -26,6 +26,7 @@ def create_v2_app(store: Store, fingerprint: str, host=None, *, inactivity=20, t
     codes: dict[str, str] = {}  # Plaintext codes exist only here, never on disk or in a log.
     peers: dict[str, list[float]] = {}
     connections: dict = {}
+    owner_lock = asyncio.Lock()
     room: list[int] = []  # Non-speech frame levels carried across this listener's connections.
     selected_host = host or Host()
     stopping = False
@@ -75,12 +76,35 @@ def create_v2_app(store: Store, fingerprint: str, host=None, *, inactivity=20, t
                 signature=request.headers.get("Device-Signature", ""))
         except PairingError:
             raise web.HTTPUnauthorized() from None
-        if connections:
+        # Bound concurrent handshakes while allowing a signed replacement.
+        if len(connections) >= 4 or any(c.acquired and not c.idle_owner and not c.ended for c in connections.values()):
             raise web.HTTPConflict()
         gate = BindingGate(store, admitted)
         ws = web.WebSocketResponse(max_msg_size=16384, heartbeat=15, timeout=1)
-        scope = ConnectionScope(gate, gate.generation, gate.binding_id, "", ws, selected_host)
+        scope = ConnectionScope(gate, gate.generation, gate.binding_id, "", ws, selected_host, owner_lock=owner_lock)
         connections[ws] = scope
+
+        async def activate(epoch, opener=None, *, idle=False):
+            async with owner_lock:
+                if scope.ended or (not idle and any(c is not scope and c.acquired and not c.ended
+                                                    for c in connections.values())):
+                    raise ScopeEnded("device_scope_ended")
+                if opener is not None:
+                    opened = await opener()  # Controller publishes only after all fallible reads.
+                    await asyncio.to_thread(gate.adopt, epoch)
+                else:
+                    await asyncio.to_thread(gate.activate, epoch)
+                    opened = None
+                scope.acquired = True
+                scope.idle_owner = idle
+                # The new Store epoch revoked the previous owner before cleanup.
+                for old in tuple(connections.values()):
+                    if old is not scope and old.acquired:
+                        old.ended = True
+                        if old.cleanup_task is None:
+                            old.cleanup_task = asyncio.create_task(old._close())
+                return opened
+        scope.activate = activate
         try:
             await scope.prepare(request)
             conversation = Conversation(ws, scope, inactivity=inactivity, threshold=threshold,
