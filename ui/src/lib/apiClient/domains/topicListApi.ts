@@ -32,7 +32,10 @@ export function createTopicListApi(transport: ApiTransport) {
     readTopicList: (open: readonly { place: TopicPlace; length: number }[]): Promise<TopicListAnswer> => {
       const search = new URLSearchParams();
       for (const { place, length } of open) search.append('open', `${placeParam(place)}:${length}`);
-      return getJson<TopicListAnswer>(`/api/topic-list?${search}`, { expectedCodes: [TOPIC_LIST_DISABLED] });
+      return getJson<TopicListAnswer>(`/api/topic-list?${search}`, {
+        expectedCodes: [TOPIC_LIST_DISABLED],
+        quiet: true,
+      });
     },
     readTopicPage: ({ place, cursor, limit }: {
       place: TopicPlace;
@@ -52,7 +55,10 @@ export function createTopicListApi(transport: ApiTransport) {
       const search = new URLSearchParams({ partner });
       if (cursor) search.set('cursor', cursor);
       search.set('limit', String(limit));
-      return getJson<PartnerTopicsPageAnswer>(`/api/topic-list/page?${search}`, { expectedCodes: [TOPIC_LIST_DISABLED] });
+      return getJson<PartnerTopicsPageAnswer>(`/api/topic-list/page?${search}`, {
+        expectedCodes: [TOPIC_LIST_DISABLED],
+        quiet: true,
+      });
     },
     searchTopicList: ({ q, limit, exclude }: TopicSearchParams = {}): Promise<TopicSearchAnswer> => {
       const search = new URLSearchParams();

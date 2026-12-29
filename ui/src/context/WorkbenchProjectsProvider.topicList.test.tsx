@@ -4,6 +4,8 @@ import { useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { at, sessionOf, topicServer } from '../lib/__fixtures__/topicServer';
+import { createTopicListApi } from '../lib/apiClient/domains/topicListApi';
+import { createApiTransport } from '../lib/apiClient/transport';
 import type { TopicList, TopicPlace, TopicUnread } from '../lib/topicList/types';
 import { useTopicList, useTopicListSearch, type TopicSearchFn } from '../lib/topicList/useTopicList';
 import { useTopicUnread } from '../lib/topicList/useTopicUnread';
@@ -89,6 +91,7 @@ beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Da
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 /** Two Projects with ``a`` open and read, and whatever the test puts there first. */
@@ -1200,5 +1203,25 @@ describe('the switch', () => {
     await expect(page.list.search!({ q: 'a', limit: 12 })).rejects.toMatchObject({ code: 'topic_list_disabled' });
     window.removeEventListener(EXPERIMENTS_CHANGED_EVENT, heard);
     expect(heard).toHaveBeenCalledTimes(1);
+  });
+
+  it('surfaces a 500 on readTopicList in place without raising a corner toast', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const showToast = vi.fn();
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => new Response(JSON.stringify({ error: 'internal' }), { status: 500 }));
+    const topicApi = createTopicListApi(
+      createApiTransport({ showToast, tRef: { current: ((key: string) => key) as never } }),
+    );
+    const server = topicServer({ projects: ['a'] });
+    const page = open(server, { more: { readTopicList: topicApi.readTopicList } });
+    await pass(SETTLED);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0][0])).toContain('/api/topic-list?');
+    expect(showToast).not.toHaveBeenCalled();
+    expect(page.list.projectsError).toBeTruthy();
+    expect(page.list.group(null).error).toBe(true);
   });
 });

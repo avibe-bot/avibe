@@ -86,8 +86,15 @@ describe('the reads', () => {
     answers(409, { code: 'topic_list_disabled' });
     await expect(api.readTopicRow('s')).rejects.toMatchObject({ code: 'topic_list_disabled', status: 409 });
     expect(showToast).not.toHaveBeenCalled();
-    answers(500, {});
-    await expect(api.readTopicList([])).rejects.toThrow();
+    // Lists that render failure in place reject quietly on 500 without a corner toast.
+    answers(500, { error: 'internal' });
+    await expect(api.readTopicList([])).rejects.toMatchObject({ status: 500 });
+    answers(500, { error: 'internal' });
+    await expect(api.readPartnerTopicsPage({ partner: 'main' })).rejects.toMatchObject({ status: 500 });
+    expect(showToast).not.toHaveBeenCalled();
+    // readTopicPage still toasts on 500 because load-more appends have no inline error state.
+    answers(500, { error: 'internal' });
+    await expect(api.readTopicPage({ place: null, limit: 30 })).rejects.toMatchObject({ status: 500 });
     expect(showToast).toHaveBeenCalledTimes(1);
   });
 });
