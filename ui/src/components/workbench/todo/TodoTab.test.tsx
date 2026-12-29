@@ -1526,8 +1526,8 @@ describe('TodosProvider live SSE and Undo toast', () => {
       expect(setTodoHurry).toHaveBeenCalledWith(expect.objectContaining({ id: 'lp1:0' }), 'urgent');
       expect(document.querySelector('[data-loc]')?.textContent).toBe('/inbox');
 
-      // 3. After a hold + lift + closing the sheet, a click without a preceding pointerdown
-      //    (keyboard Enter / screen reader) still opens the chat on the first try.
+      // 3. After a hold + lift + closing the sheet, a keyboard context-menu request (no pointerdown)
+      //    reopens the sheet, and a click without a preceding pointerdown (Enter / screen reader) opens the chat.
       fireEvent.pointerDown(row, { pointerType: 'touch', pointerId: 4, button: 0, clientX: 80, clientY: 120 });
       act(() => {
         vi.advanceTimersByTime(TOPIC_LONG_PRESS_MS);
@@ -1540,7 +1540,13 @@ describe('TodosProvider live SSE and Undo toast', () => {
       fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
       expect(screen.queryByRole('dialog')).toBeNull();
 
+      // Keyboard context-menu request on the row link without any pointerdown reopens the sheet.
       const rowLink = row.querySelector<HTMLAnchorElement>('a[href]')!;
+      fireEvent.contextMenu(rowLink);
+      expect(screen.getByRole('dialog')).toBeTruthy();
+      fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+      expect(screen.queryByRole('dialog')).toBeNull();
+
       fireEvent.click(rowLink);
       expect(document.querySelector('[data-loc]')?.textContent).toBe('/chat/top_1');
     } finally {

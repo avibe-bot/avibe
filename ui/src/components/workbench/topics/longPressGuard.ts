@@ -16,8 +16,11 @@ let activeDisarm: (() => void) | null = null;
  * so calling from both a row long-press handler and the opened sheet never stacks
  * two listeners.
  */
-export function swallowClickAfterLongPress(): () => void {
-  if (typeof window === 'undefined') return () => {};
+export function swallowClickAfterLongPress(onDisarm?: () => void): () => void {
+  if (typeof window === 'undefined') {
+    onDisarm?.();
+    return () => {};
+  }
   activeDisarm?.();
   let active = true;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -38,6 +41,7 @@ export function swallowClickAfterLongPress(): () => void {
     window.removeEventListener('touchend', scheduleDisarm, true);
     window.removeEventListener('touchcancel', scheduleDisarm, true);
     if (activeDisarm === disarm) activeDisarm = null;
+    onDisarm?.();
   };
 
   const scheduleDisarm = () => {

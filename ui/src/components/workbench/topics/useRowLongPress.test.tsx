@@ -300,7 +300,7 @@ describe('useRowLongPress', () => {
     );
     const row = screen.getByTestId('row');
 
-    const triggerTouchHold = () => {
+    const triggerTouchHold = (waitGrace = false) => {
       const ctxBefore = onContextMenuAction.mock.calls.length;
       fireEvent.pointerDown(row, { pointerType: 'touch', pointerId: 10, button: 0, clientX: 20, clientY: 20 });
       // While timer is pending, contextmenu is suppressed.
@@ -309,29 +309,31 @@ describe('useRowLongPress', () => {
       act(() => {
         vi.advanceTimersByTime(TOPIC_LONG_PRESS_MS);
       });
-      // Right after firing, contextmenu is still suppressed.
+      // Right after firing (while still holding), contextmenu is still suppressed.
       fireEvent.contextMenu(row);
       expect(onContextMenuAction).toHaveBeenCalledTimes(ctxBefore);
-      // Lift and wait out the window click-swallow grace so only local longPressFired remains.
-      fireEvent.pointerUp(window, { pointerType: 'touch', pointerId: 10 });
-      act(() => {
-        vi.advanceTimersByTime(LONG_PRESS_CLICK_GRACE_MS);
-      });
+      if (waitGrace) {
+        // Lift and wait out the window click-swallow grace so only local longPressFired remains.
+        fireEvent.pointerUp(window, { pointerType: 'touch', pointerId: 10 });
+        act(() => {
+          vi.advanceTimersByTime(LONG_PRESS_CLICK_GRACE_MS);
+        });
+      }
     };
 
-    // 1. Subsequent mouse right-click / click resets longPressFired even though touch mode returns early.
-    triggerTouchHold();
+    // 1. Subsequent mouse right-click / click resets the hold markers even though touch mode returns early.
+    triggerTouchHold(false);
     fireEvent.pointerDown(row, { pointerType: 'mouse', button: 2, clientX: 20, clientY: 20 });
     fireEvent.contextMenu(row);
     expect(onContextMenuAction).toHaveBeenCalledTimes(1);
 
-    triggerTouchHold();
+    triggerTouchHold(true);
     fireEvent.pointerDown(row, { pointerType: 'mouse', button: 0, clientX: 20, clientY: 20 });
     fireEvent.click(row);
     expect(onRowClick).toHaveBeenCalledTimes(1);
 
     // 2. Subsequent pointerdown while enabled=false still resets longPressFired so clicks are not lost.
-    triggerTouchHold();
+    triggerTouchHold(true);
     view.rerender(
       <Harness
         options={{ onLongPress, pointer: 'touch', enabled: false }}
@@ -343,7 +345,7 @@ describe('useRowLongPress', () => {
     fireEvent.click(row);
     expect(onRowClick).toHaveBeenCalledTimes(2);
 
-    // 3. Subsequent pointerdown while swipe.isOpenNow() is true still resets longPressFired (and starts no hold).
+    // 3. Subsequent pointerdown while swipe.isOpenNow() is true still resets markers (and starts no hold).
     view.rerender(
       <Harness
         options={{ onLongPress, pointer: 'touch', enabled: true }}
@@ -351,7 +353,7 @@ describe('useRowLongPress', () => {
         onContextMenuAction={onContextMenuAction}
       />,
     );
-    triggerTouchHold();
+    triggerTouchHold(false);
     const holdsBeforeOpenSwipe = onLongPress.mock.calls.length;
     const openSwipe = makeSwipe({ isOpenNow: () => true });
     view.rerender(
@@ -361,7 +363,7 @@ describe('useRowLongPress', () => {
         onContextMenuAction={onContextMenuAction}
       />,
     );
-    fireEvent.pointerDown(row, { pointerType: 'touch', pointerId: 11, button: 0, clientX: 20, clientY: 20 });
+    fireEvent.pointerDown(row, { pointerType: 'touch', pointerId: 11, isPrimary: true, button: 0, clientX: 20, clientY: 20 });
     expect(document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(false);
     fireEvent.contextMenu(row);
     expect(onContextMenuAction).toHaveBeenCalledTimes(2);
@@ -369,6 +371,24 @@ describe('useRowLongPress', () => {
       vi.advanceTimersByTime(TOPIC_LONG_PRESS_MS);
     });
     expect(onLongPress).toHaveBeenCalledTimes(holdsBeforeOpenSwipe);
+
+    // 4. Trailing contextmenu suppression expires on keydown (e.g. Escape / Shift+F10) and after lift grace,
+    //    so keyboard context-menu requests work without another pointerdown.
+    view.rerender(
+      <Harness
+        options={{ onLongPress, pointer: 'touch', enabled: true }}
+        onRowClick={onRowClick}
+        onContextMenuAction={onContextMenuAction}
+      />,
+    );
+    triggerTouchHold(false);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    fireEvent.contextMenu(row);
+    expect(onContextMenuAction).toHaveBeenCalledTimes(3);
+
+    triggerTouchHold(true);
+    fireEvent.contextMenu(row);
+    expect(onContextMenuAction).toHaveBeenCalledTimes(4);
   });
 
   it('cancels on swipe dragging/open/disabled mid-hold, blocks hold on swipe-dismiss tap, and reads newest onLongPress and swipe on fire', () => {

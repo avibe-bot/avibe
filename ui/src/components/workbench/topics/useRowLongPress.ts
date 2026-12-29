@@ -47,6 +47,7 @@ export function useRowLongPress({
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const startRef = useRef<{ x: number; y: number } | null>(null);
   const longPressFiredRef = useRef(false);
+  const contextMenuSuppressedRef = useRef(false);
   const scrollCleanupRef = useRef<(() => void) | null>(null);
   const clickSwallowCleanupRef = useRef<(() => void) | null>(null);
   const onLongPressRef = useLatestRef(onLongPress);
@@ -83,6 +84,7 @@ export function useRowLongPress({
     // Always clear a prior long-press mark before any early return, so a subsequent
     // mouse click or right-click is never blocked by an earlier touch hold.
     longPressFiredRef.current = false;
+    contextMenuSuppressedRef.current = false;
     if (!enabled) return;
     if (swipeRef.current?.isOpenNow() || wasSwipeDismissedPointer(event.pointerId)) return;
     if (event.button !== 0 && event.button !== undefined) return;
@@ -105,10 +107,13 @@ export function useRowLongPress({
 
     timerRef.current = setTimeout(() => {
       cancel();
-      longPressFiredRef.current = true;
-      swipeRef.current?.cancel();
       clickSwallowCleanupRef.current?.();
-      clickSwallowCleanupRef.current = swallowClickAfterLongPress();
+      longPressFiredRef.current = true;
+      contextMenuSuppressedRef.current = true;
+      swipeRef.current?.cancel();
+      clickSwallowCleanupRef.current = swallowClickAfterLongPress(() => {
+        contextMenuSuppressedRef.current = false;
+      });
       try {
         window.getSelection?.()?.removeAllRanges?.();
       } catch {
@@ -135,7 +140,7 @@ export function useRowLongPress({
   };
 
   const shouldIgnoreContextMenu = (): boolean =>
-    longPressFiredRef.current || timerRef.current !== null;
+    contextMenuSuppressedRef.current || timerRef.current !== null;
 
   return {
     handlers: {
