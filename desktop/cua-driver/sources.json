@@ -39,7 +39,7 @@
         },
         {
           "file": "patches/0009-macos-desktop-typing.patch",
-          "sha256": "c375ebb3ceb228b9d3be59d6133931e999991d2bb2301846f2c179a3419a3831"
+          "sha256": "a0970c711891721a89994d18ccfa6d13b54e6267d9e539d9c6c0c3655cefd0fd"
         }
       ],
       "patch_order": [
@@ -85,7 +85,7 @@
         },
         {
           "file": "patches/0007-windows-desktop-control.patch",
-          "sha256": "4108bbf0621db7fa9f7ff323e4d27ccfa37f4067e5a1020d7aab7522d2887c3d"
+          "sha256": "fb6c404fc137752985eef143ecc90f61f0e0f7f890bf7c1863ca74ba35920db4"
         }
       ],
       "desktop_control_profile": {

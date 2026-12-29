@@ -984,7 +984,7 @@ index 0000000..33d58e5
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_control.rs
 new file mode 100644
-index 0000000..475f2cf
+index 0000000..6199d26
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_control.rs
 @@ -0,0 +1,2196 @@
@@ -1012,7 +1012,7 @@ index 0000000..475f2cf
 +use std::sync::{Arc, OnceLock};
 +use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 +
-+const MAX_TYPE_CHARS: usize = 2000;
++const MAX_TYPE_CHARS: usize = 500;
 +const FRAME_LIFETIME: Duration = Duration::from_secs(60);
 +const OBSERVE_TOOL: &str = "get_avibe_desktop_state";
 +const INPUT_TOOL: &str = "avibe_desktop_input";
@@ -2872,7 +2872,7 @@ index 0000000..475f2cf
 +    }
 +
 +    fn typing_accepts_long_unicode_and_only_relaxes_presentation_after_first_key() {
-+        let text = "中文A🦀".repeat(500);
++        let text = "中文A🦀".repeat(125);
 +        for invalid in [String::new(), format!("{text}x")] {
 +            assert!(matches!(
 +                parse_action(&json!({"kind": "type", "text": invalid})),
@@ -2880,7 +2880,7 @@ index 0000000..475f2cf
 +            ));
 +        }
 +        let Ok(Action::Type { text }) = parse_action(&json!({"kind": "type", "text": text})) else {
-+            panic!("2000 scalars should be accepted");
++            panic!("500 scalars should be accepted");
 +        };
 +        let scene = fixture_scene();
 +        let observed = scene.focused().unwrap();

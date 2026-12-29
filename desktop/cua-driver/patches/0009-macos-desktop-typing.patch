@@ -144,14 +144,14 @@ index bdcdd25..b659d77 100644
      observed: Option<&Window>,
      live: Option<&'a Window>,
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
-index 9e02d41..1f733f5 100644
+index 9e02d41..06d7f7f 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
 @@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
  use std::sync::{Arc, OnceLock};
  use std::time::{Duration, Instant};
 
-+const MAX_TYPE_CHARS: usize = 2000;
++const MAX_TYPE_CHARS: usize = 500;
  const FRAME_LIFETIME: Duration = Duration::from_secs(60);
  const OBSERVE_TOOL: &str = "get_avibe_desktop_state";
  const INPUT_TOOL: &str = "avibe_desktop_input";
@@ -413,7 +413,7 @@ index 9e02d41..1f733f5 100644
 +
 +    #[test]
 +    fn typing_accepts_long_unicode_and_only_relaxes_presentation_after_first_key() {
-+        let text = "中文A🦀".repeat(500);
++        let text = "中文A🦀".repeat(125);
 +        for invalid in [String::new(), format!("{text}x")] {
 +            assert!(matches!(
 +                parse_action(&json!({"kind": "type", "text": invalid})),
@@ -421,7 +421,7 @@ index 9e02d41..1f733f5 100644
 +            ));
 +        }
 +        let Ok(Action::Type { text }) = parse_action(&json!({"kind": "type", "text": text})) else {
-+            panic!("2000 scalars should be accepted");
++            panic!("500 scalars should be accepted");
 +        };
 +        let scene = scene();
 +        let observed = scene.focused().unwrap();

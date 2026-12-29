@@ -239,7 +239,7 @@ patch, whose raw selector stays background-only.
 ## Whole-desktop typing (macOS and Windows)
 
 `0009-macos-desktop-typing.patch` follows `0008` on macOS. Windows includes
-this behavior in `0007-windows-desktop-control.patch`. Both accept 1–2000
+this behavior in `0007-windows-desktop-control.patch`. Both accept 1–500
 Unicode scalars per `type` action. The full scene and target checks remain
 before and after the audit and before the first key. Later keys recheck frame
 expiry, live policy and Accessibility (macOS) or token/desktop availability
