@@ -44,29 +44,29 @@ jobs:
           which opencode
           opencode --version
 
-      - name: Run rc43 forced-fault handover check (Try again + Quit/Reopen)
+      - name: Run rc44 List A.2 (10-hop rc43 -> rc44 button handover + OpenCode + desktop-handover.json)
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
-          ROW3_V1_LABEL: rc42
-          ROW3_V1_TAG: gh-v3.2.15rc42
-          ROW3_V1_DMG: Avibe_3.2.15-rc.42_aarch64-apple-darwin.dmg
-          ROW3_V1_SHA256: eb0eb9a05a14e480e9949860e5ebf5b99a23fe6a31b595fcecab0af30bd83eed
-          ROW3_V2_LABEL: rc43
-          ROW3_V2_TAG: gh-v3.2.15rc43
-          ROW3_V2_DMG: Avibe_3.2.15-rc.43_aarch64-apple-darwin.dmg
-          ROW3_V2_SHA256: 98ef116c73af146254f88ae000450c7caf186fdb830fc1e490ff698e89d6aa3e
+          ROW3_V1_LABEL: rc43
+          ROW3_V1_TAG: gh-v3.2.15rc43
+          ROW3_V1_DMG: Avibe_3.2.15-rc.43_aarch64-apple-darwin.dmg
+          ROW3_V1_SHA256: 98ef116c73af146254f88ae000450c7caf186fdb830fc1e490ff698e89d6aa3e
+          ROW3_V2_LABEL: rc44
+          ROW3_V2_TAG: gh-v3.2.15rc44
+          ROW3_V2_DMG: Avibe_3.2.15-rc.44_aarch64-apple-darwin.dmg
+          ROW3_V2_SHA256: 7e695fce61a3b8e2704618e22a8a259fd66120305d26ba212af7ee121c0b596e
           ROW3_EXPECT_DB_SUBSTR: "0160"
           ROW3_REQUIRE_BUTTON: "1"
           ROW3_T1_ONLY: "0"
           ROW3_WITH_OPENCODE: "1"
-          HANDOVER_HOPS: "1"
-          HANDOVER_FORCED_FAULT: "1"
+          HANDOVER_HOPS: "10"
+          HANDOVER_FORCED_FAULT: "0"
           ROW3_BACK_SH_SHA256: 510faf29972c43a997571e198346cd6fae49da043fe7f87ad55767044fc18300
           ROW3_EVIDENCE_DIR: ${{ runner.temp }}/row3-evidence
         run: |
           uv run --no-project --python 3.12 \
-            --with sqlalchemy --with alembic --with httpx --with packaging --with pyyaml --with psutil \
+            --with sqlalchemy --with alembic --with httpx --with packaging --with pyyaml --with psutil --with pillow \
             python scripts/_probe_handover_10x.py
 
       - name: Upload Row 3 signed-App evidence
