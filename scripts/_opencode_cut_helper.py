@@ -108,20 +108,25 @@ def messages_have_tool_result(messages: list[dict[str, Any]], tool_call_id: str)
 
 
 def is_opencode_auxiliary_request(body: dict[str, Any]) -> bool:
-    raw = json.dumps(
-        {"system": body.get("system"), "messages": body.get("messages")},
-        ensure_ascii=False,
-    ).lower()
-    return any(
-        needle in raw
+    sys_raw = json.dumps(body.get("system") or "", ensure_ascii=False).lower()
+    if any(
+        needle in sys_raw
         for needle in (
             "you are a title generator",
+            "title generator",
             "generate a title",
             "generate a brief title",
             "short title",
             "compaction",
         )
-    )
+    ):
+        return True
+    # Also check non-tool single-turn summary/title prompts with no tools attached.
+    if not body.get("tools"):
+        msg_raw = json.dumps(body.get("messages") or [], ensure_ascii=False).lower()
+        if "you are a title generator" in msg_raw or "generate a title" in msg_raw:
+            return True
+    return False
 
 
 def pick_bash_tool_call(body: dict[str, Any], command: str) -> tuple[str, dict[str, Any]]:
@@ -258,25 +263,26 @@ def handle_opencode_post(
     Returns True if handled, False if caller should continue to Vibey token handling.
     """
     msgs = body.get("messages") or []
-    oc_plan = upstream.resolve_opencode_plan(msgs)
     stream = bool(body.get("stream"))
     model_id = str(body.get("model") or default_model)
 
+    # Check OpenCode auxiliary prompts (e.g. title generator) BEFORE token lookup:
+    # OpenCode includes the user's message text (and thus OC_TOKEN) inside its
+    # title-generator user message while putting "You are a title generator" in system.
+    if is_opencode_auxiliary_request(body):
+        with upstream.lock:
+            upstream.oc_aux_requests += 1
+        write_anthropic_reply(
+            handler,
+            stream=stream,
+            model_id=model_id,
+            content_blocks=[{"type": "text", "text": "OpenCode Check"}],
+            stop_reason="end_turn",
+        )
+        return True
+
+    oc_plan = upstream.resolve_opencode_plan(msgs)
     if oc_plan is None:
-        # Never swallow a Vibey fixture request (check Vibey plan first).
-        if hasattr(upstream, "_resolve_plan") and upstream._resolve_plan(msgs) is not None:
-            return False
-        if is_opencode_auxiliary_request(body):
-            with upstream.lock:
-                upstream.oc_aux_requests += 1
-            write_anthropic_reply(
-                handler,
-                stream=stream,
-                model_id=model_id,
-                content_blocks=[{"type": "text", "text": "OpenCode Check"}],
-                stop_reason="end_turn",
-            )
-            return True
         return False
 
     has_result = messages_have_tool_result(msgs, oc_plan.tool_call_id)
@@ -442,6 +448,38 @@ def configure_opencode_hub_session(
     if not sid.startswith("ses"):
         raise RuntimeError(f"opencode_session_create_failed:{sess}")
     return sid
+
+
+def warmup_opencode_session(
+    *,
+    api: Any,
+    upstream: Any,
+    oc_sid: str,
+    timeout: float = 240.0,
+) -> float:
+    """Run one tiny plain-text OpenCode Turn so cold 1.x directory/Bun bootstrap finishes before timed cuts."""
+    t0 = time.monotonic()
+    tok = f"oc_warm_{uuid.uuid4().hex[:8]}"
+    plan = upstream.register_opencode(tok, command=None)
+    resp = api.call(
+        "POST",
+        f"/api/sessions/{oc_sid}/messages",
+        {"text": f"Warmup OC_TOKEN:{tok}"},
+    )
+    if resp.get("ok") is not True:
+        raise RuntimeError(f"opencode_warmup_submit_failed:{resp}")
+    if not plan.completed.wait(timeout=timeout):
+        raise RuntimeError(
+            f"opencode_warmup_timeout:{timeout}s:hits={plan.final_answer_hits}:"
+            f"upstream_fail={upstream.failure_reasons[:4]}"
+        )
+    dl = time.monotonic() + 30.0
+    while time.monotonic() < dl:
+        st = api.call("GET", f"/api/sessions/{oc_sid}/turn-state")
+        if st.get("foreground") == "idle" and st.get("in_flight") is False:
+            return round(time.monotonic() - t0, 2)
+        time.sleep(0.2)
+    raise RuntimeError("opencode_warmup_never_idle")
 
 
 def live_opencode_generation_pids(avibe_home: Path) -> tuple[int, ...]:

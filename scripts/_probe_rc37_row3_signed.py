@@ -2116,7 +2116,10 @@ def main() -> int:
             )
             verdict["opencode_cli_version"] = oc_version
             verdict["opencode_session_id"] = oc_sid
-            _log(f"Station 1: Configured OpenCode hub session {oc_sid} (version={oc_version})")
+            _log(f"Station 1: Configured OpenCode hub session {oc_sid} (version={oc_version}); warming up...")
+            oc_warm_s = oc_helper.warmup_opencode_session(api=api, upstream=upstream, oc_sid=oc_sid)
+            verdict["opencode_warmup_seconds"] = oc_warm_s
+            _log(f"Station 1: OpenCode session {oc_sid} warmed up in {oc_warm_s}s")
 
         # Ensure main partner (`ses_main`), pin model, enable Topics if toggle still exists (rc34), create topic.
         main_resp = api.call("GET", "/api/sessions/main")
