@@ -73,7 +73,9 @@ def hold(conn: Connection, session_id: str, turn_id: str, doing: Mapping[str, An
         try:
             key, shown = named(name)
             old = held.get(key)
-            if end := _end(key, old["name"] if old else shown, value):
+            if (end := _end(key, old["name"] if old else shown, value)) and old is None and _is_over(conn, session_id, key):
+                continue  # Said again by habit: everybody has heard it.
+            if end:
                 _finish(conn, session_id, end, old, _asked_by(conn, turn_id) if old is None else old["begun_by"], stamp)
                 held.pop(key, None)
             elif not isinstance(value, str):
@@ -101,6 +103,11 @@ def _end(key: str, shown: str, value: Any) -> End | None:
     if isinstance(value, Mapping) and len(value) == 1 and (how := next(iter(value))) in HOWS and isinstance(value[how], (str, type(None))):
         return End(key, shown, how, _line(value[how] or ""))
     return None
+
+
+def _is_over(conn: Connection, session_id: str, key: str) -> bool:
+    return conn.execute(sql("SELECT 1 FROM session_matters WHERE session_id = :sid AND key = :key AND ended IS NOT NULL"),
+                        {"sid": session_id, "key": key}).first() is not None
 
 
 def _asked_by(conn: Connection, turn_id: str) -> str | None:
