@@ -114,15 +114,14 @@ def is_opencode_auxiliary_request(body: dict[str, Any]) -> bool:
         for needle in (
             "you are a title generator",
             "title generator",
-            "generate a title",
             "generate a brief title",
-            "short title",
-            "compaction",
         )
     ):
         return True
     # Also check non-tool single-turn summary/title prompts with no tools attached.
     if not body.get("tools"):
+        if "generate a title" in sys_raw or "compaction" in sys_raw:
+            return True
         msg_raw = json.dumps(body.get("messages") or [], ensure_ascii=False).lower()
         if "you are a title generator" in msg_raw or "generate a title" in msg_raw:
             return True
@@ -265,6 +264,9 @@ def handle_opencode_post(
     msgs = body.get("messages") or []
     stream = bool(body.get("stream"))
     model_id = str(body.get("model") or default_model)
+
+    if not getattr(upstream, "oc_plans", None):
+        return False
 
     # Check OpenCode auxiliary prompts (e.g. title generator) BEFORE token lookup:
     # OpenCode includes the user's message text (and thus OC_TOKEN) inside its

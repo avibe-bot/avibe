@@ -482,7 +482,9 @@ class MultiTurnMockUpstream(oc_helper.OpenCodeMockMixin):
                     self._reply_json({"error": "unexpected"}, status=400)
                     return
 
-                if oc_helper.handle_opencode_post(self, upstream, body, default_model=MID):
+                if WITH_OPENCODE and oc_helper.handle_opencode_post(
+                    self, upstream, body, default_model=MID
+                ):
                     return
 
                 if not body.get("stream"):
