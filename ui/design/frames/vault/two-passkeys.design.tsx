@@ -129,6 +129,35 @@ const sameDayTagged: VaultPasskeyStatus = {
   is_owner: true,
   legacy: false,
 };
+const revokeRollbackPending: VaultPasskeyStatus = {
+  configured: true,
+  protected_count: N,
+  key_count: 1,
+  max_keys: 2,
+  keys: [
+    {
+      id: 'vaf_remaining_after_revoke',
+      provider_id: '1password',
+      independence: 'verified',
+      created_at: secondInUse.createdAt,
+      last_verified_at: new Date(DESIGN_NOW).toISOString(),
+      status: 'active',
+      verified_browser_count: 1,
+      verified_device_count: 1,
+      is_legacy: false,
+    },
+  ],
+  revoke_rollback_pending: true,
+  can_add: false,
+  add_blocked_reason: 'revoke_rollback_pending',
+  can_reset: false,
+  reset_blocked_reason: 'protected_items_exist',
+  can_change: false,
+  change_blocked_reason: 'revoke_rollback_pending',
+  staged_change_state: null,
+  is_owner: true,
+  legacy: false,
+};
 
 type Vault = ReturnType<typeof useProtectedVault>;
 const idle = () => Promise.resolve();
@@ -270,6 +299,45 @@ const designFrames = frames([
       note={{ done: '已重新加密，旧的那把已作废。' }}
     />,
   ))),
+  ...both('settings-revoke-rollback-pending', '保护档设置 · 作废旧通行密钥后待验证，行内「现在打开一次」', quiet, page(null, dialog(
+    <VaultPasskeySettingsView
+      loading={false}
+      saving={false}
+      unlockWindow="600"
+      strict={false}
+      passkey={revokeRollbackPending}
+      rowNote="revoked"
+      error={null}
+      twoPasskeysEnabled
+      onUnlockWindowChange={noop}
+      onStrictChange={noop}
+      onStartChange={noop}
+      onStartAdd={noop}
+      onUnlockNow={noop}
+      onStartReset={noop}
+      onOpenLost={noop}
+    />,
+  )), { status: 'shipped' }),
+  ...both('settings-revoke-rollback-pending-busy', '保护档设置 · 作废旧通行密钥后待验证，正在打开（禁用态）', quiet, page(null, dialog(
+    <VaultPasskeySettingsView
+      loading={false}
+      saving={false}
+      unlockWindow="600"
+      strict={false}
+      passkey={revokeRollbackPending}
+      rowNote="revoked"
+      error={null}
+      twoPasskeysEnabled
+      actionBusy
+      onUnlockWindowChange={noop}
+      onStrictChange={noop}
+      onStartChange={noop}
+      onStartAdd={noop}
+      onUnlockNow={noop}
+      onStartReset={noop}
+      onOpenLost={noop}
+    />,
+  )), { status: 'shipped' }),
 ]);
 
 export default designFrames;
