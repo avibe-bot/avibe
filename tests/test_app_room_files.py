@@ -178,6 +178,13 @@ async def test_a_picture_without_a_name_goes_alone(app, tmp_path):
     assert app.seen == [(app.picture, app.place)] and (app.name != "telegram" or quoted == [{"message_id": 172}])
 
 
+async def test_a_file_is_not_named_above_itself(app, tmp_path):
+    """The owner's first try in Slack, 2026-12-29: under the words the names stood once more, and then came the files."""
+    (tmp_path / "notes.pdf").write_bytes(b"%PDF-1.4")
+    assert (await app.say(f"[notes.pdf](file://{tmp_path}/notes.pdf)\n"))["ok"]
+    assert app.seen == [("document", app.place)]
+
+
 async def test_a_number_of_ours_is_no_message_of_telegram(monkeypatch, tmp_path):
     """An ordinary Session gets an answer to its message 50414, and sends a picture then: ``answers`` in its context is our number."""
     (tmp_path / "plot.png").write_bytes(PNG)

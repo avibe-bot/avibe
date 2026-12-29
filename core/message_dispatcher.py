@@ -66,6 +66,7 @@ from core.reply_enhancer import (
     inline_links,
     process_reply,
     strip_file_links,
+    without_file_lines,
     strip_silent_blocks,
 )
 from core.run_settlement import (
@@ -4007,6 +4008,11 @@ class ConsolidatedMessageDispatcher:
                 # ``enhanced`` (extracted file links + quick-reply buttons) was
                 # computed above for persistence; reuse it for delivery.
                 display_text = enhanced.text if enhanced.text.strip() else text
+                if one_try and enhanced.files:  # As in ``say_in_room``. Of words that are nothing but files the names stay.
+                    display_text = process_reply(
+                        without_file_lines(raw_text), include_quick_replies=quick_replies_on,
+                        allow_unseparated_quick_replies=self._supports_quick_replies(quick_reply_target),
+                    ).text.strip() or display_text
                 # Everything downstream of here is a text-only copy - the IM
                 # sends, the split parts, the summary, the .md attachment, the
                 # status footer and the live stream - so the citations are
@@ -5029,8 +5035,10 @@ class ConsolidatedMessageDispatcher:
         """Words of a partner into a room of a chat app: the text, in as many parts as the app needs, then its files. How many
         parts of the text are there, and of how many. Call it with ``ONE_TRY`` set, which is asked before each of them."""
         word = ONE_TRY.get()
-        said = process_reply(without_citation_markers(words), include_quick_replies=False)
-        text = said.text.strip()
+        words = without_citation_markers(words)
+        said = process_reply(words, include_quick_replies=False)
+        # Whoever wrote it is told of a file that did not go, so its name need not stand there for that.
+        text = process_reply(without_file_lines(words), include_quick_replies=False).text.strip()
         if target.platform == "wechat":
             text = await asyncio.to_thread(im_client.format_markdown, text)
         parts = await asyncio.to_thread(self.split_room_reply, target, text) if text else []  # A file without a name of its own.

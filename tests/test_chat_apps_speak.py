@@ -200,6 +200,19 @@ async def test_a_file_that_did_not_get_there_is_named(there, published, tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('words, said', [
+    ('It is Tuesday.\n\n![sun.png]({0})\n\n[note.txt]({0})', 'It is Tuesday.'), ('See [note.txt]({0}).', 'See note.txt.'),
+    ('[note.txt]({0})', 'note.txt')])
+async def test_a_file_is_not_named_above_itself(there, published, tmp_path, words, said):  # noqa: F811
+    """The owner's first try in Slack, 2026-12-29: under the words both names stood once more, and then came the files."""
+    note = tmp_path / 'note.txt'
+    note.write_text('hello')
+    begin(there)
+    assert (await ask(there, asks(SID, message=words.format(f'file://{note}'))))['ok']
+    assert [text.strip() for text in there.app.sent] == [said]
+
+
+@pytest.mark.asyncio
 async def test_a_part_of_it_that_is_there_is_no_refusal(there, published, monkeypatch):  # noqa: F811
     """Two parts, and the app refuses the second one. The whole of it as a file would say the first part twice."""
     from core.message_dispatcher import _ResultSplit

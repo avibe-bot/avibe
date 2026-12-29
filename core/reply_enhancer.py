@@ -759,6 +759,27 @@ def strip_file_links(text: str) -> str:
     return _strip_file_links(text)
 
 
+def without_file_lines(text: str) -> str:
+    """Without the lines that hold nothing but files: where a file follows the words by itself, its name above it says nothing.
+    In a sentence, a list or a table the name belongs to what is said."""
+    spans = [(match.start(), match.end()) for match in _file_link_matches(text)] if "file://" in text else []
+    kept: List[str] = []
+    at, dropped = 0, False
+    for line in text.splitlines(keepends=True):
+        links = [(a - at, b - at) for a, b in spans if at <= a and b <= at + len(line)]
+        at += len(line)
+        rest = line
+        for a, b in reversed(links):
+            rest = rest[:a] + rest[b:]
+        if rest.strip():
+            dropped = False
+        elif links or dropped and not (kept and kept[-1].strip()):  # The blank line behind it goes along, or two would stand there.
+            dropped = True
+            continue
+        kept.append(line)
+    return "".join(kept)
+
+
 def add_reply_attachments(text: str, links: str) -> str:
     """Add generated file links before an existing trailing quick-reply group."""
     if not links:
