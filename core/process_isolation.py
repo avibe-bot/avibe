@@ -606,6 +606,118 @@ def _windows_process_tree(process: psutil.Process) -> list[psutil.Process]:
     return children + [process]
 
 
+def _in_foreground_job() -> bool:
+    # Foreground membership is a job-control policy, not proof of who sent
+    # SIGINT. All standard streams may be redirected, so use /dev/tty.
+    try:
+        fd = os.open("/dev/tty", os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            return os.tcgetpgrp(fd) == os.getpgrp()
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
+def interrupt_foreground_process(
+    process: subprocess.Popen, sig: int, *, terminate_requested: Callable[[], bool],
+) -> None:
+    """Stop only this child's tree, never the caller's (possibly shared) job.
+
+    Keep psutil's PID/birth handles across reparenting. Don't look up the
+    descendants by environment: they may be the recipients of a secret.
+    The caller holds the Popen and does not wait concurrently.
+    """
+    def _refresh_descendants(deadline: float) -> list[psutil.Process]:
+        # Keep PID/birth handles even after reparenting. Never resolve a
+        # reaped root by its bare PID again.
+        parents = list(descendants)
+        if process.poll() is None:
+            try:
+                parents.insert(0, psutil.Process(process.pid))
+            except (psutil.Error, OSError):
+                pass
+        targets = set(descendants)
+        for parent in parents:
+            if time.monotonic() >= deadline:
+                break
+            try:
+                targets.update(parent.children(recursive=True))
+            except (psutil.Error, OSError):
+                pass
+        return list(targets)
+
+    if process.poll() is not None:
+        return
+    started = time.monotonic()
+    try:
+        descendants = psutil.Process(process.pid).children(recursive=True)
+    except (psutil.Error, OSError):
+        descendants = []
+    if os.name != "nt" and sig == signal.SIGINT and _in_foreground_job():
+        # Treat every foreground INT as terminal-owned: Python's handler
+        # cannot tell a PID-directed INT from Ctrl-C. Never risk a second
+        # interrupt. Supervisors use TERM, including during this wait.
+        if process.stdin is not None and not process.stdin.closed:
+            # Stop a pending write without flushing buffered input into an
+            # interrupted command. The other end must see EOF before wait.
+            try:
+                getattr(process.stdin, "raw", process.stdin).close()
+            except OSError:
+                pass
+        while not terminate_requested():
+            try:
+                process.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                continue
+            _, descendants = psutil.wait_procs(descendants, timeout=0.1)
+            if not descendants:
+                return
+        sig = signal.SIGTERM
+        started = time.monotonic()
+        # Capture children born during the wait before TERM can orphan them.
+        descendants = _refresh_descendants(started + 0.5)
+    if os.name != "nt":
+        for child in descendants:
+            try:
+                child.send_signal(sig)
+            except (psutil.Error, OSError):
+                pass
+    # On Windows the root was launched with CREATE_NEW_PROCESS_GROUP.
+    # Windowless children have no console; still force them down below.
+    grace_end = started + 0.75
+    try:
+        process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else sig)
+    except OSError:
+        grace_end = started
+
+    # Popen alone reaps the direct child. Its exit does not prove that the
+    # command (or a grandchild ignoring termination) has exited.
+    for force, end in ((False, grace_end), (True, started + 2.0)):
+        if force:
+            descendants = _refresh_descendants(started + 1.5)
+            for child in descendants:
+                try:
+                    child.kill()
+                except (psutil.Error, OSError):
+                    pass
+            try:
+                process.kill()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=max(0.0, end - time.monotonic()))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            _, descendants = psutil.wait_procs(descendants, timeout=max(0.0, end - time.monotonic()))
+        except (psutil.Error, OSError):
+            # An unconfirmed exit must not skip escalation or caller teardown.
+            pass
+        if not descendants and process.returncode is not None:
+            return
+
+
 def _terminate_windows_process_tree(
     logger: logging.Logger,
     label: str,
