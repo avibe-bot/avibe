@@ -40,6 +40,10 @@ pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(120);
 /// after the RST and refuses only after about 2 s. A shorter budget turns
 /// `Absent` into `Unknown`, and uninstall is then blocked.
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded wait for a stopping predecessor service or lock holder to finish
+/// draining after a handover failure before concluding something still serves.
+pub const ROLLBACK_ABSENCE_WAIT: Duration = Duration::from_secs(15);
+const ROLLBACK_ABSENCE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 const READY_TIMEOUT_CEILING_SECONDS: u64 = 600;
 
@@ -1158,21 +1162,41 @@ impl RuntimeHost {
     }
 
     /// Confirms that no Avibe service is serving `origin` and that the target
-    /// home's `runtime/service.lock` is free.
-    ///
-    /// Probes `/ready` first and `service.lock` second so neither a starting
-    /// service (which acquires `service.lock` before binding `/ready`) nor a
-    /// stopping service (which closes `/ready` before releasing `service.lock`)
-    /// can slip through as absent. Fails closed (`false`) whenever the shell is
-    /// stopping, `origin` or `avibe_home` cannot be resolved, `/ready` does not
-    /// return `Presence::Absent` within `probe_timeout`, or `service.lock` is
-    /// held or unreadable.
+    /// home's `runtime/service.lock` is free, waiting up to
+    /// [`ROLLBACK_ABSENCE_WAIT`] while an Avibe service or lock holder is still
+    /// draining.
     pub async fn confirm_service_absent_for_rollback(
         &self,
         origin: Option<&LoopbackOrigin>,
         avibe_home: Option<&Path>,
     ) -> bool {
-        if self.launched_runtime().stopping {
+        self.confirm_service_absent_for_rollback_with_wait(origin, avibe_home, ROLLBACK_ABSENCE_WAIT, || false)
+            .await
+    }
+
+    /// Bounded absence confirmation for post-update handover rollback.
+    ///
+    /// Probes `/ready` first and `service.lock` second so neither a starting
+    /// service (which acquires `service.lock` before binding `/ready`) nor a
+    /// stopping service (which closes `/ready` before releasing `service.lock`)
+    /// can slip through as absent.
+    ///
+    /// While an Avibe service is positively seen (`Mine`, `Foreign`,
+    /// `Unmanaged`) or `service.lock` is actively `Held`, retries until
+    /// `max_wait` elapses so a predecessor finishing shutdown seconds after
+    /// handover code 2 does not strand the user with nothing running. Any
+    /// unknown or unprovable state (unresolved origin or home, timed-out probe,
+    /// `Presence::Unknown`, `Presence::Migrating`, unreadable/missing home or
+    /// lock) fails closed immediately. `cancelled()` or `stopping` ends the
+    /// wait promptly.
+    pub async fn confirm_service_absent_for_rollback_with_wait(
+        &self,
+        origin: Option<&LoopbackOrigin>,
+        avibe_home: Option<&Path>,
+        max_wait: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> bool {
+        if cancelled() || self.launched_runtime().stopping {
             return false;
         }
         let Some(origin) = origin else {
@@ -1193,22 +1217,46 @@ impl RuntimeHost {
                 home
             }
         };
-        let presence = tokio::time::timeout(self.settings.probe_timeout, self.probe.presence(origin, None))
-            .await
-            .ok();
-        if presence != Some(Presence::Absent) {
-            return false;
-        }
-        let lock_state = tokio::task::spawn_blocking(move || {
-            if !std::fs::metadata(&home).is_ok_and(|meta| meta.is_dir()) {
-                return crate::migration::LockState::Unknown;
+        let deadline = Instant::now() + max_wait;
+        loop {
+            if cancelled() || self.launched_runtime().stopping {
+                return false;
             }
-            let lock_path = home.join("runtime").join("service.lock");
-            crate::migration::probe_service_lock_state(&lock_path)
-        })
-        .await
-        .unwrap_or(crate::migration::LockState::Unknown);
-        lock_state == crate::migration::LockState::Free && !self.launched_runtime().stopping
+            let presence = tokio::time::timeout(self.settings.probe_timeout, self.probe.presence(origin, None))
+                .await
+                .ok();
+            match presence {
+                Some(Presence::Absent) => {
+                    if cancelled() || self.launched_runtime().stopping {
+                        return false;
+                    }
+                    let check_home = home.clone();
+                    let lock_state = tokio::task::spawn_blocking(move || {
+                        if !std::fs::metadata(&check_home).is_ok_and(|meta| meta.is_dir()) {
+                            return crate::migration::LockState::Unknown;
+                        }
+                        let lock_path = check_home.join("runtime").join("service.lock");
+                        crate::migration::probe_service_lock_state(&lock_path)
+                    })
+                    .await
+                    .unwrap_or(crate::migration::LockState::Unknown);
+                    match lock_state {
+                        crate::migration::LockState::Free => {
+                            return !cancelled() && !self.launched_runtime().stopping;
+                        }
+                        crate::migration::LockState::Held => {}
+                        crate::migration::LockState::Unknown => return false,
+                    }
+                }
+                Some(Presence::Mine { .. } | Presence::Foreign { .. } | Presence::Unmanaged) => {}
+                Some(Presence::Migrating | Presence::Unknown) | None => return false,
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || cancelled() || self.launched_runtime().stopping {
+                return false;
+            }
+            sleep(ROLLBACK_ABSENCE_POLL_INTERVAL.min(remaining)).await;
+        }
     }
 
     /// Stops this shell's Runtime, scoped to its identity, for Stop and Quit.

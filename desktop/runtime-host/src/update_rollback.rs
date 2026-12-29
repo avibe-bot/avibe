@@ -241,9 +241,16 @@ pub fn run_rollback_if_eligible(
     else {
         return D::NotPending;
     };
-    let handover_stop_failed_with_absent_service = status.notice.code == BootstrapNoticeCode::RuntimeStopFailed
-        && status.attempt > 0
-        && ops.confirm_service_absent();
+    let handover_stop_failed_with_absent_service =
+        if status.notice.code == BootstrapNoticeCode::RuntimeStopFailed && status.attempt > 0 {
+            let absent = ops.confirm_service_absent();
+            if ops.is_exiting() {
+                return D::Exiting;
+            }
+            absent
+        } else {
+            false
+        };
     if !is_version_failure_eligible_for_rollback(status) && !handover_stop_failed_with_absent_service {
         return D::NotEligible;
     }
@@ -423,6 +430,7 @@ mod tests {
 
     struct FakeRollbackOps {
         exiting: bool,
+        exiting_during_absent_check: bool,
         exiting_after_recheck: bool,
         uncollected_launch: bool,
         service_absent: bool,
@@ -439,6 +447,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 exiting: false,
+                exiting_during_absent_check: false,
                 exiting_after_recheck: false,
                 uncollected_launch: false,
                 service_absent: false,
@@ -456,6 +465,7 @@ mod tests {
     impl RollbackOps for FakeRollbackOps {
         fn is_exiting(&self) -> bool {
             self.exiting
+                || (self.exiting_during_absent_check && self.events.borrow().iter().any(|e| e == "absent_check"))
                 || (self.exiting_after_recheck
                     && self.events.borrow().iter().filter(|e| e.starts_with("check:")).count() >= 2)
         }
@@ -893,6 +903,27 @@ mod tests {
             RollbackDecision::Exiting
         );
         assert!(exiting_ops.events.borrow().is_empty());
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
+
+        // Quitting during the bounded absence wait returns Exiting without mutating state.
+        seed_pending(&store, 0);
+        let exiting_during_wait = FakeRollbackOps {
+            exiting_during_absent_check: true,
+            service_absent: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::RuntimeStopFailed),
+                Some(&app_parent),
+                &exiting_during_wait,
+            ),
+            RollbackDecision::Exiting
+        );
+        assert_eq!(*exiting_during_wait.events.borrow(), vec!["absent_check"]);
         assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
 
         // Late exit during DB recheck still aborts before skip or swap.

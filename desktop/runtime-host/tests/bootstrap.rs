@@ -4811,33 +4811,53 @@ async fn confirm_service_absent_for_rollback_fails_closed_on_every_unconfirmed_o
         "missing home dir must never count as absent"
     );
 
-    // 4. Question without an answer (probe times out past probe_timeout) is NO proof of absence.
+    // 4. Question without an answer (probe times out past probe_timeout) is NO proof of absence
+    //    and fails closed immediately without waiting the full 15 s drain window.
     let held_probe = HeldProbe::holding(0, [Served::Nothing]);
     let timed_out_host = RuntimeHost::new(held_probe, FakeLauncher::bundled(), fast_settings());
+    let timeout_start = tokio::time::Instant::now();
     assert!(
         !timed_out_host
             .confirm_service_absent_for_rollback(Some(&orig), Some(&home))
             .await,
         "timed-out probe must never count as absent"
     );
+    assert!(
+        timeout_start.elapsed() < fast_settings().probe_timeout + Duration::from_secs(1),
+        "timed-out probe must fail closed after one probe_timeout instead of waiting 15 s (elapsed {:?})",
+        timeout_start.elapsed()
+    );
 
     // 5. Any non-Absent presence (unknown/port taken, unmanaged CLI, foreign predecessor, own runtime, migration)
-    //    must stay out.
-    for (label, served) in [
-        ("unknown/other-port-listener", Served::Starting),
-        ("migrating", Served::Migrating),
-        ("unmanaged-cli", Served::Ready(None)),
-        ("foreign-predecessor", Served::Ready(Some(predecessor()))),
-        ("own-ready", Served::Ready(Some(bundle_id()))),
-        ("own-ui-mismatch", Served::UiMismatch(bundle_id())),
+    //    must stay out. Unknown and Migrating fail closed immediately; live Avibe presence waits out the drain.
+    for (label, served, immediate) in [
+        ("unknown/other-port-listener", Served::Starting, true),
+        ("migrating", Served::Migrating, true),
+        ("unmanaged-cli", Served::Ready(None), false),
+        ("foreign-predecessor", Served::Ready(Some(predecessor())), false),
+        ("own-ready", Served::Ready(Some(bundle_id())), false),
+        ("own-ui-mismatch", Served::UiMismatch(bundle_id()), false),
     ] {
         let busy_host = runtime_host(FakeProbe::serving([served]), FakeLauncher::bundled(), fast_settings());
+        let started = tokio::time::Instant::now();
         assert!(
             !busy_host
                 .confirm_service_absent_for_rollback(Some(&orig), Some(&home))
                 .await,
             "{label} must never count as absent"
         );
+        let elapsed = started.elapsed();
+        if immediate {
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "{label} must fail closed immediately (elapsed {elapsed:?})"
+            );
+        } else {
+            assert!(
+                elapsed >= avibe_runtime_host::bootstrap::ROLLBACK_ABSENCE_WAIT,
+                "{label} must wait the bounded drain window before giving up (elapsed {elapsed:?})"
+            );
+        }
     }
 
     // 6. Home taken by another (real OS exclusive lock on service.lock) while port is Absent -> NOT absent!
@@ -4849,9 +4869,15 @@ async fn confirm_service_absent_for_rollback_fails_closed_on_every_unconfirmed_o
         .open(&lock_path)
         .unwrap();
     held_file.lock().expect("acquire exclusive service.lock");
+    let lock_start = tokio::time::Instant::now();
     assert!(
         !host.confirm_service_absent_for_rollback(Some(&orig), Some(&home)).await,
         "held service.lock must block absence confirmation even when /ready is Absent"
+    );
+    assert!(
+        lock_start.elapsed() >= avibe_runtime_host::bootstrap::ROLLBACK_ABSENCE_WAIT,
+        "held service.lock must drain up to ROLLBACK_ABSENCE_WAIT before returning false (elapsed {:?})",
+        lock_start.elapsed()
     );
     drop(held_file);
     assert!(
@@ -4909,4 +4935,230 @@ async fn confirm_service_absent_for_rollback_fails_closed_on_every_unconfirmed_o
         RollbackDecision::NotEligible
     );
     assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirm_service_absent_drains_five_second_shutdown_and_aborts_promptly_on_quit() {
+    use avibe_runtime_host::bootstrap::ROLLBACK_ABSENCE_WAIT;
+    use avibe_runtime_host::update_rollback::{
+        run_rollback_if_eligible, RollbackDecision, RollbackOps, SwapOutcome, UpdateRollbackRecord, UpdateRollbackStore,
+    };
+    use avibe_runtime_host::{DatabaseRevisionCheck, RollbackStopOutcome};
+    use std::path::Path;
+
+    struct DynamicProbe {
+        current: Mutex<Served>,
+    }
+    #[async_trait]
+    impl HealthProbe for DynamicProbe {
+        async fn presence(&self, _origin: &LoopbackOrigin, expected: Option<&str>) -> Presence {
+            let served = self.current.lock().unwrap().clone();
+            match served {
+                Served::Nothing => Presence::Absent,
+                Served::Starting => Presence::Unknown,
+                Served::Migrating => Presence::Migrating,
+                Served::Ready(None) => Presence::Unmanaged,
+                Served::Ready(Some(id)) => {
+                    if Some(id.as_str()) == expected {
+                        Presence::Mine { ready: true }
+                    } else {
+                        Presence::Foreign {
+                            runtime_id: id,
+                            ready: true,
+                        }
+                    }
+                }
+                Served::UiMismatch(id) => Presence::Foreign {
+                    runtime_id: id,
+                    ready: false,
+                },
+            }
+        }
+    }
+
+    struct Ops<'a>(&'a RuntimeHost, bool, bool);
+    impl RollbackOps for Ops<'_> {
+        fn is_exiting(&self) -> bool {
+            self.2
+        }
+        fn has_uncollected_launch(&self) -> bool {
+            self.0.has_uncollected_launch()
+        }
+        fn confirm_service_absent(&self) -> bool {
+            self.1
+        }
+        fn check_old_bundle_and_db(&self, _: &Path, _: &str, _: Option<&str>) -> Option<DatabaseRevisionCheck> {
+            Some(DatabaseRevisionCheck::Compatible)
+        }
+        fn stop_new_runtime(&self, _: Option<&str>, _: &Path) -> RollbackStopOutcome {
+            RollbackStopOutcome::Clear
+        }
+        fn persist_skipped_version(&self, _: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn swap_and_launch_old(&self, _: &Path, _: &str, _: Option<&str>) -> Result<SwapOutcome, String> {
+            Ok(SwapOutcome::Swapped)
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("avibe-home");
+    let runtime_dir = home.join("runtime");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let lock_path = runtime_dir.join("service.lock");
+    let app_parent = root.path().join("Applications");
+    std::fs::create_dir_all(&app_parent).unwrap();
+    let orig = origin();
+
+    // Case 1a: old page answers Foreign for 5 s, then exits -> confirmed absent -> RetryBeforeRollback.
+    {
+        let store = UpdateRollbackStore::new(root.path().join("rb-page-5s.json"));
+        store
+            .write(&UpdateRollbackRecord::pending("3.2.15", "3.2.16", Some(predecessor())))
+            .unwrap();
+        let probe = Arc::new(DynamicProbe {
+            current: Mutex::new(Served::Ready(Some(predecessor()))),
+        });
+        let launcher = FakeLauncher::bundled_exiting(LaunchExit::HandoverFailed);
+        let host = RuntimeHost::new(probe.clone(), launcher, fast_settings());
+        let failed = boot(&host, Launch).await;
+        assert_eq!(failed.notice.code, BootstrapNoticeCode::RuntimeStopFailed);
+
+        let probe_release = probe.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            *probe_release.current.lock().unwrap() = Served::Nothing;
+        });
+
+        let started = tokio::time::Instant::now();
+        let absent = host
+            .confirm_service_absent_for_rollback_with_wait(Some(&orig), Some(&home), ROLLBACK_ABSENCE_WAIT, || false)
+            .await;
+        let elapsed = started.elapsed();
+        assert!(absent, "page disappearing after 5 s must confirm absence");
+        assert!(
+            elapsed >= Duration::from_secs(5) && elapsed < Duration::from_secs(7),
+            "must resume soon after the 5 s exit (elapsed {elapsed:?})"
+        );
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                Launch,
+                &failed,
+                Some(&app_parent),
+                &Ops(&host, absent, false)
+            ),
+            RollbackDecision::RetryBeforeRollback
+        );
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 1);
+    }
+
+    // Case 1b: /ready is already Absent, service.lock held for 5 s then released -> RetryBeforeRollback.
+    {
+        let store = UpdateRollbackStore::new(root.path().join("rb-lock-5s.json"));
+        store
+            .write(&UpdateRollbackRecord::pending("3.2.15", "3.2.16", Some(predecessor())))
+            .unwrap();
+        let launcher = FakeLauncher::bundled_exiting(LaunchExit::HandoverFailed);
+        let host = runtime_host(FakeProbe::serving([Served::Nothing]), launcher, fast_settings());
+        let failed = boot(&host, Launch).await;
+        assert_eq!(failed.notice.code, BootstrapNoticeCode::RuntimeStopFailed);
+
+        let held_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        held_file.lock().expect("acquire exclusive service.lock");
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(held_file);
+        });
+
+        let started = tokio::time::Instant::now();
+        let absent = host
+            .confirm_service_absent_for_rollback_with_wait(Some(&orig), Some(&home), ROLLBACK_ABSENCE_WAIT, || false)
+            .await;
+        let elapsed = started.elapsed();
+        assert!(absent, "service.lock released after 5 s must confirm absence");
+        assert!(
+            elapsed >= Duration::from_secs(5) && elapsed < Duration::from_secs(7),
+            "must detect lock release promptly after 5 s (elapsed {elapsed:?})"
+        );
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                Launch,
+                &failed,
+                Some(&app_parent),
+                &Ops(&host, absent, false)
+            ),
+            RollbackDecision::RetryBeforeRollback
+        );
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 1);
+    }
+
+    // Case 2: quit in between ends the bounded wait promptly (for both answering page and held lock).
+    {
+        let probe = Arc::new(DynamicProbe {
+            current: Mutex::new(Served::Ready(Some(predecessor()))),
+        });
+        let host = RuntimeHost::new(probe, FakeLauncher::bundled(), fast_settings());
+        let quit = Arc::new(AtomicBool::new(false));
+        let quit_trigger = quit.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            quit_trigger.store(true, Ordering::SeqCst);
+        });
+        let started = tokio::time::Instant::now();
+        let absent = host
+            .confirm_service_absent_for_rollback_with_wait(Some(&orig), Some(&home), ROLLBACK_ABSENCE_WAIT, || {
+                quit.load(Ordering::SeqCst)
+            })
+            .await;
+        let elapsed = started.elapsed();
+        assert!(!absent, "quit during page drain must return false");
+        assert!(
+            elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(2),
+            "quit must interrupt the 15 s drain wait promptly (elapsed {elapsed:?})"
+        );
+    }
+    {
+        let host = runtime_host(
+            FakeProbe::serving([Served::Nothing]),
+            FakeLauncher::bundled(),
+            fast_settings(),
+        );
+        let held_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        held_file.lock().expect("acquire exclusive service.lock");
+        let quit = Arc::new(AtomicBool::new(false));
+        let quit_trigger = quit.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            quit_trigger.store(true, Ordering::SeqCst);
+        });
+        let started = tokio::time::Instant::now();
+        let absent = host
+            .confirm_service_absent_for_rollback_with_wait(Some(&orig), Some(&home), ROLLBACK_ABSENCE_WAIT, || {
+                quit.load(Ordering::SeqCst)
+            })
+            .await;
+        let elapsed = started.elapsed();
+        drop(held_file);
+        assert!(!absent, "quit during lock drain must return false");
+        assert!(
+            elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(2),
+            "quit must interrupt the 15 s lock wait promptly (elapsed {elapsed:?})"
+        );
+    }
 }

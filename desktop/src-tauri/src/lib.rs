@@ -1995,6 +1995,51 @@ fn should_reveal_on_bootstrap_failure(gate: &native_frame::InitialMainWindowGate
     phase == BootstrapPhase::Failed && gate.is_background_startup()
 }
 
+/// Temporarily yields `ACTIVITY_BOOTSTRAP` to `ACTIVITY_ROLLBACK_WAIT` during
+/// a bounded rollback wait (such as waiting for a stopping predecessor to
+/// release `service.lock`) so Quit can interrupt immediately while keeping
+/// Stop Runtime, uninstall, and parallel bootstraps fenced out.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) struct RollbackWaitGuard {
+    activity: Arc<AtomicU8>,
+    yielded: bool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl RollbackWaitGuard {
+    pub(crate) fn enter(app: &AppHandle) -> Self {
+        let activity = app.state::<Shell>().activity.clone();
+        let yielded = !is_exiting(app)
+            && activity
+                .compare_exchange(
+                    ACTIVITY_BOOTSTRAP,
+                    ACTIVITY_ROLLBACK_WAIT,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok();
+        Self { activity, yielded }
+    }
+
+    pub(crate) fn is_interrupted(&self, app: &AppHandle) -> bool {
+        is_exiting(app) || !self.yielded || self.activity.load(Ordering::SeqCst) != ACTIVITY_ROLLBACK_WAIT
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl Drop for RollbackWaitGuard {
+    fn drop(&mut self) {
+        if self.yielded {
+            let _ = self.activity.compare_exchange(
+                ACTIVITY_ROLLBACK_WAIT,
+                ACTIVITY_BOOTSTRAP,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+}
+
 /// Yields bootstrap ownership to `ACTIVITY_ROLLBACK_WAIT` between rollback
 /// rounds so Quit (and session-end stop) can interrupt the wait without letting
 /// a second bootstrap, Stop Runtime, or uninstall steal ownership.

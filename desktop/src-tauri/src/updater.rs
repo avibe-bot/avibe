@@ -884,10 +884,18 @@ pub(crate) async fn handle_launch_failure(
         }
         fn confirm_service_absent(&self) -> bool {
             let home = current_avibe_home();
-            tokio::runtime::Handle::current().block_on(
-                self.host
-                    .confirm_service_absent_for_rollback(self.origin.as_ref(), home.as_deref()),
-            )
+            let guard = super::RollbackWaitGuard::enter(&self.app);
+            if guard.is_interrupted(&self.app) {
+                return false;
+            }
+            let absent =
+                tokio::runtime::Handle::current().block_on(self.host.confirm_service_absent_for_rollback_with_wait(
+                    self.origin.as_ref(),
+                    home.as_deref(),
+                    avibe_runtime_host::bootstrap::ROLLBACK_ABSENCE_WAIT,
+                    || guard.is_interrupted(&self.app),
+                ));
+            absent && !guard.is_interrupted(&self.app)
         }
         fn check_old_bundle_and_db(
             &self,
