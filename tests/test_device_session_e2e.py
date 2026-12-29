@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import base64
 from contextlib import suppress
 from dataclasses import replace
@@ -316,6 +317,35 @@ async def test_disconnect_during_tool_keeps_the_bound_session_reply(device_runti
             runtime.release.set()
             await asyncio.wait_for(runtime.finished.wait(), 8)
             await _until(lambda: runtime.session_id not in runtime.controller.session_turns.in_flight, "Session terminal")
+            # A new managed listener and owner recover the committed reply
+            # without another transcript, even if no completion tick survived.
+            child = listeners._launches[voicebox_settings.DEFAULT_MODEL][1]
+            await asyncio.to_thread(v2_service.stop, root)
+            await asyncio.to_thread(child.wait, timeout=5)
+            from core.handlers.device_session import DeviceSessions
+            previous_owner = runtime.controller.device_sessions
+            runtime.controller.device_sessions = DeviceSessions(runtime.controller, listeners, previous_owner.wakes)
+            restarted = await listeners.ensure_async(voicebox_settings.DEFAULT_MODEL)
+            assert restarted.launch_id != launch.launch_id
+            address = v2_service.status(root)["listener"]
+            base = f'https://127.0.0.1:{address["port"]}/device/v2'
+            from tests.test_device_host_compatibility import _drain
+
+            async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+                await ws.send_json({"type": "hello", "version": 2, "features": {"avibe_voice": 1}, "audio_params": AUDIO})
+                hello = await ws.receive_json(timeout=8)
+                await ws.send_json({"type": "listen", "state": "detect", "protocol_version": 1,
+                                    "route_revision": 4, "wakeword_id": "xiaowai-xiaowai", "session_id": hello["session_id"]})
+                start = await ws.receive_json(timeout=8)
+                assert start["type"] == "listen" and start["state"] == "start"
+                await ws.send_json(start)
+                stop = await ws.receive_json(timeout=8)
+                assert stop == {**start, "state": "stop"}
+                await ws.send_json(stop)
+                following = await _drain(ws)
+                assert following["request_id"] != start["request_id"]
+                assert runtime.speech_texts[-1] == ANSWER
+                await ws.close()
         assert runtime.effect.read_text(encoding="utf-8") == "已完成"
         assert len(runtime.tool.calls) == 1
         with runtime.engine.connect() as conn:
@@ -343,6 +373,11 @@ async def test_disconnect_during_tool_keeps_the_bound_session_reply(device_runti
         rows = await runtime.harness.context_rows()
         assert [row.kind for row in rows] == ["input", "response", "tool_result", "response", "tool_result", "response"]
         assert len(runtime.speech_receipts) == 1
+        from storage.models import state_meta
+        with runtime.engine.connect() as conn:
+            raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == voice_hardware_setting.PENDING_KEY))
+        [entry] = json.loads(raw)["requests"].values()
+        assert list(entry["settled"]) == [replies[0]["id"]]
         from core.speech import spoken
         with runtime.engine.connect() as conn:
             [committed] = spoken(conn, turn["id"])

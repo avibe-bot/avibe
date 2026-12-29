@@ -7,6 +7,7 @@ claims of Agent execution; projection and receipt ownership consume real rows.
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
@@ -27,7 +28,7 @@ from core.surface_v1 import SurfaceError
 from storage import message_deliveries as deliveries, messages_service, voice_hardware_setting
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.models import device_surface_requests, message_deliveries, messages
+from storage.models import device_surface_requests, message_deliveries, messages, state_meta
 from tests.test_device_pairing_v2 import Device, fingerprint_of
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(os.name == "nt", reason="POSIX pairing Store")]
@@ -145,6 +146,12 @@ class ReceiptHarness:
         await self.owner.playback(self.peer, self.conversation.id, rid or envelope.request_id,
                                   envelope.segments if segments is None else segments)
 
+    @property
+    def pending_entries(self):
+        with self.engine.connect() as conn:
+            raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == voice_hardware_setting.PENDING_KEY))
+            return json.loads(raw)['requests'] if raw else {}
+
     def counts(self):
         with self.engine.connect() as conn:
             return tuple(conn.scalar(select(func.count()).select_from(table))
@@ -245,7 +252,7 @@ async def test_unavailable_output_revision_is_skipped_without_settlement_or_web_
     response = await handle_device_voice(h.controller, new_request("device.voice", args), peer=h.peer)
     assert response["payload"]["ok"]
     assert h.conversation.envelope is None
-    assert not h.owner.pending[h.conversation.binding][first].settled_outputs
+    assert not h.pending_entries[first]['settled']
     await h.answer()
     assert h.speech == ["Second result."]
     await h.drain()
@@ -291,7 +298,7 @@ async def test_playback_preparation_is_not_a_receipt_and_cannot_be_repeated(rece
     await h.owner.playback(h.peer, h.conversation.id, rid, envelope.segments, phase="started")
     with pytest.raises(ValueError, match="device_playback_mismatch"):
         await h.owner.playback(h.peer, h.conversation.id, rid, envelope.segments, phase="started")
-    assert not h.owner.pending[h.conversation.binding][original].settled_outputs
+    assert not h.pending_entries[original]['settled']
     await h.owner.close(h.peer, h.conversation.id)
     await h.open()
     await h.answer()
@@ -308,8 +315,7 @@ async def test_recovery_cancels_a_blocked_read_at_the_absolute_reply_deadline(re
     before = h.counts()
     entered, cancelled = asyncio.Event(), asyncio.Event()
 
-    async def blocked_read(peer, conversation, rid):
-        assert rid == original
+    async def blocked_read(peer, conversation):
         entered.set()
         try:
             await asyncio.Event().wait()
@@ -319,13 +325,13 @@ async def test_recovery_cancels_a_blocked_read_at_the_absolute_reply_deadline(re
     # Simulate arrival 3.5s past admission after the real reservation. Leave
     # the event loop's monotonic clock alone so cancellation runs normally.
     monkeypatch.setattr(device_session, "time", SimpleNamespace(time=lambda: 103.5))
-    monkeypatch.setattr(h.owner, "read", blocked_read)
+    monkeypatch.setattr(h.owner, "recovery_results", blocked_read)
     async with asyncio.timeout(2):
         with pytest.raises(asyncio.TimeoutError):
             await h.owner.answer(h.peer, h.conversation.id, str(uuid4()), text, h.emit, deadline=100)
     assert entered.is_set() and cancelled.is_set()
     assert not h.speech and h.conversation.envelope is None and h.counts() == before
-    assert not h.owner.pending[h.conversation.binding][original].settled_outputs
+    assert not h.pending_entries[original]['settled']
 
 
 async def test_recovery_drains_in_order_without_writing_another_input(receipt_owner):
@@ -346,7 +352,7 @@ async def test_recovery_drains_in_order_without_writing_another_input(receipt_ow
     await h.owner.playback(h.peer, h.conversation.id, fresh_capture, envelope.segments, phase="started")
     with pytest.raises(ValueError, match="device_playback_mismatch"):
         await h.owner.playback(h.peer, h.conversation.id, old_capture, envelope.segments)
-    assert not h.owner.pending[h.conversation.binding][fresh].settled_outputs
+    assert not h.pending_entries[fresh]['settled']
     await h.drain()
     _, result = await h.answer()
     assert result["outcome"] == "silent" and not h.speech
@@ -391,7 +397,7 @@ async def test_recovery_requires_completed_work_and_spoken_output(receipt_owner,
         await h.drain()
     else:
         assert not h.speech and h.conversation.envelope is None
-        assert not h.owner.pending[h.conversation.binding][rid].settled_outputs
+        assert not h.pending_entries[rid]['settled']
     assert h.counts() == before
 
 @pytest.mark.parametrize("outcome", ["completed", "failed", "canceled", None])
@@ -410,12 +416,12 @@ async def test_steered_capture_uses_terminal_truth_and_its_own_addressed_output(
     assert h.speech == ([body] if playable else [])
     if playable:
         assert h.conversation.envelope.source_request_id == rid
-        assert not h.owner.pending[h.conversation.binding][rid].settled_outputs
+        assert not h.pending_entries[rid]['settled']
         await h.drain()
     else:
         assert h.conversation.envelope is None
-    assert (rid not in h.owner.pending[h.conversation.binding]) is playable
-    assert not h.owner.pending[h.conversation.binding][old].settled_outputs
+    assert bool(h.pending_entries[rid]["settled"]) is playable
+    assert not h.pending_entries[old]['settled']
     await h.answer()
     assert not h.speech  # No old-answer attribution, active output, or failed-result replay.
     with h.engine.connect() as conn:
@@ -433,7 +439,7 @@ async def test_retired_capture_reports_not_finished_without_claiming_web_output(
     assert h.speech == [h.owner._copy("sessionNotFinished")]
     assert h.conversation.envelope.source_request_id is None
     await h.drain()
-    assert not h.owner.pending[h.conversation.binding][rid].settled_outputs
+    assert not h.pending_entries[rid]['settled']
     assert h.counts() == before
 
 
@@ -447,7 +453,7 @@ async def test_recovery_skips_an_ineligible_older_item(receipt_owner, outcome):
     await h.answer()
     assert h.speech == ["Fresh result."] and h.conversation.envelope.source_request_id == fresh
     await h.drain()
-    assert not h.owner.pending[h.conversation.binding][old].settled_outputs
+    assert not h.pending_entries[old]['settled']
 
 
 async def test_fallback_handoff_reads_current_localized_name_at_admission(receipt_owner):
@@ -486,7 +492,7 @@ async def test_terminal_retry_does_not_announce_future_work(receipt_owner, outco
     else:
         assert h.speech == [h.owner._copy("sessionNotFinished")]
         await h.drain()
-    assert not h.owner.pending[h.conversation.binding][rid].settled_outputs
+    assert not h.pending_entries[rid]['settled']
 
 
 async def test_fallback_handoff_waits_for_durable_admission_only(receipt_owner, monkeypatch):
@@ -582,9 +588,9 @@ async def test_lost_drain_replays_whole_envelope_and_only_current_full_receipt_s
     with pytest.raises(ValueError, match="device_playback_mismatch"):
         await h.drain(rid=bad_rid, segments=bad_segments)
     assert h.conversation.envelope is envelope
-    assert not h.owner.pending[h.conversation.binding][original].settled_outputs
+    assert not h.pending_entries[original]['settled']
     await h.drain()
-    assert original not in h.owner.pending[h.conversation.binding]
+    assert h.pending_entries[original]["settled"]
     await h.open()
     _, response = await h.answer()
     assert response["outcome"] == "silent" and h.speech == []
@@ -599,7 +605,7 @@ async def test_fresh_input_takes_precedence_without_settling_earlier_result(rece
     assert h.speech == ["I'll ask Vibey to handle it."]
     assert h.conversation.envelope.source_request_id is None
     await h.drain()
-    assert not h.owner.pending[h.conversation.binding][old].settled_outputs
+    assert not h.pending_entries[old]['settled']
     before = h.counts()
     await h.answer()
     assert h.speech == ["Old answer."] and h.conversation.envelope.source_request_id == old
@@ -625,7 +631,7 @@ async def test_explicit_recovery_selects_existing_result_without_a_second_submis
 async def test_ordinary_questions_about_results_still_submit(receipt_owner, text):
     h = receipt_owner
     rid, _ = await h.answer(text)
-    assert h.conversation.envelope.source_request_id is None and rid in h.owner.pending[h.conversation.binding]
+    assert h.conversation.envelope.source_request_id is None and rid in h.pending_entries
     with h.engine.connect() as conn:
         assert conn.scalar(select(message_deliveries.c.dispatch_text)) == text
 
@@ -635,7 +641,6 @@ async def test_local_control_receipt_cannot_settle_a_pending_partner_result(rece
     h = receipt_owner
     original = await h.reserve()
     h.complete(original, "The earlier result.")
-    pending = h.owner.pending[h.conversation.binding][original]
     before = h.counts()
     rid = str(uuid4())
     response = await h.owner.device_control(h.peer, h.conversation.id, rid, "静音", "已静音。")
@@ -649,7 +654,7 @@ async def test_local_control_receipt_cannot_settle_a_pending_partner_result(rece
             await h.owner.playback(h.peer, h.conversation.id, received_rid, segments, phase=phase)
         assert h.conversation.envelope.phase == "prepared"
     await h.drain()
-    assert not pending.settled_outputs and h.counts() == before
+    assert not h.pending_entries[original]["settled"] and h.counts() == before
     await h.answer()
     assert h.speech == ["The earlier result."]
     assert h.conversation.envelope.source_request_id == original
@@ -715,6 +720,11 @@ async def test_changed_binding_or_launch_cannot_release_old_audio(receipt_owner,
         h.pair()
     await h.open()
     _, response = await h.answer()
+    if change == "launch":
+        assert h.speech == ["Old result must remain in Web."]
+        await h.drain()
+        await h.open()
+        _, response = await h.answer()
     assert response["outcome"] == "silent" and h.speech == []
     assert h.counts() == before
 
@@ -728,12 +738,12 @@ async def test_exact_retry_reuses_real_reservation_and_payload_conflict_is_not_w
     assert same["delivery_id"] == state["delivery_id"] and eligible
     with pytest.raises(SurfaceError, match="request_conflict"):
         await h.owner.submit(h.peer, h.conversation, rid, "不同请求。")
-    assert h.counts() == before and len(h.owner.pending[h.conversation.binding]) == 1
+    assert h.counts() == before and len(h.pending_entries) == 1
 
 
 async def test_full_replay_window_preserves_submission_web_and_inflight_receipt(receipt_owner, monkeypatch):
     h = receipt_owner
-    monkeypatch.setattr("core.handlers.device_session.MAX_PENDING", 2)
+    monkeypatch.setattr("storage.device_pending.MAX_PENDING", 2)
     oldest = await h.reserve("Old long question")
     old_row = h.complete(oldest, "A" * 121 + ".")
     playing = await h.reserve("Question being played")
@@ -742,7 +752,7 @@ async def test_full_replay_window_preserves_submission_web_and_inflight_receipt(
     assert h.conversation.envelope.source_request_id == playing
     fresh = await h.reserve("New question despite full replay window")
     h.complete(fresh, "New result.")
-    pending = h.owner.pending[h.conversation.binding]
+    pending = h.pending_entries
     assert set(pending) == {playing, fresh}
     before = h.counts()
     state, eligible = await h.owner.submit(h.peer, h.conversation, oldest, "Old long question")
@@ -785,7 +795,7 @@ async def test_unrepresentable_result_is_wholly_withheld_instead_of_truncated(re
     before = h.counts()
     _, response = await h.answer()
     assert response.get("outcome") == "silent" and h.speech == [], (response, h.speech)
-    assert rid in h.owner.pending[h.conversation.binding]
+    assert rid in h.pending_entries
     assert h.counts() == before
 
 
@@ -806,3 +816,71 @@ async def test_display_name_is_current_but_rename_does_not_replay_drained_output
     await h.open()
     _, response = await h.answer()
     assert response.get("outcome") == "silent" and h.speech == [], (response, h.speech)
+
+
+async def test_durable_owner_rebuild_recovers_only_unheard_prose(receipt_owner):
+    from storage.db import dispose_cached_sqlite_engines
+
+    h = receipt_owner
+    rid = await h.reserve()
+    h.complete(rid, "The count is 42.")
+    with h.engine.begin() as conn:
+        link = messages_service.append(conn, scope_id=None, session_id="ses_main", platform="avibe",
+            author="agent", source="agent", message_type="result", text="https://example.org/report",
+            content={"kind": "result"}, metadata={"turn_id": deliveries.get_delivery(conn, h.states[rid]["delivery_id"])["turn_id"]})
+    before = h.counts()
+    await h.answer()
+    assert h.speech == ["The count is 42."]
+    old = h.conversation
+    await h.owner.playback(h.peer, old.id, old.envelope.request_id, old.envelope.segments, phase="started")
+    dispose_cached_sqlite_engines()
+    h.engine = get_cached_sqlite_engine()
+    h.launch = replace(h.launch, launch_id="new-launch")
+    h.owner = DeviceSessions(h.controller, h, h.wakes)
+    h.controller.device_sessions = h.owner
+    await h.open()
+    with pytest.raises(ValueError, match="device_session_unavailable"):
+        await h.owner.playback(h.peer, old.id, old.envelope.request_id, old.envelope.segments)
+    await h.answer()
+    assert h.speech == ["The count is 42."]
+    await h.drain()
+    await h.open()
+    await h.answer()
+    assert not h.speech and h.counts() == before
+    with h.engine.begin() as conn:
+        conn.execute(messages.update().where(messages.c.id == link["id"]).values(content_text="New details."))
+    await h.answer()
+    assert h.speech == ["New details."]
+    await h.drain()
+
+
+async def test_expired_window_scan_stays_read_only_and_off_loop(receipt_owner, monkeypatch):
+    import threading
+    import time
+    from sqlalchemy import event
+    from storage import device_pending
+    from datetime import datetime, timedelta, timezone
+
+    h = receipt_owner
+    for _ in range(128):
+        rid = await h.reserve()
+        h.complete(rid, "Old result.")
+    monkeypatch.setattr(device_pending, "utc_now", lambda: datetime.now(timezone.utc) + timedelta(days=1))
+    engine = get_cached_sqlite_engine(read_only=True)
+    queries = []
+    loop_thread = threading.get_ident()
+
+    def observe(conn, cursor, sql, params, ctx, many):
+        assert threading.get_ident() != loop_thread
+        queries.append(sql)
+
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        start = time.monotonic()
+        assert not await h.owner.recovery_results(h.peer, h.conversation)
+        elapsed = time.monotonic() - start
+    finally:
+        event.remove(engine, "before_cursor_execute", observe)
+    assert sum("SELECT session_turns.terminal_at" in sql for sql in queries) == 128
+    assert not any("FROM messages INDEXED" in sql or sql.startswith(("INSERT", "UPDATE", "DELETE")) for sql in queries)
+    print(f"Expired window: {len(queries)} statements, {elapsed * 1000:.1f} ms")

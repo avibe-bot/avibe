@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
@@ -21,6 +22,7 @@ from core.surface_v1 import SurfaceError
 from storage import compatibility, message_deliveries, surface_text, voice_hardware_setting as setting
 from storage.models import session_turns, state_meta
 
+logger = logging.getLogger(__name__)
 MAX_PENDING = 128
 RETENTION = timedelta(hours=24)
 OutputKey = tuple[str, str]
@@ -108,7 +110,7 @@ def reserve(conn, store, binding, request_id, text, *, protected=None):
     origin = {'origin': 'voice_hardware', 'policy': 'can_act', 'launch_id': binding.launch.launch_id}
     try:
         scope = _scope(conn, store, binding)
-    except (OSError, ValueError, SQLAlchemyError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
         scope = None
     if scope:
         origin['target_revision'] = scope[2]
@@ -122,11 +124,24 @@ def reserve(conn, store, binding, request_id, text, *, protected=None):
                     del entries[oldest]
                 entries[request_id] = {'delivery': state['original_delivery_id'], 'settled': {}}
                 _save(conn, scope, entries)
-        except (SQLAlchemyError, ValueError, TypeError, KeyError, RecursionError):
-            # A failed optional write must never veto the admitted work. A retry
-            # of that same request cannot resurrect a missing or evicted entry.
-            pass
+        except SQLAlchemyError as error:
+            # The savepoint must have rolled back and the physical outer writer
+            # must still exist. Never claim admission after a lost transaction.
+            if conn.invalidated or not conn.in_transaction() or not conn.connection.driver_connection.in_transaction:
+                raise
+            logger.warning("Optional device recovery write refused: %s", type(error).__name__)
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            logger.warning("Invalid optional device recovery window")
     return state, created
+
+
+def contains(conn, store, binding, request_id):
+    """Used only for an exact retry; new work never depends on the window."""
+    try:
+        scope = _scope(conn, store, binding)
+        return bool(scope and request_id in _load(conn, scope))
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OSError):
+        return False
 
 
 def _within_retention(terminal_at: str | None) -> bool:
@@ -156,8 +171,9 @@ def _result(conn, binding, scope, rid, entry, playable):
         return None
     original = message_deliveries.get_delivery(conn, delivery_id)
     event = message_deliveries.initial_delivery_event(original)
-    fact = event.get('context', {}).get(surface_text.FACT, {})
-    if (fact.get('origin') != 'voice_hardware' or fact.get('kind') != 'voice_hardware'
+    context = event.get('context')
+    fact = context.get(surface_text.FACT) if isinstance(context, dict) else None
+    if (event.get('kind') != 'admission' or not isinstance(fact, dict) or fact.get('origin') != 'voice_hardware' or fact.get('kind') != 'voice_hardware'
             or fact.get('policy') != 'can_act' or fact.get('surface_id') != binding.surface_id
             or fact.get('request_id') != rid or fact.get('target_revision') != scope[2]):
         return None
@@ -197,13 +213,13 @@ def awaiting_wake(conn, store, binding, playable):
         if not scope:
             return ()
         entries = _load(conn, scope)
-    except (ValueError, TypeError, KeyError, RecursionError, OSError, SQLAlchemyError):
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OSError):
         return ()
     results = []
     for rid, entry in entries.items():
         try:
             result = _result(conn, binding, scope, rid, entry, playable)
-        except (SurfaceError, ValueError, TypeError, KeyError):
+        except (SurfaceError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
             continue
         if result:
             results.append(result)
@@ -220,14 +236,14 @@ def settle(conn, store, binding, active, receipt, *, phase, playable):
         if not scope or scope != result.scope:
             return False
         entries = _load(conn, scope)
-    except (ValueError, TypeError, KeyError, RecursionError, OSError, SQLAlchemyError):
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OSError):
         return False
     entry = entries.get(result.request_id)
     if not entry:
         return False
     try:
         current = _result(conn, binding, scope, result.request_id, entry, playable)
-    except SurfaceError:
+    except (SurfaceError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         # The original request or its attested carry can disappear mid-playback.
         return False
     if current != result:

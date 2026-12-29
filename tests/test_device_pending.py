@@ -8,7 +8,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,8 +20,6 @@ import pytest
 from sqlalchemy import event, select
 from sqlalchemy.exc import OperationalError
 
-from core.handlers.device_session import Pending
-from core.handlers.surface_text import spoken_text
 from storage import device_pending as pending, message_deliveries as deliveries, voice_hardware_setting as setting
 from storage import messages_service, surface_text
 from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
@@ -55,24 +52,7 @@ def reserve(h, rid=None, *, protected=None):
 
 
 def projector(h):
-    # Exercise the actual released projection, including its sentence and size
-    # limits. The next slice passes this projection without the in-memory map.
-    def project(outputs):
-        rid = outputs[0]['request_id']
-        binding = h.conversation.binding
-        h.owner.pending[binding] = {rid: Pending(rid, 'projection-only')}
-        try:
-            projection = h.owner._project(h.conversation, rid, {'outputs_complete': True, 'outputs': outputs}, 'Vibey')
-            if not projection:
-                return None
-            parts, covered = projection
-            skipped = tuple((item['output_id'], hashlib.sha256(item['text'].encode()).hexdigest())
-                            for item in outputs if not spoken_text(item['text'], 'Vibey', binding.bot))
-            return pending.Projection(parts, covered, skipped)
-        finally:
-            h.owner.pending.clear()
-
-    return project
+    return lambda outputs: h.owner._project(outputs, 'Vibey', h.conversation.binding.bot)
 
 
 def recover(h):
@@ -88,7 +68,7 @@ def reopen(h):
     h.store = Store(h.store.root)
     binding = h.conversation.binding
     h.conversation.binding = replace(binding, launch=replace(binding.launch, launch_id=str(uuid4())))
-    h.owner.pending.clear()
+
 
 
 def admit(h):

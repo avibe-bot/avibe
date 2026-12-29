@@ -15,14 +15,13 @@ from core.handlers.device_chat import identifier
 from core.handlers.device_voice_fallback import direct_reply, normalized_utterance
 from core.handlers.surface_text import sentences, spoken_text, transcript
 from core.runtime_work import land_step
-from storage import surface_text, voice_hardware_setting
+from storage import device_pending, surface_text, voice_hardware_setting
 from storage.agent_session_rows import visible_bot_session_agent_id
 from storage.db import get_cached_sqlite_engine
 from storage.models import agents
 from vibe.i18n import t
 
 POLICY = "device_voice_session_v1"
-MAX_PENDING = 128
 REPLY_MARGIN_SECONDS = .2
 
 
@@ -43,20 +42,13 @@ class Binding:
 
 
 @dataclass
-class Pending:
-    request_id: str
-    delivery_id: str
-    settled_outputs: set[tuple[str, str]] = field(default_factory=set)
-    unavailable_outputs: set[tuple[str, str]] = field(default_factory=set)
-
-
-@dataclass
 class Envelope:
     request_id: str
     source_request_id: str | None
     outputs: tuple[tuple[str, str], ...]
     parts: tuple[str, ...]
     phase: str = "prepared"
+    result: device_pending.Result | None = None
 
     @property
     def segments(self):
@@ -73,13 +65,13 @@ class Conversation:
     unheard_request: str | None = None
     retry_cued: bool = False
     display_name: str | None = None
+    unavailable_outputs: set[tuple[str, str]] = field(default_factory=set)
 
 
 class DeviceSessions:
     def __init__(self, controller, listeners, wakes):
         self.controller, self.listeners, self.wakes = controller, listeners, wakes
         self.conversations: dict[str, Conversation] = {}
-        self.pending: dict[Binding, dict[str, Pending]] = {}
 
     def _agent(self, conn, bot):
         from core.vibe_agents import VibeAgentStore
@@ -92,7 +84,7 @@ class DeviceSessions:
         return aid
 
     @contextmanager
-    def _bound(self, peer, binding=None, *, binding_id=None, generation=None, write=False, deadline=None):
+    def _bound(self, peer, binding=None, *, binding_id=None, generation=None, write=False, deadline=None, conversation=None):
         """Lock order: plugin binding lock, then SQLite. Management never waits on IPC.
 
         The launcher verifier performs no inverse management-lock acquisition.
@@ -108,7 +100,7 @@ class DeviceSessions:
         store = Store(launch.root)
         # Pool checkout, engine initialization and PRAGMA setup happen before
         # holding the plugin's lock. Only a short writer attempt is made inside.
-        with get_cached_sqlite_engine(synchronous_full=write).connect() as conn:
+        with get_cached_sqlite_engine(synchronous_full=write, read_only=not write).connect() as conn:
             old_timeout = None
             if write:
                 old_timeout = conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one()
@@ -116,6 +108,8 @@ class DeviceSessions:
                 conn.rollback()
             try:
                 with store._locked(deadline=deadline):
+                    if conversation is not None and conversation.closed:
+                        raise ValueError("device_session_unavailable")
                     if self.listeners.verify_peer(peer) != launch:
                         raise ValueError("device_session_unavailable")
                     row = store._read()
@@ -150,20 +144,16 @@ class DeviceSessions:
             raise ValueError("invalid_device_request")
         def resolve():
             with self._bound(peer, binding_id=args["binding_id"], generation=args["generation"]) as (conn, binding):
-                return binding, self._display_name(conn, binding)
-        binding, name = await asyncio.to_thread(resolve)
-        # One active audio conversation per hardware binding. Reconnect preserves
-        # same-epoch pending work but never revives a retired connection's receipt.
-        for key, old in list(self.conversations.items()):
-            if old.binding.launch.model == binding.launch.model:
-                old.closed = True
-                self.conversations.pop(key)
-        for old in list(self.pending):
-            if old.launch.model == binding.launch.model and old != binding:
-                self.pending.pop(old)
-        conversation = Conversation(str(uuid4()), binding, display_name=name)
-        self.conversations[conversation.id] = conversation
-        self.pending.setdefault(binding, {})
+                # Serialize conversation replacement with the same Store flock
+                # used by the receipt writer, before returning to the event loop.
+                for key, old in list(self.conversations.items()):
+                    if old.binding.launch.model == binding.launch.model:
+                        old.closed = True
+                        self.conversations.pop(key)
+                conversation = Conversation(str(uuid4()), binding, display_name=self._display_name(conn, binding))
+                self.conversations[conversation.id] = conversation
+                return conversation
+        conversation = await asyncio.to_thread(resolve)
         return {"conversation_id": conversation.id, "execution_policy": POLICY, "device_control": True}
 
     def _conversation(self, cid):
@@ -174,7 +164,7 @@ class DeviceSessions:
 
     async def check(self, peer, conversation):
         def check():
-            with self._bound(peer, conversation.binding):
+            with self._bound(peer, conversation.binding, conversation=conversation):
                 pass
         await asyncio.to_thread(check)
         if conversation.closed:
@@ -182,9 +172,11 @@ class DeviceSessions:
 
     async def close(self, peer, cid):
         conversation = self._conversation(cid)
-        await self.check(peer, conversation)
-        conversation.closed = True
-        self.conversations.pop(cid, None)
+        def close():
+            with self._bound(peer, conversation.binding, conversation=conversation):
+                conversation.closed = True
+                self.conversations.pop(cid, None)
+        await asyncio.to_thread(close)
 
     async def device_control(self, peer, cid, rid, text, output):
         """Own only this capture's confirmation; no partner work or durable history."""
@@ -208,7 +200,6 @@ class DeviceSessions:
 
     async def submit(self, peer, conversation, request_id, text, *, deadline=None):
         rid, text = transcript({"type": "input.text", "request_id": request_id, "text": text})
-        pending = self.pending[conversation.binding]
         if rid not in conversation.requests and len(conversation.requests) >= 128:
             raise ValueError("device_request_limit")
         def reserve():
@@ -219,47 +210,39 @@ class DeviceSessions:
                 if time.monotonic() >= until:
                     raise ValueError("deadline_expired" if deadline is not None else "device_session_busy")
                 try:
-                    with self._bound(peer, conversation.binding, write=True, deadline=until) as (conn, binding):
+                    with self._bound(peer, conversation.binding, write=True, deadline=until, conversation=conversation) as (conn, binding):
                         if deadline is not None and time.time() >= deadline:
                             raise ValueError("deadline_expired")
-                        reserved = surface_text.reserve_in(conn, binding, rid, text,
-                            origin={"origin": "voice_hardware", "policy": "can_act",
-                                    "launch_id": binding.launch.launch_id})
+                        from avibe_device.v2 import Store
+
+                        store = Store(binding.launch.root)
+                        protected = conversation.envelope.source_request_id if conversation.envelope else None
+                        state, created = device_pending.reserve(conn, store, binding, rid, text, protected=protected)
+                        eligible = created or device_pending.contains(conn, store, binding, rid)
                         name = self._display_name(conn, binding)
                         if deadline is not None and time.time() >= deadline:
                             raise ValueError("deadline_expired")
-                    return reserved, name
+                    return state, eligible, name
                 except Exception as error:
                     if not _is_sqlite_busy(error):
                         raise
                 # No Store lock or SQLite connection survives this retry gap.
                 time.sleep(min(.02, max(0, until - time.monotonic())))
         step, cancelled = await land_step(asyncio.to_thread(reserve))
-        (state, created), conversation.display_name = step.result()
+        state, eligible, conversation.display_name = step.result()
         # Handoff is synchronous after the atomic reservation, including when
         # disconnect arrived during that reservation. It owns no audio waiter.
-        if created:
-            pending[rid] = Pending(rid, state["original_delivery_id"])
-            protected = {item.envelope.source_request_id for item in self.conversations.values()
-                         if item.binding == conversation.binding and item.envelope is not None}
-            while len(pending) > MAX_PENDING:
-                oldest = next((key for key in pending if key not in protected), None)
-                if oldest is None:
-                    break
-                # This is only a bounded replay window. Durable requests and
-                # Web output survive; an exact retry cannot reinsert this key.
-                pending.pop(oldest)
         if state["dispatch_pending"]:
             if not self.wakes.submit(bot_session_id(conversation.binding.bot), state["delivery_id"]):
                 raise ValueError("device_session_busy")
         conversation.requests.add(rid)
         if cancelled:
             raise asyncio.CancelledError
-        return state, rid in pending
+        return state, eligible
 
     async def read(self, peer, conversation, rid):
         def read():
-            with self._bound(peer, conversation.binding) as (conn, binding):
+            with self._bound(peer, conversation.binding, conversation=conversation) as (conn, binding):
                 status = surface_text._status(conn, binding, rid)
                 page = surface_text._output_page(conn, binding, status, 0)
                 name = self._display_name(conn, binding)
@@ -279,39 +262,40 @@ class DeviceSessions:
     def _copy(self, key, **values):
         return t("device." + key, self._language(), **values)
 
-    def _project(self, conversation, rid, state, page, name, mail_names=None):
-        # An attributable row cannot make an active, failed or cancelled Turn successful.
-        if state.get("state") == "retired" or not state["completed"] or state.get("outcome") != "completed":
-            return None
+    @staticmethod
+    def _project(outputs, name, bot, unavailable=frozenset()):
         import hashlib
         from avibe_device.sentence import is_complete_sentence
 
-        pending = self.pending[conversation.binding].get(rid)
-        if pending is None or not page["outputs_complete"]:
-            return None
-        parts, outputs = [], []
-        for output in page["outputs"]:
-            prose = (
-                spoken_text(output["text"], name, conversation.binding.bot, mail_names)
-                if mail_names
-                else spoken_text(output["text"], name, conversation.binding.bot)
-            )
-            # Presentation names may change while an envelope is playing.
-            # A receipt identifies the committed content, not that rendering.
-            revision = hashlib.sha256(output["text"].encode("utf-8")).hexdigest()
-            key = output["output_id"], revision
-            if key in pending.settled_outputs or key in pending.unavailable_outputs or not prose:
+        parts, covered, skipped = [], [], []
+        for output in outputs:
+            prose = spoken_text(output["text"], name, bot)
+            key = output["output_id"], hashlib.sha256(output["text"].encode("utf-8")).hexdigest()
+            if not prose:
+                skipped.append(key)
                 continue
+            if key in unavailable:
+                return None
             chunks = [part for _, _, part in sentences(prose)]
             if (not chunks or any(len(part) > 120 or not is_complete_sentence(part) for part in chunks)
-                    or len(parts) + len(chunks) > 2
-                    or sum(map(len, parts + chunks)) > 120):
-                # Do not truncate a result that might put its number, negation or
-                # outcome outside the spoken prefix. Full text remains in Web.
+                    or len(parts) + len(chunks) > 2 or sum(map(len, parts + chunks)) > 120):
                 return None
             parts.extend(chunks)
-            outputs.append(key)
-        return (tuple(parts), tuple(outputs)) if parts else None
+            covered.append(key)
+        return device_pending.Projection(tuple(parts), tuple(covered), tuple(skipped)) if parts else None
+
+    async def recovery_results(self, peer, conversation):
+        def read():
+            from avibe_device.v2 import Store
+
+            with self._bound(peer, conversation.binding, conversation=conversation) as (conn, binding):
+                name = self._display_name(conn, binding)
+                return device_pending.awaiting_wake(conn, Store(binding.launch.root), binding,
+                    lambda outputs: self._project(outputs, name, binding.bot, conversation.unavailable_outputs))
+        results = await asyncio.to_thread(read)
+        if conversation.closed:
+            raise ValueError("device_session_unavailable")
+        return results
 
     async def answer(self, peer, cid, rid, text, emit, *, deadline=None):
         conversation = self._conversation(cid)
@@ -353,13 +337,9 @@ class DeviceSessions:
 
     async def recover(self, peer, conversation, rid, emit, *, explicit=False):
         outcome = None
-        for original in tuple(self.pending[conversation.binding]):
-            state, page, name, mail_names = await self.read(peer, conversation, original)
-            projection = self._project(conversation, original, state, page, name, mail_names)
-            if projection:
-                parts, outputs = projection
-                envelope = Envelope(rid, original, outputs, parts)
-                break
+        for result in await self.recovery_results(peer, conversation):
+            envelope = Envelope(rid, result.request_id, result.outputs, result.parts, result=result)
+            break
         else:
             if explicit:
                 envelope = Envelope(rid, None, (), (self._copy("sessionNoPending"),))
@@ -385,9 +365,7 @@ class DeviceSessions:
         if envelope.phase != "prepared" or reason not in {"audio_too_long", "invalid_speech"}:
             raise ValueError("device_playback_mismatch")
         if envelope.source_request_id:
-            pending = self.pending[conversation.binding].get(envelope.source_request_id)
-            if pending:
-                pending.unavailable_outputs.update(envelope.outputs)
+            conversation.unavailable_outputs.update(envelope.outputs)
         conversation.envelope = None
 
     async def playback(self, peer, cid, rid, segments, *, phase="drained"):
@@ -398,14 +376,25 @@ class DeviceSessions:
             return
         if phase != "drained" or envelope.phase != "started":
             raise ValueError("device_playback_mismatch")
-        if envelope.source_request_id:
-            pending = self.pending[conversation.binding].get(envelope.source_request_id)
-            if pending:
-                pending.settled_outputs.update(envelope.outputs)
-        conversation.envelope = None
-        if envelope.source_request_id:
-            state, page, name, mail_names = await self.read(peer, conversation, envelope.source_request_id)
-            pending = self.pending[conversation.binding].get(envelope.source_request_id)
-            if (state["completed"] and pending and not pending.unavailable_outputs
-                    and self._project(conversation, envelope.source_request_id, state, page, name, mail_names) is None):
-                self.pending[conversation.binding].pop(envelope.source_request_id, None)
+        if envelope.result is not None:
+            def settle():
+                from avibe_device.v2 import Store
+
+                with self._bound(peer, conversation.binding, write=True, conversation=conversation) as (conn, binding):
+                    if conversation.envelope is not envelope or envelope.phase != "started":
+                        return False
+                    active = device_pending.Envelope(envelope.result, conversation.id, "", envelope.request_id,
+                                                     envelope.request_id, tuple(envelope.segments))
+                    receipt = device_pending.Envelope(envelope.result, cid, "", rid, rid, tuple(segments))
+                    name = self._display_name(conn, binding)
+                    return device_pending.settle(conn, Store(binding.launch.root), binding, active, receipt,
+                        phase=phase, playable=lambda outputs: self._project(outputs, name, binding.bot,
+                                                                            conversation.unavailable_outputs))
+            step, cancelled = await land_step(asyncio.to_thread(settle))
+            step.result()
+            if conversation.envelope is envelope:
+                conversation.envelope = None
+            if cancelled:
+                raise asyncio.CancelledError
+        else:
+            conversation.envelope = None

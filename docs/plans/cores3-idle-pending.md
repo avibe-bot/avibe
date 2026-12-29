@@ -79,3 +79,21 @@ process exits, reopened SQLite, binding and switch changes, lost receipts,
 output edits, mixed-source refusal and bounded retention. Existing receipt
 tests only cover a live launch, so a lost post-commit tick could otherwise
 silently discard an eligible reply.
+
+## Managed integration checkpoint
+
+Base `248fa03837` includes fallback #6946 (`ee51d5ee9a`). The managed
+reservation, recovery and receipt paths now consume the durable window. The
+production projector supplies exact covered/skipped keys; the test adapter is
+removed. Fresh admission still acknowledges handoff when optional retention
+fails. Recovery checks run in a worker with the read-only pool. A local 128
+expired-entry sample issued 903 statements in 71.8 ms, including the keyed
+status lookups and one terminal timestamp query per entry. No output page or
+write was executed. No eviction optimization follows from that sample alone.
+The isolated managed child test changes the actual listener launch, rebuilds
+the owner, opens a new signed TLS connection, captures silence first, speaks
+the existing result and durably settles its revision. No second Bot input.
+
+The next checkpoint integrates the draft 3.3 idle negotiation, owner takeover,
+commit-scoped live opportunity and completion notices. The first checkpoint
+retains the legacy hello and wire behavior.
