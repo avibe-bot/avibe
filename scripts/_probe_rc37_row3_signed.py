@@ -1045,6 +1045,125 @@ def verify_station_processes(
     }
 
 
+def verify_health_and_ui_pid_under_load(
+    *,
+    stage: str,
+    case_root: Path,
+    avibe_home: Path,
+    expected_ui_pid: int,
+    port: int = PORT,
+    duration_s: float = 6.0,
+) -> dict[str, Any]:
+    """Verify #6930 under real busy load (active Turn/Watch/Task + API storm + 2.5s SQLite write lock):
+    1. Every GET /health returns HTTP 200 {"status": "ok"} promptly (independent of stalled workers/DB).
+    2. vibe-ui keeps its exact PID and is NOT restarted.
+    """
+    ui_pid_before = read_pid_file(avibe_home / "runtime" / "vibe-ui.pid")
+    if ui_pid_before != expected_ui_pid:
+        raise Row6Error(
+            f"{stage}:ui_pid_mismatch_before_load file={ui_pid_before} expected={expected_ui_pid}"
+        )
+
+    stop_storm = threading.Event()
+    storm_calls = 0
+    storm_lock = threading.Lock()
+    db_lock_held_s = 0.0
+    db_lock_err: list[str] = []
+
+    def _api_worker(idx: int) -> None:
+        nonlocal storm_calls
+        cli = LoopbackApiClient(port)
+        paths = ("/api/sessions", "/api/inbox?limit=50", "/api/archived-chats?limit=30")
+        i = idx
+        while not stop_storm.is_set():
+            try:
+                cli.get_raw(paths[i % len(paths)], timeout=4.0)
+            except Exception:
+                pass
+            with storm_lock:
+                storm_calls += 1
+            i += 1
+
+    def _sqlite_writer_lock() -> None:
+        nonlocal db_lock_held_s
+        db_path = avibe_home / "state" / "vibe.sqlite"
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
+            try:
+                t0 = time.monotonic()
+                conn.execute("BEGIN IMMEDIATE")
+                time.sleep(2.5)
+                conn.execute("ROLLBACK")
+                db_lock_held_s = round(time.monotonic() - t0, 3)
+            finally:
+                conn.close()
+        except Exception as exc:
+            db_lock_err.append(repr(exc))
+
+    workers = [
+        threading.Thread(target=_api_worker, args=(i,), daemon=True) for i in range(10)
+    ]
+    writer = threading.Thread(target=_sqlite_writer_lock, daemon=True)
+    for w in workers:
+        w.start()
+    writer.start()
+
+    latencies_ms: list[float] = []
+    bad_responses: list[dict[str, Any]] = []
+    probe_cli = LoopbackApiClient(port)
+    t_end = time.monotonic() + duration_s
+    try:
+        while time.monotonic() < t_end or len(latencies_ms) < 20:
+            t0 = time.perf_counter()
+            st, body = probe_cli.get_raw("/health", timeout=2.5)
+            ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            latencies_ms.append(ms)
+            if st != 200 or body.get("status") != "ok":
+                bad_responses.append({"status": st, "body": body, "ms": ms})
+            if len(latencies_ms) >= 20 and time.monotonic() >= t_end:
+                break
+            time.sleep(0.25)
+    finally:
+        stop_storm.set()
+        writer.join(timeout=8.0)
+        for w in workers:
+            w.join(timeout=5.0)
+
+    # Brief settle to confirm supervisor/monitor did not restart vibe-ui right after the load burst.
+    time.sleep(1.5)
+    ui_pid_after = read_pid_file(avibe_home / "runtime" / "vibe-ui.pid")
+    census_after = inspect_case_processes(case_root)
+    if bad_responses:
+        raise Row6Error(f"{stage}:health_failed_under_load:{bad_responses[:3]}")
+    if ui_pid_after != expected_ui_pid or census_after.ui_pids != (expected_ui_pid,):
+        raise Row6Error(
+            f"{stage}:ui_restarted_under_load before={expected_ui_pid} "
+            f"after_file={ui_pid_after} after_ps={census_after.ui_pids}"
+        )
+
+    sorted_ms = sorted(latencies_ms)
+    p95_idx = min(len(sorted_ms) - 1, max(0, int(len(sorted_ms) * 0.95) - 1))
+    res = {
+        "probes": len(latencies_ms),
+        "all_200_ok": True,
+        "median_ms": sorted_ms[len(sorted_ms) // 2],
+        "p95_ms": sorted_ms[p95_idx],
+        "max_ms": sorted_ms[-1],
+        "concurrent_api_calls": storm_calls,
+        "sqlite_write_lock_held_s": db_lock_held_s,
+        "sqlite_lock_errors": db_lock_err,
+        "ui_pid_before": ui_pid_before,
+        "ui_pid_after": ui_pid_after,
+        "ui_pid_unchanged": True,
+    }
+    _log(
+        f"[{stage}] #6930 /health under load PASS: probes={res['probes']} all_200=True "
+        f"p95={res['p95_ms']}ms max={res['max_ms']}ms storm_calls={storm_calls} "
+        f"sqlite_lock={db_lock_held_s}s ui_pid={ui_pid_before} (unchanged)"
+    )
+    return res
+
+
 def verify_trampoline_and_cli(
     *,
     stage: str,
@@ -2397,6 +2516,13 @@ def main() -> int:
         )
 
         if T1_ONLY:
+            s2_health = verify_health_and_ui_pid_under_load(
+                stage="station2_v2_t1_only",
+                case_root=case_root,
+                avibe_home=avibe_home,
+                expected_ui_pid=s2_proc["ui_pid"],
+            )
+            verdict["stations"]["station2_v2_after_upgrade"]["health_under_load"] = s2_health
             with ro_sqlite(avibe_home) as conn:
                 all_res_t1 = [
                     (r["answer_text"] or "").strip()
@@ -2455,6 +2581,13 @@ def main() -> int:
             if oc_sid
             else None
         )
+        s2_health = verify_health_and_ui_pid_under_load(
+            stage="station2_v2_under_full_load",
+            case_root=case_root,
+            avibe_home=avibe_home,
+            expected_ui_pid=s2_proc["ui_pid"],
+        )
+        verdict["stations"]["station2_v2_after_upgrade"]["health_under_load"] = s2_health
         old_rt_v2 = _live_runtime_id(s2_proc["service_pid"])
         off1 = log_file.stat().st_size if log_file.is_file() else 0
         _log(f"Transition 2: Running back.sh {V2_LABEL} {V1_LABEL} from Agent-like shell...")
