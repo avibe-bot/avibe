@@ -193,6 +193,14 @@ export type HarnessRunCounts = {
   [key: string]: number;
 };
 
+// Present on GET /api/harness/runs/{id} when a succeeded run of a Session that
+// speaks via `vibe send` has no result_text: names the chat where its words
+// stand and the first visible message there (null if it only spoke elsewhere).
+export type HarnessRunSaid = {
+  session_id: string;
+  message_id: string | null;
+};
+
 // A run carries the same resolved session summary as a task/watch, so the same
 // DetailSession component renders all three. ``callback_session`` is nested
 // rather than prefix-flattened for exactly that reason.
@@ -245,6 +253,9 @@ export type HarnessRun = HarnessSessionSummary & {
   message_payload: Record<string, unknown> | null;
   result_text: string | null;
   result_payload: Record<string, unknown> | null;
+  // Detail-only (`GET /api/harness/runs/{id}`): object when it spoke, null when
+  // it ended without a word, absent when not such a run.
+  said?: HarnessRunSaid | null;
   message_ids: string[];
   cancel_requested: boolean;
   cancel_requested_at: string | null;
@@ -336,6 +347,7 @@ export type HarnessBootstrapParams = {
   session_id?: string;
   page?: number;
   limit?: number;
+  quiet?: boolean;
 };
 
 export type HarnessBootstrapResult = {

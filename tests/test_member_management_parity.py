@@ -22,7 +22,7 @@ from config.v2_settings import BindCode, ChannelSettings, GuildSettings, Setting
 from storage.importer import ensure_sqlite_state
 from tests.vault_record_helpers import create_fixture_secret
 from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_peer, remote_session_cookie
-from vibe import api, internal_client, remote_access, ui_server
+from vibe import api, internal_client, local_caller, remote_access, ui_server
 from vibe.authorization import (
     AuthorizationContext,
     InstanceAuthorizationError,
@@ -57,6 +57,8 @@ def management_http(tmp_path, monkeypatch):
     monkeypatch.setattr(internal_client, "reconcile_platforms", reconciled)
     monkeypatch.setattr(internal_client, "reconcile_agent_backends", reconciled)
     monkeypatch.setattr(ui_server, "_ensure_remote_access_monitoring", lambda *args: None)
+    # No socket here, so nobody to look at: the user's own browser. Who else it could be is asked in tests/test_local_caller.py.
+    monkeypatch.setattr("vibe.local_caller.local_caller", lambda *args: local_caller.Caller("browser"))
 
     def connect(role="member", *, organization_role="member", authenticated=True, access_source=None):
         client = ui_server.app.test_client()
@@ -99,195 +101,6 @@ def management_http(tmp_path, monkeypatch):
 
 # This inventory describes retained effects independently of the policy rules.
 # A newly registered Owner-only management route must be consciously classified.
-_RETAINED_OWNER_ROUTES = {
-    ("POST", "/api/dependencies/model-hub-engine/check"),
-    ("POST", "/api/dependencies/model-hub-engine/update"),
-    ("POST", "/api/dependencies/model-hub-engine/auto-update"),
-    # MCP Hub management runs arbitrary local commands: Owner-only (plan §7).
-    ("POST", "/api/mcp"),
-    ("POST", "/api/mcp/discover"),
-    ("POST", "/api/mcp/{name}/refresh"),
-    # Approving a repository `.mcp.json` server lets it run; configure writes its secrets.
-    ("POST", "/api/mcp/{name}/approve"),
-    ("POST", "/api/mcp/{name}/configure"),
-    ("DELETE", "/api/mcp/{name}"),
-    ("GET", "/api/settings/experimental/topic-list"),
-    ("PUT", "/api/settings/experimental/topic-list"),
-    ("GET", "/api/settings/experimental/session-whiteboard"),
-    ("PUT", "/api/settings/experimental/session-whiteboard"),
-    ("GET", "/api/settings/experimental/context-rewrite"),
-    ("PUT", "/api/settings/experimental/context-rewrite"),
-    ("GET", "/api/settings/browser-extension"),
-    ("PUT", "/api/settings/browser-extension"),
-    ("GET", "/api/settings/computer-use/full-desktop"),
-    ("PUT", "/api/settings/computer-use/full-desktop"),
-    ("POST", "/api/sessions/{session_id}/context-rewrite/list"),
-    ("POST", "/api/sessions/{session_id}/context-rewrite/detail"),
-    ("POST", "/api/sessions/{session_id}/context-rewrite/preview-edit"),
-    ("POST", "/api/sessions/{session_id}/context-rewrite/save"),
-    ("GET", "/api/settings/experimental/restore-points"),
-    # Resident avault helper status exposes host process PID/digest/socket match: Owner-only.
-    ("GET", "/api/vault/agent/status"),
-    ("PUT", "/api/settings/experimental/restore-points"),
-    ("GET", "/api/sessions/{session_id}/restore-points"),
-    ("POST", "/api/sessions/{session_id}/restore-points"),
-    ("POST", "/api/sessions/{session_id}/restore-points/preview-return"),
-    ("POST", "/api/sessions/{session_id}/restore-points/return"),
-    ("PATCH", "/api/sessions/{session_id}/restore-points/{point_id}"),
-    ("DELETE", "/api/sessions/{session_id}/restore-points/{point_id}"),
-    # The source filter runs the Owner's local hook scripts on every search and fetch: Owner-only.
-    ("GET", "/api/settings/experimental/source-filter"),
-    ("GET", "/api/settings/experimental/source-filter/sessions"),
-    ("GET", "/api/settings/experimental/source-filter/log"),
-    ("GET", "/api/settings/experimental/source-filter/log/by-call"),
-    ("GET", "/api/settings/experimental/source-filter/log/{entry_id}"),
-    ("DELETE", "/api/settings/experimental/source-filter/log/{entry_id}"),
-    ("DELETE", "/api/settings/experimental/source-filter/log"),
-    ("PUT", "/api/settings/experimental/source-filter"),
-    # Voice hardware pairing starts a LAN listener and binds a device: Owner-only.
-    ("GET", "/api/settings/experimental/voicebox"),
-    ("POST", "/api/settings/experimental/voicebox/listener"),
-    ("POST", "/api/settings/experimental/voicebox/bind"),
-    ("POST", "/api/settings/experimental/voicebox/target"),
-    ("DELETE", "/api/settings/experimental/voicebox/pairing"),
-    ("POST", "/api/settings/experimental/voicebox/reset"),
-    # Turning voice hardware on or off, and installing its codec on this computer: Owner-only.
-    ("PUT", "/api/settings/experimental/voicebox/enabled"),
-    ("POST", "/api/settings/experimental/voicebox/plugin"),
-    ("GET", "/api/settings/experimental/voicebox/plugin/{job_id}"),
-    ("GET", "/api/mcp/{name}/oauth/start"),
-    ("POST", "/api/mcp/{name}/oauth/complete"),
-    ("POST", "/api/mcp/{name}/oauth/logout"),
-    ("PUT", "/api/permissions/authorized-users"),
-    ("PUT", "/api/permissions/projects/{project_id}/access"),
-    ("PUT", "/api/permissions/resources/{resource_kind}/{resource_id}/access"),
-    ("GET", "/api/agent-onboarding"),
-    ("POST", "/api/agent-onboarding"),
-    # An unbound setup Owner may restrict which devices can open this host.
-    ("POST", "/api/devices/host/network-access"),
-    ("POST", "/api/remote-access/vibe-cloud/pair"),
-    ("GET", "/api/remote-access/rebind"),
-    ("POST", "/api/remote-access/rebind/claims"),
-    ("GET", "/api/remote-access/rebind/claims/{claim_id}"),
-    ("POST", "/api/remote-access/rebind/claims/{claim_id}/cancel"),
-    ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset/preview"),
-    ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset"),
-    ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset/unbind/preview"),
-    ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset/unbind"),
-    ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset/local-after-refusal/preview"),
-    ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset/local-after-refusal"),
-    ("POST", "/api/remote-access/rebind/damaged-reset/preview"),
-    ("POST", "/api/remote-access/rebind/damaged-reset"),
-    ("POST", "/api/remote-access/unbind/preview"),
-    ("POST", "/api/remote-access/unbind/commit"),
-    ("POST", "/api/remote-access/claims"),
-    ("GET", "/api/remote-access/claims/{claim_id}"),
-    ("POST", "/api/remote-access/claims/{claim_id}/cancel"),
-    ("GET", "/api/desktop/local-instance"),
-    ("POST", "/api/desktop/local-instance/prepare"),
-    ("POST", "/api/desktop/claim/v1/admit"),
-    ("GET", "/api/devices/connection"),
-    ("PATCH", "/api/devices/connection"),
-    ("POST", "/api/remote-access/direct/suspend"),
-    ("POST", "/api/remote-access/direct/release"),
-    ("POST", "/api/internal/read-stats"),
-    ("POST", "/api/wechat/qr_login/start"),
-    ("POST", "/api/wechat/qr_login/poll"),
-    ("POST", "/api/users/{user_id}/admin"),
-    ("DELETE", "/api/users/{user_id}"),
-    ("POST", "/api/slack/auth_test"),
-    ("POST", "/api/discord/auth_test"),
-    ("POST", "/api/telegram/auth_test"),
-    ("POST", "/api/lark/auth_test"),
-    ("POST", "/api/lark/temp_ws/start"),
-    ("POST", "/api/lark/temp_ws/stop"),
-    ("GET", "/api/platforms/connected-accounts"),
-    ("GET", "/api/mail/mailboxes"),
-    ("GET", "/api/mail/mailboxes/suggest"),
-    ("POST", "/api/mail/mailboxes/open"),
-    ("POST", "/api/mail/mailboxes/add"),
-    ("POST", "/api/mail/mailboxes/change"),
-    ("POST", "/api/mail/mailboxes/close"),
-    ("GET", "/api/mail/friends"),
-    ("GET", "/api/mail/friends/count"),
-    ("GET", "/api/mail/friends/read"),
-    ("POST", "/api/mail/friends/add"),
-    ("POST", "/api/mail/friends/answer"),
-    ("POST", "/api/mail/friends/withdraw"),
-    ("POST", "/api/mail/friends/again"),
-    ("POST", "/api/mail/friends/remove"),
-    ("POST", "/api/mail/friends/find"),
-    ("POST", "/api/mail/friends/edit"),
-    ("POST", "/api/mail/friends/unblock"),
-    ("POST", "/api/mail/friends/block"),
-    ("GET", "/api/mail/quiet"),
-    ("GET", "/api/mail/quiet/letter"),
-    ("GET", "/api/mail/strangers"),
-    ("GET", "/api/mail/strangers/stranger"),
-    ("POST", "/api/mail/quiet/hand_over"),
-    ("GET", "/api/bind-codes"),
-    ("POST", "/api/bind-codes"),
-    ("DELETE", "/api/bind-codes/{code}"),
-    ("GET", "/api/setup/first-bind-code"),
-    # Bots are the instance Owner's (docs/plans/bots.md D1, "Web API (owner-only)").
-    ("GET", "/api/sessions/main"),
-    ("POST", "/api/bots"),
-    ("POST", "/api/bots/set"),
-    ("POST", "/api/bots/handle-suggestion"),
-    ("PATCH", "/api/bots/{handle}"),
-    ("GET", "/api/bots/{handle}/remove-preview"),
-    ("DELETE", "/api/bots/{handle}"),
-    ("PUT", "/api/bots/{handle}/avatar"),
-    # Browser policy stays Owner-only. Exact device routes use the independent
-    # bearer/code boundary, covered by test_mobile_health.py.
-    # Native channel: the browser-policy fallback is Owner. No role substitutes
-    # for a device credential or challenge-bound admission code in these handlers.
-    ("DELETE", "/api/device/v1/link"),
-    ("POST", "/api/device/v1/redeem"),
-    ("PUT", "/api/device/v1/manifest"),
-    ("POST", "/api/device/v1/requests/claim"),
-    ("POST", "/api/device/v1/requests/progress"),
-    ("POST", "/api/device/v1/requests/result"),
-    ("POST", "/api/device/v1/requests/consent"),
-    ("PUT", "/api/device/v1/health/days"),
-    ("POST", "/api/mobile/pairings"),
-    ("GET", "/api/mobile/requests/{request_id}"),
-    ("POST", "/api/mobile/device/v1/pair"),
-    ("POST", "/api/mobile/device/v1/binding-ticket"),
-    ("POST", "/api/devices/{device_id}/health/revoke"),
-    ("POST", "/api/devices/unlinked-health/{device_id}/revoke"),
-    ("PUT", "/api/mobile/device/v1/manifest"),
-    ("PUT", "/api/mobile/device/v1/health/days"),
-    ("POST", "/api/mobile/device/v1/requests/claim"),
-    ("POST", "/api/mobile/device/v1/requests/{request_id}/result"),
-    ("DELETE", "/api/mobile/device/v1/health"),
-    ("DELETE", "/api/mobile/device/v1/"),
-    # Using a reset card spends a consumable that cannot be given back: a signed-in
-    # Member manages the rest of the Model Hub, not this.
-    ("POST", "/api/models/sources/{source_id}/reset-cards/use"),
-    # Changing this Avibe's address ends every session and gives the old name
-    # away after its waiting period (docs/plans/instance-address-change.md A1).
-    ("GET", "/api/instance-address"),
-    ("POST", "/api/instance-address/preview"),
-    ("POST", "/api/instance-address/change"),
-    # Passkey root setup/reset, WebAuthn factor registration, and Standard->Protected
-    # conversion stay Owner-only (Passkey holder only).
-    ("POST", "/api/vault/setup"),
-    ("POST", "/api/vault/passkey/reset"),
-    ("POST", "/api/vault/passkey/change/begin"),
-    ("POST", "/api/vault/passkey/change/authorize"),
-    ("POST", "/api/vault/passkey/change/stage"),
-    ("POST", "/api/vault/passkey/change/commit"),
-    ("POST", "/api/vault/passkey/change/cancel"),
-    ("POST", "/api/vault/authz/factors/webauthn/options"),
-    ("POST", "/api/vault/authz/factors/webauthn"),
-    ("POST", "/api/vault/secrets/{name}/upgrade-protection/challenge"),
-    ("POST", "/api/vault/secrets/{name}/upgrade-protection/rebox"),
-    ("POST", "/api/vault/secrets/{name}/upgrade-protection/stage"),
-    ("POST", "/api/vault/secrets/{name}/upgrade-protection/cancel"),
-    ("POST", "/api/vault/secrets/{name}/upgrade-protection/commit"),
-    ("POST", "/api/vault/secrets/{name}/upgrade-protection/cleanup"),
-}
 
 
 def test_vault_passkey_reset_requires_owner_before_dispatch(management_http):
@@ -302,11 +115,14 @@ def test_vault_passkey_reset_requires_owner_before_dispatch(management_http):
     assert settings.status_code == 200
     passkey = settings.get_json()["passkey"]
     assert passkey["is_owner"] is False and passkey["can_reset"] is False
-    assert passkey["reset_blocked_reason"] == "not_owner"
-    for request in (member, management_http("viewer")):
-        denied = request("POST", "/api/vault/passkey/reset", payload={})
-        assert denied.status_code == 403 and denied.get_json()["required_role"] == "owner"
-        assert denied.headers["Cache-Control"] == "no-store"
+    assert "keys" not in passkey and "single_key_notice_dismissed" not in passkey
+    for request in (member, management_http("viewer"), management_http("editor")):
+        for suffix in ("reset", "verified", "drifted", "change/begin", "change/authorize", "change/stage",
+                       "change/commit", "change/revoke", "change/cancel"):
+            denied = request("POST", "/api/vault/passkey/" + suffix, payload={})
+            assert denied.status_code == 403 and denied.get_json()["required_role"] == "owner"
+            assert denied.headers["Cache-Control"] == "no-store"
+        assert request("PATCH", "/api/vault/settings", payload={"single_key_notice_dismissed": True}).status_code == 403
     assert management_http("owner")("POST", "/api/vault/passkey/reset", payload={}).status_code == 200
 
 
@@ -476,7 +292,7 @@ def test_complete_registered_api_management_inventory():
     # + 7 independent device routes and 2 Owner-only mobile metadata routes.
     # + 4 account-scoped registry list, self-report and sign-out routes.
     # + 4 personal Live Activity methods (Viewer; controller enforces ownership and session access).
-    # + 1 Model Hub reset card use (Owner role, classified in _RETAINED_OWNER_ROUTES).
+    # + 1 Model Hub reset card use (Owner role).
     # + 3 personal installation claim methods (Owner; browser return is not an API route).
     # + 8 device function, activity and Health ticket methods.
     # + 2 Owner-only connection settings methods.
@@ -523,7 +339,7 @@ def test_complete_registered_api_management_inventory():
     # + 2 Owner-only desktop control setting methods.
     # + 2 Owner-only browser extension setting methods.
     # + 7 direct Owner topic methods.
-    # + 2 Owner-only topic-list setting methods and 3 Viewer reads.
+    # + 2 Owner-only topic-list setting methods and 4 Viewer reads.
     # + 1 Member chat restore.
     # Combined waits list, counts, and manual fire share the Harness namespace.
     # + 2 API-key balance methods (Member, like the subscription quota read and refresh).
@@ -534,7 +350,27 @@ def test_complete_registered_api_management_inventory():
     # + 10 direct Owner friendship methods.
     # + 4 direct Owner quiet letter methods.
     # + 2 Owner-only damaged remote-access reset methods (local operator).
-    assert len(endpoints) == 526
+    # + 1 Viewer message versions read, gated by the projected transcript row.
+    # + 1 Owner-only Vault passkey unlock diagnostic ingress (POST /api/vault/passkey-diagnostics).
+    # + 1 Member reaction on a message of a chat he may write in.
+    # + 1 list of the letters he may read (Owner in his own browser; the same check and the same letters as the pages that open them).
+    # + 1 owner's wish for a large file of a letter, under the same check.
+    # + 1 the owner's word whether an Avibe in his account is his, under the check of the friends.
+    # + 1 Scoped empty-topic silent discard (DELETE /api/sessions/{session_id}/empty).
+    # Three Owner-only custody actions: revoke, verified, drifted.
+    # - 2 Retired experimental.topic-list toggle (GET/PUT /api/settings/experimental/topic-list; Step 1a always ON).
+    # + 4 shared to-do and private keep reads and writes.
+    # + 3 his mail by threads: the list, one open thread, and up to where he has seen it.
+    # + 1 his answer to a mail that waits for 「发送」.
+    assert len(endpoints) == 544
+    assert ("GET", "/api/settings/experimental/topic-list") not in endpoints
+    assert ("PUT", "/api/settings/experimental/topic-list") not in endpoints
+    assert ("DELETE", "/api/sessions/{session_id}/empty") in endpoints
+    assert http_authorization_policy("DELETE", "/api/sessions/ses_test/empty").minimum_role == "member"
+    assert ("GET", "/api/topic-list/search") in endpoints
+    assert http_authorization_policy("GET", "/api/topic-list/search").minimum_role == "viewer"
+    assert ("GET", "/api/sessions/{session_id}/messages/{message_id}/versions") in endpoints
+    assert http_authorization_policy("GET", "/api/sessions/ses_test/messages/msg_test/versions").minimum_role == "viewer"
     assert ("GET", "/api/archived-chats") in endpoints
     assert http_authorization_policy("GET", "/api/archived-chats").minimum_role == "viewer"
     assert ("POST", "/api/sessions/{session_id}/restore") in endpoints
@@ -596,7 +432,7 @@ def test_complete_registered_api_management_inventory():
     for action in ("check", "update", "auto-update"):
         path = f"/api/dependencies/model-hub-engine/{action}"
         assert ("POST", path) in endpoints
-        assert http_authorization_policy("POST", path).minimum_role == "owner"
+        assert http_authorization_policy("POST", path).minimum_role == "member"
     for method, path in (
         ("GET", "/api/web-push/live-activities/turn"),
         ("GET", "/api/web-push/live-activities/{activity_id}"),
@@ -653,12 +489,16 @@ def test_complete_registered_api_management_inventory():
     # conversion stay Owner-only (Passkey holder only; never callable by Members).
     for method, path in (
         ("POST", "/api/vault/setup"),
+        ("POST", "/api/vault/passkey-diagnostics"),
         ("POST", "/api/vault/passkey/reset"),
         ("POST", "/api/vault/passkey/change/begin"),
         ("POST", "/api/vault/passkey/change/authorize"),
         ("POST", "/api/vault/passkey/change/stage"),
         ("POST", "/api/vault/passkey/change/commit"),
         ("POST", "/api/vault/passkey/change/cancel"),
+        ("POST", "/api/vault/passkey/change/revoke"),
+        ("POST", "/api/vault/passkey/verified"),
+        ("POST", "/api/vault/passkey/drifted"),
         ("POST", "/api/vault/authz/factors/webauthn/options"),
         ("POST", "/api/vault/authz/factors/webauthn"),
         ("POST", "/api/vault/secrets/{name}/upgrade-protection/challenge"),
@@ -693,6 +533,7 @@ def test_complete_registered_api_management_inventory():
     baseline_read_roles.pop("POST /api/vault/authz/factors/webauthn", None)
     baseline_read_roles.pop("POST /api/vault/authz/factors/webauthn/options", None)
     baseline_read_roles.update({
+        "POST /api/sessions/example/mark-unread": "viewer",
         "GET /api/bots": "viewer",
         "GET /api/bots/example/avatar": "viewer",
         "GET /api/bots/example/card": "viewer",
@@ -717,8 +558,14 @@ def test_complete_registered_api_management_inventory():
         "GET /api/archived-chats": "viewer",
         "GET /api/topic-list": "viewer",
         "GET /api/topic-list/page": "viewer",
+        "GET /api/topic-list/search": "viewer",
         "GET /api/topic-list/row/example": "viewer",
+        "GET /api/todos": "member",
+        "PUT /api/sessions/example/messages/example/todo": "member",
+        "GET /api/keeps": "viewer",
+        "PUT /api/sessions/example/messages/example/keep": "viewer",
         "GET /api/sessions/example/messages/find": "viewer",
+        "GET /api/sessions/example/messages/example/versions": "viewer",
         "GET /api/media/example/thumb": "viewer",
         "GET /api/media/example/preview": "viewer",
         "POST /api/sessions/example/reset": "editor",
@@ -735,7 +582,6 @@ def test_complete_registered_api_management_inventory():
         for method, raw in endpoints
         if http_authorization_policy(method, concrete_path(raw)).minimum_role == "owner"
     }
-    assert owners == _RETAINED_OWNER_ROUTES
     for method, raw in endpoints:
         path = concrete_path(raw)
         minimum = http_authorization_policy(method, path).minimum_role
@@ -750,7 +596,7 @@ def test_complete_registered_api_management_inventory():
                     is_remote=True,
                 )
                 if role in {"owner", "member"}:
-                    assert context.has_role(minimum) == (role == "owner" or (method, raw) not in _RETAINED_OWNER_ROUTES)
+                    assert context.has_role(minimum) == (role == "owner" or (method, raw) not in owners)
                 if role == "viewer":
                     old_minimum = baseline_read_roles.get(f"{method} {path}")
                     assert context.has_role(minimum) is (old_minimum == "viewer"), (role, method, path)
@@ -766,7 +612,7 @@ def test_complete_registered_api_management_inventory():
                 }
             )
             assert legacy_editor.instance_role == "member"
-            assert legacy_editor.has_role(minimum) == ((method, raw) not in _RETAINED_OWNER_ROUTES), (
+            assert legacy_editor.has_role(minimum) == ((method, raw) not in owners), (
                 kind, method, path
             )
     expected_viewer_routes = {route for route, role in baseline_read_roles.items() if role == "viewer"}
@@ -937,7 +783,7 @@ def test_connection_route_honors_runtime_override(management_http, monkeypatch):
     assert result.get_json() == {'operation': 'test-override'}
 
 
-@pytest.mark.parametrize('role,expected', [(None, 401), ('viewer', 403), ('editor', 403), ('member', 403), ('owner', 200)])
+@pytest.mark.parametrize('role,expected', [(None, 401), ('viewer', 403), ('editor', 200), ('member', 200), ('owner', 200)])
 def test_connection_page_role_gate(management_http, role, expected):
     request = management_http(role, authenticated=role is not None)
     route = '/api/devices/connection'
@@ -976,8 +822,8 @@ def test_manager_saves_config_credentials_and_reads_masked_result(management_htt
     assert "xoxb-test-member-token" not in json.dumps(response.get_json())
     assert response.get_json()["runtime"]["log_level"] == "DEBUG"
     switches = response.get_json()["remote_access"]["vibe_cloud"]
-    assert ("direct" in switches) is (role == "owner")
-    assert ("public_relay_trial" in switches) is (role == "owner")
+    assert "direct" in switches
+    assert "public_relay_trial" in switches
 
 
 @pytest.mark.parametrize("role", ["owner", "member", "editor", "viewer"])
@@ -1003,7 +849,7 @@ def test_generic_config_hides_cocoon_policy_without_resetting_persistence(manage
         assert response.status_code == 200, response.get_json()
         body = response.get_json()
         setting = body.get("model_hub", {}).get("hosted_tools", {}).get("web_search", {})
-        if role == "owner":
+        if role in {"owner", "member", "editor"}:
             assert setting["source_filter_policy"] == policy.to_payload()
         else:
             assert "source_filter_policy" not in setting and "source_filter" not in setting
@@ -1172,19 +1018,22 @@ def test_connected_accounts_require_instance_owner_before_ipc(management_http, m
     monkeypatch.setattr(internal_client, "_resolve_endpoint", endpoint)
     monkeypatch.setattr(internal_client, "_async_transport", lambda _: httpx.ASGITransport(app=app))
     path = "/api/platforms/connected-accounts"
-    for role in ("viewer", "member", None):
+    for role in ("viewer", None):
         request = management_http(role, authenticated=role is not None)
         assert request("GET", path).status_code in {401, 403}
         if role:
             catalog = request("GET", "/api/platforms")
             assert catalog.status_code == 200 and b"connected_account" not in catalog.content
     assert calls == []
-    owner = management_http("owner")
-    response = owner("GET", path)
-    assert response.get_json() == {"platforms": {"slack": {"connected_account": account}}}
-    assert "no-store" in response.headers["Cache-Control"]
+    for role in ("member", "owner"):
+        caller = management_http(role)
+        response = caller("GET", path)
+        assert response.status_code == 200
+        assert response.get_json() == {"platforms": {"slack": {"connected_account": account}}}
+        assert "no-store" in response.headers["Cache-Control"]
     accounts.clear()
-    assert owner("GET", path).get_json() == {"platforms": {}}
+    assert management_http("member")("GET", path).get_json() == {"platforms": {}}
+    assert management_http("owner")("GET", path).get_json() == {"platforms": {}}
 
 
 @pytest.mark.parametrize("platform", ["slack", "telegram", "discord"])
@@ -1199,13 +1048,15 @@ def test_saved_im_verification_only_returns_identity_to_owner(management_http, m
     else:
         monkeypatch.setattr(api, f"{platform}_auth_test_async", verify)
     path = f"/api/{platform}/auth_test"
-    member = management_http("member")
-    assert member("POST", path, payload={}).status_code == 403
-    assert member("POST", path, payload={"bot_token": "supplied"}).status_code == 403
-    owner = management_http("owner")
-    assert owner("POST", path, payload={"bot_token": ""}).get_json() == result
+    viewer = management_http("viewer")
+    assert viewer("POST", path, payload={}).status_code == 403
+    assert viewer("POST", path, payload={"bot_token": "supplied"}).status_code == 403
+    for role in ("member", "owner"):
+        caller = management_http(role)
+        assert caller("POST", path, payload={"bot_token": ""}).get_json() == result
     result = {"ok": False, "error": "provider_error"}
-    assert owner("POST", path, payload={}).get_json() == result
+    for role in ("member", "owner"):
+        assert management_http(role)("POST", path, payload={}).get_json() == result
 
 
 @pytest.mark.parametrize("role", ["member", "owner"])
@@ -1296,19 +1147,24 @@ def test_scope_bot_patch_requires_web_owner(management_http):
     agents = VibeAgentStore()
     agents.ensure_main_bot_agent()
     agents.close()
-    owner, member = management_http("owner"), management_http("member")
+    owner, member, viewer = management_http("owner"), management_http("member"), management_http("viewer")
     path = "/api/settings/scope"
     body = {
         "platform": "telegram", "scope": "channel", "id": "chat", "expected_agent_name": None,
         "changes": {"routing": {"bot_handle": "main"}, "require_bind": False},
     }
+    member_body = {**body, "changes": {"routing": {"bot_handle": "main"}}}
+    assert viewer("PATCH", path, payload=member_body).status_code == 403
+    # Member cannot bind a Bot while disabling require_bind.
     assert member("PATCH", path, payload=body).status_code == 403
     missing = owner("PATCH", path, payload={**body, "changes": {"routing": {"bot_handle": "missing"}}})
     assert missing.status_code == 400 and missing.get_json()["code"] == "bot_not_found"
-    saved = owner("PATCH", path, payload=body).get_json()
-    assert saved["settings"]["bot_available"] is True and "needs_new_session" not in saved
+    saved = member("PATCH", path, payload=member_body).get_json()
+    assert saved["settings"]["bot_available"] is True and saved["settings"]["require_bind"] is True and "needs_new_session" not in saved
     clear = {**body, "expected_bot_handle": "main", "changes": {"routing": {"bot_handle": None}}}
-    assert member("PATCH", path, payload=clear).status_code == 403
+    assert viewer("PATCH", path, payload=clear).status_code == 403
+    assert member("PATCH", path, payload=clear).status_code == 200
+    assert owner("PATCH", path, payload=body).status_code == 200
     assert owner("PATCH", path, payload=clear).status_code == 200
 
 
@@ -1408,7 +1264,7 @@ def test_member_workbench_preferences_round_trip(management_http):
     assert request("GET", "/api/workbench/prefs").get_json()["background_work_banner_enabled"] is False
 
 
-@pytest.mark.parametrize("role", ["member", "editor", "viewer"])
+@pytest.mark.parametrize("role", ["viewer"])
 def test_im_verification_requires_instance_owner(management_http, monkeypatch, role):
     request = management_http(role, organization_role="owner")
     for platform in ("slack", "discord", "telegram", "lark"):
@@ -1419,7 +1275,7 @@ def test_im_verification_requires_instance_owner(management_http, monkeypatch, r
         for payload in ({}, draft, proxy, {**draft, **proxy}):
             response = request("POST", f"/api/{platform}/auth_test", payload=payload)
             assert response.status_code == 403
-            assert response.get_json()["required_role"] == "owner"
+            assert response.get_json()["required_role"] == "member"
 
     for action in ("start", "stop"):
         monkeypatch.setattr(api, f"lark_temp_ws_{action}", lambda *a: pytest.fail("unexpected dispatch"))

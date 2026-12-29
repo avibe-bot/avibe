@@ -364,6 +364,16 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
     assert code == 0 and "matters (6): Devices · Mobile App · Desktop · Release · …" in output
     full = invoke("--bot", "product", "--all")[1]
     assert "Release · Support · Signing; waiting for review" in full and "Private" not in full
+    # What it has in hand by name stands under the name another Session waits for it by, on its card and in the list.
+    from storage import matters
+
+    with BotService() as service, service.engine.begin() as conn:
+        matters.hold(conn, bot.session_id, "none", {"rc42": "signing"}, datetime.now(timezone.utc))
+        matters.wait(conn, "other", "walk", {"after": "product/rc42", "message": "walk it"}, datetime.now(timezone.utc))
+    assert '\n  in hand: product/rc42: "signing" (1 waiting)\n' in invoke("--bot", "product")[1]
+    assert 'in hand: rc42: "signing" (1 waiting) · 6 matters' in invoke("--all")[1]
+    with BotService() as service, service.engine.begin() as conn:
+        matters.hold(conn, bot.session_id, "none", {"rc42": None}, datetime.now(timezone.utc))
     index.write_text("## Notes\n- This is not an open matter.\n")
     assert len(invoke("--bot", "product")[1].splitlines()) == 1
     refused = invoke("set", "No caller")[1]
@@ -371,7 +381,7 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
     assert "missing_caller_session" in refused and "Agent shell of the Session whose line it is" in refused
     assert "explicit Session ID" not in refused
     events = []
-    monkeypatch.setattr("core.inbox_events.publish_bots_changed", events.append)
+    monkeypatch.setattr("core.inbox_events.publish_bots_changed", lambda handle, **kw: events.append((handle, kw)))
     monkeypatch.setenv("AVIBE_SESSION_ID", "worker")
     assert "Write the line" in invoke("set", "")[1]
     newline_code, newline_err = invoke("set", "one\ntwo")
@@ -425,7 +435,7 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
     monkeypatch.setenv("AVIBE_SESSION_ID", bot.session_id)
     for line in ("Reading", " Reading ", "--clear", "--clear"):
         assert invoke("set", line)[0] == 0
-    assert events == ["product", "product"]
+    assert events == [("product", {"order_only": True}), ("product", {"order_only": True})]
     monkeypatch.setenv("AVIBE_SESSION_ID", "worker")
     # Removing the Bot role retains its active Session for reconnection, but
     # it must not reappear as an ordinary Session (including direct lookups).
@@ -623,7 +633,7 @@ def test_only_winning_snippets_and_first_harness_provenance_reach_payloads(db):
     assert Roster(db, "worker", NOW).snapshot(all_rows=True) == out
 
 
-def test_queued_dispatch_and_sync_return_are_real_waits(db):
+def test_a_queued_dispatch_is_a_real_wait_until_any_word_comes_back(db):
     from storage.session_delegations import record_accepted_exchange
 
     for sid in ["lead", "child"]:
@@ -658,12 +668,18 @@ def test_queued_dispatch_and_sync_return_are_real_waits(db):
     accept("assign", "child", "m1")
     assert senders() == ["lead"]
     assert view().detail("lead")["waits"] == ["#<child>"]
-    run(db, "ask", "lead", "agent_run", "running", "child")
-    db.exec_driver_sql("UPDATE agent_runs SET callback_session_id='child' WHERE id='ask'")
+    run(db, "ask", "lead", "agent_run", "succeeded", "child")
     accept("ask", "lead", "m2")
-    assert view().detail("child")["waits"] == ["you"]
-    db.exec_driver_sql("UPDATE agent_runs SET status='succeeded' WHERE id='ask'")
-    assert view().detail("child")["waits"] == []
+    assert view().detail("child")["waits"] == view().detail("lead")["waits"] == []
+    # Between two who have asked each other before, a new request counts like the first; a letter that answers does not.
+    run(db, "question", "lead", "agent_run", "succeeded", "child")
+    accept("question", "lead", "m3")
+    run(db, "reply", "child", "agent_run", "succeeded", "lead")
+    accept("reply", "child", "m4")
+    run(db, "next", "child", "agent_run", "queued", "lead")
+    assert view().detail("lead")["waits"] == ["#<child>"]
+    db.exec_driver_sql("UPDATE agent_runs SET metadata_json=? WHERE id='next'", ('{"answers":1}',))
+    assert view().detail("lead")["waits"] == []
 
 
 def test_wait_preview_keeps_the_caller_without_hiding_overflow(db):
@@ -891,6 +907,20 @@ def test_text_names_the_decided_sections_and_overflow():
     # Single-session full card still shows full waits overflow.
     full_text = render({"session": row})
     assert "+3 more Watches/Tasks" in full_text and "+2 more Sessions" in full_text
+
+
+def test_what_is_in_hand_stands_under_the_name_another_session_can_wait_for():
+    from vibe.who_output import render
+
+    own = dict(text="as of yesterday", set_at="x", age_seconds=9, turns_since=0, more_turns=False, possibly_stale=False)
+    row = dict(session_id="sesaaaaaaaaaa", ref="#<sesaaaaaaaaaa>", title="T", state="idle", state_age_seconds=60, **{"from": None}, own_line=own, doing="as of yesterday",
+               doing_source="own_line", last="Something said", project=None, started_at=None, last_active_at=None, waits=[],
+               in_hand=[dict(name=f"rc3{n}", line="signing", waiting=n) for n in range(4)])
+    card = render({"session": row})
+    assert """  in hand: sesaaaaaaaaaa/rc30: "signing"\n  in hand: sesaaaaaaaaaa/rc31: "signing" (1 waiting)\n""" in card
+    assert "doing" not in card and "last asked" not in card and "as of yesterday" not in card  # Once, and by name.
+    roster = render({"bots": [], "sessions": {"yours": [], "live": [row], "recent": []}, "remaining": 0, "remaining_is_lower_bound": False, "hours": 24})
+    assert "in hand: rc30: \"signing\", rc31: \"signing\" (1 waiting), rc32: \"signing\" (2 waiting) and 1 more" in roster
 
 
 def test_a_running_bot_reads_working():
@@ -1383,7 +1413,7 @@ def test_who_set_when_card_and_detail_render(tmp_path, monkeypatch, capsys):
 
         monkeypatch.setattr(who_service, "set_when", fake_set_when, raising=False)
         monkeypatch.setattr(who_service, "set_line", lambda *a: set_line_calls.append(a))
-        monkeypatch.setattr("core.inbox_events.publish_bots_changed", bot_events.append)
+        monkeypatch.setattr("core.inbox_events.publish_bots_changed", lambda handle, **kw: bot_events.append((handle, kw)))
         monkeypatch.setenv("AVIBE_SESSION_ID", bot.session_id)
 
         # Stdin `-` reads the line and calls set_when without touching set_line or bots_changed.

@@ -21,6 +21,7 @@ const runtimeRoot = resolve(values["runtime-root"])
 const { startShowRuntimeServer } = await import(pathToFileURL(join(runtimeRoot, "packages/runtime/dist/server.js")).href)
 const temporary = await mkdtemp(join(tmpdir(), "avibe-python-router-check-"))
 const executablePath = process.env.PATH
+const playwrightBrowsersPath = process.env.PLAYWRIGHT_BROWSERS_PATH
 for (const key of Object.keys(process.env)) delete process.env[key]
 Object.assign(process.env, {
   PATH: executablePath,
@@ -109,6 +110,7 @@ export default function Item({ params, query }: PageProps) {
   for (const sessionId of sessions) {
     for (const basePath of [`/show/${sessionId}/`, "/p/public-share/"]) {
       const headers = {
+        ...server.transportHeaders(),
         "x-vibe-show-base": basePath,
         "x-avibe-show-protocol": "1",
         "x-avibe-show-context": basePath.startsWith("/p/") ? "shared" : "private"
@@ -160,6 +162,15 @@ export default function Item({ params, query }: PageProps) {
     execFileSync(values.python, ["-m", "pytest", "tests/test_show_api_integration.py", "-q"], {
       cwd: repository,
       env: { ...process.env, AVIBE_SHOW_API_RUNTIME_ROOT: runtimeRoot },
+      stdio: "inherit"
+    })
+    execFileSync(values.python, ["-m", "pytest", "tests/test_show_browser_integration.py", "-q"], {
+      cwd: repository,
+      env: {
+        ...process.env,
+        AVIBE_SHOW_API_RUNTIME_ROOT: runtimeRoot,
+        ...(playwrightBrowsersPath ? { PLAYWRIGHT_BROWSERS_PATH: playwrightBrowsersPath } : {})
+      },
       stdio: "inherit"
     })
   }

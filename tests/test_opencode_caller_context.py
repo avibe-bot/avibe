@@ -225,6 +225,38 @@ process.stdout.write(JSON.stringify(config))
     assert json.loads(stdout) == expected
 
 
+@pytest.mark.asyncio
+async def test_cancelled_tool_path_probe_cannot_publish_a_late_binding(tmp_path, monkeypatch):
+    import asyncio
+    from core import agent_path
+    from core.folder_health import read_folder
+    from modules.agents.opencode.agent import _bind_caller_context
+
+    binding = tmp_path / "bindings.json"
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked(env, **kwargs):
+        entered.set()
+        release.wait(5)
+        env["PATH"] = "/late/path"
+
+    monkeypatch.setattr(agent_path, "prepend_managed_tools_to_path", blocked)
+    task = asyncio.create_task(_bind_caller_context(
+        "oc-session", {}, base_env={}, working_dir=tmp_path, path=binding,
+    ))
+    try:
+        async with asyncio.timeout(2):
+            while not entered.is_set():
+                await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+    await read_folder(tmp_path, lambda: None)
+    assert not binding.exists()
+
+
 def test_bind_session_writes_env_binding(tmp_path: Path, monkeypatch) -> None:
     avibe_home = tmp_path / "avibe"
     monkeypatch.setenv("AVIBE_HOME", str(avibe_home))

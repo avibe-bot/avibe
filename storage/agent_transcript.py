@@ -72,11 +72,12 @@ it committed.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, Optional, Sequence, TypeVar
+from typing import Any, Awaitable, Callable, Literal, Mapping, Optional, Sequence, TypeVar
 
 from sqlalchemy import and_, bindparam, func, literal, or_, select, text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -91,6 +92,8 @@ from core.agent_core.harness.store import ContextEntry, EntryKind
 from core.agent_core.hosted_continuations import pending_hosted
 from core.agent_core.messages import (
     AssistantMessage,
+    RefusalNotice,
+    RefusalRecovery,
     HostedRecord,
     HostedToolBlock,
     TextBlock,
@@ -116,12 +119,15 @@ from storage.models import (
     scopes,
     session_digests,
     session_turns,
+    state_meta,
 )
 from storage.payload_blobs import hydrate_event_rows, hydrate_tool_result
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 from vibe.message_types import TRANSCRIPT_COPY_KEY, UNFINISHED_KEY
 
 INPUT_TYPES = ("user", "harness", "agent_initiated", "annotation")
+#: On an input: what Avibe said above it that is not said again while the model sees it (``storage.in_sight``).
+HEADER_SAID = "header_said"
 # A final response is ``result``, or ``error`` when ``final_outcome`` says it failed:
 # the row carries its outcome, as the other backends' terminal rows do. A final with
 # nothing to show (a silent reply) is the hidden response type ``assistant``: context,
@@ -231,8 +237,32 @@ def render_text(
     return "".join(separator + block.text for separator, block in text_parts(message))
 
 
+@dataclass(frozen=True)
+class ModelRowIdentity:
+    session_id: str
+    seq: int
+    row_id: str
+    digest: bytes
+    event: bool
+
+    @classmethod
+    def identify(cls, row: Mapping[str, Any]) -> ModelRowIdentity:
+        event = 'event_type' in row
+        identity = ('event_type', 'visibility', 'backend', 'turn_id') if event else ('type', 'author')
+        facts = [row.get(k) for k in (*identity, 'source', 'content_json', 'metadata_json')]
+        digest = hashlib.sha256()
+        for value in facts:
+            digest.update(repr(value).encode())
+        return cls(row['session_id'], row['context_seq'], row['id'], digest.digest(), event)
+
+
 class TranscriptError(RuntimeError):
     """A write the context rules refuse, or rows that cannot form a context."""
+
+    # Only a model decode failure can qualify for an explicit recovery cut.
+    # Keep the public error kind (historyUnreadable) unchanged.
+    model_row: ModelRowIdentity | None = None
+    model_end: int | None = None
 
 
 @dataclass(frozen=True)
@@ -243,6 +273,18 @@ class _TurnOrigin:
     agent_name: Optional[str]
     backend: Optional[str]
     topic_start: bool = False
+
+
+def first_omission_key(session_id: str) -> str:
+    return f"vibey_first_omission:{session_id}"
+
+
+def _work_id(session_id: str) -> str:
+    return f"checkpoint_work:{session_id}"
+
+
+def discard_checkpoint_work(conn: Connection, session_id: str) -> None:
+    conn.execute(state_meta.delete().where(state_meta.c.key == _work_id(session_id)))
 
 
 class SQLiteTranscriptStore:
@@ -317,7 +359,12 @@ class SQLiteTranscriptStore:
         with self._engine.begin() as conn:
             if not conn.connection.dbapi_connection.in_transaction:
                 conn.exec_driver_sql("BEGIN")
-            runtime, publications = read_runtime(conn, session_id)
+            try:
+                runtime, publications = read_runtime(conn, session_id)
+            except TranscriptError as exc:
+                if exc.model_row is not None:
+                    exc.model_end = _next_context_seq(conn, session_id)
+                raise
             # Session-local, never inherited. Read only the tiny metadata, not a checkpoint's entire
             # thinking/tool transcript. The newest audit without a retry hint supersedes all older ones.
             raw = conn.execute(text(CHECKPOINT_LENGTHS_SQL), {"session_id": session_id}).scalar()
@@ -407,11 +454,13 @@ class SQLiteTranscriptStore:
                     "files": [list(item) for item in rendered.files],
                     **({"image_lines": list(rendered.image_lines)} if rendered.image_lines else {}),
                     **({"quoted_body": True} if rendered.quoted_body else {}),
+                    **({"line": rendered.line, "letters": list(rendered.letters)} if rendered.letters else {}),
                 }
             if rendered is not None and rendered.handoff_chars:
                 # Even a singleton can be carried: acceptance already spent the
                 # switch marker, so its host context cannot be rebuilt on retry.
                 render["handoff_chars"] = rendered.handoff_chars
+            said = {HEADER_SAID: list(rendered.said)} if rendered is not None and rendered.said else {}
             active_message = message
             active_model = model
             alt_models = [model]
@@ -435,45 +484,43 @@ class SQLiteTranscriptStore:
                             {"version": PAYLOAD_VERSION, "message": message_to_dict(active_message)}, "input"
                         )
                         alt_models.append(active_model)
-            from storage.agent_session_rows import is_bot_session_id
+            is_first = False
+            try:
+                from storage import turn_speech
 
-            if is_bot_session_id(session_id):
+                first_fn = getattr(turn_speech, "first_input", None)
+                is_first = first_fn(conn, message_id) if callable(first_fn) else None
+            except ImportError:
                 is_first = False
-                try:
-                    from storage import turn_speech
+            except Exception:
+                import logging
 
-                    first_fn = getattr(turn_speech, "first_input", None)
-                    is_first = bool(callable(first_fn) and first_fn(conn, message_id))
-                except ImportError:
-                    is_first = False
-                except Exception:
-                    import logging
+                logging.getLogger(__name__).warning(
+                    "Could not read first_input for %s", message_id, exc_info=True
+                )
+            if is_first:
+                from core.agent_input import SPEAKING_AGAIN_LINE, SPEAKING_TRANSITION_LINE, stamp_speaking_transition
 
-                    logging.getLogger(__name__).warning(
-                        "Could not read first_input for %s", message_id, exc_info=True
+                news = SPEAKING_AGAIN_LINE if is_first == "again" else SPEAKING_TRANSITION_LINE
+                if (
+                    render
+                    and isinstance(render.get("header"), str)
+                    and news not in render["header"].splitlines()
+                ):
+                    render["header"] = news + "\n" + render["header"]
+                if render.get("handoff_chars"):
+                    render["handoff_chars"] = int(render["handoff_chars"]) + len(news) + 1
+                base_with_transition = stamp_speaking_transition(message, news)
+                active_message = stamp_speaking_transition(active_message, news)
+                active_model = _canonical(
+                    {"version": PAYLOAD_VERSION, "message": message_to_dict(active_message)}, "input"
+                )
+                alt_models.append(
+                    _canonical(
+                        {"version": PAYLOAD_VERSION, "message": message_to_dict(base_with_transition)}, "input"
                     )
-                if is_first:
-                    from core.agent_input import SPEAKING_TRANSITION_LINE, stamp_speaking_transition
-
-                    if (
-                        render
-                        and isinstance(render.get("header"), str)
-                        and SPEAKING_TRANSITION_LINE not in render["header"].splitlines()
-                    ):
-                        render["header"] = SPEAKING_TRANSITION_LINE + "\n" + render["header"]
-                    if render.get("handoff_chars"):
-                        render["handoff_chars"] = int(render["handoff_chars"]) + len(SPEAKING_TRANSITION_LINE) + 1
-                    base_with_transition = stamp_speaking_transition(message)
-                    active_message = stamp_speaking_transition(active_message)
-                    active_model = _canonical(
-                        {"version": PAYLOAD_VERSION, "message": message_to_dict(active_message)}, "input"
-                    )
-                    alt_models.append(
-                        _canonical(
-                            {"version": PAYLOAD_VERSION, "message": message_to_dict(base_with_transition)}, "input"
-                        )
-                    )
-                    alt_models.append(active_model)
+                )
+                alt_models.append(active_model)
             if seq is not None:
                 # A replay may supply the decoded canonical message, without transient render bookkeeping.
                 if render and render != meta.get("carry_render"):
@@ -486,7 +533,7 @@ class SQLiteTranscriptStore:
                 stored_msg = message_from_dict(stored_model["message"]) if stored_model != active_model else active_message
                 return ContextEntry(
                     session_id, seq, "input", message_id, message=stored_msg,
-                    payload={**stored_model, **({"carry_render": render or meta["carry_render"]} if render or meta.get("carry_render") else {})},
+                    payload={**stored_model, **_input_facts(row["type"], meta), **({"carry_render": render or meta["carry_render"]} if render or meta.get("carry_render") else {})},
                     created_at=_epoch(row["created_at"]),
                 )
             seq = _next_context_seq(conn, session_id)
@@ -494,11 +541,11 @@ class SQLiteTranscriptStore:
                 messages.update()
                 .where(messages.c.id == message_id, messages.c.context_seq.is_(None))
                 .values(context_seq=seq, content_json=json.dumps({**content, "model": active_model}), updated_at=utc_now_iso_z(timespec="microseconds"),
-                        **({"metadata_json": json.dumps({**meta, "carry_render": render})} if render else {}))
+                        **({"metadata_json": json.dumps({**meta, **({"carry_render": render} if render else {}), **said})} if render or said else {}))
             )
             return ContextEntry(
                 session_id, seq, "input", message_id, message=active_message,
-                payload={**active_model, **({"carry_render": render or meta["carry_render"]} if render or meta.get("carry_render") else {})}, created_at=_epoch(row["created_at"])
+                payload={**active_model, **_input_facts(row["type"], meta), **({"carry_render": render or meta["carry_render"]} if render or meta.get("carry_render") else {})}, created_at=_epoch(row["created_at"])
             )
 
         return await self._write(session_id, work)
@@ -562,6 +609,16 @@ class SQLiteTranscriptStore:
         if not isinstance(message, AssistantMessage):
             raise TypeError("append_response takes an AssistantMessage")
         row_metadata = dict(metadata or {})
+        if message.error_kind == "overflow":
+            row_metadata["overflow_partial"] = True
+        if message.refusal_omitted is not None:
+            row_metadata["refusal_omitted"] = list(message.refusal_omitted)
+        if message.refusal_recovery is not None:
+            row_metadata["refusal_recovery"] = asdict(message.refusal_recovery)
+        if message.refusal_notice is not None:
+            row_metadata["refusal_notice"] = asdict(message.refusal_notice)
+        if message.refusal_quiet:
+            row_metadata["refusal_quiet"] = True
         if message.hosted_call_unretained:
             row_metadata["hosted_call_unretained"] = True
         stored_message = _with_response_metadata(message, row_metadata)
@@ -581,13 +638,19 @@ class SQLiteTranscriptStore:
             message, final=final, display_text=display_text, replied=replied, superseded=superseded
         )
 
+        from core.closing_slip import for_people, read
+
+        for_a_person = await asyncio.to_thread(
+            for_people, self._engine, session_id, display_text, stored_message, final=final or superseded) if "{" in display_text else display_text
+        prepared = {}
+
         def work(conn: Connection) -> ContextEntry:
             origin = _turn_origin(conn, session_id, agent_name, turn_id)
             seq = _next_context_seq(conn, session_id)
             row_metadata_for_write = dict(row_metadata)
             if origin.turn_id:
                 row_metadata_for_write["turn_id"] = origin.turn_id
-            hosted_media = _register_images(conn, origin.scope_id, session_id, stored_message)
+            hosted_media = _register_images(conn, origin.scope_id, session_id, prepared)
             if hosted_media:
                 row_metadata_for_write["hosted_media"] = hosted_media
             stored_model = session_cache.compact_payload(conn, session_id, model)
@@ -596,8 +659,13 @@ class SQLiteTranscriptStore:
             private = origin.topic_start and delivery_store.topic_only(conn, origin.turn_id, read=True)
             from storage import turn_speech
 
-            hidden = (final or superseded) and turn_speech.marked(conn, origin.turn_id)
-            kind = 'assistant' if private or hidden else resolved_type
+            spoken = turn_speech.facts(conn, origin.turn_id)
+            hidden = (final or superseded) and spoken.get("speaks_by_send") is True
+            shown = display_text
+            if shown and not hidden:
+                # A slip beside a command is for the system too, not a step.
+                shown = read(shown).prose if spoken.get("slip") is True else for_a_person
+            kind = 'assistant' if private or hidden or resolved_type == 'result' and not shown.strip() else resolved_type
             row = messages_service.append(
                 conn,
                 scope_id=origin.scope_id,
@@ -611,10 +679,20 @@ class SQLiteTranscriptStore:
                 context_seq=seq,
                 # Internal steps never need a later Session-wide mark-read write.
                 read_on_insert=kind == "assistant",
-                text='' if hidden else display_text,
+                text='' if hidden else shown,
                 content={"model": stored_model},
                 metadata=row_metadata_for_write or None,
             )
+            if stored_message.refusal_omitted:
+                # An older binary can later certify a checkpoint without this
+                # response. Keep the earliest binding in the same transaction,
+                # independent of any one checkpoint and of later rollbacks.
+                conn.exec_driver_sql(
+                    "INSERT INTO state_meta(key,value_json,updated_at) VALUES (?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at "
+                    "WHERE CAST(state_meta.value_json AS INTEGER) > ?",
+                    (first_omission_key(session_id), str(seq), utc_now_iso_z(), seq),
+                )
             if kind in ('result', 'error'):
                 from storage.message_revisions import pending
 
@@ -624,7 +702,7 @@ class SQLiteTranscriptStore:
                 payload=_with_carry_facts("response", stored_model, row_metadata), created_at=_epoch(row["created_at"]),
             )
 
-        return await self._write(session_id, work)
+        return await self._write(session_id, work, images=(stored_message, prepared))
 
     async def append_tool_result(
         self,
@@ -642,6 +720,7 @@ class SQLiteTranscriptStore:
         if details:
             payload["details"] = dict(details)
         payload = _canonical(payload, "tool result")
+        prepared = {}
 
         def work(conn: Connection) -> ContextEntry:
             # A call instance is settled once, whoever writes (a run, T2 at resume, a
@@ -652,7 +731,8 @@ class SQLiteTranscriptStore:
                 span.rows = int(settled is not None)
             if settled is not None:
                 return settled
-            entry = self._append_event(conn, session_id, "tool_result", payload, message, agent_name, turn_id)
+            entry = self._append_event(conn, session_id, "tool_result", payload, message, agent_name, turn_id,
+                                       prepared=prepared)
             if display_facts is not None:
                 response_id, facts = display_facts
                 if response_id and facts:
@@ -667,7 +747,7 @@ class SQLiteTranscriptStore:
                     )
             return entry
 
-        return await self._write(session_id, work)
+        return await self._write(session_id, work, images=(message, prepared))
 
     async def append_tool_result_with_display_facts(
         self,
@@ -699,8 +779,7 @@ class SQLiteTranscriptStore:
     ) -> bool:
         """Durably record ``started_at`` before executing a call on an error/aborted response.
 
-        Preserves ``_queue_reset_steers``'s conservative no-replay boundary if the
-        process crashes or resets before ``tool_result`` commits.
+        Keeps that the call ran, if the process ends before its ``tool_result`` commits.
         """
         if not response_id or not call_id or not started_at:
             return False
@@ -742,19 +821,52 @@ class SQLiteTranscriptStore:
 
         return await self._write(session_id, work)
 
+    async def checkpoint_work(self, session_id: str) -> str | None:
+        """Unpublished steps belong to this Session only, never to a fork or a context snapshot."""
+        def read():
+            with self._engine.connect() as conn:
+                # Unlike runtime_records, state_meta is private to the service even on rollback.
+                return conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _work_id(session_id)))
+
+        return await asyncio.to_thread(read)
+
+    async def save_checkpoint_work(self, session_id: str, data: str | None) -> None:
+        """A single replacement, joined on cancellation just like a transcript commit."""
+        def write(conn: Connection):
+            if data is None:
+                discard_checkpoint_work(conn, session_id)
+                return
+            values = dict(value_json=data, updated_at=utc_now_iso_z())
+            stmt = sqlite_insert(state_meta).values(key=_work_id(session_id), **values)
+            conn.execute(stmt.on_conflict_do_update(index_elements=[state_meta.c.key], set_=values))
+
+        await self._write(session_id, write)
+
     async def reset_conversation(
-        self, session_id: str, *, notice: str, stopped_turn_id: str | None = None,
+        self, session_id: str, *, notice: str, unreadable: TranscriptError | None = None,
     ) -> dict[str, Any]:
         """Commit a silent C-9 drop and its display-only divider in one write."""
         from core.agent_core.harness.context import compaction_payload, messages_tokens
         from core.agent_core.harness.projection import context_view
         from storage.agent_session_rows import is_bot_session
 
-        runtime = await self.load_for_preview(session_id)
+        def next_seq():
+            with self._engine.connect() as conn:
+                return _next_context_seq(conn, session_id)
+
+        # Read before the view, whose own last row may not be the end: an input that is carried on is left out of it.
+        end = unreadable.model_end if unreadable is not None else await asyncio.to_thread(next_seq)
+        if unreadable is None:
+            runtime = await self.load_for_preview(session_id)
+            entries = runtime.entries
+        else:
+            # The exceptional write verifies settlement in its own snapshot.
+            # No part of the discarded context is needed to build a reset.
+            entries = ()
 
         def prepare():
-            view = context_view(runtime.entries)
-            return view, messages_tokens(view.messages), bool(open_tool_calls(runtime.entries))
+            view = context_view(entries)
+            return view, messages_tokens(view.messages), bool(open_tool_calls(entries))
 
         view, tokens_before, has_open_calls = await asyncio.to_thread(prepare)
 
@@ -769,15 +881,13 @@ class SQLiteTranscriptStore:
             if session.agent_backend != CONTEXT_WRITER:
                 return {"ok": False, "code": "session_reset_unsupported_backend"}
             seq = _next_context_seq(conn, session_id)
-            if has_open_calls or view.context_seq != seq - 1:
+            if has_open_calls or seq != end:
                 return {"ok": False, "code": "session_reset_busy"}
             reset_seq = view.reset.context_seq if view.reset is not None else 0
             if view.reset is not None and reset_seq == seq - 1:
                 existing = _idle_reset_divider(conn, session_id, reset_event_id=view.reset.row_id)
                 if existing is not None:
                     return {"ok": True, "changed": False, "message": existing, "topics": _divide_topics(conn, session_id, notice)}
-            if stopped_turn_id and not _queue_reset_steers(conn, session_id, stopped_turn_id, after=reset_seq):
-                return {"ok": False, "code": "session_reset_busy"}
             from storage import message_revisions, person_stop, quota_continuations, quota_episode
 
             # A reset must not admit a prompt about the discarded conversation.
@@ -805,6 +915,15 @@ class SQLiteTranscriptStore:
             invalidate(conn, session_id)
             return {"ok": True, "changed": True, "message": message, "topics": _divide_topics(conn, session_id, notice)}
 
+        if unreadable is not None:
+            from storage.unreadable_reset import commit_reset
+
+            failed = unreadable.model_row
+            if end is None or failed is None:
+                return {"ok": False, "code": "session_reset_busy"}
+            return await self._serialized(session_id, lambda: asyncio.to_thread(
+                commit_reset, self._engine, session_id, end, failed, work,
+            ))
         return await self._write(session_id, work)
 
     async def append_audit(
@@ -844,10 +963,18 @@ class SQLiteTranscriptStore:
 
     # --- implementation -------------------------------------------------------
 
-    async def _write(self, session_id: str, work: Callable[[Connection], _T]) -> _T:
+    async def _write(self, session_id: str, work: Callable[[Connection], _T], *, images=None) -> _T:
+        async def land():
+            if images is not None:
+                await _prepare_images(*images)
+            return await asyncio.to_thread(self._commit, work)
+
+        return await self._serialized(session_id, land)
+
+    async def _serialized(self, session_id: str, land: Callable[[], Awaitable[_T]]) -> _T:
         lock = self._locks.setdefault(session_id, asyncio.Lock())
         async with lock:
-            commit = asyncio.ensure_future(asyncio.to_thread(self._commit, work))
+            commit = asyncio.ensure_future(land())
             try:
                 return await asyncio.shield(commit)
             except asyncio.CancelledError:
@@ -874,10 +1001,11 @@ class SQLiteTranscriptStore:
         *,
         created_at: str | None = None,
         origin: _TurnOrigin | None = None,
+        prepared: dict | None = None,
     ) -> ContextEntry:
         origin = origin or _turn_origin(conn, session_id, agent_name, turn_id)
         seq = _next_context_seq(conn, session_id)
-        hosted_media = _register_images(conn, origin.scope_id, session_id, message) if message is not None else {}
+        hosted_media = _register_images(conn, origin.scope_id, session_id, prepared) if prepared else {}
         row = agent_events_service.append(
             conn,
             scope_id=origin.scope_id,
@@ -897,6 +1025,7 @@ class SQLiteTranscriptStore:
         )
         if kind == "compaction":
             _record_digest(conn, session_id, row["id"], row["created_at"], payload)
+            discard_checkpoint_work(conn, session_id)
         return ContextEntry(
             session_id, seq, kind, row["id"], message=message, payload=payload, created_at=_epoch(row["created_at"])
         )
@@ -926,14 +1055,9 @@ async def _settle(task: asyncio.Future[Any]) -> None:
 # --- allocation and attribution ----------------------------------------------
 
 
-def _register_images(
-    conn: Connection, scope_id: Optional[str], session_id: str, message: AssistantMessage | ToolResultMessage
-) -> dict[str, str]:
-    """Register generated images atomically and retain their exact media capabilities.
-
-    A projection must use this registration, not a later registration of a file
-    reusing the same path. Tokens are compact display metadata, not model context.
-    """
+async def _prepare_images(message: AssistantMessage | ToolResultMessage, prepared: dict) -> None:
+    """Hold the Session order, never a SQLite writer, while probing generated images."""
+    from core.folder_health import read_folder
 
     # WebFetchRecord shares the hosted envelope, not search/image fields.
     # Narrow before entering media registration so page results can commit.
@@ -943,17 +1067,29 @@ def _register_images(
     elif message.hosted is not None and isinstance(message.hosted.record, HostedRecord):
         records = [message.hosted.record]
     else:
-        return {}
-    registered = {}
+        return
     for image in (image for record in records for image in record.images or ()):
-        registered[image.path] = media_service.register(
+        try:
+            info = await read_folder(Path(image.path).parent,
+                                     lambda path=image.path: media_service.prepare_reply_file(path, 'image'))
+        except (OSError, ValueError):
+            continue  # Preserve the reply, never mint a capability without evidence.
+        prepared[image.path] = info, image.mime
+
+
+def _register_images(conn: Connection, scope_id: Optional[str], session_id: str, prepared: dict) -> dict[str, str]:
+    """Register the exact media capabilities atomically with the owning row."""
+    registered = {}
+    for path, (info, mime) in prepared.items():
+        registered[path] = media_service.register(
             conn,
             scope_id=scope_id,
             session_id=session_id,
             kind="image",
             source=media_service.AGENT_CONTEXT_SOURCE,
-            local_path=str(Path(image.path).resolve()),
-            content_type=image.mime,
+            local_path=info[0],
+            content_type=mime,
+            prepared=info,
         )
     return registered
 
@@ -1356,74 +1492,6 @@ def _idle_reset_divider(conn: Connection, session_id: str, *, reset_event_id: st
     return divider if divider and divider["metadata"].get("event") == "conversation_reset" else None
 
 
-def _queue_reset_steers(conn: Connection, session_id: str, turn_id: str, *, after: int) -> bool:
-    """Carry human steers not yet handled by the Turn the reset cut.
-
-    A committed reply or a usable response with tool calls means the request
-    may already have acted on the input. Never automatically restart those effects.
-    The original Message remains above the divider. A hidden input lets the
-    ordinary queue own the replay without moving a canonical row or showing a second bubble.
-    """
-    turn = delivery_store.get_turn(conn, turn_id)
-    if (turn is None or turn["session_id"] != session_id or turn["state"] != "terminal"
-            or delivery_store.turn_has_unresolved_steer(conn, turn_id)):
-        return False
-    # An interrupted stream can record tool blocks without admitting them. If
-    # execution did start (e.g. a valid sibling in malformed-call recovery),
-    # retain the conservative no-replay boundary using its recorded start.
-    from core.tool_activity import PROJECTION_KEY
-
-    handled_seq = conn.execute(
-        text(
-            "SELECT max(context_seq) FROM messages INDEXED BY ix_messages_turn_id "
-            f"WHERE session_id = :session_id AND ({MESSAGE_TURN_ID_SQL}) = :turn_id "
-            "AND context_seq > :after AND type IN :response_types AND (("
-            "json_extract(content_json, '$.model.message.stop_reason') NOT IN ('error', 'aborted') "
-            "AND (type = 'result' OR EXISTS ("
-            "SELECT 1 FROM json_each(json_extract(content_json, '$.model.message.content')) AS block "
-            "WHERE json_extract(block.value, '$.type') IN ('tool_call', 'hosted_tool')))) OR EXISTS ("
-            f"SELECT 1 FROM json_each(json_extract(metadata_json, '$.{PROJECTION_KEY}.calls')) AS call "
-            "WHERE json_extract(call.value, '$.started_at') IS NOT NULL))"
-        ).bindparams(bindparam("response_types", expanding=True)),
-        {"session_id": session_id, "turn_id": turn_id, "after": after, "response_types": RESPONSE_TYPES},
-    ).scalar() or after
-    rows = conn.execute(
-        select(message_deliveries.c.submitted_at, message_deliveries.c.delivery_history_json, message_deliveries.c.room_id, messages)
-        .join(messages, messages.c.id == message_deliveries.c.message_id)
-        .where(
-            message_deliveries.c.turn_id == turn_id, message_deliveries.c.turn_role == "steer",
-            message_deliveries.c.state == "accepted", messages.c.id == message_deliveries.c.id,
-            messages.c.author == "user", messages.c.source == "user", messages.c.type == "user",
-            or_(messages.c.context_seq.is_(None), messages.c.context_seq > handled_seq),
-        )
-        .order_by(message_deliveries.c.turn_position)
-    ).mappings().all()
-    if any(row["context_seq"] is None for row in rows):
-        return False  # Late acceptance after T3; do not create a second context input.
-    for row in rows:
-        original_id = row[messages.c.id]
-        admission = delivery_store.delivery_admission_context(dict(row))
-        content = _json_object(row["content_json"], original_id)
-        content.pop("model", None)
-        metadata = _json_object(row["metadata_json"], original_id)
-        for key in ("turn_id", "merged_delivery_ids", "merged_native_message_ids"):
-            metadata.pop(key, None)
-        metadata["reset_replay_of"] = original_id
-        snapshot = delivery_store.message_snapshot(
-            scope_id=row["scope_id"], session_id=session_id, platform=row["platform"],
-            author="user", source="user", message_type="agent_initiated", text=row["content_text"],
-            message_kind=delivery_store.message_kind_from_metadata(metadata),
-            content=content, metadata=metadata, author_id=row["author_id"], author_name=row["author_name"],
-            room_id=row["room_id"],
-        )
-        delivery_store.insert_delivery(
-            conn, delivery_id=f"{original_id}~reset", session_id=session_id, priority="p3", state="queued",
-            snapshot=snapshot, dispatch_text=str(row["content_text"] or ""), now=row["submitted_at"],
-            history_event={"kind": "admission", "context": admission} if admission else None,
-        )
-    return True
-
-
 def has_call_instance_result(
     conn: Connection, owner_session_id: str, response_seq: int, tool_call_id: str
 ) -> bool:
@@ -1507,10 +1575,26 @@ class CommittedResponse:
     has_tool_calls: bool
     stop_reason: str
     agent_name: Optional[str] = None
+    refusal_pending: bool = False
+    refusal_quiet: bool = False
+    refusal_notice: RefusalNotice | None = None
 
 
-def last_response(conn: Connection, session_id: str) -> Optional[CommittedResponse]:
+def _refusal_notice(metadata: Mapping[str, Any]) -> RefusalNotice | None:
+    value = metadata.get("refusal_notice")
+    if not isinstance(value, dict):
+        return None
+    provider, who = value.get("provider"), value.get("who")
+    mid, plural = value.get("message_id"), value.get("plural")
+    if (isinstance(provider, str) and isinstance(mid, str) and mid and type(plural) is bool
+            and (who is None or isinstance(who, str))):
+        return RefusalNotice(provider, who, mid, plural)
+    return None
+
+
+def last_response(conn: Connection, session_id: str, *, before: Optional[int] = None) -> Optional[CommittedResponse]:
     """The last model response the Session's own rows committed, by one bounded index read."""
+    place = messages.c.context_seq
     row = conn.execute(
         select(
             messages.c.id,
@@ -1523,7 +1607,7 @@ def last_response(conn: Connection, session_id: str) -> Optional[CommittedRespon
         )
         .where(
             messages.c.session_id == session_id,
-            messages.c.context_seq.is_not(None),
+            place.is_not(None) if before is None else place < before,
             messages.c.type.in_(RESPONSE_TYPES),
         )
         .order_by(messages.c.context_seq.desc())
@@ -1540,7 +1624,11 @@ def last_response(conn: Connection, session_id: str) -> Optional[CommittedRespon
         metadata = json.loads(row["metadata_json"] or "{}")
     except (TypeError, ValueError):
         metadata = {}
-    turn_id = metadata.get("turn_id") if isinstance(metadata, dict) else None
+    if not isinstance(metadata, dict):
+        metadata = {}
+    turn_id = metadata.get("turn_id")
+    decision = metadata.get("refusal_recovery")
+    notice = _refusal_notice(metadata)
     return CommittedResponse(
         row_id=str(row["id"]),
         context_seq=int(row["context_seq"]),
@@ -1551,6 +1639,11 @@ def last_response(conn: Connection, session_id: str) -> Optional[CommittedRespon
             isinstance(block, dict) and block.get("type") == "tool_call" for block in blocks or ()
         ),
         stop_reason=stop_reason,
+        refusal_pending=(stop_reason == "refusal" and isinstance(decision, dict)
+                         and decision.get("turn_id") == turn_id and bool(turn_id)),
+        refusal_quiet=(stop_reason == "refusal" and notice is not None and bool(notice.who)
+                       and metadata.get("refusal_quiet") is True),
+        refusal_notice=notice,
         agent_name=str(row["author_name"]) if row["author_name"] else None,
     )
 
@@ -1566,15 +1659,25 @@ def committed_final(conn: Connection, session_id: str, turn_id: str) -> Optional
     steer is what follows it. Every read is bounded by the Session's context tail or by
     the Turn's own Deliveries.
     """
+    from core.closing_slip import came_back
+
+    def ends(response: Optional[CommittedResponse]) -> bool:
+        return bool(
+            response is not None
+            and response.turn_id == turn_id
+            and not response.refusal_pending
+            and not response.has_tool_calls
+            and response.stop_reason not in _UNFINISHED_STOP_REASONS
+            # Released versions committed a reply pending input superseded as ``output``.
+            and response.message_type != "output"
+        )
+
     response = last_response(conn, session_id)
-    if (
-        response is None
-        or response.turn_id != turn_id
-        or response.has_tool_calls
-        or response.stop_reason in _UNFINISHED_STOP_REASONS
-        # Released versions committed a reply pending input superseded as ``output``.
-        or response.message_type == "output"
-    ):
+    # The line for words that nobody was told is no work. Where nothing came of it, the answer they stood in is the final.
+    line = came_back(conn, session_id, turn_id)
+    if line is not None and not (ends(response) and response.stop_reason in ("stop", "tool_use")):
+        response = last_response(conn, session_id, before=line)
+    if not ends(response):
         return None
     later_input = conn.execute(
         select(messages.c.id)
@@ -1585,7 +1688,7 @@ def committed_final(conn: Connection, session_id: str, turn_id: str) -> Optional
         )
         .limit(1)
     ).first()
-    if later_input is not None:
+    if later_input is not None and line is None:
         return None
     unconsumed = conn.execute(
         text(
@@ -1716,12 +1819,25 @@ def _turn_context_entries(conn: Connection, session_id: str, turn_id: str) -> li
 def _with_response_metadata(message: AssistantMessage, metadata: Mapping[str, Any]) -> AssistantMessage:
     """Optional response facts never make an otherwise valid historical row unreadable."""
     changes: dict[str, Any] = {}
+    if metadata.get("overflow_partial") is True:
+        changes["error_kind"] = "overflow"
     if metadata.get("hosted_call_unretained") is True:
         changes["hosted_call_unretained"] = True
     for key in ("hosted_render_epoch", "hosted_render_rule"):
         value = metadata.get(key)
         if type(value) is int:
             changes[key] = value
+    skipped = metadata.get("refusal_omitted")
+    if isinstance(skipped, list) and all(isinstance(row, str) and row for row in skipped):
+        changes["refusal_omitted"] = tuple(skipped)
+        recovery = metadata.get("refusal_recovery")
+        if skipped and message.stop_reason == "refusal" and isinstance(recovery, dict):
+            turn, personal = recovery.get("turn_id"), recovery.get("personal")
+            notice, platform = recovery.get("notice_id"), recovery.get("platform")
+            if (isinstance(turn, str) and turn and turn == metadata.get("turn_id", turn)
+                    and isinstance(personal, (list, tuple)) and all(isinstance(i, str) and i for i in personal)
+                    and (notice is None or notice in skipped) and (platform is None or isinstance(platform, str))):
+                changes["refusal_recovery"] = RefusalRecovery(turn, tuple(personal), notice, platform)
     omitted = metadata.get("hosted_render_omitted")
     if isinstance(omitted, list) and all(isinstance(row, str) and row for row in omitted):
         changes["hosted_render_omitted"] = tuple(omitted)
@@ -1741,6 +1857,21 @@ def _with_carry_facts(kind: str, payload: dict, metadata: Mapping[str, Any]) -> 
     return payload
 
 
+def _input_facts(kind: str, metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """Only admitted routing facts, never a header parsed from the input text."""
+    if kind == "user":
+        return {}
+    facts: dict[str, Any] = {"input_type": kind}
+    source = metadata.get("scheduled_provenance")
+    platform = source.get("platform_specific") if isinstance(source, Mapping) else None
+    origin = platform.get("im_origin") if isinstance(platform, Mapping) else None
+    if isinstance(origin, Mapping):
+        facts["im_origin"] = {key: origin[key] for key in (
+            "platform", "sender_name", "sender_id", "role", "room", "channel_name", "number",
+        ) if key in origin}
+    return facts
+
+
 def _message_entry(session_id: str, row: Mapping[str, Any]) -> ContextEntry:
     row_id = row["id"]
     if row["type"] in INPUT_TYPES:
@@ -1750,13 +1881,20 @@ def _message_entry(session_id: str, row: Mapping[str, Any]) -> ContextEntry:
         kind, expected = "response", AssistantMessage
     else:
         raise TranscriptError(f"context row {row_id} has message type {row['type']!r}")
-    payload = _versioned(_json_object(row["content_json"], row_id).get("model"), row_id)
-    message = _message(payload.get("message"), expected, row_id)
+    try:
+        payload = _versioned(_json_object(row["content_json"], row_id).get("model"), row_id)
+        message = _message(payload.get("message"), expected, row_id)
+    except TranscriptError as exc:
+        if 'session_id' in row and row['session_id'] == session_id:
+            exc.model_row = ModelRowIdentity.identify(row)
+        raise
     try:
         metadata = _json_object(row.get("metadata_json"), row_id)
     except TranscriptError:
         metadata = {}
     payload = _with_carry_facts(kind, payload, metadata)
+    if kind == "input":
+        payload = {**payload, **_input_facts(row["type"], metadata)}
     if isinstance(message, AssistantMessage):
         message = replace(_with_response_metadata(message, metadata), transcript_row_id=row_id)
     return ContextEntry(
@@ -1769,14 +1907,19 @@ def _event_entry(session_id: str, row: Mapping[str, Any]) -> ContextEntry:
     kind = _KIND_BY_EVENT_TYPE.get(row["event_type"])
     if kind is None or row["visibility"] != CONTEXT_VISIBILITY:
         raise TranscriptError(f"context row {row_id} is a {row['visibility']} {row['event_type']!r} event")
-    payload = _versioned(_json_object(row["content_json"], row_id), row_id)
+    try:
+        payload = _versioned(_json_object(row["content_json"], row_id), row_id)
+        message = _message(payload.get("message"), ToolResultMessage, row_id) if kind == "tool_result" else None
+    except TranscriptError as exc:
+        if kind == 'tool_result' and row.get('session_id') == session_id:
+            exc.model_row = ModelRowIdentity.identify(row)
+        raise
     if kind == "compaction":
         try:
             metadata = _json_object(row.get("metadata_json"), row_id)
         except TranscriptError:
             metadata = {}
         payload = _with_carry_facts(kind, payload, metadata)
-    message = _message(payload.get("message"), ToolResultMessage, row_id) if kind == "tool_result" else None
     return ContextEntry(
         session_id, row["context_seq"], kind, row_id, message=message, payload=payload, created_at=_epoch(row["created_at"])
     )

@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import json
 import sqlite3
 import threading
 from contextlib import closing
@@ -18,8 +19,113 @@ from core.vibe_agents import VibeAgentStore
 from storage import agent_session_rows
 from storage.db import get_cached_sqlite_engine
 from tests.test_bot_instance_access import call, installed_state, signed_client  # noqa: F401 -- signed Bot fixture
+from tests.test_core_services_sessions import isolated_state  # noqa: F401 -- initialized SQLite state
 from tests.test_ui_project_access import REMOTE_ORIGIN, _save_config, _setup_state
 from vibe import internal_client, ui_compat, ui_server
+from vibe.authorization import AuthorizationContext, instance_owner_context
+
+
+async def _workbench_frames(monkeypatch, context, events):
+    """Feed a finite queue through the real SSE generator and its disclosure worker."""
+    from vibe.sse_broker import SSE_BROKER_CLOSED_EVENT, broker
+
+    queue = asyncio.Queue()
+    for event in events:
+        queue.put_nowait(event)
+    queue.put_nowait((SSE_BROKER_CLOSED_EVENT, ""))
+    monkeypatch.setattr(broker, "subscribe", lambda **_kw: (-1, queue))
+    offloaded = []
+    run = asyncio.to_thread
+
+    async def record(fn, *args, **kwargs):
+        if fn is ui_server._workbench_payload_for_delivery:
+            assert args[0] is context
+            offloaded.append(args[1])
+        return await run(fn, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", record)
+    with ui_server.app.test_request_context("/api/events"):
+        ui_server.g.authorization_context = context
+        response = await ui_server.workbench_events()
+        frames = [frame async for frame in response.body_iterator]
+    return frames[3:], offloaded  # skip handshake and bridge status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("context", [None, instance_owner_context()])
+async def test_local_workbench_passthrough_keeps_exact_bytes_without_worker(monkeypatch, isolated_state, context):
+    kinds = ["session.turn_state", "model_hub.progress", "agent.status"]
+    if context is None:
+        kinds.insert(0, "session.activity")
+    else:
+        kinds.append("runs.updated")
+    events = [(kind, json.dumps({"type": kind, "data": {"session_id": "ses123", "text": "✓"}})) for kind in kinds]
+    frames, offloaded = await _workbench_frames(monkeypatch, context, events)
+    assert not offloaded
+    assert frames == [f"event: {kind}\ndata: {payload}\n\n" for kind, payload in events]
+
+
+@pytest.mark.asyncio
+async def test_local_workbench_keeps_topic_placement_on_activity(monkeypatch, isolated_state):
+    from storage import topic_list_setting, workbench_sessions_service
+
+    with get_cached_sqlite_engine().begin() as conn:
+        topic_list_setting.update_settings(conn, {"enabled": True})
+        sid = workbench_sessions_service.create_session(conn, scope_id=None, agent_backend="codex")["id"]
+    kind = "session.activity"
+    payload = json.dumps({"type": kind, "data": {"session_id": sid, "event": "user_message"}})
+    frames, offloaded = await _workbench_frames(monkeypatch, instance_owner_context(), [(kind, payload)])
+    assert offloaded == [kind]
+    frame, = frames
+    data = json.loads(frame.split("data: ", 1)[1])["data"]
+    assert data["project_id"] is None and data["sorted_at"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("context", [None, instance_owner_context()])
+async def test_local_workbench_projects_messages_inbox_and_private_events_on_worker(monkeypatch, installed_state, context):
+    events = [
+        ("message.new", {"text": "new"}),
+        ("message.updated", {"text": "edited"}),
+        ("inbox.session.updated", {"session_id": "ses123", "preview_text": "preview"}),
+        ("inbox.unread.changed", {"badge_total": -1}),
+        ("session.activity", {"session_id": "ses_removed"}),
+        ("session.activity", {"session_id": "ses123", "event": "moved"}),  # suppressed with Topics off
+        ("session.turn_state", {"session_id": "top23456789ab"}),  # partner topics must offload & suppress non-activity
+        ("notifications.preferences.updated", {"user_key": "remote:other"}),
+        ("voice.consent.updated", {"user_key": "remote:other"}),
+        ("folders.changed", {}),
+    ]
+    if context is None:
+        events.append(("runs.updated", {"session_id": "private"}))
+    frames, offloaded = await _workbench_frames(monkeypatch, context, [
+        (kind, json.dumps({"type": kind, "data": data})) for kind, data in events
+    ])
+    assert offloaded == [kind for kind, _ in events]
+    assert len(frames) == (6 if context is not None else 5)
+    assert json.loads(frames[3].split("data: ", 1)[1])["data"]["badge_total"] >= 0
+    if context is None:
+        assert frames[-1] == 'event: runs.updated\ndata: {"type":"runs.updated","data":{}}\n\n'
+    else:
+        assert frames[-1] == 'event: folders.changed\ndata: {"type": "folders.changed", "data": {}}\n\n'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role,remote", [("viewer", True), ("owner", True), ("member", False)])
+async def test_workbench_other_contexts_always_offload_and_keep_disclosure(monkeypatch, role, remote):
+    context = AuthorizationContext(instance_role=role, is_remote=remote)
+    events = [
+        ("notifications.preferences.updated", '{"data":{"user_key":"remote:other"}}'),
+        ("bots.changed", '{"type":"bots.changed","data":{"private":1}}'),
+        ("workbench.events.bridge.status", '{"data":{"connected":true}}'),
+    ]
+    frames, offloaded = await _workbench_frames(monkeypatch, context, events)
+    assert offloaded == [kind for kind, _ in events]
+    bots = events[1][1] if role in {"owner", "member"} else '{"type":"bots.changed","data":{}}'
+    assert frames == [
+        f"event: bots.changed\ndata: {bots}\n\n",
+        f"event: workbench.events.bridge.status\ndata: {events[2][1]}\n\n",
+    ]
 
 
 @pytest.mark.asyncio
@@ -201,7 +307,7 @@ def test_shared_bot_bootstrap_uses_worker_classification(installed_state, monkey
         "foreground": "running", "connection": "connected", "pending_activity_output_count": 2,
         "background_activities": [{"item_kind": "backend_activity"}],
     }}))
-    response = call(signed_client(installed_state, "member"), "GET", "/api/sessions/ses_visible/bootstrap")
+    response = call(signed_client(installed_state, "viewer"), "GET", "/api/sessions/ses_visible/bootstrap")
     assert response.status_code == 200
     assert response.get_json()["turn_state"] == {
         "foreground": "running", "connection": "connected", "in_flight": True, "native_turn_started": False,
@@ -211,7 +317,6 @@ def test_shared_bot_bootstrap_uses_worker_classification(installed_state, monkey
 
 
 def test_bootstrap_config_detaches_before_role_filter_and_tracks_hostname(monkeypatch, tmp_path):
-    from vibe.authorization import AuthorizationContext
     from vibe import api
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
@@ -316,7 +421,7 @@ def test_bootstrap_reuses_only_unchanged_agent_repair(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_session_denial_allows_loop_tick_during_sqlite_read(monkeypatch):
+async def test_a_topic_without_its_partner_is_read_off_the_loop(monkeypatch):
     loop = asyncio.get_running_loop()
     tick = threading.Event()
     observed = []
@@ -324,13 +429,10 @@ async def test_session_denial_allows_loop_tick_during_sqlite_read(monkeypatch):
     def blocked(*_):
         loop.call_soon_threadsafe(tick.set)
         observed.append(tick.wait(timeout=2))
-        return True
 
-    monkeypatch.setattr(agent_session_rows, "is_bot_session", blocked)
+    monkeypatch.setattr("storage.rooms.person_of", blocked)
     monkeypatch.setattr(internal_client, "send_now", AsyncMock())
     with ui_server.app.test_request_context("/api/sessions/example", method="POST"):
-        ui_server.g.authorization_context = SimpleNamespace(is_instance_owner=False)
-        response, status = await ui_server.sessions_queue_send_now("ses_main", "missing")
+        response, status = await ui_server.sessions_queue_send_now("topk7m2x9qf4c", "missing")
     assert observed == [True]
-    assert status == 404 and response.body == ui_server.jsonify({"ok": False, "code": "not_found"}).body
-    internal_client.send_now.assert_not_awaited()
+    assert status == 409 and response.body == ui_server.jsonify({"ok": False, "code": "bot_unavailable"}).body

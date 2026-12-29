@@ -277,8 +277,8 @@ test.describe('workbench home geometry', () => {
         '/api/sessions/main',
         // The home's Getting started and tip, answered by the shared harness.
         '/api/home/preferences', '/api/remote-access/status', '/api/web-push/status',
-        // The shell's pending Vault and device schedule requests, answered empty by the shared harness.
-        '/api/vault/requests', '/api/devices/requests/pending',
+        // The shell's pending Vault, device schedule, to-do and saved reads, answered empty by the shared harness.
+        '/api/vault/requests', '/api/devices/requests/pending', '/api/todos', '/api/keeps',
       ]);
       await page.route('**/api/**', (route) => {
         const request = route.request();
@@ -289,6 +289,7 @@ test.describe('workbench home geometry', () => {
         }
         reads.push(url.pathname);
         if (url.pathname === '/api/asr/status') return route.fulfill({ json: { available: false } });
+        if (url.pathname === '/api/archived-chats') return route.fulfill({ json: { total: 0, rows: [], next: null } });
         if (url.pathname === '/api/dock') return route.fulfill({ json: {
           dock: { order: ['files', 'terminal', 'editor', 'library'], pins: [] },
         } });

@@ -153,7 +153,7 @@ def test_message_tables_are_private_even_before_held_writes(engine):
             run_read_only_query(f"SELECT * FROM {table}", db_path=Path(engine.url.database), page_request=None)
 
 
-def test_numbering_is_one_extra_statement_with_bounded_seeks(engine):
+def test_numbering_is_one_extra_statement_with_bounded_seeks_and_an_answer_one_more(engine):
     _send(engine, "original")
     statements = []
 
@@ -163,8 +163,10 @@ def test_numbering_is_one_extra_statement_with_bounded_seeks(engine):
             statements.append((sql, params))
 
     _send(engine, "answer", "sesbob", "ses_alice", answers=1)
-    [(sql, params)] = statements
+    [(sql, params), words] = statements  # The second reads the first words of the letter it answers.
     with engine.connect() as conn:
+        plan = "\n".join(r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + words[0], words[1]))
+        assert "SEARCH m USING INTEGER PRIMARY KEY" in plan and "SEARCH agent_runs" in plan and "SCAN a" not in plan, plan
         plan = "\n".join(r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params))
         assert "SEARCH agent_messages USING INTEGER PRIMARY KEY" in plan and "SEARCH agent_runs" in plan, plan
         assert "SCAN agent_" not in plan and "TEMP B-TREE" not in plan

@@ -39,7 +39,7 @@ vi.mock('@/lib/apiFetch', async (importOriginal) => {
 });
 
 import { PartnerMailbox } from './PartnerMailbox';
-import { PAIR_AVIBE_HREF, RENAME_AVIBE_HREF, type PartnerMailboxBot } from './partnerMailboxApi';
+import { PAIR_AVIBE_HREF, RENAME_AVIBE_HREF, validateMailboxName, type PartnerMailboxBot } from './partnerMailboxApi';
 import { usePartnerMailbox } from './usePartnerMailbox';
 
 function createI18n(lng: 'zh' | 'en' = 'zh') {
@@ -328,7 +328,7 @@ describe('PartnerMailbox (Cut 1)', () => {
     // Focus lands on the section heading instead of falling onto document.body.
     expect(document.activeElement).not.toBe(document.body);
     expect(document.activeElement?.textContent).toContain('邮箱');
-    expect(screen.getByText('写信用这个')).toBeTruthy();
+    expect(screen.queryByText('默认发件地址')).toBeNull(); // With one name there is nothing else it could write from.
     expect(screen.getByText('只有好友能给它写信。')).toBeTruthy();
   });
 
@@ -347,6 +347,19 @@ describe('PartnerMailbox (Cut 1)', () => {
     expect(screen.queryByText('只有好友能给它写信。')).toBeNull();
   });
 
+  it.each([
+    [true, '它也能往普通邮箱寄信。收信人不在通讯录里的，先给你看过再寄。普通邮件交接时，亚马逊和 avibe.bot 读得到内容。'],
+    [false, '往普通邮箱寄信还没开通。普通邮件交接时，亚马逊和 avibe.bot 读得到内容。'],
+    [undefined, '普通邮件交接时，亚马逊和 avibe.bot 读得到内容。'], // Before the first mailbox nobody has asked avibe.bot.
+  ])('says of writing to ordinary addresses what avibe.bot has said for this Avibe, and nothing before that: %s', async (sending, line) => {
+    const server = createFakePartnerMailboxServer({ avibe: 'studio', strangers: true, outside: 'open', sending, bots: [], suggestions: { main: 'helper' } });
+    apiFetchMock.mockImplementation((path, init) => server.handleRequest(path, init).then((r) => r!));
+    renderMailbox({ bot: 'main' });
+    fireEvent.click(await screen.findByRole('button', { name: '开通邮箱' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(line)).toBeTruthy();
+  });
+
   it('says what ordinary mail means where it comes in, and where the name was somebody else\'s', async () => {
     const show = (outside: 'open' | 'taken') => {
       const server = createFakePartnerMailboxServer({ avibe: 'studio', strangers: true, outside, bots: [], suggestions: { main: 'helper' } });
@@ -357,16 +370,37 @@ describe('PartnerMailbox (Cut 1)', () => {
     fireEvent.click(await screen.findByRole('button', { name: '开通邮箱' }));
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByText('谁都能写信给它，普通邮箱（Gmail 等）也行。陌生人的来信不叫醒它。')).toBeTruthy();
-    expect(within(dialog).getByText('往普通邮箱寄信还没开通。普通邮件交接时，亚马逊和 avibe.bot 读得到内容。')).toBeTruthy();
+    expect(within(dialog).getByText('普通邮件交接时，亚马逊和 avibe.bot 读得到内容。')).toBeTruthy();
     await waitFor(() => expect((within(dialog).getByLabelText('它的名字') as HTMLInputElement).value).toBe('helper'));
+    expect(within(dialog).getByText('helper@studio.avibe.email')).toBeTruthy();
     fireEvent.click(within(dialog).getByRole('button', { name: '开通' }));
-    expect(await screen.findByText('谁都能写信给它。陌生人的信不叫醒它。')).toBeTruthy();
+    expect(await screen.findByText('谁都能写信给它。陌生人的信不叫醒它。一封普通邮件连附件最多 25 MB 左右。')).toBeTruthy();
+    // Gmail knows no other address, so it is whole wherever it stands and whenever it is copied.
+    const row = screen.getByText('helper@studio.avibe.email');
+    expect(row.innerHTML).toBe('helper<wbr>@studio<wbr>.avibe<wbr>.email');
+    // Between Avibes the short one is enough. It stands under it, and is copied by a button of its own.
+    const short = document.querySelector('[data-short-address="helper@studio"]')!;
+    expect(short.textContent).toContain('在 Avibe 里，用这个短的就行');
+    fireEvent.click(screen.getByRole('button', { name: '复制 helper@studio' }));
+    await waitFor(() => expect(clipboardWriteStub).toHaveBeenLastCalledWith('helper@studio'));
+    clipboardWriteStub.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: '复制 helper@studio.avibe.email' }));
+    await waitFor(() => expect(clipboardWriteStub).toHaveBeenLastCalledWith('helper@studio.avibe.email'));
+    fireEvent.click(screen.getByRole('button', { name: '分享地址' }));
+    await waitFor(() => expect(clipboardWriteStub).toHaveBeenCalledTimes(2));
+    expect(clipboardWriteStub).toHaveBeenLastCalledWith('helper@studio.avibe.email');
+    fireEvent.click(row);
+    expect((await screen.findByRole('dialog', { name: 'helper@studio.avibe.email' })).textContent).toContain('helper@studio.avibe.email');
+    expect(within(screen.getByRole('dialog')).getByRole('button', { name: '复制 helper@studio' })).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     fireEvent.click(screen.getByRole('button', { name: '关掉邮箱' }));
     expect(await screen.findByText(/普通邮件的寄信人不会收到提醒/)).toBeTruthy();
     view.unmount();
     show('taken');
     fireEvent.click(await screen.findByRole('button', { name: '开通邮箱' }));
     expect(await screen.findByText('studio 这个名字以前是别人的，普通邮件还归那个人，这里收不到。')).toBeTruthy();
+    expect(await screen.findByText('helper@studio')).toBeTruthy(); // The whole one would lead to somebody else.
     expect(screen.getByText('别的 Avibe 上的伙伴都能给它写信。不是好友的，来信不叫醒它。')).toBeTruthy();
   });
 
@@ -491,13 +525,13 @@ describe('PartnerMailbox (Cut 1)', () => {
     expect(within(notOfferedDlg).getByText('这台暂时不提供邮箱。')).toBeTruthy();
     expect(within(notOfferedDlg).queryByRole('link', { name: '去配对' })).toBeNull();
 
-    // Server refusal `allow` keeps the dialog open with macOS keychain guidance.
+    // Not registered in time: the sheet stays, says so and what to do, offers it once more, and nowhere is there an address to take along.
     cleanup();
     const pairedServer = createFakePartnerMailboxServer({
       avibe: 'studio',
       bots: [],
       suggestions: { main: 'helper' },
-      openRefusal: { error: 'allow' },
+      openRefusal: { error: 'not_registered', why: 'allow' },
     });
     apiFetchMock.mockImplementation(async (path, init) => (await pairedServer.handleRequest(path, init))!);
     renderMailbox({ bot: 'main' });
@@ -509,9 +543,13 @@ describe('PartnerMailbox (Cut 1)', () => {
     fireEvent.click(within(openDlg).getByRole('button', { name: '开通' }));
     await waitFor(() =>
       expect(within(openDlg).getByRole('alert').textContent).toBe(
-        'macOS 上第一次可能要在这台电脑上点一次允许，因为钥匙放在系统的钥匙串里。允许以后再试一次。',
+        '没有开通。在运行 Avibe 的 Mac 上点一次允许，钥匙才能存进去。',
       ),
     );
+    expect(document.querySelectorAll('[aria-label^="复制"]')).toHaveLength(0);
+    pairedServer.setActionRefusal('open', { error: 'not_registered', why: 'later' });
+    fireEvent.click(within(openDlg).getByRole('button', { name: '再试一次' }));
+    await waitFor(() => expect(within(openDlg).getByRole('alert').textContent).toBe('没有开通。现在连不上 avibe.bot，过一会儿再试一次。'));
   });
 
   it('treats GET available:false reason:later as a failed read (retains open mailbox on refresh, shows retry on initial load)', async () => {
@@ -549,17 +587,102 @@ describe('PartnerMailbox (Cut 1)', () => {
     expect(screen.queryByText('它还没有邮箱。别的 Avibe 上的伙伴找不到它，它也不能给外面写信。')).toBeNull();
   });
 
+  it.each([
+    ['allow', '没有开通。在运行 Avibe 的 Mac 上点一次允许，钥匙才能存进去。', '在运行 Avibe 的 Mac 上点一次允许，钥匙才能存进去。'],
+    ['pair_again', '没有开通。这台 Avibe 要重新和 avibe.bot 配对一次。', '这台 Avibe 要重新和 avibe.bot 配对一次。'],
+    ['no_key', '没有开通。这台电脑现在拿不到邮箱的钥匙，过一会儿再试一次。', '这台电脑现在拿不到邮箱的钥匙，过一会儿再试一次。'],
+    ['later', '没有开通。现在连不上 avibe.bot，过一会儿再试一次。', '现在连不上 avibe.bot，信暂时收不到，也寄不出。'],
+  ] as const)('shows an address only when it works, and says what is in the way (%s): before it is registered and after', async (waits, before, after) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const made = (more: object) => createFakePartnerMailboxServer({ avibe: 'studio', bots: MAILBOX_SCENE_FIXTURES.registering.bots, ...more });
+    const next = async () => act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    let server = made({ registering: true });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    renderMailbox({ bot: 'main' });
+    expect(await screen.findByText('正在开通。登记好了，地址就在这里。')).toBeTruthy();
+    const nothingToTake = () => {
+      expect(screen.queryByText('helper@studio')).toBeNull();
+      for (const name of [/^复制/, '分享地址', '开通邮箱', '重新开通']) expect(screen.queryByRole('button', { name })).toBeNull();
+    };
+    nothingToTake();
+    server = made({ registering: true, waits });
+    await next();
+    expect(await screen.findByText(before)).toBeTruthy();
+    expect(screen.queryByText(/正在开通/)).toBeNull();
+    nothingToTake();
+    server = made({}); // Whoever left it like that, one press is enough.
+    server.setActionRefusal('open', { error: 'later' });
+    fireEvent.click(screen.getByRole('button', { name: '再试一次' }));
+    await waitFor(() => expect(apiFetchMock.mock.calls.some(([path, init]) => path === '/api/mail/mailboxes/open' && JSON.parse(String(init?.body)).bot === 'main')).toBe(true));
+    await next();
+    expect(await screen.findByText('helper@studio')).toBeTruthy();
+    expect(document.querySelector('[data-mailbox-waits]')).toBeNull();
+    const calls = apiFetchMock.mock.calls.length;
+    await next();
+    expect(apiFetchMock.mock.calls.length).toBe(calls); // Registered: nobody asks any more. What comes later is told.
+    server = made({ waits });
+    await act(async () => { activeEventHandlers[0].onMailboxesUpdated?.(); await vi.advanceTimersByTimeAsync(6_000); });
+    expect(await screen.findByText(after)).toBeTruthy();
+    expect(screen.getByText('helper@studio')).toBeTruthy(); // It was registered, so the address stays.
+  });
+
+  it('offers no second try where the mailbox is registered on another computer, for none would help', async () => {
+    const server = createFakePartnerMailboxServer({ avibe: 'studio', bots: MAILBOX_SCENE_FIXTURES.registering.bots, registering: true, waits: 'other_computer' });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    renderMailbox({ bot: 'main' });
+    expect(await screen.findByText('没有开通。这个邮箱登记在另一台电脑上，信到不了这里。')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '再试一次' })).toBeNull();
+  });
+
+  it('keeps why it did not open again, also when the page reads anew what was opened while he waited and taken back', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let server = createFakePartnerMailboxServer({ avibe: 'studio', bots: MAILBOX_SCENE_FIXTURES.closed.bots });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    renderMailbox({ bot: 'product' });
+    const again = await screen.findByRole('button', { name: '重新开通' });
+    server.setActionRefusal('open', { error: 'not_registered', why: 'later' });
+    fireEvent.click(again);
+    const why = '没有开通。现在连不上 avibe.bot，过一会儿再试一次。';
+    expect(await screen.findByText(why)).toBeTruthy();
+    const closed = MAILBOX_SCENE_FIXTURES.closed.bots[0];
+    server = createFakePartnerMailboxServer({ avibe: 'studio', bots: [{ ...closed, names: closed.names.map((name) => ({ ...name, note: 'read anew' })) }] });
+    await act(async () => { window.dispatchEvent(new Event('focus')); await vi.advanceTimersByTimeAsync(20_000); });
+    expect(screen.getByText(why)).toBeTruthy();
+  });
+
+  it('does not call its own name taken while it is being opened under it', () => {
+    const snapshot = { available: true, avibe: 'studio', registering: true, bots: MAILBOX_SCENE_FIXTURES.registering.bots };
+    expect(validateMailboxName('helper', snapshot, 'main')).toBeNull();
+    expect(validateMailboxName('helper', snapshot, 'product')).toEqual({ error: 'name_taken', bot: 'main' });
+    expect(validateMailboxName('helper', { ...snapshot, registering: false }, 'main')).toEqual({ error: 'name_taken', bot: 'main' });
+    const second = snapshot.bots.map((bot) => ({ ...bot, registering: true })); // The Avibe is known, this partner is being opened on it.
+    expect(validateMailboxName('helper', { ...snapshot, registering: false, bots: second }, 'main')).toBeNull();
+    expect(validateMailboxName('helper', { ...snapshot, registering: false, bots: second }, 'product')).toEqual({ error: 'name_taken', bot: 'main' });
+  });
+
+  it('shows the address before it is open as one that is not there yet', async () => {
+    const server = createFakePartnerMailboxServer({ avibe: 'studio', strangers: true, bots: [], suggestions: { main: 'helper' } });
+    apiFetchMock.mockImplementation((path, init) => server.handleRequest(path, init).then((r) => r!));
+    renderMailbox({ bot: 'main' });
+    fireEvent.click(await screen.findByRole('button', { name: '开通邮箱' }));
+    const dialog = await screen.findByRole('dialog');
+    const shown = (await within(dialog).findByText('helper@studio')).closest('.select-none')!;
+    expect(shown.className).toContain('text-muted');
+    expect(within(dialog).getByText('开通以后的地址')).toBeTruthy();
+    expect(within(dialog).queryByText('整个地址')).toBeNull();
+    fireEvent.click(within(dialog).getByRole('button', { name: '开通' }));
+    await waitFor(() => expect(screen.getByText('helper@studio').closest('.select-none')).toBeNull());
+  });
+
   it('copies address with 2s checkmark feedback (sr-only status without jump), selects text when clipboard fails, and shares on mobile', async () => {
     const server = createFakePartnerMailboxServer({
       avibe: 'studio',
-      registering: true,
       bots: MAILBOX_SCENE_FIXTURES.registering.bots,
     });
     apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
 
     renderMailbox({ bot: 'main' });
     await screen.findByText('helper@studio');
-    expect(screen.getByText('正在登记')).toBeTruthy();
 
     // Live status region stays mounted from initial render.
     const liveRegion = screen.getByRole('status');
@@ -732,7 +855,7 @@ describe('PartnerMailbox (Cut 1)', () => {
     renderMailbox({ bot: 'main', partnerName: 'Helper', lng: 'en' });
     await screen.findByText('helper@studio');
     expect(screen.getByText('Mailbox')).toBeTruthy();
-    expect(screen.getByText('Writes from this')).toBeTruthy();
+    expect(screen.queryByText('Default sending address')).toBeNull();
     expect(screen.getByText('Only friends can write to it.')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Share address' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Close mailbox' })).toBeTruthy();
@@ -875,7 +998,7 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     expect(within(dialog).getByText('本地正在写的备注')).toBeTruthy();
 
     // Toggle writes_from ON for `hiring`: switches primary to `hiring`.
-    const writesSwitch = within(dialog).getByRole('switch', { name: '写信用这个' });
+    const writesSwitch = within(dialog).getByRole('switch', { name: '默认发件地址' });
     fireEvent.click(writesSwitch);
     await act(async () => {
       await Promise.resolve();
@@ -885,12 +1008,12 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
 
     // Toggling writes_from OFF when >1 active names shows the switch-another-first hint.
     fireEvent.click(writesSwitch);
-    expect(within(dialog).getByText('总有一个开着：要先打开别的，才能关掉这个。')).toBeTruthy();
+    expect(within(dialog).getByText('总要有一个默认发件地址：先把别的设成默认，这个就自动不是了。')).toBeTruthy();
 
     // Trying to delete while writes_from is ON asks to switch first.
     fireEvent.click(within(dialog).getByRole('button', { name: '删掉这个名字' }));
     expect(
-      within(dialog).getByText('这是现在写信用的名字。请先在别的名字上打开「写信用这个」，再删掉它。'),
+      within(dialog).getByText('这是现在的默认发件地址。先把别的设成默认，再删掉它。'),
     ).toBeTruthy();
   });
 
@@ -915,7 +1038,7 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
 
     // Hold the writes_from POST, then edit and save the note while writes_from is still in flight.
     const heldSwitch = server.pauseNext('change');
-    fireEvent.click(within(dialog).getByRole('switch', { name: '写信用这个' }));
+    fireEvent.click(within(dialog).getByRole('switch', { name: '默认发件地址' }));
     await heldSwitch.entered;
 
     fireEvent.click(within(dialog).getByRole('button', { name: /备注/ }));
@@ -1172,7 +1295,7 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     server.setActionRefusal('change', { error: 'changed' });
     fireEvent.click(screen.getByRole('button', { name: /^hiring@studio/ }));
     const detailDlg = await screen.findByRole('dialog');
-    fireEvent.click(within(detailDlg).getByRole('switch', { name: '写信用这个' }));
+    fireEvent.click(within(detailDlg).getByRole('switch', { name: '默认发件地址' }));
     await waitFor(() => expect(within(detailDlg).getByRole('alert').textContent).toBe('这条记录刚刚变了。'));
     await waitFor(() => expect(getCount).toBeGreaterThan(getsBeforeChange));
 
@@ -1215,8 +1338,8 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     expect(within(dialog).queryByRole('button', { name: '删掉这个名字' })).toBeNull();
 
     // Toggling off the only name's switch shows the single-name explanation.
-    fireEvent.click(within(dialog).getByRole('switch', { name: '写信用这个' }));
-    expect(within(dialog).getByText('它只有这一个名字，写信就用它。')).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole('switch', { name: '默认发件地址' }));
+    expect(within(dialog).getByText('它只有这一个地址，寄信就用它。')).toBeTruthy();
   });
 
   it('retains existing mailbox on an unreadable 200 GET body and suppresses follow-up reads if letters flips false during a pending mutation', async () => {
@@ -1463,7 +1586,7 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     const postPaused = hSwitch.waitPostPaused();
     hSwitch.armPauseNextPost();
     hSwitch.arm502NoApply();
-    fireEvent.click(within(detailDlg).getByRole('switch', { name: '写信用这个' }));
+    fireEvent.click(within(detailDlg).getByRole('switch', { name: '默认发件地址' }));
     await postPaused;
 
     // Background GET lands BEFORE the 502 (bump Date.now past the 5 s gatherer window so SSE triggers immediately)!
@@ -1485,25 +1608,25 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     await waitFor(() =>
       expect(within(detailDlg).getByRole('alert').textContent).toBe('没有收到回应，不知道有没有生效。'),
     );
-    expect(within(detailDlg).queryByRole('switch', { name: '写信用这个' })).toBeNull();
+    expect(within(detailDlg).queryByRole('switch', { name: '默认发件地址' })).toBeNull();
 
     // (a) Close sheet and reopen the SAME name while the read is held -> switch STILL hidden!
     fireEvent.click(within(detailDlg).getByRole('button', { name: '关闭' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     fireEvent.click(screen.getByRole('button', { name: /^hiring@studio/ }));
     detailDlg = await screen.findByRole('dialog');
-    expect(within(detailDlg).queryByRole('switch', { name: '写信用这个' })).toBeNull();
+    expect(within(detailDlg).queryByRole('switch', { name: '默认发件地址' })).toBeNull();
 
     // (a) Close and open the OTHER name (`product@studio`) while the read is held -> switch STILL hidden!
     fireEvent.click(within(detailDlg).getByRole('button', { name: '关闭' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     fireEvent.click(screen.getByRole('button', { name: /^product@studio/ }));
     detailDlg = await screen.findByRole('dialog');
-    expect(within(detailDlg).queryByRole('switch', { name: '写信用这个' })).toBeNull();
+    expect(within(detailDlg).queryByRole('switch', { name: '默认发件地址' })).toBeNull();
 
     // Release the held read -> switch reappears across the partner!
     await hSwitch.releaseAllGets();
-    expect(await within(detailDlg).findByRole('switch', { name: '写信用这个' })).toBeTruthy();
+    expect(await within(detailDlg).findByRole('switch', { name: '默认发件地址' })).toBeTruthy();
 
     // --- SHOULD 3: uncertain sentence clears when read answers; note editor & AddNameSheet auto-close when confirmed ---
     // Note editor: apply on server + 502 + hold GET -> shows uncertain -> release GET -> note editor closes & shows new note!

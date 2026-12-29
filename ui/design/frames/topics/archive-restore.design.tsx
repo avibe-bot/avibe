@@ -19,27 +19,27 @@ const noop = () => undefined;
 
 const archivedRows: ArchivedChatRow[] = [
   {
-    id: 'sesarch0001',
-    title: '移动端交互设计',
+    id: 'toparch0001',
+    title: '下周发布节奏与移动端交互验收清单',
     project_id: 'proj_avibe',
     project_name: 'Avibe',
     archived_at: at(45),
     restorable: true,
     code: null,
-    partner: null,
+    partner: 'pm',
   },
   {
     id: 'toparch0002',
-    title: '下周发布节奏',
-    project_id: 'proj_avibe',
-    project_name: 'Avibe',
+    title: '依赖升级与远程权限边界复核',
+    project_id: 'proj_infra',
+    project_name: 'Cloud Tunnel',
     archived_at: at(60 * 3),
     restorable: true,
     code: null,
-    partner: 'product',
+    partner: 'cso',
   },
   {
-    id: 'sesarch0002',
+    id: 'sesarch0001',
     title: '推送延迟排查',
     project_id: 'proj_infra',
     project_name: 'Cloud Tunnel',
@@ -50,6 +50,16 @@ const archivedRows: ArchivedChatRow[] = [
   },
   {
     id: 'toparch0003',
+    title: '桌面端夜间模式背景渐变卡顿复现记录',
+    project_id: null,
+    project_name: null,
+    archived_at: at(60 * 10),
+    restorable: true,
+    code: null,
+    partner: 'main',
+  },
+  {
+    id: 'toparch0004',
     title: '旧伙伴的周报',
     project_id: null,
     project_name: null,
@@ -57,6 +67,7 @@ const archivedRows: ArchivedChatRow[] = [
     restorable: true,
     code: null,
     partner: 'retired_bot',
+    partner_name: '调研伙伴',
   },
   {
     id: 'sesarch0003',
@@ -83,16 +94,16 @@ const archivedRows: ArchivedChatRow[] = [
 const archivedPageFixtures = workbenchFixtures(
   {
     '/api/archived-chats?limit=0': { total: 90, rows: [], next: null },
-    '/api/archived-chats?limit=30': { total: 90, rows: archivedRows, next: 'cur_page_2' },
+    '/api/archived-chats?limit=30': { total: 90, rows: archivedRows, next: null },
   },
-  { archiveRestoreUi: true },
+  { topicList: true },
 );
 
 const listWithArchivedFixtures = workbenchFixtures(
   {
     '/api/archived-chats?limit=0': { total: 90, rows: [], next: null },
   },
-  { archiveRestoreUi: true },
+  { topicList: true },
 );
 
 const designFrames = frames([
@@ -112,7 +123,6 @@ const designFrames = frames([
           show_page_online: true,
         },
       },
-      { archiveRestoreUi: true },
     ),
     render: () => (
       <div className="relative h-full w-full bg-background">
@@ -142,7 +152,6 @@ const designFrames = frames([
           show_page_online: false,
         },
       },
-      { archiveRestoreUi: true },
     ),
     render: () => (
       <div className="relative h-full w-full bg-background">
@@ -192,10 +201,20 @@ const designFrames = frames([
   },
   {
     name: 'archived-page-desktop',
-    title: 'Archived page (/archived) — desktop',
+    title: 'Archived page (/archived) — desktop (1440)',
     status: 'shipped',
-    width: 1120,
-    height: 720,
+    width: 1440,
+    height: 820,
+    route: '/archived',
+    fixtures: archivedPageFixtures,
+    render: () => <DesktopScreen page={<ArchivedChatsPage />} />,
+  },
+  {
+    name: 'archived-page-narrow',
+    title: 'Archived page (/archived) — narrow desktop / tablet (834)',
+    status: 'shipped',
+    width: 834,
+    height: 740,
     route: '/archived',
     fixtures: archivedPageFixtures,
     render: () => <DesktopScreen page={<ArchivedChatsPage />} />,
@@ -213,7 +232,6 @@ const designFrames = frames([
         userSays('把导航栏的圆角收窄一点。', 90),
         agentSays('已经调到 12px，并同步到移动端和侧边栏。', 88),
       ],
-      extra: { archiveRestoreUi: true },
     }),
     render: chatPhone,
   },

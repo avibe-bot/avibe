@@ -1,10 +1,11 @@
 /* @vitest-environment jsdom */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 
-import type { WorkbenchProject } from '@/context/ApiContext';
+import { ApiContext } from '@/context/apiContextInstance';
+import type { ApiContextType, WorkbenchProject } from '@/context/ApiContext';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
 import {
   WorkbenchProjectsActionsContext,
@@ -41,6 +42,7 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, opts?: Record<string, unknown>) => {
       if (key === 'topics.unreadCount') return `${opts?.count} unread`;
+      if (key === 'archived.entry') return `Archived ${opts?.count}`;
       return key;
     },
   }),
@@ -710,5 +712,181 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
       </InstanceAuthorizationContext.Provider>,
     );
     expect(screen.queryByText('projects.empty')).toBeNull();
+  });
+
+  it('passes #app-shell-scroll as TopicsPlacePage IntersectionObserver root only while the shell scrolls, else null', () => {
+    const actions = makeActions();
+    const observedOptions: IntersectionObserverInit[] = [];
+    const OrigIO = window.IntersectionObserver;
+    class FakeIO {
+      constructor(_cb: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        observedOptions.push(options ?? {});
+      }
+      observe() {}
+      disconnect() {}
+    }
+    window.IntersectionObserver = FakeIO as unknown as typeof IntersectionObserver;
+
+    const shell = document.createElement('main');
+    shell.id = 'app-shell-scroll';
+    document.body.appendChild(shell);
+
+    const mountPlace = () =>
+      render(
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            topicList: true,
+          }}
+        >
+          <WorkbenchProjectsActionsContext.Provider value={actions}>
+            <TopicListContext.Provider
+              value={{
+                projects: [PROJ_A],
+                projectsLoaded: true,
+                projectsError: null,
+                group: () => ({
+                  rows: [makeTopic('c1', PROJ_A.id, 1)],
+                  total: 40,
+                  hasMore: true,
+                  loading: false,
+                  loadingMore: false,
+                  error: false,
+                }),
+                isOpen: () => false,
+                toggle: vi.fn(),
+                loadMore: vi.fn(),
+                reload: vi.fn(),
+                move: vi.fn().mockResolvedValue('moved'),
+              }}
+            >
+              <MemoryRouter initialEntries={[`/topics/${PROJ_A.id}`]}>
+                <Routes>
+                  <Route path="/topics/:place" element={<TopicsPlacePage />} />
+                </Routes>
+              </MemoryRouter>
+            </TopicListContext.Provider>
+          </WorkbenchProjectsActionsContext.Provider>
+        </InstanceAuthorizationContext.Provider>,
+      );
+
+    try {
+      shell.style.overflowY = 'visible';
+      const desktop = mountPlace();
+      expect(observedOptions.at(-1)).toEqual({ root: null, rootMargin: '200px 0px' });
+      desktop.unmount();
+
+      observedOptions.length = 0;
+      shell.style.overflowY = 'auto';
+      const phone = mountPlace();
+      expect(observedOptions.at(-1)).toEqual({ root: shell, rootMargin: '200px 0px' });
+      phone.unmount();
+    } finally {
+      shell.remove();
+      window.IntersectionObserver = OrigIO;
+    }
+  });
+
+  it('keeps the confirmed archived count across empty-list transitions during hanging and 500 re-reads', async () => {
+    const actions = makeActions();
+    let resolvePending: ((value: { items: []; total: number; has_more: boolean }) => void) | null = null;
+    const pendingRead = new Promise<{ items: []; total: number; has_more: boolean }>((resolve) => {
+      resolvePending = resolve;
+    });
+    const listArchivedChats = vi
+      .fn()
+      .mockResolvedValueOnce({ items: [], total: 3, has_more: false })
+      .mockReturnValueOnce(pendingRead)
+      .mockRejectedValueOnce(new Error('HTTP 500'));
+    let onProjectsChanged: (() => void) | undefined;
+    const api = {
+      listArchivedChats,
+      connectWorkbenchEvents: vi.fn((handlers?: { onProjectsChanged?: () => void }) => {
+        onProjectsChanged = handlers?.onProjectsChanged;
+        return () => {};
+      }),
+    } as unknown as ApiContextType;
+
+    const makeStore = (rows: TopicRowData[]): TopicListStore => ({
+      projects: [],
+      projectsLoaded: true,
+      projectsError: null,
+      group: (place) =>
+        place === null
+          ? { rows, total: rows.length, hasMore: false, loading: false, loadingMore: false, error: false }
+          : { rows: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: false },
+      isOpen: () => false,
+      toggle: vi.fn(),
+      loadMore: vi.fn(),
+      reload: vi.fn(),
+      move: vi.fn().mockResolvedValue('moved'),
+    });
+
+    const unread = makeUnread({});
+    const tree = (rows: TopicRowData[]) => (
+      <ApiContext.Provider value={api}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            topicList: true,
+          }}
+        >
+          <WorkbenchProjectsActionsContext.Provider value={actions}>
+            <TopicListContext.Provider value={makeStore(rows)}>
+              <TopicUnreadContext.Provider value={unread}>
+                <MemoryRouter initialEntries={['/projects']}>
+                  <Routes>
+                    <Route path="/projects" element={<ProjectsPage />} />
+                  </Routes>
+                </MemoryRouter>
+              </TopicUnreadContext.Provider>
+            </TopicListContext.Provider>
+          </WorkbenchProjectsActionsContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      </ApiContext.Provider>
+    );
+
+    const view = render(tree([makeTopic('only_1', null, 0)]));
+    await waitFor(() => {
+      expect(document.querySelector('[data-archived-entry]')?.textContent).toContain('Archived 3');
+    });
+    expect(listArchivedChats).toHaveBeenCalledTimes(1);
+
+    // Last root topic ends -> hasVisibleList becomes false with no extra mount read.
+    view.rerender(tree([]));
+    expect(document.querySelector('[data-archived-entry]')?.textContent).toContain('Archived 3');
+    expect(listArchivedChats).toHaveBeenCalledTimes(1);
+
+    // Trigger SSE re-read while it hangs -> stays visible at 3, then updates to 4 when resolved.
+    onProjectsChanged?.();
+    expect(listArchivedChats).toHaveBeenCalledTimes(2);
+    expect(document.querySelector('[data-archived-entry]')?.textContent).toContain('Archived 3');
+    resolvePending!({ items: [], total: 4, has_more: false });
+    await waitFor(() => {
+      expect(document.querySelector('[data-archived-entry]')?.textContent).toContain('Archived 4');
+    });
+
+    // First topic arrives into the empty list -> stays visible at 4 with no extra mount read.
+    view.rerender(tree([makeTopic('next_1', null, 0)]));
+    expect(document.querySelector('[data-archived-entry]')?.textContent).toContain('Archived 4');
+    expect(listArchivedChats).toHaveBeenCalledTimes(2);
+
+    // Last topic ends again while the SSE re-read fails with 500 -> retains 4 instead of vanishing.
+    view.rerender(tree([]));
+    onProjectsChanged?.();
+    expect(listArchivedChats).toHaveBeenCalledTimes(3);
+    await Promise.resolve();
+    expect(document.querySelector('[data-archived-entry]')?.textContent).toContain('Archived 4');
+
+    // First topic arrives back -> still 4 with no extra mount read.
+    view.rerender(tree([makeTopic('next_2', null, 0)]));
+    expect(document.querySelector('[data-archived-entry]')?.textContent).toContain('Archived 4');
+    expect(listArchivedChats).toHaveBeenCalledTimes(3);
   });
 });

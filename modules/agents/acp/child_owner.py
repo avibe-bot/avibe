@@ -186,6 +186,10 @@ class ConfiguredChildOwner:
                 group = reap_orphaned_process_tree(_log, "configured ACP", expected_identity=identity)
                 # Always give a verified group (including unmarked children) the
                 # first reap. Wall-clock estimates cannot contradict that proof.
+                if group == "foreign":
+                    # The receipt names someone else's tree, including any detached members.
+                    path.unlink(missing_ok=True)
+                    return
                 if group == "unconfirmed":
                     occupant = inspect_process_identity(identity.pid)
                     if (occupant is not None and occupant.marker_readable is False

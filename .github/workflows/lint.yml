@@ -74,6 +74,7 @@ jobs:
       actions: read
     outputs:
       desktop_bootstrap: ${{ steps.scope.outputs.desktop_bootstrap }}
+      desktop_clippy: ${{ steps.scope.outputs.desktop_clippy }}
       portfolio: ${{ steps.scope.outputs.portfolio }}
       sensitive: ${{ steps.scope.outputs.sensitive }}
       unit_shards: ${{ steps.scope.outputs.unit_shards }}
@@ -172,6 +173,11 @@ jobs:
     uses: ./.github/workflows/desktop-shell.yml
     with:
       cache-maintained: ${{ needs.desktop-cache-maintenance.outputs.ready == 'true' }}
+
+  desktop-clippy:
+    needs: changes
+    if: "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.desktop_clippy == 'run'"
+    uses: ./.github/workflows/desktop-clippy.yml
 
   manifest-consistency:
     needs: changes
@@ -272,7 +278,7 @@ jobs:
         run: python3 -I tests/check_ios_rehearsal_swift_contract.py
 
   fast-gate:
-    needs: [changes, ruff, unit-test-shards, ui-checks, ui-tests, ui-browser-targeted, show-router-integration, npm-wrapper, migration-release-guard, build-linux-artifacts, rehearsal-contract]
+    needs: [changes, ruff, unit-test-shards, ui-checks, ui-tests, ui-browser-targeted, show-router-integration, npm-wrapper, migration-release-guard, build-linux-artifacts, rehearsal-contract, desktop-clippy]
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
@@ -715,7 +721,13 @@ jobs:
     needs: changes
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['show-router-integration'] == 'run'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -723,24 +735,30 @@ jobs:
           repository: avibe-bot/vibe-show-runtime
           # Producer of the checked-in generated router. Release builds export
           # it again from the same Runtime source as their platform archives.
-          ref: 5a9a6a52f2ae03611d617a659bfd0c1c32389478
+          ref: f9589924fdc046e6011bfb7ceb5d90ae8564125d
           path: .show-runtime-test
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: "26.13.1"
           cache: npm
-          cache-dependency-path: .show-runtime-test/package-lock.json
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+          cache-dependency-path: |
+            .show-runtime-test/package-lock.json
+            ui/package-lock.json
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
+          version: "0.13.7"
           python-version: "3.12"
-      - name: Install pinned uv
-        run: |
-          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+          enable-cache: false
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/.cache/uv
           key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
-      - run: uv sync --frozen --no-install-project
+      - run: uv sync --frozen --no-install-project --python 3.12
+      - name: Install Playwright driver
+        working-directory: ui
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+        run: npm ci
       - name: Build the real Runtime
         working-directory: .show-runtime-test
         run: |
@@ -1652,7 +1670,12 @@ jobs:
           }
 
           $env:AVIBE_INSTALL_PACKAGE_SPEC = $wheel
-          & .\install.ps1 *>&1 | Tee-Object -FilePath install-output.log
+          # A real 5.1 install catches native stderr becoming a terminating error.
+          # The replacement below exercises pwsh without a third installation.
+          Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\install.ps1 *>&1 | Tee-Object -FilePath install-output.log
+          if ($LASTEXITCODE -ne 0) { throw "Windows PowerShell installer failed" }
+          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
 
           if (-not (Select-String -Path install-output.log -Pattern 'avibe-os installed successfully \(from custom package spec\)' -Quiet)) {
             throw "Installer output missing custom package success message"

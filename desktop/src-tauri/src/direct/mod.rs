@@ -44,6 +44,9 @@ mod offer;
 #[cfg(test)]
 #[path = "../../tests/direct/offer.rs"]
 mod offer_tests;
+#[cfg(test)]
+#[path = "../../tests/direct/opening.rs"]
+mod opening_tests;
 mod path;
 pub use path::{AddressFamily, SelectedPath};
 mod public;
@@ -161,6 +164,8 @@ pub struct Client {
     faults: Arc<faults::Faults>,
     /// When the link that is up was published, on `clock`.
     published: Option<Duration>,
+    #[cfg(test)]
+    fixture_dns: Option<iroh::dns::DnsResolver>,
 }
 impl Client {
     /// The native shell calls this only for a direct-eligible, signed-in managed
@@ -186,6 +191,8 @@ impl Client {
             monitor: None,
             faults: Arc::default(),
             published: None,
+            #[cfg(test)]
+            fixture_dns: None,
         })
     }
     /// A new subscriber watches changes, not the initial empty slot. Only a
@@ -212,13 +219,29 @@ impl Client {
     where
         F: std::future::Future<Output = Option<String>>,
     {
+        self.refresh_once(fetch, false).await
+    }
+
+    /// Only a selected LAN path can win opening. An offered relay stays
+    /// available as a backup for the established connection.
+    async fn prepare_lan<F>(&mut self, fetch: impl FnOnce(String) -> F) -> bool
+    where
+        F: std::future::Future<Output = Option<String>>,
+    {
+        self.refresh_once(fetch, true).await
+    }
+
+    async fn refresh_once<F>(&mut self, fetch: impl FnOnce(String) -> F, lan_only: bool) -> bool
+    where
+        F: std::future::Future<Output = Option<String>>,
+    {
         let sent = self.clock.now();
-        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), fetch(self.key.public().to_string()))
+        let answer = tokio::time::timeout(Duration::from_secs(5), fetch(self.key.public().to_string()))
             .await
             .ok()
             .flatten();
         let asked = self.clock.now().saturating_sub(sent);
-        self.apply(answer.as_deref(), sent, asked).await.is_ok()
+        self.apply(answer.as_deref(), sent, asked, lan_only).await.is_ok()
     }
 
     /// A missing reply is not a withdrawal. Preserve only an already usable
@@ -297,7 +320,7 @@ impl Client {
         let asked = answered.saturating_sub(sent);
         let code = match result {
             Ok(Reply::Ready(body)) => {
-                return match self.apply(Some(&body), sent, asked).await {
+                return match self.apply(Some(&body), sent, asked, false).await {
                     Ok(()) => (RefreshOutcome::Renewed, None),
                     Err(reason) => (RefreshOutcome::Retired, Some(reason)),
                 }
@@ -438,7 +461,13 @@ impl Client {
     /// `asked` is how long the request took. A failure says how long its own
     /// stage ran: the request for an answer that is no offer, nothing for a
     /// check, the bind or the dial for those.
-    async fn apply(&mut self, answer: Option<&str>, sent: Duration, asked: Duration) -> Result<(), Timed> {
+    async fn apply(
+        &mut self,
+        answer: Option<&str>,
+        sent: Duration,
+        asked: Duration,
+        lan_only: bool,
+    ) -> Result<(), Timed> {
         let Some(offer) = answer.and_then(|body| {
             Offer::parse(
                 body,
@@ -468,11 +497,22 @@ impl Client {
         }
         // A non-renewable grant gets a fresh endpoint. In particular an old
         // relay map or iroh peer-address cache cannot cross a policy change.
-        let bound = tokio::time::timeout(
-            offer.until.saturating_sub(begun),
-            transport::endpoint_builder(self.key.clone(), offer.relay.as_ref()).bind(),
-        )
-        .await;
+        let lan = if lan_only {
+            Some(
+                offer
+                    .lan_bootstrap()
+                    .ok_or(Timed(Fault(Stage::Dial, FaultCode::NotReadyNoAddress), Duration::ZERO))?,
+            )
+        } else {
+            None
+        };
+        let builder = transport::endpoint_builder(self.key.clone(), offer.relay.as_ref());
+        #[cfg(test)]
+        let builder = match &self.fixture_dns {
+            Some(dns) => builder.dns_resolver(dns.clone()),
+            None => builder,
+        };
+        let bound = tokio::time::timeout(offer.until.saturating_sub(begun), builder.bind()).await;
         let endpoint = match bound {
             Ok(Ok(endpoint)) => endpoint,
             failed => {
@@ -484,17 +524,24 @@ impl Client {
                 return Err(Timed(Fault(Stage::Dial, code), self.clock.now().saturating_sub(begun)));
             }
         };
-        self.probe_detailed(endpoint, offer).await
+        self.probe_detailed(endpoint, offer, lan).await
     }
 
     #[cfg(test)]
     async fn probe(&mut self, endpoint: Endpoint, offer: Offer) -> bool {
-        self.probe_detailed(endpoint, offer).await.is_ok()
+        self.probe_detailed(endpoint, offer, None).await.is_ok()
     }
 
-    async fn probe_detailed(&mut self, endpoint: Endpoint, offer: Offer) -> Result<(), Timed> {
+    async fn probe_detailed(
+        &mut self,
+        endpoint: Endpoint,
+        offer: Offer,
+        lan: Option<iroh::EndpointAddr>,
+    ) -> Result<(), Timed> {
         let drain = EndpointDrain::new(endpoint.clone());
-        let link = match Link::dial_detailed(&endpoint, offer, &self.host, self.clock.clone()).await {
+        let lan_only = lan.is_some();
+        let dial = Link::dial_detailed(&endpoint, offer, &self.host, self.clock.clone(), lan).await;
+        let link = match dial {
             Ok(link) => link,
             // Its duration was taken where it failed, before this drain.
             Err(failed) => {
@@ -502,7 +549,9 @@ impl Client {
                 return Err(failed);
             }
         };
-        let check = if self.listener.is_alive() {
+        let check = if lan_only && !matches!(link.selected_path(), Some(SelectedPath::Lan(_))) {
+            Err(Fault(Stage::Handover, FaultCode::PathUnselected))
+        } else if self.listener.is_alive() {
             link.check_path(Stage::Handover)
         } else {
             Err(Fault(Stage::Handover, FaultCode::ListenerClosed))

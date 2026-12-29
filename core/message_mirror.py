@@ -35,7 +35,6 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
-from pathlib import Path
 from typing import Any, Callable, Optional
 
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -131,11 +130,16 @@ def _finish_mirror(committed: _MirrorCommit, error_sink: list | None = None) -> 
 
 
 async def _land_mirror(
-    operation: Callable[[], _MirrorCommit | None], *, failure: Any = None, error_sink: list | None = None
+    operation: Callable[[], _MirrorCommit | None], *, failure: Any = None, error_sink: list | None = None, prepare=None
 ) -> Any:
     from core.runtime_work import land_step, rearm_caught_cancellation
 
-    step, cancelled = await land_step(asyncio.to_thread(_retry_mirror, operation, failure=failure))
+    async def write():
+        if prepare is not None:
+            await prepare()
+        return await asyncio.to_thread(_retry_mirror, operation, failure=failure)
+
+    step, cancelled = await land_step(write())
     try:
         # The worker's result, publication, and error sink land before cancellation
         # reaches the caller's next await, just as with an on-loop store step.
@@ -247,26 +251,6 @@ def publish_inbox_answer(appended_row, inbox_row, presentation=None):
             logger.debug("web push notification scheduling failed", exc_info=True)
 
 
-#: How the live stream types a Turn's steps: its interim words and its tool calls.
-_STEP_ROW_TYPES = frozenset({"assistant", "tool_call"})
-
-
-def _in_its_rooms(row: dict) -> list[dict]:
-    """A partner's step, addressed to each room whose words its Turn took. Any other row stands where it is.
-
-    A Turn that has heard only topics marks its steps private, so they never reach the main chat's readers.
-    """
-    sid = row["session_id"]
-    if row.get("type") not in _STEP_ROW_TYPES or not is_bot_session_id(sid):
-        return [row]
-    metadata = row.get("metadata") or {}
-    source = metadata.get(SOURCE_KEY) or {}
-    with get_cached_sqlite_engine().connect() as conn:
-        topics = rooms.topics_of_turn(conn, metadata.get("turn_id")) if metadata.get("turn_id") else []
-    private = any(str(mid or "").startswith(rooms.TOPIC_INPUT) for mid in (row.get("id"), source.get("response_id")))
-    return [*([] if private else [row]), *({**row, "session_id": topic} for topic in topics)]
-
-
 def _publish_session_message(row: Optional[dict]) -> None:
     """Publish a session-scoped ``message.new`` for a freshly persisted row.
 
@@ -282,8 +266,7 @@ def _publish_session_message(row: Optional[dict]) -> None:
     try:
         from core.inbox_events import bus
 
-        for copy in _in_its_rooms(row):
-            bus.publish("message.new", copy)
+        bus.publish("message.new", row)
     except Exception:
         logger.debug("message_mirror: message.new publish failed", exc_info=True)
 
@@ -333,7 +316,7 @@ def _publish_activity_event(event_row: Optional[dict]) -> None:
     payload for both sources. Called only when ``show_agent_activity`` is on;
     the payload carries its own display data (no read-after-announce).
     """
-    if not event_row or not event_row.get("session_id"):
+    if not event_row or not event_row.get("session_id") or event_row.get(tool_activity_service.OWN_WORDS):
         return
     payload = {
         "id": event_row.get("id"),
@@ -358,8 +341,7 @@ def _publish_activity_event(event_row: Optional[dict]) -> None:
     try:
         from core.inbox_events import bus
 
-        for copy in _in_its_rooms(payload):
-            bus.publish("message.new", copy)
+        bus.publish("message.new", payload)
     except Exception:
         logger.debug("message_mirror: activity tool_call publish failed", exc_info=True)
 
@@ -482,7 +464,7 @@ async def publish_tool_projection(
     await _land_mirror(work)
 
 
-def _hosted_card(conn, context: MessageContext, hosted: dict, *, scope_id, session_id) -> dict:
+def _hosted_card(conn, context: MessageContext, hosted: dict, *, scope_id, session_id, prepared) -> dict:
     """A hosted-tool card as the row stores it: on the Workbench, each image gains its media URL.
 
     The card is a trace row, which never passes the transcript's media rewrite,
@@ -505,7 +487,10 @@ def _hosted_card(conn, context: MessageContext, hosted: dict, *, scope_id, sessi
             continue
         try:
             # Canonical, as the transcript's rewrite registers it, so both share one token.
-            canonical = str(Path(path).resolve())
+            if not (info := prepared.get(path)):
+                registered.append(image)
+                continue
+            canonical = info[0]
             mime = image.get("mime")
             token = register_agent_reply_media(
                 conn,
@@ -516,6 +501,7 @@ def _hosted_card(conn, context: MessageContext, hosted: dict, *, scope_id, sessi
                 file_name=os.path.basename(canonical),
                 # The record names the image's type; a path need not carry a suffix that says it.
                 content_type=mime if mime in IMAGE_MIME_TYPES else None,
+                prepared=info,
             )
             row = media_service.get_by_token(conn, token) or {}
         except DBAPIError:
@@ -670,10 +656,31 @@ async def persist_agent_message_async(
     context: MessageContext, canonical_type: str, text: str, *, error_sink: list | None = None, **kwargs: Any
 ) -> Optional[dict]:
     """Land the frozen transaction off-loop, then publish and return its receipt on this loop."""
+    frozen = _snapshot_context(context)
+    prepared = {}
     operation = partial(
-        _persist_agent_message_attempt, _snapshot_context(context), canonical_type, text, **deepcopy(kwargs)
+        _persist_agent_message_attempt, frozen, canonical_type, text, prepared=prepared, **deepcopy(kwargs)
     )
-    return await _land_mirror(operation, error_sink=error_sink)
+
+    async def prepare():
+        from core.workbench_media import prepare_reply_media_async
+        try:
+            prepared.update(await prepare_reply_media_async(*sources))
+        except Exception:
+            logger.exception('Could not prepare optional reply media')
+
+    sources = _media_sources(frozen, canonical_type, text, operation.keywords.get('hosted'))
+    return await _land_mirror(operation, error_sink=error_sink, prepare=prepare if sources else None)
+
+
+def _media_sources(context, canonical_type, text, hosted):
+    if context.platform != 'avibe' or not (context.platform_specific or {}).get('agent_session_id'):
+        return None
+    if _is_tool_call_type(canonical_type):
+        return (None, hosted) if hosted and hosted.get('images') else None
+    message_type = _AGENT_TYPE_BY_CANONICAL.get(canonical_type or '', 'assistant')
+    if canonical_type != 'system' and text and 'file:' in text.casefold() and spec_for(message_type)['transcript']:
+        return text, None
 
 
 def _persist_agent_message_attempt(
@@ -694,6 +701,7 @@ def _persist_agent_message_attempt(
     has_files: bool = False,
     has_secrets: bool = False,
     stage_quota: bool = False,
+    prepared: dict | None = None,
 ) -> Optional[_MirrorCommit]:
     """Persist one agent output into the workbench ``messages`` store.
 
@@ -794,6 +802,10 @@ def _persist_agent_message_attempt(
                             _publish_activity_event(tool_event_row)
 
                     return _MirrorCommit(None, publish_omitted)
+        if prepared is None:
+            from core.workbench_media import prepare_reply_media
+            sources = _media_sources(context, canonical_type, text, hosted)
+            prepared = prepare_reply_media(*sources, keep_unread=True) if sources else {}
         with track_read_op("mirror_tx"), engine.begin() as conn:
             if context.platform == "avibe":
                 # Inbox groups by the avibe session's project scope; never invent
@@ -852,7 +864,8 @@ def _persist_agent_message_attempt(
                         content={
                             "kind": canonical_type or "tool_call",
                             **(
-                                {"hosted": _hosted_card(conn, context, hosted, scope_id=scope_id, session_id=row_session_id)}
+                                {"hosted": _hosted_card(conn, context, hosted, scope_id=scope_id,
+                                                        session_id=row_session_id, prepared=prepared)}
                                 if hosted else {}
                             ),
                         },
@@ -890,7 +903,7 @@ def _persist_agent_message_attempt(
                         from core.workbench_media import rewrite_agent_media
 
                         text = rewrite_agent_media(
-                            conn, scope_id=scope_id, session_id=row_session_id, text=text
+                            conn, scope_id=scope_id, session_id=row_session_id, text=text, prepared=prepared
                         )
                     except DBAPIError:
                         raise
@@ -933,10 +946,7 @@ def _persist_agent_message_attempt(
                 identity = _author_identity(context, session_row)
                 metadata = {**identity, **(metadata or {})}
                 if existing_row_id:
-                    # Acquire SQLite's write lock right before _write_committed_row's
-                    # SELECT+UPDATE (after rewrite_agent_media's filesystem I/O) so we
-                    # never hold the write lock across the first file's resolve/stat
-                    # while still serializing metadata_json updates against concurrent
+                    # Serialize the committed row's SELECT+UPDATE against concurrent
                     # append_tool_result_with_display_facts and record_tool_started commits.
                     reserve_write_lock(conn)
                     appended_row = _write_committed_row(
@@ -1015,7 +1025,7 @@ def _persist_agent_message_attempt(
                         conn, appended_row, committed=existing_row_id is not None,
                         final=(final_reply and not context.platform_specific.get('has_im_origin')
                                and (not native_message_id or native_message_id == appended_row['native_message_id'])),
-                        files=has_files, secrets=has_secrets, author_id=identity.get('author_agent_id'),
+                        files=has_files, secrets=has_secrets,
                         turn_token=context.platform_specific.get('turn_token'),
                     )
                     # The row was built before the receipt savepoint. Only a

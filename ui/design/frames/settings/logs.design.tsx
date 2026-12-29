@@ -57,6 +57,22 @@ const designFrames = frames([
     render: page,
   },
   {
+    name: 'read-failed',
+    title: '设置 · 日志 · 读取失败不说「暂无日志」',
+    width: 1440,
+    height: 900,
+    status: 'shipped',
+    route,
+    fixtures: settingsFixtures({
+      'POST /api/logs': () =>
+        new Response(JSON.stringify({ ok: false, error: 'logs unavailable' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        }),
+    }),
+    render: page,
+  },
+  {
     name: 'phone',
     title: '设置 · 日志 · 手机',
     width: 390,

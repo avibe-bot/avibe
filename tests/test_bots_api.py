@@ -27,13 +27,13 @@ def client(monkeypatch, tmp_path):
     return app.test_client()
 
 
-def test_only_roster_and_avatar_reads_are_open_to_instance_readers():
+def test_readers_see_the_roster_and_managers_change_it():
     from vibe.authorization import http_authorization_policy
 
     assert http_authorization_policy("GET", "/api/bots").minimum_role == "viewer"
     assert http_authorization_policy("GET", "/api/bots/cso/card").minimum_role == "viewer"
     assert http_authorization_policy("GET", "/api/bots/cso/avatar").minimum_role == "viewer"
-    assert http_authorization_policy("GET", "/api/sessions/main").minimum_role == "owner"
+    assert http_authorization_policy("GET", "/api/sessions/main").minimum_role == "member"
     for method, path in (
         ("POST", "/api/bots"),
         ("POST", "/api/bots/set"),
@@ -43,15 +43,13 @@ def test_only_roster_and_avatar_reads_are_open_to_instance_readers():
         ("DELETE", "/api/bots/cso"),
         ("PUT", "/api/bots/cso/avatar"),
     ):
-        assert http_authorization_policy(method, path).minimum_role == "owner", (method, path)
+        assert http_authorization_policy(method, path).minimum_role == "member", (method, path)
 
 
 def test_chat_and_agent_writes_share_settings_and_notify_both_readers(client, monkeypatch):
-    from core import inbox_events
     from vibe import internal_client
     from vibe.sse_broker import broker
 
-    monkeypatch.setattr(inbox_events, "is_controller_process", lambda: False)
     monkeypatch.setattr(internal_client, "publish_event_sync", lambda *a, **kw: None)
     client.get("/api/bots")
     created = client.post("/api/bots", json={"display_name": "Other", "model": "other"}, headers=csrf_headers(client))
@@ -96,12 +94,10 @@ def test_chat_and_agent_writes_share_settings_and_notify_both_readers(client, mo
 
 
 def test_bot_before_chat_keeps_model_and_can_save_only_agent_settings(client, monkeypatch):
-    from core import inbox_events
     from core.vibe_agents import VibeAgentStore
     from vibe import internal_client
     from vibe.sse_broker import broker
 
-    monkeypatch.setattr(inbox_events, "is_controller_process", lambda: False)
     monkeypatch.setattr(internal_client, "publish_event_sync", lambda *a, **kw: None)
     store = VibeAgentStore()
     try:

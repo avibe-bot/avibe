@@ -169,11 +169,8 @@ def test_the_creation_origin_survives_the_env_hop_into_created_by_caller() -> No
     executing ``vibe task add``, so the ONLY channel between the conversation that asked
     for it and the ``created_by.caller`` row that records it is the subprocess env. The
     capture dropped every IM id on the floor: ``CallerContext`` carried session/run/
-    source/backend ids and nothing about where the request came from. Two consequences,
-    both closed here — the failure ladder's rungs (3) and (4) read
-    ``caller["session_key"]`` / ``caller["platform"]`` / ``caller["user_id"]``, fields
-    nothing had ever written, so the owner-DM rung was dead code; and the notice body
-    had no origin to name.
+    source/backend ids and nothing about the conversation. Definitions keep the
+    conversation but must not attribute the request to the Turn starter.
 
     RED at 3578f2b6 (round 11) as an overlay spelling the env vars as string literals
     rather than importing the new constants — an ``ImportError`` is not a red. There the
@@ -350,12 +347,7 @@ def test_the_captured_origin_session_key_matches_the_canonical_builder(
 
 
 def test_a_discord_dm_captures_no_workspace_id() -> None:
-    """``message.guild`` is ``None`` in a DM, and a missing tenant must stay missing.
-
-    Read defensively off whatever the adapter already put on the payload — no
-    ``modules/im`` change feeds this — and the absence is what makes
-    ``origin_link`` refuse rather than fall back to Discord's ``@me`` path.
-    """
+    """A Discord DM has no guild, so it must not acquire a workspace id."""
 
     from types import SimpleNamespace
 
@@ -562,9 +554,12 @@ def test_remote_workbench_caller_without_matching_snapshot_fails_closed() -> Non
 
 
 @pytest.mark.parametrize(
-    "trigger", ["scheduled", "watch", "hook", "webhook", "agent_run", "callback"]
+    "trigger,author", [*((kind, "scheduled") for kind in ("scheduled", "watch", "hook", "webhook", "agent_run", "callback")),
+                       # Who stands on the message is a mark on a Show Page, a retry, a definition: never a person.
+                       ("scheduled", "tsk_member123"), ("backend_failure_retry", "workbench"), (None, "show_evt_1")]
 )
-def test_harness_remote_editor_uses_persisted_snapshot_without_owner_fallback(trigger) -> None:
+@pytest.mark.parametrize("platform", ["avibe", "slack"])
+def test_harness_remote_editor_uses_persisted_snapshot_without_owner_fallback(trigger, author, platform) -> None:
     from modules.im import MessageContext
 
     snapshot = {
@@ -580,8 +575,8 @@ def test_harness_remote_editor_uses_persisted_snapshot_without_owner_fallback(tr
                 "message_metadata": {"resource_user_context": snapshot},
             }
         ),
-        message=MessageContext(user_id="scheduled", channel_id="task-1", platform="avibe"),
-        fallback_platform="avibe",
+        message=MessageContext(user_id=author, channel_id="task-1", platform=platform),
+        fallback_platform=platform,
     )
 
     assert context is not None and context.is_remote
@@ -590,7 +585,8 @@ def test_harness_remote_editor_uses_persisted_snapshot_without_owner_fallback(tr
 
 
 @pytest.mark.parametrize("snapshot", [{}, {"vibe_instance_role": "editor"}, "invalid"])
-def test_scheduled_missing_or_malformed_snapshot_never_becomes_local_owner(snapshot) -> None:
+@pytest.mark.parametrize("author", ["scheduled", "show_evt_1", "workbench"])
+def test_scheduled_missing_or_malformed_snapshot_never_becomes_local_owner(snapshot, author) -> None:
     from modules.im import MessageContext
 
     context = caller_context_from_platform_payload(
@@ -600,7 +596,7 @@ def test_scheduled_missing_or_malformed_snapshot_never_becomes_local_owner(snaps
                 "message_metadata": {"resource_user_context": snapshot},
             }
         ),
-        message=MessageContext(user_id="scheduled", channel_id="task-1", platform="avibe"),
+        message=MessageContext(user_id=author, channel_id="task-1", platform="avibe"),
         fallback_platform="avibe",
     )
 

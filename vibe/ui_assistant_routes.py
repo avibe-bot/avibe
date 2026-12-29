@@ -13,8 +13,9 @@ from typing import TYPE_CHECKING
 
 import anyio
 from fastapi import Request
-from starlette.responses import JSONResponse, StreamingResponse
+from starlette.responses import StreamingResponse
 
+from core.json_response import JSONResponse
 from vibe.assistant_settings import TrialReceipts, command_arguments
 from vibe.desktop_backends import safe_process_environment
 from vibe.ui_compat import g

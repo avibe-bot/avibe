@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 import aiohttp
 import pytest
 from aiohttp.client_reqrep import ConnectionKey
-from core.agent_input import AgentInputMetadata
+from core.agent_input import VOICE_HOW, AgentInputMetadata
 
 from core.services.agent_steering import (
     ActiveSteerTarget,
@@ -55,15 +55,13 @@ def native_input(request, monkeypatch):
     if request.param == "plain":
         return None, ""
     if request.param == "human":
-        return AgentInputMetadata(user_id="incoming", user_name="Sender"), "[Now: 2026-09-06 11:10:00 UTC+00:00]\n[Sender<incoming>]\n"
+        return AgentInputMetadata(user_id="incoming", user_name="Sender"), "[Now: 2026-09-06 11:10 UTC+00:00, from \"Sender\" <incoming>]\n"
     if request.param == "dictated":
         return AgentInputMetadata(user_id="incoming", user_name="Sender", voice=True, source="iphone_app; surface=main"), (
-            "[Now: 2026-09-06 11:10:00 UTC+00:00]\n[Sender<incoming>]\n"
-            "[Input: voice dictation; may contain speech-recognition errors]\n"
-            "[Source: iphone_app; surface=main]\n"
+            f"[Now: 2026-09-06 11:10 UTC+00:00, iphone_app, voice, from \"Sender\" <incoming>]\n{VOICE_HOW}\n"
         )
     return AgentInputMetadata(harness_source="agent run run-1 from #source-session"), (
-        "[Harness: agent run run-1 from #source-session]\n[Now: 2026-09-06 11:10:00 UTC+00:00]\n"
+        "[Harness: agent run run-1 from #source-session, 2026-09-06 11:10 UTC+00:00]\n"
     )
 
 
@@ -693,9 +691,9 @@ async def test_codex_start_renders_now_after_runtime_prompt_preparation(monkeypa
     await agent._start_turn(transport, request, "native-thread", developer_instructions="runtime instructions")
     agent._inject_thread_developer_instructions.assert_awaited_once()
     params = transport.send_request.await_args.args[1]
-    dictated = "[Input: voice dictation; may contain speech-recognition errors]\n" if voice else ""
+    spoken, how = (", voice", VOICE_HOW + "\n") if voice else ("", "")
     assert params["input"] == [
-        {"type": "text", "text": f"[Now: 2026-09-06 11:10:00 UTC+00:00]\n[Sender<sender>]\n{dictated}primary"}
+        {"type": "text", "text": f"[Now: 2026-09-06 11:10 UTC+00:00{spoken}, from \"Sender\" <sender>]\n{how}primary"}
     ]
     assert request.message == request.user_message == "primary"
 
@@ -2718,7 +2716,7 @@ async def test_opencode_connector_refusal_preserves_reconciliation_boundary() ->
 
 
 @pytest.mark.anyio
-async def test_opencode_rejects_stale_runner_and_unavailable_runtime() -> None:
+async def test_opencode_rejects_stale_runner_and_missing_generation() -> None:
     primary = _primary_request(backend="opencode")
     gate_task = await _held_task()
     server = _OpenCodeServer()
@@ -2729,14 +2727,22 @@ async def test_opencode_rejects_stale_runner_and_unavailable_runtime() -> None:
         assert stale.outcome is SteerOutcome.NOT_ACTIVE
         assert server.prompt_calls == []
 
-        # The native turn has no generation that could take the steer.
-        agent._steering_states[primary.base_session_id].generation = None
-        identity = agent.steering_native_turn_id(
-            SimpleNamespace(runtime_key="runtime-key", agent_request=primary)
+        # Losing the generation invalidates the previously issued identity.
+        target = ActiveSteerTarget(
+            runtime_key="runtime-key",
+            logical_turn_id="logical-turn",
+            context=primary.context,
+            agent_request=primary,
+            agent=agent,
         )
+        identity = agent.steering_native_turn_id(target)
+        assert identity
+        agent._steering_states[primary.base_session_id].generation = None
+        assert agent.steering_native_turn_id(target) is None
         unavailable = await steer_active_turn(controller, "opencode", _steer_request(identity))
-        assert unavailable.outcome is SteerOutcome.REFUSED
-        assert unavailable.reason == "runtime_unavailable"
+        assert unavailable.outcome is SteerOutcome.NOT_ACTIVE
+        assert unavailable.reason == "stale_native_turn"
+        assert server.prompt_calls == []
     finally:
         await _cancel_tasks(gate_task)
 
@@ -2960,6 +2966,7 @@ async def test_opencode_coordinator_error_aborts_through_steering_owner(
     events: list[str] = []
 
     class _Server:
+        generation_id = "generation-1"
         prompt_count = 0
 
         def caller_context_binding_path(self):
@@ -3110,7 +3117,7 @@ async def test_opencode_coordinator_error_aborts_through_steering_owner(
 
     process_task = asyncio.create_task(agent._process_message(primary))
     agent._active_requests[primary.base_session_id] = process_task
-    await poll_started.wait()
+    await asyncio.wait_for(poll_started.wait(), timeout=5)
     await asyncio.wait_for(retry_succeeded.wait(), timeout=5)
     state = agent._steering_states[primary.base_session_id]
     assert state.awaiting_user_text == prefix + primary.message
@@ -3125,9 +3132,9 @@ async def test_opencode_coordinator_error_aborts_through_steering_owner(
         agent_request=primary,
         agent=agent,
     )
-    request = _steer_request(state.native_turn_id)
+    request = _steer_request(state.native_turn_id, logical_turn_id=durable.turn_id)
     steer_task = asyncio.create_task(agent.steer_active_turn(request, target))
-    await steer_started.wait()
+    await asyncio.wait_for(steer_started.wait(), timeout=5)
     fail_poll.set()
     await asyncio.sleep(0)
     assert events == ["primary"]

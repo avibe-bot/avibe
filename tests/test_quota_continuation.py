@@ -267,7 +267,8 @@ def _im_stop(gate, interrupt):
     controller = handler.controller = gate.controller
     controller.command_handler = handler
     controller.session_turns = gate
-    controller.session_handler = SimpleNamespace(get_session_info=lambda _: (SID, "/", SID))
+    controller.session_handler = SimpleNamespace(get_base_session_id=lambda _: SID)
+    controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/")
     controller.agent_service.handle_stop = interrupt
     handler._skip_bot_room = AsyncMock(return_value=False)
     handler._get_session_key = Mock(return_value="telegram::room")
@@ -667,7 +668,7 @@ def test_restart_claim_refreshes_one_input_and_acceptance_consumes_it(managers, 
         spec = store.scheduled_delivery_provenance(payload)["platform_specific"]
         label = harness_label(spec)
         rendered = AgentInputMetadata(harness_source=label).render(row["dispatch_text"], None)
-        assert rendered.splitlines()[0] == "[Harness: continuation after a quota stop]"
+        assert rendered.startswith("[Harness: continuation after a quota stop, 20")
         assert "may have begun to write." in row["dispatch_text"]
         assert "2099" not in str(row["dispatch_text"]) and "private" not in row["dispatch_text"]
     other._terminalize_durable_turn(trial, "not_written", settled_by="pre_write_failure", evidence_kind="fixture")
@@ -792,7 +793,7 @@ def test_late_steer_only_skips_carry_for_a_live_same_authority_owner(managers, c
     def insert(conn, key, source, authority):
         snapshot = store.message_snapshot(scope_id=None, session_id=SID, platform="avibe", author=source,
                                           source=source, message_type=source, text=key,
-                                          metadata={"resource_user_context": authority})
+                                          metadata={"resource_user_context": authority} if authority else {})
         return store.insert_delivery(conn, delivery_id=key, session_id=SID, priority="p3", state="queued",
                                      snapshot=snapshot, dispatch_text=key)
 

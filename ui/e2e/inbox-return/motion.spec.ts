@@ -1,7 +1,6 @@
 // Navigation and press motion in a real engine (docs/plans/web-ui-motion.md M5, M8): the production
 // Inbox in a production-shaped data router with the navigation motion installed (`?motion`).
 import { expect, test, type Page } from '@playwright/test';
-import { copy } from '../support/copy';
 
 type Step = { motion: string | undefined; old: string[]; next: string[]; durations: number[]; scrollTop: number | null };
 
@@ -40,7 +39,7 @@ const recordTransitions = () => {
 
 const row = (page: Page, id: number) => page.locator(`[data-inbox-session-id="session-${id}"]`);
 /** What a tap on a card opens from: its preview (the card itself opens the conversation). */
-const cardBody = (page: Page, id: number) => row(page, id).locator('.line-clamp-3');
+const cardBody = (page: Page, id: number) => row(page, id).locator('.text-scope-body');
 const steps = (page: Page) => page.evaluate(() => window.__steps);
 const settled = (page: Page, count: number) => expect.poll(() => page.evaluate(() => window.__finished)).toBe(count);
 
@@ -172,8 +171,8 @@ test('switches pages on a desktop without a transition', async ({ page, isMobile
 
 test('sinks a pressed control and steps its colour, and keeps only the colour under reduced motion', async ({ page }) => {
   await open(page);
-  // A control on a card: its 「Mark read」 (the card itself is a surface, which sinks less).
-  const chip = row(page, 1).getByRole('button', { name: copy('workbench.inbox.markRead') });
+  // A control above the list: 「Mark all read」 (rows themselves are surfaces, which sink less).
+  const chip = page.locator('[data-inbox-markall]');
   // Until the chip's transitions (the press, or the release's spring) have run their course.
   const settled = () => chip.evaluate((el) => Promise.all(el.getAnimations().map((animation) => animation.finished.catch(() => undefined))));
   const pressed = async () => {
@@ -187,7 +186,7 @@ test('sinks a pressed control and steps its colour, and keeps only the colour un
     return style;
   };
   const rest = await chip.evaluate((el) => getComputedStyle(el).backgroundColor);
-  // The release would mark the card read: keep the click from reaching it.
+  // The release would mark everything read: keep the click from reaching it.
   await chip.evaluate((el) => el.addEventListener('click', (event) => event.stopPropagation(), { capture: true }));
   const full = await pressed();
   expect(full.scale).toBe('0.94');

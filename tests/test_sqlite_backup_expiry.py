@@ -298,7 +298,7 @@ def test_symlink_backup_root_is_not_traversed(tmp_path):
     assert (actual_root / backup.name).exists()
 
 
-@pytest.mark.parametrize("publication_evidence", [None, "browser-publication.json", "browser-channel-key.json"])
+@pytest.mark.parametrize("publication_evidence", [None, "browser-publication.json", "browser-publication-v2.json", "browser-channel-key.json"])
 def test_restore_revokes_all_prior_expiry_and_preserves_displaced_writes(restore_state_dir, publication_evidence):
     from storage import browser_publication
 
@@ -354,7 +354,9 @@ def test_restore_without_prior_browser_publication_allows_first_enable(restore_s
     assert "blocked" not in saved.get_json()
     device_channel_release.configure_browser_channel_at_startup()
     assert device_channel_release.start_browser_controller() is not None
-    assert setting.read_settings().blocked is None
+    assert setting.read_settings().blocked == "publication_pairing_verifying"
+    journal = browser_publication._read()
+    assert journal.proposed is None and journal.ack is None and journal.put is None
 
 
 def test_browser_restore_marker_failure_cleans_staging_without_replacing_database(restore_state_dir, monkeypatch):
@@ -366,8 +368,8 @@ def test_browser_restore_marker_failure_cleans_staging_without_replacing_databas
     source = backup / "vibe.sqlite"
     before = db_path.read_bytes(), source.read_bytes()
 
-    def refuse_marker(path, _data):
-        assert path == browser_publication._restore_path(db_path)
+    def refuse_marker(path, _data, *, require_directory_sync):
+        assert require_directory_sync and path == browser_publication._restore_path(db_path)
         raise OSError("browser restore marker disk full")
 
     monkeypatch.setattr(browser_publication, "write_atomic", refuse_marker)

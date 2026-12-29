@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from zoneinfo import ZoneInfo
 
@@ -970,6 +971,11 @@ def _task_update(args, invocation: _ServiceInvocation) -> dict:
             if message_changed
             else task.prompt
         )
+        if message_changed:
+            from storage.harness_delivery import reworded
+
+            caller = cli.caller_context_from_env(invocation.caller_env)
+            reworded(metadata, by=caller.session_id if caller else None)
 
         schedule_type, cron, run_at, timezone_name = _resolve_definition_schedule_update(
             args,

@@ -38,12 +38,13 @@ from types import SimpleNamespace
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 from starlette.datastructures import Headers, MutableHeaders
 
 from config import paths
-from core import control_ipc
+from core import control_ipc, surface_v1
 from config.atomic_io import write_atomic
+from core.json_response import JSONResponse
 from core.delivery_target import normalize_message_kind
 from core.services.dispatch import SOURCE_SCHEDULED
 from modules.im.base import MessageContext
@@ -109,7 +110,15 @@ def _unix_http_protocol():
             def earlier_caller():
                 return control_ipc.earlier_unix_caller(sock)
 
-            self.app_state = {**self.app_state, "avibe_earlier_caller": earlier_caller}
+            def local_caller():
+                from vibe.local_caller import caller_for_pid
+
+                peer = control_ipc.unix_peer_identity(sock)
+                return caller_for_pid(peer.pid)
+
+            self.app_state = {**self.app_state, "avibe_earlier_caller": earlier_caller,
+                              "avibe_local_caller": local_caller,
+                              "avibe_unix_peer": lambda: control_ipc.unix_peer_identity(sock)}
 
     return UnixHTTPProtocol
 
@@ -183,11 +192,13 @@ def _control_auth(instance_id: str, bearer_token: str):
 
     def middleware(app):
         async def authenticate(scope, receive, send):
-            if scope["type"] != "http":
+            websocket = scope["type"] == "websocket"
+            surface_route = scope.get("path", "").startswith(surface_v1.IPC_PREFIX + "/")
+            if scope["type"] != "http" and not (websocket and surface_route):
                 return await app(scope, receive, send)
             values = Headers(scope=scope).getlist("authorization")
             earlier = scope.get("state", {}).get("avibe_earlier_caller")
-            if not values and earlier is not None and earlier():
+            if not surface_route and not values and earlier is not None and earlier():
                 return await app(scope, receive, send)
             scheme, separator, credential = (values[0] if len(values) == 1 else "").partition(" ")
             if not (
@@ -196,17 +207,27 @@ def _control_auth(instance_id: str, bearer_token: str):
                 and credential.isascii()
                 and hmac.compare_digest(credential, bearer_token)
             ):
-                refused.note(scope, "a wrong token" if values else "no token")
+                if websocket:
+                    await send({"type": "websocket.close", "code": 1008})
+                    return
+                if not surface_route:
+                    refused.note(scope, "a wrong token" if values else "no token")
                 refusal = JSONResponse(
                     status_code=401, content={"detail": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"}
                 )
                 return await refusal(scope, receive, send)
 
             async def stamped(message):
-                if message["type"] == "http.response.start":
+                if message["type"] in {"http.response.start", "websocket.accept"}:
                     MutableHeaders(scope=message)[control_ipc.CONTROL_IPC_INSTANCE_HEADER] = instance_id
                 await send(message)
 
+            if websocket and surface_route:
+                from core.surface_peer_policy import CONTROL_AUTH_SCOPE_KEY
+
+                # Only current control credentials confer relay authority. This
+                # server-owned scope value is never read from client headers.
+                scope = {**scope, CONTROL_AUTH_SCOPE_KEY: True}
             return await app(scope, receive, stamped)
 
         return authenticate
@@ -234,6 +255,7 @@ def create_app(
     mark_controller_process()
     app = FastAPI(
         title="avibe internal dispatch",
+        default_response_class=JSONResponse,
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -405,6 +427,16 @@ def create_app(
         # included -- for this private channel, not normalized by FastAPI.
         body = await request.body()
         payload = await asyncio.to_thread(_json_object, body)
+        peer = None
+        # Hardware voice and listener ensure decide authority from this server-owned
+        # kernel fact only; it is never read from the payload or a header.
+        if payload.get("operation") in {"device.voice", "device.voice.listener"}:
+            lookup = request.scope.get("state", {}).get("avibe_unix_peer")
+            if callable(lookup):
+                try:
+                    peer = await asyncio.to_thread(lookup)
+                except (OSError, ValueError):
+                    pass  # Missing kernel identity never grants hardware authority.
         arguments = payload.get("arguments")
         if (payload.get("operation") == "device.voice" and isinstance(arguments, dict)
                 and arguments.get("action") in {"chat_stream", "voice_turn"}):
@@ -415,7 +447,7 @@ def create_app(
 
                 async def produce():
                     response = await handle_control_request(
-                        controller, payload, run_sync=_run_store_step, device_emit=events.put)
+                        controller, payload, run_sync=_run_store_step, device_emit=events.put, peer=peer)
                     await events.put({"event": "result", "result": response})
 
                 operation = asyncio.create_task(produce())
@@ -443,25 +475,22 @@ def create_app(
 
             return StreamingResponse(device_stream(), media_type="application/x-ndjson")
         live_waiter = payload.get("operation") == "vault.fetch.await" or (
-            payload.get("operation") == "agent.run" and isinstance(arguments, dict)
-            and arguments.get("sync_run") is True
-        ) or (
             payload.get("operation") == "device.voice" and isinstance(arguments, dict)
             and arguments.get("action") in {"transcribe", "speech", "chat", "open"}
         )
         if not live_waiter:
-            response = await handle_control_request(controller, payload, run_sync=_run_store_step)
+            response = await handle_control_request(controller, payload, run_sync=_run_store_step, peer=peer)
             content = await asyncio.to_thread(_json_bytes, response)
             return Response(content=content, media_type="application/json")
 
-        # Approval, sync-result and device voice waiters belong to this connection.
-        # Disconnect releases Vault ownership, sync-wait suppression and upstream audio/model calls,
+        # Approval and device voice waiters belong to this connection.
+        # Disconnect releases Vault ownership and upstream audio/model calls,
         # not later acknowledge a result which no caller can receive. Ordinary
         # admitted mutations still finish independently of their connection.
         if (payload.get("operation") == "device.voice" and arguments.get("action") == "open"
                 and await request.is_disconnected()):
             return Response(status_code=499)
-        operation = asyncio.create_task(handle_control_request(controller, payload, run_sync=_run_store_step))
+        operation = asyncio.create_task(handle_control_request(controller, payload, run_sync=_run_store_step, peer=peer))
 
         async def disconnect():
             while not operation.done():
@@ -1815,10 +1844,13 @@ def create_app(
             raise
 
     async def _dispatch_persisted(request: Request) -> Any:
+        return await _dispatch_persisted_payload(await _safe_json(request))
+
+    async def _dispatch_persisted_payload(payload: dict) -> Any:
+        """Shared wake-up owner for Web and authenticated Surface reservations."""
         from storage import message_deliveries
         from storage import workbench_sessions_service
 
-        payload = await _safe_json(request)
         session_id = str(payload.get("session_id") or "").strip()
         delivery_id = str(payload.get("user_message_id") or "").strip()
         if not delivery_id:
@@ -2290,11 +2322,45 @@ def create_app(
     async def _archive_session(request: Request) -> Any:
         body = await _safe_json(request)
         session_id = body.get("session_id") if isinstance(body, dict) else None
-        if (not isinstance(body, dict) or set(body) != {"session_id"} or
+        if (not isinstance(body, dict) or not set(body) <= {"session_id", "authorization_context"} or
+                "session_id" not in body or
                 not isinstance(session_id, str) or not session_id or session_id != session_id.strip()):
             return JSONResponse(status_code=400, content={"ok": False, "error": "invalid_session_id"})
+        auth_ctx = None
+        raw_auth = body.get("authorization_context")
+        if raw_auth is not None:
+            if not isinstance(raw_auth, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "invalid_session_id"})
+            from vibe.authorization import AuthorizationContext
+
+            group_ids = raw_auth.get("group_ids")
+            auth_ctx = AuthorizationContext(
+                instance_role=raw_auth.get("instance_role") if isinstance(raw_auth.get("instance_role"), str) else None,
+                subject=raw_auth.get("subject") if isinstance(raw_auth.get("subject"), str) else None,
+                email=raw_auth.get("email") if isinstance(raw_auth.get("email"), str) else None,
+                instance_id=raw_auth.get("instance_id") if isinstance(raw_auth.get("instance_id"), str) else None,
+                instance_access_source=(
+                    raw_auth.get("instance_access_source")
+                    if isinstance(raw_auth.get("instance_access_source"), str)
+                    else None
+                ),
+                organization_id=(
+                    raw_auth.get("organization_id") if isinstance(raw_auth.get("organization_id"), str) else None
+                ),
+                organization_member_id=(
+                    raw_auth.get("organization_member_id")
+                    if isinstance(raw_auth.get("organization_member_id"), str)
+                    else None
+                ),
+                organization_role=(
+                    raw_auth.get("organization_role") if isinstance(raw_auth.get("organization_role"), str) else None
+                ),
+                group_ids=frozenset(g for g in group_ids if isinstance(g, str)) if isinstance(group_ids, list) else frozenset(),
+                is_remote=bool(raw_auth.get("is_remote")),
+                instance_kind=raw_auth.get("instance_kind") if isinstance(raw_auth.get("instance_kind"), str) else None,
+            )
         try:
-            session = await controller.archive_session(session_id)
+            session = await controller.archive_session(session_id, authorization_context=auth_ctx)
         except LookupError:
             return JSONResponse(status_code=404, content={"ok": False, "error": "session_not_found"})
         except PermissionError as exc:
@@ -2446,7 +2512,8 @@ def create_app(
                 # never fires and the crash-recovery ``running → idle`` reset
                 # (broadcast to no subscriber) would otherwise stay invisible
                 # until a manual reload (Codex P2).
-                yield _sse_event("connected", {})
+                snapshot = getattr(getattr(controller, 'folder_monitor', None), 'snapshot', None)
+                yield _sse_event("connected", {"silent_folders": snapshot} if isinstance(snapshot, list) else {})
                 while True:
                     # Same rule as the UI server's browser feed: a subscriber
                     # that lost an event is not a subscriber any more. Ending it
@@ -2604,13 +2671,8 @@ def create_app(
         Stop button works with just the URL it already has."""
         if archive_turn_id is not None:
             # Recheck the exact target inside Stop, after joining outstanding
-            # writes. Archive already retired the quota queue. Unlike a Bot
-            # reset, this Stop must never grant replay of the stopped Turn.
-            try:
-                result = await manager.cancel(session_id, reset_turn_id=archive_turn_id)
-            finally:
-                if manager._reset_stopped_turns.get(session_id) == archive_turn_id:
-                    manager._reset_stopped_turns.pop(session_id, None)
+            # writes. Archive already retired the quota queue.
+            result = await manager.cancel(session_id, reset_turn_id=archive_turn_id)
         else:
             result = await manager.cancel(session_id, agent_run_id=run_id, person_stop=person_stop)
         status_code = cancel_status_code(result)
@@ -2644,6 +2706,23 @@ def create_app(
 
     # Last registered is outermost, including the browser channel's AccountOutput.
     if instance_id is not None and bearer_token is not None:
+        from core.handlers.surfaces import register_ipc_routes
+
+        from core.delivery_wakes import DeliveryWakes
+
+        app.state.delivery_wakes = DeliveryWakes(_dispatch_persisted_payload)
+        from core.device_listener import ManagedListeners
+        from core.handlers.device_session import DeviceSessions
+
+        controller.device_listeners = ManagedListeners()
+        controller.device_sessions = DeviceSessions(controller, controller.device_listeners, app.state.delivery_wakes)
+
+        async def wake_surface_delivery(payload):
+            admitted = app.state.delivery_wakes.submit(
+                payload["session_id"], payload["user_message_id"])
+            return JSONResponse(status_code=202 if admitted else 503, content={"ok": admitted})
+
+        register_ipc_routes(app, dispatch=wake_surface_delivery)
         app.add_middleware(_control_auth(instance_id, bearer_token))
     return app
 
@@ -2714,14 +2793,19 @@ async def serve(
             log_config=None,
             access_log=False,
             loop="asyncio",
+            proxy_headers=False,
             http=_unix_http_protocol() if isinstance(host, control_ipc.PosixUnixSocketHost) else "auto",
             lifespan="off",
+            ws_max_size=surface_v1.MAX_FRAME_BYTES,
+            ws_max_queue=1,
+            ws_per_message_deflate=False,
         )
         server = _create_controller_loop_server(config)
-        server.listening = getattr(controller, "_internal_server_listening", None)
+        server.listening = getattr(controller, "_internal_server_listening", None) or asyncio.Event()
         unix = isinstance(host, control_ipc.PosixUnixSocketHost)
         bound = await host.start() if unix else host.bind()
         watchdog = getattr(controller, "_loop_watchdog", None)
+        restore_task = None
         try:
             if not unix:
                 host.publish(bound)
@@ -2732,14 +2816,50 @@ async def serve(
             # collection that triggers the freeze after two minutes of uptime.
             if watchdog is not None:
                 watchdog.arm_warm_freeze()
+            if unix:
+                from vibe.voicebox_settings import MODELS, VoiceboxError
+
+                async def restore_hardware():
+                    # Optional hardware never delays the ordinary IPC listener.
+                    await server.listening.wait()
+                    for model in MODELS:
+                        try:
+                            await controller.device_listeners.ensure_async(model, startup=True)
+                        except Exception as error:
+                            code = error.code if isinstance(error, VoiceboxError) else type(error).__name__
+                            logger.info("Voice hardware restore unavailable: %s", code)
+
+                restore_task = asyncio.create_task(restore_hardware(), name="device-listener-restore")
+                controller._device_listener_restore_task = restore_task
             await server.serve(sockets=[bound.listener])
         finally:
-            # Losing the rollback command in a live service must thaw the heap.
-            # At process shutdown it would only repopulate the last GC sweeps.
-            if watchdog is not None and not getattr(controller, "_shutdown_requested", False):
-                watchdog.rollback_warm_freeze()
-            host.cleanup(bound)
+            # Fence every attempt, including manual ensure, before any await.
+            if restore_task is not None:
+                controller.device_listeners.close()
+                restore_task.cancel()
+            # Optional hardware cannot hold the ordinary endpoint or status open.
+            try:
+                if watchdog is not None and not getattr(controller, "_shutdown_requested", False):
+                    watchdog.rollback_warm_freeze()
+            finally:
+                host.cleanup(bound)
+                _write_internal_server_status("stopped")
+            if restore_task is not None:
+                # Both paths have their own short grace and absorb cancellation
+                # only inside that grace. No default-executor work is rejoined.
+                await controller.device_listeners.aclose()
+                deadline = time.monotonic() + .3
+                while not restore_task.done() and time.monotonic() < deadline:
+                    try:
+                        await asyncio.wait({restore_task}, timeout=.02)
+                    except asyncio.CancelledError:
+                        restore_task.cancel()
+                if restore_task.done() and not restore_task.cancelled():
+                    restore_task.exception()
     finally:
+        wakes = getattr(app.state, "delivery_wakes", None)
+        if wakes is not None:
+            await wakes.close()
         listening = getattr(controller, "_internal_server_listening", None)
         if listening is not None:
             listening.set()  # Also release readiness on bind/startup failure.

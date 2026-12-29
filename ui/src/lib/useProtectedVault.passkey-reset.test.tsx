@@ -14,6 +14,14 @@ const NEW_WRAP_META = JSON.stringify({
   copies: [{ kind: 'passkey', cred_id: 'cred-2' }],
 });
 
+const TWO_COPY_WRAP_META = JSON.stringify({
+  v: 2,
+  copies: [
+    { kind: 'passkey', credential_id: 'cred-0' },
+    { kind: 'passkey', credential_id: 'cred-1' },
+  ],
+});
+
 const api = vi.hoisted(() => ({
   getVaultVmk: vi.fn(),
   createVaultAuthzWebAuthnOptions: vi.fn(),
@@ -28,6 +36,9 @@ const sandbox = vi.hoisted(() => ({
   setup: vi.fn(),
   unlock: vi.fn(),
   seal: vi.fn(),
+  approveRelease: vi.fn(),
+  sign: vi.fn(),
+  reveal: vi.fn(),
   resetCount: 0,
 }));
 
@@ -42,6 +53,9 @@ vi.mock('./vaultSandboxClient', async (original) => ({
     setup: sandbox.setup,
     unlock: sandbox.unlock,
     seal: sandbox.seal,
+    approveRelease: sandbox.approveRelease,
+    sign: sandbox.sign,
+    reveal: sandbox.reveal,
   }),
   resetVaultSandboxClient: () => {
     sandbox.active = false;
@@ -382,5 +396,443 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
     expect(errored.result.current.error).toBeNull();
     expect(vaultUnlocked()).toBe(false);
     expect(sandbox.resetCount).toBeGreaterThanOrEqual(1);
+  });
+
+  it('forwards preferredCredentialId on unlockPasskey and reports /passkey/verified with probe_fp and rollback_clear_proof for Owner', async () => {
+    const { useProtectedVault } = await import('./useProtectedVault');
+    const recordVaultPasskeyVerified = vi.fn().mockResolvedValue({ ok: true });
+    const getVaultSettings = vi.fn().mockResolvedValue({
+      ok: true,
+      passkey: {
+        configured: true,
+        protected_count: 2,
+        key_count: 2,
+        is_owner: true,
+        can_reset: false,
+        keys: [
+          {
+            id: 'vaf_key_0',
+            provider_id: 'apple_passwords',
+            independence: 'verified',
+            created_at: '2026-12-27T06:00:00.000Z',
+            last_verified_at: '2026-12-28T06:00:00.000Z',
+            status: 'active',
+            verified_browser_count: 1,
+            verified_device_count: 1,
+            is_legacy: false,
+          },
+          {
+            id: 'vaf_key_1',
+            provider_id: '1password',
+            independence: 'verified',
+            created_at: '2026-12-28T06:00:00.000Z',
+            last_verified_at: '2026-12-28T06:00:00.000Z',
+            status: 'active',
+            verified_browser_count: 1,
+            verified_device_count: 1,
+            is_legacy: false,
+          },
+        ],
+      },
+    });
+    Object.assign(api, { getVaultSettings, recordVaultPasskeyVerified });
+    api.getVaultVmk.mockResolvedValue({ ok: true, exists: true, wrap_meta: TWO_COPY_WRAP_META });
+
+    const { result } = renderHook(() => useProtectedVault());
+    await act(async () => {
+      await result.current.refresh();
+    });
+
+    const proof = 'a'.repeat(64);
+    const rootSha = 'b'.repeat(64);
+    const probeFp = 'c'.repeat(64);
+    sandbox.unlock.mockResolvedValueOnce({
+      state: 'unlocked',
+      wrapMeta: TWO_COPY_WRAP_META,
+      expiresAt: Date.now() + 60_000,
+      copyIndex: 1,
+      credentialId: 'cred-1',
+      otherCopyCorrupt: false,
+      probeFp,
+      rootUnlockProof: proof,
+      rootSha256: rootSha,
+    });
+
+    await act(async () => {
+      await result.current.unlockPasskey({ preferredCredentialId: 'cred-1' });
+    });
+
+    expect(sandbox.unlock).toHaveBeenCalledWith({ wrapMeta: TWO_COPY_WRAP_META, preferredCredentialId: 'cred-1' });
+    await vi.waitFor(() => expect(recordVaultPasskeyVerified).toHaveBeenCalledTimes(1));
+    expect(recordVaultPasskeyVerified).toHaveBeenCalledWith(
+      expect.objectContaining({
+        factor_id: 'vaf_key_1',
+        probe_fp: probeFp,
+        rollback_clear_proof: proof,
+        root_sha256: rootSha,
+        device_class: expect.any(String),
+        source_surface: expect.any(String),
+        browser_family: expect.any(String),
+      }),
+    );
+
+    delete (api as Record<string, unknown>).getVaultSettings;
+    delete (api as Record<string, unknown>).recordVaultPasskeyVerified;
+  });
+
+  it('reports /passkey/drifted when approveProtectedRelease fails with passkey_prf_mismatch in the security window', async () => {
+    const { useProtectedVault } = await import('./useProtectedVault');
+    const recordVaultPasskeyDrifted = vi.fn().mockResolvedValue({ ok: true });
+    const recordVaultPasskeyVerified = vi.fn().mockResolvedValue({ ok: true });
+    const getVaultSettings = vi.fn().mockResolvedValue({
+      ok: true,
+      passkey: {
+        configured: true,
+        protected_count: 2,
+        key_count: 2,
+        is_owner: true,
+        can_reset: false,
+        keys: [
+          {
+            id: 'vaf_key_0',
+            provider_id: null,
+            independence: 'unverified',
+            created_at: '2026-12-27T06:00:00.000Z',
+            last_verified_at: '2026-12-28T06:00:00.000Z',
+            status: 'active',
+            verified_browser_count: 1,
+            verified_device_count: 1,
+            is_legacy: true,
+          },
+          {
+            id: 'vaf_key_1',
+            provider_id: '1password',
+            independence: 'verified',
+            created_at: '2026-12-28T08:00:00.000Z',
+            last_verified_at: '2026-12-28T08:00:00.000Z',
+            status: 'active',
+            verified_browser_count: 1,
+            verified_device_count: 1,
+            is_legacy: false,
+          },
+        ],
+      },
+    });
+    Object.assign(api, { getVaultSettings, recordVaultPasskeyDrifted, recordVaultPasskeyVerified });
+    api.getVaultVmk.mockResolvedValue({ ok: true, exists: true, wrap_meta: TWO_COPY_WRAP_META });
+
+    const { result } = renderHook(() => useProtectedVault());
+    await act(async () => {
+      await result.current.refresh();
+    });
+
+    sandbox.approveRelease.mockRejectedValueOnce(
+      Object.assign(new Error('prf mismatch'), {
+        code: 'passkey_prf_mismatch',
+        diagnostics: { factor_match: 'matched', copy_index: 0 },
+      }),
+    );
+
+    await expect(
+      result.current.approveProtectedRelease([
+        {
+          material: {
+            name: 'STRIPE_LIVE_KEY',
+            envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: TWO_COPY_WRAP_META },
+          },
+          context: {} as never,
+        },
+      ]),
+    ).rejects.toMatchObject({ code: 'passkey_prf_mismatch' });
+
+    await vi.waitFor(() => expect(recordVaultPasskeyDrifted).toHaveBeenCalledWith({ factor_id: 'vaf_key_0' }));
+
+    // If the live server root rotated before getVaultSettings resolved, MUST discard the stale drift report!
+    recordVaultPasskeyDrifted.mockClear();
+    api.getVaultVmk.mockResolvedValueOnce({ ok: true, exists: true, wrap_meta: NEW_WRAP_META });
+    sandbox.approveRelease.mockRejectedValueOnce(
+      Object.assign(new Error('prf mismatch stale'), {
+        code: 'passkey_prf_mismatch',
+        diagnostics: { factor_match: 'matched', copy_index: 0 },
+      }),
+    );
+    await expect(
+      result.current.approveProtectedRelease([
+        {
+          material: {
+            name: 'STRIPE_LIVE_KEY',
+            envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: TWO_COPY_WRAP_META },
+          },
+          context: {} as never,
+        },
+      ]),
+    ).rejects.toMatchObject({ code: 'passkey_prf_mismatch' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(recordVaultPasskeyDrifted).not.toHaveBeenCalled();
+
+    // When in-window failover succeeds and returns `driftedCopyIndices: [0, 1]` with `copyIndex: 1`
+    // + `driftedDiagnostics`, Avibe filters out `copyIndex: 1` (the key that just opened!) before
+    // calling `POST /api/vault/passkey/drifted`, calls `POST /api/vault/passkey/verified` for
+    // `vaf_key_1` to clear any stale drifted badge, AND logs ALL entries of `driftedDiagnostics`
+    // into `vault_audit`.
+    const diagMod = await import('./vaultPasskeyDiagnostics');
+    const reportFailureSpy = vi.spyOn(diagMod, 'reportVaultPasskeyUnlockFailure').mockImplementation(() => {});
+    recordVaultPasskeyDrifted.mockClear();
+    recordVaultPasskeyVerified.mockClear();
+    api.getVaultVmk.mockResolvedValue({ ok: true, exists: true, wrap_meta: TWO_COPY_WRAP_META });
+    sandbox.approveRelease.mockResolvedValueOnce({
+      blindBoxes: [{ ciphertext: 'bb', nonce: 'n', ephemeralPublicKey: 'pk' } as never],
+      copyIndex: 1,
+      driftedCopyIndices: [0, 1],
+      driftedDiagnostics: [
+        {
+          factor_match: 'matched',
+          copy_index: 0,
+          auth_flags: { up: true, uv: true, be: true, bs: true },
+        },
+      ],
+    });
+    try {
+      await expect(
+        result.current.approveProtectedRelease([
+          {
+            material: {
+              name: 'STRIPE_LIVE_KEY',
+              envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: TWO_COPY_WRAP_META },
+            },
+            context: {} as never,
+          },
+        ]),
+      ).resolves.toHaveLength(1);
+      await vi.waitFor(() => expect(recordVaultPasskeyDrifted).toHaveBeenCalledWith({ factor_id: 'vaf_key_0' }));
+      await vi.waitFor(() =>
+        expect(recordVaultPasskeyVerified).toHaveBeenCalledWith(expect.objectContaining({ factor_id: 'vaf_key_1' })),
+      );
+      expect(recordVaultPasskeyDrifted).toHaveBeenCalledTimes(1);
+      expect(recordVaultPasskeyDrifted).not.toHaveBeenCalledWith({ factor_id: 'vaf_key_1' });
+      expect(reportFailureSpy).toHaveBeenCalledWith('passkey_prf_mismatch', {
+        flow: 'approve_release',
+        diagnostics: {
+          factor_match: 'matched',
+          copy_index: 0,
+          auth_flags: { up: true, uv: true, be: true, bs: true },
+        },
+      });
+
+      // Multi-failed error (`driftedCopyIndices: [0, 1]`): reports BOTH copies to `/drifted`!
+      recordVaultPasskeyDrifted.mockClear();
+      sandbox.approveRelease.mockRejectedValueOnce(
+        Object.assign(new Error('both failed'), {
+          code: 'passkey_prf_mismatch',
+          driftedCopyIndices: [0, 1],
+        }),
+      );
+      await expect(
+        result.current.approveProtectedRelease([
+          {
+            material: {
+              name: 'STRIPE_LIVE_KEY',
+              envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: TWO_COPY_WRAP_META },
+            },
+            context: {} as never,
+          },
+        ]),
+      ).rejects.toMatchObject({ code: 'passkey_prf_mismatch' });
+      await vi.waitFor(() => expect(recordVaultPasskeyDrifted).toHaveBeenCalledTimes(2));
+      expect(recordVaultPasskeyDrifted).toHaveBeenCalledWith({ factor_id: 'vaf_key_0' });
+      expect(recordVaultPasskeyDrifted).toHaveBeenCalledWith({ factor_id: 'vaf_key_1' });
+
+      // Length guard (Gate Deputy): 2-copy root + only 1 server key (shifted index) MUST NOT mark
+      // `keys[0]` (which is actually copy 1!) as drifted when copy 0 fails!
+      recordVaultPasskeyDrifted.mockClear();
+      getVaultSettings.mockResolvedValueOnce({
+        ok: true,
+        passkey: {
+          configured: true,
+          protected_count: 2,
+          key_count: 1,
+          is_owner: true,
+          can_reset: false,
+          keys: [
+            {
+              id: 'vaf_key_1',
+              provider_id: '1password',
+              independence: 'verified',
+              created_at: '2026-12-28T08:00:00.000Z',
+              last_verified_at: '2026-12-28T08:00:00.000Z',
+              status: 'active',
+              verified_browser_count: 1,
+              verified_device_count: 1,
+              is_legacy: false,
+            },
+          ],
+        },
+      });
+      sandbox.approveRelease.mockRejectedValueOnce(
+        Object.assign(new Error('copy 0 drifted with shifted server list'), {
+          code: 'passkey_prf_mismatch',
+          diagnostics: { factor_match: 'matched', copy_index: 0 },
+        }),
+      );
+      await expect(
+        result.current.approveProtectedRelease([
+          {
+            material: {
+              name: 'STRIPE_LIVE_KEY',
+              envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: TWO_COPY_WRAP_META },
+            },
+            context: {} as never,
+          },
+        ]),
+      ).rejects.toMatchObject({ code: 'passkey_prf_mismatch' });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(recordVaultPasskeyDrifted).not.toHaveBeenCalled();
+    } finally {
+      reportFailureSpy.mockRestore();
+    }
+
+    delete (api as Record<string, unknown>).getVaultSettings;
+    delete (api as Record<string, unknown>).recordVaultPasskeyDrifted;
+    delete (api as Record<string, unknown>).recordVaultPasskeyVerified;
+  });
+
+  it('notifies passkey status subscribers when durable first-time setup finishes via afterCreated', async () => {
+    const { useProtectedVault } = await import('./useProtectedVault');
+    const { subscribeVaultPasskeyStatusChanged } = await import('./vaultPasskeys');
+    const listener = vi.fn();
+    const unsub = subscribeVaultPasskeyStatusChanged(listener);
+    try {
+      sandbox.setup.mockResolvedValueOnce({
+        wrapMeta: WRAP_META,
+        expiresAt: Date.now() + 60_000,
+        authzRegistration: {
+          challenge_id: 'ch-first',
+          credential: { id: 'cred', rawId: 'cred', type: 'public-key', response: {} },
+        },
+      });
+      api.completeVaultSetup.mockResolvedValueOnce({ ok: true, wrap_meta: WRAP_META });
+      const { result } = renderHook(() => useProtectedVault());
+      await act(async () => {
+        await result.current.setupPasskey();
+      });
+      expect(listener).toHaveBeenCalled();
+      listener.mockClear();
+      act(() => result.current.afterCreated());
+      expect(listener).toHaveBeenCalledTimes(1);
+
+      // Cross-tab passkey-changed and passkey-reset broadcasts also refresh passkey notices in sibling tabs.
+      const otherTab = new FakeBroadcastChannel('avibe-vault-lock');
+      listener.mockClear();
+      act(() => {
+        otherTab.postMessage({ type: 'passkey-changed', wrapMeta: NEW_WRAP_META });
+      });
+      expect(listener).toHaveBeenCalled();
+
+      listener.mockClear();
+      act(() => {
+        otherTab.postMessage('passkey-reset');
+      });
+      expect(listener).toHaveBeenCalled();
+      otherTab.close();
+    } finally {
+      unsub();
+    }
+  });
+
+  it('keeps cached failover key names when initial root discovery moves null -> root, and clears them when root actually changes', async () => {
+    const { useProtectedVault, applyPasskeyChangedState } = await import('./useProtectedVault');
+    const {
+      clearCachedProtectedPasskeyKeys,
+      getCachedProtectedPasskeyKeys,
+      setCachedProtectedPasskeyKeys,
+    } = await import('./vaultPasskeys');
+    clearCachedProtectedPasskeyKeys();
+    // Simulate a freshly opened chat where VaultApprovalCard caches key names BEFORE initial
+    // root discovery (`null -> TWO_COPY_WRAP_META`) completes.
+    setCachedProtectedPasskeyKeys([
+      {
+        id: 'vaf_0',
+        provider_id: 'apple_passwords',
+        created_at: '2026-12-27T06:00:00.000Z',
+        last_verified_at: null,
+        status: 'active',
+        verified_browser_count: 1,
+        verified_device_count: 1,
+        is_legacy: false,
+      },
+      {
+        id: 'vaf_1',
+        provider_id: '1password',
+        created_at: '2026-12-28T08:00:00.000Z',
+        last_verified_at: null,
+        status: 'active',
+        verified_browser_count: 1,
+        verified_device_count: 1,
+        is_legacy: false,
+      },
+    ]);
+    api.getVaultVmk.mockResolvedValue({ ok: true, exists: true, wrap_meta: TWO_COPY_WRAP_META });
+    const { result } = renderHook(() => useProtectedVault());
+    await act(async () => {
+      await result.current.refresh();
+    });
+    // Cached names MUST survive initial `null -> root` discovery!
+    expect(getCachedProtectedPasskeyKeys(2)).toHaveLength(2);
+
+    // Changing from an already-known root to a different root MUST clear the old cached names!
+    act(() => applyPasskeyChangedState(NEW_WRAP_META));
+    expect(getCachedProtectedPasskeyKeys(2)).toBeUndefined();
+  });
+
+  it('strips rootUnlockProof, rootSha256, copyIndex, probeFp, and drifted metadata from sign/reveal return values', async () => {
+    const { useProtectedVault } = await import('./useProtectedVault');
+    api.getVaultVmk.mockResolvedValue({ ok: true, exists: true, wrap_meta: TWO_COPY_WRAP_META });
+    const { result } = renderHook(() => useProtectedVault());
+    await act(async () => {
+      await result.current.refresh();
+    });
+
+    const telemetry = {
+      copyIndex: 1,
+      probeFp: 'fp_1',
+      rootUnlockProof: 'proof_secret',
+      rootSha256: 'a'.repeat(64),
+      driftedCopyIndices: [0],
+      driftedDiagnostics: [{ factor_match: 'matched', copy_index: 0 }],
+    };
+
+    sandbox.sign.mockResolvedValueOnce({
+      signature: '0xsig',
+      recovery_id: 1,
+      ...telemetry,
+    });
+    const signed = await result.current.signProtectedRequest(
+      { name: 'SIGN_KEY', envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: TWO_COPY_WRAP_META } },
+      {},
+      'secp256k1',
+      {} as never,
+    );
+    expect(signed).toEqual({ signature: '0xsig', recovery_id: 1 });
+    expect(signed).not.toHaveProperty('rootUnlockProof');
+    expect(signed).not.toHaveProperty('rootSha256');
+    expect(signed).not.toHaveProperty('copyIndex');
+
+    sandbox.reveal.mockResolvedValueOnce({
+      completed: true,
+      ...telemetry,
+    });
+    const revealed = await result.current.revealProtectedSecret(
+      [
+        {
+          material: { name: 'STRIPE_LIVE_KEY', envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: TWO_COPY_WRAP_META } },
+          context: {} as never,
+        },
+      ],
+      'Secret',
+    );
+    expect(revealed).toEqual({ completed: true });
+    expect(revealed).not.toHaveProperty('rootUnlockProof');
+    expect(revealed).not.toHaveProperty('rootSha256');
+    expect(revealed).not.toHaveProperty('copyIndex');
   });
 });

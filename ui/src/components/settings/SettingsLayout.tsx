@@ -52,8 +52,6 @@ type SettingsItem = {
   icon: React.ComponentType<{ className?: string }>;
   /** Requires instance management capability (`can_manage_instance`). */
   ownerOnly?: boolean;
-  /** Requires the Instance Owner (`is_instance_owner`). */
-  instanceOwnerOnly?: boolean;
   feature?: 'channels';
   /** Listed only inside the Avibe desktop shell (the host, not the viewport). */
   desktopShellOnly?: boolean;
@@ -127,8 +125,8 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
       { path: '/settings/dependencies', labelKey: 'settings.sections.dependencies', icon: Package, ownerOnly: true },
       { path: '/settings/diagnostics', labelKey: 'settings.sections.diagnostics', icon: Stethoscope, ownerOnly: true },
       { path: '/settings/access', labelKey: 'settings.sections.access', icon: ShieldCheck },
-      // Every item in Experimental is Owner-only on the server.
-      { path: '/settings/experimental', labelKey: 'settings.sections.experimental', icon: FlaskConical, instanceOwnerOnly: true },
+      // Experimental settings are Member-managed (Voicebox stays Owner-only inside the page).
+      { path: '/settings/experimental', labelKey: 'settings.sections.experimental', icon: FlaskConical, ownerOnly: true },
     ],
   },
 ];
@@ -312,7 +310,6 @@ export const SettingsLayout: React.FC = () => {
         // Over the wizard, only the sections the setup visit keeps: any other
         // row would leave the setup and lose the step it is on.
         if (setupOrigin && !SETUP_VISIT_SETTINGS_PATHS.has(item.path)) return [];
-        if (item.instanceOwnerOnly && !capabilities.is_instance_owner) return [];
         if (item.ownerOnly && !capabilities.can_manage_instance) return [];
         if (item.desktopShellOnly && !desktopShell) return [];
         return [{
@@ -411,7 +408,7 @@ export const SettingsLayout: React.FC = () => {
       {!desktopShell && (
       <header
         className={clsx(
-          'flex h-[calc(3.5rem+env(safe-area-inset-top))] shrink-0 items-center justify-between border-b border-border bg-surface px-4 pt-[env(safe-area-inset-top)] md:h-14 md:pt-0',
+          'flex h-[calc(3.5rem+env(safe-area-inset-top))] shrink-0 items-center justify-between border-b border-border bg-chrome px-4 pt-[env(safe-area-inset-top)] md:h-14 md:pt-0',
           isContextRewriteEditor && 'max-md:hidden',
         )}
       >
@@ -472,7 +469,7 @@ export const SettingsLayout: React.FC = () => {
         <nav
           aria-label={t('settings.navigationLabel')}
           className={clsx(
-            'min-h-0 shrink-0 border-r border-border bg-surface/70 px-2 pb-[calc(0.75rem+env(safe-area-inset-bottom))] pt-3 md:pb-3 md:pt-[calc(0.75rem+var(--shell-titlebar-inset))]',
+            'min-h-0 shrink-0 border-r border-border bg-chrome/70 px-2 pb-[calc(0.75rem+env(safe-area-inset-bottom))] pt-3 md:pb-3 md:pt-[calc(0.75rem+var(--shell-titlebar-inset))]',
             'w-full flex-col',
             standaloneMenu ? 'md:w-[var(--app-sidebar-w)]' : 'md:w-[196px]',
             atRoot ? 'flex' : 'hidden md:flex',

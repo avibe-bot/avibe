@@ -757,7 +757,7 @@ describe('ChatPage optimistic send', () => {
     await waitFor(() => expect(sendingRows()).toHaveLength(0));
   });
 
-  it('withdraws the row, drops the draft when held back, and shows the archived error when the chat was archived', async () => {
+  it('withdraws the row, keeps the words for later, and shows the archived error when the chat was archived', async () => {
     await openChat();
     const { post, result } = send('one more thing');
 
@@ -766,10 +766,10 @@ describe('ChatPage optimistic send', () => {
       { status: 409 },
     )));
 
-    await expect(result).resolves.toBeUndefined();
+    await expect(result).resolves.toBe(false);
     expect(rowsOf('one more thing')).toHaveLength(0);
     expect(screen.getByText('chat.archived.sendBlocked')).toBeTruthy();
-    expect(mocks.api.cacheSessionDraft).not.toHaveBeenCalled();
+    expect(mocks.api.cacheSessionDraft).toHaveBeenCalledWith(SESSION, 'one more thing');
     expect(mocks.api.convergeSessionArchived).toHaveBeenCalledWith(SESSION);
   });
 
@@ -959,6 +959,9 @@ describe('ChatPage optimistic send', () => {
     expect((screen.getByRole('button', { name: 'No' }) as HTMLButtonElement).disabled).toBe(true);
     const [post] = posts;
     expect(post.body.metadata).toEqual({ quick_reply_for: 'm1', client_message_id: expect.any(String) });
+    // It quotes the message it stands on from the start. The instance makes that quote itself, so none is sent.
+    expect(answerRows('Yes')[0].querySelector('[data-message-quote]')?.textContent).toBe('Pick one');
+    expect(post.body).not.toHaveProperty('quote');
 
     await act(async () => post.reply.resolve(Response.json({ already_answered: true })));
 

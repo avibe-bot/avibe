@@ -1,11 +1,19 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { Check, Copy, GitFork, MessageSquarePlus, TextQuote, TextSelect } from 'lucide-react';
+import { Bookmark, Check, Copy, GitFork, MessageSquarePlus, SmilePlus, TextQuote, TextSelect } from 'lucide-react';
 
+import type { WorkbenchMessage } from '../../context/ApiContext';
 import { Button } from '../ui/button';
+import { passageOf, writtenOf, type Passage } from '../../lib/letters';
 import { selectedMarkdown, wholeMarkdownRange } from '../../lib/markdownSource';
+import { canBeQuoted } from '../../lib/messageQuotes';
+import { useAtHand } from '../../lib/atHand';
 import { copyTextToClipboard } from '../../lib/utils';
+import { leavesFrom } from '../../lib/emojiMotion';
+import { Drawing } from './EmojiDrawing';
+import { TodoActionIcon, type TodoChatPlace } from './todo/TodoMarks';
+import { useTodos, useTodosContext } from './todo/TodosContext';
 
 type SelectionRect = {
   top: number;
@@ -19,11 +27,17 @@ type SelectionRect = {
 type SelectionState = {
   // What Quote and Ask in a new session take; empty for an image or a rule alone.
   text: string;
+  // The same, as the message it stands in has it.
+  /** The same words as they go into the box. */
+  quoted: SelectedWords;
   // What Copy writes: the selected Markdown source, or the plain text when the
   // selection reaches no rendered Markdown.
   copyText: string;
   // The selection widened to the whole bubble(s); null outside any bubble.
   whole: Range | null;
+  from: string | null;
+  // Which of its words, for an emoji on them.
+  passage: Passage | null;
   top: number;
   bottom: number;
   left: number;
@@ -35,6 +49,18 @@ const TOOLBAR_H = 36;
 const GAP = 8;
 const EDGE = 8;
 const PRESS_GRACE_MS = 700;
+// The toolbar comes when the finger or the mouse button is let go. While it is down, only a selection
+// that has stood still this long brings it (owner, 2026-12-29). The same where nobody tells the lift:
+// a handle of a standing selection gives the page a touchstart and never an end (iOS 27, measured).
+const STANDS_STILL_MS = 1500;
+// A change by the keyboard or by the page itself settles this long.
+const SETTLE_MS = 150;
+// After a finger's lift: iOS writes its last range a few ms later, and the App's own correction beside
+// a punctuation mark takes 35 ms more (SelectionEndGuard.js). A double tap selects after its lift.
+const LIFT_MS = 60;
+const TAP_SELECTS_MS = 500;
+// An App may tell the lift of a handle, on the document or the window.
+const HANDLE_LIFT_EVENT = 'avibe:native:selection.lift';
 // The native click that follows a pointer or keyboard activation already handled.
 const CLICK_AFTER_ACTIVATION_MS = 700;
 // iOS keeps touch sequences that start within this padding around a selection
@@ -52,8 +78,67 @@ const toSelectionRect = (rect: DOMRect | DOMRectReadOnly): SelectionRect => ({
   height: rect.height,
 });
 
+const selectedRange = (): Range | null => {
+  const selection = window.getSelection();
+  return selection && !selection.isCollapsed && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+};
+const sameStart = (a: Range, b: Range) => a.startContainer === b.startContainer && a.startOffset === b.startOffset;
+const sameEnd = (a: Range, b: Range) => a.endContainer === b.endContainer && a.endOffset === b.endOffset;
+const sameRange = (a: Range | null, b: Range | null) => Boolean(a && b && sameStart(a, b) && sameEnd(a, b));
+
+/** The message whose bubble holds all of the selection, and which of its words. */
+const messageOf = (range: Range): Pick<SelectionState, 'from' | 'passage'> => {
+  const none = { from: null, passage: null };
+  const start = range.startContainer;
+  const bubble = (start instanceof Element ? start : start.parentElement)?.closest<HTMLElement>('[data-message-bubble], [data-own-bubble]');
+  if (!bubble) return none;
+  // A triple click ends at the start of what follows, and has none of it: the words decide, not where the range ends.
+  const inside = range.cloneRange();
+  if (!bubble.contains(range.endContainer)) inside.setEnd(bubble, bubble.childNodes.length);
+  if (inside.toString().trim() !== range.toString().trim()) return none;
+  const from = bubble.closest<HTMLElement>('[data-message-id]')?.dataset.messageId ?? null;
+  return { from, passage: from === null ? null : passageOf(bubble, inside) };
+};
+
+/** Selected words of one message: as he sees them, a line for each line and row, and `source` as the message writes them
+ *  where that differs. A mention is drawn as a name, and written as whom it names: the message is searched for that.
+ *  `nth`: which of the places where they stand there. */
+export type SelectedWords = { text: string; source?: string; nth?: number };
+const LINES = 'address, blockquote, div, dd, dt, h1, h2, h3, h4, h5, h6, li, p, pre, table, tr';
+const NOT_WORDS = 'button, .bot-avatar, .select-none, [aria-hidden="true"], [data-message-marks], [data-message-beside]';
+
+const lines = (text: string) => text.split('\n').map((line) => line.trimEnd()).filter((line) => line.trim()).join('\n').trim();
+
+function selectedWords(range: Range): SelectedWords {
+  const words = range.cloneContents();
+  const within = range.commonAncestorContainer;
+  const code = Boolean((within instanceof Element ? within : within.parentElement)?.closest('pre'));
+  for (const other of words.querySelectorAll(NOT_WORDS)) other.remove();
+  let text = '';
+  const read = (node: Node) => {
+    if (node instanceof Text) text += code || node.parentElement?.closest('pre') ? node.data : node.data.replace(/\s+/g, ' ');
+    const line = node instanceof Element && (node.matches(LINES) || node.tagName === 'BR');
+    if (line) text += '\n';
+    else if (node instanceof Element && node.matches('td, th') && node.previousElementSibling) text += ' | ';
+    node.childNodes.forEach(read);
+    if (line) text += '\n';
+  };
+  read(words);
+  const mentions = words.querySelectorAll<HTMLElement>('[data-bot-mention], [data-agent-mention], [data-session-mention]');
+  for (const chip of mentions) chip.replaceWith(writtenOf(chip));
+  return {
+    text: lines(text),
+    ...(mentions.length ? { source: words.textContent!.trim() } : {}),
+  };
+}
+
+/** The emojis at hand and, as `null`, the way to all of them. Mounted with the toolbar, so their order stays while it is up. */
+const Hand: React.FC<{ children: (emoji: string | null) => React.ReactNode }> = ({ children }) => (
+  <div className="flex items-center justify-between border-b border-border px-1">{[...useAtHand(), null].map(children)}</div>
+);
+
 // A floating toolbar that appears over a text selection inside the chat
-// transcript. "Quote" appends the (quoted) selection to the current composer
+// transcript. "Quote" quotes the selection in the current composer
 // (only offered when the composer can accept it); "Ask in a new session" forks +
 // prefills the fork's draft (only offered when the session is forkable); "Copy"
 // copies the Markdown the selected part of the bubble was written in; "Select
@@ -66,14 +151,23 @@ export const SelectionQuoteToolbar: React.FC<{
   // Both write actions are optional and hidden rather than offered just to fail.
   // ``onQuote`` is omitted for a read-only (archived) transcript, whose composer
   // is disabled — inserting there would only leave an unsendable draft.
-  onQuote?: (text: string) => void;
+  // ``from`` is the message the words stand in, when they stand in one.
+  onQuote?: (words: SelectedWords, from: string | null) => void;
+  /** The emojis at hand above the actions, when the words stand in one message; `null` is the way to all of them. */
+  onReact?: (from: string, emoji: string | null, words: Passage | null) => void;
   // Omitted when the session can't be forked (no native id yet, or archived —
   // archive is terminal, so the fork endpoint refuses it).
   onAskInNew?: (text: string) => void;
   /** With a partner it begins a new topic; an ordinary chat is forked into a new session. */
   newTopic?: boolean;
-}> = ({ containerRef, onQuote, onAskInNew, newTopic = false }) => {
+  /** Room metadata for adding chosen words to 待办 / 收藏. */
+  todoPlace?: TodoChatPlace | null;
+  /** Transcript messages for checking quotability and revision on chosen words. */
+  messageById?: ReadonlyMap<string, WorkbenchMessage>;
+}> = ({ containerRef, onQuote, onReact, onAskInNew, newTopic = false, todoPlace, messageById }) => {
   const { t } = useTranslation();
+  const { todosStatus } = useTodos();
+  const { store, canManageTodos, addTodo, strikeTodo, setKeep } = useTodosContext();
   const [sel, setSel] = useState<SelectionState | null>(null);
   const [copied, setCopied] = useState(false);
   // Counts selection changes, so work finishing later (the clipboard write, the
@@ -87,10 +181,16 @@ export const SelectionQuoteToolbar: React.FC<{
     deferred: boolean;
   } | null>(null);
   const pressExpiryRef = useRef<number | null>(null);
+  // The range the toolbar stands over: the browser also reports changes that change nothing.
+  const drawnRef = useRef<Range | null>(null);
   const activatedAtRef = useRef(Number.NEGATIVE_INFINITY);
   // A receipt for the touch action already run on pointerup, not a selection
   // lock. Only its trailing touchend is consumed; a new gesture clears it.
   const touchActivationRef = useRef<HTMLButtonElement | null>(null);
+  // When a touch activation dismisses this portal at pointerup, the browser can
+  // still dispatch a trailing synthetic click at the same coordinates onto the
+  // bubble underneath (opening MessageActions' bar). Swallow that single click.
+  const pendingTouchClickRef = useRef<{ x: number; y: number; at: number } | null>(null);
   const [width, setWidth] = useState(0);
   const [height, setHeight] = useState(TOOLBAR_H);
   // Touch (coarse pointer — phones AND tablets/iPads) is where the OS selection
@@ -102,6 +202,7 @@ export const SelectionQuoteToolbar: React.FC<{
   const recompute = useCallback(() => {
     const container = containerRef.current;
     if (!container) return;
+    drawnRef.current = null;
     const selection = window.getSelection();
     if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
       setSel(null);
@@ -127,10 +228,15 @@ export const SelectionQuoteToolbar: React.FC<{
       setSel(null);
       return;
     }
+    drawnRef.current = range.cloneRange();
+    const where = messageOf(range);
+    const quoted = where.from ? selectedWords(range) : null;
     setSel({
       text,
+      quoted: quoted?.text ? { ...quoted, ...(where.passage ? { nth: where.passage.nth } : {}) } : { text: lines(text.replace(/ *\t */g, ' | ')) },
       copyText: markdown ?? text,
       whole: wholeMarkdownRange(range, container),
+      ...where,
       top: rect.top,
       bottom: rect.bottom,
       left: rect.left + rect.width / 2,
@@ -163,13 +269,93 @@ export const SelectionQuoteToolbar: React.FC<{
     const container = containerRef.current;
     if (!container) return;
     let timer = 0;
-    // Debounce so the toolbar appears when the selection settles, not on every
-    // intermediate range while dragging the selection / handles.
-    const onPointerDown = () => {
+    // What makes the selection now; until something is pressed, what this device is used with.
+    let by: 'mouse' | 'finger' | 'keys' = isTouch ? 'finger' : 'mouse';
+    // The mouse button or the finger that makes it is down, and its release will be told.
+    let held = false;
+    // The range that stood when the finger came down: it may be on one of its handles.
+    let standing: Range | null = null;
+    let liftedAt = Number.NEGATIVE_INFINITY;
+    const showIn = (ms: number) => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = 0;
+        recompute();
+      }, ms);
+    };
+    const hold = (on: 'mouse' | 'finger', told: boolean) => {
+      by = on;
+      held = told;
+      liftedAt = Number.NEGATIVE_INFINITY;
+      if (timer) showIn(STANDS_STILL_MS);
+    };
+    const letGo = (ms: number) => {
+      if (!held) return;
+      held = false;
+      showIn(ms);
+    };
+    const inToolbar = (e: Event) => Boolean(toolbarRef.current?.contains(e.target as Node));
+    const onPointerDown = (e: PointerEvent) => {
+      if (!inToolbar(e) && e.pointerType === 'mouse') {
+        standing = null;
+        // A Mac's ctrl-click opens the menu, and its release is never told.
+        hold('mouse', e.button === 0 && !e.ctrlKey);
+      }
       // A new gesture invalidates any prior button press, including one whose
       // terminal event was delivered outside the toolbar or not delivered at all.
       touchActivationRef.current = null;
+      pendingTouchClickRef.current = null;
       clearPress();
+    };
+    const onDocumentClick = (e: MouseEvent) => {
+      const pending = pendingTouchClickRef.current;
+      if (!pending) return;
+      pendingTouchClickRef.current = null;
+      // Never swallow keyboard/AT clicks (detail === 0) or clicks elsewhere on the page.
+      if (e.detail === 0) return;
+      if (e.timeStamp - pending.at > CLICK_AFTER_ACTIVATION_MS) return;
+      if (Math.hypot(e.clientX - pending.x, e.clientY - pending.y) > 24) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+    };
+    // A second click may be followed by a third, which selects more.
+    const onMouseUp = (e: MouseEvent) => {
+      if (by === 'mouse') letGo(e.detail > 1 ? SETTLE_MS : 0);
+    };
+    // A release nobody reported (over the system's menu, after a native drag) shows in the next move.
+    const onPointerMove = (e: PointerEvent) => {
+      if (by === 'mouse' && e.pointerType === 'mouse' && !(e.buttons & 1)) letGo(0);
+    };
+    const onMouseTaken = () => {
+      if (by === 'mouse') letGo(0);
+    };
+    const onTouchStart = (e: TouchEvent) => {
+      if (inToolbar(e) || e.touches.length > 1) return;
+      standing = selectedRange()?.cloneRange() ?? null;
+      hold('finger', !standing);
+    };
+    // After a handle the end comes late, with the next finger, whose start follows at once.
+    const onTouchEnd = (e: TouchEvent) => {
+      if (by !== 'finger' || e.touches.length > 0) return;
+      standing = null;
+      liftedAt = performance.now();
+      if (held) letGo(LIFT_MS);
+      else if (timer) showIn(SETTLE_MS);
+    };
+    const onTouchCancel = () => {
+      if (by === 'finger') letGo(STANDS_STILL_MS);
+    };
+    const onHandleLift = () => {
+      held = false;
+      standing = null;
+      liftedAt = performance.now();
+      showIn(LIFT_MS);
+    };
+    const onKeyDown = () => {
+      if (by === 'mouse' && held) return;
+      by = 'keys';
+      held = false;
     };
     const onSelectionChange = () => {
       generationRef.current += 1;
@@ -187,8 +373,23 @@ export const SelectionQuoteToolbar: React.FC<{
         return;
       }
       clearPress();
-      window.clearTimeout(timer);
-      timer = window.setTimeout(recompute, 150);
+      const range = selectedRange();
+      if (by === 'keys' || sameRange(range, drawnRef.current)) {
+        showIn(SETTLE_MS);
+        return;
+      }
+      // Drawn already, so this is no last write of the lift before it.
+      if (drawnRef.current) liftedAt = Number.NEGATIVE_INFINITY;
+      drawnRef.current = null;
+      setSel(null);
+      // A press on other words, not on a handle, moves both ends; its lift is told.
+      if (standing && (!range || !(sameStart(range, standing) || sameEnd(range, standing)))) {
+        standing = null;
+        held = true;
+      }
+      if (held || standing) showIn(STANDS_STILL_MS);
+      else if (by === 'mouse') showIn(SETTLE_MS);
+      else showIn(performance.now() - liftedAt < TAP_SELECTS_MS ? LIFT_MS : STANDS_STILL_MS);
     };
     // Follow the selection through scrolling: hide while scrolling, then re-show
     // at the new position once it settles. The toolbar persists as long as the
@@ -196,20 +397,43 @@ export const SelectionQuoteToolbar: React.FC<{
     const onScroll = () => {
       clearPress();
       setSel(null);
-      window.clearTimeout(timer);
-      timer = window.setTimeout(recompute, 150);
+      showIn(held ? STANDS_STILL_MS : SETTLE_MS);
     };
     document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('click', onDocumentClick, true);
     document.addEventListener('selectionchange', onSelectionChange);
+    document.addEventListener('mouseup', onMouseUp, true);
+    document.addEventListener('pointermove', onPointerMove, { capture: true, passive: true });
+    document.addEventListener('pointercancel', onMouseTaken, true);
+    document.addEventListener('dragend', onMouseTaken, true);
+    window.addEventListener('blur', onMouseTaken);
+    document.addEventListener('touchstart', onTouchStart, { capture: true, passive: true });
+    document.addEventListener('touchend', onTouchEnd, true);
+    document.addEventListener('touchcancel', onTouchCancel, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener(HANDLE_LIFT_EVENT, onHandleLift, true);
     container.addEventListener('scroll', onScroll, { passive: true });
     return () => {
       window.clearTimeout(timer);
       clearPress(false);
       document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('click', onDocumentClick, true);
       document.removeEventListener('selectionchange', onSelectionChange);
+      document.removeEventListener('mouseup', onMouseUp, true);
+      document.removeEventListener('pointermove', onPointerMove, true);
+      document.removeEventListener('pointercancel', onMouseTaken, true);
+      document.removeEventListener('dragend', onMouseTaken, true);
+      window.removeEventListener('blur', onMouseTaken);
+      document.removeEventListener('touchstart', onTouchStart, true);
+      document.removeEventListener('touchend', onTouchEnd, true);
+      document.removeEventListener('touchcancel', onTouchCancel, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener(HANDLE_LIFT_EVENT, onHandleLift, true);
       container.removeEventListener('scroll', onScroll);
     };
-  }, [armPressExpiry, clearPress, containerRef, recompute]);
+  }, [armPressExpiry, clearPress, containerRef, isTouch, recompute]);
+
+  const canTodo = Boolean(canManageTodos && todosStatus !== 'forbidden' && todoPlace?.partner && !todoPlace.readOnly);
 
   // Measure the rendered toolbar so we can clamp it on-screen by its real width
   // and height (label widths vary by locale + which actions are shown).
@@ -218,7 +442,7 @@ export const SelectionQuoteToolbar: React.FC<{
       setWidth(toolbarRef.current.offsetWidth);
       setHeight(toolbarRef.current.offsetHeight || TOOLBAR_H);
     }
-  }, [sel, onQuote, onAskInNew, isTouch]);
+  }, [sel, onQuote, onReact, onAskInNew, isTouch, todoPlace, canTodo]);
 
   if (!sel) return null;
   // Quote and Ask in a new session carry text, so an image or a rule alone offers neither.
@@ -232,7 +456,7 @@ export const SelectionQuoteToolbar: React.FC<{
     setCopied(false);
   };
   const runQuote = () => {
-    onQuote?.(sel.text);
+    onQuote?.(sel.quoted, sel.from);
     dismiss();
   };
   const runAsk = () => {
@@ -299,13 +523,19 @@ export const SelectionQuoteToolbar: React.FC<{
     }
     activatedAtRef.current = e.timeStamp;
     touchActivationRef.current = e.pointerType === 'touch' ? e.currentTarget : null;
+    pendingTouchClickRef.current = e.pointerType === 'touch'
+      ? { x: e.clientX, y: e.clientY, at: e.timeStamp }
+      : null;
     run();
   };
   const handleTouchEnd = (e: React.TouchEvent) => {
     // iOS's native tap processing follows pointerup and can clear the range we
     // just widened. Cancelling pointerdown only suppresses compatibility mouse
     // events; consume this touch default too, but only for a completed action.
-    if (touchActivationRef.current?.contains(e.target as Node)) e.preventDefault();
+    if (touchActivationRef.current?.contains(e.target as Node)) {
+      e.preventDefault();
+      pendingTouchClickRef.current = null;
+    }
     touchActivationRef.current = null;
   };
   const handleKeyDown = (e: React.KeyboardEvent, run: () => void) => {
@@ -397,6 +627,52 @@ export const SelectionQuoteToolbar: React.FC<{
     ));
   }
 
+  const from = onReact ? sel.from : null;
+  const reactWith = (emoji: string | null, { currentTarget }: React.SyntheticEvent) => () => {
+    if (emoji) leavesFrom(currentTarget, emoji);
+    if (from) onReact?.(from, emoji, sel.passage);
+    dismiss();
+  };
+  const selectedMessage = sel.from && messageById ? messageById.get(sel.from) : undefined;
+  const messageEligible = !messageById || canBeQuoted(selectedMessage);
+  const canKeepSelection = Boolean(sel.text && sel.from && sel.passage && todoPlace && messageEligible);
+  const wordsText = sel.text.replace(/\s+/g, ' ').trim();
+  const keptAlready = canKeepSelection && sel.from ? store.keepOfWords(sel.from, sel.passage) : undefined;
+  const todoAlready = canKeepSelection && canTodo && sel.from ? store.todoOfWords(sel.from, sel.passage) : undefined;
+  const runTodo = () => {
+    if (todoAlready) {
+      strikeTodo(todoAlready);
+    } else if (canKeepSelection && canTodo && sel.from && sel.passage && todoPlace?.partner) {
+      addTodo({
+        sessionId: todoPlace.sessionId,
+        messageId: sel.from,
+        partner: todoPlace.partner,
+        topic: todoPlace.topic,
+        line: wordsText,
+        words: sel.passage,
+      });
+    }
+    dismiss();
+  };
+  const runKeep = () => {
+    if (canKeepSelection && sel.from && sel.passage && todoPlace) {
+      setKeep({
+        sessionId: todoPlace.sessionId,
+        messageId: sel.from,
+        kept: !keptAlready,
+        words: sel.passage,
+        optimistic: {
+          partner: todoPlace.partner,
+          topic: todoPlace.topic,
+          title: todoPlace.title,
+          agent_backend: todoPlace.agentBackend ?? null,
+          line: wordsText,
+          at: new Date().toISOString(),
+        },
+      });
+    }
+    dismiss();
+  };
   const itemClass = 'h-9 gap-1.5 rounded-none px-3 text-[13px] font-medium';
 
   return createPortal(
@@ -405,8 +681,27 @@ export const SelectionQuoteToolbar: React.FC<{
       role="toolbar"
       onTouchEnd={handleTouchEnd}
       style={{ position: 'fixed', top, left, maxWidth: 'calc(100vw - 16px)', transform: 'translateX(-50%)', zIndex: 60 }}
-      className="flex items-center overflow-x-auto rounded-lg border border-edge bg-popover shadow-elevation-2"
+      className="flex flex-col overflow-hidden rounded-lg border border-edge bg-popover shadow-elevation-2"
     >
+      {from && (
+        <Hand>
+          {(emoji) => (
+            <Button
+              key={emoji ?? 'more'}
+              variant="ghost"
+              aria-label={emoji ?? t('chat.react.more')}
+              className="grid size-10 place-items-center rounded-full p-0 text-xl leading-none text-muted"
+              onPointerDown={handlePointerDown}
+              onPointerUp={(e) => handlePointerUp(e, reactWith(emoji, e))}
+              onKeyDown={(e) => handleKeyDown(e, reactWith(emoji, e))}
+              onClick={(e) => handleClick(e, reactWith(emoji, e))}
+            >
+              {emoji ? <Drawing emoji={emoji} size={22} /> : <SmilePlus className="size-4" />}
+            </Button>
+          )}
+        </Hand>
+      )}
+      <div data-selection-items="" className="flex items-center overflow-x-auto">
       {/* Separators sit BEFORE each item after the first, so a hidden action
           never leaves a dangling divider at the edge of the bar. */}
       {quote && (
@@ -465,6 +760,41 @@ export const SelectionQuoteToolbar: React.FC<{
             {t('chat.selection.selectAll')}
           </Button>
         </>
+      )}
+      </div>
+      {/* Second row for 待办 / 收藏 so today's selection row never moves and each is one tap away. */}
+      {canKeepSelection && (
+        <div data-selection-keep="" className="flex items-center border-t border-border">
+          {canTodo ? (
+            <>
+              <Button
+                variant="ghost"
+                data-selection-todo=""
+                className={itemClass}
+                onPointerDown={handlePointerDown}
+                onPointerUp={(e) => handlePointerUp(e, runTodo)}
+                onKeyDown={(e) => handleKeyDown(e, runTodo)}
+                onClick={(e) => handleClick(e, runTodo)}
+              >
+                <TodoActionIcon crossed={Boolean(todoAlready)} />
+                {todoAlready ? t('todo.cross') : t('todo.add')}
+              </Button>
+              <span className="h-5 w-px bg-border" />
+            </>
+          ) : null}
+          <Button
+            variant="ghost"
+            data-selection-kept=""
+            className={itemClass}
+            onPointerDown={handlePointerDown}
+            onPointerUp={(e) => handlePointerUp(e, runKeep)}
+            onKeyDown={(e) => handleKeyDown(e, runKeep)}
+            onClick={(e) => handleClick(e, runKeep)}
+          >
+            <Bookmark className={keptAlready ? 'size-3.5 fill-current text-mint-ink' : 'size-3.5 text-muted'} />
+            {keptAlready ? t('todo.unkeep') : t('todo.keep')}
+          </Button>
+        </div>
       )}
     </div>,
     document.body,

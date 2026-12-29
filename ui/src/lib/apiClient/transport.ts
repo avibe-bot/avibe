@@ -5,6 +5,7 @@ import {
   selectApiErrorFields,
 } from '../../context/apiErrorParse';
 import { apiFetch } from '../apiFetch';
+import { FilesApiError, SILENT_FOLDER_ERROR_CODES, fileBrowserErrorMessage } from '../filesApi';
 import { invalidateInFlightGets } from '../inFlightGets';
 import {
   beginLocalStoreRead,
@@ -60,11 +61,17 @@ export type ApiTransportDeps = {
 export type ApiRequestOptions = {
   clearCache?: boolean;
   handleError?: boolean;
+  /** Reject as always, without a toast: the caller says it in its own place. */
+  quiet?: boolean;
   expectedCodes?: readonly string[];
 };
 
 export type ApiGetOptions = {
+  /** ``false`` neither announces a refusal nor rejects: the ERROR BODY is returned as the answer, for a caller that
+   *  reads ``ok`` or ``code`` itself. A list read that way looks empty when it failed; use ``quiet`` for it. */
   handleError?: boolean;
+  /** Reject as always, without a toast: the caller says it in its own place. */
+  quiet?: boolean;
   expectedCodes?: readonly string[];
   signal?: AbortSignal;
 };
@@ -72,6 +79,7 @@ export type ApiGetOptions = {
 export type ApiCachedGetOptions = {
   cache?: boolean;
   handleError?: boolean;
+  quiet?: boolean;
 };
 
 export type ApiTransport = {
@@ -81,7 +89,7 @@ export type ApiTransport = {
   handleApiError: (
     res: Response,
     path: string,
-    opts?: { expectedCodes?: readonly string[] },
+    opts?: { expectedCodes?: readonly string[]; quiet?: boolean },
   ) => Promise<never>;
   getJson: <T = ApiJsonPayload>(path: string, opts?: ApiGetOptions) => Promise<T>;
   readShowPageJson: <T = ApiJsonPayload>(path: string) => Promise<T>;
@@ -103,7 +111,7 @@ export type ApiTransport = {
   postJson: <T = ApiJsonPayload>(
     path: string,
     payload: unknown,
-    opts?: { handleError?: boolean; expectedCodes?: readonly string[] },
+    opts?: { handleError?: boolean; quiet?: boolean; expectedCodes?: readonly string[] },
   ) => Promise<T>;
   deleteJson: <T = ApiJsonPayload>(
     path: string,
@@ -185,7 +193,7 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
   const handleApiError = async (
     res: Response,
     path: string,
-    { expectedCodes }: { expectedCodes?: readonly string[] } = {},
+    { expectedCodes, quiet = false }: { expectedCodes?: readonly string[]; quiet?: boolean } = {},
   ): Promise<never> => {
     let errorMessage = `Request failed: ${path} (${res.status})`;
     let errorCode: string | null = null;
@@ -202,9 +210,18 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
           // Localize by code, falling back to the server-provided message so we never render a
           // key like ``errors.[object Object]``.
           errorCode = parsed.code;
-          errorMessage = parsed.code
-            ? tRef.current(`errors.${parsed.code}`, { defaultValue: parsed.fallback })
-            : parsed.fallback;
+          if (parsed.code && SILENT_FOLDER_ERROR_CODES.has(parsed.code)) {
+            const onMacos = Boolean((data as { error?: { on_macos?: unknown } } | undefined)?.error?.on_macos === true);
+            errorMessage = fileBrowserErrorMessage(
+              new FilesApiError(parsed.code, parsed.fallback, onMacos),
+              tRef.current,
+              parsed.fallback,
+            );
+          } else {
+            errorMessage = parsed.code
+              ? tRef.current(`errors.${parsed.code}`, { defaultValue: parsed.fallback })
+              : parsed.fallback;
+          }
         }
       }
     } catch {
@@ -225,7 +242,7 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
       });
 
       // Show toast to user
-      showToast(errorMessage, 'error');
+      if (!quiet) showToast(errorMessage, 'error');
     }
 
     // Archive is TERMINAL, so this particular refusal is not a failure to retry
@@ -244,11 +261,11 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
 
   const getJson = async <T = ApiJsonPayload>(
     path: string,
-    { handleError = true, expectedCodes, signal }: ApiGetOptions = {},
+    { handleError = true, quiet = false, expectedCodes, signal }: ApiGetOptions = {},
   ): Promise<T> => {
     const res = await (signal ? apiFetch(path, { signal }) : apiFetch(path));
-    if (!res.ok && handleError) {
-      await handleApiError(res, path, { expectedCodes });
+    if (!res.ok && (handleError || quiet)) {
+      await handleApiError(res, path, { expectedCodes, quiet });
     }
     return res.json() as Promise<T>;
   };
@@ -301,11 +318,11 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
     ttlMs = 1500,
     opts?: ApiCachedGetOptions,
   ): Promise<T> => {
-    // Best-effort callers (handleError: false) bypass the shared read cache so a
+    // Best-effort and quiet callers bypass the shared read cache so a
     // silently-failing request can't hand its suppressed-error promise to a
     // toast-enabled caller hitting the same path.
-    if (opts?.cache === false || opts?.handleError === false) {
-      return getJson<T>(path, { handleError: opts?.handleError });
+    if (opts?.cache === false || opts?.handleError === false || opts?.quiet) {
+      return getJson<T>(path, { handleError: opts?.handleError, quiet: opts?.quiet });
     }
     const now = Date.now();
     const cached = readCache.get(path);
@@ -416,12 +433,13 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
     {
       clearCache = true,
       handleError = true,
+      quiet = false,
       expectedCodes,
     }: ApiRequestOptions = {},
   ): Promise<{ res: Response; payloadJson: T }> => {
     const res = await apiFetch(path, init);
-    if (!res.ok && handleError) {
-      await handleApiError(res, errorPath, { expectedCodes });
+    if (!res.ok && (handleError || quiet)) {
+      await handleApiError(res, errorPath, { expectedCodes, quiet });
     }
     const payloadJson = (await res.json().catch(() => ({}))) as T;
     if (res.ok && clearCache) {
@@ -433,7 +451,7 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
   const postJson = async <T = ApiJsonPayload>(
     path: string,
     payload: unknown,
-    opts?: { handleError?: boolean; expectedCodes?: readonly string[] },
+    opts?: { handleError?: boolean; quiet?: boolean; expectedCodes?: readonly string[] },
   ): Promise<T> => {
     const { payloadJson } = await requestJson<T>(
       path,

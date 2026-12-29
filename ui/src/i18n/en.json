@@ -735,6 +735,12 @@
     "doctor": "Doctor",
     "inbox": "Inbox",
     "capabilities": "Capabilities",
+    "abilities": {
+      "intelligence": "Intelligence",
+      "contacts": "Contacts",
+      "skills": "Skills",
+      "vaults": "Vaults"
+    },
     "more": "More",
     "apps": "Apps",
     "workbench": "Workbench",
@@ -1186,7 +1192,7 @@
     "browserExtensionSettingUnavailable": "The browser access setting is temporarily unavailable. Try again.",
     "browserExtensionPairingChanged": "Browser access is paused because the pairing changed. Turn it off before enabling it for the new pairing.",
     "browserExtensionPublicationPairingRequired": "Avibe can’t update this instance’s browser connection addresses. Pair this instance again under Remote access to resume updates.",
-    "browserExtensionPublicationPairingVerifying": "Avibe is checking the new pairing before updating browser connection addresses.",
+    "browserExtensionPublicationPairingVerifying": "Avibe is verifying the browser connection before updating its addresses.",
     "browserExtensionPaused": "Browser access is paused while Remote access is unavailable.",
     "browserExtensionUnpaired": "Pair this instance to use browser access. You can turn off the saved setting now.",
     "browserExtensionPairingUnavailable": "Browser access needs an active pairing. Check Remote access, then try again.",
@@ -1235,6 +1241,7 @@
       "installing": "Installing…",
       "installed": "{{name}} is ready.",
       "installFailed": "Install failed.",
+      "emojiCredit": "Emoji drawings <set>Noto Emoji</set> · Google · <license>CC BY 4.0</license> · modified",
       "backendsTitle": "Agent backends",
       "backendsDetail": "Claude · OpenCode · Codex · Antigravity — managed in the Backends tab.",
       "manageBackends": "Manage in Backends",
@@ -3332,6 +3339,7 @@
             "oauthExpired": "Sign in again",
             "balanceExhausted": "Out of balance",
             "credentialRevoked": "Invalid or no access",
+            "credentialUnreadable": "Can't read credential",
             "accountBanned": "Account restricted",
             "planExcludesProduct": "Plan doesn't include Codex",
             "spendLimitReached": "Usage limit reached"
@@ -3797,6 +3805,7 @@
           "exa": "Semantic web search with query-relevant highlights included in the search price.",
           "keenable": "Web search with query-relevant snippets, built for AI agents.",
           "youcom": "Web search with query-relevant snippets.",
+          "searchapi": "Google web search results with their snippets.",
           "exa-mcp": "Keyless Exa search. Free and IP rate-limited; no key or setup is required.",
           "keenable-public": "Keyless Keenable search. Free and IP rate-limited; no key or setup is required.",
           "youcom-mcp": "Keyless You.com search. Free and rate-limited; no key or setup is required."
@@ -3852,6 +3861,8 @@
       "pushHint": "Whether this browser receives pushes at all.",
       "nativePushTitle": "iPhone notifications",
       "nativePushHint": "Alerts from this Avibe app. This iPhone only.",
+      "androidPushTitle": "Android notifications",
+      "androidPushHint": "Alerts from this Avibe app. This Android device only.",
       "desktopTitle": "Desktop app notifications",
       "desktopHint": "Vault approvals and finished background runs. This computer only; same switch as the menu bar.",
       "desktopHintMenuBar": "Vault approvals and finished background runs. Switch them for this computer from the menu bar icon › Notifications.",
@@ -3868,16 +3879,6 @@
         "description": "Experimental: save restore points of a conversation. Context only, not files, working directory, Show Pages, or anything commands did. A conversation returned to a restore point can't continue on an older Avibe; upgrade again and it works. Nothing is lost.",
         "loadFailed": "Could not load restore points setting. Try again.",
         "saveFailed": "Couldn't save restore points setting. Try again."
-      },
-      "topicList": {
-        "title": "Topics",
-        "summary": "Experimental: sessions and projects in one list. Until you reply, a Bot can rewrite its last message instead of sending another.",
-        "use": "Use Topics",
-        "description": "Turning it off brings back the previous interface. Everything is kept.",
-        "badgeOn": "On",
-        "badgeOff": "Off",
-        "loadFailed": "Couldn't load the Topics setting.",
-        "saveFailed": "Couldn't save the Topics setting. Try again."
       },
       "contextRewrite": {
         "title": "Context rewrite",
@@ -4003,13 +4004,13 @@
         "ownedPointerFile": "From an instruction file — view-only here. Edit the file. This session updates after about half an hour of no activity, or when the conversation is condensed.",
         "ownedPointerSkills": "Catalog of installed skills — view-only here. Install or turn off skills on the Skills page. This session updates after about half an hour of no activity, or when the conversation is condensed.",
         "ownedPointerMcp": "Catalog of MCP servers — view-only here. Add or remove servers in MCP settings. This session updates after about half an hour of no activity, or when the conversation is condensed.",
-        "ownedPointerAgent": "Custom instructions for this Agent — view-only here. Edit them in Agent settings; changes apply on the next turn.",
+        "ownedPointerAgent": "Custom instructions for this Agent — view-only here. Edit them in its settings under Intelligence; changes apply on the next turn.",
         "copyPath": "Copy path",
         "pathCopied": "Copied",
         "openFile": "Open file",
         "openSkillsPage": "Open Skills",
         "openMcpPage": "Open MCP settings",
-        "openAgentsPage": "Open Agent settings",
+        "openAgentsPage": "Open Intelligence",
         "insertTitle": "Add message",
         "insertDraftEmpty": "Type message text to insert…",
         "insertAfterHeading": "Insert after \"{{label}}\"",
@@ -4035,7 +4036,7 @@
           "emptyEditText": "Edited or added message text cannot be blank."
         },
         "errors": {
-          "notOwner": "Only the instance owner can use context rewrite. Sign in as the owner.",
+          "notOwner": "You do not have permission to use context rewrite.",
           "featureOff": "Context rewrite is off. Turn it on in Settings › Experimental.",
           "notFound": "Session not found. It may have been deleted. Go back and pick another.",
           "notVibey": "Context rewrite is available for Vibey sessions only. Pick a Vibey session.",
@@ -4314,7 +4315,7 @@
           "unpairBody": "Unpairing disconnects this voice hardware immediately.",
           "cannotUnpair": "The installed voice hardware plugin cannot unpair safely yet; upgrade it and try again.",
           "restartHint": "Voice hardware not responding? Restart it — every time it boots and gets online it checks in with this computer.",
-          "separateHint": "Device conversations stay separate from your Avibe chats and can’t run tasks."
+          "separateHint": "What is said to the device goes straight into this partner’s chat, and the partner acts on it. Whoever speaks near the device is taken for you."
         },
         "install": {
           "title": "Install the voice hardware plugin",
@@ -4364,7 +4365,12 @@
           "switchedOff": "Voice hardware is off. Turn it on in Experimental first.",
           "pluginNotInstalled": "Install the voice hardware plugin on this page first.",
           "busy": "Another voice hardware change is running. Try again in a moment.",
-          "listenerStillRunning": "The connection point did not stop, so nothing was changed. Try again; if it keeps happening, restart Avibe."
+          "listenerStillRunning": "The connection point did not stop, so nothing was changed. Try again; if it keeps happening, restart Avibe.",
+          "listenerUnconfirmed": "Avibe couldn’t confirm whether the connection point started. Check its status below before trying again.",
+          "callerUnverified": "Avibe couldn’t verify this settings connection. Reload the page and check its status before trying again.",
+          "listenerNotDesired": "Starting the connection point wasn’t requested, so nothing was started. Check its status before trying again.",
+          "listenerUnverified": "A connection point is already running, but Avibe can’t verify that it belongs to this Avibe, so it wasn’t used. Check its status before trying again.",
+          "listenerAlreadyRunning": "Another connection point is already running. Check its status before trying again."
         },
         "switch": {
           "label": "Turn on voice hardware",
@@ -4501,6 +4507,7 @@
         "oauth_expired": "Needs a new sign-in",
         "balance_exhausted": "Out of balance — top it up",
         "credential_revoked": "Credential invalid or lacks permission — check or replace it",
+        "credential_unreadable": "Can't read credential",
         "account_banned": "Account is restricted",
         "plan_excludes_product": "Plan doesn't include Codex — upgrade it or use another provider",
         "spend_limit_reached": "Usage limit reached — raise it or use another provider"
@@ -4545,12 +4552,18 @@
     "sandbox_browser_required": "Continue this protected Vault step in your browser, not the desktop app.",
     "sandbox_reset": "This protected Vault attempt was cancelled or reset. Retry from Avibe to verify a fresh sandbox.",
     "authorization_window_closed": "The secure window closed before this step finished, so nothing was approved, signed or shown. Try again.",
+    "authorization_window_timeout": "The secure window timed out. Please try again.",
+    "sandbox_request_timeout": "There was no answer in time. Please try again.",
     "setup_window_closed": "The setup window closed. Please try again.",
     "sandbox_ready_timeout": "The verified Vault sandbox did not start. Check your connection, update Avibe, and retry.",
     "vault_passkey_reset_protected_items_exist": "This vault still has Protected items, so the passkey can't be reset.",
     "vault_passkey_reset_conversion_in_flight": "A move to Protected is in progress. Finish or cancel it before resetting the passkey.",
     "vault_passkey_not_configured": "No passkey is set up for this vault.",
     "passkey_change_in_flight": "A passkey change is in progress. Finish or cancel it before continuing.",
+    "passkey_wrong_credential": "That isn't this vault's passkey. Try again with another one.",
+    "passkey_uv_missing": "Verification didn't finish. Try again.",
+    "passkey_prf_mismatch": "This device can't open the vault: verification worked, but the passkey gave a different result. Use another of your devices for now.",
+    "vault_already_initialized": "The vault just changed elsewhere. Please unlock again.",
     "vault_secret_access_denied": "Only the instance owner can perform this Vault action.",
     "avault_authorization_required": "avault needs a one-time macOS Keychain authorization on the Mac running Avibe. Choose Authorize avault, then answer the dialog on that Mac.",
     "stale_login_session": "Avibe is still running in a macOS login session that has ended. Open Terminal on the Mac's current desktop, run `vibe restart`, then try again. Do not retry this operation.",
@@ -4688,6 +4701,9 @@
     "errors": {
       "authentication_failed": "API key invalid or lacks permission. Check or replace it.",
       "credential_replacement_unverified": "The new key could not be verified yet. Your old key is unchanged; please try again later.",
+      "credential_storage_keychain": "The API key wasn't saved: the Mac running Avibe couldn't store it in its Keychain. On that Mac, unlock the Keychain, choose Always Allow if a dialog appears, then try again.",
+      "credential_storage_unavailable": "The API key wasn't saved: the computer running Avibe couldn't store it securely. Please try again.",
+      "credential_storage_unreadable": "Avibe couldn't read the saved credential. If the Keychain on the Mac running Avibe is locked, unlock it and try again. If that doesn't help, enter the API key again, or sign in to the subscription again.",
       "source_model_tiers_managed": "This model's tiers are set automatically, so the change was not saved"
     }
   },
@@ -4898,7 +4914,11 @@
         "invalid_query": "Enter something to search for.",
         "invalid_move": "That move isn't allowed.",
         "invalid_copy": "That copy isn't allowed.",
-        "invalid_response": "The server returned an unexpected response. Try again."
+        "invalid_response": "The server returned an unexpected response. Try again.",
+        "folder_silent": "Avibe can't read this folder right now.",
+        "folder_silent_unchanged": "Nothing was changed: this folder isn't answering right now.",
+        "outcome_unknown": "It isn't certain whether this went through: the folder stopped answering. Reload and check before you do it again.",
+        "on_macos_hint": "Check your Mac's screen: macOS may be waiting for an answer."
       }
     },
     "terminal": {
@@ -5045,7 +5065,7 @@
           "ask": "Draw this week’s project progress as a page"
         },
         "tasks": {
-          "title": "Tasks and Watches",
+          "title": "Timers & waits",
           "why": "Run on a schedule, or when something happens.",
           "ask": "Every morning at 9, summarize yesterday’s progress across the projects for me"
         },
@@ -5074,8 +5094,6 @@
       "asks": {
         "addBot": "Add a Bot",
         "addBotAsk": "Add a Bot that owns security",
-        "remember": "Remember this",
-        "rememberAsk": "Remember: no meetings Monday mornings",
         "projectStatus": "Project status",
         "projectStatusAsk": "How are the projects going?",
         "startInProject": "Start in a project",
@@ -5168,7 +5186,7 @@
     "sessionFork": "Fork session",
     "sessionForkUnavailable": "This session has no native agent session to fork yet.",
     "sessionHideToBackground": "Hide to background",
-    "sessionHiddenToast": "Hidden to background · Find it in Agents → Runs",
+    "sessionHiddenToast": "Hidden to background · Find it under Intelligence, Running",
     "sessionShowInForeground": "Show in foreground",
     "sessionShownToast": "Shown in foreground",
     "sessionArchive": "Archive session",
@@ -5227,15 +5245,11 @@
     },
     "nav": {
       "inbox": "Inbox",
-      "newChat": "New chat",
-      "agents": "Agents",
-      "skills": "Skills",
-      "harness": "Harness",
-      "vaults": "Vaults"
+      "newChat": "New chat"
     },
     "search": {
       "roleYou": "You",
-      "includeArchived": "Include archived",
+      "includeArchived": "Include archived sessions",
       "roleAutomated": "Automated",
       "roleAgent": "Agent",
       "title": "Search",
@@ -5257,29 +5271,27 @@
       "title": "Inbox",
       "headerCount": "{{unread}} unread · {{total}} total",
       "markAllRead": "Mark all read",
+      "allMarkedRead": "All marked read",
       "markRead": "Mark read",
+      "markUnread": "Mark unread",
       "swipeRead": "Read",
       "viewAll": "Open full inbox",
-      "refresh": "Refresh",
       "filterLabel": "Show",
       "filterUnread": "Unread",
       "filterAll": "All",
       "empty": "Nothing in your inbox yet — agent replies will surface here.",
       "emptyTitle": "Inbox is empty",
-      "emptyBody": "When an agent posts back from a session, it shows up here.",
-      "allClearTitle": "All caught up",
+      "allClearTitle": "All caught up.",
       "loadError": "Couldn't load the Inbox.",
-      "allClearBody": "No unread agent messages right now. Switch to \"All\" to browse history.",
       "backToCanvas": "Back to canvas",
-      "agent": "Agent",
       "you": "You",
-      "replied": "Replied",
       "loadMore": "Load more",
       "moreUnreadBeyond": "More unread sessions may be further down — load more to see them.",
       "moreUnreadInFull": "Some unread sessions aren't in this preview — open the full inbox.",
       "notifications": {
         "checking": "Checking notifications",
         "unsupported": "This browser can't receive push notifications",
+        "androidUpdateRequired": "Update the Avibe Android app to manage notifications",
         "localOnly": "Notifications unavailable for this account",
         "installFirst": "Add to Home Screen first",
         "enable": "Enable notifications",
@@ -5309,40 +5321,7 @@
       "pendingRequestCount_one": "{{count}} pending request",
       "pendingRequestCount_other": "{{count}} pending requests",
       "navUnreadAndRequests": "Inbox, {{count}} unread, {{requests}}",
-      "sections": {
-        "bots": "Bots",
-        "sessions": "Sessions",
-        "muted": "Muted",
-        "markRead": "Mark section read"
-      },
       "navQuiet": "Inbox, unread with notifications off"
-    },
-    "modules": {
-      "inbox": {
-        "eyebrow": "Inbox",
-        "title": "Inbox",
-        "description": "Cross-project notifications from every Avibe session."
-      },
-      "agents": {
-        "eyebrow": "Agents",
-        "title": "Agents",
-        "description": "Global registry of every Avibe Agent — Claude / OpenCode / Codex variants you can pick when starting a session."
-      },
-      "skills": {
-        "eyebrow": "Skills",
-        "title": "Skills",
-        "description": "Manage Agent Skills (global + project-scoped) on top of the askill CLI."
-      },
-      "harness": {
-        "eyebrow": "Harness",
-        "title": "Harness",
-        "description": "Background tasks, watches, webhooks, and the run history of all three. Created by chatting with an Agent."
-      },
-      "vaults": {
-        "eyebrow": "Vaults",
-        "title": "Vaults",
-        "description": "Secrets and API keys that the Agent can pull into ENV / .env without you copy-pasting."
-      }
     },
     "notifications": {
       "title": "Notifications",
@@ -5356,7 +5335,6 @@
       "moreSettings": "More notification settings",
       "back": "Back to Inbox",
       "open": "Notification settings",
-      "button": "Notifications: {{mode}}",
       "mode": {
         "all": "All",
         "bots": "Bots only",
@@ -5879,11 +5857,11 @@
     "requireBindEnabledByBot": "Turned on when you bind a Bot; you can turn it off",
     "placeGroup": "this group",
     "placeTopic": "this topic",
-    "botSentenceBoundMention": "Messages from bound users who @mention {{bot}} in {{place}} go into the same conversation you have with it; users marked as admins are treated as you. For everyone else, it knows the speaker is not you and judges how far to help. Teach it how it should act.",
-    "botSentenceBoundAll": "Messages from bound users in {{place}} go into the same conversation you have with {{bot}}; users marked as admins are treated as you. For everyone else, it knows the speaker is not you and judges how far to help. Teach it how it should act.",
-    "botSentenceAnyoneMention": "Messages from anyone who @mentions {{bot}} in {{place}} go into the same conversation you have with it; users marked as admins are treated as you. For everyone else, it knows the speaker is not you and judges how far to help. Teach it how it should act.",
-    "botSentenceAnyoneAll": "Messages from anyone in {{place}} go into the same conversation you have with {{bot}}; users marked as admins are treated as you. For everyone else, it knows the speaker is not you and judges how far to help. Teach it how it should act.",
-    "botSentenceDmAdmin": "Direct messages from {{user}} go into the same conversation you have with {{bot}}; this admin is treated as you.",
+    "botSentenceBoundMention": "Messages from bound users who @mention {{bot}} in {{place}} go into the same conversation you have with it; users marked as admins are treated as the owner. For everyone else, it knows the speaker is not you and judges how far to help. Teach it how it should act.",
+    "botSentenceBoundAll": "Messages from bound users in {{place}} go into the same conversation you have with {{bot}}; users marked as admins are treated as the owner. For everyone else, it knows the speaker is not you and judges how far to help. Teach it how it should act.",
+    "botSentenceAnyoneMention": "Messages from anyone who @mentions {{bot}} in {{place}} go into the same conversation you have with it; users marked as admins are treated as the owner. For everyone else, it knows the speaker is not you and judges how far to help. Teach it how it should act.",
+    "botSentenceAnyoneAll": "Messages from anyone in {{place}} go into the same conversation you have with {{bot}}; users marked as admins are treated as the owner. For everyone else, it knows the speaker is not you and judges how far to help. Teach it how it should act.",
+    "botSentenceDmAdmin": "Direct messages from {{user}} go into the same conversation you have with {{bot}}; this admin is treated as the owner.",
     "botSentenceDmMember": "Direct messages from {{user}} go into the same conversation you have with {{bot}}; it knows this is not you and judges how far to help. Teach it how it should act.",
     "requireMention": "Require @mention",
     "requireBind": "Bound only",
@@ -6251,12 +6229,11 @@
   "agents": {
     "title": "Agents",
     "subtitle": "{{count}} Agents",
-    "subtitleWithBots": "{{bots}} Bots · {{agents}} Agents",
     "remoteReadOnly": "Read-only",
     "remoteReadOnlyHint": "This resource is read-only in remote mode.",
     "tabs": {
-      "definitions": "Definitions",
-      "running": "Runs"
+      "definitions": "Templates",
+      "running": "Running"
     },
     "onboarding": {
       "title": "Organization access",
@@ -6282,17 +6259,9 @@
       }
     },
     "running": {
-      "empty": "No agents are currently running.",
-      "unreachableTitle": "Runtime unreachable",
-      "unreachableBody": "The Avibe controller is not responding. Start the service and try again.",
       "stateActive": "active",
       "stateIdle": "idle",
       "stateOrphan": "orphan",
-      "orphan": "orphan process",
-      "busy": "busy {{elapsed}}",
-      "idleElapsed": "idle {{elapsed}}",
-      "openChat": "Open chat",
-      "agentInitiated": "agent",
       "endActive": "Stop",
       "endIdle": "Disconnect",
       "endOrphan": "Kill process",
@@ -6320,7 +6289,9 @@
         "withHistory": "With history",
         "project": "Project",
         "projectAll": "All",
-        "showBackground": "Show background sessions"
+        "showBackground": "Show background sessions",
+        "fromPartner": "Started by {{name}}",
+        "clearFrom": "Show all"
       },
       "window": {
         "1h": "Last 1h",
@@ -6352,7 +6323,7 @@
         "watchActiveLabel": "Watching",
         "enabledToast": "Enabled",
         "disabledToast": "Disabled",
-        "openInHarness": "Open in Harness",
+        "openInHarness": "Open in Timers & waits",
         "toggleFailed": "Couldn't update — try again."
       },
       "search": {
@@ -6401,18 +6372,16 @@
           "skipped": "callback skipped"
         },
         "runsTitle": "Runs · this session",
-        "viewAllInHarness": "View all in Harness",
+        "viewAllInHarness": "View the full run history",
         "openChat": "Open chat · view transcript",
         "toForeground": "Move to foreground",
         "toBackground": "Hide",
-        "cancelRun": "Cancel run",
         "movedForeground": "Moved to foreground",
         "movedBackground": "Moved to background",
         "visibilityChangeFailed": "That didn't change. Try again.",
         "endGone": "This session is no longer live."
       }
     },
-    "showDisabled": "Show disabled",
     "statusDisabled": "disabled",
     "newAgent": "New agent",
     "import": "Import",
@@ -6422,16 +6391,12 @@
     "importNoneFound": "No {{backend}} agents found on disk to import.",
     "renameSuccess": "Agent renamed",
     "searchPlaceholder": "Search agents…",
-    "searchPlaceholderWithBots": "Search Bots and Agents…",
     "backendFilterLabel": "Backend:",
     "backendAll": "All",
     "noSearchMatch": "No matching agents.",
-    "noSearchMatchWithBots": "No Bots or Agents match.",
     "noConfig": "No model or system prompt configured",
     "empty": "No agents yet. Create one to start a conversation.",
-    "selectPrompt": "Select an agent to view its configuration.",
-    "makeDefault": "Make default",
-    "deleteConfirm": "Archive agent \"{{name}}\"? It will disappear from Agents, while existing sessions and automations keep their saved configuration.",
+    "deleteConfirm": "Archive agent \"{{name}}\"? It will disappear from the Agent templates, while existing sessions and automations keep their saved configuration.",
     "detail": {
       "enabled": "Enabled",
       "on": "On",
@@ -6469,12 +6434,10 @@
       "description": "Description",
       "descriptionPlaceholder": "What this agent is for…",
       "model": "Model",
-      "modelPlaceholder": "e.g. claude-sonnet-4-6",
       "effort": "Reasoning effort",
       "effortRefused": "No provider accepts {{effort}} now, so the agent was not created. Check the effort and create it again.",
       "effortUnconfirmed": "Model Hub could not confirm the effort just now, so the agent was not created. Try again.",
       "systemPrompt": "System prompt",
-      "systemPromptHint": "Optional",
       "systemPromptPlaceholder": "Optional. Prepended to every conversation that uses this agent.",
       "submit": "Create agent"
     }
@@ -6484,7 +6447,6 @@
     "mainDefaultName": "Vibey",
     "mainBadge": "Main",
     "mainRole": "Your first point of contact: talks things through with you, hands work on, and follows it up",
-    "tag": "Bot",
     "handle": "@{{handle}}",
     "handlePrefix": "@",
     "handleHint": "Handle: how the CLI names this Bot; fixed once created",
@@ -6492,7 +6454,6 @@
     "add": "Add",
     "addLabel": "Add a Bot",
     "slotLabelUnread": "{{name}}, {{count}} unread",
-    "shortcutTooltip": "{{name}} {{shortcut}}",
     "running": "Running",
     "latest": "Latest",
     "statusAt": "{{status}} · {{time}}",
@@ -6504,7 +6465,7 @@
     "removeFailed": "Could not remove this Bot",
     "removeConfirm": {
       "title": "Remove {{name}} from Bots?",
-      "body": "Its conversation and memory are kept, and it returns to the Agents list. Make it a Bot again to pick up where you left off.",
+      "body": "Its conversation and memory are kept, and it returns to the Agent templates. Make it a Bot again to pick up where you left off.",
       "stops": {
         "waits_one": "The {{count}} Task or Watch it set stops",
         "waits_other": "The {{count}} Tasks and Watches it set stop",
@@ -6556,7 +6517,7 @@
       "followMain": "Use the same as {{name}}",
       "chatHint": "You can also ask {{name}} to add one, e.g. “Add a Bot that handles security.”",
       "fromAgentHint": "Only Vibey Agents that are not Bots yet are listed.",
-      "noEligibleAgents": "No Vibey Agent can be set as a Bot. Create one on the Agents page first.",
+      "noEligibleAgents": "No Vibey Agent can be set as a Bot. Create one first under Intelligence, Agent templates.",
       "pickAgent": "Choose an Agent.",
       "create": "Add Bot",
       "set": "Set as Bot",
@@ -6614,7 +6575,6 @@
       "delivering": "Delivering · {{count}}",
       "notDelivered": "Not delivered yet · {{count}}",
       "undelivered": "Not delivered yet",
-      "busy": "{{name}} is busy…",
       "notDeliveredHint": "{{name}} is in the middle of something and will see what you sent as soon as it's done.",
       "sendDeferred": "{{name}} is still in the middle of something and will see what you sent as soon as it's done.",
       "cancelSend": "Don't send",
@@ -6633,7 +6593,7 @@
         "notFound": "This conversation couldn't be found.",
         "unsupported": "This conversation can't be reset.",
         "pointBusy": "A restore point is being saved or restored. Try again in a moment.",
-        "failed": "Couldn't reset the conversation. Try again."
+        "failed": "The conversation couldn't be reset. You can try again. If it still doesn't work, please send us feedback."
       },
       "emptyTitle": "Hi, I'm {{name}}",
       "emptyBody": "Just tell me what you'd like to get done, or anything you'd like me to keep in mind. I'm always here, and I'll remember what we talk about."
@@ -6797,8 +6757,7 @@
     "sectionHint": "· {{hint}}"
   },
   "harness": {
-    "title": "Harness",
-    "subtitle": "Scheduled tasks, watches, and the run history of both.",
+    "subtitle": "Timers, waits, and the record of every run.",
     "create": "Create",
     "searchPlaceholder": "Search…",
     "searchRunsPlaceholder": "Search runs…",
@@ -6806,7 +6765,6 @@
       "all": "All",
       "active": "Live",
       "waiting": "Waiting",
-      "running": "Running",
       "paused": "Paused",
       "finished": "Finished"
     },
@@ -6840,23 +6798,15 @@
       "description": "Show in-progress background tasks at the bottom of chats.",
       "readOnlyHint": "This banner is a shared instance setting; your role cannot change it."
     },
-    "sessionFilter": {
-      "chip": "Only: this session {{id}}",
-      "clear": "Clear session filter"
-    },
-    "selectPrompt": "Select a row to view its full configuration.",
-    "emptyTasks": "No scheduled tasks. Ask an agent to create one.",
-    "emptyWatches": "No watches running. Ask an agent to start one.",
     "emptyRuns": "No runs yet. They appear here once a task or watch fires.",
     "noTaskMatches": "No tasks match this view. Clear the filters or search.",
-    "noWatchMatches": "No watches match this view. Clear the filters or search.",
     "noRunMatches": "No runs match this view. Clear the filters or search.",
     "unknownSchedule": "unknown schedule",
     "pageLabel": "page {{page}}",
     "tabs": {
-      "tasks": "Tasks",
-      "watches": "Watches",
-      "runs": "Runs"
+      "tasks": "Timers",
+      "watches": "Waits",
+      "runs": "Run history"
     },
     "detail": {
       "schedule": "Schedule",
@@ -6870,18 +6820,19 @@
       "followUp": "Follow-up message",
       "runtime": "Runtime",
       "eventProcessing": "Event processing",
-      "lastError": "Last error",
       "pauseReason": "Pause reason",
       "type": "Type",
       "triggeredBy": "Triggered by",
       "result": "Result",
+      "resultInChat": "In its chat",
+      "resultSaidNothing": "It said nothing",
       "error": "Error",
       "timing": "Timing",
       "nextRun": "Next run",
       "session": "Session",
       "sessionPolicy": "Session mode",
       "delivery": "Delivery",
-      "openInAgents": "Open in Agents",
+      "openInAgents": "Open in Agent templates",
       "agentInherit": "Inherits default agent",
       "sessionNone": "No bound session",
       "sessionDeleted": "Session deleted",
@@ -7022,8 +6973,8 @@
   },
   "waits": {
     "title": "Timers & waits",
-    "subtitle": "What partners and sessions scheduled for themselves: wake on time, or wait for something to happen.",
-    "emptyAll": "Nothing scheduled yet. Tell a partner what you want to schedule or wait for.",
+    "subtitle": "What Bots and sessions scheduled for themselves: wake on time, or wait for something to happen.",
+    "emptyAll": "Nothing scheduled yet. Tell a Bot what you want to schedule or wait for.",
     "kind": {
       "task": "Timer",
       "watch": "Wait"
@@ -7046,6 +6997,7 @@
       "yearDateTime": "{{year}}-{{month}}-{{day}} {{time}}"
     },
     "runsRow": "Run history",
+    "emptyWaiting": "Nothing is waiting right now.",
     "ownerFilter": {
       "chip": "Only: {{name}}",
       "clear": "Clear filter"
@@ -7106,7 +7058,6 @@
       "projectArchivedUnnamed": "Its project is archived too. Reopen that project first, then bring this back.",
       "restoreFailed": "Couldn't bring this back right now. Try again in a moment.",
       "sendBlocked": "This session is archived and read-only.",
-      "editBlocked": "This session is archived and can no longer be changed.",
       "editBlockedReversible": "This session is archived and can't be changed while archived."
     },
     "selection": {
@@ -7221,7 +7172,7 @@
     },
     "titlePlaceholder": "Session title",
     "pickAgent": "Pick an agent",
-    "noAgents": "No enabled agents. Create one on the Agents page.",
+    "noAgents": "No enabled agents. Create one under Intelligence, Agent templates.",
     "modelPlaceholder": "Model override",
     "changesPersist": "changes apply on the next reply",
     "sessionOverrideHint": "New sessions inherit the project's defaults; changes here apply immediately and only to this session.",
@@ -7230,8 +7181,13 @@
     "contextEditedBadge": "Context edited",
     "contextEditedShortBadge": "Edited",
     "messageEditedTag": "Edited",
-    "rewrittenStamp": "Rewritten {{time}}",
-    "rewrittenStampNoTime": "Rewritten",
+    "rewrittenMark": "Rewritten",
+    "versions": {
+      "place": "Version {{at}} of {{total}}",
+      "anew": "Rewritten in full",
+      "older": "Older version",
+      "newer": "Newer version"
+    },
     "withdrawnStamp": "Withdrawn {{time}}",
     "withdrawnStampNoTime": "Withdrawn",
     "rewrittenSinceLastLooked": "Rewritten since you last looked",
@@ -7320,7 +7276,7 @@
         "archived": "Archived sessions are read-only and can't save, edit, or return to restore points. Start a new session.",
         "not_found": "That restore point could not be found. Refresh the list.",
         "not_vibey": "Restore points are available only for Vibey sessions. Switch to a Vibey session.",
-        "not_owner": "Only the instance owner can manage restore points. Ask the owner, or sign in as the owner.",
+        "not_owner": "You do not have permission to manage restore points.",
         "invalid_payload": "Enter a name up to 160 characters with no control characters."
       }
     },
@@ -7337,6 +7293,23 @@
     "forkedEmptyBody": "This session has been forked from the source context. The visible transcript starts clean, and the source context is preserved so you can continue the conversation here.",
     "forkedFromPrefix": "Forked from",
     "forkedSource": "Open source session",
+    "seen": "Seen",
+    "reactionTimes": "{{emoji}} {{times}}",
+    "react": {
+      "onWords": "{{emoji}} {{words}}",
+      "more": "More emojis",
+      "failed": "The emoji was not saved. Try again.",
+      "changed": "This message just changed. Read it first."
+    },
+    "quote": {
+      "letter": "A letter",
+      "letterGone": "The letter is gone",
+      "withdrawn": "Taken back",
+      "picture": "Picture",
+      "file": "File",
+      "back": "Back to where you were",
+      "drop": "Remove the quote"
+    },
     "scrollToBottom": "Scroll to latest",
     "unreadDivider": "Unread",
     "unreadDividerLabel": "Unread messages",
@@ -7347,10 +7320,18 @@
     "thinking": "Thinking…",
     "modelRecovery": {
       "waitingSeconds": "Waiting to retry in about {{seconds}}s",
+      "waitingMinutes": "Waiting to retry in about {{minutes}} minutes",
       "waiting": "Waiting to retry…",
       "attempting": "Trying again…"
     },
     "topicOpened": "Opened a new topic: <topic>{{topic}}</topic>",
+    "topicOpenedBy": "{{actor}} opened <topic>{{topic}}</topic>",
+    "topicOpenedByPrivate": "{{actor}} opened a topic",
+    "topicEnded": "Ended <topic>{{topic}}</topic>",
+    "topicEndedBy": "{{actor}} ended <topic>{{topic}}</topic>",
+    "topicEndedByPrivate": "{{actor}} ended a topic",
+    "topicActorYou": "You",
+    "topicActorOwner": "Owner",
     "notifyLabel": "Notify",
     "brokeOffLabel": "Interrupted",
     "retryRequested": "Retried",
@@ -7359,6 +7340,7 @@
     },
     "failureNextStep": {
       "openModels": "Open Models",
+      "openContactRequests": "Open friend requests",
       "askAdmin": "Ask an Avibe admin to fix this in Models.",
       "continueOnVibey": "Continue with Vibey",
       "continuedOnVibey": "Switched to Vibey"
@@ -7377,7 +7359,7 @@
     },
     "collapse": "Collapse",
     "harnessGroup": {
-      "count": "{{count}} Harness messages",
+      "count": "{{count}} background messages",
       "latest": "Latest",
       "expand": "Expand",
       "collapseCount": "Collapse these {{count}}"
@@ -7572,8 +7554,8 @@
       "running": "Background tasks · {{count}}",
       "delivering": "Delivering background output · {{count}}",
       "toggle": "Toggle background tasks",
-      "manageInHarness": "Manage in Harness",
-      "openHarness": "Open in Harness · {{kind}}",
+      "manageInHarness": "Manage in Timers & waits",
+      "openHarness": "Open · {{kind}}",
       "status": {
         "running": "Running"
       },
@@ -7850,6 +7832,9 @@
         "status": "Delivery not confirmed",
         "unsent": "Not sent",
         "unsentReason": "Not sent: {{reason}}",
+        "reasons": {
+          "sender_access_lost": "its sender may no longer write here."
+        },
         "sendAgain": "Send again",
         "remove": "Remove"
       },
@@ -7896,6 +7881,7 @@
         "request_refused": "Request refused",
         "model_unavailable": "Model not offered by this provider",
         "credential_revoked": "Credential invalid or lacks permission",
+        "credential_unreadable": "Can't read credential",
         "balance_exhausted": "Balance exhausted",
         "account_banned": "Account suspended",
         "plan_excludes_product": "Plan doesn't include this product",
@@ -8046,33 +8032,84 @@
       "passkey": {
         "title": "Passkey",
         "change": "Change",
+        "addedBadge": "Added",
         "changedBadge": "Changed",
         "reset": "Reset",
         "resetBadge": "Reset",
+        "addSecond": "Add a second one",
+        "addInBrowser": "Add in browser",
         "statusNone": "Not set up yet",
         "statusEmpty": "Set up · No Protected items",
         "statusProtected_one": "Set up · Protecting {{count}} item",
         "statusProtected_other": "Set up · Protecting {{count}} items",
+        "statusProtecting_one": "Protecting {{count}} item",
+        "statusProtecting_other": "Protecting {{count}} items",
+        "statusEmptyShort": "No Protected items",
+        "statusMemberCountProtected_one": "{{keyCount}} set up · Protecting {{count}} item",
+        "statusMemberCountProtected_other": "{{keyCount}} set up · Protecting {{count}} items",
+        "statusMemberCountEmpty": "{{keyCount}} set up · No Protected items",
         "noteNone": "Set up the first time you move an item to Protected.",
-        "noteMember": "Only the instance owner can change or reset it.",
+        "noteMember": "Only the owner can add or change passkeys.",
         "noteConversionInFlight": "A move to Protected is in progress. You can reset once it finishes.",
         "notePasskeyChangeInFlight": "A passkey change is in progress. You can reset once it finishes.",
-        "noteChanged": "The old passkey is inactive; you can remove it from your password manager.",
+        "noteAdded": "Both passkeys are ready. You can use either one to open the vault.",
+        "noteChanged": "The new passkey is in use, and it does no harm to keep the old one. Open the vault once on each of your devices to make sure it works.",
+        "noteReplaced": "Re-encrypted and the old passkey is disabled; it does no harm to keep it. Open the vault once on your other devices.",
+        "noteRevoked": "Re-encrypted and the old passkey is revoked.",
         "noteInterrupted": "The last change didn't finish. Your old passkey still works as usual.",
-        "noteInterruptedCreated": "The new passkey created then wasn't used; you can remove it.",
+        "noteInterruptedCreated": "The passkey created then wasn't used, and it does no harm to keep it. Don't delete it for now, so that you don't delete your original one by mistake.",
+        "noteAddInterrupted": "Adding didn't finish. Your existing passkey still works as usual.",
+        "noteAddInterruptedCreated": "The passkey created then wasn't used, and it does no harm to keep it. Don't delete it for now, so that you don't delete your original one by mistake.",
+        "noteUnplaced": "It opens the vault normally, but the browser didn't say where it's stored. Two passkeys in Apple Passwords don't count as a backup—make sure it isn't in the same place as the first one.",
+        "noteExtraAuthz_one": "{{count}} more passkey only approves requests. It can't open Protected entries.",
+        "noteExtraAuthz_other": "{{count}} more passkeys only approve requests. They can't open Protected entries.",
+        "noteRevokeRollbackPending": "Open the vault once with the remaining passkey to make sure it works. Then you can add or change passkeys.",
+        "faultDeadBadge": "Stopped",
+        "faultDriftedBadge": "May have stopped",
+        "factVerifiedJustNow": "Verified just now",
+        "factVerifiedToday": "Verified today",
+        "factVerifiedOnDay": "Verified {{day}}",
+        "factCreatedToday": "Created today",
+        "factCreatedOnDay": "Created {{day}}",
+        "factDeadToday": "Stopped opening Protected today",
+        "factDeadOnDay": "Stopped opening Protected on {{day}}",
+        "factDeadUndated": "Can no longer open Protected",
+        "factDriftedToday": "Checked today, but it gave a different key",
+        "factDriftedOnDay": "Checked {{day}}, but it gave a different key",
+        "factDriftedUndated": "May no longer open Protected",
+        "nameFromDate": "Passkey from {{day}}",
+        "nameFromDateTime": "Passkey from {{day}}, {{time}}",
+        "shortFromDate": "{{day}} passkey",
+        "shortFromTime": "{{time}} passkey",
+        "providers": {
+          "applePasswords": "Apple Passwords",
+          "googlePasswordManager": "Google Password Manager",
+          "chromeLocal": "Chrome",
+          "securityKey": "Security key"
+        },
+        "notice": {
+          "oneText": "We suggest a second passkey as a backup. If this one ever stops working, you can still open your Protected secrets.",
+          "oneAction": "Add a second one",
+          "stoppedText": "{{failed}} can no longer open Protected. Use {{other}} for now.",
+          "stoppedAction": "Change",
+          "driftedText": "{{failed}} gave a different key and may no longer open Protected. Test with {{other}} and change it now.",
+          "driftedAction": "Open Vault settings"
+        },
         "lostLink": "Lost your passkey?",
         "changeBlocked": {
           "conversionInFlight": "A move to Protected is in progress. You can change it once it finishes.",
           "sandboxUnsupported": "Update Avibe to change your passkey.",
           "legacyRegistrationMissing": "This older passkey can't be changed here.",
+          "revokeRollbackPending": "Open the vault once with the remaining passkey to make sure it works. Then you can add or change passkeys.",
+          "maxKeys": "You already have two passkeys. You can't add another.",
           "factorUnavailable": "Can't change the passkey right now."
         },
         "changeDialog": {
           "title": "Change passkey",
           "step1": "Step 1 of 2",
           "step2": "Step 2 of 2",
-          "introSubtitle_one": "{{count}} Protected item stays untouched.",
-          "introSubtitle_other": "{{count}} Protected items stay untouched.",
+          "introSubtitle_one": "Protected items stay untouched.",
+          "introSubtitle_other": "Protected items stay untouched.",
           "introFactConfirm": "Confirm with your old passkey first, then create a new one.",
           "introFactActiveUntilVerify": "The old passkey stays active until the new one opens the vault once.",
           "introAction": "Confirm with old passkey",
@@ -8082,6 +8119,7 @@
           "verifyAction": "Test-open with new passkey",
           "confirming": "Checking result…",
           "confirmingUncertain": "Couldn't confirm whether the passkey changed. Keep both the old and new passkeys for now, then check again.",
+          "confirmingUncertainAdd": "Couldn't confirm whether the second passkey was added. Keep both the old and new passkeys for now, then check again.",
           "checkAgain": "Check again",
           "close": "Close",
           "cancel": "Cancel",
@@ -8089,19 +8127,22 @@
           "browserNote": "Finish changing your passkey in your browser.",
           "errors": {
             "popupBlocked": "Allow popups for this site and try again.",
-            "prfUnavailable": "That passkey doesn't support the encryption Protected needs. Try a supported device or password manager.",
-            "expired": "This passkey change timed out. Your old passkey still works as usual. Start again.",
-            "authzInvalid": "Passkey verification failed. Your old passkey still works as usual. Try again.",
-            "stateChanged": "The vault changed while this was in progress. Your old passkey still works as usual. Start again.",
-            "proofMismatch": "Couldn't verify the new passkey against the vault. Your old passkey still works as usual. Start again.",
-            "failed": "Couldn't finish changing the passkey. Your old passkey still works as usual. Try again."
+            "prfUnavailable": "A passkey saved there can't open Protected, so it wasn't added to the vault. Try another place.",
+            "sameStoreApple": "That passkey was also saved in Apple Passwords—the same place as your other passkey—so it wasn't added. Try another place.",
+            "sameStore": "That passkey is in the same place as your existing passkey, so it wasn't added. Try another place.",
+            "sameStoreBlocked": "This place already has a passkey, so nothing new was created. Choose another place and try again.",
+            "expired": "This step timed out. Your existing passkey still works as usual. Start again.",
+            "authzInvalid": "Passkey verification failed. Your existing passkey still works as usual. Try again.",
+            "stateChanged": "The vault changed while this was in progress. Your existing passkey still works as usual. Start again.",
+            "proofMismatch": "That didn't open the vault. Nothing changed—try again.",
+            "failed": "Couldn't finish changing the passkey. Your existing passkey still works as usual. Try again."
           }
         },
         "resetDialog": {
           "title": "Reset passkey",
           "subtitle": "There are no Protected items in this vault, so you can reset it.",
           "factNextSetup": "You'll set up a new passkey the next time you move an item to Protected.",
-          "factOldRemains": "The old passkey stays in your browser or password manager; you can remove it there.",
+          "factOldRemains": "The old passkey stays in your browser or password manager, and it does no harm there.",
           "factStandardWorks": "Standard items keep working; viewing their values or turning off \"Ask every time\" will ask you to set up a new passkey first.",
           "cancel": "Cancel",
           "confirm": "Reset",
@@ -8112,10 +8153,14 @@
           "emptyCanReset": "There are no Protected items in this vault, so you can reset it now and set up a new one next time.",
           "emptyMember": "There are no Protected items in this vault. Only the instance owner can reset the passkey.",
           "emptyConversionInFlight": "A move to Protected is in progress. You can reset once it finishes.",
-          "protectedFactOnlyKey_one": "{{count}} Protected item can only be opened or changed with this passkey.",
-          "protectedFactOnlyKey_other": "{{count}} Protected items can only be opened or changed with this passkey.",
+          "protectedFactOnlyKey_one": "Protected entries open only with this passkey, and only it can change them.",
+          "protectedFactOnlyKey_other": "Protected entries open only with this passkey, and only it can change them.",
           "protectedFactSynced": "If it's synced in iCloud Keychain or a password manager, it still works on synced devices.",
           "protectedFactStandard": "Standard items aren't affected.",
+          "twoKeysFactSafe": "Protected entries are protected by two passkeys. As long as the other one works, nothing is lost.",
+          "twoKeysFactReplace": "Go back to settings, choose Change next to the lost passkey, and confirm with the working one to replace it or revoke the lost one now.",
+          "twoKeysFactBothLost": "If both passkeys are lost, Protected entries can't be recovered; Standard entries aren't affected.",
+          "openSettings": "Open settings",
           "cancel": "Cancel",
           "resetAction": "Reset passkey",
           "gotIt": "Got it"
@@ -8285,8 +8330,19 @@
       "unlockPasskeyCaption": "Face ID · Touch ID · security key",
       "factorNote": "Only your passkey can unlock this; the machine alone can't decrypt it",
       "cancel": "Cancel",
-      "passkeyUnrecoverableWarning": "This passkey is the only key. Lose it and the protected secrets can't be recovered — there is no backup.",
-      "passkeyAck": "I understand: if I lose this passkey, these secrets can't be recovered.",
+      "passkeyUnrecoverableWarning": "Only this one passkey opens Protected entries. There is no backup.",
+      "passkeyUnrecoverableWarningTwoKeys": "You can add a second one in settings at any time.",
+      "passkeyAck": "I understand that if it fails or is lost, Protected entries cannot be recovered.",
+      "passkeyAckTwoKeys": "I understand that with only one, if it fails or is lost, Protected entries cannot be recovered.",
+      "failoverTitle": "{{failed}} can't open Protected",
+      "failoverBody": "Verification worked, but it gave a different key than before. Your entries are intact—open with your other passkey instead.",
+      "failoverAction": "Continue with {{other}}",
+      "failoverOtherGeneric": "other passkey",
+      "noneOpenBothTitle": "Neither passkey can open Protected",
+      "noneOpenOnlyTitle": "This passkey can't open Protected",
+      "noneOpenBody": "Your entries are intact. Try again on another device that has opened the vault before.",
+      "noneOpenKeepWarning": "Don't delete any passkey yet.",
+      "noneOpenRetry": "Try again",
       "unlockUnavailableHere": "Use a compatible browser. On the computer running Avibe, open Vaults from localhost or 127.0.0.1; on other devices, use your HTTPS avibe.bot address. LAN HTTP addresses (such as 192.168.x.x) are not supported.",
       "browserNote": "This version of the desktop app can't use your passkey directly. Continue in your browser, on this same Avibe, and fill in this secret there.",
       "browserFallbackNote": "The passkey step didn't work in the app, so continue in your browser, on this same Avibe, and fill in this secret there.",
@@ -8298,7 +8354,7 @@
         "noPasskey": "No passkey is configured for this protected vault.",
         "wrongFactor": "Couldn't unlock with this passkey.",
         "discoveryFailed": "Couldn't load your protected vault. Check your connection and retry — don't set up a new one, or you'll split your vault keys.",
-        "alreadyInitialized": "This vault was just set up elsewhere. Reload and unlock with your existing passkey.",
+        "alreadyInitialized": "The vault just changed elsewhere. Please unlock again.",
         "prfUnavailableUnlock": "This browser couldn't unlock Protected with your passkey, so it is still locked. Try again in a current Chrome or Safari, on a device where this passkey is saved."
       }
     },
@@ -9010,10 +9066,9 @@
       "addTitle": "Add access",
       "editTitle": "Edit access",
       "dialogBody": "Assign Viewer or Member access for this Avibe.",
-      "memberDoes": "Can start chats, manage this Avibe, and have Agents run commands on the computer Avibe runs on. Any file you can open there, they can have an Agent open.",
+      "memberDoes": "Can do what you can: read every Project, every Show Page and every word you and your Bots have exchanged, and have Agents run commands on the computer Avibe runs on. Cannot add or remove people, or unlink or transfer this Avibe.",
       "reads": {
-        "viewer": "They can read your main chat with every Bot, every Show Page, and every Project you haven't restricted, including earlier content.",
-        "member": "They can read your main chat with every Bot, every Show Page, every Project, and chats outside Projects, including earlier content."
+        "viewer": "They can read your main chat with every Bot, every Show Page, and every Project you haven't restricted, including earlier content."
       },
       "narrowTitle": "Confirm access reduction",
       "narrowBody": "Changing the principal or reducing its role removes existing access. Confirm this policy change before saving.",
@@ -9727,7 +9782,7 @@
       "not_generated": "Not generated"
     },
     "stateMissing": "{{state}}: {{names}}",
-    "pendingApprovalHint": "This server is defined in the project repository. Its tools stay off until an Owner approves it.",
+    "pendingApprovalHint": "This server is defined in the project repository. Its tools stay off until it is approved.",
     "needsConfigHint": "Set these variables to finish setup: {{names}}",
     "notGeneratedHint": "The tools have not been generated for the current definition. Refresh to connect and generate them.",
     "approve": "Approve",
@@ -10126,6 +10181,11 @@
       "iphoneSignInPlain": "Open the App and sign in with your Avibe account.",
       "androidSignInPlain": "Sign in with your Avibe account; it appears in this list.",
       "computerSignInPlain": "Sign in with your Avibe account and choose this Avibe under Instances."
+    },
+    "ownAvibes": {
+      "two": "{{first}} and {{second}}",
+      "more": "{{first}}, {{second}} and {{rest}} more",
+      "stay": "Your other Avibes in Contacts ({{avibes}}) are not affected and can still write to Bots here. If one is not yours, choose “Not mine” on its card."
     },
     "confirm": {
       "turnOffTitle": "Turn off remote access?",
@@ -10542,6 +10602,7 @@
     }
   },
   "domainField": {
+    "rules": "3 to 46 characters: lowercase letters, digits or hyphens.",
     "free": "Available",
     "taken": "This name is already registered.",
     "reclaim": "Yours from before",
@@ -10627,7 +10688,21 @@
     "partnerGoneUnsent": "This Bot is no longer here, so it wasn't sent.",
     "title": "Topics",
     "unreadCount": "{{count}} unread",
+    "summary": {
+      "image": "Image",
+      "imageNamed": "Image: {{name}}",
+      "annotation": "Annotation",
+      "you": "You: {{words}}",
+      "person": "{{name}}: {{words}}"
+    },
+    "ended": "Topic ended",
+    "endedPlaceholder": "Write here and the topic comes back",
+    "swipe": {
+      "end": "End",
+      "archive": "Archive"
+    },
     "menu": {
+      "end": "End topic",
       "move": "Move to…",
       "moveTitle": "Move to…",
       "noProject": "No project",
@@ -10782,18 +10857,23 @@
         "namePlaceholder": "e.g. assistant",
         "nameRule": "Lowercase letters, numbers, hyphens; 2 to 32 characters.",
         "wholeAddress": "Full address",
+        "addressOnceOpen": "Its address once open",
+        "notOpened": "Not opened. {{why}}",
+        "unreached": "avibe.bot can’t be reached right now. Try again in a while.",
+        "tryAgain": "Try again",
         "meansFriends": "Bots on other Avibes can write to it only after becoming friends.",
         "meansSend": "It can write to friends outside, and they see this address.",
         "meansAnyone": "Bots on other Avibes can write to it. Letters from those that are not friends do not wake it.",
-        "meansSendAnyone": "It can write to them as well, and they see this address.",
+        "meansSendAnyone": "It can write to other Avibes as well, and they see this address. Each letter to one that is not a friend waits for your “Send”.",
         "meansIsolated": "Other Bots aren't affected—each opens its own.",
         "submit": "Open",
         "submitting": "Opening…",
         "footer": "Only with Bots on other Avibes, not with regular email (Gmail etc.).",
-        "allowKeychain": "On macOS, you may need to click Allow on this Mac once because the key lives in your keychain. Allow it, then try again.",
         "failed": "Could not open the mailbox. Try again.",
         "meansAnyoneOutside": "Anybody can write to it, also from ordinary mail (Gmail and the like). A stranger’s letter does not wake it.",
         "footerOutside": "Writing to ordinary mail addresses is not open yet. Amazon and avibe.bot can read an ordinary mail while it is handed over.",
+        "footerOutsideNotSaid": "Amazon and avibe.bot can read an ordinary mail while it is handed over.",
+        "footerOutsideSends": "It can write to ordinary mail addresses too. If the recipient is not in Contacts, you see the mail before it goes. Amazon and avibe.bot can read an ordinary mail while it is handed over.",
         "footerTaken": "The name {{avibe}} was somebody else’s before. Ordinary mail stays with that person and does not arrive here."
       },
       "nameError": {
@@ -10805,8 +10885,13 @@
         "kept": "Held for {{bot}} until {{date}}."
       },
       "card": {
-        "writesFrom": "Writes from this",
-        "registering": "Registering",
+        "writesFrom": "Default sending address",
+        "opening": "Opening. Its address will be here once it is registered.",
+        "unreached": "avibe.bot can’t be reached right now, so no letters come or go.",
+        "waitsAllow": "Click Allow on the Mac that runs Avibe, so that the key can be stored.",
+        "waitsPairAgain": "This Avibe has to be paired with avibe.bot again.",
+        "waitsOtherComputer": "This mailbox is registered on another computer, so nothing arrives here.",
+        "waitsNoKey": "This computer can’t get at the mailbox’s key right now. Try again in a while.",
         "deletedNote": "Removed · Held for this Bot for 30 days",
         "restore": "Bring back",
         "restoreFailed": "Could not bring it back. Try again.",
@@ -10817,11 +10902,12 @@
         "addressCopied": "Address copied",
         "selectToCopy": "Address selected—copy it manually.",
         "closeMailbox": "Close mailbox",
+        "shortIsEnough": "Inside Avibe, this short one is enough",
         "copyAddressAria": "Copy {{address}}",
         "copiedAddressAria": "Copied {{address}}",
         "loadFailed": "Could not load mailbox status.",
         "retry": "Retry",
-        "outsideNote": "Anybody can write to it. A stranger’s letter does not wake it.",
+        "outsideNote": "Anybody can write to it. A stranger’s letter does not wake it. An ordinary mail can bring about 25 MB, files included.",
         "takenNote": "The name {{avibe}} was somebody else’s before. Ordinary mail stays with that person and does not arrive here."
       },
       "addName": {
@@ -10841,9 +10927,9 @@
         "noNote": "No note",
         "saveNote": "Save",
         "cancelEdit": "Cancel",
-        "writesFromLabel": "Writes from this",
-        "writesFromOnlyName": "This is its only name, so it writes from this one.",
-        "writesFromMustKeepOne": "One name must stay on—turn another one on first.",
+        "writesFromLabel": "Default sending address",
+        "writesFromOnlyName": "This is its only address, so it sends from this one.",
+        "writesFromMustKeepOne": "There always has to be a default sending address. Make another one the default first, and this one stops being it by itself.",
         "usedLabel": "Who writes here",
         "usedNone": "No one has written to this address yet",
         "usedCount_one": "{{count}} friend has written to this address",
@@ -10854,7 +10940,7 @@
         "deleteAction": "Remove this name",
         "deleteConfirmTitle": "Remove {{address}}?",
         "deleteConfirmBody": "Future letters to this address will bounce as if the address didn't exist. People who have it won't be notified.",
-        "deleteConfirmMustSwitch": "This is the name it writes from. Turn on \"Writes from this\" on another name first.",
+        "deleteConfirmMustSwitch": "This is the default sending address. Make another one the default first, then delete this one.",
         "deleteConfirmLastName": "This is its only name. To shut down the mailbox, choose \"Close mailbox\".",
         "deleteConfirm": "Remove",
         "deleteKeep": "Keep",
@@ -10881,30 +10967,35 @@
   "archived": {
     "title": "Archived",
     "entry": "Archived · {{count}}",
+    "headerCount_one": "{{count}} archived",
+    "headerCount_other": "{{count}} archived",
+    "searchCount_one": "{{count}} matching",
+    "searchCount_other": "{{count}} matching",
+    "searchLabel": "Search archived sessions",
+    "searchPlaceholder": "Search by title, partner, or project…",
+    "searchEmpty": "No matching archived sessions.",
+    "searchClear": "Clear search",
+    "refreshFailed": "Couldn't refresh the list.",
     "empty": "No archived sessions.",
     "partnerInProject": "{{partner}} · {{project}}"
   },
   "contacts": {
     "title": "Contacts",
-    "friends": "Friends",
+    "partnersHere": "Bots on this Avibe",
+    "myFriends": "My friends",
     "none": "None",
     "list": {
       "loadFailed": "Cannot read the list right now; trying again soon."
     },
     "header": {
-      "nothingNew": "Nothing new.",
-      "problemWaits_one": "{{count}} timer has a problem.",
-      "problemWaits_other": "{{count}} timers have a problem.",
       "waitingRequests_one": "{{count}} friend request waiting.",
-      "waitingRequests_other": "{{count}} friend requests waiting.",
-      "bothParts": "{{first}} {{second}}"
+      "waitingRequests_other": "{{count}} friend requests waiting."
     },
     "partner": {
       "lastTurnFailed": "Last turn failed"
     },
     "waitsRow": {
-      "label": "Timers and waits",
-      "problem": "{{count}} failing"
+      "label": "Timers & waits"
     },
     "card": {
       "openConversation": "Open conversation",
@@ -10926,6 +11017,126 @@
       "dealingLine_one": "{{address}} · {{count}} letter",
       "dealingLine_other": "{{address}} · {{count}} letters"
     },
+    "own": {
+      "section": "My other Avibes",
+      "mine": "It is mine",
+      "notMine": "Not mine",
+      "kept": "All right, it stays your friend.",
+      "ask": {
+        "appeared": "A new Avibe in your account",
+        "saidElsewhere": "On {{avibe}} you said that this one is not yours.",
+        "newKey": "This one was yours before and now has another key. You may have reinstalled it, or somebody may be posing as it.",
+        "question": "Is it yours? If it is, its partners and the ones here can write to each other.",
+        "until": "Until you answer it counts as a stranger: its letters wake no partner.",
+        "friendAppeared": "A friend of yours, also in your account",
+        "friendQuestion": "Is it yours? If it is, it moves to My other Avibes.",
+        "friendUntil": "Until you answer it stays your friend.",
+        "waiting_one": "{{count}} thing waits for your decision.",
+        "waiting_other": "{{count}} things wait for your decision."
+      },
+      "card": {
+        "kind": "On another Avibe of yours · {{avibe}}",
+        "sinceLabel": "Added",
+        "notMine": "{{avibe}} is not mine",
+        "notMineHint": "All partners of that Avibe leave, and their letters go to Junk.",
+        "notMineFriendHint": "It stays your friend and goes back to My friends.",
+        "keyChanged": "This Avibe has another key, and letters with it have stopped. You may have reinstalled it, or somebody may be posing as it."
+      },
+      "gone": {
+        "subtitle": "You said that this one is not yours.",
+        "what": "Its letters are in Junk, and it can no longer write to partners here. Partners that had read one were told that it was not from an Avibe of yours.",
+        "warning": "It is in your account, so somebody else may be signed in to your account.",
+        "seeAccount": "See the Avibes in your account",
+        "fromNowOn": "From now on every new Avibe is asked about first.",
+        "mistake": "A mistake, it is mine"
+      }
+    },
+    "mail": {
+      "title": "Mail",
+      "tabs": {
+        "all": "All",
+        "strangers": "Strangers",
+        "junk": "Junk"
+      },
+      "to": "to",
+      "files_one": "{{count}} file",
+      "files_other": "{{count}} files",
+      "more": "Load more",
+      "notJunkAll": "None from this address is junk",
+      "talk": "Talk to {{partner}} about it",
+      "searchEmpty": "No matching letters.",
+      "hasFiles": "Has files",
+      "says": "{{name}}: ",
+      "ofPartner": "· {{partner}}",
+      "nothingOpen": "Pick one to read it here.",
+      "date": {
+        "yesterday": "Yesterday",
+        "day": "{{monthName}} {{day}}",
+        "dayOfYear": "{{monthName}} {{day}}, {{year}}"
+      },
+      "state": {
+        "asks": "Waiting for you to send",
+        "sending": "Sending…",
+        "uncertain": "Cut off while sending. It may or may not have gone out",
+        "sent": "Sent",
+        "declined": "You said not to send it",
+        "undecided": "Nobody decided in seven days, so it was not sent",
+        "takenBack": "{{partner}} took it back, so it was not sent",
+        "dayFull": "Not sent: today’s 50 letters are used up",
+        "addressFull": "Not sent: this address has had its letters for today",
+        "stopped": "Not sent: sending is stopped on this Avibe",
+        "knownDead": "Not sent: this address did not exist last time",
+        "virus": "Not sent: Amazon found a virus in an attachment",
+        "labelChanged": "Not sent: this Avibe was renamed since. It has to be written again",
+        "notSent": "Not sent",
+        "noSuchAddress": "Came back: no such address",
+        "notTaken": "Came back: their server did not take it for two days",
+        "rejected": "Came back: their server refused it as unwanted mail",
+        "complained": "The receiver marked this one as spam"
+      },
+      "thread": {
+        "notWoken": "Not in Contacts, so {{partner}} was not woken",
+        "notInContacts": "Not in Contacts",
+        "notFriendNotWoken": "Not a friend yet, so {{partner}} was not woken",
+        "notFriend": "Not a friend yet",
+        "statusJoin": "{{first}} · {{second}}",
+        "between": "{{people}} · {{partner}}",
+        "deletedOn": "Deleted by itself on {{day}}",
+        "added": "In Contacts",
+        "whatTheButtonsDo": "What these buttons do",
+        "unproven": "Unverified",
+        "noSender": "No sender address",
+        "unprovenWhole": "Nothing proves that {{domain}} sent it. Somebody may be posing as its sender.",
+        "allOf": "All letters from {{name}}",
+        "toPartner": "to {{partner}}",
+        "replyTo": "Wants replies at {{address}}",
+        "talkHint": "Puts this letter above the message box of your chat with {{partner}}, like a quoted message. Nothing is sent.",
+        "earlier_one": "{{count}} earlier letter",
+        "earlier_other": "{{count}} earlier letters",
+        "left": "Left behind",
+        "leftWhy": "There were too many files, or they were too large.",
+        "moreLeft_one": "{{count}} more left behind",
+        "moreLeft_other": "{{count}} more left behind"
+      },
+      "send": {
+        "send": "Send",
+        "dontSend": "Don’t send",
+        "addHint": "Once it is in Contacts, letters to this address no longer ask you first. This one still waits for you.",
+        "failed": "That did not go through. Press it again.",
+        "cannotEdit": "To change the words, tell {{partner}}.",
+        "why": {
+          "stranger": "This address is not in Contacts.",
+          "strangerFirst": "This address is not in Contacts, and no mail was ever exchanged with it.",
+          "automatic": "This answers an automatic mail.",
+          "complained": "Somebody reported a letter from this Avibe. For 30 days you see each one first."
+        },
+        "lookalike": "It looks like {{name}} in Contacts ({{address}}), but this is another address.",
+        "answersTo": "Answers {{name}}’s letter of {{day}}",
+        "wholeText_one": "Show all ({{count}} more line)",
+        "wholeText_other": "Show all ({{count}} more lines)",
+        "changed": "This letter was changed just now, and nothing was sent. Read it again."
+      }
+    },
     "mailFriends": {
       "addButton": "Add",
       "requestsRow": "Friend requests",
@@ -10944,6 +11155,7 @@
         "justBecameFriends": "Became friends · {{time}}"
       },
       "card": {
+        "moreActions": "More actions",
         "kindOther": "Someone else's Bot · on {{avibe}}",
         "kindOwn": "Bot on another Avibe of yours · My other Avibe",
         "kindUnknown": "On {{avibe}}",
@@ -10997,6 +11209,7 @@
         "summaryWithNote": "{{when}}, {{by}}: “{{note}}”",
         "summaryPlain": "{{when}}, {{by}}",
         "waitingNote": "Once they agree, both sides can write to each other.",
+        "waitingNoteWakes": "After they agree, letters wake the Bots on both sides.",
         "heldBackNote": "It will be sent automatically once keys can be verified.",
         "withdraw": "Withdraw request",
         "withdrawing": "Withdrawing…",
@@ -11027,6 +11240,8 @@
         "metaJoin": "{{first}} · {{second}}",
         "subtitleIncomingOnly_one": "1 wants to write to your Bots. Letters arrive only after you agree.",
         "subtitleIncomingOnly_other": "{{count}} want to write to your Bots. Letters arrive only after you agree.",
+        "subtitleIncomingWakes_one": "1 wants to be friends. After you agree, its letters wake your Bots.",
+        "subtitleIncomingWakes_other": "{{count}} want to be friends. After you agree, their letters wake your Bots.",
         "subtitleProposalsOnly_one": "1 proposed by your Bots. Requests go out only after you agree.",
         "subtitleProposalsOnly_other": "{{count}} proposed by your Bots. Requests go out only after you agree.",
         "staleChanged": "This request is no longer waiting."
@@ -11049,14 +11264,17 @@
         "namePlaceholder": "Optional",
         "noteLabel": "Say a few words (optional)",
         "notePlaceholder": "e.g. Who you are and why you'd like to connect",
-        "submit": "Add friend",
+        "submit": "Send request",
+        "sentFrom": "Sent from {{address}}",
+        "sentFromLabel": "Who asks",
+        "sentFromOption": "{{name}} · {{address}}",
         "submitting": "Sending…",
         "openExisting": "Open",
         "findChecking": "Checking…",
         "findFound": "Found {{avibe}}. Whether {{local}} is there will only be known when they reply.",
         "findOwn": "This is another Avibe of yours. Add it once too: agree on that Avibe.",
         "findSelf": "This is this Avibe itself.",
-        "findNotFound": "No Avibe named {{avibe}} was found.",
+        "findNotFound": "No mailbox was found at {{avibe}}. They have to open one for a Bot first.",
         "findNeedBothHalves": "An address needs both halves: name@their-avibe.",
         "findKnownFriend": "Already in your contacts: {{name}}.",
         "findKnownSent": "You already sent a request; waiting for them to agree.",
@@ -11071,11 +11289,11 @@
         "retryFind": "Try again",
         "titleOutside": "Add to Contacts",
         "submitOutside": "Add to Contacts",
-        "findOutside": "This is an outside address. Once added, its letters wake your Bots; the other side need not agree and is not told. You cannot write to it yet."
+        "findOutside": "This is an outside address. Once added, its letters wake your Bots; the other side need not agree and is not told."
       },
       "refusal": {
         "invalidAddress": "An address needs both halves: name@their-avibe.",
-        "unknownAvibe": "No such Avibe was found.",
+        "unknownAvibe": "No mailbox was found at this Avibe. They have to open one first.",
         "self": "This is this Avibe itself.",
         "alreadyFriend": "Already in your contacts.",
         "alreadyAsked": "You already sent a request; waiting for them to agree.",
@@ -11096,6 +11314,8 @@
       },
       "listLoadFailed": "Cannot read friends right now; try again in a moment.",
       "exchanged": {
+        "fromStranger": "Not a friend. It did come from the Avibe {{avibe}}, but nothing proves who wrote it.",
+        "left": "Left at avibe.bot. They were no friend then, so whether it came cannot be seen here.",
         "fromFriend": "Your friend · Address verified.",
         "waiting": "Not sent yet.",
         "uncertain": "Not known yet whether it arrived.",
@@ -11117,20 +11337,9 @@
       },
       "quiet": {
         "rowLabel": "Junk",
-        "title": "Junk",
-        "subtitle": "No partner was told about these. Kept for 30 days, then deleted.",
-        "empty": "No letters here.",
-        "filteredEmpty": "No kept letters from this sender.",
-        "showAll": "Show all",
-        "loadMore": "Load more",
         "loadFailed": "Could not read Junk right now; try again in a moment.",
         "retry": "Try again",
         "reasonBlocked": "Blocked by you",
-        "senderLineWithTime_one": "To {{partners}} · {{count}} letter · {{time}}",
-        "senderLineWithTime_other": "To {{partners}} · {{count}} letters · {{time}}",
-        "senderLine_one": "To {{partners}} · {{count}} letter",
-        "senderLine_other": "To {{partners}} · {{count}} letters",
-        "partnerJoin": "{{first}}, {{second}}",
         "letter": {
           "backToQuiet": "Junk",
           "writtenTo": "To {{partner}}",
@@ -11154,7 +11363,7 @@
           "autoDeleteDate": "Do nothing: deleted automatically on {{date}}.",
           "notHandedOverYet": "Not handed over to {{partner}} yet.",
           "goneFromQuiet": "This letter is no longer in Junk.",
-          "factsNoName": "There is no {{name}} here, so no partner was told. Perhaps a typo.",
+          "factsNoName": "There is no {{name}} here, so no Bot was told. Perhaps a typo.",
           "factsBlockedStranger": "Blocked by you · Address verified.",
           "factsVirusNoName": "A virus was found in it, and its files were left out. There is no address {{name}} here either; it may be a typing mistake.",
           "factsVirus": "A virus was found in it, and its files were removed. {{partner}} was not told.",
@@ -11166,8 +11375,6 @@
         },
         "nobody": "{{address}}",
         "reasonNoName": "There is no {{name}} here, perhaps a typo",
-        "notJunk": "Not junk",
-        "notJunkDoing": "Handing over…",
         "reasonVirus": "Has a virus; its files were removed",
         "reasonSpam": "Looks like spam",
         "reasonAdvertising": "Looks like advertising",
@@ -11175,12 +11382,11 @@
       },
       "strangers": {
         "title": "Letters from strangers",
-        "subtitle": "They wake no partner; it reads them when it has time.",
         "empty": "No letters here.",
         "loadFailed": "Could not read these letters right now; try again in a moment.",
         "reason": {
           "avibe": "From another Avibe, not a friend yet",
-          "new_key": "A partner wrote to it before, but its key has changed"
+          "new_key": "A Bot wrote to it before, but its key has changed"
         },
         "facts": {
           "avibe": "Not a friend yet, so {{partner}} was not woken. It did come from the Avibe {{avibe}}; nobody vouches for who wrote it.",
@@ -11213,14 +11419,64 @@
         }
       },
       "paper": {
-        "missing": "Left behind: {{files}}. A letter with its files can bring about 1 MB.",
+        "missing": "Left behind: {{files}}. There were too many files, or they were too large.",
         "missingMore": "{{files}}, and {{count}} more",
         "missingJoin": "{{first}}, {{second}}",
         "file": "{{name}} ({{size}})",
         "cut": "This letter is too long; the rest was left behind.",
         "unreadable": "This letter cannot be opened. Only its sender and subject are known.",
-        "reallyOpens": "(really opens {{url}})"
+        "reallyOpens": "(really opens {{url}})",
+        "fetch": "Fetch",
+        "fetching": "Fetching…",
+        "fetchingPart": "Fetching, {{part}}%",
+        "fetchGone": "No longer available",
+        "fetchFailed": "That did not work. Try again.",
+        "fetchUntilToday": "Can be fetched for less than a day.",
+        "fetchUntil_one": "Can be fetched for {{count}} more day.",
+        "fetchUntil_other": "Can be fetched for {{count}} more days."
       }
     }
+  },
+  "todo": {
+    "tab": "To-do",
+    "empty": "All done.",
+    "unreadWaiting": "All caught up. These are still waiting.",
+    "urgent": "Urgent",
+    "later": "No rush",
+    "plain": "Normal",
+    "cross": "Cross off",
+    "crossedToday": "Crossed off today",
+    "putBack": "Put back",
+    "byYou": "Crossed off by you",
+    "byOwner": "Crossed off by the owner",
+    "byOther": "Crossed off by somebody else",
+    "byPartner": "Crossed off by {{name}}",
+    "byEnding": "Topic ended",
+    "crossedWithReason": "{{who}}: {{why}}",
+    "answered": "You answered",
+    "answeredByOwner": "The owner answered",
+    "answeredByOther": "Somebody else answered",
+    "answeredByPerson": "{{name}} answered",
+    "add": "To-do",
+    "keep": "Save",
+    "unkeep": "Unsave",
+    "keptHeading": "Saved",
+    "unsaved": "Removed from Saved",
+    "hurryTitle": "How urgent",
+    "more": "More",
+    "loadError": "Couldn't load to-dos.",
+    "keepLoadError": "Couldn't load saved items.",
+    "saveFailed": "Couldn't update the to-do.",
+    "answerFailed": "Couldn't save your answer.",
+    "keepSaveFailed": "Couldn't update Saved.",
+    "topicEnded": "This topic has ended.",
+    "endTopic": "End this topic?",
+    "endOne": "End “{{topic}}”?",
+    "end": "End it",
+    "stay": "Not yet",
+    "ended": "Ended",
+    "stays": "Kept open",
+    "endings_one": "{{count}} topic ready to end",
+    "endings_other": "{{count}} topics ready to end"
   }
 }

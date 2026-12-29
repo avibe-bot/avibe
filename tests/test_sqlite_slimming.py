@@ -3135,3 +3135,51 @@ def test_scheduled_backfill_edge_cases_backdated_higher_rowid_and_noncanonical_b
         cursor_day8 = sqlite_slimming._load_cursor(conn)
         assert cursor_day8["pass_b1_rowid"] == backdated_msg_rowid
         assert cursor_day8["pass_b3_rowid"] == backdated_vau_rowid
+
+
+def test_state_meta_false_budget_stops_and_delete_resumes_scheduled_slim(slim_db) -> None:
+    """Setting sqlite_slimming.daily_budget to 'false' halts scheduled writes until removed."""
+    engine, _ = slim_db
+    policy = agent_events_retention.RetentionPolicy(enabled=True, days=7, recovered=False)
+    old_ts = _NOW - timedelta(days=20)
+    b1_json = _response_content_json(
+        thinking_sig=None,
+        cache=_cache_record(started_at=1700000500.0, context_seq=1),
+    )
+    with engine.begin() as conn:
+        _insert_session(conn, "ses_stop_switch", status="active", last_active_at=_NOW)
+        _insert_message(
+            conn,
+            "m_stop_switch",
+            "ses_stop_switch",
+            context_seq=1,
+            created_at=old_ts,
+            content_json=b1_json,
+        )
+        conn.execute(
+            state_meta.insert().values(
+                key=sqlite_slimming.SLIM_DAILY_BUDGET_KEY,
+                value_json="false",
+                updated_at=_iso(_NOW),
+            )
+        )
+
+    stopped = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=_NOW)
+    assert stopped["status"] == "throttled"
+    assert stopped["daily_budget_exhausted"] is True
+    with engine.connect() as conn:
+        assert (
+            conn.execute(select(messages.c.content_json).where(messages.c.id == "m_stop_switch")).scalar_one()
+            == b1_json
+        )
+
+    with engine.begin() as conn:
+        conn.execute(state_meta.delete().where(state_meta.c.key == sqlite_slimming.SLIM_DAILY_BUDGET_KEY))
+
+    resumed = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=_NOW)
+    assert resumed["status"] == "ok"
+    assert resumed["modified_rows"] == 1
+    with engine.connect() as conn:
+        assert "prefix" not in conn.execute(
+            select(messages.c.content_json).where(messages.c.id == "m_stop_switch")
+        ).scalar_one()

@@ -7,6 +7,7 @@ import { useSearchParams } from 'react-router-dom';
 
 import { useApi } from '../../../context/ApiContext';
 import type { McpError, McpServerSummary } from '../../../context/ApiContext';
+import { isAuthorizationRefusal } from '../../../lib/apiClient/authRefusal';
 import { useToast } from '../../../context/ToastContext';
 import { useInstanceAuthorization } from '../../../context/InstanceAuthorizationContext';
 import { isDesktopShell } from '../../../lib/desktopShell';
@@ -645,9 +646,13 @@ export const McpHubSection: React.FC<McpHubSectionProps> = ({ project = null, se
   const api = useApi();
   const { showToast } = useToast();
   const { capabilities } = useInstanceAuthorization();
-  const canManage = capabilities.is_instance_owner;
+  const canManage = capabilities.can_manage_instance;
   const projectId = project?.id ?? null;
   const [servers, setServers] = useState<McpServerSummary[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const loadSeqRef = useRef(0);
   const [oauthMode, setOauthMode] = useState<'direct' | 'paste'>('direct');
   const [addResult, setAddResult] = useState<{ names: string[]; failedLines: string[] } | null>(null);
   const [search, setSearch] = useState('');
@@ -697,18 +702,40 @@ export const McpHubSection: React.FC<McpHubSectionProps> = ({ project = null, se
     [t],
   );
 
+  const readServers = useCallback(() => {
+    const seq = (loadSeqRef.current += 1);
+    return api
+      .listMcpServers(projectId)
+      .then((res) => {
+        if (seq !== loadSeqRef.current) return;
+        if (res?.ok && Array.isArray(res.servers)) {
+          setServers(res.servers);
+          if (res.oauthMode === 'direct' || res.oauthMode === 'paste') setOauthMode(res.oauthMode);
+          setLoaded(true);
+          setLoadFailed(false);
+        } else {
+          setLoadFailed(true);
+        }
+      })
+      .catch((err) => {
+        if (seq !== loadSeqRef.current) return;
+        if (isAuthorizationRefusal(err)) {
+          setServers([]);
+          setSelected(null);
+          setLoaded(false);
+        }
+        setLoadFailed(true);
+      })
+      .finally(() => {
+        if (seq === loadSeqRef.current) setLoading(false);
+      });
+  }, [api, projectId]);
+
   const load = useCallback(async () => {
-    try {
-      const res = await api.listMcpServers(projectId);
-      if (res.ok) {
-        setServers(res.servers ?? []);
-        if (res.oauthMode === 'direct' || res.oauthMode === 'paste') setOauthMode(res.oauthMode);
-      }
-      else showToast(describe(res.error), 'error');
-    } catch {
-      showToast(t('mcpHub.failed'), 'error');
-    }
-  }, [api, describe, projectId, showToast, t]);
+    setLoading(true);
+    setLoadFailed(false);
+    await readServers();
+  }, [readServers]);
 
   // The OAuth login returns with `?oauth=success`: say so once, and drop it so a reload does not.
   const oauthReturn = searchParams.get('oauth') === 'success';
@@ -723,11 +750,23 @@ export const McpHubSection: React.FC<McpHubSectionProps> = ({ project = null, se
       return next;
     }, { replace: true });
   }, [oauthReturn, setSearchParams, showToast, t]);
-  const [listed, setListed] = useState(false);
-  if (!listed) {
-    setListed(true);
-    void load();
-  }
+
+  useEffect(() => {
+    void readServers();
+  }, [readServers]);
+
+  useEffect(
+    () =>
+      api.connectWorkbenchEvents?.({
+        onAuthorizationChanged: () => {
+          setServers([]);
+          setSelected(null);
+          setLoaded(false);
+          void load();
+        },
+      }),
+    [api, load],
+  );
 
   const filtered = useMemo(() => {
     const q = (searchQuery ?? search).trim().toLowerCase();
@@ -982,9 +1021,36 @@ export const McpHubSection: React.FC<McpHubSectionProps> = ({ project = null, se
       </div>
       ) : null}
 
+      {loaded && loadFailed ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
+        >
+          <span>{t('waits.loadError')}</span>
+          <Button type="button" variant="outline" size="xs" onClick={() => void load()} disabled={loading}>
+            {t('common.retry')}
+          </Button>
+        </div>
+      ) : null}
+
       <div className={clsx('grid gap-5', 'grid-cols-1', current && 'lg:grid-cols-[minmax(0,1fr)_400px]')}>
         <div className="flex min-w-0 flex-col gap-2">
-          {projectId ? (
+          {!loaded && loading ? (
+            <div className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-[12px] text-muted">
+              <Loader2 className="size-4 animate-spin" />
+              <span>{t('common.loading')}</span>
+            </div>
+          ) : !loaded && loadFailed ? (
+            <div
+              role="alert"
+              className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-center"
+            >
+              <p className="text-[13px] text-muted">{t('waits.loadErrorInitial')}</p>
+              <Button type="button" variant="outline" size="xs" onClick={() => void load()}>
+                {t('common.retry')}
+              </Button>
+            </div>
+          ) : projectId ? (
             <>
               <div className="flex flex-col gap-2">
                 <SectionLabel

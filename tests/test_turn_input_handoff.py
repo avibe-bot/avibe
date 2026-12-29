@@ -1429,12 +1429,10 @@ def test_a_task_from_another_session_tells_its_creator(managers):
     manager, _, engine, _, _ = managers
     _seed_session(engine, "ses_creator")
     turn_id, _ = asyncio.run(_activate(manager))
-    # As production enqueues a Task: the Run drops the definition's authority, the
-    # admitted input carries it (``drop_definition_resource_context``).
     manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
     report = str(asyncio.run(manager.deliver(DeliveryRequest(
         session_id="ses_fsm", priority="p1", content="task output", source="harness", author="harness",
-        message_type="harness", metadata={"resource_user_context": {"user_key": "remote:creator"}},
+        message_type="harness",
     ), context=_context())).delivery_id)
     _run(engine, "run-task", report, run_type="scheduled", source_kind="scheduler", source_actor="task_1",
          metadata_json=json.dumps({"created_by": {"kind": "caller_context", "caller": {"session_id": "ses_creator"}}}))
@@ -1452,7 +1450,7 @@ def test_a_task_from_another_session_tells_its_creator(managers):
         metadata = conn.execute(
             select(agent_runs.c.metadata_json).where(agent_runs.c.source_actor == "run-task:turn-carry-exhausted")
         ).scalar_one()
-    assert json.loads(metadata)["resource_user_context"] == {"user_key": "remote:creator"}
+    assert "resource_user_context" not in json.loads(metadata)  # The owner's own; another person's Task has its own Turn.
 
 
 

@@ -13,6 +13,9 @@ from vibe.i18n import t
 def recovery_snapshot(controller: Any, turn_id: str | None) -> list[dict]:
     if not isinstance(turn_id, str) or not turn_id.strip():
         return []
+    waits = getattr(getattr(controller, "model_hub_runtime", None), "own_sign_in_waits", None)
+    if isinstance(waits, dict) and (wait := waits.get(turn_id.strip())) is not None:
+        return [dict(wait)]
     gateway = getattr(controller, "model_hub_turn_gateway", None)
     read = getattr(getattr(gateway, "correlation", None), "recovery_snapshot", None)
     if not callable(read):
@@ -69,7 +72,10 @@ def recovery_status_text(
             except (ValueError, OverflowError):
                 remaining = 0
             if remaining > 0:
-                return t("modelHub.recovery.waiting", language, seconds=math.ceil(remaining))
+                seconds = math.ceil(remaining)
+                if seconds >= 90:  # Rounded up, as the page does (ui/src/lib/modelHubRecovery.ts).
+                    return t("modelHub.recovery.waiting_minutes", language, minutes=math.ceil(seconds / 60))
+                return t("modelHub.recovery.waiting", language, seconds=seconds)
         # A read-side clock can establish eligibility, never actual recovery.
         return t("modelHub.recovery.pending", language)
     return None

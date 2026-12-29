@@ -921,18 +921,22 @@ async def test_opencode_reused_pid_record_is_dropped_not_killed(tmp_path, monkey
 async def test_opencode_strict_stop_failure_retains_tracking(tmp_path, monkeypatch):
     from modules.agents.opencode import server as opencode_server
     from modules.agents.opencode.client_manager import OpenCodeRuntime
+    from tests.fake_pid_helpers import fake_pid
 
     monkeypatch.setattr(opencode_server, "generation_records_dir", lambda: tmp_path)
     generation = opencode_server.OpenCodeGeneration(
         generation_id="ocg_stuck",
-        pid=4321,
+        pid=fake_pid(1),
         port=4100,
         spec_digest="spec",
         process_created_at=1.0,
     )
     generation.write_record()
-    monkeypatch.setattr(generation, "process_alive", lambda: True)
-    monkeypatch.setattr(opencode_server, "terminate_pid_tree_sync", Mock(return_value=False))
+    # Both the initial check and the failed stop's identity recheck see the same survivor.
+    monkeypatch.setattr(opencode_server.runtime, "pid_alive", lambda pid: pid == generation.pid)
+    monkeypatch.setattr(opencode_server.runtime, "process_create_time", lambda pid: 1.0)
+    terminate = Mock(return_value=False)
+    monkeypatch.setattr(opencode_server, "terminate_pid_tree_sync", terminate)
     runtime = OpenCodeRuntime(SimpleNamespace(binary="opencode", request_timeout_seconds=60))
     runtime._adopted = True
     wrapper = await runtime._generations.adopt(SimpleNamespace(digest="spec"), generation, current=True)
@@ -942,6 +946,7 @@ async def test_opencode_strict_stop_failure_retains_tracking(tmp_path, monkeypat
         await runtime.retire_all_strict()
 
     # The survivor stays tracked and recorded, never to serve again.
+    terminate.assert_called_once_with(generation.pid)
     assert runtime.generations() == (generation,)
     assert wrapper.closed
     assert generation.record_path.exists()

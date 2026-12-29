@@ -50,7 +50,8 @@ async def test_condensed_bot_activity_roundtrip(engine, monkeypatch):
             assert detail == group and len(steps) == group['steps']
             details[group['id']] = steps
         seen[stage] = groups, details
-        assert self.head() == {'A': 9, 'B': 13, 'returned A': 14, 'returned B': 15}[stage]
+        # Each Turn ends with words nobody was told: the line that says so and its empty end are two rows more.
+        assert self.head() == {'A': 13, 'B': 19, 'returned A': 20, 'returned B': 21}[stage]
         assert sorted(map(len, details.values())) == ([4] if stage.endswith('A') else [1, 4]), stage
         if stage == 'A':
             steps, = details.values()
@@ -76,7 +77,7 @@ async def test_condensed_bot_activity_roundtrip(engine, monkeypatch):
                 raw = conn.exec_driver_sql('SELECT body FROM context_versions WHERE id=?', (point['version_id'],)).scalar_one()
                 doc = json.loads(raw)
                 assert doc['format'] == 1 and 'activity' not in doc and len(doc['activity_events']) == 2
-                assert doc['compaction']['payload']['first_kept_seq'] == 7
+                assert doc['compaction']['payload']['first_kept_seq'] == 9
             assert all(details[gid] == steps for gid, steps in seen['A'][1].items())
             assert 'beta-only' in str(details)
         else:

@@ -155,9 +155,18 @@ class MediaLoader(Protocol):
         ...
 
 
+class CheckpointThread:
+    """An identity local to one checkpoint, never equal to a conversation Session id."""
+
+    def __init__(self, *, first_parent_of: str | None = None) -> None:
+        # The halted conversation may lend exactly its last answer, never the checkpoint's private suffix.
+        self.first_parent_of = first_parent_of
+        self.refused = False
+
+
 @dataclass
 class ThreadObservation:
-    """One Anthropic request's wire attempts. Side requests have no reusable Session parent."""
+    """One request's wire attempts. Checkpoint replies bind only to their private key."""
 
     session_id: str | None
     attempts: list[dict[str, Any]] = field(default_factory=list)
@@ -166,6 +175,7 @@ class ThreadObservation:
     carry_projection: str = ""
     # True only for the initial conversation request of a transcript-only resume.
     transcript_resume: bool = False
+    checkpoint: CheckpointThread | None = None
 
 
 @dataclass(frozen=True)
@@ -181,6 +191,8 @@ class ModelRequest:
     """Resolved by the loop from ``ModelCapabilities``; an unknown capability counts as False."""
     speaks_by_send: bool = False
     thread_observation: ThreadObservation | None = field(default=None, compare=False, repr=False)
+    # Fires when a physical send starts, never during preparation or local byte relief.
+    on_upload: Callable[[], Awaitable[None]] | None = field(default=None, repr=False, compare=False)
     # One receipt per completed adapter POST, including completed pause_turn subrequests.
     successful_wires: list[dict[str, Any]] | None = field(default=None, compare=False, repr=False)
     # Per gateway POST (including failures), independent of successful-upload accounting.
@@ -261,6 +273,8 @@ class ProviderError:
     #: A definite pre-output refusal of the plain thread fallback; the Turn
     #: may try untouched queued inputs, never replay this failed request.
     pending_input_retry: bool = False
+    # Local rejection before upload, distinct from an HTTP status the provider sent.
+    oversized_bytes: int = 0
 
 
 class UnsupportedResume(ProviderError):

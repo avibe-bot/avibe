@@ -78,6 +78,7 @@ from modules.agents.vibey.tools import ToolSuite, local_tool_suite
 from modules.agents.base import AgentRequest
 from modules.agents.model_hub import ModelHubLaunch
 from modules.im import MessageContext
+from storage import topic_list_setting
 from storage import message_deliveries, messages_service
 from storage.agent_transcript import SQLiteTranscriptStore, resolve_fork_point
 from storage.db import create_sqlite_engine
@@ -184,6 +185,9 @@ class _IMClient:
         self.uploads.append(file_path)
         return f"file-{len(self.uploads)}"
 
+    async def upload_image_from_path(self, context, file_path, title=None):
+        return await self.upload_file_from_path(context, file_path, title=title)  # As ``BaseIMClient``.
+
     async def send_message_with_buttons(self, context, text, keyboard, parse_mode=None, subtext=None):
         self.keyboards.append(keyboard)
         return await self.send_message(context, text, parse_mode=parse_mode)
@@ -288,7 +292,8 @@ class _Controller:
         self.terminal_evidence.append(terminal_evidence)
 
     async def _resolve(
-        self, backend, requested_model, *, process_scope=None, turn_id=None, speed=None, reasoning_effort=None
+        self, backend, requested_model, *, process_scope=None, turn_id=None, speed=None, reasoning_effort=None,
+        in_topic=False,
     ) -> ModelHubLaunch:
         self.hub_calls.append(requested_model)
         self.hub_speeds.append(speed)
@@ -986,6 +991,282 @@ async def test_a_turn_commits_its_context_once_and_shows_the_reply_once(
         assert harness.controller.im_client.sent[0] == "Listing."
 
 
+async def test_silent_folder_cannot_starve_another_partners_turn_steer_or_stop(
+    engine, session, tmp_path, published, monkeypatch,
+) -> None:
+    """A parked open, not a slow tool. The other partner must answer before release."""
+    from concurrent.futures import ThreadPoolExecutor
+    from core import managed_skills
+
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=14))
+    silent = tmp_path / "silent"
+    skill = silent / ".agents" / "skills" / "parked" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: parked\ndescription: test-only skill\n---\nhello\n")
+    release = threading.Event()
+    parked = []
+    original = managed_skills._open_regular_file
+
+    def park(path, **kwargs):
+        if Path(path) == skill:
+            parked.append(threading.current_thread())
+            release.wait(15)
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(managed_skills, "_open_regular_file", park)
+    started = asyncio.Event()
+
+    async def until_stopped(arguments, ctx):
+        started.set()
+        await ctx.cancel.wait()
+        return ToolResult((text("aborted"),), is_error=True)
+
+    partner = _Harness(engine, tmp_path, "avibe", [[Done(assistant("here"))], *_tool_turn()],
+                       tools=[FakeTool("echo", execute=until_stopped)])
+    ids = [f"ses_silent_{i}" for i in range(20)]
+    with engine.begin() as conn:
+        for sid in ids:
+            _insert_session(conn, sid, _SCOPES["avibe"])
+    others = [_Harness(engine, tmp_path, "avibe", [[Done(assistant("answer"))]], session_id=sid) for sid in ids]
+    tasks = []
+    for h in others:
+        request = h.request("listen")
+        request.working_path = str(silent)
+        tasks.append(asyncio.create_task(h.agent.handle_message(request)))
+
+    async def independent():
+        await partner.agent.handle_message(partner.request("there?"))
+        assert partner.rows("result")[0]["content_text"] == "here"
+        request = partner.request("work")
+        running = asyncio.create_task(partner.agent.handle_message(request))
+        tasks.append(running)
+        await started.wait()
+        turn, native = _turn(request.context), partner.controller.started[-1]
+        delivery, attempt = partner.open_steer("more", turn, native)
+        receipt = await partner.agent.steer_active_turn(
+            SteerRequest(SESSION, turn, native, "more", attempt_id=attempt),
+            ActiveSteerTarget("runtime", turn, request.context, request, partner.agent),
+        )
+        assert receipt.outcome is SteerOutcome.ACCEPTED
+        partner.accept_steer(delivery, attempt, turn)
+        assert await partner.agent.handle_stop(AgentRequest(**{**request.__dict__, "message": "stop"}))
+        await running
+
+    try:
+        for _ in range(200):
+            if parked:
+                break
+            await asyncio.sleep(0.01)
+        assert parked, "the test must exercise a real Skill open"
+        # On the broken path let all fourteen workers reach open before sending.
+        for _ in range(50):
+            if len(parked) >= 14:
+                break
+            await asyncio.sleep(0.01)
+        independent_task = asyncio.create_task(independent())
+        tasks.append(independent_task)
+        done, _ = await asyncio.wait([independent_task], timeout=2)
+        assert done, f"another partner was held behind {len(parked)} blocked opens"
+        await independent_task
+        affected = tasks[:len(others)]
+        answered, _ = await asyncio.wait(affected, timeout=4, return_when=asyncio.FIRST_COMPLETED)
+        assert answered and len(parked) == 1
+        # Only one answer has a latency bound. Let all twenty settle their
+        # SQLite rows before checking their first-use facts, still parked.
+        await asyncio.wait_for(asyncio.gather(*affected), 8)
+        for h in others:
+            assert h.rows("result")[0]["content_text"] == "answer"
+            assert f"[The folder {silent} does not answer. Its AGENTS.md and Skills could not be read.]" in h.provider.requests[0].system
+    finally:
+        release.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_silent_turn_keeps_the_shell_inside_its_session_skill_boundary(engine, session, tmp_path, published):
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("done"))]])
+    request = harness.request("continue")
+    request.working_path = str(tmp_path / "project" / "sub")
+    request.context.platform_specific["agent_run_target"] = {"project_base": str(tmp_path / "project")}
+    env = harness.agent._turn_environment(request, None)
+    assert env["AVIBE_SKILL_PROJECT_BASE"] == str(tmp_path / "project")
+    assert env["AVIBE_SKILL_WORKING_DIR"] == request.working_path
+
+
+def test_prompt_inputs_are_private_in_logs():
+    from modules.agents.vibey.agent import _FolderInputs, _PreparedPrompt
+
+    assert "private" not in repr(_FolderInputs([], None, (), {"PATH": "private"}, False, None))
+    assert "private" not in repr(_PreparedPrompt(None, "private"))
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_silent_folder_reuses_its_last_prefix_and_later_reads_again(
+    engine, session, tmp_path, published, monkeypatch, legacy,
+) -> None:
+    from modules.agents.vibey import instructions
+    from core.folder_health import folder_silence
+
+    h = _Harness(engine, tmp_path, "avibe", [[Done(assistant("answer"))] for _ in range(3)])
+    path = tmp_path / "AGENTS.md"
+    path.write_text("a distinctive local instruction")
+    await h.agent.handle_message(h.request("one"))
+    original = h.provider.requests[0].system
+    assert "a distinctive local instruction" in original
+    if legacy:
+        import json
+        snapshot = next(tmp_path.rglob("snapshot.json"))
+        data = json.loads(snapshot.read_text())
+        assert data["prefix"].pop("folder")
+        snapshot.write_text(json.dumps(data))
+    release = threading.Event()
+    read = instructions._read_file
+    observed = []
+
+    def blocked(name):
+        if name == str(path):
+            observed.append(name)
+            release.wait(10)
+        return read(name)
+
+    monkeypatch.setattr(instructions, "_read_file", blocked)
+    try:
+        before = time.monotonic()
+        await h.agent.handle_message(h.request("two"))
+        assert 2.8 <= time.monotonic() - before < 5
+        assert observed == [str(path)] and h.provider.requests[1].system == original
+    finally:
+        release.set()
+    for _ in range(100):
+        if folder_silence(tmp_path) is None:
+            break
+        await asyncio.sleep(0.01)
+    await h.agent.handle_message(h.request("three"))
+    assert len(observed) == 2 and h.provider.requests[2].system == original
+
+
+@pytest.mark.parametrize('case', ['saved', 'files', 'first', 'stop', 'silent'])
+async def test_turn_beside_a_tool_flush(engine, session, tmp_path, published, monkeypatch, case):
+    """Only a matching snapshot lets a Turn skip a busy flush. Never invent a folder outage."""
+    import os
+    from core.agent_core.cancel import CancelToken
+    from core.agent_core.tools.base import ToolContext
+    from core.agent_core.tools.write import WriteTool
+    from core.folder_health import folder_silence
+    from modules.agents.codex.agent import CodexAgent
+
+    h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('answer'))] for _ in range(2)])
+    instructions = tmp_path / 'AGENTS.md'
+    if case in ('saved', 'files'):
+        import shutil
+        from core import git_runtime, ripgrep_runtime
+        from core.agent_core.tools.bash import BashTool
+        tools = tmp_path.parent / (tmp_path.name + '-managed')
+        personal = tmp_path.parent / (tmp_path.name + '-personal')
+        for directory in (tools, personal):
+            directory.mkdir()
+            for name in ('git', 'rg'):
+                binary = directory / (name + ('.exe' if os.name == 'nt' else ''))
+                binary.touch(mode=0o755)
+        monkeypatch.setenv('PATH', str(personal) if case == 'saved' else '')
+        monkeypatch.setattr(git_runtime.GitRuntimeManager, 'resolve_git_path', lambda self: tools / 'git')
+        monkeypatch.setattr(ripgrep_runtime.RipgrepRuntimeManager, 'resolve_binary', lambda self: tools / 'rg')
+        shell = BashTool(h.jobs)
+        h.tools[:] = [shell]
+        paths = []
+
+        async def capture(command, *, env, **kwargs):
+            paths.append(env['PATH'])
+            raise OSError('stop at the job boundary')
+
+        monkeypatch.setattr(h.jobs, 'start', capture)
+        call = ToolCallBlock(id='which', name=shell.spec.name, arguments={'command': 'git --version'})
+        h.provider.scripts.insert(1, [Done(assistant('', calls=(call,)))])
+        instructions.write_text('previous local rule')
+        await h.agent.handle_message(h.request('one'))
+        assert 'previous local rule' in h.provider.requests[0].system
+    instructions.write_text('latest local rule')
+    started, release = threading.Event(), threading.Event()
+    real = os.fsync
+
+    def slow(fd):
+        if (threading.current_thread().name == 'folder-read' or threading.current_thread().name.startswith('file-job')) and not started.is_set():
+            started.set()
+            release.wait(10)
+        return real(fd)
+
+    monkeypatch.setattr(os, 'fsync', slow)
+    if case == 'silent':
+        monkeypatch.setattr('core.agent_core.tools.paths._FLUSH_SECONDS', .6)
+    ctx = ToolContext('other', 'writer', None, str(tmp_path), {}, CancelToken())
+    if case == 'files':
+        from core.file_browser_service import write_file
+        from core.file_browser_work import file_work
+        writer = asyncio.create_task(file_work(write_file, str(tmp_path / 'note'), 'saved', write=True))
+    else:
+        writer = asyncio.create_task(WriteTool().execute({'path': 'note', 'content': 'saved'}, ctx))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        request = h.request('two')
+        if case != 'silent':
+            asyncio.get_running_loop().call_later(4, release.set)
+        before = time.monotonic()
+        turn = asyncio.create_task(h.agent.handle_message(request))
+        if case == 'stop':
+            await asyncio.sleep(.3)
+            assert not turn.done()
+            await asyncio.wait_for(h.agent.handle_stop(AgentRequest(**{**request.__dict__, 'message': 'stop'})), 1)
+            await asyncio.wait_for(turn, 1)
+            assert not h.provider.requests and not release.is_set()
+            assert h.controller.terminals[-1]['settled_by'] == 'stopped'
+        elif case == 'first':
+            # Codex takes the same folder before assembling launch inputs. It
+            # has no saved reading and must wait, not refuse a healthy launch.
+            assert await CodexAgent._folder_call(request, instructions.read_text) == 'latest local rule'
+            assert release.is_set()
+            await turn
+            assert 'latest local rule' in h.provider.requests[-1].system
+        elif case in ('saved', 'files'):
+            # The model starts beside the flush; its command waits for the
+            # directory as usual. Inspect the actual job environment.
+            async def dispatched():
+                while len(h.provider.requests) < 2:
+                    await asyncio.sleep(.02)
+
+            await asyncio.wait_for(dispatched(), 5)
+            assert not release.is_set() and time.monotonic() - before >= 2.8
+            assert h.provider.requests[1].system == h.provider.requests[0].system
+            await asyncio.wait_for(turn, 6)
+            expected = personal if case == 'saved' else tools
+            assert len(paths) == 1
+            for name in ('git', 'rg'):
+                assert Path(shutil.which(name, path=paths[0])).parent == expected
+        else:
+            await asyncio.wait_for(turn, 5)
+            assert not release.is_set()
+            # With this short allowance the writer's own waiter may still be in
+            # its usual 3 s sleep, so the silence is reported up to 3 s later.
+            for _ in range(200):
+                if folder_silence(tmp_path) is not None:
+                    break
+                await asyncio.sleep(.02)
+            assert folder_silence(tmp_path).reason == 'hang'
+            assert 'does not answer' in h.provider.requests[-1].system
+        if case != 'silent':
+            assert folder_silence(tmp_path) is None
+            await asyncio.wait_for(asyncio.shield(writer), 6)
+    finally:
+        release.set()
+        result = await writer
+    if case != 'files':
+        assert result.is_error == (case == 'silent')
+    if case != 'silent':
+        assert (tmp_path / 'note').read_text() == 'saved'
+
+
 async def test_a_stop_before_dispatch_settles_the_turn_as_stopped(engine, session, tmp_path, published) -> None:
     harness = _Harness(engine, tmp_path, "telegram", [[Done(assistant("an answer nobody wants"))]])
     resolving, release = asyncio.Event(), asyncio.Event()
@@ -1575,7 +1856,7 @@ async def test_resume_renders_a_recovered_steer_as_the_live_path_would(engine, s
 
     [recovered] = [entry for entry in await harness.context_rows() if entry.row_id == "dlv_agent_steer"]
     assert recovered.message.content[-1].text.startswith(
-        "[Harness: agent run run_1 from #<sessource01>; agent run run_2 from #<sessource01>]\n"
+        "[Harness: agent run run_1 from #<sessource01>, write back when done; agent run run_2 from #<sessource01>, write back when done]\n"
     )
 
 
@@ -1585,7 +1866,7 @@ async def test_a_dictated_input_reaches_vibey_with_its_line_live_and_recovered(e
     from types import MethodType
     from unittest.mock import AsyncMock
 
-    from core.agent_input import VOICE_INPUT_LINE, AgentInputMetadata
+    from core.agent_input import VOICE_HOW, AgentInputMetadata
     from core.handlers.message_handler import MessageHandler
 
     harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("ok"))], [Done(assistant("ok"))]])
@@ -1602,7 +1883,7 @@ async def test_a_dictated_input_reaches_vibey_with_its_line_live_and_recovered(e
     first.input_metadata = AgentInputMetadata(user_id="U1", user_name="Alex", voice=True, source="iphone_app; surface=main")
     await harness.agent.handle_message(first)
     [live] = [entry for entry in await harness.context_rows() if entry.row_id == first.context.platform_specific["delivery_id"]]
-    assert f"{VOICE_INPUT_LINE}\n[Source: iphone_app; surface=main]\ncheck the release" in live.message.content[-1].text
+    assert live.message.content[-1].text.endswith(f"iphone_app, voice]\n{VOICE_HOW}\ncheck the release")
 
     second = harness.request("watch the deploy")
     turn_id = _turn(second.context)
@@ -1638,7 +1919,8 @@ async def test_a_dictated_input_reaches_vibey_with_its_line_live_and_recovered(e
     await harness.agent.handle_message(harness.request("anything new?"))
 
     [recovered] = [entry for entry in await harness.context_rows() if entry.row_id == "dlv_dictated_steer"]
-    assert recovered.message.content[-1].text.endswith(f"{VOICE_INPUT_LINE}\n[Source: mac_app; surface=mini; evidence=hint]\nalso the smoke test")
+    # What "voice" means stands above the first one, which it still sees.
+    assert recovered.message.content[-1].text.endswith("mac_app, surface=mini, evidence=hint, voice]\nalso the smoke test")
 
 
 async def _blocked_second_turn(engine, tmp_path, *, finished_step: bool):
@@ -1836,7 +2118,7 @@ async def test_a_failed_run_shows_localized_copy_and_a_refusal_shows_its_explana
         engine,
         tmp_path,
         "telegram",
-        [[Done(assistant(""))], [Done(assistant(""))], [Done(refusal)], [Done(refusal)]],
+        [[Done(assistant(""))], [Done(assistant(""))], [Done(refusal)], [Done(refusal)], [Done(refusal)]],
         language=language,
     )
     reported: list[str] = []
@@ -1852,7 +2134,8 @@ async def test_a_failed_run_shows_localized_copy_and_a_refusal_shows_its_explana
 
     sent = harness.controller.im_client.sent
     empty_copy = i18n_t("vibeyAgent.error.emptyResponse", language)
-    refusal_copy = i18n_t("vibeyAgent.error.refusal", language)
+    # Both unanswered own turns ("say nothing" and "say something unsafe") are skipped together.
+    refusal_copy = i18n_t("vibeyAgent.refusalNotice.mixed", language, provider=ORIGIN.provider)
     # Each failed final carries its own explanation in its row.
     assert sent == [empty_copy, refusal_copy]
     assert sorted(row["content_text"] for row in harness.rows("error")) == sorted([empty_copy, refusal_copy])
@@ -2088,7 +2371,7 @@ async def test_silent_only_result_completes_without_forced_retry_or_notice(
     continuation_policy(initial_delay_s=0)
     silent = Done(assistant("<silent>no visible answer</silent>"))
     harness_input = (
-        "[Harness: read receipt]\nRead." if scenario == "receipt" else "[Harness: watch example]\nCheck changed."
+        "[Harness: product is idle, your 1 has no answer]\n" if scenario == "receipt" else "[Harness: watch example]\nCheck changed."
     )
     human_input = "Please answer"
     human_kind = "original" if input_kind == "dictated" else input_kind
@@ -3043,7 +3326,7 @@ async def test_running_bot_follows_agent_edit_including_cleared_effort(engine, s
             bots.store.update(bot.agent.name, model="other-model", reasoning_effort=None)
             return ToolResult((text("a.py"),))
 
-        harness = _Harness(engine, tmp_path, "avibe", _tool_turn(), tools=[FakeTool("echo", execute=edit)],
+        harness = _Harness(engine, tmp_path, "avibe", [*_tool_turn(), [Done(assistant(""))]], tools=[FakeTool("echo", execute=edit)],
                            session_id=bot.session_id)
         harness.controller.hub_limits.update(supports_reasoning=True, reasoning_efforts=("low", "high"))
         request = harness.request("list files")
@@ -3051,9 +3334,9 @@ async def test_running_bot_follows_agent_edit_including_cleared_effort(engine, s
         request.vibe_agent_reasoning_effort = request.vibe_agent_inherited_reasoning_effort = "low"
         await harness.agent.handle_message(request)
         assert [(r.endpoint.model_id, r.reasoning_effort) for r in harness.provider.requests] == [
-            ("test-model", "low"), ("other-model", None),
+            ("test-model", "low"), ("other-model", None), ("other-model", None),
         ]
-        assert harness.controller.hub_speeds == [None, None]
+        assert harness.controller.hub_speeds == [None, None, None]
 
 
 @pytest.mark.parametrize("case", list(_FOLLOWED))
@@ -3525,7 +3808,7 @@ def speech_partner(engine, session):
 
     with engine.begin() as conn:
         _insert_session(conn, 'ses_main', _SCOPES['avibe'])
-        conn.execute(state_meta.insert().values(key='experimental.speaks_by_send.ses_main',
+        conn.execute(state_meta.insert().values(key='experimental.topic-list',
                                                 value_json='{"enabled":true}', updated_at=NOW))
 
 
@@ -3538,58 +3821,42 @@ def _settle_speech(engine, tid, outcome, evidence):
     return result
 
 
-@pytest.mark.parametrize('mark', [None, False, True])
 @pytest.mark.parametrize('body', ['private-final-491', ''])
 async def test_partner_end_uses_the_start_snapshot_even_after_switch_changes(
-    engine, speech_partner, tmp_path, published, continuation_policy, mark, body,
+    engine, speech_partner, tmp_path, published, continuation_policy, body,
 ):
-    """Freeze the old visible reply and blank retry; a live switch read would invert both."""
+    """Freeze the marked partner reply policy on the Turn's start snapshot. Words that nobody was told are asked about once
+    (``core.closing_slip``), and what is written then is shown to nobody either."""
     from storage import turn_speech
-    from storage.models import state_meta
 
     continuation_policy(initial_delay_s=0)
-    key = state_meta.c.key == 'experimental.speaks_by_send.ses_main'
-    with engine.begin() as conn:
-        if mark is None:
-            conn.execute(state_meta.delete().where(key))
-        elif not mark:
-            conn.execute(state_meta.update().where(key).values(value_json='{"enabled":false}'))
-    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(body))], [Done(assistant('second'))]],
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(body))], [Done(assistant('private-second-492'))]],
                        session_id='ses_main')
     request = harness.request('answer', message_kind='original')
     tid = _turn(request.context)
     with engine.begin() as conn:
-        conn.execute(state_meta.delete().where(key))
-        if not mark:
-            conn.execute(state_meta.insert().values(key='experimental.speaks_by_send.ses_main',
-                                                   value_json='{"enabled":true}', updated_at=NOW))
-        assert turn_speech.marked(conn, tid) is bool(mark)
+        assert turn_speech.marked(conn, tid) is True
     await harness.agent.handle_message(request)
     [terminal] = harness.controller.terminals
     assert not terminal['is_error']
-    assert len(harness.provider.requests) == (1 if mark or body else 2)
+    said = [body, 'private-second-492'] if body else ['']
+    assert len(harness.provider.requests) == len(said)
     [evidence] = harness.controller.terminal_evidence
     assert not harness.rows('notify') and not harness.rows('error')
-    if mark:
-        assert not harness.rows('result') and evidence['result_text'] == ''
-        [hidden] = harness.rows('assistant')
-        assert hidden['content_text'] == ''
-        if body:
-            assert (await harness.context_rows())[-1].message.content[0] == text(body)
-            assert body not in repr(published) and body not in repr(evidence)
-    else:
-        [result] = harness.rows('result')
-        assert result['content_text'] == (body or 'second')
-        assert evidence['result_text'] == (body or 'second')
-        assert 'speech_footer' not in evidence and 'final_empty' not in evidence
+    assert not harness.rows('result') and evidence['result_text'] == ''
+    assert [row['content_text'] for row in harness.rows('assistant')] == [''] * len(said)
+    if body:
+        answers = [row.message.content[0].text for row in await harness.context_rows() if row.kind == 'response']
+        assert answers == said
+        assert not any(words in repr(published) + repr(evidence) for words in said)
     assert _settle_speech(engine, tid, 'completed', evidence)['changed']
     assert not _settle_speech(engine, tid, 'completed', evidence)['changed']
     with engine.connect() as conn:
         turn = message_deliveries.get_turn(conn, tid)
-        assert turn_speech.marked(conn, tid) is bool(mark)
+        assert turn_speech.marked(conn, tid)
         facts = json.loads(turn['terminal_evidence_json'])
         assert 'speech' not in facts and 'at_rest' not in facts
-        assert facts['delegation_receipt_eligible'] is not bool(mark)
+        assert facts['delegation_receipt_eligible'] is True
 
 
 @pytest.mark.parametrize('watch_steer', [False, True])
@@ -3605,7 +3872,7 @@ async def test_existing_partner_transitions_once_on_real_task_or_watch_before_le
         _insert_session(conn, sid, _SCOPES['avibe'])
         messages_service.append(conn, scope_id=_SCOPES['avibe'], session_id=sid, platform='avibe',
                                 author='agent', message_type='result', text='earlier visible answer')
-        turn_speech.set_enabled(conn, sid, True)
+        topic_list_setting.update_settings(conn, {'enabled': True})
     h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(''))] for _ in range(3)], session_id=sid)
     _wire_recovery_metadata(h, engine)
     trigger = 'watch' if watch_steer else 'scheduled'
@@ -3644,7 +3911,8 @@ async def test_existing_partner_transitions_once_on_real_task_or_watch_before_le
               for b in m.content if isinstance(b, TextBlock)]
     label = 'Watch' if watch_steer else 'Task'
     [transition] = [body for body in inputs if SPEAKING_TRANSITION_LINE in body]
-    assert transition.startswith(f'{SPEAKING_TRANSITION_LINE}\n[Harness: {label} nightly]')
+    place = '' if watch_steer else ', in Project "proj_1"'  # With the first input of a chat, here the starter's.
+    assert transition.startswith(f'{SPEAKING_TRANSITION_LINE}\n[Harness: {label} nightly{place}]')
     assert 'nightly work' in transition and transition.count(SPEAKING_TRANSITION_LINE) == 1
     assert any('a letter' in body for body in inputs) and any('a person writes' in body for body in inputs)
     with engine.connect() as conn:
@@ -3655,7 +3923,7 @@ async def test_existing_partner_transitions_once_on_real_task_or_watch_before_le
 @pytest.mark.parametrize('body', ['', 'never show this refusal'])
 async def test_marked_refusal_is_not_a_successful_empty_end(engine, speech_partner, tmp_path, published, reason, body):
     final = AssistantMessage((text(body),) if body else (), ORIGIN, reason)
-    attempts = 2 if reason == 'refusal' and not body else 1
+    attempts = 3 if reason == 'refusal' and not body else 1
     h = _Harness(engine, tmp_path, 'avibe', [[Done(final)] for _ in range(attempts)], session_id='ses_main')
     await h.agent.handle_message(h.request('answer', message_kind='original'))
     assert len(h.provider.requests) == attempts
@@ -3663,6 +3931,8 @@ async def test_marked_refusal_is_not_a_successful_empty_end(engine, speech_partn
     [notice] = h.rows('notify')
     assert not h.rows('result') and 'never show this refusal' not in repr(published)
     assert json.loads(notice['metadata_json'])['event'] == 'backend_failure'
+    if reason == 'refusal' and not body:
+        assert notice['content_text'] == f"❌ {i18n_t('vibeyAgent.refusalNotice.own', 'en', provider=ORIGIN.provider)}"
 
 
 @pytest.mark.parametrize('missing', [
@@ -3676,16 +3946,16 @@ def test_speech_switch_needs_all_writers(engine, speech_partner, monkeypatch, mi
         assert json.loads(turn_speech.snapshot(conn, 'ses_main', 'vibey'))['speaks_by_send']
         monkeypatch.delattr(missing)
         assert turn_speech.snapshot(conn, 'ses_main', 'vibey') == '{}'
-        turn_speech.set_enabled(conn, 'ses_main', False)
         with pytest.raises(ValueError, match='invalid speech setting'):
-            turn_speech.set_enabled(conn, 'ses_main', True)
+            turn_speech.set_every_session(conn, True)
 
 
 def test_room_words_get_no_footer_and_the_sender_gets_only_its_numbers(
     engine, speech_partner, tmp_path,
 ):
     """Two calls may share a response sequence; use ledger order, never the last reply fallback."""
-    from storage import session_delegations, turn_speech
+    from core.speech import spoken
+    from storage import session_delegations
 
     harness = _Harness(engine, tmp_path, 'avibe', [], session_id='ses_main')
     request = harness.request('answer', author='harness')
@@ -3705,6 +3975,8 @@ def test_room_words_get_no_footer_and_the_sender_gets_only_its_numbers(
     ], 41):
         from storage.models import agent_messages
         with engine.begin() as conn:
+            if mid:  # Numbered when it was said.
+                conn.execute(agent_messages.delete().where(agent_messages.c.room_message_id == mid))
             conn.execute(agent_messages.insert().values(number=number, sender_session_id='ses_main', receiver_session_id=dest,
                 room_message_id=mid, sender_turn_id=tid, call_seq=8, wished=kind, reply_wanted=0, created_at=NOW))
     assert _settle_speech(engine, tid, 'completed', {'result_text': 'forbidden'})['changed']
@@ -3722,8 +3994,9 @@ def test_room_words_get_no_footer_and_the_sender_gets_only_its_numbers(
                 id=source, run_type='agent_run', status='completed', agent_name='vibey', session_id='ses_main',
                 source_kind=source, source_actor=actor, delivery_id=delivery,
                 created_at=NOW, updated_at=NOW, metadata_json='{}'))
-            assert turn_speech.run_outcome(conn, source) == dict(handle='main', numbers=expected, addressed=bool(actor))
-            assert session_delegations.dispatched_turn_reply(conn, source) == ''
+            turn = conn.execute(session_delegations.dispatched_turn_query(source)).mappings().one()
+            wrote = [s.number for s in spoken(conn, turn['id']) if actor and s.kind == 'session' and s.destination == actor]
+            assert wrote == expected
 
 
 def _recorded_pushes(monkeypatch) -> list[dict]:
@@ -3848,7 +4121,7 @@ async def test_a_reply_a_steer_superseded_is_a_result_and_the_turn_ends_once_aft
     rows = await harness.context_rows()
     assert [entry.kind for entry in rows] == ["input", "response", "input", "response"]
     assert harness.rows("interim") == [] and harness.rows("output") == []
-    assert [name for name, _ in published if name == "message.updated"] == []
+    assert [row for name, row in published if name == "message.updated" and row["author"] == "agent"] == []
     assert len(harness.controller.terminals) == 1 and harness.controller.terminals[0]["is_error"] is False
     sequence = [
         payload.get("id") if name == "message.new" else name
@@ -4616,7 +4889,7 @@ async def test_a_restart_rerun_ends_with_the_final_its_cut_run_committed(
     if case == "silent":
         assert (result["id"], result["content_text"]) == (shown["id"], reply)
         assert [row["content_text"] for row in harness.rows("output")] == ["An earlier phase."]
-        assert [name for name, _ in published if name == "message.updated"] == []
+        assert [row for name, row in published if name == "message.updated" and row["author"] == "agent"] == []
         assert harness.controller.terminal_texts[-1] == reply
         return
     assert result["id"] == final.row_id and result["content_text"].startswith(answer)
@@ -4633,7 +4906,7 @@ async def test_a_restart_rerun_ends_with_the_final_its_cut_run_committed(
     "case",
     [
         "exits", "window_passed", "watch_unavailable", "stop", "cancelled", "cancelled_at_shutdown", "stopped_left_open",
-        "stop_pending", "cancel_pending",
+        'person_waiting', 'stop_pending', 'cancel_pending',
     ],
 )
 async def test_a_restart_rerun_waits_for_its_surviving_command_as_the_live_call_would(
@@ -4669,6 +4942,10 @@ async def test_a_restart_rerun_waits_for_its_surviving_command_as_the_live_call_
     run = requests.enqueue_agent_run(message="run the three steps", session_id=SESSION, agent_name="vibey")
     assert requests.claim(run.id) is not None
     try:
+        if case == 'person_waiting':
+            steer, attempt = harness.open_steer('quick question', cut_turn, harness.controller.started[0])
+            harness.accept_steer(steer, attempt, cut_turn)
+            accepted_at = time.monotonic()
         if case == "watch_unavailable":
 
             async def no_watch(meta, **_kwargs):
@@ -4794,6 +5071,11 @@ async def test_a_restart_rerun_waits_for_its_surviving_command_as_the_live_call_
             assert harness.controller.im_client.sent[-1] == "步骤三完成"
             stored = requests.get_run(run.id)
             assert (stored["status"], stored["result_text"]) == ("succeeded", "步骤三完成")
+        elif case == 'person_waiting':
+            assert watch_id and f'now as Watch {watch_id}' in body
+            assert 4.9 <= time.monotonic() - accepted_at < 9
+            assert str(harness.provider.requests[0].messages).count('quick question') == 1
+            assert suite.jobs.status(job_id).state == 'running'
         elif case == "window_passed":
             assert watch_id and f"now Watch {watch_id}" in body
             assert suite.jobs.status(job_id).state == "running"
@@ -4801,8 +5083,8 @@ async def test_a_restart_rerun_waits_for_its_surviving_command_as_the_live_call_
             # Stopped before the rerun's model call: none was made.
             assert "Stopped by the user" in body and watch_id is None
             assert suite.jobs.status(job_id).state != "running" and harness.provider.requests == []
-        # The rerun consumed nothing: the Turn's one input, and no hidden row.
-        assert len(harness.rows("user")) == 1 and harness.rows("agent_initiated") == []
+        # The rerun adds no input of its own, not even a hidden row.
+        assert len(harness.rows('user')) == (2 if case == 'person_waiting' else 1) and not harness.rows('agent_initiated')
     finally:
         if suite.jobs.status(job_id).state == "running":
             await suite.jobs.kill(job_id)
@@ -4960,7 +5242,10 @@ async def test_a_final_is_stored_with_its_outcome_semantics(
         "refusal": AssistantMessage((), ORIGIN, "refusal"),
     }[final]
     retry_script = [Done(message)] if final == "refusal" else [Done(assistant(""))]
-    harness = _Harness(engine, tmp_path, "avibe", [[Done(message)], retry_script])
+    scripts = [[Done(message)], retry_script]
+    if final == "refusal":
+        scripts.append([Done(message)])  # Also refuse the one request without the offending input.
+    harness = _Harness(engine, tmp_path, "avibe", scripts)
 
     # Exercise a committed blank final only where no direct-reply notice is owed.
     request = (
@@ -6785,6 +7070,109 @@ async def test_vibey_continues_a_silent_gemini_stream_once_after_thinking(
     assert rows[1].message.stop_reason == "error"
 
 
+@pytest.mark.parametrize('sender, kind', [('show_annotation', 'annotation'), ('show_intent', 'harness')])
+async def test_a_show_page_steer_counts_as_a_waiting_person(engine, session, tmp_path, published, sender, kind):
+    """A person's Web comment or button travels as Harness, both live and after materialization."""
+    from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
+
+    h = _Harness(engine, tmp_path, 'avibe', [])
+    turn = _turn(h.request('run it').context)
+    with engine.begin() as conn:
+        row = admit_input(conn, InputEnvelope(
+            session_id=SESSION, scope_id=_SCOPES['avibe'], sender=InputSender('harness', 'event', sender), kind=kind,
+            provenance=InputProvenance(source='show_annotation', origin='harness', native_message_id='show:event'),
+            dispatch_text='please check', text='please check',
+        ), delivery_id='dlv_show').delivery
+        assert row['priority'] == 'p1'
+        assert message_deliveries.open_steer_attempt(
+            conn, row['id'], expected_version=row['version'], turn_id=turn, attempt_id='att_show',
+            expected_native_turn_id='native',
+        )
+    assert h.agent._attempt_leader('att_show', turn) == ('dlv_show', False, True)
+    h.accept_steer(row['id'], 'att_show', turn)
+    assert h.agent._waiting_person_at(turn) is not None
+
+
+async def _admit_during_command(harness, request, *, author='user', metadata=None):
+    turn_id = _turn(request.context)
+    native = harness.controller.started[0]
+    body = 'quick question'
+    delivery, attempt = harness.open_steer(body, turn_id, native, author=author, metadata=metadata)
+    result = await harness.agent.steer_active_turn(
+        SteerRequest(SESSION, turn_id, native, body, attempt_id=attempt),
+        ActiveSteerTarget('runtime', turn_id, request.context, request, harness.agent),
+    )
+    admitted = time.monotonic()
+    assert result.outcome is SteerOutcome.ACCEPTED
+    harness.accept_steer(delivery, attempt, turn_id)
+    return admitted, delivery
+
+
+@pytest.mark.parametrize('case', ['pair', 'short', 'letter', 'stop'])
+async def test_steering_during_foreground_commands(engine, session, tmp_path, published, case):
+    """A person shortens every live wait, never the job's own timeout or a letter's window."""
+    from core.watches import ManagedWatchStore
+    from tests.test_watch_job_target import _follow_ups, _service, _start_service
+
+    suite = local_tool_suite(str(tmp_path / 'jobs'))
+    duration = {'short': 3, 'letter': 6}.get(case, 60)
+    calls = [ToolCallBlock(id='slow', name='bash', arguments={'command': f'echo started; sleep {duration}; echo ended'})]
+    if case == 'pair':
+        calls.append(ToolCallBlock(id='timed', name='bash', arguments={'command': 'sleep 60', 'timeout': 8}))
+    sent = []
+
+    async def answer(request, cancel):
+        sent.append(time.monotonic())
+        yield Done(assistant('done'))
+
+    h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('', calls=tuple(calls)))], answer], suite=suite)
+    request = h.request('run it')
+    running = asyncio.create_task(h.agent.handle_message(request))
+    jobs = []
+    service = None
+    try:
+        await _until(lambda: h.rows('assistant'), 'missing command response')
+        row = h.rows('assistant')[0]
+        for call in calls:
+            instance = CallInstance(SESSION, row['id'], row['context_seq'], call.id)
+            await _until(lambda: suite.find_job(instance), 'missing command')
+            jobs.append(suite.find_job(instance))
+        await _until(lambda: b'started' in suite.jobs.output(jobs[0])[0], 'job did not start')
+        start, delivery = await _admit_during_command(h, request, author='harness' if case == 'letter' else 'user')
+        if case == 'stop':
+            assert await h.agent.handle_stop(request)
+        await _until(running.done, 'an admitted person was left behind a long command', timeout=9)
+        await running
+        if case == 'stop':
+            assert not sent and not _job_watch(jobs[0]) and suite.jobs.stop_reason(jobs[0]) == 'aborted'
+            return
+        assert sum(row.row_id == delivery for row in await h.context_rows()) == 1
+        assert str(h.provider.requests[1].messages).count('quick question') == 1
+        if case != 'pair':
+            assert not _job_watch(jobs[0]) and 'ended' in str(h.provider.requests[1].messages)
+            return
+        assert 4.95 <= sent[0] - start <= 6.0
+        watches = [_job_watch(job) for job in jobs]
+        assert all(watches) and len({w.id for w in watches}) == 2
+        assert all(suite.jobs.status(job).state == 'running' for job in jobs)
+        assert str(h.provider.requests[1].messages).count('starting it again would run it twice') == 2
+        service = _service(ManagedWatchStore())
+        await _start_service(service)
+        await _until(lambda: _follow_ups(watches[1].id), 'the job timeout did not reach its Watch')
+        [notice] = _follow_ups(watches[1].id)
+        assert 'timed out' in notice.prompt.lower() and notice.session_id == SESSION
+        assert suite.jobs.status(jobs[0]).state == 'running' and not _follow_ups(watches[0].id)
+    finally:
+        if service is not None:
+            await service.stop()
+        if not running.done():
+            await h.agent.handle_stop(request)
+            await asyncio.gather(running, return_exceptions=True)
+        for job in jobs:
+            if suite.jobs.status(job).state == 'running':
+                await suite.jobs.kill(job)
+
+
 async def test_a_turn_runs_bash_through_the_real_job_host(engine, session, tmp_path, published) -> None:
     command = "printf 'hi from bash'"
     call = ToolCallBlock(id="call_bash", name="bash", arguments={"command": command})
@@ -8238,20 +8626,18 @@ async def test_a_turns_failed_model_request_is_kept_with_its_session_and_turn(en
 async def test_refusal_retry_succeeds_silently_and_second_refusal_shows_plain_copy_once(
     engine, session, tmp_path, published, caplog, language
 ) -> None:
-    from modules.agents.vibey.errors import error_text
-
     detail = (
         "category: reasoning_extraction; explanation: This request was blocked. "
         "https://www.anthropic.com/legal/commercial-terms."
     )
     refusal = AssistantMessage((), ORIGIN, "refusal", error_message=detail)
     # Turn 1: refused once, answered on retry -> user sees only the normal reply, zero errors.
-    # Turn 2: refused twice -> user sees one plain message (no category/URL leaked), log keeps detail.
+    # Turn 2: refused past the changed request -> user sees one plain message (no category/URL leaked), log keeps detail.
     harness = _Harness(
         engine,
         tmp_path,
         "telegram",
-        [[Done(refusal)], [Done(assistant("all good"))], [Done(refusal)], [Done(refusal)]],
+        [[Done(refusal)], [Done(assistant("all good"))], [Done(refusal)], [Done(refusal)], [Done(refusal)]],
         language=language,
     )
 
@@ -8259,7 +8645,7 @@ async def test_refusal_retry_succeeds_silently_and_second_refusal_shows_plain_co
         await harness.agent.handle_message(harness.request("first"))
         await harness.agent.handle_message(harness.request("second"))
 
-    expected_refusal = error_text("refusal", language)
+    expected_refusal = i18n_t("vibeyAgent.refusalNotice.own", language, provider=ORIGIN.provider)
     assert "reasoning_extraction" not in expected_refusal
     assert "https://" not in expected_refusal
     assert harness.controller.im_client.sent == ["all good", expected_refusal]

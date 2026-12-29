@@ -17,6 +17,6 @@ export type InboxActivityAction = 'drop' | 'reconcile' | 'ignore';
 
 export function sessionActivityInboxAction(data: InboxActivityEvent): InboxActivityAction {
   if (data.visibility === 'foreground' || data.event === 'restored') return 'reconcile';
-  if (data.visibility === 'background' || data.event === 'archived') return 'drop';
+  if (data.visibility === 'background' || data.event === 'archived' || data.event === 'deleted') return 'drop';
   return 'ignore';
 }

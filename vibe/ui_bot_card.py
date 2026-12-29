@@ -87,7 +87,7 @@ def _running(conn, sid, agents):
 
 
 def _add_addresses(conn, card, context):
-    from core.mail_names import letters_released
+    from core.mail_names import address_suffix, letters_released, opening
 
     if not letters_released(conn):
         return
@@ -99,16 +99,17 @@ def _add_addresses(conn, card, context):
         return
     from config.v2_config import V2Config
     from core.mail import instance_label
+    from core.mail_exchange_work import registered
     from vibe.authorization import InstanceAuthorizationError
     from vibe.mailboxes import availability
 
     try:
         config = V2Config.load(recover=False)
-        if availability(context, config):
+        if availability(context, config) or not registered(conn, config) or opening(conn, card["handle"]):
             return
     except (OSError, ValueError, InstanceAuthorizationError):
         return
-    label = instance_label(config)
+    label = instance_label(config) + address_suffix(conn)
     card["addresses"] = [dict(address=f"{name}@{label}", writes_from=writer) for name, writer in rows]
 
 
@@ -125,9 +126,8 @@ def _card(handle, context, agents):
         card = {"handle": handle, "session_id": bot.session_id, "when": None}
         add_roster_facts(conn, [card], context)
         _add_addresses(conn, card, context)
-        if context.is_instance_owner:
-            card["directory"] = str(bot.directory)
         if context.can_manage_instance:
+            card["directory"] = str(bot.directory)
             card["running_count"] = _running(conn, bot.session_id, agents)
             store = SQLiteBackgroundTaskStore(read_only=True, track_changes=False, include_private_metadata=False,
                                               job_reader=context)

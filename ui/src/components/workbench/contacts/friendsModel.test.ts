@@ -11,7 +11,7 @@ import {
   daysUntilExpiry,
   formatFriendsRefusal,
   formatShortLocalDate,
-  resolveContactsHeaderStateWithFriends,
+  resolveContactsHeaderState,
   resolvePartnerDisplayName,
   sanitizeDisplayText,
   sanitizeFriendNameInput,
@@ -205,48 +205,15 @@ describe('friendsModel', () => {
     expect(Array.from(sanitizeFriendRemarkInput('字'.repeat(250)))).toHaveLength(200);
   });
 
-  it('requires EVERY readable source before saying 「没有新的事。」 (#2d)', () => {
-    expect(
-      resolveContactsHeaderStateWithFriends({
-        waitsCounts: { waiting: 4, problem: 2 },
-        canReadWaits: true,
-        lettersEnabled: true,
-        waitingRequests: 3,
-        t,
-      }),
-    ).toBe('2 个定时出了问题。3 份好友申请在等你。');
+  it('has a line under the title only while a friend request waits', () => {
+    expect(resolveContactsHeaderState(3, true, t)).toBe('3 份好友申请在等你。');
+    for (const none of [0, null]) expect(resolveContactsHeaderState(none, true, t)).toBeUndefined();
+    expect(resolveContactsHeaderState(3, false, t)).toBeUndefined();
+  });
 
-    expect(
-      resolveContactsHeaderStateWithFriends({
-        waitsCounts: { waiting: 4, problem: 0 },
-        canReadWaits: true,
-        lettersEnabled: true,
-        waitingRequests: 0,
-        t,
-      }),
-    ).toBe('没有新的事。');
-
-    // Waits unread (null) with 0 requests MUST NOT say 「没有新的事。」.
-    expect(
-      resolveContactsHeaderStateWithFriends({
-        waitsCounts: null,
-        canReadWaits: true,
-        lettersEnabled: true,
-        waitingRequests: 0,
-        t,
-      }),
-    ).toBeUndefined();
-
-    // 0 waits while requests are still loading/unreadable (null) MUST NOT say 「没有新的事。」.
-    expect(
-      resolveContactsHeaderStateWithFriends({
-        waitsCounts: { waiting: 4, problem: 0 },
-        canReadWaits: true,
-        lettersEnabled: true,
-        waitingRequests: null,
-        t,
-      }),
-    ).toBeUndefined();
+  it('never says that an Avibe does not exist: one without a mailbox gets the same answer', () => {
+    expect(formatFriendsRefusal({ error: 'unknown_avibe' }, t, { avibe: 'rk' })).toBe('没有找到 rk 的邮箱。对方要先给一位伙伴开通邮箱，才能加。');
+    expect(formatFriendsRefusal({ error: 'unknown_avibe' }, t)).toBe('没有找到这台 Avibe 的邮箱。对方要先开通邮箱。');
   });
 
   it('formats action-specific refusals, lookup rate limits, and timeout uncertainty (#8)', () => {

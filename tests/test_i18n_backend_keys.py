@@ -376,7 +376,6 @@ def test_the_origin_lines_keep_their_placeholders_in_both_languages() -> None:
 
     expected = {
         "harness.notice.origin": {"{origin}"},
-        "harness.notice.originLink": {"{url}"},
         "harness.notice.originChannel": {"{platform}", "{channel}"},
         "harness.notice.originChannelThread": {"{platform}", "{channel}", "{thread}"},
         "harness.notice.originDirect": {"{platform}", "{user}"},

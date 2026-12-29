@@ -70,7 +70,7 @@ async def test_stop_history_precedes_the_next_request(engine, session, tmp_path,
     with engine.begin() as conn:
         turn = _stop(conn, turn_id)
         assert not store.terminalize_turn(conn, turn_id, outcome="completed", settled_by=None, evidence_kind="late")["changed"]
-        assert len(conn.execute(select(message_deliveries.c.id)).all()) == 2
+        assert len(conn.execute(select(message_deliveries.c.id)).all()) == (2 if late else 3)
     if late:
         assert len(await harness.context_rows()) == 3
         harness.accept_steer(steer, attempt, turn_id)
@@ -80,9 +80,14 @@ async def test_stop_history_precedes_the_next_request(engine, session, tmp_path,
     assert len(harness.provider.requests) == 1
     await harness.agent.handle_message(harness.request(next_input))
     history = harness.provider.requests[-1].messages
-    assert [row.content[-1].text for row in history[-3:]] == ["Include tests", _fact(turn), next_input]
+    # What the model had not read when the Stop came stands behind it, once: as the input that waits.
+    assert [row.content[-1].text for row in history[-2:]] == [_fact(turn), next_input]
     assert history[-2] == UserMessage((text(_fact(turn)),))
-    assert history[-4].tool_call_id == "call_1"
+    assert history[-3].tool_call_id == "call_1"
+    assert "Include tests" not in str(history)
+    with engine.connect() as conn:
+        waiting, = store.list_queued(conn, session)
+        assert (waiting["id"], waiting["text"], waiting["type"]) == (f"{steer}~carry", "Include tests", "agent_initiated")
     assert json.loads(turn["terminal_evidence_json"])["ending"] == {
         "cause": "person_stop", "at": turn["terminal_at"], "turn_id": turn_id,
     }
@@ -361,8 +366,10 @@ async def test_room_does_not_wait_for_a_finished_ambiguous_interrupt(managers):
             control_state="reconciling", control_mode="stop_only", control_attempt_id="old",
             control_receipt_outcome="unknown"))
     manager._joined_interrupt_accepted = AsyncMock()
+    manager.controller.command_handler.handle_stop.return_value = False
     result = await manager.cancel("ses_fsm", person_stop=True, wait_for_interrupt=True)
-    assert result["joined_existing_interrupt"] and result["backend"] == "codex"
+    assert not result["ok"] and result["code"] == "stop_unknown" and result["backend"] == "codex"
+    manager.controller.command_handler.handle_stop.assert_awaited_once()
     manager._joined_interrupt_accepted.assert_not_awaited()
 
 
@@ -423,7 +430,7 @@ async def test_control_winner_and_accepted_native_successor(managers, case):
         request = SimpleNamespace(input_metadata=AgentInputMetadata(source="web"))
         await MessageHandler._attach_backend_handoff(handler, ctx, "codex", request)
         rendered = BaseAgent.render_input(adapter, "Next", request.input_metadata)
-        assert rendered == ("" if step == "after" else _fact(turn) + "\n") + "[Source: web]\nNext"
+        assert rendered == ("" if step == "after" else _fact(turn) + "\n") + "[Input: web]\nNext"
         with db.begin() as conn:
             if step == "accept":
                 if case == "cleanup":
@@ -464,7 +471,7 @@ async def test_native_projection_fault_does_not_block_input(managers, backend, m
     assert caplog.text.count("Stop context") == 1 and "private details" not in caplog.text
 
 
-@pytest.mark.parametrize("entry", ["web", "running", "inline", "missing_runtime", "prior_control"])
+@pytest.mark.parametrize("entry", ["web", "running", "running_busy", "inline", "missing_runtime", "prior_control"])
 async def test_person_origin_survives_control_entry(managers, monkeypatch, entry):
     manager, _, db, _, _ = managers
     tid, ctx = await _activate(manager)
@@ -482,14 +489,16 @@ async def test_person_origin_survives_control_entry(managers, monkeypatch, entry
         monkeypatch.setattr(internal_client, "_async_transport", lambda _: httpx.ASGITransport(app=app))
         monkeypatch.setattr(ui_server, "_projects_engine", lambda: db)
         await ui_server.sessions_cancel("ses_fsm")
-    elif entry == "running":
+    elif entry in ("running", "running_busy"):
         from core.services.running_agents import _settle_workbench_turn
 
+        if entry == "running_busy":
+            manager._probe_stop_writer = AsyncMock(side_effect=asyncio.TimeoutError)
         assert (await _settle_workbench_turn(controller, "ses_fsm", backend="codex"))["ok"]
     elif entry == "inline":
         handler = MessageHandler.__new__(MessageHandler)
         handler.controller = controller
-        handler.session_handler = SimpleNamespace(get_session_info=lambda _: ("base", "/", "composite"))
+        handler.session_handler = SimpleNamespace(get_base_session_id=lambda _: "base")
         handler._get_session_key = lambda _ctx: "slack::C1"
         handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=AsyncMock())
         handler._t = lambda key, **_kw: key
@@ -500,8 +509,11 @@ async def test_person_origin_survives_control_entry(managers, monkeypatch, entry
             assert (await manager.cancel("ses_fsm"))["ok"]
         manager._active_identity = lambda *_: None
         assert (await manager.cancel("ses_fsm", person_stop=True))["reason"] == "runtime_gone"
+    # Under contention the person gets the answer before the receipt writer finishes.
+    if note := manager._early_stops.get(tid):
+        await asyncio.wait_for(asyncio.shield(note.task), 3)
     with db.begin() as conn:
-        if entry in ("web", "running", "inline"):
+        if entry in ("web", "running", "running_busy", "inline"):
             assert store.get_turn(conn, tid)["control_receipt_outcome"] == "accepted"
             store.terminalize_turn(conn, tid, outcome="canceled", settled_by="stopped", evidence_kind="terminal_result")
         evidence = json.loads(store.get_turn(conn, tid)["terminal_evidence_json"])

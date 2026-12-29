@@ -48,7 +48,14 @@ function nodeText(node: React.ReactNode): string {
 
 type Meta = { name?: string; ext?: string; size?: number | null; content_type?: string };
 
-export const FileCard: React.FC<{ href: string; children?: React.ReactNode }> = ({ href, children }) => {
+export const FileCard: React.FC<{
+  href: string;
+  children?: React.ReactNode;
+  /** The caller knows the file (a letter's): nothing is asked, and nothing opens or plays here but by `onLook`. */
+  known?: { size: number; onLook?: () => void };
+  /** The row stands on a card already (a letter's paper): it is drawn without a box of its own. */
+  plain?: boolean;
+}> = ({ href, children, known, plain = false }) => {
   const { t } = useTranslation();
   const viewer = useFileViewer();
   const sessionId = useMediaSession();
@@ -57,12 +64,13 @@ export const FileCard: React.FC<{ href: string; children?: React.ReactNode }> = 
   // Metadata is keyed by the URL it describes: a reused card whose ``href`` changes must not render the
   // previous attachment's kind (e.g. mount a player on an unrelated token) before its own /meta lands.
   const [resolved, setResolved] = React.useState<{ href: string; meta: Meta } | null>(null);
-  const meta = resolved?.href === href ? resolved.meta : null;
+  const meta: Meta | null = known ? { size: known.size } : resolved?.href === href ? resolved.meta : null;
+  const asks = !known;
 
   React.useEffect(() => {
     // Only fetch metadata for our own media proxy — never auto-call an arbitrary
     // host that slipped into a non-proxy href.
-    if (!isProxyMediaUrl(href)) return;
+    if (!asks || !isProxyMediaUrl(href)) return;
     let alive = true;
     let answered = false;
     // What the card showed when it was last seen in this conversation paints
@@ -85,7 +93,7 @@ export const FileCard: React.FC<{ href: string; children?: React.ReactNode }> = 
     return () => {
       alive = false;
     };
-  }, [href, sessionId]);
+  }, [href, sessionId, asks]);
 
   const ext = (meta?.ext || label.split('.').pop() || '').toLowerCase();
   const { Icon, tile } = kindOf(ext);
@@ -105,28 +113,33 @@ export const FileCard: React.FC<{ href: string; children?: React.ReactNode }> = 
   // capable) and the resolved /meta: a label alone is caller-controlled Markdown text, so a player is
   // never mounted (and never starts fetching) on the label's say-so. The eye stays for every other
   // previewable kind, including video.
-  const inlineAudio = proxy && meta !== null && renderKind === 'audio';
-  const previewable = renderKind !== null && !inlineAudio;
+  const inlineAudio = asks && proxy && meta !== null && renderKind === 'audio';
+  const previewable = known ? Boolean(known.onLook) : renderKind !== null && !inlineAudio;
 
   return (
-    <span className="my-1 inline-flex min-w-[240px] max-w-full flex-col gap-2 rounded-[10px] border border-edge bg-surface-2 px-3 py-2.5 align-middle no-underline shadow-elevation-0">
+    <span
+      className={cn(
+        'my-1 inline-flex min-w-[240px] max-w-full flex-col gap-2 align-middle no-underline',
+        !plain && 'rounded-[10px] border border-edge bg-surface-2 px-3 py-2.5 shadow-elevation-0',
+      )}
+    >
       <span className="flex min-w-0 items-center gap-3">
         <span className={cn('grid size-10 shrink-0 place-items-center rounded-lg', tile)}>
           <Icon className="size-5" />
         </span>
         <span className="flex min-w-0 flex-col">
-          <span className="truncate text-[13px] font-semibold text-foreground">{label ? children : title}</span>
-          {metaLine && <span className="font-mono text-[10px] text-muted">{metaLine}</span>}
+          <span data-not-words={label ? undefined : ''} className="truncate text-[13px] font-semibold text-foreground">{label ? children : title}</span>
+          {metaLine && <span data-not-words="" className="font-mono text-[10px] text-muted">{metaLine}</span>}
         </span>
         <span className="ml-auto flex shrink-0 items-center gap-1.5">
           {previewable &&
-            (proxy && viewer ? (
+            (known || (proxy && viewer) ? (
               <Button
                 variant="ghost"
                 size="icon"
                 className="size-8"
                 aria-label={t('chat.media.preview')}
-                onClick={() => viewer.open({ url: href, name: meta?.name || label })}
+                onClick={known?.onLook ?? (() => viewer?.open({ url: href, name: meta?.name || label }))}
               >
                 <Eye className="size-4" />
               </Button>

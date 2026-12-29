@@ -33,7 +33,7 @@ export function ComposerHoldActiveSurface({
     return (
       <div
         className={clsx(
-          'pointer-events-auto absolute -inset-px z-10 flex items-center gap-2.5 rounded-2xl border-2 bg-surface-2 pl-3.5 pr-1.5 transition-colors',
+          'pointer-events-auto absolute -inset-px z-10 flex items-center gap-2.5 rounded-2xl border-2 bg-surface pl-3.5 pr-1.5 transition-colors',
           cut
             ? 'border-gold text-gold-ink'
             : nearCap
@@ -76,10 +76,10 @@ export function ComposerHoldActiveSurface({
       className={clsx(
         'pointer-events-none absolute -inset-px z-10 flex items-center gap-3 rounded-2xl border-2 px-3.5 text-sm font-semibold transition-colors',
         awayMouse
-          ? 'border-destructive/70 bg-[color-mix(in_srgb,var(--destructive)_10%,var(--surface-2))] text-destructive-ink shadow-[0_0_0_5px_color-mix(in_srgb,var(--destructive)_16%,transparent)]'
+          ? 'border-destructive/70 bg-[color-mix(in_srgb,var(--destructive)_10%,var(--surface))] text-destructive-ink shadow-[0_0_0_5px_color-mix(in_srgb,var(--destructive)_16%,transparent)]'
           : offHome
-            ? 'border-border-strong bg-surface-2 text-muted'
-            : 'border-mint bg-[color-mix(in_srgb,var(--mint)_12%,var(--surface-2))] text-mint-ink shadow-[0_0_0_5px_color-mix(in_srgb,var(--mint)_18%,transparent),var(--shadow-glow-md-mint)]',
+            ? 'border-border-strong bg-surface text-muted'
+            : 'border-mint bg-[color-mix(in_srgb,var(--mint)_12%,var(--surface))] text-mint-ink shadow-[0_0_0_5px_color-mix(in_srgb,var(--mint)_18%,transparent),var(--shadow-glow-md-mint)]',
       )}
       aria-hidden="true"
     >

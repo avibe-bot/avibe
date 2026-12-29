@@ -6,6 +6,7 @@ the name a stranger gave himself, which he saw when he added him.
 from __future__ import annotations
 
 import json
+import re
 
 from sqlalchemy import func, select
 
@@ -15,20 +16,22 @@ from core.mail_outside import NOBODY, domain_address, person
 from storage.models import mail_friend_work as work, mail_letters as letters, mail_peer_refs as refs
 
 KIND = "outside"
-_SOUND = ("domain", "no_rule")  # What a letter of a known address must be to count as his.
+SOUND = ("domain", "no_rule")  # What a letter of a known address must be to count as his.
 
 
 def ordinary(address: object) -> str | None:
     """The address as he may have typed it, if it is an ordinary one."""
     text = address.strip() if isinstance(address, str) else ""
-    return text if text.isascii() and domain_address(text) and person(text) != NOBODY else None
+    # "=?" begins an encoded word: some programs would read another address in it than stands here.
+    # No domain ends in a number: `x@1.2.3.4` is a machine, and nobody takes a mail for one.
+    return text if text.isascii() and "=?" not in text and domain_address(text) and re.search("[A-Za-z]", text.rpartition(".")[2]) and person(text) != NOBODY else None
 
 
 def _sound(scope, address: str):
     c = letters.c
     return select(c.id).join(refs, refs.c.row_id == c.id).where(
         *(refs.c[k] == v for k, v in scope.items()), c.route == "incoming", refs.c.peer_instance_id == person(address),
-        func.lower(c.from_addr) == address.lower(), func.json_extract(c.outside, "$.proof").in_(_SOUND))
+        func.lower(c.from_addr) == address.lower(), func.json_extract(c.outside, "$.proof").in_(SOUND))
 
 
 def entry(row, dealings=(), proof=None) -> dict:
@@ -111,6 +114,21 @@ def between(scope, address: str, bot: str | None = None):
     c = letters.c
     query = _sound(scope, address).where(c.quiet.is_(None), c.stranger.is_(None))
     return query.where(c.to_bot == bot) if bot else query.where(c.to_bot != "")
+
+
+def let_in(scope, *columns):
+    """Every ordinary mail that lies neither with the strangers nor in junk, whoever wrote it: also one that he handed over, the answer
+    of somebody a partner here wrote to first, and what somebody wrote whom he has taken out of Contacts. Nobody who is blocked."""
+    c, shut = letters.c, work.alias("shut")
+    return select(*columns).select_from(letters).join(refs, refs.c.row_id == c.id).where(
+        *(refs.c[k] == v for k, v in scope.items()), c.route == "incoming", c.to_bot != "", c.outside.is_not(None), c.quiet.is_(None), c.stranger.is_(None),
+        ~select(shut.c.id).where(*(shut.c[k] == v for k, v in scope.items()), shut.c.kind == "blocked", shut.c.slot == c.peer_instance_id).exists())
+
+
+def everybody(scope, *columns):
+    """`between` for all his people at once: by the entry, not by the address it was asked for."""
+    return let_in(scope, *columns).join(work, work.c.slot == func.lower(letters.c.from_addr)).where(
+        *(work.c[k] == v for k, v in scope.items()), work.c.kind == KIND, func.json_extract(letters.c.outside, "$.proof").in_(SOUND))
 
 
 def listed(conn, scope, names) -> list[dict]:

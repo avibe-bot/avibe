@@ -134,7 +134,7 @@ def test_injected_and_builtin_skill_commands_only_use_parser_supported_flags() -
     prompt = build_system_prompt_injection(context=context)
     guidance = [prompt] + [
         (ROOT / "skills" / name / "SKILL.md").read_text()
-        for name in ("use-avibe", "use-avibe-harness", "use-avibe-vault", "use-show-pages", "choose-model")
+        for name in ("use-avibe", "use-avibe-harness", "use-avibe-vault", "use-show-pages", "delegate-work")
     ]
     commands = re.findall(r"`(vibe [^`\n]+)`", "\n".join(guidance))
     checked_commands = 0
@@ -436,11 +436,14 @@ def test_runs_show_prints_the_run_text_once_and_brief_prints_the_list_row(monkey
     run = json.loads(capsys.readouterr().out)["run"]
     assert "prompt" not in run
     assert (run["message"], run["result_text"]) == (delegation_brief, "No findings.")
+    assert run["result_withheld_reason"] is None
 
     assert cli.cmd_runs_show(cli.build_parser().parse_args(["runs", "show", "run-done", "--brief"])) == 0
     brief = json.loads(capsys.readouterr().out)["run"]
     assert cli.cmd_runs_list(cli.build_parser().parse_args(["runs", "list", "--global"])) == 0
-    assert brief == json.loads(capsys.readouterr().out)["runs"][0]
+    listed = json.loads(capsys.readouterr().out)["runs"][0]
+    assert brief["result_withheld_reason"] is None
+    assert {key: value for key, value in brief.items() if key != "result_withheld_reason"} == listed
     assert (brief["status"], "message" in brief) == ("succeeded", False)
 
 

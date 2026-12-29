@@ -1,9 +1,11 @@
-import { isArchiveRestoreUiEnabled } from '../../components/workbench/sessionArchived';
 import { apiFetch } from '../apiFetch';
 import { subscribeLocalSnapshotForget, subscribeLocalSnapshotPrincipal } from '../localSnapshots';
 import { onPageReactivated } from '../pageActivity';
 import { getSafeLocalStorage } from '../safeStorage';
+import { joinDraft, sameQuote, splitDraft } from '../draftWithQuote';
+import { passages } from '../passages';
 import { sessionDraftAttachmentsCache } from '../sessionDraftAttachmentsCache';
+import { quoteToSend, sessionDraftQuotes } from '../sessionDraftQuotes';
 import {
   SessionDraftPersistence,
   type SessionDraftSaveResult,
@@ -11,9 +13,11 @@ import {
   type SessionDraftWrite,
 } from '../sessionDraftPersistence';
 import { normalizeSessionInfo } from '../sessionInfo';
+import { isPartnerTopicId } from '../partnerTopicId';
 import { SIGN_OUT_GENERATION_KEY } from '../signOutGeneration';
 import { forgetSessionUnacknowledgedSends } from '../unacknowledgedSends';
 import type { ApiTransport } from './transport';
+import type { MessageQuote } from './types';
 
 const SESSION_DRAFT_WRITE_TIMEOUT_MS = 12_000;
 const SESSION_DRAFT_RECONCILE_TIMEOUT_MS = 5_000;
@@ -38,8 +42,9 @@ function clearLegacySessionDraftReplyKeys(): void {
 
 export function sessionDraftServerState(payload: unknown): SessionDraftServerState {
   const row = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : null;
+  const quote = row?.quote as MessageQuote | undefined;
   return {
-    text: typeof row?.text === 'string' ? row.text : '',
+    text: joinDraft(typeof row?.text === 'string' ? row.text : '', quote?.message_id ? quoteToSend(quote) : null),
     updatedAt: typeof row?.updated_at === 'string' && row.updated_at ? row.updated_at : null,
   };
 }
@@ -50,14 +55,11 @@ export function createSessionDraftsController(transport: ApiTransport) {
   let recheckSealedReader = () => {};
 
   const clearSessionDraftCaches = (sessionId: string) => {
-    if (isArchiveRestoreUiEnabled()) {
-      // Archive is reversible: keep any unsent draft text locally in this
-      // browser so it stands in the input after Bring back, while still
-      // clearing staged attachments and unacknowledged sends reclaimed by archive.
-      sessionDraftPersistence.preserveForArchive(sessionId);
-    } else {
-      sessionDraftPersistence.clearSession(sessionId);
-    }
+    if (isPartnerTopicId(sessionId)) return; // Only ended: he goes on writing there, so all he had stays.
+    // Archive is reversible: keep any unsent draft text locally in this
+    // browser so it stands in the input after Bring back, while still
+    // clearing staged attachments and unacknowledged sends reclaimed by archive.
+    sessionDraftPersistence.preserveForArchive(sessionId);
     sessionDraftAttachmentsCache.clear(sessionId);
     forgetSessionUnacknowledgedSends(sessionId);
   };
@@ -88,6 +90,8 @@ export function createSessionDraftsController(transport: ApiTransport) {
   ): Promise<SessionDraftSaveResult> => {
     const controller = new AbortController();
     let timedOut = false;
+    const { text, quote } = splitDraft(draft.text);
+    const inside = passages.in(sessionId, text);
     const timeout = window.setTimeout(() => {
       timedOut = true;
       controller.abort();
@@ -98,10 +102,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
         {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text: draft.text,
-            expected_updated_at: draft.expectedUpdatedAt,
-          }),
+          body: JSON.stringify({ text, expected_updated_at: draft.expectedUpdatedAt, quote, ...(inside.length ? { passages: inside } : {}) }),
           signal: controller.signal,
         },
         `/api/sessions/${sessionId}/draft`,
@@ -109,6 +110,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
       );
       const hasServerDraft = payloadJson?.draft && typeof payloadJson.draft === 'object';
       const server = sessionDraftServerState(payloadJson?.draft);
+      passages.read(sessionId, payloadJson?.draft?.passages);
       if (res.status === 409 && payloadJson?.code === 'draft_conflict') {
         return { ok: false, conflict: true, server };
       }
@@ -118,9 +120,16 @@ export function createSessionDraftsController(transport: ApiTransport) {
       // whose returned draft text differs from the stored form of what we sent
       // (`storage/message_deliveries.py:4243`) as not saved so the local copy
       // stays dirty and syncs up once the chat is brought back.
-      const expectedStored = draft.text.trim() ? draft.text : '';
-      if (res.ok && hasServerDraft && server.text !== expectedStored) {
+      // Of a quote the instance says so itself: one that is missing from a draft it did store points at a message
+      // that can be quoted no more.
+      const stored = splitDraft(server.text);
+      if (res.ok && hasServerDraft && (stored.text !== (text.trim() ? text : '')
+        || (payloadJson.stored === false && stored.quote?.message_id !== quote?.message_id))) {
         return { ok: false };
+      }
+      // The instance finds the quoted words itself. What it holds then counts, also when it holds none.
+      if (res.ok && hasServerDraft && sameQuote(sessionDraftQuotes.target(sessionId), quote)) {
+        sessionDraftQuotes.saved(sessionId, server.text, payloadJson.draft.quote);
       }
       return res.ok
         ? { ok: true, ...(hasServerDraft ? { server } : {}) }
@@ -169,6 +178,8 @@ export function createSessionDraftsController(transport: ApiTransport) {
       discards += 1;
       sealedByOtherTab = false;
       sessionDraftPersistence.discardAll();
+      sessionDraftQuotes.discardAll();
+      passages.discardAll();
       sessionDraftAttachmentsCache.discardAll();
       transport.clearReadCache();
     };

@@ -38,8 +38,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
 
 _HARNESS_HINT = (
-    "Avibe Harness records the run in `agent_runs` and delivers replies, "
-    "read receipts, or failure notices even across restarts."
+    "Avibe Harness records the run in `agent_runs`, and its reports and "
+    "failure notices reach you even across restarts."
 )
 
 

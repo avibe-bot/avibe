@@ -90,10 +90,10 @@ def _request(operation: str, argv: list[str], *, env=None, cwd: str | None = Non
 
 def test_every_named_mutation_is_covered():
     # The file-consuming commands have their own client contracts in
-    # test_cli_control_requests and test_cli_send; test_room_revisions and test_topic_commands go
+    # test_cli_control_requests and test_cli_send; test_room_revisions, test_reactions and test_topic_commands go
     # through the real controller, including its closed schema.
-    assert set(_ARGV) | {"agent.run", "message.send", "room.rewrite", "room.withdraw", "inbox.list",
-                         "inbox.read", "inbox.wait", "outbox.list", "outbox.withdraw", "letter.send", "letter.retract",
+    assert set(_ARGV) | {"agent.run", "message.send", "room.react", "room.rewrite", "room.withdraw", "room.strike", "room.line", "inbox.list",
+                         "inbox.read", "inbox.wait", "inbox.fetch", "outbox.list", "outbox.withdraw", "letter.send", "letter.retract",
                          "mail.propose", "bot.speaking", *TOPIC_OPERATIONS} == set(OPERATIONS)
 
 
@@ -108,14 +108,8 @@ def _spoken_setting(args, response, capsys):
     if response["execution"] == "execution_unknown" or response["exit_code"] or not payload.get("ok"):
         assert rc == 1 and out == ""
         expected_by_code = {
-            "owner_only": "Refused: only the instance owner can see or change this setting.",
+            "owner_only": "Refused: only the owner or a Member of this Avibe can see or change this setting.",
             "partner_caller": "Refused: a partner cannot change this setting.",
-            "not_found": f'Refused: there is no partner "{handle}".',
-            "wrong_backend": (
-                f"Refused: {handle} runs on {payload.get('backend') or 'another backend'}, "
-                "not Vibey; this setting only works on Vibey."
-            ),
-            "not_ready": "Refused: this Avibe cannot do it yet.",
             "unsupported_operation": "Refused: the running Avibe service does not support this command yet.",
             "service_unavailable": "Refused: the Avibe service is not running.",
         }
@@ -130,24 +124,24 @@ def _spoken_setting(args, response, capsys):
     assert rc == 0 and err == ""
     word = "on" if payload["enabled"] else "off"
     state = "" if args.value is None else ("already " if not payload["changed"] else "now ")
-    note = "; takes effect from the next Turn (a Turn is running now)" if payload["running"] else ""
-    assert out == f"{handle}: speaking by vibe send is {state}{word}{note}.\n"
+    what = "the closing slip" if handle == "+slip" else "speaking by vibe send"
+    assert out == f"{handle}: {what} is {state}{word}.\n"
     return payload
 
 
 @pytest.mark.asyncio
-async def test_speaking_requires_room_owner_even_for_queries(controller, capsys):
+async def test_speaking_is_for_who_manages_the_instance_even_for_queries(controller, capsys):
     from tests.scenarios.permissions.test_cli_invocation_authority import _caller_env, _pair_instance
 
     _pair_instance()
-    for role in ('member', 'owner'):  # A delegated owner with email access is not the room owner.
+    for role in ('viewer', 'member', 'owner'):
         env = {**_caller_env(role), 'AVIBE_SESSION_ID': 'ses1234567890'}
         assert cli._cli_invocation_authority(env).instance_role == role
         for suffix in ([], ['on']):
-            request = _request('bot.speaking', ['bot', 'speaking', 'main', *suffix], env=env)
+            request = _request('bot.speaking', ['bot', 'speaking', '+every', *suffix], env=env)
             response = await handle_control_request(controller, request.to_payload())
             payload = _spoken_setting(SimpleNamespace(**request.arguments), response, capsys)
-            assert payload == dict(ok=False, code='owner_only')
+            assert (payload.get('code') == 'owner_only') is (role == 'viewer'), payload
 
 
 @pytest.mark.parametrize("operation", sorted(_ARGV))
@@ -511,9 +505,8 @@ async def test_concurrent_callers_keep_their_own_identity_cwd_and_authority(cont
             "task.add", ["task", "add", "--cron", "0 * * * *", "--shell", "./sync.sh"],
             env={"AVIBE_SESSION_ID": f"ses-caller-{index}"}, cwd=str(cwd),
         ))
-    # An admitted remote Member naming an Owner-only Bot Session is refused only
-    # if its own authority, not the service's Owner default, reaches the worker.
-    remote = CallerContext(session_id="ses-remote", is_remote=True, resource_user_context=_snapshot("member"))
+    # A remote Viewer is refused only if its own authority, not the service's Owner default, reaches the worker.
+    remote = CallerContext(session_id="ses-remote", is_remote=True, resource_user_context=_snapshot("viewer"))
     requests.append(_request(
         "task.add", ["task", "add", "--cron", "0 * * * *", "--message", "hi", "--session-id", hidden],
         env=remote.to_env(),
@@ -529,7 +522,7 @@ async def test_concurrent_callers_keep_their_own_identity_cwd_and_authority(cont
         stored = controller.scheduled_task_service.store.get_task(reply["payload"]["definition"]["id"])
         assert stored.cwd == request.cwd
         assert stored.metadata["created_by"]["caller"]["session_id"] == request.caller_env["AVIBE_SESSION_ID"]
-    assert replies[2]["payload"]["code"] == "session_not_found"
+    assert replies[2]["payload"]["code"] == "instance_access_forbidden"
     assert len(controller.scheduled_task_service.store.list_tasks()) == 2
     assert dict(os.environ) == env_before
     assert os.getcwd() == cwd_before

@@ -576,7 +576,7 @@ def test_slim_protects_capture_and_reset_before_the_first_durable_write(registry
 
 def test_power_probe_caches_for_one_minute_and_fails_open(monkeypatch, tmp_path) -> None:
     import subprocess
-    from core import controller
+    from storage import maintenance_power
 
     clock = 0
     calls = []
@@ -586,18 +586,18 @@ def test_power_probe_caches_for_one_minute_and_fails_open(monkeypatch, tmp_path)
         calls.append(clock)
         if clock:
             raise subprocess.TimeoutExpired(command, 0.5)
-        return SimpleNamespace(stdout=b"Now drawing from 'Battery Power'")
+        return b"Now drawing from 'Battery Power'\n"
 
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setattr(controller, "_battery_sample", None)
-    monkeypatch.setattr(controller, "time", SimpleNamespace(monotonic=lambda: clock))
-    monkeypatch.setattr(subprocess, "run", pmset)
-    assert controller.is_on_battery()
+    monkeypatch.setattr(maintenance_power, "_cached", (0.0, False))
+    monkeypatch.setattr(maintenance_power, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(maintenance_power, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(maintenance_power.subprocess, "check_output", pmset)
+    assert maintenance_power.is_on_battery()
     clock = 59
-    assert controller.is_on_battery()
+    assert maintenance_power.is_on_battery()
     clock = 60
-    assert not controller.is_on_battery() and calls == [0, 60]
-    monkeypatch.setattr(sys, "platform", "linux")
+    assert not maintenance_power.is_on_battery() and calls == [0, 60]
+    monkeypatch.setattr(maintenance_power, "sys", SimpleNamespace(platform="linux"))
     real_glob = Path.glob
     monkeypatch.setattr(Path, "glob", lambda self, pattern: real_glob(tmp_path, pattern))
     (tmp_path / "mouse").mkdir()
@@ -605,21 +605,21 @@ def test_power_probe_caches_for_one_minute_and_fails_open(monkeypatch, tmp_path)
     (tmp_path / "mouse/status").write_text("Discharging\n")
     (tmp_path / "mouse/online").write_text("0\n")
     clock = 120
-    assert not controller.is_on_battery()
+    assert not maintenance_power.is_on_battery()
     # One unreadable entry must not hide the system battery or adapter.
     (tmp_path / "broken/online").mkdir(parents=True)
     (tmp_path / "BAT0").mkdir()
     (tmp_path / "BAT0/status").write_text("Discharging\n")
     clock = 180
-    assert controller.is_on_battery()
+    assert maintenance_power.is_on_battery()
     (tmp_path / "BAT0/status").write_text("Charging\n")
     (tmp_path / "AC").mkdir()
     (tmp_path / "AC/online").write_text("1\n")
     clock = 240
-    assert not controller.is_on_battery()
+    assert not maintenance_power.is_on_battery()
     (tmp_path / "AC/online").write_text("0\n")
     clock = 300
-    assert controller.is_on_battery()
+    assert maintenance_power.is_on_battery()
 
 
 async def test_slim_idle_recheck_covers_inbound_stop_and_shutdown() -> None:

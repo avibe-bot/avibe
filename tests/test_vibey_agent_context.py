@@ -315,7 +315,7 @@ async def test_model_hub_hears_only_of_failures_the_served_source_produced(engin
     if case == "provider server error":
         scripts = [[ProviderError("server", "upstream failed", False)]]
     elif case == "provider refused":
-        scripts = [[Done(assistant("", stop_reason="refusal"))], [Done(assistant("", stop_reason="refusal"))]]
+        scripts = [[Done(assistant("", stop_reason="refusal"))]] * 3
     elif case == "tool call cut by the output limit past the retries":
         scripts = [_CUT_CALL] * 10
     elif case == "tool calls under a stop":
@@ -378,6 +378,25 @@ async def test_refused_checkpoints_are_silent_and_a_context_that_then_cannot_fit
     assert harness.controller.terminals[-1]["is_error"] is False
 
 
+async def test_reopened_overflow_partials_cannot_authorize_repeated_drops(engine, session, tmp_path):
+    # A provider can attach text with a normal stop to a failed attempt. After reload its content alone
+    # must not count as a successful successor and make another cut possible on the third interruption.
+    partial = assistant("unfinished")
+    overflow = [ProviderError("overflow", "too large", False, partial=partial)]
+    scripts = [[Done(assistant("reply"))]] * 4 + [overflow] * 3
+    harness = _Harness(engine, tmp_path, "avibe", scripts)
+    harness.controller.hub_limits = {"context_window": 1_000_000, "max_output_tokens": 8_000}
+    for _ in range(4):
+        await _turn(harness, tokens(4_000))
+    for _ in range(3):
+        await _turn(harness, "next")
+    rows = await harness.context_rows()
+    assert sum(r.kind == "compaction" for r in rows) == 1
+    assert [r.message.error_kind for r in rows if r.kind == "response" and r.message.content == partial.content] == [
+        "overflow", "overflow", "overflow",
+    ]
+
+
 async def test_a_request_the_provider_keeps_refusing_as_too_long_ends_the_turn_with_the_one_notice(
     engine, session, tmp_path
 ):
@@ -385,7 +404,7 @@ async def test_a_request_the_provider_keeps_refusing_as_too_long_ends_the_turn_w
     harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("hi"))], *[overflow] * 20], language="zh")
     await _turn(harness, "hello")
     await _turn(harness, "and now?")
-    # Checkpoints and drops cannot make room the provider accepts: its fourth refusal ends the Turn.
+    # Checkpoints and drops have left only the live input, which the provider still refuses.
     assert _texts(harness, "notify") == [f"❌ {i18n_t('vibeyAgent.error.contextExhausted', 'zh')}"]
 
 
@@ -426,7 +445,7 @@ async def test_the_earlier_record_example_runs_through_the_real_read_only_guard(
     hint = VibeyContextHost(engine, environment=lambda _: {}).earlier_record(SESSION, 3)
     (line,) = [line for line in hint.splitlines() if line.startswith("vibe data query ")]
     argv = shlex.split(line)
-    assert argv[:4] == ["vibe", "data", "query", "--sql"] and argv[5:] == ["--format", "text"]
+    assert argv[:4] == ["vibe", "data", "query", "--sql"] and argv[5:] == ["--limit", "50", "--format", "text"]
     sql = argv[4]
     assert "WITH" not in sql.upper().split()[0] and "json" not in sql.lower()
     result = run_read_only_query(sql, db_path=Path(engine.url.database), page_request=PageRequest())
@@ -573,6 +592,7 @@ async def test_a_threshold_checkpoint_and_an_overflow_roll_through_the_real_loop
         {"type": "error", "error": {"type": "invalid_request_error", "message": "prompt is too long: 40000 tokens > 32000 maximum"}}
     )
     phase = {"turn": 0, "seen": []}
+    refused_threads = []
     refusals = {3: ["conversation", "checkpoint"]}  # the third Turn: its request, then its normal checkpoint
     replies = {1: "noted", 2: "done", 3: "after the roll"}
 
@@ -582,8 +602,9 @@ async def test_a_threshold_checkpoint_and_an_overflow_roll_through_the_real_loop
         phase["seen"].append((phase["turn"], kind))
         pending = refusals.get(phase["turn"], [])
         if pending and pending[0] == kind:
-            if 'thread' not in body:
-                pending.pop(0)
+            # The prompt alone is too long. Each refusal applies to the first send, not a plain replay.
+            refused_threads.append(body.get("thread"))
+            pending.pop(0)
             return httpx.Response(400, headers={"content-type": "application/json"}, text=overflow)
         answer = CHECKPOINT if kind == "checkpoint" else replies[phase["turn"]]
         return httpx.Response(
@@ -599,13 +620,13 @@ async def test_a_threshold_checkpoint_and_an_overflow_roll_through_the_real_loop
 
     compactions = [row.payload for row in await harness.context_rows() if row.kind == "compaction"]
     assert [(item["mode"], item["reason"]) for item in compactions] == [("normal", "threshold"), ("rolling", "overflow")]
+    assert refused_threads == [{"type": "create"}, {"type": "create"}]
     assert phase["seen"] == [
         (1, "conversation"),
         (2, "checkpoint"),
         (2, "conversation"),
-        (3, "conversation"),  # speculative full create is also too large
-        (3, "conversation"),  # ordinary replay refused as overflow
-        (3, "checkpoint"),  # the normal checkpoint request, refused as overflow
+        (3, "conversation"),  # refused once
+        (3, "checkpoint"),  # normal, refused once
         (3, "checkpoint"),  # the rolling one
         (3, "conversation"),
     ]
@@ -619,16 +640,26 @@ async def test_only_what_a_person_typed_is_offered_to_the_memo(engine, session):
 
     now = "2026-10-18T00:00:00Z"
     rows = {
-        "msg_person": ("user", "keep the public API stable"),
+        "msg_person": ("user", "keep the public API stable  "),
+        "msg_image": ("user", ""),
+        "msg_im": ("user", ""),
+        "msg_file": ("user", ""),
+        "msg_blank": ("user", ""),
         "msg_watch": ("harness", "User requested merge of the PR"),
         "msg_agent": ("agent_initiated", "the user wants it merged"),
+    }
+    attachments = {
+        "msg_image": [{"kind": "image", "name": "not memo text"}],
+        "msg_im": [{"mimetype": "image/png"}],
+        "msg_file": [{"kind": "file", "name": "not memo text"}],
     }
     with engine.begin() as conn:
         for message_id, (message_type, body) in rows.items():
             conn.execute(
                 messages.insert().values(
                     id=message_id, scope_id=_SCOPES["avibe"], session_id=SESSION, platform="avibe", author="user",
-                    content_text=body, content_json="{}", metadata_json="{}", created_at=now, updated_at=now,
+                    content_text=body, content_json=json.dumps({"attachments": attachments.get(message_id, [])}),
+                    metadata_json="{}", created_at=now, updated_at=now,
                     type=message_type,
                 )
             )
@@ -641,7 +672,10 @@ async def test_only_what_a_person_typed_is_offered_to_the_memo(engine, session):
 
     event.listen(engine, "before_cursor_execute", capture)
     try:
-        assert host.user_messages([*rows, "msg_missing"]) == {"msg_person": "keep the public API stable"}
+        assert host.user_messages([*rows, "msg_missing"]) == {
+            "msg_person": "keep the public API stable  ", "msg_blank": "", "msg_file": "(a file)",
+            "msg_image": "(a picture)", "msg_im": "(a picture)",
+        }
     finally:
         event.remove(engine, "before_cursor_execute", capture)
     assert host.user_messages([]) == {}

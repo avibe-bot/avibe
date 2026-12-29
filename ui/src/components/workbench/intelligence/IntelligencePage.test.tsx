@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import i18n from '@/i18n';
 import { RouteSurfaceActivityBoundary } from '@/components/RouteSurfaceActivityBoundary';
 import { ApiCallError, modelsApi } from '@/components/settings/models/modelsApi';
+import { setSourceDetailsHidden } from '@/components/settings/models/sourcePrivacyPreference';
 import type { BalanceSummary, QuotaSummary, Source } from '@/components/settings/models/types';
 import type { ApiContextType } from '@/context/ApiContext';
 import { BotsContext, type BotsState } from '@/context/BotsContext';
@@ -293,8 +294,21 @@ describe('IntelligencePage container', () => {
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   });
 
+  it('names a model as the settings do, and only by its id until the catalog has answered', async () => {
+    // What the server really gives: the sources know ids alone, the catalog of the partners' backend the names.
+    vi.mocked(modelsApi.listSources).mockResolvedValue([{ ...SAMPLE_SOURCES[0], models: [{ id: 'claude-opus-5-6', display_name: null, origin: 'discovered' }] } as unknown as Source]);
+    let answer: (value: unknown) => void = () => {};
+    const readModelHubAgentCatalogForModelPicker = vi.fn(() => new Promise((resolve) => { answer = resolve; }));
+    renderPage({ api: { readModelHubAgentCatalogForModelPicker } as unknown as Partial<ApiContextType> });
+    expect((await screen.findByText('首席安全官')).closest('button')!.textContent).toContain('claude-opus-5-6');
+    await waitFor(() => expect(readModelHubAgentCatalogForModelPicker).toHaveBeenCalledExactlyOnceWith('vibey'));
+    await act(async () => answer({ backend: 'vibey', mode: 'hub', catalog_models: [{ id: 'claude-opus-5-6', display_name: 'Claude Opus 5.6', routeable: true }] }));
+    await waitFor(() => expect(screen.getByText('首席安全官').closest('button')!.textContent).toContain('Claude Opus 5.6 · 极高'));
+  });
+
   it('sends zero restricted requests for a viewer and opens partner chat on tap', async () => {
-    const { api } = renderPage({ role: 'viewer' });
+    const readModelHubAgentCatalogForModelPicker = vi.fn();
+    const { api } = renderPage({ role: 'viewer', api: { readModelHubAgentCatalogForModelPicker } as unknown as Partial<ApiContextType> });
     await screen.findByText('2 位伙伴。');
 
     expect(modelsApi.listSources).not.toHaveBeenCalled();
@@ -303,6 +317,7 @@ describe('IntelligencePage container', () => {
     expect(api.getModelBots).not.toHaveBeenCalled();
     expect(api.getRunningAgents).not.toHaveBeenCalled();
     expect(api.listVibeAgents).not.toHaveBeenCalled();
+    expect(readModelHubAgentCatalogForModelPicker).not.toHaveBeenCalled();
 
     expect(screen.queryByRole('button', { name: '添加' })).toBeNull();
     expect(screen.queryByText('模型网关')).toBeNull();
@@ -877,5 +892,123 @@ describe('IntelligencePage container', () => {
     expect(quotaRow).toBeTruthy();
     expect(quotaRow.textContent).toContain('已重置，等待刷新');
     expect(quotaRow.textContent).not.toContain('100% 剩余');
+  });
+
+  describe('the eye that hides accounts and addresses', () => {
+    const EMAIL = 'lin@example.com';
+    /** Two subscriptions of one provider: only then a row says whose it is. */
+    const twoGemini = (labels: [string | null, string | null], used_pct = 40): QuotaSummary => ({
+      refresh_interval_seconds: 300,
+      sources: labels.map((account_label, index) => ({
+        source_id: `q_g${index}`,
+        vendor: 'gemini',
+        display_name: 'Gemini',
+        account_label,
+        plan: null,
+        fetched_at: new Date().toISOString(),
+        state: 'ok',
+        windows: [{
+          id: 'w', kind: 'weekly', label: 'w', used_pct: index === 0 ? used_pct : 10, window_seconds: 604800,
+          resets_at: new Date(Date.now() + 3_600_000).toISOString(),
+        }],
+      })),
+    });
+    const direct = (display_name: string, days_left: number | null): BalanceSummary => ({
+      ...SAMPLE_BALANCE,
+      accounts: [{
+        ...SAMPLE_BALANCE.accounts[0], id: 'bal_direct', kind: 'direct', host: 'api.example.com', display_name,
+        balances: [{ ...SAMPLE_BALANCE.accounts[0].balances[1], days_left }],
+      }],
+    });
+    const eyes = () => screen.queryAllByRole('button', { name: /隐藏账号和 API 连接信息|显示账号和 API 连接信息/ });
+
+    afterEach(() => setSourceDetailsHidden(false));
+
+    it('stands once, at 额度, and one tap hides the accounts and hosts of both lists and shows them again', async () => {
+      vi.mocked(modelsApi.getQuota).mockResolvedValue(twoGemini([EMAIL, null]));
+      const { view } = renderPage();
+      await screen.findByText(EMAIL);
+      expect(screen.getByText('relay.example.com')).toBeTruthy();
+      expect(eyes()).toHaveLength(1);
+      expect(eyes()[0].closest('section')!.querySelector('h2')!.textContent).toBe('额度');
+
+      fireEvent.click(eyes()[0]);
+      expect(view.container.innerHTML).not.toContain(EMAIL);
+      expect(view.container.innerHTML).not.toContain('relay.example.com');
+      expect(screen.getAllByText('已隐藏')).toHaveLength(2);
+      expect(screen.getAllByText('Gemini')).toHaveLength(2);
+      expect(screen.getByText('账号 1')).toBeTruthy();
+      expect(screen.getByText('60% 剩余')).toBeTruthy();
+      expect(screen.getByTestId('location').textContent).toBe('/agents');
+
+      fireEvent.click(eyes()[0]);
+      expect(screen.getByText(EMAIL)).toBeTruthy();
+      expect(screen.getByText('relay.example.com')).toBeTruthy();
+    });
+
+    it('stands at 余额 where there is no quota, and nowhere where nothing can be hidden', async () => {
+      const first = renderPage();
+      await screen.findByText('relay.example.com');
+      expect(eyes()).toHaveLength(1);
+      expect(eyes()[0].closest('section')!.querySelector('h2')!.textContent).toBe('余额');
+      first.view.unmount();
+
+      vi.mocked(modelsApi.getQuota).mockResolvedValue(twoGemini([null, null]));
+      vi.mocked(modelsApi.getBalance).mockResolvedValue(direct('DeepSeek', null));
+      renderPage();
+      await screen.findByText('60% 剩余');
+      expect(screen.getByText('DeepSeek')).toBeTruthy();
+      expect(eyes()).toHaveLength(0);
+    });
+
+    it('is the switch of the Model Hub, and the sentences above name no address either', async () => {
+      vi.mocked(modelsApi.getQuota).mockResolvedValue(twoGemini([EMAIL, null], 100));
+      const via = { ...SAMPLE_BOT_STATUSES[0], usual: false, current_source: { id: 'src_relay', display_name: 'relay.example.com' } };
+      const { view } = renderPage({
+        api: { getModelBots: vi.fn().mockResolvedValue({ available: true, bots: [via, SAMPLE_BOT_STATUSES[1]] }) },
+      });
+      await screen.findByText(/现在走 relay\.example\.com/);
+      await screen.findByText(new RegExp(`Gemini（${EMAIL}） 订阅已用完`));
+      act(() => setSourceDetailsHidden(true));
+      expect(view.container.textContent).not.toContain('relay.example.com');
+      expect(view.container.textContent).not.toContain(EMAIL);
+      expect(view.container.textContent).toContain('现在走 已隐藏');
+      expect(view.container.textContent).toContain('Gemini（已隐藏） 订阅已用完');
+    });
+
+    it('hides a source called after its address in every row and sentence, and leaves a chosen name', async () => {
+      const named = twoGemini([EMAIL, null]);
+      named.sources[0].display_name = '林的工作号';
+      named.sources.push({ ...named.sources[1], source_id: 'q_own', vendor: 'custom', display_name: '192.168.1.10:8080' });
+      vi.mocked(modelsApi.getQuota).mockResolvedValue(named);
+      vi.mocked(modelsApi.getBalance).mockResolvedValue(direct('Relay.example.com', 2));
+      const stopped = {
+        ...SAMPLE_BOT_STATUSES[1], state: 'interrupted', reason: 'credential_expired',
+        action_source: { id: 'src_x', display_name: 'my-relay:9000' }, current_source: null,
+      } as unknown as ModelBotStatus;
+      const { view } = renderPage({
+        api: { getModelBots: vi.fn().mockResolvedValue({ available: true, bots: [SAMPLE_BOT_STATUSES[0], stopped] }) },
+      });
+      await screen.findByText('192.168.1.10:8080');
+      const addresses = ['192.168.1.10:8080', 'Relay.example.com', 'my-relay:9000'];
+      for (const address of addresses) expect(view.container.textContent).toContain(address);
+      fireEvent.click(eyes()[0]);
+      for (const address of addresses) expect(view.container.innerHTML).not.toContain(address);
+      expect(screen.getByText('林的工作号')).toBeTruthy();
+    });
+
+    it('stands at 伙伴 where only a line there carries an address', async () => {
+      vi.mocked(modelsApi.getBalance).mockResolvedValue({ ...SAMPLE_BALANCE, accounts: [] });
+      const via = { ...SAMPLE_BOT_STATUSES[0], usual: false, current_source: { id: 'src_relay', display_name: 'localhost' } };
+      const { view } = renderPage({
+        api: { getModelBots: vi.fn().mockResolvedValue({ available: true, bots: [via, SAMPLE_BOT_STATUSES[1]] }) },
+      });
+      await screen.findByText(/现在走 localhost/);
+      expect(eyes()).toHaveLength(1);
+      expect(eyes()[0].closest('section')!.querySelector('h2')!.textContent).toBe('伙伴');
+      fireEvent.click(eyes()[0]);
+      expect(view.container.textContent).not.toContain('localhost');
+      expect(eyes()).toHaveLength(1);
+    });
   });
 });

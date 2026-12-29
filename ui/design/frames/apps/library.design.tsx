@@ -1,6 +1,7 @@
 // The App Library's Apps tab: the built-in apps and the pinned Show Pages, each with its Dock switch, as a
 // window and on the phone. Its Show Pages tab is drawn in `show-pages/show-pages`.
 import { LibraryApp } from '@/apps/LibraryApp';
+import { PhoneAppPage } from '@/components/apps/PhoneAppPage';
 
 import { frames } from '../../frame';
 import { phoneShell } from '../workbench/fixtures';
@@ -31,14 +32,15 @@ const designFrames = frames([
   },
   {
     name: 'phone',
-    title: '应用库 · 应用 · 手机',
+    title: '应用库 · 应用 · 手机（整屏，状态栏下面是标题和返回）',
+    safeArea: { top: 62, bottom: 34 },
     width: 390,
     height: 844,
     status: 'shipped',
     route: '/apps/library',
     fixtures: appsFixtures(pinned),
     wait: 800,
-    render: phoneShell('/apps/library', <LibraryApp />),
+    render: phoneShell('/apps/library', <PhoneAppPage appId="library"><LibraryApp /></PhoneAppPage>),
   },
 ]);
 

@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import threading
 import types
 import zlib
 
@@ -32,13 +33,16 @@ from modules.agents.vibey.agent import VibeyAgent
 from storage import (
     agent_events_service,
     agent_runtime_transcript,
+    context_versions,
     messages_service,
     migrations,
     payload_blobs as pb,
     tool_activity_service,
+    tool_result_compaction,
 )
 from storage.agent_transcript import (
     SQLiteTranscriptStore,
+    TranscriptError,
     _settled_result,
     call_instance_result,
     recovered_watch_ids,
@@ -114,7 +118,7 @@ def _seed_session(engine, *, session_id: str = "ses_pb", scope_id: str = "scp_pb
 
 
 def _compact_event_row(conn, event_id: str) -> tuple[str, str, int]:
-    """Test helper that simulates the future PR-2 cold compaction writer."""
+    """Intern one event directly for tests of individual reader paths."""
     raw = conn.execute(select(agent_events.c.content_json).where(agent_events.c.id == event_id)).scalar_one()
     compacted = compact_tool_result(conn, raw, created_at=NOW)
     assert compacted is not None, "expected test payload to shrink under zlib"
@@ -197,6 +201,17 @@ def test_migration_is_mechanically_additive_no_copy_and_epoch_four(tmp_path: Pat
     assert pre_rows == []
     with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='payload_blobs'").fetchone() is None
+        raw = json.dumps(_sample_tool_result_payload())
+        conn.execute(
+            "INSERT INTO agent_events(id, platform, event_type, visibility, context_seq, content_json, "
+            "metadata_json, created_at, updated_at) VALUES ('old', 'avibe', 'tool_result', 'context', 1, ?, '{}', ?, ?)",
+            (raw, NOW, NOW),
+        )
+        conn.commit()
+    assert run_read_only_query(
+        "SELECT id, content_json FROM tool_results", page_request=None, db_path=db_path,
+        user_context=instance_owner_context(),
+    ).rows == [{"id": "old", "content_json": raw}]
 
     decision = migrations.preflight_database(db_path, revision=TARGET_REVISION)
     assert decision.backup_omitted is True
@@ -312,7 +327,7 @@ def test_compact_and_hydrate_round_trip_exact_json(tmp_path: Path, case_name: st
 
             # Single and batch hydration return exact JSON equality.
             hydrated = hydrate_tool_result(conn, skeleton)
-            assert json.loads(hydrated) == payload
+            assert hydrated.encode() == raw_json.encode()
             assert hydrate_tool_result_batch(conn, [skeleton]) == [hydrated]
 
             # Compacting an already-compacted skeleton is a no-op.
@@ -378,6 +393,34 @@ def test_deduplication_batching_and_non_shrinking_guards(tmp_path: Path) -> None
             assert json.loads(hydrated[0]) == payload
             assert hydrated[1] == tiny_json
             assert json.loads(hydrated[2]) == payload
+    finally:
+        engine.dispose()
+
+
+def test_blob_overhead_margin_includes_exactly_256_bytes(tmp_path: Path) -> None:
+    # Build both boundary cases independently of the writer. Compression
+    # lengths can vary between zlib implementations.
+    assert pb.MIN_SAVINGS_BYTES == 256
+    skeleton = json.dumps({
+        "version": 1, "content_blob_ref": "0" * 64,
+        "message": {"role": "tool_result", "tool_call_id": "call_1", "tool_name": "bash", "is_error": False},
+    }, separators=(",", ":"))
+    cases = {}
+    for n in range(300, 800):
+        raw = json.dumps(_sample_tool_result_payload(content_text="x" * n))
+        saved = len(raw.encode()) - len(skeleton.encode()) - len(zlib.compress(raw.encode(), 6))
+        if saved in (255, 256):
+            cases[saved] = raw
+        if len(cases) == 2:
+            break
+    _, engine = _make_engine(tmp_path, "margin.sqlite")
+    try:
+        with engine.begin() as conn:
+            assert compact_tool_result(conn, cases[255], created_at=NOW) is None
+            assert not conn.execute(select(payload_blobs)).first()
+            result = compact_tool_result(conn, cases[256], created_at=NOW)
+            assert result is not None and result[2] == 256
+            assert hydrate_tool_result(conn, result[0]) == cases[256]
     finally:
         engine.dispose()
 
@@ -476,8 +519,10 @@ def test_sql_skeleton_preserves_all_queried_json_extract_paths(tmp_path: Path) -
 # ---------------------------------------------------------------------------
 
 
-async def test_end_to_end_reader_hydration_across_all_readers(tmp_path: Path) -> None:
-    db_path, engine = _make_engine(tmp_path, "e2e_readers.sqlite")
+async def test_end_to_end_reader_hydration_across_all_readers(tmp_path: Path, monkeypatch) -> None:
+    db_path = tmp_path / "e2e_readers.sqlite"
+    migrations.run_migrations(db_path)
+    engine = create_sqlite_engine(db_path)
     try:
         _seed_session(engine)
         store = SQLiteTranscriptStore(engine)
@@ -572,11 +617,26 @@ async def test_end_to_end_reader_hydration_across_all_readers(tmp_path: Path) ->
         assert committed_before is not None and committed_before.hosted is not None
         assert committed_before.hosted.route_switch == "native_interrupted"
 
-        # Compact both tool_result rows into payload_blobs.
+        # Use the actual idle pass, with both a live fork and an immutable
+        # restore capture. Neither is allowed to lose the ancestor's results.
+        _seed_session(engine, session_id="fork", scope_id="fork_scope")
         with engine.begin() as conn:
-            _compact_event_row(conn, ev_bash.row_id)
-            _compact_event_row(conn, ev_fetch.row_id)
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == "fork").values(
+                metadata_json=json.dumps({"fork_source_session_id": "ses_pb",
+                                          "fork_source_context_seq": ev_fetch.context_seq}),
+            ))
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == "ses_pb").values(
+                last_active_at="2000-01-01T00:00:00Z",
+            ))
+            point = context_versions.capture(conn, "ses_pb")
+        inherited = await store.load("fork")
+        assert {ev_bash.row_id, ev_fetch.row_id} <= {row.row_id for row in inherited}
+        monkeypatch.setattr(tool_result_compaction, "is_on_battery", lambda: False)
+        tool_result_compaction.run_pass(engine, active_session_ids=set, cancel_event=threading.Event())
+        with engine.begin() as conn:
             assert len(conn.execute(select(payload_blobs)).all()) == 2
+            assert context_versions.capture(conn, "ses_pb").body == point.body
+        assert await store.load("fork") == inherited
 
         # Verify EVERY reader returns byte-for-byte / structurally identical results!
         assert await store.load("ses_pb") == entries_before
@@ -629,25 +689,6 @@ async def test_end_to_end_reader_hydration_across_all_readers(tmp_path: Path) ->
 
         committed_after = VibeyAgent._committed_tool_result(fake_agent, ev_fetch.row_id)
         assert committed_after == committed_before
-    finally:
-        engine.dispose()
-
-
-@pytest.mark.parametrize("role", ["owner", "member", "editor", "viewer", None])
-def test_read_only_query_enforces_rbac_floor_on_payload_blobs(tmp_path: Path, role: str | None) -> None:
-    db_path, engine = _make_engine(tmp_path, f"rbac_{role}.sqlite")
-    try:
-        payload = _sample_tool_result_payload()
-        with engine.begin() as conn:
-            assert compact_tool_result(conn, json.dumps(payload), created_at=NOW) is not None
-        # Results of every tool in every chat, with nothing beside them that says whose: only a Turn of the Owner reads them raw.
-        ctx = AuthorizationContext(is_remote=True, instance_role=role, subject="user", instance_access_source=role)
-        if role == "owner":
-            res = run_read_only_query("SELECT sha256, codec, raw_bytes FROM payload_blobs", page_request=None, db_path=db_path, user_context=ctx)
-            assert len(res.rows) == 1
-        else:
-            with pytest.raises(ReadOnlyQueryError):
-                run_read_only_query("SELECT sha256 FROM payload_blobs", page_request=None, db_path=db_path, user_context=ctx)
     finally:
         engine.dispose()
 
@@ -961,20 +1002,23 @@ async def test_corrupt_or_missing_blobs_fail_closed_everywhere(tmp_path: Path, d
                 agent_events_service.list_session_events(conn, session_id="ses_pb")
             with pytest.raises(PayloadBlobError):
                 tool_activity_service.response_steps(conn, session_id="ses_pb", response_ids=(resp.row_id,))
-            with pytest.raises(PayloadBlobError):
+            with pytest.raises(TranscriptError) as runtime_err:
                 agent_runtime_transcript.read_runtime(conn, "ses_pb")
+            assert runtime_err.value.model_row is not None
         with pytest.raises(PayloadBlobError):
             await store.load("ses_pb")
+        with pytest.raises(TranscriptError) as run_err:
+            await store.load_for_run("ses_pb")
+        assert run_err.value.model_row is not None
         fake_agent = types.SimpleNamespace(_engine=engine)
         with pytest.raises(PayloadBlobError):
             VibeyAgent._committed_tool_result(fake_agent, ev.row_id)
-        with pytest.raises(ReadOnlyQueryError, match="tool_result_payload"):
-            run_read_only_query(
-                "SELECT * FROM tool_calls",
-                page_request=None,
-                db_path=db_path,
-                user_context=instance_owner_context(),
-            )
+        for view in ("tool_calls", "tool_results"):
+            with pytest.raises(ReadOnlyQueryError, match="tool_result_payload") as error:
+                run_read_only_query(
+                    f"SELECT * FROM {view}", page_request=None, db_path=db_path, user_context=instance_owner_context(),
+                )
+            assert "tool_results" in error.value.hint
     finally:
         engine.dispose()
 

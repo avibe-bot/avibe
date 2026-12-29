@@ -204,6 +204,26 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --text-titlebar: 13px;
 }
 
+/* Around an emoji that is put on a message (src/lib/emojiMotion.ts): paper, sparks, tears. The same in both themes,
+   bright enough for either ground; smoke and steam take the theme's grey. And the eyes that say "seen"
+   (components/workbench/EmojiDrawing.tsx), which stand beside the system's emojis and have their light. */
+:root {
+  --emoji-mint: #22cc8f;
+  --emoji-mint-pale: #8be8bd;
+  --emoji-gold: #ffb938;
+  --emoji-coral: #ff7a59;
+  --emoji-red: #dd1f1f;
+  --emoji-tear: #4db2ff;
+  --emoji-smoke: color-mix(in srgb, var(--muted) 40%, var(--surface));
+  --emoji-steam: color-mix(in srgb, var(--muted) 75%, transparent);
+  --emoji-eye: #ffffff;
+  --emoji-eye-edge: #dcdfe6;
+  --emoji-eye-line: #989ca6;
+  --emoji-iris: #8a5320;
+  --emoji-iris-edge: #45250c;
+  --emoji-pupil: #160b05;
+}
+
 /* Motion (docs/plans/web-ui-motion.md §4; ui/design: motion/tokens/sheet). A
    moment picks one duration and one curve from here; nothing animates on a
    literal. Durations: `instant` answers a press, `fast` moves small things
@@ -305,6 +325,7 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --color-surface: var(--surface);
   --color-surface-2: var(--surface-2);
   --color-surface-3: var(--surface-3);
+  --color-chrome: var(--chrome-background);
   /* The one hover and press wash (other fixes #1 and #3, docs/plans/elevation-system.md;
      ui/design: system/elevation/scale): the foreground at 4% under the pointer and 6%
      pressed, over whatever the element rests on. Light's surfaces are all white, so a hover
@@ -443,11 +464,13 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
     60%, 100% { transform: translateX(100%); }
   }
 
-  --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+  /* The system's own face. Name none here that we do not ship: a machine that has a single cut of it
+     installed would draw every weight with that cut. */
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
     Helvetica, Arial, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo,
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo,
     Consolas, monospace;
-  --font-display: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+  --font-display: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
     Helvetica, Arial, sans-serif;
 
   /* Compact type below text-xs (12px): tab labels, captions, and timestamps at 10px;
@@ -567,15 +590,19 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
 
   --background: #080812;
   --foreground: #f5f1e8;
-  --surface: #0e0e18;
-  --surface-2: #11111c;
+  /* Dark separates layers by the lightness of their fills, as a ladder against the
+     page: a card (--surface) at 1.10 to 1, a card on a card (--surface-2, --card) at
+     1.16, what floats above (--popover) at 1.26. Every rung keeps one hue and its
+     colour, a blue-green ink (hue 210, saturation 30%), the colour of the glow behind
+     the pages: a rung that only gets lighter loses colour and reads grey, and the
+     page's own violet shows once it is lit (owner pick 2026-12-28, ui/design:
+     system/elevation/scale; `validate-theme.mjs` holds the steps apart). */
+  --surface: #10171e;
+  --surface-2: #141c25;
   --surface-3: #06060e;
-  --card: #11111c;
+  --card: #141c25;
   --card-foreground: #f5f1e8;
-  /* Floating and overlay fill: one step above --card, so the surface rather than
-     a black smear separates a menu from the card under it (ui/design:
-     system/elevation/scale). */
-  --popover: #161622;
+  --popover: #19242e;
   --popover-foreground: #f5f1e8;
 
   /* On a dark surface a vivid accent is already legible, so ink tracks fill
@@ -595,10 +622,10 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
      value is the fill mixed 88% toward its label's opposite, and validate-theme.mjs
      asserts hovering never costs contrast, so no brand fill can ship without one. */
   --primary-hover: #6fffab;
-  --secondary: #11111c;
+  --secondary: #141c25;
   --secondary-foreground: #f5f1e8;
   --muted: #9ba3b8;
-  --muted-soft: #0e0e18;
+  --muted-soft: #10171e;
   --accent: #3fe0e5;
   --accent-foreground: #080812;
   --accent-ink: #3fe0e5;
@@ -632,6 +659,10 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --bot-initial-saturation: 45%;
   --bot-initial-lightness: 38%;
   --sidebar-background: #0e0e18;
+  /* What frames the page beside the sidebar (the phone's tab bar, a page's header bar,
+     the Settings menu): in Dark it keeps the sidebar's ground, below a card, so no
+     card melts into it; in Light it is the card's white. */
+  --chrome-background: #0e0e18;
   --nav-selected-bg: #5bffa029;
   --nav-selected-border: #5bffa059;
   /* The well behind the brand mark, and the hairline around the decorative theme
@@ -709,15 +740,16 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --field-border: transparent;
   --field: rgba(255, 255, 255, 0.05);
   --field-hover: rgba(255, 255, 255, 0.075);
-  --elevation-0: 0 -1px 0 rgba(255, 255, 255, 0.05), 0 0 0 1px rgba(255, 255, 255, 0.06);
-  --elevation-1: 0 -1px 0 rgba(255, 255, 255, 0.05), 0 0 0 1px rgba(255, 255, 255, 0.06), 0 1px 2px rgba(0, 0, 0, 0.45);
-  --elevation-2: 0 -1px 0 rgba(255, 255, 255, 0.07), 0 0 0 1px rgba(255, 255, 255, 0.1), 0 2px 6px -2px rgba(0, 0, 0, 0.5), 0 12px 32px -8px rgba(0, 0, 0, 0.6);
-  --elevation-3: 0 -1px 0 rgba(255, 255, 255, 0.07), 0 0 0 1px rgba(255, 255, 255, 0.1), 0 4px 12px -4px rgba(0, 0, 0, 0.5), 0 24px 64px -12px rgba(0, 0, 0, 0.7);
+  --elevation-0: 0 -1px 0 rgba(255, 255, 255, 0.09), 0 0 0 1px rgba(255, 255, 255, 0.065);
+  --elevation-1: 0 -1px 0 rgba(255, 255, 255, 0.09), 0 0 0 1px rgba(255, 255, 255, 0.065), 0 1px 2px rgba(0, 0, 0, 0.45);
+  --elevation-2: 0 -1px 0 rgba(255, 255, 255, 0.1), 0 0 0 1px rgba(255, 255, 255, 0.1), 0 2px 6px -2px rgba(0, 0, 0, 0.5), 0 12px 32px -8px rgba(0, 0, 0, 0.6);
+  --elevation-3: 0 -1px 0 rgba(255, 255, 255, 0.1), 0 0 0 1px rgba(255, 255, 255, 0.1), 0 4px 12px -4px rgba(0, 0, 0, 0.5), 0 24px 64px -12px rgba(0, 0, 0, 0.7);
   --elevation-3-up: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 -2px 8px -4px rgba(0, 0, 0, 0.4), 0 -16px 40px -12px rgba(0, 0, 0, 0.6);
-  /* The composer (`composer-edge`): its own edge at rest, mint when focused or
-     while an Agent works. */
-  --composer-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 0 1px rgba(255, 255, 255, 0.09), 0 10px 28px -12px rgba(0, 0, 0, 0.7);
-  --composer-shadow-focus: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 0 1px color-mix(in srgb, var(--mint) 45%, transparent), 0 10px 28px -12px rgba(0, 0, 0, 0.7);
+  /* The composer (`composer-edge`): its own gradient edge at rest and nothing beside
+     it, no ring and no line inside, which read as a second frame; mint when focused
+     or while an Agent works. */
+  --composer-shadow: 0 10px 28px -12px rgba(0, 0, 0, 0.7);
+  --composer-shadow-focus: 0 0 0 1px color-mix(in srgb, var(--mint) 45%, transparent), 0 10px 28px -12px rgba(0, 0, 0, 0.7);
   /* Selected sidebar session row (owner pick 2026-12-11, 80% step): mint veil
      with an inset hairline rim, no top specular highlight and no outer shadow. */
   --session-selected-bg: linear-gradient(180deg, color-mix(in srgb, var(--mint) 9.6%, transparent) 0%, color-mix(in srgb, var(--mint) 4%, transparent) 100%);
@@ -864,6 +896,7 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
     --bot-initial-saturation: 70%;
     --bot-initial-lightness: 45%;
     --sidebar-background: #fcfcfe;
+    --chrome-background: #ffffff;
     --nav-selected-bg: #10b98114;
     --nav-selected-border: #10b98160;
     --logo-well-background: #eef1f780;
@@ -1045,6 +1078,7 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
 
   /* Mirrors the @media light block above; see the note in the dark block. */
   --sidebar-background: #fcfcfe;
+  --chrome-background: #ffffff;
   --nav-selected-bg: #10b98114;
   --nav-selected-border: #10b98160;
   --logo-well-background: #eef1f780;
@@ -1782,6 +1816,23 @@ pre,
   border-left: 3px solid var(--border-strong);
   color: var(--muted);
 }
+/* A sentence of this chat that an answer quotes: a line one can tap, no bar at its side. */
+.vr-markdown .vr-quoted-sentence {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.375rem;
+  margin: 0 0 0.35em;
+  padding: 0;
+  border: none;
+  font-size: 0.75rem;
+  line-height: 1.25rem;
+  cursor: pointer;
+}
+/* Words of another message within his own text. */
+.vr-markdown .vr-passage { color: var(--muted); cursor: pointer; }
+.vr-markdown .vr-passage:hover { color: var(--foreground); }
+.vr-markdown :not(.vr-quoted-sentence) + .vr-quoted-sentence { margin-top: 1em; }
+.vr-markdown .vr-quoted-sentence p { display: inline; margin: 0; }
 .vr-markdown hr { border: none; border-top: 1px solid var(--border); margin: 1em 0; }
 /* Tables are wrapped in a .vr-table-scroll div (see markdown.tsx) that is the
    horizontal scroll viewport. The table sizes to its own content width — columns
@@ -1950,6 +2001,41 @@ pre,
 }
 .vr-pdf-links > a:focus-visible { outline: 2px solid var(--mint); outline-offset: 1px; }
 
+/* lib/fingerHold: while a finger holds something that opens under it. The page takes it from the
+   root by inheritance; only what says otherwise is named. A field keeps its own text selectable,
+   because iOS gives no focus to one whose text is not. */
+html[data-finger-held],
+html[data-finger-held] :where(.select-text, .select-all, .vr-pdf-text :is(span, br)) {
+  -webkit-touch-callout: none !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+html[data-finger-held] :is(input, textarea, [contenteditable="true"], [contenteditable="true"] *) {
+  -webkit-user-select: text !important;
+  user-select: text !important;
+}
+
+/* One drag-handle cursor rule (lib/dragCursor.ts): open hand while draggable, closed hand while
+   held, default arrow when disabled, and closed hand across the entire window during any drag. */
+[data-drag-handle]:not(:disabled):not([aria-disabled="true"]) {
+  cursor: grab;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+[data-drag-handle]:not(:disabled):not([aria-disabled="true"]):active {
+  cursor: grabbing;
+}
+[data-drag-handle]:is(:disabled, [aria-disabled="true"]) {
+  cursor: default;
+}
+html[data-dragging],
+html[data-dragging] * {
+  cursor: grabbing !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+
 /* The project header remains a scroll/tap target until a touch hold activates. */
 .project-drag-header {
   cursor: pointer;
@@ -1957,9 +2043,6 @@ pre,
   -webkit-touch-callout: none;
   user-select: none;
 }
-.project-drag-header[aria-describedby] .project-drag-icon { cursor: grab; }
-.project-drag-header[aria-pressed="true"],
-.project-drag-header[aria-pressed="true"] .project-drag-icon { cursor: grabbing; }
 .project-drag-preview { animation: project-pickup 140ms ease-out; }
 @keyframes project-pickup {
   from { opacity: 0.75; transform: scale(0.98); }
@@ -2281,6 +2364,44 @@ pre,
 .bot-strip-scroller.bot-strip-fade {
   mask-image: linear-gradient(to right, transparent, #000 12px, #000 calc(100% - 28px), transparent);
 }
+/* In the sidebar the slots wrap: two rows at most, more scroll up and down. A slot is the 44px avatar
+   button, a 4px gap and the 11px name at its 1.25 line, and is held to that height: an emoji in a name or a
+   browser's smallest font size makes a line taller, which must not set two full rows scrolling. The box reaches 14px past the second row into the
+   empty space below the strip, so the next row fades out there and the second one stays whole. */
+.bot-strip-scroller.bot-strip-rows {
+  --bot-strip-slot: calc(44px + 0.25rem + 13.75px);
+  --bot-strip-above: 0px;
+  --bot-strip-below: 0px;
+  --bot-strip-edge-x: linear-gradient(to right, transparent, #000 12px);
+  --bot-strip-edge-y: linear-gradient(to bottom, transparent calc(var(--bot-strip-above) - 1px), #000 var(--bot-strip-above), #000 calc(100% - var(--bot-strip-below)), transparent);
+  max-height: calc(2 * var(--bot-strip-slot) + 0.25rem + 37px);
+  margin-bottom: -14px;
+  /* 2px less at the right than one row has: four slots also fit beside the web sidebar's 1px border. */
+  padding-right: 12px;
+  padding-bottom: 16px;
+  /* What is scrolled into view stops at the rows, not under the soft edges. */
+  scroll-padding: 20px 0 16px;
+  -webkit-mask-image: var(--bot-strip-edge-x), var(--bot-strip-edge-y);
+  -webkit-mask-composite: source-in;
+  mask-image: var(--bot-strip-edge-x), var(--bot-strip-edge-y);
+  mask-composite: intersect;
+}
+.bot-strip-rows > * {
+  height: var(--bot-strip-slot);
+}
+.bot-strip-rows > * > * {
+  flex-shrink: 0;
+}
+.bot-strip-scroller.bot-strip-more-above {
+  /* Closes over the names of the row above, which would touch the section's label, and leaves the unread
+     counts of the row below whole: the one ends where the other begins, 17px into the box at the end of
+     the scroll, and the letters end a little higher than their line. */
+  --bot-strip-above: 17.5px;
+}
+.bot-strip-scroller.bot-strip-more-below {
+  /* Late, so the tops of the next row's avatars stand at full strength before they fade, also in Light. */
+  --bot-strip-below: 6px;
+}
 /* Mobile capability pill strip: soft edge fade while tabs overflow horizontally. */
 .capability-tabs-fade-right {
   -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
@@ -2338,18 +2459,44 @@ pre,
   }
 }
 
+/* A selected row inside a rounded card: the fill alone. The inset line of `session-row-selected` has the row's own
+   square corners, so the card cut it off at its corners and it stood beside the card's edge. */
+@utility card-row-selected {
+  background: var(--session-selected-bg);
+  background-clip: padding-box;
+  @media (forced-colors: active) {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+}
+
+/* On a card (`rounded-xl` with a 1px border) that holds rows: its first and last row take the card's corners, so the
+   keyboard's ring on them stays inside. */
+@utility card-rows {
+  & > :first-child {
+    border-top-left-radius: calc(var(--radius-xl) - 1px);
+    border-top-right-radius: calc(var(--radius-xl) - 1px);
+  }
+  & > :last-child {
+    border-bottom-left-radius: calc(var(--radius-xl) - 1px);
+    border-bottom-right-radius: calc(var(--radius-xl) - 1px);
+  }
+}
+
 /* The composer's edge (ui/design: system/elevation/edges, chat/conversation/default,
    mobile/bot-conversation/main-running). At rest a gradient hairline (mint, cyan,
-   violet) drawn as its border over a soft edge; focused, a mint ring outside it;
+   violet) drawn as its border, in Light over a soft edge; focused, a mint ring outside it;
    while an Agent works (`data-working`), a light sweeps the hairline, one turn in
    2.8 s, and holds still under reduced motion. The fill is the composer's
    surface, painted inside the border so the hairline shows around it. The shadow
    is the caller's: `shadow-composer`, and `shadow-composer-focus` while focused
    or working. */
+/* It stands on a card's ground, no higher: the widest thing on a chat page must not
+   be its brightest. Light draws both grounds white. */
 @utility composer-edge {
   border-color: transparent;
   background:
-    linear-gradient(var(--surface-2), var(--surface-2)) padding-box,
+    linear-gradient(var(--surface), var(--surface)) padding-box,
     linear-gradient(
         120deg,
         color-mix(in srgb, var(--mint) 60%, transparent),
@@ -2359,7 +2506,7 @@ pre,
       border-box;
   &[data-working] {
     background:
-      linear-gradient(var(--surface-2), var(--surface-2)) padding-box,
+      linear-gradient(var(--surface), var(--surface)) padding-box,
       linear-gradient(
           color-mix(in srgb, var(--mint) 25%, transparent),
           color-mix(in srgb, var(--mint) 25%, transparent)
@@ -2486,6 +2633,19 @@ pre,
 @utility swipe-action-face {
   background-color: color-mix(in oklab, var(--color-mint) calc(var(--swipe-armed) * 100%), var(--color-mint-soft));
   color: color-mix(in oklab, var(--color-primary-foreground) calc(var(--swipe-armed) * 100%), var(--color-mint-ink));
+  transition:
+    background-color var(--motion-duration-fast) var(--motion-ease-move),
+    color var(--motion-duration-fast) var(--motion-ease-move);
+  & svg {
+    transition: scale var(--motion-spring-snappy-duration) var(--motion-spring-snappy);
+    @media (prefers-reduced-motion: no-preference) {
+      scale: calc(1 + var(--swipe-armed) * (var(--motion-scale-arm) - 1));
+    }
+  }
+}
+@utility swipe-action-face-quiet {
+  background-color: color-mix(in oklab, var(--color-field-hover) calc(var(--swipe-armed) * 100%), var(--color-wash));
+  color: color-mix(in oklab, var(--color-foreground) calc(var(--swipe-armed) * 100%), var(--color-muted));
   transition:
     background-color var(--motion-duration-fast) var(--motion-ease-move),
     color var(--motion-duration-fast) var(--motion-ease-move);

@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from config.workdirs import ensure_workdir
+from core.folder_health import read_folder
 import re
 import time
 from typing import Any, Dict, Optional, Tuple
@@ -32,17 +32,13 @@ OPENCODE_V2_TOUCHED_MARKER = "opencode_v2_touched"
 
 
 class OpenCodeResumeUnavailableError(RuntimeError):
-    """The OpenCode session associated with this conversation can no longer be
-    validated on the server. Raised instead of silently creating a fresh session,
-    so the user is told the context is gone (product decision: no silent
-    fallbacks)."""
+    """The OpenCode server says that the session of this conversation does not exist.
+    Raised instead of silently creating a fresh session, so the user is told the
+    context is gone (product decision: no silent fallbacks)."""
 
     def __init__(self, session_id: str) -> None:
         self.session_id = session_id
-        super().__init__(
-            f"Could not resume the previous OpenCode session ({session_id}); it may have expired. "
-            "Not creating a new one to avoid silently losing context — start a new session to continue."
-        )
+        super().__init__("OpenCode did not find the conversation of this chat")
 
 
 logger = logging.getLogger(__name__)
@@ -468,28 +464,42 @@ class OpenCodeSessionManager:
         timeout_seconds: float = 15.0,
     ) -> None:
         deadline = time.monotonic() + timeout_seconds
+        poll_interval = 0.25
         while time.monotonic() < deadline:
             try:
+                get_status = getattr(server, "get_session_status", None)
+                if callable(get_status):
+                    status = await get_status(session_id, directory)
+                    if isinstance(status, dict) and status.get("type") not in (None, "idle"):
+                        await asyncio.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+                        continue
+
+                list_inbox = getattr(server, "list_pending_inbox_items", None)
+                if callable(list_inbox):
+                    pending_inbox = await list_inbox(session_id, directory)
+                    if pending_inbox:
+                        await asyncio.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+                        continue
+
                 messages = await list_session_messages(server, session_id, directory, tail_only=True)
             except Exception as err:
                 logger.debug(f"Failed to poll OpenCode session {session_id} for idle: {err}")
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
                 continue
 
             in_progress = False
-            for message in messages:
+            for message in reversed(messages):
                 info = message.get("info", {})
                 if info.get("role") != "assistant":
                     continue
                 time_info = info.get("time") or {}
-                if not time_info.get("completed"):
-                    in_progress = True
-                    break
+                in_progress = not bool(time_info.get("completed"))
+                break
 
             if not in_progress:
                 return
 
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
 
         logger.warning(
             "OpenCode session %s did not reach idle state within %.1fs",
@@ -498,8 +508,7 @@ class OpenCodeSessionManager:
         )
 
     async def ensure_working_dir(self, working_path: str) -> None:
-        if not os.path.exists(working_path):
-            ensure_workdir(working_path)
+        await read_folder(working_path, lambda: ensure_workdir(working_path))
 
     async def get_or_create_session_id(self, request: AgentRequest, server: OpenCodeServerClient) -> Optional[str]:
         """Get a cached OpenCode session id, or create a new session.
@@ -532,8 +541,18 @@ class OpenCodeSessionManager:
             self._agent_name,
         )
 
+        abandoned = getattr(sessions, "is_abandoned_opencode_session", None)
+        if session_id and callable(abandoned) and await asyncio.to_thread(abandoned, session_id):
+            # A delayed request may name the old session even after the new one was bound.
+            reserved = self._reserved_agent_session_id(request)
+            row = await asyncio.to_thread(sessions.get_agent_session_by_id, reserved) if reserved else None
+            session_id = row.get("native_session_id") if row and row.get("agent_backend") == self._agent_name else None
+            if session_id and await asyncio.to_thread(abandoned, session_id):
+                session_id = None
         if not session_id:
             fork = pending_native_fork(request.context, self._agent_name)
+            if fork and callable(abandoned) and await asyncio.to_thread(abandoned, fork.get("source_native_session_id")):
+                fork = None
             try:
                 if fork:
                     wait_mig = getattr(server, "wait_for_migration", None)

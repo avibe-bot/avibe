@@ -1,6 +1,6 @@
 """``vibe topic``: a partner's rooms as a directory. It writes and changes in its own, and reads those of the owner's other partners.
 
-Everything here is the owner's. A Turn that runs for somebody else is refused at the door, whichever partner it runs in.
+Everything here is for who manages the instance. A Turn that runs for somebody else is refused at the door, whichever partner it runs in.
 """
 from __future__ import annotations
 
@@ -12,8 +12,9 @@ from sqlalchemy import func, select
 
 from core.bots import bot_handle_for_session_id, bot_session_id, is_valid_handle
 from core.caller_context import caller_context_from_env
+from core.im_reply import Refused, parse_room
 from core.message_mirror import _publish_event
-from storage import messages_service, project_access_service as access, projects_service, rooms, topic_list, topic_list_setting
+from storage import message_quotes, messages_service, project_access_service as access, projects_service, rooms, topic_list, topic_list_setting
 from storage import workbench_sessions_service as sessions
 from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
 from storage.models import agent_sessions, scopes
@@ -28,13 +29,14 @@ _FIELDS = {
     'topic.list': {'bot', 'archived', 'all'},
     'topic.read': {'address'},
     'topic.new': {'title', 'project', 'message', 'operation_key', 'speech_call'},
-    'topic.title': {'address', 'title'},
+    'topic.title': {'address', 'title', 'if_untitled'},
     'topic.move': {'address', 'project'},
+    'topic.end': {'address', 'message', 'operation_key', 'speech_call'},
     'topic.archive': {'address'},
     'topic.restore': {'address'},
 }
 OPERATIONS = tuple(_FIELDS)
-_FLAGS = {'archived', 'all'}
+_FLAGS = {'archived', 'all', 'if_untitled'}
 _OPTIONAL = {'bot', 'project', 'speech_call'}
 
 
@@ -46,6 +48,8 @@ class TopicRefused(Exception):
 
 def arguments(operation: str, values: dict) -> Namespace:
     """The closed wire form. An older or newer client is told so, never half understood."""
+    if operation == 'topic.title':
+        values = {'if_untitled': False, **values}  # Existing clients send just the address and title.
     if values.keys() != _FIELDS[operation]:
         raise ValueError('Unknown arguments')
     for key, value in values.items():
@@ -65,8 +69,8 @@ class _Caller:
 
 def topic_operation(operation: str, args: Namespace, invocation):
     authority = default_authorization_context()
-    if not access.partner_topic_owner(authority):
-        return {'ok': False, 'code': 'not_owner'}
+    if not access.manages(authority):
+        return {'ok': False, 'code': 'not_manager'}
     context = caller_context_from_env(invocation.caller_env)
     sid = context.session_id if context else None
     engine = invocation.stores.session_engine
@@ -90,7 +94,11 @@ def _place(conn, caller, address) -> tuple[str, str, str]:
         return name, bot_handle_for_session_id(person), name
     if is_valid_handle(name) and visible_bot_session_agent_id(conn, bot_session_id(name)):
         return bot_session_id(name), name, name
-    raise TopicRefused('no_topic', address=name)
+    try:
+        parse_room(name)
+    except Refused:
+        raise TopicRefused('no_topic', address=name) from None
+    raise TopicRefused('app_room', address=name)
 
 
 def _own(conn, caller, args) -> dict:
@@ -130,8 +138,14 @@ def _list(engine, caller, args, invocation) -> dict:
         agent = visible_bot_session_agent_id(conn, main) if is_valid_handle(handle) else None
         if not agent:
             raise TopicRefused('no_bot', handle=handle)
+        from storage import empty_topic
+
         c = agent_sessions.c
-        mine = (c.visibility == 'topic', func.json_extract(c.metadata_json, '$.partner_agent_id') == agent)
+        mine = (
+            c.visibility == 'topic',
+            func.json_extract(c.metadata_json, '$.partner_agent_id') == agent,
+            empty_topic.sql_visible_to(caller.authority),
+        )
         state = c.status == ('archived' if args.archived else 'active')
         latest = func.coalesce(func.nullif(c.last_active_at, ''), c.created_at).desc()
         query = select(c.id).where(*mine, state).order_by(latest, c.id)
@@ -142,14 +156,29 @@ def _list(engine, caller, args, invocation) -> dict:
         shown = ids if args.archived else [main, *ids]
         unread = messages_service.unread_counts_by_session(
             conn, platform='avibe', topics=True, include_visible_bots=True, session_ids=shown)
+        todos = _todos(conn, shown) if handle == caller.handle and not args.archived else {}
         rows = []
         for sid in shown:
             row = {'address': handle, 'main': True} if sid == main else _facts(
                 conn, sessions.get_session(conn, sid, authorization_context=caller.authority))
             if last := _words(conn, caller, sid, limit=1, tail=True):
                 row.update(who=_who(last[0], handle == caller.handle, handle), at=last[0]['created_at'])
-            rows.append({**row, 'unseen': unread.get(sid, 0)})
+            rows.append({**row, 'unseen': unread.get(sid, 0), 'todos': todos.get(sid, [])})
     return {'own': handle == caller.handle, 'handle': handle, 'topics': rows, 'older': total - len(ids), 'archived': archived}
+
+
+def _todos(conn, rooms_: list[str]) -> dict[str, list[dict]]:
+    """What is on the user's to-do list from each of these rooms, the longest waiting first; also what they have answered."""
+    from core.todos import named
+    from storage import message_reactions, message_todos
+    from storage.room_numbers import number_for
+
+    out: dict[str, list[dict]] = {}
+    for todo in message_todos.open_in(conn, rooms_):
+        out.setdefault(todo['room'], []).append({
+            'ref': named(todo['room'], number_for(conn, todo['room'], todo['message_id']), todo['n']), 'line': todo['line'],
+            'hurry': todo.get('hurry'), 'answered_at': todo.get('answered_at'), 'theirs': todo['by'] != message_reactions.AGENT})
+    return out
 
 
 def _read(engine, caller, args, invocation) -> dict:
@@ -181,6 +210,7 @@ def _read(engine, caller, args, invocation) -> dict:
     return {**place, 'handle': handle, 'own': own, 'older': older and (older.get('number') or older['id']), 'messages': [{
         'number': row.get('number'), 'who': _who(row, own, handle), 'at': row['created_at'], 'text': row['text'] or '',
         'quotes': (row.get('quote') or {}).get('number') or answers.get(row.get('number')),
+        'quoted': message_quotes.line(room, row['quote']) if row.get('quote') and not row['quote'].get('answers') else None,
         'withdrawn': row['content'].get('withdrawn') is True,
         'files': [str(item.get('name') or item.get('kind') or 'file') for item in row['content'].get('attachments') or ()],
     } for row in kept]}
@@ -232,15 +262,13 @@ def _rename(engine, caller, args, invocation) -> dict:
         reserve_write_lock(conn)
         session = _own(conn, caller, args)
         _active(conn, session)
-        before = _facts(conn, session)
-        if title != before['title'] or before['title_by'] not in sessions.DELIBERATE_TITLE_SOURCES:
-            session = sessions.update_session(conn, session['id'], title=title, title_source='agent',
-                                              authorization_context=caller.authority)
-    # As the page's own rename says it, so an open list shows the name at once.
-    _publish_event('session.activity', {'session_id': session['id'], 'scope_id': session['scope_id'], 'event': 'updated',
-                                        'title': session['title'], 'visibility': session['visibility'], 'pinned': bool(session['pinned'])})
-    given = before['title'] if before['title_by'] == 'user' and title != before['title'] else None
-    return {'address': session['id'], 'title': title, 'users_title': given}
+        given = session['title'] if session['metadata'].get('title_source') == 'user' and title != session['title'] else None
+        session, updated = sessions.update_from_agent(
+            conn, session, if_untitled=args.if_untitled, title=title, authorization_context=caller.authority)
+    if updated:
+        _publish_event('session.activity', {'session_id': session['id'], 'scope_id': session['scope_id'], 'event': 'updated',
+                                            'title': session['title'], 'visibility': session['visibility'], 'pinned': bool(session['pinned'])})
+    return {'address': session['id'], 'title': session['title'], 'users_title': given, 'updated': updated}
 
 
 def _move(engine, caller, args, invocation) -> dict:
@@ -264,23 +292,46 @@ def _active(conn, session) -> None:
         raise TopicRefused('topic_archived', **topic_list.put_away(conn, [session['id']])[0])
 
 
-def _shelve(engine, caller, args, invocation, *, archived: bool) -> dict:
+def _end(engine, caller, args, invocation) -> dict:
+    """The user is asked whether the topic can end, and decides (``core.topic_ending``)."""
+    from core.mention_resolution import _configured_language
+    from core.speech_route import ask_to_end
+
+    sentence = ' '.join(args.message.split())
+    if not re.search(r'\w', sentence):
+        raise TopicRefused('no_sentence')
+    language = _configured_language()  # Read the configuration before any write lock.
+    with engine.connect() as conn:
+        session = _own(conn, caller, args)
+        # Asked again because the answer was lost, it finds its question, also where he has ended the topic since.
+        if not conn.exec_driver_sql('SELECT 1 FROM agent_messages WHERE operation_key=? AND sender_session_id=?',
+                                    (args.operation_key, caller.sid)).first():
+            _active(conn, session)
+    outcome = ask_to_end(engine, caller.sid, caller.handle, args, room=session['id'], sentence=sentence, language=language)
+    if not outcome.pop('ok'):
+        raise TopicRefused(outcome.pop('code'), **{'address': session['id'], **outcome})
+    return {**outcome, 'title': session['title']}
+
+
+def _only_the_user(engine, caller, args, invocation) -> dict:
+    with engine.connect() as conn:
+        raise TopicRefused('ask_the_user', address=_own(conn, caller, args)['id'])
+
+
+def _restore(engine, caller, args, invocation) -> dict:
     with engine.begin() as conn:
         reserve_write_lock(conn)
         session = _own(conn, caller, args)
         facts = _facts(conn, session)
-        unseen = messages_service.unread_counts_by_session(
-            conn, platform='avibe', topics=True, session_ids=[session['id']]).get(session['id'], 0) if archived else 0
         try:
-            if (session['status'] == 'archived') != archived:
-                sessions.set_partner_topic_archived(
-                    conn, session['id'], archived, authorization_context=caller.authority, by_partner=True)
+            if session['status'] == 'archived':
+                sessions.set_partner_topic_archived(conn, session['id'], False, authorization_context=caller.authority, by_partner=True)
         except sessions.RestoreError:
             raise TopicRefused('project_archived', address=session['id'], project=facts['project']) from None
     _publish_event('session.activity', {
-        'session_id': session['id'], 'scope_id': session['scope_id'], 'event': 'archived' if archived else 'restored',
-        **({} if archived else {'visibility': session['visibility'], 'project_id': session['project_id']})})
-    return {'address': session['id'], 'title': session['title'], 'unseen': unseen}
+        'session_id': session['id'], 'scope_id': session['scope_id'], 'event': 'restored',
+        'visibility': session['visibility'], 'project_id': session['project_id']})
+    return {'address': session['id'], 'title': session['title']}
 
 
 _VERBS = {
@@ -289,6 +340,7 @@ _VERBS = {
     'topic.new': _new,
     'topic.title': _rename,
     'topic.move': _move,
-    'topic.archive': lambda *given: _shelve(*given, archived=True),
-    'topic.restore': lambda *given: _shelve(*given, archived=False),
+    'topic.end': _end,
+    'topic.archive': _only_the_user,
+    'topic.restore': _restore,
 }

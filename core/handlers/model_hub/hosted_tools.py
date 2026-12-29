@@ -110,6 +110,12 @@ def _antigravity(source: ModelHubSourceConfig) -> bool:
     return source.vendor == "gemini" and source.kind == "subscription"
 
 
+def _search_eligible(source: ModelHubSourceConfig) -> bool:
+    # The xAI subscription executor hides X search traces. Keep both search functions on their
+    # existing proxy paths; switching the wire must not make the plan a search executor either.
+    return credential_eligible(source) and not (source.kind == "subscription" and source.vendor == "xai")
+
+
 def runs_on(source: ModelHubSourceConfig, model_id: str, tool: str, *, spec_for: SpecLookup) -> Optional[HostedToolSpec]:
     """The declaration a search ``tool`` runs with natively on this (Source, model), or None where it cannot.
 
@@ -119,9 +125,9 @@ def runs_on(source: ModelHubSourceConfig, model_id: str, tool: str, *, spec_for:
     and the overlay declares the tool for it.
     """
 
-    if not credential_eligible(source):
+    if not _search_eligible(source):
         return None
-    # A subscription supports Google Search alone, never alongside the agent's functions.
+    # A Gemini subscription supports Google Search alone, never alongside the agent's functions.
     if _antigravity(source) or not _serves(source, model_id):
         return None
     return spec_for(source.vendor, source.protocol, model_id, tool)
@@ -130,7 +136,7 @@ def runs_on(source: ModelHubSourceConfig, model_id: str, tool: str, *, spec_for:
 def _executor_runs_on(source: ModelHubSourceConfig, model_id: str, tool: str, *, spec_for: SpecLookup) -> Optional[HostedToolSpec]:
     """Both callers already require an active listed row; do not rescan the inventory."""
 
-    if not credential_eligible(source) or (_antigravity(source) and not antigravity_search_model(model_id)):
+    if not _search_eligible(source) or (_antigravity(source) and not antigravity_search_model(model_id)):
         return None
     return spec_for(source.vendor, source.protocol, model_id, tool)
 
@@ -335,8 +341,12 @@ def _search_chain(
     ]
     named_ids = {candidate.source.id for candidate in named}
     additions = [c for sid, c in services.items() if sid not in named_ids]
+    # A last_in_chain service the order does not name follows every other service, wherever the user put those.
+    last = [c for c in additions if model_hub_search_service(c.source).get("last_in_chain")]
     position = next((i for i, c in enumerate(named) if c.kind == "model"), len(named))
-    chain = (named[:position] + additions + named[position:]
+    chain = named[:position] + [c for c in additions if c not in last] + named[position:]
+    behind = max((i for i, c in enumerate(chain, 1) if c.kind == "service"), default=0)
+    chain = (chain[:behind] + last + chain[behind:]
              + [c for sid, c in remaining.items() if sid not in named_ids] + disabled)
     off = [candidate for candidate in chain if candidate.kind == "model" and not candidate.settings["enabled"]]
     return tuple([candidate for candidate in chain if candidate not in off] + off)

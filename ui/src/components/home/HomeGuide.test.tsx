@@ -404,7 +404,7 @@ describe('the tip of the day (ui/design: home/home/c-ready-*)', () => {
     await waitFor(() => expect(tipSection()).toBeNull());
   });
 
-  it('offers a member only the tips they can act on', async () => {
+  it('offers a manager only the tips they can act on', async () => {
     authorization.capabilities.can_use_vault_secrets = false;
     try {
       const user = userEvent.setup();
@@ -416,6 +416,7 @@ describe('the tip of the day (ui/design: home/home/c-ready-*)', () => {
         await user.click(screen.getByRole('button', { name: en.workbench.home.tips.next }));
       }
       expect([...seen].sort()).toEqual([
+        en.workbench.home.tips.bots.title,
         en.workbench.home.tips.showPages.title,
         en.workbench.home.tips.skills.title,
         en.workbench.home.tips.tasks.title,

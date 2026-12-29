@@ -5,7 +5,8 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import type { InboxSession } from '../../context/ApiContext';
-import { INBOX_REVERT_AFTER_MS, writeInboxFilter } from '../../lib/inboxFilterMemory';
+import { keepInboxTab } from '../../lib/inboxFilterMemory';
+import { POSITION_KEPT_MS } from './useInboxScrollRestoration';
 import { APP_SHELL_SCROLL_ID } from '../../lib/mobileProjectsListMemory';
 import { InboxPage } from './InboxPage';
 import { writeChatViewMode } from '../../lib/chatViewMemory';
@@ -18,6 +19,8 @@ const feed = vi.hoisted(() => ({
   refresh: vi.fn(),
   loadMore: vi.fn(),
   markRead: vi.fn(),
+  markAllRead: vi.fn(),
+  commitMarkAllRead: vi.fn(),
 }));
 vi.mock('../../context/WorkbenchInboxContext', () => ({
   useWorkbenchInbox: () => ({
@@ -36,7 +39,7 @@ vi.mock('../ui/markdown', () => ({ Markdown: ({ content }: { content: string }) 
 const row = (id: number): InboxSession => ({
   session_id: `session-${id}`, title: `Session ${id}`, scope_id: null,
   project_id: null, project_name: null, last_activity_at: '2026-09-06T00:00:00Z',
-  last_message_author: 'agent', replied: false, preview_text: `Reply ${id}`,
+  last_message_author: 'agent', preview_text: `Reply ${id}`,
   preview_at: null, unread_count: 1, unread: true,
 });
 
@@ -79,7 +82,6 @@ const open = (id: number) => {
 const back = () => fireEvent.click(screen.getByText('Back'));
 
 beforeEach(() => {
-  writeInboxFilter('unread', 0);
   feed.inboxSessions = Array.from({ length: 70 }, (_, index) => row(index + 1));
   feed.unreadBySession = Object.fromEntries(feed.inboxSessions.map((s) => [s.session_id, 1]));
   feed.loading = false;
@@ -251,7 +253,7 @@ describe('Inbox return position', () => {
     shell.scrollTop = 650;
     open(3);
     const now = Date.now();
-    vi.spyOn(Date, 'now').mockReturnValue(now + INBOX_REVERT_AFTER_MS + 1);
+    vi.spyOn(Date, 'now').mockReturnValue(now + POSITION_KEPT_MS + 1);
     back();
     expect(shell.scrollTop).toBe(0);
   });
@@ -260,7 +262,7 @@ describe('Inbox return position', () => {
     mount();
     shell.scrollTop = 650;
     open(3);
-    writeInboxFilter('all', 0);
+    keepInboxTab(`inbox-${entry}`, 'all');
     back();
     expect(shell.scrollTop).toBe(0);
   });

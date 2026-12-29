@@ -219,7 +219,7 @@ def _client(tmp_path, role):
     return client, {"base_url": origin, "environ_base": remote_peer(), "headers": csrf_headers(client, base_url=origin)}
 
 
-@pytest.mark.parametrize("role", ["member", "editor", "viewer"])
+@pytest.mark.parametrize("role", ["viewer"])
 def test_non_owner_refused_before_lookup_or_delete(tmp_path, entry, role):
     client, options = _client(tmp_path, role)
     asyncio.run(log.SQLiteRewriteLogSink().record(entry))
@@ -230,8 +230,9 @@ def test_non_owner_refused_before_lookup_or_delete(tmp_path, entry, role):
     assert log.detail("r1") == asdict(entry)
 
 
-def test_owner_pages_call_links_detail_and_deletion(tmp_path, entry, isolated):
-    client, options = _client(tmp_path, "owner")
+@pytest.mark.parametrize("role", ["owner", "member"])
+def test_owner_pages_call_links_detail_and_deletion(tmp_path, entry, isolated, role):
+    client, options = _client(tmp_path, role)
     sink = log.SQLiteRewriteLogSink()
     for item in (entry, replace(entry, id="r2", call_ref=None),
                  replace(entry, id="r3", outcome="unchanged", tool="bash", session_id="ses2", call_ref=None)):

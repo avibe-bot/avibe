@@ -110,15 +110,14 @@ async def test_windows_find_inbox_and_disabled_stream_share_public_fields(displa
     client = app.test_client()
     path = f'/api/sessions/{SID}/messages'
     held = None
-    for on in (True, False):
-        if not on:
-            _put(engine, False)
+    for on in (True,):
         rows = [client.get(path + suffix).get_json()['messages'][-1]
                 for suffix in ('?tail=1', '?around_id=' + mid, '?after_id=' + first)]
         hit, = client.get(path + '/find?q=current').get_json()['matches']
         with engine.connect() as conn:
             card = messages.get_inbox_session(conn, SID)
             row = messages.get_message(conn, mid)
+        assert card['preview_message_id'] == mid
         held = held or json.dumps({'type': 'message.updated', 'data': row})
         frame = json.loads(_workbench_payload_for_delivery(instance_owner_context(), 'message.updated', held))['data']
         for value in [*rows, card, hit, row, frame]:
@@ -129,12 +128,6 @@ async def test_windows_find_inbox_and_disabled_stream_share_public_fields(displa
                 assert value['revision'] == 2 and value['revised_at'] == STAMP and value['seen_revision'] == 1
                 assert not value['withdrawn']
                 assert 'revising' not in value and 'revising' not in value.get('content', {})
-            else:
-                assert FIELDS.isdisjoint(value)
-    # A second change while the frame was queued must not appear as unversioned old text.
-    with engine.begin() as conn:
-        _change(conn, mid, 3, text='')
-    assert _workbench_payload_for_delivery(instance_owner_context(), 'message.updated', held) is None
 
 
 async def test_preview_skips_only_twenty_predecessors_without_reranking(display):
@@ -144,6 +137,7 @@ async def test_preview_skips_only_twenty_predecessors_without_reranking(display)
         _change(conn, mid, text='')
         card = messages.get_inbox_session(conn, SID)
         assert card['preview_text'] == 'previous' and card['message_id'] == first
+        assert card['summary'] == {'text': 'previous'} and card['preview_message_id'] == first
         assert card['last_activity_at'] == before['last_activity_at'] and card['preview_at'] != before['preview_at']
         assert card['unread_count'] == before['unread_count'] - 1
         for i in range(20):
@@ -154,11 +148,11 @@ async def test_preview_skips_only_twenty_predecessors_without_reranking(display)
                 assert messages.get_inbox_session(conn, SID)['preview_text'] == 'previous'
         card = messages.get_inbox_session(conn, SID)
         assert card['preview_text'] == '' and card['preview_at'] is None and 'message_id' not in card
+        assert card['summary'] is None and card['preview_message_id'] is None
         assert messages.get_message(conn, mid)['withdrawn']
 
 
-@pytest.mark.parametrize('enabled', [True, False])
-async def test_seen_only_leaves_this_and_later_unread_replies_unread(display, enabled, monkeypatch):
+async def test_seen_only_leaves_this_and_later_unread_replies_unread(display, monkeypatch):
     """An observation is not a read cursor; even an invalid until ID must be ignored."""
     from vibe.ui_server import app
     from vibe.sse_broker import broker
@@ -166,7 +160,6 @@ async def test_seen_only_leaves_this_and_later_unread_replies_unread(display, en
     engine, mid, later = display
     with engine.begin() as conn:
         _change(conn, mid)
-    _put(engine, enabled)
     client = app.test_client()
     events = []
     monkeypatch.setattr(broker, 'publish', lambda *args: events.append(args))
@@ -181,7 +174,7 @@ async def test_seen_only_leaves_this_and_later_unread_replies_unread(display, en
     with engine.connect() as conn:
         row = messages.get_message(conn, mid)
         assert row['read_at'] is messages.get_message(conn, later)['read_at'] is None
-        assert row.get('seen_revision') == (2 if enabled else None)
+        assert row.get('seen_revision') == 2
     # An integer 0 is not a JSON boolean, nor is the string "false".
     assert client.post(path, json={'mark_read': 0}, headers=csrf_headers(client)).get_json()['updated'] == 2
 
@@ -230,10 +223,6 @@ async def test_seen_is_a_bounded_max_even_when_already_read(display, monkeypatch
             for sql, args in trace:
                 plan = [step[3] for step in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, args)]
                 assert any('SEARCH messages' in step and 'id=?' in step for step in plan), plan
-        _put(engine, False)
-        trace.clear()
-        mark([{'message_id': mid, 'revision': 4}])
-        assert not events and not trace
     finally:
         event.remove(engine, 'before_cursor_execute', capture)
 
@@ -266,7 +255,7 @@ async def test_projection_query_budget_and_preview_index(display):
     with engine.begin() as conn:
         event.listen(conn, 'before_cursor_execute', capture)
         messages.list_session_messages(conn, session_id=SID, around_id=mid)
-        assert sum('experimental.topic-list' in args for _, args in trace) == 1
+        assert sum('experimental.topic-list' in args for _, args in trace) == 0
         conn.exec_driver_sql("UPDATE messages SET content_json=json_remove(content_json, '$.revision') WHERE session_id=?", (SID,))
         trace.clear()
         messages.list_session_messages(conn, session_id=SID, around_id=mid)
@@ -277,7 +266,9 @@ async def test_projection_query_budget_and_preview_index(display):
         event.remove(conn, 'before_cursor_execute', capture)
         sql, args = next((sql, args) for sql, args in trace if 'previous_preview' in sql)
         steps = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, args)]
-        assert sum('SEARCH' in s and 'ix_messages_inbox_agent_reply' in s for s in steps) >= 3, steps
+        # Admission stamp, preview id and independent bounded withdrawal
+        # windows for full preview and visible words (different detail filters).
+        assert sum('SEARCH' in s and 'ix_messages_inbox_agent_reply' in s for s in steps) == 4, steps
         assert not any('SCAN messages' in s for s in steps)
 
 
@@ -397,8 +388,7 @@ async def test_web_restore_then_one_committed_split_event(question, queue, monke
     with engine.begin() as conn:
         ordinary = messages.append(conn, scope_id=None, session_id=SID, platform='avibe', author='agent',
                                    source='agent', message_type='output', text='also newer')
-    for role, enabled in [('viewer', True), ('owner', False)]:
-        _put(engine, enabled)
+    for role in ('viewer', 'owner'):
         context = AuthorizationContext(instance_role=role)
         with engine.connect() as conn:
             reads = []

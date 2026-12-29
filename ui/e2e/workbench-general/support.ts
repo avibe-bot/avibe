@@ -120,9 +120,13 @@ export async function serveProduct(page: Page, lang: Lang = 'en') {
   await page.route('**/api/web-push/status', (route) => route.fulfill({
     json: { ok: true, configured: false, public_key: '', subscription_count: 0 },
   }));
-  // The shell's read of the Vault and device schedule requests waiting on the reader: none.
+  // The shell's read of the Vault, device schedule, to-dos and keeps: none.
   await page.route('**/api/vault/requests**', (route) => route.fulfill({ json: { ok: true, requests: [] } }));
   await page.route('**/api/devices/requests/pending**', (route) => route.fulfill({ json: { requests: [] } }));
+  await page.route('**/api/todos', (route) => route.fulfill({
+    json: { todos: [], struck_today: [], server_time: new Date().toISOString() },
+  }));
+  await page.route('**/api/keeps', (route) => route.fulfill({ json: { keeps: [] } }));
   // The service badge polls the bare `/status`, not an `/api` path.
   await page.route('**/status', (route) => route.fulfill({ json: { state: 'running' } }));
   await page.route('**/api/version**', (route) => route.fulfill({
@@ -178,7 +182,7 @@ export async function open(
   await page.addInitScript((value) => {
     window.localStorage.setItem('i18nextLng', value);
   }, lang);
-  const query = options.theme ? `?theme=${options.theme}` : '';
+  const query = options.theme ? `${path.includes('?') ? '&' : '?'}theme=${options.theme}` : '';
   await page.goto(`${path}${query}`);
 }
 

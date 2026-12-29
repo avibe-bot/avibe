@@ -12,17 +12,46 @@ from threading import Event, Lock
 import json
 import os
 import secrets
+import sqlite3
 import stat
 import time
 
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
 
 from config.v2_config import V2Config
+from core.mobile_health_contract import ChannelRegistryUnavailable, PairedSourceLocked
+from vibe.health_refusal_log import log_device_cause
 from vibe.system_secrets import try_remote_config_lock as try_config_file_lock
 from storage.db import try_admitted_sqlite_writer
+from storage.device_cutover_admission import CutoverBusy
+from storage.lock import MigrationLockTimeout
 from storage import mobile_read_proof as proof
 from storage import device_channel_registry as registry
 from storage.device_channel_registry import active_link_locked, active_link_idle_cutoff_locked
+
+
+def _proof_busy(exc):
+    try:
+        if isinstance(exc, (MigrationLockTimeout, PairedSourceLocked)):
+            return True
+        if isinstance(exc, TimeoutError):
+            # Credential generation changes also raise TimeoutError, but are not lock contention.
+            return exc.args in (('config is busy',), ('database factory busy',))
+        if isinstance(exc, (ChannelRegistryUnavailable, CutoverBusy)):
+            # read_links raises from None; the original SQLite error is still its context.
+            exc = exc.__cause__ or exc.__context__
+        if isinstance(exc, DBAPIError):
+            exc = exc.orig
+        if not isinstance(exc, sqlite3.OperationalError):
+            return False
+        code = getattr(exc, 'sqlite_errorcode', None)
+        if code is not None:
+            return code & 0xff in (5, 6)  # SQLITE_BUSY / SQLITE_LOCKED, including extended codes
+        # Python 3.10 has no result code. Never format the exception.
+        return exc.args[0].partition(':')[0] in ('database is locked', 'database table is locked', 'database schema is locked')
+    except Exception:
+        return False  # A diagnostic cannot break an optional operation.
 
 
 def _optional(fn):
@@ -32,7 +61,12 @@ def _optional(fn):
     def attempt(*args, **kwargs):
         try:
             return fn(*args, **kwargs)
-        except Exception:
+        except Exception as exc:
+            step = {'has_witness': 'witness_read', 'reserve': 'reservation',
+                    '_stage': 'stage', 'publish_base': 'publish'}.get(fn.__name__)
+            if step:
+                cause = step + ('_busy' if _proof_busy(exc) else '_failed')
+                log_device_cause('schedule_proof', cause, error=exc)
             return None
     return attempt
 
@@ -160,17 +194,20 @@ class Reservation:
 @_optional
 def reserve(config, store=None, observed=None, *, open_source=None):
     if not proof.current_process_owns_service_instance():
+        log_device_cause('schedule_proof', 'reservation_not_owner')
         return None
     with try_config_file_lock():
         current = V2Config.load()
         scope = proof._scope(current, health=False)
         if not scope or scope != proof._scope(config, health=False):
+            log_device_cause('schedule_proof', 'reservation_scope_changed')
             return None
         with try_admitted_sqlite_writer() as reg:
             c = registry.observations.c
             subject = reg.scalar(select(c.subject).where(c.binding == scope[2], c.instance_id == scope[0],
                                                         c.pairing_epoch == scope[1]))
             if not _text(subject):
+                log_device_cause('schedule_proof', 'reservation_no_subject')
                 return None
             if store is None and open_source is None:
                 ticket, anchor = registry.reserve_release(reg, scope[2], scope[0])
@@ -189,6 +226,7 @@ def _stage(reservation, subject, store, observed, *, open_source=None, health):
     pid = os.getpid()
     generation = proof._generation(pid)
     if not generation:
+        log_device_cause('schedule_proof', 'stage_no_generation')
         return
     with proof._registry(timeout=0) as reg:
         # Prefer the existing exact witness to avoid bouncing the proof
@@ -200,6 +238,7 @@ def _stage(reservation, subject, store, observed, *, open_source=None, health):
         else:
             witness = _select(reg, scope)
         if not witness:
+            log_device_cause('schedule_proof', 'stage_no_witness')
             return None
         account, device, epoch = witness
         record = dict(scope=scope, subject=subject, witness_subject=account, witness=[device, epoch],
@@ -245,6 +284,7 @@ def _stage(reservation, subject, store, observed, *, open_source=None, health):
         parent = proof._path().parent
         parent.mkdir(exist_ok=True, mode=0o700)
         if not stat.S_ISDIR(parent.lstat().st_mode):
+            log_device_cause('schedule_proof', 'stage_bad_directory')
             return None
         proof.write_atomic(proof._path(), json.dumps(record))
         reservation.slot, reservation.started, reservation.candidate = record, proof.suspend_elapsed(), candidate
@@ -258,11 +298,13 @@ def publish_base(reservation, identity, *, already_observed=False, open_source=N
     anchor = None if already_observed or open_source is not None else reservation.anchor
     instance, pairing, binding = reservation.scope
     if identity['id'] != instance or not _text(identity.get('owner_subject')):
+        log_device_cause('schedule_proof', 'publish_identity_invalid')
         return False
     owner = registry.Owner(binding, instance, identity['owner_subject'], pairing)
     with try_config_file_lock():
         config = V2Config.load()
         if proof._scope(config, health=False) != reservation.scope:
+            log_device_cause('schedule_proof', 'publish_scope_changed')
             return False
         # The live answer is transfer evidence even when the slot was vetoed.
         # Commit this fence before trying to publish anything based on it.
@@ -270,6 +312,7 @@ def publish_base(reservation, identity, *, already_observed=False, open_source=N
             with try_admitted_sqlite_writer() as reg:
                 accepted = registry.observe(reg, owner, reservation.ticket, int(time.time()), anchor=anchor)
             if not accepted:
+                log_device_cause('schedule_proof', 'publish_rejected')
                 return False
             if (open_source is not None and config.remote_access.vibe_cloud.instance_kind == 'personal'
                     and 0 <= proof.suspend_elapsed() - reservation.started < 180):
@@ -277,15 +320,19 @@ def publish_base(reservation, identity, *, already_observed=False, open_source=N
                 with try_admitted_sqlite_writer() as reg:
                     settle_fresh_transfer(reg, owner, reservation.ticket, open_source, started=reservation.started)
         if not prior or owner.subject != prior['subject']:
+            if prior:
+                log_device_cause('schedule_proof', 'publish_subject_changed')
             return False
         with try_admitted_sqlite_writer() as reg:
             if (not registry.observation_current(reg, owner, reservation.ticket, anchor=anchor) or
                     proof._slot() != prior or not base_admits(reg, prior)):
+                log_device_cause('schedule_proof', 'publish_superseded')
                 return False
             # A new base never renews an old Health verification. Only the
             # reconciliation of this GET may attach the captured exact grant.
             verified = {**prior, 'verified': reservation.started, 'attempt': secrets.token_hex(16), 'health': None}
             if proof._age(verified) is None:
+                log_device_cause('schedule_proof', 'publish_expired')
                 return False
             proof.write_atomic(proof._path(), json.dumps(verified))
             reservation.published = verified
@@ -332,7 +379,9 @@ def ready() -> bool | None:
 
 def refresh():
     from core.handlers.mobile_health import live_owner
-    if not has_witness():  # A stale timer or IPC hint must not reserve a writer on an idle instance.
+    if not (witness := has_witness()):  # A stale timer or IPC hint must not reserve a writer on an idle instance.
+        if witness is False:
+            log_device_cause('schedule_proof', 'refresh_no_witness')
         return False
     cfg = V2Config.load()
     reservation = reserve(cfg)
@@ -358,6 +407,7 @@ def coordinated_refresh(store, *, periodic, open_source=None):
 
     global _active_flight
     if not proof.current_process_owns_service_instance():
+        log_device_cause('schedule_proof', 'service_not_owner')
         return False
     if (store is not None or open_source is not None) and V2Config.load().remote_access.vibe_cloud.instance_kind == 'organization':
         # The same controller maintenance tick issues a base proof, without
@@ -388,12 +438,16 @@ def coordinated_refresh(store, *, periodic, open_source=None):
             result = False
             from storage.device_health_instance_repair import reconcile
             repaired = periodic and reconcile(open_source)
-            if not repaired and has_witness():
+            if repaired:
+                log_device_cause('schedule_proof', 'health_repaired')
+            elif (witness := has_witness()):
                 cfg = V2Config.load()
                 reservation = reserve(cfg, open_source=open_source)
                 if reservation and publish_base(reservation, live_owner(cfg), open_source=open_source):
                     endorse(None, reservation, open_source=open_source)
                     result = True
+            elif witness is False:
+                log_device_cause('schedule_proof', 'refresh_no_witness')
         elif health:
             result = bool(store.active_device() and refresh_health_owner(store))
         else:

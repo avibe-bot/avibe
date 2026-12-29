@@ -98,15 +98,17 @@ export type DevicesPageViewProps = DevicesPageActions & {
   thisDeviceMeasure?: ThisDeviceMeasure;
   devices: Device[];
   activity?: DeviceActivity[];
+  /** The activity list as read: being read for the first time, or not readable. Absent once read. */
+  activityRead?: 'loading' | 'unknown';
   /** The activity list has older entries the instance still keeps: offered, or being read. */
   moreActivity?: 'available' | 'loading';
   /** The device list as read: being read for the first time, or not readable. Absent once read. */
   list?: 'loading' | 'unknown';
   /** A member of a shared instance sees only their own devices and nothing of the owner's. */
   viewer?: 'owner' | 'member';
-  /** The viewer is a member who may operate the instance: they keep the remote-access switch and
-   *  「优化线路」. Binding, the domain, the connection settings and other people's devices stay the
-   *  owner's. */
+  /** The viewer is a member who may operate the instance: they keep the remote-access switch,
+   *  connection settings and 「优化线路」. Binding, the domain, host LAN and other people's devices
+   *  stay the owner's. */
   operate?: boolean;
   optimize?: OptimizeState;
   /** The account the person looking is signed in as, when the page knows it. */
@@ -145,6 +147,9 @@ export type DevicesPageViewProps = DevicesPageActions & {
   deviceStorage?: DeviceStorageState;
   /** Clear control authorized by the instance (`device_clear_action` of `GET /api/devices`). */
   deviceClearAction?: DeviceClearAction | null;
+  /** His other Avibes in 「我的实例」. They came in while remote access was on and stay when it goes off, so whoever turns
+   *  it off after a scare reads it: in the dialog, and under the switch for as long as it is off. */
+  ownAvibes?: readonly string[];
   /** The device whose detail is open. */
   detail?: string;
   /** A way out was pressed and something would be lost: the confirmation. */
@@ -187,16 +192,29 @@ const healthSyncedKeys = {
   other: 'devices.capability.healthSyncedDated',
 } as const satisfies Record<NonNullable<ReturnType<typeof timeParts>>['day'], TranslationKey>;
 
+const ownAvibesStay = (t: TFunction, avibes: readonly string[] = []): string | null => {
+  const [first, second] = avibes;
+  if (!first) return null;
+  const named = !second
+    ? first
+    : avibes.length === 2
+      ? t('devices.ownAvibes.two', { first, second })
+      : t('devices.ownAvibes.more', { first, second, count: avibes.length, rest: avibes.length - 2 });
+  return t('devices.ownAvibes.stay', { avibes: named });
+};
+
 /** Layer 1: how this Avibe is reached. Set once, so it is compact once it is on. */
-function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, selfKind = 'desktop', operate = false, optimize, terminal = true, actions }: {
+function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, selfKind = 'desktop', operate = false, optimize, terminal = true, ownStay, actions }: {
   reach: Reach;
+  /** Under the switch while it is off. */
+  ownStay?: string | null;
   thisDeviceRoute?: ThisDeviceRoute | null;
   thisDeviceRoutePending?: boolean;
   thisDeviceMeasure?: ThisDeviceMeasure;
   selfKind?: 'desktop' | 'phone';
   /** The terminal's way of binding exists on this instance. */
   terminal?: boolean;
-  /** A member who may operate the instance: the switch and 「优化线路」, nothing of the owner's. */
+  /** A member who may operate the instance: the switch, connection settings and 「优化线路」, nothing owner-only. */
   operate?: boolean;
   optimize?: OptimizeState;
   actions: DevicesPageActions;
@@ -336,22 +354,24 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
           />
         </div>
       </div>
+      {reach.state === 'paused' && ownStay ? (
+        <p data-own-avibes-stay="" className="border-t border-border px-5 py-3 text-[12px] leading-relaxed text-muted">{ownStay}</p>
+      ) : null}
       {showRouteBand && thisDeviceRoute && (
         <ThisDeviceRouteBand route={thisDeviceRoute} measure={thisDeviceMeasure} selfKind={selfKind} onMeasure={actions.onMeasureRoute} />
       )}
       {showRouteSkeleton && <ThisDeviceRouteSkeleton selfKind={selfKind} />}
-      {operate ? on && (
+      {operate && on && (
         <div className="border-t border-border"><OptimizeRow optimize={optimize} onOptimize={actions.onOptimizeRoute} /></div>
-      ) : (
-        <button
-          type="button"
-          onClick={actions.onOpenConnection}
-          className="flex items-center justify-between border-t border-border px-5 py-2.5 text-left text-[12px] text-muted transition-colors hover:bg-field/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-        >
-          <span>{t('devices.reach.connection')}</span>
-          <ChevronRight className="size-4" />
-        </button>
       )}
+      <button
+        type="button"
+        onClick={actions.onOpenConnection}
+        className="flex items-center justify-between border-t border-border px-5 py-2.5 text-left text-[12px] text-muted transition-colors hover:bg-field/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        <span>{t('devices.reach.connection')}</span>
+        <ChevronRight className="size-4" />
+      </button>
     </SettingsPanel>
   );
 }
@@ -702,8 +722,8 @@ function liveConnectionFromRoute(route: ThisDeviceRoute, measured?: DirectMeasur
 }
 
 export function DevicesPageView({
-  reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
-  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, detail, confirm, busy, view = 'page', add, proposal, ...actions
+  reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], activityRead, moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
+  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, detail, confirm, busy, view = 'page', add, proposal, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
   // The notice about an address changed elsewhere sends the owner to binding again (and then
@@ -730,9 +750,22 @@ export function DevicesPageView({
       <SettingsPageShell title={t('devices.activity.title')} subtitle={t('devices.activity.subtitle')} activeTab="remote-access">
         <BackToDevices onBack={actions.onBack} />
         <SettingsPanel>
-          {latest.length > 0
-            ? latest.map((item) => <ActivityRow key={item.id} item={item} wide />)
-            : <p className="px-5 py-3 text-[12px] text-muted">{t('devices.activity.empty')}</p>}
+          {latest.length > 0 ? (
+            latest.map((item) => <ActivityRow key={item.id} item={item} wide />)
+          ) : activityRead === 'loading' ? (
+            <p className="px-5 py-3 text-[12px] text-muted">{t('common.loading')}</p>
+          ) : activityRead === 'unknown' ? (
+            <div role="alert" className="flex flex-col items-center gap-2.5 px-5 py-6 text-center">
+              <p className="text-[12px] text-muted">{t('waits.loadErrorInitial')}</p>
+              {actions.onRetry && (
+                <Button type="button" variant="outline" size="xs" onClick={actions.onRetry}>
+                  {t('common.retry')}
+                </Button>
+              )}
+            </div>
+          ) : (
+            <p className="px-5 py-3 text-[12px] text-muted">{t('devices.activity.empty')}</p>
+          )}
           {moreActivity && (
             <div className="flex justify-center border-t border-border px-5 py-2.5">
               <Button variant="ghost" size="compact" disabled={moreActivity === 'loading'} onClick={actions.onMoreActivity}>
@@ -776,6 +809,7 @@ export function DevicesPageView({
       : t('devices.confirm.turnOffLockedAloneHost');
   // The domain is the owner's: only they are told it is kept for them.
   const kept = t(owner ? 'devices.confirm.turnOffKept' : 'devices.confirm.turnOffKeptMember');
+  const ownStay = ownAvibesStay(t, ownAvibes);
   // Who is turning it off is said only when this device is known, and by its name.
   const turnOffBody = selfName
     ? t('devices.confirm.turnOffBodyFrom', { from: t('devices.confirm.turnOffFrom', { device: selfName }), locked: lockedText, kept })
@@ -855,7 +889,7 @@ export function DevicesPageView({
           device shut itself out with 「只允许这台电脑」 nothing here can be asked of the instance any
           more, whatever was last read: the card and its 「开启远程访问」 are not offered. */}
       {/* While an unbinding runs, the notice above is all there is to say about remote access. */}
-      {ownerReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} terminal={rebindOffered} actions={actions} />}
+      {ownerReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} terminal={rebindOffered} ownStay={ownStay} actions={actions} />}
       {operateReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} operate optimize={optimize} actions={actions} />}
       {showStandaloneBand && thisDeviceRoute && (
         <SettingsPanel>
@@ -1026,7 +1060,9 @@ export function DevicesPageView({
         <Confirm title={t('devices.confirm.storageClearTitle')} body={t('devices.confirm.storageClearBody')} action={t('devices.confirm.storageClearAction')} {...confirmProps} />
       )}
       {activeConfirm === 'turn-off' && (
-        <Confirm title={t('devices.confirm.turnOffTitle')} body={turnOffBody} action={t('devices.confirm.turnOffAction')} {...confirmProps} />
+        <Confirm title={t('devices.confirm.turnOffTitle')} body={turnOffBody} action={t('devices.confirm.turnOffAction')} {...confirmProps}>
+          {ownStay ? <p className="text-sm leading-relaxed text-muted">{ownStay}</p> : null}
+        </Confirm>
       )}
       {activeConfirm === 'this-computer-only' && (
         <Confirm title={t('devices.networkOpen.confirmTitle')} body={t('devices.networkOpen.confirmBody')} action={t('devices.networkOpen.action')} {...confirmProps} />

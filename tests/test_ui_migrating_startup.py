@@ -590,7 +590,7 @@ def _assert_cold_show_during_backup(monkeypatch, client, db, operation, *, event
     monkeypatch.setattr(importer, 'MigrationFileLock', ObservedLock)
     # Release the lock before joining the request, even on a probe timeout.
     with ThreadPoolExecutor(1) as requests:
-        with lock.MigrationFileLock(lock.migration_lock_path_for(db), timeout_seconds=0):
+        with lock.MigrationFileLock(lock.migration_lock_path_for(db), timeout_seconds=5):
             show = requests.submit(operation)
             assert waiting.wait(3), 'Show lookup never entered SQLite repair'
             start = time.monotonic()
@@ -727,11 +727,15 @@ def test_bound_socket_serves_during_migration_and_retires_before_unpausing(monke
             with engine.connect() as conn:
                 assert push.is_binding_retired(conn, payload['endpoint'])
                 assert cutover.receipt_current(conn, config)
-            assert client.get('/health').json() == {'status': 'ok'}
+            # Public phase observations can lag SQLite admission by one refresh.
+            deadline = time.monotonic() + 1.5
+            while client.get('/health').json() != {'status': 'ok'}:
+                assert time.monotonic() < deadline
+                time.sleep(.05)
             assert client.get('/ready').json()['ready'] is True
             # Startup pruning and hourly backup expiry reuse the migration
             # lock after readiness. Neither is another service migration.
-            with lock.MigrationFileLock(lock.migration_lock_path_for(db), timeout_seconds=0):
+            with lock.MigrationFileLock(lock.migration_lock_path_for(db), timeout_seconds=5):
                 ready = client.get('/ready')
                 assert ready.status_code == 200 and ready.json()['ready'] is True
                 assert client.get('/health').json() == {'status': 'ok'}

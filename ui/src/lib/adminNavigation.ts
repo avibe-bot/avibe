@@ -28,7 +28,7 @@ export const OWNER_ONLY_ROUTES = [
   '/settings/models',
   '/settings/dependencies',
   '/settings/diagnostics',
-  // Experiments are strictly Owner-only (see INSTANCE_OWNER_ONLY_ROUTES too).
+  // Experiments except Voicebox are Member-managed; Voicebox stays Owner-only below.
   '/settings/experimental',
   '/admin/dashboard',
   '/admin/remote-access',
@@ -46,11 +46,11 @@ export const OWNER_ONLY_ROUTES = [
 
 /**
  * Destinations that require the Instance Owner (`is_instance_owner`), not
- * merely instance management (`can_manage_instance`). Every item under
- * Settings › Experimental is Owner-only on the server.
+ * merely instance management (`can_manage_instance`). Voice hardware pairing
+ * stays Owner-only on the server.
  */
 export const INSTANCE_OWNER_ONLY_ROUTES = [
-  '/settings/experimental',
+  '/settings/experimental/voicebox',
 ] as const;
 
 export const isOwnerOnlyPath = (pathname: string): boolean =>

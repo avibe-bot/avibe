@@ -120,49 +120,22 @@ def set_git_runtime_manager_for_tests(manager: GitRuntimeManager | None) -> None
 
 
 def git_runtime_status() -> dict[str, Any]:
-    manager = get_git_runtime_manager()
-    vendored = manager.resolve_git_path()
-    managed_status = manager.status()
-    system = resolve_system_git_path()
-    vendored_version = str(managed_status.get("version") or "") or None
-    system_version = None
-    if vendored is not None:
-        resolution = "vendored"
-        resolved_path = vendored
-        resolved_version = vendored_version
-    elif system is not None:
-        resolution = "system"
-        resolved_path = system
-        resolved_version = system_version
+    managed_status = get_git_runtime_manager().status()
+    vendored = managed_status.get("path")
+    if vendored:
+        system = _resolve_agent_git(os.environ.get("PATH", ""), working_dir=None)
     else:
-        resolution = "none"
-        resolved_path = None
-        resolved_version = None
-
-    if system is not None:
-        agent_resolution = "system"
-        agent_path = system
-        agent_version = system_version
-    elif vendored is not None:
-        agent_resolution = "vendored"
-        agent_path = vendored
-        agent_version = vendored_version
-    else:
-        agent_resolution = "none"
-        agent_path = None
-        agent_version = None
+        system = resolve_system_git_path()
 
     return {
         "id": "git",
-        # Platform-owned features follow #669's vendored -> system order.
-        "resolution": resolution,
-        "path": str(resolved_path) if resolved_path else None,
-        "version": resolved_version,
-        # Planned Agent order for post-merge wiring; this PR does not mutate child PATH.
+        "resolution": "vendored" if vendored else "system" if system else "none",
+        "path": vendored or (str(system) if system else None),
+        "version": managed_status.get("version") if vendored else None,
         "agent": {
-            "resolution": agent_resolution,
-            "path": str(agent_path) if agent_path else None,
-            "version": agent_version,
+            "resolution": "system" if system else "vendored" if vendored else "none",
+            "path": str(system) if system else vendored,
+            "version": managed_status.get("version") if vendored and not system else None,
         },
         "managed": managed_status,
     }
@@ -184,21 +157,28 @@ def resolve_system_git_path(*, env: Mapping[str, str] | None = None) -> Path | N
     if not candidate:
         return None
     candidate_path = Path(candidate)
-    if platform.system() == "Darwin" and _is_macos_system_git(candidate_path):
-        try:
-            proc = subprocess.run(
-                [str(_MACOS_XCODE_SELECT), "-p"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-                **isolated_subprocess_kwargs(),
-            )
-        except Exception:  # noqa: BLE001
-            return None
-        if proc.returncode != 0 or not (proc.stdout or "").strip():
-            return None
+    if (
+        platform.system() == "Darwin"
+        and _is_macos_system_git(candidate_path)
+        and not _macos_developer_tools_selected()
+    ):
+        return None
     return candidate_path
+
+
+def _macos_developer_tools_selected() -> bool:
+    try:
+        proc = subprocess.run(
+            [str(_MACOS_XCODE_SELECT), "-p"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            **isolated_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0 and bool((proc.stdout or "").strip())
 
 
 def prepend_vendored_git_to_path(
@@ -208,17 +188,17 @@ def prepend_vendored_git_to_path(
     working_dir: Path | str | None,
     manager: GitRuntimeManager | None = None,
 ) -> bool:
-    """Prepend verified Git when the effective Agent PATH has no safe Git.
+    """Prepend verified Git when the effective Agent PATH lacks usable Git.
 
     PATH composition is explicit: a ``PATH`` key in ``env`` wins even when its
     value is empty. Only an absent key falls back to the required ``base_env``;
     this helper never reads ``os.environ`` implicitly. A relative, empty, or
-    workspace-owned PATH entry before system Git is not trusted as system Git,
-    so the hardened vendored binary takes precedence over that mutable prefix.
+    workspace-owned PATH entry before system Git is not trusted as system Git.
+    The bundled Git shadows the macOS shim if developer tools are unavailable.
     """
 
     current_path = env["PATH"] if "PATH" in env else base_env.get("PATH", "")
-    if _agent_path_has_system_git(current_path, working_dir=working_dir):
+    if _resolve_agent_git(current_path, working_dir=working_dir) is not None:
         return False
     vendored = (manager or get_git_runtime_manager()).resolve_git_path()
     if vendored is None:
@@ -228,11 +208,13 @@ def prepend_vendored_git_to_path(
     return True
 
 
-def _agent_path_has_system_git(
+def _resolve_agent_git(
     search_path: str,
     *,
     working_dir: Path | str | None,
-) -> bool:
+) -> Path | None:
+    """Classify the first Git on this PATH without running a Git executable."""
+    macos = platform.system() == "Darwin"
     lexical_workspace = _absolute_path(Path(working_dir)) if working_dir is not None else None
     resolved_workspace = _resolved_path(lexical_workspace) if lexical_workspace is not None else None
     if lexical_workspace is not None and lexical_workspace.parent == lexical_workspace:
@@ -242,23 +224,25 @@ def _agent_path_has_system_git(
     for raw_entry in search_path.split(os.pathsep):
         entry = Path(raw_entry)
         if not raw_entry or not entry.is_absolute():
-            return False
+            return None
         lexical_entry = _absolute_path(entry)
         if lexical_workspace is not None and _path_is_within(lexical_entry, lexical_workspace):
-            return False
+            return None
         resolved_entry = _resolved_path(entry)
         if resolved_workspace is not None and _path_is_within(resolved_entry, resolved_workspace):
-            return False
-        candidate = resolve_system_git_path(env={"PATH": raw_entry})
-        if candidate is None:
+            return None
+        found = shutil.which("git", path=raw_entry)
+        if not found:
             continue
-        if resolved_workspace is not None and _path_is_within(
-            _resolved_path(candidate),
-            resolved_workspace,
-        ):
-            return False
-        return True
-    return False
+        candidate = Path(found)
+        canonical_candidate = _resolved_path(candidate)
+        if resolved_workspace is not None and _path_is_within(canonical_candidate, resolved_workspace):
+            return None
+        # An unusable shim still wins shell lookup, even with more Git entries.
+        if macos and canonical_candidate == Path("/usr/bin/git") and not _macos_developer_tools_selected():
+            return None
+        return candidate
+    return None
 
 
 def _absolute_path(path: Path) -> Path:

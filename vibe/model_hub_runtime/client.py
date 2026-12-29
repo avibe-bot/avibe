@@ -72,6 +72,7 @@ from vibe.model_hub_runtime.api_key_vendors import (
     validate_api_key_auth_scheme,
 )
 from vibe.model_hub_runtime.probe_large import diagnostic_input
+from vibe.model_hub_runtime.probe_body import display_body
 from vibe.model_hub_runtime.probe_text import project_probe_text
 from vibe.model_hub_runtime.state import SourceRecord
 
@@ -124,6 +125,10 @@ _STREAM_IDLE_BOUNDED_SOURCES = frozenset({("anthropic", "anthropic"), ("openai",
 # One provisional pre-body deadline across Vibey routes. Only a previously
 # cut Source/model gets the full caller bound on ordinary re-entry.
 _VIBEY_FIRST_BYTE_SECONDS = 300.0
+# A Google subscription hop with another runnable Source of the same model
+# behind it may be cut sooner; the last Source, retries, relays and everything
+# after the first byte keep the existing bounds.
+_VIBEY_FALLBACK_FIRST_BYTE_SECONDS = 150.0
 # Across 1,737 successful Vibey Gemini streams (2026-12-15 19:53 to 12-16 10:20 UTC+8),
 # even the longest whole request was ~240 s, an upper bound on silence. Leave
 # headroom: transcoding can drop heartbeats during healthy long thinking.
@@ -760,7 +765,10 @@ class EngineClient:
             if silence_bound_s is not None:
                 first_response_bound = silence_bound_s
                 if short_wait:
-                    first_response_bound = min(silence_bound_s, _VIBEY_FIRST_BYTE_SECONDS)
+                    first_byte_bound = _VIBEY_FIRST_BYTE_SECONDS
+                    if getattr(request, "short_first_byte", False):
+                        first_byte_bound = min(first_byte_bound, _VIBEY_FALLBACK_FIRST_BYTE_SECONDS)
+                    first_response_bound = min(silence_bound_s, first_byte_bound)
             if measured:
                 manual_read_bound = idle_bound
         timeout = aiohttp.ClientTimeout(
@@ -938,7 +946,7 @@ class EngineClient:
                         observe_buffered_protocol_response,
                         request_protocol,
                         error_body,
-                        machine_error_codes=UPSTREAM_DIAGNOSTIC_CODES,
+                        machine_error_codes=_WIRE_ERROR_CODES,
                         deadline=time.monotonic() + _LOCAL_PROJECTION_TIMEOUT_SECONDS,
                     )
                     payload = await error_body.prefix_async(_ERROR_OBSERVATION_BYTES)
@@ -1088,7 +1096,7 @@ class EngineClient:
                     observe_buffered_protocol_response,
                     request_protocol,
                     buffered_body,
-                    machine_error_codes=UPSTREAM_DIAGNOSTIC_CODES,
+                    machine_error_codes=_WIRE_ERROR_CODES,
                     deadline=time.monotonic() + _LOCAL_PROJECTION_TIMEOUT_SECONDS,
                 )
                 outcome = _reduce_protocol_observation(
@@ -2649,6 +2657,9 @@ def _reduce_protocol_observation(
             error_type=error_type,
             error_code=error_code,
             error_candidates=candidates,
+            engine_auth_unavailable=(http_status == 503 and display_body(
+                observation.error_payload or b"", (), status=503,
+            )[0].credential_error == "auth_unavailable"),
             upstream_policy_code=next(
                 (code for code in observation.error_code_candidates if code in UPSTREAM_POLICY_CODES), None
             ),
@@ -2667,6 +2678,7 @@ def _reduce_protocol_observation(
                 observation.error_payload or b"",
                 observation.error_envelope_paths or (("error",),),
                 observation.error_message,
+                observation.error_code_candidates,
             ),
         )
     return _outcome(
@@ -2779,6 +2791,7 @@ def _outcome(
     hosted_tools: frozenset[str] = frozenset(),
     served_tier: ServedTier | None = None,
     local_model_unregistered: bool = False,
+    engine_auth_unavailable: bool = False,
 ) -> RawCallOutcome:
     return RawCallOutcome(
         kind=kind,
@@ -2801,6 +2814,7 @@ def _outcome(
         hosted_tools=hosted_tools,
         served_tier=served_tier,
         local_model_unregistered=local_model_unregistered,
+        engine_auth_unavailable=engine_auth_unavailable,
     )
 
 
@@ -2878,6 +2892,13 @@ _GOOGLE_SEARCH_REFUSAL_MESSAGE = re.compile(r"Tool call context circulation is n
 _GOOGLE_THINKING_LEVEL_MESSAGE = re.compile(r"Thinking level ([A-Za-z_]{1,32}) is not supported")
 
 
+# OpenAI's code for a history another account encrypted (openai/codex#13724), and the name the engine gives it on the
+# way (``codexStatusErrorClassification``). A fact of the wire that only ``_upstream_rejection`` reads: no routing rule,
+# no diagnostic code that is kept or shown.
+_FOREIGN_HISTORY_CODES = frozenset({"invalid_encrypted_content", "thinking_signature_invalid"})
+_WIRE_ERROR_CODES = UPSTREAM_DIAGNOSTIC_CODES | _FOREIGN_HISTORY_CODES
+
+
 def _upstream_rejection(
     http_status: int | None,
     stream_started: bool,
@@ -2886,6 +2907,7 @@ def _upstream_rejection(
     payload: bytes,
     envelope_paths: tuple[ErrorEnvelopePath, ...],
     message: str | None,
+    codes: tuple[str, ...] = (),
 ) -> UpstreamRejection | None:
     """Project a 400 before output into the closed tokens the evidence rules read.
 
@@ -2932,6 +2954,7 @@ def _upstream_rejection(
             "google_search" if _GOOGLE_SEARCH_REFUSAL_MESSAGE.search(text) else None
         ),
         invalid_encrypted_content_block=named(_INVALID_ENCRYPTED_CONTENT_MESSAGE),
+        foreign_encrypted_content=not _FOREIGN_HISTORY_CODES.isdisjoint(codes),
     )
 
 

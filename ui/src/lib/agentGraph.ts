@@ -413,3 +413,39 @@ export function buildGraphForest(
   for (const node of nodes) if (!visited.has(node.session_id)) rows.push({ node, depth: 0, trigger: null });
   return rows;
 }
+
+/**
+ * Filters the run graph for `/agents?tab=running&from=<handle>`: keeps only
+ * sessions that the partner's session spawned (`kind === 'spawn'`,
+ * `from === parentSessionId`, excluding the partner itself) AND are currently
+ * active (`status === 'active'`, not idle), matching `running_count` on the
+ * partner card (`vibe/ui_bot_card.py::_running`).
+ */
+export function filterGraphSpawnedBy(
+  nodes: AgentGraphNode[],
+  edges: AgentGraphEdge[],
+  triggerNodes: AgentGraphTriggerNode[],
+  parentSessionId: string | null,
+): {
+  nodes: AgentGraphNode[];
+  edges: AgentGraphEdge[];
+  triggerNodes: AgentGraphTriggerNode[];
+} {
+  if (!parentSessionId) {
+    return { nodes: [], edges: [], triggerNodes: [] };
+  }
+  const spawnedIds = new Set<string>();
+  for (const edge of edges) {
+    if (edge.kind === 'spawn' && edge.from === parentSessionId && edge.to !== parentSessionId) {
+      spawnedIds.add(edge.to);
+    }
+  }
+  const keptNodes = nodes.filter(
+    (node) => spawnedIds.has(node.session_id) && node.status === 'active',
+  );
+  const keptIds = new Set(keptNodes.map((n) => n.session_id));
+  const keptEdges = edges.filter(
+    (edge) => keptIds.has(edge.from) && keptIds.has(edge.to),
+  );
+  return { nodes: keptNodes, edges: keptEdges, triggerNodes: triggerNodes.filter(() => false) };
+}

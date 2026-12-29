@@ -1868,7 +1868,15 @@ _PENDING_DELIVERIES = tuple(k for k, v in DELIVERY_STATE_MATRIX.items() if v.ord
 
 def _rewrite_budget(conn: Connection, now: datetime, limit: int) -> tuple[str, int]:
     day = now.astimezone(timezone.utc).date().isoformat()
-    budget = _read_meta(conn, SLIM_DAILY_BUDGET_KEY) or {}
+    raw = conn.execute(select(state_meta.c.value_json).where(state_meta.c.key == SLIM_DAILY_BUDGET_KEY)).scalar_one_or_none()
+    if raw is None:
+        return day, 0
+    try:
+        budget = json.loads(raw)
+    except (ValueError, TypeError):
+        return day, limit
+    if not isinstance(budget, dict):
+        return day, limit
     if budget.get("day") != day:
         return day, 0
     used = budget.get("bytes")

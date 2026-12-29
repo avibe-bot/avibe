@@ -34,8 +34,10 @@ def test_a_module_first_imported_inside_a_test_is_stubbed(_no_background_web_pus
     web_push_notifications._send_to_enabled_subscriptions({"title": "held"})
     assert _no_background_web_push == [{"title": "held"}]
     with monkeypatch.context() as patch:
-        patch.setattr(web_push_notifications.threading.Thread, "start", lambda _: pytest.fail("badge worker escaped"))
+        patch.setattr(web_push_notifications.threading.Thread, "start", lambda _: pytest.fail("background push worker escaped"))
         web_push_notifications.schedule_badge_reconciliation("local", None)
+        web_push_notifications.ring_again(object(), "ses_1", "msg_1")
+        web_push_notifications.new_words(object(), "ses_1", "msg_1")
     assert backend_model_catalog.schedule_remote_catalog_refresh() is False
     assert models_dev_catalog._refresh_in_background() is False
     with pytest.raises(OSError, match="tests do not fetch models.dev"):
@@ -51,6 +53,8 @@ def test_the_stubs_end_with_the_test_that_imported_the_module():
     for module, name in (
         (web_push_notifications, "_send_to_enabled_subscriptions"),
         (web_push_notifications, "schedule_badge_reconciliation"),
+        (web_push_notifications, "ring_again"),
+        (web_push_notifications, "new_words"),
         (backend_model_catalog, "schedule_remote_catalog_refresh"),
         (models_dev_catalog, "_refresh_in_background"),
         (models_dev_catalog, "_fetch_catalog"),

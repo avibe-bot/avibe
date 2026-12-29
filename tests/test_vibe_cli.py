@@ -1203,15 +1203,16 @@ def test_cli_stop_opencode_server_stops_every_recorded_generation(tmp_path, monk
     records.mkdir()
     monkeypatch.setattr(opencode_server, "generation_records_dir", lambda: records)
     monkeypatch.setattr(paths, "get_logs_dir", lambda: tmp_path)
-    for generation_id, pid, port in (("ocg_a", 321, 50001), ("ocg_b", 322, 50002)):
+    first, second, legacy_pid = fake_pid(1), fake_pid(2), fake_pid(3)
+    for generation_id, pid, port in (("ocg_a", first, 50001), ("ocg_b", second, 50002)):
         (records / f"{generation_id}.json").write_text(
             json.dumps({"generation_id": generation_id, "pid": pid, "port": port, "process_created_at": 7.0}),
             encoding="utf-8",
         )
     # A server a release before generations recorded, in its released shape.
     legacy = tmp_path / "opencode_server.json"
-    legacy.write_text('{"pid": 323, "port": 4096}', encoding="utf-8")
-    ports = {321: 50001, 322: 50002, 323: 4096}
+    legacy.write_text(json.dumps({"pid": legacy_pid, "port": 4096}), encoding="utf-8")
+    ports = {first: 50001, second: 50002, legacy_pid: 4096}
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid in ports)
     monkeypatch.setattr(runtime, "process_create_time", lambda pid: 7.0)
     monkeypatch.setattr(
@@ -1223,7 +1224,7 @@ def test_cli_stop_opencode_server_stops_every_recorded_generation(tmp_path, monk
     )
 
     assert cli._stop_opencode_server() is True
-    assert sorted(stopped) == [321, 322, 323]
+    assert sorted(stopped) == [first, second, legacy_pid]
     assert list(records.iterdir()) == []
     assert not legacy.exists()
 
@@ -1471,21 +1472,34 @@ def test_cmd_vibe_uses_start_compatibility_default(monkeypatch):
     assert calls == ["start"]
 
 
-def test_runtime_architecture_items_warn_for_x86_uv_on_apple_silicon(monkeypatch):
-    calls = []
-
+@pytest.fixture
+def uv_architecture_check(monkeypatch, tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    uv = Path.home() / ".local" / "bin" / "uv"
+    uv.parent.mkdir(parents=True, exist_ok=True)
+    uv.touch()
+    uv.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.delenv("AVIBE_DESKTOP_MANAGED_RUNTIME", raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "uv/tools/avibe-os/bin/python"))
     monkeypatch.setattr(cli, "_is_apple_silicon_host", lambda: True)
     monkeypatch.setattr(cli.platform, "machine", lambda: "arm64")
-    monkeypatch.setattr(cli.shutil, "which", lambda binary: "/usr/local/bin/uv" if binary == "uv" else None)
+    return str(uv)
+
+
+def test_runtime_architecture_items_warn_for_x86_uv_on_apple_silicon(monkeypatch, uv_architecture_check):
+    calls = []
+
     monkeypatch.setattr(
         cli,
         "_binary_architecture",
-        lambda path: calls.append(path) or "/usr/local/bin/uv: Mach-O 64-bit executable x86_64",
+        lambda path: calls.append(path) or "Mach-O 64-bit executable x86_64",
     )
 
     items = cli._runtime_architecture_items()
 
-    assert calls == ["/usr/local/bin/uv"]
+    assert calls == [uv_architecture_check]
     assert any(item["status"] == "warn" and "uv architecture: x86_64" in item["message"] for item in items)
     assert any(item["status"] == "pass" and "Python runtime architecture: arm64" in item["message"] for item in items)
 
@@ -1503,11 +1517,8 @@ def test_runtime_architecture_items_warn_for_x86_python_on_apple_silicon(monkeyp
     )
 
 
-def test_runtime_architecture_items_warn_for_unknown_uv_on_apple_silicon(monkeypatch):
-    monkeypatch.setattr(cli, "_is_apple_silicon_host", lambda: True)
-    monkeypatch.setattr(cli.platform, "machine", lambda: "arm64")
-    monkeypatch.setattr(cli.shutil, "which", lambda binary: "/usr/local/bin/uv" if binary == "uv" else None)
-    monkeypatch.setattr(cli, "_binary_architecture", lambda path: "/usr/local/bin/uv: POSIX shell script")
+def test_runtime_architecture_items_warn_for_unknown_uv_on_apple_silicon(monkeypatch, uv_architecture_check):
+    monkeypatch.setattr(cli, "_binary_architecture", lambda path: "POSIX shell script")
 
     items = cli._runtime_architecture_items()
 
@@ -1519,10 +1530,7 @@ def test_runtime_architecture_items_warn_for_unknown_uv_on_apple_silicon(monkeyp
     )
 
 
-def test_runtime_architecture_items_pass_for_arm64e_universal_uv_on_apple_silicon(monkeypatch):
-    monkeypatch.setattr(cli, "_is_apple_silicon_host", lambda: True)
-    monkeypatch.setattr(cli.platform, "machine", lambda: "arm64")
-    monkeypatch.setattr(cli.shutil, "which", lambda binary: "/usr/local/bin/uv" if binary == "uv" else None)
+def test_runtime_architecture_items_pass_for_arm64e_universal_uv_on_apple_silicon(monkeypatch, uv_architecture_check):
     monkeypatch.setattr(
         cli,
         "_binary_architecture",
@@ -1809,6 +1817,42 @@ def test_start_service_marks_every_existing_return_as_reused(monkeypatch, start_
     assert info.reused is True
     assert info.pid == expected_pid
     assert start_runtime.spawned == []
+
+
+@pytest.mark.parametrize("home", ["other", "same", "unknown"])
+def test_fresh_service_reservation_in_a_copy(monkeypatch, start_runtime, tmp_path, home):
+    """The same live service command and a fresh file, but no lock here."""
+    original = tmp_path / "original"
+    original.mkdir()
+    start_runtime.service_path.write_text("9012", encoding="utf-8")
+    monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: False)
+    proc = runtime.psutil.Process(9012)
+    if home != "unknown":
+        directory = original if home == "other" else paths.get_vibe_remote_dir()
+        proc.environ = lambda: {"AVIBE_HOME": str(directory)}
+    process = runtime.psutil.Process
+    monkeypatch.setattr(runtime.psutil, "Process", lambda pid: proc if pid == 9012 else process(pid))
+    info = runtime.ProcessStartInfo()
+
+    pid = runtime.start_service(wait_for_ready=False, start_info=info)
+
+    assert pid == (1234 if home == "other" else 9012)
+    assert int(start_runtime.service_path.read_text()) == pid
+    assert info.reused is (home != "other")
+    assert start_runtime.spawned == (["service"] if home == "other" else [])
+    assert not start_runtime.stopped
+
+
+@pytest.mark.parametrize("owner", [None, 9012])
+def test_reused_service_timeout_needs_a_local_owner(monkeypatch, start_runtime, owner):
+    start_runtime.service_path.write_text("9012", encoding="utf-8")
+    monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: False)
+    monkeypatch.setattr(runtime, "wait_for_service_ready", lambda pid, timeout: None)
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kwargs: owner)
+
+    assert cli._start_from_cli(open_browser=False) == (1 if owner is None else 0)
+    assert start_runtime.spawned == ["ui"]
+    assert start_runtime.stopped == (["stop_ui"] if owner is None else [])
 
 
 def test_start_service_adopts_scoped_owner(monkeypatch, start_runtime):
@@ -6221,16 +6265,17 @@ def test_cli_stop_reports_a_surviving_generation_and_drops_stopped_overlays(tmp_
     records.mkdir()
     monkeypatch.setattr(opencode_server, "generation_records_dir", lambda: records)
     monkeypatch.setattr(paths, "get_logs_dir", lambda: tmp_path)
-    for generation_id, pid, port in (("ocg_a", 331, 50031), ("ocg_b", 332, 50032)):
+    first, second = fake_pid(1), fake_pid(2)
+    for generation_id, pid, port in (("ocg_a", first, 50031), ("ocg_b", second, 50032)):
         (records / f"{generation_id}.json").write_text(
             json.dumps({"generation_id": generation_id, "pid": pid, "port": port}), encoding="utf-8"
         )
         # A Hub generation's overlay carries the gateway credential.
         (records / f"{generation_id}.overlay.json").write_text("{}", encoding="utf-8")
-    ports = {331: 50031, 332: 50032}
+    ports = {first: 50031, second: 50032}
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid in ports)
     monkeypatch.setattr(runtime, "get_process_command", lambda pid: f"opencode serve --port={ports[pid]}")
-    monkeypatch.setattr(opencode_server, "terminate_pid_tree_sync", lambda pid, timeout=5: pid == 331)
+    monkeypatch.setattr(opencode_server, "terminate_pid_tree_sync", lambda pid, timeout=5: pid == first)
 
     assert cli._stop_opencode_server() is False
     assert sorted(path.name for path in records.iterdir()) == ["ocg_b.json", "ocg_b.overlay.json"]

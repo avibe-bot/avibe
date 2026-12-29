@@ -334,7 +334,7 @@ export function ComposerHoldSurface({
   }
   if (phase === 'settling') {
     return (
-      <div className="pointer-events-none absolute -inset-px z-10 flex items-center justify-center rounded-2xl border border-border-strong bg-surface-2 text-muted shadow-elevation-0" aria-hidden="true">
+      <div className="pointer-events-none absolute -inset-px z-10 flex items-center justify-center rounded-2xl border border-border-strong bg-surface text-muted shadow-elevation-0" aria-hidden="true">
         <Loader2 className="size-4 animate-spin" />
       </div>
     );

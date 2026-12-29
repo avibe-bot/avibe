@@ -47,6 +47,13 @@ def normalize_instance_role(value: object) -> str | None:
     return value if value in INSTANCE_ROLES else None
 
 
+def is_personal_owner_grant(
+    instance_kind: str | None, instance_role: str | None, access_source: str | None,
+) -> bool:
+    """Only the Personal owner has durable access. A delegated owner role can end."""
+    return instance_kind == "personal" and instance_role == "owner" and access_source == "owner"
+
+
 def recognized_instance_kind(value: object) -> str | None:
     """Return a recognized instance kind, or None for a genuine no-kind snapshot.
 
@@ -121,6 +128,37 @@ INSTANCE_SCOPED_REFETCH_EVENTS = frozenset(
 #: ``voice.consent.updated`` reaches only the account whose answer changed
 #: (``ui_server._workbench_event_visible_to_context``), at the role of the voice routes.
 _MEMBER_WORKBENCH_EVENTS = frozenset({"queue.updated", "voice.consent.updated", "remote_access.quality.changed"}) | INSTANCE_SCOPED_REFETCH_EVENTS
+
+#: Who manages the instance does what its Owner does (owner, 2026-12-26), except these. A matter, the requests it covers
+#: ("METHOD /path", a page read as GET) and the commands. An address nobody has classified is still the Owner's, so nothing
+#: opens by being forgotten; ``tests/test_owner_only.py`` is red until it stands here or in the rules below.
+OWNER_ONLY: Mapping[str, tuple[str, tuple[tuple[str, ...], ...]]] = {
+    "people and roles": (
+        r"PUT /api/permissions/.+|\w+ /api/bind-codes(/.+)?|DELETE /api/users/.+|POST /api/users/[^/]+/admin"
+        r"|GET /api/setup/first-bind-code"
+        # WeChat QR login auto-binds the scanned account (first becomes IM admin); agent-onboarding bulk-claims
+        # policy-less Agents under private Organization ACLs. Both change who has access.
+        r"|POST /api/wechat/qr_login/(start|poll)|\w+ /api/agent-onboarding", ()),
+    "unbinding, transfer and the address": (
+        r"\w+ /api/remote-access/(unbind|rebind|claims|vibe-cloud)(/.+)?|\w+ /api/instance-address(/.+)?",
+        (("remote", "pair"), ("remote", "rebind"), ("remote", "reset"))),
+    "Passkey and Protected": (
+        r"POST /api/vault/(setup|passkey-diagnostics|passkey/.+|authz/factors/webauthn(/options)?|secrets/[^/]+/upgrade-protection/.+)"
+        r"|GET /api/vault/agent/status",
+        (("vault", "key", "export"), ("vault", "key", "import"), ("vault", "key", "authorize"))),
+    "switches at his own device": (
+        r"\w+ /api/desktop/(local-instance|claim)(/.+)?|\w+ /api/settings/(browser-extension|computer-use/full-desktop)"
+        r"|\w+ /api/devices/host/.+|\w+ /api/settings/experimental/voicebox(/.+)?",
+        (("desktop", "stop-home"), ("autostart", "on"), ("autostart", "off"), ("autostart", "status"),
+         ("device",), ("remote", "direct", "relay", "public-trial"),
+         ("surface", "invite"), ("surface", "rotate"), ("surface", "revoke"))),
+    "reset cards": (r"POST /api/models/sources/[^/]+/reset-cards/use", ()),
+    "his phone and its health data": (
+        r"\w+ /api/(device/v1|mobile)/.*|POST /api/devices/(unlinked-health/)?[^/]+/(health/)?revoke", ()),  # `vibe device alarm` and the like reach the phone of whoever asks.
+    "no person at all": (r"POST /api/internal/.+|POST /api/remote-access/direct/(suspend|release)", ()),
+}
+_OWNER_ONLY_HTTP = re.compile("|".join(requests for requests, _ in OWNER_ONLY.values()))
+
 
 @dataclass(frozen=True)
 class HttpAuthorizationPolicy:
@@ -199,9 +237,13 @@ class AuthorizationContext:
         return self.has_role("owner")
 
     @property
-    def can_change_owner_machine_settings(self) -> bool:
-        """Direct local Owner or the account that owns the instance remotely."""
+    def owns_instance(self) -> bool:
+        """The person at this machine, or the account the instance belongs to: never an administrator put there."""
         return self.is_instance_owner and (not self.is_remote or self.instance_access_source == "owner")
+
+    @property
+    def can_change_owner_machine_settings(self) -> bool:
+        return self.owns_instance
 
     @property
     def can_change_desktop_control(self) -> bool:
@@ -445,6 +487,18 @@ def require_instance_role(
     return resolved
 
 
+def manages(context: AuthorizationContext | Mapping[str, Any] | None) -> bool:
+    """Whether this is somebody who does what the Owner does: every right but those in ``OWNER_ONLY``. None is nobody."""
+    if context is not None and not isinstance(context, AuthorizationContext):
+        context = context_from_session_payload(context)
+    return context is not None and context.can_manage_instance
+
+
+def same_person(one: AuthorizationContext, other: AuthorizationContext) -> bool:
+    """The Owner is one person, at this machine and under his account."""
+    return one.owns_instance and other.owns_instance or bool(one.subject) and one.subject == other.subject
+
+
 def require_room_owner(context: AuthorizationContext | Mapping[str, Any] | None) -> None:
     """Rooms speak for the Owner, not a delegated administrator or an ambient caller."""
     if context is None:
@@ -468,9 +522,9 @@ def required_workbench_event_role(event_type: str) -> str:
 
     if event_type in {MAILBOXES_UPDATED_EVENT, MAIL_FRIENDS_UPDATED_EVENT}:
         return "owner"
-    if event_type in _VIEWER_WORKBENCH_EVENTS:
+    if event_type == 'keeps.changed' or event_type in _VIEWER_WORKBENCH_EVENTS:
         return "viewer"
-    if event_type in _MEMBER_WORKBENCH_EVENTS:
+    if event_type == 'todos.changed' or event_type in _MEMBER_WORKBENCH_EVENTS:
         return "member"
     return "owner"
 
@@ -507,15 +561,16 @@ _VIEWER_HTTP_RULES = tuple(
         r"^/api/workbench/prefs$",
         r"^/api/workbench/projects-bootstrap$",
         r"^/api/archived-chats$",
-        r"^/api/topic-list(?:/page|/row/[^/]+)?$",
+        r"^/api/topic-list(?:/page|/search|/row/[^/]+)?$",
         r"^/api/bots(?:/[^/]+/(?:avatar|card))?$",
         r"^/api/sessions$",
         r"^/api/sessions/[^/]+$",
-        r"^/api/sessions/[^/]+/(?:bootstrap|messages(?:/find)?|activity|turn-state)$",
+        r"^/api/sessions/[^/]+/(?:bootstrap|messages(?:/find|/[^/]+/versions)?|activity|turn-state)$",
         r"^/api/search/messages$",
         r"^/api/events$",
         r"^/api/inbox$",
         r"^/api/notifications/preferences$",
+        r"^/api/keeps$",
         r"^/api/home/preferences$",
         r"^/api/media/[^/]+(?:/(?:meta|thumb|preview))?$",
         r"^/api/permissions$",
@@ -540,30 +595,17 @@ _MEMBER_HTTP_NAMESPACES = (
     "/api/terminal",
     "/api/system-schedule",
 )
-# Instance Owner (Passkey holder) only routes carved out of /api/vault:
-# Passkey setup/reset, WebAuthn factor registration, and Standard->Protected
-# conversion must never be callable by Members (even with secret ACL rights).
-_OWNER_ONLY_VAULT_HTTP_RULES = tuple(
-    (method, re.compile(pattern))
-    for method, pattern in (
-        ("POST", r"^/api/vault/setup$"),
-        ("POST", r"^/api/vault/passkey/reset$"),
-        ("POST", r"^/api/vault/passkey/change/(?:begin|authorize|stage|commit|cancel)$"),
-        ("POST", r"^/api/vault/authz/factors/webauthn/options$"),
-        ("POST", r"^/api/vault/authz/factors/webauthn$"),
-        ("POST", r"^/api/vault/secrets/[^/]+/upgrade-protection/(?:challenge|rebox|stage|cancel|commit|cleanup)$"),
-    )
-)
 _VIEWER_HTTP_NAMESPACES = (
     "/api/web-push",
 )
 _VIEWER_HTTP_MUTATION_RULES = (
+    ("PUT", re.compile(r"^/api/sessions/[^/]+/messages/[^/]+/keep$")),
     ("PUT", re.compile(r"^/api/devices/[^/]+/(?:notifications|schedule)$")),
     ("POST", re.compile(r"^/api/devices/health/clear$")),
     ("POST", re.compile(r"^/api/devices/(?:self|sign-out-others|[^/]+/sign-out)$")),
     ("PUT", re.compile(r"^/api/notifications/preferences$")),
     ("PUT", re.compile(r"^/api/home/preferences$")),
-    ("POST", re.compile(r"^/api/sessions/[^/]+/mark-read$")),
+    ("POST", re.compile(r"^/api/sessions/[^/]+/mark-(?:un)?read$")),
     ("DELETE", re.compile(r"^/api/terminal/[^/]+$")),
     # Transport bootstrap for any signed-in remote user; it grants no access.
     ("POST", re.compile(r"^/api/direct/rendezvous$")),
@@ -598,6 +640,13 @@ _MEMBER_HTTP_RULES = tuple(
         ("PATCH", r"^/api/settings/assistants/assistant-[0-9a-f]{16}$"),
         ("DELETE", r"^/api/settings/assistants/assistant-[0-9a-f]{16}$"),
         ("POST", r"^/api/settings/assistants/trial$"),
+        # Partners. Who only reads sees the list, a picture and the card (_VIEWER_HTTP_RULES).
+        ("GET", r"^/api/sessions/main$"),
+        ("POST", r"^/api/bots(?:/(?:set|handle-suggestion))?$"),
+        ("PATCH", r"^/api/bots/[^/]+$"),
+        ("DELETE", r"^/api/bots/[^/]+$"),
+        ("PUT", r"^/api/bots/[^/]+/avatar$"),
+        ("GET", r"^/api/bots/[^/]+/remove-preview$"),
         # Agent CRUD and instance-wide default selection.
         ("POST", r"^/api/agents$"),
         ("PATCH", r"^/api/agents/[^/]+$"),
@@ -704,6 +753,28 @@ _MEMBER_HTTP_RULES = tuple(
         ("GET", r"^/api/dependencies$"),
         ("POST", r"^/api/dependencies/[^/]+/install$"),
         ("GET", r"^/api/dependencies/[^/]+/install/[^/]+$"),
+        ("POST", r"^/api/dependencies/model-hub-engine/(?:update|check|auto-update)$"),
+        # Restore points, context rewrite, and experimental switches (Voicebox stays Owner-only in OWNER_ONLY).
+        ("GET", r"^/api/sessions/[^/]+/restore-points$"),
+        ("POST", r"^/api/sessions/[^/]+/restore-points(?:/(?:preview-return|return))?$"),
+        ("PATCH", r"^/api/sessions/[^/]+/restore-points/[^/]+$"),
+        ("DELETE", r"^/api/sessions/[^/]+/restore-points/[^/]+$"),
+        ("POST", r"^/api/sessions/[^/]+/context-rewrite/(?:detail|list|preview-edit|save)$"),
+        ("GET", r"^/api/settings/experimental/(?:restore-points|context-rewrite|session-whiteboard|topic-list|source-filter(?:/(?:sessions|log(?:/(?:by-call|[^/]+))?))?)$"),
+        ("PUT", r"^/api/settings/experimental/(?:restore-points|context-rewrite|session-whiteboard|topic-list|source-filter)$"),
+        ("DELETE", r"^/api/settings/experimental/source-filter/log(?:/[^/]+)?$"),
+        # MCP Hub management; /api/mcp/oauth/callback stays Viewer/public below.
+        ("POST", r"^/api/mcp(?:/discover)?$"),
+        ("DELETE", r"^/api/mcp/[^/]+$"),
+        ("POST", r"^/api/mcp/[^/]+/(?:refresh|approve|configure|oauth/(?:complete|logout))$"),
+        ("GET", r"^/api/mcp/[^/]+/oauth/start$"),
+        # Chat app verification, temporary setup WS, and connected accounts (WeChat QR auto-bind stays Owner-only).
+        ("GET", r"^/api/platforms/connected-accounts$"),
+        ("POST", r"^/api/(?:slack|discord|telegram|lark)/auth_test$"),
+        ("POST", r"^/api/lark/temp_ws/(?:start|stop)$"),
+        # Direct connection and tunnel settings (pairing/unbind/address/host LAN stay Owner-only).
+        ("GET", r"^/api/devices/connection$"),
+        ("PATCH", r"^/api/devices/connection$"),
         ("GET", r"^/api/backend/codex/auth$"),
         ("POST", r"^/api/backend/codex/auth$"),
         ("GET", r"^/api/backend/claude/auth$"),
@@ -775,9 +846,13 @@ _MEMBER_WORKBENCH_HTTP_RULES = tuple(
         ("PATCH", r"^/api/sessions/[^/]+$"),
         ("POST", r"^/api/sessions/[^/]+/restore$"),
         ("DELETE", r"^/api/sessions/[^/]+$"),
+        ("DELETE", r"^/api/sessions/[^/]+/empty$"),
         ("GET", r"^/api/sessions/[^/]+/browser-handovers$"),
         ("POST", r"^/api/sessions/[^/]+/browser-handovers/[^/]+/take-back$"),
         ("POST", r"^/api/sessions/[^/]+/(?:messages|attachments|cancel|reset)$"),
+        ("GET", r"^/api/todos$"),
+        ("PUT", r"^/api/sessions/[^/]+/messages/[^/]+/todo$"),
+        ("PUT", r"^/api/sessions/[^/]+/messages/[^/]+/reaction$"),
         ("POST", r"^/api/sessions/[^/]+/quota-continuations/[^/]+/cancel$"),
         ("DELETE", r"^/api/sessions/[^/]+/queue/[^/]+$"),
         ("POST", r"^/api/sessions/[^/]+/queue/[^/]+/send-now$"),
@@ -830,14 +905,11 @@ def http_authorization_policy(
         # Owner policy alone is insufficient: the handlers additionally enforce
         # direct loopback, and prepare requires exact Origin plus shared CSRF.
         return HttpAuthorizationPolicy("owner", direct_loopback_only=True)
-    if path in {"/api/settings/computer-use/full-desktop", "/api/settings/browser-extension"}:
+    if _OWNER_ONLY_HTTP.fullmatch(f"{'GET' if normalized_method in {'HEAD', 'OPTIONS'} else normalized_method} {path}"):
         return HttpAuthorizationPolicy("owner")
     if (normalized_method == 'POST' and device_channel_release.SHIPS_V1
             and path in {'/api/devices/self/link', '/api/devices/self/health-approval'}):
         return HttpAuthorizationPolicy('viewer')  # Signed SID/installation checked by the handler.
-    if path == "/api/platforms/connected-accounts":
-        # Live IM identities are not part of the Viewer-readable platform catalog.
-        return HttpAuthorizationPolicy("owner")
     if _path_in_namespaces(path, _VIEWER_HTTP_NAMESPACES):
         return HttpAuthorizationPolicy("viewer")
     if any(
@@ -845,34 +917,15 @@ def http_authorization_policy(
         for rule_method, pattern in _VIEWER_HTTP_MUTATION_RULES
     ):
         return HttpAuthorizationPolicy("viewer")
-    if _http_rule_matches(normalized_method, path, _OWNER_ONLY_VAULT_HTTP_RULES):
-        return HttpAuthorizationPolicy("owner")
-    if normalized_method in {"GET", "HEAD", "OPTIONS"} and path == "/api/vault/agent/status":
-        # Host process facts (resident avault PID, verified digest, socket match):
-        # local or signed-in Owner only, never remote Member or Viewer callers.
-        return HttpAuthorizationPolicy("owner")
-    if normalized_method == "POST" and (
-        re.fullmatch(r"/api/(slack|discord|telegram|lark)/auth_test", path)
-        or path in {"/api/lark/temp_ws/start", "/api/lark/temp_ws/stop"}
-    ):
-        return HttpAuthorizationPolicy("owner")
     if _path_in_namespaces(path, _MEMBER_HTTP_NAMESPACES):
         return HttpAuthorizationPolicy("member")
     if _path_in_namespaces(path, (_REMOTE_ACCESS_HTTP_NAMESPACE,)):
         if _http_rule_matches(normalized_method, path, _REMOTE_ACCESS_MEMBER_HTTP_RULES):
             return HttpAuthorizationPolicy("member")
         return HttpAuthorizationPolicy("owner")
-    if normalized_method == "POST" and re.fullmatch(r"/api/models/sources/[^/]+/reset-cards/use", path):
-        # Spends a subscription consumable that cannot be given back, so the Owner
-        # role rather than the Member role of other Model Hub changes. Who holds that
-        # role is the instance's one rule for every route: a signed-in Owner, or a
-        # caller the Web server treats as its Owner by where the request comes from.
-        return HttpAuthorizationPolicy("owner")
     if _http_rule_matches(normalized_method, path, _MEMBER_HTTP_RULES):
         return HttpAuthorizationPolicy("member", direct_loopback_only=path == "/api/desktop/update/idle")
 
-    if normalized_method in {"GET", "HEAD", "OPTIONS"} and path == "/api/sessions/main":
-        return HttpAuthorizationPolicy("owner")
     # Default deny: an unclassified /api route is Owner-only.
     if _http_rule_matches(normalized_method, path, _MEMBER_WORKBENCH_HTTP_RULES):
         return HttpAuthorizationPolicy("member")

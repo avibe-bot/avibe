@@ -84,7 +84,7 @@ describe('native desktop drag surfaces', () => {
     expect(header?.className).toContain('pt-[env(safe-area-inset-top)]');
     expect(header?.className).toContain('bg-background/92');
     expect(header?.className).toContain('md:h-auto');
-    expect(header?.className).toContain('md:bg-surface/70');
+    expect(header?.className).toContain('md:bg-chrome/70');
     expect(header?.className).toContain('md:py-2.5');
   });
 

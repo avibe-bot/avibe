@@ -1239,10 +1239,8 @@ def test_a_claim_whose_give_back_fails_starts_nothing_and_is_requeued_by_recover
 
 
 def test_a_start_whose_give_back_fails_never_runs_and_settles_as_interrupted(tmp_path, monkeypatch) -> None:
-    """#2655: a start marker that lost to a cleanup is cleared by giving the claim back. When that write fails too, the
-    execution never starts. The marker it left reads, to recovery, as an execution that may have begun, so recovery
-    settles the Run as interrupted, with its failure notice, rather than running it again: the cost of a failed write
-    racing a retirement, which only a persisted generation could undo (see the design note)."""
+    """#2655: cleanup wins, but giving the claim back fails. The Run never dispatches. Even a stamped
+    claim must settle as interrupted here: the fixture's Session target does not exist."""
 
     request_store, queued = _sqlite_request_store(tmp_path, monkeypatch)
     registry = RuntimeActivationRegistry()
@@ -1251,9 +1249,9 @@ def test_a_start_whose_give_back_fails_never_runs_and_settles_as_interrupted(tmp
     assert claimed is not None
     claimed.observed_activation_identity = identity
 
-    def mark_while_cleanup_lands(request_id: str) -> bool:
+    def mark_while_cleanup_lands(request_id: str, *, awaiting_delivery: bool) -> bool:
         assert registry.retire_if_current(identity, lambda: True)
-        return request_store.mark_execution_started(request_id)
+        return request_store.mark_execution_started(request_id, awaiting_delivery=awaiting_delivery)
 
     service = _fallback_service(
         registry,

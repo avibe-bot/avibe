@@ -724,6 +724,13 @@ def _reads_room(connection: Connection, session_id: str, context: Any) -> bool:
     return not is_partner_topic(session_id) or project_access_service.can_read_partner_topic(connection, context)
 
 
+def _page_closed(session_id: str, status: str | None) -> bool:
+    """An archived Session takes its page along. A topic is only ended, and its page stays as it is."""
+    from storage.agent_session_rows import is_partner_topic
+
+    return status == "archived" and not is_partner_topic(session_id)
+
+
 def topic_page_shut(connection: Connection, session_id: str) -> bool:
     """With topics off nobody finds the topic, so nobody could take its page back: until they are on again it is offline."""
     from storage import topic_list_setting
@@ -1009,7 +1016,7 @@ class ShowPageStore:
                         .where(agent_sessions.c.id == page_id)
                         .limit(1)
                     ).scalar_one_or_none()
-                    if archived == "archived":
+                    if _page_closed(page_id, archived):
                         return ShowAccessApplyResult(
                             status="invalid",
                             show_access=current,
@@ -1318,9 +1325,10 @@ class ShowPageStore:
     def _require_project_edit_access(connection: Connection, session_id: str, user_context: Any) -> None:
         """Require Editor access to the Project that owns this session."""
 
-        if user_context.is_instance_owner and _reads_room(connection, session_id, user_context):
-            return
         from storage import project_access_service
+
+        if project_access_service.manages(user_context) and _reads_room(connection, session_id, user_context):
+            return
         from storage.agent_session_rows import is_bot_session
 
         if is_bot_session(connection, session_id) or not project_access_service.role_allows(
@@ -1436,7 +1444,29 @@ class ShowPageStore:
                     )
                 return self._reconcile_resource_policy(ownership)
 
-    def ensure(self, session_id: str, *, user_context: Any = None) -> ShowPage:
+    @staticmethod
+    def _publish_empty_promotion(session_id: str, scope_id: str | None) -> None:
+        try:
+            from vibe.sse_broker import broker
+
+            broker.publish(
+                "session.activity",
+                {"session_id": session_id, "scope_id": scope_id, "event": "created"},
+            )
+        except Exception:
+            import logging
+
+            logging.getLogger(__name__).debug(
+                "show_pages: failed to publish session promotion for %s", session_id, exc_info=True
+            )
+
+    def ensure(
+        self,
+        session_id: str,
+        *,
+        user_context: Any = None,
+        require_session: bool = False,
+    ) -> ShowPage:
         session_id = validate_session_id(session_id)
         context = _resolve_resource_access_context(user_context)
         ownership = self._resolve_instance_ownership()
@@ -1450,13 +1480,40 @@ class ShowPageStore:
             created_at=now,
             updated_at=now,
         )
+        promoted = False
+        promoted_scope_id: str | None = None
         with config_file_lock():
             with self.engine.begin() as conn:
+                from storage import empty_topic
+                from storage.agent_session_rows import reserve_write_lock
+
+                reserve_write_lock(conn)
                 existing = self._existing_page_for_use(conn, session_id, context, ownership)
                 if existing is not None:
                     return existing
                 self._require_project_edit_access(conn, session_id, context)
                 self._require_create_access(context)
+                session_row = conn.execute(
+                    select(
+                        agent_sessions.c.status,
+                        agent_sessions.c.scope_id,
+                        agent_sessions.c.metadata_json,
+                    ).where(agent_sessions.c.id == session_id)
+                ).first()
+                if session_row is None:
+                    if require_session:
+                        raise ShowPageError(
+                            "Cannot create a Show Page for an unknown session.",
+                            code="session_not_found",
+                        )
+                else:
+                    if not empty_topic.visible_to_context(session_row.metadata_json, context):
+                        raise ShowPageError(
+                            "Cannot create a Show Page for an unknown session.",
+                            code="session_not_found",
+                        )
+                    promoted = empty_topic.mark_non_empty(conn, session_id)
+                    promoted_scope_id = session_row.scope_id
                 conn.execute(
                     insert(show_pages).values(
                         session_id=page.session_id,
@@ -1468,6 +1525,8 @@ class ShowPageStore:
                         updated_at=page.updated_at,
                     )
                 )
+        if promoted:
+            self._publish_empty_promotion(session_id, promoted_scope_id)
         return page
 
     def ensure_active(self, session_id: str, *, user_context: Any = None) -> tuple[ShowPage, bool]:
@@ -1484,29 +1543,40 @@ class ShowPageStore:
         context = _resolve_resource_access_context(user_context)
         ownership = self._resolve_instance_ownership()
         now = _utc_now_iso()
+        promoted = False
+        promoted_scope_id: str | None = None
         with config_file_lock():
             with self.engine.begin() as conn:
+                from storage import empty_topic
+                from storage.agent_session_rows import reserve_write_lock
+
+                reserve_write_lock(conn)
                 existing = self._existing_page_for_use(conn, session_id, context, ownership)
                 if existing is not None:
                     return existing, False
                 self._require_project_edit_access(conn, session_id, context)
                 self._require_create_access(context)
-                status = conn.execute(
-                    select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)
-                ).scalar_one_or_none()
-                if status is None:
-                    # Unknown session — don't create an orphan page row not tied to any
-                    # session lifecycle/archive cleanup (other session-scoped APIs also
-                    # treat a missing session as absent).
+                session_row = conn.execute(
+                    select(
+                        agent_sessions.c.status,
+                        agent_sessions.c.scope_id,
+                        agent_sessions.c.metadata_json,
+                    ).where(agent_sessions.c.id == session_id)
+                ).first()
+                if session_row is None or not empty_topic.visible_to_context(session_row.metadata_json, context):
+                    # Unknown or another principal's private empty session — don't create an orphan page row.
                     raise ShowPageError(
                         "Cannot create a Show Page for an unknown session.",
                         code="session_not_found",
                     )
-                if status == "archived":
+                status = session_row.status
+                if _page_closed(session_id, status):
                     raise ShowPageError(
                         "Cannot create a Show Page for an archived session.",
                         code="session_archived",
                     )
+                promoted = empty_topic.mark_non_empty(conn, session_id)
+                promoted_scope_id = session_row.scope_id
                 created = False
                 row = None
                 for _ in range(20):
@@ -1540,7 +1610,10 @@ class ShowPageStore:
                         "Could not allocate a unique share ID.",
                         code="share_id_allocation_failed",
                     )
-                return _page_from_row(conn, row), created
+                page = _page_from_row(conn, row)
+        if promoted:
+            self._publish_empty_promotion(session_id, promoted_scope_id)
+        return page, created
 
     def is_archived(self, session_id: str) -> bool:
         """Whether the session is archived (terminal). Archived sessions reject Show Page
@@ -1550,7 +1623,7 @@ class ShowPageStore:
             status = conn.execute(
                 select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)
             ).scalar_one_or_none()
-        return status == "archived"
+        return _page_closed(session_id, status)
 
     def set_offline(
         self,
@@ -1600,7 +1673,7 @@ class ShowPageStore:
                     .where(agent_sessions.c.id == session_id)
                     .limit(1)
                 ).scalar_one_or_none()
-                if status == "archived":
+                if _page_closed(session_id, status):
                     raise ShowPageError(
                         "Cannot bring back the Show Page of an archived session.",
                         code="session_archived",
@@ -2768,7 +2841,7 @@ def show_page_runtime_recovery_html(
     <style>
       :root {{
         color-scheme: light;
-        font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         background: #f6f7f9;
         color: #172033;
       }}
@@ -2883,7 +2956,7 @@ def show_page_runtime_recovery_html(
         padding: 0 14px;
         background: #0f172a;
         color: #fff;
-        font: 700 14px/1 Inter, ui-sans-serif, system-ui;
+        font: 700 14px/1 ui-sans-serif, system-ui;
         cursor: pointer;
       }}
       .show-recovery-button.secondary {{
@@ -3244,7 +3317,7 @@ body {
   margin: 0;
   background: var(--background);
   color: var(--foreground);
-  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 """
 

@@ -64,6 +64,8 @@ export function createHarnessApi(transport: ApiTransport) {
       const qs = search.toString();
       return getCachedJson<HarnessBootstrapResult>(
         qs ? `/api/harness/bootstrap?${qs}` : '/api/harness/bootstrap',
+        undefined,
+        params?.quiet ? { quiet: true } : undefined,
       );
     },
     listHarnessTasks: (
@@ -158,9 +160,11 @@ export function createHarnessApi(transport: ApiTransport) {
       }
       return getCachedJson<HarnessRunsResult>(path, undefined, opts);
     },
-    getHarnessRun: (runId: string): Promise<{ ok: boolean; run: HarnessRun }> =>
+    getHarnessRun: (runId: string, opts?: { quiet?: boolean }): Promise<{ ok: boolean; run: HarnessRun }> =>
       getCachedJson<{ ok: boolean; run: HarnessRun }>(
         `/api/harness/runs/${encodeURIComponent(runId)}`,
+        undefined,
+        opts?.quiet ? { quiet: true } : undefined,
       ),
     listHarnessWaits: (
       params?: HarnessWaitsParams,

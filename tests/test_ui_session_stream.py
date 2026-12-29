@@ -891,7 +891,9 @@ def test_route_dispatch_failure_classifies_unclaimed_delivery_outside_transcript
     assert queued == []
     assert visible["messages"] == []
     assert delivery is not None and delivery["state"] == "reserved"
-    assert "message.new" not in [event_type for event_type, _data in published]
+    # A topic's first words also write in the partner's main chat that it was opened. In this chat nothing is new.
+    assert not [data for event_type, data in published if event_type == "message.new" and data["session_id"] == session_id]
+    assert all(data["metadata"]["event"] == "topic_opened" for event_type, data in published if event_type == "message.new")
 
     if error_kind == "unavailable":
         from tests.test_internal_server import _reserve_submission
@@ -1018,7 +1020,9 @@ def test_route_timeout_observes_controller_queue_without_republishing(
         assert [row["id"] for row in message_deliveries.list_queued(conn, hearer(session_id), include_steering=True)] == [
             heard_id(session_id, body["id"])
         ]
-    assert "message.new" not in [event_type for event_type, _data in published]
+    # A topic's first words also write in the partner's main chat that it was opened. In this chat nothing is new.
+    assert not [data for event_type, data in published if event_type == "message.new" and data["session_id"] == session_id]
+    assert all(data["metadata"]["event"] == "topic_opened" for event_type, data in published if event_type == "message.new")
     assert [event_type for event_type, _data in published].count("queue.updated") == 1
 
 
@@ -1041,7 +1045,7 @@ def test_waiting_send_take_back_and_late_result(isolated_state, tmp_path, monkey
     response = client.post(base + "/messages", json=send, headers=headers)
     assert response.status_code == 200
     key = response.get_json()["id"]
-    assert ("queue.updated", {"session_id": hearer(sid)}) in updates
+    assert ("queue.updated", {"session_id": sid}) in updates
     updates.clear()
     with create_sqlite_engine().begin() as conn:
         hidden = _reserve_submission(conn, scope_id=scope, session_id=hearer(sid), text="other producer")
@@ -1056,7 +1060,7 @@ def test_waiting_send_take_back_and_late_result(isolated_state, tmp_path, monkey
         assert item["text"] == "keep this" and item["metadata"]["client_message_id"] == "reserved"
     removed = client.delete(f"{base}/queue/{key}", headers=headers).get_json()["removed"]
     assert removed is (settled != "accepted")
-    assert (("queue.updated", {"session_id": hearer(sid)}) in updates) is removed
+    assert (("queue.updated", {"session_id": sid}) in updates) is removed
     assert not client.get(base + "/queue").get_json()["queued"]
     assert client.post(base + "/messages", json=send, headers=headers).status_code == (409 if removed else 200)
     wake.assert_awaited_once()
@@ -2600,12 +2604,15 @@ def test_patch_backend_switch_blocked_while_turn_in_flight(isolated_state, tmp_p
 def test_patch_session_visibility_and_scope_are_independent(isolated_state, tmp_path, monkeypatch):
     from storage.db import create_sqlite_engine
     from storage.models import agent_sessions
+    from vibe.network_position import BindingState
     import vibe.sse_broker as sse_broker
+    import vibe.ui_server as ui_server
     from vibe.ui_server import app
 
     original_scope_id, session_id = _make_session(tmp_path)
     published: list[tuple[str, dict]] = []
     monkeypatch.setattr(sse_broker.broker, "publish", lambda topic, data: published.append((topic, data)))
+    monkeypatch.setattr(ui_server, "position_snapshot", lambda **_kwargs: (None, BindingState.UNBOUND))
     engine = create_sqlite_engine()
     with engine.connect() as conn:
         original_workdir = conn.execute(
@@ -2638,27 +2645,40 @@ def test_patch_session_visibility_and_scope_are_independent(isolated_state, tmp_
         json={"scope_id": None},
         headers=headers,
     )
-    assert scope_response.status_code == 200
-    body = scope_response.get_json()
-    assert body["visibility"] == "background"
+    # With Topics always on, raw scope_id PATCH is rejected so moves cannot bypass shared confirmation;
+    # visibility and project placement remain independent via project_id.
+    assert scope_response.status_code == 400
+    assert client.patch(
+        f"/api/sessions/{session_id}",
+        json={"visibility": "foreground"},
+        headers=headers,
+    ).status_code == 200
+    published.clear()
+    move_root = client.patch(
+        f"/api/sessions/{session_id}",
+        json={"project_id": None},
+        headers=headers,
+    )
+    assert move_root.status_code == 200
+    assert move_root.get_json()["row"]["project_id"] is None
+    body = client.get(f"/api/sessions/{session_id}").get_json()
+    assert body["visibility"] == "foreground"
     assert body["scope_id"] is None
     assert body["project_id"] is None
     assert body["workdir"] == original_workdir
-    activity = [data for topic, data in published if topic == "session.activity"]
-    assert [event["event"] for event in activity] == ["updated", "user_message"]
-    assert activity[-1]["scope_id"] == original_scope_id
 
     published.clear()
-    foreground_response = client.patch(
+    original_project_id = original_scope_id.split("::")[-1]
+    move_back = client.patch(
         f"/api/sessions/{session_id}",
-        json={"visibility": "foreground", "scope_id": original_scope_id},
+        json={"project_id": original_project_id},
         headers=headers,
     )
-    assert foreground_response.status_code == 200
-    assert foreground_response.get_json()["workdir"] == original_workdir
-    activity = [data for topic, data in published if topic == "session.activity"]
-    assert [event["event"] for event in activity] == ["updated", "created"]
-    assert activity[-1]["scope_id"] == original_scope_id
+    assert move_back.status_code == 200
+    assert move_back.get_json()["row"]["project_id"] == original_project_id
+    back_body = client.get(f"/api/sessions/{session_id}").get_json()
+    assert back_body["workdir"] == original_workdir
+    assert back_body["scope_id"] == original_scope_id
 
 
 def test_patch_session_pin_persists_and_broadcasts(isolated_state, tmp_path, monkeypatch):

@@ -12,7 +12,8 @@ import remarkRehype from 'remark-rehype';
 
 import type { WorkbenchMessage } from '@/context/ApiContext';
 
-import { isContextReturnedNotice, isConversationResetNotice, isTopicOpenedNotice } from './chatMessageTypes';
+import { isBrokeOffNotice, stripBrokeOffLeadingCross } from './brokeOffNotice';
+import { isContextReturnedNotice, isConversationResetNotice, isTopicLifecycleNotice } from './chatMessageTypes';
 import { chatRowKind, isAgentAuthored } from './chatRowKind';
 import { isUnshownInput } from './chatTrigger';
 import {
@@ -491,14 +492,17 @@ function visibleTranscriptBlocks(
   const row = chatRowKind(message);
   if (row.kind === 'harness' && (!showHarnessMessages || isUnshownInput(message))) return [];
   if (row.kind === 'notify' && (isConversationResetNotice(message) || isContextReturnedNotice(message))) return [];
-  if (row.kind === 'notify' && isTopicOpenedNotice(message)) return [];
+  if (row.kind === 'notify' && isTopicLifecycleNotice(message)) return [];
   if (row.kind === 'notify' && message.author === 'harness' && readHealthRequest(message.metadata?.mobile_request)) {
     return [];
   }
   const footerParts = resultFooterParts(message);
   const body = footerParts.body;
   if (!body) return [];
-  if (row.kind === 'notify') return [body];
+  if (row.kind === 'notify') {
+    const visible = isBrokeOffNotice(message) ? stripBrokeOffLeadingCross(body) : body;
+    return visible ? [visible] : [];
+  }
 
   const cacheKey = `${showHarnessMessages ? 1 : 0}:${message.text}`;
   const cached = renderedBlocksCache.get(message);
@@ -524,11 +528,12 @@ function visibleTranscriptBlocks(
     text = pass.text;
     binding = remapCitations(binding, pass.edits);
   }
-  if (agentMentions || (references && references.length > 0)) {
+  const useAgentMentions = agentMentions || (!(references && references.length > 0) && text.includes('#<top'));
+  if (useAgentMentions || (references && references.length > 0)) {
     const pass = linkifyMentions(
       text,
       references,
-      agentMentions ? { agentReply: true } : undefined,
+      useAgentMentions ? { agentReply: true } : undefined,
     );
     text = pass.text;
     binding = remapCitations(binding, pass.edits);

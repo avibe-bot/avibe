@@ -22,7 +22,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from sqlalchemy import Integer, and_, case, cast, func, literal, or_, select, union, union_all, update
+from sqlalchemy import Integer, and_, case, cast, delete, func, literal, or_, select, union, union_all, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
@@ -160,16 +160,15 @@ def _partner_facts(conn, agent_id, handle) -> dict[str, Any]:
     c = agent_sessions.c
     row = conn.execute(select(agent_sessions).where(c.id == sid)).mappings().first() if handle else None
     if not row or visible_bot_session_agent_id(conn, sid) != agent_id:
-        return {"person_id": None, "agent_status": "idle"}
+        return {"person_id": None}
     metadata = _load_metadata(row["metadata_json"])
     facts = {key: row[key] for key in ("agent_id", "agent_name", "agent_backend", "agent_variant", "model",
-                                       "reasoning_effort", "agent_status", "native_session_id")}
+                                       "reasoning_effort", "native_session_id")}
     facts.update(assistant_history.session_label(row, metadata, assistant_history.binding_names(conn, [row])))
     speed = session_speed(metadata)
     if metadata.get("context_edited") is True:
         facts["context_edited"] = True
-    # What became of its last Turn is told in the main chat alone. Here it is at work, or it is not.
-    return {**facts, "speed": speed, "agent_status": "running" if facts["agent_status"] == "running" else "idle", "person_id": sid}
+    return {**facts, "speed": speed, "person_id": sid}
 
 
 def _session_payloads(conn, rows, *, include_local_details, context):
@@ -183,15 +182,17 @@ def _session_payloads(conn, rows, *, include_local_details, context):
     people = {}
     for topic, metadata in topics:
         topic["partner"] = topic["metadata"]["partner"] = handles.get(metadata.get("partner_agent_id")) or metadata.get("partner")
-        # A topic is a room: model, work and status are those of the partner who answers in it.
+        # A topic is a room: the model is that of the partner who answers in it. That it works, or how its work
+        # ended, is said in its main chat alone.
         agent_id = metadata.get("partner_agent_id")
         if agent_id not in people:
             people[agent_id] = _partner_facts(conn, agent_id, handles.get(agent_id))
         facts = people[agent_id]
-        if project_access_service.partner_topic_owner(context):
+        if project_access_service.manages(context):
             topic.update(facts)
-        else:  # Who only reads the topic sees whether the partner is busy, and nothing more of it.
-            topic.update(metadata={}, workdir=None, person_id=facts["person_id"], agent_status=facts["agent_status"])
+        else:
+            topic.update(metadata={}, workdir=None, person_id=facts["person_id"])
+        topic["agent_status"] = "idle"
     holds = quota_waits.visible_heads(conn, (row["id"] for row in rows if row["status"] == "active"), context=context)
     for payload in payloads:
         if wait := holds.get(payload["id"]):
@@ -212,6 +213,7 @@ def _row_to_payload(
     metadata.pop(assistant_history.SESSION_NAME, None)
     metadata.pop(SESSION_PROJECT_BASE_METADATA_KEY, None)
     metadata.pop("topic_root", None)
+    metadata.pop("opened_line_emitted", None)
     metadata.pop("archive_anchor", None)
     metadata.pop("pending_inputs", None)  # Written by versions before the topic took the main chat's road.
     speed = session_speed(metadata)
@@ -388,6 +390,9 @@ def list_sessions(
         query = query.where(agent_sessions.c.scope_id.in_(accessible_scope_ids))
     if scope_id is not None:
         query = query.where(agent_sessions.c.scope_id == scope_id)
+    from storage import empty_topic
+
+    query = query.where(empty_topic.sql_visible_to(context))
     if status is not None and status != "all":
         query = query.where(agent_sessions.c.status == status)
     if title_query:
@@ -464,7 +469,7 @@ def list_sessions(
     if unscoped and sessions:
         from storage import messages_service
 
-        counts = messages_service.unread_counts_by_session(conn, platform="avibe", session_ids=[s["id"] for s in sessions])
+        counts = messages_service.unread_counts_by_session(conn, platform="avibe", include_marks=True, session_ids=[s["id"] for s in sessions])
         for session in sessions:
             session["unread"] = counts.get(session["id"], 0)
     # Use the clamped page size for the cursor check — comparing against
@@ -487,10 +492,13 @@ def list_project_sessions_for_cli(
     project_id = project_access_service.project_id_from_scope_id(scope_id)
     if project_id is None or not project_access_service.can_read_project(conn, context, project_id):
         return []
+    from storage import empty_topic, topic_list
+
     query = select(agent_sessions).where(
         agent_sessions.c.scope_id == scope_id,
-        agent_sessions.c.visibility != "topic",
+        or_(agent_sessions.c.visibility != "topic", topic_list.listed_topics(conn, context)),
         _not_bot_session(conn),
+        empty_topic.sql_visible_to(context),
     )
     if status is not None and status != "all":
         query = query.where(agent_sessions.c.status == status)
@@ -503,22 +511,6 @@ def list_project_sessions_for_cli(
         ).limit(effective_limit)
     ).mappings().all()
     return _session_payloads(conn, rows, include_local_details=_include_local_details(context), context=context)
-
-
-def can_read_session(
-    conn: Connection, context: AuthorizationContext, session_id: str, *, bot_conversation: bool = False, bot: bool | None = None,
-) -> bool:
-    """Whether this person may read a chat. The page asks here, and so does SQL in a Turn that runs for him."""
-    if bot is None:
-        bot = is_bot_session(conn, session_id)
-    if bot and not context.is_instance_owner and not bot_conversation:
-        return False
-    if is_partner_topic(session_id) or (bot and bot_conversation) or not _has_runtime_management_access(context):
-        return project_access_service.role_allows(
-            project_access_service.get_effective_session_role(conn, context, session_id, bot_conversation=bot_conversation),
-            "viewer",
-        )
-    return True
 
 
 def get_session(
@@ -536,14 +528,28 @@ def get_session(
     row = conn.execute(query).mappings().first()
     if row is None:
         raise LookupError(f"Session not found: {session_id}")
-    bot = is_bot_session(conn, session_id)
-    if not can_read_session(conn, context, session_id, bot_conversation=bot_conversation, bot=bot):
+    from storage import empty_topic
+
+    if not empty_topic.visible_to_context(row.get("metadata_json"), context):
         raise LookupError(f"Session not found: {session_id}")
+    bot = is_bot_session(conn, session_id)
+    if bot and not context.can_manage_instance and not bot_conversation:
+        raise LookupError(f"Session not found: {session_id}")
+    if is_partner_topic(session_id) or (bot and bot_conversation) or not _has_runtime_management_access(context):
+        if not project_access_service.role_allows(
+            project_access_service.get_effective_session_role(conn, context, session_id, bot_conversation=bot_conversation),
+            "viewer",
+        ):
+            raise LookupError(f"Session not found: {session_id}")
     if reply_admission is not None:
         row = dict(row)
         reply_admission.generation = message_revisions.web_generation(row.pop('_revision_setting'))
-    include_details = _include_local_details(context) and (context.is_instance_owner or not bot)
-    return _session_payloads(conn, [row], include_local_details=include_details, context=context)[0]
+    payload = _session_payloads(conn, [row], include_local_details=_include_local_details(context), context=context)[0]
+    if payload["status"] == "archived" and is_partner_topic(session_id):  # Whether the next words there bring it back.
+        payload["restorable"] = not payload["project_id"] or project_access_service.is_active_project(conn, payload["project_id"])
+        if payload["project_id"] and not payload["restorable"]:
+            payload["project_archived"] = True
+    return payload
 
 
 def get_active_session(
@@ -730,6 +736,7 @@ def list_sessions_page(
     platform: Optional[str] = None,
     project_id: Optional[str] = None,
     mine_session_id: Optional[str] = None,
+    title_query: Optional[str] = None,
     page: int = 1,
     limit: int = 10,
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
@@ -742,7 +749,7 @@ def list_sessions_page(
     Fetches ``limit + 1`` rows so the caller learns whether a next page exists
     without a second COUNT query.
 
-    Ordinary browsing is foreground-only. ``mine_session_id`` also includes
+    Project and title searches include listed topics. Ordinary browsing is foreground-only. ``mine_session_id`` also includes
     background workers, but never runtime-owned ``system`` Sessions.
 
     ``project_id`` narrows to one Avibe Project scope. ``mine_session_id`` narrows
@@ -763,14 +770,24 @@ def list_sessions_page(
         if mine_session_id
         else agent_sessions.c.visibility == "foreground"
     )
+    from storage import empty_topic
+
+    title = (title_query or "").strip()
+    if not mine_session_id and (project_id or title):
+        from storage import topic_list
+
+        visibility_filter = or_(visibility_filter, topic_list.listed_topics(conn, context))
     query = select(agent_sessions).where(
         agent_sessions.c.status == "active",
         visibility_filter,
+        empty_topic.sql_visible_to(context),
     )
+    if title:
+        query = query.where(agent_sessions.c.title.ilike(f"%{escape_sql_like(title)}%", escape="\\"))
     # Keep the CLI's existing owner roster: the Web conversation grant is not
     # authority to discover Bots through ordinary Sessions browsing.
     hidden = (
-        hidden_bot_session_ids(conn, can_read=True) if context.is_instance_owner else bot_session_ids(conn)
+        hidden_bot_session_ids(conn, can_read=True) if context.can_manage_instance else bot_session_ids(conn)
     )
     if hidden:
         query = query.where(agent_sessions.c.id.not_in(sorted(hidden)))
@@ -823,9 +840,10 @@ TOPIC_AGENT_NAME = "/"
 
 
 def create_partner_topic(conn: Connection, *, agent_id: str, title: str, project_id: str | None,
-                         opened_from: dict | None, title_source: str | None = None) -> str:
+                         opened_from: dict | None, title_source: str | None = None,
+                         opened_empty_by: str | None = None, opened_line_emitted: bool = False) -> str:
     """Insert inert history in the caller's transaction, without binding the Bot's runtime."""
-    from storage import topic_list
+    from storage import empty_topic, topic_list
 
     reserve_write_lock(conn)
     topic_list.require_enabled(conn)
@@ -838,7 +856,10 @@ def create_partner_topic(conn: Connection, *, agent_id: str, title: str, project
     sid = "top" + "".join(secrets.choice(TOPIC_ALPHABET) for _ in range(10))
     now = _utc_now_iso()
     metadata = {"partner": handle, "partner_agent_id": agent_id, "opened_from": opened_from,
-                **({"title_source": title_source} if title_source else {})}
+                **({"title_source": title_source} if title_source else {}),
+                **({"opened_line_emitted": True} if opened_line_emitted else {}),
+                **({empty_topic.OPENED_EMPTY_BY_KEY: opened_empty_by,
+                    empty_topic.OPENED_EMPTY_TOKEN_KEY: empty_topic.new_empty_token()} if opened_empty_by else {})}
     conn.execute(agent_sessions.insert().values(
         id=sid, scope_id=scope, session_anchor=sid, visibility="topic", status="active", agent_status="idle",
         agent_name=TOPIC_AGENT_NAME, agent_backend="topic", agent_variant="topic", native_session_id="null",
@@ -847,15 +868,154 @@ def create_partner_topic(conn: Connection, *, agent_id: str, title: str, project
     return sid
 
 
+def _configured_ui_language() -> str:
+    try:
+        from config.v2_config import V2Config
+
+        return V2Config.load().language or "en"
+    except Exception:
+        return "en"
+
+
+def _topic_has_words(conn: Connection, partner_sid: str, sid: str) -> bool:
+    """Index-bounded check for whether a partner topic already has any message or live delivery."""
+    from sqlalchemy import text
+    from storage.models import (
+        DELIVERY_SESSION_ORDER_PREDICATE,
+        message_deliveries,
+        messages as messages_table,
+        session_turns,
+    )
+
+    if conn.scalar(select(1).select_from(messages_table).where(messages_table.c.session_id == sid).limit(1)) is not None:
+        return True
+    # Accepted deliveries already materialized into ``messages`` above. Bound the pre-materialization
+    # check to live non-terminal deliveries via ``ix_message_deliveries_session_order`` (partial index)
+    # plus at most one ``state = 'waiting'`` successor turn (``uq_session_turns_waiting_successor``),
+    # so historical accepted/retired deliveries on the partner are never scanned.
+    if (
+        conn.scalar(
+            select(1)
+            .select_from(message_deliveries)
+            .where(
+                message_deliveries.c.session_id == partner_sid,
+                text(DELIVERY_SESSION_ORDER_PREDICATE),
+                message_deliveries.c.room_id == sid,
+            )
+            .order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
+            .limit(1)
+        )
+        is not None
+    ):
+        return True
+    return (
+        conn.scalar(
+            select(1)
+            .select_from(
+                session_turns.join(
+                    message_deliveries,
+                    message_deliveries.c.id == session_turns.c.initial_delivery_id,
+                )
+            )
+            .where(
+                session_turns.c.session_id == partner_sid,
+                text("session_turns.state = 'waiting'"),
+                message_deliveries.c.room_id == sid,
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
+def emit_person_topic_opened_line(
+    conn: Connection,
+    sid: str,
+    *,
+    authorization_context: Any = None,
+    language: str | None = None,
+) -> dict[str, Any] | None:
+    """Write a quiet ``topic_opened`` line into the partner's main chat when a person sends the first words.
+
+    Idempotent under the caller's write lock: skips if the partner already opened the topic, if a line was
+    already emitted, or if this is a pre-existing topic that already has messages/deliveries.
+    """
+    from core import speech
+    from storage import empty_topic, messages_service, rooms
+    from vibe.i18n import t as i18n_t
+
+    if not is_partner_topic(sid):
+        return None
+    partner_sid = rooms.person_of(conn, sid)
+    if not partner_sid:
+        return None
+    c = agent_sessions.c
+    raw_meta = conn.scalar(select(c.metadata_json).where(c.id == sid, c.visibility == "topic"))
+    if raw_meta is None:
+        return None
+    meta = _load_metadata(raw_meta)
+    if meta.get("opened_line_emitted") is True:
+        return None
+    # Mark emitted atomically so subsequent messages never re-check history tables.
+    meta["opened_line_emitted"] = True
+    conn.execute(update(agent_sessions).where(c.id == sid).values(metadata_json=_dumps_metadata(meta)))
+
+    if _topic_has_words(conn, partner_sid, sid):
+        return None
+
+    lang = language or _configured_ui_language()
+    line = messages_service.append(
+        conn,
+        scope_id=None,
+        session_id=partner_sid,
+        platform="avibe",
+        author="system",
+        author_id=empty_topic.creator_key(authorization_context),
+        message_type="notify",
+        text=i18n_t("partnerTopic.opened", lang),
+        content={"references": [{"kind": "session", "session_id": sid}]},
+        read_on_insert=True,
+        metadata={"event": messages_service.TOPIC_OPENED_EVENT, "actor_kind": "person"},
+    )
+    if speech.SPOKEN in conn.info:
+        conn.info[speech.SPOKEN].append(line)
+    return line
+
+
 def _take_show_page_offline(conn: Connection, session_id: str) -> None:
     now = _utc_now_iso()
     conn.execute(update(show_pages).where(show_pages.c.session_id == session_id).values(offline_at=now, updated_at=now))
 
 
-def set_partner_topic_archived(conn: Connection, sid: str, archived: bool, *, authorization_context, by_partner=False) -> dict:
-    """``by_partner``: its partner puts it away, not the user. A partner that names it later is told which."""
+def set_partner_topic_archived(
+    conn: Connection,
+    sid: str,
+    archived: bool,
+    *,
+    authorization_context,
+    by_partner: bool = False,
+    undo: bool = False,
+    undo_token: str | None = None,
+) -> dict:
+    """Its place in the list, and no more: its Show Page stays, and what its partner has not read yet is still answered.
+
+    ``by_partner``: its partner puts it away, not the user. A partner that names it later is told which.
+    ``undo``: when True alongside ``archived=False``, removes the quiet ``topic_ended`` line written by this end
+    only when ``undo_token`` matches the current archive operation's token (prevents a stale toast from undoing
+    a newer archive or deleting its ended line).
+    """
+    import secrets
+    from core import speech
+    from storage import empty_topic, messages_service, rooms
+    from storage.models import messages as messages_table
+    from vibe.i18n import t as i18n_t
+
     reserve_write_lock(conn)
     if not is_partner_topic(sid) or not project_access_service.can_read_partner_topic(conn, authorization_context):
+        raise LookupError("not_found")
+    c = agent_sessions.c
+    existing = conn.execute(select(c.status, c.metadata_json).where(c.id == sid, c.visibility == "topic")).first()
+    if existing is None:
         raise LookupError("not_found")
     if not archived:
         current = get_session(conn, sid, authorization_context=authorization_context)
@@ -863,23 +1023,84 @@ def set_partner_topic_archived(conn: Connection, sid: str, archived: bool, *, au
             return current
         if current["project_id"] and not project_access_service.is_active_project(conn, current["project_id"]):
             raise RestoreError("project_archived")
-    now, c = _utc_now_iso(), agent_sessions.c
-    values = dict(status="archived" if archived else "active", updated_at=now)
+
+    now = _utc_now_iso()
+    values: dict[str, Any] = dict(status="archived" if archived else "active", updated_at=now)
+    existing_meta = _load_metadata(existing.metadata_json)
     if archived:  # Put away twice, it keeps the first time.
-        fact = func.json(json.dumps({"by": "partner" if by_partner else "user", "at": now}))
+        fact_payload: dict[str, Any] = {
+            "by": "partner" if by_partner else "user",
+            "at": now,
+            "token": secrets.token_hex(8),
+        }
+        if existing.status == "active" and empty_topic.opened_empty_by(existing_meta) is None:
+            partner_sid = rooms.person_of(conn, sid)
+            if partner_sid and (
+                existing_meta.get("opened_line_emitted") is True
+                or _topic_has_words(conn, partner_sid, sid)
+            ):
+                lang = _configured_ui_language()
+                line = messages_service.append(
+                    conn,
+                    scope_id=None,
+                    session_id=partner_sid,
+                    platform="avibe",
+                    author="system",
+                    author_id=None if by_partner else empty_topic.creator_key(authorization_context),
+                    message_type="notify",
+                    text=i18n_t("partnerTopic.ended", lang),
+                    content={"references": [{"kind": "session", "session_id": sid}]},
+                    read_on_insert=True,
+                    metadata={
+                        "event": messages_service.TOPIC_ENDED_EVENT,
+                        "actor_kind": "partner" if by_partner else "person",
+                    },
+                )
+                fact_payload["line_id"] = line["id"]
+                if speech.SPOKEN in conn.info:
+                    conn.info[speech.SPOKEN].append(line)
+        fact = func.json(json.dumps(fact_payload))
         values["metadata_json"] = case((c.status == "active", func.json_set(c.metadata_json, "$.archived", fact)), else_=c.metadata_json)
     else:
+        if undo:
+            archived_info = existing_meta.get("archived") if isinstance(existing_meta.get("archived"), dict) else None
+            current_token = archived_info.get("token") if archived_info else None
+            if current_token and undo_token != current_token:
+                # A newer end happened after the Undo toast was created; leave it intact.
+                return dict(current, restored=False)
+            line_id = archived_info.get("line_id") if archived_info else None
+            partner_sid = rooms.person_of(conn, sid, gone=True) if isinstance(line_id, str) and line_id else None
+            if partner_sid and isinstance(line_id, str):
+                deleted = conn.execute(
+                    delete(messages_table).where(
+                        messages_table.c.id == line_id,
+                        messages_table.c.session_id == partner_sid,
+                        messages_table.c.author == "system",
+                        messages_table.c.type == "notify",
+                        func.json_extract(messages_table.c.metadata_json, "$.event") == messages_service.TOPIC_ENDED_EVENT,
+                    )
+                )
+                if deleted.rowcount == 1:
+                    try:
+                        conn.exec_driver_sql("DELETE FROM context_message_epochs WHERE message_id = ?", (line_id,))
+                    except Exception:
+                        pass
+                    if speech.SPOKEN in conn.info:
+                        conn.info[speech.SPOKEN].append({"id": line_id, "session_id": partner_sid, "removed": True})
         values["metadata_json"] = func.json_remove(c.metadata_json, "$.archived")
     conn.execute(update(agent_sessions).where(c.id == sid, c.visibility == "topic").values(values))
-    if archived:
-        from storage import message_deliveries
-        from storage.rooms import person_of
-
-        _take_show_page_offline(conn, sid)
-        if person := person_of(conn, sid):
-            message_deliveries.retire_for_archive(conn, person, room_id=sid)
     session = get_session(conn, sid, authorization_context=authorization_context)
     return session if archived else dict(session, restored=True)
+
+
+def reopen_topic(conn: Connection, sid: str, authorization_context) -> dict | None:
+    """Whoever speaks in an ended topic brings it back. None: this is none, or its Project is archived."""
+    if not is_partner_topic(sid):
+        return None
+    try:
+        return set_partner_topic_archived(conn, sid, False, authorization_context=authorization_context)
+    except (LookupError, RestoreError):
+        return None
 
 
 def create_session(
@@ -1262,11 +1483,11 @@ def ensure_bot_session(
 ) -> dict[str, Any]:
     """Resolve a Bot's permanent Session, creating it on first use (``bots.md`` D1, D2).
 
-    The Session is ``ses_<handle>``: no scope, the Bot's Agent, its directory as the workdir. Only the instance Owner
+    The Session is ``ses_<handle>``: no scope, the Bot's Agent, its directory as the workdir. Whoever manages the instance
     initializes or repairs it. The caller prepares ``workdir`` before this reserves the writer lock.
     """
 
-    context = require_instance_role(authorization_context, "owner")
+    context = require_instance_role(authorization_context, "member")
     if desktop_mini_owner_key(context) is None:
         raise ProjectAccessDeniedError
     from core.bots import bot_handle_for_session_id, is_valid_handle
@@ -1544,6 +1765,18 @@ class SessionArchivedError(Exception):
         super().__init__(f"Session {session_id} is archived and cannot be modified.")
 
 
+def update_from_agent(conn: Connection, before: dict, *, if_untitled: bool, **changes: Any) -> tuple[dict, bool]:
+    """Both CLI doors read ``before`` under the write lock. First words are not a deliberate name."""
+    source = (before.get("metadata") or {}).get("title_source")
+    if source in DELIBERATE_TITLE_SOURCES and "title" in changes:
+        if if_untitled or changes["title"] == before["title"]:
+            # Repeating a user-given name must not transfer its authorship.
+            del changes["title"]
+            if not changes.keys() - {"authorization_context"}:
+                return before, False
+    return update_session(conn, before["id"], title_source="agent", **changes), True
+
+
 def update_session(
     conn: Connection,
     session_id: str,
@@ -1593,10 +1826,7 @@ def update_session(
     if is_bot_session_id(session_id):
         reserve_write_lock(conn)
     is_bot_session_row = is_bot_session(conn, session_id)
-    authorization = require_instance_role(
-        authorization_context,
-        "owner" if is_bot_session_row else "member",
-    )
+    authorization = require_instance_role(authorization_context, "member")
     requested_fields = {
         name
         for name, value in (
@@ -1643,6 +1873,10 @@ def update_session(
         ).where(agent_sessions.c.id == session_id)
     ).first()
     if existing is None:
+        raise LookupError(f"Session not found: {session_id}")
+    from storage import empty_topic
+
+    if not empty_topic.visible_to_context(existing.metadata_json, authorization):
         raise LookupError(f"Session not found: {session_id}")
     # THIS READ IS A FAST PATH, NOT THE GUARD. It reserves nothing — pysqlite
     # opens no transaction for a bare SELECT, so SQLite only takes the write lock
@@ -1891,6 +2125,13 @@ def update_session(
         if not isinstance(pinned, bool):
             raise ValueError("pinned must be a boolean")
         values["pinned"] = int(pinned)
+    removed_empty_owner = existing_metadata.pop(empty_topic.OPENED_EMPTY_BY_KEY, None)
+    removed_empty_token = existing_metadata.pop(empty_topic.OPENED_EMPTY_TOKEN_KEY, None)
+    if removed_empty_owner is not None or removed_empty_token is not None:
+        values["metadata_json"] = _dumps_metadata(existing_metadata)
+        if isinstance(removed_empty_owner, str) and removed_empty_owner:
+            empty_topic.forget_candidate(conn, removed_empty_owner, session_id)
+        empty_topic.forget_private_index(conn, session_id)
     if scope_id is not _UNSET:
         target_scope_id = str(scope_id) if scope_id is not None else None
         target_scope = None
@@ -2669,13 +2910,25 @@ def restore_blocker(
 
 
 def restore_session(
-    conn: Connection, session_id: str, *, authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
+    conn: Connection,
+    session_id: str,
+    *,
+    authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
+    undo: bool = False,
+    undo_token: str | None = None,
 ) -> dict[str, Any]:
     """Reopen a chat, never its old work. Serialize with archive and other restores."""
     if is_partner_topic(session_id):
-        if not project_access_service.partner_topic_owner(authorization_context):
+        if not project_access_service.manages(authorization_context):
             raise LookupError("not_found")
-        return set_partner_topic_archived(conn, session_id, False, authorization_context=authorization_context)
+        return set_partner_topic_archived(
+            conn,
+            session_id,
+            False,
+            authorization_context=authorization_context,
+            undo=undo,
+            undo_token=undo_token,
+        )
     context = require_instance_role(authorization_context, "member")
     reserve_write_lock(conn)
     if session_id == WORKSPACE_NOTICE_SESSION_ID or is_bot_session(conn, session_id):
@@ -2757,14 +3010,15 @@ def archive_session(
     context = require_instance_role(authorization_context, "member")
     if is_partner_topic(session_id):
         return set_partner_topic_archived(conn, session_id, True, authorization_context=context)
-    if not context.is_instance_owner and is_bot_session(conn, session_id):
-        # Archiving a Bot's retained conversation remains owner-only.
-        raise LookupError(f"Session not found: {session_id}")
     existing = conn.execute(
         select(agent_sessions.c.status, agent_sessions.c.session_anchor, agent_sessions.c.metadata_json)
         .where(agent_sessions.c.id == session_id)
     ).one_or_none()
     if existing is None:
+        raise LookupError(f"Session not found: {session_id}")
+    from storage import empty_topic
+
+    if not empty_topic.visible_to_context(existing.metadata_json, context):
         raise LookupError(f"Session not found: {session_id}")
     if not _has_runtime_management_access(context):
         if not project_access_service.role_allows(
@@ -2791,6 +3045,8 @@ def archive_session(
     metadata = _load_metadata(existing.metadata_json)
     if existing.status == "active":
         metadata["archive_anchor"] = existing.session_anchor
+    if (empty_owner := empty_topic.opened_empty_by(metadata)) is not None:
+        empty_topic.forget_candidate(conn, empty_owner, session_id)
     conn.execute(
         update(agent_sessions)
         .where(agent_sessions.c.id == session_id)
@@ -2826,6 +3082,11 @@ def archive_session(
         mode=RECLAIM_DELETE,
         reason=f"archive_session:{session_id}",
     )
+    # What it had in hand goes with it: whoever waits for that is told, and it waits for nothing itself.
+    from storage import matters
+
+    with matters.aside(conn, session_id):  # The lane finds whoever waits for it later too (``matters.away``).
+        matters.session_ended(conn, session_id)
 
     # 3) Cancel not-yet-terminal runs for this session. Flag every active run as
     #    cancel-requested (the executor honors it for in-flight ones) and

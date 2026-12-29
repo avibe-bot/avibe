@@ -1,0 +1,201 @@
+version: 1
+capability:
+  id: surface_v1
+  name: Local Surface enrollment and explicit-frame text
+  canonical_tests:
+    - tests/scenarios/surface_v1/test_surface_v1_scenarios.py
+    - tests/scenarios/surface_v1/test_surface_pull.py
+    - tests/scenarios/surface_v1/test_surface_security.py
+    - tests/scenarios/surface_v1/test_surface_review_closure.py
+    - tests/scenarios/surface_v1/test_surface_connection_closure.py
+    - tests/test_sqlite_state_migration.py
+    - tests/test_service_logging.py
+status_legend:
+  covered: executable closed-loop scenario or migration evidence
+scenarios:
+  - id: SURFACE-V1-001
+    name: Only the local Owner can issue one-use, digest-bound invitations
+    status: covered
+    kind: authority
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_v1_scenarios.py::test_surface_owner_enrollment_and_empty_transport
+  - id: SURFACE-V1-002
+    name: Rotation and revocation fence only the selected link across both connection paths
+    status: covered
+    kind: lifecycle
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_v1_scenarios.py::test_surface_rotation_and_revocation_share_socket_authority
+  - id: SURFACE-V1-003
+    name: The empty versioned socket rejects frames and ingress outside its contract
+    status: covered
+    kind: negative_path
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_v1_scenarios.py::test_surface_strict_ingress_and_protocol
+  - id: SURFACE-V1-004
+    name: Expiry and binding retirement are terminal for issued admission
+    status: covered
+    kind: lifecycle
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_v1_scenarios.py::test_surface_expired_invitation_and_binding_epoch_are_terminal
+  - id: SURFACE-V1-005
+    name: Request claims are atomic and replay under the same Surface across rotations
+    status: covered
+    kind: concurrency
+    layer: contract
+    test: tests/scenarios/surface_v1/test_surface_v1_scenarios.py::test_surface_request_claim_is_atomic_and_replayable
+  - id: SURFACE-V1-006
+    name: Only a direct loopback peer with a verified Surface credential can connect
+    status: covered
+    kind: authority
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_v1_scenarios.py::test_surface_conversations_are_loopback_only
+  - id: SURFACE-V1-007
+    name: Schema expansion and test downgrade preserve pre-existing device registry state
+    status: covered
+    kind: migration
+    layer: contract
+    test: tests/test_sqlite_state_migration.py::test_surface_migration_preserves_the_existing_registry_in_both_directions
+  - id: SURFACE-V1-008
+    name: Opening a Surface returns the Bot's current display name with the same routing identity
+    status: covered
+    kind: presentation
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_v1_scenarios.py::test_surface_ready_uses_current_bot_display_name
+  - id: SURFACE-V1-009
+    name: The local Owner CLI activates and rotates digests without disclosing invitation codes
+    status: covered
+    kind: authority
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_v1_scenarios.py::test_surface_management_requires_the_local_cli_and_current_control_bearer
+  - id: SURFACE-V1-010
+    name: Invalid invitations avoid the writer and a full verified queue cannot refuse Owner revocation
+    status: covered
+    kind: concurrency
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_v1_scenarios.py::test_surface_preflight_and_gate_protect_verified_work
+  - id: SURFACE-V1-011
+    name: Transport logs omit wire data and preserve Desktop readiness
+    status: covered
+    kind: privacy
+    layer: contract
+    test: tests/test_service_logging.py::test_service_logging_keeps_startup_signal_and_omits_websocket_wire_data
+  - id: SURFACE-PULL-001
+    name: Ordinary input and steers publish in Web with explicit receipts only
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_pull.py::test_real_delivery_steer_and_silence
+  - id: SURFACE-PULL-002
+    name: Multiple inputs share one Turn and independently readable receipts
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_pull.py::test_socket_multiple_steers_share_durable_stream
+  - id: SURFACE-PULL-003
+    name: Committed text survives reconnect and exact input retry
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_pull.py::test_durable_output_and_same_id_recovery
+  - id: SURFACE-PULL-004
+    name: Request failures have one correlated permanent or retryable receipt
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_pull.py::test_frame_errors
+  - id: SURFACE-PULL-005
+    name: Authorized bounded pages have no aggregate ceiling
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_pull.py::test_pagination_and_isolation
+  - id: SURFACE-PULL-006
+    name: Active lifecycle and output are indexed pure reads
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_pull.py::test_active_status_is_read_only_and_indexed
+  - id: SURFACE-TEXT-003
+    name: Mixed Turn attribution comes only from durable admission and answer mapping
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_pull.py::test_current_turn_steer_has_one_private_stream
+  - id: SURFACE-TEXT-010
+    name: Unread carried steers remain open through the successor Turn
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_pull.py::test_carried_steer_keeps_request_open_until_successor_turn
+  - id: SURFACE-TEXT-011
+    name: Distinct Surfaces retain distinct answer mappings
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_pull.py::test_distinct_surfaces_materialize_distinct_answer_numbers
+  - id: SURFACE-SEC-001
+    name: Controller process authority precedes management body and mutation
+    status: covered
+    kind: authority
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_security.py::test_controller_management_refuses_before_body
+  - id: SURFACE-SEC-002
+    name: Missing and incompatible credential policy is fixed unauthorized
+    status: covered
+    kind: authority
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_security.py::test_incompatible_credentials_are_fixed_401
+  - id: SURFACE-SEC-003
+    name: Runtime capabilities do not change credential compatibility
+    status: covered
+    kind: authority
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_security.py::test_capability_evolution_preserves_compatible_credentials
+  - id: SURFACE-SEC-004
+    name: Rollback reset and upgrade cannot revive old credential authority
+    status: covered
+    kind: authority
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_security.py::test_rollback_reset_upgrade_never_revives_credentials
+  - id: SURFACE-SEC-005
+    name: Local adapters use a valid bearer without process classification
+    status: covered
+    kind: authority
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_security.py::test_adapter_bearer_needs_no_process_identity
+  - id: SURFACE-SEC-006
+    name: Controller relay requires verified control authority and a Surface bearer
+    status: covered
+    kind: authority
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_security.py::test_controller_transport_requires_both_bearers
+  - id: SURFACE-SEC-007
+    name: Management requires positively resolved TCP caller identity
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_review_closure.py::test_management_requires_resolved_tcp_peer
+  - id: SURFACE-PULL-007
+    name: Blocked steer preserves receipts, heartbeats, wake order and disconnect survival
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_review_closure.py::test_slow_steer_reservation_keeps_reader_and_work_alive
+  - id: SURFACE-PULL-008
+    name: Registered source reaches model start and steer without changing Web text
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_review_closure.py::test_registered_source_reaches_start_and_steer
+  - id: SURFACE-PULL-012
+    name: Shared Delivery admission owns Surface and Web consumption order
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_connection_closure.py::test_surface_and_web_reach_bot_in_admission_order
+  - id: SURFACE-PULL-014
+    name: Registered line explains speaker uncertainty once per context
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_connection_closure.py::test_source_explanation_is_once_per_context_and_quotes_imitation

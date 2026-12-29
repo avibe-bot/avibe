@@ -31,7 +31,9 @@ from typing import Any, AsyncIterator, Optional
 import httpx
 
 from core import control_ipc, unix_control
+from vibe import ui_liveness
 from core.mobile_health_contract import MobileError
+from vibe.health_refusal_log import log_device_cause
 
 logger = logging.getLogger(__name__)
 
@@ -218,7 +220,7 @@ async def _unary_get(path: str, socket_path: Optional[Path], timeout: httpx.Time
     """Only health and turn-state GETs share transport. Revalidate on every attempt."""
     loop = asyncio.get_running_loop()
     for attempt in range(2):
-        key = await asyncio.to_thread(_resolve_generation, socket_path)
+        key = await ui_liveness.offload(_resolve_generation, socket_path)
         endpoint, _ = key
         holder = _unary_clients.get(id(loop))
         previous = None
@@ -604,7 +606,7 @@ async def mcp_request(
 
 
 @asynccontextmanager
-async def device_voice_stream(action: str, arguments: dict[str, Any]):
+async def device_voice_stream(action: str, arguments: dict[str, Any], *, admission_deadline: float | None = None):
     """Expose only the named voice operation and its response stream to the plugin."""
     import aiohttp
     from core.control_requests import new_request
@@ -612,6 +614,9 @@ async def device_voice_stream(action: str, arguments: dict[str, Any]):
     if os.name == "nt":
         raise ValueError("unix_host_required")
     request = new_request("device.voice", {"action": action, **arguments})
+    if admission_deadline is not None:
+        from dataclasses import replace
+        request = replace(request, deadline=min(request.deadline, admission_deadline))
     writers = set()
 
     class OwnedRequest(aiohttp.ClientRequest):
@@ -855,10 +860,30 @@ async def dispatch_async(
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
 
-async def archive_session(session_id: str, *, socket_path: Optional[Path] = None) -> dict[str, Any]:
+async def archive_session(
+    session_id: str,
+    *,
+    authorization_context: Any = None,
+    socket_path: Optional[Path] = None,
+) -> dict[str, Any]:
     """Await accepted archive completion, without a transport reporting deadline."""
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
+    payload: dict[str, Any] = {"session_id": session_id}
+    if authorization_context is not None:
+        payload["authorization_context"] = {
+            "instance_role": getattr(authorization_context, "instance_role", None),
+            "subject": getattr(authorization_context, "subject", None),
+            "email": getattr(authorization_context, "email", None),
+            "instance_id": getattr(authorization_context, "instance_id", None),
+            "instance_access_source": getattr(authorization_context, "instance_access_source", None),
+            "organization_id": getattr(authorization_context, "organization_id", None),
+            "organization_member_id": getattr(authorization_context, "organization_member_id", None),
+            "organization_role": getattr(authorization_context, "organization_role", None),
+            "group_ids": sorted(getattr(authorization_context, "group_ids", ()) or ()),
+            "is_remote": bool(getattr(authorization_context, "is_remote", False)),
+            "instance_kind": getattr(authorization_context, "instance_kind", None),
+        }
     try:
         async with httpx.AsyncClient(
             transport=transport,
@@ -866,7 +891,7 @@ async def archive_session(session_id: str, *, socket_path: Optional[Path] = None
             headers=endpoint.headers,
             timeout=httpx.Timeout(None, connect=5.0),
         ) as client:
-            resp = await client.post("/internal/sessions/archive", json={"session_id": session_id})
+            resp = await client.post("/internal/sessions/archive", json=payload)
             _validate_response(resp, endpoint)
     except _SOCKET_CONNECT_ERRORS as exc:
         raise InternalServerUnavailable(str(exc)) from exc
@@ -1697,8 +1722,18 @@ def prepare_schedule_proof_sync(socket_path: Optional[Path] = None) -> bool:
                           headers=endpoint.headers, timeout=httpx.Timeout(20.0, connect=1.0)) as client:
             response = client.post('/internal/device-owner-proof/refresh')
             _validate_response(response, endpoint)
-            return response.status_code == 200 and response.json() == {'ready': True}
-    except (httpx.TransportError, OSError, ValueError, InternalServerUnavailable):
+            if response.status_code != 200:
+                log_device_cause('schedule_proof', 'ipc_http_error')
+                return False
+            data = response.json()
+            if data not in ({'ready': True}, {'ready': False}):
+                log_device_cause('schedule_proof', 'ipc_invalid_response')
+            return data == {'ready': True}
+    except (httpx.TransportError, OSError, ValueError, InternalServerUnavailable) as exc:
+        log_device_cause('schedule_proof', 'ipc_invalid_response', error=exc, kinds={
+            httpx.TimeoutException: 'ipc_timeout', httpx.TransportError: 'ipc_transport_error',
+            OSError: 'ipc_os_error', InternalServerUnavailable: 'ipc_unavailable',
+        })
         return False
 
 
@@ -1899,3 +1934,50 @@ def _browser_channel_response(response, endpoint):
         # The owner closed between the authenticated headers and body.
         raise MobileError("authorization_unavailable", 503)
     return response.json()
+
+
+async def surface_request(path: str, data: dict[str, Any]) -> tuple[int, dict]:
+    """Submit a Surface operation through authenticated local Controller IPC."""
+    from core import surface_v1 as wire
+
+    endpoint = await _resolve_endpoint_async(None)
+    if endpoint.descriptor is None:
+        raise InternalServerUnavailable("Surface control endpoint unavailable")
+    try:
+        async with httpx.AsyncClient(
+            transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
+            timeout=httpx.Timeout(15, connect=3), trust_env=False,
+        ) as client:
+            response = await client.post(wire.IPC_PREFIX + path, json=data)
+            _validate_response(response, endpoint)
+            payload = response.json()
+            if (response.status_code == 404 and payload == {"detail": "Not Found"}) or not isinstance(payload, dict):
+                raise InternalServerUnavailable("Surface control endpoint unavailable")
+            return response.status_code, payload
+    except (httpx.TransportError, ValueError) as exc:
+        raise InternalServerUnavailable("Surface control endpoint unavailable") from exc
+
+
+@asynccontextmanager
+async def surface_socket(credential: str):
+    """Use the current owner-private control endpoint and its generation proof."""
+    from websockets.asyncio.client import connect, unix_connect
+
+    from core import surface_v1 as wire
+
+    endpoint = await _resolve_endpoint_async(None)
+    if endpoint.descriptor is None:
+        raise InternalServerUnavailable("Surface control endpoint unavailable")
+    uri = endpoint.base_url.replace("http://", "ws://", 1) + wire.IPC_CONVERSATIONS
+    options = {"additional_headers": {**endpoint.headers, wire.IPC_SURFACE_AUTH: "Bearer " + credential},
+               "max_size": None, "max_queue": 1, "compression": None, "proxy": None,
+               "open_timeout": 3, "close_timeout": 2, "ping_interval": None}
+    if endpoint.socket_path is not None:
+        connection = unix_connect(path=str(endpoint.socket_path), uri=uri, **options)
+    else:
+        connection = connect(uri, **options)
+    async with connection as websocket:
+        instance_headers = websocket.response.headers.get_all(control_ipc.CONTROL_IPC_INSTANCE_HEADER)
+        if len(instance_headers) != 1 or not control_ipc.response_instance_matches(endpoint.descriptor, instance_headers[0]):
+            raise InternalServerUnavailable("Surface control response came from a stale instance")
+        yield websocket

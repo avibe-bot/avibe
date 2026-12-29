@@ -207,9 +207,8 @@ explicit true-Owner guard. No schema, dependencies or cloud aggregation changed.
 - PERMISSIONS-018: RemoteAccess rendered with the actual authorization provider;
   paired/unpaired Member pairing cannot submit, transport works and Owner pairs.
 - PERMISSIONS-019: real skill diagnostics/clear storage and read-only SQL including
-  CTEs; Member admitted, lower roles denied, SQL writes/raw Vault secrets denied.
-  In a Turn that does not run for the Owner every table is closed but the words and
-  figures of the chats that person may read (`storage/context_recall.py::Reader`).
+  CTEs; a Member reads what the Owner reads, lower roles are refused, SQL
+  writes/raw Vault secrets denied.
 
 Known by design: Show publication policy is unchanged; inbox read markers and
 Workbench toggles retain their existing shared semantics. Memory principal,

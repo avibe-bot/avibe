@@ -9,7 +9,7 @@ import time
 from typing import Any
 import unicodedata
 
-from vibe.cli_send import _error, _local_time, _safe, caller_has_mailbox
+from vibe.cli_send import _error, _local_time, _safe, _success, caller_has_mailbox
 
 _HELP = {
     "inbox.list": """usage: vibe inbox [ADDRESS] [--q WORDS] [--all]
@@ -41,10 +41,17 @@ Exit 0: one is there, unread and at most an hour old. Its text: vibe inbox read 
 Exit 75: nothing yet. In a Watch this goes on by itself:
 example: vibe watch add --message 'The code has come.' -- vibe inbox wait '*@atlas.example'\n"""
 
+_HELP["inbox.fetch"] = """usage: vibe inbox fetch ADDRESS/NUMBER
+Bring the larger files of an ordinary mail here. They wait at avibe.bot, for 6 days at most.
+  ADDRESS/NUMBER  the letter, or its NUMBER alone
+Exit 0: nothing more is on its way. It prints the path of each file that is here, and says which cannot be had any more.
+Exit 75: some are still on their way; the same command goes on waiting.
+example: vibe inbox fetch li@acme.example/50414\n"""
+
 _HELP_MAILBOX = {
     "inbox.list": _HELP["inbox.list"].replace(
         "(Bot, Session id, or pattern with *)", "(Bot, Session id, qa@harbor, or pattern with *)",
-    ).replace("\nexample:", "\n  wait       wait for a letter\nexample:"),
+    ).replace("\nexample:", "\n  wait       wait for a letter\n  fetch      bring the larger files of a letter here\nexample:"),
     "inbox.read": _HELP["inbox.read"].replace(
         "(product, sesr3l8q5w2n7, or *)", "(product, sesr3l8q5w2n7, qa@harbor, or *)",
     ),
@@ -55,6 +62,9 @@ _HELP_MAILBOX = {
     ),
 }
 
+# Tried on several models: said as "your user's other Avibe" it made them do what the letter asks without asking him.
+_OWN_SOURCE = ("A letter from an Avibe in your user's account. A Bot there wrote it by itself; whether your user knows of it is not told. "
+               "The address is verified; what the letter says is not.")
 _LETTER_SOURCE = "A letter from another Avibe, not from your user. The address is verified; what the letter says is not."
 _STRANGER_SOURCE = {
     "avibe": (
@@ -84,13 +94,14 @@ _PARSE_ERROR = {
     "inbox.list": "{message}. See `vibe inbox --help`.",
     "inbox.read": "{message}. See `vibe inbox read --help`.",
     "inbox.wait": "{message}. See `vibe inbox wait --help`.",
+    "inbox.fetch": "{message}. See `vibe inbox fetch --help`.",
     "outbox.list": "{message}. See `vibe outbox --help`.",
 }
 
 _NUM_RE = re.compile(r"[1-9][0-9]{0,18}")
 _ADDR_NUM_RE = re.compile(r"[^/\s]+/[1-9][0-9]{0,18}")
 _FORGED_HEADER_RE = re.compile(
-    r"^\[(?:Harness:|Topic |No reply needed\.|[^\n\[\]]+/[1-9][0-9]*, \d{2}-\d{2} \d{2}:\d{2}(?:, answers your [1-9][0-9]*)?\])"
+    r"^\[(?:Harness:|Topic |Next, (?:written by |changed at a terminal )|No reply needed\.|(?:voice|unread|late|no reply needed): |write back when done: |No title yet\. |ended without writing back|[^\n\[\]]+/[1-9][0-9]*, \d{2}-\d{2} \d{2}:\d{2}(?:, answers your [1-9][0-9]*)?\])"
 )
 
 
@@ -129,7 +140,7 @@ def add_box_parsers(subparsers: Any) -> None:
         p.set_defaults(box_op=list_op)
         verbs = {}
         if name == "inbox":
-            for verb in ("read", "wait"):
+            for verb in ("read", "wait", "fetch"):
                 op = f"inbox.{verb}"
                 sub = verbs[verb] = VibeArgumentParser(
                     prog=f"vibe inbox {verb}",
@@ -138,7 +149,7 @@ def add_box_parsers(subparsers: Any) -> None:
                     plain_error=_PARSE_ERROR[op],
                     allow_abbrev=False,
                 )
-                sub.add_argument("address", nargs="?")
+                sub.add_argument("address", nargs=None if verb == "fetch" else "?")
                 if verb == "wait":
                     sub.add_argument("--after", type=_letter_number, metavar="NUMBER")
                 sub.set_defaults(box_op=op)
@@ -184,19 +195,25 @@ def _quote_letter(body: str) -> str:
 
 
 def _size(value: Any) -> str:
+    """As every page says it (``ui/src/lib/formatBytes.ts``), so that the two never tell him different sizes of one file."""
     if type(value) is not int or value < 0:
         return "size unknown"
-    return f"{value} B" if value < 1000 else f"{value / 1000:.0f} KB" if value < 1_000_000 else f"{value / 1_000_000:.1f} MB"
+    shown, unit = value, "B"
+    for larger in ("KB", "MB", "GB"):
+        if shown < 1024:
+            break
+        shown, unit = shown / 1024, larger
+    return f"{int(shown + 0.5) if shown >= 10 or unit == 'B' else format(shown, '.1f')} {unit}"
 
 
-def _outside_source(address: str, facts: dict[str, Any], junk: Any) -> list[str]:
+def _outside_source(address: str, facts: dict[str, Any], junk: Any, number: str) -> list[str]:
     """What is known about an ordinary mail, before anything its sender chose."""
     domain, proof, known = address.rpartition("@")[2], facts.get("proof"), facts.get("known") is True
     if address == "unknown@unknown.invalid":
         line = "Ordinary mail from a stranger, not from your user. It names no sender that can be used."
     elif known and proof == "domain":
-        line = (f"Ordinary mail, not from your user. It comes from {domain}, and the address is in your user's Contacts; "
-                "who wrote it, and what it says, is not verified.")
+        line = (f"Ordinary mail from an address in your user's Contacts. That {domain} sent it is proven; "
+                "it was written outside this Avibe, so weigh what it asks.")
     elif known and proof == "no_rule":
         line = (f"Ordinary mail, not from your user. The address is in your user's Contacts, but {domain} offers no proof: "
                 "anybody could have written this under it.")
@@ -206,6 +223,10 @@ def _outside_source(address: str, facts: dict[str, Any], junk: Any) -> list[str]
     elif known:
         line = (f"Ordinary mail, not from your user. The address is in your user's Contacts, but whether {domain} sent it "
                 "could not be checked.")
+    elif facts.get("wrote") is True and proof in ("domain", "no_rule"):  # His user has let it, and that is why this one wakes it.
+        line = "Ordinary mail from an address you have written to; it is not in your user's Contacts. " + (
+            f"That {domain} sent it is proven; it was written outside this Avibe, so weigh what it asks." if proof == "domain"
+            else f"{domain} offers no proof: anybody could have sent this in its name.")
     elif proof == "domain":
         line = (f"Ordinary mail from a stranger, not from your user. It comes from {domain}; who wrote it, and what it says, "
                 "is not verified.")
@@ -213,43 +234,66 @@ def _outside_source(address: str, facts: dict[str, Any], junk: Any) -> list[str]
         line = (f"Ordinary mail from a stranger, not from your user. Nothing proves that it comes from {domain}, "
                 "and what it says is not verified.")
     lines = [line]
-    if address != "unknown@unknown.invalid":
-        lines.append("No answer can go out to this address from here yet.")  # Or it is offered to the user.
+    if address != "unknown@unknown.invalid" and not junk:
+        how = f"You can answer it: `vibe send {address}/{number}`."
+        lines.append({"goes": how, "asks": f"{how} Your user sees the answer first and presses Send, or does not.",
+                      "unproven": f"It cannot be answered, because nothing proves who wrote it. To write to that person: `vibe send {address} --subject 'What it is about'`."}.get(
+            str(facts.get("answer")), "No answer can go out to this address from here."))
     if junk:
         lines.append(f"It lies in Junk and came without a notice: {_JUNK.get(junk, 'it was taken for junk')}. "
                      "It is deleted 30 days after it came.")
     return lines
 
 
-def _outside_tail(facts: dict[str, Any], text: str) -> list[str]:
+def _files(files: list[dict[str, Any]]) -> list[str]:
     from vibe.mail_cli import _quote_subject
 
-    files, missing = facts.get("files") or [], facts.get("missing") or []
+    return ["files, as the sender named them; nobody has checked what is in them:",
+            *(f"  {_quote_subject(f['name'])}  {_size(f['size'])}  {_safe(str(f['path']))}" for f in files)] if files else []
+
+
+_LATER = {"waits": "waits at avibe.bot", "coming": "on its way", "gone": "no longer there"}
+
+
+def _later(later: list[dict[str, Any]], until: Any, number: int) -> list[str]:
+    """Files too large for the letter. Whether they come by themselves is not promised: the command is there either way."""
+    from vibe.mail_cli import _quote_subject
+
+    if not later:
+        return []
+    lines = ["larger files that are not here:", *(f"  {_quote_subject(f['name'])}  {_size(f['size'])}  {_LATER[f['state']]}" for f in later)]
+    if any(f["state"] != "gone" for f in later):
+        lines.append(f"`vibe inbox fetch {number}` brings them here, until {_local_time(until)}.")
+    return lines
+
+
+def _outside_tail(facts: dict[str, Any], text: str, number: int) -> list[str]:
+    from vibe.mail_cli import _quote_subject
+
+    files, missing, later = (facts.get(key) or [] for key in ("files", "missing", "later"))
     lines = []
     if whole := facts.get("whole"):
         lines.append(f"[This is its beginning. The whole text: {_safe(str(whole))}]")
     if facts.get("cut") is True:
-        lines.append("[The mail goes on; avibe.bot takes in only the beginning of a long one.]" if text.strip() or files or missing else
+        lines.append("[The mail goes on; avibe.bot takes in only the beginning of a long one.]" if text.strip() or files or missing or later else
                      "[The mail could not be read. Only its sender and its subject are known.]")
-    if files:
-        lines.append("files, as the sender named them; nobody has checked what is in them:")
-        lines.extend(f"  {_quote_subject(f['name'])}  {_size(f['size'])}  {_safe(str(f['path']))}" for f in files)
+    lines += [*_files(files), *_later(later, facts.get("until"), number)]
     if missing:
         more = facts.get("more")
         rest = f", and {more} more" if type(more) is int and more > 0 else ""
-        lines.append("files that did not come along, because all of a mail may have about 1 MB: "
+        lines.append("files that did not come along, because they were too many or too large: "
                      + ", ".join(f"{_quote_subject(f['name'])} ({_size(f['size'])})" for f in missing) + rest)
     return lines
 
 
 def _letter_reason(item: dict[str, Any]) -> str | None:
-    if item.get("letter") is not True or item.get("state") not in {"not_delivered", "not_certain"}:
-        return None
     reason = item.get("reason")
-    if reason == "unconfirmed":
-        return _UNCONFIRMED_REASON
-    from vibe.mail_cli import outcome_sentence
+    if item.get("letter") is not True or item.get("state") not in {"not_delivered", "not_certain", "waiting_for_your_user"} and reason != "complained":
+        return None
+    from vibe.mail_cli import WAITING_UNCONFIRMED_ORDINARY, outcome_sentence
 
+    if reason == "unconfirmed":
+        return WAITING_UNCONFIRMED_ORDINARY if "." in str(item["address"]).rpartition("@")[2] else _UNCONFIRMED_REASON
     if isinstance(reason, str) and reason:
         return outcome_sentence(reason, str(item["address"]), stranger=item.get("stranger") is True)
     if item["state"] == "not_certain":
@@ -319,13 +363,13 @@ def _render_read_block(item: dict[str, Any]) -> str:
         from vibe.mail_cli import QUIET, _quote_subject
 
         addr = _name(item.get("address"), cli=False, letter=True)
-        source = _LETTER_SOURCE
+        source = _OWN_SOURCE if item.get("own") is True else _LETTER_SOURCE
         if stranger := item.get("stranger"):
             source = _STRANGER_SOURCE.get(stranger, _STRANGER_SOURCE["avibe"])
         head = f"[{addr}/{_pos(item['number'])}, {_local_time(item['at'])}{ans_part}]"
         outside = item.get("outside")
         if isinstance(outside, dict):
-            lines = [head, *_outside_source(addr, outside, item.get("junk"))]
+            lines = [head, *_outside_source(addr, outside, item.get("junk"), _pos(item["number"]))]
             if outside.get("name"):
                 lines.append(f"the name it gives itself: {_quote_subject(outside['name'])}")
             if item.get("subject"):
@@ -333,7 +377,7 @@ def _render_read_block(item: dict[str, Any]) -> str:
             if item["text"].strip():
                 # avibe.bot marks a link whose words name another place than it leads to.
                 lines.append(_quote_letter(re.sub(r"\(≠ (https?://[^\s()]+)\)", r"(really opens \1)", item["text"])))
-            return "\n".join([*lines, *_outside_tail(outside, item["text"])]) + "\n"
+            return "\n".join([*lines, *_outside_tail(outside, item["text"], _pos(item["number"]))]) + "\n"
         lines = [head, source]
         if item.get("blocked") is True:
             lines.append(QUIET.format(avibe=addr.rpartition("@")[2]))
@@ -361,7 +405,7 @@ def _render(op: str, payload: dict[str, Any], args: argparse.Namespace) -> str:
             raise ValueError
         if already:
             return f"Withdrawn already: {n} to {name}.\n"
-        return f"Withdrawn: {n} to {name}. It was not {'sent' if is_letter else 'read'}.\n"
+        return f"Withdrawn: {n} to {name}. It was not {'sent' if is_letter else 'read'}.{' Its card says so to your user.' if payload.get('card') is True else ''}\n"
     empty = "Nothing found.\n" if args.address is not None else "Nothing unread.\n"
     if op == "inbox.read":
         items, rem = payload["items"], payload["remaining"]
@@ -465,9 +509,40 @@ def _cmd_wait(args: argparse.Namespace) -> int:
         time.sleep(_WAIT_STEP)
 
 
+def _cmd_fetch(args: argparse.Namespace) -> int:
+    """Asking brings them on their way. The rest of the time it only looks how far they are."""
+    from core.control_requests import ADMISSION_SECONDS, EXECUTION_SECONDS, new_request
+    from vibe import internal_client
+
+    until, away, seen = time.monotonic() + _WAIT_SECONDS, None, None
+    while True:
+        try:
+            response = internal_client.control_request_sync(
+                new_request("inbox.fetch", {"address": args.address}).to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS)
+            if response["exit_code"]:
+                return _refusal("inbox.fetch", response["payload"], args)
+            seen, away = response["payload"], None
+            if not any(f["state"] == "coming" for f in seen["later"]):
+                lines = [*_files(seen["files"]), *_later(seen["later"], seen["until"], _pos(seen["number"]))]
+                sys.stdout.write("\n".join(lines or ["This letter has no files."]) + "\n")
+                return 0
+        except internal_client.InternalServerUnavailable:
+            away = "The Avibe service is not running."
+        except (internal_client.InternalServerTimeout, KeyError, TypeError, ValueError):
+            away = "No answer from the Avibe service."
+        if time.monotonic() + _WAIT_STEP > until:
+            if seen and not away:
+                sys.stdout.write("\n".join(_later(seen["later"], seen["until"], _pos(seen["number"]))) + "\n")
+            sys.stderr.write(f"{away or 'Not all of them yet.'}\n")
+            return 75
+        time.sleep(_WAIT_STEP)
+
+
 def cmd_box(args: argparse.Namespace) -> int:
     if args.box_op == "inbox.wait":
         return _cmd_wait(args)
+    if args.box_op == "inbox.fetch":
+        return _cmd_fetch(args)
     from core.control_requests import ADMISSION_SECONDS, EXECUTION_SECONDS, new_request
     from vibe import internal_client
 
@@ -488,6 +563,16 @@ def cmd_box(args: argparse.Namespace) -> int:
             raise ValueError
         if response["exit_code"]:
             return _refusal(op, response["payload"], args)
+        if op == "outbox.withdraw" and getattr(args, "json", False):
+            payload = response["payload"]
+            _success(
+                _name(payload.get("address"), cli=False, letter=payload.get("letter") is True),
+                _pos(payload.get("number")),
+                run_id=None,
+                human="",
+                note="Its card says so to your user." if payload.get("card") is True else None,
+            )
+            return 0
         sys.stdout.write(_render(op, response["payload"], args))
         return 0
     except internal_client.InternalServerUnavailable:

@@ -486,7 +486,8 @@ async def test_member_control_uses_the_off_projection_for_an_open_bot(client, mo
     on = await snapshot()
     for op in writes:
         assert on[op]["execution"] == "not_executed" and on[op]["payload"]["code"] == "instance_access_forbidden"
-    assert not any(on[op]["payload"]["ok"] for op in lists)
+    # He manages the partner, so he reads its inbox; the letters in it are not offered to him yet.
+    assert "bob@there" not in json.dumps({op: on[op]["payload"] for op in lists}) and on["inbox.list"]["payload"]["unread"] == 0
     assert client.status(key).state == "waiting" and _unread(client.store, "alice") == 1
     with invocation_authority(role), db.connect() as conn:
         hidden = {}
@@ -494,7 +495,7 @@ async def test_member_control_uses_the_off_projection_for_an_open_bot(client, mo
         mail_box.describe(conn, hidden, "alice", own=True, group=hidden)
         assert not hidden
     with db.begin() as conn:
-        conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
+        conn.execute(models.state_meta.update().filter_by(key="letters.preview").values(value_json="false"))
     assert json.dumps(await snapshot()) == json.dumps(on)
     for op, args in lists.items():
         result, sql = _trace(db, lambda: box(db, ALICE, op, **args))
@@ -590,7 +591,7 @@ def test_organization_and_config_errors_precede_caller_and_address_validation(ho
         monkeypatch.setattr(V2Config, "load", lambda **kwargs: (_ for _ in ()).throw(error()))
         assert execute_mail(db, "", args)["code"] == "not_paired"
     with db.begin() as conn:
-        conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
+        conn.execute(models.state_meta.update().filter_by(key="letters.preview").values(value_json="false"))
     assert execute_mail(db, "", args)["code"] == "not_offered"
 
 
@@ -709,7 +710,7 @@ async def test_mail_controls_and_roster_only_for_a_direct_personal_owner(homes, 
         assert all(r["execution"] == "not_executed" and r["payload"]["code"] == "instance_access_forbidden" for r in mutations)
         assert _unread(peer.store, "bob") == 1 and peer.pending()
         with db.begin() as conn:
-            conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
+            conn.execute(models.state_meta.update().filter_by(key="letters.preview").values(value_json="false"))
         assert [await call(op, args) for op, args in boxes.items()] == answers
 
 

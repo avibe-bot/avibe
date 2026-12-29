@@ -10,7 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from core.handlers.session_handler import ClaudeSessionNotFoundError, SessionHandler
+from core.handlers.session_handler import SessionHandler
 from core.resource_governance import AgentResourceFailure
 from modules.im import MessageContext
 
@@ -450,37 +450,6 @@ def test_alias_session_base_clears_source_even_when_alias_already_exists() -> No
     assert changed is True
     assert controller.sessions.alias_calls == [("slack::C123", "slack_scheduled-abc", "slack_171717.123")]
     assert controller.sessions.clear_calls == [("slack::C123", "slack_scheduled-abc")]
-
-
-def test_claude_session_not_found_error_is_reported_without_cleanup() -> None:
-    controller = _Controller(platform="slack", dm_threads=False)
-    controller.im_client = _FakeIM()
-    handler = SessionHandler(controller)
-    cleanup_calls = []
-
-    async def _cleanup_session(composite_key: str) -> None:
-        cleanup_calls.append(composite_key)
-
-    handler.cleanup_session = _cleanup_session
-    context = MessageContext(user_id="U123", channel_id="C123", platform="slack")
-
-    asyncio.run(
-        handler.handle_session_error(
-            "slack_C123:/tmp/other",
-            context,
-            ClaudeSessionNotFoundError(
-                session_id="11111111-1111-1111-1111-111111111111",
-                working_path="/tmp/other",
-            ),
-        )
-    )
-
-    assert cleanup_calls == []
-    assert len(controller.im_client.sent_messages) == 1
-    _, message = controller.im_client.sent_messages[0]
-    assert message.startswith("ERR:Claude Code could not find the historical session")
-    assert "11111111-1111-1111-1111-111111111111" in message
-    assert "/tmp/other" in message
 
 
 @pytest.mark.parametrize("trigger", [None, "watch"])

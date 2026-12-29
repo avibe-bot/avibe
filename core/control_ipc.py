@@ -337,36 +337,74 @@ def _proc_pidpath():
     return lookup
 
 
-def earlier_unix_caller(sock: socket.socket | None) -> bool:
-    """Classify callers of earlier versions once per Unix connection."""
+@dataclass(frozen=True)
+class UnixPeerIdentity:
+    pid: int
+    uid: int
+    executable: str
+
+
+def _unix_peer_credentials(sock: socket.socket | None) -> tuple[int, int]:
     if sock is None or sock.family != socket.AF_UNIX:
-        return False
+        raise OSError("Unix peer identity unavailable")
     try:
         if sys.platform == "darwin":
             # SOL_LOCAL, LOCAL_PEERCRED: xucred starts with version and uid.
             version, uid = struct.unpack_from("II", sock.getsockopt(0, 1, 76))
             if version != 0:
-                return False
+                raise OSError("Unix peer identity unavailable")
+            try:
+                pid, = struct.unpack("i", sock.getsockopt(0, 2, 4))
+            except (OSError, struct.error):
+                # Legacy admission accepted a verified UID without a readable
+                # PID; strict unix_peer_identity rejects the zero below.
+                pid = 0
         elif sys.platform.startswith("linux"):
             pid, uid, _ = struct.unpack("iII", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         else:
-            return False
-    except (OSError, struct.error):
-        return False
+            raise OSError("Unix peer identity unavailable")
+    except struct.error:
+        raise OSError("Unix peer identity unavailable") from None
     if uid != os.geteuid():
-        return False
+        raise OSError("Unix peer owner mismatch")
+    return pid, uid
+
+
+def _unix_peer_executable(pid: int) -> str:
+    if pid <= 0:
+        raise OSError("Unix peer process unavailable")
     try:
         if sys.platform == "darwin":
             import ctypes
 
-            pid, = struct.unpack("i", sock.getsockopt(0, 2, 4))  # LOCAL_PEERPID
             path = ctypes.create_string_buffer(4096)
-            if pid <= 0 or _proc_pidpath()(pid, path, len(path)) <= 0:
-                return True
+            if _proc_pidpath()(pid, path, len(path)) <= 0:
+                raise OSError("Unix peer executable unavailable")
             executable = os.fsdecode(path.value)
         else:
             executable = os.readlink(f"/proc/{pid}/exe")
-    except (OSError, AttributeError, struct.error):
+    except AttributeError:
+        raise OSError("Unix peer executable unavailable") from None
+    if not executable:
+        raise OSError("Unix peer executable unavailable")
+    return executable
+
+
+def unix_peer_identity(sock: socket.socket | None) -> UnixPeerIdentity:
+    """Strict identity for new authority gates; no legacy permissive fallback."""
+    pid, uid = _unix_peer_credentials(sock)
+    return UnixPeerIdentity(pid, uid, _unix_peer_executable(pid))
+
+
+def earlier_unix_caller(sock: socket.socket | None) -> bool:
+    """Keep earlier-version compatibility separate from strict peer authority."""
+    try:
+        pid, _ = _unix_peer_credentials(sock)
+    except OSError:
+        return False
+    try:
+        executable = _unix_peer_executable(pid)
+    except OSError:
         return True
     return os.path.basename(executable).removeprefix(".").lower().startswith(("python", "node"))
 

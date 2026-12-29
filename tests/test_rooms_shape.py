@@ -15,12 +15,14 @@ ROOT = Path(__file__).parents[1]
 ASKS = {
     "core/handlers/room_revisions.py", "core/mention_resolution.py", "core/notification_categories.py",
     "core/scheduled_tasks_models.py", "core/send_address.py", "core/services/session_fork.py", "core/services/who.py",
-    "core/session_turns.py", "core/show_pages.py", "core/speech.py", "core/speech_route.py", "core/tool_activity.py",
-    "core/web_push_notifications.py", "storage/agent_activity_service.py",
+    "core/session_turns.py", "core/show_pages.py", "core/speech_route.py", "core/tool_activity.py",
+    "core/web_push_notifications.py",
     "storage/agent_session_rows.py", "storage/context_rewrite.py", "storage/message_revisions.py",
     "storage/messages_service.py", "storage/project_access_service.py", "storage/restore_points.py",
-    "storage/revision_display.py", "storage/revision_replies.py", "storage/room_numbers.py", "storage/rooms.py",
-    "storage/sessions_service.py", "storage/topic_list.py", "storage/workbench_sessions_service.py",
+    # Resolve rooms and their readers in a batch rather than calling rooms.place once per room.
+    "storage/message_todos.py",
+    "storage/room_numbers.py", "storage/rooms.py",
+    "storage/sessions_service.py", "storage/topic_list.py", "storage/turn_speech.py", "storage/workbench_sessions_service.py",
     "vibe/cli_send.py", "vibe/cli_session.py", "vibe/ui_server.py",
 }
 

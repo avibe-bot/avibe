@@ -7,12 +7,17 @@
 // it whatever the UI language. The raw Emojibase files for both languages are
 // about 1.5 MB; the entries keep only what the picker reads (about 200 kB, 90 kB
 // gzipped), in a chunk of their own that loads when the full set first opens.
+//
+// Which of them can be put on a message is the server's to say: it is read from
+// the server's own list (`vibe/data/reaction_emojis.json`), so the two cannot differ.
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import type { Plugin } from 'vite';
 
 const EMOJI_CATALOG_MODULE = 'virtual:emoji-catalog';
 const RESOLVED_ID = `\0${EMOJI_CATALOG_MODULE}`;
+const REACTIONS = fileURLToPath(new URL('../../vibe/data/reaction_emojis.json', import.meta.url));
 
 /** See `src/lib/emojiCatalog.d.ts`, which the picker reads it through. */
 type CatalogEntry = [
@@ -20,6 +25,7 @@ type CatalogEntry = [
   group: number,
   version: number,
   flag: 0 | 1,
+  message: 0 | 1,
   en: string[],
   zh: string[],
   skins?: string[],
@@ -54,6 +60,8 @@ function buildEmojiCatalog(): CatalogEntry[] {
     messages.subgroups.filter((subgroup) => subgroup.key.endsWith('-flag')).map((subgroup) => subgroup.order),
   );
   const zh = new Map(readJson<EmojibaseEmoji[]>('emojibase-data/zh/data.json').map((emoji) => [emoji.hexcode, emoji]));
+  const { emojis } = JSON.parse(readFileSync(REACTIONS, 'utf8')) as { emojis: Record<string, string> };
+  const onMessages = new Set(Object.values(emojis).flatMap((group) => group.split(' ')));
   const entries: CatalogEntry[] = [];
   for (const emoji of readJson<EmojibaseEmoji[]>('emojibase-data/en/data.json')) {
     if (emoji.group === undefined || emoji.group === component) continue;
@@ -68,12 +76,14 @@ function buildEmojiCatalog(): CatalogEntry[] {
       emoji.group,
       emoji.version,
       emoji.subgroup !== undefined && flagSubgroups.has(emoji.subgroup) ? 1 : 0,
+      onMessages.delete(emoji.emoji) ? 1 : 0,
       [emoji.label, ...(emoji.tags ?? [])],
       chinese ? [chinese.label, ...(chinese.tags ?? [])] : [],
     ];
     if (skins.length === 5) entry.push(skins);
     entries.push(entry);
   }
+  if (onMessages.size > 0) throw new Error(`The server lets these be put on a message, and no picker has them: ${[...onMessages].join(' ')}`);
   return entries;
 }
 
@@ -83,6 +93,7 @@ export function emojiCatalog(): Plugin {
     resolveId: (id) => (id === EMOJI_CATALOG_MODULE ? RESOLVED_ID : undefined),
     load(id) {
       if (id !== RESOLVED_ID) return undefined;
+      this.addWatchFile(REACTIONS);
       // JSON.parse of one string literal parses faster than the same object literal.
       return `export default JSON.parse(${JSON.stringify(JSON.stringify(buildEmojiCatalog()))});`;
     },

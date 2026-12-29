@@ -15,6 +15,7 @@ from typing import Any
 
 from config import paths
 from core.audio_asr import AUDIO_SIGNATURE_SAMPLE_BYTES, detect_audio_mime_from_sample
+from core.folder_health import FolderTimeout, read_folder
 from core.inbound_attachment_lease import (
     InboundAttachmentLease,
     LeasedAttachmentRecord,
@@ -175,17 +176,17 @@ class InboundAttachmentMaterializer:
         timeout_seconds: int,
         language: str,
     ) -> tuple[FileAttachment, LeasedAttachmentRecord | None] | _MaterializationFailure:
-        if attachment.local_path and Path(attachment.local_path).is_file():
-            size = attachment.size
-            if size is None:
-                try:
-                    size = Path(attachment.local_path).stat().st_size
-                except OSError:
-                    size = None
-            return (
-                replace(attachment, size=size),
-                None,
-            )
+        if attachment.local_path:
+            path = Path(attachment.local_path)
+            try:
+                info = await read_folder(path.parent, path.stat)
+            except FolderTimeout:
+                return _materialization_failure('download_failed', attachment.name, language)
+            except OSError:
+                pass  # The IM client may still supply it by id.
+            else:
+                if stat.S_ISREG(info.st_mode):
+                    return replace(attachment, size=info.st_size if attachment.size is None else attachment.size), None
 
         safe_name = _sanitize_filename(attachment.name)
         declared_size = _normalized_declared_size(attachment.size)

@@ -35,6 +35,7 @@ from modules.agents.antigravity.agent import resolve_antigravity_cli_path
 from modules.sessions_facade import SessionsFacade
 from storage import agent_session_rows
 from storage.importer import ensure_sqlite_state
+from vibe.i18n import t as i18n_t
 from tests.helpers.antigravity_harness import FakeController, FakeOwnershipProvider, FakeSessions, antigravity_config, app_config, create_fake_agy_shim, make_agent_harness, make_request, read_jsonl, read_session_row
 from tests.helpers.fake_acp_server import make_acp_capabilities, make_model_config_options
 
@@ -598,8 +599,87 @@ async def test_cross_process_resume_and_explicit_missing_resume_failure(tmp_path
         await h2.agent.handle_message(
             make_request(message="hello", workdir=workdir, base_session_id="slack_999.9", platform_specific={"agent_session_target": {"id": "ses_missing", "agent_backend": "antigravity", "native_session_id": "sess-does-not-exist"}})
         )
-        assert "Could not resume Antigravity session" in h2.controller.events("notify")[0][1] and h2.controller.events("result")[0][2].get("is_error") is True
+        assert h2.controller.events("notify")[0][1] == f"❌ {i18n_t('error.chatNotOpened', 'en', backend='Antigravity')}" and h2.controller.events("result")[0][2].get("is_error") is True
         assert list(json.loads(h2.state_file.read_text(encoding="utf-8"))["sessions"].keys()) == ["sess-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", ["en", "zh"])
+@pytest.mark.parametrize("found, key", [
+    ("nothing", "vibeyAgent.error.historyUnreadable"),
+    ("the file", "error.chatNotOpened"),
+    ("no folder", "error.chatNotOpened"),
+    ("another home", "vibeyAgent.error.historyUnreadable"),
+    ("a slow disk", "error.chatNotOpened"),
+    ("a closed folder", "error.chatNotOpened"),
+])
+async def test_a_refused_resume_says_whether_the_conversation_is_gone(tmp_path: Path, monkeypatch, caplog, found, key, language) -> None:
+    from core import folder_health
+
+    native, home, looks = "3463e325-69b1-443a-b21f-12110a971f73", tmp_path / "home", []
+    folder = home / ".gemini" / "antigravity-cli" / "conversations"
+    if found != "no folder":
+        folder.mkdir(parents=True)
+    if found == "the file":
+        (folder / f"{native}.db").touch()
+    if found == "another home":  # Avibe's own home has the file, the home of this start does not.
+        other = tmp_path / "other" / ".gemini" / "antigravity-cli" / "conversations"
+        other.mkdir(parents=True)
+        (other / f"{native}.db").touch()
+        monkeypatch.setenv("HOME", str(tmp_path / "other"))
+    build = agy_agent_module.build_antigravity_env
+    monkeypatch.setattr(agy_agent_module, "build_antigravity_env", lambda *a, **k: {
+        **build(*a, **k), "HOME": str(home), "USERPROFILE": str(home)})
+    read = folder_health.read_folder
+
+    async def look(root, operation, **kwargs):
+        if Path(root) != folder:
+            return await read(root, operation, **kwargs)
+        looks.append(root)
+        if found == "a slow disk":
+            raise folder_health.FolderTimeout(str(root), started=True)
+        if found == "a closed folder":
+            raise PermissionError("closed")
+        return await read(root, operation, **kwargs)
+
+    monkeypatch.setattr(folder_health, "read_folder", look)
+
+    async def refused(_client, session_id, *_args, **_kwargs):
+        raise AcpRpcError(-32603, f"Failed to read session {session_id}; retry, or load it with session/load")
+
+    monkeypatch.setattr(agy_agent_module.AcpClient, "session_resume", refused)
+    async with make_agent_harness(tmp_path, record_rpc=True) as h:
+        h.agent.config.language = language
+        await h.agent.handle_message(make_request(message="a healthy start", workdir=h.workdir))
+        assert not looks and h.controller.events("result")[0][2].get("is_error") is not True
+        h.controller.emitted.clear()
+        req = make_request(message="hello", workdir=h.workdir, base_session_id="slack_999.9", platform_specific={
+            "agent_session_target": {"id": "ses_there", "agent_backend": "antigravity", "native_session_id": native}})
+        set_dispatch_phase(req.context, DISPATCH_PHASE_PREWRITE)
+        await h.agent.handle_message(req)
+        # Antigravity's own words name an internal call and an internal id: they stand in the log alone.
+        assert [event[1] for event in h.controller.events("notify")] == [f"❌ {i18n_t(key, language, backend='Antigravity')}"]
+        (ended,) = h.controller.events("result")
+        assert ended[2]["terminal_error"] == "Antigravity could not open the conversation of this chat"  # A Run's error, a letter.
+        assert looks == [folder] and f"Failed to read session {native}" in caplog.text
+        assert prewrite_failure_evidence(req.context).get("reason") == "native_session_not_found"
+        assert len(h.rpcs("session/new")) == 1  # Only the healthy one: no empty conversation in its place.
+
+
+@pytest.mark.asyncio
+async def test_a_connection_that_breaks_during_resume_is_tried_again_like_any_start(tmp_path: Path, monkeypatch) -> None:
+    async def broken(*_args, **_kwargs):
+        raise agy_agent_module.AcpTransportError("ACP connection closed")
+
+    monkeypatch.setattr(agy_agent_module.AcpClient, "session_resume", broken)
+    async with make_agent_harness(tmp_path) as h:
+        req = make_request(message="hello", workdir=h.workdir, platform_specific={"agent_session_target": {
+            "id": "ses_there", "agent_backend": "antigravity", "native_session_id": "sess-there"}})
+        set_dispatch_phase(req.context, DISPATCH_PHASE_PREWRITE)
+        await h.agent.handle_message(req)
+        # Neither given back as not sent nor held for the person: the ordinary retry of an unwritten input takes it.
+        assert prewrite_failure_evidence(req.context) == {}
+        assert "ACP connection closed" in h.controller.events("notify")[0][1]
 
 
 @pytest.mark.asyncio
@@ -969,6 +1049,80 @@ def test_format_tool_activity_renders_real_diff_hunk_preview() -> None:
     truncated = _render("a\n", f"a\n{long_line}\n")
     plus_lines = [line for line in truncated.splitlines() if line.startswith("+ ")]
     assert len(plus_lines) == 1 and plus_lines[0].endswith("...") and len(plus_lines[0][2:]) <= 200
+
+
+def test_format_tool_activity_displays_paths_lexically_without_filesystem_access(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from modules.agents.acp.activity import _readable_tool_path
+    from modules.agents.acp.events import AcpToolCallUpdate
+
+    def _forbid(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("tool path formatting must not touch the filesystem")
+
+    update = AcpToolCallUpdate(
+        session_id="sess-1",
+        kind="tool_call_update",
+        tool_call_id="tc-paths",
+        title="File /workspace/proj/src/../src/app.py",
+        tool_kind="read",
+        status="completed",
+        raw_input=None,
+        raw_output=None,
+        content=(),
+        diffs=(),
+        locations=(
+            {"path": "/workspace/proj/lib/util.py", "line": 12},
+            {"path": "../outside/readme.md", "line": 3},
+            {"path": "/workspace/proj2/sibling.py", "line": 7},
+        ),
+        raw={},
+    )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "resolve", _forbid)
+        mp.setattr(os.path, "realpath", _forbid)
+        mp.setattr(os, "stat", _forbid)
+        mp.setattr(os, "lstat", _forbid)
+        mp.setattr(os, "getcwd", _forbid)
+
+        samples = [
+            _readable_tool_path("src/../src/app.py", "/workspace/proj/"),
+            _readable_tool_path("/workspace/proj/dir/file.py", "/workspace/proj"),
+            _readable_tool_path("/workspace/proj", "/workspace/proj"),
+            _readable_tool_path("../other/notes.md", "/workspace/proj"),
+            _readable_tool_path("/workspace/proj2/secret.py", "/workspace/proj"),
+            _readable_tool_path("/etc/a/../hosts", "/workspace/proj"),
+            _readable_tool_path("sub/file.py", None),
+        ]
+        rendered, title = acp_runtime_module._format_tool_activity(
+            update,
+            {
+                "cwd": "/workspace/proj/",
+                "title": update.title,
+                "status": "completed",
+                "locations": update.locations,
+            },
+        )
+
+    assert samples == [
+        "src/app.py",
+        "dir/file.py",
+        ".",
+        "/workspace/other/notes.md",
+        "/workspace/proj2/secret.py",
+        "/etc/hosts",
+        "sub/file.py",
+    ]
+    assert title == "File src/app.py"
+    assert rendered.splitlines() == [
+        "File src/app.py (completed)",
+        "lib/util.py:12",
+        "/workspace/outside/readme.md:3",
+        "/workspace/proj2/sibling.py:7",
+    ]
 
 
 @pytest.mark.asyncio

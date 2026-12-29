@@ -15,6 +15,8 @@ from core.handlers.mail import execute_mail
 from core.mail_friends import Friends
 from core.runtime_work import RuntimeWorkLane, _EVENT_LANES
 from storage import models
+from storage.db import get_cached_sqlite_engine
+from tests.mail_relay_double import stopped
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_friends import _ask, _next, _only, _rows, _two
 from tests.test_member_management_parity import management_http  # noqa: F401
@@ -24,7 +26,7 @@ from vibe.authorization import AuthorizationContext, can_receive_workbench_event
 from vibe.mail_friends import request_friends
 
 ROOT = "/api/mail/friends"
-VERBS = ("add", "answer", "withdraw", "again", "remove", "edit", "find", "block", "unblock")
+VERBS = ("add", "answer", "withdraw", "again", "remove", "edit", "find", "block", "unblock", "own")
 
 
 def _api(homes, home, action="list", status=200, **kwargs):
@@ -41,7 +43,7 @@ def _propose(homes, address="bob@two", note="a reason", session="ses_alice", **e
 
 def _pause(book):
     with book.store.engine.begin() as conn:
-        conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
+        conn.execute(models.state_meta.update().filter_by(key="letters.preview").values(value_json="false"))
 
 
 def _lines(book, bot):
@@ -60,6 +62,7 @@ def test_direct_owner_only_release_guard_and_no_store_on_both_reads_and_all_writ
         assert call("POST", "/api/mail/quiet/hand_over", payload={"id": "local"}).status_code == 403
         for verb in VERBS:
             assert call("POST", ROOT + "/" + verb, payload={}).status_code == 403
+    stopped(get_cached_sqlite_engine(), "letters.preview")
     client = ui_server.app.test_client()
     headers = csrf_headers(client)
     for path in (ROOT, ROOT + "/count"):
@@ -76,7 +79,7 @@ def test_direct_owner_only_release_guard_and_no_store_on_both_reads_and_all_writ
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_kind = "personal"
     config.save()
-    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
+    stopped(get_cached_sqlite_engine(), "letters.strangers", "letters.outside")
     assert client.get(ROOT + "/count").get_json() == {"waiting": 0}
     assert client.get("/api/mail/quiet").get_json() == {"count": 0, "senders": []}
     assert client.get("/api/mail/quiet/letter?id=a&id=b").status_code == 403
@@ -131,7 +134,6 @@ def test_proposal_is_local_bound_to_the_actual_bot_and_does_not_grant_mail(homes
 def test_owner_approval_and_promotion_notify_once_then_private_removal_and_explicit_readd(homes, monkeypatch):
     one, two = _two(homes)
     events = []
-    monkeypatch.setattr(inbox_events, "is_controller_process", lambda: False)
     monkeypatch.setattr(internal_client, "publish_event_sync", lambda topic, data, **kw: events.append((topic, data)))
     assert _propose(homes)["ok"]
     proposal, = _api(homes, "One")["proposals"]
@@ -162,7 +164,8 @@ def test_owner_approval_and_promotion_notify_once_then_private_removal_and_expli
     assert len(events) == 5
     topic = "mail.friends.updated"
     assert all(name == topic and set(data) == {"_event_id"} for name, data in events)
-    assert set(_EVENT_LANES[topic]) == {RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES, RuntimeWorkLane.MAIL_JUNK}
+    assert set(_EVENT_LANES[topic]) == {RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES, RuntimeWorkLane.MAIL_JUNK,
+                                       RuntimeWorkLane.MAIL_FILES, RuntimeWorkLane.MAIL_SENDING}
     assert can_receive_workbench_event(instance_owner_context(), topic)
     assert not can_receive_workbench_event(AuthorizationContext(is_remote=True, instance_role="member"), topic)
     calls = homes.relay.calls.copy()
@@ -391,6 +394,16 @@ def test_preview_bound_to_the_avibe_not_the_mailbox_and_add_reuses_only_a_recent
     assert server.calls["lookup"] == before + 2
     assert _api(homes, "One", "edit", 422, id=sent["id"], remark="a" * 201) == {"error": "invalid_request"}
     assert _api(homes, "One", "edit", id=sent["id"], name="")["name"] is None
+
+
+def test_no_letters_at_avibe_bot_is_not_an_avibe_nobody_has(homes):
+    _two(homes)
+    server = homes.relay
+    server.override["lookup"] = 404, {"error": "not_found"}  # Off there, or not for this Avibe or version.
+    for action in ("find", "add"):
+        assert _api(homes, "One", action, 503, address="bob@two") == {"error": "later"}
+    server.override["lookup"] = 404, {"error": "no_mailbox"}
+    assert _api(homes, "One", "find", 409, address="bob@two") == {"error": "unknown_avibe"}
 
 
 def test_owner_preview_budget_cannot_spend_a_letter_bucket_and_rejects_non_boolean_claim(homes, monkeypatch):
@@ -636,12 +649,11 @@ def test_owner_edit_reserves_only_when_released(homes, monkeypatch):
     monkeypatch.setattr(mailboxes, "reserve_write_lock", counted)
     homes.use("One")
     _pause(one)
-    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", False)
     with pytest.raises(mail_names.Refused) as exc:
         with mailboxes.owner_access(engine, instance_owner_context(), write=True):
             pytest.fail("disabled edit admitted")
     assert exc.value.body["error"] == "not_offered" and not reservations
-    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
+    stopped(engine)
     with mailboxes.owner_access(engine, instance_owner_context(), write=True):
         assert len(reservations) == 1
 
@@ -679,3 +691,39 @@ def test_find_without_own_mailbox_reports_setup_not_an_outage(homes):
     before = homes.relay.calls.copy()
     assert _api(homes, "One", "find", 409, address="bob@two") == {"error": "no_own_mailbox"}
     assert homes.relay.calls == before
+
+
+def test_he_chooses_who_asks_and_the_second_try_asks_as_the_same(homes):
+    """The other side adds exactly the address that asks (Product, 12-29)."""
+    _, two = _two(homes)
+    first, *others = _api(homes, "Two")["senders"]
+    assert others and first["address"] == f"{first['bot']}@two"
+    other = others[-1]
+    assert _api(homes, "Two", "add", 409, **{"address": "alice@one", "from": "nobody"}) == {"error": "no_own_mailbox"}
+    sent = _api(homes, "Two", "add", **{"address": "alice@one", "from": other["bot"]})
+    asks = lambda: json.loads(_rows(two, "request")[0].payload_json)["sender"] + "@two"  # noqa: E731
+    assert asks() == other["address"] and sent["by"]["kind"] == "owner"  # He asks; it only goes out under that address.
+    with two.store.engine.begin() as conn:
+        conn.execute(models.mail_friends.update().values(state="no_answer"))
+        conn.execute(models.mail_friend_work.delete().filter_by(kind="request"))
+    _api(homes, "Two", "again", id=sent["id"])
+    assert asks() == other["address"]
+    with two.store.engine.begin() as conn:  # That partner's mailbox is closed: nobody else asks in its place.
+        conn.execute(models.mail_friends.update().values(state="no_answer"))
+        conn.execute(models.mail_friend_work.delete().filter_by(kind="request"))
+        conn.execute(models.mail_names.update().filter_by(bot=other["bot"]).values(closed_at="now"))
+    assert _api(homes, "Two", "again", 409, id=sent["id"]) == {"error": "no_own_mailbox"} and not _rows(two, "request")
+    _api(homes, "Two", "withdraw", id=sent["id"])
+    assert _rows(two, "asks_as") == []
+    _api(homes, "Two", "add", address="alice@one")
+    assert asks() == first["address"]
+
+
+def test_nobody_asks_from_an_address_that_does_not_work_yet(homes):
+    _, two = _two(homes)
+    with two.store.engine.begin() as conn:
+        mail_names.begin_opening(conn, "bob", [], "two")
+    assert "bob" not in {each["bot"] for each in _api(homes, "Two")["senders"]}
+    with two.store.engine.begin() as conn:
+        conn.execute(models.state_meta.delete().filter_by(key="mail.exchange"))  # avibe.bot has no key of it.
+    assert "senders" not in _api(homes, "Two")

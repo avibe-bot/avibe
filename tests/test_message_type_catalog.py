@@ -148,19 +148,18 @@ def test_inbox_activity_types_match_current_constant() -> None:
     assert messages_service.INBOX_ACTIVITY_TYPES == expected
 
 
-def test_inbox_preview_and_settlement_types_match_current_query() -> None:
+def test_inbox_preview_types_match_current_query() -> None:
     connection = _CaptureConnection()
     messages_service.list_inbox_sessions(connection)
     current_query_sets = _message_type_sequences(connection.statements[-1])
 
     expected_preview = ("output", "result", "notify", "vault", "error")
-    expected_settlement = ("result", "notify", "error")
     assert types_with("inboxPreview") == expected_preview
-    assert types_with("inboxSettlesReply") == expected_settlement
+    # Keep both index predicates and the full preview. Harness details
+    # cannot win admission, time or wording. Probe only preview details.
     assert current_query_sets == {
-        messages_service.INBOX_ACTIVITY_TYPES,
-        expected_preview,
-        expected_settlement,
+        messages_service.INBOX_ACTIVITY_TYPES, expected_preview, ('harness', 'vault'), ('vault',),
+        ('output', 'result', 'notify', 'error', 'user', 'annotation'),
     }
 
 
@@ -219,7 +218,6 @@ def test_annotation_catalog_contract_is_explicit() -> None:
         "inputAuthors": ("harness",),
         "inboxActivity": True,
         "inboxPreview": False,
-        "inboxSettlesReply": False,
         "activityRole": "none",
         "detachedCompletion": False,
         "terminalWhenEvents": (),
@@ -317,10 +315,10 @@ def test_web_push_candidate_exact_and_unread_sets_match_current_service() -> Non
 
     for message_type in _catalog_types():
         spec = spec_for(message_type)
-        for event in (None, "backend_failure", "other"):
+        for event in (None, "backend_failure", "model_auth_expired", "contact_request", "other"):
             metadata = {"event": event} if event is not None else {}
             legacy_expected = message_type in {"result", "error"} or (
-                message_type == "notify" and event == "backend_failure"
+                message_type == "notify" and event in {"backend_failure", "model_auth_expired", "contact_request"}
             )
             assert (
                 spec["webPush"] or event in spec["webPushWhenEvents"]

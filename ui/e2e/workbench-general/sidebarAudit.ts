@@ -23,8 +23,8 @@ export async function serveSidebarProduct(page: Page, lang: Lang = 'en') {
     '/api/sessions/main',
     // The home's Getting started and tip, answered by the shared harness.
     '/api/home/preferences', '/api/remote-access/status', '/api/web-push/status',
-    // The shell's pending Vault and device schedule requests, answered empty by the shared harness.
-    '/api/vault/requests', '/api/devices/requests/pending',
+    // The shell's pending Vault, device schedule, to-do and saved reads, answered empty by the shared harness.
+    '/api/vault/requests', '/api/devices/requests/pending', '/api/todos', '/api/keeps',
   ]);
   await page.route('**/api/**', (route) => {
     const request = route.request();
@@ -35,6 +35,7 @@ export async function serveSidebarProduct(page: Page, lang: Lang = 'en') {
     }
     audit.reads.push(path);
     if (path === '/api/asr/status') return route.fulfill({ json: { available: false } });
+    if (path === '/api/archived-chats') return route.fulfill({ json: { total: 0, rows: [], next: null } });
     if (path === '/api/show-pages') return route.fulfill({ json: { pages: [] } });
     if (path === '/api/dock') return route.fulfill({ json: {
       dock: { order: ['files', 'terminal', 'editor', 'library'], pins: [] },

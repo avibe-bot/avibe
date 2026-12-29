@@ -208,6 +208,22 @@ export class SessionDraftPersistence {
     return this.localCache.read(sessionId)?.text ?? null;
   }
 
+  /** Session IDs with a non-empty browser-local draft (including unsynced non-owner drafts). */
+  listNonEmptySessionIds(): string[] {
+    if (this.sealed) return [];
+    const candidates = new Set<string>(this.entries.keys());
+    for (const sid of this.localCache.listNonEmptySessionIds()) {
+      candidates.add(sid);
+    }
+    const result: string[] = [];
+    for (const sid of candidates) {
+      if ((this.peek(sid) ?? '').trim().length > 0) {
+        result.push(sid);
+      }
+    }
+    return result;
+  }
+
   save(sessionId: string, text: string, write: DraftSave): Promise<SessionDraftSaveResult> {
     if (this.sealed) return Promise.resolve({ ok: false });
     this.observeInvalidation(sessionId);
@@ -583,6 +599,9 @@ export class SessionDraftPersistence {
         current.pending = null;
         current.pendingRevision = null;
         current.dirty = false;
+        // As the instance holds it, which may name a quote more exactly or without it: a read still on its way is
+        // answered with this.
+        current.text = server.text;
         current.conflict = false;
         current.rebaseOnConflict = false;
         current.rebaseOnConflictServerText = undefined;

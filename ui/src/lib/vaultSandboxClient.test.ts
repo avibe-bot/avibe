@@ -1,9 +1,16 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import i18next from 'i18next';
 
 import { VaultSandboxClient, authorizationWindowFeatures, openVaultAuthorizationWindow, resetVaultSandboxClient } from './vaultSandboxClient';
-import { stubBlankPopup, stubReleaseFetch } from './__fixtures__/vaultSandboxTransport';
+import { sandboxMessage, stubBlankPopup, stubReleaseFetch } from './__fixtures__/vaultSandboxTransport';
+import {
+  VAULT_SANDBOX_EXPECTED_BUILD_HASH,
+  VAULT_SANDBOX_IFRAME_URL,
+  VAULT_SANDBOX_ORIGIN,
+  VAULT_SANDBOX_VERSION,
+} from './vaultSandboxManifest';
 import type { VaultConfirmSurface } from './vaultConfirmSurface';
 import type { PolicyDowngradeContext } from './vaultSigningPolicy';
 import vectors from './__fixtures__/policy-downgrade-wire-vectors.json';
@@ -440,6 +447,9 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
     ['this Avibe and the sandbox disagree, as they would in a browser', 'sandbox_integrity_failed'],
     ['the device is offline, as it would be in a browser', 'sandbox_offline'],
     ['the vault has no passkey, as in a browser', 'passkey_not_configured'],
+    ['the wrong passkey was presented', 'passkey_wrong_credential'],
+    ['user verification did not finish', 'passkey_uv_missing'],
+    ['the passkey PRF output mismatched', 'passkey_prf_mismatch'],
   ])('stays in the app when %s', async (_label, code) => {
     const page = await freshPage('in-app');
     await page.step('approveRelease', failure(code));
@@ -459,16 +469,235 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
     const page = await freshPage('in-app');
     const attempt = () => (page.instance as unknown as VaultSandboxClient)
       .seal({ kind: 'static', name: 'fixture-name', value: 'fixture-value' });
+    const handoffCalls = () => page.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/desktop-passkey-handoff');
+    const unlockDiagCalls = () => page.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/passkey-diagnostics');
     await page.step('seal', failure('passkey_cancelled'), {}, undefined, attempt);
-    expect(page.diagnostics).not.toHaveBeenCalled();
+    expect(handoffCalls()).toHaveLength(0);
+    expect(unlockDiagCalls()).toHaveLength(1);
+    expect(JSON.parse(String(unlockDiagCalls()[0][1]?.body))).toMatchObject({
+      flow: 'seal',
+      outcome_code: 'passkey_cancelled',
+    });
     await page.step('seal', failure('passkey_cancelled'), {}, undefined, attempt);
     await expect(attempt()).rejects.toMatchObject({ code: 'sandbox_browser_required' });
-    expect(page.diagnostics).toHaveBeenCalledExactlyOnceWith(
+    expect(handoffCalls()).toHaveLength(1);
+    expect(handoffCalls()[0]).toEqual([
       '/api/vault/desktop-passkey-handoff',
       expect.objectContaining({
         body: JSON.stringify({ operation: 'static_seal', stage: 'reply', code: 'passkey_cancelled' }),
       }),
-    );
+    ]);
+    expect(unlockDiagCalls()).toHaveLength(2);
+  });
+
+  it('reports popup and passkey failures with accurate flow on all protected ops (not setup or replacement create)', async () => {
+    const webPage = await freshPage('browser');
+    const cases: Array<[string, string, string]> = [
+      ['unlock', 'passkey_cancelled', 'unlock'],
+      ['approveRelease', 'approve_release_failed', 'approve_release'],
+      ['approveRelease', 'passkey_cancelled', 'approve_release'],
+      ['reveal', 'reveal_failed', 'reveal'],
+      ['sign', 'sign_failed', 'sign'],
+      ['sign', 'authorization_failed', 'sign'],
+      ['seal', 'seal_failed', 'seal'],
+      ['sealHdWallet', 'authorization_window_closed', 'hd_wallet'],
+      ['authorizeSigningPolicyDowngrade', 'policy_authorization_failed', 'policy'],
+      ['authorizeStandardReveal', 'standard_reveal_authorization_failed', 'standard_reveal'],
+      ['authorizeStandardUpgrade', 'standard_upgrade_authorization_failed', 'standard_upgrade'],
+      ['authorizeStandardUpgradeKey', 'authorization_cancelled', 'standard_upgrade'],
+      ['verifyStandardUpgradeKey', 'authorization_window_timeout', 'standard_upgrade'],
+      ['authorizePasskeyRotate', 'passkey_rotate_failed', 'passkey_change'],
+      ['verifyReplacementPasskey', 'passkey_prf_mismatch', 'passkey_change'],
+    ];
+    for (const [op, code] of cases) {
+      await webPage.step(op, failure(code));
+    }
+    await webPage.step('setup', failure('passkey_cancelled'));
+    await webPage.step('setup', failure('passkey_prf_unavailable'));
+    await webPage.step('createReplacementPasskey', failure('passkey_cancelled'));
+    await webPage.step('createReplacementPasskey', failure('passkey_rotate_failed'));
+
+    const webDiagCalls = webPage.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/passkey-diagnostics');
+    expect(webDiagCalls).toHaveLength(cases.length);
+    for (const [index, [, code, flow]] of cases.entries()) {
+      expect(JSON.parse(String(webDiagCalls[index][1]?.body))).toMatchObject({
+        flow,
+        outcome_code: code,
+        source_surface: 'web',
+      });
+    }
+  });
+
+  it('parses and forwards closed WebAuthn diagnostics from JSON-RPC sandbox errors while stripping unknown keys', async () => {
+    const webPage = await freshPage('browser');
+    stubReleaseFetch();
+    const build = { buildHash: VAULT_SANDBOX_EXPECTED_BUILD_HASH, sandboxVersion: VAULT_SANDBOX_VERSION };
+    const ready = {
+      channel: 'avibe.vault.crypto',
+      version: 2,
+      type: 'ready',
+      build,
+      capabilities: { operations: ['status', 'setup', 'unlock', 'lock', 'seal', 'reveal', 'sign', 'approveRelease'] },
+    };
+    const accepted = { accepted: true, channel: 'avibe.vault.crypto', version: 2, sandboxOrigin: VAULT_SANDBOX_ORIGIN, build };
+    const clientPromise = webPage.client.VaultSandboxClient.create();
+    await vi.waitFor(() => expect(document.querySelectorAll('iframe').length).toBeGreaterThanOrEqual(2));
+    const iframes = document.querySelectorAll('iframe');
+    const iframe = iframes[iframes.length - 1] as HTMLIFrameElement;
+    vi.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation((message) => {
+      if (message.op === 'handshake') {
+        queueMicrotask(() => sandboxMessage(iframe, {
+          channel: 'avibe.vault.crypto', version: 2, id: message.id, ok: true, result: accepted,
+        }));
+      } else if (message.op === 'approveRelease') {
+        queueMicrotask(() => sandboxMessage(iframe, {
+          channel: 'avibe.vault.crypto',
+          version: 2,
+          id: message.id,
+          ok: false,
+          error: {
+            code: 'passkey_prf_mismatch',
+            message: 'PRF output mismatch',
+            diagnostics: {
+              auth_flags: { up: true, uv: true, be: true, bs: true, extra: 'ignored' },
+              factor_match: 'matched',
+              copy_index: 1,
+              prf_output: 'deadbeef',
+            },
+          },
+        }));
+      }
+    });
+    sandboxMessage(iframe, ready);
+    const liveClient = await clientPromise;
+    const req = liveClient.approveRelease({ items: [] });
+    await expect(req).rejects.toMatchObject({
+      code: 'passkey_prf_mismatch',
+      diagnostics: {
+        auth_flags: { up: true, uv: true, be: true, bs: true },
+        factor_match: 'matched',
+        copy_index: 1,
+      },
+    });
+    const diagCalls = webPage.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/passkey-diagnostics');
+    expect(diagCalls).toHaveLength(1);
+    const body = JSON.parse(String(diagCalls[0][1]?.body));
+    expect(body).toMatchObject({
+      flow: 'approve_release',
+      outcome_code: 'passkey_prf_mismatch',
+      auth_flags: { up: true, uv: true, be: true, bs: true },
+      factor_match: 'matched',
+      copy_index: 1,
+    });
+    expect(body).not.toHaveProperty('prf_output');
+    liveClient.destroy();
+  });
+
+  it('preserves boolean madePasskey across postMessage RPC error serialization', async () => {
+    const webPage = await freshPage('browser');
+    stubReleaseFetch();
+    const build = { buildHash: VAULT_SANDBOX_EXPECTED_BUILD_HASH, sandboxVersion: VAULT_SANDBOX_VERSION };
+    const ready = {
+      channel: 'avibe.vault.crypto',
+      version: 2,
+      type: 'ready',
+      build,
+      capabilities: { operations: ['status', 'setup', 'unlock', 'lock', 'seal', 'reveal', 'sign', 'approveRelease'] },
+    };
+    const accepted = { accepted: true, channel: 'avibe.vault.crypto', version: 2, sandboxOrigin: VAULT_SANDBOX_ORIGIN, build };
+    const clientPromise = webPage.client.VaultSandboxClient.create();
+    await vi.waitFor(() => expect(document.querySelectorAll('iframe').length).toBeGreaterThanOrEqual(2));
+    const iframes = document.querySelectorAll('iframe');
+    const iframe = iframes[iframes.length - 1] as HTMLIFrameElement;
+    vi.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation((message) => {
+      if (message.op === 'handshake') {
+        queueMicrotask(() => sandboxMessage(iframe, {
+          channel: 'avibe.vault.crypto', version: 2, id: message.id, ok: true, result: accepted,
+        }));
+      } else if (message.op === 'unlock') {
+        queueMicrotask(() => sandboxMessage(iframe, {
+          channel: 'avibe.vault.crypto',
+          version: 2,
+          id: message.id,
+          ok: false,
+          error: {
+            code: 'passkey_rotate_expired',
+            message: 'passkey rotation expired',
+            retryable: true,
+            madePasskey: true,
+          },
+        }));
+      }
+    });
+    sandboxMessage(iframe, ready);
+    const liveClient = await clientPromise;
+    await expect(liveClient.unlock({ wrapMeta: '{"v":1,"copies":[]}' })).rejects.toMatchObject({
+      code: 'passkey_rotate_expired',
+      retryable: true,
+      madePasskey: true,
+    });
+    liveClient.destroy();
+  });
+
+  it('preserves driftedCopyIndices and sanitized driftedDiagnostics on VaultSandboxError and logs every diagnostic to vault_audit', async () => {
+    const webPage = await freshPage('browser');
+    stubReleaseFetch();
+    const build = { buildHash: VAULT_SANDBOX_EXPECTED_BUILD_HASH, sandboxVersion: VAULT_SANDBOX_VERSION };
+    const ready = {
+      channel: 'avibe.vault.crypto',
+      version: 2,
+      type: 'ready',
+      build,
+      capabilities: { operations: ['status', 'setup', 'unlock', 'lock', 'seal', 'reveal', 'sign', 'approveRelease'] },
+    };
+    const accepted = { accepted: true, channel: 'avibe.vault.crypto', version: 2, sandboxOrigin: VAULT_SANDBOX_ORIGIN, build };
+    const clientPromise = webPage.client.VaultSandboxClient.create();
+    await vi.waitFor(() => expect(document.querySelectorAll('iframe').length).toBeGreaterThanOrEqual(2));
+    const iframes = document.querySelectorAll('iframe');
+    const iframe = iframes[iframes.length - 1] as HTMLIFrameElement;
+    vi.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation((message) => {
+      if (message.op === 'handshake') {
+        queueMicrotask(() => sandboxMessage(iframe, {
+          channel: 'avibe.vault.crypto', version: 2, id: message.id, ok: true, result: accepted,
+        }));
+      } else if (message.op === 'approveRelease') {
+        queueMicrotask(() => sandboxMessage(iframe, {
+          channel: 'avibe.vault.crypto',
+          version: 2,
+          id: message.id,
+          ok: false,
+          error: {
+            code: 'passkey_prf_mismatch',
+            message: 'both passkeys failed',
+            driftedCopyIndices: [0, 1],
+            driftedDiagnostics: [
+              { factor_match: 'matched', copy_index: 0, auth_flags: { up: true, uv: true, be: true, bs: true }, prf_output: 'secret' },
+              { factor_match: 'matched', copy_index: 1, auth_flags: { up: true, uv: true, be: true, bs: true } },
+            ],
+          },
+        }));
+      }
+    });
+    sandboxMessage(iframe, ready);
+    const liveClient = await clientPromise;
+    await expect(liveClient.approveRelease({ items: [] })).rejects.toMatchObject({
+      code: 'passkey_prf_mismatch',
+      driftedCopyIndices: [0, 1],
+      driftedDiagnostics: [
+        { factor_match: 'matched', copy_index: 0, auth_flags: { up: true, uv: true, be: true, bs: true } },
+        { factor_match: 'matched', copy_index: 1, auth_flags: { up: true, uv: true, be: true, bs: true } },
+      ],
+    });
+    await vi.waitFor(() => {
+      const diagCalls = webPage.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/passkey-diagnostics');
+      expect(diagCalls).toHaveLength(2);
+    });
+    const bodies = webPage.diagnostics.mock.calls
+      .filter(([url]) => url === '/api/vault/passkey-diagnostics')
+      .map(([, init]) => JSON.parse(String(init?.body)));
+    expect(bodies.map((b) => b.copy_index)).toEqual([0, 1]);
+    expect(bodies[0]).not.toHaveProperty('prf_output');
+    liveClient.destroy();
   });
 
   it.each(['browser', 'desktop'] as const)('does not report failures from %s', async (shell) => {
@@ -492,18 +721,41 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
     expect(page.diagnostics).toHaveBeenCalledTimes(1);
   });
 
-  it('reports a refused approval window and does not dispatch an approval request', async () => {
+  it('reports a refused approval window to both diagnostics and desktop handoff without dispatching an approval request', async () => {
     const page = await freshPage('in-app');
     stubReleaseFetch();
     vi.spyOn(window, 'open').mockReturnValue(null);
     expect(page.client.openVaultAuthorizationWindow()).toBeNull();
     expect(page.postMessage).not.toHaveBeenCalled();
-    expect(page.diagnostics).toHaveBeenCalledExactlyOnceWith(
+    const handoffCalls = page.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/desktop-passkey-handoff');
+    const diagCalls = page.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/passkey-diagnostics');
+    expect(handoffCalls).toHaveLength(1);
+    expect(handoffCalls[0]).toEqual([
       '/api/vault/desktop-passkey-handoff',
       expect.objectContaining({
         body: JSON.stringify({ operation: 'approval', stage: 'window_open', code: 'authorization_popup_blocked' }),
       }),
-    );
+    ]);
+    expect(diagCalls).toHaveLength(1);
+    expect(JSON.parse(String(diagCalls[0][1]?.body))).toMatchObject({
+      flow: 'approval',
+      outcome_code: 'authorization_popup_blocked',
+    });
+  });
+
+  it('reports a blocked authorization window on web with an explicit flow and no desktop handoff', async () => {
+    const webPage = await freshPage('browser');
+    stubReleaseFetch();
+    vi.spyOn(window, 'open').mockReturnValue(null);
+    expect(webPage.client.openVaultAuthorizationWindow('reveal')).toBeNull();
+    expect(webPage.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/desktop-passkey-handoff')).toHaveLength(0);
+    const webDiagCalls = webPage.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/passkey-diagnostics');
+    expect(webDiagCalls).toHaveLength(1);
+    expect(JSON.parse(String(webDiagCalls[0][1]?.body))).toMatchObject({
+      flow: 'reveal',
+      outcome_code: 'authorization_popup_blocked',
+      source_surface: 'web',
+    });
   });
 
   // The protected seed-phrase window reports a refused passkey as its own cancel, so there that
@@ -792,4 +1044,612 @@ describe('VaultSandboxClient authorizeStandardReveal', () => {
       code: 'standard_reveal_result_invalid',
     });
   });
+
+  it('serializes failover passkeyKeys as strict uiContext.keys ONLY when sandbox advertises resolvePasskeyRotateExpired (omitting null createdAt and omitting uiContext on older pins)', async () => {
+    const passkeyKeys = [
+      { providerId: 'apple_passwords', createdAt: null },
+      { providerId: '1password', createdAt: '2026-12-27T00:00:00Z' },
+    ];
+    const expectedUiContext = {
+      keys: [
+        { providerId: 'apple_passwords' },
+        { providerId: '1password', createdAt: '2026-12-27T00:00:00Z' },
+      ],
+    };
+
+    // Newer sandbox (#72): advertises resolvePasskeyRotateExpired -> attaches strict uiContext.keys.
+    const newer = client(
+      ['status', 'unlock', 'approveRelease', 'reveal', 'sign', 'resolvePasskeyRotateExpired'],
+      { state: 'unlocked', blindBoxes: [], completed: true, signature: '0x12' },
+    );
+
+    await newer.instance.unlock({ wrapMeta: '{"v":1,"copies":[]}', passkeyKeys });
+    expect(newer.request.mock.calls[0]?.[0]).toBe('unlock');
+    expect(newer.request.mock.calls[0]?.[1]).toMatchObject({ uiContext: expectedUiContext });
+    expect(newer.request.mock.calls[0]?.[1]).not.toHaveProperty('passkeyKeys');
+
+    await newer.instance.approveRelease({ items: [], passkeyKeys }, 'win-1');
+    expect(newer.request.mock.calls[1]?.[0]).toBe('approveRelease');
+    expect(newer.request.mock.calls[1]?.[1]).toEqual({ items: [], uiContext: expectedUiContext });
+
+    await newer.instance.reveal({ items: [], defaultFieldLabel: 'Secret', passkeyKeys }, 'win-2');
+    expect(newer.request.mock.calls[2]?.[0]).toBe('reveal');
+    expect(newer.request.mock.calls[2]?.[1]).toEqual({
+      items: [],
+      defaultFieldLabel: 'Secret',
+      uiContext: expectedUiContext,
+    });
+
+    await newer.instance.sign(
+      {
+        material: { name: 'KEY', envelope: { ciphertext: 'c', nonce: 'n', wrap_meta: '{}' } },
+        scheme: 'secp256k1',
+        signingContext: {},
+        context: {} as never,
+        passkeyKeys,
+      },
+      'win-3',
+    );
+    expect(newer.request.mock.calls[3]?.[0]).toBe('sign');
+    expect(newer.request.mock.calls[3]?.[1]).toMatchObject({ uiContext: expectedUiContext });
+    expect(newer.request.mock.calls[3]?.[1]).not.toHaveProperty('passkeyKeys');
+
+    // Older / rolled-back sandbox (06c70f76): lacks resolvePasskeyRotateExpired -> OMITS uiContext
+    // completely so strict signRequest/revealRequest never reject unknown fields.
+    const older = client(
+      ['status', 'unlock', 'approveRelease', 'reveal', 'sign'],
+      { state: 'unlocked', blindBoxes: [], completed: true, signature: '0x12' },
+    );
+    await older.instance.unlock({ wrapMeta: '{"v":1,"copies":[]}', passkeyKeys });
+    await older.instance.approveRelease({ items: [], passkeyKeys }, 'win-1');
+    await older.instance.reveal({ items: [], defaultFieldLabel: 'Secret', passkeyKeys }, 'win-2');
+    await older.instance.sign(
+      {
+        material: { name: 'KEY', envelope: { ciphertext: 'c', nonce: 'n', wrap_meta: '{}' } },
+        scheme: 'secp256k1',
+        signingContext: {},
+        context: {} as never,
+        passkeyKeys,
+      },
+      'win-3',
+    );
+    for (const call of older.request.mock.calls) {
+      expect(call[1]).not.toHaveProperty('uiContext');
+      expect(call[1]).not.toHaveProperty('passkeyKeys');
+    }
+
+    // Strips unknown/untrusted fields from `driftedDiagnostics` on successful failover responses.
+    const diagClient = client(
+      ['status', 'approveRelease', 'resolvePasskeyRotateExpired'],
+      {
+        blindBoxes: [],
+        copyIndex: 1,
+        driftedCopyIndices: [0],
+        driftedDiagnostics: [
+          {
+            factor_match: 'matched',
+            copy_index: 0,
+            auth_flags: { up: true, uv: true, be: true, bs: true, raw_secret: 'drop-me' },
+            prf_output: 'deadbeef',
+          },
+        ],
+      },
+    );
+    const res = await diagClient.instance.approveRelease({ items: [] }, 'win-diag');
+    expect(res.copyIndex).toBe(1);
+    expect(res.driftedDiagnostics).toEqual([
+      {
+        factor_match: 'matched',
+        copy_index: 0,
+        auth_flags: { up: true, uv: true, be: true, bs: true },
+      },
+    ]);
+  });
+
+  it('forwards existingAaguid on passkeyRotate RPCs ONLY when defined and validates confirmUnverifiedStore as boolean', async () => {
+    const rotateOps = [
+      'status',
+      'authorizePasskeyRotate',
+      'createReplacementPasskey',
+      'verifyReplacementPasskey',
+      'cancelPasskeyRotate',
+    ];
+    const rotateContext = {
+      v: 1 as const,
+      purpose: 'vault-passkey-rotate-authorize' as const,
+      rotationId: 'rot_1',
+      challengeId: 'chg_1',
+      nonce: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      expiresAt: '2026-12-29T06:00:00.000Z',
+      rpId: 'sandbox.avibe.bot',
+      origin: 'https://sandbox.avibe.bot',
+      vaultHost: 'localhost',
+      protectedCount: 1,
+      oldRootSha256: '0'.repeat(64),
+      factors: [{ factorId: 'fac_1', credentialId: 'Y3JlZA==' }],
+    };
+    const validAuthz = {
+      rotationId: 'rot_1',
+      challengeId: 'chg_1',
+      assertion: validResult.assertion,
+    };
+    const validCreate = {
+      rotationId: 'rot_1',
+      newWrapMeta: '{"v":1,"copies":[]}',
+      registration: {
+        challenge_id: 'reg_1',
+        credential: { id: 'cred', rawId: 'Y3JlZA==', type: 'public-key' as const, response: {} },
+      },
+      tag1: 'a'.repeat(64),
+      confirmUnverifiedStore: true,
+    };
+
+    // 1. Legacy 1-key rotation (existingAaguid omitted): ZERO extra fields sent to pinned 06c70f76!
+    const legacyAuthz = client(rotateOps, validAuthz);
+    await legacyAuthz.instance.authorizePasskeyRotate({ context: rotateContext, wrapMeta: '{"v":1}' }, 'win-1');
+    expect(legacyAuthz.request.mock.calls[0]?.[1]).toEqual({ context: rotateContext, wrapMeta: '{"v":1}' });
+    expect(legacyAuthz.request.mock.calls[0]?.[1]).not.toHaveProperty('existingAaguid');
+
+    const legacyCreate = client(rotateOps, validCreate);
+    const created = await legacyCreate.instance.createReplacementPasskey({
+      rotationId: 'rot_1',
+      serverNonce: 'srv_1',
+      vaultUserHandle: 'vh_1',
+      authzRegistrationOptions: { challenge_id: 'reg_1' },
+    });
+    expect(created).toMatchObject({ confirmUnverifiedStore: true });
+    expect(legacyCreate.request.mock.calls[0]?.[1]).not.toHaveProperty('existingAaguid');
+
+    // 2. Explicit 2-key mode with uppercase/whitespace existingAaguid: normalized to lowercase canonical UUID.
+    const twoKeyAuthz = client(rotateOps, validAuthz);
+    await twoKeyAuthz.instance.authorizePasskeyRotate(
+      {
+        context: rotateContext,
+        wrapMeta: '{"v":1}',
+        existingProviderId: 'apple_passwords',
+        existingAaguid: '  FBFC3007-154E-4ECC-8C0B-6E020557D7BD ',
+      },
+      'win-2',
+    );
+    expect(twoKeyAuthz.request.mock.calls[0]?.[1]).toEqual({
+      context: rotateContext,
+      wrapMeta: '{"v":1}',
+      existingProviderId: 'apple_passwords',
+      existingAaguid: 'fbfc3007-154e-4ecc-8c0b-6e020557d7bd',
+    });
+
+    // 3. Null, empty, or malformed existingAaguid is omitted (never sent as null/garbage to sandbox).
+    for (const badAaguid of [null, '', '  ', 'not-a-uuid']) {
+      const sanitizedAuthz = client(rotateOps, validAuthz);
+      await sanitizedAuthz.instance.authorizePasskeyRotate(
+        {
+          context: rotateContext,
+          wrapMeta: '{"v":1}',
+          existingProviderId: null,
+          existingAaguid: badAaguid,
+        },
+        'win-3',
+      );
+      expect(sanitizedAuthz.request.mock.calls[0]?.[1]).toEqual({
+        context: rotateContext,
+        wrapMeta: '{"v":1}',
+        existingProviderId: null,
+      });
+      expect(sanitizedAuthz.request.mock.calls[0]?.[1]).not.toHaveProperty('existingAaguid');
+
+      const sanitizedCreate = client(rotateOps, validCreate);
+      await sanitizedCreate.instance.createReplacementPasskey({
+        rotationId: 'rot_1',
+        serverNonce: 'srv_1',
+        vaultUserHandle: 'vh_1',
+        authzRegistrationOptions: { challenge_id: 'reg_1' },
+        existingProviderId: null,
+        existingAaguid: badAaguid,
+      });
+      expect(sanitizedCreate.request.mock.calls[0]?.[1]).toEqual({
+        rotationId: 'rot_1',
+        serverNonce: 'srv_1',
+        vaultUserHandle: 'vh_1',
+        authzRegistrationOptions: { challenge_id: 'reg_1' },
+        existingProviderId: null,
+      });
+      expect(sanitizedCreate.request.mock.calls[0]?.[1]).not.toHaveProperty('existingAaguid');
+    }
+
+    // 4. Rejects non-boolean confirmUnverifiedStore from sandbox.
+    const badCreate = client(rotateOps, { ...validCreate, confirmUnverifiedStore: 'true' });
+    await expect(
+      badCreate.instance.createReplacementPasskey({
+        rotationId: 'rot_1',
+        serverNonce: 'srv_1',
+        vaultUserHandle: 'vh_1',
+        authzRegistrationOptions: { challenge_id: 'reg_1' },
+      }),
+    ).rejects.toMatchObject({ code: 'passkey_rotate_result_invalid' });
+  });
+});
+
+// Built vault-sandbox forbids any query string on its versioned document URL. Cold reloads reuse
+// the still-open popup by hopping through `about:blank` to unload Sandbox #1, then navigating to
+// the clean fragment-only sandbox URL for Sandbox #2.
+describe('VaultAuthorizationWindow cold reload via about:blank', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function setupSandbox2Client() {
+    const iframe = document.createElement('iframe');
+    document.body.appendChild(iframe);
+    const instance = Object.create(VaultSandboxClient.prototype) as TestVaultSandboxClient;
+    Object.assign(instance, {
+      iframe,
+      backdrop: null,
+      pending: new Map(),
+      readyPromise: Promise.resolve({}),
+      handshaken: true,
+      modalVisible: false,
+      interactiveRequests: new Set(),
+      surfaceRefreshTimer: null,
+    });
+    const postMessage = vi.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation(() => undefined);
+    return { instance, postMessage };
+  }
+
+  function makeCrossOriginPopup() {
+    let crossOrigin = false;
+    let currentHref = 'about:blank';
+    let blankReadyState: DocumentReadyState = 'complete';
+    const blankDoc = document.implementation.createHTMLDocument('');
+    Object.defineProperty(blankDoc, 'readyState', {
+      configurable: true,
+      get: () => blankReadyState,
+    });
+    const securityError = (): never => {
+      throw new DOMException('Blocked a frame with origin from accessing a cross-origin frame.', 'SecurityError');
+    };
+    const replace = vi.fn((nextUrl: string) => {
+      if (nextUrl.startsWith(VAULT_SANDBOX_ORIGIN)) {
+        crossOrigin = true;
+        currentHref = nextUrl;
+      }
+    });
+    const location = {
+      get href(): string {
+        if (crossOrigin) securityError();
+        return currentHref;
+      },
+      replace,
+    };
+    const popup = {
+      closed: false,
+      location,
+      get document(): Document {
+        if (crossOrigin) securityError();
+        return blankDoc;
+      },
+      close: vi.fn(function () { popup.closed = true; }),
+    };
+    vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window);
+    return {
+      popup,
+      blankDoc,
+      replace,
+      commitSameOriginAboutBlank(readyState: DocumentReadyState = 'complete') {
+        crossOrigin = false;
+        currentHref = 'about:blank';
+        blankReadyState = readyState;
+      },
+    };
+  }
+
+  function assertCleanSandboxUrl(rawUrl: string, expectedId: string): void {
+    const url = new URL(rawUrl);
+    expect(url.origin + url.pathname).toBe(VAULT_SANDBOX_IFRAME_URL);
+    expect(url.search).toBe('');
+    const hashParams = new URLSearchParams(url.hash.slice(1));
+    expect(hashParams.get('mode')).toBe('authorize');
+    expect(hashParams.get('id')).toBe(expectedId);
+  }
+
+  it('hops through about:blank on fast same-origin commit and navigates with fragment-only URL (no query string)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+    vi.spyOn(i18next, 't').mockReturnValue('Loading secure window...' as never);
+    stubReleaseFetch();
+    const { popup, blankDoc, replace, commitSameOriginAboutBlank } = makeCrossOriginPopup();
+
+    const firstWindow = openVaultAuthorizationWindow()!;
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+    assertCleanSandboxUrl(replace.mock.calls[0][0], firstWindow.id);
+    blankDoc.body.replaceChildren();
+    blankDoc.title = '';
+
+    const reloadSameWindow = firstWindow.detachForColdReload?.();
+    expect(reloadSameWindow).toBeTypeOf('function');
+    resetVaultSandboxClient();
+    expect(popup.closed).toBe(false);
+
+    replace.mockClear();
+    const reloaded = reloadSameWindow!()!;
+    expect(reloaded).not.toBeNull();
+    // Immediately hops to about:blank first; does not navigate to Sandbox #2 while still cross-origin.
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+
+    const { instance, postMessage } = setupSandbox2Client();
+    const pending = instance.request<{ verified: boolean }>(
+      'verifyReplacementPasskey',
+      {},
+      { interactive: true, authorizationWindow: reloaded.id },
+    );
+    await vi.advanceTimersByTimeAsync(15);
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // Same-origin about:blank while still loading does not resolve prematurely.
+    commitSameOriginAboutBlank('loading');
+    await vi.advanceTimersByTimeAsync(15);
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // Browser finishes committing same-origin about:blank well before the 2000ms opaque fallback.
+    commitSameOriginAboutBlank('complete');
+    await vi.advanceTimersByTimeAsync(15);
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(2));
+
+    expect(blankDoc.body.querySelector('p')?.textContent).toBe('Loading secure window...');
+    expect(blankDoc.title).toBe('Loading secure window...');
+    expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+    assertCleanSandboxUrl(replace.mock.calls[1][0], reloaded.id);
+
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const [wire] = postMessage.mock.calls[0];
+    expect(wire).toMatchObject({ op: 'verifyReplacementPasskey', authorizationWindow: reloaded.id });
+    const req = instance.pending.get((wire as { id: string }).id)!;
+    window.clearTimeout(req.timer);
+    req.resolve({ verified: true });
+    await expect(pending).resolves.toEqual({ verified: true });
+    reloaded.close();
+  });
+
+  it('falls back after the bounded timer when about:blank stays opaque/cross-origin and still navigates without query params', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+    stubReleaseFetch();
+    const { replace } = makeCrossOriginPopup();
+
+    const firstWindow = openVaultAuthorizationWindow()!;
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+
+    const reloadSameWindow = firstWindow.detachForColdReload!()!;
+    resetVaultSandboxClient();
+    replace.mockClear();
+
+    const reloaded = reloadSameWindow()!;
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+
+    const { instance, postMessage } = setupSandbox2Client();
+    const pending = instance.request<{ verified: boolean }>(
+      'verifyReplacementPasskey',
+      {},
+      { interactive: true, authorizationWindow: reloaded.id },
+    );
+
+    // Still waiting past the old 250ms cap and right before the 2000ms opaque-origin fallback.
+    await vi.advanceTimersByTimeAsync(250);
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1_650);
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // At 2000ms the bounded fallback resolves and navigates to clean fragment-only sandbox URL.
+    await vi.advanceTimersByTimeAsync(100);
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(2));
+    expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+    assertCleanSandboxUrl(replace.mock.calls[1][0], reloaded.id);
+
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const [wire] = postMessage.mock.calls[0];
+    const req = instance.pending.get((wire as { id: string }).id)!;
+    window.clearTimeout(req.timer);
+    req.resolve({ verified: true });
+    await expect(pending).resolves.toEqual({ verified: true });
+    reloaded.close();
+  });
+
+  it('resolves immediately on a slow same-origin about:blank commit at 800ms without waiting for 2000ms', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+    vi.spyOn(i18next, 't').mockReturnValue('Loading secure window...' as never);
+    stubReleaseFetch();
+    const { blankDoc, replace, commitSameOriginAboutBlank } = makeCrossOriginPopup();
+
+    const firstWindow = openVaultAuthorizationWindow()!;
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+    blankDoc.body.replaceChildren();
+    blankDoc.title = '';
+
+    const reloadSameWindow = firstWindow.detachForColdReload!()!;
+    resetVaultSandboxClient();
+    replace.mockClear();
+
+    const reloaded = reloadSameWindow()!;
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+
+    const { instance, postMessage } = setupSandbox2Client();
+    const pending = instance.request<{ verified: boolean }>(
+      'verifyReplacementPasskey',
+      {},
+      { interactive: true, authorizationWindow: reloaded.id },
+    );
+
+    // Still cross-origin past the old 250ms cap up to 785ms.
+    await vi.advanceTimersByTimeAsync(785);
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // Same-origin about:blank commits at ~800ms -> navigates immediately without waiting for 2000ms.
+    commitSameOriginAboutBlank('complete');
+    await vi.advanceTimersByTimeAsync(15);
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(2));
+    expect(blankDoc.body.querySelector('p')?.textContent).toBe('Loading secure window...');
+    expect(blankDoc.title).toBe('Loading secure window...');
+    assertCleanSandboxUrl(replace.mock.calls[1][0], reloaded.id);
+
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const [wire] = postMessage.mock.calls[0];
+    const req = instance.pending.get((wire as { id: string }).id)!;
+    window.clearTimeout(req.timer);
+    req.resolve({ verified: true });
+    await expect(pending).resolves.toEqual({ verified: true });
+    reloaded.close();
+  });
+
+  it('keeps waiting past 2000ms when same-origin about:blank is still loading and resolves once readyState completes', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+    vi.spyOn(i18next, 't').mockReturnValue('Loading secure window...' as never);
+    stubReleaseFetch();
+    const { blankDoc, replace, commitSameOriginAboutBlank } = makeCrossOriginPopup();
+
+    const firstWindow = openVaultAuthorizationWindow()!;
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+    blankDoc.body.replaceChildren();
+    blankDoc.title = '';
+
+    const reloadSameWindow = firstWindow.detachForColdReload!()!;
+    resetVaultSandboxClient();
+    replace.mockClear();
+
+    const reloaded = reloadSameWindow()!;
+    const { instance, postMessage } = setupSandbox2Client();
+    const pending = instance.request<{ verified: boolean }>(
+      'verifyReplacementPasskey',
+      {},
+      { interactive: true, authorizationWindow: reloaded.id },
+    );
+
+    // Same-origin about:blank starts loading before 2000ms and is still loading at 2000ms.
+    await vi.advanceTimersByTimeAsync(1_500);
+    commitSameOriginAboutBlank('loading');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // Still loading at 2485ms -> does not jump early.
+    await vi.advanceTimersByTimeAsync(485);
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // Finishes loading at 2500ms -> renders loading placeholder and navigates to Sandbox #2.
+    commitSameOriginAboutBlank('complete');
+    await vi.advanceTimersByTimeAsync(15);
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(2));
+    expect(blankDoc.body.querySelector('p')?.textContent).toBe('Loading secure window...');
+    assertCleanSandboxUrl(replace.mock.calls[1][0], reloaded.id);
+
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const [wire] = postMessage.mock.calls[0];
+    const req = instance.pending.get((wire as { id: string }).id)!;
+    window.clearTimeout(req.timer);
+    req.resolve({ verified: true });
+    await expect(pending).resolves.toEqual({ verified: true });
+    reloaded.close();
+  });
+
+  it('bounds an indefinite same-origin about:blank loading state at the 5000ms ceiling', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+    stubReleaseFetch();
+    const { replace, commitSameOriginAboutBlank } = makeCrossOriginPopup();
+
+    const firstWindow = openVaultAuthorizationWindow()!;
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+
+    const reloadSameWindow = firstWindow.detachForColdReload!()!;
+    resetVaultSandboxClient();
+    replace.mockClear();
+
+    const reloaded = reloadSameWindow()!;
+    const { instance, postMessage } = setupSandbox2Client();
+    const pending = instance.request<{ verified: boolean }>(
+      'verifyReplacementPasskey',
+      {},
+      { interactive: true, authorizationWindow: reloaded.id },
+    );
+
+    await vi.advanceTimersByTimeAsync(1_500);
+    commitSameOriginAboutBlank('loading');
+    await vi.advanceTimersByTimeAsync(3_450); // 4950ms elapsed
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // At 5000ms the bounded loading ceiling resolves and navigates to clean fragment-only sandbox URL.
+    await vi.advanceTimersByTimeAsync(50);
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(2));
+    assertCleanSandboxUrl(replace.mock.calls[1][0], reloaded.id);
+
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const [wire] = postMessage.mock.calls[0];
+    const req = instance.pending.get((wire as { id: string }).id)!;
+    window.clearTimeout(req.timer);
+    req.resolve({ verified: true });
+    await expect(pending).resolves.toEqual({ verified: true });
+    reloaded.close();
+  });
+
+  it.each([
+    ['initial cross-origin wait', 'reset'],
+    ['initial cross-origin wait', 'popup-close'],
+    ['initial cross-origin wait', 'handle-close'],
+    ['extended loading wait past 2000ms', 'reset'],
+    ['extended loading wait past 2000ms', 'popup-close'],
+    ['extended loading wait past 2000ms', 'handle-close'],
+  ] as const)(
+    'rejects cleanly with sandbox_reset and never navigates to sandbox during %s on %s',
+    async (phase, mode) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+      stubReleaseFetch();
+      const { popup, replace, commitSameOriginAboutBlank } = makeCrossOriginPopup();
+
+      const firstWindow = openVaultAuthorizationWindow()!;
+      await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+
+      const reloadSameWindow = firstWindow.detachForColdReload!()!;
+      resetVaultSandboxClient();
+      replace.mockClear();
+
+      const reloaded = reloadSameWindow()!;
+      expect(replace).toHaveBeenCalledTimes(1);
+      expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+
+      const { instance, postMessage } = setupSandbox2Client();
+      const pending = instance.request(
+        'verifyReplacementPasskey',
+        {},
+        { interactive: true, authorizationWindow: reloaded.id },
+      );
+      const rejection = expect(pending).rejects.toMatchObject({ code: 'sandbox_reset' });
+
+      if (phase === 'initial cross-origin wait') {
+        await vi.advanceTimersByTimeAsync(15);
+      } else {
+        await vi.advanceTimersByTimeAsync(1_500);
+        commitSameOriginAboutBlank('loading');
+        await vi.advanceTimersByTimeAsync(1_000); // 2500ms elapsed, past 2000ms fallback
+      }
+      expect(replace).toHaveBeenCalledTimes(1);
+
+      if (mode === 'reset') resetVaultSandboxClient();
+      if (mode === 'popup-close') popup.closed = true;
+      if (mode === 'handle-close') reloaded.close();
+
+      await vi.advanceTimersByTimeAsync(300);
+      await rejection;
+
+      expect(replace).toHaveBeenCalledTimes(1);
+      expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+      expect(postMessage).not.toHaveBeenCalled();
+      expect(popup.closed).toBe(true);
+    },
+  );
 });

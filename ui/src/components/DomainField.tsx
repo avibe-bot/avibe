@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import type { TFunction } from 'i18next';
@@ -41,6 +42,7 @@ export function DomainField({ name, check, readOnly = false, disabled = false, o
   label: string;
 }) {
   const { t } = useTranslation();
+  const rulesId = useId();
   const word = check === 'free' ? t('domainField.free')
     : check === 'taken' ? t('domainField.taken')
       : check === 'reclaim' ? t('domainField.reclaim')
@@ -52,12 +54,13 @@ export function DomainField({ name, check, readOnly = false, disabled = false, o
       check === 'taken' ? 'border-destructive' : 'border-edge')}>
       {readOnly
         ? <span className="min-w-0 break-all font-semibold">{name}</span>
-        : <Input variant="bare" aria-label={label} aria-invalid={check === 'taken' || check === 'invalid' || undefined} value={name} disabled={disabled}
+        : <Input variant="bare" aria-label={label} aria-describedby={rulesId} aria-invalid={check === 'taken' || check === 'invalid' || undefined} value={name} disabled={disabled}
           size={Math.max(name.length, 1)} spellCheck={false} autoCapitalize="none" autoComplete="off"
           className="min-w-0 max-w-full shrink font-semibold disabled:opacity-60"
           onChange={(event) => onChange?.(event.target.value)} />}
       <span className="shrink-0 text-muted">{t('devices.claim.suffix')}</span>
     </label>
+    {!readOnly && <p id={rulesId} className="mt-2 text-sm text-muted">{t('domainField.rules')}</p>}
     <p role="status" className={cn('mt-2 min-h-5 text-sm', tone)}>{word}</p>
   </div>;
 }

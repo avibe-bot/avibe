@@ -63,8 +63,15 @@ async def test_live_failure_never_mirrors_diagnostic_even_with_shared_input(talk
         if any(e == 'message.new' and r.get('type') == 'notify' for e, r in published):
             break
         await asyncio.sleep(0.01)
-    live = [r for e, r in published if e == 'message.new' and r.get('session_id') == 'ses_main' and r['type'] == 'notify']
-    shared = management_http('member')('GET', '/api/sessions/ses_main/messages').get_json()['messages']
+    live = [
+        r for e, r in published
+        if e == 'message.new' and r.get('session_id') == 'ses_main' and r['type'] == 'notify'
+        and (r.get('metadata') or {}).get('event') != 'topic_opened'
+    ]
+    shared = [
+        r for r in management_http('member')('GET', '/api/sessions/ses_main/messages').get_json()['messages']
+        if (r.get('metadata') or {}).get('event') != 'topic_opened'
+    ]
     notice, = [r for r in shared if r['type'] == 'notify']
     assert [r['id'] for r in live] == [notice['id']]
     assert 'Private' not in str((live, shared)) and sid not in str((live, shared))
@@ -140,8 +147,9 @@ def test_retry_or_quota_trial_keeps_the_private_sender_and_retry_boundary(talk, 
         assert messages_service.session_unread_summary(conn, main)['unread_count'] == before + 1
         assert notice['metadata']['retry_owner_only'] is True
         assert store.terminalize_turn(conn, again, outcome='failed', settled_by='result', evidence_kind='terminal_result')['changed']
-    denied = management_http('member')('POST', f'/api/sessions/{main}/messages', payload={'retry_for': notice['id']})
-    assert denied.status_code == 409
+    retry = {'retry_for': notice['id']}
+    assert management_http('viewer')('POST', f'/api/sessions/{main}/messages', payload=retry).status_code == 403
+    assert management_http('member')('POST', f'/api/sessions/{main}/messages', payload=retry).status_code == 202
 
 
 def test_topic_steer_settling_after_a_main_chat_cut_never_borrows_its_wait(talk):
@@ -162,3 +170,40 @@ def test_topic_steer_settling_after_a_main_chat_cut_never_borrows_its_wait(talk)
                                             turn_id=tid, evidence={'kind': 'accepted'})
         assert quota_continuations.pending(conn, 'ses_main')
     assert len(history(engine, sid)) == 1 and status(owner, sid) == 'idle'
+
+
+def _asked_by_a_script(conn, delivery_id):
+    conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, delivery_id, source_kind, created_at, updated_at, metadata_json) "
+                         "VALUES ('run_script', 'agent_run', 'running', 'ses_main', ?, 'cli', 'n', 'n', '{}')", (delivery_id,))
+
+
+def test_words_said_in_a_topic_are_answered_there_whoever_waits_beside_them(talk):
+    """A script reads the final message, but a topic cannot be answered by one. Behind a used-up quota that is still so."""
+    from storage import turn_speech
+
+    engine, owner, wakes = talk
+    send(local_owner(), create(owner, 'main'))
+    script = main_delivery(engine)
+
+    def speaks(*ids):
+        with engine.connect() as conn:
+            return turn_speech.snapshot(conn, 'ses_main', 'vibey', delivery_ids=list(ids)) != '{}'
+
+    with engine.begin() as conn:
+        _asked_by_a_script(conn, script['id'])
+    assert not speaks(script['id'])
+    assert speaks(script['id'], wakes[0]['id']) and speaks(wakes[0]['id'], script['id'])
+    # The Turn both shared, as an earlier version still let them, is cut: what waits is private, and goes on speaking.
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DELETE FROM agent_runs WHERE id='run_script'")
+    tid = accept_with_topic_steer(engine, script, wakes[0])
+    with run_update_event_transaction(engine) as conn:
+        assert store.terminalize_turn(conn, tid, outcome='failed', settled_by='result', evidence_kind='terminal_result',
+                                      evidence=_evidence(backend='vibey'))['changed']
+    with engine.begin() as conn:
+        waits = quota_continuations.pending(conn, 'ses_main')
+        assert waits and any(cut.get('retry_owner_only') for cut in quota_continuations.cuts(waits))
+        _asked_by_a_script(conn, waits['id'])
+    assert speaks(waits['id'])
+    with run_update_event_transaction(engine) as conn:
+        assert quota_continuations.render(conn, store.get_delivery(conn, waits['id']), 'en'), 'It must not be given up.'

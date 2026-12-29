@@ -88,7 +88,10 @@ def _ordered_cli_candidates(
 
 
 def _is_executable_file(path: Path) -> bool:
-    return path.exists() and path.is_file() and os.access(path, os.X_OK)
+    try:
+        return path.exists() and path.is_file() and os.access(path, os.X_OK)
+    except OSError:
+        return False
 
 
 _NVM_VERSION_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(.*)$")
@@ -254,13 +257,14 @@ def _candidate_cli_paths(
     candidates: list[Path] = []
     if binary == "claude":
         candidates.append(home / ".claude" / "local" / "claude")
-    elif binary == "opencode":
-        candidates.extend(
-            [
-                home / ".opencode" / "bin" / "opencode",
-                home / ".local" / "bin" / "opencode",
-            ]
-        )
+    elif binary == "opencode" or (os.name == "nt" and binary.lower() in {"opencode", "opencode.exe"}):
+        opencode_candidates = [
+            home / ".opencode" / "bin" / "opencode",
+            home / ".local" / "bin" / "opencode",
+        ]
+        if os.name == "nt":
+            opencode_candidates = _windows_executable_candidates(opencode_candidates)
+        candidates.extend(opencode_candidates)
     elif binary == "agy" or (os.name == "nt" and binary.lower() in {"agy", "agy.exe"}):
         native_target = native_vendor_install_target("antigravity", home=home)
         if native_target is not None:

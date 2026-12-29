@@ -12,11 +12,13 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request as FastAPIRequest
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response as StarletteResponse
+from fastapi.responses import FileResponse, RedirectResponse, Response as StarletteResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.datastructures import Headers, QueryParams, URL
 
+from core.json_response import JSONResponse
+from vibe import ui_liveness
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe.ui_request_context import _request_var, has_request_context
 
@@ -226,6 +228,8 @@ def _is_async_callable(obj: Any) -> bool:
 async def run_maybe_async(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     if _is_async_callable(func):
         result = await func(*args, **kwargs)
+    elif ui_liveness.active():
+        result = await ui_liveness.run_hook(func, *args, **kwargs)
     else:
         result = await run_in_threadpool(func, *args, **kwargs)
     if inspect.isawaitable(result):
@@ -356,6 +360,7 @@ def _normalize_test_url_for_starlette(url: str, headers: dict[str, str]) -> str:
 class CompatApp(FastAPI):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         kwargs.pop("static_folder", None)
+        kwargs.setdefault("default_response_class", JSONResponse)
         super().__init__(*args, **kwargs)
         self._before_request_handlers: list[Callable[..., Any]] = []
         self._after_request_handlers: list[Callable[..., Any]] = []

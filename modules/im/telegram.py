@@ -30,6 +30,7 @@ from .base import (
 )
 from .connected_account import account_fact
 from .formatters import TelegramFormatter
+from .one_try import may_try_again
 from .message_facts import (
     is_original_human_telegram_attachment,
     is_original_human_telegram_text,
@@ -108,6 +109,11 @@ class _TelegramSettingsState:
 class _TelegramUpdateScopeGate:
     lock: asyncio.Lock
     waiters: int = 0
+
+
+def _native_id(result: dict) -> str:
+    """Empty where Telegram names no message: ``null``, and 0 for one it has only scheduled."""
+    return str(result["result"].get("message_id") or "")
 
 
 class TelegramBot(BaseIMClient):
@@ -492,7 +498,8 @@ class TelegramBot(BaseIMClient):
             if not explicitly_addressed:
                 return
 
-        denial = self.check_authorization(
+        denial = await self.authorize_message(
+            message_id=context.message_id, reply_thread=context.thread_id,
             user_id=context.user_id,
             channel_id=context.channel_id,
             thread_id=resolve_context_thread_id(context),
@@ -529,7 +536,8 @@ class TelegramBot(BaseIMClient):
                 and not explicitly_addressed
             ):
                 return
-            denial = self.check_authorization(
+            denial = await self.authorize_message(
+                message_id=context.message_id, reply_thread=context.thread_id,
                 user_id=context.user_id,
                 channel_id=context.channel_id,
                 thread_id=resolve_context_thread_id(context),
@@ -1292,7 +1300,7 @@ class TelegramBot(BaseIMClient):
             payload,
             proxy_url=self._proxy_url,
         )
-        return str(result["result"]["message_id"])
+        return _native_id(result)
 
     async def _send_message_with_buttons_payload(
         self,
@@ -1311,7 +1319,7 @@ class TelegramBot(BaseIMClient):
             parse_mode=parse_mode,
         )
         result = await telegram_api.call_api(self.config.bot_token, "sendMessage", payload, proxy_url=self._proxy_url)
-        return str(result["result"]["message_id"])
+        return _native_id(result)
 
     async def send_markdown_message(
         self,
@@ -1345,6 +1353,8 @@ class TelegramBot(BaseIMClient):
         try:
             message_id = await self._send_rich_markdown_payload(context, text, keyboard=keyboard, reply_to=reply_to)
         except Exception as err:
+            if not may_try_again(err):
+                raise
             if self._is_rich_message_method_unavailable(err):
                 self._rich_markdown_supported = False
             elif self._is_rich_message_remote_media_error(err):
@@ -1357,7 +1367,9 @@ class TelegramBot(BaseIMClient):
                             keyboard=keyboard,
                             reply_to=reply_to,
                         )
-                    except Exception:
+                    except Exception as again:
+                        if not may_try_again(again):
+                            raise
                         logger.warning("Telegram sendRichMessage retry without remote image media failed", exc_info=True)
                     else:
                         self._rich_markdown_supported = True
@@ -1393,7 +1405,7 @@ class TelegramBot(BaseIMClient):
             parse_mode=parse_mode,
         )
         result = await telegram_api.call_api(self.config.bot_token, "sendMessage", payload, proxy_url=self._proxy_url)
-        return str(result["result"]["message_id"])
+        return _native_id(result)
 
     async def send_message_with_buttons(
         self, context: MessageContext, text: str, keyboard: InlineKeyboard, parse_mode: Optional[str] = None
@@ -1405,7 +1417,7 @@ class TelegramBot(BaseIMClient):
             parse_mode=parse_mode,
         )
         result = await telegram_api.call_api(self.config.bot_token, "sendMessage", payload, proxy_url=self._proxy_url)
-        return str(result["result"]["message_id"])
+        return _native_id(result)
 
     async def upload_markdown(
         self,
@@ -1588,7 +1600,7 @@ class TelegramBot(BaseIMClient):
         file_path: str,
         title: Optional[str] = None,
     ) -> str:
-        payload = self._build_payload(context)
+        payload = self._build_payload(context, reply_to=(context.platform_specific or {}).get("answers_app_message"))
         if title:
             payload["caption"] = title
         result = await telegram_api.send_multipart_file(
@@ -1599,7 +1611,7 @@ class TelegramBot(BaseIMClient):
             "document",
             proxy_url=self._proxy_url,
         )
-        return str(result["result"]["message_id"])
+        return _native_id(result)
 
     async def upload_image_from_path(
         self,
@@ -1607,7 +1619,7 @@ class TelegramBot(BaseIMClient):
         file_path: str,
         title: Optional[str] = None,
     ) -> str:
-        payload = self._build_payload(context)
+        payload = self._build_payload(context, reply_to=(context.platform_specific or {}).get("answers_app_message"))
         if title:
             payload["caption"] = title
         result = await telegram_api.send_multipart_file(
@@ -1618,7 +1630,7 @@ class TelegramBot(BaseIMClient):
             "photo",
             proxy_url=self._proxy_url,
         )
-        return str(result["result"]["message_id"])
+        return _native_id(result)
 
     async def download_file(
         self,

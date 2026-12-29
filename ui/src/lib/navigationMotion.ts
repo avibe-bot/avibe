@@ -19,26 +19,50 @@ import type { DataRouter } from 'react-router-dom';
 
 import { isChatRoutePath, isTopicsPlaceRoutePath } from './mobileProjectsListMemory';
 import { prefersReducedMotion } from './motion';
+import { isPendingTopicId } from './pendingTopicCreate';
 import { isDesktopViewport } from './useIsDesktop';
 
 export type NavMotion = 'push' | 'pop' | 'fade';
 
 /** The phone's lists a conversation is opened from: the tab pages, Search, Archived, and the home. */
-const LIST_PATHS = new Set(['/', '/inbox', '/projects', '/archived', '/search', '/agents', '/skills', '/harness', '/vaults']);
+const LIST_PATHS = new Set([
+  '/',
+  '/inbox',
+  '/projects',
+  '/archived',
+  '/search',
+  '/agents',
+  '/contacts',
+  '/skills',
+  '/harness',
+  '/vaults',
+]);
+
+/** A partner's card (`/contacts/<handle>`) can open that partner's conversation directly. */
+const isContactCardPath = (path: string) => /^\/contacts\/[^/]+$/.test(path);
 
 /** How long after our own Back asks for a history step that step may land and still count as ours. */
 export const APP_TRAVERSAL_WINDOW_MS = 1000;
 /** After a history step the system took, how long no transition starts, unless the reader acts first. */
 export const QUIET_AFTER_SYSTEM_TRAVERSAL_MS = 600;
 
-const isListPath = (path: string) => LIST_PATHS.has(path) || isTopicsPlaceRoutePath(path);
+const isListPath = (path: string) =>
+  LIST_PATHS.has(path) || isTopicsPlaceRoutePath(path) || isContactCardPath(path);
+
+const isPendingChatPath = (path: string) =>
+  isChatRoutePath(path) && isPendingTopicId(path.slice('/chat/'.length).split('/')[0]);
 
 /** How a navigation between two paths moves, before reduced motion; `null` for a cut. */
 export function navMotionBetween(from: string, to: string, phone: boolean): NavMotion | null {
   if (from === to) return null;
   const fromChat = isChatRoutePath(from);
   const toChat = isChatRoutePath(to);
-  if (fromChat && toChat) return 'fade';
+  if (fromChat && toChat) {
+    // Adopting a pending topic (`/chat/__new_1` -> `/chat/<realId>`) stays in the same
+    // conversation: cut cleanly instead of cross-fading or skipping an opening slide-in.
+    if (isPendingChatPath(from) && !isPendingChatPath(to)) return null;
+    return 'fade';
+  }
   if (!phone) return null;
   if (toChat && isListPath(from)) return 'push';
   if (fromChat && isListPath(to)) return 'pop';
@@ -91,17 +115,36 @@ export function installNavigationMotion(router: DataRouter, win: Window = window
   // router keeps it to itself, so this is the one place it can be seen.
   let active: ViewTransition | null = null;
   const startViewTransition = doc.startViewTransition;
+  const isTransitionSkipError = (err: unknown): boolean => (
+    (err instanceof Error && err.name === 'AbortError')
+    || (typeof err === 'object' && err !== null && 'name' in err && (err as { name?: unknown }).name === 'AbortError')
+  );
   const startNavigationTransition = function startNavigationTransition(this: Document, ...args: Parameters<Document['startViewTransition']>) {
     const transition = startViewTransition.apply(this, args);
     active = transition;
-    void transition.finished
-      .catch(() => {})
+    // Skipping a running ViewTransition (`skipTransition()` on input or a follow-up navigation)
+    // rejects `ready` / `finished` with `AbortError`. React Router chains `t.finished.finally(...)`
+    // without a `.catch()`, which surfaces as an uncaught rejection; resolve `AbortError` on the
+    // exposed `finished` promise and absorb `ready`/`updateCallbackDone` skips cleanly.
+    const safeFinished = transition.finished
+      .catch((err: unknown) => {
+        if (isTransitionSkipError(err)) return;
+        throw err;
+      })
       .finally(() => {
         if (active !== transition) return;
         active = null;
         delete root.dataset.navMotion;
       });
-    return transition;
+    void transition.ready?.catch(() => {});
+    void transition.updateCallbackDone?.catch(() => {});
+    return new Proxy(transition, {
+      get(target, prop) {
+        if (prop === 'finished') return safeFinished;
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
   } as Document['startViewTransition'];
   doc.startViewTransition = startNavigationTransition;
 

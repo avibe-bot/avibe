@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
 import type { WorkbenchMessage } from '../context/ApiContext';
+import { fenceWindowAgainstHeld } from './messageRevision';
 import {
+  applyMessageUpdate,
   byCreatedThenId,
   isTranscriptWindowDisjoint,
   mergeAnchorWindow,
@@ -326,5 +328,60 @@ describe('reconcileWorkbenchClaimedDeliveries', () => {
     ]);
     // Nothing was ever said there, and its reset was undone.
     expect(reconcileWorkbenchClaimedDeliveries([held[2]], [], [held[2]])).toEqual([]);
+  });
+});
+
+describe('applyMessageUpdate', () => {
+  const said = (id: string, at: number, over: Partial<WorkbenchMessage> = {}) => ({ ...mk(id, t(at)), author: 'agent', revision: 1, text: id, ...over }) as WorkbenchMessage;
+  const rows = [said('a', 1), said('b', 2), said('c', 3)];
+
+  it('takes a message that went to the end there, with its new words', () => {
+    const next = applyMessageUpdate(rows, said('a', 1, { revision: 2, text: 'new', delivered_at: t(9) }), false);
+    expect(ids(next)).toEqual(['b', 'c', 'a']);
+    expect(next[2].text).toBe('new');
+  });
+
+  it('leaves one that only changed its words where it stands, and forgets one the window cannot show', () => {
+    expect(ids(applyMessageUpdate(rows, said('a', 1, { revision: 2, text: 'new' }), false))).toEqual(['a', 'b', 'c']);
+    expect(ids(applyMessageUpdate(rows, said('a', 1, { revision: 2, delivered_at: t(9) }), true))).toEqual(['b', 'c']);
+  });
+});
+
+describe('the place of a changed message', () => {
+  const said = (id: string, minute: number, over: Partial<WorkbenchMessage> = {}) => ({
+    id, session_id: 's', author: 'agent', type: 'result', text: id, content: {}, metadata: {}, created_at: `2026-12-27T01:0${minute}:00.000000Z`, delivered_at: null, revision: 1, ...over,
+  }) as unknown as WorkbenchMessage;
+  const before = said('one', 1, { revision: 2 });
+  const after = said('one', 1, { revision: 2, delivered_at: '2026-12-27T01:09:00.000000Z' });
+  const [two, three] = [said('two', 2), said('three', 3)];
+  const ids = (rows: WorkbenchMessage[]) => rows.map((row) => row.id);
+  const roads: Array<[string, (held: WorkbenchMessage[], next: WorkbenchMessage[]) => WorkbenchMessage[]]> = [
+    ['an event', (held, next) => next.reduce((rows, row) => applyMessageUpdate(rows, row, false), held)],
+    ['a read', mergeById],
+    ['a window swapped in', fenceWindowAgainstHeld],
+  ];
+  it.each(roads)('is found again when the page missed the move: %s', (_, put) => {
+    expect(ids(put([before, two, three], [two, three, after]))).toEqual(['two', 'three', 'one']);
+  });
+  it.each(roads)('is not undone by a copy from before the move: %s', (_, put) => {
+    expect(ids(put([two, three, after], [before, two, three]))).toEqual(['two', 'three', 'one']);
+  });
+  it('is taken from above what is loaded, but not into a window without the end, nor when it only changed its words', () => {
+    expect(ids(applyMessageUpdate([two, three], after, false))).toEqual(['two', 'three', 'one']);
+    expect(ids(applyMessageUpdate([two, three], after, true))).toEqual(['two', 'three']);
+    for (const other of [before, { ...after, withdrawn: true }, { ...after, type: 'toolcall' }, { ...after, delivered_at: '2026-12-27T01:01:30.000000Z' }]) {
+      expect(ids(applyMessageUpdate([two, three], other as WorkbenchMessage, false))).toEqual(['two', 'three']);
+    }
+    expect(applyMessageUpdate([], after, false)).toEqual([]);
+  });
+  it('leaves a message taken back above what is loaded its way into the quotes of it', () => {
+    const quotes = said('quotes', 4, { quote: { message_id: 'one', number: 1, author: 'agent', author_name: null, at: before.created_at, state: 'ok', text: 'one' } } as Partial<WorkbenchMessage>);
+    const [, shown] = applyMessageUpdate([two, quotes], { ...after, text: null, withdrawn: true } as WorkbenchMessage, false);
+    expect(shown.quote).toMatchObject({ state: 'withdrawn' });
+    expect(shown.quote?.text).toBeUndefined();
+  });
+  it('is no matter of a message of the person', () => {
+    const his = said('his', 1, { author: 'user', type: 'user', revision: undefined, delivered_at: '2026-12-27T01:09:00.000000Z' } as Partial<WorkbenchMessage>);
+    expect(ids(mergeById([two, his], [{ ...his, delivered_at: null }]))).toEqual(['two', 'his']);
   });
 });

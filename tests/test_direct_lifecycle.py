@@ -971,6 +971,16 @@ async def test_start_stop_order_and_renewal_from_client_deadline(reports):
         assert reports[-1][1]["event"] == "direct_paths_disabled"
 
 
+def test_certificate_report_excludes_free_text_and_non_failures():
+    failed = CertificateResult("failed", last_error_code="untrusted text", order_id="not_an_order")
+    assert module._report_fields("waiting-certificate", "", failed) == {
+        "direct_state": "certificate_failed", "direct_reason": "other", "direct_error_code": "unknown",
+    }
+    pending = replace(failed, last_error_code="certificate_order_in_progress", order_id="certord_" + "b" * 32)
+    assert module._report_fields("waiting-certificate", "", pending) == {"direct_state": "certificate_pending"}
+    assert module._report_fields("running", "", pending) == {"direct_state": "running"}
+
+
 @pytest.mark.parametrize("error,coarse", [("acme_rate_limited", "rate_limited"),
                                         ("backend_unavailable", "provider"),
                                         ("dns_challenge_visibility_timeout", "timeout")])
@@ -982,7 +992,9 @@ async def test_retryable_certificate_failure_preserves_tunnel_and_provider_deadl
     async with _owner(config, reports, cert=cert) as (owner, calls, _, rv):
         await _permission(owner, config)
         await _wait(lambda: owner.report_fields(owner.runtime_status_request(config)).get("direct_state") == "certificate_failed")
-        assert owner.report_fields(owner.runtime_status_request(config))["direct_reason"] == coarse
+        assert owner.report_fields(owner.runtime_status_request(config)) == {
+            "direct_state": "certificate_failed", "direct_reason": coarse, "direct_error_code": error,
+        }
         assert rv.endpoint is None and "supervisor_start" not in calls and config.remote_access.vibe_cloud.enabled
         assert owner._poll_at >= deadline
         await _wait(lambda: owner.status().state == "running")

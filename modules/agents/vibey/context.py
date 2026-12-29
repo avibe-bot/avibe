@@ -24,17 +24,18 @@ from __future__ import annotations
 
 import hashlib
 import html
+import json
 import re
 from dataclasses import replace
 from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.engine import Engine
 
-from core.agent_core.harness.context import COMMAND_TOOLS, StateRequest, display, example_query
+from core.agent_core.harness.context import COMMAND_TOOLS, StateRequest, display, example_query, record_place
 from core.agent_core.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from core.managed_skills import is_skill_name
-from modules.agents.vibey.prompt import EnvironmentValue, instructions_notice_for, render_environment
+from modules.agents.vibey.prompt import ENVIRONMENT_LISTS, EnvironmentValue, instructions_notice_for, render_environment
 from storage.models import media_objects, messages
 
 #: Chunk size for primary-key ``IN (...)`` lookups against ``media_objects`` so SQLite variable limits are never hit.
@@ -42,6 +43,29 @@ _IMAGE_SIZE_BATCH_SIZE = 500
 
 #: The tags of the block ``vibe skill load`` writes for each skill it loads (``render_skill_content``).
 _SKILL_TAG = re.compile(r'<skill_content name="([^"]*)"[^>]*>|</skill_content>')
+
+
+def _memo_message(text: str, content: str | None) -> str:
+    """For attachment-only messages use fixed labels, never a file name, path or model text."""
+    if text.strip() or not content:
+        return text
+    try:
+        body = json.loads(content)
+    except (ValueError, RecursionError):
+        return text
+    attachments = body.get("attachments") if isinstance(body, dict) else None
+    if not isinstance(attachments, list):
+        return text
+    labels = []
+    for item in attachments:
+        if not isinstance(item, dict) or not item:
+            continue
+        mime = item.get("mime") or item.get("mimetype")
+        image = item.get("kind") == "image" or (isinstance(mime, str) and mime.lower().startswith("image/"))
+        label = "(a picture)" if image else "(a file)"
+        if label not in labels:
+            labels.append(label)
+    return " ".join(labels) or text
 
 
 def output_budget(capabilities: Any) -> int:
@@ -82,23 +106,38 @@ class VibeyContextHost:
     def earlier_record(self, session_id: str, through_seq: int) -> Optional[str]:
         """Where the earlier messages are stored, with one runnable example (``example_query``).
 
-        ``messages`` holds them and every caller may read it; tool outputs are not there, so the model runs a tool
+        ``record_place`` holds them and every caller may read it; tool outputs are not there, so the model runs a tool
         again for its output.
         """
+        from storage.agent_session_rows import is_bot_session
         from storage.agent_transcript import fork_link
 
+        kept = None
         with self._engine.connect() as conn:
             link = fork_link(conn, session_id)
-        hint = (
-            "The earlier messages of this conversation (your inputs and replies, through context_seq"
-            f" {int(through_seq)}) are stored in Avibe's messages table, session_id = '{display(session_id)}'."
-            " Tool outputs are not stored there; re-run a tool if you need its output again. When you are unsure of"
-            " the mission, of what the user said, or of the next step, read the user's own messages first, in order;"
-            " a memo entry's #number is its context_seq."
+            if partner := is_bot_session(conn, session_id):  # What it said has no place in its context, so the example ends with the first kept message.
+                kept = conn.execute(
+                    select(func.coalesce(messages.c.delivered_at, messages.c.created_at))
+                    .where(messages.c.session_id == session_id, messages.c.context_seq > int(through_seq))
+                    .order_by(messages.c.context_seq).limit(1)
+                ).scalar()
+        what, topic, look, which = (
+            ("what you heard and said, in every topic", "; `topic` says where",
+             "of what the user said or you answered, or of the next step, read there first;",
+             ", the latest (for one topic add AND topic='top...')")
+            if partner else
+            ("your inputs and replies", "",
+             "of what the user said, or of the next step, read the user's own messages first, in order;", "")
         )
-        example = example_query(session_id, through_seq)
+        hint = (
+            f"The earlier messages of this conversation ({what}, through context_seq"
+            f" {int(through_seq)}) are stored in {record_place(session_id, partner=partner)}{topic}."
+            " Tool outputs are not stored there; re-run a tool if you need its output again. When you are unsure of"
+            f" the mission, {look} a memo entry's #number is its context_seq."
+        )
+        example = example_query(session_id, through_seq, partner=partner, until=kept)
         if example is not None:
-            hint += f" For example:\n{example}"
+            hint += f" For example{which}:\n{example}"
         if link is not None:
             hint += f"\nThis Session was forked from {display(link[0])} at context_seq {int(link[1])}."
         return hint
@@ -112,17 +151,19 @@ class VibeyContextHost:
         return items
 
     def user_messages(self, row_ids: Sequence[str]) -> dict[str, str]:
-        """The text a person typed for each of ``row_ids`` that is a person's message (``messages.type = 'user'``);
+        """A person's text or the kind of what they attached without text (``messages.type = 'user'``);
         every other input type (a Watch's, a Task's, a callback's, another Session's) is absent."""
         if not row_ids:
             return {}
+        # Avoid loading the rich transcript payload for messages with text.
+        blank = func.trim(func.coalesce(messages.c.content_text, ""), " \t\r\n") == ""
         with self._engine.connect() as conn:
             rows = conn.execute(
-                select(messages.c.id, messages.c.content_text).where(
+                select(messages.c.id, messages.c.content_text, case((blank, messages.c.content_json))).where(
                     messages.c.id.in_(list(row_ids)), messages.c.type == "user"
                 )
             ).all()
-        return {row.id: row.content_text or "" for row in rows}
+        return {key: _memo_message(text or "", content) for key, text, content in rows}
 
     def skill_contents(self, session_id: str, names: Sequence[str]) -> dict[str, tuple[str, str]]:
         """Each of ``names`` as ``vibe skill load`` would print it in the Session's working directory now, with its
@@ -165,9 +206,9 @@ class VibeyContextHost:
 
 
 def _environment(fields: Mapping[str, EnvironmentValue]) -> str:
-    """The environment's core fields, bounded by construction (section 7): no Watches, and each field displayed as
+    """The environment's core fields, bounded by construction (section 7): no Watches or plans, and each field displayed as
     every input's block displays it (``render_environment``)."""
-    return render_environment({name: value for name, value in fields.items() if name != "watches"})
+    return render_environment({name: value for name, value in fields.items() if name not in ENVIRONMENT_LISTS})
 
 
 class _SkillLoadMarking:

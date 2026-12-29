@@ -120,7 +120,6 @@ const botsState = (overrides: Partial<BotsState> = {}): BotsState => ({
   openProfile: () => undefined, profileRequest: null, closeProfile: () => undefined,
   ...overrides,
 });
-const memberBots = (): BotsState => botsState({ enabled: true, canManage: false, bots: [main, pm], mainBot: main });
 
 const inbox = { unreadBySession: {}, totalUnread: 0, inboxSessions: [] } as unknown as InboxState;
 const project = (id: string, name: string, lastActive: string) => ({
@@ -461,27 +460,6 @@ describe('who is working, beside the greeting', () => {
     await user.click(screen.getByRole('button', { name: /2 working/ }));
     await user.click(await screen.findByRole('button', { name: /^PM/ }));
     expect(where()).toBe('/chat/ses_pm');
-  });
-});
-
-describe('a member without Bots (ui/design: home/home/d-member-desktop)', () => {
-  it('keeps the project chips and starts a Session in the chosen project', async () => {
-    const chosen = project('p1', 'avibe', '2026-11-01T00:00:00Z');
-    newSession.projects = [chosen];
-    newSession.target = chosen;
-    authorization.capabilities.can_manage_instance = false;
-    const user = userEvent.setup();
-    renderHome({ bots: memberBots(), projects: [chosen] });
-    expect(await screen.findByRole('button', { name: 'avibe' })).toBeTruthy();
-    expect(screen.getByTestId('route').textContent).toBe('open:');
-    expect(screen.getByRole('button', { name: en.workbench.home.asks.remember })).toBeTruthy();
-    await user.type(textbox(), 'Fix the build');
-    await user.click(sendButton());
-    await waitFor(() => expect(where()).toBe('/chat/ses_new'));
-    expect(newSession.send).toHaveBeenCalledWith('Fix the build', [], undefined);
-    expect(api.getBackendConnection).not.toHaveBeenCalled();
-    expect(api.getMainSession).not.toHaveBeenCalled();
-    expect(posts.calls).toEqual([]);
   });
 });
 

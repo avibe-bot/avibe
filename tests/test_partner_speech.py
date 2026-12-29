@@ -33,10 +33,10 @@ async def _consume(talk, *, marked=True, main=False):
         sid = create(owner, 'main')
         send(owner, sid)
         delivery = wakes[0]
-    if not marked:  # Only where topics are off does a partner still answer with its final message.
-        with engine.begin() as conn:
-            topic_list_setting.update_settings(conn, {'enabled': False})
     tid = start(engine, [delivery])
+    if not marked:  # Unmarked Turn (e.g., pre-upgrade or non-speaking backend).
+        with engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE session_turns SET terminal_evidence_json='{}' WHERE id=?", (tid,))
     with engine.begin() as conn:
         assert accept(conn, tid) and turn_speech.marked(conn, tid) is marked
         if not main:
@@ -107,8 +107,7 @@ async def test_only_main_words_split_steps_before_quiet_end_or_stop(talk, second
     with engine.connect() as conn:
         from vibe.authorization import AuthorizationContext, instance_owner_context
 
-        delegated = AuthorizationContext(instance_role='owner', instance_access_source='organization_group',
-                                         is_remote=True, subject='admin')
+        viewer = AuthorizationContext(instance_role='viewer', is_remote=True, subject='v1')
         groups = list_turn_groups(conn, session_id=sid)['groups']
         assert len(groups) == len(expected)
         for group, (anchor, position, status, ids) in zip(groups, expected, strict=True):
@@ -117,7 +116,7 @@ async def test_only_main_words_split_steps_before_quiet_end_or_stop(talk, second
             detail = get_turn_group(conn, session_id=sid, group_id=group['id'],
                                     authorization_context=instance_owner_context())
             assert [row['id'] for row in detail['rows']] == ids
-            for reader in (None, delegated):
+            for reader in (None, viewer):
                 assert not get_turn_group(conn, session_id=sid, group_id=group['id'], authorization_context=reader)['rows']
 
 

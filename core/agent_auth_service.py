@@ -28,7 +28,7 @@ from modules.agents.catalog import (
     is_builtin_backend,
 )
 
-from core.backend_failure import terminal_backend_failure_output
+from core.backend_failure import refused_by_model_hub, terminal_backend_failure_output
 from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError, finish_native_operation
 from core.delivery_evidence import DeliveryEvidence, STAGE_PERSIST, STAGE_SEND
 from core.delivery_target import routed_delivery_context
@@ -1321,7 +1321,8 @@ class AgentAuthService:
         auth_text = "\n".join(
             text for text in (error_text, terminal_error) if str(text or "").strip()
         )
-        if not classify_auth_error(backend, auth_text):
+        # The Hub's refusal names an account as a person called it: 「Work login」 is no word about this backend's sign-in.
+        if not classify_auth_error(backend, auth_text) or refused_by_model_hub(self.controller, context, backend):
             return False
 
         backend_config = self._resolve_backend_config(backend)
@@ -3662,7 +3663,8 @@ class AgentAuthService:
             and str(getattr(live_config, "auth_mode", "oauth") or "oauth")
             == runtime_config.auth_mode
         )
-        direct_runtime = not callable(can_reuse) or bool(can_reuse(cwd))
+        from core.folder_health import read_folder
+        direct_runtime = not callable(can_reuse) or bool(await read_folder(cwd, lambda: can_reuse(cwd)))
         if callable(probe) and live_matches and direct_runtime:
             try:
                 return await probe(

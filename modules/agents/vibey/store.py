@@ -42,7 +42,7 @@ from modules.agents.vibey.prompt import (
     with_environment,
     with_fork_notice,
 )
-from storage.agent_transcript import SQLiteTranscriptStore, fork_link
+from storage.agent_transcript import SQLiteTranscriptStore, TranscriptError, fork_link
 from storage.models import agent_sessions, messages
 
 EnvironmentSource = Callable[[str], Mapping[str, EnvironmentValue]]
@@ -261,9 +261,9 @@ class AdapterTranscriptStore:
         return committed
 
     async def reset_conversation(
-        self, session_id: str, *, notice: str, stopped_turn_id: str | None = None,
+        self, session_id: str, *, notice: str, unreadable: TranscriptError | None = None,
     ) -> dict[str, Any]:
-        result = await self._store.reset_conversation(session_id, notice=notice, stopped_turn_id=stopped_turn_id)
+        result = await self._store.reset_conversation(session_id, notice=notice, unreadable=unreadable)
         if result.get("changed"):
             self._env_state.pop(session_id, None)
         return result

@@ -7,12 +7,10 @@ imports lazily without startup-latency regression.
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
-    from core.scheduled_tasks import TaskExecutionStore
     from core.vibe_agents import (
         AgentAlwaysEnabledError,
         AgentArchivedEditError,
@@ -486,12 +484,10 @@ def _archive_deleted_bot_session(agent) -> dict:
     No Bot can reconnect to it any more. The Agent is already deleted, so nothing here fails the command: the
     returned payload fields say whether the Session is archived as stored, and how to finish when it is not.
     """
-    from storage.resource_access_service import resolve_resource_access_context
     from vibe import api, cli, internal_client
 
     session_id = api.deleted_bot_session_id(agent)
-    # A Bot's Session is its owner's (``docs/plans/bots.md`` D1): only the owner's deletion archives it.
-    if not session_id or not resolve_resource_access_context(None).is_instance_owner:
+    if not session_id:
         return {}
     try:
         result = cli.asyncio.run(internal_client.archive_session(session_id))
@@ -633,29 +629,13 @@ def cmd_agent_import(args):
 def _validate_run_session_policy(args, *, help_command: str) -> str:
     from vibe import cli
 
-    session_id = (getattr(args, "session_id", None) or "").strip()
+    if (getattr(args, "session_id", None) or "").strip():
+        return "existing"  # Only ``vibe send`` names one.
     fork_session = (getattr(args, "fork_session", None) or "").strip()
     fork_self = bool(getattr(args, "fork_self", False))
     same_scope = bool(getattr(args, "same_scope", False))
     scope_id = (getattr(args, "scope_id", None) or "").strip()
     project = (getattr(args, "project", None) or "").strip()
-    visibility = (getattr(args, "visibility", None) or "").strip()
-    close_after = bool(getattr(args, "close_after", False))
-    no_reply = bool(getattr(args, "no_reply", False))
-    if _agent_run_is_async(args) and getattr(args, "wait_timeout", None) is not None:
-        raise cli.TaskCliError(
-            "use --sync with --wait-timeout",
-            code="conflicting_wait_policy",
-            hint="Agent runs are async by default. Pass --sync when the CLI should wait, or remove --wait-timeout.",
-            help_command=help_command,
-        )
-    if no_reply and (not session_id or fork_session or fork_self or bool(getattr(args, "sync_run", False))):
-        raise cli.TaskCliError(
-            "--no-reply requires an existing --session-id or --bot run and cannot be used with --sync",
-            code="invalid_no_reply_policy",
-            hint="Use --no-reply only when messaging an existing Session or Bot asynchronously.",
-            help_command=help_command,
-        )
     if sum(bool(value) for value in (same_scope, bool(scope_id), bool(project))) > 1:
         raise cli.TaskCliError(
             "use only one of --same-scope, --scope-id, or --project",
@@ -675,49 +655,6 @@ def _validate_run_session_policy(args, *, help_command: str) -> str:
             hint="Use --fork-self from inside an Avibe Agent shell, or pass an explicit --fork-session.",
             help_command=help_command,
         )
-    if (fork_session or fork_self) and session_id:
-        raise cli.TaskCliError(
-            "use fork without --session-id",
-            code="conflicting_session_policy",
-            hint="Fork creates a new Session from the source Session; --fork-self resolves it from AVIBE_SESSION_ID.",
-            help_command=help_command,
-        )
-    if session_id and (
-        (getattr(args, "model", None) or "").strip()
-        or (getattr(args, "reasoning_effort", None) or "").strip()
-        or getattr(args, "speed", None)
-    ):
-        raise cli.TaskCliError(
-            "--model, --reasoning-effort, and --speed only apply when the run creates a new Session",
-            code="model_override_with_existing_session",
-            hint=(
-                "Switch the existing Session first with `vibe session update --session-id <id> --model ... "
-                "--reasoning-effort ... --speed ...` (`vibe session models` lists the choices), then send the "
-                "message; add --queue when a Turn is running, since a message that joins it keeps its old model."
-            ),
-            help_command=help_command,
-        )
-    if session_id and (same_scope or scope_id or project):
-        raise cli.TaskCliError(
-            "scope placement flags only apply when creating a new Session",
-            code="scope_with_existing_session",
-            hint="An existing --session-id keeps its original scope.",
-            help_command=help_command,
-        )
-    if session_id and visibility:
-        raise cli.TaskCliError(
-            "visibility options only apply when creating or forking a Session",
-            code="visibility_with_existing_session",
-            hint="Use `vibe session update --session-id <id> --visible` or `--hidden` to change an existing Session.",
-            help_command=help_command,
-        )
-    if close_after and session_id:
-        raise cli.TaskCliError(
-            "--close-after requires a new or forked Agent Session",
-            code="close_after_requires_owned_session",
-            hint="Use --close-after with --agent or a fork. Existing Sessions keep their runtime lifecycle.",
-            help_command=help_command,
-        )
     if fork_session or fork_self:
         if project:
             raise cli.TaskCliError(
@@ -734,8 +671,6 @@ def _validate_run_session_policy(args, *, help_command: str) -> str:
             hint="The Project supplies the Session working directory; omit --cwd.",
             help_command=help_command,
         )
-    if session_id:
-        return "existing"
     return "none"
 
 
@@ -807,10 +742,6 @@ def _agent_run_source_from_caller(caller_context) -> tuple[str, Optional[str], O
     return "agent", caller_context.session_id, caller_context.run_id, metadata
 
 
-def _agent_run_is_async(args) -> bool:
-    return not bool(getattr(args, "sync_run", False))
-
-
 def _resolve_failure_notice_route(
     caller_context,
     *,
@@ -818,10 +749,8 @@ def _resolve_failure_notice_route(
 ) -> Optional[str]:
     """Resolve the internal failure-notice route for a new Agent Run.
 
-    Successful user-facing callbacks are retired. The historical callback
-    flags remain parser-compatible no-ops; a delegated run still sends its caller an
-    immediate notice when it fails, is canceled, or is interrupted. Legacy pending
-    callback rows are drained by the scheduler using their stored route.
+    A result is a letter its author writes. What nobody could write is a failure: a run that could not start,
+    broke off or was stopped is told to whoever gave it, at once.
     """
     caller_session_id = caller_context.session_id if caller_context is not None else None
     if caller_session_id and target_session_id != caller_session_id:
@@ -946,27 +875,11 @@ def _reserve_forked_cli_session(
 
 
 def _resolve_bot_run_target(args) -> None:
-    """Resolve ``--bot <handle>`` to its permanent Session (``docs/plans/bots.md`` D4).
-
-    A Bot keeps one conversation on its own model, so flags that pick or shape a Session do not apply.
-    Its Session and directory are prepared here when missing, then the run continues as an ordinary
-    ``--session-id`` run, including delivery, failure notices, and read receipts.
-    """
+    """Resolve a Bot's handle to its permanent Session, whose Session and directory are prepared here when missing."""
     from core.bots import MAIN_BOT_HANDLE, BotError, BotService
     from vibe import cli
 
     handle = (getattr(args, "bot", None) or "").strip()
-    conflicts = [flag for attr, flag in cli._BOT_RUN_CONFLICTS if getattr(args, attr, None)]
-    if conflicts:
-        raise cli.TaskCliError(
-            f"--bot cannot be combined with {', '.join(conflicts)}",
-            code="bot_run_conflict",
-            hint=(
-                "A Bot has one permanent Session on its own model. Message it with --bot alone; "
-                "start a fresh worker of an Agent with --agent instead."
-            ),
-            help_command="vibe agent run --help",
-        )
     try:
         with BotService() as service:
             bot = (
@@ -987,20 +900,124 @@ def _resolve_bot_run_target(args) -> None:
     args.session_id = bot.session_id
 
 
+#: Forms of ``agent run`` that are gone (owner, 2026-12-28): a result is a letter, and nothing waits for one.
+#: Who gives one of these waits there for an answer that comes by letter now.
+_GONE = (("sync_run", "--sync"), ("wait_timeout", "--wait-timeout"))
+#: These change nothing any more.
+_IDLE = (("callback", "--callback"), ("callback_session_id", "--callback-session-id"), ("no_callback", "--no-callback"),
+         ("queue", "--queue"), ("no_reply", "--no-reply"))
+_RUN_OPTIONS = (
+    ("agent", "--agent"), ("fork_session", "--fork-session"), ("fork_after_message", "--fork-after-message"),
+    ("fork_self", "--fork-self"), ("same_scope", "--same-scope"), ("scope_id", "--scope-id"), ("project", "--project"),
+    ("title", "--title"), ("model", "--model"), ("reasoning_effort", "--reasoning-effort"), ("speed", "--speed"),
+    ("cwd", "--cwd"), ("close_after", "--close-after"), ("message_file", "--message-file"),
+)
+
+
+def _given(args, flags) -> list[str]:
+    return [flag for key, flag in flags if (value := vars(args).get(key)) is not None and value is not False]
+
+
+def old_address(args, caller_env) -> str | None:
+    """Whom an old form writes to that is there already: ``vibe send`` is the one road to them."""
+    from core.caller_context import caller_context_from_env
+    from storage.rooms import address_of
+
+    address = next((value for key in ("bot", "session_id") if (value := str(vars(args).get(key) or "").strip())), None)
+    if address:
+        caller = caller_context_from_env(caller_env)
+        name, slash, number = address.partition("/")
+        if caller and name == address_of(caller.session_id):  # To itself. By its handle a partner would speak to the user.
+            address = caller.session_id + slash + number
+    return address
+
+
+def old_send(arguments, caller_env) -> dict | None:
+    """The same words as a ``message.send``; None where nobody that is there is named, or somebody waits for the answer."""
+    import uuid
+    from types import SimpleNamespace
+
+    args = SimpleNamespace(**arguments)
+    address = None if _given(args, _GONE) or arguments.get("message_input_error") else old_address(args, caller_env)
+    if not address:
+        return None
+    call = arguments.get("speech_call")
+    return {"address": address, "message": arguments.get("message") or "", "queue": bool(arguments.get("queue")),
+            "no_reply": bool(arguments.get("no_reply")), **({"speech_call": call, "operation_key": uuid.uuid4().hex} if call else {})}
+
+
+def old_note(args, caller_env) -> str | None:
+    """For who gave an old form that still does its work: the command to use from now on."""
+    from core.send_address import OLD_SEND_GONE_FROM
+
+    if old_address(args, caller_env):
+        return f"Old command, gone from {OLD_SEND_GONE_FROM}. {_this_is_now(args, caller_env)}"
+    if idle := _given(args, _IDLE):
+        return f"{' and '.join(idle)} {'does' if len(idle) == 1 else 'do'} nothing any more: whoever you bring in answers with a letter."
+    return None
+
+
+def _this_is_now(args, caller_env) -> str:
+    """The command to use from now on, as a sentence. An ordinary Session that wrote to itself did so to wake itself: its own id
+    is the address of its chat with the user. The command of a Watch or a Task wakes it there as before."""
+    from core.caller_context import caller_context_from_env
+    from storage.agent_session_rows import is_bot_session_id
+
+    caller = caller_context_from_env(caller_env)
+    itself = caller and old_address(args, caller_env).partition("/")[0] == caller.session_id
+    if itself and not (caller.is_a_definitions_command or is_bot_session_id(caller.session_id)):
+        return ("To wake yourself, use `vibe task add --name again --at TIME --message '...'`: "
+                "`vibe send` to your own id is for your user.")
+    return f"This is now {_send_now(args, caller_env)}."
+
+
+def _send_now(args, caller_env) -> str:
+    import shlex
+
+    given = vars(args).get
+    words = ["vibe", "send", old_address(args, caller_env), *(("--when", "next") if given("queue") else ()), *(("--no-reply",) if given("no_reply") else ())]
+    path = given("message_file")
+    if path and path not in ("-", "/dev/stdin"):
+        return f"`{shlex.join([*words, '--text-file', path])}`"
+    return f"`{shlex.join(words)}`, with the text on standard input"
+
+
+def old_form(args, caller_env) -> str | None:
+    """The command to use now, in one line, for a form that is refused. Asked before anything is done.
+
+    Sessions have the old forms in their memory and people have them in scripts.
+    """
+    import shlex
+
+    from core.caller_context import caller_context_from_env
+
+    given, caller = vars(args).get, caller_context_from_env(caller_env)
+    gone = _given(args, _GONE)
+    if not gone:
+        return None
+    if old_address(args, caller_env):
+        now = _this_is_now(args, caller_env)
+        return f"Not sent: {now[0].lower()}{now[1:]}"
+    words = ["vibe", "agent", "run"]
+    for key, flag in _RUN_OPTIONS:
+        if value := given(key):
+            words += [flag] if value is True else [flag, " ".join(str(value).split())]
+    words += [*(("--visible",) if given("visibility") == "foreground" else ()), *(("--message", "…") if given("message") else ())]
+    line = f"Not started: {' and '.join(gone)} {'is' if len(gone) == 1 else 'are'} gone. This is now `{shlex.join(words)}`."
+    return line + (" The new Session answers you with a letter." if caller
+                   else " Nothing waits for it: `vibe runs show RUN` shows how it went, with the id it prints.")
+
+
 def cmd_agent_run(args):
     """DB-free client; admission and enqueue belong to the warm controller."""
     from core.control_requests import ADMISSION_SECONDS, failure, new_request
     from vibe import cli, internal_client
 
-    legacy_callback_flags = tuple(
-        flag
-        for flag, enabled in (
-            ("--callback", bool(getattr(args, "callback", False))),
-            ("--callback-session-id", bool((getattr(args, "callback_session_id", None) or "").strip())),
-            ("--no-callback", bool(getattr(args, "no_callback", False))),
-        )
-        if enabled
-    )
+    if line := old_form(args, cli.os.environ):
+        print(line, file=cli.sys.stderr)
+        return 2
+    if note := old_note(args, cli.os.environ):
+        print(note, file=cli.sys.stderr)
     arguments = dict(vars(args))
     # Older controllers reject unknown keys even when null. Preserve ordinary runs across upgrades.
     for key in ("fork_after_message", "title"):
@@ -1027,22 +1044,14 @@ def cmd_agent_run(args):
     if speech_call:
         arguments["speech_call"] = speech_call
     request = new_request("agent.run", arguments)
-    wait = getattr(args, "wait_timeout", None)
-    wait = wait if isinstance(wait, (int, float)) and math.isfinite(wait) else 1800.0
-    timeout = ADMISSION_SECONDS + (max(0, wait) if getattr(args, "sync_run", False) else 0) + 5.0
     try:
-        response = internal_client.control_request_sync(request.to_payload(), timeout=timeout)
+        response = internal_client.control_request_sync(request.to_payload(), timeout=ADMISSION_SECONDS + 5.0)
     except internal_client.InternalServerUnavailable:
         response = failure("service_unavailable", "Avibe service unavailable; Agent Run not executed")
     except internal_client.InternalServerTimeout:
         response = failure(
             "execution_unknown", "Agent Run may have been enqueued; its result could not be confirmed",
             execution="execution_unknown",
-        )
-    if response["exit_code"] == 0 and legacy_callback_flags:
-        print(
-            "warning: deprecated Agent Run callback flags are ignored; use explicit reports and read receipts",
-            file=cli.sys.stderr,
         )
     stream = cli.sys.stdout if response["exit_code"] == 0 else cli.sys.stderr
     print(cli._json_text(response["payload"], stream=stream), file=stream)
@@ -1099,17 +1108,10 @@ def _enqueue_agent_run(
         address = resolve_run_address(args)
         bot_target = bool((getattr(args, "bot", None) or "").strip())
         agent_title = getattr(args, "title", None)
-        # Resolving a Bot can prepare its permanent Session. Reject before that, even for an explicit clear.
-        if agent_title is not None and (args.bot is not None or args.session_id is not None):
-            raise cli.TaskCliError(
-                "--title cannot be used with --session-id or --bot: that Session or Bot already has a title",
-                code="title_requires_new_session",
-            )
         if bot_target:
             _resolve_bot_run_target(args)
         caller_context = cli.caller_context_from_env(caller_env)
         visibility = (getattr(args, "visibility", None) or "background").strip()
-        run_async = _agent_run_is_async(args)
         input_error = getattr(args, "message_input_error", None)
         if input_error is not None:
             raise cli.TaskCliError(
@@ -1135,7 +1137,7 @@ def _enqueue_agent_run(
         agent_name = (args.agent or "").strip()
         if session_policy == "none" and not agent_name:
             raise cli.TaskCliError(
-                "--agent is required when running without an existing --session-id",
+                "--agent is required for a new Session",
                 code="missing_agent",
                 hint="Pass --agent with the Avibe Agent name to run.",
                 help_command="vibe agent run --help",
@@ -1301,7 +1303,7 @@ def _enqueue_agent_run(
             from storage.agent_session_rows import reserve_write_lock
 
             if not source_actor:
-                return dict(ok=False, code='needs_session'), None
+                return dict(ok=False, code='needs_session')
             with get_cached_sqlite_engine().begin() as conn:
                 reserve_write_lock(conn)
                 require_session_turn_authority(conn, source_actor)
@@ -1310,9 +1312,11 @@ def _enqueue_agent_run(
             kept = response.get('number') if response['ok'] else None
             if older := waiting(kept):
                 response.update(older)
-            return response, None
+            return response
         if address and address.answers is not None:
             provenance_metadata["answers"] = address.answers
+        if sending and args.old_command:
+            provenance_metadata["old_command"] = args.old_command
         if source_actor:
             with get_cached_sqlite_engine(read_only=True).connect() as conn:
                 provenance_metadata["message_sender"] = sender_address(conn, source_actor)
@@ -1353,7 +1357,6 @@ def _enqueue_agent_run(
             source_actor=source_actor,
             parent_run_id=parent_run_id,
             callback_session_id=callback_session_id,
-            callback_active=run_async,
             run_id=run_id,
             delivery_intent=delivery_intent,
             metadata=provenance_metadata or None,
@@ -1381,7 +1384,7 @@ def _enqueue_agent_run(
             (payload if sending else payload['run'])['when'] = line
         if older := waiting(request.metadata.get('message_number')):
             (payload if sending else payload['run']).update(older)
-        return cli._cli_payload("agent_run", **payload, **override_fields), callback_session_id
+        return cli._cli_payload("agent_run", **payload, **override_fields)
     except Exception as exc:
         if reserved_session_id:
             cli._release_cli_session_reservation(
@@ -1399,67 +1402,12 @@ def _enqueue_agent_run(
             code = getattr(exc, "code", None)
             if isinstance(exc, UnresolvableSessionTarget):
                 if exc.reason == "archived":
-                    return {"ok": False, "code": "archived"}, None
+                    return {"ok": False, "code": "archived"}
                 if exc.reason == "missing":
                     code = "session_not_found"
             if code in {"unknown_address", "bot_not_found", "session_not_found"}:
                 with get_cached_sqlite_engine(read_only=True).connect() as conn:
-                    return unknown_address(conn), None
+                    return unknown_address(conn)
         if isinstance(exc, AddressError):
             raise cli.TaskCliError(refusal_text(exc.code, exc.name, exc.suffix), code=exc.code) from exc
         raise
-
-
-async def _wait_for_run_result(
-    store: TaskExecutionStore,
-    run_id: str,
-    *,
-    wait_timeout: Optional[float],
-    on_terminal_read: Callable[[], None] | None = None,
-) -> dict:
-    from core.scheduled_tasks import TurnInputsPending
-    from storage.background import normalize_run_status
-    from vibe import cli
-
-    started = cli.time.monotonic()
-    max_wait = wait_timeout if wait_timeout is not None else 1800.0
-    while True:
-        run = await cli.asyncio.to_thread(store.get_run, run_id)
-        elapsed = cli.time.monotonic() - started
-        if run and normalize_run_status(run.get("status")) in {"succeeded", "failed", "canceled"}:
-            from storage.quota_callers import stopped_for
-
-            # The waiting caller is the reader; a quota stop by that Session reads "you".
-            own = stopped_for(run, run.get("callback_session_id"))
-            if own is not None:
-                run = {**run, "result_text": own}
-            try:
-                # A terminal Run can precede its Turn and an outstanding native
-                # steer receipt. If the CLI's budget expires first, return only
-                # the safe outcome, never a detached copy of terminal output.
-                payload = await cli.asyncio.to_thread(
-                    cli._cli_run_result_payload,
-                    store,
-                    run,
-                    require_settled=True,
-                    wait_for_inputs=elapsed < max_wait,
-                )
-            except TurnInputsPending:
-                await cli.asyncio.sleep(min(0.25, max(0, max_wait - (cli.time.monotonic() - started))))
-                continue
-            if on_terminal_read is not None:
-                on_terminal_read()
-            try:
-                await cli.asyncio.to_thread(store.record_sync_return, run_id)
-            except Exception:
-                # An optional safety-net receipt must never replace the result
-                # the caller waited for. An unacknowledged pair can notify later.
-                cli.logger.warning("Failed to acknowledge sync return for Run %s", run_id, exc_info=True)
-            return payload
-        if elapsed >= max_wait:
-            run = dict(run or {"id": run_id})
-            run["wait_state"] = "detached"
-            run["handoff_reason"] = "wait_limit_reached"
-            run["wait_elapsed_seconds"] = round(elapsed, 3)
-            return cli._cli_run_result_payload(store, run)
-        await cli.asyncio.sleep(min(0.25, max(0, max_wait - elapsed)))

@@ -866,6 +866,26 @@ class UserMessage:
 
 
 @dataclass(frozen=True)
+class RefusalNotice:
+    """Routing facts for an omission, outside the provider message and replayed only for settlement."""
+
+    provider: str
+    who: str | None
+    message_id: str
+    plural: bool = False
+
+
+@dataclass(frozen=True)
+class RefusalRecovery:
+    """Turn-local decision on the nonfinal response before the one changed request."""
+
+    turn_id: str
+    personal: tuple[str, ...]
+    notice_id: str | None
+    platform: str | None
+
+
+@dataclass(frozen=True)
 class AssistantMessage:
     content: tuple[AssistantContent, ...]
     origin: Origin
@@ -892,6 +912,12 @@ class AssistantMessage:
     transcript_row_id: Optional[str] = field(default=None, compare=False, repr=False)
     #: C-9 row metadata: the provider executed a tool whose opaque block could not be retained for replay.
     hosted_call_unretained: bool = field(default=False, compare=False, repr=False)
+    #: Omitted input/result row IDs, stored beside the response, not in canonical message JSON.
+    #: An empty tuple distinguishes an unconfirmed refusal from a legacy row with no evidence.
+    refusal_omitted: tuple[str, ...] | None = field(default=None, compare=False, repr=False)
+    refusal_recovery: RefusalRecovery | None = field(default=None, compare=False, repr=False)
+    refusal_quiet: bool = field(default=False, compare=False, repr=False)
+    refusal_notice: RefusalNotice | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _require_blocks(self.content, (TextBlock, ThinkingBlock, ToolCallBlock, HostedToolBlock), "assistant message")

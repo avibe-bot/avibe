@@ -116,43 +116,54 @@ async def test_owner_reservation_beats_new_edit_but_not_replay(live, queue):
 
 
 async def test_controller_follows_topic_switch_written_by_another_engine(bot):
+    from storage import topic_list_setting
     from storage.db import create_sqlite_engine
 
     engine = get_cached_sqlite_engine()
     ui = create_sqlite_engine()
     try:
         assert ui is not engine
-        await persist_agent_message_async(bot, 'result', 'while off', final_reply=True)
         _put(ui, True)
         row = await persist_agent_message_async(bot, 'result', 'original', final_reply=True)
         ref = row['id'] + '@1'
         assert _head(engine)['message_id'] == row['id']
         _start(engine)
-        _put(ui, False)
-        assert _call(engine, ref, 'off')['code'] == 'disabled'
-        await persist_agent_message_async(bot, 'result', 'while off again', final_reply=True)
-        _put(ui, True)
+        # Another engine advancing the generation via startup migration supersedes prior heads.
+        with ui.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT OR REPLACE INTO state_meta(key, value_json, updated_at) VALUES (?, ?, 'now')",
+                (topic_list_setting.KEY, json.dumps({'enabled': False})),
+            )
+        topic_list_setting.ensure_migrated(ui)
         assert _call(engine, ref, 'too late')['code'] == 'superseded'
     finally:
         ui.dispose()
 
 
-@pytest.mark.parametrize('case', ['idle', 'other', 'missing', 'im', 'nested', 'off', 'generation', 'later'])
+@pytest.mark.parametrize('case', ['idle', 'other', 'missing', 'im', 'nested', 'generation', 'later'])
 async def test_command_revalidates_caller_route_and_live_head(live, bot, case):
+    from storage import topic_list_setting
+
     engine, mid = live
     if case != 'idle':
         _start(engine, platform='slack' if case == 'im' else 'avibe', metadata=(
             {'scheduled_provenance': {'platform_specific': {'im_origin': {'platform': 'slack'}}}}
             if case == 'nested' else None))
-    if case in ('off', 'generation'):
-        _put(engine, False)
-        if case == 'generation':
-            _put(engine, True)
+    if case == 'generation':
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT OR REPLACE INTO state_meta(key, value_json, updated_at) VALUES (?, ?, 'now')",
+                (topic_list_setting.KEY, json.dumps({'enabled': False})),
+            )
+        topic_list_setting.ensure_migrated(engine)
     if case == 'later':
         await persist_agent_message_async(bot, 'result', 'later', final_reply=True)
     result = _call(engine, f'{mid}@1', 'attempt', session={'other': 'ses_other', 'missing': None}.get(case, SID))
-    expected = {'im': 'im_not_editable', 'nested': 'im_not_editable', 'off': 'disabled',
-                'generation': 'superseded', 'later': 'superseded', 'idle': 'not_running'}.get(case, 'not_partner')
+    expected = {'im': 'im_not_editable', 'nested': 'im_not_editable',
+                'generation': 'superseded', 'idle': 'not_running'}.get(case, 'not_partner')
+    if case == 'later':  # Its own next word closes nothing: only the user's does.
+        assert result['changed']
+        return
     assert result['code'] == expected and result['changed'] is False and 'current_ref' not in result
     assert _row(engine, mid)['content_text'] == 'original'
 
@@ -167,7 +178,7 @@ async def test_the_walk_below_a_word_and_the_input_routes_are_bounded(live):
     with engine.connect() as conn:
         event.listen(conn, 'before_cursor_execute', lambda conn, cursor, sql, params, *_: trace.append((sql, params)))
         assert message_revisions.web_only(conn, SID, turn, require_input=True)
-        assert message_revisions.unanswered(conn, SID, message_revisions.display_target(conn, SID, mid), None)
+        assert message_revisions.closed_by(conn, SID, message_revisions.display_target(conn, SID, mid), None) is None
         plans = [line[3] for sql, params in list(trace)
                  for line in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, params).all()]
     assert not [p for p in plans if 'USE TEMP B-TREE' in p or ('SCAN ' in p and 'CONSTANT' not in p)]
@@ -237,8 +248,8 @@ async def test_next_task_after_silent_turn_respects_people_below_the_result(live
     if kind in ('harness', 'partner_topic'):
         assert result['changed']
     else:
-        assert result.get('code') == 'superseded'
-        assert _call(engine, ref)['code'] == 'superseded' and _head(engine)['revision'] == 1
+        assert result.get('code') == 'frozen'
+        assert _call(engine, ref)['code'] == 'frozen' and _head(engine)['revision'] == 1
 
 
 async def test_discarded_person_with_later_display_time_does_not_close_the_new_branch(live, bot):
@@ -259,7 +270,7 @@ async def test_discarded_person_with_later_display_time_does_not_close_the_new_b
     with engine.begin() as conn:
         messages_service.append(conn, scope_id=None, session_id=SID, platform='avibe', author='user', source='user',
                                 text='on the current branch')
-    assert _call(engine, f'{mid}@2')['code'] == 'superseded'
+    assert _call(engine, f'{mid}@2')['code'] == 'frozen'
 
 
 async def test_more_than_500_raw_rows_closes_even_a_harness_only_tail(live):
@@ -279,7 +290,7 @@ async def test_more_than_500_raw_rows_closes_even_a_harness_only_tail(live):
         # Even non-transcript rows count towards the bound, and the SQL
         # itself stops at the overflow marker, not just the Python loop.
         conn.exec_driver_sql("UPDATE messages SET type='assistant',author='agent' WHERE id=?", (f'{mid}_last',))
-        assert not message_revisions.unanswered(conn, SID, message_revisions.display_target(conn, SID, mid), None)
+        assert message_revisions.closed_by(conn, SID, message_revisions.display_target(conn, SID, mid), None) == 'superseded'
         conn.exec_driver_sql(insert, (f'{mid}_extra', mid))
         at = message_revisions.display_target(conn, SID, mid).displayed_at
         assert len(conn.exec_driver_sql(message_revisions._WALK, (SID, at, mid, SID, at)).all()) == 501
@@ -518,7 +529,7 @@ async def test_scope_is_rechecked_even_for_a_committed_receipt(live):
     assert _call(engine, ref, 'new')['changed']
     assert _call(engine, 'msg_unknown@1', 'new') == dict(ok=False, changed=False, code='not_yours', ref='msg_unknown@1')
     with engine.begin() as conn:
-        conn.exec_driver_sql('UPDATE agents SET enabled=0 WHERE id=?', (_head(engine)['author_agent_id'],))
+        conn.exec_driver_sql("UPDATE agent_sessions SET visibility='hidden' WHERE id='ses_main'")  # As a partner that is removed.
     assert _call(engine, ref, 'new') == dict(ok=False, changed=False, code='not_partner', ref=ref)
     assert _call(engine, ref, 'different')['code'] == 'not_partner'
 
@@ -530,6 +541,31 @@ async def test_unsupported_source_never_graduates_by_command(live, bot):
     assert _head(engine)['reason'] == 'attachment'
     assert _call(engine, row['id'] + '@1', 'plain')['code'] == 'unsupported_content'
     assert _row(engine, row['id'])['content_text'] == 'file'
+
+
+#: A file, a picture and a request for a secret as examples: the page shows them as code, or as the plain words they are.
+EXAMPLES = ['`[a](file:///tmp/a.txt)` sends a file', '```\n![a](/api/media/a)\n$<KEY>\n```', '    ![a](https://example.test/a.png)',
+            'file:// is the protocol, /api/media/ the address, ![ opens a picture, and it costs $<3']
+
+
+@pytest.mark.parametrize('text', EXAMPLES)
+async def test_an_example_is_neither_a_file_nor_a_secret(live, bot, text):
+    """Product, 2026-12-28: a message with the syntax in backticks could be neither changed nor taken back."""
+    engine, mid = live
+    _start(engine)
+    assert _call(engine, f'{mid}@1', text)['changed'] and _row(engine, mid)['content_text'] == text.rstrip()
+    row = await persist_agent_message_async(bot, 'result', text, final_reply=True)
+    assert _head(engine)['state'] == 'live'
+    assert _call(engine, row['id'] + '@1', 'plain')['changed'] and _call(engine, row['id'] + '@2')['withdrawn']
+
+
+def test_words_are_judged_as_they_stand():
+    """What the page shows of them counts: a silent block that is left in the text is no longer taken out."""
+    from storage import message_revisions as revisions
+
+    assert revisions.held_in('As here: <silent> $<KEY> </silent>') == {'vault_marker'}
+    assert revisions.held_in('[a](file:///tmp/a.txt), ![b](/api/media/b) and [c](avibe-secret:C)') == {'attachment', 'media', 'vault_marker'}
+    assert revisions.held_in('[a](https://example.test), `$<KEY>` and @<bot:main>') == set()
 
 
 async def test_the_example_body_of_a_remembered_offer_is_not_a_replacement(live):
@@ -554,7 +590,10 @@ async def test_command_rejects_unrepresentable_displays_before_touching_the_head
         answer = _call(engine, f'{mid}@1', text)
         assert (answer['code'], answer['reason']) == ('invalid_text', reason)
     assert (answer['count'], answer['limit']) == (30001, 30000)
-    for text in ['[file](file:///file)', '![image](https://example.test)', '/api/media/x', '$<key>']:
+    for text in ['[file](file:///file)', '![image](https://example.test)', '[file](/api/media/x)', '![image](/api/media/x?w=1&h=2)',
+                 '![image][1]\n\n[1]: /api/media/x', '$<key>', 'As in `![a](/api/media/a)`: ![b](/api/media/b)',
+                 '[file](/api\\/media/x)', '[file](&#47;api/media/x)', '[give](avibe-secret:KEY)', '<avibe-secret:KEY>',
+                 'As `file://a` and <sil<silent></silent>ent> ![image](https://example.test/a.png) </silent>']:
         assert _call(engine, f'{mid}@1', text)['code'] == 'unsupported_content'
     for value in ['@1', f'{mid}@0', f'{mid}@9223372036854775808', f'{mid}@01', f'{mid}@1\n']:
         assert _call(engine, value)['code'] == 'invalid_request'
@@ -611,8 +650,7 @@ async def test_aborted_writes_and_lost_commit_ack_are_distinct(live, monkeypatch
             raise OSError('lost after commit')
         scoped.setattr(revision_events, 'publish', lost)
         assert _call(engine, f'{mid}@1', 'edit') == dict(ok=False, changed=None, code='execution_unknown')
-        _put(engine, False)
         assert _call(engine, f'{mid}@1', 'edit') == dict(ok=True, changed=False, replayed=True,
                                                        ref=f'{mid}@2', withdrawn=False)
-        assert _call(engine, f'{mid}@1', 'other')['code'] == 'disabled'
+        assert _call(engine, f'{mid}@1', 'other')['code'] == 'stale'
         assert _row(engine, mid)['content']['revision'] == 2

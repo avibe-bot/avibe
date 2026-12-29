@@ -13,6 +13,7 @@ import { Button } from '../ui/button';
 import { ShowPageAnnotateControl } from '../workbench/ShowPageAnnotateControl';
 import { ShowPageLaunchControl } from '../workbench/ShowPageLaunchControl';
 import { ShowPageShareControl } from '../workbench/ShowPageShareControl';
+import { isShowPageGone } from './showPageWindowState';
 import { useShowPageAnnotation } from '../workbench/useShowPageAnnotation';
 
 // The `/apps/show/:sessionId` route — a pinned Show Page opened as an app on the
@@ -81,7 +82,7 @@ const MobileShowPage: React.FC<{ sessionId: string }> = ({ sessionId }) => {
       .getSession(sessionId, { cache: true, handleError: false })
       .then((session) => {
         if (cancelled) return;
-        if (!session || typeof session.id !== 'string' || session.status === 'archived') {
+        if (!session || typeof session.id !== 'string' || isShowPageGone(session.id, session.status === 'archived')) {
           setState('missing');
           return;
         }
@@ -115,7 +116,7 @@ const MobileShowPage: React.FC<{ sessionId: string }> = ({ sessionId }) => {
       className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-background pb-[env(safe-area-inset-bottom)] pt-[env(safe-area-inset-top)]"
       onKeyDown={handleShortcutKeyDown}
     >
-      <header className="flex shrink-0 items-center gap-3 border-b border-border bg-surface/70 px-4 py-2.5 backdrop-blur">
+      <header className="flex shrink-0 items-center gap-3 border-b border-border bg-chrome/70 px-4 py-2.5 backdrop-blur">
         <Button
           type="button"
           variant="outline"

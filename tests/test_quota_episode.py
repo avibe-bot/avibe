@@ -13,6 +13,7 @@ from core.bots import BotService
 from core.handlers.model_hub.provenance import QuotaCutFacts
 from core.agent_core.messages import TextBlock, UserMessage
 from core.session_turns import DeliveryRequest, SessionTurnManager
+from storage import topic_list_setting
 from storage.agent_transcript import SQLiteTranscriptStore
 from storage import message_deliveries as store, messages_service, quota_continuations as quota
 from storage.agent_session_rows import is_bot_session
@@ -401,9 +402,8 @@ async def test_joined_question_and_work_after_a_quota_cut(episode, case):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('marked', [False, True])
 @pytest.mark.parametrize('joined', [False, True])
-async def test_partner_quota_note_uses_the_claim_policy(episode, marked, joined):
+async def test_partner_quota_note_uses_the_claim_policy(episode, joined):
     from storage import turn_speech
 
     engine, _ = episode
@@ -412,15 +412,11 @@ async def test_partner_quota_note_uses_the_claim_policy(episode, marked, joined)
     for step in range(1 + joined):
         context, _ = await _accept(gate, sid, 'work' if not step else 'later')
         await _fail(gate, context, step, wrote=not step)
-    with engine.begin() as conn:
-        turn_speech.set_enabled(conn, sid, marked)
     _, trial = await _accept(gate, sid)
     with engine.connect() as conn:
         note = store.get_turn(conn, trial)['dispatch_text']
-        assert turn_speech.marked(conn, trial) is marked
-    expected = ('If that work is done by now, send nothing.' if marked else
-                'Messages that came after it were cut too and are not answered yet.' if joined else
-                'If that work is done by now, output only `<silent>reason</silent>`.')
+        assert turn_speech.marked(conn, trial) is True
+    expected = 'If that work is done by now, send nothing.'
     assert f'Before the cut it may have begun to write. {expected}\nThe route' in note
 
 
@@ -457,7 +453,7 @@ async def test_quiet_completion_after_another_answer_consumes_the_wait_without_a
     assert len(h.provider.requests) == 1
     assert body.startswith("Your earlier Turn was cut at ")
     assert any(body in block.text for block in h.provider.requests[0].messages[-1].content if isinstance(block, TextBlock))
-    assert "If that work is done by now, output only `<silent>reason</silent>`." in body
+    assert "If that work is done by now, send nothing." in body
     with engine.connect() as conn:
         assert store.get_turn(conn, trial)["terminal_outcome"] == "completed"
         assert not quota.pending(conn, sid)

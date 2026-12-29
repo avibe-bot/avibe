@@ -101,15 +101,21 @@ struct RuntimeNavigationEvent: Equatable {
     /// The document came from the App's cache of the instance's last page
     /// (`RuntimePageCache`), not from the network.
     let fromCache: Bool
+    /// The failure came from an HTTP error response (status 400 and above)
+    /// rather than a transport failure: the path reached the server, so it
+    /// must not revert the user's connection choice.
+    let receivedHTTPResponse: Bool
 
     init(
         stage: RuntimeNavigationStage,
         destination: NavigationDestination?,
-        fromCache: Bool = false
+        fromCache: Bool = false,
+        receivedHTTPResponse: Bool = false
     ) {
         self.stage = stage
         self.destination = destination
         self.fromCache = fromCache
+        self.receivedHTTPResponse = receivedHTTPResponse
     }
 }
 
@@ -3548,7 +3554,7 @@ final class AppModel: ObservableObject {
                     phase: .failed,
                     attemptID: attemptID
                 )
-                if revertible,
+                if revertible, !event.receivedHTTPResponse,
                    revertTunnelOnlyIfUnreachable(attemptID: attemptID)
                     || fallBackFromListener(attemptID: attemptID, reason: .openFailed)
                 {

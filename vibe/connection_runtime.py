@@ -29,8 +29,10 @@ def delegated_direct_change(authority, enabled):
     import requests
     from vibe import runtime
 
+    from vibe.authorization import manages
+
     def admit(config):
-        if (not authority.is_instance_owner or (authority.is_remote and not authority.instance_id)
+        if (not manages(authority) or (authority.is_remote and not authority.instance_id)
                 or (authority.instance_id and authority.instance_id != config.remote_access.vibe_cloud.instance_id)):
             raise cs.ConnectionError('connection_owner_required', 403)
 

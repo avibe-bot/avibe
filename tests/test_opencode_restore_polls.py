@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from config.v2_sessions import ActivePollInfo  # noqa: E402
 from core.services.agent_steering import SteerOutcome, SteerRequest, active_steer_identity, steer_active_turn  # noqa: E402
 from modules.agents.opencode.agent import OpenCodeAgent  # noqa: E402
+from tests.fake_pid_helpers import fake_pid  # noqa: E402
 from tests.opencode_generation_fakes import FakeBinding, serve_opencode_agent  # noqa: E402
 
 
@@ -57,6 +58,8 @@ def _build_agent(active_polls: dict[str, ActivePollInfo], *, language: str = "en
     inactive_runs: list[str] = []
 
     class _Server:
+        generation_id = "ocg_restored"
+
         def __init__(self):
             self.messages = [{"info": {"role": "assistant", "time": {}}}]
             self.messages_error = None
@@ -173,7 +176,9 @@ def _build_agent(active_polls: dict[str, ActivePollInfo], *, language: str = "en
     return agent, status_writes, removed, request_sessions
 
 
-def test_restore_rebinds_persisted_remote_caller_context(monkeypatch) -> None:
+@pytest.mark.parametrize("speaks", [True, False])
+def test_restore_rebinds_persisted_remote_caller_context(monkeypatch, speaks) -> None:
+    monkeypatch.setattr("modules.agents.opencode.poll_loop._speaks", lambda turn_id: speaks and turn_id == "turn-restored")
     poll = _make_poll(platform="avibe", base_session_id="ses_wb", opencode_session_id="oc-1")
     turn_id = "turn-restored"
     poll.processing_indicator = {
@@ -227,6 +232,8 @@ def test_restore_rebinds_persisted_remote_caller_context(monkeypatch) -> None:
     assert bound[0]["extra_env"]["AVIBE_BUILTIN_SKILLS_ROOT"] == (
         "/old-avibe-home/builtin-skills"
     )
+    # A Turn that speaks by sending goes on speaking.
+    assert bound[0]["extra_env"].get("AVIBE_SPEECH_CALL") == ("turn" if speaks else None)
     assert "IGNORED_ENV" not in bound[0]["extra_env"]
     assert "AVIBE_CALLER_SESSION_PROOF" not in bound[0]["extra_env"]
     assert unbound == [("oc-1", bound[0]["binding_token"], binding_path)]
@@ -1694,7 +1701,7 @@ def test_restore_leaves_every_poll_whose_run_another_desktop_runtimes_live_serve
     from modules.agents.opencode import server as opencode_server
 
     other_runtime, this_runtime = "a" * 64, "b" * 64
-    live_pid, gone_pid = 4_100_001, 4_100_002
+    live_pid, gone_pid = fake_pid(1), fake_pid(2)
     records = tmp_path / "generations"
     records.mkdir()
     for generation_id, pid, port, runs in (

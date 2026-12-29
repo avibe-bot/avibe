@@ -1104,16 +1104,15 @@ def delete_scope(
             for value in settings:
                 # Removing a parent also removes thread overrides. All would
                 # return to the open default if rediscovered.
-                if user_context is None or not context.can_manage_access_members:
-                    payload = json.loads(value or "{}")
-                    if (payload.get("routing") or {}).get("bot_handle") or (
-                        not context.can_manage_access_members and payload.get("require_bind")
-                    ):
-                        raise InstanceAuthorizationError("owner")
-                else:
-                    routing = _json_loads(value, {}).get("routing")
-                    if isinstance(routing, dict) and isinstance(routing.get("bot_handle"), str):
-                        affected_bots.add(routing["bot_handle"])
+                payload = _json_loads(value, {})
+                routing = payload.get("routing")
+                handle = routing.get("bot_handle") if isinstance(routing, dict) and isinstance(routing.get("bot_handle"), str) else None
+                if not context.can_manage_access_members and payload.get("require_bind"):
+                    raise InstanceAuthorizationError("owner")
+                if handle and (user_context is None or not context.can_manage_instance):
+                    raise InstanceAuthorizationError("member")
+                if handle:
+                    affected_bots.add(handle)
             runtime_settings_changed = False
             for descendant in reversed(descendants):
                 _, descendant_changed = _remove_scope_row_preserving_history(conn, descendant)

@@ -4,7 +4,6 @@
 // formatting, bidi/zero-width sanitization, and combined header state.
 import type { TFunction } from 'i18next';
 
-import type { HarnessWaitsCounts } from '@/lib/apiClient/types';
 import {
   FRIEND_NAME_MAX_LENGTH,
   FRIEND_NOTE_MAX_LENGTH,
@@ -14,13 +13,14 @@ import {
   type LetterBlockedEntry,
   type LetterFriend,
   type LetterSentRequest,
+  type OwnAvibe,
+  type OwnPartner,
 } from '@/components/workbench/letters/friendsApi';
 import type { OutsideFacts, QuietSenderReason } from '@/components/workbench/letters/quietMailApi';
 
 import {
   formatRelativeTimestamp,
   normalizeSingleLine,
-  resolveContactsHeaderState,
 } from './contactsModel';
 
 export type FriendListRowTone = 'default' | 'warning' | 'failed';
@@ -43,7 +43,20 @@ export type BlockedListRowModel = {
   line: string;
 };
 
+/** A partner on another Avibe of his, in 「我的实例」: one row for each name of each such Avibe. */
+export type OwnListRowModel = {
+  /** Unique in the list, and what `selectedOutsideKey` names when its card is open. */
+  key: string;
+  /** How he calls it, or its own name. */
+  title: string;
+  /** The Avibe it lives on. */
+  avibe: string;
+  line?: string | null;
+  tone?: FriendListRowTone;
+};
+
 export type PartnerDealingRowModel = {
+  /** Of 「我的实例」 the key of its row (`readOwnKey`). */
   friendId: string;
   name: string;
   address: string;
@@ -256,50 +269,16 @@ export function resolveActorPartnerName(
   return resolvePartnerDisplayName(actor.bot, actor.name, resolveBotName);
 }
 
-/**
- * Combined Contacts subtitle when `letters` is enabled:
- * joins failing timers (`problem > 0`) and waiting friend requests (`waitingRequests > 0`).
- * Shows 「没有新的事。」 / "Nothing new." ONLY when EVERY readable source has answered with 0
- * (never while timers or friend requests are unread/loading).
- */
-export function resolveContactsHeaderStateWithFriends(input: {
-  waitsCounts: HarnessWaitsCounts | null | undefined;
-  canReadWaits: boolean;
-  waitsStale?: boolean;
-  lettersEnabled: boolean;
-  waitingRequests: number | null;
-  t: TFunction;
-}): string | undefined {
-  const { waitsCounts, canReadWaits, waitsStale, lettersEnabled, waitingRequests, t } = input;
-  if (!lettersEnabled) {
-    return resolveContactsHeaderState(waitsCounts, canReadWaits, t, { stale: waitsStale });
-  }
-
-  const problemKnown =
-    canReadWaits && !waitsStale && typeof waitsCounts?.problem === 'number' && Number.isFinite(waitsCounts.problem);
-  const problem = problemKnown ? waitsCounts!.problem! : null;
-  const requestsKnown = typeof waitingRequests === 'number' && Number.isFinite(waitingRequests);
-  const requests = requestsKnown ? waitingRequests : null;
-
-  const parts: string[] = [];
-  if (problem !== null && problem > 0) {
-    parts.push(t('contacts.header.problemWaits', { count: problem }));
-  }
-  if (requests !== null && requests > 0) {
-    parts.push(t('contacts.header.waitingRequests', { count: requests }));
-  }
-
-  if (parts.length === 2) {
-    return t('contacts.header.bothParts', { first: parts[0], second: parts[1] });
-  }
-  if (parts.length === 1) {
-    return parts[0];
-  }
-  const waitsReady = !canReadWaits || problemKnown;
-  if (waitsReady && requestsKnown) {
-    return t('contacts.header.nothingNew');
-  }
-  return undefined;
+/** The line under the Contacts title: only while something waits for his answer, otherwise none. */
+export function resolveContactsHeaderState(
+  waitingRequests: number | null,
+  lettersEnabled: boolean,
+  t: TFunction,
+  /** Among them a question about an Avibe of his own, which is no request. */
+  asksOwn = false,
+): string | undefined {
+  if (!lettersEnabled || !waitingRequests || !Number.isFinite(waitingRequests)) return undefined;
+  return t(asksOwn ? 'contacts.own.ask.waiting' : 'contacts.header.waitingRequests', { count: waitingRequests });
 }
 
 export function buildOutsideFriendRow(
@@ -410,6 +389,68 @@ export function buildFriendAndSentRows(
   ];
 }
 
+/** One partner of 「我的实例」: its Avibe's number and the name it writes from. */
+export const ownKey = (id: string, name: string): string => `${id}:${name}`;
+export function readOwnKey(key: string): { id: string; name: string | null } {
+  const at = key.indexOf(':');
+  return at < 0 ? { id: key, name: null } : { id: key.slice(0, at), name: key.slice(at + 1) || null };
+}
+
+/**
+ * A partner on another Avibe of his, as the friends' card and rows take one. Without `name`, or with one that Avibe no
+ * longer tells of: its first. An Avibe that has told no names yet stands under its own.
+ */
+/** Where one line has to tell it from everybody: his name for it, else its own with its Avibe's, for many a main partner has the same one. As the
+ *  server says it in 「邮件」 (`mail_own.called`). Null: it has none, and its address stands. */
+export const ownPartnerLabel = (own: OwnAvibe, partner: OwnPartner | null | undefined): string | null =>
+  partner?.called || (partner?.display && sanitizeStrangerName(partner.display).trim() ? `${sanitizeStrangerName(partner.display).trim()} · ${own.avibe}` : null);
+
+export function ownPartnerAsFriend(own: OwnAvibe, name: string | null): LetterFriend {
+  const partner = own.names.find((item) => item.name === name) ?? own.names[0];
+  return {
+    id: own.id,
+    avibe: own.avibe,
+    address: partner ? `${partner.name}@${own.avibe}` : own.avibe,
+    name: partner?.called ?? partner?.display ?? null,
+    named: Boolean(partner?.called),
+    remark: partner?.remark ?? null,
+    since: own.since,
+    added_by: { kind: 'owner', bot: null },
+    state: own.state,
+    key_changed: own.key_changed,
+    same_owner: true,
+    same_owner_claim: false,
+    with: partner?.with ?? [],
+    last: partner?.last ?? null,
+  };
+}
+
+/** Each partner of his other Avibes, whoever wrote last first. */
+const ownPartners = (own: readonly OwnAvibe[]): { key: string; friend: LetterFriend }[] =>
+  sortFriendsForList(
+    own.flatMap((avibe) =>
+      (avibe.names.length > 0 ? avibe.names.map((item) => item.name) : ['']).map((name) => ({
+        ...ownPartnerAsFriend(avibe, name),
+        id: ownKey(avibe.id, name),
+      })),
+    ),
+  ).map((friend) => ({ key: friend.id, friend }));
+
+export function buildOwnRows(
+  own: readonly OwnAvibe[],
+  t: TFunction,
+  now: number,
+  resolveBotName: (handle: string) => string,
+): OwnListRowModel[] {
+  return ownPartners(own).map(({ key, friend }) => {
+    // Nobody became friends here: without letters the row says that there are none yet.
+    const row = buildOutsideFriendRow({ ...friend, since: '' }, t, now, resolveBotName);
+    // Its Avibe stands beside it, so without a name of its own it is the name it writes from, not the whole address.
+    const { name } = readOwnKey(key);
+    return { key, title: row.mono && name ? name : row.title, avibe: name ? friend.avibe : '', line: row.line, tone: row.tone };
+  });
+}
+
 /**
  * Blocked entries: a blocked stranger (`was !== 'friend'`) stands strictly under its verified address
  * (`deals@bulk`), never under a self-claimed name; a blocked friend shows its sanitized name or address.
@@ -423,7 +464,8 @@ export function buildBlockedRows(
       entry.was === 'friend' && entry.name ? normalizeSingleLine(sanitizeStrangerName(entry.name)) : '';
     return {
       id: entry.id,
-      title: friendName || entry.address,
+      // 「不是我的」 was said of a whole Avibe, not of one of its partners.
+      title: friendName || (entry.was === 'own' ? entry.avibe : entry.address),
       mono: !friendName,
       aside: friendName ? entry.avibe : undefined,
       line: t('contacts.mailFriends.blocked.rowLine'),
@@ -440,9 +482,10 @@ export function buildPartnerDealings(
   friends: readonly LetterFriend[],
   t: TFunction,
   now: number,
+  own: readonly OwnAvibe[] = [],
 ): PartnerDealingRowModel[] {
   const rows: PartnerDealingRowModel[] = [];
-  for (const friend of friends) {
+  for (const friend of [...friends, ...ownPartners(own).map((item) => item.friend)]) {
     const dealings = friend.with;
     if (!dealings || dealings.length === 0) continue;
     const match = dealings.find((d) => d.bot === partnerHandle);

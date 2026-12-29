@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import signal
 import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
@@ -34,6 +35,7 @@ from core.watch_protocol import (
     WATCH_ID_ENV,
 )
 from core import device_channel_release, watch_worker
+from core.folder_health import read_folder
 from core.caller_context import background_command_env
 from core.command_runner import SupervisedCommandStartupError, run_supervised_command
 from core.process_isolation import (
@@ -43,6 +45,7 @@ from core.process_isolation import (
     process_group_exists,
     process_group_identity_status,
     process_identity_from_payload,
+    process_identity_is_foreign,
     process_identity_matches,
     process_identity_recycled,
     serialize_process_identity,
@@ -1414,6 +1417,7 @@ class _CycleResult:
     stdout: str
     stderr: str
     timed_out: bool
+    startup_failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -1749,6 +1753,8 @@ class ManagedWatchService:
             raise
 
     async def _start_after_recovery(self) -> None:
+        if self._requires_service_lease and not await self._admit():
+            return
         try:
             recovery = await self._run_runtime_sync(self._inspect_stale_workers)
             self._apply_stale_worker_recovery(recovery)
@@ -1856,6 +1862,8 @@ class ManagedWatchService:
                         )
                         block(watch_id, entry)
                         continue
+                    if process_group_identity_status(pid, expected_identity, logger, f"stale watch {watch_id}") == "foreign":
+                        continue
                     logger.warning(
                         "Reaping stale watch process group pgid=%s watch_id=%s after its leader exited",
                         pid,
@@ -1916,6 +1924,8 @@ class ManagedWatchService:
                     watch_id,
                 )
                 block(watch_id, entry)
+                continue
+            if process_identity_is_foreign(expected_identity, live_identity):
                 continue
             if process_identity_recycled(expected_identity, live_identity):
                 logger.info(
@@ -1998,7 +2008,7 @@ class ManagedWatchService:
                             logger,
                             label,
                         )
-                        if group_status != "mismatch":
+                        if group_status not in {"mismatch", "foreign"}:
                             continue
                         worker_is_gone = True
                 else:
@@ -2012,7 +2022,9 @@ class ManagedWatchService:
                             live_identity.create_time,
                         )
                     else:
-                        worker_is_gone = process_identity_recycled(expected_identity, live_identity)
+                        worker_is_gone = process_identity_is_foreign(
+                            expected_identity, live_identity
+                        ) or process_identity_recycled(expected_identity, live_identity)
             except Exception:
                 logger.debug(
                     "Failed to recheck blocked stale watch pid=%s watch_id=%s",
@@ -2396,6 +2408,12 @@ class ManagedWatchService:
         self._runtime_state_dirty = True
         self._write_runtime_state()
 
+    async def _admit(self) -> bool:
+        if not self._requires_service_lease or getattr(self.controller, 'shutdown_requested', False):
+            return self._owns_service_instance()
+        held = await runtime.check_service_lease(lambda: self._running)
+        return self._running and self._owns_service_instance(lease_held=held)
+
     def _owns_service_instance(self, *, lease_held: Optional[bool] = None) -> bool:
         # Shutdown keeps the service lease while other runtime owners drain, before
         # stop() cancels our tasks. A service-wide SIGTERM can already have ended a
@@ -2407,7 +2425,7 @@ class ManagedWatchService:
             return False
         if not self._requires_service_lease:
             return True
-        if lease_held if lease_held is not None else runtime.current_process_owns_service_instance():
+        if lease_held if lease_held is not None else runtime.current_process_owns_service_instance(cached=True):
             return True
         # Says what was established, not what was inferred from it: the check
         # re-opens the lock file and looks for a record naming this pid, so a
@@ -2657,16 +2675,7 @@ class ManagedWatchService:
             return await self._stop_job_at_lifetime_async(watch, blocking_run_id=blocking_run_id)
         kwargs: dict[str, Any] = {}
         if blocking_run_id is None:
-            kwargs = {
-                "prefix": watch.message
-                or watch.prefix
-                or self._t("harness.watch.lifetimeTimeoutPrefix"),
-                "body": self._t(
-                    "harness.watch.lifetimeTimeoutBody",
-                    name=watch.name or watch.id,
-                    seconds=int(watch.lifetime_timeout_seconds),
-                ),
-            }
+            kwargs["body"] = _lifetime_timeout_hook_body(watch)
         else:
             kwargs["error"] = self._t(
                 "harness.watch.lifetimeExpiredWithActiveFollowUp",
@@ -2696,12 +2705,7 @@ class ManagedWatchService:
             # stat and, below, the job host's path resolution each took 2 s on the
             # owner's controller when the disk was slow. A cancel (restart) during
             # either only abandons a read; the next start re-attaches to the job.
-            lease_held = (
-                await asyncio.to_thread(runtime.current_process_owns_service_instance)
-                if self._requires_service_lease and not getattr(self.controller, "shutdown_requested", False)
-                else None
-            )
-            if not self._owns_service_instance(lease_held=lease_held):
+            if not await self._admit():
                 return
             current = self.store.get_watch(watch.id)
             if current is None or not current.enabled or current.job_target is None:
@@ -2813,7 +2817,15 @@ class ManagedWatchService:
             error=self._t(outcome.error_key, **outcome.error_args) if outcome.error_key else None,
             event_detected=outcome.event_detected,
             disable=True,
-            prompt=_build_prompt(watch.message or watch.prefix, outcome.report),
+            prompt=(
+                (
+                    _build_prompt(watch.message or watch.prefix, outcome.report)
+                    if outcome.event_detected
+                    else _append_watch_message(outcome.report, watch)
+                )
+                if outcome.report
+                else None
+            ),
             metadata_updates={
                 WATCH_TARGET_METADATA_KEY: {
                     **target,
@@ -2856,7 +2868,7 @@ class ManagedWatchService:
         rather than at each of those doorways.
         """
 
-        if not self._owns_service_instance():
+        if not await self._admit():
             return
         try:
             rows = await self._run_runtime_sync(self.store.list_job_watch_targets)
@@ -2941,7 +2953,7 @@ class ManagedWatchService:
         self._write_runtime_state()
 
         while self._running:
-            if not self._owns_service_instance():
+            if not await self._admit():
                 return
             if self._watch_store_retry_in(watch_id) > 0:
                 return
@@ -2976,6 +2988,9 @@ class ManagedWatchService:
             )
             if follow_up_slot.state == FOLLOW_UP_SLOT_STOPPED:
                 return
+            # Waiting for a previous Run can take arbitrarily long.
+            if self._requires_service_lease and not await self._admit():
+                return
             watch = self.store.get_watch(watch_id)
             if watch is None or not watch.enabled:
                 return
@@ -2986,6 +3001,7 @@ class ManagedWatchService:
                 )
                 return
 
+            lifetime_bounded_cycle = False
             if watch.lifetime_timeout_seconds > 0:
                 elapsed = asyncio.get_running_loop().time() - lifetime_started
                 remaining_lifetime = watch.lifetime_timeout_seconds - elapsed
@@ -2995,10 +3011,9 @@ class ManagedWatchService:
                     )
                     return
                 cycle_timeout = watch.timeout_seconds
-                if cycle_timeout <= 0:
+                if cycle_timeout <= 0 or remaining_lifetime <= cycle_timeout:
                     cycle_timeout = remaining_lifetime
-                else:
-                    cycle_timeout = min(cycle_timeout, remaining_lifetime)
+                    lifetime_bounded_cycle = True
             else:
                 cycle_timeout = watch.timeout_seconds
 
@@ -3013,6 +3028,10 @@ class ManagedWatchService:
             # Watches already in steady stateless ``poll-wait`` state use a read-only
             # activation check instead of writing ``mark_cycle_start`` on every tick;
             # any cycle that actually persists a result stamps ``last_started_at`` there.
+            monitor = getattr(self.controller, 'folder_monitor', None)
+            if monitor and not watch.job_target and await monitor.blocked(watch.cwd):
+                await asyncio.sleep(1)
+                continue
             cycle_started_at = _utc_now_iso()
             persisted_started_at = watch.last_started_at
             skip_start_write = _is_quiet_poll_wait_steady(watch)
@@ -3039,7 +3058,8 @@ class ManagedWatchService:
                 return
             cwd_error = None
             try:
-                cwd_error = _missing_watch_cwd_error(watch)
+                if watch.cwd:
+                    cwd_error = await read_folder(watch.cwd, lambda: _missing_watch_cwd_error(watch))
                 if cwd_error:
                     raise FileNotFoundError(cwd_error)
                 if skip_start_write:
@@ -3055,6 +3075,8 @@ class ManagedWatchService:
             except Exception as exc:
                 if not self._owns_service_instance():
                     return
+                if monitor and watch.cwd and await monitor.interrupted(watch.cwd):
+                    continue
                 if watch.mode == "forever":
                     if not await self._record_waiter_error(
                         watch, cycle_activation, 1, str(exc) or type(exc).__name__,
@@ -3062,7 +3084,8 @@ class ManagedWatchService:
                     ):
                         return
                     continue
-                cwd_error = _missing_watch_cwd_error(watch)
+                if watch.cwd:
+                    cwd_error = await read_folder(watch.cwd, lambda: _missing_watch_cwd_error(watch))
                 if cwd_error:
                     await self._stop_watch_for_missing_cwd_async(watch, error_text=cwd_error)
                     return
@@ -3071,11 +3094,18 @@ class ManagedWatchService:
                     stdout="",
                     stderr=str(exc),
                     timed_out=False,
+                    startup_failed=True,
                 )
 
             if not self._owns_service_instance():
                 return
 
+            if monitor and watch.cwd and result.exit_code and (
+                result.timed_out or result.exit_code in (4, 126) or 'EINTR' in result.stderr
+                or 'Interrupted system call' in result.stderr
+            ):
+                if await monitor.interrupted(watch.cwd) and not result.timed_out:
+                    continue
             if _is_done_cycle(watch, result):
                 # The final hook, delivery acknowledgement and retirement must
                 # share the existing guarded transaction. Never re-arm between them.
@@ -3180,11 +3210,16 @@ class ManagedWatchService:
                     exit_code=124,
                     error=error_text,
                     disable=True,
-                    prefix=watch.message or watch.prefix,
-                    body=_failure_hook_body(
-                        watch,
-                        exit_code=124,
-                        error_text=f"Watch timed out after {int(cycle_timeout)} second(s).",
+                    body=(
+                        _lifetime_timeout_hook_body(watch)
+                        if result.timed_out and lifetime_bounded_cycle
+                        else _failure_hook_body(
+                            watch,
+                            exit_code=124,
+                            error_text="" if result.timed_out else _squash_error(result.stderr),
+                            timed_out=result.timed_out,
+                            timeout_seconds=cycle_timeout if result.timed_out else None,
+                        )
                     ),
                 )
                 return
@@ -3234,7 +3269,8 @@ class ManagedWatchService:
                 )
                 continue
 
-            error_text = _squash_error(result.stderr) or f"watch command exited with status {result.exit_code}"
+            stderr_detail = _squash_error(result.stderr)
+            error_text = stderr_detail or f"watch command exited with status {result.exit_code}"
             if watch.mode == "forever":
                 if not await self._record_waiter_error(
                     watch, cycle_activation, result.exit_code, error_text, stderr=result.stderr,
@@ -3246,8 +3282,12 @@ class ManagedWatchService:
                 exit_code=result.exit_code,
                 error=error_text,
                 disable=True,
-                prefix=watch.message or watch.prefix,
-                body=_failure_hook_body(watch, exit_code=result.exit_code, error_text=error_text),
+                body=_failure_hook_body(
+                    watch,
+                    exit_code=result.exit_code,
+                    error_text=stderr_detail,
+                    startup_failed=result.startup_failed,
+                ),
                 require_activation=cycle_activation if skip_start_write else None,
             )
             return
@@ -3267,6 +3307,8 @@ class ManagedWatchService:
 
         spawn_cwd = _watch_spawn_cwd(watch)
         loop = asyncio.get_running_loop()
+        monitor = getattr(self.controller, 'folder_monitor', None)
+        check = loop.call_later(3, monitor.probe, watch.cwd) if monitor and watch.cwd else None
         defer_pid_persist = watch.id in self._defer_pid_persist_watches
         pid_persisted = False
         pid_persist_handle: Optional[asyncio.TimerHandle] = None
@@ -3330,6 +3372,8 @@ class ManagedWatchService:
                 detail or self._t("harness.watch.supervisorExitedDuringStartup")
             ) from None
         finally:
+            if check:
+                check.cancel()
             if pid_persist_handle is not None:
                 pid_persist_handle.cancel()
                 pid_persist_handle = None
@@ -3348,15 +3392,20 @@ class ManagedWatchService:
                 timed_out=True,
             )
 
+        if watch_worker.decode_watch_worker_spawn_errno(result.stderr) and monitor and watch.cwd:
+            if await monitor.interrupted(watch.cwd):
+                raise InterruptedError(watch.cwd)
         # The worker's own status 1 is not an exit by the waiter, even when
         # that waiter uses 1 as an ordinary waiting code.
-        if watch.mode == "forever" and result.exit_code == 1 and watch_worker.decode_watch_worker_error(result.stderr):
+        worker_error = result.exit_code == 1 and bool(watch_worker.decode_watch_worker_error(result.stderr))
+        if watch.mode == "forever" and worker_error:
             raise RuntimeError(self._localize_watch_worker_error(result.stderr.strip()))
         return _CycleResult(
             exit_code=result.exit_code,
             stdout=result.stdout.strip(),
             stderr=self._localize_watch_worker_error(result.stderr.strip()),
             timed_out=False,
+            startup_failed=worker_error,
         )
 
     def _retrying_notice(
@@ -3489,8 +3538,8 @@ class ManagedWatchService:
 
                 request.metadata[WATCH_CYCLE_KEY] = watch.last_started_at
             if is_watch_failure_report(request.request_type, request.metadata) and error:
-                # Preserve the waiter's actual diagnostic, not the success instructions
-                # prepended to its Agent prompt, if no owner can receive the report.
+                # Preserve the waiter's diagnostic, not the full Agent hook prompt,
+                # if no owner can receive the report.
                 request.metadata["watch_failure_detail"] = error
             if event_detected and acknowledge_event:
                 request.metadata[DELIVERY_ACK_METADATA_KEY] = _delivered_reports(watch) + 1
@@ -3640,10 +3689,13 @@ class ManagedWatchService:
             exit_code=1,
             error=error_text,
             disable=True,
-            body=(
-                f"Watch '{watch_label}' stopped because its working directory is no longer available.\n"
-                f"Working directory: {watch.cwd}\n"
-                "Update or recreate the watch with a valid cwd before monitoring continues."
+            body=_append_watch_message(
+                (
+                    f"Watch '{watch_label}' stopped because its working directory is no longer available.\n"
+                    f"Working directory: {watch.cwd}\n"
+                    "Update or recreate the watch with a valid cwd before monitoring continues."
+                ),
+                watch,
             ),
         )
 
@@ -3787,6 +3839,9 @@ def _job_outcome(watch: ManagedWatch, target: Mapping[str, Any]) -> _JobOutcome:
     job_id = target["job_id"]
     meta = host.meta(job_id)
     status = host.status(job_id)
+    if status.state == "gone" and host.belongs_to_another_home(job_id):
+        # A copy never owned this job. Release its Watch without a failure or a follow-up.
+        return _JobOutcome("", None, None, {}, False, event_detected=False)
     if status.state == "running":
         raise _JobStillRunning(f"job {job_id} is still running")
     output = JobOutput(host, job_id)
@@ -3817,13 +3872,13 @@ def _job_outcome(watch: ManagedWatch, target: Mapping[str, Any]) -> _JobOutcome:
 
 def _job_output_hint(watch):
     from storage import resource_access_service as access
-    from storage.project_access_service import partner_topic_owner
+    from storage.project_access_service import manages
 
     # The Watch's authority, never that of the worker that happens to finish it.
     metadata = watch.metadata or {}
     if access.metadata_has_remote_resource_context(metadata):
         try:
-            if not partner_topic_owner(access.resource_user_context_from_metadata(metadata)):
+            if not manages(access.resource_user_context_from_metadata(metadata)):
                 return ''
         except access.ResourceAccessError:
             return ''
@@ -4052,21 +4107,81 @@ def stop_all_jobs(store: Optional[ManagedWatchStore] = None, *, jobs_dir: Option
     asyncio.run(_stop_all())
 
 
-def _failure_hook_body(watch: ManagedWatch, *, exit_code: int, error_text: str) -> str:
-    """The body of the hook that tells the user why a watch stopped failing."""
+def _signal_label(signal_number: int) -> str:
+    try:
+        return f"signal {signal_number} ({signal.Signals(signal_number).name})"
+    except ValueError:
+        return f"signal {signal_number}"
+
+
+def _format_timeout_seconds(seconds: float) -> int:
+    return int(round(seconds)) if seconds >= 1 else int(seconds)
+
+
+def _append_watch_message(body: str, watch: ManagedWatch) -> str:
+    saved = (watch.message or "").strip() or (watch.prefix or "").strip()
+    if not saved:
+        return body
+    return f"{body}\n\nIts message, written for when it fires:\n{saved}"
+
+
+def _lifetime_timeout_hook_body(watch: ManagedWatch) -> str:
+    watch_label = watch.name or watch.id
+    seconds = _format_timeout_seconds(watch.lifetime_timeout_seconds)
+    phrase = "without reporting a new event" if watch.mode == "forever" else "without reporting its event"
+    body = (
+        f"Watch '{watch_label}' ended {phrase}: it reached its lifetime of {seconds} s.\n"
+        "To go on watching, create it again, with more time if needed."
+    )
+    return _append_watch_message(body, watch)
+
+
+def _failure_hook_body(
+    watch: ManagedWatch,
+    *,
+    exit_code: int,
+    error_text: str = "",
+    timed_out: bool = False,
+    timeout_seconds: Optional[float] = None,
+    startup_failed: bool = False,
+) -> str:
+    """The hook text telling the Agent why a Watch stopped, with its message marked below."""
 
     watch_label = watch.name or watch.id
-    if exit_code == 124:
-        return (
-            f"Watch '{watch_label}' stopped because the waiter timed out.\n"
-            f"Check whether the timeout is too short or the waiter is blocked, then recreate the watch if monitoring should continue.\n"
-            f"Details: {error_text}"
-        )
-    return (
-        f"Watch '{watch_label}' stopped because the waiter exited with code {exit_code}.\n"
-        f"Review the error below, fix the waiter or its dependencies, then recreate the watch if monitoring should continue.\n"
-        f"Error: {error_text}"
-    )
+    detail = error_text.strip()
+    if timed_out or exit_code == 124:
+        if timed_out and timeout_seconds is not None:
+            reason = f"the waiter ran out of time after {_format_timeout_seconds(timeout_seconds)} s."
+        else:
+            reason = "the waiter exited with timeout code 124."
+        lines = [f"Watch '{watch_label}' ended without reporting its event: {reason}"]
+        if not timed_out and detail:
+            lines.append(f"Error: {detail}")
+        lines.append("To go on watching, create it again, with more time if needed.")
+        return _append_watch_message("\n".join(lines), watch)
+
+    if startup_failed:
+        lines = [f"Watch '{watch_label}' failed: the waiter could not start."]
+        if detail:
+            lines.append(f"Error: {detail}")
+        lines.append("Nothing is known of the event. Fix the waiter and create it again.")
+        return _append_watch_message("\n".join(lines), watch)
+
+    if os.name != "nt" and exit_code < 0:
+        sig_label = _signal_label(-exit_code)
+        lines = [
+            f"Watch '{watch_label}' ended without reporting its event: the waiter was stopped by {sig_label}."
+        ]
+        if detail:
+            lines.append(f"Error: {detail}")
+        lines.append("Nothing is known of the event. To go on watching, create it again.")
+        return _append_watch_message("\n".join(lines), watch)
+
+    lines = [f"Watch '{watch_label}' failed: the waiter exited with code {exit_code}."]
+    if detail:
+        lines.append(f"Error: {detail}")
+    lines.append("Nothing is known of the event. Fix the waiter and create it again.")
+    return _append_watch_message("\n".join(lines), watch)
 
 
 #: How long a Watch may keep retrying before it says so, once per activation.

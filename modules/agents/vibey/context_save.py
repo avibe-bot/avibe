@@ -298,7 +298,7 @@ def _compile(conn, sid, present, doc, history, proposal, now):
                     for block in row['message']['content'] if block['type'] == 'image'}
     version = pack(present, doc, 0)
     _, entries = decode(version.id, version.body)
-    view = context_view(entries)
+    view = context_view(entries, originals=True)
     if open_tool_calls(entries) or [m for b in conversation(view) for m in b.messages] != expected:
         raise PointError('unavailable')
     return replace(version, tokens=messages_tokens(view.messages)), view, rows, seq + 1, scope_id
@@ -324,7 +324,7 @@ def save(engine, sid, expected, system, payload):
         if base_head(sid, expected, boundary.version_id if boundary else None, system) != payload['base_head']:
             raise PointError('stale_head')
         doc, entries = decode(present.id, present.body)
-        history = conversation(context_view(entries))
+        history = conversation(context_view(entries, originals=True))
         proposal = plan(system, history, payload['changes'])
         version, view, rows, seq, scope_id = _compile(conn, sid, present, doc, history, proposal, datetime.now(timezone.utc))
         # A return resets route clocks. The next detached read selects the fresh candidate.

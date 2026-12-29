@@ -55,7 +55,7 @@ const conversation = [m0, m1, m2, m3];
 const basePath = `/api/sessions/${CHAT_ID}`;
 
 function findFixtures(options: {
-  findResponse?: { matches: Array<{ message_id: string; count: number }>; total: number };
+  findResponse?: { matches: Array<{ message_id: string; count: number }>; total: number } | (() => Response);
   unansweredAround?: boolean;
 } = {}) {
   const api: Record<string, unknown> = {
@@ -117,6 +117,11 @@ const barSteps = (
   ),
 ];
 
+const findErrorResponse = () => new Response(
+  JSON.stringify({ ok: false, error: 'search unavailable' }),
+  { status: 400, headers: { 'content-type': 'application/json' } },
+);
+
 const designFrames = frames([
   {
     name: 'closed',
@@ -173,6 +178,18 @@ const designFrames = frames([
     status: 'shipped',
     route: chatRoute(),
     fixtures: findFixtures(),
+    click: barSteps('desktop', NO_MATCH_QUERY),
+    wait: 200,
+    render: chatDesktop,
+  },
+  {
+    name: 'search-failed',
+    title: '会话内查找 · 搜索失败不说「无匹配」（桌面）',
+    width: 1192,
+    height: 900,
+    status: 'shipped',
+    route: chatRoute(),
+    fixtures: findFixtures({ findResponse: findErrorResponse }),
     click: barSteps('desktop', NO_MATCH_QUERY),
     wait: 200,
     render: chatDesktop,

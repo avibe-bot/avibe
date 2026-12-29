@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
+import re
+
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, update
@@ -16,11 +18,12 @@ from core.internal_server import _build_session_context, create_app
 from core.message_output import terminal_turn_output
 from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
 from core.session_turns import DeliveryRequest
-from storage import message_deliveries as store, messages_service, quota_continuations as quota, quota_episode
+from storage import message_deliveries as store, messages_service, quota_continuations as quota, quota_episode, turn_speech
 from storage.models import agent_runs
 from tests.test_harness_failure_visibility import _watch, _workbench_session
 from tests.test_late_harness_inputs import clock  # noqa: F401
 from tests.test_quota_episode import _fail, _manager, episode  # noqa: F401
+from vibe.authorization import instance_owner_context
 
 CALLER = "ses_caller"
 WAIT = "Fixture1 quota used up. This Session continues by itself when it is back."
@@ -88,13 +91,13 @@ class _Queue:
                                               metadata={**meta, "watch_hook_outcome": "event"})
         elif kind in {"callback", "hook", "cli"}:
             run = self.runs.enqueue_agent_run(message=prompt, session_id=self.sid, session_policy="existing",
-                                              agent_backend="vibey", source_kind=kind, callback_active=False,
+                                              agent_backend="vibey", source_kind=kind,
                                               source_actor=f"child-{len(self.turns)}:terminal:succeeded" if kind == "callback" else None)
         else:
             run = self.runs.enqueue_agent_run(message=prompt, session_id=self.sid, session_policy="existing",
                                               agent_backend="vibey", source_kind="agent", source_actor=CALLER,
                                               delivery_intent="queue" if kind == "queued" else "steer",
-                                              callback_session_id=CALLER, callback_active=True, metadata={"callback_mode": "failure"})
+                                              callback_session_id=CALLER, metadata={"callback_mode": "failure"})
         claimed = self.runs.claim(run.id)
         assert claimed
         await self.service._execute_claimed_request(claimed)
@@ -133,11 +136,29 @@ class _Queue:
             await self.gate.recover_runtime_delivery_observation(head)
 
     async def reply(self, kind, reply):
+        from core import speech
+        from core.agent_core.tools.base import CallInstance
+        from storage import rooms
+        from storage.background import run_update_event_transaction
+
         context = await asyncio.wait_for(self.started.get(), 3)
         tid, trigger, body = self.turns[-1]
         assert trigger == kind
+        with self.engine.connect() as conn:
+            marked = turn_speech.marked(conn, tid)
+        if marked:
+            with run_update_event_transaction(self.engine) as conn:
+                spoken = speech.speak(
+                    conn,
+                    CallInstance(session_id=self.sid, response_id=tid, response_seq=None, tool_call_id=f"call:{tid}"),
+                    rooms.address_of(self.sid),
+                    None,
+                    reply,
+                    f"reply:{tid}",
+                )
+            assert spoken.message_id
         self.gate.controller.model_hub_turn_gateway = None
-        await self.gate.controller.emit_agent_message(context, "result", reply, output=terminal_turn_output())
+        await self.gate.controller.emit_agent_message(context, "result", "" if marked else reply, output=terminal_turn_output())
         for _ in range(200):
             with self.engine.connect() as conn:
                 if store.get_turn(conn, tid)["state"] == "terminal":
@@ -147,7 +168,10 @@ class _Queue:
 
     def chat(self):
         with self.engine.connect() as conn:
-            rows = messages_service.list_session_messages(conn, session_id=self.sid, types=messages_service.TRANSCRIPT_TYPES)["messages"]
+            rows = messages_service.list_session_messages(
+                conn, session_id=self.sid, types=messages_service.TRANSCRIPT_TYPES,
+                authorization_context=instance_owner_context(),
+            )["messages"]
             return [(row["type"], row["text"]) for row in rows]
 
     def queued(self, *ids):
@@ -196,7 +220,7 @@ async def test_ten_callbacks_in_one_bot_outage_share_one_line_and_each_get_one_a
     assert [text for kind, text in q.chat() if kind == "result"] == ["All ten done"]
     for rid in ids:
         run = q.runs.get_run(rid)
-        assert (run["status"], run["result_text"]) == ("succeeded", "All ten done")
+        assert (run["status"], run["result_text"]) == ("succeeded", "")
     q.queued()
 
 
@@ -242,13 +266,12 @@ async def test_trials_do_not_consume_tasks_queued_behind_a_wait(blocked, clock):
     scheduled = await q.reply("scheduled", "Report ready")
     by_hand = await q.reply("scheduled", "Check ready")
     assert scheduled.endswith("Daily report") and by_hand.endswith("Manual check")
-    hint = "[Scheduled for 2026-11-29T11:30:00+00:00; delivered 40 minutes late: check that it still applies before acting.]"
-    assert scheduled.count(hint) == 1 and "delivered " not in by_hand
+    assert re.search(r'^\[Harness: Task .*, due (?:\d\d-\d\d )?\d\d:\d\d, 40 minutes late', scheduled, re.M) and " late" not in by_hand
     assert len(q.turns) == len({tid for tid, _, _ in q.turns}) == 7
     assert [text for kind, text in q.chat() if kind == "result"] == ["Plan ready", "Report ready", "Check ready"]
-    for rid, answer in ((daily, "Report ready"), (manual, "Check ready")):
+    for rid, answer, speaks_by_send in ((daily, "Report ready", q.sid == "ses_main"), (manual, "Check ready", False)):
         run = q.runs.get_run(rid)
-        assert (run["status"], run["result_text"]) == ("succeeded", answer)
+        assert (run["status"], run["result_text"]) == ("succeeded", "" if speaks_by_send else answer)
     q.queued()
 
 
@@ -263,7 +286,7 @@ async def test_queued_dispatch_is_not_itself_cut_or_reported_to_its_caller(block
     await q.recover()
     await q.reply("quota_continuation", "Plan ready")
     await q.reply("agent_run", "Review ready")
-    assert q.runs.get_run(rid)["result_text"] == "Review ready"
+    assert q.runs.get_run(rid)["result_text"] == ("" if q.sid == "ses_main" else "Review ready")
     assert f"quota-waiting:{rid}" not in q.told()
 
 

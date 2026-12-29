@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 InputSource = Literal[
     "web_composer",
+    "surface",
     "im",
     "harness",
     "show_annotation",
@@ -196,7 +197,7 @@ class DefaultAdmissionPolicy:
                 delivery_intent_for_trigger("show_annotation"),
                 "source:show_annotation",
             )
-        if source == "web_composer" and envelope.sender.kind == "user":
+        if source in {"web_composer", "surface"} and envelope.sender.kind == "user":
             if envelope.next_turn:
                 return self._decision("queue", f"source:{source}")
             if envelope.to_bot:
@@ -205,7 +206,7 @@ class DefaultAdmissionPolicy:
                 return self._decision("steer", "bot_conversation")
             if envelope.steer_user_input:
                 return self._decision("steer", message_deliveries.STEER_SESSION_MESSAGES_REASON)
-        if source in {"web_composer", "failure_retry", "agent_initiated"}:
+        if source in {"web_composer", "surface", "failure_retry", "agent_initiated"}:
             return self._decision("queue", f"source:{source}")
         raise ValueError(f"unsupported input source: {source}")
 
@@ -319,10 +320,10 @@ def reserve_input(
                 event["input_device_id"] = here
         else:
             logger.warning("Ignoring invalid device input origin at admission")
-    from storage.agent_session_rows import is_bot_session_id
+    from storage.turn_speech import held_back
 
     # Order a waiting person's input against words written in the same second.
-    room_input = is_bot_session_id(envelope.session_id) and envelope.provenance.source in ('web_composer', 'show_annotation')
+    room_input = not held_back(conn, envelope.session_id) and envelope.provenance.source in ('web_composer', 'surface', 'show_annotation')
     return message_deliveries.insert_delivery(
         conn,
         now=message_deliveries.turn_now_iso() if room_input else None,

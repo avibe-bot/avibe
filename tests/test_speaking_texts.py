@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 from pathlib import Path
@@ -16,13 +15,11 @@ from core.agent_core.harness.context import CHECKPOINT_REQUEST, CHECKPOINT_REQUE
 from core.agent_core.messages import HostedImage, HostedRecord, TextBlock, UserMessage
 from core.agent_core.tools.base import ToolSpec
 from core.agent_input import harness_hint, harness_source
-from core.handlers import cli_requests
 from core.system_prompt_injection import AgentPromptInfo, BotPromptInfo, build_system_prompt_blocks
-from core.task_execution_store import TaskExecutionStore
 from modules.agents.vibey import prompt as vibey_prompt
 from modules.agents.vibey import prompt_snapshot
 from modules.im import MessageContext
-from storage import carry_members, turn_speech
+from storage import carry_members
 
 CONTRACT_PATH = Path(__file__).resolve().parents[1] / "docs" / "plans" / "agent-core-contracts" / "context.md"
 
@@ -121,10 +118,6 @@ def test_speaking_texts_verbatim_constants_and_renderers():
         "no_live_turn_error",
     ):
         assert not hasattr(speaking_texts, removed)
-    assert (
-        speaking_texts.sync_no_address_message("product")
-        == "product ended its Turn and sent nothing to this command. It can only answer an address."
-    )
     assert speaking_texts.T22_QUOTA_CONTINUATION_DONE == "If that work is done by now, send nothing."
 
 
@@ -138,18 +131,17 @@ def test_coding_prompt_off_unchanged_and_on_drops_final_reply_rule():
 
     on_plain = vibey_prompt.coding_prompt(("bash", "read"), builtin_agent=True, rg=True, speaks_by_send=True)
     assert vibey_prompt.FINAL_REPLY_RULE not in on_plain
-    assert vibey_prompt.BOT_REPLY_RULE not in on_plain
-    assert speaking_texts.T02_IM_REPLY_RULE not in on_plain
+    assert speaking_texts.APP_ROOMS not in on_plain and speaking_texts.APP_ROOMS not in off_plain
     assert vibey_prompt.SESSION_ID_RULE in on_plain
 
-    off_reply = vibey_prompt.coding_prompt(("bash", "reply"), builtin_agent=True, rg=True, speaks_by_send=False)
-    assert vibey_prompt.BOT_REPLY_RULE in off_reply
+    off_rooms = vibey_prompt.coding_prompt(("bash",), builtin_agent=True, rg=True, speaks_by_send=False, app_rooms=True)
+    assert vibey_prompt.ROOMS_FINAL_RULE in off_rooms and speaking_texts.APP_ROOMS in off_rooms
 
-    on_reply = vibey_prompt.coding_prompt(("bash", "reply"), builtin_agent=True, rg=True, speaks_by_send=True)
-    assert speaking_texts.T02_IM_REPLY_RULE in on_reply
-    assert vibey_prompt.BOT_REPLY_RULE not in on_reply
-    assert "<silent>" not in on_reply
-    assert "final reply" not in on_reply
+    on_rooms = vibey_prompt.coding_prompt(("bash",), builtin_agent=True, rg=True, speaks_by_send=True, app_rooms=True)
+    assert speaking_texts.APP_ROOMS in on_rooms
+    assert vibey_prompt.ROOMS_FINAL_RULE not in on_rooms
+    assert "<silent>" not in on_rooms
+    assert "final reply" not in on_rooms
 
 
 def test_system_prompt_blocks_and_tier1_rebuild_on_mark_toggle():
@@ -211,15 +203,21 @@ def test_a_partner_reads_of_topics_only_where_they_are_on():
                                             projects=[], speaks_by_send=True, **switches)
         return "\n".join(block.text for block in blocks)
 
-    off, on = read(), read(topics=True)
+    off, on = read(), read(topics=True, names_topics=True)
     assert "## Speaking\n" in off and "vibe topic" not in off and "a topic" not in off
     assert "## Topics\n" in on and "## Speaking" not in on and "`#<topk7m2x9qf4c>` name a Bot, an Agent, a Session and a topic;" in on
+    # What a topic is called reads every Session, on every backend: it can name one to the user (Product, 2026-12-28).
+    for backend in ("vibey", "claude", "codex"):
+        said = ["\n".join(block.text for block in build_system_prompt_blocks(
+            backend=backend, context=_context(), enabled_agents=_roster(), names_topics=named)) for named in (False, True)]
+        assert "a topic" not in said[0] and "`#<topk7m2x9qf4c>` name a Bot, an Agent, a Session and a topic;" in said[1]
+        assert "vibe topic" not in said[1]
     # Every command it names is one the parser takes.
     parser = cli.build_parser()
     commands = re.findall(r"`vibe ((?:send|topic)[^`]*)`", speaking_texts.speaking_section("product", topics=True))
     parsed = [parser.parse_args([word.strip("'") for word in re.findall(r"'[^']*'|\S+", command)]) for command in commands if command != "send"]
     assert [(a.command, getattr(a, "topic_command", None)) for a in parsed] == [
-        ("send", None), ("topic", "new"), ("topic", None), ("topic", "read")]
+        ("send", None), ("send", None), ("send", None), ("send", None), ("topic", "new"), ("topic", None), ("topic", "read")]
 
 
 def test_checkpoint_request_matches_contract_and_includes_full_reply_only_when_marked():
@@ -300,10 +298,6 @@ def test_harness_source_and_hint_under_mark():
     assert (
         harness_hint({**cli_numbered, "no_reply": True}, receiver="ses_product")
         == "No reply needed."
-    )
-    assert (
-        harness_hint({**from_session, "suppress_report_hint": True}, receiver="ses_product")
-        == ""
     )
 
 
@@ -399,7 +393,7 @@ def test_the_reply_tool_is_offered_for_chat_apps_only(tmp_path, monkeypatch):
                 "INSERT OR REPLACE INTO state_meta (key, value_json, updated_at) VALUES (?, ?, ?)",
                 (topic_list_setting.KEY, json.dumps({"enabled": True}), now),
             )
-        # A topic in the list is spoken into with `vibe send`, never with `reply`.
+        # A topic in the list is no room of a chat app.
         assert im_reply.has_bound_room(bots.engine, bot.session_id) is False
         with bots.engine.begin() as conn:
             conn.exec_driver_sql("PRAGMA foreign_keys = OFF")
@@ -409,113 +403,3 @@ def test_the_reply_tool_is_offered_for_chat_apps_only(tmp_path, monkeypatch):
                 (now, now),
             )
         assert im_reply.has_bound_room(bots.engine, bot.session_id) is True
-
-
-def test_sync_agent_run_outcome_with_real_task_execution_store(tmp_path, monkeypatch):
-    from core.control_requests import new_request
-    from vibe import cli
-
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    request_store = TaskExecutionStore()
-    assert not hasattr(request_store, "engine")
-    assert request_store.sqlite_backend is not None
-
-    monkeypatch.setattr(cli, "_cli_invocation_authority", lambda _env: SimpleNamespace())
-    monkeypatch.setattr(cli, "_require_command_path_admission", lambda _path: None)
-    monkeypatch.setattr(
-        cli,
-        "_enqueue_agent_run",
-        lambda *_args, **_kwargs: ({"ok": True, "run": {"id": "run_1", "status": "queued"}}, None),
-    )
-    monkeypatch.setattr(cli, "_sync_run_detached", lambda _payload: False)
-
-    status_holder = {"status": "completed"}
-
-    async def fake_wait(_store, _run_id, **_kwargs):
-        return {"id": "run_1", "status": status_holder["status"]}
-
-    monkeypatch.setattr(cli, "_wait_for_run_result", fake_wait)
-
-    controller = SimpleNamespace(
-        vibe_agent_store=SimpleNamespace(),
-        scheduled_task_service=SimpleNamespace(request_store=request_store),
-    )
-    args = SimpleNamespace(sync_run=True, wait_timeout=10.0)
-    req = new_request("agent.run", {"bot": "product", "sync_run": True})
-
-    async def run_sync(fn):
-        return fn()
-
-    try:
-        # 1. Unaddressed CLI caller -> exit 1 with exact Product sentence via real TaskExecutionStore.
-        monkeypatch.setattr(
-            turn_speech,
-            "run_outcome",
-            lambda _conn, _run_id: {"handle": "product", "numbers": [], "addressed": False},
-            raising=False,
-        )
-        unaddressed = asyncio.run(cli_requests._agent_run_request(controller, req, args, run_sync, sync_run_id="run_1"))
-        assert unaddressed["exit_code"] == 1
-        assert unaddressed["execution"] == "completed"
-        assert unaddressed["payload"]["code"] == "no_answer_address"
-        assert (
-            unaddressed["payload"]["error"]
-            == "product ended its Turn and sent nothing to this command. It can only answer an address."
-        )
-
-        # 2. Canceled and failed Runs must NOT be turned into no_answer_address.
-        for terminal in ("canceled", "cancelled", "failed"):
-            status_holder["status"] = terminal
-            canceled = asyncio.run(
-                cli_requests._agent_run_request(controller, req, args, run_sync, sync_run_id="run_1")
-            )
-            assert canceled["exit_code"] == 0
-            assert canceled["payload"]["run"]["status"] == terminal
-
-        # 3. Addressed Session caller -> exit 0 with numbers.
-        status_holder["status"] = "completed"
-        monkeypatch.setattr(
-            turn_speech,
-            "run_outcome",
-            lambda _conn, _run_id: {"handle": "product", "numbers": [50434, 50435], "addressed": True},
-            raising=False,
-        )
-        addressed = asyncio.run(cli_requests._agent_run_request(controller, req, args, run_sync, sync_run_id="run_1"))
-        assert addressed["exit_code"] == 0
-        assert addressed["payload"]["run"]["numbers"] == [50434, 50435]
-    finally:
-        request_store.sqlite_backend.engine.dispose()
-
-
-def test_marked_run_outcome_errors_log_and_count_as_unmarked(monkeypatch, caplog):
-    import logging
-    from types import SimpleNamespace
-    from core.handlers import cli_requests
-    from storage import turn_speech
-
-    class BrokenEngine:
-        def connect(self):
-            raise RuntimeError("database is locked")
-
-    class OkEngine:
-        def connect(self):
-            class _Ctx:
-                def __enter__(self):
-                    return object()
-
-                def __exit__(self, *_a):
-                    return False
-
-            return _Ctx()
-
-    with caplog.at_level(logging.WARNING, logger=cli_requests.logger.name):
-        monkeypatch.setattr(turn_speech, "run_outcome", lambda _c, _r: None, raising=False)
-        assert cli_requests._marked_run_outcome(SimpleNamespace(engine=BrokenEngine()), "run_db_err") is None
-        monkeypatch.setattr(
-            turn_speech, "run_outcome", lambda _c, _r: (_ for _ in ()).throw(RuntimeError("boom")), raising=False,
-        )
-        assert cli_requests._marked_run_outcome(SimpleNamespace(engine=OkEngine()), "run_reader_err") is None
-
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert any("run_db_err" in msg for msg in warnings)
-    assert any("run_reader_err" in msg for msg in warnings)

@@ -228,7 +228,8 @@ export default defineConfig({
       // one tracked file each rather than from a copy per reader:
       // ``src/lib/messageTypes.ts`` imports ``vibe/message_types.json``, and
       // ``src/components/settings/models/apiKeyVendors.ts`` imports
-      // ``vibe/data/api_key_vendors.json``, and ``vibe/data/media_types.json``.
+      // ``vibe/data/api_key_vendors.json``, and ``vibe/data/media_types.json``, and
+      // ``src/lib/atHand.ts`` imports ``vibe/data/reaction_emojis.json``.
       // ``ui/package-lock.json`` makes Vite infer ``ui/`` as the workspace root, which
       // would put both files outside the dev server's default allow list; production
       // builds inline the JSON and are unaffected. Allow the UI root plus those exact
@@ -239,6 +240,7 @@ export default defineConfig({
         fileURLToPath(new URL('../vibe/message_types.json', import.meta.url)),
         fileURLToPath(new URL('../vibe/data/api_key_vendors.json', import.meta.url)),
         fileURLToPath(new URL('../vibe/data/media_types.json', import.meta.url)),
+        fileURLToPath(new URL('../vibe/data/reaction_emojis.json', import.meta.url)),
         fileURLToPath(new URL('../vibe/data/vault_sandbox_release.json', import.meta.url)),
       ],
     },

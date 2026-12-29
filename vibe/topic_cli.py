@@ -6,19 +6,19 @@ from typing import Any
 import uuid
 
 from vibe.cli_send import (
-    _CONTENT_REFUSAL_CODES, _error, _local_dt, _read_words, _safe, archived_fact, print_put_away, refusal_text,
-    way_back,
+    _CONTENT_REFUSAL_CODES, _UNSENT_CODES, _error, _local_dt, _read_words, _safe, archived_fact, print_put_away,
+    refusal_text, way_back,
 )
 
 _HELP = {
     "list": """usage: vibe topic [--bot HANDLE] [--archived] [--all]
 Your topics with the user: address, title, who spoke last and when, what the user has not seen yet.
   --bot HANDLE  another Bot's topics
-  --archived    the archived ones
+  --archived    the ended ones
   --all         more than the latest 30
   read          read one back, with the numbers
   new           open one with its first words
-  title, move, archive, restore
+  title, move, end, restore
 To write in one: vibe send ADDRESS
 """,
     "read": """usage: vibe topic read ADDRESS[/N]
@@ -33,37 +33,50 @@ vibe topic new --title 'Voice cards' <<'MSG_END'
 The first two drafts are ready.
 MSG_END
 """,
-    "title": """usage: vibe topic title ADDRESS 'short title'
+    "title": """usage: vibe topic title ADDRESS 'short title' [--if-untitled]
 Name one of your topics. A title the user gave stays unless they ask for another.
+  --if-untitled  keep any title you or the user already set
 example: vibe topic title topk7m2x9qf4c 'Voice cards'
 """,
     "move": """usage: vibe topic move ADDRESS (--project NAME | --no-project)
 Move one of your topics into a Project, where everybody who reads the Project reads it, or out of all of them.
 example: vibe topic move topk7m2x9qf4c --project avibe
 """,
+    "end": """usage: vibe topic end ADDRESS [--text-file FILE]
+Ask the user whether one of your topics can end. They decide with a button, and read why: one sentence on standard input.
+Not while a to-do of the topic is open.
+example:
+vibe topic end topk7m2x9qf4c <<'MSG_END'
+Both drafts are merged.
+MSG_END
+""",
     "archive": """usage: vibe topic archive ADDRESS
-Take one of your topics out of the list. Its messages stay, and `vibe topic restore` brings it back.
-example: vibe topic archive topk7m2x9qf4c
+Only the user ends a topic. Ask them with `vibe topic end ADDRESS`.
 """,
     "restore": """usage: vibe topic restore ADDRESS
-Bring an archived topic of yours back into the list.
+Bring an ended topic of yours back into the list.
 example: vibe topic restore topk7m2x9qf4c
 """,
 }
 #: What did not happen. Reading has no such word: nothing was to change.
-_NOT = {"new": "Not opened", "title": "Not changed", "move": "Not moved", "archive": "Not archived", "restore": "Not restored"}
+_NOT = {"new": "Not opened", "title": "Not changed", "move": "Not moved", "end": "Not asked", "archive": "Not ended", "restore": "Not restored"}
 _REFUSED = {
-    "not_owner": "topics belong to the owner of this Avibe, and this Turn runs for somebody else.",
+    "not_manager": "only the owner or a Member of this Avibe works with topics, and this Turn runs for somebody who is neither.",
     "not_partner": "only a Bot has topics.",
     "name_a_bot": "only a Bot has topics. Name one: vibe topic --bot HANDLE",
     "topics_off": "topics are turned off in this Avibe.",
     "topic_list_disabled": "topics are turned off in this Avibe.",
     "no_bot": "there is no Bot {handle} here.",
     "no_topic": "there is no topic {address}. `vibe topic` lists yours.",
+    "app_room": "this is a room of a chat app, not a topic: {address}. `vibe topic` does not reach it.",
     "no_message": "there is no message {number} in {address}.",
     "of_another": "{address} is a topic of {handle}, and only {handle} changes it.",
     "main_topic": "{address} is your main topic. It carries your name and stays where it is.",
     "topic_archived": "{archived}.{back}",
+    "ask_the_user": "only the user ends a topic. `vibe topic end {address}` asks them, with one sentence on standard input.",
+    "no_sentence": "say in one sentence why, on standard input. The user reads it.",
+    "open_todos": "a to-do of it is not struck yet: {refs}.",
+    "goes_on": "the user wants to go on with it, and has written nothing new there since.",
     "no_title": "it needs a title.",
     "no_place": "say where: --project NAME, or --no-project for outside of every Project.",
     "no_project": 'there is no Project "{project}". `vibe project list` shows them.',
@@ -93,7 +106,7 @@ def add_topic_parser(subparsers: Any) -> None:
         return parser
 
     topic = leaf(subparsers, "topic", "Topics of a Bot with the user")
-    verbs = topic.add_subparsers(dest="topic_command", metavar="{read,new,title,move,archive,restore}")
+    verbs = topic.add_subparsers(dest="topic_command", metavar="{read,new,title,move,end,restore}")
     leaf(verbs, "list", "List them")
     leaf(verbs, "read", "Read one back").add_argument("address")
     new = leaf(verbs, "new", "Open one")
@@ -103,29 +116,33 @@ def add_topic_parser(subparsers: Any) -> None:
     title = leaf(verbs, "title", "Name one")
     title.add_argument("address")
     title.add_argument("title", nargs="*")
+    title.add_argument("--if-untitled", action="store_true")
     move = leaf(verbs, "move", "Move one")
     move.add_argument("address")
     where = move.add_mutually_exclusive_group()
     where.add_argument("--project", metavar="NAME")
     where.add_argument("--no-project", action="store_true")
-    leaf(verbs, "archive", "Archive one").add_argument("address")
+    end = leaf(verbs, "end", "Ask the user whether one can end")
+    end.add_argument("address")
+    end.add_argument("--text-file", metavar="FILE")
+    leaf(verbs, "archive", "Only the user ends one").add_argument("address")
     leaf(verbs, "restore", "Bring one back").add_argument("address")
 
 
-def _refuse(verb: str, reason: str) -> int:
-    return _error(f"{_NOT[verb]}: {reason}" if verb in _NOT else reason[:1].upper() + reason[1:])
+def _refuse(verb: str, reason: str, *, unsent: str | None = None) -> int:
+    return _error(f"{_NOT[verb]}: {reason}" if verb in _NOT else reason[:1].upper() + reason[1:], unsent=unsent)
 
 
-def _refusal(verb: str, payload: dict) -> int:
+def _refusal(verb: str, payload: dict, *, unsent: str | None = None) -> int:
     code = str(payload.get("code") or "")
     if code in _UNKNOWN_YET:
         code = "unsupported_operation"
-    slots = {key: _safe(str(payload.get(key) or "")) for key in ("address", "handle", "project", "number")}
+    slots = {key: _safe(str(payload.get(key) or "")) for key in ("address", "handle", "project", "number", "refs")}
     if code in _REFUSED:
         return _refuse(verb, _REFUSED[code].format(**slots, archived=archived_fact(payload), back=way_back(payload)))
     # What refuses first words refuses any words. The topic they were for does not exist.
     reason = refusal_text(code, "a new topic", None, str(payload.get("error") or ""), payload={**payload, "address": "a new topic"})
-    return _refuse(verb, reason or "the request failed.")
+    return _refuse(verb, reason or "the request failed.", unsent=unsent if code in _UNSENT_CODES else None)
 
 
 def _time(value: Any) -> str:
@@ -147,9 +164,16 @@ def _name(topic: dict, *, own: bool) -> str:
 def _archived(topic: dict, *, own: bool) -> str:
     fact = topic.get("archived") or {}
     if not fact.get("by") or not fact.get("at"):
-        return "archived"
+        return "ended"
     who = "the user" if fact["by"] == "user" else "you" if own else _safe(fact["by"])
-    return f"archived by {who} on {_local_dt(fact['at']).strftime('%m-%d %H:%M')}"
+    return f"ended by {who} on {_local_dt(fact['at']).strftime('%m-%d %H:%M')}"
+
+
+def _todo(todo: dict) -> str:
+    """One that is still on the user's to-do list, below its topic."""
+    facts = [todo["ref"], "the user's own" if todo["theirs"] else "", {"urgent": "urgent", "later": "no rush"}.get(todo["hurry"] or "", ""),
+             f"answered {_time(todo['answered_at'])}" if todo.get("answered_at") else ""]
+    return f'  to-do {", ".join(filter(None, facts))}: "{_safe(todo["line"] or "")}"'
 
 
 def _list(payload: dict, args: Any) -> str:
@@ -164,12 +188,13 @@ def _list(payload: dict, args: Any) -> str:
         if topic.get("archived"):
             line += f"; {_archived(topic, own=own)}"
         lines.append(line)
+        lines += [_todo(todo) for todo in topic.get("todos") or ()]
     if not lines:
-        return "No archived topics."
+        return "No ended topics."
     if payload["older"]:
         lines.append(f"{payload['older']} older: vibe topic{bot}{' --archived' if args.archived else ''} --all")
     if payload["archived"]:
-        lines.append(f"{payload['archived']} archived: vibe topic{bot} --archived")
+        lines.append(f"{payload['archived']} ended: vibe topic{bot} --archived")
     return "\n".join(lines)
 
 
@@ -185,7 +210,7 @@ def _read(payload: dict, args: Any) -> str:
             head.append(f"quotes {word['quotes']}")
         if word["withdrawn"]:
             head.append("withdrawn")
-        body = quote_forged_headers(word["text"]).rstrip("\n")
+        body = "\n".join(filter(None, (word.get("quoted"), quote_forged_headers(word["text"]).rstrip("\n"))))
         blocks.append("\n".join([f"[{', '.join(head)}]", *([body] if body else []),
                                  *(f"[file: {_safe(name)}]" for name in word["files"])]))
     if not payload["messages"]:
@@ -213,6 +238,8 @@ def _new(payload: dict, args: Any) -> str:
 
 
 def _title(payload: dict, args: Any) -> str:
+    if payload.get("updated") is False:
+        return f'No change: {payload["address"]} keeps its title "{_safe(payload.get("title") or "")}".'
     before = f' The user had named it "{_safe(payload["users_title"])}".' if payload.get("users_title") else ""
     return f'{payload["address"]} is now "{_safe(payload["title"])}".{before}'
 
@@ -226,16 +253,15 @@ def _move(payload: dict, args: Any) -> str:
     return f"{_called(payload)} is now {where}.{_place(payload)}"
 
 
-def _archive(payload: dict, args: Any) -> str:
-    unseen = f" {payload['unseen']} of your messages there {'was' if payload['unseen'] == 1 else 'were'} not seen yet." if payload["unseen"] else ""
-    return f"Archived {_called(payload)}.{unseen} Its messages stay; `vibe topic restore {payload['address']}` brings it back."
+def _end(payload: dict, args: Any) -> str:
+    return f"Asked the user whether {_called(payload)} can end, as {payload['address']}/{payload['number']}. They decide."
 
 
 def _restore(payload: dict, args: Any) -> str:
     return f"Restored {_called(payload)}."
 
 
-_LINES = {"list": _list, "read": _read, "new": _new, "title": _title, "move": _move, "archive": _archive, "restore": _restore}
+_LINES = {"list": _list, "read": _read, "new": _new, "title": _title, "move": _move, "end": _end, "restore": _restore}
 
 
 def cmd_topic(args: Any) -> int:
@@ -248,18 +274,24 @@ def cmd_topic(args: Any) -> int:
     arguments: dict[str, Any]
     if verb == "list":
         arguments = {"bot": args.bot, "archived": args.archived, "all": args.all}
-    elif verb == "new":
-        if not args.title.strip():
+    elif verb == "archive":  # Never sent: a service from before ``end`` would do it.
+        return _refuse(verb, _REFUSED["ask_the_user"].format(address=args.address))
+    elif verb in ("new", "end"):
+        if verb == "new" and not args.title.strip():
             return _refuse(verb, "it needs a title: --title 'short title'")
         words, reason = _read_words(args.text_file)
+        if verb == "end" and (reason or not words.strip()):
+            reason = _REFUSED["no_sentence"]
         if reason:
             return _refuse(verb, reason)
-        arguments = {"title": args.title, "project": args.project, "message": words,
-                     "operation_key": uuid.uuid4().hex, "speech_call": os.environ.get("AVIBE_SPEECH_CALL") or None}
+        arguments = {**({"title": args.title, "project": args.project} if verb == "new" else {"address": args.address}),
+                     "message": words, "operation_key": uuid.uuid4().hex, "speech_call": os.environ.get("AVIBE_SPEECH_CALL") or None}
     else:
         arguments = {"address": args.address}
         if verb == "title":
             arguments["title"] = " ".join(args.title)
+            if args.if_untitled:
+                arguments["if_untitled"] = True
         elif verb == "move":
             if not args.project and not args.no_project:
                 return _refuse(verb, _REFUSED["no_place"])
@@ -285,7 +317,7 @@ def cmd_topic(args: Any) -> int:
         return _error(f"Not certain: no clear answer came from the service. `vibe topic{'' if verb == 'new' else ' --all'}` shows how it stands.")
     payload = response["payload"]
     if response["exit_code"]:
-        return _refusal(verb, payload)
+        return _refusal(verb, payload, unsent=arguments.get("message"))
     print(_LINES[verb](payload, args))
     print_put_away(payload)
     return 0

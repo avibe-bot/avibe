@@ -17,7 +17,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import ANY, MagicMock, Mock
 
 import pytest
 from sqlalchemy import select
@@ -1259,6 +1259,7 @@ def test_run_calls_avault_with_env_mapping_and_records_delivery(tmp_path, capfd,
     deliver.assert_called_once_with(
         [{"name": "SRC_KEY", "env": "LOCAL_NAME", "envelope": _sealed("run"), "tier": "standard"}],
         ["python3", "-c", "pass"],
+        spawn=ANY,
     )
     secret = _secret_meta("SRC_KEY")
     assert secret["use_count"] == 1
@@ -1306,7 +1307,7 @@ def test_completed_run_audits_snapshot_fields_removed_or_renamed_during_child(ca
     _create_standard_secret("LOGIN", default_field="password", fields=[{"name": "username", "sealed": _sealed("user")}])
     _create_standard_secret("OTHER", fields=[{"name": "token", "sealed": _sealed("token")}])
 
-    def finish_run(secrets, command):
+    def finish_run(secrets, command, *, spawn):
         assert {entry["name"] for entry in secrets} == {"LOGIN", "LOGIN.username", "OTHER.token"}
         with cli._open_vault_engine().begin() as conn:
             vault_service.remove_secret_field(conn, "LOGIN", "username")
@@ -2747,6 +2748,7 @@ def test_run_reuses_multi_secret_standard_one_shot_grant(tmp_path, capfd, monkey
             {"name": "ASK_B", "env": "B", "envelope": _sealed("ask_b"), "tier": "standard"},
         ],
         ["python3", "-c", "pass"],
+        spawn=ANY,
     )
     with cli._open_vault_engine().connect() as conn:
         status = conn.execute(vault_grants.select().where(vault_grants.c.id == grant["id"])).mappings().one()["status"]
@@ -2812,6 +2814,7 @@ def test_run_tag_reuses_standard_one_shot_subset_with_normal_secrets(tmp_path, c
             {"name": "NORMAL_DEPLOY", "env": "NORMAL_DEPLOY", "envelope": _sealed("normal"), "tier": "standard"},
         ],
         ["python3", "-c", "pass"],
+        spawn=ANY,
     )
     with cli._open_vault_engine().connect() as conn:
         status = conn.execute(vault_grants.select().where(vault_grants.c.id == grant["id"])).mappings().one()["status"]
@@ -2881,6 +2884,7 @@ def test_run_consumes_standard_always_ask_grant_after_delivery(tmp_path, capfd, 
     deliver.assert_called_once_with(
         [{"name": "ASK_KEY", "env": "ASK_KEY", "envelope": _sealed("ask_key"), "tier": "standard"}],
         ["python3", "-c", "pass"],
+        spawn=ANY,
     )
     with cli._open_vault_engine().connect() as conn:
         status = conn.execute(vault_grants.select().where(vault_grants.c.id == grant["id"])).mappings().one()["status"]
@@ -2900,6 +2904,7 @@ def test_run_consumes_standard_always_ask_grant_when_child_exits_70(tmp_path, ca
     deliver.assert_called_once_with(
         [{"name": "ASK_KEY", "env": "ASK_KEY", "envelope": _sealed("ask_key"), "tier": "standard"}],
         ["python3", "-c", "raise SystemExit(70)"],
+        spawn=ANY,
     )
     with cli._open_vault_engine().connect() as conn:
         status = conn.execute(vault_grants.select().where(vault_grants.c.id == grant["id"])).mappings().one()["status"]

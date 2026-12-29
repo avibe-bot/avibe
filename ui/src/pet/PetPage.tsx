@@ -193,16 +193,44 @@ const PetSetupPending: React.FC<{ recheck: () => void }> = ({ recheck }) => {
 
 function useVisibleActivityActions(enabled: boolean, epoch: PetSurfaceEpoch, sessionIds: string, cancellableIds: string) {
   const api = useApi();
-  const [value, setValue] = useState<{ epoch: PetSurfaceEpoch; sessionIds: string; cancellableIds: string; requests: VaultRequest[]; stoppable: string[] } | null>(null);
-  const source = useMemo(() => new FencedSource<PetSurfaceEpoch, { requests: VaultRequest[]; stoppable: string[] }>({
+  const [value, setValue] = useState<{
+    epoch: PetSurfaceEpoch;
+    sessionIds: string;
+    cancellableIds: string;
+    requestsBySession: Record<string, VaultRequest[]>;
+    requests: VaultRequest[];
+    stoppable: string[];
+  } | null>(null);
+  const source = useMemo(() => new FencedSource<
+    PetSurfaceEpoch,
+    {
+      groups: Array<
+        | { id: string; status: 'ok'; requests: VaultRequest[] }
+        | { id: string; status: 'refused' }
+        | { id: string; status: 'failed' }
+      >;
+      stoppable: string[];
+    }
+  >({
     read: async () => {
       const ids: string[] = JSON.parse(sessionIds);
       const groups = await Promise.all(ids.map(async (id) => {
-        const result = await api.getVaultRequests({ status: 'pending', session: id }, { handleError: false }).catch(() => ({ requests: [] }));
-        return (result.requests ?? []).map((request) => ({
-          ...request,
-          session: request.session ?? { id, title: null, label: null, platform: null, scope_kind: null, is_workbench: false },
-        }));
+        try {
+          const result = await api.getVaultRequests({ status: 'pending', session: id }, { quiet: true });
+          if (!Array.isArray(result?.requests)) return { id, status: 'failed' as const };
+          const requests = result.requests
+            .map((request) => ({
+              ...request,
+              session: request.session ?? { id, title: null, label: null, platform: null, scope_kind: null, is_workbench: false },
+            }))
+            .filter((request) => vaultRequestType(request) !== 'other');
+          return { id, status: 'ok' as const, requests };
+        } catch (err) {
+          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+            return { id, status: 'refused' as const };
+          }
+          return { id, status: 'failed' as const };
+        }
       }));
       const candidates: string[] = JSON.parse(cancellableIds);
       const stoppable = await Promise.all(candidates.map(async (id) => {
@@ -211,12 +239,32 @@ function useVisibleActivityActions(enabled: boolean, epoch: PetSurfaceEpoch, ses
           return turn.in_flight === true ? id : null;
         } catch { return null; }
       }));
-      return { requests: groups.flat(), stoppable: stoppable.filter((id): id is string => id !== null) };
+      return { groups, stoppable: stoppable.filter((id): id is string => id !== null) };
     },
-    apply: (key, { requests, stoppable }) => {
-      if (key.isCurrent()) setValue({ epoch: key, sessionIds, cancellableIds, stoppable, requests: requests.filter((request) => vaultRequestType(request) !== 'other') });
+    apply: (key, { groups, stoppable }) => {
+      if (!key.isCurrent()) return;
+      setValue((prev) => {
+        const sameEpoch = prev?.epoch === key;
+        const requestsBySession: Record<string, VaultRequest[]> = {};
+        const requests: VaultRequest[] = [];
+        for (const group of groups) {
+          const next = group.status === 'ok'
+            ? group.requests
+            : group.status === 'refused'
+              ? []
+              : sameEpoch
+                ? (prev.requestsBySession[group.id] ?? [])
+                : [];
+          requestsBySession[group.id] = next;
+          requests.push(...next);
+        }
+        return { epoch: key, sessionIds, cancellableIds, requestsBySession, requests, stoppable };
+      });
     },
-    fail: (key) => { if (key.isCurrent()) setValue(null); },
+    fail: (key) => {
+      if (!key.isCurrent()) return;
+      setValue((prev) => (prev?.epoch === key ? prev : null));
+    },
   }), [api, sessionIds, cancellableIds]);
   const initiallyRead = useRef(false);
   useEffect(() => {
@@ -284,7 +332,7 @@ const PetSurface: React.FC = () => {
         agent.session_id
         && agent.session_id !== binding
         && agent.session_id !== 'ses_main'
-        && agent.visibility === 'foreground'
+        && (agent.visibility === 'foreground' || agent.visibility === 'topic')
         && agent.openable_in_chat
       ))
   ), [binding, runningAgents, repliedAgents]);

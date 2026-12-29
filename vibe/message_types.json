@@ -5,7 +5,6 @@
     "inputAuthors": [],
     "inboxActivity": false,
     "inboxPreview": false,
-    "inboxSettlesReply": false,
     "activityRole": "none",
     "detachedCompletion": false,
     "terminalWhenEvents": [],
@@ -63,7 +62,6 @@
       "searchable": true,
       "inboxActivity": true,
       "inboxPreview": true,
-      "inboxSettlesReply": true,
       "activityRole": "reply",
       "detachedCompletion": true,
       "unread": true,
@@ -74,13 +72,14 @@
       "transcript": true,
       "inboxActivity": true,
       "inboxPreview": true,
-      "inboxSettlesReply": true,
       "detachedCompletion": true,
       "terminalWhenEvents": [
         "backend_failure"
       ],
       "webPushWhenEvents": [
-        "backend_failure"
+        "backend_failure",
+        "model_auth_expired",
+        "contact_request"
       ],
       "render": "status",
       "agentRenderWhenEvents": [
@@ -98,7 +97,6 @@
       "transcript": true,
       "inboxActivity": true,
       "inboxPreview": true,
-      "inboxSettlesReply": true,
       "activityRole": "terminal",
       "detachedCompletion": true,
       "webPush": true,

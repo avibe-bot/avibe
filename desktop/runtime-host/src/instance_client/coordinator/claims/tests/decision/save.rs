@@ -90,7 +90,13 @@ impl ClientView for Memory {
     fn invalidate(&self, _: u64) {
         assert!(self.boot, "ordinary jar publication is not a navigation");
     }
-    async fn commit(&self, _: Epoch, _: ClientTarget, _: Vec<cookie::Cookie<'static>>) -> Result<()> {
+    async fn commit(
+        &self,
+        _: Epoch,
+        _: ClientTarget,
+        _: Vec<cookie::Cookie<'static>>,
+        _: crate::instance_client::transport::NativeRendezvous,
+    ) -> Result<()> {
         panic!("unexpected view commit")
     }
     async fn restore(

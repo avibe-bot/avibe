@@ -302,15 +302,8 @@ def test_session_models_shows_current_settings_and_the_menu(monkeypatch, tmp_pat
     assert payload["pagination"]["returned"] == 2
 
 
-def test_agent_run_speed_applies_only_to_a_new_session(monkeypatch, tmp_path, capsys):
+def test_a_new_session_gets_a_speed_its_model_has(monkeypatch, tmp_path, capsys):
     _setup(monkeypatch, tmp_path)
-
-    args = cli.build_parser().parse_args(
-        ["agent", "run", "--session-id", "sesaaa", "--speed", "fast", "--message", "hi"]
-    )
-    with pytest.raises(cli.TaskCliError) as refused:
-        cli._validate_run_session_policy(args, help_command="vibe agent run --help")
-    assert refused.value.code == "model_override_with_existing_session"
 
     with pytest.raises(cli.TaskCliError) as refused:
         cli._new_session_model_overrides(
@@ -427,7 +420,7 @@ def test_agent_run_model_change_clears_only_inherited_incompatible_effort(
     flags = ["--reasoning-effort", default_effort] if explicit_effort else []
     with patch.object(lent, "model_hub_service", SimpleNamespace(read_agent_sources=_read_agent_sources)):
         code, payload = _run(cli.cmd_agent_run, [
-            "agent", "run", "--agent", agent.name, "--model", model, *flags, "--no-callback", "--message", "hello",
+            "agent", "run", "--agent", agent.name, "--model", model, *flags, "--message", "hello",
         ], capsys)
 
     incompatible = default_effort not in offered
@@ -541,7 +534,7 @@ def test_saved_effort_alias_stays_valid_across_agent_models_and_session_checks(m
     with patch.object(lent, "model_hub_service", SimpleNamespace(read_agent_sources=_read_agent_sources)):
         code, run_payload = _run(
             cli.cmd_agent_run,
-            ["agent", "run", "--agent", "sol-alias", "--model", "gemini-4-carbon", "--no-callback", "--message", "hi"],
+            ["agent", "run", "--agent", "sol-alias", "--model", "gemini-4-carbon", "--message", "hi"],
             capsys,
         )
     assert code == 0, run_payload

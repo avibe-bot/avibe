@@ -47,7 +47,13 @@ async def test_edit_publishes_only_topic_change_and_keeps_independent_heads(talk
     assert _call(engine, f'{mid}@1', 'fresh') == {**receipt, 'changed': False, 'replayed': True}
     assert [(event, data['session_id']) for event, data in (call.args for call in emit.call_args_list)] == [
         ('message.updated', sid), ('inbox.session.updated', sid)]
-    assert emit.call_args_list[1].args[1]['preview_text'] == 'fresh'
+    live = emit.call_args_list[1].args[1]
+    assert live['preview_text'] == 'fresh'
+    card = owner('GET', f'/api/inbox?session={sid}').get_json()['sessions'][0]
+    topic = owner('GET', f'/api/topic-list/row/{sid}').get_json()['row']
+    for row in (live, card, topic):
+        assert (row['partner'], row['agent_backend']) == ('main', 'vibey')
+    assert 'replied' not in live and 'replied' not in card
     push.assert_not_called()
     assert owner('GET', f'/api/sessions/{sid}/bootstrap').get_json()['unread_count'] == 1
     assert _messages(owner, sid)[-1]['revision'] == 2
@@ -59,8 +65,7 @@ async def test_edit_publishes_only_topic_change_and_keeps_independent_heads(talk
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case,code', [
-    ('archived', 'not_yours'), ('disabled', 'disabled'),
-    ('enabled_again', 'superseded'), ('person', None), ('wrong_bot', 'not_yours'), ('im', None),
+    ('archived', 'not_yours'), ('person', None), ('wrong_bot', 'not_yours'), ('im', None),
 ])
 async def test_reference_alone_cannot_grant_authority(talk, case, code):
     engine, owner, _ = talk
@@ -74,10 +79,6 @@ async def test_reference_alone_cannot_grant_authority(talk, case, code):
     with engine.begin() as conn:
         if case == 'archived':
             conn.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id=?", (sid,))
-        elif case in ('disabled', 'enabled_again'):
-            topic_list_setting.update_settings(conn, {'enabled': False})
-            if case == 'enabled_again':
-                topic_list_setting.update_settings(conn, {'enabled': True})
     result = _call(engine, f'{mid}@1', 'updated')
     assert (result.get('code'), result['changed']) == (code, code is None)
     assert history(engine, sid)[1] == ('result', 'original' if code else 'updated')
@@ -92,7 +93,7 @@ async def test_topic_reader_gets_text_but_no_revision_coordinates_or_witness(tal
     (sid, mid), = await _answers(talk, 'main')
     _start(engine)
     assert _call(engine, f'{mid}@1', 'updated')['changed']
-    reader = AuthorizationContext(instance_role='member')
+    reader = AuthorizationContext(instance_role='viewer')
     with engine.connect() as conn:
         row = conn.exec_driver_sql('SELECT * FROM messages WHERE id=?', (mid,)).mappings().one()
         message = messages_service._row_to_payload(row, revisions=revision_display.Projection(conn, reader))

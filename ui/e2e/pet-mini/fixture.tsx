@@ -168,7 +168,7 @@ let activityReplySequence = 0;
 const activityInbox = personal && agents[2] ? [{
   session_id: 'ses_fixture_2', scope_id: 'fixture', project_id: null, project_name: 'avibe-docs',
   title: agents[2]?.title ?? 'Replied activity', last_activity_at: '2026-11-07T00:00:00Z',
-  last_message_author: 'agent', replied: true, preview_text: '',
+  last_message_author: 'agent', preview_text: '',
   preview_at: params.has('noPreviewAt') ? null : '2026-11-07T00:00:00Z', unread_count: 1, unread: true,
 }] : [];
 let mainAvailable = params.get('offline') !== 'true';
@@ -221,6 +221,8 @@ window.fetch = async (input, init) => {
     },
     '/api/vault/requests': { ok: true, requests: requests.filter((request) => !url.searchParams.get('session') || request.session.id === url.searchParams.get('session')) },
     '/api/devices/requests/pending': { requests: [] },
+    '/api/todos': { todos: [], struck_today: [], server_time: new Date().toISOString() },
+    '/api/keeps': { keeps: [] },
     // `asr=1`: voice input is available, so the dock shows its mic.
     '/api/asr/status': { available: params.get('asr') === '1' },
     '/api/running-agents': { ok: true, agents, counts: { total: agents.length, active: agents.length, idle: 0, orphan: 0, by_backend: {} } },

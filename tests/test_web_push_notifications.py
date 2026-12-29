@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -36,6 +37,7 @@ def _remote_authorization_record(
     *,
     claims_age_seconds: int = 0,
     authorization_revision: int | None = None,
+    instance_role: str = "member",
     instance_access_source: str = "email",
     organization: bool = False,
     instance_kind: str | None = None,
@@ -45,7 +47,7 @@ def _remote_authorization_record(
     record = web_push_notifications.web_push_authorization_context_record(
         user_key,
         AuthorizationContext(
-            instance_role="member",
+            instance_role=instance_role,
             subject=subject,
             email=f"{subject}@example.com",
             instance_access_source=instance_access_source,
@@ -63,6 +65,10 @@ def _remote_authorization_record(
     return record
 
 
+def _owner_record(user_key: str, **kwargs) -> dict:
+    return _remote_authorization_record(user_key, instance_role="owner", instance_access_source="owner", **kwargs)
+
+
 def test_web_push_authorization_snapshot_preserves_instance_kind() -> None:
     record = _remote_authorization_record(
         "remote:personal-user",
@@ -73,17 +79,19 @@ def test_web_push_authorization_snapshot_preserves_instance_kind() -> None:
     assert context_from_session_payload(record).is_personal_instance
 
 
+@pytest.mark.parametrize("role", ["owner", "editor"])
 def test_kindless_web_push_snapshot_adopts_current_personal_pairing_kind(
     monkeypatch,
     tmp_path,
+    role,
 ) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config = _paired_revision_config(41, instance_kind="personal")
-    record = _remote_authorization_record(
-        "remote:personal-user",
-        instance_id="inst-push",
-    )
-    record["vibe_instance_role"] = "editor"  # Released persisted snapshot.
+    if role == "owner":
+        record = _owner_record("remote:personal-user")
+    else:
+        record = _remote_authorization_record("remote:personal-user", authorization_revision=41)
+        record["vibe_instance_role"] = "editor"  # Released persisted snapshot.
 
     decision = web_push_notifications._evaluate_record_authorization(
         config,
@@ -93,14 +101,14 @@ def test_kindless_web_push_snapshot_adopts_current_personal_pairing_kind(
 
     assert decision.authorized
     assert decision.context is not None
-    assert decision.context.instance_role == "member"
+    assert decision.context.instance_role == ("member" if role == "editor" else "owner")
     assert decision.context.is_personal_instance
 
 
 def test_unbound_kindless_web_push_snapshot_is_rejected(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config = _paired_revision_config(41, instance_kind="personal")
-    record = _remote_authorization_record(
+    record = _owner_record(
         "remote:personal-user",
         instance_id=None,
     )
@@ -124,7 +132,7 @@ def test_unrecognized_web_push_snapshot_kind_is_rejected(tmp_path) -> None:
     """
 
     config = _paired_revision_config(41, instance_kind="personal")
-    record = _remote_authorization_record(
+    record = _owner_record(
         "remote:personal-user",
         instance_id="inst-push",
     )
@@ -143,7 +151,7 @@ def test_unrecognized_web_push_snapshot_kind_is_rejected(tmp_path) -> None:
 
 def test_kind_specific_web_push_snapshot_requires_known_current_pairing_kind(tmp_path) -> None:
     config = _paired_revision_config(41, instance_kind="")
-    record = _remote_authorization_record(
+    record = _owner_record(
         "remote:personal-user",
         instance_kind="personal",
     )
@@ -160,7 +168,7 @@ def test_kind_specific_web_push_snapshot_requires_known_current_pairing_kind(tmp
 
 
 def test_web_push_rejects_remote_snapshot_when_pairing_config_is_absent() -> None:
-    record = _remote_authorization_record(
+    record = _owner_record(
         "remote:personal-user",
         instance_kind="personal",
     )
@@ -181,7 +189,7 @@ def test_web_push_rejects_remote_snapshot_when_pairing_config_is_absent() -> Non
 def test_personal_web_push_requires_runtime_valid_pairing(tmp_path) -> None:
     config = _paired_revision_config(41, instance_kind="personal")
     config.remote_access.vibe_cloud.instance_secret = ""
-    record = _remote_authorization_record(
+    record = _owner_record(
         "remote:personal-user",
         instance_kind="personal",
     )
@@ -205,7 +213,7 @@ def test_web_push_does_not_use_personal_bypass_while_binding_is_reconciling(tmp_
         instance_id="inst-push",
         instance_kind="personal",
     )
-    record = _remote_authorization_record(
+    record = _owner_record(
         "remote:personal-user",
         instance_kind="personal",
     )
@@ -223,7 +231,7 @@ def test_web_push_does_not_use_personal_bypass_while_binding_is_reconciling(tmp_
 
 def test_web_push_snapshot_with_stale_instance_kind_is_rejected(tmp_path) -> None:
     config = _paired_revision_config(41, instance_kind="organization")
-    record = _remote_authorization_record(
+    record = _owner_record(
         "remote:personal-user",
         instance_kind="personal",
     )
@@ -721,6 +729,33 @@ def workspace_push(monkeypatch, tmp_path, request):
     engine.dispose()
 
 
+def test_folder_alert_all_stale_uses_backoff_not_sent(workspace_push):
+    from storage.models import remote_device_push_links
+
+    with workspace_push.engine.begin() as conn:
+        conn.execute(remote_device_push_links.delete())
+    assert web_push_notifications.push_folder_alert('folder', lambda: True) is None
+    assert not workspace_push.sent
+
+
+def test_folder_alert_goes_only_to_the_live_owner(workspace_push, monkeypatch):
+    w = workspace_push
+    push = web_push_notifications.push_folder_alert
+    assert not push('folder', lambda: False)
+    # A stale subscription cannot turn the linked phone's success into a retry.
+    with w.engine.begin() as conn:
+        web_push_service.upsert_subscription(conn, user_key='remote:alice', payload={
+            'endpoint': 'https://push.example.test/stale', 'keys': {'auth': 'test', 'p256dh': 'key'},
+        })
+    assert push('folder', lambda: True)
+    with monkeypatch.context() as muted:
+        muted.setattr('core.notification_preferences.category_is_loud', lambda *args: False)
+        assert push('folder', lambda: True) is None
+    w.grant(vibe_instance_access_source='email')
+    assert not push('folder', lambda: True)
+    assert [(item['subscription']['user_key'], item['payload']['body']) for item in w.sent] == [('remote:alice', 'folder')]
+
+
 @pytest.mark.parametrize("workspace_push", ["personal", "organization"], indirect=True)
 def test_workspace_last_resort_push(workspace_push, monkeypatch):
     """HFR-515: only the marked last resort, never a general missing-owner fallback."""
@@ -739,6 +774,18 @@ def test_workspace_last_resort_push(workspace_push, monkeypatch):
         w.send(w.notice(workspace_creator_session_id=creator))
     assert [x["subscription"]["user_key"] for x in w.sent] == ["remote:alice"] * 2
     assert w.sent[0]["payload"]["body"] == "x" * 240
+
+
+def test_somebody_asks_to_be_a_friend_rings_for_the_owner_and_opens_that_question(workspace_push):
+    w = workspace_push
+    w.send(w.notice(event="contact_request", contact_request="req-7"))
+    w.send(w.notice(event="contact_request", contact_request=""))  # Several at once: the list.
+    w.send(w.notice(event="something_else"))
+    assert [each["subscription"]["user_key"] for each in w.sent] == ["remote:alice"] * 2
+    opens = lambda event, asks: web_push_notifications._inbox_payload(  # noqa: E731
+        dict(id="m 1", session_id=w.sid, type="notify", text="x", metadata=dict(event=event, contact_request=asks)), {})["url"]
+    assert opens("contact_request", "req-7") == "/contacts?view=requests&request=req-7&msg=m+1" and opens("contact_request", "") == "/contacts?view=requests&msg=m+1"
+    assert opens("something_else", "req-7").startswith("/chat/")
 
 
 @pytest.mark.parametrize("case", ["member", "viewer", "delegate", "revoked", "cache", "down", "email_only",
@@ -1349,7 +1396,7 @@ def test_send_to_enabled_subscriptions_waits_then_sends_to_owner_devices(monkeyp
             metadata={
                 "_web_push_user_key": "remote:user-a",
                 "_web_push_authorization_contexts": [
-                    _remote_authorization_record("remote:user-a")
+                    _owner_record("remote:user-a")
                 ],
             },
             message_type="user",
@@ -1587,14 +1634,14 @@ def test_send_to_enabled_subscriptions_rejects_stale_instance_authorization_revi
     ids=["forward-clock", "tied-clock", "backward-clock"],
 )
 def test_personal_policy_ignores_revision_state_and_refresh_cutoff(monkeypatch, tmp_path, second_result_at):
-    """Personal notification authorization is isolated from Organization gates."""
+    """The Personal instance owner does not depend on revision freshness."""
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config = _paired_revision_config(41, instance_kind="personal")
     ensure_sqlite_state()
     engine = create_sqlite_engine()
     now = "2026-08-04T00:00:00Z"
-    authorization_record = _remote_authorization_record(
+    authorization_record = _owner_record(
         "remote:user-a",
         claims_age_seconds=remote_access.SESSION_AUTHORIZATION_REFRESH_SECONDS + 3600,
         authorization_revision=41,
@@ -1678,8 +1725,7 @@ def test_personal_policy_ignores_revision_state_and_refresh_cutoff(monkeypatch, 
     )
     assert len(sends) == 1
 
-    # An instance-wide revision bump is Organization authorization state: it
-    # must not strand a Personal owner's subscription.
+    # An instance-wide revision bump must not strand the Personal instance owner.
     remote_access._replace_authorization_revision(config, 42)
     second_message = _result_message()
     web_push_notifications._send_to_enabled_subscriptions(
@@ -1705,7 +1751,7 @@ def test_unknown_instance_kind_selects_policy_from_record_claim_shape(monkeypatc
     ensure_sqlite_state()
     engine = create_sqlite_engine()
     now = "2026-08-04T00:00:00Z"
-    personal_record = _remote_authorization_record("remote:user-personal", authorization_revision=41)
+    personal_record = _owner_record("remote:user-personal", authorization_revision=41)
     organization_record = _remote_authorization_record(
         "remote:user-org",
         authorization_revision=41,
@@ -1803,7 +1849,7 @@ def test_unknown_instance_kind_selects_policy_from_record_claim_shape(monkeypatc
         {"title": "Unknown kind", "body": "Done org", "session_id": "ses_push_unknown_org", "message_id": org_after}
     )
 
-    # The email-shaped owner keeps receiving; the organization-group owner is
+    # The instance owner keeps receiving; the organization-group recipient is
     # blocked by the confirmed revision change.
     assert [send[0]["endpoint"] for send in sends] == [
         "https://push.example.test/remote:user-personal",
@@ -1895,6 +1941,107 @@ def _upsert_subscriptions(conn, *user_keys: str):
         )
 
 
+@pytest.mark.parametrize("signed", [True, False])
+def test_personal_owner_push_offline_never_consults_revision(workspace_push, monkeypatch, signed):
+    """An old prompt must still reach both owner devices without even a watermark lookup."""
+    w = workspace_push
+    key = "remote:alice"
+    native = f"https://avibe.bot/api/push/apns/{'A' * 43}"
+    record = _owner_record(
+        key, instance_kind="personal", claims_age_seconds=13 * 3600, authorization_revision=41 if signed else None,
+    )
+    with w.engine.begin() as conn:
+        web_push_service.upsert_subscription(conn, user_key=key, payload={
+            "endpoint": native, "keys": {"auth": "test", "p256dh": "key"},
+        })
+        scope = _push_session_fixture(conn, scope_native_id="proj", session_id="ordinary", title="test",
+                                      now="2026-07-11T00:00:00Z")
+        _append_user_prompt(conn, scope_id=scope, session_id="ordinary", user_keys=[key], records=[record])
+        reply = _append_result(conn, scope_id=scope, session_id="ordinary")
+
+    watermark = Mock(return_value=None)
+    sync = Mock(side_effect=OSError("offline"))
+    monkeypatch.setattr(remote_access, "current_authorization_revision", watermark)
+    monkeypatch.setattr(remote_access, "sync_authorization_revision_once", sync)
+    assert w.send({"session_id": "ordinary", "message_id": reply["id"]})
+    assert {item["subscription"]["endpoint"] for item in w.sent} == {w.sub["endpoint"], native}
+    status = web_push_notifications.evaluate_delivery_authorization_for_context(key, context_from_session_payload(record))
+    assert status["authorized"] and "revision_state" not in status
+    sync.assert_not_called()
+    watermark.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "role, source",
+    [
+        ("member", "email"),
+        ("viewer", "email"),
+        ("member", "email_domain"),
+        ("viewer", "public_instance"),
+        ("owner", "email"),
+        ("member", "owner"),
+    ],
+)
+def test_personal_guest_push_requires_current_revision(workspace_push, monkeypatch, role, source):
+    """A different prompt can restore delivery; a newer revision cannot restore an old prompt."""
+    w = workspace_push
+    key = "remote:bob"
+    with w.engine.begin() as conn:
+        scope = _push_session_fixture(conn, scope_native_id="proj", session_id="ordinary", title="test",
+                                      now="2026-07-11T00:00:00Z")
+        (subscription,) = web_push_service.list_enabled(conn, user_key=key)
+
+    def prompt(revision):
+        record = _remote_authorization_record(
+            key, instance_role=role, instance_access_source=source, instance_kind="personal",
+            authorization_revision=revision,
+        )
+        with w.engine.begin() as conn:
+            _append_user_prompt(conn, scope_id=scope, session_id="ordinary", user_keys=[key], records=[record])
+        return context_from_session_payload(record)
+
+    def reply(disposition):
+        with w.engine.begin() as conn:
+            result = _append_result(conn, scope_id=scope, session_id="ordinary")
+        w.send({"session_id": "ordinary", "message_id": result["id"]})
+        attempt = web_push_notifications.recent_delivery_dispositions(key)[0]
+        assert attempt["message_id"] == result["id"]
+        assert attempt["owners"][key]["disposition"] == disposition
+        assert attempt["owners"][key]["policy"] == "personal"
+        with w.engine.connect() as conn:
+            (enabled,) = web_push_service.list_enabled(conn, user_key=key)
+            assert enabled["id"] == subscription["id"]
+        return result["id"]
+
+    original = prompt(41)
+    first = reply("sent")
+    remote_access._replace_authorization_revision(w.config, 42)
+    skipped = reply("revoked")
+    status = web_push_notifications.evaluate_delivery_authorization_for_context(key, original)
+    assert status["policy"] == "personal" and status["revision_state"] == "mismatch"
+    assert status["disposition"] == "revoked"
+
+    with monkeypatch.context() as offline:
+        sync = Mock(side_effect=OSError("offline"))
+        offline.setattr(remote_access, "current_authorization_revision", lambda *a, **kw: None)
+        offline.setattr(remote_access, "sync_authorization_revision_once", sync)
+        reply("revision_unavailable")
+        sync.assert_called_once()
+        status = web_push_notifications.evaluate_delivery_authorization_for_context(key, original)
+        assert status["revision_state"] == "unavailable" and not status["authorized"]
+        sync.assert_called_once()
+
+    prompt(None)
+    reply("authorization_refresh_required")
+    remote_access._replace_authorization_revision(w.config, 43)
+    prompt(43)
+    last = reply("sent")
+    assert not w.send({"session_id": "ordinary", "message_id": skipped})
+    assert [(item["subscription"]["id"], item["payload"]["message_id"]) for item in w.sent] == [
+        (subscription["id"], first), (subscription["id"], last),
+    ]
+
+
 def test_snapshot_from_previous_paired_instance_is_rejected(monkeypatch, tmp_path):
     """Re-pairing must not let the previous instance's snapshots deliver here."""
 
@@ -1905,18 +2052,7 @@ def test_snapshot_from_previous_paired_instance_is_rejected(monkeypatch, tmp_pat
     ensure_sqlite_state()
     engine = create_sqlite_engine()
     now = "2026-08-14T00:00:00Z"
-    stale_instance_record = web_push_notifications.web_push_authorization_context_record(
-        "remote:user-a",
-        AuthorizationContext(
-            instance_role="member",
-            subject="user-a",
-            email="member@example.com",
-            instance_access_source="email",
-            instance_id="inst-previous",
-            claims_issued_at=int(web_push_notifications.time.time()),
-            is_remote=True,
-        ),
-    )
+    stale_instance_record = _owner_record("remote:user-a", instance_id="inst-previous")
     assert stale_instance_record["vibe_instance_id"] == "inst-previous"
 
     with engine.begin() as conn:
@@ -2054,8 +2190,8 @@ def test_merged_delivery_reports_provider_failure_per_owner(monkeypatch, tmp_pat
             session_id="ses_push_partial_failure",
             user_keys=["remote:user-a", "remote:user-b"],
             records=[
-                _remote_authorization_record("remote:user-a"),
-                _remote_authorization_record("remote:user-b"),
+                _owner_record("remote:user-a"),
+                _remote_authorization_record("remote:user-b", authorization_revision=41),
             ],
         )
         message = _append_result(conn, scope_id=scope_id, session_id="ses_push_partial_failure")
@@ -2171,8 +2307,8 @@ def test_merged_owner_without_endpoint_reports_no_subscription(monkeypatch, tmp_
             session_id="ses_push_owner_no_endpoint",
             user_keys=["remote:user-a", "remote:user-b"],
             records=[
-                _remote_authorization_record("remote:user-a"),
-                _remote_authorization_record("remote:user-b"),
+                _owner_record("remote:user-a"),
+                _remote_authorization_record("remote:user-b", authorization_revision=41),
             ],
         )
         message = _append_result(conn, scope_id=scope_id, session_id="ses_push_owner_no_endpoint")
@@ -2341,7 +2477,7 @@ def test_config_read_failure_fails_closed_for_remote_owners(monkeypatch, tmp_pat
             scope_id=scope_id,
             session_id="ses_push_config_failure",
             user_keys=["remote:user-a"],
-            records=[_remote_authorization_record("remote:user-a")],
+            records=[_owner_record("remote:user-a")],
         )
         message = _append_result(conn, scope_id=scope_id, session_id="ses_push_config_failure")
         _upsert_subscriptions(conn, "remote:user-a")
@@ -2462,7 +2598,7 @@ def test_disabling_remote_access_stops_remote_delivery(monkeypatch, tmp_path):
             scope_id=scope_id,
             session_id="ses_push_disabled_remote",
             user_keys=["remote:user-a"],
-            records=[_remote_authorization_record("remote:user-a")],
+            records=[_owner_record("remote:user-a")],
         )
         message = _append_result(conn, scope_id=scope_id, session_id="ses_push_disabled_remote")
         _upsert_subscriptions(conn, "remote:user-a", "local")
@@ -3053,7 +3189,7 @@ def test_authorized_owner_without_subscription_records_no_subscription(monkeypat
     ensure_sqlite_state()
     engine = create_sqlite_engine()
     now = "2026-08-04T00:00:00Z"
-    authorization_record = _remote_authorization_record("remote:user-a")
+    authorization_record = _owner_record("remote:user-a")
 
     with engine.begin() as conn:
         scope_id = upsert_scope(
@@ -3356,6 +3492,7 @@ def test_send_to_enabled_subscriptions_personal_editor_ignores_restricted_projec
         email="personal@example.com",
         instance_access_source="email",
         instance_kind="personal",
+        authorization_revision=41,
         claims_issued_at=int(web_push_notifications.time.time()),
         is_remote=True,
     )
@@ -3508,6 +3645,7 @@ def test_send_to_enabled_subscriptions_sets_visible_badge_count(monkeypatch, tmp
         email="member@example.com",
         instance_access_source="email",
         instance_id="inst-push",
+        authorization_revision=41,
         claims_issued_at=int(web_push_notifications.time.time()),
         is_remote=True,
     )
@@ -3700,7 +3838,7 @@ def test_send_to_enabled_subscriptions_prefers_message_owner_over_legacy_session
             metadata={
                 "_web_push_user_key": "remote:user-b",
                 "_web_push_authorization_contexts": [
-                    _remote_authorization_record("remote:user-b")
+                    _remote_authorization_record("remote:user-b", authorization_revision=41)
                 ],
             },
             message_type="user",
@@ -3740,7 +3878,7 @@ def test_send_to_enabled_subscriptions_prefers_message_owner_over_legacy_session
     assert [send[0]["endpoint"] for send in sends] == ["https://push.example.test/remote:user-b"]
 
 
-@pytest.mark.parametrize('screen', ['none', 'idle', 'read', 'removed', 'revoked', 'unavailable'])
+@pytest.mark.parametrize('screen', ['none', 'idle', 'read', 'removed', 'revoked', 'unavailable', 'offline'])
 def test_send_to_enabled_subscriptions_sends_to_merged_prompt_owners(monkeypatch, tmp_path, screen):
     from types import SimpleNamespace
 
@@ -3781,8 +3919,8 @@ def test_send_to_enabled_subscriptions_sends_to_merged_prompt_owners(monkeypatch
             metadata={
                 "_web_push_user_keys": ["remote:user-a", "remote:user-b"],
                 "_web_push_authorization_contexts": [
-                    _remote_authorization_record("remote:user-a"),
-                    _remote_authorization_record("remote:user-b"),
+                    _owner_record("remote:user-a"),
+                    _remote_authorization_record("remote:user-b", authorization_revision=41),
                 ],
             },
         )
@@ -3807,7 +3945,11 @@ def test_send_to_enabled_subscriptions_sends_to_merged_prompt_owners(monkeypatch
             )
 
     a, b = 'remote:user-a', 'remote:user-b'
-    if screen == 'unavailable':
+    if screen == 'offline':
+        sync = Mock(side_effect=OSError('offline'))
+        monkeypatch.setattr(remote_access, 'current_authorization_revision', Mock(return_value=None))
+        monkeypatch.setattr(remote_access, 'sync_authorization_revision_once', sync)
+    elif screen == 'unavailable':
         with engine.begin() as conn:
             runtime_records.drop(conn)
     elif screen != 'none':
@@ -3826,6 +3968,8 @@ def test_send_to_enabled_subscriptions_sends_to_merged_prompt_owners(monkeypatch
                 if screen == 'removed':
                     assert web_push_service.disable_subscription(conn, endpoint=f'https://push.example.test/{a}', user_key=a)
                 if screen == 'revoked':
+                    # Re-pairing also invalidates the guest's cached watermark.
+                    monkeypatch.setattr(remote_access, 'sync_authorization_revision_once', Mock(side_effect=OSError))
                     config.remote_access.vibe_cloud.instance_id = 'other-instance'
                     config.save()
 
@@ -3837,7 +3981,10 @@ def test_send_to_enabled_subscriptions_sends_to_merged_prompt_owners(monkeypatch
     web_push_notifications._send_to_enabled_subscriptions(
         {"title": "Multi Owner", "body": "Done", "session_id": "ses_multi_owner", "message_id": message["id"]}
     )
-    if screen in ('none', 'unavailable'):
+    if screen == 'offline':
+        sync.assert_called_once()
+        assert sends == [(a, 3)]  # The guest's failed check does not suppress the instance owner.
+    elif screen in ('none', 'unavailable'):
         assert waits == [3]
         assert sends == [(a, 3), (b, 3)]
     else:
@@ -3993,6 +4140,10 @@ def test_send_to_enabled_subscriptions_ignores_queued_owner(monkeypatch, tmp_pat
 
 def test_send_to_enabled_subscriptions_skips_messages_marked_read_during_delay(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe.ui_server import app
+
+    V2Config.default().save()
     ensure_sqlite_state()
     engine = create_sqlite_engine()
     now = "2026-06-04T00:00:00Z"
@@ -4024,7 +4175,10 @@ def test_send_to_enabled_subscriptions_skips_messages_marked_read_during_delay(m
             message_type="result",
             text="Done",
         )
-        messages_service.mark_session_read(conn, "ses_read", until_message_id=message["id"])
+        native = f"https://avibe.bot/api/push/apns/{'A' * 43}"
+        web_push_service.upsert_subscription(conn, user_key="local", payload={
+            "endpoint": native, "keys": {"p256dh": "native-key", "auth": "native-auth"},
+        })
         web_push_service.upsert_subscription(
             conn,
             user_key="local",
@@ -4034,6 +4188,15 @@ def test_send_to_enabled_subscriptions_skips_messages_marked_read_during_delay(m
             },
         )
 
+    client = app.test_client()
+    badges = []
+    monkeypatch.setattr('core.web_push.send_badge_update', lambda *, subscription, badge, **kw:
+                        badges.append((subscription['endpoint'], badge)))
+    monkeypatch.setattr(web_push_notifications, 'schedule_badge_reconciliation', web_push_notifications._reconcile_badge_for_owner)
+    for action in ('mark-read', 'mark-unread'):
+        response = client.post('/api/sessions/ses_read/' + action, headers=csrf_headers(client))
+        assert response.get_json()['updated'] == 1
+    assert badges == [(native, 0), (native, 1)]
     sends = []
     monkeypatch.setattr(web_push_notifications.time, "sleep", lambda _seconds: None)
     monkeypatch.setattr(
@@ -4514,12 +4677,17 @@ def test_badge_recount_error_preserves_committed_success(local_badge, monkeypatc
         assert web_push_service.get_by_endpoint(conn, endpoint=endpoint)["failure_count"] == 0
 
 
-@pytest.mark.parametrize("workspace_push", ["personal", "organization", ""], indirect=True)
+@pytest.mark.parametrize("workspace_push, guest", [
+    ("personal", False), ("personal", True), ("organization", False), ("", False),
+], indirect=["workspace_push"])
 @pytest.mark.parametrize("revoke", [False, True])
-def test_badge_followup_requires_current_instance_grant(workspace_push, monkeypatch, revoke):
+def test_badge_followup_requires_current_instance_grant(workspace_push, monkeypatch, revoke, guest):
     from storage.models import remote_access_authorizations as grants, web_push_subscriptions
 
     w = workspace_push
+    if guest:
+        w.claims.update(vibe_instance_role="member", vibe_instance_access_source="email")
+        w.grant()
     endpoint = f"https://avibe.bot/api/push/apns/{'E' * 43}"
     context = context_from_session_payload({**w.claims, "sub": "alice", "email": "alice@example.test"})
     with w.engine.begin() as conn:
@@ -4532,6 +4700,8 @@ def test_badge_followup_requires_current_instance_grant(workspace_push, monkeypa
     def relay(*, badge, **kwargs):
         sent.append(badge)
         if len(sent) == 1:
+            if w.config.remote_access.vibe_cloud.instance_kind == "personal":
+                remote_access._replace_authorization_revision(w.config, 42)
             with w.engine.begin() as conn:
                 _append_result(conn, scope_id=scope, session_id="ordinary")
                 if revoke:
@@ -4539,7 +4709,7 @@ def test_badge_followup_requires_current_instance_grant(workspace_push, monkeypa
 
     monkeypatch.setattr("core.web_push.send_badge_update", relay)
     web_push_notifications._reconcile_badge_for_owner("remote:alice", context)
-    assert sent == ([0] if revoke else [0, 1])
+    assert sent == ([0] if revoke or guest else [0, 1])
 
 
 def test_slow_read_clear_badge_relay_does_not_block_ordinary_push_and_preserves_newer_badge(
@@ -4915,7 +5085,7 @@ def test_send_to_enabled_subscriptions_sends_terminal_error_with_owner(monkeypat
             metadata={
                 "_web_push_user_key": "remote:user-a",
                 "_web_push_authorization_contexts": [
-                    _remote_authorization_record("remote:user-a")
+                    _owner_record("remote:user-a")
                 ],
             },
         )
@@ -5016,7 +5186,7 @@ def test_web_push_does_not_mix_reconciling_personal_policy_with_ready_org_bindin
     """Class 2: one evaluation, one snapshot of (ready, kind, generation)."""
 
     config = _paired_revision_config(41, instance_kind="organization")
-    record = _remote_authorization_record(
+    record = _owner_record(
         "remote:personal-user",
         instance_id="inst-push",
     )

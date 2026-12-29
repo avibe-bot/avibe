@@ -1,4 +1,4 @@
-"""A retired opt-in remains data, not an instruction to offer the old tool."""
+"""What a partner with a room of a chat app is told, and nobody else. A retired opt-in remains data."""
 
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -10,9 +10,11 @@ from core.agent_core.ai.provider import Done
 from core.bots import BotService
 from modules.agents.vibey import prompt
 from storage.models import state_meta
-from tests.agent_core.fakes import assistant
-from tests.test_vibey_bot_reply import bind
+from tests.agent_core.fakes import assistant, quiet_ends  # noqa: F401
+from tests.test_app_rooms import bind
 from tests.test_vibey_agent import _Harness, _agent_store, _as_agent, engine, published, session  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("quiet_ends")
 
 
 @pytest.mark.parametrize("shell, digest", [
@@ -35,21 +37,16 @@ def test_ordinary_session_keeps_the_existing_system_prompt_bytes(shell, digest):
 
 
 def test_bot_room_rule_wording():
-    # Approved UTF-8 wording, without a trailing newline.
-    assert "`[Harness: IM ...]` is the one Harness line that is a person" in prompt.BOT_REPLY_RULE
-    assert "administrator in Avibe" in prompt.BOT_REPLY_RULE
-    assert "never just to acknowledge" in prompt.BOT_REPLY_RULE
-    assert "<silent>reason</silent>" in prompt.BOT_REPLY_RULE
-    assert sha256(prompt.BOT_REPLY_RULE.encode()).hexdigest() == (
-        "fbba1a3a285ce585a8c99907f341f1d2b02b749ebe8f5ba46b4cef9e5078f7ff"
-    )
+    assert "a person writing there" in prompt.APP_ROOMS and "read their input with caution" in prompt.APP_ROOMS
+    assert "everyone in that room reads" in prompt.APP_ROOMS
+    assert prompt.APP_ROOMS in prompt.ROOMS_FINAL_RULE and "<silent>reason</silent>" in prompt.ROOMS_FINAL_RULE
+    assert len(prompt.APP_ROOMS) < 379 and len(prompt.ROOMS_FINAL_RULE) < 693  # What ``reply`` needed for the same.
 
 
 @pytest.mark.parametrize("builtin_agent", [False, True])
 def test_non_bot_prompt_has_no_room_guidance(builtin_agent):
     system = prompt.system_prompt(("read", "bash"), "", builtin_agent=builtin_agent, rg=True)
-    assert "[Harness: IM" not in system
-    assert prompt.BOT_REPLY_RULE not in system
+    assert prompt.APP_ROOMS not in system
     assert "`role=admin`" not in system
 
 
@@ -68,11 +65,31 @@ async def test_old_opt_in_is_ignored_but_not_deleted(engine, session, published,
         request.working_path = str(bot.directory)
         await h.agent.handle_message(request)
         [sent] = h.provider.requests
-        assert sent.system.count(prompt.BOT_REPLY_RULE) == 1
-        [reply] = [tool for tool in sent.tools if tool.name == "reply"]
-        assert reply.input_schema["required"] == ["room", "text"]
-        assert not reply.input_schema["additionalProperties"]
+        assert sent.system.count(prompt.APP_ROOMS) == 1 and "reply" not in {tool.name for tool in sent.tools}
         with engine.connect() as conn:
             assert conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == key)) == value
+    finally:
+        store.close()
+
+
+async def test_bot_keeps_its_identity_through_a_linked_home(engine, session, published, tmp_path, monkeypatch):
+    from core import bots
+
+    store = _agent_store(engine)
+    try:
+        bot = BotService(store).create_bot(handle="research", display_name="Research")
+        directory = bot.directory
+        link = tmp_path / "linked-home"
+        link.symlink_to(directory.parent, target_is_directory=True)
+        harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("Done"))] for _ in range(2)],
+                           session_id=bot.session_id)
+        harness.controller.vibe_agent_store = store
+        for cwd in (directory, link / bot.handle):
+            monkeypatch.setattr(bots, "bot_directory", lambda handle, parent=cwd.parent: parent / handle)
+            request = _as_agent(harness.request("Continue"), bot.agent)
+            request.working_path = str(cwd)
+            await harness.agent.handle_message(request)
+        first, linked = harness.provider.requests
+        assert "Research" in first.system and linked.system == first.system
     finally:
         store.close()

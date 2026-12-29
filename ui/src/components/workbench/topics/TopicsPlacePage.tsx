@@ -5,6 +5,7 @@ import { ChevronDown, ChevronLeft, RotateCw } from 'lucide-react';
 
 import { FlipList } from '@/components/ui/flip-list';
 import {
+  appShellIntersectionRoot,
   appShellScrollElement,
   holdTopicsPlaceForChatReturn,
   markTopicsPlaceRestored,
@@ -24,11 +25,15 @@ import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
 
 import { SkeletonHandoverRows } from '../listSkeletons';
+import { closeActiveSwipe } from '../useCardSwipe';
 import { TopicCount } from './TopicCount';
-import { TopicRow, TopicRowsSkeleton } from './TopicRow';
+import { TopicRow } from './TopicRow';
+import { TopicRowLeaveHost } from './TopicRowLeaveHost';
+import { TopicRowsSkeleton } from './TopicRowsSkeleton';
 import { TopicRowMenu } from './TopicRowMenu';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
+import { useMarkTopic } from './useMarkTopic';
 
 export interface TopicsPlacePageProps {
   onTopicMenu?: TopicMenuHandler;
@@ -48,16 +53,26 @@ function TopicsPlaceContent({
   const navigate = useNavigate();
   const topicList = useTopicList({ place });
   const unread = useTopicUnread();
+  const markTopic = useMarkTopic();
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const [menuState, setMenuState] = useState<{
     topic: TopicRowData;
     anchorEl: HTMLElement | null;
     mode: TopicMenuMode;
   } | null>(null);
+  const [leaveTopic, setLeaveTopic] = useState<TopicRowData | null>(null);
   const [localRenamingId, setLocalRenamingId] = useState<string | null>(null);
+
+  const handleLeaveTopic = useCallback((topic: TopicRowData) => {
+    setLeaveTopic(topic);
+  }, []);
+  const handleLeaveDone = useCallback((topicId: string) => {
+    setLeaveTopic((current) => (current?.id === topicId ? null : current));
+  }, []);
 
   const effectiveOnTopicMenu = useCallback<TopicMenuHandler>(
     (topic, anchorEl, mode) => {
+      closeActiveSwipe();
       if (onTopicMenu) {
         onTopicMenu(topic, anchorEl, mode);
         return;
@@ -157,7 +172,7 @@ function TopicsPlaceContent({
           triggerLoadMore('auto');
         }
       },
-      { root: appShellScrollElement() as Element | null, rootMargin: '200px 0px' },
+      { root: appShellIntersectionRoot(), rootMargin: '200px 0px' },
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
@@ -222,6 +237,8 @@ function TopicsPlaceContent({
                     topic={topic}
                     unread={unread.of(topic.id)}
                     onMenu={effectiveOnTopicMenu}
+                    onLeave={handleLeaveTopic}
+                    onMark={markTopic}
                     onOpen={capturePlaceForChatReturn}
                     renaming={effectiveRenamingId === topic.id}
                     onRenameDone={effectiveOnRenameDone}
@@ -259,6 +276,7 @@ function TopicsPlaceContent({
           onRenameStart={(topic) => setLocalRenamingId(topic.id)}
           onOpenSession={(sessionId) => navigate(`/chat/${encodeURIComponent(sessionId)}`)}
         />
+        <TopicRowLeaveHost topic={leaveTopic} onDone={handleLeaveDone} />
       </div>
     </TopicListHoldProvider>
   );

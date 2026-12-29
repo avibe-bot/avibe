@@ -9,6 +9,7 @@ import i18n from '@/i18n';
 import type { WorkbenchProject } from '@/context/ApiContext';
 import { TopicListHoldProvider, type TopicListHoldController } from '@/lib/topicList/heldOrder';
 import type { MoveResult, TopicList, TopicRowData } from '@/lib/topicList/types';
+import { NOTHING_UNREAD, TopicUnreadContext } from '@/lib/topicList/useTopicUnread';
 import { TopicRowMenu, type TopicRowMenuProps } from './TopicRowMenu';
 
 const mocks = vi.hoisted(() => ({
@@ -17,6 +18,8 @@ const mocks = vi.hoisted(() => ({
   forkSession: vi.fn(),
   showToast: vi.fn(),
   setSessionVisibility: vi.fn(),
+  markRead: vi.fn(async () => true),
+  markUnread: vi.fn(async () => true),
   useSessionActionsCalls: 0,
 }));
 
@@ -35,6 +38,10 @@ vi.mock('@/context/ToastContext', () => ({
   useToast: () => ({
     showToast: mocks.showToast,
   }),
+}));
+
+vi.mock('@/context/WorkbenchInboxContext', () => ({
+  useWorkbenchInbox: () => ({ markRead: mocks.markRead, markUnread: mocks.markUnread }),
 }));
 
 vi.mock('@/context/WorkbenchProjectsContext', () => ({
@@ -198,13 +205,42 @@ describe('TopicRowMenu', () => {
     document.body.innerHTML = '';
   });
 
-  it('renders its entries in order: Move to…, Rename, Pin, Archive, then Fork and Hide, and no chat-only action', () => {
+  it.each([
+    ['Mark unread', 0, mocks.markUnread],
+    ['Mark read', 3, mocks.markRead],
+  ] as const)('names %s first and marks with the Inbox’s own write', (label, count, write) => {
+    const onClose = vi.fn();
+    render(
+      <MemoryRouter>
+        <TopicUnreadContext.Provider value={{ ...NOTHING_UNREAD, of: () => count }}>
+          <TopicRowMenu topic={makeTopic()} anchorEl={null} mode="sheet" projects={PROJECTS} move={vi.fn()} onClose={onClose} onOpenSession={vi.fn()} />
+        </TopicUnreadContext.Provider>
+      </MemoryRouter>,
+    );
+    const first = document.querySelector<HTMLElement>('[data-topic-action]')!;
+    expect(first.textContent).toBe(label);
+    fireEvent.click(first);
+    expect(write).toHaveBeenCalledExactlyOnceWith('ses_demo_1');
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it.each([
+    ['who may write but not edit', { capabilities: { can_chat: true, can_move: false, can_edit: false } }, ['mark']],
+    ['the same, and no word stands in it yet', { sentence: null, capabilities: { can_chat: true, can_move: false, can_edit: false } }, []],
+    ['no word stands in it yet', { sentence: null }, ['move', 'rename', 'pin', 'archive', 'fork', 'visibility']],
+  ] as const)('offers the mark where it can be written: %s', (_, overrides, expected) => {
+    renderMenu({ topic: makeTopic(overrides) });
+    expect([...document.querySelectorAll<HTMLElement>('[data-topic-action]')].map((entry) => entry.dataset.topicAction)).toEqual(expected);
+  });
+
+  it('renders its entries in order: Mark, Move to…, Rename, Pin, Archive, then Fork and Hide, and no chat-only action', () => {
     renderMenu({ mode: 'sheet' });
 
     const buttons = screen
       .getAllByRole('button')
       .filter((el) => el.hasAttribute('data-topic-action'));
     expect(buttons.map((el) => el.getAttribute('data-topic-action'))).toEqual([
+      'mark',
       'move',
       'rename',
       'pin',
@@ -213,6 +249,19 @@ describe('TopicRowMenu', () => {
       'visibility',
     ]);
     expect(screen.queryByText(/reference/i)).toBeNull();
+  });
+
+  it.each(['sheet', 'popover'] as const)('ends a topic with a partner without asking (%s)', async (mode) => {
+    const { onArchived, onClose } = renderMenu({ mode, topic: makeTopic({ visibility: 'topic', partner: 'product' }) });
+    const entries = [...document.querySelectorAll<HTMLElement>('[data-topic-action]')];
+    expect(entries.map((entry) => entry.dataset.topicAction)).toEqual(['mark', 'end', 'move', 'rename', 'pin']);
+    expect(entries[1].textContent).toBe('End topic');
+    expect(entries[1].className).toContain('text-mint-ink');
+    fireEvent.click(entries[1]);
+    expect(onClose).toHaveBeenCalled();
+    await waitFor(() => expect(onArchived).toHaveBeenCalledTimes(1));
+    expect(mocks.archiveSession).toHaveBeenCalledWith('proj_alpha', 'ses_demo_1');
+    expect(screen.queryByText(/archive/i)).toBeNull();
   });
 
   it('keeps Fork in reach where there is nothing to fork yet, and says why when it is pressed', () => {
@@ -347,6 +396,21 @@ describe('TopicRowMenu', () => {
     fireEvent.keyDown(screen.getByRole('button', { name: 'Move to…' }), { key: 'ArrowRight' });
     fireEvent.click(screen.getByRole('button', { name: 'Gamma Docs' }));
     await waitFor(() => expect(move).toHaveBeenCalledWith('ses_demo_1', 'proj_gamma'));
+  });
+
+  it('puts the focus on the sheet itself after a press, and on its first action when the keyboard opened it', () => {
+    const pressed = renderMenu({ mode: 'sheet' });
+    expect(document.activeElement).toBe(screen.getByRole('dialog'));
+    pressed.unmount();
+    const row = document.createElement('a');
+    row.href = '/chat/ses_demo_1';
+    document.body.appendChild(row);
+    row.focus();
+    // jsdom has no notion of which input moved the focus.
+    vi.spyOn(row, 'matches').mockImplementation((selector) => selector === ':focus-visible');
+    renderMenu({ mode: 'sheet' });
+    expect(document.activeElement?.hasAttribute('data-topic-action')).toBe(true);
+    row.remove();
   });
 
   it('closes an open sheet on browser Back without leaving the page and returns focus to the row', async () => {

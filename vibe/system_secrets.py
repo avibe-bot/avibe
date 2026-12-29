@@ -409,7 +409,7 @@ CREDENTIAL_PRIORITY = ('ok', 'needs_reentry', 'outside_gui_session', 'needs_mac_
 def _state(reason):
     if reason == 'keychain_authorization_required':
         return 'needs_mac_approval'
-    if reason in ('corrupt_envelope', 'envelope_missing', 'key_mismatch', 'invalid_domain'):
+    if reason in ('corrupt_envelope', 'envelope_missing', 'key_mismatch', 'invalid_domain', 'master_key_damaged'):
         return 'needs_reentry'
     return 'outside_gui_session'  # Unknown/transport failures are not proof of damage.
 

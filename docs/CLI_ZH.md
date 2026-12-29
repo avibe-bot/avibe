@@ -148,7 +148,7 @@ id 优先于同名伙伴 handle）。伙伴名片将进行中的派发（`dispat
 只在 `--all` 或没有调用者 Session 时出现。每个 Session 行带 `backend`。
 
 `vibe who set` 只能写调用者自己那个 Session 的一行：这一行是 Session 对自己的说明。和其他
-伙伴命令一样，`vibe who` 只对实例的 Owner 开放。
+伙伴命令一样，`vibe who` 对管理这台 Avibe 的人开放。
 
 对于在开启信件功能的 Avibe 上拥有邮箱的伙伴，`vibe who` 还会列出自己的地址（默认发信地址在
 前），`vibe who --bot HANDLE` 会显示其他伙伴已开启的发信地址，`vibe who --all` 会在末尾
@@ -391,20 +391,17 @@ vibe data query --sql "select id, status, created_at from agent_runs order by cr
 vibe data query --sql-file query.sql --limit 50
 ```
 
-如果这个 Turn 是为实例主人以外的人运行的，查询只能读到那个人在 Web 里也能读到的
-Session、消息、Turn 和摘要，不含草稿。Member 还能读诊断数据和普通会话的步骤。其他表
-一律不开放。
-
 四个历史视图为每次查询提供读取对话历史的稳定入口；原始表照样可以直接查询。先用 `digests`
 认出 Session，再到 `transcript` 或 `turns` 里读细节。缓存诊断另外提供两个仅连接内
 存在的临时视图，不会创建数据库表：
 
 | 视图 | 列 | 含义 |
 | --- | --- | --- |
-| `digests` | `session_id`、`title`、`agent_name`、`last_active_at`、`parent_session_id`、`digest_at`、`mind`、`memo`、`now`、`text` | 每个有内容的 Session 一行：它在做什么、进展到哪里。写过压缩摘要的 Vibey Session 给出最新一份摘要里的记忆，写于 `digest_at`：`mind`（心智：为谁、为什么，目标，关键决定，经验）、`memo`（备忘：保留的用户原话）、`now`（现场：进度与下一步），`text` 是三者合在一起。其他 Session 的 `text` 是它的第一条输入和最新一条回复。 |
-| `sessions` | `session_id`、`title`、`agent_name`、`backend`、`model`、`status`、`workdir`、`created_at`、`last_active_at`、`parent_session_id` | 每个 Session 一行。`parent_session_id` 是用 `vibe agent run` 启动它的那个 Session。 |
-| `transcript` | `session_id`、`at`、`role`、`kind`、`text`、`turn_id`、`message_id`、`number` | 所有有正文的消息，`at` 是送达时间。`role` 为 `user`、`agent` 或 `harness`（Avibe 投递的输入：其他 Agent 的任务说明、回调、Watch 或 Task）；`kind` 是消息类型，例如 Agent 的回复是 `result`；`number` 是消息编号（如 `product/50431`），无编号时为 `NULL`。 |
+| `digests` | `session_id`、`title`、`agent_name`、`last_active_at`、`parent_session_id`、`digest_at`、`mind`、`memo`、`now`、`text`、`backend` | 每个有内容的 Session 一行：它在做什么、进展到哪里。写过压缩摘要的 Vibey Session 给出最新一份摘要里的记忆，写于 `digest_at`：`mind`（心智：为谁、为什么，目标，关键决定，经验）、`memo`（备忘：保留的用户原话）、`now`（现场：进度与下一步），`text` 是三者合在一起。其他 Session 的 `text` 是它的第一条输入和最新一条回复。对于伙伴的话题，`agent_name` 和 `backend` 取自负责回答的伙伴。 |
+| `sessions` | `session_id`、`title`、`agent_name`、`backend`、`model`、`status`、`workdir`、`created_at`、`last_active_at`、`parent_session_id` | 每个 Session 一行。`parent_session_id` 是用 `vibe agent run` 启动它的那个 Session。对于伙伴的话题，`agent_name` 和 `backend` 取自负责回答的伙伴。 |
+| `transcript` | `session_id`、`at`、`topic`、`role`、`kind`、`text`、`turn_id`、`message_id`、`number`、`context_seq` | 所有有正文的消息，`at` 是送达时间。伙伴的 `session_id` 包含它的主话题和其他全部话题；`topic` 说明在哪里：`top...`，主话题是它的 handle，普通 Session 为 `NULL`。话题自己的 ID 也可以当作 `session_id` 使用。`role` 为 `user`、`agent` 或 `harness`（Avibe 投递的输入：其他 Agent 的任务说明、回调、Watch 或 Task）；`kind` 是消息类型，例如 Agent 的回复是 `result`；`number` 是消息编号（如 `product/50431`），无编号时为 `NULL`；`context_seq` 是输入或回复在 Session 上下文里的位置。 |
 | `turns` | `session_id`、`turn_id`、`started_at`、`ended_at`、`outcome`、`input`、`reply` | 每个有记录的 Agent 回合一行：它收到的原文和最终回复。没有回合记录的更早历史在 `transcript` 里。 |
+| `tool_results` | 与 `agent_events` 相同的列 | Session 上下文里的每个工具结果一行，`content_json` 是完整结果。请查这里，不要查 `agent_events`：部分较早的结果在那里只剩工具名、调用 ID 等少量字段。要看每次调用的名称、参数和状态，用 `tool_calls`。 |
 | `_cache_rows` | 内部来源视图 | 把响应、attempt 和 fork-turn 行规范化；稳定的对外查询应使用 `cache_requests`。 |
 | `request_uploads` | `request_id`、`session_id`、`turn_id`、`at`、`purpose`、`successful_wires` | Vibey 适配器已完成的 HTTP POST，包括没有会话的调用。展开 JSON 数组可按实际服务 Source 汇总请求体字节数；`NULL` 表示未知。仅含上传回执的记录不参与缓存统计。 |
 | `cache_requests` | `request_id`、`session_id`、`turn_id`、`at`、`started_at`、`provider`、`protocol`、`model`、`purpose`、分类/事实、估值 | 每个 Vibey 请求的缓存事实和当前价目表估值。缺少 `cache` 对象的旧行会明确标为 `timestamp_inferred`；`valuation` 是 JSON，可能是下限或没有 USD 值。 |
@@ -683,6 +680,9 @@ vibe screenshot --json
 ```bash
 vibe session list                       # 未归档会话，默认每页 20 条，按最近活跃倒序
 vibe session list --type slack          # 按平台过滤（avibe = Web/Workbench）
+vibe session list --q "Release"         # 按标题子串过滤（不区分大小写），同时包含可读的伙伴话题
+vibe session list --mine                # 在 Agent shell 内，与调用方交换过 Run 的会话
+vibe session list --project "Release"  # 指定项目内的活跃会话与可读伙伴话题（按名称或 id）
 vibe session list --page 2 --limit 50   # 第 2 页，每页 50 条（最多 100）
 vibe session get                        # 在 Avibe Agent shell 内查看调用方 Session
 vibe session get --session-id sesk8m4q2p7x                   # 其他会话的完整明细
@@ -697,6 +697,8 @@ vibe session queue list --session-id sesk8m4q2p7x            # 按 FIFO 顺序�
 vibe session queue remove msg_queued123 --session-id sesk8m4q2p7x
 vibe session send-now --session-id sesk8m4q2p7x              # 提升精确的队头
 ```
+
+`--mine` 与 `--project` 互斥，两者都可与 `--type` 或 `--q` 组合。`--q TITLE` 按标题子串过滤（不区分大小写）。带有 `--project` 或 `--q`（且未带 `--mine`）时，结果同时包含调用方按话题列表规则可读的活跃伙伴话题；`--mine` 保持不变。
 
 除 `list` 外，每个命令都作用于一个 Session：`--session-id`，或在 Avibe Agent shell
 内默认的调用方 Session（见 [语法](#语法)）。加上 `--if-untitled` 时，`update --title`
@@ -774,7 +776,9 @@ IM 频道或话题，请用 `--create-session`（或 `--create-session-per-run`�
 
 新建周期命令不需要传失败处理参数。第一次失败只记入运行历史；同一错误连续出现第二次，Avibe 会交给创建任务的会话，也可以用 `--session-id` 指定维护会话。没有维护会话或交接失败时，改发失败通知。之后同错不重复报告；运行成功后清除记录，换一种错误则重新计数。一次性命令失败立即通知。
 
-显式指定 `--on-failure none` 仍然每次失败都发通知；`--on-failure agent` 仍然每次都启动 Agent。已有任务保留原策略：旧版本没有区分省略参数和显式指定 `none`。
+Agent 定时任务错过时间超过五分钟（Avibe 停着、电脑睡眠或触发丢失），会在 Avibe 恢复后补跑一次；错过多少次都只补一次，并告诉 Agent 原定时间和错过的次数。停得久了，补跑会分批开始。命令超过五分钟不补跑：周期命令每次中断记一次失败，按失败处理设置报告；一次性命令记为失败并发通知。Watch 不受影响。
+
+显式指定 `--on-failure none` 只把失败记入运行历史，不发任何通知；`--on-failure agent` 仍然每次都启动 Agent。已有任务保留原策略：旧版本没有区分省略参数和显式指定 `none`。
 
 `vibe task update` 可以修改命令任务的
 `--shell`、argv、`--timeout` 或 `--cwd`，但在 message 形态与 command 形态之间切换、
@@ -796,14 +800,16 @@ Session：
 `vibe task add` 时所在的目录。对 message 任务，`--cwd` 仍然用于放置它创建的
 Session，且在目标 Session 已存在时仍然会被拒绝。
 
+读取工作目录卡住（例如 macOS 正在等待文件夹权限确认）、读取被中断（`EINTR`）或所在磁盘已知断开时，新触发的任务会等待，待目录恢复可读后自动继续。如果持续 10 秒仍未恢复，Avibe 会向 Owner 发送一次提醒；恢复后不再发送推送。目录已被永久删除或拒绝访问时仍按原有失败处理，不发送目录提醒。
+
 ### `vibe send`
 
 向本机 Avibe 中已存在的伙伴（Bot）或 Session 发送一条带编号的消息。正文从标准输入读取
 （建议使用带单引号的 heredoc `<<'MSG_END'`），或通过 `--text-file FILE` 读取（`-` 表示标准输入）。
 地址后面不能再跟任何参数。
 
-此命令需要正在运行的服务，见[由服务执行的变更](#由服务执行的变更)。新建或 fork Session、
-或者需要 `--sync` 同步等待时，请使用 `vibe agent run`。
+此命令需要正在运行的服务，见[由服务执行的变更](#由服务执行的变更)。新建或 fork Session
+请使用 `vibe agent run`。
 
 ```bash
 vibe send product <<'MSG_END'
@@ -820,6 +826,12 @@ vibe send --withdraw product/50415
 vibe send --edit topk7m2x9qf4c/50441 <<'MSG_END'
 The second draft is ready.
 MSG_END
+vibe send product --todo '选 A 还是 B' <<'MSG_END'
+A 便宜，B 明天就能到。选哪个？
+MSG_END
+vibe send --done product/50414 <<'MSG_END'
+你选了 A。
+MSG_END
 ```
 
 - `ADDRESS` 可以是伙伴的 handle（`product`）、Session id（`sesr3l8q5w2n7`），或
@@ -830,7 +842,7 @@ MSG_END
 - `--when now`（默认）加入正在进行的 Turn 或立即启动新 Turn；`--when next` 把消息排在当前
   Turn 之后；`--when later` 暂存消息最多 30 天，直到对方读取收件箱，不唤醒对方（需要在
   Agent Session 内运行；对方正在等你回复或所回复的消息尚未读取时会被拒绝）。
-- `--no-reply` 标记通知类消息：不需要回复，也不需要已读回执。
+- `--no-reply` 标记通知类消息：不需要回复。
 - 成功时标准输出打印 `Sent as product/50415.`（`--when later` 为
   `Kept for product as 50415, until it reads its inbox.`，回复某条消息时带
   `, answering 50414`）。若接收方设置了 `--when` 提示卡（每对会话首次展示，变更后再次展示），
@@ -844,18 +856,34 @@ MSG_END
   `[Harness: message 50414 from the CLI]`；同一 Turn 合并多条消息时，各抬头以 `; ` 分隔。
 
 - 伙伴也用这条命令对用户说话：在主对话（`product`）或自己的某个[话题](#vibe-topic)里。
-  这时 `ADDRESS/NUMBER` 表示引用那条消息。
+  这时 `ADDRESS/NUMBER` 表示引用那条消息。Watch 或 Task 自带的命令不会对用户说话：它用 handle
+  或 id 发给所属 Session 的内容会唤醒那个 Session。
+- 伙伴也用它在绑定给自己的聊天软件房间里说话：Slack、Discord、Telegram、飞书或微信的群、话题串或私聊。地址写在来自那里的输入
+  第一行，`[Topic discord::channel::840512723741966396/50433, IM discord channel="tea" sender="Alex"<7> role=member, not your user, ...]`，
+  带着那条消息的编号。编号属于它的房间：配上另一个房间的地址，什么都不发。Telegram 会引用那条消息，Slack 和飞书在它的话题串里
+  回答。文件和图片（`[名称](file:///路径)`、`![名称](file:///路径)`）跟在文字后面发出，软件有图片方式的就按图片发；大小上限以各软件
+  自己的为准。软件不收的会连同原因一起点名；软件没有明确答复时，不会再发第二遍。每发一部分之前都会重新检查绑定。发到那里的内容
+  不能从这里修改或撤回。
+- 用户已经结束的话题先不收：命令打印是谁在什么时候结束的，什么都不发。用户问过的事，回答仍然属于那个话题：
+  加 `--reopen` 再发一次，话题带着回答回到用户的列表里，显示为未读。
 - `--edit ADDRESS/NUMBER` 用标准输入里的文字就地替换伙伴对用户说的最新一条消息，编号不变，不通知
   任何人。用户在它下面写了新消息之后就不能再改；带文件、图片或卡片的消息不能改。发给伙伴或 Session
-  的消息不能改。
+  的消息不能改。改掉的旧内容仍能从消息下面的「改过」里看到，要去掉就用 `--withdraw`。
+- `--todo LINE` 把这条消息放进用户的待办，直到事情办完；`LINE` 用一行说清用户要做什么，最多 200 个字符。用在
+  用户让伙伴记下的事，和只有用户能做、能定，而伙伴没有它就走不下去的事上；已经有卡片在等用户的，不再放一条。带按钮的
+  消息本身不算待办，通报一律不算。`--urgent` 表示今天不办会出问题，`--no-rush` 表示放一周也没关系。只有伙伴自己在
+  页面上的对话里的消息能进待办。写成 `ADDRESS/NUMBER`，而这个编号是伙伴自己一条还没划掉的待办时，新的一条顶替旧的。
+- `--done ADDRESS/NUMBER` 把一条待办划掉，理由从标准输入给，用户能看到。用户回答了并不会自动划掉。用户自己放进待办的，
+  编号是 `ADDRESS/NUMBER-1`、`-2`，依次往后：伙伴可以划掉，也可以用 `--edit ADDRESS/NUMBER-1 --todo LINE`
+  给它一行更清楚的话，消息本身不变。`vibe topic` 列出还没划掉的。
 - `--withdraw ADDRESS/NUMBER` 撤回一条消息：在话题里是伙伴自己的最新一条，条件同上；在别处是对方
   尚未收到的一条，并清除其正文。重复撤回会提示已经撤回，无法撤回时会区分对方已收到、正在投递中或投递结果
   不明确三种情况。信件只能在离开本机 Avibe 前撤回。
 
 ### `vibe topic`
 
-伙伴与用户的话题：有标题、有各自消息的房间。需要正在运行的服务，并且已打开话题。伙伴可以新建和修改自己的
-话题，也可以阅读主人其他伙伴的话题。这些都只属于实例主人：为其他人运行的 Turn 会被拒绝。
+伙伴与用户的话题：有标题、有各自消息的房间。需要正在运行的服务。伙伴可以新建和修改自己的
+话题，也可以阅读用户的其他伙伴的话题。为只能查看这台 Avibe 的人运行的 Turn 会被拒绝。
 
 ```bash
 vibe topic
@@ -867,9 +895,12 @@ vibe topic new --title 'Voice cards' <<'MSG_END'
 The first two drafts are ready.
 MSG_END
 vibe topic title topk7m2x9qf4c 'Voice cards'
+vibe topic title topk7m2x9qf4c 'Voice cards' --if-untitled
 vibe topic move topk7m2x9qf4c --project avibe
 vibe topic move topk7m2x9qf4c --no-project
-vibe topic archive topk7m2x9qf4c
+vibe topic end topk7m2x9qf4c <<'MSG_END'
+两份草稿都合并了。
+MSG_END
 vibe topic restore topk7m2x9qf4c
 ```
 
@@ -878,10 +909,15 @@ vibe topic restore topk7m2x9qf4c
 - `read` 按时间顺序打印最后 20 条消息（或到 `NUMBER` 为止的消息）及其编号，最多 16 KB；最后一行给出
   阅读更早消息的命令。它不会把任何消息标为已读。写伙伴的 handle 就是阅读它的主话题。
 - `new` 用第一句话打开一个话题。这句话算未读，并像普通消息一样通知用户；伙伴的主对话里会有一行通往这个
-  话题。如果这句话被拒绝，话题也不会打开。不带 `--project` 时话题不在任何项目里，只有主人能看到；放进
+  话题。如果这句话被拒绝，话题也不会打开。不带 `--project` 时话题不在任何项目里，只有管理这台 Avibe 的人能看到；放进
   其他人能阅读的项目，他们也能读到这个话题，回答里会说明。
-- `archive` 把话题移出列表并保留消息；`restore` 把它放回来。伙伴往已归档的话题里写消息，或在消息里链接到它时，
-  命令会说明是谁在什么时候归档的。
+- `title` 给伙伴自己的话题起名。加上 `--if-untitled` 时，只在用户和伙伴都尚未起名时写入；
+  否则报告未修改并显示保留的原标题。
+- `end` 问用户这个话题能不能结束：用户在话题里或待办里按按钮决定，并看到从标准输入给的那一句理由。只有用户能结束话题。
+  话题里还有没划掉的待办时不能问；用户选了「还要聊」之后，要等用户在那里又写了新的话才能再问。第二次问会顶替第一次。
+  两个按钮都不会让伙伴开工，伙伴在用户下一次说话时读到结果。以前用来结束话题的 `archive` 现在只提示这条新命令，什么都不做。
+- 结束的话题离开列表，消息都保留；`restore` 把它放回来。伙伴往已结束的话题里写消息，或在消息里链接到它时，
+  命令会说明是谁在什么时候结束的。
 - 消息里的 `#<topk7m2x9qf4c>` 会显示为通往这个话题的链接。
 - 伙伴请求密钥、审批或浏览器标签页时，卡片出现在用户在当前 Turn 里最后对它说话的地方；用户没有说话时在主聊天。
   在 `vibe vault` 命令或 `vibe device tab request` 上加 `--topic ADDRESS` 可指定它的另一个话题。命令的回答会说明卡片在哪里。
@@ -937,9 +973,8 @@ vibe outbox product --q 'report'
 
 ### `vibe agent run`
 
-在新建或 fork 的 Session 里让一个 Agent 做一件事。Run 默认异步，并且不会创建持久化任务定义。
-只有终端需要等待完成时才使用 `--sync`。给伙伴或已有 Session 发消息请用
-[`vibe send`](#vibe-send)；这里的 `--bot` 和 `--session-id` 作用相同，仍然可用。
+在新建或 fork 的 Session 里让一个 Agent 做一件事。命令立即返回，并且不会创建持久化任务定义。
+给伙伴或已有 Session 发消息请用 [`vibe send`](#vibe-send)。
 
 此命令需要正在运行的服务，见[由服务执行的变更](#由服务执行的变更)。
 
@@ -948,77 +983,84 @@ vibe agent run --agent release-reviewer --title 'Deploy review' --message-file -
 Review the latest deployment result.
 MSG_END
 vibe agent run --agent release-reviewer --message 'Review the deployment result and report the findings here.'
-vibe agent run --sync --agent release-reviewer --message 'Review the latest deployment result and print it here.'
 vibe agent run --fork-session sesk8m4q2p7x --title 'Alternate fix' --message-file - <<'MSG_END'
 Explore this alternate fix from the current context.
 MSG_END
-vibe agent run --sync --bot cso --message 'Is the new login flow ready to ship?'
 vibe agent run --scope-id slack::channel::C999 --visible --agent release-reviewer --message 'Post the deployment summary.'
 vibe agent run --close-after --agent release-reviewer --message 'Run a disposable batch review.'
 ```
 
-没有 `--session-id` 也没有 fork 参数时，这次运行会为 `--agent` 新建一个后台
-Session；`--same-scope` 或 `--scope-id` 决定它的位置，`--visible` 让它面向用户。`--title` 给新建或 fork 的 Session 命名，效果与 Agent 运行
-`vibe session update --title` 相同，用户之后改名仍然优先；与 `--session-id` 或 `--bot`
-一起使用会被拒绝，因为那个 Session 或伙伴已经有标题。
-
-指定现有 `--session-id` 或 `--bot` 时，默认是 P1：新消息会 steering 进活动 native Turn，
-Session 空闲时立即启动；只有明确拒绝后才回退到 P3。它不会打断活动 Turn，也不会
-提升更早的排队消息。`--queue` 则把新 Run 放进活动 Turn 之后的 P3 队列。
-`vibe session send-now` 是无内容 P1 操作，只提升现有的精确 FIFO 队头，不新增消息。
-过期队头会被拒绝，而不会改为提升下一条；两个命令都不会调用 Stop。
-
-`--bot <handle>` 按代号给伙伴（Bot）的永久 Session 发消息（见 `vibe bot`），投递规则
-与 `--session-id` 相同。伙伴只有一个对话，
-用自己的模型：`--agent`、`--session-id`、fork 参数、`--model`、`--reasoning-effort`、
-`--title`、位置参数、`--cwd` 和 `--close-after` 都不能与 `--bot` 一起使用。对同时是伙伴的
-Agent，`--agent` 的含义不变：它新建该 Agent 的一个 Session，而不是给伙伴发消息。
+没有 fork 参数时，这次运行会为 `--agent` 新建一个后台 Session；`--same-scope` 或
+`--scope-id` 决定它的位置，`--visible` 让它面向用户。`--title` 给新建或 fork 的 Session
+命名，效果与 Agent 运行 `vibe session update --title` 相同，用户之后改名仍然优先。对同时是
+伙伴的 Agent，`--agent` 新建该 Agent 的一个 Session，而不是给伙伴发消息。
 
 当一个新 Agent Session 需要从现有 Session 的 native backend 上下文分叉，而不是空白开始时，
 使用 `--fork-session <session-id>`。新 Session 会保持源 Session 的 backend。
 只有 backend 不变时，才可以通过 `--agent`、`--model`、`--reasoning-effort`
 覆盖 fork 后 Session 的 Agent、模型或推理强度；跨 backend fork 会被拒绝。
-不要把 `--fork-session` 和 `--session-id` 混用。
 
 `--model` 和 `--reasoning-effort` 可以为这次运行创建的任何新 Session（空白新
 Session 或 fork）设置模型，该 Session 之后的轮次会沿用它。
-它们不能与 `--session-id` 一起使用；已有 Session 的模型在 Web UI 的 Session 模型
-选择器中修改。新 Session 实际运行的组合（覆盖值加上它原本沿用的默认值）会按 Agent
+已有 Session 的模型在 Web UI 的 Session 模型选择器中修改。新 Session 实际运行的组合（覆盖值加上它原本沿用的默认值）会按 Agent
 的模型目录检查：Vibey 的 Model Hub 菜单不提供的模型或推理强度，或菜单无法加载时，
 会被拒绝；claude 和 codex 的未知值只给出警告，因为它们内置的目录可能落后于新版本。
 `vibe agent models <agent>` 会列出可用的值。
 
 命令输出一个 `run` 对象：它的 `id`、`number`（消息编号）、`status`、`run_type`、`agent_name`，以及解析出的
-`session_id`、`scope_id` 和 `visibility`。设置后会包含 `no_reply`。若接收方设置了 `--when`
+`session_id`、`scope_id` 和 `visibility`。若接收方设置了 `--when`
 提示卡，本 Session 首次发给它以及该提示卡变更后的首次发送会在 `run` 对象中包含 `when`。如果当前 Session 发给该接收方的
-更早消息仍在等待，还会包含 `waiting`（每项含 `number` 与 `at`）。`--sync` 会用结束后的
-Run 记录替换它；旧记录中的 callback 字段仍可读取。
+更早消息仍在等待，还会包含 `waiting`（每项含 `number` 与 `at`）。
 
-成功结果不再自动回传。目标输入会告诉它如何用 `vibe send` 向发送方汇报，但发送方
-是接收方自己派出的 Session 时省略这行提示。目标处理消息但没有写回，且空闲、没有待办
-工作时，Avibe 会向发送方发一次已读回执，保留最后一条回复的格式和最多 30,000 个字符，
-超出时提示用 `vibe data query` 查看完整对话。已启用的 Watch、待处理的 Task 或未闭合的
-委派会推迟回执；回执不等于明确的进度或完成汇报。失败、取消或中断的 Run 仍然立即
-向调用方 Session 发送未完成通知。
+结果是一条消息：新 Session 的输入会告诉它，做完了、需要决定、或者有问题改变了计划时，用
+`vibe send` 写给发送方。它的最后回复不会被带回；任何 Run 的已存储结果都可以用
+`vibe runs show` 读取。没能启动、失败、取消或中断的 Run 会立即通知调用方 Session。
 
-信息告知可在已有 `--session-id` 或 `--bot` 消息上加 `--no-reply`：接收方看到
-`[No reply needed. If you do not do it, tell the sender.]`
-（不是从 Session 发出时只有 `[No reply needed.]`），这条消息不会打开或重新激活委派，但会关闭已有的反向委派，也不产生已读回执。
-它不禁用失败通知，不能与 `--sync` 或新建/fork Session 一起使用。
+欠着你一个回答、又什么都不再做的 Session，会向你点名一次：
 
-`--callback`、`--callback-session-id` 和 `--no-callback` 仍然接受，但不改变行为；stderr
-输出一行弃用说明，stdout 仍是 JSON。升级前待发送的 callback 兑现一次，内部失败投递
-和 Vault 审批自动续接不变。同 epoch 的旧版可以忽略 `no_reply`；回退时多一条汇报提示或
-回执是接受的兼容成本。任何 Run 的已存储结果都可以用 `vibe runs show` 读取。
+```text
+[Harness: product is idle, your 50412 "Build the page…" has no answer, 2026-12-28 00:40 UTC+08:00]
+```
 
-对于新建或 fork 的 Session，如果希望 Run 结束后释放 Agent runtime，同时保留
-Session、transcript 和 Run 记录，可以使用 `--close-after`。它不能和
-`--session-id` 一起使用，因为现有 Session 自己管理 runtime 生命周期。
+「欠着」是指：你的消息开了一件新事并且要回答，它已经收下，之后没有给你写过任何话。只要它
+还有轮次、排队的输入、用户还没给的批准，它自己的消息还在等别人回答，或者有收下你的消息之后
+才建的后台工作、Watch 或一次性 Task，就不算闲着。周期性的 Task 和更早的 Watch 不算。三个或更多 Session
+围成一圈、只在等下一个时，每一个都算闲着。本身就是回答的消息不开新事。
+
+下面这些是旧写法：
+
+- `--bot` 和 `--session-id`，带不带 `--queue`、`--no-reply` 都一样：现在是 `vibe send`
+  （`--queue` 对应 `--when next`）。到 3.2.16 为止话仍然会送到，走的是同一条路；标准错误里会
+  写出现在该用的命令，收到的一方也会看到这是用旧命令发来的。从 3.2.17 起会被拒绝。
+- `--sync` 和 `--wait-timeout`：什么都没发出之前就拒绝，输出现在该用的命令，退出码为 2，
+  因为回答会以消息的形式送来。
+- `--callback`、`--callback-session-id` 和 `--no-callback`，以及新 Session 上的 `--queue`、
+  `--no-reply`：已经不起作用，标准错误里会有一行说明。`vibe vault` 的 `--no-callback` 是
+  另一个参数，保持不变。
+
+如果希望 Run 结束后释放新 Session 的 Agent runtime，同时保留 Session、transcript 和 Run
+记录，可以使用 `--close-after`。
+
+### `vibe project`
+
+列出、查看、创建和更新本地项目（Project）。
+
+```bash
+vibe project list
+vibe project show avibe
+vibe project create avibe --path ~/Projects/avibe --description 'Local-first Agent OS'
+vibe project update avibe --description 'Updated description'
+```
+
+- `list` 分页列出活跃项目（`--page`、`--limit`）。
+- `show` 按名称或 id 显示一个项目，并在 `recent_sessions` 中附带最近最多 10 条活跃会话与可读伙伴话题。
+- `create` 注册已有目录（`--path`）或新建 `~/Projects/<name>`。
+- `update` 修改 `--name`、`--path` 或 `--description`（传空字符串可清除描述）。
 
 ### `vibe bot`
 
 管理伙伴（Bot）：有一个永久 Session 和自己目录的固定成员。伙伴是一个已启用的 Vibey
-Agent，它的角色就是这个 Agent 的描述。伙伴属于实例 Owner。
+Agent，它的角色就是这个 Agent 的描述。谁管理这台 Avibe，谁就能管理它的伙伴。
 
 ```bash
 vibe bot list
@@ -1125,6 +1167,8 @@ watch 与 `vibe task` 共用 `--session-id`、`--create-session`、
 `--timeout` 默认是 21600 秒；显式传入 `--timeout 0` 会关闭单次 cycle 的
 超时限制，任何正数值都会原样持久化。waiter 以 `--retry-exit-code` 中的退出码退出
 表示“仍在等待”：watch 把它记录为 `last_exit_code`，`last_error` 只留给真正的失败。
+
+读取工作目录卡住、读取被中断（`EINTR`）或所在磁盘已知断开时，新的 watch 周期会等待，待目录恢复可读后自动继续；与该状态同时发生的退出码 `126` 或 `EINTR` 不计为失败。如果持续 10 秒仍未恢复，Avibe 会向 Owner 发送一次提醒；恢复后不再发送推送。目录已被永久删除或拒绝访问时仍按原有失败处理，不发送目录提醒。
 
 ### `vibe version`
 

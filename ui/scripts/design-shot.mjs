@@ -90,10 +90,23 @@ async function shoot(frame, t) {
     }
     // Real pointer clicks, so components that open on pointerdown open, and a focus a click moves
     // draws no keyboard ring.
-    // A step may type instead (`{ fill, text }`) or hover (`{ hover }`, e.g. to reveal a row's ⋯ before clicking it).
+    // A step may type instead (`{ fill, text }`), hover (`{ hover }`, e.g. to reveal a row's ⋯ before clicking it),
+    // or right-click (`{ rightClick }`, e.g. to open a phone row's long-press/context sheet).
     for (const step of frame.click ?? []) {
-      const action = typeof step === 'string' ? 'click' : 'fill' in step ? 'fill' : 'hover';
-      const spec = typeof step === 'string' ? step : 'fill' in step ? step.fill : step.hover;
+      const action = typeof step === 'string'
+        ? 'click'
+        : 'fill' in step
+          ? 'fill'
+          : 'rightClick' in step
+            ? 'rightClick'
+            : 'hover';
+      const spec = typeof step === 'string'
+        ? step
+        : 'fill' in step
+          ? step.fill
+          : 'rightClick' in step
+            ? step.rightClick
+            : step.hover;
       // `{t:<key>}` is copy in the frame's language, resolved by the page.
       let target = spec;
       for (const [token, key] of spec.matchAll(/\{t:([^}]+)\}/g)) {
@@ -101,9 +114,11 @@ async function shoot(frame, t) {
       }
       const acted = await (action === 'click'
         ? page.click(target, { timeout: 5_000 })
-        : action === 'fill'
-          ? page.fill(target, step.text, { timeout: 5_000 })
-          : page.hover(target, { timeout: 5_000 })).then(() => true, () => false);
+        : action === 'rightClick'
+          ? page.click(target, { button: 'right', timeout: 5_000 })
+          : action === 'fill'
+            ? page.fill(target, step.text, { timeout: 5_000 })
+            : page.hover(target, { timeout: 5_000 })).then(() => true, () => false);
       if (!acted) return failure(`nothing to ${action} for ${target}`);
       await page.waitForTimeout(action === 'hover' ? 150 : 300);
       await page.evaluate(() => window.__DESIGN__.quiet());
@@ -116,7 +131,7 @@ async function shoot(frame, t) {
     if (frame.hover) {
       // Hover states open on a delay and may fetch; wait them out.
       await page.hover(frame.hover);
-      await page.waitForTimeout(800);
+      await page.waitForTimeout(Math.max(800, frame.hoverWait ?? 0));
       await page.evaluate(() => window.__DESIGN__.quiet());
     }
     if (frame.press) {
@@ -125,6 +140,17 @@ async function shoot(frame, t) {
       if (!box) return failure(`nothing to press for ${frame.press}`);
       await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
       await page.mouse.down();
+      await page.waitForTimeout(300);
+    }
+    if (frame.drag) {
+      // A dragged state lasts while the pointer holds a lifted row away from its resting slot.
+      const box = await page.locator(frame.drag.from).first().boundingBox({ timeout: 5_000 }).catch(() => null);
+      if (!box) return failure(`nothing to drag for ${frame.drag.from}`);
+      const x = box.x + box.width / 2;
+      const y = box.y + box.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + (frame.drag.dx ?? 0), y + frame.drag.dy, { steps: 10 });
       await page.waitForTimeout(300);
     }
     if (frame.keyHold) {
@@ -218,7 +244,7 @@ if (manifestPath && shots.length) {
   const fresh = new Map(
     shots.map((s) => [
       key({ ...s, canvas }),
-      { id: s.id, file: s.file, title: s.title, status: s.status, theme: s.theme, lang, width: s.width, height: s.height, interaction: Boolean(s.hover || s.click?.length || s.press || s.keyHold || s.safeArea), hash: s.hash, src: relative(dirname(manifestPath), s.png).split('\\').join('/'), canvas },
+      { id: s.id, file: s.file, title: s.title, status: s.status, theme: s.theme, lang, width: s.width, height: s.height, interaction: Boolean(s.hover || s.click?.length || s.press || s.drag || s.keyHold || s.safeArea), hash: s.hash, src: relative(dirname(manifestPath), s.png).split('\\').join('/'), canvas },
     ]),
   );
   const kept = previous.filter((s) => (s.canvas ?? 'canvas') !== canvas || (known.has(s.id) && !fresh.has(key(s))));

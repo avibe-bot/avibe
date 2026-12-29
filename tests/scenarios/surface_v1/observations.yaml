@@ -1,0 +1,65 @@
+version: 1
+capability: surface_v1
+observations:
+  - id: OBS-SURFACE-V1-001
+    source: surface_v1_contract
+    related_scenarios: [SURFACE-V1-001, SURFACE-V1-002, SURFACE-V1-003, SURFACE-V1-004, SURFACE-V1-006]
+    summary: The UI and Controller serve separate listeners. Both transports require a Surface bearer and use the same Controller connection owner.
+    required_updates:
+      - Exercise real private control IPC alongside the native WebSocket, including exact-link invalidation.
+      - Reject LAN, proxies, and browsers before an upgrade, including on a host configured for a declared proxy.
+  - id: OBS-SURFACE-V1-002
+    source: device_registry_storage_contract
+    related_scenarios: [SURFACE-V1-005, SURFACE-V1-007]
+    summary: Stable link and request identity must survive connection loss and credential rotation without claiming executable work.
+    required_updates:
+      - Preserve existing registry rows and schema across expansion and explicit test downgrade.
+      - Assert concurrent claims, rollback, stable replay, and conflict on changed semantics.
+  - id: OBS-SURFACE-V1-003
+    source: surface_v1_contract
+    related_scenarios: [SURFACE-V1-008]
+    summary: A Bot rename changes what a Surface shows or speaks while its link still targets the same Bot.
+    required_updates:
+      - Resolve the current profile at open and keep presentation outside the authorization binding.
+  - id: OBS-SURFACE-V1-004
+    source: runtime_boundary_review
+    related_scenarios: [SURFACE-V1-001, SURFACE-V1-009, SURFACE-V1-010, SURFACE-V1-011]
+    summary: The loopback adapter needs only its Surface bearer. No public HTTP body can issue or activate an invitation.
+    required_updates:
+      - Admit management only through authenticated Owner control IPC.
+      - Check all CLI leaves before dispatch and refuse remote Owner invocations.
+      - Enroll and rotate within one process-admitted Controller call. Interrupted private redemption leaves the existing credential unchanged.
+      - Keep exact-link revocation available when ordinary verified work queues.
+      - Preserve startup diagnostics.
+  - id: OBS-SURFACE-PULL-001
+    source: pull_protocol_reduction
+    related_scenarios: [SURFACE-PULL-001, SURFACE-PULL-002, SURFACE-PULL-003, SURFACE-PULL-004, SURFACE-PULL-005, SURFACE-PULL-006]
+    summary: The adapter alone owns text observation and recovery; every server response follows an explicit frame.
+    required_updates:
+      - Keep lifecycle readable independently of output projection.
+      - Preserve pure reads, authorized pagination and reconnect with durable text recovery.
+      - Exercise multiple accepted transcripts and independent status reads on one socket.
+  - id: OBS-SURFACE-SEC-001
+    source: controller_process_and_credential_policy
+    related_scenarios: [SURFACE-SEC-001, SURFACE-SEC-002, SURFACE-SEC-003, SURFACE-SEC-004, SURFACE-SEC-005, SURFACE-SEC-006]
+    summary: Management process identity comes from the transport; local adapters use bearer authority, and credential policy survives older writers independently of runtime capabilities.
+    required_updates:
+      - Preserve legacy IPC compatibility independently of strict new process gates.
+      - Reject pre-policy credentials and consult old binding retirement tombstones.
+      - Admit direct loopback adapters without process classification, preserving native/proxy fences and both relay credentials.
+      - Exercise production peer policy in real sockets; never replace it with a permissive fixture.
+  - id: OBS-SURFACE-CLOSURE-001
+    source: human_review_6854
+    related_scenarios: [SURFACE-PULL-007, SURFACE-PULL-008, SURFACE-SEC-007]
+    summary: A durable wake must not block transport reads; trusted source comes only from registration.
+    required_updates:
+      - Exercise blocked steer, exact retry deduplication, per-Session order and disconnect survival.
+      - Project registered source only into model input and keep TCP unknown identity out of management.
+      - Keep real Windows and provider checks distinct from hermetic coverage.
+  - id: OBS-SURFACE-CLOSURE-002
+    source: human_review_6854_followup
+    related_scenarios: [SURFACE-PULL-012, SURFACE-PULL-014]
+    summary: Shared admission owns cross-ingress order; registered provenance explains speaker uncertainty.
+    required_updates:
+      - Assert backend consumption order after Surface acceptance and a later Web correction.
+      - Explain the registered line once per context and quote imitation headers.

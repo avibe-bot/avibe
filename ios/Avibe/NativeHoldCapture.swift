@@ -2759,11 +2759,24 @@ final class SystemNativeHoldCaptureAudio: NativeHoldCaptureAudio {
 /// recognition (NativeHoldCapture). It never recognises, cancels or delays
 /// anything: the page gets every touch exactly as before.
 final class NativeHoldTouchObserver: UIGestureRecognizer, UIGestureRecognizerDelegate {
+    enum TouchPhase {
+        case began
+        case moved
+        case ended
+        case cancelled
+    }
+
+    typealias TouchPointHandler = @MainActor (WKWebView, TouchPhase, CGPoint) -> Void
+
+    private let capture: NativeHoldCapture
+    private let onTouch: TouchPointHandler?
     private weak var tracked: UITouch?
     /// A touch was handed to the capture and its end not yet.
     private var following = false
 
-    init() {
+    init(capture: NativeHoldCapture? = nil, onTouch: TouchPointHandler? = nil) {
+        self.capture = capture ?? .shared
+        self.onTouch = onTouch
         super.init(target: nil, action: nil)
         cancelsTouchesInView = false
         delaysTouchesBegan = false
@@ -2772,16 +2785,23 @@ final class NativeHoldTouchObserver: UIGestureRecognizer, UIGestureRecognizerDel
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        guard tracked == nil, let touch = touches.first, let webView = view as? WKWebView else { return }
+        guard tracked == nil, let touch = touches.first, let webView = view as? WKWebView else {
+            if tracked != nil, let webView = view as? WKWebView {
+                onTouch?(webView, .cancelled, .zero)
+            }
+            return
+        }
         tracked = touch
         following = true
-        NativeHoldCapture.shared.touchDown(
-            at: touch.location(in: webView), in: webView, timestamp: touch.timestamp,
+        let point = touch.location(in: webView)
+        capture.touchDown(
+            at: point, in: webView, timestamp: touch.timestamp,
             deliveredAfterMs: max(0, Int(((ProcessInfo.processInfo.systemUptime - touch.timestamp) * 1000).rounded())),
             // The touch itself knows where the finger is and when it lifts,
             // whether or not UIKit goes on telling this recogniser.
             touch: { [weak touch, weak webView] in Self.state(of: touch, in: webView) }
         )
+        onTouch?(webView, touches.count > 1 ? .cancelled : .began, touches.count > 1 ? .zero : point)
     }
 
     /// What `touch` says of itself: when it lifted, by its own time (nil
@@ -2795,23 +2815,26 @@ final class NativeHoldTouchObserver: UIGestureRecognizer, UIGestureRecognizerDel
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let tracked, touches.contains(tracked), let webView = view as? WKWebView else { return }
-        NativeHoldCapture.shared.touchMoved(to: tracked.location(in: webView), in: webView)
+        let point = tracked.location(in: webView)
+        capture.touchMoved(to: point, in: webView)
+        onTouch?(webView, .moved, point)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-        finish(touches)
+        finish(touches, cancelled: false)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
-        finish(touches)
+        finish(touches, cancelled: true)
     }
 
-    private func finish(_ touches: Set<UITouch>) {
+    private func finish(_ touches: Set<UITouch>, cancelled: Bool) {
         guard let tracked, touches.contains(tracked) else { return }
         self.tracked = nil
         following = false
         if let webView = view as? WKWebView {
-            NativeHoldCapture.shared.touchEnded(in: webView, timestamp: tracked.timestamp)
+            capture.touchEnded(in: webView, timestamp: tracked.timestamp)
+            onTouch?(webView, cancelled ? .cancelled : .ended, tracked.location(in: webView))
         }
         // Never a gesture of its own: the next touch starts it afresh.
         state = .failed
@@ -2825,9 +2848,16 @@ final class NativeHoldTouchObserver: UIGestureRecognizer, UIGestureRecognizerDel
         // A reset is not always a lift: the capture is told of an end only
         // when the touch is gone or says it lifted. A finger still down is
         // asked again when its cue is due.
-        if following, let webView = view as? WKWebView,
-           let lifted = Self.state(of: tracked, in: webView).liftedAt {
-            NativeHoldCapture.shared.touchEnded(in: webView, timestamp: lifted)
+        if following, let webView = view as? WKWebView {
+            let touchState = Self.state(of: tracked, in: webView)
+            if let lifted = touchState.liftedAt {
+                capture.touchEnded(in: webView, timestamp: lifted)
+            }
+            if touchState.liftedAt != nil, tracked?.phase == .ended, let point = touchState.point {
+                onTouch?(webView, .ended, point)
+            } else {
+                onTouch?(webView, .cancelled, .zero)
+            }
         }
         following = false
         tracked = nil

@@ -31,11 +31,11 @@ export function testRoom(kind: RoomKind, person: string, ordinary = 'sesplain000
 
 /** ``describe`` once per room; ``enter`` puts the file's fixtures there before each test. */
 export function describeInRooms(
-  name: string, kinds: readonly RoomKind[], person: string, enter: (room: TestRoom) => void, suite: () => void,
+  name: string, kinds: readonly RoomKind[], person: string, enter: (room: TestRoom) => void, suite: (kind: RoomKind) => void,
 ): void {
   describe.each(kinds.map((kind) => ({ kind })))(`${name} [$kind]`, ({ kind }) => {
     beforeEach(() => enter(testRoom(kind, person)));
-    suite();
+    suite(kind);
   });
 }
 

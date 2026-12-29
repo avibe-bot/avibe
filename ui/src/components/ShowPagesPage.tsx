@@ -506,13 +506,17 @@ const IconEditor: React.FC<{
 // consistent, and passes `onOpenApp` so opening reuses the showpage window.
 export function ShowPagesView({
   pages,
+  loading,
+  loaded,
+  error = false,
   busyId,
   setOffline,
   rename,
   uploadIcon,
   reload,
   onOpenApp,
-}: ShowPagesController & {
+}: Omit<ShowPagesController, 'error'> & {
+  error?: boolean;
   onOpenApp?: (sessionId: string, title?: string, launch?: LaunchModifiers) => void;
 }) {
   const { t } = useTranslation();
@@ -673,7 +677,33 @@ export function ShowPagesView({
       </div>
 
       <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-y-auto">
-        {visible.length === 0 ? (
+        {loaded && error ? (
+          <div
+            role="alert"
+            className="mx-4 mt-4 flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
+          >
+            <span>{t('waits.loadError')}</span>
+            <Button type="button" variant="outline" size="xs" onClick={handleReload} disabled={loading}>
+              {t('common.retry')}
+            </Button>
+          </div>
+        ) : null}
+        {!loaded && error && !loading ? (
+          <div
+            role="alert"
+            className="m-4 flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-[13px] text-muted"
+          >
+            <span>{t('waits.loadErrorInitial')}</span>
+            <Button type="button" variant="outline" size="xs" onClick={handleReload}>
+              {t('common.retry')}
+            </Button>
+          </div>
+        ) : !loaded ? (
+          <div className="m-4 flex items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-[13px] text-muted">
+            <Loader2 className="size-4 animate-spin" />
+            <span>{t('common.loading')}</span>
+          </div>
+        ) : visible.length === 0 ? (
           <div className="m-4 rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-[13px] text-muted">
             {pages.length === 0 ? t('showPages.empty') : t('showPages.emptyFiltered')}
           </div>

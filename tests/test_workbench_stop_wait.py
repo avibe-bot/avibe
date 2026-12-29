@@ -2,10 +2,10 @@
 
 import asyncio
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from sqlalchemy import event
@@ -1185,6 +1185,41 @@ async def test_failed_end_waits_for_terminal_writer_that_saw_the_closed_queue(ma
     assert [text for _, text in starts] == ['Daily report']
 
 
+@contextmanager
+def _live_successor(gate):
+    """The original poll is external. Only the queued successor has a local runner."""
+    capture = gate._run
+    task = asyncio.get_running_loop().create_future()
+
+    async def run(session_id, context, text, **kwargs):
+        await capture(session_id, context, text, **kwargs)
+        gate.in_flight[session_id] = Turn(task, context, logical_turn_id=kwargs['logical_turn_id'],
+                                          delivery_id=kwargs['delivery_id'])
+
+    try:
+        with patch.object(gate, '_run', run):
+            yield
+    finally:
+        task.cancel()
+        if (turn := gate.in_flight.get(SID)) and turn.task is task:
+            gate.in_flight.pop(SID)
+
+
+async def test_rechecking_a_stopped_queue_does_not_launch_the_same_turn_twice(managers):
+    """Both the terminal receipt and Stop can resume the queue before the successor replies."""
+    gate, _, engine, _, starts = managers
+    await _active(gate, 'opencode')
+    starts.clear()
+    _queue_task(engine)
+    with _live_successor(gate):
+        await _settle(gate)
+        first, = starts
+        await gate._resume_post_terminal(SID)
+        assert starts == [first] and first[1] == 'Daily report'
+        assert gate.in_flight[SID].logical_turn_id == first[0]
+    assert SID not in gate.in_flight
+
+
 @pytest.mark.parametrize('outcome', ['refused', 'timeout', 'accepted'])
 async def test_opencode_local_poll_cancellation_does_not_prove_remote_abort(managers, monkeypatch, outcome):
     gate, _, engine, _, starts = managers
@@ -1210,7 +1245,8 @@ async def test_opencode_local_poll_cancellation_does_not_prove_remote_abort(mana
     adapter = _teardown(gate, 'opencode', monkeypatch, abort)
     task = adapter._active_requests[SID] = asyncio.create_task(poll())
     try:
-        result = await _press(gate, row)
+        with _live_successor(gate):
+            result = await _press(gate, row)
         abort.assert_awaited_once_with('shared', 'cwd')
         assert task.cancelled() and [text for _, text in starts] == ['Daily report']
         assert result['ok'] is (outcome == 'accepted'), result

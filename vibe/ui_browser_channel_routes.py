@@ -7,10 +7,10 @@ from dataclasses import asdict
 import httpx
 from anyio import CancelScope
 from fastapi import Request, WebSocket, WebSocketDisconnect
-from starlette.responses import JSONResponse
 
 from core import device_channel_release
 from core.browser_channel_contract import CHANNEL_PROTOCOL, TICKET_PREFIX, TICKET_TTL, Click
+from core.json_response import JSONResponse
 from core.mobile_health_contract import MobileError
 from storage.device_channel_registry import TOKEN
 from vibe import internal_client

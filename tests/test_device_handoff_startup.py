@@ -460,6 +460,12 @@ def test_deferred_prepare_on_unfamiliar_additive_revision(monkeypatch, cut_evide
         db.execute('ALTER TABLE agents ADD COLUMN future_optional TEXT')
         db.execute('ALTER TABLE device_channel_digests ADD COLUMN secure_issued_at INTEGER')
         db.execute('ALTER TABLE message_deliveries ADD COLUMN room_id TEXT')
+        db.execute('ALTER TABLE agent_sessions ADD COLUMN marked_unread_at TEXT')
+        for column in (
+            'aaguid VARCHAR(36)', 'provider_id VARCHAR(64)', 'probe_salt TEXT', 'probe_fp VARCHAR(64)',
+            'status VARCHAR(32)', 'last_verified_at VARCHAR', 'verified_surfaces_json TEXT', 'user_handle TEXT',
+        ):
+            db.execute(f'ALTER TABLE vault_auth_factors ADD COLUMN {column}')
         if cut_evidence:
             db.execute(f'CREATE TABLE {cut.PREFIX + cut.MAIN_TABLES[0]} (id INTEGER)')
     before = _snapshot(registry)

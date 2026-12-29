@@ -133,9 +133,23 @@ def test_what_a_partner_reads_goes_by_contacts_as_they_are_now(homes, shell, pos
     entry = _two(homes, "add", address="li@acme.example")
     plans = _plans(homes, lambda: shell("Two", "inbox", "read", number))
     assert "SCAN" not in str([plan for plan in plans if "mail_" in plan]), plans
-    assert "and the address is in your user's Contacts" in shell("Two", "inbox", "read", number)[1]
+    assert "from an address in your user's Contacts" in shell("Two", "inbox", "read", number)[1]
     _two(homes, "remove", id=entry["id"])
-    assert "Ordinary mail from a stranger" in shell("Two", "inbox", "read", number)[1]
+    assert "Ordinary mail from a stranger" in shell("Two", "inbox", "read", number)[1]  # It never wrote to him.
+
+
+@pytest.mark.parametrize("proof, says", [("domain", "That acme.example sent it is proven; it was written outside this Avibe"), ("no_rule", "acme.example offers no proof: anybody could have sent this in its name.")])
+def test_whom_his_user_has_let_it_write_to_is_no_stranger(homes, shell, post, proof, says):  # noqa: F811
+    from storage import models
+
+    with homes.services["Two"].engine.begin() as conn:
+        conn.execute(models.mail_known.insert().values(backend_origin="https://backend.test", local_instance_id="Two", bot="bob", who="li@acme.example", key_id="", since="t"))
+    post(proof=proof)
+    number = shell("Two", "inbox", "--all")[1].split()[0]
+    plans = _plans(homes, lambda: shell("Two", "inbox", "read", number))
+    assert "SCAN" not in str([plan for plan in plans if "mail_" in plan]), plans
+    said = shell("Two", "inbox", "read", number)[1].splitlines()[1]
+    assert said.startswith("Ordinary mail from an address you have written to; it is not in your user's Contacts. " + says) and "stranger" not in said and "not verified" not in said
 
 
 def test_no_person_is_added_while_ordinary_mail_does_not_come_in(homes, post):  # noqa: F811
@@ -169,7 +183,8 @@ def test_strangers_from_avibes_and_from_outside_lie_in_one_box(homes, post):  # 
     box = _two(homes, "strangers")
     assert {s["reason"] for s in box["senders"]} == {"avibe", "outside"} and box["count"] == 2
     letter = _two(homes, "stranger", id=next(s["newest"] for s in box["senders"] if s["reason"] == "outside"))
-    assert letter["files"] == [dict(name="list.pdf", size=300), dict(name=".._.._.ssh_config", size=20), dict(name="list.pdf", size=30)]
+    assert letter["files"] == [dict(name=name, size=size, id=f"letter_{letter['id']}_{n}") for n, (name, size) in enumerate(
+        (("list.pdf", 300), (".._.._.ssh_config", 20), ("list.pdf", 30)))]
     assert letter["missing"] == [dict(name="big.pdf", size=1200000)] and "path" not in str(letter)
 
 
@@ -200,3 +215,24 @@ def test_the_mailbox_page_knows_whether_ordinary_mail_comes_in(homes, post):  # 
         homes.relay.outside = said
         _pull(homes)
         assert word() == shown
+
+
+def test_a_partner_knows_the_address_that_works_from_everywhere(homes, post):  # noqa: F811
+    from core import mail_box
+    from tests.test_mail_strangers import _pull
+    from vibe.who_output import _letter_lines
+
+    def told(name="Two", bot="bob", **own):
+        found = {}
+        with homes.use(name).engine.connect() as conn:
+            mail_box.describe(conn, found, bot, **own)
+        said = [each["address"] for each in found["letters"]["addresses"]]
+        assert [line.split()[1] for line in _letter_lines(found["letters"])] == said  # And so it is printed.
+        return said
+
+    assert told() == told(own=True) == ["bob@two.avibe.email"] and told("One", "alice") == ["alice@one"]  # Nothing heard yet, as on the page.
+    for said, whole in (("taken", False), ("closed", False), ("open", True)):  # Taken: whoever had the name before gets that mail.
+        homes.relay.outside = said
+        _pull(homes)
+        assert told() == ["bob@two" + ".avibe.email" * whole]
+    assert mail_box.parse("Bob@Two.avibe.email/7") == mail_box.parse("bob@two/7") == ("bob", "two", 7)  # Another Avibe takes both, and seals it.

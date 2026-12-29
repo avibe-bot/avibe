@@ -185,4 +185,69 @@ describe('ShowPagesView availability control', () => {
     expect(screen.getByRole('button', { name: 'Open' })).toBeTruthy();
     expect(screen.getByText('ses-1')).toBeTruthy();
   });
+
+  it('shows loading before the first answer, loadErrorInitial with retry on initial failure, and keeps rows on stale error', () => {
+    const reload = vi.fn();
+    const { rerender } = render(
+      <MemoryRouter>
+        <I18nextProvider i18n={i18n}>
+          <ShowPagesView
+            pages={[]}
+            loading
+            loaded={false}
+            error={false}
+            busyId={null}
+            setOffline={vi.fn()}
+            rename={vi.fn()}
+            uploadIcon={vi.fn()}
+            reload={reload}
+          />
+        </I18nextProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.getByText(en.common.loading)).toBeTruthy();
+    expect(screen.queryByText(en.showPages.empty)).toBeNull();
+
+    rerender(
+      <MemoryRouter>
+        <I18nextProvider i18n={i18n}>
+          <ShowPagesView
+            pages={[]}
+            loading={false}
+            loaded={false}
+            error
+            busyId={null}
+            setOffline={vi.fn()}
+            rename={vi.fn()}
+            uploadIcon={vi.fn()}
+            reload={reload}
+          />
+        </I18nextProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole('alert').textContent).toContain(en.waits.loadErrorInitial);
+    expect(screen.queryByText(en.showPages.empty)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: en.common.retry }));
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <MemoryRouter>
+        <I18nextProvider i18n={i18n}>
+          <ShowPagesView
+            pages={[page(false)]}
+            loading={false}
+            loaded
+            error
+            busyId={null}
+            setOffline={vi.fn()}
+            rename={vi.fn()}
+            uploadIcon={vi.fn()}
+            reload={reload}
+          />
+        </I18nextProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.getByText('Demo page')).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain(en.waits.loadError);
+  });
 });

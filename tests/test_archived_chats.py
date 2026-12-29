@@ -1,4 +1,5 @@
 """Archived rows and their count follow the reader, not a global archive."""
+from urllib.parse import quote
 import pytest
 
 from storage import projects_service, topic_list_setting, workbench_sessions_service as sessions
@@ -16,10 +17,8 @@ from vibe.sse_broker import broker
 URL = '/api/archived-chats'
 
 
-@pytest.mark.parametrize('enabled', [True, False])
-def test_archive_page_and_count_agree_for_each_reader(management_http, tmp_path, enabled):
+def test_archive_page_and_count_agree_for_each_reader(management_http, tmp_path):
     with get_cached_sqlite_engine().begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': enabled})
         closed, private, shared = [_create(conn, tmp_path / name) for name in ('closed', 'private', 'shared')]
         _restrict(conn, private, ['someone'])
         _chat(conn, shared)  # still open
@@ -59,7 +58,7 @@ def test_archive_page_and_count_agree_for_each_reader(management_http, tmp_path,
     assert owner('GET', URL + '?limit=-1').status_code == 400
 
 
-def test_only_owner_with_topics_on_can_list_and_restore_archived_topic(management_http, topic, monkeypatch):
+def test_who_manages_the_instance_lists_and_restores_an_archived_topic_while_topics_are_on(management_http, topic, monkeypatch):
     sid, pid = topic
     owner = management_http('owner')
     path = f'/api/sessions/{sid}'
@@ -76,18 +75,17 @@ def test_only_owner_with_topics_on_can_list_and_restore_archived_topic(managemen
     assert (row['id'], row['partner'], row['project_id'], row['archived_at']) == (sid, 'research', pid, stamp)
     last = owner('GET', URL + '?limit=1&cursor=' + first['next']).get_json()
     assert last['next'] is None and [r['id'] for r in last['rows']] == [chat]
-    for role in ('member', 'viewer', 'owner'):
+    for role in ('viewer', 'member', 'owner'):
         reader = management_http(role, access_source='organization_group')
         page = reader('GET', URL).get_json()
-        expected = int(role != 'viewer')  # Members still see the ordinary root chat.
-        assert page['total'] == reader('GET', URL + '?limit=0').get_json()['total'] == expected
-        assert [r['id'] for r in page['rows']] == ([chat] if expected else [])
-        assert reader('POST', path + '/restore').status_code == 404
-    with get_cached_sqlite_engine().begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
-    assert owner('GET', URL + '?limit=0').get_json()['total'] == 1
-    assert [r['id'] for r in owner('GET', URL).get_json()['rows']] == [chat]
-    assert owner('POST', path + '/restore').status_code == 404
+        expected = [] if role == 'viewer' else [sid, chat]
+        assert [r['id'] for r in page['rows']] == expected
+        assert page['total'] == reader('GET', URL + '?limit=0').get_json()['total'] == len(expected)
+        if role == 'viewer':
+            assert reader('POST', path + '/restore').status_code in (403, 404)
+        else:
+            assert reader('POST', path + '/restore').status_code == 200
+            assert reader('DELETE', path).get_json()['status'] == 'archived'
 
 
 def test_archived_topic_keeps_a_late_answer_after_partner_removal(management_http, topic, partner, monkeypatch):
@@ -144,3 +142,101 @@ def test_archive_preview_distinguishes_live_offline_and_absent_pages(management_
     with get_cached_sqlite_engine().begin() as conn:
         conn.execute(show_pages.update().where(show_pages.c.session_id == sid).values(offline_at=NOW))
     assert owner('GET', path).get_json()['show_page_online'] is False
+
+
+def test_archived_chats_search_matches_title_live_partner_and_project_with_cursor_pagination(
+    management_http, partner, tmp_path
+):
+    bot, bot_service = partner
+    extra_bot = bot_service.create_bot(display_name='产品伙伴', handle='planner')
+    main_bot = bot_service.ensure_main_bot()
+    with get_cached_sqlite_engine().begin() as conn:
+        proj_alpha = _create(conn, tmp_path / 'alpha')
+        proj_beta = _create(conn, tmp_path / 'beta')
+        _restrict(conn, proj_beta, ['someone'])
+
+        t_partner = sessions.create_partner_topic(
+            conn, agent_id=extra_bot.agent.id, title='发布节奏复盘', project_id=proj_alpha['id'], opened_from=None
+        )
+        t_main = sessions.create_partner_topic(
+            conn, agent_id=main_bot.agent.id, title='主伙伴话题', project_id=None, opened_from=None
+        )
+        t_removed = sessions.create_partner_topic(
+            conn, agent_id=bot.agent.id, title='旧伙伴遗留', project_id=proj_alpha['id'], opened_from=None
+        )
+        c_alpha_1 = _chat(conn, proj_alpha, title='100% 覆盖率检查')
+        c_alpha_2 = _chat(conn, proj_alpha, title='Straße Über review')
+        c_beta = _chat(conn, proj_beta, title='Private Beta Note')
+        c_home = _chat(conn, title='Weekly Review')
+
+        ordered = [c_home, c_beta, c_alpha_2, c_alpha_1, t_removed, t_main, t_partner]
+        for idx, sid in enumerate(ordered, start=1):
+            sessions.archive_session(conn, sid)
+            conn.execute(
+                agent_sessions.update()
+                .where(agent_sessions.c.id == sid)
+                .values(updated_at=f'2026-12-0{idx}T00:00:00Z')
+            )
+    # Removing `research` keeps its stored display_name ("Research") visible as partner_name.
+    bot_service.remove_bot(bot.handle)
+
+    owner = management_http('owner')
+    viewer = management_http('viewer')
+
+    # 1. Title substring (ASCII case-insensitive, Unicode casefold Straße/Über, and SQL LIKE `%`).
+    res_title = owner('GET', f'{URL}?q={quote("weekly")}&limit=10').get_json()
+    assert res_title['total'] == 1 and [r['id'] for r in res_title['rows']] == [c_home]
+
+    res_pct = owner('GET', f'{URL}?q={quote("100%")}&limit=10').get_json()
+    assert res_pct['total'] == 1 and [r['id'] for r in res_pct['rows']] == [c_alpha_1]
+
+    res_unicode_exact = owner('GET', f'{URL}?q={quote("Straße")}&limit=10').get_json()
+    assert res_unicode_exact['total'] == 1 and [r['id'] for r in res_unicode_exact['rows']] == [c_alpha_2]
+    res_unicode_folded = owner('GET', f'{URL}?q={quote("strasse über")}&limit=10').get_json()
+    assert res_unicode_folded['total'] == 1 and [r['id'] for r in res_unicode_folded['rows']] == [c_alpha_2]
+
+    # 2. Live partner display_name, handle, and main Bot default zh/en names (歪比 / Vibey).
+    res_partner_name = owner('GET', f'{URL}?q={quote("产品伙伴")}&limit=10').get_json()
+    assert res_partner_name['total'] == 1 and [r['id'] for r in res_partner_name['rows']] == [t_partner]
+    assert res_partner_name['rows'][0]['partner_name'] == '产品伙伴'
+
+    res_partner_handle = owner('GET', f'{URL}?q={quote("planner")}&limit=10').get_json()
+    assert res_partner_handle['total'] == 1 and [r['id'] for r in res_partner_handle['rows']] == [t_partner]
+
+    res_main_zh = owner('GET', f'{URL}?q={quote("歪比")}&limit=10').get_json()
+    assert res_main_zh['total'] == 1 and [r['id'] for r in res_main_zh['rows']] == [t_main]
+    res_main_en = owner('GET', f'{URL}?q={quote("Vibey")}&limit=10').get_json()
+    assert res_main_en['total'] == 1 and [r['id'] for r in res_main_en['rows']] == [t_main]
+
+    # 3. Removed partner: stored display_name ("Research") is returned on the row and searchable,
+    #    while internal project IDs (proj_...) do not leak when display_name is present.
+    res_removed_partner = owner('GET', f'{URL}?q={quote("Research")}&limit=10').get_json()
+    assert res_removed_partner['total'] == 1 and [r['id'] for r in res_removed_partner['rows']] == [t_removed]
+    assert res_removed_partner['rows'][0]['partner_name'] == 'Research'
+
+    assert owner('GET', f'{URL}?q={quote("proj_")}&limit=10').get_json() == {'total': 0, 'rows': [], 'next': None}
+
+    res_removed_title = owner('GET', f'{URL}?q={quote("旧伙伴遗留")}&limit=10').get_json()
+    assert res_removed_title['total'] == 1 and [r['id'] for r in res_removed_title['rows']] == [t_removed]
+
+    # 4. Project name matches with cursor pagination across multiple pages.
+    p1 = owner('GET', f'{URL}?q={quote("alpha")}&limit=2').get_json()
+    assert p1['total'] == 4 and p1['next']
+    assert [r['id'] for r in p1['rows']] == [t_partner, t_removed]
+    p2 = owner('GET', f'{URL}?q={quote("alpha")}&limit=2&cursor={quote(p1["next"])}').get_json()
+    assert p2['total'] == 4 and p2['next'] is None
+    assert [r['id'] for r in p2['rows']] == [c_alpha_1, c_alpha_2]
+
+    # 5. Multi-term query spans partner + project (or title + project).
+    res_multi = owner('GET', f'{URL}?q={quote("产品伙伴 alpha")}&limit=10').get_json()
+    assert res_multi['total'] == 1 and [r['id'] for r in res_multi['rows']] == [t_partner]
+
+    # 6. Viewer authorization holds under search (cannot discover restricted project or archived partner topics).
+    viewer_alpha = viewer('GET', f'{URL}?q={quote("alpha")}&limit=10').get_json()
+    assert viewer_alpha['total'] == 2 and [r['id'] for r in viewer_alpha['rows']] == [c_alpha_1, c_alpha_2]
+    assert viewer('GET', f'{URL}?q={quote("beta")}&limit=10').get_json() == {'total': 0, 'rows': [], 'next': None}
+    assert viewer('GET', f'{URL}?q={quote("产品伙伴")}&limit=10').get_json() == {'total': 0, 'rows': [], 'next': None}
+
+    # 7. Nothing found & whitespace-only query.
+    assert owner('GET', f'{URL}?q={quote("no-such-match")}&limit=10').get_json() == {'total': 0, 'rows': [], 'next': None}
+    assert owner('GET', f'{URL}?q=%20%20%20&limit=10').get_json()['total'] == 7

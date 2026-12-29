@@ -12,16 +12,20 @@ import { describe, expect, it } from 'vitest';
 import en from '../../../i18n/en.json';
 import zh from '../../../i18n/zh.json';
 import {
+  avaultAuthorizationFailure,
   callbackValueCarriesResult,
   catalogSaveFailureKey,
+  credentialStorageFailureKey,
   modelsDevFillFailureKey,
   NATIVE_LOGIN_IN_PROGRESS_FAILURE,
   NATIVE_SUBSCRIPTION_EXISTS_FAILURE,
+  oauthCredentialStorageFailureKey,
   oauthFailureKey,
   PASTE_REJECTED_KEY,
   pasteRejectedKey,
   oauthStartFailureKey,
   serverText,
+  settledCredentialStorageFailure,
   TIER_EDIT_MANAGED_FAILURE,
   tierEditRefusedAsManaged,
 } from './serverCopy';
@@ -352,5 +356,73 @@ describe('pasted OAuth callback value', () => {
         expect(t(lng)(key)).not.toBe(key);
       }
     }
+  });
+});
+
+describe('credential storage failures', () => {
+  it.each(['en', 'zh'] as const)('has both new credential storage sentences in %s', (lng) => {
+    for (const key of [
+      'modelHub.errors.credential_storage_keychain',
+      'modelHub.errors.credential_storage_unavailable',
+      'modelHub.errors.credential_storage_unreadable',
+    ] as const) {
+      expect(t(lng)(key)).not.toBe(key);
+      expect(t(lng)(key)).not.toBe('');
+    }
+  });
+
+  it('maps server detail keys onto the new sentences and existing session copy', () => {
+    expect(credentialStorageFailureKey('modelHub.errors.credential_storage_keychain'))
+      .toBe('modelHub.errors.credential_storage_keychain');
+    expect(credentialStorageFailureKey('modelHub.errors.credential_storage_unavailable'))
+      .toBe('modelHub.errors.credential_storage_unavailable');
+    expect(credentialStorageFailureKey('modelHub.errors.credential_storage_unreadable'))
+      .toBe('modelHub.errors.credential_storage_unreadable');
+    expect(credentialStorageFailureKey('modelHub.errors.outside_gui_session')).toBe('errors.outside_gui_session');
+    expect(credentialStorageFailureKey('modelHub.errors.stale_login_session')).toBe('errors.stale_login_session');
+    expect(credentialStorageFailureKey('modelHub.errors.engine_down')).toBeNull();
+  });
+
+  it.each(['en', 'zh'] as const)('gives the unreadable stored credential the approved sentence in %s', (lng) => {
+    expect(t(lng)('modelHub.errors.credential_storage_unreadable')).toBe(
+      lng === 'en'
+        ? "Avibe couldn't read the saved credential. If the Keychain on the Mac running Avibe is locked, unlock it and try again. If that doesn't help, enter the API key again, or sign in to the subscription again."
+        : 'Avibe 读不出保存的凭据。如果运行 Avibe 的 Mac 锁着钥匙串，请先解锁再试一次；还是不行，请重新填写 API Key，或重新登录订阅。',
+    );
+  });
+
+  it('uses the unreadable sentence for OAuth start and flow failures by detail, never by API-key wording', () => {
+    const detail = 'modelHub.errors.credential_storage_unreadable';
+    expect(oauthCredentialStorageFailureKey(detail)).toBe(detail);
+    expect(oauthCredentialStorageFailureKey('modelHub.errors.credential_storage_keychain')).toBeNull();
+    expect(oauthFailureKey('credential_storage_unavailable', 'connect', detail)).toBe(detail);
+    expect(oauthFailureKey('credential_storage_unavailable', 'reauth', detail)).toBe(detail);
+    expect(oauthStartFailureKey(detail)).toBe(detail);
+    expect(t('en')(detail)).not.toMatch(/API key wasn't saved/i);
+  });
+
+  it('routes one-time Keychain approval to the existing authorization sentence and action', () => {
+    expect(avaultAuthorizationFailure('modelHub.errors.avault_authorization_required')).toBe(true);
+    expect(avaultAuthorizationFailure('modelHub.errors.credential_storage_keychain')).toBe(false);
+  });
+
+  it('treats a named credential storage refusal as settled even at 503', () => {
+    expect(settledCredentialStorageFailure({
+      serverNamed: true,
+      code: 'credential_storage_unavailable',
+      detail: 'modelHub.errors.credential_storage_keychain',
+    })).toBe(true);
+    expect(settledCredentialStorageFailure({
+      serverNamed: true,
+      code: 'credential_storage_unavailable',
+      detail: 'modelHub.errors.credential_storage_unreadable',
+    })).toBe(true);
+    expect(settledCredentialStorageFailure({
+      serverNamed: true,
+      code: 'avault_authorization_required',
+      detail: 'modelHub.errors.avault_authorization_required',
+    })).toBe(true);
+    expect(settledCredentialStorageFailure({ serverNamed: false, code: 'credential_storage_unavailable' })).toBe(false);
+    expect(settledCredentialStorageFailure({ serverNamed: true, code: 'engine_down', detail: 'modelHub.errors.engine_down' })).toBe(false);
   });
 });

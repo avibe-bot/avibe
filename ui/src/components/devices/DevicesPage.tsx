@@ -18,8 +18,10 @@ import { onPageReactivated } from '@/lib/pageActivity';
 import { openLinkInNewContext } from '@/lib/pwaNavigation';
 import { appDirectWhileOnTunnel, deviceUsing } from '@/lib/remoteAccessDirect';
 import { useLatestRef } from '@/lib/useLatestRef';
+import { isAuthorizationRefusal } from '@/lib/apiClient/authRefusal';
 import { copyTextToClipboard } from '@/lib/utils';
 import { useNativeDirectPathState } from '../remoteAccess/useNativeDirectPath';
+import { useFriends } from '../workbench/letters/useFriends';
 import { DevicesApiError, LostAnswer, devicesApi as api } from './api';
 import { awayOnClaim, returnRefusal } from './claimFlow';
 import { DevicesPageView, type DevicesPageViewProps } from './DevicesPageView';
@@ -95,6 +97,7 @@ export function DevicesPage() {
   const [statusRead, setStatusRead] = useState<'loading' | 'known' | 'unknown'>('loading');
   const [snapshot, setSnapshot] = useState<DevicesSnapshot>(EMPTY);
   const [listRead, setListRead] = useState<'loading' | 'known' | 'unknown'>('loading');
+  const [activityRead, setActivityRead] = useState<'loading' | 'known' | 'unknown'>('loading');
   const now = useNow();
   /** When this page itself turned remote access on or finished binding: for a minute after, a
    *  connector with no connection yet is still registering, not lost. */
@@ -132,6 +135,9 @@ export function DevicesPage() {
   const go = useCallback((to: string, replace = false) => navigate(to, { state: location.state, replace }), [location.state, navigate]);
 
   const language = i18n.resolvedLanguage || i18n.language;
+  // Nothing is read while letters are not on here.
+  const { own } = useFriends();
+  const ownAvibes = useMemo(() => own.filter((each) => each.state === 'friend').map((each) => each.avibe), [own]);
 
   /** Reads the page again. Says whether remote access's state could be read, and what it was. */
   const load = useCallback(async (): Promise<{ readable: boolean; status: RemoteAccessStatus | null }> => {
@@ -151,8 +157,16 @@ export function DevicesPage() {
         return current;
       });
     } else {
-      // A list that could not be read is not an empty list; one read before stays as it was.
-      setListRead((current) => (current === 'known' ? current : 'unknown'));
+      if (isAuthorizationRefusal(devices.reason)) {
+        setSnapshot(EMPTY);
+        setListRead('unknown');
+        setFeed({ items: [], cursor: null, extended: false });
+        setActivityRead('unknown');
+      } else {
+        // A list that could not be read is not an empty list; one read before stays as it was.
+        setListRead((current) => (current === 'known' ? current : 'unknown'));
+        setActivityRead((current) => (current === 'known' ? current : 'unknown'));
+      }
     }
     if (reads) {
       if (remote.status === 'fulfilled' && remote.value && typeof remote.value.paired === 'boolean') {
@@ -183,6 +197,12 @@ export function DevicesPage() {
     if (events.status === 'fulfilled') {
       const page = events.value;
       setFeed((current) => keepIfEqual(current, joinNewest(current, page)));
+      setActivityRead('known');
+    } else if (isAuthorizationRefusal(events.reason)) {
+      setFeed({ items: [], cursor: null, extended: false });
+      setActivityRead('unknown');
+    } else {
+      setActivityRead((current) => (current === 'known' ? current : 'unknown'));
     }
     // The notice must be seen; a failed read leaves the last answer as it was.
     if (owner && address.status === 'fulfilled') {
@@ -700,11 +720,13 @@ export function DevicesPage() {
     if (!on && turnOffNeedsConfirm(devicesRef.current)) setConfirm('turn-off');
     else void switchRemoteAccess(on);
   }, [devicesRef, switchRemoteAccess]);
+  const activityReadRef = useLatestRef(activityRead);
   const handleRetry = useCallback(() => {
     if (readsRef.current && statusReadRef.current !== 'known') setStatusRead('loading');
     if (listReadRef.current !== 'known') setListRead('loading');
+    if (activityReadRef.current !== 'known') setActivityRead('loading');
     void load();
-  }, [listReadRef, load, readsRef, statusReadRef]);
+  }, [activityReadRef, listReadRef, load, readsRef, statusReadRef]);
   const handleCopyAddress = useCallback(() => { if (hostRef.current) copy(instanceUrl(hostRef.current)); }, [copy, hostRef]);
   const handleOpenAddress = useCallback(() => { if (hostRef.current) openLinkInNewContext(instanceUrl(hostRef.current), 'noopener,noreferrer'); }, [hostRef]);
   const handleOpenConnection = useCallback(() => go(CONNECTION_PATH), [go]);
@@ -771,12 +793,14 @@ export function DevicesPage() {
     <MemoDevicesPageView
       timeDisplayKey={timeDisplayKey}
       reach={reach}
+      ownAvibes={ownAvibes}
       thisDeviceRoute={thisDeviceRoute}
       thisDeviceRoutePending={thisDeviceRoutePending}
       thisDeviceMeasure={thisDeviceMeasure}
       devices={devices}
       list={listRead === 'known' ? undefined : listRead}
       activity={activity}
+      activityRead={activityRead === 'known' ? undefined : activityRead}
       viewer={owner ? 'owner' : 'member'}
       operate={operate}
       optimize={operate ? stableOptimize : undefined}

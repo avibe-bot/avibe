@@ -144,7 +144,7 @@ def _projection_for_copy_variant(
         kwargs["unavailable_model"] = "missing-model"
         if variant == "attributed":
             kwargs["last_upstream_failure"] = TurnUpstreamFailure("Source", 400, "", model_id="missing-model")
-    elif variant in {"waiting", "interrupted"}:
+    elif variant in {"waiting", "interrupted", "unreadable"}:
         menu_model = fixed_model("claude")
         supplied = source(
             "src_copyvariant",
@@ -154,9 +154,10 @@ def _projection_for_copy_variant(
                 "2026-08-13T01:00:00+00:00" if variant == "waiting" else None
             ),
         )
-        if variant == "interrupted":
+        if variant != "waiting":
             supplied.state.detail_key = (
                 "models.source.needs_action.credential_revoked"
+                if variant == "interrupted" else "models.source.needs_action.credential_unreadable"
             )
         config = config_with_sources(
             [supplied],

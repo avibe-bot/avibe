@@ -25,6 +25,7 @@ import {
 } from '../../context/ApiContext';
 import { createBotsAgentsApi } from './domains/botsAgentsApi';
 import { createHarnessApi } from './domains/harnessApi';
+import { createInitialBotsAgentsApi, createInitialVaultApi } from './domains/initialCoreApi';
 import { createModelsApi } from './domains/modelsApi';
 import { createProjectsApi } from './domains/projectsApi';
 import { createSessionsApi } from './domains/sessionsApi';
@@ -166,6 +167,97 @@ describe('createApiTransport', () => {
     expect(apiFetch).toHaveBeenCalledTimes(4);
   });
 
+  it('rejects a quiet read of the server\'s error, without a toast, so no list takes an error body for "none"', async () => {
+    const tRef = { current: ((key: string) => key) as TFunction };
+    const transport = createApiTransport({ showToast, tRef });
+    const vault = createVaultApi(transport);
+    const refused = { ok: false, error: "'utf-8' codec can't encode characters" };
+    apiFetch.mockResolvedValue(jsonResponse(refused, 400));
+    await expect(vault.listVaultSecrets({ quiet: true })).rejects.toBeInstanceOf(ApiError);
+    apiFetch.mockResolvedValue(jsonResponse(refused, 400));
+    await expect(vault.getVaultAudit({ limit: 50 }, { quiet: true })).rejects.toBeInstanceOf(ApiError);
+    expect(showToast).not.toHaveBeenCalled();
+    // A caller that wants the toast asks for itself and is told.
+    apiFetch.mockResolvedValue(jsonResponse(refused, 400));
+    await expect(vault.listVaultSecrets()).rejects.toBeInstanceOf(ApiError);
+    expect(showToast).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects quiet reads of pending requests, inbox, message versions, and chat find on 400 without a toast', async () => {
+    const tRef = { current: ((key: string) => key) as TFunction };
+    const transport = createApiTransport({ showToast, tRef });
+    const initialVault = createInitialVaultApi(transport);
+    const sessions = createSessionsApi({ transport, emitLocalSessionActivity: () => {} }).api;
+    const refused = { ok: false, error: 'bad request' };
+
+    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+    await expect(initialVault.getVaultRequests({ status: 'pending' }, { quiet: true })).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+    await expect(initialVault.getPendingDeviceRequests({ quiet: true })).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+    await expect(sessions.listInbox({ platform: 'avibe', limit: 1, cache: false, quiet: true })).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+    await expect(sessions.getMessageVersions('ses_1', 'm1')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+    await expect(sessions.findSessionMessages('ses_1', 'hello')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it('rejects quiet reads of pages, MCP servers, Show Pages, and skills registry search on 400 without a toast', async () => {
+    const tRef = { current: ((key: string) => key) as TFunction };
+    const transport = createApiTransport({ showToast, tRef });
+    const botsAgents = createBotsAgentsApi(transport);
+    const initialBotsAgents = createInitialBotsAgentsApi(transport);
+    const harness = createHarnessApi(transport);
+    const models = createModelsApi(transport);
+    const projects = createProjectsApi(transport);
+    const settings = createSettingsApi(transport);
+    const showPages = createShowPagesApi(transport);
+    const system = createSystemApi({ transport, readAuthSession: async () => null });
+    const refused = { ok: false, error: 'bad request' };
+
+    const calls = [
+      () => botsAgents.listMcpServers(null),
+      () => botsAgents.listMcpServers('proj_a'),
+      () => botsAgents.findSkills('git'),
+      () => botsAgents.listSkills({ scope: 'global', quiet: true }),
+      () => initialBotsAgents.listVibeAgents({ includeDisabled: true, cache: false, quiet: true }),
+      () => harness.getHarnessBootstrap({ tab: 'runs', quiet: true }),
+      () => harness.getHarnessRun('run_1', { quiet: true }),
+      () => models.getOpencodeProviders({ quiet: true }),
+      () => projects.listProjects(false, { quiet: true }),
+      () => settings.getUsers('slack'),
+      () => settings.getBindCodes(),
+      () => settings.slackChannels('tok'),
+      () => settings.discordChannels('tok', 'g1'),
+      () => settings.telegramChats(),
+      () => settings.larkChats('app', 'sec', undefined, false, false, { quiet: true }),
+      () => showPages.getShowPages(),
+      () => system.getLogs(100, 'all'),
+      () => system.doctor({ deep: false, quiet: true }),
+    ];
+    for (const call of calls) {
+      apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+      await expect(call()).rejects.toMatchObject({ name: 'ApiError', status: 400 });
+    }
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
   it('rejects non-2xx silently in readHarnessDefinitionJson when handleError is false', async () => {
     const transport = createApiTransport({ showToast, tRef: { current: currentT.fn } });
     apiFetch.mockResolvedValueOnce(jsonResponse({ ok: false, code: 'db_busy', message: 'busy' }, 503));
@@ -214,6 +306,7 @@ describe('createApiTransport', () => {
 const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'addMcp',
   'addSkill',
+  'answerEndTopic',
   'antigravityModels',
   'applyShowAccess',
   'approveMcp',
@@ -274,6 +367,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'denyVaultRequest',
   'deriveSigningAddresses',
   'detectCli',
+  'discardEmptySession',
   'discordAuthTest',
   'discordChannels',
   'discordGuilds',
@@ -314,10 +408,12 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'getHarnessWaitsCounts',
   'getHarnessWatch',
   'getHomePreferences',
+  'getKeeps',
   'getLogs',
   'getMacOSLoginSessionStatus',
   'getMainSession',
   'getMcpServer',
+  'getMessageVersions',
   'getModelBots',
   'getNotificationPreferences',
   'getOAuthWebStatus',
@@ -340,6 +436,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'getShowPages',
   'getStorageSlimStatus',
   'getSystemCredentialsHealth',
+  'getTodos',
   'getTurnState',
   'getUsers',
   'getVaultAgentPubkey',
@@ -386,6 +483,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'listVaultSecrets',
   'listVibeAgents',
   'markSessionRead',
+  'markSessionUnread',
   'moveSession',
   'mutateConfig',
   'onConfigChanged',
@@ -400,13 +498,19 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'prepareVaultBitcoinAddressTypes',
   'previewSkillSource',
   'probeShowPageAccess',
+  'putMessageKeep',
+  'putMessageTodo',
+  'reactToMessage',
   'readModelHubAgentCatalogForModelPicker',
   'readOpencodeOptionsForModelPicker',
+  'readPartnerTopicsPage',
   'readTopicList',
   'readTopicPage',
   'readTopicRow',
   'reboxVaultStandardUpgrade',
   'reconcileSessionDraftAfterSend',
+  'recordVaultPasskeyDrifted',
+  'recordVaultPasskeyVerified',
   'recoverSessionDraftAfterRejectedSend',
   'refreshMcp',
   'registerVaultAuthzWebAuthnFactor',
@@ -428,6 +532,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'restartBackend',
   'restoreSession',
   'revokeVaultGrant',
+  'revokeVaultPasskeyChange',
   'runHarnessTaskNow',
   'saveAntigravityAuth',
   'saveClaudeAuth',
@@ -441,6 +546,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'saveUsers',
   'saveVaultSettings',
   'searchMessages',
+  'searchTopicList',
   'sendQueuedNow',
   'sendSessionMessage',
   'sendWebPushTest',
@@ -585,6 +691,81 @@ describe('ApiContext facade parity and identity stability', () => {
 
     apiFetch.mockResolvedValueOnce(jsonResponse({ ok: false, error: 'forbidden' }, 403));
     await expect(settingsApi.getPlatformConnectedAccounts()).resolves.toEqual({});
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it('localizes HTTP 423 silent-folder browse errors through fileBrowserErrorMessage with on_macos hint', async () => {
+    const tFn = ((key: string, opts?: { defaultValue?: string }) => {
+      const table: Record<string, string> = {
+        'apps.fileBrowser.errors.folder_silent': '现在读不到这个文件夹。',
+        'apps.fileBrowser.errors.outcome_unknown': '不确定有没有成功：这个文件夹没有回应了。先刷新看看，再决定要不要重做。',
+        'apps.fileBrowser.errors.on_macos_hint': '请到 Mac 屏幕上看看，是不是有系统提问没回答。',
+      };
+      return table[key] ?? opts?.defaultValue ?? key;
+    }) as TFunction;
+    const transport = createApiTransport({ showToast, tRef: { current: tFn } });
+    const systemApi = createSystemApi({ transport, readAuthSession: vi.fn() });
+
+    apiFetch.mockResolvedValueOnce(
+      jsonResponse(
+        { ok: false, error: { code: 'folder_silent', message: "Avibe can't read this folder right now.", on_macos: true } },
+        423,
+      ),
+    );
+    await expect(systemApi.browseDirectory('/Users/demo/Documents')).rejects.toMatchObject({
+      status: 423,
+      code: 'folder_silent',
+      message: '现在读不到这个文件夹。请到 Mac 屏幕上看看，是不是有系统提问没回答。',
+    });
+
+    apiFetch.mockResolvedValueOnce(
+      jsonResponse(
+        { ok: false, error: { code: 'outcome_unknown', message: "It isn't certain whether this went through." } },
+        423,
+      ),
+    );
+    await expect(systemApi.browseMkdir('/Users/demo/Documents/sub')).rejects.toMatchObject({
+      status: 423,
+      code: 'outcome_unknown',
+      message: '不确定有没有成功：这个文件夹没有回应了。先刷新看看，再决定要不要重做。',
+    });
+  });
+
+  it('keeps getTurnState silent on 504, non-ok errors, and lost connections regardless of options', async () => {
+    const transport = createApiTransport({ showToast, tRef: { current: currentT.fn } });
+    const { api: sessionsApi } = createSessionsApi({
+      transport,
+      emitLocalSessionActivity: vi.fn(),
+    });
+
+    apiFetch.mockResolvedValueOnce(jsonResponse({ error: 'gateway timeout' }, 504));
+    await expect(sessionsApi.getTurnState('ses_1')).resolves.toMatchObject({
+      in_flight: null,
+      foreground: 'unknown',
+      connection: 'unknown',
+    });
+
+    apiFetch.mockResolvedValueOnce(jsonResponse({ error: 'controller busy' }, 503));
+    await expect(sessionsApi.getTurnState('ses_1', { handleError: true })).rejects.toBeInstanceOf(ApiError);
+
+    apiFetch.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await expect(sessionsApi.getTurnState('ses_1')).rejects.toThrow('Failed to fetch');
+
+    expect(showToast).not.toHaveBeenCalled();
+
+    apiFetch.mockResolvedValueOnce(jsonResponse({
+      in_flight: false,
+      foreground: 'idle',
+      native_turn_started: false,
+      pending_input_count: 0,
+      background_activities: [],
+      pending_activity_output_count: 0,
+      connection: 'connected',
+    }));
+    await expect(sessionsApi.getTurnState('ses_1')).resolves.toMatchObject({
+      in_flight: false,
+      foreground: 'idle',
+    });
     expect(showToast).not.toHaveBeenCalled();
   });
 });

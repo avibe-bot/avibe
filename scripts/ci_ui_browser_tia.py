@@ -58,6 +58,7 @@ class SuiteConfig:
     config: str
     spec_dir: str
     npm_script: str
+    projects: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -189,6 +190,22 @@ SUITE_CONFIGS: dict[str, SuiteConfig] = {
         spec_dir="workbench-general",
         npm_script="test:workbench-general-build",
     ),
+    "vault-integrity": SuiteConfig(
+        config="playwright.vault-integrity.config.ts",
+        spec_dir="vault-integrity",
+        npm_script="test:vault-integrity",
+        projects=("chromium",),
+    ),
+    "address-retired": SuiteConfig(
+        config="playwright.address-retired.config.ts",
+        spec_dir="address-retired",
+        npm_script="test:address-retired",
+    ),
+    "pet-mini": SuiteConfig(
+        config="playwright.pet-mini.config.ts",
+        spec_dir="pet-mini",
+        npm_script="test:pet-mini",
+    ),
 }
 
 # Workbench-general specs that must run against the built app config.
@@ -247,6 +264,7 @@ SPEC_EST_SEC: dict[tuple[str, str], int] = {
     ("chat-interactions", "interactions.spec.ts"): 35,
     ("chat-interactions", "attachment-download.spec.ts"): 65,
     ("chat-interactions", "composerKeyboard.spec.ts"): 40,
+    ("chat-interactions", "reactions.spec.ts"): 45,
     ("chat-scroll", "motion.spec.ts"): 310,
     ("chat-scroll", "unread.spec.ts"): 75,
     ("chat-scroll", "open.spec.ts"): 55,
@@ -283,6 +301,13 @@ SPEC_EST_SEC: dict[tuple[str, str], int] = {
     ("workbench-general-build", "inbox-skeleton-loading.spec.ts"): 45,
     ("workbench-general-build", "pending-voice-offline.spec.ts"): 45,
     ("workbench-general-build", "show-share-loading.spec.ts"): 50,
+    ("vault-integrity", "entry.spec.ts"): 45,
+    ("vault-integrity", "integrity.spec.ts"): 45,
+    ("vault-integrity", "entry-save-layout.spec.ts"): 35,
+    ("address-retired", "retired.spec.ts"): 20,
+    ("address-retired", "retired.chromium-headers.spec.ts"): 20,
+    ("pet-mini", "layout.spec.ts"): 45,
+    ("pet-mini", "revision-successor.spec.ts"): 30,
 }
 DEFAULT_SPEC_SEC = 40
 
@@ -430,6 +455,19 @@ FIXTURE_GROUPS: tuple[FixtureGroup, ...] = (
         fixture_files=("ui/e2e/chat-interactions/fixture.tsx", "ui/e2e/chat-interactions/fixture.html"),
     ),
     FixtureGroup(
+        name="chat-interactions:reactions",
+        suite="chat-interactions",
+        roots=(
+            "src/components/workbench/MessageMarks.tsx",
+            "src/lib/emojiMotion.ts",
+        ),
+        specs=(("chat-interactions", "reactions.spec.ts"),),
+        fixture_files=(
+            "ui/e2e/chat-interactions/reactions-fixture.tsx",
+            "ui/e2e/chat-interactions/reactions-fixture.html",
+        ),
+    ),
+    FixtureGroup(
         name="chat-interactions:attachments",
         suite="chat-interactions",
         roots=(
@@ -573,6 +611,17 @@ EXPLICIT_COMPONENT_RULES: tuple[tuple[tuple[tuple[str, str], ...], tuple[str, ..
             "ui/src/components/settings/SettingsPageShell.tsx",
         ),
     ),
+    # workbench-general: phone-full-screen.spec.ts (a full-screen phone route keeps the status bar clear)
+    (
+        (("workbench-general", "phone-full-screen.spec.ts"),),
+        (
+            "ui/src/App.tsx",
+            "ui/src/apps/",
+            "ui/src/components/AppShell.tsx",
+            "ui/src/components/apps/",
+            "ui/src/lib/applicationRoutes.ts",
+        ),
+    ),
     # workbench-general: bots.spec.ts (#4511, #4723)
     (
         (("workbench-general", "bots.spec.ts"),),
@@ -650,6 +699,13 @@ EXPLICIT_COMPONENT_RULES: tuple[tuple[tuple[tuple[str, str], ...], tuple[str, ..
         (
             "ui/src/components/workbench/ChatUnreadIndicator.tsx",
             "ui/src/lib/transcriptScrollAnchor.ts",
+        ),
+    ),
+    # vault-integrity: entry.spec.ts (#6805: Vault UI components under ui/src/components/ui/vault-*.tsx)
+    (
+        (("vault-integrity", "entry.spec.ts"),),
+        (
+            "ui/src/components/ui/vault-",
         ),
     ),
 )
@@ -972,7 +1028,7 @@ def _prefix_matches(path: str, prefix: str) -> bool:
         return True
     # Filename stem prefix (e.g. `ui/src/lib/chatScroll` matches `chatScroll.ts`, `chatScrollAnchor.ts`)
     if "." not in Path(prefix).name:
-        return path.startswith(prefix)
+        return path.startswith(prefix) and "/" not in path[len(prefix):]
     return False
 
 
@@ -1084,6 +1140,8 @@ def select_ui_browser_specs_for_paths(
 
     for path in paths:
         if not isinstance(path, str) or not path.startswith("ui/"):
+            continue
+        if "\\" in path or "\x00" in path or ".." in path.split("/"):
             continue
         if VITEST_FILE_RE.search(path):
             continue
@@ -1239,7 +1297,8 @@ def run_selected_specs(
     for suite, specs in grouped.items():
         cfg = SUITE_CONFIGS[suite]
         spec_args = [f"e2e/{cfg.spec_dir}/{spec}" for spec in specs]
-        cmd = ["npx", "--no-install", "playwright", "test", "--config", cfg.config, *spec_args]
+        project_args = [f"--project={project}" for project in cfg.projects]
+        cmd = ["npx", "--no-install", "playwright", "test", "--config", cfg.config, *project_args, *spec_args]
         print(f"Running targeted browser suite={suite} config={cfg.config} specs={','.join(specs)}", flush=True)
         if dry_run:
             print("DRY_RUN:", " ".join(cmd), flush=True)

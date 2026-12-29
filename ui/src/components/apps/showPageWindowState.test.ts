@@ -18,6 +18,12 @@ describe('showPageWindowStatusAfterRead', () => {
     ).toBe('missing');
   });
 
+  it('keeps the page of a topic that was ended', () => {
+    const ended = { status: 200, session: { id: 'topk7m2x9qf4c', status: 'archived' } };
+    expect(showPageWindowStatusAfterRead('loading', ended)).toBe('ready');
+    expect(showPageWindowSource('topk7m2x9qf4c', 'ready', true)).toBe('/show/topk7m2x9qf4c/?vibe-embed=1');
+  });
+
   it('accepts an active session and rejects a failed initial read', () => {
     expect(
       showPageWindowStatusAfterRead('loading', {

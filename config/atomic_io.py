@@ -49,14 +49,22 @@ The guarantees, for every caller:
 
 from __future__ import annotations
 
+import errno
 import io
 import os
+import sys
 import tempfile
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import BinaryIO, overload
 
 __all__ = ["open_snapshot", "read_snapshot", "replace_snapshot", "write_atomic"]
+
+_WINDOWS_MOVEFILE_REPLACE_EXISTING = 0x1
+_WINDOWS_MOVEFILE_WRITE_THROUGH = 0x8
+_WINDOWS_REPLACE_TRANSIENT_ERRORS = (5, 32)
+_WINDOWS_REPLACE_RETRY_PAUSES = (0.02, 0.05, 0.1, 0.2, 0.3, 0.33)
 
 
 def open_snapshot(path: Path) -> BinaryIO:
@@ -99,8 +107,11 @@ def replace_snapshot(source: str | Path, destination: Path) -> None:
     """Publish a prepared snapshot; preparation, guards and locks stay with callers.
 
     Unsupported Windows filesystems retain the existing helper's ``os.replace``
-    fallback, which can fail with an open reader. Access errors propagate; there
-    is no retry, destination unlink, or permission relaxation.
+    fallback, which can fail with an open reader. Off an asyncio event loop,
+    Windows ``replace`` retries transient sharing/access errors (32, 5) for up
+    to one second; on a running event loop it tries once. Permanent access
+    errors still propagate; there is no destination unlink or permission
+    relaxation.
     """
     if os.name == "nt":
         from core.agent_core.tools import windows_files
@@ -108,6 +119,50 @@ def replace_snapshot(source: str | Path, destination: Path) -> None:
         windows_files.replace(os.fspath(source), os.fspath(destination))
     else:
         os.replace(source, destination)
+
+
+def _move_file_ex_windows(source: str | Path, destination: Path, flags: int) -> None:
+    """Call ``MoveFileExW`` and preserve its Win32 error on failure."""
+    import ctypes
+    from ctypes import wintypes
+
+    move_file_ex = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+    move_file_ex.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+    move_file_ex.restype = wintypes.BOOL
+    if move_file_ex(os.fspath(source), os.fspath(destination), flags):
+        return
+    error = ctypes.get_last_error()
+    raise OSError(None, ctypes.FormatError(error), os.fspath(destination), error)
+
+
+def _replace_snapshot_windows_durable(source: str | Path, destination: Path) -> None:
+    """Replace one same-directory snapshot only after Windows flushes the move."""
+    # The temporary file is in the destination directory, so this is always a
+    # same-volume rename. WRITE_THROUGH makes success the durability boundary
+    # for the replacement instead of merely confirming an in-memory namespace
+    # update.
+    flags = _WINDOWS_MOVEFILE_REPLACE_EXISTING | _WINDOWS_MOVEFILE_WRITE_THROUGH
+    asyncio_module = sys.modules.get("asyncio")
+    on_event_loop = False
+    if asyncio_module is not None:
+        try:
+            asyncio_module.get_running_loop()
+            on_event_loop = True
+        except RuntimeError:
+            pass
+    pauses = () if on_event_loop else _WINDOWS_REPLACE_RETRY_PAUSES
+    for attempt in range(len(pauses) + 1):
+        try:
+            _move_file_ex_windows(source, destination, flags)
+            return
+        except OSError as error:
+            if (
+                attempt >= len(pauses)
+                or getattr(error, "winerror", None)
+                not in _WINDOWS_REPLACE_TRANSIENT_ERRORS
+            ):
+                raise
+        time.sleep(pauses[attempt])
 
 
 def _fsync_directory(path: Path) -> None:
@@ -128,6 +183,23 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+def _require_directory_sync(path: Path) -> None:
+    """Confirm this existing directory's entry change before external effects."""
+    flags = getattr(os, "O_DIRECTORY", None)
+    if flags is None:
+        raise OSError(errno.ENOTSUP, "Directory sync is unavailable", path)
+    descriptor = os.open(path, os.O_RDONLY | flags)
+    try:
+        os.fsync(descriptor)
+        if sys.platform == "darwin":
+            import fcntl
+
+            # Flush the drive cache as well as the filesystem buffers.
+            fcntl.fcntl(descriptor, fcntl.F_FULLFSYNC)
+    finally:
+        os.close(descriptor)
+
+
 def write_atomic(
     path: Path,
     data: str | bytes,
@@ -135,6 +207,7 @@ def write_atomic(
     follow_symlinks: bool = False,
     mode: int = 0o600,
     before_replace: Callable[[], None] | None = None,
+    require_directory_sync: bool = False,
 ) -> None:
     """Replace *path* with *data* atomically, creating parent directories.
 
@@ -153,12 +226,16 @@ def write_atomic(
 
     Failures before publication leave the destination untouched by this writer
     and remove the unpublished temporary file. Callback exceptions propagate.
+    ``require_directory_sync`` requires an existing parent and raises if its
+    entry cannot be confirmed durable. An error after the rename may leave
+    the new entry visible; it must not be taken as durability confirmation.
     """
 
     if isinstance(mode, bool) or not isinstance(mode, int) or not 0 <= mode <= 0o777:
         raise ValueError("invalid publication mode")
     target = Path(os.path.realpath(path)) if follow_symlinks else Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    if not require_directory_sync:
+        target.parent.mkdir(parents=True, exist_ok=True)
     payload = data.encode("utf-8") if isinstance(data, str) else data
 
     # mkstemp starts owner-private. Its creation mode is still filtered by
@@ -181,9 +258,15 @@ def write_atomic(
             os.fsync(handle.fileno())
         if before_replace is not None:
             before_replace()
-        replace_snapshot(temporary_name, target)
+        if require_directory_sync and os.name == "nt":
+            _replace_snapshot_windows_durable(temporary_name, target)
+        else:
+            replace_snapshot(temporary_name, target)
         unpublished = None
-        _fsync_directory(target.parent)
+        if require_directory_sync and os.name != "nt":
+            _require_directory_sync(target.parent)
+        elif not require_directory_sync:
+            _fsync_directory(target.parent)
     finally:
         if descriptor >= 0:
             os.close(descriptor)

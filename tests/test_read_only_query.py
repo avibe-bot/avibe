@@ -3,6 +3,8 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from storage.pagination import PageRequest
 from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
 
@@ -33,6 +35,16 @@ def test_read_only_query_pages_select_results(tmp_path: Path) -> None:
     assert result.rows[0]["id"] == "run-24"
     assert result.pagination.has_more is True
     assert result.pagination.next_page == 2
+
+
+@pytest.mark.parametrize("table", ["message_todos", "message_keeps"])
+def test_newer_message_marks_are_private_after_rollback(tmp_path: Path, table: str) -> None:
+    path = tmp_path / "state.sqlite"
+    with sqlite3.connect(path) as conn:
+        conn.execute(f"CREATE TABLE {table} (message_id TEXT)")
+        conn.execute(f"INSERT INTO {table} VALUES ('private')")
+    with pytest.raises(ReadOnlyQueryError, match="prohibited|authorized"):
+        run_read_only_query(f"SELECT message_id FROM {table}", db_path=path, page_request=PageRequest())
 
 
 def test_read_only_query_rejects_writes(tmp_path: Path) -> None:
@@ -78,3 +90,30 @@ def test_read_only_query_rejects_multiple_statements(tmp_path: Path) -> None:
         assert exc.code == "query_failed"
     else:
         raise AssertionError("multiple statements should be rejected")
+
+
+def test_read_only_query_notes_tool_results_view_for_agent_events(tmp_path: Path) -> None:
+    db_path = tmp_path / "state.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "create table agent_events (id text primary key, session_id text, event_type text, content_json text)"
+        )
+        conn.execute(
+            "insert into agent_events values ('ev1', 'ses1', 'tool_result', '{\"content_blob_ref\":\"abc\"}')"
+        )
+        conn.commit()
+
+    res = run_read_only_query(
+        "select id from agent_events where event_type = 'tool_result'",
+        db_path=db_path,
+        page_request=PageRequest(),
+    )
+    assert res.note is not None
+    assert "tool_results" in res.note
+
+    other = run_read_only_query(
+        "select id from agent_events where event_type = 'tool_call'",
+        db_path=db_path,
+        page_request=PageRequest(),
+    )
+    assert other.note is None

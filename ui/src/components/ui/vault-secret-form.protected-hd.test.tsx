@@ -202,6 +202,9 @@ it.each([
   ['closed', new VaultSandboxError('authorization_window_closed', 'x', true), p.notice.closed],
   ['timed out', new VaultSandboxError('authorization_window_timeout', 'x', true), p.notice.timeout],
   ['reset', new VaultSandboxError('sandbox_reset', 'x', true), p.notice.reset],
+  ['wrong passkey', new VaultSandboxError('passkey_wrong_credential', 'x'), en.errors.passkey_wrong_credential],
+  ['UV missing', new VaultSandboxError('passkey_uv_missing', 'x'), en.errors.passkey_uv_missing],
+  ['PRF mismatch', new VaultSandboxError('passkey_prf_mismatch', 'x'), en.errors.passkey_prf_mismatch],
   ['refused', new VaultSandboxError('seal_hd_failed', 'boom'), p.notice.failed],
 ])('before anything is sent: %s says nothing was saved and can be tried again', async (_label, error, notice) => {
   await openProtected();

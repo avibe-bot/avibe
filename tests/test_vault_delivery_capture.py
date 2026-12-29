@@ -157,7 +157,7 @@ def test_delivery_keeps_resolved_evidence_after_name_replacement(
             handed.append(("KEY.username", envelope))
             assert request["allowed_hosts"] == ["example.test"]
             return {"status": 200, "headers": {}, "body": "ok"}
-        records = kwargs["secrets"] if kwargs else args[0 if mode == "run" else 2]
+        records = kwargs["secrets"] if "secrets" in kwargs else args[0 if mode == "run" else 2]
         handed.extend((record["name"], record["envelope"]) for record in records)
         # Audit identities never become custody wire fields.
         assert all(set(record) <= {"name", "env", "key", "envelope", "tier"} for record in records)

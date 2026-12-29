@@ -1,0 +1,89 @@
+# The closing slip
+
+Owner, 2026-12-27. Nobody reads the final message of a Session that speaks with `vibe send`. It is a slip for the
+system: one JSON object, every key optional, left out means unchanged.
+
+| Key | Meaning | Where it goes |
+| --- | --- | --- |
+| `doing` | what the Session has in hand, by name: a line each, or `{"done": "..."}`, `{"dropped": "..."}` | `session_matters`; its line in `vibe who` is made of them |
+| `next` | what it waits for, by name: `{"after", "message"}`; named again = changed, `null` = dropped | `session_waits` |
+
+Internal and off by default: `vibe bot speaking +slip on`, for every partner at once. The setting is read when a Turn
+starts and kept with it (`slip` beside `speaks_by_send`). It holds for a Turn only if the prompt of that very Turn asks
+for the slip: a prompt still in the cache can be older than the setting, and then a partner's own JSON is its own.
+
+## Reading
+
+`core/closing_slip.py` parts every text of such a Turn into its slip and its words, before anybody is shown it: also
+the text beside a tool call and one that broke off. A slip opens with one of its own keys. An object that
+opens with another key, or a list, is an answer with all that stands in it. A fence is allowed. A slip that was cut off or is no valid JSON is neither
+shown nor taken, and the next input says so. Behind a bracket that stays open it may be part of an answer: it stays in
+the words, and is not taken either. Words behind it are kept, where its end can be found. The time to read a text grows
+with its length and with nothing else. All slips of a Turn count in their order, a later key over an earlier one, and
+are taken when the Turn ends, with the mark that it was done, in one transaction. What a text beside a command says of
+`doing` is taken at once as well: a Turn can go on for an hour, and somebody waits. Taken again at the end it changes nothing. `did` is asked for no
+more; a slip from an older memory that has it is still a slip.
+
+## Words that reached nobody
+
+If the last text still has words and they reached nobody, they come back to the Session once, as an input of the same
+Turn: `[Nobody reads the final message. To say this to the user: vibe send ADDRESS]`. "Reached": in a Turn that a
+person's input began or joined, something went to a person; in any other, something went out at all. What counts is what
+was accepted, not what was tried. A silent Turn, and one that ends with a slip alone, is left alone. ADDRESS is where
+the person of this Turn spoke last, also in a room of a chat app.
+
+From that moment the work of the Turn is done, and it completes whatever becomes of the line: no notice, no Retry, no
+wait for a quota. The loop asks each request once that has only the line to answer (`Agent.closed`). The answer in which the
+words stood is then the Turn's final (`committed_final`), so a restart ends the Turn there without a request, also when
+somebody had pressed Stop.
+
+This holds only while the line is the last thing that came in. A message that joins the Turn later is new work: it is
+asked for with all the usual tries, its failure is told, and its answer can come back once as well.
+
+## Who waits for whom
+
+Owner, 2026-12-29. `storage/matters.py` acts on written facts alone. It never guesses from words that somebody waits. The one
+time in it is the half hour a maker rests before he is asked.
+
+- **A name** is found without regard to capitals and spaces. `after` is `SESSION/NAME`, as `vibe who` shows it, or the
+  address of a message the Session sent the user. Every wait of the Turn that would not be kept comes back in the same Turn,
+  once, with the reason (`closing_slip.refused`): nobody would ever wake a Session that sleeps on a wrong name.
+- **An end** (`done`, `dropped`, or `null`) takes the matter out of hand and wakes everybody who waits for it, once, with
+  the maker's words and the waiter's own `message`. The last twenty ends stay to be found: who names one meanwhile is woken
+  at once. An end that is said again tells nobody, and the same wait, word for word, for an end its Session was told of is
+  not kept: by habit it would wake its own Session without end. New words for that end mean the next one of its name, so they
+  come back in the same Turn: it is not in hand yet. A circle is told once.
+- **`done` and nobody waits** is told to the Session whose letter began the Turn in which the name first stood, unless the
+  maker has written to it since.
+- **The maker** reads `[8 are waiting for your rc36]` above an input when the number has grown. He is asked once for each
+  matter that somebody waits for: when he has done nothing for half an hour and waits for nothing himself, or after ten Turns
+  in which the words stayed the same. A lead always has a Watch, so he is never idle.
+- **The user's answer** to a message is a quote of it, a button on it, or a strike on his list. The Session's own words
+  then stand before that very input. Preparing an input only reads; the transaction in which a Turn accepts it binds them
+  to the message, which has them also when a restart reads it again. Anything else he says there ends no wait; but from then
+  on the wait no longer keeps others from being told that the Session rests.
+- **A circle** is told to everybody in it, and only where it is certain: a matter waits for another one if its Session wrote
+  a wait of the same name. **A Session that is put away** takes its matters with it, and whoever waited is told.
+- What the system has to tell stands in `matter_news` from the transaction that found it until the one that queues the
+  input (`core/handlers/matter_news.py`), so a restart neither loses it nor tells it twice.
+- What a Session told itself comes back as `[Next, written by you 12-29 16:30, not by the user]`: its own word, nobody's
+  consent. Written in the Turn of somebody with less rights than the owner, it comes as an input of its own, with those rights;
+  written while a stranger spoke in a room of a chat app, it comes by itself too. A message keeps the rights it was written
+  with: who changes only `after` in another person's Turn must write it again.
+- **The maker's words** come along only to a wait of the same person. Where nobody waits, and in the question to the maker,
+  the input has the rights of the Turn that wrote the line, as a letter from there has.
+- **Whoever is there no more**, put away by an older version too, or a partner who was removed, is found from the waits.
+- **A Session that waits is not idle**: `X is idle, your 50412 has no answer` is not said of it while the user or somebody
+  who is at work can still end its wait.
+- The names stand in the environment block (`matters:`, `waits:`), so that a Session knows them after a checkpoint.
+
+## Limits
+
+- An answer written into the slip itself stays lost.
+- Words that his next message overtook, before the Turn ended, do not come back: no text is held back for that check.
+- A process that dies between the line and its answer ends the Turn there: those words stay lost.
+- A matter that its Session never ends is asked about once. After that whoever waits for it goes on waiting.
+- Claude Code, Codex, OpenCode and Antigravity write no slip yet: nobody can wait for a matter of theirs by name.
+- A letter is answered by the first matter it began whose end its sender is told of, also when others are still in hand.
+- Switched off again, what stands stays as it is, and what has ended is still told. Nobody is asked any more, and an answer the
+  user gives in that time ends no wait.

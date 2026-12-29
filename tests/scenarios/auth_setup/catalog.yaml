@@ -379,12 +379,12 @@ scenarios:
     backend: web
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_personal_remote_session_slides_without_interactive_reauthorization
   - id: AUTH-SETUP-403
-    name: Organization remote access enters grace, recovers silently, and enforces confirmed revocation without OAuth
+    name: Organization and Personal guest sessions exhaust grace, recover silently, and enforce revocation without OAuth
     status: covered
     kind: authorization
     layer: scenario
     backend: web
-    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_organization_remote_session_recovers_and_revokes_without_oauth
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_remote_session_recovers_and_revokes_without_oauth
   - id: AUTH-SETUP-144
     name: Personal remote session lasts 30 days idle, renews daily, and re-authorizes at the 90-day cap
     status: covered
@@ -1281,7 +1281,7 @@ scenarios:
       - tests/test_vault_policy_authorization.py
       - tests/test_vault_policy_context.py
   - id: AUTH-SETUP-960
-    name: Owner replaces a live Vault Passkey and only the new key can authorize a policy change
+    name: Only retained and newly added Vault passkeys authorize policy changes after a custody change
     status: covered
     kind: happy_path
     layer: scenario
@@ -1289,11 +1289,12 @@ scenarios:
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_vault_passkey_change_replaces_live_policy_authority
     reason: >-
       Real management HTTP, SQLite and synthetic WebAuthn proofs carry a live
-      Protected record through replacement. The first subsequent policy challenge
-      rejects the old credential and accepts the replacement. Hardware, PRF and
-      browser custody remain separate acceptance checks.
+      Protected record through add, targeted replace, revoke and legacy replacement.
+      Fresh policy challenges accept each retained or new credential independently
+      and reject removed credentials. Hardware, PRF and browser custody are separate checks.
     supporting_tests:
       - tests/test_vault_passkey_change.py
+      - tests/test_vault_two_passkeys.py
   - id: AUTH-SETUP-950
     name: Owner replaces a forgotten Vault Passkey after the last Protected item is removed
     status: covered
@@ -1983,4 +1984,30 @@ scenarios:
     notes: >-
       Run on an isolated API 35 emulator with AVIBE_ANDROID_COMPAT_SCENARIO=1
       as documented in android/README.md. Ordinary CI skips this emulator test.
+  - id: AUTH-SETUP-958
+    name: Signing in again over a broken credential record saves the replacement or leaves everything as it was
+    status: covered
+    kind: recovery
+    layer: scenario
+    backend: shared
+    test:
+      - tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_hub_reauth_over_a_broken_credential_record_reaches_an_honest_terminal
+      - tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_hub_sign_in_beside_a_broken_record_refuses_its_account_and_takes_another
+    notes: >-
+      Real adapter completion, credential store and service; the engine's management API is a fixture. The account
+      behind the broken record stays taken for other Sources, another account can sign in beside it, and no grant
+      file is deleted in either ending.
+  - id: AUTH-SETUP-959
+    name: CLI confirms the published binding independently of slow tunnel preparation
+    status: covered
+    kind: historical_regression
+    layer: scenario
+    backend: remote-access
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_cli_pairing_reports_binding_while_connector_download_is_blocked
+    reason: >-
+      The real command redeems against a fixture and publishes the local binding.
+      The owned download remains blocked while the CLI reports success and status
+      reads its byte count. The pending start survives a closed terminal and
+      honors an explicit Stop. Without a UI owner the CLI shows the binding
+      while waiting and reports a download failure separately from the published pairing.
 next_priority: []

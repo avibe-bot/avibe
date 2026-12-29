@@ -29,7 +29,7 @@ async def _tool(tid, call, execute, *, marked=True, watch=False, name='bash'):
         return await fn()
 
     agent = SimpleNamespace(session_id=call.session_id, cwd='.', env={ENV: 'inherited'},
-                            _ctx=SimpleNamespace(turn_id=tid, cancel=CancelToken()), _speaks_by_send=marked,
+                            _ctx=SimpleNamespace(turn_id=tid, cancel=CancelToken()), _speaks_by_send=marked, defer_command_path=False,
                             _scope=SimpleNamespace(call=invoke), _cleanup=AsyncMock())
     block = ToolCallBlock(call.tool_call_id, name, {'command': 'true', 'watch': watch})
     outcome = await Agent._execute(agent, SimpleNamespace(execute=execute), block, call, AsyncMock())
@@ -46,11 +46,8 @@ def speaking(talk, capsys):
     from tests.test_cli_mutation_control_requests import _request as control, _spoken_setting
 
     controller = SimpleNamespace()
-    # Its own switch decides only where topics are off.
-    with talk[0].begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
 
-    async def submit(*value, handle='main', caller=None):
+    async def submit(*value, handle, caller=None):
         request = control('bot.speaking', ['bot', 'speaking', handle, *value],
                           env={'AVIBE_SESSION_ID': caller} if caller else {})
         response = await handle_control_request(controller, request.to_payload())
@@ -63,52 +60,19 @@ def speaking(talk, capsys):
 
 
 @pytest.mark.asyncio
-async def test_speaking_refusals_precede_any_change(talk, speaking, monkeypatch):
-    from storage import turn_speech
-    from storage.models import agent_sessions
-
-    engine, _, _ = talk
-    for caller in ('ses_main', 'ses_research'):
-        assert (await speaking(caller=caller))['enabled'] is False
-        for value in ('on', 'off'):
-            assert (await speaking(value, caller=caller))['code'] == 'partner_caller'
-    assert (await speaking('on', handle='missing'))['code'] == 'not_found'
-    assert (await speaking('on'))['changed']
-    with monkeypatch.context() as patch:
-        patch.setattr(turn_speech, '_ready', lambda: False)
-        assert (await speaking())['code'] == 'not_ready'
-        assert (await speaking('off'))['changed']
-        assert (await speaking('on'))['code'] == 'not_ready'
-    assert not (await speaking())['enabled']
-    with engine.begin() as conn:
-        conn.execute(agent_sessions.update().where(agent_sessions.c.id == 'ses_main').values(agent_backend='codex'))
-    assert await speaking('on') == dict(ok=False, code='wrong_backend', backend='codex')
+async def test_the_internal_switches_are_not_for_a_partner(talk, speaking):
+    for handle in ('+slip', '+every'):
+        for caller in ('ses_main', 'ses_research'):
+            assert (await speaking(handle=handle, caller=caller))['enabled'] is False
+            for value in ('on', 'off'):
+                assert (await speaking(value, handle=handle, caller=caller))['code'] == 'partner_caller'
+        assert await speaking('on', handle=handle, caller='ses1234567890') == dict(ok=True, enabled=True, changed=True)
+        assert await speaking('on', handle=handle) == dict(ok=True, enabled=True, changed=False)
+        assert await speaking('off', handle=handle) == dict(ok=True, enabled=False, changed=True)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('change', ['disabled', 'removed', 'backend'])
-async def test_speaking_can_always_clear_a_retained_mark(talk, partner, speaking, change):
-    from storage import turn_speech
-    from storage.models import agents
-
-    engine, _, _ = talk
-    bot, bots = partner
-    assert (await speaking('on', handle=bot.handle))['changed']
-    if change == 'removed':
-        bots.remove_bot(bot.handle)
-    else:
-        values = dict(enabled=False) if change == 'disabled' else dict(backend='codex')
-        with engine.begin() as conn:
-            conn.execute(agents.update().where(agents.c.id == bot.agent.id).values(**values))
-    refusal = 'wrong_backend' if change == 'backend' else 'not_found'
-    assert (await speaking('on', handle=bot.handle))['code'] == refusal
-    assert (await speaking(handle=bot.handle, caller='ses_main'))['enabled']
-    assert (await speaking('off', handle=bot.handle))['changed']
-    assert not (await speaking(handle=bot.handle))['enabled']
-
-
-@pytest.mark.asyncio
-async def test_speaking_command_freezes_live_turn_and_rearms_only_after_off(talk, speaking, caplog, published):
+def test_topics_switched_under_a_live_turn_change_the_next_one(talk):
+    """A pre-upgrade unmarked Turn keeps its policy; the next Turn is marked and tells the partner once."""
     from storage import turn_speech
     from tests.test_partner_topic_talk import main_delivery
 
@@ -117,38 +81,52 @@ async def test_speaking_command_freezes_live_turn_and_rearms_only_after_off(talk
         messages.append(conn, scope_id=None, session_id='ses_main', platform='avibe', author='agent',
                         message_type='result', text='earlier visible answer')
     live = start(engine, [main_delivery(engine)], 'before')
-    published.clear()
-    with caplog.at_level('INFO', logger='vibe.cli'):
-        assert await speaking('on', caller='ses1234567890') == dict(ok=True, enabled=True, changed=True, running=True)
-    assert not published
-    assert [m for m in caplog.messages if 'bot.speaking partner=' in m] == [
-        "bot.speaking partner=main value=on who='ses1234567890'"]
-    assert await speaking('on') == dict(ok=True, enabled=True, changed=False, running=True)
-    assert await speaking(caller='ses_main') == dict(ok=True, enabled=True, changed=False, running=True)
     with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE session_turns SET terminal_evidence_json='{}' WHERE id=?", (live,))
         assert accept(conn, live) and not turn_speech.marked(conn, live)
     assert end(engine, live)
-    for tid, first in [('one', True), ('two', False), ('three', True)]:
+    for tid, news in [('one', True), ('two', False)]:
         delivery = main_delivery(engine)
         start(engine, [delivery], tid)
         with engine.begin() as conn:
-            assert accept(conn, tid) and turn_speech.marked(conn, tid)
-            assert turn_speech.first_input(conn, delivery['id']) is first
-        if tid == 'one':
-            assert await speaking('on') == dict(ok=True, enabled=True, changed=False, running=False)
-        if tid == 'two':
-            assert await speaking('off') == dict(ok=True, enabled=False, changed=True, running=True)
-            assert await speaking('off') == dict(ok=True, enabled=False, changed=False, running=True)
-            assert await speaking() == dict(ok=True, enabled=False, changed=False, running=True)
-            with engine.connect() as conn:
-                assert turn_speech.marked(conn, tid)
+            assert accept(conn, tid) and turn_speech.marked(conn, tid) is True
+            assert turn_speech.first_input(conn, delivery['id']) is news
         assert end(engine, tid)
-        if tid == 'two':
-            assert await speaking('on') == dict(ok=True, enabled=True, changed=True, running=False)
-    assert (await speaking())['enabled'] and not (await speaking(handle='research'))['enabled']
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
-    assert await speaking('off', handle='research') == dict(ok=True, enabled=True, changed=False, running=False)
+
+
+def test_after_an_answer_to_a_script_only_that_the_next_one_is_shown_to_nobody(talk):
+    """Its asker reads nothing but the final message. The earlier ones of the partner were shown to nobody all the same."""
+    from core.agent_input import SPEAKING_AGAIN_LINE, SPEAKING_TRANSITION_LINE
+    from storage import turn_speech
+    from tests.test_partner_topic_talk import main_delivery
+
+    engine, _, _ = talk
+
+    def turn(tid, *, script=False):
+        delivery = main_delivery(engine)
+        with engine.begin() as conn:
+            if script:
+                conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, delivery_id, source_kind, created_at, updated_at, metadata_json) "
+                                     "VALUES (?, 'agent_run', 'running', 'ses_main', ?, 'cli', 'n', 'n', '{}')", (tid, delivery['id']))
+        start(engine, [delivery], tid)
+        with engine.begin() as conn:
+            assert accept(conn, tid) and turn_speech.marked(conn, tid) is not script
+            told = turn_speech.first_input(conn, delivery['id'])
+            if script:
+                messages.append(conn, scope_id=None, session_id='ses_main', platform='avibe', author='agent',
+                                message_type='result', text='An answer for the script')
+        assert end(engine, tid)
+        return told
+
+    # Before it has ever spoken by send the words are true as they are, whoever asked last.
+    assert not turn('s0', script=True) and turn('one') is True and turn('two') is False
+    for tid in ('s1', 's2'):
+        assert not turn(tid, script=True)
+    assert turn('three') == 'again' and turn('four') is False
+    for n in range(21):  # However many of them: that is no reason to say more than is known.
+        assert not turn(f'r{n}', script=True)
+    assert turn('five') == 'again' and turn('six') is False
+    assert SPEAKING_TRANSITION_LINE.startswith(SPEAKING_AGAIN_LINE + ' ') and 'earlier' not in SPEAKING_AGAIN_LINE
 
 
 @pytest.mark.asyncio
@@ -196,10 +174,43 @@ async def test_foreground_shell_only_and_replay_after_expiry(talk, monkeypatch, 
 
 
 @pytest.mark.asyncio
+async def test_what_a_script_writes_to_its_own_session_is_a_letter_to_it(talk, monkeypatch):
+    """Nobody reads what a Watch or Task is refused. The shell of a Turn that one of them woke has the same source, and a platform."""
+    from storage import turn_speech
+    from tests.test_vibey_agent import _insert_session
+
+    engine, _, _ = talk
+    with engine.begin() as conn:
+        _insert_session(conn, 'sesordinary01', None)
+        turn_speech.set_every_session(conn, True)
+    for sid, name in (('ses_main', 'main'), ('sesordinary01', 'sesordinary01')):
+        monkeypatch.setenv('AVIBE_SESSION_ID', sid)
+        for source in ('watch', 'scheduled_task'):
+            monkeypatch.setenv('AVIBE_CALLER_SOURCE', source)
+            assert send_room(None, _request(name)) is None and send_room(None, _request(name + '/7')) is None
+            assert send_room(None, _request(name, speech_call='gone', operation_key=uuid4().hex))['code'] == 'room_no_live_turn'
+            for sign, value in (('AVIBE_CALLER_BACKEND', 'vibey'), ('AVIBE_CALLER_PLATFORM', 'avibe')):  # Either will do.
+                with monkeypatch.context() as turn:
+                    turn.setenv(sign, value)
+                    assert send_room(None, _request(name))['code'] == 'room_no_live_turn'
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
+    tid, topic, _, call = await _call(talk)  # Also while its Session is at work; in a topic it stays refused.
+    with _running(tid, call):
+        assert send_room(None, _request('main')) is None and send_room(None, _request(topic))['code'] == 'room_background'
+
+
+@pytest.mark.asyncio
 async def test_unmarked_self_send_keeps_normal_admission_and_no_call_leaks(talk, monkeypatch):
     tid, _, _, call = await _call(talk, marked=False, main=True)
     monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
-    assert send_room(None, _request('main')) is None
+    # Its other Turns speak with this command, and in this one the final message is read. As a letter the words would come
+    # back to itself, and the user would never see them.
+    with talk[0].begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': True})
+    refused = send_room(None, _request('main'))
+    assert refused == {'ok': False, 'code': 'room_final_is_read', 'handle': 'main'}
+    # What it plainly means as a letter to itself stays one.
+    assert send_room(None, _request('main', queue=True)) is send_room(None, _request('main', later=True)) is None
     seen = []
 
     async def execute(_, ctx):
@@ -264,8 +275,7 @@ async def test_later_is_for_letters_only_and_shares_the_same_stamp(talk, monkeyp
         await _tool(tid, call, execute)
 
 
-@pytest.mark.parametrize('marked', [True, False])
-def test_partner_keeps_accepted_watch_words_across_handoffs(talk, marked):
+def test_partner_keeps_accepted_watch_words_across_handoffs(talk):
     from core.session_handoff import build_backend_handoff, build_fork_summary_handoff, recent_session_transcript
 
     engine, _, _ = talk
@@ -275,7 +285,6 @@ def test_partner_keeps_accepted_watch_words_across_handoffs(talk, marked):
             state='queued', snapshot=store.message_snapshot(scope_id=None, session_id=sid, platform='avibe',
                 author='harness', source='harness', message_type='harness', text=needle,
                 native_message_id='watch:def1:run1'), dispatch_text=needle)
-        topic_list_setting.update_settings(conn, {'enabled': marked})
     tid = start(engine, [row])
     with engine.begin() as conn:
         assert accept(conn, tid)
@@ -285,14 +294,13 @@ def test_partner_keeps_accepted_watch_words_across_handoffs(talk, marked):
         assert needle in build_backend_handoff(conn, sid, handoff, to_backend='codex')
         assert needle in build_fork_summary_handoff(conn, sid, backend='codex')
         page = messages.list_session_messages(conn, session_id=sid, tail=True)
-        assert (needle in json.dumps(page)) is not marked
+        assert needle not in json.dumps(page)
     assert needle in recent_session_transcript(sid)
 
 
 @pytest.mark.parametrize('role,source', [('member', 'email'), ('viewer', 'email'),
                                         ('owner', 'organization_group'), ('owner', 'owner')])
-@pytest.mark.parametrize('marked', [True, False])
-def test_trigger_projection_in_history_events_and_both_searches(talk, role, source, marked):
+def test_trigger_projection_in_history_events_and_both_searches(talk, role, source):
     engine, _, _ = talk
     sid, needle = 'ses_main', 'sensitive-trigger-words'
     with engine.begin() as conn:
@@ -300,10 +308,9 @@ def test_trigger_projection_in_history_events_and_both_searches(talk, role, sour
             priority='p3', state='queued', snapshot=store.message_snapshot(scope_id=None, session_id=sid,
             platform='avibe', author='harness', source='harness', message_type='harness', text=needle,
             native_message_id='watch:private-definition:run'), dispatch_text=needle)
-        topic_list_setting.update_settings(conn, {'enabled': marked})
     tid = start(engine, [row])
     context = AuthorizationContext(instance_role=role, is_remote=True, subject=role, instance_access_source=source)
-    visible = not marked or source == 'owner'
+    visible = role != 'viewer'
     with engine.begin() as conn:
         accept(conn, tid)
         raw = messages.get_message(conn, row['id'])

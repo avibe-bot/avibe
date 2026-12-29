@@ -167,6 +167,7 @@ class APIKeyVendorCatalogEntry:
     # The models.dev provider whose entries describe what this vendor's
     # official endpoint accepts; ``None`` when no mapping has been verified.
     models_dev_provider: str | None = None
+    chat_tool_reasoning_required: bool = False
     # Built-ins are catalog rows, not addable API-key vendors.
     built_in: bool = False
     source_id: str | None = None
@@ -197,7 +198,7 @@ def _validate_search_catalog(item: object, *, protocol: str, built_in: bool = Fa
     if not isinstance(item, dict):
         raise ValueError("api-key vendor search catalog is invalid")
     required = {"service_id", "endpoint", "auth", "request", "result", "limits", "price", "free_check", "service_refused_statuses", "outcomes", "billing", "tool_only"}
-    optional = {"headers", "privacy"}
+    optional = {"headers", "privacy", "last_in_chain"}
     if protocol != "search":
         required.add("auto_enroll")
     if built_in:
@@ -223,6 +224,8 @@ def _validate_search_catalog(item: object, *, protocol: str, built_in: bool = Fa
                 or not _valid_static_headers(mcp.get("headers"))
             ):
                 raise ValueError("api-key vendor keyless MCP catalog is invalid")
+    if type(item.get("last_in_chain", False)) is not bool:
+        raise ValueError("api-key vendor search catalog order flag is invalid")
     if "headers" in item and not _valid_static_headers(item.get("headers")):
         raise ValueError("api-key vendor search catalog headers are invalid")
     if "privacy" in item:
@@ -261,6 +264,14 @@ def _validate_search_catalog(item: object, *, protocol: str, built_in: bool = Fa
             or not isinstance(reported_cost.get("estimate"), bool)
         ):
             raise ValueError("api-key vendor search catalog reported cost is invalid")
+    if "completion" in item["result"]:
+        rule = item["result"]["completion"]
+        if (
+            not isinstance(rule, dict)
+            or set(rule) != {"metadata", "status", "success", "error", "no_results"}
+            or any(not isinstance(value, str) or not value for value in rule.values())
+        ):
+            raise ValueError("api-key vendor search catalog completion rule is invalid")
     results_max = item["limits"].get("results_max")
     # Keep a fixed per-request results ceiling across catalog updates.
     if isinstance(results_max, bool) or not isinstance(results_max, int) or not 1 <= results_max <= 100:
@@ -337,8 +348,11 @@ def api_key_vendor_catalog() -> tuple[APIKeyVendorCatalogEntry, ...]:
         protocol = item.get("protocol")
         official_base_url = normalize_model_hub_base_url(item.get("official_base_url"))
         models_dev_provider = item.get("models_dev_provider")
+        chat_required = item.get("chat_tool_reasoning_required", False)
         if (
-            vendor_id == "custom"
+            not isinstance(chat_required, bool)
+            or (chat_required and protocol != "openai_chat")
+            or vendor_id == "custom"
             or vendor_id in seen_ids
             or not isinstance(label, str)
             or not label.strip()
@@ -380,6 +394,7 @@ def api_key_vendor_catalog() -> tuple[APIKeyVendorCatalogEntry, ...]:
                 label=label.strip(),
                 official_base_url=official_base_url,
                 protocol=protocol,
+                chat_tool_reasoning_required=chat_required,
                 models_dev_provider=models_dev_provider.strip() if models_dev_provider else None,
                 search=search,
                 responses_reasoning=reasoning,

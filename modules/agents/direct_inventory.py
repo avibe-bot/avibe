@@ -68,7 +68,7 @@ async def _codex(binary: str, scope: NativeScope) -> list[PickerModel]:
 
 
 async def _claude(settings, binary: str, scope: NativeScope, controller) -> list[PickerModel]:
-    from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
+    from modules.claude_sdk_compat import ClaudeAgentOptions, ClaudeSDKClient
     from vibe.claude_config import CLAUDE_NATIVE_MCP_DISABLED
     from core.handlers.direct_inventory_identity import SUBSCRIPTION, claude_auth_overridden, claude_picker_environment
 

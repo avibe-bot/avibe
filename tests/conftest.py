@@ -350,6 +350,13 @@ def _record_test_processes(request):
     yield
 
 
+def _reset_controller_process() -> None:
+    # internal_server.create_app() marks the whole process, not just the app.
+    inbox_events = sys.modules.get("core.inbox_events")
+    if inbox_events is not None:
+        inbox_events._CONTROLLER_PROCESS = False
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_setup(item):
     """Open the test's network window before any fixture it needs is set up (tests/network_guard.py)."""
@@ -374,6 +381,8 @@ def pytest_runtest_teardown(item):
     try:
         return (yield)
     finally:
+        # Run after fixture finalizers: monkeypatch.undo() can restore a controller role.
+        _reset_controller_process()
         _active_test_processes = None
         processes = item.stash.get(_TEST_PROCESSES, None)
         if processes is not None:
@@ -636,20 +645,40 @@ def precut_registry(tmp_path, _sqlite_state_template_factory, registry_shape):
 @pytest.fixture
 def historical_parent_graph(monkeypatch, tmp_path, registry_shape):
     """A graph/model pair for source controls of migrations through the parent."""
-    from tests.fixtures.registry_positions import parent_writer_context
+    from storage import importer
+    from storage.db import dispose_cached_sqlite_engines
+    from tests.fixtures.registry_positions import install_parent_writer
 
-    with parent_writer_context(monkeypatch, tmp_path):
+    # Install directly on the test's monkeypatch (not a nested context) so any
+    # further monkeypatch.setattr(migrations, "alembic_dir", ...) inside a test
+    # unwinds in LIFO order back to the real repo graph rather than restoring
+    # this fixture's temporary parent-writer-alembic lambda after teardown.
+    install_parent_writer(monkeypatch, tmp_path)
+    try:
         yield
+    finally:
+        dispose_cached_sqlite_engines()
+        importer.reset_ensured_sqlite_state()
+        importer._installed_schema_revision.cache_clear()
+        importer._installed_schema_epoch.cache_clear()
 
 
 @pytest.fixture
 def original_cut_graph(monkeypatch, tmp_path):
-    from tests.fixtures.registry_positions import parent_writer_context
+    from storage import importer
+    from storage.db import dispose_cached_sqlite_engines
+    from tests.fixtures.registry_positions import install_parent_writer
 
-    with parent_writer_context(monkeypatch, tmp_path, through_cut=True) as graph:
-        # The sentinel test may extend this fixture-owned copy, not repatch the graph pointer.
-        graph.resolve().relative_to(tmp_path.resolve())
+    graph = install_parent_writer(monkeypatch, tmp_path, through_cut=True)
+    # The sentinel test may extend this fixture-owned copy, not repatch the graph pointer.
+    graph.resolve().relative_to(tmp_path.resolve())
+    try:
         yield graph
+    finally:
+        dispose_cached_sqlite_engines()
+        importer.reset_ensured_sqlite_state()
+        importer._installed_schema_revision.cache_clear()
+        importer._installed_schema_epoch.cache_clear()
 
 
 @pytest.fixture
@@ -760,6 +789,11 @@ def sqlite_schema_db_factory(sqlite_db_factory, _sqlite_schema_template_factory)
 
 
 @pytest.fixture(autouse=True)
+def _isolate_controller_process():
+    _reset_controller_process()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_vibe_remote_home(request, tmp_path, monkeypatch):
     isolated_home = tmp_path / "home"
     for name, value in _home_env(isolated_home).items():
@@ -863,16 +897,18 @@ def _stubbed_for_this_test(name: str, stub):
 def _no_background_web_push(request: pytest.FixtureRequest, monkeypatch):
     """Keep the delayed Web Push sender off a thread that outlives its test.
 
-    Persisting a notifiable Workbench message schedules
-    ``_send_to_enabled_subscriptions`` on a daemon thread that sleeps
-    ``WEB_PUSH_NOTIFICATION_DELAY_SECONDS`` and only then resolves the state
-    paths. By then the test that scheduled it has usually ended; one such thread
-    woke while the next test's home isolation was half applied, resolved the
-    developer's real home and migrated its database. Scheduling still runs, and
-    the payloads that would have been pushed are returned, so a test that asserts
-    on them requests this fixture. ``real_web_push_sender`` opts out a test that
-    drives the sender itself. Badge reconciliation uses a separate delayed
-    worker that opens the then-current home; don't start it in unrelated tests.
+    Persisting or revising a notifiable Workbench message schedules
+    ``_send_to_enabled_subscriptions``, ``ring_again``, or ``new_words`` on a
+    daemon thread that sleeps ``WEB_PUSH_NOTIFICATION_DELAY_SECONDS`` and only
+    then resolves the state paths. By then the test that scheduled it has
+    usually ended; one such thread woke while the next test's home isolation
+    was half applied, resolved the developer's real home and migrated its
+    database, or created an empty database in the next test's fresh home.
+    Scheduling still runs, and the payloads that would have been pushed are
+    returned, so a test that asserts on them requests this fixture.
+    ``real_web_push_sender`` opts out a test that drives the sender itself.
+    Badge reconciliation uses a separate delayed worker that opens the
+    then-current home; don't start it in unrelated tests.
     """
 
     if request.node.get_closest_marker("real_web_push_sender"):
@@ -880,9 +916,14 @@ def _no_background_web_push(request: pytest.FixtureRequest, monkeypatch):
         return
     pushed: list[dict] = []
 
+    def record_push(payload: dict, *_args, **_kwargs) -> None:
+        pushed.append(payload)
+
     def stub(web_push_notifications) -> None:
-        monkeypatch.setattr(web_push_notifications, "_send_to_enabled_subscriptions", pushed.append)
+        monkeypatch.setattr(web_push_notifications, "_send_to_enabled_subscriptions", record_push)
         monkeypatch.setattr(web_push_notifications, "schedule_badge_reconciliation", lambda user_key, context: None)
+        monkeypatch.setattr(web_push_notifications, "ring_again", lambda engine, session_id, message_id: None)
+        monkeypatch.setattr(web_push_notifications, "new_words", lambda engine, session_id, message_id: None)
 
     with _stubbed_for_this_test("core.web_push_notifications", stub):
         yield pushed
