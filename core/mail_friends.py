@@ -399,10 +399,11 @@ class Friends:
                     request=value.request, name=value.from_name, same_owner=same_owner))
                 _schedule(conn, self.scope, peer, value.request, value.from_name, now, addressed=value.to_name)
             else:
-                _put(conn, self.scope, "incoming", instance, {
+                uid = _put(conn, self.scope, "incoming", instance, {
                     "peer": asdict(peer), "from": value.from_name, "to": value.to_name, "subject": value.subject,
                     "note": value.body, "same_owner": same_owner, "request": value.request, "bot": mail_names.recipient(conn, value.to_name),
                 }, now, due=now + LIFETIME)
+                mail_key_notices.ask(conn, self.scope, "ask:", instance, uid, f"{value.from_name}@{peer.label}", now, note=value.body, again=LIFETIME)
             conn.execute(decisions.insert().values(**identity, recipient_key_id=recipient_key, sender_key_id=peer.key_id,
                                                    action="discarded", charged_at=now.isoformat()))
 
@@ -460,7 +461,7 @@ class Friends:
     def expire(self) -> None:
         now = mail._now()
         waiting = select(work.c.id).filter_by(**self.scope).where(
-            work.c.kind.in_(("incoming", "proposal")), work.c.due_at <= now.isoformat())
+            work.c.kind.in_(("incoming", "proposal", mail_key_notices.RUNG)), work.c.due_at <= now.isoformat())
         due = select(friends.c.instance_id).filter_by(**self.scope).where(
             friends.c.state.in_(("asked", "ended")), friends.c.since <= (now - LIFETIME).isoformat())
         with self.store._connection() as conn:
@@ -476,6 +477,7 @@ def decline(conn, data):
 
 def expire_local(conn, scope, now):
     mail_quiet.expire(conn, now)
+    mail_key_notices.expire(conn, scope, now)
     gone = select(friends.c.instance_id).filter_by(**scope, state="ended").where(
         friends.c.since <= (now - LIFETIME).isoformat()).limit(100)
     conn.execute(friends.delete().filter_by(**scope).where(friends.c.instance_id.in_(gone)))

@@ -8,7 +8,7 @@ import re
 
 from sqlalchemy import case, func, select, tuple_, union_all
 
-from core import mail, mail_friends as grants, mail_names, mail_own, mail_people, mail_pins, mail_quiet
+from core import mail, mail_friends as grants, mail_key_notices, mail_names, mail_own, mail_people, mail_pins, mail_quiet
 from core.mail import MailError
 from core.mail_content import _CONTROL
 from core.mail_friends import Friends, friends, work
@@ -63,8 +63,9 @@ def propose(conn, book: Friends, session: str, address: str, note: str) -> dict:
     if conn.scalar(select(func.count()).select_from(work).filter_by(**book.scope, kind="proposal")) >= 20:
         raise MailError("limit")
     address = f"{name}@{label}"
-    grants._put(conn, book.scope, "proposal", label, dict(address=address, bot=bot, session=session, reason=note),
-                now, due=now + grants.LIFETIME)
+    uid = grants._put(conn, book.scope, "proposal", label, dict(address=address, bot=bot, session=session, reason=note),
+                      now, due=now + grants.LIFETIME)
+    mail_key_notices.ask(conn, book.scope, "propose:", label, uid, address, now, again=grants.LIFETIME, name=mail_names._bots(conn).get(bot) or (None if bot == "main" else bot))
     return {"to": address}
 
 

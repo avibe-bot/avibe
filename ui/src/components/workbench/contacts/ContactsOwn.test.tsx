@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiContext } from '@/context/apiContextInstance';
 import type { ApiContextType } from '@/context/ApiContext';
 import { BotsContext, type BotsState } from '@/context/BotsContext';
+import { WorkbenchInboxContext, type InboxState } from '@/context/WorkbenchInboxContext';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
 import i18n from '@/i18n';
 import { createFakeFriendsServer } from '@/lib/__fixtures__/friendsServer';
@@ -91,6 +92,7 @@ function renderContacts(options: {
   isDesktop?: boolean;
   bots?: Bot[];
   cardAddressesByHandle?: Record<string, BotCardAddress[]>;
+  inbox?: InboxState;
 } = {}) {
   mockIsDesktop = options.isDesktop ?? true;
   const capabilities = options.capabilities ?? OWNER_INSTANCE_CAPABILITIES;
@@ -146,10 +148,12 @@ function renderContacts(options: {
             }}
           >
             <BotsContext.Provider value={botsState}>
-              <Routes>
-                <Route path="/contacts" element={<ContactsPage />} />
-                <Route path="/contacts/:handle" element={<ContactsPage />} />
-              </Routes>
+              <WorkbenchInboxContext.Provider value={options.inbox}>
+                <Routes>
+                  <Route path="/contacts" element={<ContactsPage />} />
+                  <Route path="/contacts/:handle" element={<ContactsPage />} />
+                </Routes>
+              </WorkbenchInboxContext.Provider>
               <LocationSpy />
             </BotsContext.Provider>
           </InstanceAuthorizationContext.Provider>
@@ -328,6 +332,26 @@ describe('「我的实例」', () => {
     fireEvent.click(screen.getByRole('button', { name: '是我的' }));
     expect(await screen.findByRole('alert')).toBeTruthy();
     expect(screen.getByRole('button', { name: '不是我的' })).toBeTruthy();
+  });
+
+  it('is brought into view where a notice led to it, and the others stay with it', async () => {
+    const shown = vi.fn();
+    Element.prototype.scrollIntoView = shown;
+    start({ own_asks: [ASK, { ...ASK, id: 'ask-loft', avibe: 'loft' }] }, { initialEntry: '/contacts?view=requests&request=ask-loft' });
+    await waitFor(() => expect((document.activeElement as HTMLElement).dataset.ownAskId).toBe('ask-loft'));
+    expect(shown).toHaveBeenCalledTimes(1);
+    expect(document.querySelectorAll('[data-own-ask-id]')).toHaveLength(2);
+  });
+
+  it.each([
+    [1, 1],
+    [2, 0], // A read goes up to a message, and would take an earlier notice with it.
+  ])('counts the notice as read by the tap on its push, where %i are unread there', async (unread, times) => {
+    const markRead = vi.fn().mockResolvedValue(true);
+    const inbox = { unreadBySession: { 'ses-workspace-notices': unread }, unreadLoaded: true, markRead } as unknown as InboxState;
+    start({ own_asks: [ASK] }, { initialEntry: '/contacts?view=requests&request=ask-attic&msg=m-7', inbox });
+    await screen.findByRole('button', { name: '是我的' });
+    expect(markRead.mock.calls).toEqual(Array(times).fill(['ses-workspace-notices', 'm-7']));
   });
 
   it('is not there without any', async () => {

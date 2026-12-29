@@ -13,6 +13,7 @@ import { Plus } from 'lucide-react';
 import { AVIBE_BOT_APP_URL } from '@/components/devices/paths';
 import { Button } from '@/components/ui/button';
 import { ApiError, useApi } from '@/context/ApiContext';
+import { useWorkbenchInbox } from '@/context/WorkbenchInboxContext';
 import { useBots } from '@/context/BotsContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import type { HarnessWaitsCounts } from '@/lib/apiClient/types';
@@ -32,6 +33,7 @@ import { PartnerMailbox } from '../letters/PartnerMailbox';
 import { useFriends, type FriendsActionResult } from '../letters/useFriends';
 import { useFriendsCount } from '../letters/useFriendsCount';
 import { useHasOpenMailbox, useQuietMail } from '../letters/useQuietMail';
+import { WORKSPACE_NOTICE_SESSION_ID } from '../sessionArchived';
 import { newTopicPath } from '../topics/newTopicPath';
 import { AddFriendDialog } from './AddFriendDialog';
 import { BlockedCardView } from './BlockedCardView';
@@ -69,7 +71,8 @@ import { CardWaitRow } from '../waits/CardWaitRow';
 import { SentRequestCardView } from './SentRequestCardView';
 
 type FriendsDetailSelection =
-  | { kind: 'requests' }
+  /** `id`: the one a notice leads to; `msg`: that notice, which has been read by it. */
+  | { kind: 'requests'; id?: string | null; msg?: string | null }
   | { kind: 'mail'; mail: MailSelection }
   /** `name`: of 「我的实例」, which partner of that Avibe. */
   | { kind: 'friend'; id: string; name?: string | null }
@@ -78,7 +81,7 @@ type FriendsDetailSelection =
 
 function readFriendsDetailFromSearch(search: string): FriendsDetailSelection | null {
   const params = new URLSearchParams(search);
-  if (params.get('view') === 'requests') return { kind: 'requests' };
+  if (params.get('view') === 'requests') return { kind: 'requests', id: params.get('request'), msg: params.get('msg') };
   const mail = readMailSelection(params);
   if (mail) return { kind: 'mail', mail };
   const friendId = params.get('friend');
@@ -135,6 +138,20 @@ function focusBySelectorOrFallback(
     }
   }
   root.querySelector<HTMLElement>(fallbackSelector)?.focus({ preventScroll: true });
+}
+
+/** The push has led here, past the Inbox: what it said has been read by that. Only where nothing else of the same place is unread, for a read
+ *  goes up to a message and would take an earlier notice with it. */
+function NoticeRead({ messageId }: { messageId: string }) {
+  const { unreadBySession, unreadLoaded, markRead } = useWorkbenchInbox({ feed: false });
+  const done = useRef(false);
+  const only = unreadLoaded === true && unreadBySession[WORKSPACE_NOTICE_SESSION_ID] === 1;
+  useEffect(() => {
+    if (!only || done.current) return;
+    done.current = true;
+    void markRead(WORKSPACE_NOTICE_SESSION_ID, messageId);
+  }, [only, markRead, messageId]);
+  return null;
 }
 
 // Per-history-entry phone list scroll position so Back from a card restores the exact spot.
@@ -993,7 +1010,10 @@ export function ContactsPage({
     );
   } else if (activeFriendsDetail?.kind === 'requests') {
     detail = (
+      <>
+      {activeFriendsDetail.msg ? <NoticeRead key={activeFriendsDetail.msg} messageId={activeFriendsDetail.msg} /> : null}
       <FriendRequestsView
+        focusId={activeFriendsDetail.id}
         ownAsks={friendsState.ownAsks}
         onAnswerOwn={handleAnswerOwn}
         keptAsFriends={kept.filter((item) => item.on === 'requests').map(({ id, avibe }) => ({ id, avibe, accountHref: AVIBE_BOT_APP_URL }))}
@@ -1012,6 +1032,7 @@ export function ContactsPage({
         onAnswerProposal={(input) => friendsState.answerProposal(input)}
         onBack={!isDesktop ? handleBackToList : undefined}
       />
+      </>
     );
   } else if (
     activeFriendsDetail?.kind === 'friend' ||

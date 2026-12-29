@@ -7340,6 +7340,7 @@
     },
     "failureNextStep": {
       "openModels": "打开「模型」页",
+      "openContactRequests": "打开「好友申请」",
       "askAdmin": "请联系 Avibe 管理员在「模型」页处理。",
       "continueOnVibey": "切换到 Vibey 继续",
       "continuedOnVibey": "已切换到 Vibey"
