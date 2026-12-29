@@ -30,7 +30,9 @@ FIRST, PROPOSED = "first:", "propose:"  # The beginnings of its slots.
 RUNG = "rung"  # That this Avibe has rung, for good; and under FIRST alone when any of them did.
 QUIET = timedelta(hours=1)
 AGAIN = timedelta(minutes=5)  # After a card that could not be written.
-ROW = "first_row"  # A first letter that has rung and that he has not seen: a row of its own in his Inbox, one for each ring.
+#: A first letter that has rung and that he has not seen: a row of its own in his Inbox, one for each ring. They lie apart from all that is kept of a pairing, which
+#: only grows, for every page asks for them at each turn.
+ROWS = dict(backend_origin="", local_instance_id="", kind="first_row")
 TIMES = 3  # A day, while he takes none of the strangers in: numbers are cheap for somebody who wants to annoy him.
 #: In the message, for its push and for the button under it.
 EVENT = "contact_request"
@@ -128,7 +130,7 @@ def expire(conn, scope, now) -> None:
     uid = func.json_extract(work.c.payload_json, "$.uid")
     for group in (FIRST, PROPOSED):
         conn.execute(work.delete().filter_by(**scope, kind=QUESTION).where(work.c.slot.startswith(group), ~_stands(group, uid).exists()))
-    conn.execute(work.delete().filter_by(**scope, kind=ROW).where(~_stands(FIRST, uid).exists()))
+    conn.execute(work.delete().filter_by(**ROWS).where(~_stands(FIRST, uid).exists()))
 
 
 def _stands(group: str, uid):
@@ -151,14 +153,13 @@ def _new_to_him(conn, uids) -> set[str]:
 
 def rows(conn) -> list[dict]:
     """The first letters that stand in his Inbox, newest first. Only for the owner, and only while the letter is a stranger's that he has not seen. No
-    pairing is asked for: a reset clears the rows with everything else of it. Every page asks this at each turn, so only the rows of a pairing are looked at,
-    and never the many that belong to letters alone."""
+    pairing is asked for: a reset clears the rows with everything else of it. Every page asks this at each turn, so it looks at them alone."""
     from core import mail_list, mail_names
 
     c = letters.c
     found = conn.execute(select(work.c.id, work.c.created_at, c.id.label("letter"), c.from_addr, c.to_bot, c.date, func.substr(c.body, 1, 300).label("text")).join(
-        letters, c.id == func.json_extract(work.c.payload_json, "$.uid")).where(
-            work.c.backend_origin > "", work.c.kind == ROW, c.stranger.is_not(None), c.quiet.is_(None)).order_by(work.c.created_at.desc())).all()
+        letters, c.id == func.json_extract(work.c.payload_json, "$.uid")).filter(
+        *(work.c[key] == value for key, value in ROWS.items()), c.stranger.is_not(None), c.quiet.is_(None)).order_by(work.c.created_at.desc())).all()
     if not found or not mail_names.letters_released(conn) or not mail_names.strangers_released(conn):
         return []
     new = _new_to_him(conn, [row.letter for row in found])
@@ -209,7 +210,7 @@ def _paid(engine, row: Owed) -> bool:
             if told and row.group == FIRST:  # Of several that ring together the newest stands there; all of them lie with the strangers.
                 now, scope, newest = mail._now(), asdict(row.binding), max(told, key=lambda each: each.created_at)
                 _ring(conn, scope, [*_rang(conn, scope, now), now.isoformat()], now)
-                _put(conn, scope, ROW, newest.slot, dict(uid=json.loads(newest.payload_json)["uid"]), now)
+                _put(conn, {key: ROWS[key] for key in scope}, ROWS["kind"], newest.slot, dict(uid=json.loads(newest.payload_json)["uid"]), now)
                 changed(conn)
             return bool(told)
 

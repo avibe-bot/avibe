@@ -443,7 +443,8 @@ def test_a_page_that_asks_for_the_rows_never_goes_through_the_whole_table(notice
         assert _stand(notices) == []
     finally:
         event.remove(notices.engine, "before_cursor_execute", capture)
-    assert plans and not any(step.startswith("SCAN") for step in plans), plans
+    first = next(step for step in plans if "mail_friend_work" in step)
+    assert "backend_origin=? AND local_instance_id=? AND kind=?" in first and not any(step.startswith("SCAN") for step in plans), plans
 
 
 def test_the_number_outside_the_page_goes_with_the_row(homes, monkeypatch):  # noqa: F811
@@ -497,7 +498,7 @@ def test_the_row_goes_with_its_reason(notices, gone):
     assert _stand(notices) == []
     with notices.engine.begin() as conn:
         mail_friends.expire_local(conn, asdict(BINDING), mail._now())
-        assert bool(conn.execute(select(models.mail_friend_work).filter_by(kind=mail_key_notices.ROW)).all()) == (gone == "stopped")
+        assert bool(conn.execute(select(models.mail_friend_work).filter_by(**mail_key_notices.ROWS)).all()) == (gone == "stopped")
 
 
 def test_whoever_is_cut_off_between_the_row_and_the_ring_is_not_rung_for_twice(notices, monkeypatch):
