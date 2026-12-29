@@ -263,13 +263,76 @@ def test_shown_names_resolves_all_contact_kinds_by_address_and_fails_closed(monk
         }
 
 
-def test_shown_names_queries_stay_indexed_and_bounded_to_requested_addresses(monkeypatch):
-    from sqlalchemy import event
+def test_shown_names_resolves_second_address_of_same_avibe_and_excludes_single_address_block(monkeypatch):
+    from core import mail_friends as grants
 
     engine = _memory_conn()
     _patch_mail_env(monkeypatch, letters_on=True, outside_on=True)
+    scope = dict(backend_origin="https://avibe.bot", local_instance_id="inst_local")
+    now = datetime(2026, 12, 30, 0, 10, tzinfo=timezone.utc)
     with engine.begin() as conn:
         _seed_contacts(conn, "https://avibe.bot", "inst_local")
+        friend_row = conn.execute(
+            mail_friends.select().filter_by(**scope, instance_id="inst_example")
+        ).one()
+        # Add a second address on the same friend Avibe ("example") with its own nickname.
+        grants.also(conn, scope, friend_row, "ops", now, nickname="Example Ops")
+        assert mail_box.shown_names(
+            conn, ["pm@example", "ops@example", "other@example"]
+        ) == {
+            "pm@example": "Sam",
+            "ops@example": "Example Ops",
+            "other@example": None,
+        }
+
+        # Blocking ops@example alone removes it from Contacts and records a per-address block;
+        # ops@example must not be offered while pm@example on the same Avibe stays resolved.
+        all_contacts = grants.contacts(conn, scope, "inst_example")
+        ops_contact = all_contacts["ops@inst_example"]
+        grants.take_out(conn, scope, ops_contact, reason="blocked")
+        grants._put(
+            conn,
+            scope,
+            "blocked",
+            "ops@inst_example",
+            dict(label="example", address="ops", name="Example Ops", was=dict(nickname="Example Ops", remark=None)),
+            now,
+        )
+        assert mail_box.shown_names(conn, ["pm@example", "ops@example"]) == {
+            "pm@example": "Sam",
+            "ops@example": None,
+        }
+
+        # Defense in depth: even if a per-address blocked row sits alongside a primary/ALSO row,
+        # the blocked address alone is never offered.
+        grants._put(
+            conn,
+            scope,
+            "blocked",
+            "pm@inst_example",
+            dict(label="example", address="pm", name="Sam"),
+            now,
+        )
+        assert mail_box.shown_names(conn, ["pm@example", "ops@sandbox"]) == {
+            "pm@example": None,
+            "ops@sandbox": "Sandbox Ops",
+        }
+
+
+def test_shown_names_queries_stay_indexed_and_bounded_to_requested_addresses(monkeypatch):
+    from sqlalchemy import event
+    from core import mail_friends as grants
+
+    engine = _memory_conn()
+    _patch_mail_env(monkeypatch, letters_on=True, outside_on=True)
+    scope = dict(backend_origin="https://avibe.bot", local_instance_id="inst_local")
+    now = datetime(2026, 12, 30, 0, 10, tzinfo=timezone.utc)
+    with engine.begin() as conn:
+        _seed_contacts(conn, "https://avibe.bot", "inst_local")
+        friend_row = conn.execute(
+            mail_friends.select().filter_by(**scope, instance_id="inst_example")
+        ).one()
+        grants.also(conn, scope, friend_row, "ops", now, nickname="Example Ops")
         plans: list[str] = []
 
         def _explain(conn_ev, cursor, statement, parameters, context, many):
@@ -284,9 +347,10 @@ def test_shown_names_queries_stay_indexed_and_bounded_to_requested_addresses(mon
         event.listen(engine, "before_cursor_execute", _explain)
         try:
             assert mail_box.shown_names(
-                conn, ["pm@example", "wai@sample", "nick@sample", "alice@example.com"]
+                conn, ["pm@example", "ops@example", "wai@sample", "nick@sample", "alice@example.com"]
             ) == {
                 "pm@example": "Sam",
+                "ops@example": "Example Ops",
                 "wai@sample": "歪比 · sample",
                 "nick@sample": "老歪",
                 "alice@example.com": "Sam",

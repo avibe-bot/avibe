@@ -5,7 +5,8 @@ import json
 from sqlalchemy import case, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from core import mail, mail_failures, mail_fetch, mail_files, mail_names, mail_outside, mail_own, mail_people
+from core import mail, mail_failures, mail_fetch, mail_files, mail_friends, mail_names, mail_outside, mail_own, mail_people
+from core.mail_friends import contacts
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.models import (
     mail_friend_work as work, mail_friends as friends, mail_known as known_to, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs,
@@ -97,6 +98,7 @@ def shown_names(conn, addresses) -> dict[str, str | None]:
     by_addr: dict[str, str | None] = {}
     if avibe_labels:
         own_rows: list[tuple[str, str]] = []
+        friend_rows = []
         for offset in range(0, len(avibe_labels), _SHOWN_NAMES_CHUNK):
             chunk = avibe_labels[offset : offset + _SHOWN_NAMES_CHUNK]
             for row in conn.execute(
@@ -117,10 +119,54 @@ def shown_names(conn, addresses) -> dict[str, str | None]:
             ):
                 if row.added_by == mail_own.OWN:
                     own_rows.append((row.instance_id, row.label))
-                elif row.name:
-                    addr_key = f"{row.name}@{row.label}".lower()
-                    name = (row.nickname or row.display_name or "").strip() or None
-                    by_addr.setdefault(addr_key, name)
+                else:
+                    friend_rows.append(row)
+        if friend_rows:
+            # Match mail_friends.contacts() / of() semantics (primary row, ALSO rows,
+            # pre-12-24 whole-Avibe rows, and per-address blocks) via bounded PK seeks.
+            who_slots = [
+                f"{partner_name}@{row.instance_id}"
+                for row in friend_rows
+                for partner_name in sorted(avibe_names_by_label.get(row.label.lower(), ()))
+            ]
+            also_nick_by_slot: dict[str, str | None] = {}
+            blocked_who: set[str] = set()
+            for offset in range(0, len(who_slots), _SHOWN_NAMES_CHUNK):
+                chunk = who_slots[offset : offset + _SHOWN_NAMES_CHUNK]
+                for wrow in conn.execute(
+                    select(work.c.kind, work.c.slot, work.c.payload_json)
+                    .filter_by(**scope)
+                    .where(
+                        work.c.kind.in_((mail_friends.ALSO, "blocked")),
+                        work.c.slot.in_(chunk),
+                    )
+                ):
+                    if wrow.kind == "blocked":
+                        blocked_who.add(wrow.slot)
+                    else:
+                        try:
+                            payload = json.loads(wrow.payload_json)
+                        except (TypeError, ValueError):
+                            continue
+                        nick = payload.get("nickname")
+                        also_nick_by_slot[wrow.slot] = (
+                            nick.strip() if isinstance(nick, str) and nick.strip() else None
+                        )
+            for row in friend_rows:
+                row_label = row.label.lower()
+                row_name = row.name.lower() if isinstance(row.name, str) and row.name else None
+                row_shown = (row.nickname or row.display_name or "").strip() or None
+                for partner_name in avibe_names_by_label.get(row_label, ()):
+                    who = f"{partner_name}@{row.instance_id}"
+                    if who in blocked_who:
+                        continue
+                    addr_key = f"{partner_name}@{row_label}"
+                    if row_name == partner_name:
+                        by_addr.setdefault(addr_key, row_shown)
+                    elif who in also_nick_by_slot:
+                        by_addr.setdefault(addr_key, also_nick_by_slot[who])
+                    elif row_name is None:
+                        by_addr.setdefault(addr_key, row_shown)
         if own_rows:
             own_label_by_id = dict(own_rows)
             own_ids = list(own_label_by_id)
@@ -254,6 +300,8 @@ def describe(conn, out, bot, *, own=False, group=None):
         """, (bot, origin, local, origin, local, mail._now().isoformat())).all()
         # `called` is his own name for them, `display` what they call themselves.
         items = [dict(address=address, state=state, **({"called": his} if his else {})) for state, address, his in rows if state != "writer"]
+        items += [dict(address=f"{one.name}@{one.row.label}", state="blocked" if one.row.blocked_at else one.row.state, **({"called": one.nickname} if one.nickname else {}))
+                  for one in contacts(conn, dict(backend_origin=origin, local_instance_id=local)).values() if one.also]
         items += [dict(address=f"{each['name']}@{entry['avibe']}", state="own", **{key: each[key] for key in ("called", "display") if each[key]})
                   for entry in mail_own.listed(conn, dict(backend_origin=origin, local_instance_id=local), {})[0] if entry["state"] == "friend"
                   for each in entry["names"]]

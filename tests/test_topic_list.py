@@ -289,7 +289,7 @@ def test_page_key_survives_moves_and_the_last_page_does_not_recount_earlier_unre
         for sid in ids:
             _answer(conn, sid, "line")
         _answer(conn, ids[0], "second")
-        for _ in range(6):
+        for _ in range(9):
             _chat(conn)
         conn.execute(agent_sessions.update().where(agent_sessions.c.id.in_(ids)).values(
             last_active_at="2026-03-01", created_at="2026-03-01"))
@@ -299,7 +299,8 @@ def test_page_key_survives_moves_and_the_last_page_does_not_recount_earlier_unre
             metadata_json="not json", last_active_at=None))
         pid = a["id"]
         first = topic_list.snapshot(conn, owner, opened=[f"{pid}:2"])
-        assert len(first["root"]["rows"]) == 5
+        assert len(first["root"]["rows"]) == 8
+        assert first["root"]["next"] is not None
         assert [p["id"] for p in first["projects"]] == sorted([pid, b["id"]])
         page = first["open"][pid]
         assert [r["id"] for r in page["rows"]] == [ids[2], ids[1]] and page["unread_rest"] == 6

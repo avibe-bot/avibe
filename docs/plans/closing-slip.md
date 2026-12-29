@@ -72,6 +72,8 @@ time in it is the half hour a maker rests before he is asked.
   with: who changes only `after` in another person's Turn must write it again.
 - **The maker's words** come along only to a wait of the same person. Where nobody waits, and in the question to the maker,
   the input has the rights of the Turn that wrote the line, as a letter from there has.
+- **A reset ends both**: what the partner had in hand, of which whoever waits is told, and without a word what it waited for
+  itself. It would not know any more what its own notes mean.
 - **Whoever is there no more**, put away by an older version too, or a partner who was removed, is found from the waits.
 - **A Session that waits is not idle**: `X is idle, your 50412 has no answer` is not said of it while the user or somebody
   who is at work can still end its wait.

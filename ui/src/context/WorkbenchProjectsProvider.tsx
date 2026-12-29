@@ -26,6 +26,7 @@ import { overwritesRefusedFields, useCoalescedWrite } from '../lib/useCoalescedW
 import { errorMessage } from '@/lib/errorMessage';
 import { announceExperimentsChanged } from '@/lib/experimentsChanged';
 import { useConsumerActivation } from '@/lib/useConsumerActivation';
+import { WORKBENCH_LIST_PAGE_SIZE } from '../lib/workbenchListPageSize';
 import {
   createWorkbenchSessionReadOwnership,
   type WorkbenchSessionReadStamp,
@@ -65,11 +66,10 @@ import { useTopicListStore } from '../lib/topicList/useTopicListStore';
 // How many sessions to load per page under a project. The server clamps the
 // /api/sessions limit (to 200) and returns a cursor (next_before_id); both the
 // desktop sidebar and the mobile Projects page append the next page via a
-// "Load more" control rather than loading every session up front. Keep this at
-// 8 so both surfaces expose the same compact first page before lazy loading
-// longer histories. Both surfaces share a single per-project cache, so the page
-// size has to be one shared value (it can't differ per surface).
-const SESSIONS_PAGE_SIZE = 8;
+// "Load more" control rather than loading every session up front. Both surfaces
+// and the topic list share `WORKBENCH_LIST_PAGE_SIZE` so every group opens with
+// the same compact first page before lazy loading longer histories.
+const SESSIONS_PAGE_SIZE = WORKBENCH_LIST_PAGE_SIZE;
 const RECONNECT_SESSIONS_PAGE_SIZE = 200;
 // How long the first list waits for the projects the reader left open.
 const EXPANSION_READ_LIMIT_MS = 400;

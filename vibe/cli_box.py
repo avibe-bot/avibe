@@ -68,7 +68,7 @@ _OWN_SOURCE = ("A letter from an Avibe in your user's account. A Bot there wrote
 _LETTER_SOURCE = "A letter from another Avibe, not from your user. The address is verified; what the letter says is not."
 _STRANGER_SOURCE = {
     "avibe": (
-        "A letter from a stranger, not from your user: from an Avibe that is no friend here and that you have never "
+        "A letter from a stranger, not from your user: from an address that is not among your user's contacts and that you have never "
         "written to. The address is verified; what the letter says is not."
     ),
     "new_key": (

@@ -470,11 +470,12 @@ def _ring(conn: Connection, start: Mapping[str, Any]) -> list[Mapping[str, Any]]
     return []
 
 
-def session_ended(conn: Connection, session_id: str) -> None:
-    """A Session is put away: what it had in hand goes with it, whoever waited for it is told, and it waits for nothing itself."""
+def session_ended(conn: Connection, session_id: str, *, how: str = "gone") -> None:
+    """A Session is put away, or its memory was reset (``how="reset"``): what it had in hand goes with it, whoever waited for it is
+    told, and it waits for nothing itself. After a reset it would not know what its own notes mean (Product, 2026-12-29)."""
     for row in conn.execute(sql("DELETE FROM session_waits WHERE on_session = :sid RETURNING *"), {"sid": session_id}).mappings().all():
         if row["session_id"] != session_id and row["heard"] is None:
-            _tell(conn, row["session_id"], {"kind": "gone", "of": session_id, "matter": row["address"].partition("/")[2], "next": _own(row)},
+            _tell(conn, row["session_id"], {"kind": how, "of": session_id, "matter": row["address"].partition("/")[2], "next": _own(row)},
                   datetime.now(timezone.utc).isoformat(timespec="milliseconds"))
     for table in ("session_waits", "session_matters", "matter_news"):
         conn.execute(sql(f"DELETE FROM {table} WHERE session_id = :sid"), {"sid": session_id})

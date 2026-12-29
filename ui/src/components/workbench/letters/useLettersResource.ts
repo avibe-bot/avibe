@@ -37,8 +37,6 @@ export interface UseLettersResourceOptions<
 > {
   read: (signal?: AbortSignal) => Promise<TSnapshot>;
   event: 'mailboxes' | 'friends';
-  /** It shows addresses of his partners as well, so it reads anew when one of their mailboxes changes. */
-  namesMailboxes?: boolean;
   shouldRefetchOnRefusal?: (refusal: TRefusal) => boolean;
   /** Caller-side opt-out (e.g. skip fetching outside partner chats). Defaults to true. */
   enabled?: boolean;
@@ -129,7 +127,7 @@ export function useMountedRef(): React.RefObject<boolean> {
 export function useLettersResource<
   TSnapshot extends LettersAvailabilityShape,
   TRefusal extends { error: string },
->({ read, event, namesMailboxes = false, shouldRefetchOnRefusal, enabled: callerEnabled = true }: UseLettersResourceOptions<TSnapshot, TRefusal>) {
+>({ read, event, shouldRefetchOnRefusal, enabled: callerEnabled = true }: UseLettersResourceOptions<TSnapshot, TRefusal>) {
   const api = useContext(ApiContext);
   const { letters, capabilities } = useInstanceAuthorization();
   const routeSurfaceActive = useRouteSurfaceActive();
@@ -323,8 +321,7 @@ export function useLettersResource<
     };
     const disconnect = api?.connectWorkbenchEvents({
       onConnected: onEvent,
-      ...(event === 'friends' ? { onFriendsUpdated: onEvent } : {}),
-      ...(event === 'mailboxes' || namesMailboxes ? { onMailboxesUpdated: onEvent } : {}),
+      ...(event === 'mailboxes' ? { onMailboxesUpdated: onEvent } : { onFriendsUpdated: onEvent }),
     });
     const onVisibility = () => {
       if (!isDocumentHidden()) {
@@ -337,7 +334,7 @@ export function useLettersResource<
       disconnect?.();
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [api, event, lettersEnabled, namesMailboxes]);
+  }, [api, event, lettersEnabled]);
 
   const act = useCallback(
     <TData,>(

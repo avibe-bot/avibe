@@ -71,6 +71,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+from storage.maintenance_power import is_on_battery
+
 _RUNTIME_WORK_SHUTDOWN_GRACE_SECONDS = 10.0
 _MODEL_HUB_SNAPSHOT_RECONCILE_INTERVAL_SECONDS = 5 * 60
 
@@ -1227,6 +1229,16 @@ class Controller:
         if recovery_complete is not None:
             await recovery_complete.wait()
 
+    async def _invoke_inbound(self, callback, *args, **kwargs):
+        # IM messages and commands (notably Stop) can precede Turn admission.
+        # Both dispatch wrappers invoke this on the controller loop.
+        self._inbound_in_flight = getattr(self, "_inbound_in_flight", 0) + 1
+        try:
+            await self._await_runtime_owner_recovery()
+            return await callback(*args, **kwargs)
+        finally:
+            self._inbound_in_flight -= 1
+
     def _dispatch_to_controller_loop(
         self,
         callback,
@@ -1236,7 +1248,7 @@ class Controller:
         async def _wrapped(*args, **kwargs):
             async def _invoke():
                 if wait_for_owner_recovery:
-                    await self._await_runtime_owner_recovery()
+                    return await self._invoke_inbound(callback, *args, **kwargs)
                 return await callback(*args, **kwargs)
 
             loop = self._loop
@@ -1267,7 +1279,7 @@ class Controller:
         async def _wrapped(context, *args, **kwargs):
             async def _invoke():
                 if wait_for_owner_recovery:
-                    await self._await_runtime_owner_recovery()
+                    return await self._invoke_inbound(callback, context, *args, **kwargs)
                 return await callback(context, *args, **kwargs)
 
             platform = self._platform_for_im_callback_context(context)
@@ -3178,47 +3190,92 @@ class Controller:
         config = self._agent_events_retention_config()
         if config is None:
             return {"status": "disabled"}
-        retention_result = agent_events_retention.run_once(
+        return agent_events_retention.run_once(
             engine,
             retention_days=int(config["days"]),
             compact=False,
             cancel_event=cancel_event,
         )
-        if cancel_event is None or not cancel_event.is_set():
-            try:
-                from storage import sqlite_slimming
-                from storage.agent_events_retention import RetentionPolicy
 
-                slim_policy = RetentionPolicy(
-                    enabled=True,
-                    days=config["days"],
-                    recovered=False,
-                )
-                slim_result = sqlite_slimming.run_scheduled_online_slim(
-                    engine,
-                    policy=slim_policy,
-                    cancel_event=cancel_event,
-                    max_batches=sqlite_slimming.SCHEDULED_MAX_BATCHES,
-                )
-                if slim_result.get("status") == "ok" and (
-                    slim_result.get("modified_rows") or slim_result.get("incremental_reclaimed_pages")
-                ):
+    _SLIM_IDLE_SECONDS = 30
+
+    def _sqlite_slim_stop(self) -> bool:
+        return self.shutdown_requested or bool(getattr(self, "_inbound_in_flight", 0))
+
+    def _sqlite_slim_active_sessions(self) -> set[str]:
+        """Snapshot loop-owned maps, without waiting on the loop or a runtime lock.
+
+        Dispatch is keyed by attempt, terminals/native starts by Turn, and a
+        sink key can be channel-scoped. Restore/rewrite capture and conversation
+        reset fence the Session even before any durable context row exists.
+        """
+        turns = self.session_turns
+        active = turns.snapshot_active_session_ids()
+        active.update(turns._resetting_conversations.copy())
+        active.update(turns._point_writers.copy())
+        active.update(turns._conversation_reset_receipts.copy())
+        for key, sink in turns.active_turn_sinks.copy().items():
+            active.add(sink.get("agent_session_id") or key)
+        return active
+
+    def _sqlite_slim_idle(self) -> bool:
+        """Cheap pacing signal; a hard requirement only on battery."""
+        turns = self.session_turns
+        return not (
+            self._sqlite_slim_stop()
+            or turns._resetting_conversations or turns._point_writers or turns._conversation_reset_receipts
+            or turns.in_flight or turns.active_turn_sinks or turns._inflight_admissions
+            or turns._dispatching_starts or turns._dispatching_steers or turns._pending_native_starts
+            or turns._inflight_terminals or turns._pending_terminals
+            or time.monotonic() - self.update_checker._desktop_activity._last_activity < self._SLIM_IDLE_SECONDS
+        )
+
+    def _run_idle_sqlite_slim(self, cancel_event: threading.Event, *, desktop_idle: bool = True) -> int:
+        """Run one slice off-loop and return the delay before the next probe."""
+        from storage import sqlite_slimming
+        from storage.agent_events_retention import RetentionPolicy
+        from storage.db import get_cached_sqlite_engine
+
+        retry = sqlite_slimming.SCHEDULED_RETRY_SECONDS
+        if cancel_event.is_set() or self._sqlite_slim_stop():
+            return retry
+        try:
+            config = self._agent_events_retention_config()
+            if config is None:
+                return self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
+            battery = is_on_battery()
+            if battery and (not desktop_idle or not self._sqlite_slim_idle()):
+                return retry
+            result = sqlite_slimming.run_scheduled_online_slim(
+                get_cached_sqlite_engine(),
+                policy=RetentionPolicy(enabled=True, days=config["days"], recovered=False),
+                cancel_event=cancel_event,
+                should_stop=self._sqlite_slim_stop,
+                is_idle=lambda: desktop_idle and self._sqlite_slim_idle(),
+                active_session_ids=self._sqlite_slim_active_sessions,
+                on_battery=battery,
+            )
+            if result["status"] == "ok":
+                if result["modified_rows"]:
                     logger.info(
-                        "SQLite online slimming ok: modified=%s saved_bytes=%s reclaimed_pages=%s truncated=%s",
-                        slim_result.get("modified_rows"),
-                        slim_result.get("saved_bytes"),
-                        slim_result.get("incremental_reclaimed_pages"),
-                        slim_result.get("truncated"),
+                        "SQLite online slimming ok: modified=%s saved_bytes=%s truncated=%s",
+                        result["modified_rows"], result["saved_bytes"], result["truncated"],
                     )
-            except Exception as exc:
-                original = getattr(exc, "orig", exc)
-                code = getattr(original, "sqlite_errorcode", None)
-                logger.warning(
-                    "SQLite online slimming maintenance deferred (%s, sqlite_code=%s)",
-                    type(original).__name__,
-                    code if type(code) is int else None,
-                )
-        return retention_result
+                if not result["truncated"] or result.get("daily_budget_exhausted"):
+                    # The persisted UTC marker owns the daily interval. The
+                    # controller's monotonic clock may pause during sleep.
+                    return self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
+            elif result["status"] == "throttled" and not (result.get("last_run") or {}).get("truncated"):
+                return self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
+            return retry
+        except Exception as exc:
+            original = getattr(exc, "orig", exc)
+            code = getattr(original, "sqlite_errorcode", None)
+            logger.warning(
+                "SQLite online slimming maintenance deferred (%s, sqlite_code=%s)",
+                type(original).__name__, code if type(code) is int else None,
+            )
+            return self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
 
     def _run_sqlite_backup_expiry_pass(self, cancel_event=None, *, at_start: bool = False) -> dict:
         import os
@@ -3357,6 +3414,32 @@ class Controller:
                 logger.warning("Filling the copy of the words failed (%s, sqlite_code=%s)",
                                type(original).__name__, code if type(code) is int else None)
         now = time.monotonic()
+        # No import, scan or extra checkout on the first (startup) pass.
+        if not hasattr(self, "_next_tool_result_check"):
+            self._next_tool_result_check = now + 60
+        elif now >= self._next_tool_result_check and cancel_event is not None and not cancel_event.is_set():
+            delay = 6 * 3600
+            try:
+                from storage import tool_result_compaction
+
+                def active_session_ids() -> set[str]:
+                    sessions = self.session_turns.snapshot_active_session_ids()
+                    sessions.update(self._collect_in_flight_vibey_sessions())
+                    return sessions
+
+                delay = tool_result_compaction.run_pass(
+                    get_cached_sqlite_engine(), cancel_event=cancel_event,
+                    active_session_ids=active_session_ids, shutdown_requested=lambda: self.shutdown_requested,
+                )
+            except Exception as exc:
+                original = getattr(exc, "orig", exc)
+                code = getattr(original, "sqlite_errorcode", None)
+                logger.warning(
+                    "Tool result compaction deferred (%s, sqlite_code=%s)",
+                    type(original).__name__, code if type(code) is int else None,
+                )
+            self._tool_result_retry_delay = delay
+            self._next_tool_result_check = time.monotonic() + delay
         if now < getattr(self, "_next_trace_retention_check", 0):
             return {"status": "not_due"}
         self._next_trace_retention_check = now + self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
@@ -3398,6 +3481,21 @@ class Controller:
             self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS,
         )
         loop = asyncio.get_running_loop()
+
+        async def on_worker(job):
+            # Both jobs use the same shielded, joined future. Cancellation of
+            # either wakes its worker before we wait for shutdown.
+            future = loop.run_in_executor(executor, job, cancel_event)
+            self._trace_retention_future = future
+            try:
+                return await asyncio.shield(future)
+            finally:
+                if self._trace_retention_future is future and future.done():
+                    self._trace_retention_future = None
+
+        # No startup probe, import, or SQLite work for slimming. Index and
+        # backup wakeups cannot accelerate its cadence.
+        next_slim = None
         try:
             while True:
                 if wake is not None and wake.is_set():
@@ -3405,17 +3503,7 @@ class Controller:
                     self._sqlite_backup_start_checked = False
                     self._next_sqlite_backup_check = 0
                 try:
-                    future = loop.run_in_executor(
-                        executor,
-                        self._run_background_storage_pass,
-                        cancel_event,
-                    )
-                    self._trace_retention_future = future
-                    try:
-                        summary = await asyncio.shield(future)
-                    finally:
-                        if self._trace_retention_future is future and future.done():
-                            self._trace_retention_future = None
+                    summary = await on_worker(self._run_background_storage_pass)
                     status = str((summary or {}).get("status") or "unknown")
                     if status not in {"not_due", "disabled"}:
                         logger.info(
@@ -3424,6 +3512,18 @@ class Controller:
                             (summary or {}).get("deleted_rows"),
                             ((summary or {}).get("compaction") or {}).get("status"),
                         )
+                    if next_slim is None or time.monotonic() >= next_slim:
+                        first_pass = next_slim is None
+                        next_slim = time.monotonic() + 60
+                        if not first_pass and not cancel_event.is_set() and not self._sqlite_slim_stop():
+                            desktop_idle = (
+                                self._sqlite_slim_idle()
+                                and await self.update_checker.desktop_idle_seconds() >= self._SLIM_IDLE_SECONDS
+                            )
+                            delay = await on_worker(
+                                lambda cancel: self._run_idle_sqlite_slim(cancel, desktop_idle=desktop_idle)
+                            )
+                            next_slim = time.monotonic() + delay
                 except asyncio.CancelledError:
                     cancel_event.set()
                     await self._join_trace_retention_future()
@@ -3431,7 +3531,8 @@ class Controller:
                 except Exception:
                     logger.error("Agent trace-event retention failed", exc_info=True)
                 search_delay = 1 if getattr(self, "_message_search_pending", False) else 60
-                delay = min(search_delay, getattr(self, "_sqlite_backup_retry_delay", 60))
+                delay = min(search_delay, getattr(self, "_sqlite_backup_retry_delay", 60),
+                            getattr(self, "_tool_result_retry_delay", 60))
                 if wake is None:
                     await asyncio.sleep(delay)
                     continue
@@ -3496,7 +3597,8 @@ class Controller:
         runtimes = getattr(vibey, "_runtimes", None)
         if not isinstance(runtimes, Mapping):
             return frozenset()
-        return frozenset(str(session_id) for session_id in runtimes)
+        # The maintenance worker also snapshots this loop-owned registry.
+        return frozenset(str(session_id) for session_id in list(runtimes))
 
     async def _maybe_prune_agent_core_disk(self) -> None:
         if getattr(self, "_shutdown_requested", False):

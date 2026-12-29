@@ -239,12 +239,16 @@ def listed_topics(conn: Connection, context: AuthorizationContext):
     return (agent_sessions.c.visibility == "topic") & _places(context, [p["id"] for p in projects]) & and_(*_eligible(conn, context))
 
 
+#: Default row count returned for root topics when ``open=root:...`` is omitted.
+DEFAULT_ROOT_ROWS = 8
+
+
 def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), place=None, limit="30", cursor=None) -> dict:
     require_enabled(conn)
     projects = projects_service.list_projects(conn, navigation_order=True, authorization_context=context)
     available = {p["id"] for p in projects}
     if place is None:
-        wanted = {"root": 5}
+        wanted = {"root": DEFAULT_ROOT_ROWS}
         for spec in opened:
             pid, _, raw = spec.rpartition(":")
             if not pid:

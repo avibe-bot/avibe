@@ -7,12 +7,12 @@ import { Plus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { CapabilityTabs } from '@/components/workbench/CapabilityTabs';
 import { BlockedCardView } from '@/components/workbench/contacts/BlockedCardView';
+import { KeptInContacts, OwnQuestion } from '@/components/workbench/contacts/ContactQuestions';
 import { ContactsPageView, type OwnListRowModel } from '@/components/workbench/contacts/ContactsPageView';
 import { FriendCardView } from '@/components/workbench/contacts/FriendCardView';
-import { FriendRequestsView, type OwnAsk } from '@/components/workbench/contacts/FriendRequestsView';
 import { buildPartnerListRows } from '@/components/workbench/contacts/contactsModel';
-import type { FriendListRowModel } from '@/components/workbench/contacts/friendsModel';
-import type { LetterBlockedEntry, LetterFriend } from '@/components/workbench/letters/friendsApi';
+import { resolveContactsHeaderState, type FriendListRowModel } from '@/components/workbench/contacts/friendsModel';
+import type { LetterBlockedEntry, LetterFriend, OwnAvibeAsk } from '@/components/workbench/letters/friendsApi';
 import type { Bot } from '@/lib/bots';
 
 import { bot } from '../../shell/fixtures';
@@ -32,8 +32,11 @@ function useWords() {
   return { t, pick, bots };
 }
 
-/** 通讯录 with all three kinds: this Avibe's partners, the ones on his other Avibes, the friends outside. */
-export function OwnBookScene() {
+export type OwnQuestionKind = 'plain' | 'said' | 'new-key' | 'kept' | 'friend';
+
+/** 通讯录 with all three kinds: this Avibe's partners, the ones on his other Avibes, his contacts outside. `question`: what stands on top of
+ *  「我的实例」: plain, after 「不是我的」 on another Avibe of his, for one that is back with another key, for one he had added himself. */
+export function OwnBookScene({ question }: { question?: OwnQuestionKind }) {
   const { t, pick, bots } = useWords();
   const own: OwnListRowModel[] = [
     { key: 'own:ow_mini:main', title: pick('实验室伙伴', 'Lab Helper'), avibe: 'harbor-mini', line: pick('和歪比来往 · 3 小时前', 'Writes with Vibey · 3 hours ago') },
@@ -41,24 +44,34 @@ export function OwnBookScene() {
     { key: 'own:ow_air:main', title: pick('随身伙伴', 'Pocket Helper'), avibe: 'studio-air', line: pick('它换了钥匙，信停了', 'It has another key, letters stopped'), tone: 'warning' },
   ];
   const friends: FriendListRowModel[] = [
-    { kind: 'friend', id: 'fr_harbor', title: pick('Harbor 的 QA', 'Harbor QA'), mono: false, aside: 'harbor', line: pick('和发布负责人来往 · 5 分钟前', 'Writes with Release lead · 5 minutes ago'), tone: 'default' },
-    { kind: 'sent', id: 'se_atlas', title: pick('Atlas 的客服', 'Atlas Support'), mono: false, aside: 'atlas', line: pick('等对方同意', 'Waiting for the other side'), tone: 'default' },
+    { id: 'fr_harbor', title: pick('Harbor 的 QA', 'Harbor QA'), mono: false, aside: 'harbor', line: pick('和发布负责人来往 · 5 分钟前', 'Writes with Release lead · 5 minutes ago'), tone: 'default' },
   ];
+  const ask: OwnAvibeAsk = {
+    id: 'oa_mini',
+    avibe: question === 'friend' ? 'harbor' : 'harbor-mini',
+    friend: question === 'friend',
+    at: '2026-12-24T14:50:00Z',
+    said_by: question === 'said' ? 'studio' : null,
+    new_key: question === 'new-key',
+  };
   return (
     <div className="px-4 py-2">
       <ContactsPageView
         topStrip={<CapabilityTabs />}
-        headerState={pick('1 件等你决定。', '1 thing waits for your decision.')}
+        headerState={resolveContactsHeaderState(question && question !== 'kept' ? 1 : 0, true, t)}
         headerActions={
           <Button type="button" variant="secondary" size="xs">
             <Plus aria-hidden="true" className="size-3.5" />
             {t('contacts.mailFriends.addButton')}
           </Button>
         }
-        requestsRow={{ count: 1, onOpen: () => {} }}
         mailRow={{ onOpen: () => {} }}
         partners={buildPartnerListRows(bots, t, NOW, { includeRole: true })}
         ownPartners={own}
+        ownQuestions={
+          question === 'kept' ? <KeptInContacts id="oa_harbor" avibe="harbor" accountHref="https://avibe.bot/" />
+            : question ? <OwnQuestion ask={ask} now={NOW} pending={false} onAnswer={noopAsync} /> : null
+        }
         outsideFriends={friends}
         waitsRow={null}
         selectedHandle={null}
@@ -68,39 +81,7 @@ export function OwnBookScene() {
   );
 }
 
-/** The question on the page of requests: plain, after 「不是我的」 on another Avibe of his, and for one that is back with another key. */
-export function OwnQuestionScene({ kind = 'plain' }: { kind?: 'plain' | 'said' | 'new-key' | 'kept' | 'friend' }) {
-  const { bots } = useWords();
-  const ask: OwnAsk = {
-    id: 'oa_mini',
-    avibe: kind === 'friend' ? 'harbor' : 'harbor-mini',
-    friend: kind === 'friend',
-    at: '2026-12-24T14:50:00Z',
-    said_by: kind === 'said' ? 'studio' : null,
-    new_key: kind === 'new-key',
-  };
-  return (
-    <div className="px-4 py-3">
-      <FriendRequestsView
-        ownAsks={kind === 'kept' ? [] : [ask]}
-        keptAsFriends={kind === 'kept' ? [{ id: 'oa_harbor', avibe: 'harbor', accountHref: 'https://avibe.bot/' }] : []}
-        onAnswerOwn={noopAsync}
-        requests={[]}
-        proposals={[]}
-        cannotCheck={false}
-        now={NOW}
-        resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || ''}
-        isPending={() => false}
-        onAgreeRequest={noopAsync}
-        onBlockRequest={noopAsync}
-        onAnswerProposal={noopAsync}
-        onBack={() => {}}
-      />
-    </div>
-  );
-}
-
-/** A partner on another Avibe of his: no 「不再是好友」, no 「拉黑」, one way out that is about the whole Avibe. */
+/** A partner on another Avibe of his: no 「移出通讯录」, no 「拉黑」, one way out that is about the whole Avibe. */
 export function OwnCardScene({ stopped = false }: { stopped?: boolean }) {
   const { t, pick, bots } = useWords();
   const friend: LetterFriend = {

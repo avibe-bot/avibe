@@ -37,9 +37,8 @@ import type { TopicListAnswer, TopicPageAnswer } from './wire';
 // hands over here wherever it reads today, while the switch is on; with the switch
 // off nothing in this file runs. The rules of the list itself are in `state.ts`.
 
-/** Rows a place opens with. */
+/** Rows a place (root or an open Project) opens with. */
 const FIRST_ROWS = STORED_ROWS;
-const FIRST_ROOT_ROWS = 5;
 /** Rows a "load more" brings. */
 const MORE_ROWS = 30;
 /** The most rows one request answers per place. */
@@ -177,7 +176,7 @@ export function createTopicListSource() {
     for (const [key, group] of Object.entries(list.state.groups)) {
       const had = before.groups[key]?.sessions?.length ?? 0;
       const has = group.sessions?.length ?? 0;
-      if (shows(key) && group.cursor !== null && !group.painted && has < had && has < firstRows(key)) dueList();
+      if (shows(key) && group.cursor !== null && !group.painted && has < had && has < firstRows()) dueList();
     }
   };
 
@@ -211,13 +210,13 @@ export function createTopicListSource() {
   const countedSince = (read: number) => list.kept.some((entry) => entry.at > read && entry.counts);
 
   const shows = (key: string) => key === ROOT || host.isOpen(key);
-  const firstRows = (key: string) => (key === ROOT ? FIRST_ROOT_ROWS : FIRST_ROWS);
+  const firstRows = () => FIRST_ROWS;
   const windowOf = (key: string) => list.windows.get(key) ?? 0;
   const windowChanged = (key: string) => list.windows.set(key, windowOf(key) + 1);
   /** The length a place is read at: the one it has, painted rows aside. */
   const lengthOf = (key: string) => {
     const group = list.state.groups[key];
-    return Math.max(firstRows(key), group?.painted ? 0 : group?.sessions?.length ?? 0);
+    return Math.max(firstRows(), group?.painted ? 0 : group?.sessions?.length ?? 0);
   };
 
   // ── Reads ───────────────────────────────────────────────────────────────────
@@ -696,8 +695,8 @@ export function createTopicListSource() {
       const rows = sessions ?? [];
       pages[key] = {
         // As many as a first read brings, so that its answer does not change the height.
-        rows: rows.slice(0, firstRows(key)).map(({ unread: _unread, ...row }) => row),
-        more: !!cursor || rows.length > firstRows(key),
+        rows: rows.slice(0, firstRows()).map(({ unread: _unread, ...row }) => row),
+        more: !!cursor || rows.length > firstRows(),
         total: total ?? rows.length,
       };
     }
