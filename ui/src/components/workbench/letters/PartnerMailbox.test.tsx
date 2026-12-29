@@ -347,14 +347,17 @@ describe('PartnerMailbox (Cut 1)', () => {
     expect(screen.queryByText('只有好友能给它写信。')).toBeNull();
   });
 
-  it('says that it can write to ordinary addresses only where avibe.bot sends for this Avibe', async () => {
-    const server = createFakePartnerMailboxServer({ avibe: 'studio', strangers: true, outside: 'open', sending: true, bots: [], suggestions: { main: 'helper' } });
+  it.each([
+    [true, '它也能往普通邮箱寄信。收信人不在通讯录里的，先给你看过再寄。普通邮件交接时，亚马逊和 avibe.bot 读得到内容。'],
+    [false, '往普通邮箱寄信还没开通。普通邮件交接时，亚马逊和 avibe.bot 读得到内容。'],
+    [undefined, '普通邮件交接时，亚马逊和 avibe.bot 读得到内容。'], // Before the first mailbox nobody has asked avibe.bot.
+  ])('says of writing to ordinary addresses what avibe.bot has said for this Avibe, and nothing before that: %s', async (sending, line) => {
+    const server = createFakePartnerMailboxServer({ avibe: 'studio', strangers: true, outside: 'open', sending, bots: [], suggestions: { main: 'helper' } });
     apiFetchMock.mockImplementation((path, init) => server.handleRequest(path, init).then((r) => r!));
     renderMailbox({ bot: 'main' });
     fireEvent.click(await screen.findByRole('button', { name: '开通邮箱' }));
     const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText('它也能往普通邮箱寄信。收信人不在通讯录里的，先给你看过再寄。普通邮件交接时，亚马逊和 avibe.bot 读得到内容。')).toBeTruthy();
-    expect(within(dialog).queryByText(/还没开通/)).toBeNull();
+    expect(within(dialog).getByText(line)).toBeTruthy();
   });
 
   it('says what ordinary mail means where it comes in, and where the name was somebody else\'s', async () => {
@@ -367,7 +370,7 @@ describe('PartnerMailbox (Cut 1)', () => {
     fireEvent.click(await screen.findByRole('button', { name: '开通邮箱' }));
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByText('谁都能写信给它，普通邮箱（Gmail 等）也行。陌生人的来信不叫醒它。')).toBeTruthy();
-    expect(within(dialog).getByText('往普通邮箱寄信还没开通。普通邮件交接时，亚马逊和 avibe.bot 读得到内容。')).toBeTruthy();
+    expect(within(dialog).getByText('普通邮件交接时，亚马逊和 avibe.bot 读得到内容。')).toBeTruthy();
     await waitFor(() => expect((within(dialog).getByLabelText('它的名字') as HTMLInputElement).value).toBe('helper'));
     expect(within(dialog).getByText('helper@studio.avibe.email')).toBeTruthy();
     fireEvent.click(within(dialog).getByRole('button', { name: '开通' }));

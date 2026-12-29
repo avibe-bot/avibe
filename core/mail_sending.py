@@ -100,12 +100,17 @@ def open_by_word(conn) -> bool:
     return word(conn).get("open") is True
 
 
+def told(conn, epoch: str | None = None) -> bool | None:
+    """What avibe.bot said last to this pairing: whether it sends from here. None: nothing yet, as before the first mailbox, when nobody asks."""
+    said, epoch = word(conn), epoch or _epoch()
+    return said.get("open") is True if epoch and said.get("of") == epoch else None
+
+
 def offered(conn, epoch: str | None = None) -> bool:
     """Asked before one is written, so that nobody writes, or presses Send, for nothing. It opens nothing by itself: avibe.bot looks at its
     list once more for each mail. No word yet, or one that was said to another pairing, is a no. After that its last clear word counts, for a
     question that was lost says neither. A mail that his user has let go does not ask this: each try hears it from avibe.bot, and waits."""
-    said, epoch = word(conn), epoch or _epoch()
-    return said.get("open") is True and bool(epoch) and said.get("of") == epoch
+    return told(conn, epoch) is True
 
 
 def _epoch() -> str:

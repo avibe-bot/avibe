@@ -10868,6 +10868,7 @@
         "failed": "没有开通，再试一次。",
         "meansAnyoneOutside": "谁都能写信给它，普通邮箱（Gmail 等）也行。陌生人的来信不叫醒它。",
         "footerOutside": "往普通邮箱寄信还没开通。普通邮件交接时，亚马逊和 avibe.bot 读得到内容。",
+        "footerOutsideNotSaid": "普通邮件交接时，亚马逊和 avibe.bot 读得到内容。",
         "footerOutsideSends": "它也能往普通邮箱寄信。收信人不在通讯录里的，先给你看过再寄。普通邮件交接时，亚马逊和 avibe.bot 读得到内容。",
         "footerTaken": "{{avibe}} 这个名字以前是别人的，普通邮件还归那个人，这里收不到。"
       },
@@ -11266,7 +11267,7 @@
         "retryFind": "再试一次",
         "titleOutside": "加进通讯录",
         "submitOutside": "加进通讯录",
-        "findOutside": "这是外面的邮箱。加进来以后，它来信就叫醒伙伴；对方不用同意，也不会知道。现在还不能写给它。"
+        "findOutside": "这是外面的邮箱。加进来以后，它来信就叫醒伙伴；对方不用同意，也不会知道。"
       },
       "refusal": {
         "invalidAddress": "地址要两半：名字@那台 Avibe。",

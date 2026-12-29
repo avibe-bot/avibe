@@ -40,7 +40,7 @@ const cloneSnapshot = (s: PartnerMailboxesSnapshot): PartnerMailboxesSnapshot =>
   avibe: s.avibe,
   ...(s.strangers ? { strangers: true } : {}),
   ...(s.outside ? { outside: s.outside } : {}),
-  ...(s.sending ? { sending: true } : {}),
+  ...(s.sending === undefined ? {} : { sending: s.sending }),
   ...(s.registering ? { registering: true } : {}),
   bots: s.bots.map((b) => ({ ...b, names: b.names.map((n) => ({ ...n })) })),
 });
@@ -92,7 +92,7 @@ export function createFakePartnerMailboxServer(options: FakePartnerMailboxServer
     avibe: !available ? null : (options.avibe === undefined ? 'studio' : options.avibe),
     ...(options.strangers ? { strangers: true } : {}),
     ...(options.outside ? { outside: options.outside } : {}),
-    ...(options.sending ? { sending: true } : {}),
+    ...(options.sending === undefined ? {} : { sending: options.sending }),
     ...(options.registering ? { registering: true } : {}),
     bots: !available ? [] : (options.bots ?? []),
   });

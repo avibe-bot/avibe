@@ -755,7 +755,7 @@ def test_it_is_open_when_avibe_bot_says_so_and_before_that_nobody_writes_for_not
     with out.homes.use("Two").engine.connect() as conn:
         assert conn.scalar(select(models.mail_sending.c.row_id)) is None  # No card either: he would press for nothing.
     assert out.later(3000) == 0 and out.relay.calls["outside/outcomes"] == 1  # Asked once an hour, not more.
-    assert "sending" not in _page(out)
+    assert _page(out)["sending"] is False
     out.relay.outgoing = {}
     assert out.later(700) == 1 and _open_word(out)["open"] is True and _page(out)["sending"] is True
     assert out.send()[0] == 0 and out.standing()[0] == "accepted" and out.relay.calls["outside/send"] == 1
@@ -780,7 +780,8 @@ def test_its_yes_was_said_to_one_pairing_and_to_no_other(out):
     """A new owner, before anybody has cleared away what was said to the one before him."""
     with out.homes.use("Two").engine.begin() as conn:
         mail_sending.remember(conn, None, 0, of="the pairing before")
-    assert "none can be sent yet" in out.send(go=False)[1] and "sending" not in _page(out)
+    assert "none can be sent yet" in out.send(go=False)[1]
+    assert "sending" not in _page(out)  # As before the first mailbox, when nobody asks: not said is no "no".
     out.lane.asked_at = 0.0
     out.run()
     assert _page(out)["sending"] is True and out.send()[0] == 0

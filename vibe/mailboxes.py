@@ -131,8 +131,9 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
                 word = mail_names.outside_word(conn) if mail_names.outside_released(conn) else "closed"
                 if word != "closed":
                     strangers["outside"] = word or "open"
-                    if mail_names.sending_released(conn) and mail_sending.offered(conn, pairing_epoch_for_identity(*credentials)):
-                        strangers["sending"] = True
+                    sends = mail_names.sending_released(conn) and mail_sending.told(conn, pairing_epoch_for_identity(*credentials))
+                    if sends is not None:  # Not said yet is no "no": the page then says neither.
+                        strangers["sending"] = sends
                 return dict(available=True, avibe=label, bots=bots, **strangers,
                             registering=any(bot["open"] for bot in bots) and not registration_known(conn, config, label))
             result = mail_names.edit(conn, action, data, label=instance_label(config) + mail_names.address_suffix(conn))

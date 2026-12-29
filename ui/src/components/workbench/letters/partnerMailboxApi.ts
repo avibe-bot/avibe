@@ -71,7 +71,7 @@ export interface PartnerMailboxesSnapshot {
   strangers?: boolean;
   /** Ordinary mail: it comes in; or the name was somebody else's before, and it stays with him; absent where it is not offered. */
   outside?: 'open' | 'taken';
-  /** Ordinary mail goes out too: avibe.bot has said so for this Avibe. */
+  /** Whether ordinary mail goes out too, as avibe.bot has said for this Avibe; absent while it has not said it, so before the first mailbox. */
   sending?: boolean;
   registering?: boolean;
   bots: PartnerMailboxBot[];
@@ -152,7 +152,7 @@ export function parsePartnerMailboxesSnapshot(raw: unknown): PartnerMailboxesSna
     avibe: nonEmptyStr(raw.avibe),
     ...(raw.strangers === true ? { strangers: true } : {}),
     ...(raw.outside === 'open' || raw.outside === 'taken' ? { outside: raw.outside } : {}),
-    ...(raw.sending === true ? { sending: true } : {}),
+    ...(typeof raw.sending === 'boolean' ? { sending: raw.sending } : {}),
     ...(raw.registering === true ? { registering: true } : {}),
     bots: parseItems(raw.bots, parsePartnerMailboxBot),
   };

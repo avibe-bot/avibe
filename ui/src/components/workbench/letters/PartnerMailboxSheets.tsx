@@ -265,7 +265,10 @@ function OpenMailboxSheetBody({
       title={t('letters.mailbox.open.title', { partner: partnerName })}
       footer={
         snapshot?.outside && avibe
-          ? t(snapshot.outside === 'taken' ? 'letters.mailbox.open.footerTaken' : snapshot.sending ? 'letters.mailbox.open.footerOutsideSends' : 'letters.mailbox.open.footerOutside', { avibe })
+          ? t(snapshot.outside === 'taken' ? 'letters.mailbox.open.footerTaken'
+            // Before the first mailbox avibe.bot has not said whether it sends from here, and then the page says neither.
+            : snapshot.sending === undefined ? 'letters.mailbox.open.footerOutsideNotSaid'
+              : snapshot.sending ? 'letters.mailbox.open.footerOutsideSends' : 'letters.mailbox.open.footerOutside', { avibe })
           : t('letters.mailbox.open.footer')
       }
       errorText={errorText}
