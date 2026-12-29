@@ -388,6 +388,18 @@ describe('「加为好友」 says who asks', () => {
     expect(await send(dialog)).toMatchObject({ address: 'qa@harbor', from: 'main' });
   });
 
+  it('says the address of now after a mailbox has changed on the page', async () => {
+    const server = createFakeFriendsServer({ initial: { senders: [PM] } });
+    wireServers(server, createFakePartnerMailboxServer());
+    renderContacts();
+    await waitFor(() => expect(asked('/api/mail/friends').length).toBeGreaterThan(0));
+    // He gives the partner another default sending address, and opens a second mailbox. Nothing of the friends has changed.
+    server.setState({ senders: [{ ...PM, address: 'chanpin@alex' }, DESK] }, { notify: false });
+    for (const handlers of capturedEventHandlers) handlers.onMailboxesUpdated?.();
+    fireEvent.click(await screen.findByRole('button', { name: '添加' }));
+    expect(await within(await screen.findByRole('dialog')).findByText('从 chanpin@alex 发出', {}, { timeout: 7000 })).toBeTruthy();
+  }, 10_000);
+
   it('with more the line itself opens the list, the main partner first', async () => {
     const dialog = await open([PM, DESK]);
     const list = within(dialog).getByRole('combobox', { name: '谁来发' }) as HTMLSelectElement;

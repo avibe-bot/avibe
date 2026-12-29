@@ -89,6 +89,7 @@ export function useFriends() {
   const resource = useLettersResource<FriendsSnapshot, FriendsRefusal>({
     read: defaultFriendsClient.getFriends,
     event: 'friends',
+    namesMailboxes: true, // `senders`: from which address a request goes out.
     shouldRefetchOnRefusal: (refusal) => REFETCH_REFUSALS.has(refusal.error),
   });
   const { act, enabled, pendingMarks, snapshot } = resource;
