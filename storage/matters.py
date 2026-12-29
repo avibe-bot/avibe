@@ -165,8 +165,15 @@ def _asked_by(conn: Connection, turn_id: str) -> dict[str, str | None]:
     return dict(zip(("begun_by", "letter"), row or (None, None)))
 
 
+def _asked_for_work(conn: Connection, letter: str | None) -> bool:
+    """Whether the maker read ``write back when done`` above it. A matter can be named first in a Turn that began with mere news,
+    or with an answer: whoever wrote that never asked for it."""
+    return conn.execute(sql("SELECT 1 FROM agent_runs WHERE id = :letter AND coalesce(json_extract(metadata_json, '$.no_reply'), 0) = 0 "
+                            "AND json_extract(metadata_json, '$.answers') IS NULL"), {"letter": letter}).first() is not None
+
+
 def _finish(conn: Connection, session_id: str, end: End, old: Mapping[str, Any] | None, began: Mapping[str, Any], stamp: str, whose_words: str | None) -> None:
-    asked_by = began["begun_by"]
+    asked_by = began["begun_by"] if _asked_for_work(conn, began["letter"]) else None
     # It stays to be found: somebody may be writing just now that he waits for it.
     conn.execute(sql("INSERT OR REPLACE INTO session_matters(session_id, key, name, line, set_at, begun_at, ended, authority_json) VALUES (:sid, :key, :name, :line, :at, :begun, :how, :whose)"),
                  {"sid": session_id, "whose": whose_words, "key": end.key, "name": end.name, "line": end.words, "at": stamp, "begun": old["begun_at"] if old else stamp, "how": end.how})
