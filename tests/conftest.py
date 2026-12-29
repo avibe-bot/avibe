@@ -897,16 +897,18 @@ def _stubbed_for_this_test(name: str, stub):
 def _no_background_web_push(request: pytest.FixtureRequest, monkeypatch):
     """Keep the delayed Web Push sender off a thread that outlives its test.
 
-    Persisting a notifiable Workbench message schedules
-    ``_send_to_enabled_subscriptions`` on a daemon thread that sleeps
-    ``WEB_PUSH_NOTIFICATION_DELAY_SECONDS`` and only then resolves the state
-    paths. By then the test that scheduled it has usually ended; one such thread
-    woke while the next test's home isolation was half applied, resolved the
-    developer's real home and migrated its database. Scheduling still runs, and
-    the payloads that would have been pushed are returned, so a test that asserts
-    on them requests this fixture. ``real_web_push_sender`` opts out a test that
-    drives the sender itself. Badge reconciliation uses a separate delayed
-    worker that opens the then-current home; don't start it in unrelated tests.
+    Persisting or revising a notifiable Workbench message schedules
+    ``_send_to_enabled_subscriptions``, ``ring_again``, or ``new_words`` on a
+    daemon thread that sleeps ``WEB_PUSH_NOTIFICATION_DELAY_SECONDS`` and only
+    then resolves the state paths. By then the test that scheduled it has
+    usually ended; one such thread woke while the next test's home isolation
+    was half applied, resolved the developer's real home and migrated its
+    database, or created an empty database in the next test's fresh home.
+    Scheduling still runs, and the payloads that would have been pushed are
+    returned, so a test that asserts on them requests this fixture.
+    ``real_web_push_sender`` opts out a test that drives the sender itself.
+    Badge reconciliation uses a separate delayed worker that opens the
+    then-current home; don't start it in unrelated tests.
     """
 
     if request.node.get_closest_marker("real_web_push_sender"):
@@ -914,9 +916,14 @@ def _no_background_web_push(request: pytest.FixtureRequest, monkeypatch):
         return
     pushed: list[dict] = []
 
+    def record_push(payload: dict, *_args, **_kwargs) -> None:
+        pushed.append(payload)
+
     def stub(web_push_notifications) -> None:
-        monkeypatch.setattr(web_push_notifications, "_send_to_enabled_subscriptions", pushed.append)
+        monkeypatch.setattr(web_push_notifications, "_send_to_enabled_subscriptions", record_push)
         monkeypatch.setattr(web_push_notifications, "schedule_badge_reconciliation", lambda user_key, context: None)
+        monkeypatch.setattr(web_push_notifications, "ring_again", lambda engine, session_id, message_id: None)
+        monkeypatch.setattr(web_push_notifications, "new_words", lambda engine, session_id, message_id: None)
 
     with _stubbed_for_this_test("core.web_push_notifications", stub):
         yield pushed
