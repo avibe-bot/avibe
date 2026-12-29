@@ -39,6 +39,7 @@ import { vaultErrorMessage } from './vaultErrors';
 import {
   isPasskeyRotateRevokeChosenResult,
   isPasskeyRotateRevokeResult,
+  normalizeExistingAaguid,
   samePasskeyRootWrapMeta,
   type PasskeyRotateAuthorizeContext,
   type PasskeyRotateAuthorizeResult,
@@ -559,7 +560,7 @@ export async function runPasskeyChangeStep1(
       ? (explicitMode === 'add' ? (begin.existing_provider_id ?? null) : (begin.surviving_provider_id ?? null))
       : undefined;
     const existingAaguid = explicitMode
-      ? (explicitMode === 'add' ? (begin.existing_aaguid ?? null) : (begin.surviving_aaguid ?? null))
+      ? normalizeExistingAaguid(explicitMode === 'add' ? begin.existing_aaguid : begin.surviving_aaguid)
       : undefined;
 
     let tap1: PasskeyRotateAuthorizeResult;
@@ -1014,8 +1015,9 @@ export async function runTwoPasskeysSingleWindowFlow(
     const oldWrapMeta = begin.wrap_meta;
     const existingProviderId =
       options.mode === 'add' ? (begin.existing_provider_id ?? null) : (begin.surviving_provider_id ?? null);
-    const existingAaguid =
-      options.mode === 'add' ? (begin.existing_aaguid ?? null) : (begin.surviving_aaguid ?? null);
+    const existingAaguid = normalizeExistingAaguid(
+      options.mode === 'add' ? begin.existing_aaguid : begin.surviving_aaguid,
+    );
 
     // Tap 1: authorize inside the top-level sandbox window (window stays open for Step 2).
     let tap1: PasskeyRotateAuthorizeResult;
