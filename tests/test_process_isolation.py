@@ -853,6 +853,24 @@ def test_linux_empty_environment_needs_fresh_worker_proof(monkeypatch, case, exp
     assert signals == ([(expected.pid, signal.SIGTERM)] if case == "ready" else [])
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX recycled pid")
+@pytest.mark.parametrize("retry_reads", [True, False])
+@pytest.mark.parametrize("born,outcome", [(86400, "reaped"), (0, "unconfirmed")])
+def test_linux_environment_erased_for_good_holds_no_recycled_pid(monkeypatch, retry_reads, born, outcome):
+    """A program that writes a title over its environment reads as empty until it exits."""
+    expected = _persisted_identity(pid=os.getpid() + 1)
+    waits, signals = [], []
+    monkeypatch.setattr(psutil, "LINUX", True)
+    monkeypatch.setattr(psutil, "Process", lambda pid: SimpleNamespace(
+        create_time=lambda: expected.create_time + born, environ=dict, uids=lambda: SimpleNamespace(real=os.getuid())))
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: signals.append((pgid, sig)))
+    monkeypatch.setattr(process_isolation, "time", SimpleNamespace(sleep=waits.append, monotonic=lambda: sum(waits)))
+    assert reap_orphaned_process_tree(logging.getLogger(__name__), "worker", expected_identity=expected,
+                                      retry_reads=retry_reads) == outcome
+    assert len(waits) == (3 if retry_reads else 0) and not signals
+
+
 def test_open_process_identity_reports_an_unreadable_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     def deny(_process):
         raise psutil.AccessDenied(os.getpid())

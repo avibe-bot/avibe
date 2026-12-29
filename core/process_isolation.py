@@ -13,7 +13,7 @@ import signal
 import stat
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping
 
 import psutil
@@ -49,6 +49,7 @@ class ProcessIdentity:
     other_home: bool = False
     home_readable: bool = True
     other_user: bool = False  # Only checked on POSIX when the environment is unreadable.
+    environment_empty: bool = False  # Zero bytes on Linux: an exec under way, or erased for good.
 
 
 @dataclass(frozen=True)
@@ -240,11 +241,13 @@ def _open_process_identity(pid: int) -> tuple[psutil.Process, ProcessIdentity]:
     worker_fingerprint = None
     marker_readable = True
     other_user = False
+    environment_empty = False
     try:
         env = process.environ()
         # Linux can return zero bytes from /proc/PID/environ during exec.
         # An empty mapping proves neither a missing marker nor a legacy home.
         if psutil.LINUX and not env:
+            environment_empty = True
             raise psutil.AccessDenied(pid)
         marker = env.get(PROCESS_IDENTITY_ENV)
         other_home = process_belongs_to_another_home(env)
@@ -273,6 +276,7 @@ def _open_process_identity(pid: int) -> tuple[psutil.Process, ProcessIdentity]:
         other_home=other_home is True,
         home_readable=other_home is not None,
         other_user=other_user,
+        environment_empty=environment_empty,
     )
 
 
@@ -287,6 +291,7 @@ class _RecoveryReads:
         self.label = label
         self.delays = iter((0.05, 0.2, 0.55) if retry_reads else ())
         self.remaining = 1.0
+        self.empty: tuple[psutil.Process, ProcessIdentity] | None = None
 
     def retry(self) -> bool:
         # Charge time spent waiting for proof, not the TERM grace period.
@@ -299,6 +304,7 @@ class _RecoveryReads:
         return self.remaining > 0
 
     def read(self, pid: int) -> tuple[psutil.Process, ProcessIdentity] | None:
+        self.empty = None
         try:
             process, live = _open_process_identity(pid)
         except (psutil.NoSuchProcess, ProcessLookupError):
@@ -310,11 +316,18 @@ class _RecoveryReads:
             return process, live
         if pid == self.expected.pid and process_identity_recycled(self.expected, live):
             return process, live  # Only the leader can be compared with its recorded birth.
+        if live.environment_empty:
+            self.empty = process, live
         return None
 
     def open(self, pid: int) -> tuple[psutil.Process, ProcessIdentity]:
         while (result := self.read(pid)) is None:
             if not self.retry():
+                if self.empty is not None:
+                    # No exec lasts this long: a program that erased its environment (a title written
+                    # over it) has no marker. It must not hold a recycled pid until it exits.
+                    process, live = self.empty
+                    return process, replace(live, marker_readable=True)
                 self.logger.warning("%s pid=%s: unreadable worker identity", self.label, pid)
                 raise psutil.AccessDenied(pid)
         return result
