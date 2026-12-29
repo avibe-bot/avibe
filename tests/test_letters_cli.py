@@ -999,7 +999,7 @@ def test_who_help_hides_add_and_remove_without_open_mailbox(monkeypatch, capsys)
     assert on_exit.value.code == 0
     on_out = capsys.readouterr().out
     assert "Propose a friend on another Avibe to your user." in on_out
-    assert "Take back a friend request you proposed." in on_out
+    assert "Take back somebody you proposed for the contacts." in on_out
 
     with pytest.raises(SystemExit) as on_err:
         parser.parse_args(["who", "--bot"])

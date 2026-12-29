@@ -419,7 +419,7 @@ def test_closed_doors_and_a_changed_key_have_words_of_their_own(homes, shell):  
             "which of the two is not told.") in told()
     _open(homes, "Two")
     homes.relay.override["strangers/send"] = 429, {"error": "rate_limited"}
-    assert "Not sent: avibe.bot takes no more letters for now from this Avibe to two, which has not added it to its contacts." in told()
+    assert "Not sent: it would go as a stranger's letter, and avibe.bot takes no more of those for now from this Avibe to two." in told()
     calls = homes.relay.calls["strangers/send"]
     told()  # Written while avibe.bot wants nothing: it is kept, and not tried.
     homes.relay.keys["Two"] = replace(_peer(homes, "Two"), **_pair())

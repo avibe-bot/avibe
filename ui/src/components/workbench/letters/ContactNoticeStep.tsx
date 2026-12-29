@@ -23,14 +23,15 @@ export default function ContactNoticeStep({ facts }: { facts: Record<string, unk
   const said = (key: string) => (typeof facts[key] === 'string' && facts[key] ? (facts[key] as string) : null);
   const first = facts.event === 'first_letter';
   const address = first ? said('address') : null;
+  const letter = said('letter');
   const asked = said('contact_request');
   const add = async () => {
     if (!address || adding) return;
     setAdding('at_work');
     setRefused(null);
     try {
-      // Its key is another one than he knew: he has read the question, and the second press is his yes.
-      await defaultFriendsClient.addFriend({ address, ...(refused?.asks ? { confirmed: true } : {}) });
+      // Its key is another one than he knew, or somebody else has the name by now: he has read the question, and the second press is his yes.
+      await defaultFriendsClient.addFriend({ address, ...(letter ? { letter } : {}), ...(refused?.asks ? { confirmed: true } : {}) });
       setAdding('added');
     } catch (err) {
       const why = err instanceof FriendsApiError ? err : null;
@@ -50,7 +51,7 @@ export default function ContactNoticeStep({ facts }: { facts: Record<string, unk
         size="2xs"
         variant="secondary"
         onClick={() => navigate(first
-          ? mailPath({ tab: 'strangers', card: null, bot: null, open: said('letter') })
+          ? mailPath({ tab: 'strangers', card: null, bot: null, open: letter })
           : `/contacts${asked ? `?ask=${encodeURIComponent(asked)}` : ''}`)}
       >
         {t(!first ? 'chat.failureNextStep.openContacts' : address ? 'chat.failureNextStep.openFirstLetter' : 'chat.failureNextStep.openFirstLetters')}

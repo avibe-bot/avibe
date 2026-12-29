@@ -195,7 +195,7 @@ lists its own addresses (with the writing address first), `vibe who --bot HANDLE
 shows another Bot's writing address when open, and `vibe who --all` adds the
 friends on other Avibes at the end. `vibe who add ADDRESS --say TEXT` proposes a
 friend on another Avibe to your user (at most 100 characters in one line), and
-`vibe who remove ADDRESS` takes back a friend request you proposed.
+`vibe who remove ADDRESS` takes back somebody you proposed for the contacts.
 
 ### Changes run in the service
 

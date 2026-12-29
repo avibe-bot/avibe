@@ -17746,7 +17746,7 @@ def build_parser(*, account_browser: bool = False):
     who_add.add_argument('--say', required=True, metavar='TEXT', help='One sentence for your user and the other side, at most 100 characters.')
     who_remove = who_commands.add_parser(
         'remove',
-        help='Take back a friend request you proposed.',
+        help='Take back somebody you proposed for the contacts.',
         error_help_command='vibe who remove --help',
     )
     who_remove.add_argument('address', metavar='ADDRESS', help='Address on another Avibe, for example qa@harbor')

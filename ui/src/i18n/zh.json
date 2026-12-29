@@ -11257,7 +11257,8 @@
       "listLoadFailed": "暂时读不到联系人，稍后再试。",
       "exchanged": {
         "fromStranger": "不在通讯录里。信确实是从 {{avibe}} 这台 Avibe 发出的，但证明不了是谁写的。",
-        "left": "已经寄出。对方还没把你加进通讯录，收没收到，这里看不到。",
+        "left": "已经寄出。收没收到，这里看不到。",
+        "notAdded": "已经寄出。对方还没把你加进通讯录，收没收到，这里看不到。",
         "waiting": "还没寄出。",
         "uncertain": "还不知道有没有寄到。",
         "accepted": "放在 avibe.bot 等对方。",

@@ -11,16 +11,7 @@ vi.mock('@/lib/apiFetch', async (importOriginal) => {
 
 import { isApiFetchDeadlineAbort } from '@/lib/apiFetch';
 
-import {
-  createFriendsClient,
-  FriendsApiError,
-  parseFriendFindResult,
-  parseFriendsAnswerOutcome,
-  parseFriendsCountSnapshot,
-  parseFriendsEditOutcome,
-  parseFriendsRefusal,
-  parseFriendsSnapshot,
-} from './friendsApi';
+import { createFriendsClient, exchangedLetterState, FriendsApiError, parseFriendFindResult, parseFriendsAnswerOutcome, parseFriendsCountSnapshot, parseFriendsEditOutcome, parseFriendsRefusal, parseFriendsSnapshot } from './friendsApi';
 import { LETTERS_POST_DEADLINE_MS } from './lettersWire';
 
 afterEach(() => {
@@ -319,5 +310,13 @@ describe('friendsApi parsing and refusal codes', () => {
     const hangingBody = client.removeFriend('s1').catch((err: unknown) => err);
     await vi.advanceTimersByTimeAsync(LETTERS_POST_DEADLINE_MS);
     expect(isApiFetchDeadlineAbort(await hangingBody)).toBe(true);
+  });
+});
+
+describe('how far a letter of ours got', () => {
+  it('says that they have not added us only where the server heard it', () => {
+    expect(exchangedLetterState('left', 'not_added', false)).toBe('notAdded');
+    expect(exchangedLetterState('left', null, false)).toBe('left');
+    expect(exchangedLetterState('accepted', 'not_added', false)).toBe('accepted');
   });
 });

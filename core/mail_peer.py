@@ -282,9 +282,11 @@ class PeerMailStore:
         bot = mail_names.recipient(conn, value.to_name)
         if not bot or not mail._recipient_enabled(conn, bot):
             return Decision("refused", "refused")
+        if mail_names.reserved(value.from_name) and not mail_friends.stands(conn, asdict(self.binding), friend, value.from_name):
+            return Decision("refused", "refused")  # A changed client: no Avibe lets a partner claim such a name.
         if not self._follow(conn, peer):
             return Decision("refused", "unreadable")
-        if confirmation and value.subject and friend.request == value.request and friend.display_name is None:
+        if confirmation and value.subject and friend.request == value.request and friend.display_name is None and friend.name in (None, value.from_name):
             conn.execute(friends.update().filter_by(**asdict(self.binding), instance_id=peer.instance_id)
                          .values(display_name=value.subject))
             mail_friends.changed(conn)
@@ -296,8 +298,10 @@ class PeerMailStore:
         """Of an address that does not stand in Contacts: None if his partner has written to it, with his yes. Else why its letter lies with the
         strangers. A yes to one partner of an Avibe is none to the others there."""
         k, who, scope = known.c, f"{name}@{peer.instance_id}", asdict(self.binding)
-        # Until 12-29 the yes was written down by the Avibe. To whom it was is in the letter that went with it.
-        before = select(letters.c.id).filter_by(route="outgoing", from_bot=bot, to_bot=who, peer_instance_id=peer.instance_id).exists()
+        # Until 12-29 the yes was written down by the Avibe. To whom it was is in the letter that left with it.
+        o = outbox.c
+        before = select(letters.c.id).join(outbox, o.row_id == letters.c.id).filter_by(route="outgoing", from_bot=bot, to_bot=who, peer_instance_id=peer.instance_id).where(
+            o.accepted_at.is_not(None) | o.attempted_at.is_not(None) | (o.state == "taken")).exists()
         wrote = conn.scalars(select(k.key_id).filter_by(**scope, bot=bot or "").where((k.who == who) | (k.who == peer.instance_id) & before)).all()
         return None if peer.key_id in wrote else "new_key" if wrote else "avibe"
 
@@ -330,8 +334,6 @@ class PeerMailStore:
         self.answered(conn, parent, bot)
         if quiet or stranger:
             mail_quiet.keep(conn, uid, now)
-            if stranger == "avibe" and not quiet:
-                mail_key_notices.first(conn, asdict(self.binding), peer.instance_id, uid, envelope.from_addr.removesuffix(mail._SUFFIX), now)
             conn.execution_options(mail_friends_changed=True)  # The owner's pages show it.
             return Decision("stored", row_id=uid, receipt=value.receipt)
         mail._arm_notice(conn, bot, envelope.date, empty_before=empty)

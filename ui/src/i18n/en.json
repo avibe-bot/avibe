@@ -11257,7 +11257,8 @@
       "listLoadFailed": "Cannot read your contacts right now; try again in a moment.",
       "exchanged": {
         "fromStranger": "Not in Contacts. It did come from the Avibe {{avibe}}, but nothing proves who wrote it.",
-        "left": "Sent. They have not added you to their contacts, so whether it arrived cannot be seen here.",
+        "left": "Sent. Whether it arrived cannot be seen here.",
+        "notAdded": "Sent. They have not added you to their contacts, so whether it arrived cannot be seen here.",
         "waiting": "Not sent yet.",
         "uncertain": "Not known yet whether it arrived.",
         "accepted": "Waiting at avibe.bot for the other side.",

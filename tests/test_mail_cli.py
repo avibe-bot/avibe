@@ -330,7 +330,7 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_log_contract():
         ),
         Outcome.MAILBOX_FULL: "Not sent: too many letters already wait for other.",
         Outcome.RATE_LIMITED: (
-            "Not sent: avibe.bot takes no more letters for now from this Avibe to other, which has not added it to its contacts. "
+            "Not sent: it would go as a stranger's letter, and avibe.bot takes no more of those for now from this Avibe to other. "
             "Write again later; each try counts."
         ),
         Outcome.NO_MAILBOX: (

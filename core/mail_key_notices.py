@@ -66,7 +66,16 @@ def tell(conn, scope, slot, text, address, now, **more) -> None:
 
 def first(conn, scope, instance: str, uid: str, address: str, now) -> None:
     """The first letter of an Avibe that nobody here knows. By its number and once for good, under whatever name it writes. ``uid``: that letter. Taken
-    into Contacts, blocked or gone before its turn, there is nothing to ring for."""
+    into Contacts, blocked or gone before its turn, there is nothing to ring for. Where somebody of it stands there, or a letter of it lies here from
+    before, it is not the first."""
+    from core.mail_friends import _ACTIVE, _entry, _friend, _put
+
+    friend, c = _friend(conn, scope, instance), letters.c
+    if friend and friend.state in _ACTIVE:
+        return
+    if not _entry(conn, scope, RUNG, FIRST + instance) and conn.scalar(select(c.id).filter_by(peer_instance_id=instance, route="incoming").where(c.id != uid).limit(1)):
+        _put(conn, scope, RUNG, FIRST + instance, {}, now, due=now + timedelta(days=36500))
+        return
     ask(conn, scope, FIRST, instance, uid, address, now, again=timedelta(days=36500))
 
 

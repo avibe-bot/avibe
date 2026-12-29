@@ -113,6 +113,9 @@ def test_a_block_takes_the_one_address_and_gives_it_back_as_it_was(homes):  # no
     assert _api(homes, "Two", "unblock", id=_uid(homes, "carol@one", group="blocked")) == {}
     back = next(each for each in _api(homes, "Two")["friends"] if each["address"] == "carol@one")
     assert (back["name"], back["named"]) == ("Carol there", True)
+    # What she wrote meanwhile is a contact's: it lies with the letters, and her partner here hears of it.
+    hers = next(row for row in _rows(homes, "Two") if row.body == "nobody reads this")
+    assert (hers.quiet, hers.stranger) == (None, None) and _boxes(homes)[0]["count"] == 0
 
 
 def test_a_block_of_the_only_one_is_of_the_whole_avibe(homes):  # noqa: F811
@@ -194,3 +197,168 @@ def test_who_shows_every_address_and_his_name_for_it(homes, monkeypatch):  # noq
     assert [(item["address"], item["state"], item.get("called")) for item in group["friends"]["items"]] == [
         ("alice@one", "friend", None), ("carol@one", "friend", "Carol there")]
     assert json.dumps(group)
+
+
+def test_whoever_was_blocked_alone_can_be_added_when_nobody_else_of_it_is_left(homes):  # noqa: F811
+    _friends(homes)
+    _api(homes, "Two", "add", address="carol@one")
+    _api(homes, "Two", "block", id=_uid(homes, "carol@one"))
+    _api(homes, "Two", "remove", id=_uid(homes, "alice@one"))
+    assert _api(homes, "Two", "find", address="carol@one")["kind"] == "blocked"
+    assert _api(homes, "Two", "find", address="alice@one")["result"] == "found"
+    assert _api(homes, "Two", "add", address="carol@one")["state"] == "friend" and not _api(homes, "Two")["blocked"]
+    _goes(homes, "Two")
+    _send(homes, "heard again", by="carol")
+    _goes(homes)
+    row, = _rows(homes, "Two")
+    assert (row.quiet, row.stranger) == (None, None) and _send(homes, "and answered", "Two", "bob", "carol").outcome == Outcome.ACCEPTED
+
+
+def test_a_block_of_the_whole_avibe_takes_in_the_one_address(homes):  # noqa: F811
+    _friends(homes)
+    _api(homes, "Two", "add", address="carol@one")
+    _send(homes, "from Carol", by="carol")
+    _goes(homes)
+    _api(homes, "Two", "block", id=_uid(homes, "carol@one"))
+    _send(homes, "from Dave", by="alice", to="bob")
+    _api(homes, "Two", "remove", id=_uid(homes, "alice@one"))
+    _goes(homes)
+    from tests.test_mail_strangers import _send as _written
+
+    _written(homes, "as a stranger")
+    _goes(homes)
+    letter = next(row for row in _rows(homes, "Two") if row.stranger and not row.quiet)
+    _api(homes, "Two", "block", id=letter.id)
+    assert len(_api(homes, "Two")["blocked"]) == 1
+    everything = _boxes(homes)[1]
+    assert everything["count"] == len([row for row in _rows(homes, "Two") if row.quiet]) == sum(each["letters"] for each in everything["senders"])
+
+
+def test_a_changed_key_is_taken_for_all_of_that_avibe_when_he_adds_one_of_them_again(homes):  # noqa: F811
+    """As the card says: take it out and add it again. Somebody else of that Avibe stands there too, and is not in the way."""
+    from dataclasses import replace
+    from vibe import mail_identity as identity
+
+    _friends(homes)
+    _api(homes, "Two", "add", address="carol@one", name="Carol there")
+    book = grants.Friends(homes.store("Two"))
+    waits = homes.store("Two").queue("ses_bob", homes.relay.keys["One"], "carol", "", "for the old key")
+    homes.use("One")
+    slot = identity.install_candidate(identity.create_candidate()).current
+    new = homes.relay.keys["One"] = replace(homes.relay.keys["One"], seal_key=slot.seal_key, sign_key=slot.sign_key, key_id=slot.key_id)
+    with book.store.engine.begin() as conn:
+        assert not grants.observed(conn, book.binding, new, grants._friend(conn, book.scope, "One"), homes.relay.now)
+    assert {each["state"] for each in _api(homes, "Two")["friends"]} == {"stopped"}
+    assert _api(homes, "Two", "add", 409, address="alice@one")["error"] == "already_friend"
+    _api(homes, "Two", "remove", id=_uid(homes, "alice@one"))
+    assert _api(homes, "Two", "find", address="alice@one")["result"] == "found"
+    said = _api(homes, "Two", "add", 409, address="alice@one")
+    assert said["error"] == "confirm" and said["key_changed_on"] and {each["state"] for each in _api(homes, "Two")["friends"]} == {"stopped"}
+    entry = _api(homes, "Two", "add", address="alice@one", confirmed=True)
+    assert (entry["address"], entry["state"]) == ("alice@one", "friend")
+    assert {(each["address"], each["name"], each["state"], each["key_changed"]) for each in _api(homes, "Two")["friends"]} == {("alice@one", None, "friend", None), ("carol@one", "Carol there", "friend", None)}
+    with book.store.engine.connect() as conn:
+        assert grants._peer(grants._friend(conn, book.scope, "One")).keys() == new.keys() and book.current().dirty
+        assert conn.scalar(models.mail_outbox.select().with_only_columns(models.mail_outbox.c.reason).filter_by(letter_id=waits.letter_id)) == "withdrawn"
+
+
+def test_two_yeses_for_one_avibe_before_a_partner_has_read_the_first(homes):  # noqa: F811
+    _open(homes)
+    book = grants.Friends(homes.store("One"))
+    for address in ("bob@two", "carol@two"):
+        _propose(homes, address=address)
+        _api(homes, "One", "answer", id=_api(homes, "One")["proposals"][0]["id"], answer="agree")
+    said = lambda *names: [mail_lines.FRIEND.format(to=f"{name}@two") for name in names]
+    assert _lines(book, "alice") == said("bob", "carol")
+    _api(homes, "One", "remove", id=_uid(homes, "carol@two", "One"))
+    assert _lines(book, "alice") == said("bob")  # Of somebody who is gone again nobody is told.
+    _api(homes, "One", "remove", id=_uid(homes, "bob@two", "One"))
+    assert not _lines(book, "alice")
+
+
+def test_his_words_for_somebody_come_back_with_that_very_address(homes):  # noqa: F811
+    _friends(homes)
+    _api(homes, "Two", "edit", id=_uid(homes, "alice@one"), name="Alice L.", remark="of the other house")
+    _api(homes, "Two", "remove", id=_uid(homes, "alice@one"))
+    entry = _api(homes, "Two", "add", address="carol@one")
+    assert (entry["name"], entry["remark"]) == (None, None)
+    entry = _api(homes, "Two", "add", address="alice@one")
+    assert (entry["name"], entry["remark"]) == ("Alice L.", "of the other house")
+    _api(homes, "Two", "remove", id=_uid(homes, "alice@one"))
+    homes.relay.advance(31 * 86400)
+    entry = _api(homes, "Two", "add", address="alice@one")
+    assert (entry["name"], entry["remark"]) == (None, None)
+
+
+def test_the_name_that_an_older_avibe_gives_is_of_the_one_who_asks(homes):  # noqa: F811
+    from tests.test_mail_friends import older_asks
+
+    _friends(homes)
+    _api(homes, "Two", "add", address="carol@one")
+    older_asks(homes, sender="carol", subject="Carol")
+    _goes(homes, "Two")
+    assert {each["address"]: each["name"] for each in _api(homes, "Two")["friends"]} == {"alice@one": None, "carol@one": None}
+    older_asks(homes, sender="alice", subject="Alice")
+    _goes(homes, "Two")
+    assert next(each["name"] for each in _api(homes, "Two")["friends"] if each["address"] == "alice@one") == "Alice"
+
+
+@pytest.mark.parametrize("answer", [None, "decline", "send"])
+def test_a_letter_that_has_not_left_is_no_yes_to_whom_it_was_for(homes, answer):  # noqa: F811
+    """With a yes of before 12-29, which names the Avibe alone."""
+    from tests.test_mail_strangers import _send as _written, _yes
+
+    _open(homes)
+    _written(homes, "with his yes", "Two", "alice")
+    with homes.services["Two"].engine.begin() as conn:
+        conn.execute(models.mail_known.update().values(who="One"))
+    asks = _written(homes, "to Carol", "Two", "carol", asked=False)
+    if answer:
+        _yes(homes, "Two", asks.row_id, answer)
+        _goes(homes, "Two")
+    with homes.services["Two"].engine.connect() as conn:
+        store = homes.store("Two")
+        assert (store.known(conn, homes.relay.keys["One"], "carol", "bob") is None) == (answer == "send")
+        assert store.known(conn, homes.relay.keys["One"], "alice", "bob") is None
+
+
+def test_only_the_first_letter_of_an_avibe_that_nobody_knows_rings(homes):  # noqa: F811
+    from core import mail_key_notices as notices
+
+    _friends(homes)
+    book = grants.Friends(homes.store("Two"))
+    owed = lambda: notices.owed(book.store.engine, book.binding)
+    _send(homes, "from Carol", by="carol")  # Somebody else of an Avibe where he knows somebody.
+    _goes(homes)
+    assert owed() is None and _rows(homes, "Two")[0].stranger == "avibe"
+    _api(homes, "Two", "remove", id=_uid(homes, "alice@one"))
+    _goes(homes)
+    _send(homes, "he has taken her out")  # He has letters of it from before.
+    _goes(homes)
+    assert owed() is None and len(_rows(homes, "Two")) == 2
+
+
+def test_he_is_asked_where_the_name_under_a_letter_is_somebody_elses_by_now(homes):  # noqa: F811
+    from tests.test_mail_strangers import _send as _written
+
+    _open(homes)
+    _written(homes, "hello")
+    _goes(homes)
+    letter, = _rows(homes, "Two")
+    with homes.services["Two"].engine.begin() as conn:
+        conn.execute(models.mail_letters.update().filter_by(id=letter.id).values(peer_instance_id="Third"))
+    said = _api(homes, "Two", "add", 409, address="alice@one", letter=letter.id)
+    assert (said["error"], said["other_avibe"]) == ("confirm", "one") and not _api(homes, "Two")["friends"]
+    assert _api(homes, "Two", "add", address="alice@one", letter=letter.id, confirmed=True)["state"] == "friend"
+    assert _api(homes, "Two", "add", 409, address="carol@one", letter=letter.id)["error"] == "confirm"
+
+
+def test_a_reserved_name_is_nobodys_also_on_the_friends_way(homes):  # noqa: F811
+    from tests.test_mail_peer import _opened, _frame, HEADER
+
+    _friends(homes)
+    store = homes.store("Two")
+    opened = _opened(homes.relay.keys["One"], recipient=homes.relay.keys["Two"])
+    frame = {**HEADER, "from": "admin", "from_avibe": "one", "to": "bob"}
+    said = store.receive(opened, _frame(frame), relay_row_id="row")
+    assert (said.action, said.reason) == ("refused", "refused") and not _rows(homes, "Two")

@@ -102,7 +102,7 @@ describe('FailureNextStep', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('Its key is not the one you knew before');
     fireEvent.click(screen.getByRole('button', { name: 'Add anyway' }));
     expect((await screen.findByRole('status')).textContent).toBe('In Contacts');
-    expect(add.mock.calls).toEqual([[{ address: 'pm@alex' }], [{ address: 'pm@alex', confirmed: true }]]);
+    expect(add.mock.calls).toEqual([[{ address: 'pm@alex', letter: 'l-3' }], [{ address: 'pm@alex', letter: 'l-3', confirmed: true }]]);
     expect(screen.queryByRole('button', { name: 'Add to Contacts' })).toBeNull();
   });
 

@@ -50,7 +50,7 @@ export interface FriendDealing {
 
 /** One letter between a friend and a partner, as the owner reads it (`GET /api/mail/friends/read`). */
 export type ExchangedLetterState =
-  | 'left' | 'waiting' | 'uncertain' | 'accepted' | 'taken' | 'noMailbox' | 'full' | 'refused' | 'unreadable'
+  | 'left' | 'notAdded' | 'waiting' | 'uncertain' | 'accepted' | 'taken' | 'noMailbox' | 'full' | 'refused' | 'unreadable'
   | 'keyReplaced' | 'keyChanged' | 'expired' | 'notSent' | 'unknown';
 
 /** What the newest letter from an ordinary address proved: its domain, that the domain offers no proof, or no letter yet. */
@@ -499,6 +499,7 @@ const LETTER_FAILURES: Readonly<Record<string, ExchangedLetterState>> = {
 
 /** A state or reason of a version this one does not know is said to be unknown, never delivered. */
 export function exchangedLetterState(state: unknown, reason: unknown, uncertain: boolean): ExchangedLetterState {
+  if (state === 'left' && reason === 'not_added') return 'notAdded';
   if (state === 'accepted' || state === 'taken' || state === 'left') return state;
   if (state === 'waiting') return uncertain ? 'uncertain' : 'waiting';
   if (state === 'held') return 'keyChanged';
@@ -534,9 +535,10 @@ export function createFriendsClient() {
     getFriends: (signal?: AbortSignal) => getParsed('/api/mail/friends', parseFriendsSnapshot, signal),
     findFriend: ({ address }: { address: string }, signal?: AbortSignal) =>
       postParsed('/api/mail/friends/find', { address }, parseFriendFindResult, signal),
-    /** It is there at once, whatever kind of address it is: nobody is asked, and nobody is told. */
-    addFriend: ({ address, name, confirmed }: { address: string; name?: string; confirmed?: boolean }) =>
-      postParsed('/api/mail/friends/add', { address, ...(name ? { name } : {}), ...(confirmed ? { confirmed: true } : {}) }, parseLetterFriend),
+    /** It is there at once, whatever kind of address it is: nobody is asked, and nobody is told. `letter`: the one whose writer he adds, for by
+     *  now somebody else may have that name. */
+    addFriend: ({ address, name, confirmed, letter }: { address: string; name?: string; confirmed?: boolean; letter?: string }) =>
+      postParsed('/api/mail/friends/add', { address, ...(name ? { name } : {}), ...(confirmed ? { confirmed: true } : {}), ...(letter ? { letter } : {}) }, parseLetterFriend),
     /** `partner`: of an Avibe of his own the one that he means, by the name it writes from. */
     editFriend: ({ id, name, remark, partner }: { id: string; name?: string; remark?: string; partner?: string }) =>
       postParsed(

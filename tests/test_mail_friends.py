@@ -452,11 +452,12 @@ def test_no_idle_writer_or_history_scan_for_due_work(homes):
 
     event.listen(engine, "before_cursor_execute", explain)
     try:
-        one.expire()
+        one.expire()  # In every round, for everybody: looks by an index, each for the kind it wants, and no write.
         assert not one.due() and not one.current().dirty
     finally:
         event.remove(engine, "before_cursor_execute", explain)
     assert any("ix_mail_friend_work_due" in step for step in plans), plans
+    assert all("kind=?" in step for step in plans if "mail_friend_work" in step), plans
     assert any("ix_mail_friends_state" in step for step in plans), plans
     assert not any("SCAN mail_" in step or "TEMP B-TREE" in step for step in plans), plans
 

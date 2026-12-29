@@ -1,6 +1,7 @@
 """PERMISSIONS-013: Contacts are one way. Whoever stands there need not have added us: then the very same letter goes on as a stranger's, and is one letter."""
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from datetime import timedelta
 import json
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ from core.mail_friends import Friends
 from storage import models
 from tests.test_mail_exchange import homes  # noqa: F401
 from tests.test_mail_friend_settings import _api
+from tests.test_mail_friends import _request, older_asks
 from tests.test_mail_strangers import _open, _rows, _wakes
 
 WORK, OUT = models.mail_friend_work.c, models.mail_outbox.c
@@ -135,11 +137,23 @@ def test_the_answer_of_the_first_way_is_lost_and_then_he_takes_us_out(homes, pul
     _writes(homes, "once")
     if pulled:
         _goes(homes, "Two")
+        homes.relay.receipts.clear()  # And that it was taken is not heard either.
     _api(homes, "Two", "remove", id=_api(homes, "Two")["friends"][0]["id"])
     _goes(homes, "Two", "One", "Two", "One", "Two", well=False)
     assert [body for body, _ in _came(homes)] == ["once"]  # Never twice, never lost.
+    assert homes.relay.calls["strangers/send"] == 1  # The second try has gone the other way.
     if not pulled:
         assert _came(homes) == [("once", "avibe")] and _wakes(homes, "Two") == []  # He took us out before he fetched it.
+
+
+@pytest.mark.parametrize("status, error", [(409, "mailbox_full"), (409, "key_changed"), (429, "rate_limited"), (503, "later")])
+def test_only_the_plain_word_that_nobody_there_has_us_changes_the_way(homes, status, error):  # noqa: F811
+    _one_adds(homes)
+    homes.relay.override["send"] = status, dict(error=error)
+    _writes(homes, "once")
+    _goes(homes, "One", rounds=2, well=False)
+    with homes.services["One"].engine.connect() as conn:
+        assert conn.scalar(select(OUT.stranger)) is None and not homes.relay.calls["strangers/send"]
 
 
 @pytest.mark.parametrize("at", range(1, 25))
@@ -221,3 +235,145 @@ def test_the_yes_to_an_older_avibe_goes_out_when_he_takes_that_very_address_in(h
 def _pending(book, kind="incoming"):
     with book.store.engine.connect() as conn:
         return conn.execute(select(models.mail_friend_work).filter_by(kind=kind)).all()
+
+
+@pytest.mark.parametrize("tried", [False, True])
+def test_the_request_of_an_older_avibe_does_not_end_what_waits_for_it(homes, tried):  # noqa: F811
+    """It brings its own number, and takes no letter with another. What was written before gets that one."""
+    _one_adds(homes)
+    if tried:  # It may have arrived, so it stays the letter that it was.
+        homes.relay.losses["send"] = "before"
+        _writes(homes, "waits")
+    else:
+        homes.store("One").queue("ses_alice", homes.relay.keys["Two"], "bob", "", "waits")
+    request = older_asks(homes, "Two", sender="bob", to="alice")
+    book = Friends(homes.store("One"))
+    homes.relay.losses["send"] = "before"  # First it only hears of the request.
+    _goes(homes, "One", well=False)
+    with book.store.engine.connect() as conn:
+        row = conn.execute(select(models.mail_outbox)).one()
+    assert _request(book) == row.request == request and row.state == "waiting"
+    _goes(homes, rounds=3, well=False)
+    assert _fate(homes) == {"waits": "taken"} and [body for body, _ in _came(homes)] == ["waits"]
+
+
+@pytest.mark.parametrize("asks", [dict(sender="carol", to="alice"), dict(sender="bob", to="nobody-here"), dict(sender="carol", to="nobody-here")])
+@pytest.mark.parametrize("before", [False, True])
+def test_a_contact_gets_his_letters_with_the_number_that_his_older_avibe_waits_for(homes, asks, before):  # noqa: F811
+    """As whom it asked, and whom, is all the same to it: until it has a letter with its number it refuses each one."""
+    _open(homes)
+    if before:
+        _api(homes, "One", "add", address="bob@two")
+    request = older_asks(homes, "Two", **asks)
+    _goes(homes, "One")
+    if not before:
+        _api(homes, "One", "add", address="bob@two")
+    book = Friends(homes.store("One"))
+    assert _request(book) == request and not _pending(book, "yes")  # The yes to another address goes out only when he adds that one.
+    _api(homes, "One", "remove", id=_api(homes, "One")["friends"][0]["id"])
+    _api(homes, "One", "add", address="bob@two")
+    assert _request(book) == request
+    later = homes.relay.now + grants.LIFETIME
+    with book.store.engine.begin() as conn:
+        grants.expire_local(conn, book.scope, later)
+        assert not conn.execute(select(models.mail_friend_work).filter_by(kind=grants.NUMBER)).all()
+
+
+def test_the_number_counts_for_the_pair_that_asked_alone(homes):  # noqa: F811
+    _open(homes)
+    request = older_asks(homes, "Two", sender="bob", to="alice")
+    _goes(homes, "One")
+    book, peer = Friends(homes.store("One")), homes.relay.keys["Two"]
+    with book.store.engine.connect() as conn:
+        assert grants.number(conn, book.scope, peer, mail._now()) == request != grants.number(conn, book.scope, replace(peer, key_id="another"), mail._now())
+
+
+def test_a_letter_on_the_other_road_ends_when_he_takes_that_address_out(homes):  # noqa: F811
+    """It was to go at once because he stood in Contacts. Somebody else of that Avibe stays there."""
+    for action, reason in (("remove", "withdrawn"), ("block", "contact_blocked")):
+        if action == "remove":
+            _one_adds(homes)
+            _api(homes, "One", "add", address="carol@two")
+        else:
+            _api(homes, "One", "add", address="bob@two")
+        homes.relay.losses["strangers/send"] = "before"
+        body = "before he said " + action
+        _writes(homes, body)
+        untried = homes.store("One").queue("ses_alice", homes.relay.keys["Two"], "bob", "", "not tried yet").letter_id
+        assert _fate(homes)[body] == "waiting"
+        _api(homes, "One", action, id=next(each["id"] for each in _api(homes, "One")["friends"] if each["address"] == "bob@two"))
+        _goes(homes, rounds=3)
+        with homes.services["One"].engine.connect() as conn:
+            ended = {row.letter_id == untried: (row.state, row.reason) for row in conn.execute(select(models.mail_outbox).order_by(OUT.queued_at))}
+        # One that was tried could have arrived, and is not said to be gone for sure. It is not tried again.
+        assert ended == {True: ("failed", reason), False: ("failed", "not_confirmed")} and not _came(homes)
+
+
+def test_it_says_that_they_have_not_added_us_only_where_that_was_heard(homes):  # noqa: F811
+    from tests.test_mail_strangers import _send
+
+    _open(homes)
+    stranger = _send(homes, "with his yes")
+    _api(homes, "One", "add", address="carol@two")
+    contact = _writes(homes, "to a contact", "carol")
+    for each, reason in ((stranger, None), (contact, "not_added")):
+        said = _api(homes, "One", "thread", id=each.row_id)["letters"][-1]["delivery"]
+        assert (said["state"], said["reason"]) == ("left", reason)
+    _api(homes, "One", "add", address="bob@two")  # He was none when it was written, and nobody had asked.
+    said = _api(homes, "One", "thread", id=stranger.row_id)["letters"][-1]["delivery"]
+    assert (said["state"], said["reason"]) == ("left", None)
+
+
+@pytest.mark.parametrize("broken", ["{", "[]", "{}"])
+def test_a_row_that_is_no_request_at_all_stops_no_round(homes, broken):  # noqa: F811
+    book = _left_by_an_older_version(homes)
+    with book.store.engine.begin() as conn:
+        conn.execute(models.mail_friend_work.update().filter_by(kind="incoming", slot="First").values(payload_json=broken))
+    book.expire()
+    assert _came(homes) == [("from Second", "avibe")]
+    with book.store.engine.begin() as conn:  # And where it is the only one.
+        grants._put(conn, book.scope, "incoming", "Third", {}, homes.relay.now, due=homes.relay.now + grants.LIFETIME)
+        conn.execute(models.mail_friend_work.update().filter_by(kind="incoming", slot="Third").values(payload_json=broken))
+    book.expire()
+    assert _came(homes) == [("from Second", "avibe")] and (broken != "{" or "Third" not in [row.slot for row in _pending(book)])
+
+
+def test_he_adds_whom_he_had_declined_under_an_older_version(homes):  # noqa: F811
+    """That one kept nothing of the request but its decision."""
+    _open(homes)
+    peer, kept = homes.relay.keys["Two"], dict(kind=1, sender_id="Two", recipient_key_id="k", action="discarded")
+    book = Friends(homes.store("One"))
+    with book.store.engine.begin() as conn:
+        for number, key, days, receipt in (("asked", peer.key_id, 2, None), ("before that", peer.key_id, 20, None), ("a yes", peer.key_id, 1, "r"), ("another pair", "other", 0, None)):
+            conn.execute(models.mail_decisions.insert().values(**book.scope, **kept, letter_id=number, sender_key_id=key, receipt=receipt, charged_at=(homes.relay.now - timedelta(days=days)).isoformat()))
+    _api(homes, "One", "add", address="bob@two")
+    assert _request(book) == "asked"
+    with book.store.engine.begin() as conn:
+        assert grants.number(conn, book.scope, peer, mail._now() + timedelta(days=29)) not in ("asked", "before that")
+
+
+def test_what_was_sealed_with_another_number_is_sealed_again(homes):  # noqa: F811
+    _one_adds(homes)
+    store = homes.store("One")
+    letter = store.queue("ses_alice", homes.relay.keys["Two"], "bob", "", "waits").letter_id
+    assert store.save_seal(letter, homes.relay.keys["Two"], b"with the old one")
+    with store.store.engine.begin() as conn:
+        grants.heard(conn, Friends(store).scope, "Two", homes.relay.keys["Two"].keys(), "a new one", mail._now())
+        row = conn.execute(select(models.mail_outbox)).one()
+    assert (row.request, row.sealed, row.sealed_for, row.sealed_at) == ("a new one", None, None, None)
+
+
+def test_somebody_beside_a_contact_rings_nobody(homes):  # noqa: F811
+    """His Avibe is not one that nobody here knows. On the strangers' way, for it has us not in its Contacts."""
+    _open(homes)
+    _api(homes, "Two", "add", address="carol@one")
+    _writes_with_his_yes(homes)
+    _goes(homes)
+    book = Friends(homes.store("Two"))
+    assert _came(homes) == [("hello", "avibe")] and mail_key_notices.owed(book.store.engine, book.binding) is None
+
+
+def _writes_with_his_yes(homes):
+    from tests.test_mail_strangers import _send
+
+    return _send(homes)

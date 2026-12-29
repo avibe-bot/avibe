@@ -253,7 +253,7 @@ class OwnAvibes:
         peer = grants.follow(conn, self.binding, self.book.label, peer, now, claim=claim)
         prior = grants._friend(conn, self.scope, peer.instance_id)
         # It may have asked to be a friend. Letters under its own request are a yes to it, should one be there before the names.
-        request = _data(grants._entry(conn, self.scope, "incoming", peer.instance_id)).get("request") or str(uuid4())
+        request = grants.number(conn, self.scope, peer, now)
         _drop(conn, self.scope, peer.instance_id, "blocked", "incoming", ASK, LEFT, NONE, AWAY, TOLD)
         conn.execute(work.delete().filter_by(**self.scope, kind="blocked").where(work.c.slot.endswith("@" + peer.instance_id, autoescape=True)))  # One partner of it.
         values = dict(**asdict(peer), entry_id=str(uuid4()), request=request, state="friend", since=now.isoformat(), added_by=OWN, name=None,

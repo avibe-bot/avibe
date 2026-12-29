@@ -673,7 +673,7 @@ def _send_letter(args: argparse.Namespace) -> int:
     elif outcome == "accepted" and payload.get("stranger") is True:
         avibe = shown.rpartition("@")[2]
         line = (
-            f"{format_sent_echo(shown, number, answers=answers)} {avibe} has not added this Avibe to its contacts: the letter waits at "
+            f"{format_sent_echo(shown, number, answers=answers)} It went as a stranger's letter: it waits at "
             f"avibe.bot for up to 14 days, and whether {avibe} took it is never told. An answer would come to you."
         )
     elif outcome == "accepted":

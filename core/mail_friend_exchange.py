@@ -65,7 +65,10 @@ class FriendExchange:
             value = parse_content(content, letter_id=facts.letter_id)
         except (ValueError, RecursionError):
             return
-        if value.type != "request" or not self.store.candidate(facts, value):
+        if value.type != "request":
+            return
+        if not self.store.candidate(facts, value):
+            self.turn.commit(self.store.passed_over, facts, value)
             return
         try:
             peer = self.relay.lookup(instance_id=facts.sender_id)

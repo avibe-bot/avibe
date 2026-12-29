@@ -270,6 +270,7 @@ def _block_stranger(conn, book, uid, now):
         if friend and friend.state != "ended":
             book.remove_in(conn, friend)  # Nobody asks an Avibe he has blocked to be a friend.
         conn.execute(work.delete().filter_by(**book.scope, kind="incoming", slot=row.peer_instance_id))
+        conn.execute(work.delete().filter_by(**book.scope, kind="blocked").where(work.c.slot.endswith("@" + row.peer_instance_id, autoescape=True)))  # It goes with the whole.
         _put(conn, book.scope, "blocked", row.peer_instance_id, dict(label=label, address=name, name=None), now)
     _hush(conn, book.scope, row.peer_instance_id)
 
@@ -298,9 +299,9 @@ def _unblock_stranger(conn, book, uid, candidates, now):
     from core.mail_threads import keep_ours
 
     peer = conn.scalar(select(work.c.slot).filter_by(**book.scope, kind="blocked", id=uid))
-    book.unblock_in(conn, uid)
     rows = conn.execute(candidates.where((letters.c.peer_instance_id == peer) | (letters.c.from_bot == peer))).all()
     _release(conn, rows, now)
+    book.unblock_in(conn, uid)  # Last: where the address goes back into Contacts, what it wrote meanwhile is a contact's.
     keep_ours(conn, book.scope, {row.id for row in rows})
 
 
@@ -324,7 +325,7 @@ def _block_address(conn, book, one, now):
     from core.mail_friends import _put, take_out
 
     who = f"{one.name}@{one.row.instance_id}"
-    take_out(conn, book.scope, one)
+    take_out(conn, book.scope, one, reason="contact_blocked")
     _put(conn, book.scope, "blocked", who, dict(label=one.row.label, address=one.name, name=one.shown, was=dict(nickname=one.nickname, remark=one.remark)), now)
     _hush(conn, book.scope, one.row.instance_id, who)
 

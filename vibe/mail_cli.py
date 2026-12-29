@@ -142,9 +142,9 @@ OUTCOME_SENTENCES: dict[str, str] = {
     ),
     "expired": "Not confirmed within 14 days; the letter was deleted at avibe.bot. It may have arrived all the same.",
     "mailbox_full": "Not sent: too many letters already wait for {avibe}.",
-    # Only to an Avibe that has not added this one: where both have, a letter waits for the next slot.
+    # Only a stranger's letter: a contact's waits for the next slot.
     "rate_limited": (
-        "Not sent: avibe.bot takes no more letters for now from this Avibe to {avibe}, which has not added it to its contacts. "
+        "Not sent: it would go as a stranger's letter, and avibe.bot takes no more of those for now from this Avibe to {avibe}. "
         "Write again later; each try counts."
     ),
     "no_mailbox": (
@@ -209,9 +209,9 @@ _ORDINARY_OUTCOME_SENTENCES: dict[str, str] = {
     "known_dead": "Not sent: earlier mail to {to_addr} came back for good.",
     "complained": "{to_addr} has reported this mail as spam. Do not write there again.",
 }
-# To an Avibe that has not added this one. It never sends anything back.
+# As a stranger's letter. Nothing is ever sent back for one.
 _STRANGER_OUTCOME_SENTENCES: dict[str, str] = {
-    "accepted": "Left at avibe.bot for {to_addr}. {avibe} has not added this Avibe to its contacts, so whether it came is never told.",
+    "accepted": "Left at avibe.bot for {to_addr} as a stranger's letter, so whether it came is never told.",
     "key_changed": "Not sent: {avibe} has a new key now, so somebody else may read there. A new letter, without a number, can go to it.",
 }
 _OWNER_OUTCOME_SENTENCES: dict[str, str] = {
