@@ -121,6 +121,12 @@ def _send_sigterm_and_time_exit(
     service_pid: int,
     timeout: float = 35.0,
 ) -> dict[str, Any]:
+    """Send SIGTERM directly to the service process and time its exit + lock release.
+
+    `vibe start` spawns `vibe-ui` as a sibling process that `vibe stop` stops
+    separately; once `service_pid` exits and releases `service.lock`, we stop
+    any remaining `ui_pids` so the next cycle starts from a clean slate.
+    """
     t0 = time.monotonic()
     try:
         os.kill(service_pid, signal.SIGTERM)
@@ -128,7 +134,7 @@ def _send_sigterm_and_time_exit(
         pass
     deadline = time.monotonic() + timeout
     svc_exit_s: float | None = None
-    all_exit_s: float | None = None
+    lock_free_s: float | None = None
     while time.monotonic() < deadline:
         now = time.monotonic()
         if svc_exit_s is None:
@@ -143,18 +149,33 @@ def _send_sigterm_and_time_exit(
         if (
             svc_exit_s is not None
             and not snap.service_pids
-            and not snap.ui_pids
             and not snap.supervisor_pids
             and not snap.zombie_pids
             and not lock_state.get("locked")
         ):
-            all_exit_s = round(now - t0, 3)
+            lock_free_s = round(now - t0, 3)
+            # Cleanly stop sibling UI process(es) so the next cycle starts fresh.
+            for upid in snap.ui_pids:
+                try:
+                    os.kill(upid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            ui_dl = time.monotonic() + 10.0
+            while time.monotonic() < ui_dl:
+                if not gate.inspect_home_processes(avibe_home).ui_pids:
+                    break
+                time.sleep(0.05)
+            for upid in gate.inspect_home_processes(avibe_home).ui_pids:
+                try:
+                    os.kill(upid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             return {
                 "ok": True,
                 "service_exit_s": svc_exit_s,
-                "all_exit_s": all_exit_s,
+                "all_exit_s": lock_free_s,
                 "leftover_service_pids": [],
-                "leftover_ui_pids": [],
+                "leftover_supervisor_pids": [],
                 "lock_still_locked": False,
             }
         time.sleep(0.02)
@@ -164,7 +185,7 @@ def _send_sigterm_and_time_exit(
     return {
         "ok": False,
         "service_exit_s": svc_exit_s,
-        "all_exit_s": all_exit_s,
+        "all_exit_s": lock_free_s,
         "timeout_s": timeout,
         "leftover_service_pids": list(snap.service_pids),
         "leftover_ui_pids": list(snap.ui_pids),
