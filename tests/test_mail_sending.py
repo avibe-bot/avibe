@@ -224,6 +224,18 @@ def test_a_file_has_a_name_that_avibe_bot_takes(wanted, name):
     assert mail_files.outgoing_name(wanted) == name
 
 
+def test_no_name_hides_anything_and_each_is_its_own_answer():
+    import random
+
+    for sign in ("\U000e0100", "\U000e0080", "\U000e0041", "\u3164", "\u115f", "\ufe00", "\ufe0f", "\u200d"):
+        assert mail_files.outgoing_name(f"a{sign * 16}.txt{sign}") == "a.txt"
+    assert mail_files.outgoing_name("I ❤\ufe0f it.txt") == "I ❤\ufe0f it.txt"
+    rng, signs = random.Random(7), ["a", "字", ".", " ", "-", "~", "_", "=", "?", "/", "1", "\ufe0f", "\u20e3", "\u200d", "❤", "😀", "\u3164", "\x07", "\n", "\u0301", "e", "con", "\U000e0100", "x" * 40]
+    for _ in range(20_000):
+        name = mail_files.outgoing_name("".join(rng.choices(signs, k=rng.randint(0, 9))))
+        assert name and mail_files.outgoing_name(name) == name and len(name.encode()) <= 100
+
+
 def test_nobody_stands_in_contacts_with_an_address_that_hides_another(out):
     from core.mail_people import ordinary
 

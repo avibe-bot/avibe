@@ -257,7 +257,7 @@ def _called(conn, paths) -> dict[str, str]:
 
 
 def _own_name(path: str, called) -> str:
-    return mail_files.outgoing_name(mail_html.clean((called or {}).get(os.path.abspath(path)) or Path(path).name))
+    return mail_files.outgoing_name((called or {}).get(os.path.abspath(path)) or Path(path).name)
 
 
 def _apart(name: str, used: set[str]) -> str:
