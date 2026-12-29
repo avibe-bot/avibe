@@ -3656,6 +3656,35 @@ def test_hfr_179_watch_wake_during_reconcile_replays_after_owner_release(
     asyncio.run(_run())
 
 
+def test_blocked_watch_recovery_does_not_hold_other_cycles_out_of_the_store(tmp_path, monkeypatch):
+    store = ManagedWatchStore(tmp_path / "watches.json")
+    runtime_store = WatchRuntimeStateStore(tmp_path / "watch_runtime.json")
+    _record_watch_pid(runtime_store, "watch-a", _WORKER_PID, identity=_persisted_identity())
+    service = ManagedWatchService(
+        controller=SimpleNamespace(), store=store, runtime_store=runtime_store,
+        request_store=TaskExecutionStore(tmp_path / "task_requests"),
+    )
+    locks = []
+
+    def recover(*args, **kwargs):
+        locks.append(service._store_worker_lock.locked())
+        return "unconfirmed" if len(locks) == 1 else "reaped"
+
+    monkeypatch.setattr(watches_module, "reap_orphaned_process_tree", recover)
+    handler = _ManagedWatchRuntimeWorkHandler(service)
+
+    def scan():
+        items, _ = handler.scan(limit=1, occupied=frozenset(), cursor=None)
+        return items[0].observation
+
+    service._apply_stale_worker_recovery(scan()["recovery"])
+    service._recovery_pending = False
+    assert not scan()["unblocked"]  # an immediate wake is not a second budget
+    service._recheck_after = 0
+    assert scan()["unblocked"] == ("watch-a",)
+    assert locks == [False, False]
+
+
 def test_hfr_179_blocked_watch_recovery_arms_generation_scoped_recheck(
     tmp_path: Path,
 ) -> None:

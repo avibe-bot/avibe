@@ -14,7 +14,7 @@ import stat
 import subprocess
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Literal, Mapping
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping
 
 import psutil
 
@@ -271,33 +271,36 @@ class _RecoveryReads:
         self.logger = logger
         self.label = label
         self.delays = iter((0.05, 0.2, 0.55))
-        self.deadline: float | None = None
+        self.remaining = 1.0
+
+    def retry(self) -> bool:
+        # Charge time spent waiting for proof, not the TERM grace period.
+        delay = next(self.delays, None)
+        if delay is None or delay >= self.remaining:
+            return False
+        started = time.monotonic()
+        time.sleep(delay)
+        self.remaining -= time.monotonic() - started
+        return self.remaining > 0
+
+    def read(self, pid: int) -> tuple[psutil.Process, ProcessIdentity] | None:
+        try:
+            process, live = _open_process_identity(pid)
+        except (psutil.NoSuchProcess, ProcessLookupError):
+            raise
+        except (psutil.Error, OSError, ValueError):
+            return None
+        # No home lookup can turn a different marker into ours.
+        if live.marker_readable and (live.home_readable or not _marker_matches(self.expected, live)):
+            return process, live
+        return None
 
     def open(self, pid: int) -> tuple[psutil.Process, ProcessIdentity]:
-        retrying = False
-        while True:
-            try:
-                process, live = _open_process_identity(pid)
-                if retrying and self.deadline is not None and time.monotonic() >= self.deadline:
-                    break
-                # No home lookup can turn a different marker into ours.
-                if live.marker_readable and (live.home_readable or not _marker_matches(self.expected, live)):
-                    return process, live
-            except (psutil.NoSuchProcess, ProcessLookupError):
-                raise
-            except (psutil.Error, OSError, ValueError):
-                pass
-            if self.deadline is None:
-                self.deadline = time.monotonic() + 1
-            delay = next(self.delays, None)
-            if delay is None or time.monotonic() + delay >= self.deadline:
-                break
-            time.sleep(delay)
-            retrying = True
-            if time.monotonic() >= self.deadline:
-                break
-        self.logger.warning("%s pid=%s: unreadable worker identity", self.label, pid)
-        raise psutil.AccessDenied(pid)
+        while (result := self.read(pid)) is None:
+            if not self.retry():
+                self.logger.warning("%s pid=%s: unreadable worker identity", self.label, pid)
+                raise psutil.AccessDenied(pid)
+        return result
 
     def mismatch(self, live: ProcessIdentity) -> None:
         reason = "another marker" if live.worker_fingerprint else "missing marker"
@@ -507,6 +510,40 @@ def process_group_exists(pgid: int, logger: logging.Logger, label: str) -> bool:
     return _process_group_exists(pgid, logger, label)
 
 
+def _group_identities(pgid: int, recovery: _RecoveryReads | None) -> Iterator[ProcessIdentity | None]:
+    # The user command may be permanently unreadable. Give the anchor a
+    # chance before sleeping, then revisit only unreadable members, together.
+    candidates: Iterable[int] = (p.info.get("pid") for p in psutil.process_iter(["pid"]))
+    while True:
+        unreadable = []
+        for pid in candidates:
+            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+                continue
+            try:
+                if os.getpgid(pid) != pgid:
+                    continue
+            except (OSError, ValueError, OverflowError):
+                continue
+            if recovery is None:
+                yield inspect_process_identity(pid)
+                continue
+            try:
+                result = recovery.read(pid)
+                if result is None:
+                    unreadable.append(pid)
+                elif os.getpgid(pid) == pgid:
+                    yield result[1]
+            except (psutil.NoSuchProcess, OSError):
+                yield None
+        if not unreadable or recovery is None:
+            return
+        if not recovery.retry():
+            recovery.logger.warning("%s pgid=%s: unreadable worker identity", recovery.label, pgid)
+            yield None
+            return
+        candidates = unreadable
+
+
 def process_group_identity_status(
     pgid: int,
     expected_identity: PersistedProcessIdentity,
@@ -528,35 +565,7 @@ def process_group_identity_status(
     saw_unverified_member = False
     nonmatching_member = None
     try:
-        processes = psutil.process_iter(["pid"])
-        for process in processes:
-            pid = process.info.get("pid")
-            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-                continue
-            try:
-                if os.getpgid(pid) != pgid:
-                    continue
-            except (ProcessLookupError, PermissionError):
-                continue
-            except Exception:
-                logger.debug(
-                    "Failed to inspect %s process group member pid=%s",
-                    label,
-                    pid,
-                    exc_info=True,
-                )
-                continue
-            if recovery is None:
-                live_identity = inspect_process_identity(pid)
-            else:
-                try:
-                    _, live_identity = recovery.open(pid)
-                    # The member may have left the group during the retry.
-                    if os.getpgid(pid) != pgid:
-                        continue
-                except (psutil.Error, OSError):
-                    saw_unverified_member = True
-                    continue
+        for live_identity in _group_identities(pgid, recovery):
             if live_identity is not None and _marker_matches(expected_identity, live_identity):
                 if recovery and live_identity.other_home:
                     recovery.mismatch(live_identity)
@@ -682,7 +691,7 @@ def _terminate_windows_process_tree(
 ) -> bool:
     try:
         process, live_identity = recovery.open(expected_identity.pid)
-    except psutil.NoSuchProcess:
+    except (psutil.NoSuchProcess, ProcessLookupError):
         return True
     except (psutil.Error, OSError, ValueError):
         logger.debug("Failed to revalidate Windows supervisor for %s", label, exc_info=True)

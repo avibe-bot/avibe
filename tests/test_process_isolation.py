@@ -623,6 +623,39 @@ def test_unreadable_signal_check_never_borrows_earlier_proof(monkeypatch, caplog
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX group signal revalidation")
+def test_unreadable_sibling_cannot_spend_the_anchors_retry_budget(monkeypatch):
+    # A protected command is permanently unreadable. Its anchor suffers one
+    # denied look before TERM and another after the entire grace period.
+    command, anchor = 54321, 54322
+    members = [SimpleNamespace(info={"pid": pid}) for pid in (command, anchor)]
+    monkeypatch.setattr(psutil, "process_iter", lambda _: members)
+    monkeypatch.setattr(os, "getpgrp", lambda: 99999)
+    monkeypatch.setattr(os, "getpgid", lambda pid: 12345)
+    signals, waits, reads = [], [], []
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: signals.append(sig) if sig else None)
+    monkeypatch.setattr(process_isolation, "time", SimpleNamespace(sleep=waits.append, monotonic=lambda: sum(waits)))
+
+    def open_identity(pid):
+        if pid == 12345:
+            raise psutil.NoSuchProcess(pid)
+        reads.append(pid)
+        if pid == command or reads.count(anchor) in (2, 4):
+            raise psutil.AccessDenied(pid)
+        return None, _live_identity(pid=pid)
+
+    def wait_for_exit(*args, timeout):
+        waits.append(timeout)
+        return len(signals) == 2
+
+    monkeypatch.setattr(process_isolation, "_open_process_identity", open_identity)
+    monkeypatch.setattr(process_isolation, "_wait_for_process_group_exit", wait_for_exit)
+    assert reap_orphaned_process_tree(logging.getLogger(__name__), "group", expected_identity=_persisted_identity()) == "reaped"
+    assert signals == [signal.SIGTERM, KILL_SIGNAL]
+    assert reads == [command, anchor] * 5
+    assert sum(delay for delay in waits if delay < 1) <= 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX group signal revalidation")
 def test_member_that_left_during_a_retry_no_longer_vouches_for_the_group(monkeypatch):
     member = SimpleNamespace(info={"pid": 54321})
     monkeypatch.setattr(psutil, "process_iter", lambda _: [member])

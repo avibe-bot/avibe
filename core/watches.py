@@ -1533,19 +1533,17 @@ class _ManagedWatchRuntimeWorkHandler(RuntimeWorkHandler):
                     defer_until_partition_release=True,
                 )
             ], False
-        with self.service._store_worker_lock:
-            recovery = _StaleWorkerRecovery(True)
-            if self.service._recovery_pending:
-                recovery = self.service._inspect_stale_workers()
-            blocked = {
-                watch_id: dict(entry)
-                for watch_id, entry in self.service._unreaped_runtime_entries.items()
-            }
-            unblocked = (
-                self.service._inspect_recovery_blocked_watches(blocked)
-                if recovery.recovered and blocked
-                else ()
+        # The watch partition serializes recovery. Do not keep unrelated cycles
+        # out of their store while waiting for proof or for a worker to exit.
+        recovery = _StaleWorkerRecovery(True)
+        unblocked = ()
+        if self.service._recovery_pending:
+            recovery = self.service._inspect_stale_workers()
+        elif self.service._recovery_recheck_due():
+            unblocked = self.service._inspect_recovery_blocked_watches(
+                dict(self.service._unreaped_runtime_entries)
             )
+        with self.service._store_worker_lock:
             watches: tuple[ManagedWatch, ...] = ()
             store_error: Exception | None = None
             if recovery.recovered:
@@ -1646,6 +1644,7 @@ class ManagedWatchService:
         self._unreaped_runtime_entries: dict[str, dict[str, Any]] = {}
         self._store_reconcile_failures = 0
         self._recovery_pending = True
+        self._recheck_after = 0.0
         self._requires_service_lease = runtime.service_instance_lock_attached_to_process()
         self._runtime_state_dirty = True
         self._runtime_state_revision = 0
@@ -1816,14 +1815,15 @@ class ManagedWatchService:
             return result(True)
 
         try:
-            backend = self.store.sqlite_backend
-            if backend is not None:
-                watch_ids = backend.existing_live_watch_ids(runtime_watches)
-            else:
-                watches = self.store.list_watches_for_recovery()
-                if not isinstance(watches, list) or any(not isinstance(watch, ManagedWatch) for watch in watches):
-                    raise ValueError("managed watch store returned an invalid watch list")
-                watch_ids = {watch.id for watch in watches}
+            with self._store_worker_lock:
+                backend = self.store.sqlite_backend
+                if backend is not None:
+                    watch_ids = backend.existing_live_watch_ids(runtime_watches)
+                else:
+                    watches = self.store.list_watches_for_recovery()
+                    if not isinstance(watches, list) or any(not isinstance(watch, ManagedWatch) for watch in watches):
+                        raise ValueError("managed watch store returned an invalid watch list")
+                    watch_ids = {watch.id for watch in watches}
         except Exception:
             logger.warning(
                 "Unable to read managed watch definitions; deferring watch reconciliation",
@@ -1867,8 +1867,13 @@ class ManagedWatchService:
     ) -> None:
         if not recovery.blocked:
             return
+        self._recheck_after = time.monotonic() + WATCH_RECONCILE_INTERVAL_SECONDS
         for watch_id, entry in recovery.blocked:
             self._block_watch_after_failed_recovery(watch_id, entry)
+
+    def _recovery_recheck_due(self) -> bool:
+        # Startup and unrelated definition edits wake the lane immediately.
+        return bool(self._unreaped_runtime_entries) and time.monotonic() >= self._recheck_after
 
     def _reap_stale_workers(self) -> bool:
         recovery = self._inspect_stale_workers()
@@ -1895,6 +1900,7 @@ class ManagedWatchService:
                 continue
             logger.info("Unblocking recovered watch_id=%s", watch_id)
             unblocked.append(watch_id)
+        self._recheck_after = time.monotonic() + WATCH_RECONCILE_INTERVAL_SECONDS
         return tuple(unblocked)
 
     def _apply_recovery_unblocked(self, watch_ids: tuple[str, ...]) -> bool:
@@ -1953,8 +1959,7 @@ class ManagedWatchService:
         while self._running:
             if not self._owns_service_instance():
                 return
-            recovering = self._recovery_pending
-            if recovering:
+            if self._recovery_pending:
                 try:
                     recovery = await self._run_runtime_sync(self._inspect_stale_workers)
                     self._apply_stale_worker_recovery(recovery)
@@ -1970,7 +1975,7 @@ class ManagedWatchService:
                 self._recovery_pending = False
                 self._runtime_state_dirty = True
             try:
-                if not recovering and self._recovery_blocked_watch_ids:
+                if self._recovery_recheck_due():
                     blocked = {
                         watch_id: dict(entry)
                         for watch_id, entry in self._unreaped_runtime_entries.items()
