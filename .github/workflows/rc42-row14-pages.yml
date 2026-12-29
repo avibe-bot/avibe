@@ -1,0 +1,109 @@
+name: Frozen rc42 Row 14 Page Four + Stranger Card (Chromium + WebKit)
+
+on:
+  push:
+    branches:
+      - scratch/rc42-row14-pages
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  # ONE place for the version / wheel switch:
+  #   - Rehearsal: WHEEL_MODE="source"
+  #   - Counted rc42 wheel run: set WHEEL_MODE="wheel" and fill WHEEL_RUN_ID / WHEEL_ARTIFACT / WHEEL_SHA256 / WHEEL_BYTES.
+  WHEEL_MODE: "source"
+  WHEEL_RUN_ID: ""
+  WHEEL_ARTIFACT: "dry-run-release-dist-1"
+  WHEEL_URL: ""
+  WHEEL_SHA256: ""
+  WHEEL_BYTES: ""
+
+jobs:
+  pages:
+    name: Row 14 rc42 Pages (${{ matrix.browser }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          prune-cache: true
+      - name: Sync harness Python deps
+        run: uv sync --python 3.12 --locked --no-install-project --group dev
+      - name: Install counted rc42 wheel (wheel mode only)
+        if: env.WHEEL_MODE == 'wheel'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/rc40-wheel
+          if [ -n "$WHEEL_URL" ]; then
+            curl -fsSL "$WHEEL_URL" -o /tmp/rc40-wheel/avibe_os.whl
+            WHL=/tmp/rc40-wheel/avibe_os.whl
+          elif [ -n "$WHEEL_RUN_ID" ]; then
+            python3 tests/e2e/drivers/download_rc40_wheel.py
+            WHL=$(ls /tmp/rc40-wheel/*.whl | head -n 1)
+          else
+            echo "WHEEL_MODE=wheel requires WHEEL_URL or WHEEL_RUN_ID" >&2
+            exit 1
+          fi
+          ACTUAL_BYTES=$(stat -c%s "$WHL")
+          ACTUAL_SHA=$(sha256sum "$WHL" | awk '{print $1}')
+          echo "Downloaded wheel: $WHL bytes=$ACTUAL_BYTES sha256=$ACTUAL_SHA"
+          if [ -n "$WHEEL_BYTES" ] && [ "$ACTUAL_BYTES" != "$WHEEL_BYTES" ]; then
+            echo "Byte mismatch: expected $WHEEL_BYTES, got $ACTUAL_BYTES" >&2
+            exit 1
+          fi
+          if [ -n "$WHEEL_SHA256" ] && [ "$ACTUAL_SHA" != "$WHEEL_SHA256" ]; then
+            echo "SHA256 mismatch: expected $WHEEL_SHA256, got $ACTUAL_SHA" >&2
+            exit 1
+          fi
+          uv venv --python 3.12 .venv-wheel
+          uv pip install --python .venv-wheel/bin/python "$WHL"
+          WHEEL_PY="$PWD/.venv-wheel/bin/python"
+          (cd /tmp && "$WHEEL_PY" -c "import vibe, importlib.metadata; from vibe.ui_server import get_ui_dist_path; print('WHEEL_VIBE:', vibe.__file__, 'VER:', importlib.metadata.version('avibe-os'), 'UI_DIST:', get_ui_dist_path().resolve())")
+      - name: Install Playwright & build ui/dist (source mode builds ui/dist; wheel mode installs npm deps only)
+        working-directory: ui
+        run: |
+          npm ci
+          if [ "$WHEEL_MODE" != "wheel" ]; then
+            npm run build
+          fi
+      - name: Run Row 14 rc42 Pages (${{ matrix.browser }})
+        working-directory: ui
+        env:
+          AVIBE_SMOKE_PYTHON: ${{ github.workspace }}/.venv/bin/python
+          AVIBE_CHILD_PYTHON: ${{ env.WHEEL_MODE == 'wheel' && format('{0}/.venv-wheel/bin/python', github.workspace) || '' }}
+          AVIBE_WHEEL_RUN: ${{ env.WHEEL_MODE == 'wheel' && '1' || '0' }}
+          AVIBE_WHEEL_SHA256: ${{ env.WHEEL_SHA256 }}
+        run: |
+          npx playwright test --config=playwright.rc37-row5.config.ts --project=${{ matrix.browser }} e2e/main-flow-smoke/rc42-r14-pages.spec.ts
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with:
+          name: rc42-row14-pages-${{ matrix.browser }}
+          path: ui/e2e/.artifacts/rc42-row14-reports/${{ matrix.browser }}/**
+          if-no-files-found: ignore
+          retention-days: 7
