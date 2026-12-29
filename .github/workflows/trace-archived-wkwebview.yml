@@ -1,0 +1,83 @@
+name: trace-archived-wkwebview
+
+on:
+  push:
+    branches:
+      - scratch/trace-archived-wkwebview
+  workflow_dispatch:
+    inputs:
+      ui_ref:
+        description: "Git ref or SHA to build ui/dist from (default: origin/master 8bcfe90626)"
+        required: false
+        default: "8bcfe90626ef4a0fc0c656b1f1e226c0a14c9846"
+      app_tag:
+        description: "Signed macOS Avibe.app release tag"
+        required: false
+        default: "gh-v3.2.15rc40"
+      app_sha256:
+        description: "Expected signed DMG SHA-256"
+        required: false
+        default: "d5f5c5b551a01916a9e90854c3f0c067ef638e247828d609f26c6dddb9dc164d"
+
+permissions:
+  contents: read
+
+jobs:
+  trace-wkwebview-macos:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - name: Checkout trace harness
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python and Node
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python harness deps
+        run: python3 -m pip install --quiet psutil pydantic pyyaml sqlalchemy
+
+      - name: Checkout target ui_ref and build ui/dist
+        id: build_ui
+        env:
+          INPUT_UI_REF: ${{ github.event.inputs.ui_ref || '8bcfe90626ef4a0fc0c656b1f1e226c0a14c9846' }}
+        run: |
+          set -euo pipefail
+          git fetch --depth=50 origin "$INPUT_UI_REF" || true
+          mkdir -p "$RUNNER_TEMP/ui-src"
+          git worktree add --detach "$RUNNER_TEMP/ui-src" "$INPUT_UI_REF"
+          RESOLVED_SHA="$(git -C "$RUNNER_TEMP/ui-src" rev-parse HEAD)"
+          echo "ui_sha=$RESOLVED_SHA" >> "$GITHUB_OUTPUT"
+          echo "Building ui/dist at $RESOLVED_SHA ..."
+          cd "$RUNNER_TEMP/ui-src/ui"
+          npm ci --no-audit --no-fund
+          npm run build
+          ls -la dist/index.html
+
+      - name: Run real macOS Avibe.app WKWebView scroll & open trace
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRACE_APP_TAG: ${{ github.event.inputs.app_tag || 'gh-v3.2.15rc40' }}
+          TRACE_PREV_TAG: gh-v3.2.15rc39
+          TRACE_APP_SHA256: ${{ github.event.inputs.app_sha256 || 'd5f5c5b551a01916a9e90854c3f0c067ef638e247828d609f26c6dddb9dc164d' }}
+          TRACE_UI_DIST_DIR: ${{ runner.temp }}/ui-src/ui/dist
+          TRACE_UI_REF: ${{ steps.build_ui.outputs.ui_sha }}
+          TRACE_ARCHIVED_COUNT: "400"
+          TRACE_INBOX_COUNT: "200"
+          TRACE_EVIDENCE_DIR: ${{ runner.temp }}/trace-archived-wkwebview
+          LC_ALL: C
+        run: python3 scripts/_trace_archived_wkwebview.py
+
+      - name: Upload trace evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trace-archived-wkwebview-${{ github.run_id }}
+          path: ${{ runner.temp }}/trace-archived-wkwebview
+          retention-days: 7
