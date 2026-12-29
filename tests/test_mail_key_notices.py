@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import event, select
 
-from core import mail, mail_friends, mail_key_notices, mail_quiet
+from core import mail, mail_friends, mail_key_notices, mail_pages, mail_quiet
 from core.mail import MailError, MailStore
 from core.mail_exchange import MailExchange
 from core.mail_exchange_work import ExchangeWork
@@ -141,7 +141,7 @@ def test_a_round_neither_scans_for_the_debt_nor_fails_over_it(client, monkeypatc
 def _letter(conn, instance, uid):
     conn.execute(models.mail_letters.insert().values(
         id=uid, message_id=uid, thread_id=uid, from_addr=f"vibey@{instance}.avibe.email", to_addr="main@alex.avibe.email", from_bot=f"vibey@{instance}", to_bot="main", subject="",
-        date="now", hops=0, size_bytes=1, content_type="text/plain", body="A word", headers_json="{}", route="incoming", verified="", created_at="now", peer_instance_id=instance, stranger="avibe"))
+        date=mail._now().isoformat(), hops=0, size_bytes=1, content_type="text/plain", body="A word", headers_json="{}", route="incoming", verified="", created_at="now", peer_instance_id=instance, stranger="avibe"))
 
 
 def _writes(engine, *who):
@@ -168,8 +168,10 @@ def _proposes(engine, *who, **more):
 def notices(monkeypatch, tmp_path):
     """What stands in his Inbox, in his words, and a clock."""
     ensure_sqlite_state()
-    engine, at = get_cached_sqlite_engine(), SimpleNamespace(now=NOW)
+    engine, at = get_cached_sqlite_engine(), SimpleNamespace(now=NOW, pushed=[])
     monkeypatch.setattr(mail, "_now", lambda: at.now)
+    monkeypatch.setattr(mail_pages, "SINCE", "")
+    monkeypatch.setattr("core.web_push_notifications.push_first_letter", lambda text, letter, pending: at.pushed.append((text, letter, pending())))
 
     def told():
         while row := mail_key_notices.owed(engine, BINDING):
@@ -177,8 +179,10 @@ def notices(monkeypatch, tmp_path):
         with engine.connect() as conn:
             rows = conn.execute(select(models.messages.c.content_text, models.messages.c.metadata_json).filter_by(session_id=WORKSPACE_NOTICE_SESSION_ID).order_by(models.messages.c.created_at, models.messages.c.id)).all()
         at.data, seen = [json.loads(row.metadata_json) for row in rows], getattr(at, "seen", 0)
-        at.seen = len(rows)
-        return [row.content_text for row in rows][seen:]
+        at.seen, pushed, at.pushed = len(rows), at.pushed, []
+        at.last = pushed
+        assert all(waits for *_, waits in pushed)
+        return [row.content_text for row in rows][seen:] + [text for text, *_ in pushed]
 
     def later(**time):
         at.now += timedelta(**time)
@@ -190,8 +194,8 @@ def notices(monkeypatch, tmp_path):
 def test_the_first_letter_of_an_avibe_rings_once_for_good_and_leads_to_it(notices):
     """The owner, 12-29: whoever is not in Contacts writes in silence, only the first time he hears of it."""
     uid = _writes(notices.engine, "rk")
-    assert notices.told() == ["vibey@rk 第一次写信给你。"]
-    assert {key: notices.at.data[-1][key] for key in ("event", "letter", "address")} == dict(event="first_letter", letter=uid, address="vibey@rk")
+    assert notices.told() == ["vibey@rk 第一次写信给歪比。"]
+    assert notices.at.last == [("vibey@rk 第一次写信给歪比。", uid, True)] and not notices.at.data  # No message among the notices of what went wrong.
     for days in (3, 400):
         notices.later(days=days)
         _writes(notices.engine, "rk")
@@ -215,11 +219,11 @@ def test_twenty_strangers_in_an_hour_are_one_ring_and_one_line(notices):
     _proposes(notices.engine, "harbor", name="Desk")  # What a partner of his proposes does not wait behind strangers.
     assert notices.told() == ["Desk想把 vibey@harbor 加进通讯录，等你点头。"]
     notices.later(minutes=25)
-    assert notices.told() == ["16 位第一次写信给你。"] and notices.at.data[-1]["letter"] == "" and "address" not in notices.at.data[-1]
+    assert notices.told() == ["16 位第一次写信给你。"] and notices.at.last[-1][1] is None
     notices.later(hours=2)
     assert notices.told() == []
     _writes(notices.engine, "late")
-    assert notices.told() == ["vibey@late 第一次写信给你。"]
+    assert notices.told() == ["vibey@late 第一次写信给歪比。"]
     _proposes(notices.engine, "x1", "x2", name=None)
     notices.at.language = "en"
     assert notices.told() == ["Your partners want to add 2 addresses to Contacts. They wait for your yes."]
@@ -233,7 +237,7 @@ def test_three_rings_a_day_are_enough_while_he_takes_nobody_in(notices):
         _writes(notices.engine, f"b{hour}")
         said += notices.told()
         notices.later(hours=1, minutes=1)
-    assert said == [f"vibey@b{n} 第一次写信给你。" for n in range(3)]
+    assert said == [f"vibey@b{n} 第一次写信给歪比。" for n in range(3)]
     _proposes(notices.engine, "harbor", name="Desk")  # His own partners are not meant.
     assert len(notices.told()) == 1
     notices.at.now = (notices.at.now.astimezone() + timedelta(days=1)).replace(hour=0, minute=1).astimezone(NOW.tzinfo)
@@ -252,12 +256,12 @@ def test_a_second_letter_does_not_eat_a_ring_that_was_only_put_off(notices):
         assert notices.told() == []
         notices.later(minutes=5)
     notices.at.now = (notices.at.now.astimezone() + timedelta(days=1)).replace(hour=0, minute=1).astimezone(NOW.tzinfo)
-    assert notices.told() == ["vibey@fourth 第一次写信给你。"]
+    assert notices.told() == ["vibey@fourth 第一次写信给歪比。"]
     notices.later(hours=2)
     for _ in range(2):  # Nobody asks what is owed in between: the service is stopped.
         _writes(notices.engine, "fifth")
         notices.later(minutes=5)
-    assert notices.told() == ["vibey@fifth 第一次写信给你。"]
+    assert notices.told() == ["vibey@fifth 第一次写信给歪比。"]
     _writes(notices.engine, "fourth", "fifth")
     notices.later(hours=2)
     assert notices.told() == []
@@ -271,7 +275,7 @@ def test_he_hears_of_them_again_once_he_has_taken_one_in(notices):
         notices.later(hours=1, minutes=1)
     with notices.engine.begin() as conn:
         mail_key_notices.welcomed(conn, asdict(BINDING), mail._now())
-    assert notices.told() == ["vibey@c3 第一次写信给你。"]
+    assert notices.told() == ["vibey@c3 第一次写信给歪比。"]
     with notices.engine.begin() as conn:  # The hour of quiet goes on.
         mail_key_notices.welcomed(conn, asdict(BINDING), mail._now())
     _writes(notices.engine, "c4")
@@ -304,12 +308,21 @@ def test_nothing_rings_for_what_is_over_and_its_trace_goes(notices):
         assert sorted(conn.scalars(select(models.mail_friend_work.c.slot))) == ["first:a", "first:b"]
 
 
-def test_a_real_letter_and_a_real_proposal_ring(homes):  # noqa: F811
+def test_a_real_letter_and_a_real_proposal_ring(homes, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(mail_pages, "SINCE", "")
     one, two = _ask(homes)
     letter, = _came(two)
     row = mail_key_notices.owed(two.store.engine, two.binding)
     assert (row.said, row.asks) == (dict(address="alice@one", text="mail.notice.firstLetter"), letter.id)
     assert mail_key_notices.owed(one.store.engine, one.binding) is None
+    # He finds it himself, on the page of all mail, before its turn: then there is nothing to ring for. What comes after it in the same matter is new, but no first letter.
+    assert _api(homes, "Two", "seen", id=letter.id) == dict(ok=True) and mail_key_notices.owed(two.store.engine, two.binding) is None
+    with two.store.engine.begin() as conn:
+        conn.execute(models.state_meta.delete().where(models.state_meta.c.key.startswith("letters.seen.")))
+    assert mail_key_notices.owed(two.store.engine, two.binding) == row
+    asyncio.run(mail_key_notices.deliver(two.store.engine, row, lambda key, **values: t(key, "zh", **values)))
+    stands = lambda: [each["letter"] for each in mail_key_notices.rows(two.store.engine.connect())]
+    assert stands() == [letter.id] and _api(homes, "Two", "seen", id=letter.id) and stands() == []
     assert _propose(homes, address="desk@harbor")["ok"]
     row = mail_key_notices.owed(one.store.engine, one.binding)
     assert (row.said["address"], row.said["text"], row.asks) == ("desk@harbor", "mail.notice.friendProposed", _api(homes, "One")["proposals"][0]["id"]) and "name" in row.said
@@ -335,12 +348,88 @@ def test_what_an_older_version_has_written_of_its_hour_is_kept(notices):
 
 def test_who_comes_between_a_message_and_its_receipt_is_told_of_too(notices, monkeypatch):
     """The message stands in his Inbox and the service ends before it is written off."""
-    _writes(notices.engine, "a0")
+    _proposes(notices.engine, "a0", name="Desk")
     with monkeypatch.context() as patch:
         patch.setattr(mail_key_notices, "_paid", lambda *args: (_ for _ in ()).throw(OSError("made up")))
         row = mail_key_notices.owed(notices.engine, BINDING)
         asyncio.run(mail_key_notices.deliver(notices.engine, row, lambda key, **values: t(key, "zh", **values)))
-    _writes(notices.engine, "a1")
-    assert notices.told() == ["vibey@a0 第一次写信给你。", "2 位第一次写信给你。"]
+    _proposes(notices.engine, "a1", name="Desk")
+    assert notices.told() == ["Desk想把 vibey@a0 加进通讯录，等你点头。", "伙伴们想把 2 位加进通讯录，等你点头。"]
     notices.later(hours=2)
     assert notices.told() == []
+
+
+def _stand(notices):
+    with notices.engine.connect() as conn:
+        return [(row["address"], row["text"]) for row in mail_key_notices.rows(conn)]
+
+
+def _sees(notices, uid):
+    """The mark that `mail_pages.look` leaves. These letters are made up and stand in no box, so it cannot be asked itself; below it is, with real ones."""
+    c = models.mail_letters.c
+    with notices.engine.begin() as conn:
+        row = conn.execute(select(c.id, c.date, mail_pages._key(c).label("key")).where(c.id == uid)).one()
+        conn.execute(models.state_meta.insert().values(key=mail_pages._mark(row.key), value_json=json.dumps([row.date, row.id]), updated_at="now"))
+
+
+def test_a_first_letter_has_a_row_in_his_inbox_until_he_has_seen_it(notices):
+    """The owner, 12-30: it was written by somebody and is no fault of the machine, so it does not lie among the notices."""
+    first = _writes(notices.engine, "rk")
+    assert _stand(notices) == []  # Only what has rung.
+    notices.told()
+    assert _stand(notices) == [("vibey@rk", "A word")]
+    notices.later(hours=2)
+    _writes(notices.engine, "b1", "b2", "b3")  # One ring, one row: that of the newest. All of them lie with the strangers.
+    assert notices.told() == ["3 位第一次写信给你。"] and len(_stand(notices)) == 2
+    _sees(notices, first)
+    assert len(_stand(notices)) == 1 and _stand(notices)[0][0].startswith("vibey@b")
+
+
+def test_who_has_read_it_already_is_not_rung_for(notices):
+    """It waited for the hour, and he found it in 「邮件」 meanwhile. The same when he opens a later one of the same matter."""
+    _writes(notices.engine, "a0")
+    notices.told()
+    uid = _writes(notices.engine, "rk")
+    with notices.engine.begin() as conn:
+        _letter(conn, "rk", "later")
+        c = models.mail_letters
+        thread = conn.scalar(select(c.c.thread_id).filter_by(id=uid))
+        conn.execute(c.update().filter_by(id="later").values(thread_id=thread, date=(mail._now() + timedelta(minutes=5)).isoformat()))
+    _sees(notices, "later")
+    notices.later(hours=2)
+    assert "vibey@rk 第一次写信给歪比。" not in notices.told() and [address for address, _ in _stand(notices)] == ["vibey@a0"]
+
+
+@pytest.mark.parametrize("gone", ["taken in", "blocked", "deleted", "stopped"])
+def test_the_row_goes_with_its_reason(notices, gone):
+    uid = _writes(notices.engine, "rk")
+    notices.told()
+    c = models.mail_letters
+    with notices.engine.begin() as conn:
+        if gone == "stopped":
+            conn.execute(models.state_meta.delete().filter_by(key="letters.strangers"))
+            conn.execute(models.state_meta.insert().values(key="letters.strangers", value_json="false", updated_at="now"))
+        else:
+            conn.execute(c.delete().filter_by(id=uid) if gone == "deleted" else c.update().filter_by(id=uid).values(**{"taken in": dict(stranger=None), "blocked": dict(quiet="blocked")}[gone]))
+    assert _stand(notices) == []
+    with notices.engine.begin() as conn:
+        mail_friends.expire_local(conn, asdict(BINDING), mail._now())
+        assert bool(conn.execute(select(models.mail_friend_work).filter_by(kind=mail_key_notices.ROW)).all()) == (gone == "stopped")
+
+
+def test_whoever_is_cut_off_between_the_row_and_the_ring_is_not_rung_for_twice(notices, monkeypatch):
+    _writes(notices.engine, "rk")
+    with monkeypatch.context() as patch:
+        patch.setattr("core.web_push_notifications.push_first_letter", lambda *args: (_ for _ in ()).throw(OSError("made up")))
+        asyncio.run(mail_key_notices.deliver(notices.engine, mail_key_notices.owed(notices.engine, BINDING), lambda key, **values: t(key, "zh", **values)))
+    assert notices.told() == [] and len(_stand(notices)) == 1
+
+
+def test_a_stranger_writes_his_first_words_and_no_more_into_the_row(notices):
+    with notices.engine.begin() as conn:
+        _letter(conn, "rk", "long")
+        conn.execute(models.mail_letters.update().filter_by(id="long").values(body="one\n\n two\t" + "x" * 900))
+        mail_key_notices.first(conn, asdict(BINDING), "rk", "long", "vibey@rk", mail._now())
+    notices.told()
+    (_, text), = _stand(notices)
+    assert text.startswith("one two x") and len(text) == 160

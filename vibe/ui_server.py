@@ -18341,6 +18341,10 @@ def inbox_list():
             category_counts,
             get_notification_preferences(_web_push_user_key()),
         )
+        if context is None or context.is_instance_owner:  # Beside the conversations, under a name of its own: the page adds it to each of its sums.
+            from core import mail_key_notices
+
+            result["first_letters"] = mail_key_notices.rows(conn)
     return jsonify(result)
 
 

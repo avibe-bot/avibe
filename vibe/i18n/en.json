@@ -221,6 +221,7 @@
       "asksToSend": "{name} has written a letter to {address}. It waits for your \"Send\": {subject}",
       "keyChanged": "The key of {address} changed, so letters with it have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, open it in Contacts, choose \"Remove from Contacts\" and add it again.",
       "firstLetter": "{address} wrote to you for the first time.",
+      "firstLetterTo": "{address} wrote to {name} for the first time.",
       "firstLetterMany": "{count} strangers wrote to you for the first time.",
       "friendProposed": "{name} wants to add {address} to Contacts. It waits for your yes.",
       "friendProposedMany": "Your partners want to add {count} addresses to Contacts. They wait for your yes.",

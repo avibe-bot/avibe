@@ -776,19 +776,30 @@ def test_workspace_last_resort_push(workspace_push, monkeypatch):
     assert w.sent[0]["payload"]["body"] == "x" * 240
 
 
-def test_what_waits_in_his_contacts_and_a_first_letter_ring_for_the_owner_and_open_that_very_thing(workspace_push):
+def test_what_waits_in_his_contacts_rings_for_the_owner_and_opens_that_very_thing(workspace_push):
     w = workspace_push
     w.send(w.notice(event="contact_request", contact_request="req-7"))
     w.send(w.notice(event="contact_request", contact_request=""))  # Several at once: the list.
-    w.send(w.notice(event="first_letter", letter="l-3", address="pm@alex"))
     w.send(w.notice(event="something_else"))
-    assert [each["subscription"]["user_key"] for each in w.sent] == ["remote:alice"] * 3
+    assert [each["subscription"]["user_key"] for each in w.sent] == ["remote:alice"] * 2
     opens = lambda event, **more: web_push_notifications._inbox_payload(  # noqa: E731
         dict(id="m 1", session_id=w.sid, type="notify", text="x", metadata=dict(event=event, **more)), {})["url"]
     assert opens("contact_request", contact_request="req-7") == "/contacts?ask=req-7&msg=m+1" and opens("contact_request", contact_request="") == "/contacts?msg=m+1"
-    assert opens("first_letter", letter="l-3", address="pm@alex") == "/contacts?view=mail&tab=strangers&open=l-3&msg=m+1"
-    assert opens("first_letter", letter="") == "/contacts?view=mail&tab=strangers&msg=m+1"
     assert opens("something_else", contact_request="req-7").startswith("/chat/")
+
+
+def test_a_first_letter_rings_for_the_owner_without_a_message_and_not_once_he_has_seen_it(workspace_push, monkeypatch):
+    from types import SimpleNamespace
+
+    w = workspace_push
+    monkeypatch.setattr(web_push_notifications.threading, "Thread", lambda target, args, daemon: SimpleNamespace(start=lambda: target(*args)))
+    monkeypatch.setattr(web_push_notifications, "WEB_PUSH_NOTIFICATION_DELAY_SECONDS", 0)
+    web_push_notifications.push_first_letter("vibey@rk 第一次写信给歪比。", "l-3", lambda: True)
+    web_push_notifications.push_first_letter("3 位第一次写信给你。", None, lambda: True)
+    web_push_notifications.push_first_letter("seen meanwhile", "l-4", lambda: False)
+    assert [(each["subscription"]["user_key"], each["payload"]["body"], each["payload"]["url"]) for each in w.sent] == [
+        ("remote:alice", "vibey@rk 第一次写信给歪比。", "/contacts?view=mail&tab=strangers&open=l-3"),
+        ("remote:alice", "3 位第一次写信给你。", "/contacts?view=mail&tab=strangers")]
 
 
 @pytest.mark.parametrize("case", ["member", "viewer", "delegate", "revoked", "cache", "down", "email_only",

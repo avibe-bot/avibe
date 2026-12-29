@@ -32,10 +32,10 @@ ASKS = {"first:": "mail.notice.firstLetter", "propose:": "mail.notice.friendProp
 FIRST = "first:"
 RUNG = "rung"  # That one has rung, and until when it does not again; and of either group when it did.
 QUIET = timedelta(hours=1)
+ROW = "first_row"  # A first letter that has rung and that he has not seen: a row of its own in his Inbox, one for each ring.
 TIMES = 3  # A day, while he takes none of the strangers in: numbers are cheap for somebody who wants to annoy him.
 #: In the message, for its push and for the button under it.
 EVENT = "contact_request"
-LETTER = "first_letter"
 
 
 class Owed(NamedTuple):
@@ -127,6 +127,7 @@ def expire(conn, scope, now) -> None:
     uid = func.json_extract(work.c.payload_json, "$.uid")
     for group in ASKS:
         conn.execute(work.delete().filter_by(**scope, kind=QUESTION).where(work.c.slot.startswith(group), ~_stands(group, uid).exists()))
+    conn.execute(work.delete().filter_by(**scope, kind=ROW).where(~_stands(FIRST, uid).exists()))
 
 
 def _stands(group: str, uid):
@@ -135,6 +136,31 @@ def _stands(group: str, uid):
     if group == FIRST:
         return select(letters.c.id).where(letters.c.id == uid, letters.c.stranger.is_not(None), letters.c.quiet.is_(None))
     return select(question.id).where(question.id == uid, question.due_at > mail._now().isoformat())
+
+
+def _new_to_him(conn, uids) -> set[str]:
+    """Of these letters the ones that he has not seen, by what 「邮件」 says: whatever he does there or in the Inbox is one and the same."""
+    from core import mail_pages
+
+    c = letters.c
+    found = conn.execute(select(c.id, c.date, mail_pages._key(c).label("key")).where(c.id.in_(uids))).all() if uids else []
+    seen = mail_pages._seen(conn, {row.key for row in found})
+    return {row.id for row in found if (row.date, row.id) > seen[row.key]}
+
+
+def rows(conn) -> list[dict]:
+    """The first letters that stand in his Inbox, newest first. Only for the owner, and only while the letter is a stranger's that he has not seen. No
+    pairing is asked for: a reset clears the rows with everything else of it."""
+    from core import mail_names
+
+    c = letters.c
+    found = conn.execute(select(work.c.id, work.c.created_at, c.id.label("letter"), c.from_addr, c.to_bot, c.date, func.substr(c.body, 1, 300).label("text")).join(
+        letters, c.id == func.json_extract(work.c.payload_json, "$.uid")).where(work.c.kind == ROW, c.stranger.is_not(None), c.quiet.is_(None)).order_by(work.c.created_at.desc())).all()
+    if not found or not mail_names.letters_released(conn) or not mail_names.strangers_released(conn):
+        return []
+    new = _new_to_him(conn, [row.letter for row in found])
+    return [dict(id=row.id, letter=row.letter, address=row.from_addr.removesuffix(mail._SUFFIX), partner=row.to_bot, name=mail_names._bots(conn).get(row.to_bot) or None,
+                 at=row.date, rang_at=row.created_at, text=" ".join(row.text.split())[:160]) for row in found if row.letter in new]
 
 
 def settle(conn, scope, instance) -> None:
@@ -156,7 +182,7 @@ def owed(engine, binding):
                 return Owed(row.id, dict(said, text=text), (row.id,), None, asks, binding)
         for row in conn.execute(notices.where(work.c.kind == QUESTION)).all():
             said, group = json.loads(row.payload_json), next((each for each in ASKS if row.slot.startswith(each)), None)
-            if group and conn.scalar(_stands(group, said["uid"])):
+            if group and conn.scalar(_stands(group, said["uid"])) and (group != FIRST or _new_to_him(conn, [said["uid"]])):  # Else he found it himself.
                 asking.setdefault(group, []).append((row.id, said))
         for group, found in asking.items():
             if _quiet(conn, scope, group, at):
@@ -167,15 +193,45 @@ def owed(engine, binding):
             return Owed(uid, dict(text=ASKS[group] + "Many", count=len(found)), ids, group, "", binding)
 
 
-def _paid(engine, row: Owed) -> None:
+def _paid(engine, row: Owed) -> bool:
+    """Whether it was still owed."""
+    from core.mail_friends import _put, changed
+
     def write():
         with transaction(engine) as conn:
             reserve_write_lock(conn)
-            if conn.execute(work.delete().where(work.c.kind.in_((KIND, QUESTION)), work.c.id.in_(row.ids))).rowcount and row.group:
+            told = conn.execute(work.delete().where(work.c.kind.in_((KIND, QUESTION)), work.c.id.in_(row.ids)).returning(work.c.slot, work.c.payload_json, work.c.created_at)).all()
+            if told and row.group:
                 now, scope = mail._now(), asdict(row.binding)
                 _ring(conn, scope, row.group, [*(_rang(conn, scope, row.group, now) or []), now.isoformat()], now)
+                if row.group == FIRST:  # Of several that ring together the newest stands there; all of them lie with the strangers.
+                    newest = max(told, key=lambda each: each.created_at)
+                    _put(conn, scope, ROW, newest.slot, dict(uid=json.loads(newest.payload_json)["uid"]), now)
+                    changed(conn)
+            return bool(told)
 
-    retry_sqlite_write(write)
+    return retry_sqlite_write(write)
+
+
+def _ring_first(engine, row: Owed, translate) -> None:
+    """A stranger's first letter is no message of ours: it has its row in the Inbox, written in one step with the end of the debt, and then rings. Cut
+    in between it stands there and has not rung, which is better than twice."""
+    from core.web_push_notifications import push_first_letter
+
+    if not _paid(engine, row):
+        return
+    with engine.connect() as conn:
+        found = next((each for each in rows(conn) if each["letter"] == row.asks), None) if row.asks else None
+    said = dict(row.said)
+    if found:
+        said = dict(text="mail.notice.firstLetterTo", address=found["address"], name=found["name"] or translate("error.bots.mainBotDefaultName"))
+    push_first_letter(translate(said.pop("text"), **said), row.asks or None, lambda: _waits(engine, row.asks))
+
+
+def _waits(engine, letter) -> bool:
+    """It has not been seen meanwhile. One that counts several waits as long as any row stands."""
+    with engine.connect() as conn:
+        return any(letter in (None, "", each["letter"]) for each in rows(conn))
 
 
 async def deliver(engine, row, translate) -> None:
@@ -195,11 +251,13 @@ async def deliver(engine, row, translate) -> None:
         return _workspace_session(translate("harness.notice.workspaceSession")), translate(said.pop("text"), **said)
 
     try:
+        if row.group == FIRST:
+            return await asyncio.to_thread(_ring_first, engine, row, translate)
         session, text = await asyncio.to_thread(prepare)
         context = MessageContext(user_id="avibe", channel_id=session, platform="avibe",
                                  platform_specific={"agent_session_id": session})
         failures: list = []
-        more = {} if row.asks is None else dict(metadata=dict(event=LETTER, letter=row.asks, **({"address": row.said["address"]} if row.asks else {})) if row.group == FIRST else dict(event=EVENT, contact_request=row.asks))
+        more = {} if row.asks is None else dict(metadata=dict(event=EVENT, contact_request=row.asks))
         name = row.id if len(row.ids) < 2 else hashlib.sha256(" ".join(sorted(row.ids)).encode()).hexdigest()[:32]
         await persist_agent_message_async(context, "notify", text, native_message_id=f"mail-key-changed:{name}", error_sink=failures, **more)
         if not failures:
