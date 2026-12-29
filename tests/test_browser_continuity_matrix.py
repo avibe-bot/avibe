@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -61,6 +62,17 @@ _REVOKING = {"link_revoked", "owner_changed", "pairing_retired"}
 @pytest.fixture(scope="module")
 def template(tmp_path_factory):
     return world_kit.prepare(tmp_path_factory.mktemp("continuity-template"))
+
+
+@pytest.fixture(autouse=True)
+def _release_home(tmp_path):
+    """Remove each cell's copied home (about 2 MB) as soon as the cell ends.
+
+    pytest keeps every tmp_path until the session ends, so hundreds of cells
+    would otherwise hold a gigabyte of RAM-backed CI temp space.
+    """
+    yield
+    shutil.rmtree(tmp_path, ignore_errors=True)
 
 
 @pytest.fixture(scope="module")
