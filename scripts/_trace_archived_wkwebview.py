@@ -21,6 +21,7 @@ from collections import Counter
 from contextlib import closing
 import ctypes
 from datetime import datetime, timedelta, timezone
+from functools import partial
 import http.cookiejar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -1656,7 +1657,7 @@ def main() -> int:
         # ---------------- PHASE 1: Hydrate runtime + create 5 projects & 3 bots ----------------
         _log(f"Phase 1: Launching signed {APP_TAG} ({app_spec.package_version}) to hydrate...")
         proc1 = gate._launch_and_hydrate(app_ref, desktop_env, case_root, owned_pids, "_hydrate")
-        gate._wait_ipc_dependencies(lambda path, **kw: gate._local_request(path, ipc_setup=True, **kw))
+        gate._wait_ipc_dependencies(partial(gate._local_request, ipc_setup=True))
 
         # Ensure `main` partner exists and topics are enabled.
         api.call("GET", "/api/sessions/main")
