@@ -95,12 +95,27 @@ class PendingSnapshot:
 @dataclass(frozen=True)
 class ReleasedCustody:
     hold_id: str
-    revision: int
-    waiting: bool
+    # The connection fixes the account/link boundary; each writer checks it
+    # independently. Successor references do not change the peer's custody.
+    session_id: str
+    owner_turn_id: str
+    wait_started_at: str | None
+
+    @property
+    def waiting(self) -> bool:
+        return self.wait_started_at is not None
 
     @classmethod
     def from_row(cls, row):
-        return cls(row["id"], row["revision"], row["wait_started_at"] is not None)
+        return cls(row["id"], row["session_id"], row["owner_turn_id"], row["wait_started_at"])
+
+
+class PendingRecovery(dict):
+    """A withdrawal fences only the operation present when it was created."""
+
+    def __init__(self, frame, snapshot: PendingSnapshot | None):
+        super().__init__(frame)
+        self.operation_id = snapshot.operation_id if snapshot is not None else None
 
 
 class CustodyProjection(dict):
@@ -418,6 +433,8 @@ class BrowserChannel:
         if code == "attached":
             payload["waiting_for_user"] = row["wait_started_at"] is not None
             payload = CustodyProjection(payload, row["revision"])
+        elif code == "pending":
+            payload = PendingRecovery(payload, connection.snapshot)
         elif code == "ended" and row is not None and row["ended_reason"]:
             payload["reason"] = row["ended_reason"]
         self._send(connection, payload)
@@ -619,7 +636,7 @@ class BrowserChannel:
                     )
                     connection.snapshot = pending
                     if _released(connection, hold_id) and not _released_readable(connection, hold_id, row):
-                        # The peer is still waiting or has an older revision.
+                        # The peer is still waiting or has a different owner.
                         # Keep the same operation until the stream releases its update.
                         pending.parked = True
                         self._defer_custody(connection, hold_id)
@@ -716,7 +733,7 @@ class BrowserChannel:
         if connection.snapshot is not pending or pending.result.done():
             return None
         if row["wait_started_at"] is None and not _released_readable(connection, pending.hold_id, row):
-            # The durable revision advanced between admission and stream delivery.
+            # Custody changed between admission and stream delivery.
             pending.parked = True
             self._defer_custody(connection, pending.hold_id)
             return None
@@ -1068,7 +1085,7 @@ class BrowserChannel:
             projection = ReleasedCustody.from_row(row)
             emitted = connection.custody_projection
             # An explicit consent proof still needs a receipt even if this
-            # stream already announced the same revision unsolicited.
+            # stream already announced the same state unsolicited.
             proof_reply = connection.pending_proof_reply == hold_id
             if not proof_reply and emitted == projection:
                 connection.deferred_hold_id = None
@@ -1081,7 +1098,8 @@ class BrowserChannel:
             connection.deferred_hold_id = None
             if not waiting and not self._receiving_turn_live(row["session_id"], row["owner_turn_id"]):
                 connection.recovered_hold_id = None
-                return {"type": "hold.recovery", "code": "pending", "hold_id": hold_id}
+                return PendingRecovery({"type": "hold.recovery", "code": "pending", "hold_id": hold_id},
+                                       connection.snapshot)
             connection.custody_projection = projection
             connection.recovered_hold_id = hold_id
             pending = connection.snapshot
@@ -1097,10 +1115,11 @@ class BrowserChannel:
     def released_frame(connection, frame):
         """Record what the stream is about to write. The only place a withdrawal is released."""
         hold_id = frame.get("hold_id")
-        if frame["type"] == "hold.recovery" and frame["code"] == "pending":
+        if isinstance(frame, PendingRecovery):
             if _released(connection, hold_id):
                 connection.custody_projection = None
-            if connection.snapshot is not None and connection.snapshot.hold_id == hold_id:
+            pending = connection.snapshot
+            if pending is not None and pending.hold_id == hold_id and pending.operation_id == frame.operation_id:
                 _cancel_snapshot(connection, "connection_interrupted")
 
     async def _read_attached_grants(self, connection, ids):

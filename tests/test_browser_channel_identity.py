@@ -4368,6 +4368,91 @@ def test_snapshot_read_follows_released_resume(account_socket, monkeypatch):
             peer.receive(timeout=browser_channel.ACCOUNT_RETRY_DELAY + 0.5)
 
 
+def test_watch_registration_preserves_readable_attachment(account_socket):
+    """Probe G: a continuation changes the grant revision, not the browser's state."""
+    from storage.models import run_definitions
+
+    state = account_socket
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+        _accept_reply(caller, caller.turn_id)
+        portal = state.client.portal
+        call = portal.start_task_soon(_snapshot_call, state, caller, hold_id)
+        read = peer.receive(timeout=3)
+        assert read["type"] == "browser.read"
+        before = browser_channel._read_grant(hold_id=hold_id)
+        armed = "2026-12-17T00:00:00+00:00"
+        with settings_writer() as db:
+            db.execute(run_definitions.insert().values(
+                id="read-watch", definition_type="watch", enabled=True, session_policy="existing",
+                session_id=caller.session_id, created_at=armed, updated_at=armed, last_started_at=armed,
+                metadata_json=json.dumps({"resource_user_context": caller.resource_user_context}),
+            ))
+        portal.call(state.service.register_continuation, caller, hold_id, "read-watch")
+        assert browser_channel._read_grant(hold_id=hold_id)["revision"] > before["revision"]
+        peer.send(_snapshot_reply(read, "ok", snapshot="Before watch"))
+        assert call.result(timeout=5)["snapshot"] == "Before watch"
+        call = portal.start_task_soon(_snapshot_call, state, caller, hold_id)
+        second = peer.receive(timeout=5)
+        assert second["type"] == "browser.read" and second["operation_id"] != read["operation_id"]
+        peer.send(_snapshot_reply(second, "ok", snapshot="After watch"))
+        assert call.result(timeout=5)["snapshot"] == "After watch"
+
+
+def test_queued_withdrawal_spares_later_snapshot(account_socket, monkeypatch):
+    """Probe H: delay the stream until a new proof and read follow the old pending."""
+    state = account_socket
+    _no_background_tick(monkeypatch)
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+        _accept_reply(caller, caller.turn_id)
+        portal = state.client.portal
+        owner = (caller.session_id, caller.turn_id)
+        connection, = state.service._by_device.values()
+        blocked = threading.Event()
+        withdrawn = threading.Event()
+        restored = threading.Event()
+        admitted = threading.Event()
+        release = portal.call(asyncio.Event)
+        send = state.service._send
+        get = connection.frames.get
+
+        async def delayed_get():
+            blocked.set()
+            await release.wait()
+            return await get()
+
+        def track_send(conn, frame):
+            send(conn, frame)
+            if frame.get("code") == "pending":
+                withdrawn.set()
+            if frame.get("code") == "attached":
+                restored.set()
+            if frame["type"] == "browser.read":
+                admitted.set()
+
+        monkeypatch.setattr(connection.frames, "get", delayed_get)
+        # Drain the already outstanding get before holding the next dequeue.
+        portal.call(state.live_turns.discard, owner)
+        _assert_pending_recovery(peer, hold_id)
+        assert blocked.wait(3)
+        monkeypatch.setattr(state.service, "_send", track_send)
+        try:
+            peer.send({"type": "hold.recover", "state": "present", "hold_id": hold_id, "consent_nonce": _RECOVERY_NONCE})
+            assert withdrawn.wait(3)
+            portal.call(state.live_turns.add, owner)
+            peer.send({"type": "hold.recover", "state": "present", "hold_id": hold_id, "consent_nonce": _RECOVERY_NONCE})
+            assert restored.wait(3)
+            call = portal.start_task_soon(_snapshot_call, state, caller, hold_id)
+            assert admitted.wait(3)
+        finally:
+            portal.call(release.set)
+        assert peer.receive(timeout=3) == {"type": "hold.recovery", "code": "pending", "hold_id": hold_id}
+        _assert_attached_then_snapshot(peer, hold_id, call)
+
+
 def test_offer_survives_sqlite_writer_timeout_before_stream_delivery(account_socket, monkeypatch):
     state = account_socket
     start_delivery = threading.Event()
