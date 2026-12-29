@@ -168,6 +168,14 @@ async def test_a_mail_on_its_card_is_told(talk, here, asked, mail, length, comes
         assert closing_slip.lost(conn, turn, length)[0] is comes
 
 
+async def test_the_look_for_the_card_goes_by_the_partners_mails_since_then(talk):  # noqa: F811
+    """At the end of a Turn, so its cost may not grow with all the mail there ever was."""
+    with talk[0].connect() as conn:
+        plan = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + closing_slip.MAIL_ON_A_CARD, dict(bot='main', since='2026', room=None))]
+    assert any('SEARCH l USING' in step and 'ix_mail_letters_sent (from_bot=? AND date>?)' in step for step in plan), plan
+    assert all('SEARCH' in step and '(row_id=?)' in step for step in plan if ' s ' in step or ' o ' in step) and not any('SCAN' in step for step in plan), plan
+
+
 @pytest.mark.parametrize('where', [{'im_room': 'slack::channel::C'}, {'heard_on': 'telegram'}])
 async def test_who_asked_in_a_chat_app_does_not_see_the_card(talk, monkeypatch, where):  # noqa: F811
     engine, owner, wakes = talk
