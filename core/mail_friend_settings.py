@@ -151,9 +151,9 @@ def _dealings(conn, book, names, instances) -> dict:
 
 def not_added(scope, c=mail_letters.c):
     """It went to somebody in his Contacts, the friends' way first, and was turned away there: they have not added us. With a yes of his for that very
-    address it may have gone as a stranger's from the beginning, and nobody has asked."""
+    address, or as until 12-29 for its Avibe, it may have gone as a stranger's from the beginning, and nobody has asked."""
     k = mail_known.c
-    return in_his_threads(c.id) & ~select(k.who).where(*(k[key] == v for key, v in scope.items()), k.bot == c.from_bot, k.who == c.to_bot).exists()
+    return in_his_threads(c.id) & ~select(k.who).where(*(k[key] == v for key, v in scope.items()), k.bot == c.from_bot, k.who.in_((c.to_bot, c.peer_instance_id))).exists()
 
 
 def sent_state(row, *, stranger=False) -> dict:

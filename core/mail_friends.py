@@ -30,7 +30,6 @@ _ACTIVE = ("friend", "stopped")
 _OLDER = ("asked", "no_answer")  # Until 12-29 the other side had to agree. See `turn_over`.
 ALSO = "also"  # One more address of a friend's Avibe that stands in Contacts: "name@number".
 WORDS = "words"  # His name and his remark for an address that he has taken out, should he want it back: "name@number", for thirty days.
-NUMBER = "number"  # The request with which an older Avibe waits for a yes. Until it has one it refuses every letter that bears another.
 
 
 def changed(conn: Connection) -> None:
@@ -295,27 +294,21 @@ def _end(conn, scope, instance, reason, *of) -> None:
     mail.outbox_end(conn, and_(*(c[k] == v for k, v in scope.items()), c.target_id == instance, c.state.in_(mail.NOT_GONE), *those), reason)
 
 
-def heard(conn, scope, instance: str, keys: tuple, request: str, now) -> None:
+def heard(conn, scope, peer: Peer, request: str) -> None:
     """An older Avibe waits for a yes under this number. To whom of us it wrote, and as whom, does not matter to it: any letter with the number is
-    the yes, one without it is refused. So a contact there gets his letters with it, also those that wait already."""
-    if conn.scalar(select(func.count()).select_from(work).filter_by(**scope, kind=NUMBER)) < 5000:
-        _put(conn, scope, NUMBER, instance, dict(request=request, keys=keys), now, due=now + LIFETIME)
-    friend = _friend(conn, scope, instance)
-    if friend and friend.state in _ACTIVE and _peer(friend).keys() == keys:
-        conn.execute(friends.update().filter_by(**scope, instance_id=instance).values(request=request))
-        c = outbox.c
-        waiting = outbox.update().filter_by(**scope, target_id=instance, stranger=None).where(c.state.in_(mail.NOT_GONE))
+    the yes, one without it is refused. So a contact there gets his letters with it, also those that wait already, unless one was tried: that stays
+    the letter that it was."""
+    friend, c = _friend(conn, scope, peer.instance_id), outbox.c
+    if friend and friend.state in _ACTIVE and _peer(friend).keys() == peer.keys():
+        conn.execute(friends.update().filter_by(**scope, instance_id=peer.instance_id).values(request=request))
+        waiting = outbox.update().filter_by(**scope, target_id=peer.instance_id, stranger=None).where(c.state.in_(mail.NOT_GONE))
         conn.execute(waiting.values(request=request))
         conn.execute(waiting.where(c.attempted_at.is_(None)).values(sealed=None, sealed_for=None, sealed_at=None))
 
 
 def number(conn, scope, peer: Peer, now) -> str:
-    """Under which a friendship with it begins."""
-    row = _entry(conn, scope, NUMBER, peer.instance_id)
-    data = json.loads(row.payload_json) if row and row.due_at > now.isoformat() else {}
-    if data and tuple(data["keys"]) == peer.keys():
-        return data["request"]
-    # One that he declined under an older version has left its number with the decisions alone. A yes over there has a receipt.
+    """Under which a friendship with it begins: that of the request with which it waits, for thirty days. Of each request there is a decision, also of
+    one that he had declined under an older version: no letter lies behind it, and it has no receipt, as a yes from there has."""
     d = decisions.c
     return conn.scalar(select(d.letter_id).filter_by(**scope, kind=1, sender_id=peer.instance_id, sender_key_id=peer.key_id, action="discarded", row_id=None, receipt=None).where(
         d.charged_at > (now - LIFETIME).isoformat()).order_by(d.charged_at.desc()).limit(1)) or str(uuid4())
@@ -397,6 +390,8 @@ class Friends:
                 warnings["other_avibe"] = peer.label
             if pin and pin.keys() != peer.keys():
                 warnings["key_changed_on"] = now.date().isoformat()
+                if again:  # For whom else the new pair will count.
+                    warnings["others"] = sorted(f"{each.name}@{peer.label}" for each in contacts(conn, self.scope, peer.instance_id).values() if each.name)
             if warnings:
                 raise MailError("confirm", **warnings)
         if again:
@@ -462,19 +457,20 @@ class Friends:
             also(conn, self.scope, friend, name, mail._now(), **was)  # It stood in Contacts beside somebody else of its Avibe, and does again.
         changed(conn)
 
-    def candidate(self, facts, value: Content) -> bool:
+    def candidate(self, facts, value: Content, *, named=True) -> bool:
         peer = Peer(facts.sender_id, value.from_avibe, facts.sender_seal_key, facts.sender_sign_key, facts.sender_key_id)
         with self.store._connection() as conn:
-            return self._candidate(conn, peer, value, mail._now())
+            return self._candidate(conn, peer, value, mail._now(), named=named)
 
-    def _candidate(self, conn, peer, value, now):
+    def _candidate(self, conn, peer, value, now, *, named=True):
+        """``named``: somebody here has the name that it wrote to."""
         try:
             mail_pins.validate_peer(peer, self.binding, self.label)
         except MailError:
             return False
         instance = peer.instance_id
         target = mail_names.recipient(conn, value.to_name)
-        if (not target or not mail._recipient_enabled(conn, target) or peer.label != value.from_avibe
+        if (named and not (target and mail._recipient_enabled(conn, target)) or peer.label != value.from_avibe
                 or _owner(conn, self.scope, peer.label) == self.binding.local_instance_id or mail_pins.blocked(conn, self.binding, instance)
                 or _entry(conn, self.scope, "blocked", instance) or _entry(conn, self.scope, "blocked", f"{value.from_name}@{instance}")):
             return False
@@ -486,10 +482,17 @@ class Friends:
             return friend.state == "friend" and not friend.blocked_at and peer.keys() == _peer(friend).keys()
         return mail_names.strangers_released(conn) and not mail_names.reserved(value.from_name)  # A changed client: no Avibe lets a partner claim such a name.
 
-    def passed_over(self, facts, value: Content) -> None:
-        """It asked for a name that nobody has here, or is asked no more. It waits for its yes all the same."""
+    def _decided(self, conn, peer: Peer, value: Content, recipient_key: str, now) -> None:
+        """Never the letter that came of it: that has its own row, and by this one `number` finds the request."""
+        heard(conn, self.scope, peer, value.request)
+        conn.execute(decisions.insert().values(**self.scope, kind=1, sender_id=peer.instance_id, letter_id=value.request, recipient_key_id=recipient_key, sender_key_id=peer.key_id,
+                                               action="discarded", charged_at=now.isoformat()))
+
+    def passed_over(self, peer: Peer, value: Content, recipient_key: str) -> None:
+        """It asked for a name that nobody has here, and waits for its yes all the same."""
         with self.store._connection(write=True) as conn:
-            heard(conn, self.scope, facts.sender_id, (facts.sender_seal_key, facts.sender_sign_key, facts.sender_key_id), value.request, mail._now())
+            if self._candidate(conn, peer, value, now := mail._now(), named=False):
+                self._decided(conn, peer, value, recipient_key, now)
 
     def receive(self, peer: Peer, value: Content, same_owner: bool, recipient_key: str) -> None:
         """An older Avibe asks to be a friend, and its user waits for a yes. Whoever stands in Contacts here gets it at once. Anybody else has written
@@ -500,9 +503,8 @@ class Friends:
             now = mail._now()
             if not self._candidate(conn, peer, value, now):
                 return
-            instance, uid = peer.instance_id, None
-            heard(conn, self.scope, instance, peer.keys(), value.request, now)
-            friend = _friend(conn, self.scope, instance)
+            instance, friend = peer.instance_id, _friend(conn, self.scope, peer.instance_id)
+            self._decided(conn, peer, value, recipient_key, now)
             asked = {"peer": asdict(peer), "from": value.from_name, "to": value.to_name, "subject": value.subject, "note": value.body, "same_owner": same_owner,
                      "request": value.request}
             if friend and friend.state in _ACTIVE and stands(conn, self.scope, friend, value.from_name):
@@ -519,9 +521,7 @@ class Friends:
             else:
                 if conn.scalar(select(func.count()).select_from(work).filter_by(**self.scope, kind="incoming")) < 1000:  # Beyond that its letter comes, and it hears no yes.
                     _put(conn, self.scope, "incoming", instance, asked, now, due=now + LIFETIME)
-                uid = StrangerStore(self.peers).first_words(conn, peer, value, now)
-            conn.execute(decisions.insert().values(**self.scope, kind=1, sender_id=instance, letter_id=value.request, recipient_key_id=recipient_key, sender_key_id=peer.key_id,
-                                                   action="stored" if uid else "discarded", row_id=uid, charged_at=now.isoformat()))
+                StrangerStore(self.peers).first_words(conn, peer, value, now)
 
     def turn_over(self, conn, now) -> None:
         """What an older version left: a request of his that nobody has answered counts as added, and one of somebody else becomes the letter that it is.
@@ -550,7 +550,6 @@ class Friends:
                 conn.execute(work.delete().filter_by(**self.scope, id=row.id))
                 continue
             conn.execute(work.update().filter_by(**self.scope, id=row.id).values(payload_json=json.dumps(dict(data, peer=asdict(peer)), separators=(",", ":"))))
-            heard(conn, self.scope, peer.instance_id, peer.keys(), data["request"], now)
             StrangerStore(self.peers).first_words(conn, peer, value, now)
 
     def due(self):
@@ -624,7 +623,7 @@ def decline(conn, data):
     _tell_proposer(conn, data["bot"], mail_lines.DECLINED, data["address"])
 
 
-_ENDS = ("incoming", "proposal", WORDS, NUMBER)
+_ENDS = ("incoming", "proposal", WORDS)
 
 
 def expire_local(conn, scope, now):

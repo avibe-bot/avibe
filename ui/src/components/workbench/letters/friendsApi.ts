@@ -190,7 +190,8 @@ export type FriendsRefusal =
   | SimpleRefusal<FriendsSimpleRefusalCode | 'forbidden' | 'unknown'>
   | { error: 'limit'; retry_after: number }
   /** One yes answers both, so whoever draws this says both. */
-  | { error: 'confirm'; key_changed_on: string | null; other_avibe?: string };
+  /** `others`: who else of that Avibe stands in Contacts, for whom the new key will count too. */
+  | { error: 'confirm'; key_changed_on: string | null; other_avibe?: string; others?: string[] };
 
 export class FriendsApiError extends LettersApiError<FriendsRefusal> {
   constructor(status: number, refusal: FriendsRefusal, message?: string, noServerAnswer = false) {
@@ -448,7 +449,8 @@ export function parseFriendsRefusal(status: number, body: unknown): FriendsRefus
       const other = nonEmptyStr(data.other_avibe);
       const date = nonEmptyStr(data.key_changed_on);
       if (!other && !date) return { error: 'unknown' };
-      return { error: 'confirm', key_changed_on: date, ...(other ? { other_avibe: other } : {}) };
+      const others = Array.isArray(data.others) ? data.others.filter((each): each is string => typeof each === 'string' && each !== '') : [];
+      return { error: 'confirm', key_changed_on: date, ...(other ? { other_avibe: other } : {}), ...(others.length ? { others } : {}) };
     },
   });
 }

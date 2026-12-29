@@ -11223,6 +11223,8 @@
         "findKnownBlocked": "You blocked it.",
         "findLater": "Cannot check right now. Try again in a moment.",
         "confirmKeyChanged": "Its key is not the one you knew before. Ask its owner some other way first; if it was them, add it.",
+        "confirmOthers": "The new key then counts for {{addresses}} on the same Avibe too.",
+        "othersJoin": ", ",
         "confirmSubmit": "Add anyway",
         "findEmailUnsupported": "Today you can only add Bots on Avibe.",
         "findInvalidFormat": "Invalid address format: name@their-avibe.",

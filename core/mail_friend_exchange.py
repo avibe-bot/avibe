@@ -67,8 +67,8 @@ class FriendExchange:
             return
         if value.type != "request":
             return
-        if not self.store.candidate(facts, value):
-            self.turn.commit(self.store.passed_over, facts, value)
+        wanted = self.store.candidate(facts, value)
+        if not wanted and not self.store.candidate(facts, value, named=False):
             return
         try:
             peer = self.relay.lookup(instance_id=facts.sender_id)
@@ -78,7 +78,10 @@ class FriendExchange:
             raise
         if peer.keys() != (facts.sender_seal_key, facts.sender_sign_key, facts.sender_key_id):
             return
-        self.turn.commit(self.store.receive, peer, value, same_owner, facts.recipient_key_id)
+        if wanted:
+            self.turn.commit(self.store.receive, peer, value, same_owner, facts.recipient_key_id)
+        else:
+            self.turn.commit(self.store.passed_over, peer, value, facts.recipient_key_id)
 
     def _send(self, row, rev):
         turn = self.turn

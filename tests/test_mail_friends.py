@@ -530,13 +530,19 @@ def test_yes_backoff_and_collection_without_recent_mail(homes, reason):
         assert datetime.fromisoformat(row.due_at) == server.now + timedelta(hours=1)
 
 
-def test_declined_by_local_state_before_lookup(homes):
+@pytest.mark.parametrize("blocked", [True, False])
+def test_declined_by_local_state_before_lookup(homes, blocked):
+    """A name that nobody has here: nothing comes of it but its number, and for that the directory is asked once whose the pair is."""
     _, two = _two(homes)
+    if blocked:
+        with two.store.engine.begin() as conn:
+            mail_friends._put(conn, two.scope, "blocked", "One", dict(label="one", address="alice", name=None), mail._now())
     older_asks(homes, to="missing")
     lookups = homes.relay.calls["lookup"]
-    _next(homes, "Two")
+    for _ in range(2):
+        _next(homes, "Two")
     assert not _rows(two, "incoming") and not two.store.log() and not homes.relay.rows
-    assert homes.relay.calls["lookup"] == lookups
+    assert homes.relay.calls["lookup"] == lookups + (not blocked)
 
 
 def test_new_request_replaces_expired_request_before_sweep_and_our_labels_never_become_friends(homes):

@@ -73,7 +73,8 @@ def first(conn, scope, instance: str, uid: str, address: str, now) -> None:
     friend, c = _friend(conn, scope, instance), letters.c
     if friend and friend.state in _ACTIVE:
         return
-    if not _entry(conn, scope, RUNG, FIRST + instance) and conn.scalar(select(c.id).filter_by(peer_instance_id=instance, route="incoming").where(c.id != uid).limit(1)):
+    # One that went to a name nobody has here, or to Junk, he has not been told of either.
+    if not _entry(conn, scope, RUNG, FIRST + instance) and conn.scalar(select(c.id).filter_by(peer_instance_id=instance, route="incoming", quiet=None).where(c.id != uid).limit(1)):
         _put(conn, scope, RUNG, FIRST + instance, {}, now, due=now + timedelta(days=36500))
         return
     ask(conn, scope, FIRST, instance, uid, address, now, again=timedelta(days=36500))

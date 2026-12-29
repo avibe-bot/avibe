@@ -355,7 +355,9 @@ def change(conn, book, action, uid, *, everything=False, thread=False):
     if row.state not in ("friend", "stopped") or bool(row.blocked_at) != (action == "unblock"):
         raise mail.MailError("changed")
     if action == "unblock":
-        _release(conn, conn.execute(candidates.where(letters.c.peer_instance_id == row.instance_id)).all(), now)
+        alone = work.alias("alone").c  # Whom of that Avibe he has blocked by the one address stays blocked.
+        his = select(alone.id).where(*(alone[k] == v for k, v in book.scope.items()), alone.kind == "blocked", alone.slot == letters.c.from_bot).exists()
+        _release(conn, conn.execute(candidates.where(letters.c.peer_instance_id == row.instance_id, ~his)).all(), now)
     else:
         # Silence asked for before the notice of a changed key went out.
         mail_key_notices.settle(conn, book.scope, row.instance_id)

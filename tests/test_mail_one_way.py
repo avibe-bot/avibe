@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import timedelta
 import json
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -11,6 +12,7 @@ from sqlalchemy import event, select
 from core import mail, mail_friends as grants, mail_key_notices
 from core.mail import Address
 from core.mail_exchange import Outcome, State
+from core.mail_friend_exchange import FriendExchange
 from core.mail_friends import Friends
 from storage import models
 from tests.test_mail_exchange import homes  # noqa: F401
@@ -273,10 +275,32 @@ def test_a_contact_gets_his_letters_with_the_number_that_his_older_avibe_waits_f
     _api(homes, "One", "remove", id=_api(homes, "One")["friends"][0]["id"])
     _api(homes, "One", "add", address="bob@two")
     assert _request(book) == request
-    later = homes.relay.now + grants.LIFETIME
-    with book.store.engine.begin() as conn:
-        grants.expire_local(conn, book.scope, later)
-        assert not conn.execute(select(models.mail_friend_work).filter_by(kind=grants.NUMBER)).all()
+    with book.store.engine.connect() as conn:
+        assert grants.number(conn, book.scope, homes.relay.keys["Two"], homes.relay.now + grants.LIFETIME) != request  # It has given up by then.
+
+
+@pytest.mark.parametrize("to", ["alice", "nobody-here"])
+def test_nobody_else_can_put_his_number_in_its_place(homes, to):  # noqa: F811
+    """Whoever signs with keys of his own can write any sender into a request. avibe.bot's directory says whose they are."""
+    _open(homes)
+    request = older_asks(homes, "Two", sender="bob", to="alice")
+    _goes(homes, "One")
+    book, true = Friends(homes.store("One")), homes.relay.keys["Two"]
+    with pytest.MonkeyPatch.context() as liar:
+        other = replace(true, seal_key="s-liar", sign_key="a-liar", key_id="k-liar")
+        facts = SimpleNamespace(kind=1, sender_id="Two", letter_id="made-up", sender_seal_key=other.seal_key, sender_sign_key=other.sign_key, sender_key_id=other.key_id, recipient_key_id="k")
+        value = SimpleNamespace(type="request", request="made-up", from_name="bob", from_avibe="two", to_name=to, subject="", body="x")
+        liar.setattr("core.mail_friend_exchange.parse_content", lambda *args, **kwargs: value)
+        said = []
+        turn = SimpleNamespace(binding=book.binding, commit=lambda do, *args: said.append(do.__name__))
+        exchange = SimpleNamespace(turn=turn, store=book, relay=SimpleNamespace(lookup=lambda instance_id: true))
+        FriendExchange.receive(exchange, facts, b"", None)
+        assert not said
+        exchange.relay.lookup = lambda instance_id: other  # Had the directory named that pair, it would be heard.
+        FriendExchange.receive(exchange, facts, b"", None)
+        assert said == ["receive" if to == "alice" else "passed_over"]
+    _api(homes, "One", "add", address="bob@two")
+    assert _request(book) == request
 
 
 def test_the_number_counts_for_the_pair_that_asked_alone(homes):  # noqa: F811
@@ -320,8 +344,11 @@ def test_it_says_that_they_have_not_added_us_only_where_that_was_heard(homes):  
         said = _api(homes, "One", "thread", id=each.row_id)["letters"][-1]["delivery"]
         assert (said["state"], said["reason"]) == ("left", reason)
     _api(homes, "One", "add", address="bob@two")  # He was none when it was written, and nobody had asked.
-    said = _api(homes, "One", "thread", id=stranger.row_id)["letters"][-1]["delivery"]
-    assert (said["state"], said["reason"]) == ("left", None)
+    said = lambda: _api(homes, "One", "thread", id=stranger.row_id)["letters"][-1]["delivery"]
+    assert (said()["state"], said()["reason"]) == ("left", None)
+    with homes.services["One"].engine.begin() as conn:
+        conn.execute(models.mail_known.update().values(who="Two"))  # As his yes was written down until 12-29.
+    assert (said()["state"], said()["reason"]) == ("left", None)
 
 
 @pytest.mark.parametrize("broken", ["{", "[]", "{}"])
@@ -358,7 +385,7 @@ def test_what_was_sealed_with_another_number_is_sealed_again(homes):  # noqa: F8
     letter = store.queue("ses_alice", homes.relay.keys["Two"], "bob", "", "waits").letter_id
     assert store.save_seal(letter, homes.relay.keys["Two"], b"with the old one")
     with store.store.engine.begin() as conn:
-        grants.heard(conn, Friends(store).scope, "Two", homes.relay.keys["Two"].keys(), "a new one", mail._now())
+        grants.heard(conn, Friends(store).scope, homes.relay.keys["Two"], "a new one")
         row = conn.execute(select(models.mail_outbox)).one()
     assert (row.request, row.sealed, row.sealed_for, row.sealed_at) == ("a new one", None, None, None)
 
@@ -371,6 +398,20 @@ def test_somebody_beside_a_contact_rings_nobody(homes):  # noqa: F811
     _goes(homes)
     book = Friends(homes.store("Two"))
     assert _came(homes) == [("hello", "avibe")] and mail_key_notices.owed(book.store.engine, book.binding) is None
+
+
+def test_a_first_letter_to_a_name_that_nobody_has_does_not_swallow_the_ring(homes):  # noqa: F811
+    from tests.test_mail_strangers import _send
+
+    _open(homes)
+    _send(homes, "to a mistyped name", to="bbo")
+    _goes(homes)
+    book = Friends(homes.store("Two"))
+    owed = lambda: mail_key_notices.owed(book.store.engine, book.binding)
+    assert [row.quiet for row in _rows(homes, "Two")] == ["no_name"] and owed() is None
+    _send(homes, "and to the right one")
+    _goes(homes)
+    assert owed().said["text"] == "mail.notice.firstLetter"
 
 
 def _writes_with_his_yes(homes):

@@ -531,6 +531,7 @@ export function formatFriendsRefusal(
       return [
         refusal.other_avibe && t('contacts.mailFriends.add.formerAvibe', { avibe: refusal.other_avibe }),
         refusal.key_changed_on && t('contacts.mailFriends.add.confirmKeyChanged'),
+        refusal.others?.length && t('contacts.mailFriends.add.confirmOthers', { addresses: refusal.others.map(sanitizeDisplayText).join(t('contacts.mailFriends.add.othersJoin')) }),
       ].filter(Boolean).join('\n');
     case 'changed':
       return t('contacts.mailFriends.refusal.changed');

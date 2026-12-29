@@ -240,6 +240,29 @@ def test_three_rings_a_day_are_enough_while_he_takes_nobody_in(notices):
     assert notices.told() == ["9 位第一次写信给你。"]
 
 
+def test_a_second_letter_does_not_eat_a_ring_that_was_only_put_off(notices):
+    """The gate deputy, 12-29: it has written before, and he has not been told of it yet. Neither by a quiet day nor by a service that was stopped."""
+    notices.at.now = notices.at.now.astimezone().replace(hour=6, minute=0, second=0, microsecond=0).astimezone(NOW.tzinfo)
+    for n in range(3):
+        _writes(notices.engine, f"d{n}")
+        assert len(notices.told()) == 1
+        notices.later(hours=1, minutes=1)
+    for _ in range(2):
+        _writes(notices.engine, "fourth")
+        assert notices.told() == []
+        notices.later(minutes=5)
+    notices.at.now = (notices.at.now.astimezone() + timedelta(days=1)).replace(hour=0, minute=1).astimezone(NOW.tzinfo)
+    assert notices.told() == ["vibey@fourth 第一次写信给你。"]
+    notices.later(hours=2)
+    for _ in range(2):  # Nobody asks what is owed in between: the service is stopped.
+        _writes(notices.engine, "fifth")
+        notices.later(minutes=5)
+    assert notices.told() == ["vibey@fifth 第一次写信给你。"]
+    _writes(notices.engine, "fourth", "fifth")
+    notices.later(hours=2)
+    assert notices.told() == []
+
+
 def test_he_hears_of_them_again_once_he_has_taken_one_in(notices):
     notices.at.now = notices.at.now.astimezone().replace(hour=6, minute=0, second=0, microsecond=0).astimezone(NOW.tzinfo)
     for n in range(4):
