@@ -455,10 +455,25 @@ class OpenCodePollLoop:
         except Exception as err:
             logger.warning("Failed to abort OpenCode session %s: %s", session_id, err)
         turns = self._agent.controller.session_turns
-        ending = asyncio.ensure_future(turns.fail_restored_backend_turn_async(
-            logical_turn_id(poll_info), backend="opencode", reason="gateway_left_behind", notify_interrupted=True,
-            resume_successors=False,
-        ))
+
+        def end():
+            return turns.fail_restored_backend_turn_async(
+                logical_turn_id(poll_info), backend="opencode", reason="gateway_left_behind", notify_interrupted=True,
+                resume_successors=False,
+            )
+
+        async def end_surely() -> bool:
+            try:
+                return await end()
+            except Exception:
+                logger.warning("OpenCode session %s: its turn could not be ended yet; once more", session_id, exc_info=True)
+            try:
+                await end()
+            except Exception:
+                logger.exception("OpenCode session %s: the end of its turn stays owed", session_id)
+            return True  # Whatever is owed, the waiting message goes: nobody else would let it go.
+
+        ending = asyncio.ensure_future(end_surely())
 
         async def resume() -> None:
             if await ending and not turns._shutting_down:

@@ -762,8 +762,8 @@ def _command(status, **info):
     }
 
 
-def _hub_survivor(monkeypatch, messages, *, asks=OLD_GATEWAY, now=NEW_GATEWAY):
-    poll = _make_poll(opencode_session_id="oc_hub", generation_id="ocg_hub", logical_turn_id="turn_hub")
+def _hub_survivor(monkeypatch, messages, *, asks=OLD_GATEWAY, now=NEW_GATEWAY, poll=None, session_turns=None):
+    poll = _make_poll(opencode_session_id="oc_hub", generation_id="ocg_hub", logical_turn_id="turn_hub", **(poll or {}))
     poll.processing_indicator["opencode_protocol"] = PROTOCOL_V1
     if asks is not None:
         poll.processing_indicator["model_hub_launch"] = persisted_launch_identity(ModelHubLaunch(
@@ -771,7 +771,7 @@ def _hub_survivor(monkeypatch, messages, *, asks=OLD_GATEWAY, now=NEW_GATEWAY):
             gateway_base_url=None if asks == "not recorded" else f"{asks}/opencode", gateway_token="made-up"))
     server = _FakeV1Server("ocg_hub", [_start_v1(), *messages], {"type": "busy"})
     server.active_run_sessions.add("oc_hub")
-    h = _build_restore_harness({"oc_hub": poll}, server, monkeypatch)
+    h = _build_restore_harness({"oc_hub": poll}, server, monkeypatch, session_turns=session_turns)
     h.agent.controller.model_hub_runtime = SimpleNamespace(turn_gateway=SimpleNamespace(base_url=now))
     h.agent.record_model_hub_native_failure = AsyncMock()
     h.resumed = []  # What the old Turn still held when the waiting message was let go.
@@ -779,8 +779,9 @@ def _hub_survivor(monkeypatch, messages, *, asks=OLD_GATEWAY, now=NEW_GATEWAY):
     async def resume(session_id):
         h.resumed.append((session_id, dict(h.agent._active_requests), dict(h.agent._session_generations), list(h.removed)))
 
-    h.agent.controller.session_turns._resume_post_terminal = resume
-    h.agent.controller.session_turns._shutting_down = False
+    if session_turns is None:
+        h.agent.controller.session_turns._resume_post_terminal = resume
+        h.agent.controller.session_turns._shutting_down = False
     return poll, server, h
 
 
@@ -892,6 +893,64 @@ def test_a_new_message_while_the_interruption_is_told_does_not_cut_it_off(monkey
         assert told == ["interrupted"] and len(h.resumed) == resumed
 
     asyncio.run(_run())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trouble, told", [(None, 1), ("the database is busy for longer than an ending tries", 1), ("the line cannot be written", 0)])
+async def test_the_waiting_message_goes_even_if_the_ending_has_trouble(managers, monkeypatch, trouble, told):  # noqa: F811
+    """MESSAGE-DELIVERY-356. The Turn, its queue and the database are real."""
+    turns, _other, engine, _engine_b, starts = managers
+    with engine.begin() as conn:
+        _set_opencode_session(conn, "ses_fsm")
+        _claim_start(conn, turns, "ses_fsm", "turn_hub", "msg_first", "first")
+        native = "opencode:oc_hub:ocg_hub"
+        bound = delivery_store.bind_native_start(
+            conn, "turn_hub", expected_version=delivery_store.get_turn(conn, "turn_hub")["version"],
+            runtime_key="oc_hub", runtime_turn_id=native, native_turn_id=native)
+        assert delivery_store.materialize_start_acceptance(conn, turn_id="turn_hub", evidence={"kind": "native_start"})
+        delivery_store.insert_delivery(
+            conn, delivery_id="msg_behind", session_id="ses_fsm", priority="p3", state="queued",
+            snapshot=_human_message("ses_fsm", "behind it", None), dispatch_text="behind it")
+    poll, server, h = _hub_survivor(
+        monkeypatch, [_command("completed", finish="tool-calls")],
+        poll=dict(base_session_id="ses_fsm", attempt_id=str(bound["start_attempt_id"])), session_turns=turns)
+    server.status = {"type": "retry", "attempt": 1}
+    monkeypatch.setattr(turns, "TERMINAL_WRITE_RETRY_SECONDS", 0.3)
+    lines, report, end = [], turns._report_interrupted_turn, turns.fail_restored_backend_turn_async
+    holder = engine.connect()
+
+    async def tell(*args, **kwargs):
+        if trouble == "the line cannot be written":
+            raise RuntimeError(trouble)
+        lines.append(args[2])
+        return await report(*args, **kwargs)
+
+    async def ending(*args, **kwargs):
+        try:
+            return await end(*args, **kwargs)
+        finally:  # Free again only after the first try has given up.
+            if holder.in_transaction():
+                holder.rollback()
+
+    turns._report_interrupted_turn, turns.fail_restored_backend_turn_async = tell, ending
+    if trouble and "busy" in trouble:
+        stopped = server.abort_session
+
+        async def abort(*args):
+            holder.exec_driver_sql("BEGIN IMMEDIATE")
+            return await stopped(*args)
+
+        server.abort_session = abort
+    assert await h.agent.restore_active_polls() == 1
+    for _ in range(1000):
+        if starts:
+            break
+        await asyncio.sleep(0.01)
+    holder.close()
+    with engine.connect() as conn:
+        assert delivery_store.get_turn(conn, "turn_hub")["state"] == "terminal"
+    assert [text for _turn, text, *_ in starts] == ["behind it"]
+    assert (len(lines), h.failures_emitted) == (told, [])
 
 
 def test_a_stop_pressed_while_the_dead_gateway_turn_ends_wins(monkeypatch):
