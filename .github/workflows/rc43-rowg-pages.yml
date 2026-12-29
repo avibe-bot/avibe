@@ -14,12 +14,12 @@ env:
   # ONE place for the version / wheel switch:
   #   - Rehearsal: WHEEL_MODE="source"
   #   - Counted rc43 wheel run: set WHEEL_MODE="wheel" and fill WHEEL_RUN_ID / WHEEL_ARTIFACT / WHEEL_SHA256 / WHEEL_BYTES.
-  WHEEL_MODE: "source"
-  WHEEL_RUN_ID: ""
+  WHEEL_MODE: "wheel"
+  WHEEL_RUN_ID: "52560749073"
   WHEEL_ARTIFACT: "dry-run-release-dist-1"
   WHEEL_URL: ""
-  WHEEL_SHA256: ""
-  WHEEL_BYTES: ""
+  WHEEL_SHA256: "f193fcb31e857d4a0571b70fd02d636edd8f67a5064fa4413dbdf3b872a8157c"
+  WHEEL_BYTES: "24875005"
 
 jobs:
   pages:
