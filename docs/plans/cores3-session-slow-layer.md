@@ -697,3 +697,67 @@ legacy short-clip refusal regression pass 100 cases without skips. Changed
 Python files pass Ruff, and the whitespace check passes. The UI build is being
 prepared with the worktree's lockfile and an isolated HOME/npm configuration
 and cache; its outcome must be recorded separately before any push.
+
+
+### Integration with landed local device controls (#6906)
+
+The reviewed `21376ad75668ccdb4f008c124643999ff0afd14c` was preserved on
+`backup/cores3-before-6906-2137` and was never pushed. Its isolated locked UI
+build passed. Push-time master first added #6885 (desktop interruption on
+Turn closure), then #6906 at `cfcb000d07313492034ba2a946bfd41bd65e3cd0`.
+The orchestrator withdrew the earlier push authorization and required this
+rebase and one managed-control seam (decision 2175). The prior six
+findings-bearing heads remain recorded; upstream integration is not another
+finding against 2137.
+
+The rebase keeps the upstream connection-local controls helper, its deadline
+and dispatch guards, RuntimeError-based ScopeEnded, immediate scope revocation
+on receiver rejection, and legacy control history. The three initial conflict
+files were server.py, test_device_scope.py and test_device_voice.py. Scope's
+current upstream control-read cancellation test is retained; the legacy
+voice test keeps its new capability cases and the existing legacy-host fixture.
+The managed short-clip diagnostic allowlist and non-Session recovery guard
+are preserved. All listener lifecycle code remains unchanged from 2137.
+
+Managed open now advertises device_control. The current WSS must also
+negotiate both mcp and integer avibe_voice_mcp version 1. Managed transcription
+always carries and verifies conversation_id/request_id, including on capable
+boards. After that transcription and before Session admission, the existing
+controls helper runs within the admission budget. A miss follows the existing
+chat_stream path. A hit calls the managed device_control action, which verifies
+the managed peer and binding again and creates only an in-memory Envelope
+with no source request or output revisions. The current capture's started
+and matching drained receipts own that envelope. The legacy DeviceChat is
+never invoked for managed confirmation. No partner Delivery, Model Hub call,
+Web message or managed persistent history is created. Raw device results and
+SSIDs stay out of host IPC and logs; mute, unsupported tools, timeout and
+older-firmware semantics remain the #6906 contract.
+
+The new primary consumer test uses actual paired WSS, managed child, kernel
+UDS peer, host handler, codec, playback and receipt owner. Providers and the
+firmware MCP response are doubles. On the rebased code before this seam, the
+volume case failed because it received partner TTS instead of MCP; the normal
+request and old-firmware controls passed. The seven cases cover volume, mute,
+battery, timeout, unsupported tool, an unmatched request and old firmware.
+A separate receipt-owner test seeds an earlier partner result in real storage
+and verifies that invalid local receipts are refused and a matching receipt
+cannot settle the earlier result. Its listener peer remains an explicit double.
+
+The first combination had seven new control cases passing and five failures
+in existing budget tests: three hand-built Conversation fixtures omitted the
+new upstream controls member. Only their disabled-helper initialization was
+added; no production fallback or permission change was introduced for tests.
+The final integrated validation and independent exact-head review are recorded
+with the delivery evidence. No push, installation, firmware change or physical
+acceptance is authorized by this integration step.
+
+Final author validation for this integration: 13 consumer/lifecycle/inventory
+files passed 456 cases with zero skips. This includes both legacy and managed
+voice, current controls, short-clip diagnostics, scope cancellation, sentence
+projection, admission/playback timing, receipt attribution, startup acceptance,
+bounded restore and physical-open inventory. All 38 changed Python files pass
+Ruff and the diff check is clean. The isolated UI build passed imports,
+TypeScript and Vite using the already locked local dependencies; package.json
+and package-lock.json were verified byte-identical to the successful 2137
+isolated install. These checks do not replace new-head independent review or
+GitHub CI, or the outstanding physical restart/voice-off acceptance.

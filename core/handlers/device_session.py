@@ -164,7 +164,7 @@ class DeviceSessions:
         conversation = Conversation(str(uuid4()), binding, display_name=name)
         self.conversations[conversation.id] = conversation
         self.pending.setdefault(binding, {})
-        return {"conversation_id": conversation.id, "execution_policy": POLICY}
+        return {"conversation_id": conversation.id, "execution_policy": POLICY, "device_control": True}
 
     def _conversation(self, cid):
         conversation = self.conversations.get(identifier(cid))
@@ -185,6 +185,26 @@ class DeviceSessions:
         await self.check(peer, conversation)
         conversation.closed = True
         self.conversations.pop(cid, None)
+
+    async def device_control(self, peer, cid, rid, text, output):
+        """Own only this capture's confirmation; no partner work or durable history."""
+        from avibe_device.sentence import is_complete_sentence
+
+        conversation = self._conversation(cid)
+        await self.check(peer, conversation)
+        identifier(rid)
+        if (any(not isinstance(value, str) or not value.strip() or len(value) > 120 for value in (text, output))
+                or not is_complete_sentence(output) or len(list(sentences(output))) != 1):
+            raise ValueError("invalid_device_request")
+        if conversation.envelope is not None:
+            raise ValueError("device_playback_pending")
+        if rid in conversation.requests:
+            raise ValueError("invalid_device_request")
+        if len(conversation.requests) >= 128:
+            raise ValueError("device_request_limit")
+        conversation.requests.add(rid)
+        conversation.envelope = Envelope(rid, None, (), (output,))
+        return {"request_id": rid, "segment_id": "s1"}
 
     async def submit(self, peer, conversation, request_id, text, *, deadline=None):
         rid, text = transcript({"type": "input.text", "request_id": request_id, "text": text})

@@ -573,6 +573,32 @@ async def test_ordinary_questions_about_results_still_submit(receipt_owner, text
         await asyncio.gather(task, return_exceptions=True)
 
 
+async def test_local_control_receipt_cannot_settle_a_pending_partner_result(receipt_owner):
+    """A local confirmation consumes only its matching envelope, never older output."""
+    h = receipt_owner
+    original = await h.reserve()
+    h.complete(original, "The earlier result.")
+    pending = h.owner.pending[h.conversation.binding][original]
+    before = h.counts()
+    rid = str(uuid4())
+    response = await h.owner.device_control(h.peer, h.conversation.id, rid, "静音", "已静音。")
+    assert response == {"request_id": rid, "segment_id": "s1"}
+    for received_rid, segments, phase in [
+        (rid, ["s1"], "drained"),
+        (original, ["s1"], "started"),
+        (rid, ["s2"], "started"),
+    ]:
+        with pytest.raises(ValueError, match="device_playback_mismatch"):
+            await h.owner.playback(h.peer, h.conversation.id, received_rid, segments, phase=phase)
+        assert h.conversation.envelope.phase == "prepared"
+    await h.drain()
+    assert not pending.settled_outputs and h.counts() == before
+    await h.answer()
+    assert h.speech == ["The earlier result."]
+    assert h.conversation.envelope.source_request_id == original
+    await h.drain()
+
+
 async def test_optional_old_result_lookup_cannot_hold_a_ready_fresh_reply(receipt_owner, monkeypatch):
     h = receipt_owner
     old = await h.reserve("Old question")

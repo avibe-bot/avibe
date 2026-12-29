@@ -13,6 +13,26 @@ codec. Recognition and synthesis use the host's configured cloud capability;
 the realtime voice model is not used for this path. Existing CoreS3 firmware
 and pairing data remain compatible.
 
+## Device settings and status
+
+On firmware that advertises the supported voice controls, requests such as
+“声音大一点”, “屏幕暗一点”, “还有多少电” and “查看设备状态” operate on the
+current paired device before any request reaches the partner. An unrecognized
+request continues to the partner normally. Older firmware keeps its ordinary
+Session routing.
+
+Volume accepts 0–100 and brightness 10–100, with 15-point relative steps.
+“静音” sets volume to zero, so its confirmation is inaudible. The board
+restores zero volume to 10 on reboot. Unsupported controls and an unconfirmed
+device response produce a local explanation; they do not submit partner work.
+The device exchange shares a 1.2-second limit within the capture budget.
+
+These local confirmations use the current capture's normal playback and
+matching start/drain receipts. They create no partner Delivery, Web message
+or separate managed history, and cannot settle an earlier partner reply.
+Device status replies expose only the fixed status summary, not raw tool
+responses or Wi-Fi names. The released host's legacy history is unchanged.
+
 ## Replies and longer work
 
 Wake the device and speak. A short reply can be spoken immediately. Longer

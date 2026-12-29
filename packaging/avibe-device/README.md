@@ -51,6 +51,17 @@ first-token latency; `realtime_fallback=1` marks a fallback attempt. Phase inter
 overlap work: `answer_ms` ends when the first sentence is available,
 `tts_ms` when its audio is ready, and `playback_ms` includes later sentence waits.
 
+## Managed local controls
+
+Managed Session mode also supports the negotiated local controls described
+below, using the same connection-local helper before partner submission.
+It validates transcription against the current managed conversation/capture
+and creates only an in-memory playback envelope for the confirmation.
+It creates no partner Delivery or persistent control history; muted
+confirmations are therefore inaudible and are not recorded in managed Web
+history. Local envelopes use the same matching start/drain receipt checks as
+partner replies. Unmatched speech and older firmware retain Session routing.
+
 ## Released-host spoken responses
 
 This section describes the compatibility path selected by an older host's

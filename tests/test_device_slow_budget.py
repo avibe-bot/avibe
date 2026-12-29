@@ -25,6 +25,7 @@ async def test_capture_budget_has_one_admission_deadline(monkeypatch, stt_second
     monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0] + 1000))
     calls, plays = [], []
     conversation = object.__new__(server.Conversation)
+    conversation.controls = server.DeviceControls("test-session", None)
     conversation.conversation_id, conversation.request_id = "conversation", "request"
     conversation._timing = lambda *_: None
     async def transcribe(utterance, deadline):
@@ -140,6 +141,7 @@ async def test_session_exit_joins_the_actual_host_stream_and_scope_task(monkeypa
     conversation = object.__new__(server.Conversation)
     conversation.conversation_id, conversation.request_id = "conversation", "request"
     conversation.host = scope
+    conversation.controls = server.DeviceControls("test-session", scope.send_json)
     conversation._timing = lambda *_: None
 
     async def play(*args):
@@ -482,6 +484,7 @@ async def test_transcribe_short_clip_is_session_only_and_session_errors_are_not_
     calls = []
     c = object.__new__(server.Conversation)
     c.conversation_id, c.request_id, c.session_mode = "conversation", "request", session_mode
+    c.controls = server.DeviceControls("test-session", None)
 
     async def call(action, **args):
         calls.append((action, args))

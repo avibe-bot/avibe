@@ -358,7 +358,7 @@ class Conversation:
                 raise ValueError("host_voice_unavailable")
             self.session_mode = policy == "device_voice_session_v1"
         self.conversation_id = opened["conversation_id"]
-        # Older controllers cannot record the confirmation. Never send a tool
+        # Older controllers cannot own the confirmation. Never send a tool
         # before both ends have opted into the complete control turn.
         if opened.get("device_control") is True:
             self.controls.negotiate(hello["features"])
@@ -517,10 +517,18 @@ class Conversation:
         # STT and submission share the 24-second admission budget. The host
         # limits its short wait to four seconds; this absolute +28 fence leaves
         # twelve seconds for TTS and encoding before processing expires.
-        response = await asyncio.wait_for(self.host.call("chat_stream", _emit=emit,
-            _admission_deadline=time.time() + max(0, deadline - 16 - time.monotonic()),
-            conversation_id=self.conversation_id, request_id=self.request_id, text=text),
-            max(0.0, deadline - 12 - time.monotonic()))
+        async with asyncio.timeout(max(0.0, deadline - 16 - time.monotonic())):
+            reply = await self.controls.run(text) if text else None
+            if reply is not None:
+                response = await self.host.call("device_control",
+                    conversation_id=self.conversation_id, request_id=self.request_id, text=text, output=reply)
+                await emit({"event": "sentence", "text": reply, "at_ns": time.monotonic_ns(),
+                            "segment_id": response["segment_id"]})
+        if reply is None:
+            response = await asyncio.wait_for(self.host.call("chat_stream", _emit=emit,
+                _admission_deadline=time.time() + max(0, deadline - 16 - time.monotonic()),
+                conversation_id=self.conversation_id, request_id=self.request_id, text=text),
+                max(0.0, deadline - 12 - time.monotonic()))
         if response.get("outcome") == "silent":
             return "silent"
         outcome = "not_heard" if response.get("outcome") == "not_heard" else "played"

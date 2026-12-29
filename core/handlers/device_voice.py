@@ -506,6 +506,10 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
                 payload = {**payload, "outcome": "not_heard"}
         elif action == "speech" and set(args) == {"action", "text"}:
             payload = await cloud_audio(controller.config, "speech", args["text"])
+        elif action == "device_control" and set(args) == {
+                "action", "conversation_id", "request_id", "text", "output"}:
+            payload = await sessions.device_control(
+                peer, args["conversation_id"], args["request_id"], args["text"], args["output"])
         elif action == "chat_stream" and set(args) == {"action", "conversation_id", "request_id", "text"} and emit:
             payload = await sessions.answer(peer, args["conversation_id"], args["request_id"], args["text"], emit, deadline=request.deadline)
         elif (action == "playback"
