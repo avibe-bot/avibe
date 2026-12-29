@@ -213,7 +213,7 @@ def _writes_a_mail(engine, room, *, bot='main', asks='stranger', ago=0, approved
         topic = None if topic else 'top7k2m9x4qa'
     one = mail_sending.Draft(bot, 'pip', 'here', 'Pip', 'li@example.com', 'Thursday', 'At three on Thursday?', None, (), asks)
     with run_update_event_transaction(engine) as conn:
-        mail_sending._keep(conn, Binding('https://avibe.test', 'here'), 'epoch', 'mail_1', 'letter_1', one, [], 'digest', now, topic)
+        mail_sending._keep(conn, Binding('https://avibe.test', 'here'), 'epoch', 'mail_1', 'letter_1', one, [], 'digest', now, topic, '<p>At three on Thursday?</p>')
         if to_avibe:  # Its question stands elsewhere: a letter between Avibes is no ordinary mail.
             pairing = dict(backend_origin='https://avibe.test', local_instance_id='here')
             conn.exec_driver_sql('DELETE FROM mail_sending')

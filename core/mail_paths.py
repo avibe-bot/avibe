@@ -189,8 +189,8 @@ def settle(text: str, subject: str, files: list[Enclosed], folder: str) -> Settl
     wrong += [("no_link", found[0]) for found in re.finditer(r"!\[[^\[\]\n]*\]\[[^\[\]\n]*\]", read[1])]  # A picture by a definition would arrive as these words.
     if "](" in read[1]:
         wrong += [("no_link", found[0].strip()) for found in re.finditer(r"!?\[[^\[\]\n]*\]\([^\n)]{0,180}\)?", read[1])] or [("no_link", "](")]
-    folders = _folders(files, folder, reals)
-    wrong += [("folder", each) for each in _where(bare, folders) if not any(what and (what in each or each in what) for _, what in wrong)] + [("subject", each) for each in _where(subject, folders)]
+    folders = _folders(files, folder, reals)  # Looked for as it is written and as it will be read: marks inside a path are not seen there.
+    wrong += [("folder", each) for each in _where(bare, folders) or _where(read[1], folders) if not any(what and (what in each or each in what) for _, what in wrong)] + [("subject", each) for each in _where(subject, folders)]
     if wrong:
         raise MailError("mentions", places=[dict(why=why, what=what[:200]) for why, what in dict.fromkeys(wrong)][:_MOST])
     code = [line.strip()[:200] for line, plain in zip(text.split("\n"), bare.split("\n")) if line != plain and _where(line, folders)]

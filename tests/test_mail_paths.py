@@ -58,7 +58,7 @@ REFUSED = {
     "a picture by a definition": ("![x][r]\n\n[r]: p.png", "no_link"), "a definition of ~": ("[x][r]\n\n[r]: ~/a.png", "nowhere"), "a reference": ("[x][r]\n\n[r]: {W}/secret.pdf", "nowhere"), "a shortcut": ("[r]\n\n[r]: {W}/secret.pdf", "nowhere"), "a footnote": ("x[^1]\n\n[^1]: {W}/secret.pdf", "nowhere"), "a link in a footnote": ("x[^1]\n\n[^1]: [y]({W}/secret.pdf)", "nowhere"), "< file:// >": ("<file://{W}/secret.pdf>", "nowhere"), "FILE://": ("[x](FILE://{W}/secret.pdf)", "nowhere"),
     "entity": ("[x](&#47;{V}/secret.pdf)", "nowhere"), "HTML": ('<a href="{W}/secret.pdf">x</a>', "folder"), "a picture of HTML": ('<img src="{W}/secret.pdf">', "folder"), "in HTML": ("<div>\n[x]({W}/secret.pdf)\n</div>", "nowhere"), "plain words": ("It lies in {W}/secret.pdf.", "folder"), "the folder alone": ("It lies in {W}.", "folder"),
     "another ending": ("{W}/a.pdf and {W}/a.pdf.bak", "folder"), "the words of a link": ("[{W}/secret.pdf](https://a.example)", "folder"), "a title": ('[x](https://a.example "{W}/secret.pdf")', "folder"), "vscode": ("[x](vscode://file{W}/secret.pdf)", "nowhere"), "a page here": ("[x](http://127.0.0.1:5100/f?p={W}/secret.pdf)", "folder"),
-    "a page here, encoded": ("[x](http://127.0.0.1:5100/f?p={Q}secret.pdf)", "folder"), "a link in the words of a picture": ("![[x]({W}/secret.pdf)](https://a.example/i.png)", "tangled"), "his home": ("see {H}/notes.txt", "folder"), "his home, in capitals": ("see {HU}/notes.txt", "folder"), "javascript": ("[x](javascript:alert(1))", "nowhere"), "nothing": ("[x]()", "nowhere"),
+    "a page here, encoded": ("[x](http://127.0.0.1:5100/f?p={Q}secret.pdf)", "folder"), "a link in the words of a picture": ("![[x]({W}/secret.pdf)](https://a.example/i.png)", "tangled"), "his home": ("see {H}/notes.txt", "folder"), "his home, in capitals": ("see {HU}/notes.txt", "folder"), "his home, with marks in it": ("see {M}/notes.txt", "folder"), "his home, with backslashes": ("see {B}/notes.txt", "folder"), "javascript": ("[x](javascript:alert(1))", "nowhere"), "nothing": ("[x]()", "nowhere"),
     "with a space before": ("[x](\u00a0{W}/secret.pdf)", "nowhere"), "Windows": ("[x](C:\\\\Users\\\\me\\\\a.png)", "nowhere"), "$HOME": ("[x]($HOME/a.png)", "nowhere"), "~": ("[x](~/a.png)", "nowhere"), "two slashes": ("[x](/{W}/secret.pdf)", "nowhere"), "one slash": ("[x](https:{W}/secret.pdf)", "folder"),
 }
 
@@ -67,7 +67,7 @@ def _written(text, desk):
     from urllib.parse import quote
 
     home = os.path.expanduser("~")
-    return text.format(W=desk, V=str(desk)[1:], Q=quote(str(desk) + "/", safe=""), H=home, HU=home.upper()) if "{" in text else text
+    return text.format(W=desk, V=str(desk)[1:], Q=quote(str(desk) + "/", safe=""), H=home, HU=home.upper(), M=f"{home[:4]}**{home[4:]}**", B=home.replace("/", "\\/")) if "{" in text else text
 
 
 @pytest.mark.parametrize("name", GOES)
