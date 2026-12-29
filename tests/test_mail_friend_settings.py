@@ -712,3 +712,13 @@ def test_he_chooses_who_asks_and_the_second_try_asks_as_the_same(homes):
     assert _rows(two, "asks_as") == []
     _api(homes, "Two", "add", address="alice@one")
     assert asks() == first["address"]
+
+
+def test_nobody_asks_from_an_address_that_does_not_work_yet(homes):
+    _, two = _two(homes)
+    with two.store.engine.begin() as conn:
+        mail_names.begin_opening(conn, "bob", [], "two")
+    assert "bob" not in {each["bot"] for each in _api(homes, "Two")["senders"]}
+    with two.store.engine.begin() as conn:
+        conn.execute(models.state_meta.delete().filter_by(key="mail.exchange"))  # avibe.bot has no key of it.
+    assert "senders" not in _api(homes, "Two")

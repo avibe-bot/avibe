@@ -285,7 +285,10 @@ def read(conn, book: Friends, *, count: bool) -> dict:
             (work.c.kind != mail_own.ASK) & (work.c.due_at > now) | mail_own.open_question(book.scope))
         return dict(waiting=conn.scalar(waiting))
     result = dict(cannot_check=False, friends=[], requests=[], proposals=[], sent=[], blocked=[])
-    if asking := grants.senders(conn, book.label):
+    from core.mail_exchange_work import registered
+
+    # From an address that does not work yet nobody asks: the other side would add exactly that one.
+    if registered(conn, book.store.config) and (asking := [each for each in grants.senders(conn, book.label) if not mail_names.opening(conn, each["bot"])]):
         result["senders"] = asking
     names = _partners(conn)
     rows = conn.execute(select(friends).filter_by(**book.scope).where(friends.c.state != "ended")).all()
