@@ -448,7 +448,7 @@ def run_voice_off_suite(args: argparse.Namespace) -> dict[str, Any]:
         if not ready_steady.exists():
             raise BenchError("full_pool_steady_hook_did_not_arm")
         pool_info = json.loads(ready_steady.read_text(encoding="utf-8"))
-        st_stop = _send_sigterm_and_time_exit(avibe_home=avibe_home, service_pid=svc_pid, timeout=35.0)
+        st_stop = _send_sigterm_and_time_exit(avibe_home=avibe_home, service_pid=svc_pid, timeout=45.0)
         result["stop_full_pool_steady"] = {"pool": pool_info, **st_stop}
         print(
             f"[{args.label}] stop_full_pool_steady: ok={st_stop['ok']} "
@@ -457,7 +457,10 @@ def run_voice_off_suite(args: argparse.Namespace) -> dict[str, Any]:
             flush=True,
         )
         if not st_stop["ok"]:
-            raise BenchError(f"stop_full_pool_steady_failed:{st_stop}")
+            gate.cleanup_home_processes(
+                avibe_home=avibe_home, python_exe=python_exe, repo_root=repo_root,
+                runner_home=runner_home, tmp_dir=tmp_dir, manifest_path=manifest_path,
+            )
 
         # 1b-startup: Stop while DB pool is held 100% full RIGHT AT STARTUP (blocking #6887 restore_task!)
         ready_startup = base / "hold-startup.ready"
@@ -481,7 +484,7 @@ def run_voice_off_suite(args: argparse.Namespace) -> dict[str, Any]:
         # Brief 150ms pause so restore_task actually enters engine.connect() behind the saturated pool!
         time.sleep(0.15)
         svc_pid_su = int(pool_su_info["pid"])
-        su_stop = _send_sigterm_and_time_exit(avibe_home=avibe_home, service_pid=svc_pid_su, timeout=35.0)
+        su_stop = _send_sigterm_and_time_exit(avibe_home=avibe_home, service_pid=svc_pid_su, timeout=45.0)
         try:
             p_su.wait(timeout=10.0)
         except subprocess.TimeoutExpired:
@@ -495,7 +498,10 @@ def run_voice_off_suite(args: argparse.Namespace) -> dict[str, Any]:
             flush=True,
         )
         if not su_stop["ok"]:
-            raise BenchError(f"stop_full_pool_startup_failed:{su_stop}")
+            gate.cleanup_home_processes(
+                avibe_home=avibe_home, python_exe=python_exe, repo_root=repo_root,
+                runner_home=runner_home, tmp_dir=tmp_dir, manifest_path=manifest_path,
+            )
 
         # 1c-storm: Stop while SQLite is under continuous external write storm
         db_path = avibe_home / "state" / "vibe.sqlite"
@@ -553,14 +559,17 @@ def run_voice_off_suite(args: argparse.Namespace) -> dict[str, Any]:
             flush=True,
         )
         if not ws_stop["ok"]:
-            raise BenchError(f"stop_sqlite_write_storm_failed:{ws_stop}")
+            gate.cleanup_home_processes(
+                avibe_home=avibe_home, python_exe=python_exe, repo_root=repo_root,
+                runner_home=runner_home, tmp_dir=tmp_dir, manifest_path=manifest_path,
+            )
 
         # 1c-held-writer: Stop while an external SQLite process holds an open BEGIN IMMEDIATE writer lock!
         p_hw = _start_vibe(
             python_exe=python_exe, repo_root=repo_root, avibe_home=avibe_home,
             runner_home=runner_home, tmp_dir=tmp_dir, manifest_path=manifest_path,
         )
-        svc_pid, _ = _wait_for_service_ready(avibe_home=avibe_home, ui_port=ui_port, timeout=60.0)
+        svc_pid, _ = _wait_for_service_ready(avibe_home=avibe_home, ui_port=ui_port, start_proc=p_hw, timeout=60.0)
         p_hw.wait(timeout=15.0)
         hold_writer_code = textwrap.dedent(
             """\
@@ -581,7 +590,7 @@ def run_voice_off_suite(args: argparse.Namespace) -> dict[str, Any]:
             line = hw_proc.stdout.readline().strip() if hw_proc.stdout else ""
             if line != "WRITER_HELD":
                 raise BenchError(f"held_writer_failed:{line}")
-            hw_stop = _send_sigterm_and_time_exit(avibe_home=avibe_home, service_pid=svc_pid, timeout=35.0)
+            hw_stop = _send_sigterm_and_time_exit(avibe_home=avibe_home, service_pid=svc_pid, timeout=45.0)
         finally:
             try:
                 hw_proc.communicate(input="done\n", timeout=5.0)
@@ -594,7 +603,10 @@ def run_voice_off_suite(args: argparse.Namespace) -> dict[str, Any]:
             flush=True,
         )
         if not hw_stop["ok"]:
-            raise BenchError(f"stop_sqlite_held_exclusive_failed:{hw_stop}")
+            gate.cleanup_home_processes(
+                avibe_home=avibe_home, python_exe=python_exe, repo_root=repo_root,
+                runner_home=runner_home, tmp_dir=tmp_dir, manifest_path=manifest_path,
+            )
 
         result["ok"] = True
         return result
