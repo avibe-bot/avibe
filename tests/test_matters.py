@@ -13,7 +13,8 @@ import pytest
 from core.agent_input import AgentInputMetadata, harness_hint, harness_source
 from core.handlers.matter_news import MatterNews
 from core.runtime_work import RuntimeWorkItem
-from storage import matters
+from core.session_turns import capture_scheduled_provenance
+from storage import matters, message_deliveries
 from storage.models import agent_runs
 from tests.test_delegation_safety_net import harness  # noqa: F401
 
@@ -254,3 +255,23 @@ def test_the_look_for_who_waits_goes_by_the_waits(h):
     with h.engine.connect() as conn:
         plan = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + matters.SOMEBODY_WAITS)]
     assert any('ix_waits_matter' in step for step in plan) and not any('SCAN m' in step or 'SCAN t' in step for step in plan), plan
+
+
+@pytest.mark.asyncio
+async def test_each_news_is_an_input_of_its_own(h):
+    """What a Session told itself stands under the matter it wrote it for, and never under another."""
+    hold(h, LEAD, {'rc36': 'signing', 'machine': 'taken'})
+    wait(h, DESIGN, 'cards', 'sesA/rc36')
+    wait(h, DESIGN, 'walk', 'sesA/machine', 'walk it')
+    hold(h, LEAD, {'rc36': {'done': 'signed'}, 'machine': {'done': 'free'}})
+    assert len(await told(h)) == 2
+    with h.engine.connect() as conn:
+        spec = [json.loads(row) for row in conn.execute(agent_runs.select().with_only_columns(agent_runs.c.metadata_json).where(agent_runs.c.source_actor == 'matter')).scalars()]
+
+    def identity(name, facts):
+        context = SimpleNamespace(message_id=None, platform_specific={'task_trigger_kind': 'agent_run', **facts})
+        return message_deliveries.message_merge_identity({'id': name, 'metadata': {'scheduled_provenance': capture_scheduled_provenance(context)}})
+
+    assert identity('one', spec[0]) != identity('two', spec[1])
+    plain = [{key: value for key, value in each.items() if key != 'matter'} for each in spec]
+    assert identity('one', plain[0]) == identity('two', plain[1])  # It is the matter that keeps them apart.
