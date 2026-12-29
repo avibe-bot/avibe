@@ -8,7 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from core import mail, mail_failures, mail_fetch, mail_files, mail_names, mail_own
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.models import (
-    mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs,
+    mail_friend_work as work, mail_friends as friends, mail_known as known_to, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs,
     messages, runtime_records,
 )
 from config.v2_config import V2Config
@@ -369,10 +369,13 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
     contact = select(work.c.id).join(refs, (refs.c.backend_origin == work.c.backend_origin) & (
         refs.c.local_instance_id == work.c.local_instance_id)).where(
         c.outside.is_not(None), refs.c.row_id == c.id, work.c.kind == "outside", work.c.slot == func.lower(c.from_addr)).exists()
+    wrote = select(known_to.c.who).join(refs, (refs.c.backend_origin == known_to.c.backend_origin) & (
+        refs.c.local_instance_id == known_to.c.local_instance_id)).where(
+        c.outside.is_not(None), refs.c.row_id == c.id, known_to.c.bot == bot, known_to.c.who == func.lower(c.from_addr)).exists()
     own = select(friends.c.entry_id).join(refs, (refs.c.backend_origin == friends.c.backend_origin) & (
         refs.c.local_instance_id == friends.c.local_instance_id)).where(
         refs.c.row_id == c.id, friends.c.instance_id == c.peer_instance_id, friends.c.added_by == mail_own.OWN).exists()
-    bodies = select(c.id, c.body, c.subject, c.quiet, c.read_at, c.outside, answer.label("answers"), contact.label("known"), own.label("own")).where(
+    bodies = select(c.id, c.body, c.subject, c.quiet, c.read_at, c.outside, answer.label("answers"), contact.label("known"), wrote.label("wrote"), own.label("own")).where(
         c.id.in_(list(selected)))
     for row in conn.execute(bodies):
         item = selected[row.id]
@@ -384,7 +387,7 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
         if row.own:
             item["own"] = True
         if row.outside:
-            _outside(conn, bot, row.id, item, dict(json.loads(row.outside), known=bool(row.known)), row.quiet)
+            _outside(conn, bot, row.id, item, dict(json.loads(row.outside), known=bool(row.known), wrote=bool(row.wrote)), row.quiet)
         elif row.quiet:
             item["blocked"] = True
         items.append(item)
@@ -404,7 +407,7 @@ def _outside(conn, bot, uid, item, facts, quiet):
         item["text"] = shown[:mail_files.SHOWN].decode(errors="ignore")
     else:
         facts["whole"] = None
-    item["outside"] = {key: facts[key] for key in ("proof", "known", "name", "cut", "files", "whole", "missing", "more")}
+    item["outside"] = {key: facts[key] for key in ("proof", "known", "wrote", "name", "cut", "files", "whole", "missing", "more")}
     if not quiet:
         from core.mail_sending import answer
 

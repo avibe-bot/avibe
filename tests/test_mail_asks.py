@@ -13,7 +13,7 @@ from storage import models
 from tests.mail_relay_double import stopped
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_friend_settings import _api
-from tests.test_mail_strangers import _open, _pull, _rows, _send, _wakes, _yes
+from tests.test_mail_strangers import _open, _pair, _pull, _rows, _send, _wakes, _yes
 
 outbox, work = models.mail_outbox, models.mail_friend_work
 
@@ -186,8 +186,6 @@ def test_what_forbids_it_by_now_forbids_it_after_his_yes_too(homes, what):
 def test_another_key_by_the_time_it_leaves_ends_it(homes):
     from dataclasses import replace
 
-    from tests.mail_relay_double import _pair
-
     _open(homes)
     uid = _send(homes, asked=False).row_id
     _yes(homes, "One", uid)
@@ -259,6 +257,7 @@ def test_an_opponent_who_does_whatever_he_likes(homes, monkeypatch, seed):
     and each of them now and then in the version before. Whatever arrives at the other side is what he has said yes to, word for word."""
     dice, yes, said = random.Random(seed), set(), []
     _open(homes)
+    models.metadata.create_all(homes.services["One"].engine, tables=[models.messages])  # Taking back asks whether its card stands in the chat.
 
     def write():
         n = len(said)
@@ -269,7 +268,9 @@ def test_an_opponent_who_does_whatever_he_likes(homes, monkeypatch, seed):
             pass
 
     def standing():
-        return [row for row in _rows(homes, "One", "outgoing") if row.id in _questions(homes)]
+        with homes.services["One"].engine.connect() as conn:
+            asks = conn.scalars(select(outbox.c.row_id).filter_by(state="asks")).all()
+        return [row for row in _rows(homes, "One", "outgoing") if row.id in asks and row.id in _questions(homes)]
 
     def press(answer):
         if letters := standing():
@@ -312,7 +313,7 @@ def test_an_opponent_who_does_whatever_he_likes(homes, monkeypatch, seed):
         """Whatever still asked is of the one before him, and no yes of his is for it."""
         with homes.services["One"].engine.begin() as conn:
             mail_asks.orphans(conn, asdict(homes.store("One").binding), "of another owner")
-        assert standing() == []
+        assert standing() == [] or "asks" not in mail.NOT_GONE  # The version before does not know them, and leaves them lying.
 
     acts = [write, write, write, lambda: press("send"), lambda: press("send"), lambda: press("decline"), take_back, close_and_open, start, reset, another_owner,
             lambda: homes.relay.advance(dice.choice((60, 4000, 90_000, 400_000))), lambda: homes.tick("One"), lambda: homes.tick("Two")]

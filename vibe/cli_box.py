@@ -206,7 +206,7 @@ def _size(value: Any) -> str:
     return f"{int(shown + 0.5) if shown >= 10 or unit == 'B' else format(shown, '.1f')} {unit}"
 
 
-def _outside_source(address: str, facts: dict[str, Any], junk: Any, number: str, stranger: Any = None) -> list[str]:
+def _outside_source(address: str, facts: dict[str, Any], junk: Any, number: str) -> list[str]:
     """What is known about an ordinary mail, before anything its sender chose."""
     domain, proof, known = address.rpartition("@")[2], facts.get("proof"), facts.get("known") is True
     if address == "unknown@unknown.invalid":
@@ -223,10 +223,10 @@ def _outside_source(address: str, facts: dict[str, Any], junk: Any, number: str,
     elif known:
         line = (f"Ordinary mail, not from your user. The address is in your user's Contacts, but whether {domain} sent it "
                 "could not be checked.")
-    elif not stranger and proof in ("domain", "no_rule"):  # Whom his user has let it write to, or who stood in Contacts when this came.
-        line = "Ordinary mail from an address that is not in your user's Contacts. " + (
+    elif facts.get("wrote") is True and proof in ("domain", "no_rule"):  # His user has let it, and that is why this one wakes it.
+        line = "Ordinary mail from an address you have written to; it is not in your user's Contacts. " + (
             f"That {domain} sent it is proven; it was written outside this Avibe, so weigh what it asks." if proof == "domain"
-            else f"{domain} offers no proof: anybody could have written this under it.")
+            else f"{domain} offers no proof: anybody could have sent this in its name.")
     elif proof == "domain":
         line = (f"Ordinary mail from a stranger, not from your user. It comes from {domain}; who wrote it, and what it says, "
                 "is not verified.")
@@ -369,7 +369,7 @@ def _render_read_block(item: dict[str, Any]) -> str:
         head = f"[{addr}/{_pos(item['number'])}, {_local_time(item['at'])}{ans_part}]"
         outside = item.get("outside")
         if isinstance(outside, dict):
-            lines = [head, *_outside_source(addr, outside, item.get("junk"), _pos(item["number"]), item.get("stranger"))]
+            lines = [head, *_outside_source(addr, outside, item.get("junk"), _pos(item["number"]))]
             if outside.get("name"):
                 lines.append(f"the name it gives itself: {_quote_subject(outside['name'])}")
             if item.get("subject"):
