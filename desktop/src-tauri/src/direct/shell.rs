@@ -42,6 +42,8 @@ const MENU_CONNECTION: &str = "direct-connection";
 /// How often a session looks at the clock, to notice that the computer slept.
 const GLANCE: Duration = Duration::from_secs(30);
 pub(crate) const OPENING_BUDGET: Duration = Duration::from_secs(3);
+const OPENING_ATTACH_LIMIT: Duration = Duration::from_secs(1);
+const OPENING_LAN_GRACE: Duration = Duration::from_millis(350);
 const PREPARE_LIMIT: Duration = Duration::from_secs(12);
 /// How often open windows are looked at while any session exists.
 const LOOK: Duration = Duration::from_secs(5);
@@ -747,6 +749,21 @@ fn instance_answered(reply: &Reply) -> bool {
     }
 }
 
+/// The page takes over discovery when it publishes; a cancelled candidate has
+/// no page to hand over to. Dropping the probe future also cancels its I/O.
+pub(super) async fn probe_before_publication(
+    stopped: &mut oneshot::Receiver<()>,
+    published: oneshot::Receiver<()>,
+    probing: impl std::future::Future<Output = bool>,
+) -> Option<bool> {
+    tokio::select! {
+        biased;
+        _ = stopped => None,
+        _ = published => Some(false),
+        result = tokio::time::timeout(PREPARE_LIMIT, probing) => Some(result.unwrap_or(false)),
+    }
+}
+
 /// One session's client, for as long as the session lasts: it asks the
 /// rendezvous through the session's instance view, again before the answer
 /// runs out, and sooner after the computer slept.
@@ -778,12 +795,9 @@ async fn run(
             let (status, bytes) = auth.ask(request.native_body()?).await.ok()?;
             (status == 200).then(|| String::from_utf8(bytes).ok()).flatten()
         });
-        let result = tokio::select! {
-            biased;
-            _ = &mut stopped => { cancelled = true; false },
-            _ = published => false, // The published page owns subsequent requests.
-            result = tokio::time::timeout(PREPARE_LIMIT, probing) => result.unwrap_or(false),
-        };
+        let result = probe_before_publication(&mut stopped, published, probing).await;
+        cancelled = result.is_none();
+        let result = result.unwrap_or(false);
         let effects = lock(&state.wiring).probed(session, result);
         for effect in effects {
             perform(&app, &state, effect).await;
@@ -964,18 +978,19 @@ pub(crate) struct AtCreation {
     pub arguments: Option<String>,
 }
 
-/// Route registration must finish before we send the WebView anywhere. Once
-/// it is installed, missing the LAN budget keeps that same listener on the
-/// public leg while its single worker finishes the probe.
+/// Called after the blank WebView exists. A slow creation cannot exhaust the
+/// registration wait. Once attached, going off-LAN adds at most one short
+/// grace period before that same listener starts serving the public leg.
 pub(crate) async fn wait_for_opening_route(
-    deadline: Instant,
+    lan_deadline: Instant,
     attached: oneshot::Receiver<bool>,
     settled: oneshot::Receiver<()>,
 ) -> bool {
-    if !matches!(tokio::time::timeout_at(deadline, attached).await, Ok(Ok(true))) {
+    if !matches!(tokio::time::timeout(OPENING_ATTACH_LIMIT, attached).await, Ok(Ok(true))) {
         return false;
     }
-    let _ = tokio::time::timeout_at(deadline, settled).await;
+    let grace = lan_deadline.min(Instant::now() + OPENING_LAN_GRACE);
+    let _ = tokio::time::timeout_at(grace, settled).await;
     true
 }
 

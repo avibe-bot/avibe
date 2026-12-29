@@ -442,10 +442,11 @@ jobs:
           set -euo pipefail
           prefix=direct::opening_tests::
           log="$RUNNER_TEMP/direct-opening-tests.log"
-          cargo test --locked -p avibe-desktop --all-features --lib "$prefix" -- \
+          cargo test --locked --workspace --all-features --lib "$prefix" -- \
             --ignored --test-threads=1 | tee "$log"
           for case in cold_lan_first_navigation route_deadline_and_late_direct \
-                      unchanged_renewal_keeps_the_lan_link_and_its_relay_grant; do
+                      unchanged_renewal_keeps_the_lan_link_and_its_relay_grant \
+                      publication_cancels_native_probe_and_page_renewal_promotes_the_same_listener; do
             if ! grep -Fxq "test $prefix$case ... ok" "$log"; then
               echo "::error::The native LAN test did not run and pass: $case"
               exit 1

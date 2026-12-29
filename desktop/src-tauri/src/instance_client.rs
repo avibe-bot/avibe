@@ -3534,13 +3534,13 @@ impl NativeView {
         mut prepared: Option<(PreparedRoute, tokio::time::Instant)>,
     ) -> Result<Webview, ClientError> {
         let mut routed = None;
-        if let Some((route, deadline)) = prepared.as_mut() {
+        if let Some((route, lan_deadline)) = prepared.as_mut() {
             let (ack, acknowledged) = tokio::sync::oneshot::channel();
             let window = self
                 .create_candidate(&epoch, &destination, disposable, Some((route.route(), ack)))
                 .await;
             if let Ok(window) = window {
-                if direct::wait_for_opening_route(*deadline, acknowledged, route.settled()).await
+                if direct::wait_for_opening_route(*lan_deadline, acknowledged, route.settled()).await
                     && route.allows(window.label())
                 {
                     routed = Some(window);
@@ -3974,7 +3974,7 @@ impl ClientView for NativeView {
         cookies: Vec<cookie::Cookie<'static>>,
         rendezvous: NativeRendezvous,
     ) -> Result<(), ClientError> {
-        let deadline = tokio::time::Instant::now() + direct::OPENING_BUDGET;
+        let lan_deadline = tokio::time::Instant::now() + direct::OPENING_BUDGET;
         let _windows = self.windows.lock().await;
         epoch.check()?;
         let ClientTarget::Remote {
@@ -3990,9 +3990,9 @@ impl ClientView for NativeView {
             return Err(ClientError::new("invalid_instance_origin"));
         }
         let result = async {
-            let prepared = direct::prepare_opening(&self.app, instance_id, rendezvous, epoch.clone(), deadline)
+            let prepared = direct::prepare_opening(&self.app, instance_id, rendezvous, epoch.clone(), lan_deadline)
                 .await
-                .map(|route| (route, deadline));
+                .map(|route| (route, lan_deadline));
             let candidate = self
                 .build_candidate(epoch.clone(), url.clone(), true, cookies, prepared)
                 .await?;

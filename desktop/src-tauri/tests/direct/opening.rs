@@ -5,7 +5,7 @@ use super::{
     handover_tests::echo_socket,
     listener::Listener,
     offer::ALPN,
-    shell::{wait_for_opening_route, OPENING_BUDGET},
+    shell::{probe_before_publication, wait_for_opening_route, OPENING_BUDGET},
     Client, PreferredPath, SelectedPath,
 };
 use iroh::{
@@ -35,22 +35,35 @@ const RELAY_HOME: &str = "https://aps1-1.relay.n0.iroh.link./";
 #[tokio::test]
 #[ignore = "requires a private IPv4 interface; run on a native LAN fixture"]
 async fn cold_lan_first_navigation() {
-    scenario(false, false).await;
+    scenario(Order::Cold, false).await;
 }
 
 #[tokio::test]
 #[ignore = "requires a private IPv4 interface; run on a native LAN fixture"]
 async fn route_deadline_and_late_direct() {
-    scenario(true, false).await;
+    scenario(Order::Late, false).await;
 }
 
 #[tokio::test]
 #[ignore = "requires a private IPv4 interface; run on a native LAN fixture"]
 async fn unchanged_renewal_keeps_the_lan_link_and_its_relay_grant() {
-    scenario(false, true).await;
+    scenario(Order::Cold, true).await;
 }
 
-async fn scenario(late: bool, with_relay: bool) {
+#[tokio::test]
+#[ignore = "requires a private IPv4 interface; run on a native LAN fixture"]
+async fn publication_cancels_native_probe_and_page_renewal_promotes_the_same_listener() {
+    scenario(Order::PublishedFirst, false).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Order {
+    Cold,
+    Late,
+    PublishedFirst,
+}
+
+async fn scenario(order: Order, with_relay: bool) {
     timeout(Duration::from_secs(15), async {
         let ip = super::path::local_interfaces()
             .into_iter()
@@ -131,6 +144,9 @@ async fn scenario(late: bool, with_relay: bool) {
         let (attached, attach_ack) = oneshot::channel();
         attached.send(true).unwrap();
         let (release, released) = oneshot::channel();
+        let (asking, asked) = oneshot::channel();
+        let (_stop, mut stopped) = oneshot::channel();
+        let (publish, published) = oneshot::channel();
         let (settled, settled_ack) = oneshot::channel();
         let deadline = Instant::now() + OPENING_BUDGET;
         let endpoint = client.key.public().to_string();
@@ -145,35 +161,73 @@ async fn scenario(late: bool, with_relay: bool) {
             "client":{"endpoint_id":endpoint,"admitted_until":130}})
         .to_string();
         let opening = answer.clone();
+        let preferred = client.path_changes();
         let worker = tokio::spawn(async move {
-            let ok = client
-                .prepare_lan(|_| async move {
-                    released.await.unwrap();
-                    Some(opening)
-                })
-                .await;
+            let probing = client.prepare_lan(|_| async move {
+                asking.send(()).unwrap();
+                released.await.ok()?;
+                Some(opening)
+            });
+            let result = probe_before_publication(&mut stopped, published, probing).await;
             let _ = settled.send(());
-            assert!(ok, "validated LAN probe should succeed");
-            client
+            (client, result)
         });
+        asked.await.unwrap();
         // Leave one authenticated public flow open across the late promotion.
-        let mut existing = if late {
-            assert!(wait_for_opening_route(deadline, attach_ack, settled_ack).await);
-            assert!(Instant::now() >= deadline);
+        let release = if order == Order::Cold {
+            release.send(()).unwrap();
+            None
+        } else {
+            Some(release)
+        };
+        assert!(wait_for_opening_route(deadline, attach_ack, settled_ack).await);
+        let mut existing = if order == Order::Cold {
+            assert!(
+                matches!(
+                    preferred.borrow().preferred,
+                    PreferredPath::Direct(SelectedPath::Lan(_))
+                ),
+                "the first document should have an admitted LAN route before it can navigate"
+            );
+            None
+        } else {
             let mut stream = connect_at(proxy, HOST, &window, 200).await;
             stream.write_all(b"first-document").await.unwrap();
             let mut echo = [0; 14];
             stream.read_exact(&mut echo).await.unwrap();
             assert_eq!(&echo, b"first-document");
-            release.send(()).unwrap();
             Some(stream)
-        } else {
-            release.send(()).unwrap();
-            assert!(wait_for_opening_route(deadline, attach_ack, settled_ack).await);
-            assert!(worker.is_finished() || Instant::now() < deadline);
-            None
         };
-        let mut client = worker.await.unwrap();
+        let mut client = if order == Order::PublishedFirst {
+            // Signal publication while the Native HTTP fixture is still held.
+            publish.send(()).unwrap();
+            let (mut client, result) = worker.await.unwrap();
+            assert_eq!(result, Some(false));
+            assert!(
+                release.unwrap().send(()).is_err(),
+                "publication cancels the in-flight Native request"
+            );
+            assert!(client.links.borrow().is_none());
+            // The verified page now supplies a fresh reply for the same Client
+            // and endpoint. Only this second request can promote the listener.
+            assert_eq!(
+                client
+                    .refresh_reply(|asked| {
+                        assert_eq!(asked.endpoint, endpoint);
+                        async { super::rendezvous::Reply::Ready(answer.clone()) }
+                    })
+                    .await,
+                super::RefreshOutcome::Renewed,
+            );
+            client
+        } else {
+            if let Some(release) = release {
+                release.send(()).unwrap();
+            }
+            let (client, result) = worker.await.unwrap();
+            assert_eq!(result, Some(true), "validated LAN probe should succeed");
+            client
+        };
         if with_relay {
             let first = client.links.borrow().as_ref().unwrap().clone();
             assert_eq!(
@@ -221,7 +275,7 @@ async fn scenario(late: bool, with_relay: bool) {
             stream.read_exact(&mut echo).await.unwrap();
             assert_eq!(&echo, b"still-here");
         }
-        assert_eq!(publics.load(Ordering::SeqCst), usize::from(late));
+        assert_eq!(publics.load(Ordering::SeqCst), usize::from(order != Order::Cold));
         drop(client);
         peer.await.unwrap();
     })
@@ -235,5 +289,43 @@ async fn a_lost_platform_callback_cannot_hold_the_opening_past_its_route_budget(
     let (_settled, settled_ack) = oneshot::channel();
     let start = Instant::now();
     assert!(!wait_for_opening_route(start + OPENING_BUDGET, attach_ack, settled_ack).await);
-    assert_eq!(start.elapsed(), OPENING_BUDGET);
+    assert_eq!(start.elapsed(), Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_attached_route_waits_only_a_short_grace_for_lan() {
+    let (attached, attach_ack) = oneshot::channel();
+    attached.send(true).unwrap();
+    let (_settled, settled_ack) = oneshot::channel();
+    let start = Instant::now();
+    assert!(wait_for_opening_route(start + OPENING_BUDGET, attach_ack, settled_ack).await);
+    assert_eq!(start.elapsed(), Duration::from_millis(350));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_webview_creation_still_gets_time_to_acknowledge_the_route() {
+    let deadline = Instant::now() + OPENING_BUDGET;
+    // The proxy has been assigned at creation; the WebView itself was slow.
+    tokio::time::advance(OPENING_BUDGET + Duration::from_secs(1)).await;
+    let start = Instant::now();
+    let (attached, attach_ack) = oneshot::channel();
+    let (_settled, settled_ack) = oneshot::channel();
+    let prepare = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        attached.send(true).unwrap();
+    });
+    assert!(wait_for_opening_route(deadline, attach_ack, settled_ack).await);
+    assert_eq!(start.elapsed(), Duration::from_millis(50));
+    prepare.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lan_grace_cannot_extend_the_original_lan_deadline() {
+    let (attached, attach_ack) = oneshot::channel();
+    attached.send(true).unwrap();
+    let (_settled, settled_ack) = oneshot::channel();
+    let start = Instant::now();
+    let remaining = Duration::from_millis(40);
+    assert!(wait_for_opening_route(start + remaining, attach_ack, settled_ack).await);
+    assert_eq!(start.elapsed(), remaining);
 }
