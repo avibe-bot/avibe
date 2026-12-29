@@ -1,0 +1,43 @@
+name: Row 6 of rc43, ten quick messages
+
+# Runs only on this branch. No key, no sign-in: the provider is a stand-in on the runner.
+on:
+  push:
+    branches: [check/row6-rc43]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  ten:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        turn: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - run: way-back/venvs36.sh
+      - run: |
+          bad=0
+          for one in new old; do
+            "$RUNNER_TEMP/$one/bin/python" way-back/ten43.py "$RUNNER_TEMP/work-$one" "$RUNNER_TEMP/$one.json" "$RUNNER_TEMP/$one" || { [[ $one == old ]] || bad=1; }
+          done
+          python3 way-back/ten43.py compare "$RUNNER_TEMP/old.json" "$RUNNER_TEMP/new.json"
+          exit $bad
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ten-${{ matrix.turn }}
+          path: ${{ runner.temp }}/*.json
