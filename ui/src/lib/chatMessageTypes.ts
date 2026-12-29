@@ -140,14 +140,15 @@ export function isModelAuthExpiredNotice(
     && message.metadata?.event === 'model_auth_expired';
 }
 
-/** Somebody waits for the owner's answer in Contacts (`core/mail_key_notices.py`). */
-export function isContactRequestNotice(
+/** Something about his Contacts for the owner: it waits for his answer, or an Avibe nobody here knows has written for the first time
+ *  (`core/mail_key_notices.py`). */
+export function isContactNotice(
   message: TerminalAgentMessageCandidate & { source?: string | null },
 ): boolean {
   return message.type === 'notify'
     && message.author === 'agent'
     && message.source === 'agent'
-    && message.metadata?.event === 'contact_request';
+    && (message.metadata?.event === 'contact_request' || message.metadata?.event === 'first_letter');
 }
 
 // This is action eligibility, not transcript visibility. The server additionally

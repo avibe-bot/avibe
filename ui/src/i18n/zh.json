@@ -7340,10 +7340,11 @@
     },
     "failureNextStep": {
       "openModels": "打开「模型」页",
-      "openContactRequests": "打开「好友申请」",
       "askAdmin": "请联系 Avibe 管理员在「模型」页处理。",
       "continueOnVibey": "切换到 Vibey 继续",
-      "continuedOnVibey": "已切换到 Vibey"
+      "continuedOnVibey": "已切换到 Vibey",
+      "openContacts": "打开通讯录",
+      "openFirstLetter": "看这封信"
     },
     "retryFailed": "未能提交重试，可以再次点击。",
     "quotaContinuation": {
@@ -10580,7 +10581,7 @@
       "lostRemote": "所有设备的远程访问马上结束，已登录的设备都会退出。",
       "lostAccess": "别人对这个 Avibe 的访问权限、已配对的手机连接和推送都会删掉，不能复原。",
       "lostHealth": "这台电脑上已同步的健康数据会清掉，之后要在 iPhone 上重新连接健康。",
-      "lostLetters": "邮箱会全部关掉，好友要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。",
+      "lostLetters": "邮箱会全部关掉，联系人要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。",
       "nameKept": "{{host}} 在你的账号下保留到 {{date}}，这期间可以在这台或别的电脑上领回。",
       "nameKeptDays_one": "{{host}} 在你的账号下保留 {{count}} 天，这期间可以在这台或别的电脑上领回。",
       "nameKeptDays_other": "{{host}} 在你的账号下保留 {{count}} 天，这期间可以在这台或别的电脑上领回。",
@@ -10588,7 +10589,7 @@
       "kept": "这台电脑上的工作区和对话都留着。",
       "wayBack": "以后要再用，按「开启远程访问」。",
       "lostHealthNamed": "{{computer}} 上已同步的健康数据会清掉，之后要在 iPhone 上重新连接健康。",
-      "lostLettersNamed": "邮箱会全部关掉，好友要重新加。还在路上的信可能会丢，已经在 {{computer}} 上的都留着。",
+      "lostLettersNamed": "邮箱会全部关掉，联系人要重新加。还在路上的信可能会丢，已经在 {{computer}} 上的都留着。",
       "nameKeptNamed": "{{host}} 在你的账号下保留到 {{date}}，这期间可以在 {{computer}} 或别的电脑上领回。",
       "nameKeptDaysNamed_one": "{{host}} 在你的账号下保留 {{count}} 天，这期间可以在 {{computer}} 或别的电脑上领回。",
       "nameKeptDaysNamed_other": "{{host}} 在你的账号下保留 {{count}} 天，这期间可以在 {{computer}} 或别的电脑上领回。",
@@ -10861,10 +10862,10 @@
         "notOpened": "没有开通。{{why}}",
         "unreached": "现在连不上 avibe.bot，过一会儿再试一次。",
         "tryAgain": "再试一次",
-        "meansFriends": "别的 Avibe 上的伙伴，成了好友才能给它写信。",
-        "meansSend": "它可以给外面的好友写信，对方看到的是这个地址。",
-        "meansAnyone": "别的 Avibe 上的伙伴都能给它写信。不是好友的，来信不叫醒它。",
-        "meansSendAnyone": "它也能写信给别的 Avibe，对方看到的是这个地址。不是好友的，每封先等你点「发送」。",
+        "meansFriends": "别的 Avibe 上的伙伴，你加进通讯录的才能给它写信。",
+        "meansSend": "它可以给通讯录里的人写信，对方看到的是这个地址。",
+        "meansAnyone": "别的 Avibe 上的伙伴都能给它写信。不在通讯录里的，来信不叫醒它。",
+        "meansSendAnyone": "它也能写信给别的 Avibe，对方看到的是这个地址。不在通讯录里的，每封先等你点「发送」。",
         "meansIsolated": "别的伙伴不受影响，各开各的。",
         "submit": "开通",
         "submitting": "正在开通…",
@@ -10896,8 +10897,8 @@
         "restore": "拿回来",
         "restoreFailed": "没有拿回来，再试一次。",
         "addName": "加一个名字",
-        "friendsOnlyNote": "只有好友能给它写信。",
-        "anyoneNote": "别的 Avibe 都能给它写信。只有好友，和它主动写过信的，来信才叫醒它。",
+        "friendsOnlyNote": "只有通讯录里的能给它写信。",
+        "anyoneNote": "别的 Avibe 都能给它写信。只有通讯录里的，和它主动写过信的，来信才叫醒它。",
         "shareAddress": "分享地址",
         "addressCopied": "已复制地址",
         "selectToCopy": "已选中地址，按复制即可。",
@@ -10932,8 +10933,8 @@
         "writesFromMustKeepOne": "总要有一个默认发件地址：先把别的设成默认，这个就自动不是了。",
         "usedLabel": "谁在用",
         "usedNone": "还没有人写过这个地址",
-        "usedCount_one": "{{count}} 位好友写过这个地址",
-        "usedCount_other": "{{count}} 位好友写过这个地址",
+        "usedCount_one": "{{count}} 位联系人写过这个地址",
+        "usedCount_other": "{{count}} 位联系人写过这个地址",
         "cannotRename": "名字不能改。要换：加一个新的，再删掉旧的。",
         "copy": "复制",
         "copied": "已复制",
@@ -10982,14 +10983,14 @@
   "contacts": {
     "title": "通讯录",
     "partnersHere": "本机伙伴",
-    "myFriends": "我的好友",
+    "myFriends": "联系人",
     "none": "没有",
     "list": {
       "loadFailed": "暂时读不到名单，稍后会再试。"
     },
     "header": {
-      "waitingRequests_one": "{{count}} 份好友申请在等你。",
-      "waitingRequests_other": "{{count}} 份好友申请在等你。"
+      "waiting_one": "有 {{count}} 件等你决定。",
+      "waiting_other": "有 {{count}} 件等你决定。"
     },
     "partner": {
       "lastTurnFailed": "上一轮出错了"
@@ -11021,25 +11022,24 @@
       "section": "我的实例",
       "mine": "是我的",
       "notMine": "不是我的",
-      "kept": "好，它还是你的好友。",
+      "kept": "好，它还在你的通讯录里。",
       "ask": {
         "appeared": "你账号里新出现的一台 Avibe",
         "saidElsewhere": "你在 {{avibe}} 上说过，这台不是你的。",
         "newKey": "这台以前是你的，现在钥匙换了。可能是你重装过它，也可能是有人在冒充。",
         "question": "这台是你的吗？是你的，它的伙伴和这里的伙伴就能互相写信。",
         "until": "你回答之前，它算陌生人：来信不叫醒伙伴。",
-        "friendAppeared": "你的好友，也在你的账号里",
+        "friendAppeared": "你的联系人，也在你的账号里",
         "friendQuestion": "这台是你的吗？是你的，它就进「我的实例」。",
-        "friendUntil": "你回答之前，它还是你的好友。",
-        "waiting_one": "有 {{count}} 件等你决定。",
-        "waiting_other": "有 {{count}} 件等你决定。"
+        "friendUntil": "你回答之前，它还是你的联系人。",
+        "metaJoin": "{{first}} · {{second}}"
       },
       "card": {
         "kind": "你另一台 Avibe 上的伙伴 · {{avibe}}",
         "sinceLabel": "加入",
         "notMine": "{{avibe}} 不是我的",
         "notMineHint": "这台上的伙伴会一起离开，它们的信进垃圾箱。",
-        "notMineFriendHint": "它还是你的好友，回到「我的好友」里。",
+        "notMineFriendHint": "它还在通讯录里，回到「联系人」那一组。",
         "keyChanged": "这台的钥匙换了，和它的信停了。可能是你重装过它，也可能是有人在冒充。"
       },
       "gone": {
@@ -11095,10 +11095,7 @@
         "complained": "对方把这封标成了垃圾邮件"
       },
       "thread": {
-        "notWoken": "不在通讯录里，没有叫醒{{partner}}",
         "notInContacts": "不在通讯录里",
-        "notFriendNotWoken": "还不是好友，没有叫醒{{partner}}",
-        "notFriend": "还不是好友",
         "statusJoin": "{{first}} · {{second}}",
         "between": "{{people}} · {{partner}}",
         "deletedOn": "{{day}}自动删除",
@@ -11116,7 +11113,8 @@
         "left": "没带过来",
         "leftWhy": "附件太多或太大，放不下了。",
         "moreLeft_one": "还有 {{count}} 个没带过来",
-        "moreLeft_other": "还有 {{count}} 个没带过来"
+        "moreLeft_other": "还有 {{count}} 个没带过来",
+        "stranger": "不在通讯录里，以后来信不叫醒伙伴，也不提醒你。"
       },
       "send": {
         "send": "发送",
@@ -11125,7 +11123,7 @@
         "failed": "刚才那一下没有办成，再点一次。",
         "cannotEdit": "要改内容，告诉{{partner}}。",
         "why": {
-          "stranger": "这个地址不在通讯录里。",
+          "stranger": "它不在通讯录里，先给你看一眼。",
           "strangerFirst": "这个地址不在通讯录里，以前也没有通过信。",
           "automatic": "这是给一封自动邮件的回信。",
           "complained": "有人举报过这台 Avibe 的信，30 天内每封都先给你看。"
@@ -11139,9 +11137,8 @@
     },
     "mailFriends": {
       "addButton": "添加",
-      "requestsRow": "好友申请",
       "blockedSection": "已拉黑",
-      "inviteHint": "把一位伙伴的地址告诉朋友或同事：他发来好友申请，你同意，就是好友。也可以点「添加」，填对方的地址。",
+      "inviteHint": "把一位伙伴的地址告诉朋友或同事，他就能给它写信。也可以点「添加」，填对方的地址。",
       "myOtherAvibe": "我的另一台",
       "row": {
         "stopped": "它换了钥匙，信停了",
@@ -11149,10 +11146,7 @@
         "dealingWithTime": "和{{partner}}来往 · {{time}}",
         "dealing": "和{{partner}}来往",
         "noDealings": "还没有来往",
-        "sentWaiting": "等对方同意",
-        "sentNoAnswer": "30 天没有回应",
-        "sentHeldBack": "现在核对不了钥匙，申请先不发",
-        "justBecameFriends": "成为好友 · {{time}}"
+        "justAdded": "刚加进来 · {{time}}"
       },
       "card": {
         "moreActions": "更多操作",
@@ -11165,7 +11159,6 @@
         "keyLabel": "邮件钥匙",
         "keySince": "从 {{date}}起没有变过",
         "keyStoppedShort": "它换了钥匙，信停了。",
-        "sinceLabel": "好友",
         "addedByOwner": "{{date}}，你加的",
         "addedByBot": "{{date}}，{{bot}}加的",
         "addedByThem": "{{date}}，对方来加、你同意的",
@@ -11173,11 +11166,11 @@
         "addedByBotNoDate": "{{bot}}加的",
         "addedByThemNoDate": "对方来加、你同意的",
         "ownUnknown": "它在做什么、在等什么，只有那台 Avibe 知道。",
-        "stoppedNotice": "它的钥匙换了，信停了。可能是对方换了电脑，也可能是有人在冒充。先用别的办法问问它的主人；是他，就点「不再是好友」，再加一次。",
+        "stoppedNotice": "它的钥匙换了，信停了。可能是对方换了电脑，也可能是有人在冒充。先用别的办法问问它的主人；是他，就点「移出通讯录」，再加一次。",
         "edit": "改名字和备注",
-        "remove": "不再是好友",
+        "remove": "移出通讯录",
         "removing": "正在移除…",
-        "notFound": "通讯录里没有这位好友。",
+        "notFound": "通讯录里没有这一位。",
         "dealingLettersWithTime_one": "{{count}} 封信 · {{time}}",
         "dealingLettersWithTime_other": "{{count}} 封信 · {{time}}",
         "dealingLetters_one": "{{count}} 封信",
@@ -11190,9 +11183,7 @@
         "proofLabel": "验证",
         "proofDomain": "认得出是 {{domain}} 发的，认不出是谁写的",
         "proofNoRule": "这个域名不提供证明，认不出是不是 {{domain}} 发的",
-        "proofNone": "它还没有来过信",
-        "sinceOutsideLabel": "加入",
-        "removeOutside": "移出通讯录"
+        "proofNone": "它还没有来过信"
       },
       "edit": {
         "title": "改名字和备注",
@@ -11201,49 +11192,6 @@
         "save": "存",
         "footnote": "只在你这台 Avibe 上，对方不知道。",
         "saveFailed": "没有存上，再试一次。"
-      },
-      "sent": {
-        "requestLabel": "申请",
-        "byOwner": "你发的",
-        "byBot": "{{bot}}想加、你同意的",
-        "summaryWithNote": "{{when}}，{{by}}：「{{note}}」",
-        "summaryPlain": "{{when}}，{{by}}",
-        "waitingNote": "对方同意以后，两边才能写信。",
-        "waitingNoteWakes": "对方同意后，两边的来信都会叫醒伙伴。",
-        "heldBackNote": "能核对之后会自动发出去。",
-        "withdraw": "撤回申请",
-        "withdrawing": "正在撤回…",
-        "sendAgain": "再发一次",
-        "sendingAgain": "正在发送…",
-        "notFound": "这条申请已经不在了。"
-      },
-      "requests": {
-        "title": "好友申请",
-        "empty": "没有好友申请。",
-        "subtitleBoth": "{{total}} 份在等你：{{incoming}} 位想给你的伙伴写信，{{proposals}} 位是你的伙伴想加的。",
-        "claimedName": "自称「{{name}}」",
-        "wantsPartner": "想加{{partner}}",
-        "sameOwnerClaim": "avibe.bot 说这是你的另一台。你刚才在那台上加的吗？不是就别点。",
-        "warningFormerAvibe": "这不是你以前认识的 {{avibe}}，是另一台现在用这个名字的 Avibe。",
-        "warningOtherAvibe": "这不是你的好友 {{avibe}}，是另一台现在用这个名字的 Avibe。",
-        "keyChangedOn": "它的钥匙和你以前认识的不一样了。先用别的办法问问它的主人。",
-        "agree": "同意",
-        "decline": "不加",
-        "block": "拉黑",
-        "blockConfirmAction": "拉黑",
-        "cannotCheck": "现在核对不了钥匙",
-        "ignoreHint": "不理它：30 天后自己消失，对方不会知道。",
-        "proposalTitle": "{{partner}}想加 {{address}}",
-        "confirmKeyChanged": "对方的钥匙和你以前认识的不一样了。先用别的办法问问它的主人；是他，再发送申请。",
-        "loadFailed": "暂时读不到好友申请，稍后再试。",
-        "metaJoin": "{{first}} · {{second}}",
-        "subtitleIncomingOnly_one": "{{count}} 位想给你的伙伴写信。你同意了，信才进得来。",
-        "subtitleIncomingOnly_other": "{{count}} 位想给你的伙伴写信。你同意了，信才进得来。",
-        "subtitleIncomingWakes_one": "{{count}} 位想加你为好友。同意后，来信会叫醒伙伴。",
-        "subtitleIncomingWakes_other": "{{count}} 位想加你为好友。同意后，来信会叫醒伙伴。",
-        "subtitleProposalsOnly_one": "{{count}} 位是你的伙伴想加的。你点头了，申请才会发出去。",
-        "subtitleProposalsOnly_other": "{{count}} 位是你的伙伴想加的。你点头了，申请才会发出去。",
-        "staleChanged": "这条申请已经不在了。"
       },
       "blocked": {
         "rowLine": "已拉黑",
@@ -11256,40 +11204,31 @@
         "repliesQuiet": "你的伙伴给它写信，它的回信也不提醒。"
       },
       "add": {
-        "title": "加为好友",
+        "title": "加进通讯录",
         "addressLabel": "对方给你的地址",
         "addressPlaceholder": "例如 qa@harbor",
         "nameLabel": "你怎么称呼它",
         "namePlaceholder": "可以不写",
-        "noteLabel": "说一句话（可以不写）",
-        "notePlaceholder": "比如：你是谁，为什么想来往",
-        "submit": "发送申请",
-        "sentFrom": "从 {{address}} 发出",
-        "sentFromLabel": "谁来发",
-        "sentFromOption": "{{name}} · {{address}}",
-        "submitting": "正在发送…",
+        "submit": "加进通讯录",
+        "submitting": "正在加…",
         "openExisting": "打开它",
         "findChecking": "正在查…",
-        "findFound": "{{avibe}} 查到了。{{local}} 在不在，要等对方回应才知道。",
-        "findOwn": "这是你的另一台 Avibe。也要加一次好友：到那台上点一次同意。",
+        "findFound": "有 {{avibe}} 这台 Avibe。{{local}} 在不在，要它回信才知道。",
+        "findOwn": "这是你的另一台 Avibe。",
         "findSelf": "这是这台 Avibe 自己。",
         "findNotFound": "没有找到 {{avibe}} 的邮箱。对方要先给一位伙伴开通邮箱，才能加。",
         "findNeedBothHalves": "地址要两半：名字@那台 Avibe。",
         "findKnownFriend": "它已经在通讯录里：{{name}}。",
-        "findKnownSent": "你已经发过申请，等对方同意。",
-        "findKnownRequest": "它已经发来好友申请，在等你同意。",
         "findKnownBlocked": "你拉黑了它。",
         "findLater": "现在查不了，过一会儿再试。",
-        "footer": "想让对方来加你？把一位伙伴的地址告诉他：他发申请，你同意。",
-        "confirmKeyChanged": "对方的钥匙和你以前认识的不一样了。先用别的办法问问它的主人；是他，再发送申请。",
-        "confirmSubmit": "仍然发送",
+        "confirmKeyChanged": "对方的钥匙和你以前认识的不一样了。先用别的办法问问它的主人；是他，再加。",
+        "confirmSubmit": "仍然加进来",
         "findEmailUnsupported": "今天只能加 Avibe 上的伙伴。",
         "findInvalidFormat": "地址格式不对：名字@那台 Avibe。",
         "retryFind": "再试一次",
-        "titleOutside": "加进通讯录",
-        "submitOutside": "加进通讯录",
-        "findOutside": "这是外面的邮箱。加进来以后，它来信就叫醒伙伴；对方不用同意，也不会知道。",
-        "findBeside": "{{avibe}} 上已经有你的好友，对方不用再同意。加进来以后，它来信就叫醒伙伴。"
+        "findOutside": "这是外面的邮箱。",
+        "whatItDoes": "加进来以后，它来信会叫醒伙伴，伙伴也能直接给它写信。",
+        "formerAvibe": "这不是你以前认识的 {{avibe}}，是另一台现在用这个名字的 Avibe。"
       },
       "block": {
         "wholeAvibe": "拉黑 {{avibe}} 这台 Avibe？它上面所有伙伴的信都不再出现，对方不会知道。",
@@ -11300,27 +11239,24 @@
         "unknownAvibe": "没有找到这台 Avibe 的邮箱。对方要先开通邮箱。",
         "self": "这是这台 Avibe 自己。",
         "alreadyFriend": "它已经在通讯录里。",
-        "alreadyAsked": "你已经发过申请，等对方同意。",
         "noOwnMailbox": "先给一位伙伴开通邮箱。",
-        "limit": "发出的申请太多了，请稍后再试。",
-        "limitWithWait": "发出的申请太多了，请约 {{minutes}} 分钟后再试。",
+        "limit": "加得太多了，请稍后再试。",
+        "limitWithWait": "加得太多了，请约 {{minutes}} 分钟后再试。",
         "changed": "这条记录刚刚变了。",
         "findLimit": "查得太频繁了，请稍后再试。",
         "findLimitWithWait": "查得太频繁了，请约 {{minutes}} 分钟后再试。",
         "timedOut": "没有收到回应，不知道有没有生效。",
-        "failedAdd": "没有发出，再试一次。",
+        "failedAdd": "没有加上，再试一次。",
         "failedEdit": "没有存上，再试一次。",
         "failedRemove": "没有移除，再试一次。",
-        "failedWithdraw": "没有撤回，再试一次。",
         "failedBlock": "没有拉黑，再试一次。",
         "failedUnblock": "没有取消拉黑，再试一次。",
         "failedGeneric": "没有完成，再试一次。"
       },
-      "listLoadFailed": "暂时读不到好友名单，稍后再试。",
+      "listLoadFailed": "暂时读不到联系人，稍后再试。",
       "exchanged": {
-        "fromStranger": "不是好友。信确实是从 {{avibe}} 这台 Avibe 发出的，但证明不了是谁写的。",
-        "left": "放在 avibe.bot 了。寄的时候对方还不是好友，有没有收到，这里看不到。",
-        "fromFriend": "你的好友 · 地址经过验证。",
+        "fromStranger": "不在通讯录里。信确实是从 {{avibe}} 这台 Avibe 发出的，但证明不了是谁写的。",
+        "left": "已经寄出。对方还没把你加进通讯录，收没收到，这里看不到。",
         "waiting": "还没寄出。",
         "uncertain": "还不知道有没有寄到。",
         "accepted": "放在 avibe.bot 等对方。",
@@ -11333,11 +11269,7 @@
         "keyChanged": "没寄出：对方换了钥匙。",
         "expired": "14 天没有确认。",
         "notSent": "没寄出。",
-        "unknown": "不知道有没有寄到。",
-        "more_one": "更早的还有 {{count}} 封。",
-        "more_other": "更早的还有 {{count}} 封。",
-        "fromOutside": "确实是 {{domain}} 发出的；是谁写的，没有人担保。",
-        "fromOutsideNoRule": "在通讯录里，但这个域名不提供证明：认不出是不是 {{domain}} 发出的。"
+        "unknown": "不知道有没有寄到。"
       },
       "quiet": {
         "rowLabel": "垃圾箱",
@@ -11348,10 +11280,6 @@
           "backToQuiet": "垃圾箱",
           "writtenTo": "写给{{partner}}",
           "authorFrameLabel": "{{address}} 写的内容",
-          "factsBlockedVerified": "你拉黑的好友 · 地址经过验证。",
-          "factsBlockedFirstVerified": "你拉黑的好友 · 第一封信 · 地址经过验证。",
-          "factsBlockedUnverified": "你拉黑的好友 · 地址未经验证。",
-          "factsBlockedFirstUnverified": "你拉黑的好友 · 第一封信 · 地址未经验证。",
           "more_one": "同一个地址还有 {{count}} 封。",
           "more_other": "同一个地址还有 {{count}} 封。",
           "handOver": "交给{{partner}}",
@@ -11368,7 +11296,6 @@
           "notHandedOverYet": "还没有交给{{partner}}。",
           "goneFromQuiet": "这封信已经不在垃圾箱里了。",
           "factsNoName": "没有 {{name}} 这个地址，所以没有告诉任何伙伴，可能写错了。",
-          "factsBlockedStranger": "你拉黑的 · 地址经过验证。",
           "factsVirusNoName": "信里查出了病毒，附件已经去掉。也没有 {{name}} 这个地址，可能写错了。",
           "factsVirus": "信里查出了病毒，附件已经去掉。没有告诉{{partner}}。",
           "factsSpam": "看着像垃圾邮件，没有告诉{{partner}}。是收信的时候自动判断的，可能会错。",
@@ -11389,21 +11316,16 @@
         "empty": "这里没有信。",
         "loadFailed": "暂时读不到陌生人的来信，稍后再试。",
         "reason": {
-          "avibe": "另一台 Avibe 上的，还不是好友",
+          "avibe": "另一台 Avibe 上的，不在通讯录里",
           "new_key": "伙伴给它写过信，但它的钥匙换了"
         },
         "facts": {
-          "avibe": "还不是好友，没有叫醒{{partner}}。确实是 {{avibe}} 这台 Avibe 发出的；是谁写的，没有人担保。",
           "new_key": "{{partner}}给它写过信，但它的钥匙换了，现在写信的可能是别人。所以按陌生人的信放在这里，没有叫醒{{partner}}。"
         },
-        "add": "加为好友",
+        "add": "加进通讯录",
         "block": "拉黑",
-        "addHint": "加为好友：对方也同意以后，它来信就叫醒{{partner}}。",
+        "addHint": "加进通讯录：以后它来信就叫醒{{partner}}。对方不会知道。",
         "blockHint": "拉黑：它的信以后直接进垃圾箱，对方不会知道。",
-        "addOutside": "加进通讯录",
-        "addingOutside": "正在加…",
-        "addOutsideHint": "加进通讯录：以后它来信就叫醒{{partner}}。对方不用同意，也不会知道。",
-        "addBesideHint": "加进通讯录：以后它来信就叫醒{{partner}}。{{avibe}} 上已经有你的好友，对方不用再同意。",
         "askElsewhere": "要确认是不是他，用别的办法问一声。",
         "outside": {
           "reason": {
@@ -11439,6 +11361,12 @@
         "fetchUntilToday": "不到一天就取不到了。",
         "fetchUntil_one": "{{count}} 天后就取不到了。",
         "fetchUntil_other": "{{count}} 天后就取不到了。"
+      },
+      "proposal": {
+        "plain": "{{partner}}想加 {{address}}",
+        "withReason": "{{partner}}想加 {{address}}：「{{reason}}」",
+        "add": "加进来",
+        "dont": "不加"
       }
     }
   },

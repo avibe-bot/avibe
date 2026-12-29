@@ -38,7 +38,8 @@ export interface ContactsMailProps {
   onCloseLetter: () => void;
   /** Leaves the whole page, to where it was opened from. */
   onLeave: () => void;
-  onAddFriend: (address: string) => void;
+  /** Its key is another one than he knew: that needs his word, and the window for adding has the question. */
+  onAskAgain: (address: string) => void;
   /** Hangs this letter above the box of that partner's chat, and goes there. */
   onTalk: (bot: string, letterId: string, row?: ListedLetter) => void;
 }
@@ -120,7 +121,7 @@ export function ContactsMail(props: ContactsMailProps) {
   );
 }
 
-function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsListed, resolveBotName, friends, junk, onGo, onCloseLetter, onAddFriend, onTalk }:
+function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsListed, resolveBotName, friends, junk, onGo, onCloseLetter, onAskAgain, onTalk }:
   ContactsMailProps & { letterId: string }) {
   const { t } = useTranslation();
   const finePointer = useFinePointer();
@@ -229,17 +230,14 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
         // Only with a partner who is here. Of junk nobody is told: first it has to be 「不是垃圾」.
         onTalk={bot && botForHandle(bot) ? talk : undefined}
         onAddPerson={async (address) => {
-          const kind = thread.letters.find((letter) => letter.who.address === address)?.who.kind;
-          const add = thread.beside && kind === 'stranger' ? friends.addBeside : friends.addPerson;
-          if (!thread.beside && (kind === 'friend' || kind === 'stranger')) {
-            onAddFriend(address); // Another Avibe: both sides agree, so there is a dialog.
-            return false;
-          }
-          if (!add) return false;
-          return act(async () => {
-            const done = await add({ address });
-            return done.ok ? { ok: true } : { ok: false, message: formatFriendsRefusal(done.refusal, t, { context: 'add', timedOut: done.timedOut }) };
+          let asks = false;
+          const done = await act(async () => {
+            const res = await friends.addFriend({ address });
+            asks = !res.ok && res.refusal.error === 'confirm';
+            return res.ok || asks ? { ok: true } : { ok: false, message: formatFriendsRefusal(res.refusal, t, { context: 'add', timedOut: res.timedOut }) };
           });
+          if (asks) onAskAgain(address);
+          return done && !asks;
         }}
         inContacts={(address) => friends.friends.some((item) => item.address.toLowerCase() === address.toLowerCase())}
         onDecide={(id, answer) => void send.decide(thread.letters.find((letter) => letter.id === id), answer)}

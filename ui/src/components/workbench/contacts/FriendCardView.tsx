@@ -32,7 +32,7 @@ import {
   sanitizeStrangerName,
 } from './friendsModel';
 
-// Product ruling (12-25 04:29 & 07:27): on his own second Avibe, offer 「不再是好友」
+// Product ruling (12-25 04:29 & 07:27): on his own second Avibe, offer 「移出通讯录」
 // only when its key changed and traffic is stopped (one condition, easy to widen).
 function canRemoveOwnAvibeFriend(friend: LetterFriend): boolean {
   return friend.state === 'stopped';
@@ -59,7 +59,7 @@ export interface FriendCardViewProps {
   }) => Promise<FriendsActionResult<FriendsEditOutcome>>;
   onRemoveFriend?: (id: string) => Promise<FriendsActionResult<void>>;
   onBlockFriend?: (id: string) => Promise<FriendsActionResult<void>>;
-  /** A partner on another Avibe of his own, from 「我的实例」: it has no 「不再是好友」 and no 「拉黑」. Its one way out is about the whole Avibe: 「不是我的」.
+  /** A partner on another Avibe of his own, from 「我的实例」: it has no 「移出通讯录」 and no 「拉黑」. Its one way out is about the whole Avibe: 「不是我的」.
    *  Where that Avibe's key changed (`state: "stopped"`), the card asks again: 「是我的」 goes by `onMine`. */
   own?: {
     avibe: string;
@@ -198,7 +198,7 @@ export function FriendCardView({
 
   const canRemoveFriend = !own && (!isOwnOtherAvibe || canRemoveOwnAvibeFriend(friend));
   const canBlockFriend = !own && !isOwnOtherAvibe && Boolean(onBlockFriend);
-  // Where the key changed, the notice asks for 「不再是好友」: there it stands with the notice, at hand, and
+  // Where the key changed, the notice asks for 「移出通讯录」: there it stands with the notice, at hand, and
   // not behind ⋯. Everywhere else it is a rare act.
   const removeAtNotice = Boolean(onRemoveFriend) && canRemoveFriend && friend.state === 'stopped';
   const removeInMenu = Boolean(onRemoveFriend) && canRemoveFriend && !removeAtNotice;
@@ -344,7 +344,7 @@ export function FriendCardView({
                     }}
                   >
                     <UserMinus aria-hidden="true" className="size-3.5 shrink-0 text-muted" />
-                    {t(outside ? 'contacts.mailFriends.card.removeOutside' : 'contacts.mailFriends.card.remove')}
+                    {t('contacts.mailFriends.card.remove')}
                   </Button>
                 ) : null}
                 {canBlockFriend ? (
@@ -610,7 +610,7 @@ export function FriendCardView({
 
         <div className="flex items-center gap-3 px-3.5 py-2.5">
           <span className="w-20 shrink-0 text-xs text-muted">
-            {t(own ? 'contacts.own.card.sinceLabel' : outside ? 'contacts.mailFriends.card.sinceOutsideLabel' : 'contacts.mailFriends.card.sinceLabel')}
+            {t('contacts.own.card.sinceLabel')}
           </span>
           <span className="min-w-0 flex-1 text-sm leading-relaxed text-foreground">
             {own ? sinceDate ?? sinceLine : sinceLine}

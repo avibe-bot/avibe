@@ -7340,10 +7340,11 @@
     },
     "failureNextStep": {
       "openModels": "Open Models",
-      "openContactRequests": "Open friend requests",
       "askAdmin": "Ask an Avibe admin to fix this in Models.",
       "continueOnVibey": "Continue with Vibey",
-      "continuedOnVibey": "Switched to Vibey"
+      "continuedOnVibey": "Switched to Vibey",
+      "openContacts": "Open Contacts",
+      "openFirstLetter": "Read the letter"
     },
     "retryFailed": "Could not request retry. You can try again safely.",
     "quotaContinuation": {
@@ -10580,7 +10581,7 @@
       "lostRemote": "Remote access ends at once on every device, and signed-in devices are signed out.",
       "lostAccess": "Other people's access to this Avibe, paired phone connections and notifications are removed and cannot be restored.",
       "lostHealth": "Health data synced to this computer is cleared; reconnect Health on the iPhone afterwards.",
-      "lostLetters": "Every mailbox closes, and friends have to be added again. Letters still on their way may be lost; those already on this computer stay.",
+      "lostLetters": "Every mailbox closes, and contacts have to be added again. Letters still on their way may be lost; those already on this computer stay.",
       "nameKept": "{{host}} stays with your account until {{date}}; until then you can take it back on this or another computer.",
       "nameKeptDays_one": "{{host}} stays with your account for {{count}} day; until then you can take it back on this or another computer.",
       "nameKeptDays_other": "{{host}} stays with your account for {{count}} days; until then you can take it back on this or another computer.",
@@ -10588,7 +10589,7 @@
       "kept": "The workspaces and conversations on this computer stay.",
       "wayBack": "To use it again, press Turn on remote access.",
       "lostHealthNamed": "Health data synced to {{computer}} is cleared; reconnect Health on the iPhone afterwards.",
-      "lostLettersNamed": "Every mailbox closes, and friends have to be added again. Letters still on their way may be lost; those already on {{computer}} stay.",
+      "lostLettersNamed": "Every mailbox closes, and contacts have to be added again. Letters still on their way may be lost; those already on {{computer}} stay.",
       "nameKeptNamed": "{{host}} stays with your account until {{date}}; until then you can take it back on {{computer}} or another computer.",
       "nameKeptDaysNamed_one": "{{host}} stays with your account for {{count}} day; until then you can take it back on {{computer}} or another computer.",
       "nameKeptDaysNamed_other": "{{host}} stays with your account for {{count}} days; until then you can take it back on {{computer}} or another computer.",
@@ -10861,10 +10862,10 @@
         "notOpened": "Not opened. {{why}}",
         "unreached": "avibe.bot can’t be reached right now. Try again in a while.",
         "tryAgain": "Try again",
-        "meansFriends": "Bots on other Avibes can write to it only after becoming friends.",
-        "meansSend": "It can write to friends outside, and they see this address.",
-        "meansAnyone": "Bots on other Avibes can write to it. Letters from those that are not friends do not wake it.",
-        "meansSendAnyone": "It can write to other Avibes as well, and they see this address. Each letter to one that is not a friend waits for your “Send”.",
+        "meansFriends": "Bots on other Avibes can write to it only once they are in your contacts.",
+        "meansSend": "It can write to your contacts outside, and they see this address.",
+        "meansAnyone": "Bots on other Avibes can write to it. Letters from those not in your contacts do not wake it.",
+        "meansSendAnyone": "It can write to other Avibes as well, and they see this address. Each letter to one that is not in your contacts waits for your “Send”.",
         "meansIsolated": "Other Bots aren't affected—each opens its own.",
         "submit": "Open",
         "submitting": "Opening…",
@@ -10896,8 +10897,8 @@
         "restore": "Bring back",
         "restoreFailed": "Could not bring it back. Try again.",
         "addName": "Add a name",
-        "friendsOnlyNote": "Only friends can write to it.",
-        "anyoneNote": "Any other Avibe can write to it. Only letters from friends, and from those it has written to itself, wake it.",
+        "friendsOnlyNote": "Only your contacts can write to it.",
+        "anyoneNote": "Any other Avibe can write to it. Only letters from your contacts, and from those it has written to itself, wake it.",
         "shareAddress": "Share address",
         "addressCopied": "Address copied",
         "selectToCopy": "Address selected—copy it manually.",
@@ -10932,8 +10933,8 @@
         "writesFromMustKeepOne": "There always has to be a default sending address. Make another one the default first, and this one stops being it by itself.",
         "usedLabel": "Who writes here",
         "usedNone": "No one has written to this address yet",
-        "usedCount_one": "{{count}} friend has written to this address",
-        "usedCount_other": "{{count}} friends have written to this address",
+        "usedCount_one": "{{count}} contact has written to this address",
+        "usedCount_other": "{{count}} contacts have written to this address",
         "cannotRename": "Names can't be renamed. To switch, add a new one and remove the old one.",
         "copy": "Copy",
         "copied": "Copied",
@@ -10982,14 +10983,14 @@
   "contacts": {
     "title": "Contacts",
     "partnersHere": "Bots on this Avibe",
-    "myFriends": "My friends",
+    "myFriends": "Contacts",
     "none": "None",
     "list": {
       "loadFailed": "Cannot read the list right now; trying again soon."
     },
     "header": {
-      "waitingRequests_one": "{{count}} friend request waiting.",
-      "waitingRequests_other": "{{count}} friend requests waiting."
+      "waiting_one": "{{count}} thing waits for your decision.",
+      "waiting_other": "{{count}} things wait for your decision."
     },
     "partner": {
       "lastTurnFailed": "Last turn failed"
@@ -11021,25 +11022,24 @@
       "section": "My other Avibes",
       "mine": "It is mine",
       "notMine": "Not mine",
-      "kept": "All right, it stays your friend.",
+      "kept": "All right, it stays in your contacts.",
       "ask": {
         "appeared": "A new Avibe in your account",
         "saidElsewhere": "On {{avibe}} you said that this one is not yours.",
         "newKey": "This one was yours before and now has another key. You may have reinstalled it, or somebody may be posing as it.",
         "question": "Is it yours? If it is, its partners and the ones here can write to each other.",
         "until": "Until you answer it counts as a stranger: its letters wake no partner.",
-        "friendAppeared": "A friend of yours, also in your account",
+        "friendAppeared": "A contact of yours, also in your account",
         "friendQuestion": "Is it yours? If it is, it moves to My other Avibes.",
-        "friendUntil": "Until you answer it stays your friend.",
-        "waiting_one": "{{count}} thing waits for your decision.",
-        "waiting_other": "{{count}} things wait for your decision."
+        "friendUntil": "Until you answer it stays your contact.",
+        "metaJoin": "{{first}} · {{second}}"
       },
       "card": {
         "kind": "On another Avibe of yours · {{avibe}}",
         "sinceLabel": "Added",
         "notMine": "{{avibe}} is not mine",
         "notMineHint": "All partners of that Avibe leave, and their letters go to Junk.",
-        "notMineFriendHint": "It stays your friend and goes back to My friends.",
+        "notMineFriendHint": "It stays in your contacts, among the others you added.",
         "keyChanged": "This Avibe has another key, and letters with it have stopped. You may have reinstalled it, or somebody may be posing as it."
       },
       "gone": {
@@ -11095,10 +11095,7 @@
         "complained": "The receiver marked this one as spam"
       },
       "thread": {
-        "notWoken": "Not in Contacts, so {{partner}} was not woken",
         "notInContacts": "Not in Contacts",
-        "notFriendNotWoken": "Not a friend yet, so {{partner}} was not woken",
-        "notFriend": "Not a friend yet",
         "statusJoin": "{{first}} · {{second}}",
         "between": "{{people}} · {{partner}}",
         "deletedOn": "Deleted by itself on {{day}}",
@@ -11116,7 +11113,8 @@
         "left": "Left behind",
         "leftWhy": "There were too many files, or they were too large.",
         "moreLeft_one": "{{count}} more left behind",
-        "moreLeft_other": "{{count}} more left behind"
+        "moreLeft_other": "{{count}} more left behind",
+        "stranger": "Not in your contacts: its letters wake no Bot and do not notify you."
       },
       "send": {
         "send": "Send",
@@ -11125,7 +11123,7 @@
         "failed": "That did not go through. Press it again.",
         "cannotEdit": "To change the words, tell {{partner}}.",
         "why": {
-          "stranger": "This address is not in Contacts.",
+          "stranger": "It is not in your contacts, so you see this first.",
           "strangerFirst": "This address is not in Contacts, and no mail was ever exchanged with it.",
           "automatic": "This answers an automatic mail.",
           "complained": "Somebody reported a letter from this Avibe. For 30 days you see each one first."
@@ -11139,9 +11137,8 @@
     },
     "mailFriends": {
       "addButton": "Add",
-      "requestsRow": "Friend requests",
       "blockedSection": "Blocked",
-      "inviteHint": "Give a friend or colleague one of your Bots' addresses: when they send a friend request and you agree, you're friends. You can also tap \"Add\" and enter their address.",
+      "inviteHint": "Give a friend or colleague one of your Bots' addresses, and they can write to it. You can also tap \"Add\" and enter their address.",
       "myOtherAvibe": "My other Avibe",
       "row": {
         "stopped": "Its key changed; letters have stopped",
@@ -11149,10 +11146,7 @@
         "dealingWithTime": "Writing with {{partner}} · {{time}}",
         "dealing": "Writing with {{partner}}",
         "noDealings": "No letters yet",
-        "sentWaiting": "Waiting for them to agree",
-        "sentNoAnswer": "No response after 30 days",
-        "sentHeldBack": "Cannot verify keys right now; request held",
-        "justBecameFriends": "Became friends · {{time}}"
+        "justAdded": "Just added · {{time}}"
       },
       "card": {
         "moreActions": "More actions",
@@ -11169,7 +11163,6 @@
         "keyLabel": "Mail key",
         "keySince": "Unchanged since {{date}}",
         "keyStoppedShort": "Its key changed; letters have stopped.",
-        "sinceLabel": "Friends",
         "addedByOwner": "{{date}}, added by you",
         "addedByBot": "{{date}}, added by {{bot}}",
         "addedByThem": "{{date}}, requested by them, approved by you",
@@ -11177,11 +11170,11 @@
         "addedByBotNoDate": "Added by {{bot}}",
         "addedByThemNoDate": "Requested by them, approved by you",
         "ownUnknown": "Only that Avibe knows what it is doing or waiting on.",
-        "stoppedNotice": "Its key changed, so letters have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, choose \"No longer friends\" and add it again.",
+        "stoppedNotice": "Its key changed, so letters have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, choose \"Remove from Contacts\" and add it again.",
         "edit": "Edit name and note",
-        "remove": "No longer friends",
+        "remove": "Remove from Contacts",
         "removing": "Removing…",
-        "notFound": "This friend is not in your contacts.",
+        "notFound": "This one is not in your contacts.",
         "loadFailed": "Could not read this entry right now; try again in a moment.",
         "block": "Block",
         "blocking": "Blocking…",
@@ -11190,9 +11183,7 @@
         "proofLabel": "Proof",
         "proofDomain": "We can tell that {{domain}} sent it, not who wrote it",
         "proofNoRule": "This domain offers no proof, so whether {{domain}} sent it cannot be told",
-        "proofNone": "No letter from it yet",
-        "sinceOutsideLabel": "Added",
-        "removeOutside": "Remove from Contacts"
+        "proofNone": "No letter from it yet"
       },
       "edit": {
         "title": "Edit name and note",
@@ -11201,49 +11192,6 @@
         "save": "Save",
         "footnote": "Only on this Avibe. The other side is not told.",
         "saveFailed": "Not saved. Try again."
-      },
-      "sent": {
-        "requestLabel": "Request",
-        "byOwner": "sent by you",
-        "byBot": "proposed by {{bot}}, approved by you",
-        "summaryWithNote": "{{when}}, {{by}}: “{{note}}”",
-        "summaryPlain": "{{when}}, {{by}}",
-        "waitingNote": "Once they agree, both sides can write to each other.",
-        "waitingNoteWakes": "After they agree, letters wake the Bots on both sides.",
-        "heldBackNote": "It will be sent automatically once keys can be verified.",
-        "withdraw": "Withdraw request",
-        "withdrawing": "Withdrawing…",
-        "sendAgain": "Send again",
-        "sendingAgain": "Sending…",
-        "notFound": "This request is no longer waiting."
-      },
-      "requests": {
-        "title": "Friend requests",
-        "empty": "No friend requests.",
-        "subtitleBoth": "{{total}} waiting for you: {{incoming}} from outside, {{proposals}} from your Bots.",
-        "claimedName": "Calls itself “{{name}}”",
-        "wantsPartner": "For {{partner}}",
-        "sameOwnerClaim": "avibe.bot says this is another Avibe of yours. Did you just add it there? If not, do not agree.",
-        "warningFormerAvibe": "This is not the {{avibe}} you knew before; it is another Avibe now using that name.",
-        "warningOtherAvibe": "This is not your friend {{avibe}}; it is another Avibe now using that name.",
-        "keyChangedOn": "Its key is not the one you knew before. Ask its owner some other way first.",
-        "agree": "Agree",
-        "decline": "Decline",
-        "block": "Block",
-        "blockConfirmAction": "Block",
-        "cannotCheck": "Cannot verify keys right now",
-        "ignoreHint": "Do nothing: it disappears after 30 days, and the other side is not notified.",
-        "proposalTitle": "{{partner}} wants to add {{address}}",
-        "confirmKeyChanged": "Its key is not the one you knew before. Ask its owner some other way first; if it was them, send the request.",
-        "loadFailed": "Could not load friend requests. Try again in a moment.",
-        "metaJoin": "{{first}} · {{second}}",
-        "subtitleIncomingOnly_one": "1 wants to write to your Bots. Letters arrive only after you agree.",
-        "subtitleIncomingOnly_other": "{{count}} want to write to your Bots. Letters arrive only after you agree.",
-        "subtitleIncomingWakes_one": "1 wants to be friends. After you agree, its letters wake your Bots.",
-        "subtitleIncomingWakes_other": "{{count}} want to be friends. After you agree, their letters wake your Bots.",
-        "subtitleProposalsOnly_one": "1 proposed by your Bots. Requests go out only after you agree.",
-        "subtitleProposalsOnly_other": "{{count}} proposed by your Bots. Requests go out only after you agree.",
-        "staleChanged": "This request is no longer waiting."
       },
       "blocked": {
         "rowLine": "Blocked",
@@ -11256,40 +11204,31 @@
         "repliesQuiet": "If your Bots write to it, its replies will not notify anyone either."
       },
       "add": {
-        "title": "Add friend",
+        "title": "Add to Contacts",
         "addressLabel": "Their address",
         "addressPlaceholder": "e.g. qa@harbor",
         "nameLabel": "What you call it",
         "namePlaceholder": "Optional",
-        "noteLabel": "Say a few words (optional)",
-        "notePlaceholder": "e.g. Who you are and why you'd like to connect",
-        "submit": "Send request",
-        "sentFrom": "Sent from {{address}}",
-        "sentFromLabel": "Who asks",
-        "sentFromOption": "{{name}} · {{address}}",
-        "submitting": "Sending…",
+        "submit": "Add to Contacts",
+        "submitting": "Adding…",
         "openExisting": "Open",
         "findChecking": "Checking…",
-        "findFound": "Found {{avibe}}. Whether {{local}} is there will only be known when they reply.",
-        "findOwn": "This is another Avibe of yours. Add it once too: agree on that Avibe.",
+        "findFound": "There is an Avibe named {{avibe}}. Whether {{local}} is on it, only its answer will tell.",
+        "findOwn": "This is another Avibe of yours.",
         "findSelf": "This is this Avibe itself.",
         "findNotFound": "No mailbox was found at {{avibe}}. They have to open one for a Bot first.",
         "findNeedBothHalves": "An address needs both halves: name@their-avibe.",
         "findKnownFriend": "Already in your contacts: {{name}}.",
-        "findKnownSent": "You already sent a request; waiting for them to agree.",
-        "findKnownRequest": "It has already sent a friend request; waiting for you to agree.",
         "findKnownBlocked": "You blocked it.",
         "findLater": "Cannot check right now. Try again in a moment.",
-        "footer": "Want them to add you first? Give them one of your Bots' addresses: they send a request, and you agree.",
-        "confirmKeyChanged": "Its key is not the one you knew before. Ask its owner some other way first; if it was them, send the request.",
-        "confirmSubmit": "Send anyway",
+        "confirmKeyChanged": "Its key is not the one you knew before. Ask its owner some other way first; if it was them, add it.",
+        "confirmSubmit": "Add anyway",
         "findEmailUnsupported": "Today you can only add Bots on Avibe.",
         "findInvalidFormat": "Invalid address format: name@their-avibe.",
         "retryFind": "Try again",
-        "titleOutside": "Add to Contacts",
-        "submitOutside": "Add to Contacts",
-        "findOutside": "This is an outside address. Once added, its letters wake your Bots; the other side need not agree and is not told.",
-        "findBeside": "Somebody on {{avibe}} is your friend already, so nobody has to agree. Once added, its letters wake your Bots."
+        "findOutside": "This is an outside address.",
+        "whatItDoes": "Once added, its letters wake your Bots, and they can write to it at once.",
+        "formerAvibe": "This is not the {{avibe}} you knew before; it is another Avibe now using that name."
       },
       "block": {
         "wholeAvibe": "Block the Avibe {{avibe}}? Letters from all its partners stop appearing, and it is not told.",
@@ -11300,27 +11239,24 @@
         "unknownAvibe": "No mailbox was found at this Avibe. They have to open one first.",
         "self": "This is this Avibe itself.",
         "alreadyFriend": "Already in your contacts.",
-        "alreadyAsked": "You already sent a request; waiting for them to agree.",
         "noOwnMailbox": "Open a mailbox for one of your Bots first.",
-        "limit": "Too many requests sent. Try again later.",
-        "limitWithWait": "Too many requests sent. Try again in about {{minutes}} min.",
+        "limit": "Too many added at once. Try again later.",
+        "limitWithWait": "Too many added at once. Try again in about {{minutes}} min.",
         "changed": "This entry has just changed.",
         "findLimit": "Too many lookups. Try again in a moment.",
         "findLimitWithWait": "Too many lookups. Try again in about {{minutes}} min.",
         "timedOut": "No answer came back. It is not known whether it took effect.",
-        "failedAdd": "Could not send. Try again.",
+        "failedAdd": "Not added. Try again.",
         "failedEdit": "Not saved. Try again.",
         "failedRemove": "Could not remove. Try again.",
-        "failedWithdraw": "Could not withdraw. Try again.",
         "failedBlock": "Could not block. Try again.",
         "failedUnblock": "Could not unblock. Try again.",
         "failedGeneric": "Could not complete this. Try again."
       },
-      "listLoadFailed": "Cannot read friends right now; try again in a moment.",
+      "listLoadFailed": "Cannot read your contacts right now; try again in a moment.",
       "exchanged": {
-        "fromStranger": "Not a friend. It did come from the Avibe {{avibe}}, but nothing proves who wrote it.",
-        "left": "Left at avibe.bot. They were no friend then, so whether it came cannot be seen here.",
-        "fromFriend": "Your friend · Address verified.",
+        "fromStranger": "Not in Contacts. It did come from the Avibe {{avibe}}, but nothing proves who wrote it.",
+        "left": "Sent. They have not added you to their contacts, so whether it arrived cannot be seen here.",
         "waiting": "Not sent yet.",
         "uncertain": "Not known yet whether it arrived.",
         "accepted": "Waiting at avibe.bot for the other side.",
@@ -11333,11 +11269,7 @@
         "keyChanged": "Not sent: the other side changed its key.",
         "expired": "Not confirmed within 14 days.",
         "notSent": "Not sent.",
-        "unknown": "Not known whether it arrived.",
-        "more_one": "{{count}} earlier letter.",
-        "more_other": "{{count}} earlier letters.",
-        "fromOutside": "It did come from {{domain}}; nobody vouches for who wrote it.",
-        "fromOutsideNoRule": "In Contacts, but this domain offers no proof: whether {{domain}} sent it cannot be told."
+        "unknown": "Not known whether it arrived."
       },
       "quiet": {
         "rowLabel": "Junk",
@@ -11348,10 +11280,6 @@
           "backToQuiet": "Junk",
           "writtenTo": "To {{partner}}",
           "authorFrameLabel": "Written by {{address}}",
-          "factsBlockedVerified": "A friend you blocked · Address verified.",
-          "factsBlockedFirstVerified": "A friend you blocked · First letter · Address verified.",
-          "factsBlockedUnverified": "A friend you blocked · Address not verified.",
-          "factsBlockedFirstUnverified": "A friend you blocked · First letter · Address not verified.",
           "more_one": "{{count}} more from this address.",
           "more_other": "{{count}} more from this address.",
           "handOver": "Hand over to {{partner}}",
@@ -11368,7 +11296,6 @@
           "notHandedOverYet": "Not handed over to {{partner}} yet.",
           "goneFromQuiet": "This letter is no longer in Junk.",
           "factsNoName": "There is no {{name}} here, so no Bot was told. Perhaps a typo.",
-          "factsBlockedStranger": "Blocked by you · Address verified.",
           "factsVirusNoName": "A virus was found in it, and its files were left out. There is no address {{name}} here either; it may be a typing mistake.",
           "factsVirus": "A virus was found in it, and its files were removed. {{partner}} was not told.",
           "factsSpam": "Looks like spam; {{partner}} was not told. This was judged automatically on arrival, and it can be wrong.",
@@ -11389,21 +11316,16 @@
         "empty": "No letters here.",
         "loadFailed": "Could not read these letters right now; try again in a moment.",
         "reason": {
-          "avibe": "From another Avibe, not a friend yet",
+          "avibe": "From another Avibe, not in Contacts",
           "new_key": "A Bot wrote to it before, but its key has changed"
         },
         "facts": {
-          "avibe": "Not a friend yet, so {{partner}} was not woken. It did come from the Avibe {{avibe}}; nobody vouches for who wrote it.",
           "new_key": "{{partner}} wrote to it before, but its key has changed, so somebody else may be writing now. So it lies here like a stranger’s letter, and {{partner}} was not woken."
         },
-        "add": "Add as friend",
+        "add": "Add to Contacts",
         "block": "Block",
-        "addHint": "Add as friend: once the other side agrees too, its letters wake {{partner}}.",
+        "addHint": "Add to Contacts: its letters wake {{partner}} from now on. The other side is not told.",
         "blockHint": "Block: its letters go straight to Junk. The other side is not told.",
-        "addOutside": "Add to Contacts",
-        "addingOutside": "Adding…",
-        "addOutsideHint": "Add to Contacts: its letters wake {{partner}} from now on. The other side need not agree and is not told.",
-        "addBesideHint": "Add to Contacts: from then on its letters wake {{partner}}. Somebody on {{avibe}} is your friend already, so nobody has to agree.",
         "askElsewhere": "To be sure who it is, ask in some other way.",
         "outside": {
           "reason": {
@@ -11439,6 +11361,12 @@
         "fetchUntilToday": "Can be fetched for less than a day.",
         "fetchUntil_one": "Can be fetched for {{count}} more day.",
         "fetchUntil_other": "Can be fetched for {{count}} more days."
+      },
+      "proposal": {
+        "plain": "{{partner}} wants to add {{address}}",
+        "withReason": "{{partner}} wants to add {{address}}: “{{reason}}”",
+        "add": "Add",
+        "dont": "Don't add"
       }
     }
   },

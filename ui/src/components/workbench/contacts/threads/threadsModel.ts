@@ -185,8 +185,6 @@ export interface MailThread extends ThreadFacts {
   last?: string | null;
   /** Its sender can be blocked. */
   blockable?: boolean;
-  /** Another partner of a friend's Avibe: it can come into Contacts with nobody asked. */
-  beside?: boolean;
   /** `false`: the mail names no usable sender, so there is nobody to add. */
   addable?: boolean;
 }

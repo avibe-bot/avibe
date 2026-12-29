@@ -164,7 +164,7 @@ async def deliver(engine, row, translate) -> None:
         context = MessageContext(user_id="avibe", channel_id=session, platform="avibe",
                                  platform_specific={"agent_session_id": session})
         failures: list = []
-        more = {} if row.asks is None else dict(metadata=dict(event=LETTER, letter=row.asks) if row.group == FIRST else dict(event=EVENT, contact_request=row.asks))
+        more = {} if row.asks is None else dict(metadata=dict(event=LETTER, letter=row.asks, **({"address": row.said["address"]} if row.asks else {})) if row.group == FIRST else dict(event=EVENT, contact_request=row.asks))
         name = row.id if len(row.ids) < 2 else hashlib.sha256(" ".join(sorted(row.ids)).encode()).hexdigest()[:32]
         await persist_agent_message_async(context, "notify", text, native_message_id=f"mail-key-changed:{name}", error_sink=failures, **more)
         if not failures:

@@ -112,7 +112,7 @@ export function parseThread(raw: unknown): MailThread | null {
   if (!letters.length) return null;
   const { id, subject, partner, unread, box, reason, deleteOn, ours, about } = row;
   return {
-    id, subject, partner, unread, box, reason, deleteOn, ours, about, letters, earlier: nonEmptyStr(raw.earlier), last: nonEmptyStr(raw.last), blockable: raw.blockable === true, addable: raw.addable !== false, ...(raw.beside === true ? { beside: true } : {}),
+    id, subject, partner, unread, box, reason, deleteOn, ours, about, letters, earlier: nonEmptyStr(raw.earlier), last: nonEmptyStr(raw.last), blockable: raw.blockable === true, addable: raw.addable !== false,
   };
 }
 
