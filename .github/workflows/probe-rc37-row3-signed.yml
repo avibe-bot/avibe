@@ -44,7 +44,7 @@ jobs:
           which opencode
           opencode --version
 
-      - name: Run Row 3 signed macOS App press gate (REAL rc40 <-> rc41 + Watch & Command Task)
+      - name: Run Row B.13 signed macOS App OpenCode 3-way cut (REAL rc40 <-> rc41 + Watch, Command Task, OpenCode)
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
@@ -58,8 +58,8 @@ jobs:
           ROW3_V2_SHA256: 6e9437915d1c62a7f489618d8a367b3e1330720bfa3045a07621adcd2e6bf96c
           ROW3_EXPECT_DB_SUBSTR: "0159"
           ROW3_REQUIRE_BUTTON: "1"
-          ROW3_T1_ONLY: "1"
-          ROW3_WITH_OPENCODE: "0"
+          ROW3_T1_ONLY: "0"
+          ROW3_WITH_OPENCODE: "1"
           ROW3_BACK_SH_SHA256: 510faf29972c43a997571e198346cd6fae49da043fe7f87ad55767044fc18300
           ROW3_EVIDENCE_DIR: ${{ runner.temp }}/row3-evidence
         run: |
