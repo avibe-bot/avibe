@@ -1,0 +1,123 @@
+import { expect, test, type Page } from '../support/browserTest';
+import en from '../../src/i18n/en.json' with { type: 'json' };
+import { open, serveProduct } from './support';
+
+// A page's file that fails to load once must not keep that page shut until the
+// document reloads (src/lib/lazyPage.ts). Runs against the built app, whose
+// pages are files of their own; every answer is synthetic.
+const CHAT = /\/assets\/ChatPage-[^/]+\.js/;
+const SESSION = 'page-file-fixture';
+
+async function serveChat(page: Page) {
+  await serveProduct(page);
+  const session = {
+    id: SESSION, title: 'Page file', agent_name: 'codex', agent_backend: 'codex',
+    status: 'active', agent_status: 'idle', metadata: {}, scope_id: null, project_id: null,
+  };
+  const turn = {
+    in_flight: false, foreground: 'idle', native_turn_started: false, pending_input_count: 0,
+    background_activities: [], pending_activity_output_count: 0, connection: 'connected',
+  };
+  await page.route(`**/api/sessions/${SESSION}/**`, (route) => route.fulfill({ json: {} }));
+  await page.route(`**/api/sessions/${SESSION}/bootstrap`, (route) => route.fulfill({ json: {
+    session, capabilities: { can_chat: true },
+    agents: [{ name: 'codex', backend: 'codex', enabled: true }], default_agent_name: 'codex',
+    config: { ui: {} }, messages: [], queued: [], next_after_id: null, next_before_id: null,
+    draft: { text: '', updated_at: null }, turn_state: turn,
+  } }));
+  await page.route(`**/api/sessions/${SESSION}`, (route) => route.fulfill({ json: session }));
+  await page.route(`**/api/sessions/${SESSION}/turn-state`, (route) => route.fulfill({ json: turn }));
+}
+
+/** Fails every request for the file while `broken`, and counts them. */
+async function breakFile(page: Page, file: RegExp) {
+  const state = { broken: true, failures: 0 };
+  await page.route(file, (route) => {
+    if (!state.broken) return route.fallback();
+    state.failures += 1;
+    return route.fulfill({ status: 404, headers: { 'cache-control': 'no-store' }, body: '' });
+  });
+  return state;
+}
+
+/** Resolves once no further request for the file came for a while. */
+async function settled(page: Page, state: { failures: number }) {
+  await expect.poll(() => state.failures, { timeout: 20_000 }).toBeGreaterThan(0);
+  let seen: number;
+  do {
+    seen = state.failures;
+    await page.waitForTimeout(1_000);
+  } while (state.failures !== seen);
+}
+
+// In-app navigation: a reload would hide the fault. The key is what a link's own navigation
+// brings, and what clears a crashed page's card.
+const go = (page: Page, path: string) => page.evaluate((to) => {
+  window.history.pushState({ usr: null, key: `to:${to}:${performance.now()}`, idx: window.history.length }, '', to);
+  window.dispatchEvent(new PopStateEvent('popstate'));
+}, path);
+
+const card = (page: Page) => page.getByText(en.errorBoundary.chunkLoadTitle);
+const composer = (page: Page) => page.locator('main [contenteditable="true"]').last();
+const noPrefetch = (page: Page) => page.addInitScript(() => {
+  window.requestIdleCallback = () => 0;
+  window.cancelIdleCallback = () => undefined;
+});
+
+test('a background download that failed leaves the page openable', async ({ page }) => {
+  await serveChat(page);
+  const chat = await breakFile(page, CHAT);
+  await open(page, '/inbox');
+  await settled(page, chat);
+  chat.broken = false;
+
+  await go(page, `/chat/${SESSION}`);
+  await expect(composer(page)).toBeVisible();
+  await expect(card(page)).toHaveCount(0);
+});
+
+test('a page whose file failed is fetched again the next time it is opened', async ({ page }) => {
+  await serveChat(page);
+  await noPrefetch(page);
+  const chat = await breakFile(page, CHAT);
+  await open(page, '/inbox');
+  await expect(page.getByRole('heading', { name: en.workbench.inbox.title })).toBeVisible();
+  await go(page, `/chat/${SESSION}`);
+  await expect(card(page)).toBeVisible();
+  chat.broken = false;
+
+  await go(page, '/inbox');
+  await expect(card(page)).toHaveCount(0);
+  await go(page, `/chat/${SESSION}`);
+  await expect(composer(page)).toBeVisible();
+});
+
+test('a file that is gone ends in the card without a loop, and its button loads the whole page', async ({ page }) => {
+  await serveChat(page);
+  await noPrefetch(page);
+  const chat = await breakFile(page, CHAT);
+  await open(page, '/inbox');
+  await expect(page.getByRole('heading', { name: en.workbench.inbox.title })).toBeVisible();
+  await go(page, `/chat/${SESSION}`);
+  await expect(card(page)).toBeVisible();
+  await settled(page, chat);
+  expect(chat.failures).toBeLessThanOrEqual(3);
+
+  chat.broken = false;
+  const document = page.waitForRequest((request) => request.resourceType() === 'document');
+  await page.getByRole('button', { name: en.errorBoundary.reload }).click();
+  await document;
+  await expect(composer(page)).toBeVisible();
+});
+
+test('a page whose words failed in the background opens with them, never with their keys', async ({ page }) => {
+  await serveChat(page);
+  const words = await breakFile(page, /\/assets\/inbox-[^/]+\.js/);
+  await open(page, '/');
+  await settled(page, words);
+  words.broken = false;
+
+  await go(page, '/inbox');
+  await expect(page.getByRole('heading', { name: en.workbench.inbox.title })).toBeVisible();
+  await expect(page.locator('main')).not.toContainText('workbench.inbox.');
+});

@@ -5,7 +5,7 @@ import { createRoot } from 'react-dom/client';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { lazyPage } from './lazyPage';
+import { lazyPage, resetFailedPages } from './lazyPage';
 
 // Routed pages and the chat composer's editor load on demand (lazyPage). What
 // the reader must not see from it: a page whose code is already here flashing
@@ -144,5 +144,22 @@ describe('lazyPage', () => {
 
     expect(screen.getByText('failed')).toBeTruthy();
     expect(attempts).toBe(1);
+
+    // The boundary's `onError`: the next opening fetches again.
+    resetFailedPages();
+    cleanup();
+    await mount(<Boundary><Suspense fallback={null}><Page label="page" /></Suspense></Boundary>);
+    expect(attempts).toBe(2);
+  });
+
+  it('forgets a prefetch that failed, so the first opening fetches the page', async () => {
+    const load = vi.fn(async () => Counter).mockRejectedValueOnce(new Error('offline'));
+    const Page = lazyPage(load);
+    await expect(Page.preload()).rejects.toThrow('offline');
+
+    await mount(<Boundary><Suspense fallback={null}><Page label="page" /></Suspense></Boundary>);
+
+    expect(screen.getByRole('button').textContent).toBe('page 0');
+    expect(load).toHaveBeenCalledTimes(2);
   });
 });

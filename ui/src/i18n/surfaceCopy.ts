@@ -1,6 +1,7 @@
 import i18n from 'i18next';
 
 const pending = new Map<string, Promise<void>>();
+const failed = new Set<string>();
 let surfaceParts: Record<string, readonly string[]> = {};
 
 /** Registers the copy namespaces each surface loads (called by `./app.ts`). */
@@ -18,12 +19,18 @@ function loadNamespacePart(part: string): Promise<void> {
       // either callback the load's errors; src/i18n/app.test.ts covers the switch.)
       const switching = (i18n as typeof i18n & { isLanguageChangingTo?: string }).isLanguageChangingTo;
       await Promise.all([
-        settle((done) => i18n.loadNamespaces(part, done)),
+        // i18next never reads a namespace that failed once again by itself: `loadNamespaces`
+        // answers without an error and without the copy, and the page would draw raw keys.
+        settle((done) => (failed.has(part)
+          ? i18n.reloadResources([...i18n.languages], part, done as () => void)
+          : i18n.loadNamespaces(part, done))),
         switching ? settle((done) => i18n.reloadResources(switching, part, done as () => void)) : undefined,
       ]);
+      failed.delete(part);
     })().catch((error) => {
       // Drop a failed load so a retry after a transient blip can succeed.
       pending.delete(part);
+      failed.add(part);
       throw error;
     });
     pending.set(part, loading);
@@ -43,7 +50,7 @@ function loadNamespacePart(part: string): Promise<void> {
  *
  * Copy that fails to load rejects with the fetch's own error, so the page shows
  * the error card whose reload recovers it, as a page whose code failed to
- * download does; like that failure, it stands until the page reloads. The
+ * download does; like that page, it is fetched again at the next opening. The
  * two-language instance (./index.ts: the design canvas, the tests) holds every
  * key in `translation` and loads nothing here; neither does a surface whose copy
  * all stays with the first screen.
