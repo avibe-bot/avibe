@@ -8767,6 +8767,7 @@ class _VaultRunSignalGuard:
         self._saved: list[tuple[int, Any]] = []
         self._critical_depth = 0
         self.interrupted_code: int | None = None
+        self.termination_requested = False
 
     def __enter__(self) -> "_VaultRunSignalGuard":
         if threading.current_thread() is not threading.main_thread():
@@ -8778,6 +8779,10 @@ class _VaultRunSignalGuard:
             code = 130 if sigint is not None and signum == sigint else 143
             if self.interrupted_code is None:
                 self.interrupted_code = code
+            if signum == sigterm:
+                # Escalate a foreground wait without unwinding settlement or
+                # replacing the status of the first interrupt.
+                self.termination_requested = True
             if self._critical_depth > 0:
                 return
             # Latch and suppress any subsequent interrupts immediately from the
@@ -8824,6 +8829,44 @@ def cmd_vault_run(args):
     one_shot_grants: list[dict] = []
     handoff_started = False
     requested_grant_id: str | None = None
+    standalone: subprocess.Popen | None = None
+
+    def _spawn_standalone(*args, **kwargs) -> subprocess.Popen:
+        # Latch signals until we own the handle, not through the blocking
+        # envelope write or wait. A second signal cannot interrupt cleanup.
+        nonlocal standalone
+        with signal_guard.critical():
+            standalone = subprocess.Popen(*args, **kwargs)
+        return standalone
+
+    def _stop_standalone(sig: int = signal.SIGTERM) -> bool:
+        """Retire the handle before reporting errors or settling a handoff."""
+        nonlocal standalone
+        proc, standalone = standalone, None
+        if proc is None:
+            return False
+        from core.process_isolation import interrupt_foreground_process
+
+        # Don't let a cleanup failure derail settlement or expose argv.
+        with contextlib.suppress(Exception):
+            interrupt_foreground_process(proc, sig, terminate_requested=lambda: signal_guard.termination_requested)
+        if proc.returncode is not None and proc.stdin is not None:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+        return True
+
+    def _record_delivery(code: int) -> None:
+        # A nonzero standalone status can also be avault's own pre-spawn
+        # error. Don't count an ambiguous use in temporary history.
+        confirmed = [identity for identity in audit_identities
+                     if identity.expires_at is None or grant is not None or code == 0]
+        try:
+            with engine.begin() as conn:
+                vault_service.record_deliveries(
+                    conn, confirmed, requester={"source": "cli", "pid": os.getpid()}, mode="run"
+                )
+        except Exception:
+            pass
 
     def _take_one_shot_grants() -> list[dict]:
         """Retire local reservation ownership exactly once inside a critical section."""
@@ -8964,7 +9007,9 @@ def cmd_vault_run(args):
                 else:
                     _check_vault_temporary_handoff(engine, audit_identities, mode="run")
                     handoff_started = True
-                    exit_code, delivered = _run_delivery_result(api.avault_deliver_run(secrets, command_argv))
+                    exit_code, delivered = _run_delivery_result(
+                        api.avault_deliver_run(secrets, command_argv, spawn=_spawn_standalone)
+                    )
             except vault_service.SecretExpiredError as exc:
                 with signal_guard.critical(raise_on_exit=False):
                     _release_one_shot_reservations(engine, _take_one_shot_grants())
@@ -8977,6 +9022,7 @@ def cmd_vault_run(args):
                 return 1
             except TaskCliError as exc:
                 with signal_guard.critical(raise_on_exit=False):
+                    _stop_standalone()
                     grants_to_finalize = _take_one_shot_grants()
                     if handoff_started:
                         _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
@@ -8986,6 +9032,7 @@ def cmd_vault_run(args):
                 return 1
             except api.AvaultError as exc:
                 with signal_guard.critical(raise_on_exit=False):
+                    _stop_standalone()
                     grants_to_finalize = _take_one_shot_grants()
                     if (
                         grant is not None
@@ -9049,6 +9096,7 @@ def cmd_vault_run(args):
                 return 1
             except Exception as exc:
                 with signal_guard.critical(raise_on_exit=False):
+                    _stop_standalone()
                     grants_to_finalize = _take_one_shot_grants()
                     if handoff_started:
                         _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
@@ -9060,30 +9108,24 @@ def cmd_vault_run(args):
                 grants_to_finalize = _take_one_shot_grants()
                 if delivered:
                     _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
-                    # Standalone avault returns the same status channel for a child failure
-                    # and its own pre-spawn errors. Nonzero is not proof of a completed use
-                    # for temporary history; leave ordinary audit and reservation behavior intact.
-                    confirmed = [identity for identity in audit_identities
-                                 if identity.expires_at is None or grant is not None or exit_code == 0]
-                    try:
-                        with engine.begin() as conn:
-                            vault_service.record_deliveries(
-                                conn, confirmed, requester={"source": "cli", "pid": os.getpid()}, mode="run"
-                            )
-                    except Exception:
-                        pass
+                    _record_delivery(exit_code)
                 else:
                     _release_one_shot_reservations(engine, grants_to_finalize)
+                standalone = None
             return exit_code
         except (_VaultRunInterrupted, KeyboardInterrupt) as exc:
+            exit_code = exc.exit_code if isinstance(exc, _VaultRunInterrupted) else 130
             with signal_guard.critical(raise_on_exit=False):
+                interrupted_handoff = _stop_standalone(signal.SIGINT if exit_code == 130 else signal.SIGTERM)
                 grants_to_finalize = _take_one_shot_grants()
                 if engine is not None and grants_to_finalize:
                     if handoff_started:
                         _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
                     else:
                         _release_one_shot_reservations(engine, grants_to_finalize)
-            return exc.exit_code if isinstance(exc, _VaultRunInterrupted) else 130
+                if interrupted_handoff:
+                    _record_delivery(exit_code)
+            return exit_code
 
 
 def _wait_for_provision(request_id: str, *, timeout: float, poll_interval: float = 2.0) -> dict | None:
@@ -13409,7 +13451,7 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
     That is another desktop Runtime, or this caller's own left in a login
     session other than the user's desktop session. Returns 0 to go on starting,
     3 when this start does not take the home over, and 2 when the superseded
-    Runtime may be left partly running.
+    Runtime has not released the service or UI.
     """
     from vibe import runtime
 
@@ -13448,11 +13490,28 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
     if result.refusal is not None:
         print(f"Refused to stop the {superseded}: {result.refusal}", file=sys.stderr)
         return 3
-    if result.failure is not None:
-        print(f"Failed to stop the {superseded}: {result.failure}", file=sys.stderr)
-        return 2
-    # Anything still running is not the superseded Runtime's; the start claims
-    # only what carries this Runtime's id.
+    if result.remaining:
+        # A scoped stop still reports every survivor. Only handover can
+        # proceed beside one: installers have a per-root lock and OpenCode
+        # adoption is scoped to a Runtime. For an unreadable child, rely
+        # on the service lock and UI record rather than guessing its role.
+        for item in result.remaining:
+            print(f"Desktop handover survivor: pid={item.pid} role={item.role} name={item.name!r}", file=sys.stderr)
+        blocked = (
+            any(item.role not in ("installer", "opencode", "unknown") for item in result.remaining)
+            or runtime.desktop_service_lock_presence() is not runtime.DesktopRuntimePresence.ABSENT
+            or not runtime.recorded_ui_is_gone(require_readable=True)
+        )
+        # The desktop host starts this with stderr on the null device. The last handover beside a survivor stays here.
+        with contextlib.suppress(OSError):
+            runtime.write_json(paths.get_runtime_dir() / "desktop-handover.json", {
+                "at": time.time(), "went_on": not blocked,
+                "survivors": [{"pid": item.pid, "role": item.role, "name": item.name} for item in result.remaining[:20]],
+            })
+        if blocked:
+            print(f"Failed to stop the {superseded}: {result.failure}", file=sys.stderr)
+            return 2
+    # Normal startup still claims the service and UI before reusing either.
     return 0
 
 
@@ -18523,6 +18582,7 @@ def build_parser(*, account_browser: bool = False):
             "  turns(session_id, turn_id, started_at, ended_at, outcome, input, reply)\n"
             "  cache_requests: Vibey cache facts + valuation (Member).\n"
             "  tool_calls: Vibey + legacy traces (Member); pending = queued/running, started_at falls back to created_at.\n"
+            "  tool_results: full results in content_json (Member); search here, not agent_events.\n"
             "excerpt(text, 'term'[, width]): snippet around match; REGEXP: Python regex.\n"
             "  vibe data query --sql \"select session_id, title, excerpt(text, 'tax') from digests where text like '%tax%' order by last_active_at desc\" --format text\n"
             "  vibe data query --sql \"select session_id, at, excerpt(text, 'watch list') from transcript where text like '%watch list%' order by at desc\" --format text\n"

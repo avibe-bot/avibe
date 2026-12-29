@@ -60,6 +60,8 @@ env:
   # Reuse checks native producer pins, not Linux host tools.
   SHOW_RUNTIME_NODE_VERSION: "22.23.4"
   SHOW_RUNTIME_NPM_VERSION: "10.9.9"
+  GIT_HTTP_LOW_SPEED_LIMIT: '1'
+  GIT_HTTP_LOW_SPEED_TIME: '45'
 
 jobs:
   # These jobs have no path to the publisher or the signing environments. A

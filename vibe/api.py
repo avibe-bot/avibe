@@ -14011,7 +14011,9 @@ def _avault_sign(sign_input: dict[str, Any], key_envelope, name: str | None) -> 
     return {"signature": signature, "recovery_id": payload.get("recovery_id")}
 
 
-def avault_deliver_run(secrets: list[dict], command: list[str]) -> dict:
+def avault_deliver_run(
+    secrets: list[dict], command: list[str], *, spawn: Callable[..., subprocess.Popen] | None = None,
+) -> dict:
     """Run ``command`` with the secrets injected as env vars, inside avault.
 
     ``secrets`` is ``[{"name": <secret name>, "env": <env var>, "envelope": <Sealed>}]``.
@@ -14049,7 +14051,9 @@ def avault_deliver_run(secrets: list[dict], command: list[str]) -> dict:
         ]
     ).encode("utf-8")
     try:
-        proc = subprocess.Popen(
+        # A foreground command belongs to its caller's POSIX job. A supervisor's
+        # group kill must reach it even when the CLI cannot run another instruction.
+        proc = (spawn or subprocess.Popen)(
             [launch.exec_path, *_avault_args(["deliver", "run"]), "--", *command],
             stdin=subprocess.PIPE,
             env=_avault_subprocess_env(
@@ -14057,7 +14061,7 @@ def avault_deliver_run(secrets: list[dict], command: list[str]) -> dict:
                 deliver_run=True,
                 path_anchor=launch.resolved_source_path,
             ),
-            **isolated_subprocess_kwargs(),
+            **(isolated_subprocess_kwargs() if os.name == "nt" else {}),
         )
     except FileNotFoundError as exc:
         raise AvaultError("avault binary not found") from exc
@@ -14070,6 +14074,9 @@ def avault_deliver_run(secrets: list[dict], command: list[str]) -> dict:
         # which surfaces its exit code.
         pass
     exit_code = proc.wait()
+    if os.name != "nt" and exit_code < 0:
+        # The job signal can end avault itself, not just its command.
+        exit_code = 128 - exit_code
     if exit_code == _AVAULT_EXIT_AUTHORIZATION_REQUIRED and _deliver_run_needed_authorization(launch.exec_path):
         raise _avault_authorization_required(before_handoff=False)
     return {"exit_code": exit_code, "delivered": True}
