@@ -99,7 +99,6 @@ from modules.agents.antigravity.models import (
     resolve_requested_model_and_effort,
 )
 from modules.agents.antigravity.rules import render_session_rules
-from modules.agents.codex.transport import codex_words
 from modules.agents.base import (
     AgentRequest,
 )
@@ -148,13 +147,13 @@ _SELECTION_METADATA_KEY = "antigravity_selection"
 _MAX_CACHED_SELECTION_STATES = 512
 class AntigravityResumeUnavailableError(RuntimeError):
     """A stored Antigravity native session cannot be resumed; no empty conversation is started instead, which would
-    lose the context in silence. ``copy_key``: what the person reads where Antigravity itself refused, since its own
-    words name internal calls; they go to the log."""
+    lose the context in silence. ``copy_key``: what the person reads where Antigravity itself refused. Its own
+    words name internal calls: they go to the log, never into a chat, a Run's error or a letter."""
 
     def __init__(self, native_session_id: str, detail: str, copy_key: str | None = None) -> None:
         self.native_session_id = native_session_id
         self.copy_key = copy_key
-        super().__init__(codex_words(detail.replace(native_session_id, "…")) or "session/resume refused")
+        super().__init__(detail)
 
 
 class AntigravityCapabilityError(RuntimeError):
@@ -784,7 +783,7 @@ class AntigravityAgent(AcpRuntimeBase):
                             raise
                         gone = await _conversation_gone(launch_env, stored_native_id)
                         raise AntigravityResumeUnavailableError(
-                            stored_native_id, exc.message,
+                            stored_native_id, "Antigravity could not open the conversation of this chat",
                             "vibeyAgent.error.historyUnreadable" if gone else "error.chatNotOpened",
                         ) from exc
                     native_session_id = str(resp.get("sessionId") or stored_native_id)

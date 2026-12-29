@@ -659,6 +659,8 @@ async def test_a_refused_resume_says_whether_the_conversation_is_gone(tmp_path: 
         await h.agent.handle_message(req)
         # Antigravity's own words name an internal call and an internal id: they stand in the log alone.
         assert [event[1] for event in h.controller.events("notify")] == [f"❌ {i18n_t(key, language, backend='Antigravity')}"]
+        (ended,) = h.controller.events("result")
+        assert ended[2]["terminal_error"] == "Antigravity could not open the conversation of this chat"  # A Run's error, a letter.
         assert looks == [folder] and f"Failed to read session {native}" in caplog.text
         assert prewrite_failure_evidence(req.context).get("reason") == "native_session_not_found"
         assert len(h.rpcs("session/new")) == 1  # Only the healthy one: no empty conversation in its place.
