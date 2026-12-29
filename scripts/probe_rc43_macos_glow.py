@@ -596,7 +596,7 @@ def main() -> int:
         cfg = V2Config.default()
         cfg.setup_completed = True
         cfg.language = "en"
-        cfg.save(state / "config/config.json")
+        (state / "config/config.json").write_text(json.dumps(cfg._persisted_payload(), indent=2) + "\n", encoding="utf-8")
 
         env = {k: os.environ[k] for k in ("PATH", "LANG", "LOGNAME", "USER") if k in os.environ}
         env["HOME"] = str(home)
