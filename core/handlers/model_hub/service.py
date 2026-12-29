@@ -9252,6 +9252,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         hop.source is not None
                         and hop.source_id != source.id
                         and hop.model_id == model_id
+                        and not self._effort_refused(hop.source, hop.model_id, request)
+                        and _google_admission_skip_reason(
+                            getattr(request, "protocol", None),
+                            hop.source.protocol,
+                            hop.model_id,
+                            stream,
+                            engine=self.hosted_evidence().engine,
+                        ) is None
                         for hop in candidates[position + 1:]
                     )
                 identity = identity_digest(source)

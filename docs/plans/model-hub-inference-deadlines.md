@@ -492,10 +492,12 @@ first-byte budgets sum to 900 s per Source now, 300 s without that retry.
 
 A Vibey Google subscription hop (`kind=subscription`, `vendor=gemini`,
 `protocol=google`) whose route still has another runnable Source of the same
-model behind it gets **150 s** to the first byte instead of 300 s. The last
-runnable Source, patient and exact retries, relays (API-key Sources), and every
-bound after the first byte stay as they are. The rule is keyed to the Source's
-kind, vendor and protocol, never a Source id or a model name.
+model behind it gets **150 s** to the first byte instead of 300 s. A later hop
+the request cannot use for its effort or Google admission does not count as
+ready. The last runnable Source, patient and exact retries, relays (API-key
+Sources), and every bound after the first byte stay as they are. The rule is
+keyed to the Source's kind, vendor and protocol, never a Source id or a model
+name.
 
 Healthy Gemini first-byte tails support this: 5,927 good streams on the primary
 Google subscription in one day had p99 60 s and max 118.8 s; over seven days
