@@ -278,28 +278,70 @@ async def test_recovery_can_still_settle_a_lost_terminal(managers, accepted):
     assert _turn(engine, tid)["settled_by"] == "adapter_not_active"
 
 
-@pytest.mark.parametrize("first", ["replacement", "recovery"])
-async def test_press_does_not_repeat_an_accepted_interrupt_after_receipt_rollback(managers, first):
+@pytest.mark.parametrize("failure", ["exception", "plain_false", "interrupt_failed"])
+async def test_failed_recovery_cannot_erase_acceptance(managers, failure):
     manager, _, engine, _, _ = managers
+    tid, _ = await _activate(manager)
+
+    async def stop(ctx):
+        if signal.await_count == 1:
+            return True
+        if signal.await_count == 2:
+            if failure == "exception":
+                raise TimeoutError
+            if failure == "interrupt_failed":
+                ctx.platform_specific["stop_failure_reason"] = failure
+        else:
+            ctx.platform_specific["stop_failure_reason"] = "not_active"
+        return False
+
+    signal = manager.controller.command_handler.handle_stop = AsyncMock(side_effect=stop)
+    assert (await manager.cancel(SID, person_stop=True))["ok"]
+    assert await manager._run_pending_interrupt(SID, tid)
+    assert (await manager.cancel(SID, person_stop=True))["ok"]
+    assert signal.await_count == 2 and _turn(engine, tid)["control_receipt_outcome"] == "accepted"
+    assert await manager._run_pending_interrupt(SID, tid)
+    assert _turn(engine, tid)["settled_by"] == "adapter_not_active"
+
+
+@pytest.mark.parametrize("first", ["replacement", "recovery", "person_input", "letter", "busy"])
+async def test_accepted_interrupt_after_receipt_rollback(managers, first):
+    manager, _, engine, other, starts = managers
     tid, _ = await _activate(manager)
     with engine.begin() as conn:
         conn.exec_driver_sql("CREATE TRIGGER nor AFTER UPDATE ON session_turns "
                              "WHEN NEW.control_state='waiting_terminal' BEGIN SELECT RAISE(ABORT,'receipt'); END")
     with pytest.raises(IntegrityError, match="receipt"):
-        if first == "replacement":
-            await manager.deliver(DeliveryRequest(SID, "p0", "next"), context=_context())
-        else:
+        if first == "recovery":
             _pending(engine, tid)
             await manager._run_pending_interrupt(SID, tid)
+        else:
+            request = DeliveryRequest(SID, "p0", "next")
+            if first == "letter":
+                request = DeliveryRequest(SID, "p0", "letter", source="agent", author="agent")
+            await manager.deliver(request, context=_context())
     with engine.begin() as conn:
         conn.exec_driver_sql("DROP TRIGGER nor")
+    if first in {"person_input", "letter"}:
+        # Nobody pressed Stop: acceptance alone must not retire or downgrade a P0.
+        successor = _turn(engine, tid)["control_successor_turn_id"]
+        result = await manager._terminalize_durable_turn_async(tid, "canceled", settled_by="stopped")
+        assert result.get("successor_turn_id") == successor and successor
+        await manager._start_persisted_turn(successor)
+        assert starts == [(tid, "primary"), (successor, request.content)]
+        return
+    if first == "busy":
+        with _writer(other) as (hold, released):
+            hold()
+            assert (await asyncio.wait_for(manager.cancel(SID, person_stop=True), 1))["ok"]
+            assert not released.is_set()
     assert (await manager.cancel(SID, person_stop=True))["ok"]
     manager.controller.command_handler.handle_stop.assert_awaited_once()
     assert _turn(engine, tid)["control_receipt_outcome"] == "accepted"
 
 
 @pytest.mark.parametrize("first", ["replacement", "reset"])
-@pytest.mark.parametrize("busy", [False, True])
+@pytest.mark.parametrize("busy", [False, True, "terminal_first"])
 async def test_fresh_signal_belongs_to_the_person_not_the_failed_control(managers, first, busy):
     manager, _, engine, other, _ = managers
     tid, _ = await _activate(manager)
@@ -309,11 +351,14 @@ async def test_fresh_signal_belongs_to_the_person_not_the_failed_control(manager
     else:
         await manager.cancel(SID, reset_turn_id=tid)
     if busy:
+        if busy == "terminal_first":
+            manager._record_early_stop = AsyncMock()
         with _writer(other) as (hold, released):
             hold()
             assert (await manager.cancel(SID, person_stop=True))["interrupt_accepted"]
             assert not released.is_set()
-        await _eventually(lambda: _turn(engine, tid)["control_receipt_outcome"] == "accepted")
+        if busy != "terminal_first":
+            await _eventually(lambda: _turn(engine, tid)["control_receipt_outcome"] == "accepted")
     else:
         assert (await manager.cancel(SID, person_stop=True))["ok"]
     await manager._terminalize_durable_turn_async(tid, "canceled", settled_by="stopped")
