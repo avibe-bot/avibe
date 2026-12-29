@@ -2372,7 +2372,7 @@ html[data-dragging] * {
   --bot-strip-above: 0px;
   --bot-strip-below: 0px;
   --bot-strip-edge-x: linear-gradient(to right, transparent, #000 12px);
-  --bot-strip-edge-y: linear-gradient(to bottom, transparent calc(var(--bot-strip-above) * 2 / 3), #000 var(--bot-strip-above), #000 calc(100% - var(--bot-strip-below)), transparent);
+  --bot-strip-edge-y: linear-gradient(to bottom, transparent calc(var(--bot-strip-above) - 3px), #000 var(--bot-strip-above), #000 calc(100% - var(--bot-strip-below)), transparent);
   max-height: calc(2 * var(--bot-strip-slot) + 0.25rem + 36px);
   margin-bottom: -14px;
   /* 2px less at the right than one row has: four slots also fit beside the web sidebar's 1px border. */
