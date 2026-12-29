@@ -2,7 +2,9 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import socket
 import threading
+from types import SimpleNamespace
 
 import anyio
 import httpx
@@ -17,6 +19,9 @@ from vibe import device_listener_readiness as proof, runtime, ui_server
 @pytest.fixture
 def bound(tmp_path, monkeypatch):
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    # A tunnel-enabled bind checks the peer against the actual interface mask.
+    lan = SimpleNamespace(family=socket.AF_INET, address='192.168.2.3', netmask='255.255.255.0')
+    monkeypatch.setattr(ui_server.psutil, 'net_if_addrs', lambda: {'fixture': [lan]})
     config = _bind(_unbound())
     config.remote_access.vibe_cloud.enabled = True
     config.remote_access.vibe_cloud.public_url = 'https://alex.avibe.bot'
