@@ -3733,6 +3733,9 @@ export const ChatPage: React.FC = () => {
       };
       const known = new Set(messagesRef.current.map((row) => row.id));
       const sentAt = new Date().toISOString();
+      // A button quotes the message it stands on. The instance makes that quote; here it is only drawn from the start.
+      const pressedOn = metadata?.quick_reply_for ? messagesRef.current.find((row) => row.id === metadata.quick_reply_for) : undefined;
+      const drawnQuote = pressedOn ? quoteOf(pressedOn) : quote;
       // The composer emptied in this same task: until the answer settles this send,
       // its words stay on the device, so a page torn down meanwhile can give them
       // back (lib/unacknowledgedSends).
@@ -3791,7 +3794,7 @@ export const ChatPage: React.FC = () => {
         native_message_id: null,
         parent_native_message_id: null,
         text,
-        ...(quote ? { quote } : {}),
+        ...(drawnQuote ? { quote: drawnQuote } : {}),
         ...(inside.length ? { passages: placed(text, inside) } : {}),
         content: content ?? {},
         metadata: sentMetadata,

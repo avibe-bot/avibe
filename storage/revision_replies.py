@@ -150,6 +150,10 @@ class Admission:
             return self.current
         return None
 
+    def held_of(self, mid) -> int | None:
+        """Which version of this message he had before him, where the page said so."""
+        return self.held['revision'] if self.target == mid and self.held else None
+
     def freeze(self, conn: Connection, row: dict, answer) -> None:
         if not self.head and not self.target:
             return

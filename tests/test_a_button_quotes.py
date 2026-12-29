@@ -3,13 +3,12 @@
 The server makes the quote out of ``quick_reply_for``, so no surface can forget it.
 """
 import asyncio
-import json
 
 import pytest
 
 from core.message_answers import revision
 from storage import message_quotes
-from tests.test_partner_topic_talk import create, end, start, talk  # noqa: F401
+from tests.test_partner_topic_talk import create, end, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_quotes_both_ways import _read, _say, _spoken
 from tests.test_room_revisions import _call
@@ -38,7 +37,7 @@ async def test_it_is_the_very_quote_he_makes_himself(talk, here, bound):  # noqa
     said = await _spoken(engine, owner, wakes, here, ASKED)
 
     async def told(name):
-        start(engine, wakes[-1:], name)
+        await begin(engine, wakes[-1], name)
         lines = await asyncio.to_thread(_read, engine, wakes[-1:], name)
         row = _his(owner, here)
         assert end(engine, name)
@@ -50,9 +49,10 @@ async def test_it_is_the_very_quote_he_makes_himself(talk, here, bound):  # noqa
     _say(owner, here, "yes", "quoting", {"message_id": said["id"], "text": None})
     assert (lines, quote) == await told("turn_quote")
     assert quote["state"] == "ok" and quote["text"] == "Three backups are old." and quote["more"]
-    assert lines[0].endswith(f'quotes all of {said["number"]} "Three backups…"]') and lines[-1] == "yes"
-    chosen = next(row for row in page(owner, here)["messages"] if row["id"] == said["id"])["content"]
-    assert (chosen["quick_reply_chosen"], chosen["quick_reply_answer_kind"]) == ("yes", "choice")
+    assert lines[0].endswith(f'quotes all of {said["number"]} "Three backups are old.…"]') and lines[-1] == "yes"
+    # And the buttons are answered, by the press and not by the quote.
+    again = _press(owner, here, said, text="no")
+    assert again["already_answered"] and (again["answer"]["choice"], again["answer"]["answer_kind"]) == ("yes", "choice")
 
 
 async def test_what_hangs_above_his_box_stays_there(talk, here):  # noqa: F811
@@ -104,9 +104,5 @@ def test_whatever_kind_of_message_has_the_buttons(talk, kind):  # noqa: F811
         row = messages_service.append(conn, scope_id=None, session_id=made["id"], platform="avibe", author="agent", message_type=kind,
                                       text="Shall I?", content={"quick_replies": ["yes", "no"]}, source="agent")
     assert _press(owner, made["id"], row)["quote"]["message_id"] == row["id"]
-    assert json.loads(json.dumps(_his_waiting(owner, made["id"])))["quote"]["text"] == "Shall I?"
-
-
-def _his_waiting(owner, room):
-    rows = page(owner, room)["messages"] + owner("GET", f"/api/sessions/{room}/queue").get_json()["queued"]
-    return next(row for row in rows if row["text"] == "yes")
+    waits = page(owner, made["id"])["messages"] + owner("GET", f"/api/sessions/{made['id']}/queue").get_json()["queued"]
+    assert next(row for row in waits if row["text"] == "yes")["quote"]["text"] == "Shall I?"
