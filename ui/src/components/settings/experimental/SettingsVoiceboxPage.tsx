@@ -269,6 +269,8 @@ function PairPanel({ status, busy, run }: {
                 ? 'settings.experimental.voicebox.pair.wrong'
                 : codeError === 'tooMany' ? 'settings.experimental.voicebox.pair.tooMany' : 'settings.experimental.voicebox.pair.hint')}
             </p>
+            {/* Read before the press: from then on, whoever speaks near the device speaks as the owner. */}
+            <p className="text-xs leading-relaxed text-muted">{t('settings.experimental.voicebox.paired.separateHint')}</p>
             <Button type="submit" variant="brand" className="min-h-11 w-fit" disabled={busy || code.length !== DIGITS || !bot}>
               {t('settings.experimental.voicebox.pair.bind')}
             </Button>
