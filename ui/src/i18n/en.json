@@ -7344,7 +7344,8 @@
       "continueOnVibey": "Continue with Vibey",
       "continuedOnVibey": "Switched to Vibey",
       "openContacts": "Open Contacts",
-      "openFirstLetter": "Read the letter"
+      "openFirstLetter": "Read the letter",
+      "openFirstLetters": "Read the letters"
     },
     "retryFailed": "Could not request retry. You can try again safely.",
     "quotaContinuation": {

@@ -53,7 +53,7 @@ export default function ContactNoticeStep({ facts }: { facts: Record<string, unk
           ? mailPath({ tab: 'strangers', card: null, bot: null, open: said('letter') })
           : `/contacts${asked ? `?ask=${encodeURIComponent(asked)}` : ''}`)}
       >
-        {t(first ? 'chat.failureNextStep.openFirstLetter' : 'chat.failureNextStep.openContacts')}
+        {t(!first ? 'chat.failureNextStep.openContacts' : address ? 'chat.failureNextStep.openFirstLetter' : 'chat.failureNextStep.openFirstLetters')}
         <ArrowRight />
       </Button>
       {adding === 'added' ? (

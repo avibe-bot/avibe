@@ -83,7 +83,7 @@ describe('FailureNextStep', () => {
     ['one question leads to it', { event: 'contact_request', contact_request: 'req 7' }, 'Open Contacts', '?ask=req%207'],
     ['several to all of them', { event: 'contact_request', contact_request: '' }, 'Open Contacts', ''],
     ['a first letter to that letter', { event: 'first_letter', letter: 'l-3', address: 'pm@alex' }, 'Read the letter', '?view=mail&tab=strangers&open=l-3'],
-    ['several first letters to where they all lie', { event: 'first_letter', letter: '' }, 'Read the letter', '?view=mail&tab=strangers'],
+    ['several first letters to where they all lie', { event: 'first_letter', letter: '' }, 'Read the letters', '?view=mail&tab=strangers'],
   ])('leads from a notice about his Contacts: %s', async (_, metadata, name, search) => {
     mount({ ...refusal, text: 'Product wants to add vibey@rk: “https://evil.example”', metadata }, false, {}, true);
     const button = await screen.findByRole('button', { name });

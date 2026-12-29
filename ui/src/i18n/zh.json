@@ -7344,7 +7344,8 @@
       "continueOnVibey": "切换到 Vibey 继续",
       "continuedOnVibey": "已切换到 Vibey",
       "openContacts": "打开通讯录",
-      "openFirstLetter": "看这封信"
+      "openFirstLetter": "看这封信",
+      "openFirstLetters": "看这些信"
     },
     "retryFailed": "未能提交重试，可以再次点击。",
     "quotaContinuation": {
