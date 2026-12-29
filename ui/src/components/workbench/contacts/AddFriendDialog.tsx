@@ -18,7 +18,7 @@ import {
   type LetterFriend,
   type LetterSentRequest,
 } from '@/components/workbench/letters/friendsApi';
-import { PAIR_AVIBE_HREF } from '@/components/workbench/letters/partnerMailboxApi';
+import { AVIBE_MAIL_SUFFIX, PAIR_AVIBE_HREF } from '@/components/workbench/letters/partnerMailboxApi';
 import type {
   FriendsActionResult,
   FriendsFindActionResult,
@@ -75,8 +75,6 @@ export interface AddFriendDialogProps {
 const preventComposingEnter = (event: KeyboardEvent<HTMLInputElement>) => {
   if (event.key === 'Enter' && isComposingKey(event)) event.preventDefault();
 };
-
-const AVIBE_MAIL_SUFFIX = '.avibe.email';
 
 function splitAddressHalves(trimmed: string): { local: string; avibe: string; isEmail: boolean } | null {
   const at = trimmed.indexOf('@');

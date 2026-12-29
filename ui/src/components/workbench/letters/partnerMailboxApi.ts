@@ -286,6 +286,12 @@ export function formatMailboxHeldUntil(iso: string, language: string): string {
   return new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }).format(parsed);
 }
 
+export const AVIBE_MAIL_SUFFIX = '.avibe.email';
+
+/** What stands behind the @. Where ordinary mail comes in it is whole, for a mailbox elsewhere knows no other; another Avibe takes both. */
+export const addressHost = (snapshot: Pick<PartnerMailboxesSnapshot, 'avibe' | 'outside'> | null): string | null =>
+  snapshot?.avibe && snapshot.outside === 'open' ? `${snapshot.avibe}${AVIBE_MAIL_SUFFIX}` : (snapshot?.avibe ?? null);
+
 export const formatFullAddress = (name: string, avibe: string | null): string =>
   `${name}@${avibe || '…'}`;
 

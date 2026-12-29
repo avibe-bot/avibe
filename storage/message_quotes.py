@@ -42,7 +42,7 @@ def _sources(conn, targets):
     stmt = select(m.id, m.session_id, m.scope_id, m.type, m.context_seq, m.author, m.author_id, m.created_at,
                   m.content_text, m.content_json, func.json_extract(m.metadata_json, '$.topic_unsent').label('unsent')).where(
         _in_chat(page), m.platform == 'avibe', func.json_extract(m.metadata_json, '$.delivery_suppressed').is_not(1),
-        ((m.author == 'user') & (m.type == 'user')) | ((m.author == 'agent') & m.type.in_(['output', 'result'])))
+        ((m.author == 'user') & (m.type == 'user')) | ((m.author == 'agent') & m.type.in_(['output', 'result', 'interim'])))
     mask = context_visibility.Membership(conn.connection.driver_connection)
     try:
         rows = conn.execute(stmt, {'ids': list({mid for _, mid in targets})})
@@ -220,6 +220,17 @@ def capture(conn, sid, value, *, previous=None, letter=None):
             version, span, _ = _found(conn, sid, row, body, selection)
             return dict(message_id=mid, author=row['author'], at=row['created_at'], version=version, span=span, form=2)
     return False
+
+
+def pressed(conn, sid, mid, held=None):
+    """A button he pressed quotes the message it stands on, whole, as he had it before him: in version ``held`` where the page
+    says so. Every surface sends the message alone, so the quote is made here (owner, 2026-12-29)."""
+    with _optional(conn):
+        if row := _sources(conn, {(sid, mid)}).get((sid, mid)):
+            row, body = _as_of(conn, sid, row, json.loads(row['content_json'] or '{}'), held) or (row, {'withdrawn': True})
+            if not body.get('withdrawn') and any(_display(row, body)):
+                return dict(message_id=mid, author=row['author'], at=row['created_at'], version=body.get('revision'), span=None, form=2)
+    return None
 
 
 def _as_of(conn, sid, row, body, version):

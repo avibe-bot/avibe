@@ -181,8 +181,10 @@ export function useThread(letterId: string, { card = false }: { card?: boolean }
   );
   const resource = useLettersResource<Opened, FriendsRefusal>({ read, event: 'friends' });
   const { act, refresh, refreshError, snapshot } = resource;
-  useAgain(refresh, reading, !card);
   const thread = snapshot?.thread ?? null;
+  // The card in a chat is told of what changes, but not of how far a letter gets that goes to another Avibe.
+  const far = card ? thread?.letters.find((letter: MailLetter) => letter.id === letterId)?.delivery : null;
+  useAgain(refresh, reading, !card || far === 'waiting' || far === 'uncertain');
   const shown = snapshot?.pages ?? 0;
   const more = useCallback(() => {
     wantedRef.current = shown + 1;

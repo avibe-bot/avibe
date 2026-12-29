@@ -2329,10 +2329,10 @@ def _pid_stamp(stat: os.stat_result) -> list[int]:
     return [stat.st_ino, stat.st_mtime_ns]
 
 
-def _pid_record_lock(path: Path):
+def _pid_record_lock(path: Path, *, timeout_seconds: float | None = 30.0):
     from storage.lock import MigrationFileLock
 
-    return MigrationFileLock(path.with_suffix(".pid.lock"))
+    return MigrationFileLock(path.with_suffix(".pid.lock"), timeout_seconds=timeout_seconds)
 
 
 def _write_runtime_pid(path: Path, pid: int) -> None:
@@ -2362,12 +2362,12 @@ class _RuntimePidRecord:
     start_token: str | None
 
     @classmethod
-    def read(cls, path: Path) -> "_RuntimePidRecord | None":
+    def read(cls, path: Path, *, timeout_seconds: float | None = 30.0) -> "_RuntimePidRecord | None":
         # No record is a valid snapshot; avoid creating a directory just to
         # establish absence. Otherwise take the same gate as both writers.
         if not path.exists():
             return None
-        with _pid_record_lock(path):
+        with _pid_record_lock(path, timeout_seconds=timeout_seconds):
             return cls._read_locked(path)
 
     @classmethod
@@ -2404,6 +2404,33 @@ class _RuntimePidRecord:
                     self.path.unlink(missing_ok=True)
             except FileNotFoundError:
                 pass
+
+
+def recorded_ui_matches(pid: int, *, timeout_seconds: float = 0.5) -> bool:
+    """Whether ``pid`` is the UI process currently recorded for this home, by its start token.
+
+    The kernel-resolved peer PID must equal the recorded PID and the live process
+    must carry the recorded start token. A released numeric-only record, a numeric
+    file rewritten without its identity, a malformed identity or an unreadable
+    token never matches; neither argv nor ancestry is consulted. The record lock is
+    bounded: a busy lock raises ``TimeoutError`` (temporarily unavailable), never a
+    match. This reads same-user files, so it protects against ordinary local
+    callers, not against a process that rewrites this user's runtime records.
+    """
+
+    if type(pid) is not int or pid <= 0:
+        return False
+    from storage.lock import MigrationLockTimeout
+
+    try:
+        record = _RuntimePidRecord.read(paths.get_runtime_ui_pid_path(), timeout_seconds=timeout_seconds)
+    except MigrationLockTimeout:
+        raise
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        return False
+    if record is None or record.pid != pid or not isinstance(record.start_token, str):
+        return False
+    return process_start_token(pid) == record.start_token
 
 
 def _verified_service_stop_lock(pid: int) -> bool:

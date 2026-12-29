@@ -80,7 +80,9 @@ def test_the_new_owner_has_a_new_pair_and_what_the_old_one_wrote_does_not_go_out
     fact = _fact(two)
     assert fact["key_id"] == two.first.key_id and "first" not in json.dumps(fact)
     two.relay.override["send"] = (503, {"error": "unavailable"})
-    waiting = two.use("Two").send("ses_bob", Address("alice", "one"), "subject", "of the first owner")
+    waiting, asks = [two.use("Two").send("ses_bob", Address("alice", "one"), "subject", "of the first owner") for _ in range(2)]
+    with two.use("Two").engine.begin() as conn:
+        conn.execute(O.update().filter_by(letter_id=asks.letter_id).values(state="asks"))  # As one that waits for the first owner's yes.
     del two.relay.override["send"]
     made = two.made()
     _hand_over(two)
@@ -91,7 +93,7 @@ def test_the_new_owner_has_a_new_pair_and_what_the_old_one_wrote_does_not_go_out
     saved = identity.read_snapshot()
     assert saved.current.key_id == new.key_id and saved.candidate is None
     with two.use("Two").engine.connect() as conn:
-        assert conn.execute(select(O.c.state, O.c.reason).filter_by(letter_id=waiting.letter_id)).one()[0] == "failed"
+        assert conn.scalars(select(O.c.state).where(O.c.letter_id.in_((waiting.letter_id, asks.letter_id)))).all() == ["failed"] * 2
         said = [json.loads(raw) for raw in conn.scalars(select(W.c.payload_json).filter_by(kind="key_notice"))]
     assert [each["text"] for each in said] == ["mail.notice.newPair"]
     after = _fact(two)

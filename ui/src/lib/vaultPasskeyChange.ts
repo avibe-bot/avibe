@@ -648,6 +648,7 @@ export async function runPasskeyChangeStep1(
         revokePayload = await sandbox1.revokePasskeyRotate({
           rotationId,
           records: authz.records ?? [],
+          ...(authz.sample_record !== undefined ? { sampleRecord: authz.sample_record } : {}),
           vaultUserHandle: authz.vault_user_handle,
         });
       } catch (error) {
@@ -1117,6 +1118,7 @@ export async function runTwoPasskeysSingleWindowFlow(
           revokePayload = await sandbox1.revokePasskeyRotate({
             rotationId,
             records: authz.records ?? [],
+            ...(authz.sample_record !== undefined ? { sampleRecord: authz.sample_record } : {}),
             vaultUserHandle: authz.vault_user_handle,
           });
         } catch (error) {

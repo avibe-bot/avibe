@@ -15,11 +15,13 @@ import { cn } from '@/lib/utils';
 
 import {
   activeMailboxNames,
+  addressHost,
   canReopenWithoutName,
   formatFullAddress,
   primaryMailboxName,
   recoverableMailboxNames,
 } from './partnerMailboxApi';
+import { AddressText } from './AddressText';
 import { AddNameSheet, CloseMailboxSheet, NameDetailSheet, OpenMailboxSheet } from './PartnerMailboxSheets';
 import { useMountedRef } from './useLettersResource';
 import { useCopyAddressFeedback, usePartnerMailbox } from './usePartnerMailbox';
@@ -54,7 +56,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
   const headingRef = useRef<HTMLDivElement | null>(null);
   const pendingFocusHeadingRef = useRef(false);
 
-  const avibe = mailbox.snapshot?.avibe ?? null;
+  const avibe = addressHost(mailbox.snapshot);
   const activeNames = useMemo(() => activeMailboxNames(mailbox.entry), [mailbox.entry]);
   const recoverableNames = useMemo(() => recoverableMailboxNames(mailbox.entry), [mailbox.entry]);
   const isOpen = mailbox.entry?.open === true && activeNames.length > 0;
@@ -298,9 +300,9 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
                         if (node) addressNodeRefs.current.set(item.name, node);
                         else addressNodeRefs.current.delete(item.name);
                       }}
-                      className="min-w-0 break-all font-mono text-sm font-semibold text-foreground"
+                      className="min-w-0 font-mono text-sm font-semibold text-foreground [overflow-wrap:anywhere]"
                     >
-                      {fullAddress}
+                      <AddressText value={fullAddress} />
                     </span>
                     {item.writes_from ? <span className="shrink-0 text-xs text-muted">{t('letters.mailbox.card.writesFrom')}</span> : null}
                     {mailbox.registering ? <span className="shrink-0 text-xs text-muted">{t('letters.mailbox.card.registering')}</span> : null}
@@ -327,7 +329,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
           return (
             <div key={`gone:${item.name}`} className="flex items-center gap-2 px-3.5 py-2.5">
               <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <span className="min-w-0 break-all font-mono text-sm font-semibold text-muted line-through">{fullAddress}</span>
+                <span className="min-w-0 font-mono text-sm font-semibold text-muted line-through [overflow-wrap:anywhere]"><AddressText value={fullAddress} /></span>
                 <span className="text-xs text-muted">{t('letters.mailbox.card.deletedNote')}</span>
               </div>
               <Button type="button" variant="secondary" size="xs" className="shrink-0" disabled={restoringName !== null} onClick={() => void handleRestoreName(item.name)}>

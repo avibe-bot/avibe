@@ -97,17 +97,17 @@ def _session(row, *, full=False, show_waits=True):
 def _letter_lines(letters):
     if not isinstance(letters, dict):
         return []
-    from vibe.mail_cli import _quote_subject, _shown_addr
+    from vibe.mail_cli import _quote_subject, _safe_addr  # Not `_shown_addr`: it makes them short, and these are passed on to people elsewhere.
 
     addrs = letters.get("addresses") or []
     if "open" not in letters:
-        return [f"  address: {_shown_addr(a['address'])}" for a in addrs if a.get("address")][:1]
+        return [f"  address: {_safe_addr(a['address'])}" for a in addrs if a.get("address")][:1]
     if not letters["open"] or not addrs:
         return ["  address: none; your user can open a mailbox on your card"]
     ordered = sorted(addrs, key=lambda a: not bool(a.get("writes_from")))
     lines = []
     for a in ordered:
-        line = f"  address: {_shown_addr(a['address'])}"
+        line = f"  address: {_safe_addr(a['address'])}"
         if a.get("writes_from"):
             line += "  new letters go out from this one"
         if a.get("note"):

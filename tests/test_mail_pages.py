@@ -11,6 +11,8 @@ from config.v2_config import V2Config
 from core import mail, mail_friends, mail_list, mail_names, mail_pages, mail_quiet
 from core.mail import Address
 from storage import models
+from storage.db import get_cached_sqlite_engine
+from tests.mail_relay_double import stopped
 from tests.test_mail import _read_letters
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_friend_settings import _api
@@ -329,8 +331,9 @@ def test_only_the_direct_owner_in_his_own_browser(management_http, monkeypatch):
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_kind = "personal"
     config.save()
+    stopped(get_cached_sqlite_engine(), "letters.preview")
     assert client.get(path).get_json() == dict(available=False, reason="not_offered")
-    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
+    stopped(get_cached_sqlite_engine(), "letters.strangers", "letters.outside")
     for wrong in ("?id=entry", "?box=all&box=junk", "/thread", "/thread?id=x&session=y"):
         assert client.get(path + wrong).status_code == 403, wrong
     for wrong in ("?card=" + "x" * 257, "?box=other", "?box=", "?pages=0", "?pages=x", "?bot=%00", "/thread?id="):

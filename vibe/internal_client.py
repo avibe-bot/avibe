@@ -606,7 +606,7 @@ async def mcp_request(
 
 
 @asynccontextmanager
-async def device_voice_stream(action: str, arguments: dict[str, Any]):
+async def device_voice_stream(action: str, arguments: dict[str, Any], *, admission_deadline: float | None = None):
     """Expose only the named voice operation and its response stream to the plugin."""
     import aiohttp
     from core.control_requests import new_request
@@ -614,6 +614,9 @@ async def device_voice_stream(action: str, arguments: dict[str, Any]):
     if os.name == "nt":
         raise ValueError("unix_host_required")
     request = new_request("device.voice", {"action": action, **arguments})
+    if admission_deadline is not None:
+        from dataclasses import replace
+        request = replace(request, deadline=min(request.deadline, admission_deadline))
     writers = set()
 
     class OwnedRequest(aiohttp.ClientRequest):

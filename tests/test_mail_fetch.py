@@ -311,7 +311,7 @@ def test_off_costs_nothing(homes, post, large, lane):  # noqa: F811
     _contact(homes, "li@acme.example")
     large(("a.bin", _data(700)))
     with homes.use("Two").engine.begin() as conn:
-        conn.execute(models.state_meta.delete().where(models.state_meta.c.key == "letters.outside"))
+        conn.execute(models.state_meta.update().filter_by(key="letters.outside").values(value_json="false"))
     assert lane.run() == 0 and _works(homes)  # The row away: nothing runs, nothing is lost.
 
 

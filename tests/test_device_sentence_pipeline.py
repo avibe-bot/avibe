@@ -20,7 +20,9 @@ import uvicorn
 from core.handlers.device_voice import SentenceProjection, speech_projection
 from tests.fixtures.voice_codec import voice_codec  # noqa: F401
 from tests.test_device_chat import SyntheticHub, served_headers
-from tests.test_device_voice import audio, controller, plugin, site  # noqa: F401
+from tests.test_device_voice import audio, controller, legacy_host, plugin, site  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("legacy_host")
 
 FIRST = "第一句话。"
 SECOND = "第二句话。"

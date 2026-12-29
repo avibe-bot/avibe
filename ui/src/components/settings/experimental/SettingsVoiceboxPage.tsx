@@ -81,7 +81,17 @@ const ERROR_KEYS = {
   plugin_not_installed: 'settings.experimental.voicebox.errors.pluginNotInstalled',
   busy: 'settings.experimental.voicebox.errors.busy',
   listener_still_running: 'settings.experimental.voicebox.errors.listenerStillRunning',
+  listener_unconfirmed: 'settings.experimental.voicebox.errors.listenerUnconfirmed',
+  caller_unverified: 'settings.experimental.voicebox.errors.callerUnverified',
+  listener_not_desired: 'settings.experimental.voicebox.errors.listenerNotDesired',
+  listener_unverified: 'settings.experimental.voicebox.errors.listenerUnverified',
+  listener_already_running: 'settings.experimental.voicebox.errors.listenerAlreadyRunning',
 } as const;
+// Outcomes whose real state may differ from what the page last showed: re-read it.
+const RELOAD_CODES = new Set([
+  'binding_changed', 'occupied', 'state_unavailable', 'listener_unconfirmed', 'caller_unverified',
+  'listener_not_desired', 'listener_unverified', 'listener_already_running',
+]);
 type ErrorKey = (typeof ERROR_KEYS)[keyof typeof ERROR_KEYS] | 'settings.experimental.voicebox.errors.generic';
 
 function errorKey(error: unknown): ErrorKey {
@@ -664,7 +674,7 @@ const VoiceboxOwnerPage: React.FC = () => {
       const code = error instanceof VoiceboxApiError ? error.code : '';
       if (code === 'wrong_or_expired' || code === 'too_many_attempts') throw error;
       if (live.current) setActionError(errorKey(error));
-      if (code === 'binding_changed' || code === 'occupied' || code === 'state_unavailable') void load();
+      if (RELOAD_CODES.has(code)) void load();
       return false;
     } finally {
       if (live.current) setBusy(false);

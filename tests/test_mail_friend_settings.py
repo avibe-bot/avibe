@@ -15,6 +15,8 @@ from core.handlers.mail import execute_mail
 from core.mail_friends import Friends
 from core.runtime_work import RuntimeWorkLane, _EVENT_LANES
 from storage import models
+from storage.db import get_cached_sqlite_engine
+from tests.mail_relay_double import stopped
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_friends import _ask, _next, _only, _rows, _two
 from tests.test_member_management_parity import management_http  # noqa: F401
@@ -41,7 +43,7 @@ def _propose(homes, address="bob@two", note="a reason", session="ses_alice", **e
 
 def _pause(book):
     with book.store.engine.begin() as conn:
-        conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
+        conn.execute(models.state_meta.update().filter_by(key="letters.preview").values(value_json="false"))
 
 
 def _lines(book, bot):
@@ -60,6 +62,7 @@ def test_direct_owner_only_release_guard_and_no_store_on_both_reads_and_all_writ
         assert call("POST", "/api/mail/quiet/hand_over", payload={"id": "local"}).status_code == 403
         for verb in VERBS:
             assert call("POST", ROOT + "/" + verb, payload={}).status_code == 403
+    stopped(get_cached_sqlite_engine(), "letters.preview")
     client = ui_server.app.test_client()
     headers = csrf_headers(client)
     for path in (ROOT, ROOT + "/count"):
@@ -76,7 +79,7 @@ def test_direct_owner_only_release_guard_and_no_store_on_both_reads_and_all_writ
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_kind = "personal"
     config.save()
-    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
+    stopped(get_cached_sqlite_engine(), "letters.strangers", "letters.outside")
     assert client.get(ROOT + "/count").get_json() == {"waiting": 0}
     assert client.get("/api/mail/quiet").get_json() == {"count": 0, "senders": []}
     assert client.get("/api/mail/quiet/letter?id=a&id=b").status_code == 403
@@ -646,12 +649,11 @@ def test_owner_edit_reserves_only_when_released(homes, monkeypatch):
     monkeypatch.setattr(mailboxes, "reserve_write_lock", counted)
     homes.use("One")
     _pause(one)
-    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", False)
     with pytest.raises(mail_names.Refused) as exc:
         with mailboxes.owner_access(engine, instance_owner_context(), write=True):
             pytest.fail("disabled edit admitted")
     assert exc.value.body["error"] == "not_offered" and not reservations
-    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
+    stopped(engine)
     with mailboxes.owner_access(engine, instance_owner_context(), write=True):
         assert len(reservations) == 1
 

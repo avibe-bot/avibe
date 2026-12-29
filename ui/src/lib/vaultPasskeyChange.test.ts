@@ -1392,6 +1392,175 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
     expect(resetSandbox).toHaveBeenCalledTimes(1);
   });
 
+  it('runTwoPasskeysSingleWindowFlow forwards authorize sample_record to revokePasskeyRotate for non-empty vaults', async () => {
+    const revokeSampleRecord = { record_key: 'rec_1', ...SAMPLE_RECORD };
+    const revokePayload = {
+      rotation_id: 'rot_sw_rev_sample',
+      new_wrap_meta: NEW_WRAP_META,
+      rewrapped_records: REWRAPPED,
+      rewrapped_digest: REWRAPPED_DIGEST,
+      rollback_clear_commitment: COMMITMENT,
+      rollback_root_meta: ROLLBACK_ROOT_META,
+    };
+    const api: PasskeyChangeApi = {
+      beginVaultPasskeyChange: vi.fn().mockResolvedValue({
+        ok: true,
+        rotation_id: 'rot_sw_rev_sample',
+        mode: 'replace',
+        target_factor_id: 'vaf_old',
+        authorizing_factor_id: 'vaf_other',
+        surviving_provider_id: '1password',
+        context: { ...AUTHZ_CONTEXT, rotationId: 'rot_sw_rev_sample', mode: 'replace' },
+        wrap_meta: OLD_WRAP_META,
+      }),
+      authorizeVaultPasskeyChange: vi.fn().mockResolvedValue({
+        ok: true,
+        rotation_id: 'rot_sw_rev_sample',
+        server_nonce: 'srv_rev',
+        vault_user_handle: 'h_rev',
+        authz_registration_options: { challenge_id: 'reg_rev', webauthn: {} },
+        records: [{ ...REWRAPPED[0], record_meta: null }],
+        sample_record: revokeSampleRecord,
+      }),
+      stageVaultPasskeyChange: vi.fn(),
+      commitVaultPasskeyChange: vi.fn(),
+      revokeVaultPasskeyChange: vi.fn().mockResolvedValue({
+        ok: true,
+        changed: true,
+        wrap_meta: NEW_WRAP_META,
+        passkey: PASSKEY_AFTER,
+      }),
+      cancelVaultPasskeyChange: vi.fn(),
+      getVaultVmk: vi.fn(),
+      getVaultSettings: vi.fn(),
+    };
+    const sandbox: PasskeyChangeSandbox = {
+      authorizePasskeyRotate: vi.fn().mockResolvedValue({
+        rotationId: 'rot_sw_rev_sample',
+        challengeId: AUTHZ_CONTEXT.challengeId,
+        assertion: ASSERTION,
+      }),
+      createReplacementPasskey: vi.fn().mockResolvedValue({ kind: 'revoke-chosen', rotationId: 'rot_sw_rev_sample' }),
+      verifyReplacementPasskey: vi.fn(),
+      revokePasskeyRotate: vi.fn().mockResolvedValue(revokePayload),
+      cancelPasskeyRotate: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const outcome = await runTwoPasskeysSingleWindowFlow(
+      {
+        api,
+        getSandbox: async () => sandbox,
+        resetSandbox: vi.fn(),
+        openAuthWindow: () => ({ id: 'win_rev_sample', close: vi.fn() }),
+      },
+      { mode: 'replace', targetFactorId: 'vaf_old' },
+    );
+
+    expect(outcome).toEqual({
+      ok: true,
+      action: 'revoked',
+      wrapMeta: NEW_WRAP_META,
+      passkey: PASSKEY_AFTER,
+    });
+    expect(sandbox.revokePasskeyRotate).toHaveBeenCalledWith({
+      rotationId: 'rot_sw_rev_sample',
+      records: [{ ...REWRAPPED[0], record_meta: null }],
+      sampleRecord: revokeSampleRecord,
+      vaultUserHandle: 'h_rev',
+    });
+  });
+
+  it('runTwoPasskeysSingleWindowFlow forwards sampleRecord: null for 0-item vaults and omits it when absent', async () => {
+    const revokePayload = {
+      rotation_id: 'rot_sw_rev_empty',
+      new_wrap_meta: NEW_WRAP_META,
+      rewrapped_records: [],
+      rewrapped_digest: REWRAPPED_DIGEST,
+      rollback_clear_commitment: COMMITMENT,
+      rollback_root_meta: ROLLBACK_ROOT_META,
+    };
+
+    for (const sampleRecordField of [null, undefined] as const) {
+      const api: PasskeyChangeApi = {
+        beginVaultPasskeyChange: vi.fn().mockResolvedValue({
+          ok: true,
+          rotation_id: 'rot_sw_rev_empty',
+          mode: 'replace',
+          target_factor_id: 'vaf_old',
+          authorizing_factor_id: 'vaf_other',
+          surviving_provider_id: '1password',
+          context: { ...AUTHZ_CONTEXT, rotationId: 'rot_sw_rev_empty', mode: 'replace', protectedCount: 0 },
+          wrap_meta: OLD_WRAP_META,
+        }),
+        authorizeVaultPasskeyChange: vi.fn().mockResolvedValue({
+          ok: true,
+          rotation_id: 'rot_sw_rev_empty',
+          server_nonce: 'srv_rev',
+          vault_user_handle: 'h_rev',
+          authz_registration_options: { challenge_id: 'reg_rev', webauthn: {} },
+          records: [],
+          ...(sampleRecordField !== undefined ? { sample_record: sampleRecordField } : {}),
+        }),
+        stageVaultPasskeyChange: vi.fn(),
+        commitVaultPasskeyChange: vi.fn(),
+        revokeVaultPasskeyChange: vi.fn().mockResolvedValue({
+          ok: true,
+          changed: true,
+          wrap_meta: NEW_WRAP_META,
+          passkey: PASSKEY_AFTER,
+        }),
+        cancelVaultPasskeyChange: vi.fn(),
+        getVaultVmk: vi.fn(),
+        getVaultSettings: vi.fn(),
+      };
+      const revokePasskeyRotate = vi.fn().mockResolvedValue(revokePayload);
+      const sandbox: PasskeyChangeSandbox = {
+        authorizePasskeyRotate: vi.fn().mockResolvedValue({
+          rotationId: 'rot_sw_rev_empty',
+          challengeId: AUTHZ_CONTEXT.challengeId,
+          assertion: ASSERTION,
+        }),
+        createReplacementPasskey: vi.fn().mockResolvedValue({ kind: 'revoke-chosen', rotationId: 'rot_sw_rev_empty' }),
+        verifyReplacementPasskey: vi.fn(),
+        revokePasskeyRotate,
+        cancelPasskeyRotate: vi.fn().mockResolvedValue(undefined),
+      };
+
+      const outcome = await runTwoPasskeysSingleWindowFlow(
+        {
+          api,
+          getSandbox: async () => sandbox,
+          resetSandbox: vi.fn(),
+          openAuthWindow: () => ({ id: 'win_rev_empty', close: vi.fn() }),
+        },
+        { mode: 'replace', targetFactorId: 'vaf_old' },
+      );
+
+      expect(outcome).toEqual({
+        ok: true,
+        action: 'revoked',
+        wrapMeta: NEW_WRAP_META,
+        passkey: PASSKEY_AFTER,
+      });
+      const sentPayload = revokePasskeyRotate.mock.calls[0]?.[0];
+      if (sampleRecordField === null) {
+        expect(sentPayload).toEqual({
+          rotationId: 'rot_sw_rev_empty',
+          records: [],
+          sampleRecord: null,
+          vaultUserHandle: 'h_rev',
+        });
+      } else {
+        expect(sentPayload).toEqual({
+          rotationId: 'rot_sw_rev_empty',
+          records: [],
+          vaultUserHandle: 'h_rev',
+        });
+        expect(sentPayload).not.toHaveProperty('sampleRecord');
+      }
+    }
+  });
+
   it('reports stage after-create when Step 2 expires with madePasskey=true and before-create when false', async () => {
     for (const madePasskey of [true, false] as const) {
       const resolvePasskeyRotateExpired = vi.fn().mockResolvedValue(undefined);

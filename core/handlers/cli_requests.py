@@ -424,19 +424,83 @@ def _warm_stores(controller: Any) -> WarmCliStores:
     return stores
 
 
+# One UI identity check at a time: a request arriving meanwhile is refused at once
+# instead of queueing file-lock work behind it on the shared thread pool.
+_LISTENER_CALLER_CHECK = threading.BoundedSemaphore(1)
+
+
+async def _listener_caller_refusal(peer) -> str | None:
+    """Admit only the kernel peer that is this home's recorded, token-backed UI process.
+
+    The peer comes from the server's own socket, never the payload: same UID, the
+    recorded PID, and that PID's live start token. Ancestry, argv, caller
+    environment and the general control bearer confer nothing here.
+    """
+    from core.control_ipc import UnixPeerIdentity
+    from vibe import runtime
+
+    if not isinstance(peer, UnixPeerIdentity) or peer.uid != os.geteuid():
+        return "caller_unverified"
+    from core.runtime_work import answer_caught_cancellation, land_step
+
+    if not _LISTENER_CALLER_CHECK.acquire(blocking=False):
+        return "busy"
+    started = False
+
+    def check() -> bool:
+        nonlocal started
+        started = True
+        try:
+            return runtime.recorded_ui_matches(peer.pid)
+        finally:
+            _LISTENER_CALLER_CHECK.release()  # Only the thread that ran the check frees its slot.
+
+    # The bounded check is never cancelled: a cancelled caller waits for that thread
+    # to exit, so the slot can never be freed while it still reads the record.
+    step, cancelled = await land_step(asyncio.to_thread(check))
+    if not started:
+        _LISTENER_CALLER_CHECK.release()  # The finished step never ran it: nothing else will.
+    if cancelled:
+        answer_caught_cancellation(step)
+    error = step.exception()
+    if isinstance(error, TimeoutError):
+        return "busy"
+    if error is not None:
+        raise error
+    return None if step.result() else "caller_unverified"
+
+
 async def handle_control_request(
     controller: Any,
     payload: object,
     *,
     run_sync: Callable[[Callable[[], Any]], Awaitable[Any]] = asyncio.to_thread,
     device_emit=None,
+    peer=None,
 ) -> dict[str, Any]:
     try:
         request = ControlRequest.from_payload(payload)
+        if request.operation == "device.voice.listener":
+            from vibe.voicebox_settings import VoiceboxError, model_or_error
+
+            if request.expired:
+                return failure("deadline_expired", "Control request expired before execution")
+            # Only the recorded UI process asks; nothing is validated or scheduled before that.
+            if refusal := await _listener_caller_refusal(peer):
+                return failure(refusal, "Only this Avibe's settings page can start voice hardware")
+            if set(request.arguments) != {"action", "model"} or request.arguments["action"] != "ensure":
+                return failure("invalid_device_request", "Invalid listener request")
+            try:
+                model = model_or_error(request.arguments["model"])
+                await controller.device_listeners.ensure_async(model)
+            except VoiceboxError as error:
+                return failure(error.code, "Voice hardware listener startup was not confirmed"
+                               if error.code == "listener_unconfirmed" else "Voice hardware listener is not running")
+            return result({"ok": True, "running": True})
         if request.operation == "device.voice":
             from core.handlers.device_voice import handle_device_voice
 
-            return await handle_device_voice(controller, request, run_sync=run_sync, emit=device_emit)
+            return await handle_device_voice(controller, request, run_sync=run_sync, emit=device_emit, peer=peer)
         if request.operation == "vault.generate":
             from core.handlers.vault_generation import handle_generate_control_request
 
