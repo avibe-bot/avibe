@@ -84,9 +84,9 @@ def _leads(written: str, files: list[Enclosed], folder: str) -> int | str | None
             return named[0] if len(named) == 1 else "two"
     at = [os.path.join(folder or os.sep, _path(each)) for each in said if "\0" not in each]
     for path in at:
-        for n, file in enumerate(files):
-            if _key(path) in (_key(file.path), _key(file.real)):
-                return n
+        same = [n for n, file in enumerate(files) if _key(path) in (_key(file.path), _key(file.real))]
+        if same:  # Of two whose names differ only by a sign that nobody sees the text does not say which.
+            return same[0] if len({files[n].real for n in same}) == 1 else "two"
     # Another way to it: by the same name, or from a folder that was opened for this mail anyway. Nothing else of this computer is touched.
     near = {_key(each) for each in (folder or os.sep, *(os.path.dirname(form) for file in files for form in (file.path, file.real)))}
     return next((n for path in at for n, file in enumerate(files) if (_key(os.path.dirname(path)) in near or _key(os.path.basename(path)) == _key(os.path.basename(file.path))) and _same(path, file.path)), None)

@@ -76,13 +76,19 @@ def test_no_word_can_be_hidden_in_signs_that_nobody_sees():
     for each in hidden:
         assert mail_html.clean(f"At three.{each}") == "At three." and mail_html.clean("".join(a + b for a, b in zip("At three", each))) == "At three"
         assert len(mail_html.clean(f"😀{each}")) <= 2  # One of them may belong to it.
+        assert mail_html.clean("".join(a + b for a, b in zip("─" * 64, each))) == "─" * min(64, len(each))
     drawn = {*range(0x600, 0x606), 0x6DD, 0x70F, 0x890, 0x891, 0x8E2, 0x110BD, 0x110CD}  # These have a shape of their own.
     assert {n for n in range(0x110000) if unicodedata.category(chr(n)) == "Cf" and mail_html.clean(f"a{chr(n)}b") != "ab"} == drawn
 
 
-@pytest.mark.parametrize("text", ["👨\u200d👩\u200d👧", "👁\ufe0f\u200d🗨\ufe0f", "❤\ufe0f\u200d🔥", "🧑🏽\u200d💻", "🏳\ufe0f\u200d🌈", "1\ufe0f\u20e3 #\ufe0f\u20e3", "☎\ufe0f ©\ufe0f ㊗\ufe0f ↔\ufe0e", "می\u200cخواهم", "क्\u200dष"])
+@pytest.mark.parametrize("text", ["👨\u200d👩\u200d👧", "👁\ufe0f\u200d🗨\ufe0f", "❤\ufe0f\u200d🔥", "🧑🏽\u200d💻", "🏳\ufe0f\u200d🌈", "1\ufe0f\u20e3 #\ufe0f\u20e3", "☎\ufe0f ©\ufe0f ㊗\ufe0f ↔\ufe0e ⏏\ufe0f ⭐\ufe0f", "🙂\u200d↔\ufe0f", "⛓\ufe0f\u200d💥", "می\u200cخواهم", "क्\u200dष"])
 def test_what_joins_or_shapes_something_stays(text):
     assert mail_html.clean(text) == text
+
+
+@pytest.mark.parametrize("end", ["\r\n", "\r", "\x0b", "\x0c", "\x85", "\u2028", "\u2029"])
+def test_two_lines_never_grow_into_one_word(end):
+    assert mail_html.clean(f"one{end}two") == "one\ntwo"
 
 
 def test_one_text_too_long_is_not_shown():

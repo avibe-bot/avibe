@@ -29,7 +29,7 @@ def test_only_v2_closed_frames_with_the_corresponding_payload():
                          (request | {"request": str(uuid4())}, ""), (request | {"receipt": "A" * 43}, ""),
                          (receipt, "x"), (receipt | {"letter": None}, ""), (receipt | {"subject": "x"}, ""),
                          (receipt | {"thread_id": "reply"}, ""), (request | {"hops": 1}, ""),
-                         (HEADER | {"v": 1}, ""), (HEADER | {"from_bot": "bob"}, "")):
+                         (HEADER | {"v": 1}, ""), (HEADER | {"from_bot": "bob"}, ""), (HEADER, "\u200b\U000e0041")):  # The last is no letter, and no confirmation either.
         with pytest.raises(ValueError):
             parse_content(_frame(header, body.encode()), letter_id=REQUEST)
 

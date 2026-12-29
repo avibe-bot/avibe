@@ -24,8 +24,10 @@ _SIGNS = frozenset("*_~`#>|[]()!\\-+<")
 #: What Unicode itself calls invisible: of the last large range alone a whole hidden letter can be made. Of the signs that choose a shape, U+FE00 and on, only the two of the emoji stay.
 _UNSEEN = re.compile("[\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\u3164\ufe00-\ufe0d\ufeff\uffa0\ufff0-\ufffb\U00013430-\U0001343f\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff\x00-\x08\x0b-\x1f\x7f-\x9f]")
 #: Those two and the joiners stay where they do something, 👨‍👩‍👧 is one: behind an emoji, in 1️⃣, in a script that joins its letters. Anywhere else, or two in a row, they could be counted, not seen.
-_SHAPE = re.compile("(?<![\xa9\xae\u203c-\u2bff\u3030\u303d\u3297\u3299\U0001f000-\U0001faff])[\ufe0e\ufe0f](?!(?<=[#*0-9].)\u20e3)")
-_JOINER = re.compile("(?<![\u0600-\u109f\u1780-\u18af\u1900-\u1cff\u2190-\u2bff\ua800-\uabff\ufb50-\ufdff\ufe0f\ufe70-\ufefc\U00010a00-\U00011fff\U0001f000-\U0001faff])[\u200c\u200d]")
+_ENDS = re.compile("\r\n?|[\x0b\x0c\x85\u2028\u2029]")  # Of a line, whoever wrote it. Without one its words would grow together.
+_EMOJI = "\u2600-\u27bf\U0001f000-\U0001faff"  # Below them only the few that are one, not the lines, blocks and arrows: a ruler of those would hold a whole word.
+_SHAPE = re.compile("(?<![\xa9\xae\u203c\u2049\u2122\u2139\u2194-\u2199\u21a9\u21aa\u231a\u231b\u2328\u23cf\u23e9-\u23f3\u23f8-\u23fa\u24c2\u25aa\u25ab\u25b6\u25c0\u25fb-\u25fe\u2934\u2935\u2b05-\u2b07\u2b1b\u2b1c\u2b50\u2b55\u3030\u303d\u3297\u3299" + _EMOJI + "])[\ufe0e\ufe0f](?!(?<=[#*0-9].)\u20e3)")
+_JOINER = re.compile("(?<![\u0600-\u109f\u1780-\u18af\u1900-\u1cff\ua800-\uabff\ufb50-\ufdff\ufe0f\ufe70-\ufefc\U00010a00-\U00011fff" + _EMOJI + "])[\u200c\u200d]")
 #: More marks at the beginning of a line than we draw. A rule, `- - - - -`, is none of them.
 _DEEP = re.compile(r"^(?!(?:[ \t]*>){0,3}[ \t]*(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,})$)(?:[ \t]*(?:>|[*+-](?=[ \t])|\d{1,9}[.)](?=[ \t]))){%d}" % (DEPTH + 1), re.M)
 _HREF = re.compile(r"(?:https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#](?:(?![\\\"<>])[!-~])*)?|mailto:(?:(?![\\\"<>?@])[!-~])+@[A-Za-z0-9.-]+)\Z")
@@ -41,7 +43,7 @@ _MD.validateLink = lambda url: True  # And says what is none.
 
 def clean(text: str) -> str:
     """Before anything of it is kept: line ends as they should be, and no sign that turns the writing or that nobody can see."""
-    return _JOINER.sub("", _SHAPE.sub("", _UNSEEN.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))))
+    return _JOINER.sub("", _SHAPE.sub("", _UNSEEN.sub("", _ENDS.sub("\n", text))))
 
 
 def digest(page: str | None) -> str:

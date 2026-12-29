@@ -138,6 +138,12 @@ def test_a_name_that_two_files_have_is_not_chosen_between(desk):
         settle("![x](p.png)")
     assert [place["why"] for place in refused.value.details["places"]] == ["two"]
     assert settle(f"![x]({desk}/p.png) ![y]({desk}/other/p.png)").text == "![x](p.png) ![y](<p (2).png>)"
+    alike = [mail_paths.Enclosed(name, "p.png", str(desk / path)) for name, path in (("p.png", "p.png"), ("p (2).png", "p\u200b.png"))]
+    with pytest.raises(MailError) as refused:
+        mail_paths.settle(f"![x]({desk}/p.png)", "", alike, str(desk))
+    assert refused.value.details["places"][0]["why"] == "two"
+    twice = [mail_paths.Enclosed(name, "p.png", str(desk / "p.png")) for name in ("p.png", "p (2).png")]
+    assert mail_paths.settle(f"![x]({desk}/p.png)", "", twice, str(desk)).text == "![x](p.png)"
 
 
 @pytest.mark.parametrize("folder, home, says, stays", [("/", "/root", "https://gitlab.example/root/x", True), ("/", "/root", "see /root/x", False), ("/", "/root", "file:///root/x", False), ("/", "/home/al", "see /home/alex/x", True), ("/", "/home/al", "see /home/al/x", False), ("/tmp", "/home/al", "https://a.example/tmp/x", True), ("/tmp", "/home/al", "in /tmp/x", False)])

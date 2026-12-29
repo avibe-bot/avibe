@@ -21,7 +21,7 @@ from sqlalchemy.engine import Engine
 from config.paths import get_state_dir
 from config.v2_config import V2Config
 from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
-from core import mail, mail_asks, mail_files, mail_handover, mail_key_notices, mail_names, mail_notice, mail_own, mail_pins
+from core import mail, mail_asks, mail_files, mail_handover, mail_html, mail_key_notices, mail_names, mail_notice, mail_own, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
 from core.mail_friend_exchange import FriendExchange
@@ -1208,7 +1208,7 @@ class MailExchange:
                 self.submitting.set()
             try:
                 deadline = started + _SUBMIT_WAIT
-                submit = (session_id, address, subject, body, reply_to)
+                submit = (session_id, address, subject, mail_html.clean(body), reply_to)  # What cannot be seen on his card does not leave.
                 while not self.stop.is_set():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
