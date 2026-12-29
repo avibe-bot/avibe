@@ -19,6 +19,7 @@ import { sanitizeDisplayText, sanitizeStrangerName, senderReasonKey } from '../f
 import { LetterFiles } from '../LetterFiles';
 import { LetterText } from '../LetterText';
 import { TalkButton } from '../TalkButton';
+import { SentFrom } from '../SentFrom';
 import { PartyFace } from './PartyFace';
 import {
   CAME_BACK,
@@ -79,7 +80,8 @@ export interface ThreadViewProps {
   changedLetterId?: string | null;
 }
 
-export type SendAnswer = (letterId: string, answer: 'send' | 'decline') => void;
+/** `from`: he sends it from another address of the partner than the one on the letter. */
+export type SendAnswer = (letterId: string, answer: 'send' | 'decline', from?: string) => void;
 type Partner = MailThread['partner'];
 
 /** What a button does, said when the pointer rests on it. Nothing for a finger: it has the ⓘ. */
@@ -362,6 +364,9 @@ function SendDecision({
 }) {
   const { t } = useTranslation();
   const state = letter.state ?? 'asks';
+  const [chosen, setChosen] = useState<string | null>(null);
+  const froms = letter.froms ?? [];
+  const from = froms.find((item) => item === chosen) ?? froms[0];
   const warning = letter.lookalike ?? null;
   // Somebody at an Avibe becomes a friend by asking there, and the other side has to agree: a press here could not do that.
   const outside = letter.who.kind === 'address' || letter.who.kind === 'person';
@@ -385,6 +390,10 @@ function SendDecision({
           {t('contacts.mail.send.changed')}
         </p>
       ) : null}
+      {/* With one address the letter's head says it. */}
+      {from && froms.length > 1 ? (
+        <SentFrom address={from} value={from} options={froms.map((item) => ({ value: item, label: item }))} disabled={deciding !== null} onChoose={setChosen} />
+      ) : null}
       <div className="flex flex-wrap items-center gap-2">
         {/* A page that warns pushes no answer: under a warning both answers are plain. */}
         <Button
@@ -394,7 +403,7 @@ function SendDecision({
           className={CARD_BUTTON}
           data-send="send"
           disabled={deciding !== null}
-          onClick={() => onDecide?.(letter.id, 'send')}
+          onClick={() => onDecide?.(letter.id, 'send', from !== froms[0] ? from : undefined)}
         >
           {t('contacts.mail.send.send')}
         </Button>

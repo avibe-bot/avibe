@@ -13,14 +13,14 @@ export function useSendDecision(refresh: () => Promise<void>) {
   /** The letter about which neither a yes nor a no came back. What is read then shows whether it was done. */
   const [failedLetterId, setFailedLetterId] = useState<string | null>(null);
   const busy = useRef(false);
-  const decide = useCallback(async (letter: MailLetter | undefined, answer: Answer) => {
+  const decide = useCallback(async (letter: MailLetter | undefined, answer: Answer, from?: string) => {
     if (busy.current || !letter?.digest) return;
     busy.current = true;
     setDeciding({ letterId: letter.id, answer });
     setChangedLetterId(null);
     setFailedLetterId(null);
     try {
-      await decideLetter(letter.id, answer, letter.digest);
+      await decideLetter(letter.id, answer, letter.digest, from);
     } catch (err) {
       if (err instanceof FriendsApiError && err.refusal.error === 'changed') setChangedLetterId(letter.id);
       else setFailedLetterId(letter.id);

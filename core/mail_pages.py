@@ -154,9 +154,14 @@ def _question(conn, scope, row) -> dict:
     """What he has to know before he says yes to a mail of ours that waits. Asked anew each time: he may have added him since."""
     c, address = letters.c, row.to_addr
     before = conn.scalar(select(c.id).where(c.peer_instance_id == row.peer_instance_id, c.id != row.id).limit(1))
+    # From which others of that partner's addresses he can let it go. The one on the letter first.
+    mine, _, here = row.from_addr.partition("@")
+    n = mail_names.names.c
+    own = conn.scalars(select(n.name).where(n.bot == select(c.from_bot).where(c.id == row.id).scalar_subquery(), n.closed_at.is_(None), ~n.removed).order_by(n.name != mine, n.name)).all()
+    froms = dict(froms=[f"{name}@{here.removesuffix(mail._SUFFIX)}" for name in own]) if len(own) > 1 else {}
     if row.digest is None:  # To an Avibe that is no friend. It has no subject, no files and no other reason.
-        return dict(asksWhy="stranger", first=not before, lookalike=_like_a_friend(conn, scope, address.removesuffix(mail._SUFFIX)), digest=mail_asks.digest(conn, scope, row.id))
-    return dict(asksWhy=row.why, first=row.why == "stranger" and not before, lookalike=_lookalike(conn, scope, address) if row.why == "stranger" else None, digest=row.digest)
+        return dict(froms, asksWhy="stranger", first=not before, lookalike=_like_a_friend(conn, scope, address.removesuffix(mail._SUFFIX)), digest=mail_asks.digest(conn, scope, row.id))
+    return dict(froms, asksWhy=row.why, first=row.why == "stranger" and not before, lookalike=_lookalike(conn, scope, address) if row.why == "stranger" else None, digest=row.digest)
 
 
 def _box(rows) -> str:

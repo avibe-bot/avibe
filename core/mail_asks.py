@@ -81,7 +81,7 @@ def _until(row) -> datetime:
     return datetime.fromisoformat(row.created_at) + ASKED_FOR
 
 
-def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool, *, label: str) -> str | None:
+def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool, *, label: str, sends_as: str | None = None) -> str | None:
     """His answer to the very letter he saw. None: it is none of these. The words are those of ``mail_sending.decide``."""
     row = _letter(conn, scope, uid)
     if not row:
@@ -95,6 +95,10 @@ def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool, *, l
     if not send:
         end(conn, scope, uid, "declined")
         return "declined"
+    if sends_as:  # He sends it from another address of that partner than the one that stands on the card.
+        address = str(mail.Address(mail_names.sends_as(conn, row.from_bot, sends_as, label), label))
+        conn.execute(letters.update().filter_by(id=uid).values(from_addr=address))
+        row = _letter(conn, scope, uid)
     if refused := _forbidden(conn, scope, row, label):
         end(conn, scope, uid, refused)
         return "not_sent"

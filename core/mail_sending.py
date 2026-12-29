@@ -14,7 +14,7 @@ import mimetypes
 import os
 import shutil
 import stat
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -335,7 +335,30 @@ def ask(conn, uid: str, why: str, now: datetime) -> None:
     conn.execution_options(mail_friends_changed=True)
 
 
-def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool) -> str:
+def _written(row, uid: str) -> tuple[Draft, list[File] | None]:
+    """The whole mail as it lies here. None instead of the files: one of them is not there any more."""
+    one = Draft(row.from_bot, row.name, row.label, row.display, row.to_addr, row.subject, row.body, None, tuple(json.loads(row.refs_json)))
+    try:
+        return one, [File(file["name"], file["type"], _plain(mail_files.place(uid, file), FILES_BYTES + 1)) for file in json.loads(row.files_json)]
+    except OSError:
+        return one, None
+
+
+def as_from(conn, uid: str, wanted: str, label: str) -> tuple[str, str] | None:
+    """He sends it from another address of that partner than the one that stands on the card: the name, and what the mail is by its digest then.
+    Read before the answer is written, for it takes the files. None: it is no ordinary mail."""
+    row = conn.execute(select(sending, letters.c.to_addr, letters.c.from_bot, letters.c.subject, letters.c.body).join(
+        letters, letters.c.id == sending.c.row_id).where(sending.c.row_id == uid)).first()
+    if not row:
+        return None
+    one, files = _written(row, uid)
+    if files is None or digest(row.letter_id, one, files) != row.digest:
+        raise MailError("changed")
+    name = mail_names.sends_as(conn, row.from_bot, wanted, label)
+    return name, digest(row.letter_id, replace(one, name=name), files)
+
+
+def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool, *, sends_as: tuple[str, str] | None = None) -> str:
     """His answer to the very mail he saw, and to no other. Where it stands now. It is spent with this: whatever comes next asks anew."""
     now = mail._now()
     row = conn.execute(select(sending, letters.c.to_addr, letters.c.from_bot).join(letters, letters.c.id == sending.c.row_id).where(
@@ -348,11 +371,14 @@ def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool) -> s
     if not send:
         end(conn, uid, "declined")
         return "declined"
-    if refused := forbidden(conn, scope, row.from_bot, row.name, row.to_addr):
+    name, whole = sends_as or (row.name, whole)
+    if refused := forbidden(conn, scope, row.from_bot, name, row.to_addr):
         end(conn, uid, refused)
         return "not_sent"
     stamp = now.isoformat()
-    conn.execute(sending.update().filter_by(row_id=uid).values(state="ready", reason=None, approved_at=stamp, tries=0, due_at=stamp, until=(now + TRIED_FOR).isoformat()))
+    if sends_as:
+        conn.execute(letters.update().filter_by(id=uid).values(from_addr=str(Address(name, row.label))))
+    conn.execute(sending.update().filter_by(row_id=uid).values(name=name, digest=whole, state="ready", reason=None, approved_at=stamp, tries=0, due_at=stamp, until=(now + TRIED_FOR).isoformat()))
     conn.execute(outbox.update().where(outbox.c.row_id == uid, outbox.c.state == "waiting").values(reason=None))
     conn.execution_options(mail_friends_changed=True)
     return "sending"
@@ -505,13 +531,7 @@ def leaving(store: mail.MailStore, binding: Binding, epoch: str, label: str, uid
             return None
         # In hand: longer than the call can take. No other service takes it up meanwhile, and if this one dies it is soon tried again.
         conn.execute(sending.update().filter_by(row_id=uid).values(tries=tries, due_at=(now + IN_HAND).isoformat()))
-    files = []
-    try:
-        for file in json.loads(row.files_json):
-            files.append(File(file["name"], file["type"], _plain(mail_files.place(uid, file), FILES_BYTES + 1)))
-    except OSError:
-        files = None
-    one = Draft(row.from_bot, row.name, row.label, row.display, row.to_addr, row.subject, row.body, None, tuple(json.loads(row.refs_json)))
+    one, files = _written(row, uid)
     if files is None or digest(row.letter_id, one, files) != row.digest:
         with store._connection(write=True, history=True) as conn:
             end(conn, uid, "failed")  # Something here is not what was written any more.
