@@ -9,17 +9,18 @@ import pytest
 
 from core import mail_html
 
+FILES = lambda case: [mail_html.Shown(*file) for file in case.get("files", ())]  # noqa: E731
 CASES = json.loads((Path(__file__).parent / "fixtures/mail_html.json").read_text())
 
 
 @pytest.mark.parametrize("case", CASES["shown"], ids=lambda case: case["name"])
 def test_a_text_is_shown_whole_or_not_at_all(case):
     text = mail_html.clean(case["text"])
-    page = mail_html.render(text)
+    page = mail_html.render(text, FILES(case))
     assert page == case["html"]
     if page is not None:
-        assert mail_html.check(page)
-        shown = html.unescape(re.sub(r"<[^>]*>", "", page))
+        assert mail_html.check(page, FILES(case))
+        shown = html.unescape(re.sub(r"<[^>]*>", "", re.sub(r'<img [^>]* alt="([^"]*)">', r"\1", page)))
         for word in re.findall(r"[^\W\d_]{2,}", text):
             assert word in shown or word == "mailto"
 
@@ -27,6 +28,17 @@ def test_a_text_is_shown_whole_or_not_at_all(case):
 @pytest.mark.parametrize("page", CASES["refused"])
 def test_a_changed_avibe_gets_nothing_else_through(page):
     assert not mail_html.check(page)
+
+
+@pytest.mark.parametrize("page", CASES["refused_with_files"]["pages"])
+def test_a_picture_is_one_of_this_mail_and_stands_once(page):
+    assert not mail_html.check(page, FILES(CASES["refused_with_files"]))
+
+
+@pytest.mark.parametrize("head, kind", [(b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff\xe0", "image/jpeg"), (b"GIF87a", "image/gif"), (b"GIF89a", "image/gif"), (b"RIFF\1\2\3\4WEBPVP8 ", "image/webp"), (b"RIFF\1\2\3\4WAVEfmt ", None),
+                                        (b"<svg xmlns=", None), (b"\0\0\0\x18ftypheic", None), (b"\x89PNG\n", None), (b"GIF88a", None), (b"BM", None), (b"", None)])
+def test_a_picture_is_told_by_its_first_bytes(head, kind):
+    assert mail_html.picture(head) == kind
 
 
 K = 32 * 1024

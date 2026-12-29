@@ -115,9 +115,11 @@ def _send_ordinary(exchange, store, config, sid, address, answer, args, place=(N
 
     if exchange is None or (queued_at is not None and _monotonic() - queued_at >= queue_budget):
         return dict(ok=False, code="no_exchange", address=address)
+    told: dict = {}
     try:
         uid = mail_sending.write(store, config, sid, address, args.message, subject=getattr(args, "subject", None),
-                                 files=getattr(args, "files", None) or (), answers=answer, topic=place[0], sends_as=getattr(args, "sends_as", None))
+                                 files=getattr(args, "files", None) or (), answers=answer, topic=place[0], sends_as=getattr(args, "sends_as", None),
+                                 folder=getattr(args, "folder", None) or "", told=told)
     except (MailError, LookupError) as exc:
         reply = _error_response(exc)
         if answer and reply["code"] == "not_found":
@@ -135,7 +137,7 @@ def _send_ordinary(exchange, store, config, sid, address, answer, args, place=(N
     finally:
         if slot:
             exchange._receipt_waits.release()
-    fields = dict(address=address, number=number, ordinary=True)
+    fields = dict(address=address, number=number, ordinary=True, **told)
     if state == "failed":
         store.acknowledge_failure(bot, sid, uid)  # He reads it right here.
         return dict(ok=False, code=reason, **fields)

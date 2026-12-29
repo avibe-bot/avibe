@@ -1,5 +1,6 @@
 """In-process mail relay at the paired HTTPS socket boundary. No plaintext API."""
 
+import base64
 import asyncio
 import hashlib
 import http.client
@@ -316,7 +317,7 @@ class RelayDouble:
             return 200, dict(outcomes=[dict(letter_id=row[1]["letter_id"], state=row[2], reason=row[3], message_id=row[4], change=row[5]) for row in rows],
                              last=self.changes, more=len(rows) == 100, stopped=None, ask_until=self.ask_until)
         assert body.keys() - {"html"} == {"letter_id", "key_id", "name", "label", "display", "to", "subject", "text", "files", "in_reply_to", "references"}
-        if "html" in body and (not self.takes_html or not mail_html.check(body["html"])):
+        if "html" in body and (not self.takes_html or not mail_html.check(body["html"], [mail_html.Shown(file["name"], mail_html.picture(base64.b64decode(file["data"])[:12]) is not None) for file in body["files"]])):
             return 400, {"error": "invalid_request"}  # The whole call, before a row is written. An avibe.bot from before 12-30 takes none.
         if self.early:
             return self.early.pop(0)

@@ -10,6 +10,8 @@ import hashlib
 import html
 import re
 import unicodedata
+from collections.abc import Sequence
+from dataclasses import dataclass
 from urllib.parse import unquote
 
 from markdown_it import MarkdownIt
@@ -54,25 +56,58 @@ class _No(Exception):
     """It cannot be shown whole."""
 
 
-def render(text: str) -> str | None:
+def reads(text: str) -> tuple[list[str], str] | None:
+    """Where its links and pictures lead, and the words that it shows outside code, as `render` reads them. None: too much for it."""
+    if not _bounded(text):
+        return None
+    to, words = [], []
+    for token in _MD.parse(text):
+        for each in token.children or ():
+            if each.type in ("link_open", "image"):
+                to.append(each.attrs.get("href", each.attrs.get("src", "")))
+                words += [child.content for child in each.children or ()]
+            words.append(each.content if each.type == "text" else "\n" if each.type in ("softbreak", "hardbreak") else "")
+        words.append("\n")
+    return to, "".join(words)
+
+
+def picture(head: bytes) -> str | None:
+    """The kind of a picture that mail programs show, by its first bytes and never by its name. avibe.bot asks the same of the same bytes."""
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if head[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return "image/webp" if head[:4] == b"RIFF" and head[8:12] == b"WEBP" else None
+
+
+@dataclass(frozen=True)
+class Shown:
+    """A file of the mail, by its place in the list: what a text calls it, and whether it can stand in it."""
+    name: str
+    picture: bool = False
+
+
+def render(text: str, files: Sequence[Shown] = ()) -> str | None:
     """None: as bare text. ``text`` as `clean` gives it."""
     if not _bounded(text):
         return None
     try:
-        page, said, gone = _draw(text, _MD.parse(text))
+        page, said, gone = _draw(text, _MD.parse(text), files)
     except (_No, RecursionError, IndexError, ValueError):
         return None
     kept = "\n".join(line for n, line in enumerate(text.split("\n")) if n not in gone)
-    return page if _seen(said) == _seen(kept) and check(page) else None
+    return page if _seen(said) == _seen(kept) and check(page, files) else None
 
 
 def _seen(text: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFC", text) if not c.isspace() and c not in _SIGNS)
 
 
-def _draw(text: str, tokens) -> tuple[str, str, set[int]]:
+def _draw(text: str, tokens, files: Sequence[Shown] = ()) -> tuple[str, str, set[int]]:
     """The HTML; in their order the words that it shows; and the lines that are nothing but a mark: under a heading, under the head of a table."""
-    out, said, gone, cells, depth, columns = [], [], set(), 0, 0, 0
+    out, said, gone, cells, depth, columns, stand = [], [], set(), 0, 0, 0, {file.name: n for n, file in enumerate(files, 1) if file.picture}
     lines = text.split("\n")
     write = lambda words: (out.append(html.escape(words, quote=False).replace('"', "&quot;")), said.append(words))
     for token in tokens:
@@ -81,7 +116,7 @@ def _draw(text: str, tokens) -> tuple[str, str, set[int]]:
             raise _No
         kind = token.type.rpartition("_")[0]
         if token.type == "inline":
-            _words(token.children, out, said, write)
+            _words(token.children, out, said, write, stand)
         elif token.type in ("fence", "code_block"):
             if info := (token.info or "").strip():
                 out.append("<p>"), write(info), out.append("</p>")
@@ -118,7 +153,8 @@ def _cells(line: str) -> list[str]:
     return found[bool(found and not found[0].strip()):len(found) - bool(len(found) > 1 and not found[-1].strip())]
 
 
-def _words(children, out, said, write) -> None:
+def _words(children, out, said, write, stand: dict[str, int]) -> None:
+    """``stand``: the pictures of this mail that stand nowhere yet, with their numbers."""
     link = None
     for token in children:
         kind = token.type.rpartition("_")[0]
@@ -133,6 +169,15 @@ def _words(children, out, said, write) -> None:
         elif token.type == "image":
             if token.attrs.get("title") or any(each.type not in ("text", "softbreak") for each in token.children or ()):
                 raise _No
+            name = token.attrs["src"]
+            if not link and (number := stand.pop(name, None)):
+                if token.content.strip() not in ("", name):
+                    write(token.content), out.append(" ")
+                elif token.content:
+                    said.append(token.content)
+                said.append(name)
+                out.append(f'<img src="cid:{number}" alt="{html.escape(name)}">')
+                continue
             said.append(token.content)
             _link(token.attrs["src"], token.content, html.escape(token.content, quote=False).replace('"', "&quot;"), out, said)
         elif token.type == "link_open":
@@ -166,20 +211,26 @@ _TAGS = ("p", "strong", "em", "del", "h1", "h2", "h3", "h4", "ul", "ol", "li", "
 #: What may stand directly in what. A browser moves everything else to another place, out of a table for one, and then an address stands no more behind its link.
 _BLOCKS, _INLINES = frozenset("p h1 h2 h3 h4 ul ol blockquote pre table hr".split()), frozenset(["strong", "em", "del", "code", "a", "br", ""])  # "": words
 _IN = {"": _BLOCKS, "blockquote": _BLOCKS, "li": _BLOCKS | _INLINES, "ul": {"li"}, "ol": {"li"}, "table": {"thead", "tbody"}, "thead": {"tr"}, "tbody": {"tr"}, "tr": {"th", "td"}, "pre": {"code"}, "code": {""}}
-_TOKEN = re.compile(r'<(/?)(' + "|".join(_TAGS) + r')(?: (value|href)="((?:[^"<>&]|&(?:amp|lt|gt|quot);)*)")?>|<(br|hr)>|([^<>&"]+)|(&(?:amp|lt|gt|quot);)')
+_TOKEN = re.compile(r'<(/?)(' + "|".join(_TAGS) + r')(?: (value|href)="((?:[^"<>&]|&(?:amp|lt|gt|quot);)*)")?>|<(br|hr)>|([^<>&"]+)|(&(?:amp|lt|gt|quot);)|<(img) src="cid:([1-9][0-9]{0,2})" alt="((?:[^"<>&]|&(?:amp|lt|gt|quot);)*)">')
 
 
-def check(page: str) -> bool:
-    """Exactly what `render` writes, in its one spelling. No parser of HTML: whatever is not so is refused."""
+def check(page: str, files: Sequence[Shown] = ()) -> bool:
+    """Exactly what `render` writes, in its one spelling. No parser of HTML: whatever is not so is refused. ``files``: of this very mail."""
     if len(page.encode()) > SIZE or _UNSEEN.search(page):
         return False
-    at, stack, link = 0, [], None
+    at, stack, link, stand = 0, [], None, set()
     while at < len(page):
         found = _TOKEN.match(page, at)
         if not found:
             return False
-        close, tag, name, value, void, *_ = found.groups()
+        close, tag, name, value, void, _, _, image, number, called = found.groups()
         at = found.end()
+        if image:
+            n = int(number)
+            if link or n in stand or n > len(files) or not files[n - 1].picture or files[n - 1].name != html.unescape(called) or "" not in _IN.get(stack[-1] if stack else "", _INLINES) or stack[-1] == "code":
+                return False
+            stand.add(n)
+            continue
         if not close and (tag or void or "") not in _IN.get(stack[-1] if stack else "", _INLINES):
             return False
         if tag and not close:
