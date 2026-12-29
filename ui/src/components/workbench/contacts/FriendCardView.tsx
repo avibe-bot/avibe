@@ -74,6 +74,7 @@ export interface FriendCardViewProps {
   /** Everybody in Contacts: a block takes one address or a whole Avibe, by who else of it stands there. */
   friends?: readonly LetterFriend[];
   onBack?: () => void;
+  backLabel?: string;
 }
 
 export function FriendCardView({
@@ -93,6 +94,7 @@ export function FriendCardView({
   keptAsFriend = null,
   friends = [],
   onBack,
+  backLabel,
 }: FriendCardViewProps) {
   const { t, i18n } = useTranslation();
   const copyFeedback = useCopyAddressFeedback();
@@ -125,7 +127,7 @@ export function FriendCardView({
   if (!friend) {
     return (
       <div className="flex w-full flex-col gap-5">
-        {onBack ? <BackButton onBack={onBack} /> : null}
+        {onBack ? <BackButton onBack={onBack} label={backLabel} /> : null}
         {loading ? (
           <PartnerCardBodySkeleton label={t('common.loading')} />
         ) : (
@@ -280,7 +282,7 @@ export function FriendCardView({
 
   return (
     <div className="flex w-full flex-col gap-5">
-      {onBack ? <BackButton onBack={onBack} /> : null}
+      {onBack ? <BackButton onBack={onBack} label={backLabel} /> : null}
 
       <div className="flex items-center gap-3.5 md:gap-3">
         <ContactAvatar name={displayName} address={friend.address} size={56} className="md:!size-10 md:!text-[17px]" />
@@ -653,16 +655,17 @@ export function FriendCardView({
   );
 }
 
-function BackButton({ onBack }: { onBack: () => void }) {
+function BackButton({ onBack, label }: { onBack: () => void; label?: string }) {
   const { t } = useTranslation();
   return (
     <button
       type="button"
+      data-card-back=""
       onClick={onBack}
       className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
     >
       <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
-      <span>{t('contacts.title')}</span>
+      <span>{label ?? t('contacts.title')}</span>
     </button>
   );
 }

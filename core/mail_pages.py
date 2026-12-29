@@ -290,7 +290,7 @@ def thread(conn, book, names, uid, *, before=None, alone=False, strangers=True) 
     if alone:  # What it answers is written on it. That need not be the newest that came before it.
         answered = select(c.in_reply_to).where(c.id == uid).scalar_subquery()
         some = [*conn.scalars(select(c.id).where(c.message_id == answered, _among(c.id, {row.id for row in rows}))), uid]
-    full = {row["id"]: row for row in mail_list._rows(conn, scope, names, some)}
+    full = {row["id"]: row for row in mail_list._rows(conn, scope, names, some, first=_FIRST)}
     result, people = [], grants.contacts(conn, scope)
     for row in conn.execute(select(c.id, c.body, c.outside, c.subject, c.from_addr, c.to_addr, c.peer_instance_id, s.files_json, s.digest, s.display, s.reason.label("why"),
                                    (s.approved_at.is_not(None)).label("approved")).outerjoin(

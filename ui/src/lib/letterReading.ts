@@ -28,7 +28,8 @@ class ExpandedContentBoundError extends Error {
 }
 
 // Bidi overrides/isolates/marks and zero-width characters that can visually disguise text or URLs.
-export const INVISIBLE_SIGN_RE = /[\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
+// Preserves ZWNJ (\u200C, Persian) and ZWJ (\u200D, joined emoji like 👩‍💻).
+export const INVISIBLE_SIGN_RE = /[\u061C\u180E\u200B\u200E\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
 
 export function stripInvisibleSigns(value: string): string {
   return value.replace(INVISIBLE_SIGN_RE, '');
@@ -42,6 +43,7 @@ export type LetterMdastNode = {
   alt?: string | null;
   lang?: string | null;
   meta?: string | null;
+  ordered?: boolean | null;
   identifier?: string;
   label?: string;
   align?: Array<'left' | 'right' | 'center' | null>;
@@ -92,6 +94,19 @@ function isAllowedAbsoluteLinkUrl(raw: string): boolean {
       const addr = parsed.pathname.trim();
       return addr.length > 0 && !addr.startsWith('//');
     }
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedHttpImageUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (!lower.startsWith('http://') && !lower.startsWith('https://')) return false;
+  try {
+    const parsed = new URL(trimmed);
     return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname.length > 0;
   } catch {
     return false;
@@ -253,6 +268,31 @@ export function remarkRevealLetterContent() {
           continue;
         }
 
+        // 5b. Ordered lists: preserve each item's written number (`value`) and record digit width
+        //     so multi-digit markers (e.g. 1986.) get left gutter room on cards.
+        if (node.type === 'list' && node.ordered === true) {
+          let maxDigits = 1;
+          for (const item of node.children ?? []) {
+            const marker = /^\s*(\d{1,9})[.)](?=[ \t\r\n]|$)/.exec(sliceSource(item, source) ?? '');
+            if (marker) {
+              const num = Number(marker[1]);
+              const itemData = (item.data ??= {});
+              const itemProps = (itemData.hProperties ??= {});
+              itemProps.value = num;
+              const digits = String(num).length;
+              if (digits > maxDigits) maxDigits = digits;
+            }
+          }
+          if (maxDigits > 1) {
+            const listData = (node.data ??= {});
+            const listProps = (listData.hProperties ??= {});
+            listProps['data-ol-digits'] = String(maxDigits);
+          }
+          transformChildren(node);
+          out.push(node);
+          continue;
+        }
+
         // 6. Fenced/indented code blocks: reveal any info string behind ``` and strip invisible signs.
         if (node.type === 'code') {
           node.value = stripInvisibleSigns(node.value ?? '');
@@ -275,7 +315,9 @@ export function remarkRevealLetterContent() {
           continue;
         }
 
-        // 8. Links & link references: strip invisible signs in URL & title, expose empty links and titles.
+        // 8. Links & link references: strip invisible signs in URL & title, expose empty links,
+        //    titles, and disallowed addresses (e.g. local paths or javascript:) as literal text so
+        //    nothing vanishes from the Send card or thread.
         if (node.type === 'link' || node.type === 'linkReference') {
           const def = node.type === 'linkReference' && typeof node.identifier === 'string'
             ? defMap.get(node.identifier.toLowerCase())
@@ -295,14 +337,17 @@ export function remarkRevealLetterContent() {
           }
           transformChildren(node);
 
-          if (!hasVisibleLinkContent(node)) {
-            if (isAllowedAbsoluteLinkUrl(cleanUrl)) {
-              node.children = [{ type: 'text', value: cleanUrl }];
-              out.push(node);
+          if (!isAllowedAbsoluteLinkUrl(cleanUrl)) {
+            if (hasVisibleLinkContent(node)) {
+              for (const child of node.children ?? []) out.push(child);
+              if (cleanUrl) out.push({ type: 'text', value: ` (${cleanUrl})` });
             } else {
               const raw = stripInvisibleSigns(sliceSource(node, source) ?? `[](${cleanUrl})`);
               out.push({ type: 'text', value: raw });
             }
+          } else if (!hasVisibleLinkContent(node)) {
+            node.children = [{ type: 'text', value: cleanUrl }];
+            out.push(node);
           } else {
             out.push(node);
           }
@@ -314,6 +359,8 @@ export function remarkRevealLetterContent() {
         }
 
         // 9. Images & image references: sanitize URL, alt, and title (title carried via hProperties).
+        //    Non-http(s) image addresses (including local paths, data:, mailto:) render as literal text
+        //    with the address in brackets so nothing vanishes.
         if (node.type === 'image' || node.type === 'imageReference') {
           const def = node.type === 'imageReference' && typeof node.identifier === 'string'
             ? defMap.get(node.identifier.toLowerCase())
@@ -325,6 +372,16 @@ export function remarkRevealLetterContent() {
           ).trim();
           if (node.type === 'imageReference' && def) {
             addExpandedChars(cleanUrl.length + cleanTitle.length);
+          }
+          if (!isAllowedHttpImageUrl(cleanUrl)) {
+            const parts: string[] = [];
+            if (cleanAlt && cleanUrl) parts.push(`${cleanAlt} (${cleanUrl})`);
+            else if (cleanUrl) parts.push(cleanUrl);
+            else if (cleanAlt) parts.push(cleanAlt);
+            if (cleanTitle) parts.push(`"${cleanTitle}"`);
+            const literal = parts.join(' ').trim();
+            if (literal) out.push({ type: 'text', value: literal });
+            continue;
           }
           if (node.type === 'image') {
             node.url = cleanUrl;

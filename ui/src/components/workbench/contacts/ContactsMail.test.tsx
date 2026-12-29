@@ -722,6 +722,61 @@ describe('「邮件」 in 通讯录', () => {
     expect(document.querySelector('[data-letter="l2"][data-letter-open]')).toBeNull();
     expect(document.querySelector('[data-letter="l1"][data-letter-open]')).not.toBeNull();
   });
+
+  it('returns to the letter (with 邮件 on the back button) when opening a contact card from a letter face, on phone and desktop', async () => {
+    const prevState = window.history.state;
+    const friendRow = row('a1', { box: 'all', who: LETTER });
+    state.pages['box=all'] = { threads: [friendRow], more: false };
+
+    try {
+      // 1. Phone: open letter -> tap friend's face -> FriendCardView shows 邮件 -> tap 邮件 -> returns to letter.
+      desktop.is = false;
+      window.history.replaceState({ idx: 0 }, '');
+      open('/contacts?view=mail&open=a1');
+      const face = await element('[data-letter-face="card"]');
+      window.history.replaceState({ idx: 1 }, '');
+      fireEvent.click(face);
+      await waitFor(() => expect(where()).toBe('/contacts?friend=f1'));
+      const backBtn = await element('[data-card-back]');
+      expect(backBtn.textContent).toContain('邮件');
+      fireEvent.click(backBtn);
+      await waitFor(() => expect(where()).toBe('/contacts?view=mail&open=a1'));
+      cleanup();
+
+      // 2. Desktop / App: same flow shows 邮件 on the card and goes back to the letter.
+      desktop.is = true;
+      window.history.replaceState({ idx: 0 }, '');
+      open('/contacts?view=mail&open=a1');
+      const deskFace = await element('[data-letter-face="card"]');
+      window.history.replaceState({ idx: 1 }, '');
+      fireEvent.click(deskFace);
+      await waitFor(() => expect(where()).toBe('/contacts?friend=f1'));
+      const deskBack = await element('[data-card-back]');
+      expect(deskBack.textContent).toContain('邮件');
+      fireEvent.click(deskBack);
+      await waitFor(() => expect(where()).toBe('/contacts?view=mail&open=a1'));
+    } finally {
+      window.history.replaceState(prevState, '');
+    }
+  });
+
+  it('opens a multi-letter thread from the list on its newest letter so only the newest stands open', async () => {
+    const l1 = { id: 'm1', at: '2026-12-26T01:00:00Z', mine: false, who: LETTER, text: 'older letter', files: [], later: [], missing: [], more_missing: 0, cut: false };
+    const l2 = { id: 'm2', at: '2026-12-26T02:00:00Z', mine: false, who: LETTER, text: 'newest letter', files: [], later: [], missing: [], more_missing: 0, cut: false };
+    const multi = {
+      ...row('m1'),
+      count: 2,
+      newest: { id: 'm2', at: '2026-12-26T02:00:00Z', mine: false, text: 'newest letter' },
+    };
+    state.pages['box=all'] = { threads: [multi], more: false };
+    state.threads['m2'] = { ...multi, letters: [l1, l2], earlier: null, last: 'm2', blockable: false };
+
+    open('/contacts?view=mail');
+    fireEvent.click(await threadRow('m1'));
+    await element('[data-letter="m2"][data-letter-open]');
+    expect(where()).toBe('/contacts?view=mail&open=m2');
+    expect(document.querySelector('[data-letter="m1"][data-letter-open]')).toBeNull();
+  });
 });
 
 describe('addresses of 「邮件」', () => {

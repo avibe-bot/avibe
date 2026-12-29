@@ -117,7 +117,7 @@ export function ContactsMail(props: ContactsMailProps) {
       onRetry={list.reason ? undefined : () => void list.refresh()}
       now={now}
       onOpen={(row) => {
-        if (row.id !== open) onGo({ ...selection, open: row.id, from: null }, { from: `[data-thread="${row.id}"]` });
+        if (row.id !== open && row.newest.id !== open) onGo({ ...selection, open: row.newest.id, from: null }, { from: `[data-thread="${row.id}"]` });
       }}
       selectedId={list.threads.find((row) => open === row.id || open === row.newest.id)?.id ?? open}
       detailId={open}

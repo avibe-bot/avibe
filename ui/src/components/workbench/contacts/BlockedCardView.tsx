@@ -42,6 +42,7 @@ export interface BlockedCardViewProps {
   onUnblock?: (id: string) => Promise<FriendsActionResult<void>>;
   onRetryRefresh?: () => void;
   onBack?: () => void;
+  backLabel?: string;
 }
 
 export function BlockedCardView({
@@ -60,6 +61,7 @@ export function BlockedCardView({
   onUnblock,
   onRetryRefresh,
   onBack,
+  backLabel,
 }: BlockedCardViewProps) {
   const { t, i18n } = useTranslation();
   const copyFeedback = useCopyAddressFeedback();
@@ -78,7 +80,7 @@ export function BlockedCardView({
   if (!entry) {
     return (
       <div className="flex w-full flex-col gap-5">
-        {onBack ? <BackButton onBack={onBack} /> : null}
+        {onBack ? <BackButton onBack={onBack} label={backLabel} /> : null}
         {loading ? (
           <PartnerCardBodySkeleton label={t('common.loading')} />
         ) : (
@@ -135,7 +137,7 @@ export function BlockedCardView({
 
   return (
     <div className="flex w-full flex-col gap-5">
-      {onBack ? <BackButton onBack={onBack} /> : null}
+      {onBack ? <BackButton onBack={onBack} label={backLabel} /> : null}
 
       <div className="flex items-center gap-3.5 md:gap-3">
         <span
@@ -267,16 +269,17 @@ export function BlockedCardView({
   );
 }
 
-function BackButton({ onBack }: { onBack: () => void }) {
+function BackButton({ onBack, label }: { onBack: () => void; label?: string }) {
   const { t } = useTranslation();
   return (
     <button
       type="button"
+      data-card-back=""
       onClick={onBack}
       className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
     >
       <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
-      <span>{t('contacts.title')}</span>
+      <span>{label ?? t('contacts.title')}</span>
     </button>
   );
 }

@@ -383,8 +383,7 @@ describe('a mail thread, open', () => {
     expect(document.querySelector('[data-untrusted-markdown] table')).not.toBeNull();
     expect(document.querySelector('[data-untrusted-markdown] pre code')?.textContent).toContain('console.log(ready);');
     const showAll = document.querySelector<HTMLButtonElement>('[data-letter-whole]');
-    expect(showAll?.textContent).toContain('展开全文');
-    expect(showAll?.textContent).toContain('6');
+    expect(showAll?.textContent).toBe('展开全文');
     fireEvent.click(showAll!);
     expect(document.querySelector('[data-letter-whole]')).toBeNull();
   });
@@ -488,5 +487,20 @@ describe('a mail thread, open', () => {
     const body = document.querySelector<HTMLElement>(`[data-letter="${first.id}"] [data-letter-body]`)!;
     expect(body.querySelector('strong')?.textContent).toBe('定了');
     expect(body.querySelector('code')?.textContent).toBe('#6925');
+  });
+
+  it('uses Show all (not a line count) for clamped Markdown cards, provides a recipient copy button, and sizes the popover copy button to 44px', async () => {
+    const longMd = Array.from({ length: 16 }, (_, i) => `- item ${i + 1}`).join('\n');
+    const waitingAvibe = letter(true, shu, { state: 'asks', text: longMd });
+    render(<SendLetterCard letter={waitingAvibe} partner={partner} subject="Long" now={NOW} inContacts={false} />);
+    expect(document.querySelector('[data-letter-whole]')?.textContent).toBe('展开全文');
+    expect(document.querySelector('[data-letter-recipient-copy]')).not.toBeNull();
+
+    // Popover copy button has 44px (size-11) hit target.
+    cleanup();
+    render(view(strange([letter(false, zhou)])));
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-letter-face="popover"]')!);
+    const popCopy = await waitFor(() => document.querySelector<HTMLButtonElement>('[data-popover-copy]')!);
+    expect(popCopy.className).toContain('size-11');
   });
 });

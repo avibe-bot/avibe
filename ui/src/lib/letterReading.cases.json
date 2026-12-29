@@ -127,5 +127,33 @@
     "mode": "markdown",
     "mustContain": ["doc", "https://other.example", "I cancel the contract"],
     "mustHaveTypes": ["linkReference", "definition"]
+  },
+  {
+    "name": "disallowed link reveals address in brackets as text",
+    "input": "See [报告](/Users/me/plan.md) and [x][r]\n\n[r]: /tmp/secret.txt",
+    "mode": "markdown",
+    "mustContain": ["报告", "(/Users/me/plan.md)", "x", "(/tmp/secret.txt)"],
+    "mustNotHaveTypes": ["link", "linkReference"]
+  },
+  {
+    "name": "disallowed image reveals address as text including mailto and empty alt",
+    "input": "![](/tmp/a.png) and ![pic](mailto:a@b.example)",
+    "mode": "markdown",
+    "mustContain": ["/tmp/a.png", "pic (mailto:a@b.example)"],
+    "mustNotHaveTypes": ["image", "imageReference"]
+  },
+  {
+    "name": "ordered list preserves written item numbers",
+    "input": "1. first\n5. fifth",
+    "mode": "markdown",
+    "mustContain": ["first", "fifth"],
+    "mustHaveTypes": ["list", "listItem"]
+  },
+  {
+    "name": "ZWJ emoji joiner is preserved while RLO is stripped",
+    "input": "👩‍💻 ok \u202ebad",
+    "mode": "markdown",
+    "mustContain": ["👩‍💻", "ok", "bad"],
+    "mustNotContain": ["\u202e"]
   }
 ]

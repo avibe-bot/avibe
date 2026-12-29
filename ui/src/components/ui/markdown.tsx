@@ -56,6 +56,7 @@ import { BotMentionChip } from './bot-mention-chip';
 import { MailMentionChip } from './mail-mention-chip';
 import { SessionMentionChip } from './session-mention-chip';
 import {
+  INVISIBLE_SIGN_RE,
   readLetter,
   remarkRevealLetterContent,
   stripInvisibleSigns,
@@ -388,12 +389,10 @@ const URL_TRANSFORM_LOCAL_FILES = (url: string, _key: string, node: { properties
 // local file links, proxy file cards, in-app paths, quoted sentences/passages,
 // raw HTML, or any future chat feature added to `Markdown`).
 // Bidi/zero-width signs are stripped after parsing by `remarkRevealLetterContent`
-// (and again here for defense in depth on URLs).
-const BIDI_OR_ZW_RE = /[\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
-
+// (and again here for defense in depth on URLs), preserving ZWJ/ZWNJ joiners.
 function hasBidiOrZeroWidth(value: string): boolean {
-  BIDI_OR_ZW_RE.lastIndex = 0;
-  return BIDI_OR_ZW_RE.test(value);
+  INVISIBLE_SIGN_RE.lastIndex = 0;
+  return INVISIBLE_SIGN_RE.test(value);
 }
 
 type ParsedUntrustedUrl = {
@@ -455,6 +454,12 @@ function stripTrailingSlash(value: string): string {
   return value.endsWith('/') ? value.slice(0, -1) : value;
 }
 
+function hasPlainAsciiHost(raw: string): boolean {
+  const afterScheme = raw.replace(/^https?:\/\//i, '');
+  const hostPart = afterScheme.split(/[/?#]/, 1)[0];
+  return hostPart.length > 0 && !/[^\u0021-\u007e]/.test(hostPart);
+}
+
 function isSameVisibleAddress(visibleText: string, parsed: ParsedUntrustedUrl): boolean {
   if (parsed.hasUserinfo || hasBidiOrZeroWidth(visibleText)) return false;
   const trimmed = visibleText.trim();
@@ -469,6 +474,19 @@ function isSameVisibleAddress(visibleText: string, parsed: ParsedUntrustedUrl): 
   if (parsed.protocol === 'https:') {
     const withoutHttps = normHref.slice('https://'.length);
     if (normVisible === withoutHttps) return true;
+  }
+  // Compare normalized URL href (handles non-ASCII paths like `/中文` and `https://a.example?x=1`)
+  // ONLY when the written host is plain ASCII so Cyrillic/IDN homographs stay disclosed.
+  if (hasPlainAsciiHost(trimmed)) {
+    const hasScheme = /^https?:\/\//i.test(trimmed);
+    const candidate = hasScheme ? trimmed : parsed.protocol === 'https:' ? `https://${trimmed}` : null;
+    if (candidate) {
+      try {
+        if (new URL(candidate).href === parsed.href) return true;
+      } catch {
+        // Invalid URL syntax in visible text: keep real address disclosed.
+      }
+    }
   }
   return false;
 }
@@ -526,7 +544,7 @@ const URL_TRANSFORM_UNTRUSTED = (url: string, key: string, node: { properties?: 
   return parsed ? parsed.href : '';
 };
 
-const UntrustedImage = React.memo<{ src: string; host: string; alt?: string; title?: string }>(function UntrustedImage({ src, host, alt, title }) {
+const UntrustedImage = React.memo<{ src: string; host: string; displayHref: string; alt?: string; title?: string }>(function UntrustedImage({ src, host, displayHref, alt, title }) {
   const { t } = useTranslation();
   const [loaded, setLoaded] = React.useState(false);
   const [failed, setFailed] = React.useState(false);
@@ -543,8 +561,8 @@ const UntrustedImage = React.memo<{ src: string; host: string; alt?: string; tit
         <span className="inline-flex items-center gap-1.5">
           <ImageOff aria-hidden="true" className="size-4 shrink-0" />
           <span>{t('contacts.mail.thread.imageLoadFailed')}</span>
-          <bdi className="truncate font-mono text-[11px]">{host}</bdi>
         </span>
+        <bdi className="min-w-0 break-all font-mono text-[11px]">{displayHref}</bdi>
         {altText ? <bdi className="break-words text-foreground">{altText}</bdi> : null}
         {titleText ? <bdi className="break-words text-muted">{titleText}</bdi> : null}
       </span>
@@ -571,14 +589,14 @@ const UntrustedImage = React.memo<{ src: string; host: string; alt?: string; tit
       data-untrusted-image=""
       data-image-host={host}
       onClick={() => setLoaded(true)}
-      className="my-1.5 inline-flex max-w-full items-center gap-2 rounded-lg border border-border bg-field/60 px-3 py-2 text-left text-xs text-foreground transition-colors hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      className="my-1.5 inline-flex max-w-full items-start gap-2 rounded-lg border border-border bg-field/60 px-3 py-2 text-left text-xs text-foreground transition-colors hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
     >
-      <ImageIcon aria-hidden="true" className="size-4 shrink-0 text-muted" />
+      <ImageIcon aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted" />
       <span className="flex min-w-0 flex-col gap-0.5">
         <span className="font-medium">{t('contacts.mail.thread.imageTapToLoad')}</span>
         {altText ? <bdi className="break-words text-foreground">{altText}</bdi> : null}
         {titleText ? <bdi className="break-words text-muted">{titleText}</bdi> : null}
-        <bdi className="truncate font-mono text-[11px] text-muted">{host}</bdi>
+        <bdi className="min-w-0 break-all font-mono text-[11px] text-muted">{displayHref}</bdi>
       </span>
     </button>
   );
@@ -597,15 +615,17 @@ const UntrustedImgNode: NonNullable<Components['img']> = ({ src, alt, title, nod
   if (!parsed) {
     const altText = alt?.trim() || null;
     const titleText = rawTitle?.trim() || null;
-    if (!altText && !titleText) return null;
+    const rawSrc = src ? stripInvisibleSigns(String(src)).trim() : '';
+    if (!altText && !titleText && !rawSrc) return null;
     return (
       <span className="inline-flex flex-wrap gap-1">
         {altText ? <bdi>{altText}</bdi> : null}
+        {rawSrc ? <bdi className="break-all font-mono text-xs text-muted">{rawSrc}</bdi> : null}
         {titleText ? <bdi>{titleText}</bdi> : null}
       </span>
     );
   }
-  return <UntrustedImage src={parsed.href} host={parsed.host} alt={alt || undefined} title={rawTitle || undefined} />;
+  return <UntrustedImage src={parsed.href} host={parsed.host} displayHref={parsed.displayHref} alt={alt || undefined} title={rawTitle || undefined} />;
 };
 
 const UntrustedAnchorNode: NonNullable<Components['a']> = function UntrustedAnchorNodeInner({ href, children, node }) {
@@ -1159,11 +1179,23 @@ const STATIC_COMPONENTS: Components = {
   input: MarkdownStaticInputNode,
 };
 
+const UntrustedOlNode: NonNullable<Components['ol']> = ({ children, node, start }) => {
+  const hastProps = (node as HastLikeNode | undefined)?.properties;
+  const rawDigits = hastProps?.dataOlDigits ?? hastProps?.['data-ol-digits'];
+  const digits = typeof rawDigits === 'string' || typeof rawDigits === 'number' ? Number(rawDigits) : 1;
+  return (
+    <ol start={start} style={digits > 1 ? { paddingLeft: `calc(${digits}ch + 1em)` } : undefined}>
+      {children}
+    </ol>
+  );
+};
+
 const UNTRUSTED_COMPONENTS: Components = {
   a: UntrustedAnchorNode,
   img: UntrustedImgNode,
   table: UntrustedTableNode,
   pre: UntrustedPreNode,
+  ol: UntrustedOlNode,
   input: UntrustedInputNode,
 };
 

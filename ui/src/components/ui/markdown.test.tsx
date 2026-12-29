@@ -1112,9 +1112,10 @@ describe('Markdown untrusted mode (letters from outside)', () => {
       expect(a.getAttribute('target')).toBe('_blank');
       expect(a.getAttribute('rel')).toBe('noopener noreferrer');
     }
-    expect(container.textContent).toContain('bad-file');
-    expect(container.textContent).toContain('bad-js');
-    expect(container.textContent).toContain('bad-rel-slash');
+    expect(container.textContent).toContain('bad-file (file:///etc/passwd)');
+    expect(container.textContent).toContain('bad-js (javascript:alert(1))');
+    expect(container.textContent).toContain('bad-rel-slash (/chat/ses_1234567890)');
+    expect(container.textContent).toContain('bad-rel-dot (./secret.md)');
   });
 
   it('writes the real address behind every link unless its words are that very address, and exposes punycode, userinfo, and direction marks', () => {
@@ -1124,6 +1125,8 @@ describe('Markdown untrusted mode (letters from outside)', () => {
       '[avibe.bot/](https://avibe.bot)',
       '[https://avibe.bot](https://avibe.bot/)',
       '[avibe.bot/docs](https://avibe.bot/docs)',
+      '[https://avibe.bot/中文](https://avibe.bot/中文)',
+      '[https://avibe.bot?x=1](https://avibe.bot?x=1)',
       'https://avibe.bot/guide',
       'alice@example.com',
       // Only host written while leading deeper: shows full address.
@@ -1240,7 +1243,10 @@ describe('Markdown untrusted mode (letters from outside)', () => {
     const buttons = [...container.querySelectorAll<HTMLButtonElement>('[data-untrusted-image]')];
     expect(buttons).toHaveLength(1);
     expect(buttons[0].textContent).toContain('图片，点一下才加载');
-    expect(buttons[0].textContent).toContain('cdn.example.com');
+    expect(buttons[0].textContent).toContain('https://cdn.example.com/pic.png');
+    // Disallowed image addresses stay visible as text instead of vanishing.
+    expect(container.textContent).toContain('Bad data (data:image/svg+xml,<svg/>)');
+    expect(container.textContent).toContain('Bad local (/api/media/secret_1)');
 
     fireEvent.click(buttons[0]);
     const img = container.querySelector('img');
@@ -1312,5 +1318,68 @@ describe('Markdown untrusted mode (letters from outside)', () => {
       ['true', 'true'],
       ['false', 'true'],
     ]);
+  });
+
+  it('preserves written ordered-list numbers and adds left gutter room for long numbers', () => {
+    const { container } = renderUntrusted({
+      content: '1. first\n5. fifth\n\nbetween\n\n1986. A great year.',
+    });
+    const lists = [...container.querySelectorAll('ol')];
+    expect(lists).toHaveLength(2);
+    expect([...lists[0].querySelectorAll('li')].map((li) => li.getAttribute('value'))).toEqual(['1', '5']);
+    expect(lists[1].querySelector('li')?.getAttribute('value')).toBe('1986');
+    expect(lists[1].style.paddingLeft).toBe('calc(4ch + 1em)');
+  });
+
+  it('shows the whole address for web images with break-all and reveals every unique word across 500 seeded random letters', () => {
+    const longImg = '![a](https://accounts.google.com.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.evil.example/secret-path.png)';
+    const { container: imgDom } = renderUntrusted({ content: longImg });
+    const imgBtn = imgDom.querySelector<HTMLButtonElement>('[data-untrusted-image]')!;
+    expect(imgBtn.textContent).toContain('https://accounts.google.com.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.evil.example/secret-path.png');
+    expect(imgBtn.innerHTML).toContain('break-all');
+    cleanup();
+
+    // Seeded random-letter oracle (from gate deputy oracle.test.tsx): no unique word may vanish.
+    const N = 500;
+    let seed = 1;
+    const rnd = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return Math.floor((seed / 2147483648) * n);
+    };
+    const words = (s: string) => s.match(/[\p{L}\p{N}]{3,}/gu) ?? [];
+    let k = 0;
+    const W = () => `wort${(k += 1)}x`;
+    const P = [
+      () => W(), () => W(), () => ' ', () => '\n', () => '\n\n', () => '*', () => '**', () => '_',
+      () => '~~', () => '~', () => '`', () => '```', () => '> ', () => '- ', () => '1. ', () => '# ',
+      () => '|', () => '|\n|---|---|\n|',
+      () => `[${W()}](https://a.example/${W()})`,
+      () => `[${W()}](${W()})`,
+      () => `![${W()}](https://a.example/${W()}.png "${W()}")`,
+      () => `![${W()}](${W()})`,
+      () => `[${W()}]: https://a.example/${W()} "${W()}"\n`,
+      () => `[^${W()}]`,
+      () => `[^${W()}]: ${W()}`,
+      () => `<!-- ${W()} -->`,
+      () => `<${W()} a="${W()}">`,
+      () => `</${W()}>`,
+      () => '[', () => ']', () => '(', () => ')', () => '!', () => '\\', () => '    ', () => '\t',
+      () => `<https://a.example/${W()}>`,
+      () => ` "${W()}"`, () => '&amp;', () => '---\n', () => ':',
+      () => `[${W()}][${'abc'[rnd(3)]}]`,
+      () => `\n[${'abc'[rnd(3)]}]: https://b.example/${W()} '${W()}'\n`,
+    ];
+
+    let missingCount = 0;
+    for (let i = 0; i < N; i += 1) {
+      k = 0;
+      const sample = Array.from({ length: 2 + rnd(14) }, () => P[rnd(P.length)]()).join('');
+      const { container } = renderUntrusted({ content: sample });
+      const text = container.textContent ?? '';
+      cleanup();
+      const missing = words(sample).filter((w) => w.startsWith('wort') && !text.includes(w));
+      if (missing.length > 0) missingCount += 1;
+    }
+    expect(missingCount).toBe(0);
   });
 });

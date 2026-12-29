@@ -43,6 +43,7 @@ export interface PartnerCardViewProps {
   notFound?: boolean;
   /** Phone back control ("< 通讯录"). Omitted on desktop split view. */
   onBack?: () => void;
+  backLabel?: string;
   /** SPA navigator for links (打开对话, 它的设置, 全部 N 件, 正在跑的会话). */
   onNavigate?: (href: string) => void;
   /** Renders one wait row from P3 (`workbench/waits/`). Omitted until P3's row is wired in. */
@@ -116,6 +117,7 @@ export function PartnerCardView({
   error = null,
   notFound = false,
   onBack,
+  backLabel,
   onNavigate,
   renderWaitRow,
   emailSlot,
@@ -132,7 +134,7 @@ export function PartnerCardView({
   if (notFound || !model) {
     return (
       <div className="flex w-full flex-col gap-5">
-        {onBack ? <PhoneCardBackButton onBack={onBack} /> : null}
+        {onBack ? <PhoneCardBackButton onBack={onBack} label={backLabel} /> : null}
         {!notFound && loading ? (
           <PartnerCardBodySkeleton label={t('common.loading')} />
         ) : (
@@ -148,7 +150,7 @@ export function PartnerCardView({
 
   return (
     <div className="flex w-full flex-col gap-5">
-      {onBack ? <PhoneCardBackButton onBack={onBack} /> : null}
+      {onBack ? <PhoneCardBackButton onBack={onBack} label={backLabel} /> : null}
 
       {model.failedTurn ? (
         <div className="flex flex-col gap-2.5 rounded-xl border border-pink/40 bg-surface px-4 py-3.5 shadow-elevation-0">
@@ -386,16 +388,17 @@ export function PartnerCardView({
   );
 }
 
-function PhoneCardBackButton({ onBack }: { onBack: () => void }) {
+function PhoneCardBackButton({ onBack, label }: { onBack: () => void; label?: string }) {
   const { t } = useTranslation();
   return (
     <button
       type="button"
+      data-card-back=""
       onClick={onBack}
       className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
     >
       <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
-      <span>{t('contacts.title')}</span>
+      <span>{label ?? t('contacts.title')}</span>
     </button>
   );
 }

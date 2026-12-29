@@ -213,7 +213,7 @@ function SenderFacePopover({
                 }, 1600);
               });
             }}
-            className={clsx('size-7 shrink-0 text-muted hover:text-foreground', copied && 'text-mint-ink')}
+            className={clsx('size-11 shrink-0 text-muted hover:text-foreground', copied && 'text-mint-ink')}
           >
             {copied ? <Check aria-hidden="true" className="size-3.5" /> : <Copy aria-hidden="true" className="size-3.5" />}
           </Button>
@@ -248,6 +248,43 @@ const stateTone = (letter: MailLetter) => {
   if (state === 'complained' || state === 'uncertain') return 'text-gold-ink';
   return NOT_GONE.has(state) || CAME_BACK.has(state) ? 'text-destructive-ink' : 'text-muted';
 };
+
+/** Copy button beside the recipient address in an open outgoing letter's head (sits above the fold overlay). */
+function RecipientAddressCopy({ address }: { address: string }) {
+  const { t } = useTranslation();
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<number | null>(null);
+  useEffect(() => () => { if (timer.current !== null) window.clearTimeout(timer.current); }, []);
+  return (
+    <button
+      type="button"
+      data-letter-recipient-copy=""
+      aria-label={
+        copied
+          ? t('letters.mailbox.card.copiedAddressAria', { address })
+          : t('letters.mailbox.card.copyAddressAria', { address })
+      }
+      onClick={(event) => {
+        event.stopPropagation();
+        void copyTextToClipboard(address).then((done) => {
+          if (!done) return;
+          setCopied(true);
+          if (timer.current !== null) window.clearTimeout(timer.current);
+          timer.current = window.setTimeout(() => {
+            timer.current = null;
+            setCopied(false);
+          }, 1600);
+        });
+      }}
+      className={clsx(
+        'pointer-events-auto relative z-10 inline-grid size-6 shrink-0 place-items-center rounded text-muted transition-colors after:absolute after:-inset-2.5 hover:bg-surface-wash hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+        copied && 'text-mint-ink',
+      )}
+    >
+      {copied ? <Check aria-hidden="true" className="size-3.5" /> : <Copy aria-hidden="true" className="size-3.5" />}
+    </button>
+  );
+}
 
 /** One head component for both folded and open letters (and `SendLetterCard` without folding):
  *  edge-to-edge fold/unfold `<button>` underneath (`absolute inset-0`) with `aria-expanded` & `aria-controls`,
@@ -388,10 +425,11 @@ function LetterHeadRow({
                   {/* To whom, whole and never cut, as text: while it waits, that is what he checks, so it is ink. */}
                   <span
                     data-letter-recipient=""
-                    className={clsx('inline-flex min-w-0 max-w-full flex-wrap items-baseline gap-x-1.5', letter.state === 'asks' && '[&_bdi]:text-foreground')}
+                    className={clsx('inline-flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5', letter.state === 'asks' && '[&_bdi]:text-foreground')}
                   >
                     <span className="shrink-0">{t('contacts.mail.to')}</span>
                     <bdi className="min-w-0 break-all font-mono">{letter.who.address}</bdi>
+                    <RecipientAddressCopy address={letter.who.address} />
                   </span>
                 </>
               ) : (
@@ -466,7 +504,8 @@ function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: {
           onClick={() => setWhole(true)}
           className="self-start text-xs font-medium text-mint-ink underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          {cutByLines ? t('contacts.mail.send.wholeText', { count: lines.length - SHOWN }) : t('contacts.mail.send.showAll')}
+          {/* How many lines follow is known of bare text alone; Markdown is clamped by height. */}
+          {cutByLines && !markdown ? t('contacts.mail.send.wholeText', { count: lines.length - SHOWN }) : t('contacts.mail.send.showAll')}
         </button>
       ) : null}
       <LetterFiles files={letter.files} veiled={veiled} later={letter.later} until={letter.laterUntil} letterId={letter.id} onChanged={onFilesChanged} />
