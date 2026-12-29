@@ -1,0 +1,140 @@
+"""Which files go along with a letter, and that what is sealed is what was summed."""
+import os
+import sys
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
+
+from core import mail_sources
+from core.mail import MailError
+from core.mail_enclosed import sum43
+from vibe.mail_pieces import PIECE
+
+HERE = pytest.mark.skipif(sys.platform == "win32", reason="POSIX files")
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "me"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "me"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "me")
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "me/.avibe"))
+    for name in ("AVAULT_HOME", "AVAULT_STORE_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / "me/work").mkdir(parents=True)
+    return tmp_path / "me"
+
+
+def _put(path: Path, data=b"hello"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def _why(path, **kwargs):
+    with pytest.raises(MailError) as refused:
+        mail_sources.take(str(path), **kwargs)
+    return refused.value.code
+
+
+@pytest.mark.parametrize("size", [0, 5, PIECE - 1, PIECE, PIECE + 1, 2 * PIECE])
+def test_each_piece_has_its_sum_and_comes_back_as_it_was(home, size):
+    data = os.urandom(1024) * (size // 1024 + 1)
+    data = data[:size]
+    source = mail_sources.take(str(_put(home / "work/a.bin", data)))
+    pieces = [data[at:at + PIECE] for at in range(0, size, PIECE)] or [b""]
+    assert (source.size, source.sha256, list(source.sums)) == (size, sum43(sha256(data).digest()), [sum43(sha256(each).digest()) for each in pieces])
+    assert [mail_sources.read(source, n) for n in range(len(pieces))] == pieces
+
+
+@pytest.mark.parametrize("where", ["state/vibe.sqlite", "config/config.json", "custody/x", "logs/a.log", "memory/a.md", "x", "state/vault/machine.key", "state/mail/other", "state/agent_core/jobs/out.log", "backups/a.zip",
+                                   "added-next-year/a.txt"])
+def test_nothing_of_avibes_own_goes(home, where):
+    assert _why(_put(home / ".avibe" / where)) == "file_is_ours"
+
+
+@pytest.mark.parametrize("where", ["bots/coo/report.pdf", "bots/coo/work/deep/a.md", "show/ses1/public/a.png", "attachments/avibe/ses1/a.png", "state/mail/files/letter_01/a.pdf", "tmp/a.txt"])
+def test_what_a_partner_works_with_goes(home, where):
+    assert mail_sources.take(str(_put(home / ".avibe" / where))).size == 5
+
+
+def test_the_vault_lies_where_it_was_put(home, monkeypatch, tmp_path):
+    monkeypatch.setenv("AVAULT_HOME", str(tmp_path / "keys"))
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "elsewhere"))
+    assert [_why(_put(path)) for path in (tmp_path / "keys/machine.key", home / ".avibe/state/vault/machine.key", tmp_path / "elsewhere/state/a", home / ".avault/a")] == ["file_is_ours"] * 4
+
+
+def test_the_folder_of_an_old_installation_is_avibes_too(home, monkeypatch):
+    monkeypatch.delenv("AVIBE_HOME")
+    monkeypatch.setattr(mail_sources.paths, "get_vibe_remote_dir", lambda: home / ".vibe_remote")
+    assert _why(_put(home / ".vibe_remote/state/a.txt")) == "file_is_ours" and mail_sources.take(str(_put(home / ".vibe_remote/bots/coo/a.txt"))).size == 5
+
+
+@HERE
+def test_no_other_way_leads_there(home):
+    ours = _put(home / ".avibe/state/secret.txt")
+    (home / "work/link.txt").symlink_to(ours)
+    (home / "work/folder").symlink_to(ours.parent)
+    (home / ".avibe/bots/coo").mkdir(parents=True)
+    (home / ".avibe/bots/coo/link").symlink_to(ours)
+    ways = [home / "work/link.txt", home / "work/folder/secret.txt", home / ".avibe/bots/coo/link", home / ".avibe/bots/../state/secret.txt"]
+    if os.path.exists(home / ".AVIBE"):  # A disk on which both spellings are one folder.
+        ways.append(home / ".AVIBE/State/secret.txt")
+    assert [_why(way) for way in ways] == ["file_is_ours"] * len(ways)
+
+
+@HERE
+def test_only_an_ordinary_file_is_read(home):
+    os.mkfifo(home / "work/pipe")
+    assert [_why(path) for path in (home / "work/pipe", home / "work", home / "work/none", "/dev/zero")] == ["no_such_file"] * 4
+
+
+def test_what_is_too_large_is_not_even_read(home, monkeypatch):
+    path = _put(home / "work/a.bin", b"123456")
+    assert _why(path, room=5) == "files_too_large" and mail_sources.take(str(path), room=6).size == 6
+
+
+def test_a_file_that_somebody_still_writes_does_not_go(home, monkeypatch):
+    path = _put(home / "work/a.bin", b"x" * 100)
+    real = mail_sources.sha256
+
+    def grows(*args):
+        with open(path, "ab") as file:
+            file.write(b"y")
+        return real(*args)
+
+    monkeypatch.setattr(mail_sources, "sha256", grows)
+    assert _why(path) == "file_changed"
+
+
+@pytest.mark.parametrize("change", ["other bytes", "longer", "shorter", "gone", "another file"])
+def test_what_changed_meanwhile_is_never_sealed(home, change):
+    data = b"a" * PIECE + b"b" * 10
+    path = _put(home / "work/a.bin", data)
+    source = mail_sources.take(str(path))
+    if change == "gone":
+        path.unlink()
+    elif change == "another file":
+        path.unlink()
+        _put(path, b"c" * len(data))
+    else:
+        path.write_bytes(data[:-1] + b"c" if change == "other bytes" else data + b"b" if change == "longer" else data[:-1])
+    with pytest.raises(MailError) as refused:
+        mail_sources.read(source, 1)
+    assert refused.value.code == ("no_such_file" if change == "gone" else "file_changed")
+    if change in ("longer", "shorter"):  # Though the first piece is still what it was.
+        with pytest.raises(MailError):
+            mail_sources.read(source, 0)
+
+
+def test_a_large_file_takes_no_room_in_memory(home):
+    import tracemalloc
+
+    path = home / "work/large.bin"
+    with open(path, "wb") as file:
+        file.truncate(5 * PIECE)
+    tracemalloc.start()
+    mail_sources.take(str(path))
+    assert tracemalloc.get_traced_memory()[1] < 8 << 20
+    tracemalloc.stop()

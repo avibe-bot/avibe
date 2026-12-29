@@ -11,9 +11,9 @@ from dataclasses import dataclass
 
 from core import mail_files
 from core.mail import MAX_BODY_BYTES, MailError
+from vibe.mail_pieces import LARGEST, PIECE, sealed_length
 
-MOST, BYTES = 100, 2_000_000_000
-PIECE = 16 << 20
+MOST, BYTES = 100, LARGEST
 _HEAD = "-- \nFiles sent with this letter. An Avibe that is up to date fetches them:\n"
 _LINE = re.compile(r"- (0|[1-9][0-9]{0,9}) ([A-Za-z0-9_-]{43}) ([^\n]+)")
 _BLOCK = re.compile(r"(?:\A|\n\n)" + re.escape(_HEAD) + r"((?:" + _LINE.pattern + r")(?:\n" + _LINE.pattern + r")*)\Z")
@@ -31,9 +31,8 @@ def sum43(digest: bytes) -> str:
 
 
 def lies(size: int) -> int:
-    """How long a file of that size is where it waits: in sealed pieces, each padded, so it says nothing of who sent it."""
-    pieces = [min(PIECE, size - at) for at in range(0, size, PIECE)] or [0]
-    return sum(48 + 65_536 * -(-(314 + piece) // 65_536) for piece in pieces)
+    """How long a file of that size is where it waits: in sealed pieces, each padded."""
+    return sum(sealed_length(min(PIECE, size - at)) for at in range(0, size, PIECE) or [0])
 
 
 def _sound(files: list[Enclosed]) -> bool:
