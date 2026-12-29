@@ -511,7 +511,6 @@ class DeviceSessions:
         from avibe_device.sentence import is_complete_sentence
 
         parts, covered, skipped = [], [], []
-        over_budget = False
         unavailable = unavailable or {}
         for output in outputs:
             prose = (spoken_text(output["text"], name, bot, mail_names)
@@ -525,11 +524,9 @@ class DeviceSessions:
             chunks = [part for _, _, part in sentences(prose)]
             if not chunks or any(not is_complete_sentence(part) for part in chunks):
                 return None
-            if unavailable.get(key) == "audio_too_long":
-                over_budget = True
             parts.extend(chunks)
             covered.append(key)
-        over_budget = over_budget or len(parts) > 2 or sum(map(len, parts)) > 120
+        over_budget = len(parts) > 2 or sum(map(len, parts)) > 120
         return device_pending.Projection(tuple(parts) if not over_budget else (), tuple(covered),
                                          tuple(skipped), over_budget) if covered else None
 
@@ -610,17 +607,47 @@ class DeviceSessions:
             raise ValueError("device_playback_mismatch")
         return conversation, envelope
 
-    async def playback_unavailable(self, peer, cid, rid, segments, reason):
+    def _read_current_result(self, peer, conversation, selected):
+        from avibe_device.v2 import Store
+
+        with self._bound(peer, conversation.binding, conversation=conversation) as (conn, binding):
+            return device_pending.current_result(conn, Store(binding.launch.root), binding, selected.request_id,
+                self._bound_projector(conn, binding, conversation))
+
+    async def playback_unavailable(self, peer, cid, rid, segments, reason, *, deadline=None):
         conversation, envelope = await self._envelope(peer, cid, rid, segments)
         if envelope.phase != "prepared" or reason not in {"audio_too_long", "invalid_speech"}:
             raise ValueError("device_playback_mismatch")
-        if envelope.source_request_id:
-            conversation.unavailable_outputs.update(dict.fromkeys(envelope.outputs, reason))
-        if envelope.notify:
-            if envelope.news is not None or reason == "invalid_speech":
-                self._retire(conversation, envelope.result or envelope.news)
-            conversation.signal.set()
-        conversation.envelope = None
+        envelope.phase = "withheld"  # The same prepared envelope cannot now start.
+        try:
+            if envelope.result is not None and reason == "audio_too_long":
+                def mark(until):
+                    from avibe_device.v2 import Store
+
+                    with self._bound(peer, conversation.binding, write=True, deadline=until,
+                                     conversation=conversation) as (conn, binding):
+                        if time.monotonic() >= until:
+                            raise ValueError("deadline_expired")
+                        if conversation.envelope is not envelope or envelope.phase != "withheld":
+                            return False
+                        return device_pending.mark_audio_too_long(conn, Store(binding.launch.root), binding,
+                            envelope.result, self._bound_projector(conn, binding, conversation))
+
+                step, cancelled = await land_step(asyncio.to_thread(_retry_writer, mark, deadline))
+                marked = step.result()
+                if cancelled:
+                    raise asyncio.CancelledError
+                if not marked:
+                    raise ValueError("device_playback_mismatch")
+            elif envelope.source_request_id and reason == "invalid_speech":
+                conversation.unavailable_outputs.update(dict.fromkeys(envelope.outputs, reason))
+        finally:
+            if conversation.envelope is envelope:
+                conversation.envelope = None
+            if envelope.notify:
+                if envelope.news is not None or reason == "invalid_speech":
+                    self._retire(conversation, envelope.result or envelope.news)
+                conversation.signal.set()
 
     async def playback(self, peer, cid, rid, segments, *, phase="drained", deadline=None, playback_id=None):
         conversation, envelope = await self._envelope(peer, cid, rid, segments)
@@ -628,7 +655,18 @@ class DeviceSessions:
             # This freezes eligibility before wire playback, never a heard receipt.
             if conversation.epoch is not None:
                 playback_id = identifier(playback_id)
-            if envelope.notify and not await self.idle_validate(peer, cid, rid):
+            if envelope.notify:
+                if not await self.idle_validate(peer, cid, rid):
+                    raise ValueError("device_playback_mismatch")
+            elif envelope.result is not None:
+                current = await asyncio.to_thread(self._read_current_result, peer, conversation, envelope.result)
+                if current != envelope.result:
+                    if conversation.envelope is envelope:
+                        conversation.envelope = None
+                        if conversation.idle_link:
+                            conversation.signal.set()
+                    raise ValueError("speech_withheld")
+            if conversation.closed or conversation.envelope is not envelope or envelope.phase != "prepared":
                 raise ValueError("device_playback_mismatch")
             envelope.playback_id = playback_id
             envelope.phase = "started"
@@ -655,8 +693,7 @@ class DeviceSessions:
                                                        rid if envelope.notify else "", playback_id or rid, rid, tuple(segments))
                     # The deadline bounds writer admission, not the commit of
                     # an acquired and fully verified drain receipt.
-                    return device_pending.settle(conn, Store(binding.launch.root), binding, active, receipt,
-                        phase=phase, playable=self._bound_projector(conn, binding, conversation))
+                    return device_pending.settle(conn, Store(binding.launch.root), binding, active, receipt, phase=phase)
             try:
                 step, cancelled = await land_step(asyncio.to_thread(_retry_writer, settle, deadline))
                 settled = step.result()
@@ -811,8 +848,6 @@ class DeviceSessions:
                                                   "segment_ids": envelope.segments, "committed_ns": opportunity.committed_ns}}
 
     async def idle_validate(self, peer, cid, rid):
-        from avibe_device.v2 import Store
-
         conversation = self._conversation(cid)
         envelope = conversation.envelope
         if not conversation.online or not conversation.idle or not envelope or not envelope.notify or envelope.request_id != rid:
@@ -823,14 +858,10 @@ class DeviceSessions:
             if live is None or selected.request_id in live.attempted:
                 return False
 
-        def read():
-            with self._bound(peer, conversation.binding, conversation=conversation) as (conn, binding):
-                return device_pending.current_result(conn, Store(binding.launch.root), binding, selected.request_id,
-                    self._bound_projector(conn, binding, conversation))
         # Resolve the zone before reading current durable eligibility. A voice
         # off write can commit while that worker is still resolving the zone.
         await self._refresh_quiet_policy(conversation, for_send=True)
-        current = await asyncio.to_thread(read)
+        current = await asyncio.to_thread(self._read_current_result, peer, conversation, selected)
         if current != selected:
             return False
         with self._owners_lock:

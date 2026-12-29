@@ -37,7 +37,7 @@ def test_news_uses_real_complete_attributed_results_beyond_audio_budget(receipt_
         assert not long_result.parts
         envelope = pending.Envelope(long_result, "epoch", "notice", "play", "notice", ("s1",))
         assert not pending.settle(conn, h.store, h.conversation.binding, envelope, envelope,
-                                  phase="drained", playable=projector(h))
+                                  phase="drained")
         assert pending.current_result(conn, h.store, h.conversation.binding, long_result.request_id,
                                       projector(h)) == long_result
     assert not any(entry["settled"] for entry in h.pending_entries.values())
@@ -56,14 +56,14 @@ def test_offered_revision_and_malformed_committed_fact_are_revalidated(receipt_o
         current = pending.current_result(conn, h.store, h.conversation.binding, rid, projector(h))
         assert current != selected
         assert not pending.settle(conn, h.store, h.conversation.binding, envelope, envelope,
-                                  phase="drained", playable=projector(h))
+                                  phase="drained")
         original_json = conn.scalar(select(messages.c.content_json).where(messages.c.id == row["id"]))
         conn.execute(messages.update().where(messages.c.id == row["id"]).values(content_json="{bad"))
         assert not pending.awaiting_wake(conn, h.store, h.conversation.binding, projector(h), include_news=True)
         assert pending.current_result(conn, h.store, h.conversation.binding, rid, projector(h)) is None
         edited = replace(envelope, result=current)
         assert not pending.settle(conn, h.store, h.conversation.binding, edited, edited,
-                                  phase="drained", playable=projector(h))
+                                  phase="drained")
         conn.execute(messages.update().where(messages.c.id == row["id"]).values(content_json=original_json))
         assert pending.current_result(conn, h.store, h.conversation.binding, rid, projector(h)) == current
     assert not h.pending_entries[rid]["settled"]

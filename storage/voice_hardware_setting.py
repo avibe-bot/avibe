@@ -41,6 +41,8 @@ def set_enabled(conn: Connection, value: bool) -> None:
     conn.execute(stmt.on_conflict_do_update(
         index_elements=[state_meta.c.key],
         set_={"value_json": stmt.excluded.value_json, "updated_at": stmt.excluded.updated_at},
+        # An already enabled row still has the same recovery scope.
+        where=state_meta.c.value_json.is_not("true") if value else None,
     ))
 
 

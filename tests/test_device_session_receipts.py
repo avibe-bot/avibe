@@ -1185,3 +1185,31 @@ async def test_matching_drain_deadline_limits_admission_not_an_acquired_receipt_
         expected = {row["id"]: hashlib.sha256(body.encode()).hexdigest()}
         assert written == [expected] and h.pending_entries[rid]["settled"] == expected
     assert conversation.envelope is None
+
+
+async def test_audio_limit_marker_failed_write_keeps_original_result_recoverable(receipt_owner):
+    from sqlalchemy import event
+    from sqlalchemy.exc import OperationalError
+
+    h = receipt_owner
+    original = await h.reserve()
+    h.complete(original, "Original result.")
+    rid, _ = await h.answer()
+    envelope = h.conversation.envelope
+    writer = get_cached_sqlite_engine(synchronous_full=True)
+
+    def fail_window_write(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("INSERT INTO state_meta") and voice_hardware_setting.PENDING_KEY in parameters:
+            return "INSERT INTO test_no_such_window_table DEFAULT VALUES", ()
+        return statement, parameters
+
+    event.listen(writer, "before_cursor_execute", fail_window_write, retval=True)
+    try:
+        with pytest.raises(OperationalError, match="no such table"):
+            await h.owner.playback_unavailable(h.peer, h.conversation.id, rid, envelope.segments, "audio_too_long")
+    finally:
+        event.remove(writer, "before_cursor_execute", fail_window_write)
+    assert h.conversation.envelope is None
+    assert set(h.pending_entries[original]) == {"delivery", "settled"}
+    await h.answer()
+    assert h.speech == ["Original result."]

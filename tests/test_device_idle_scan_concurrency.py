@@ -26,7 +26,7 @@ from vibe import voicebox_settings
 pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(os.name == "nt", reason="POSIX managed listener")]
 
 
-async def seed_window(client, runtime):
+async def seed_window(client, runtime, texts=("A stored result.",) * 128):
     from avibe_device.v2 import Store
 
     root = voicebox_settings.state_dir()
@@ -40,21 +40,21 @@ async def seed_window(client, runtime):
 
     def seed():
         # Actual durable reservation, Delivery and Turn writers. No Agent
-        # execution or live commit signal. Keep all 128 entries eligible.
+        # execution or live commit signal.
         fixture = SimpleNamespace(engine=runtime.engine, states={})
         store = Store(root)
         outputs = []
-        for _ in range(128):
+        for text in texts:
             rid = str(uuid4())
             with runtime.engine.connect() as conn, store._locked(), conn.begin():
                 conn.exec_driver_sql("BEGIN IMMEDIATE")
                 fixture.states[rid], created = device_pending.reserve(conn, store, binding, rid, "Fixture question")
                 assert created
-            outputs.append(ReceiptHarness.complete(fixture, rid, "A stored result.")["id"])
+            outputs.append(ReceiptHarness.complete(fixture, rid, text)["id"])
         return outputs
 
     outputs = await asyncio.to_thread(seed)
-    assert len(_pending_window(runtime)["requests"]) == 128
+    assert len(_pending_window(runtime)["requests"]) == len(texts)
     return board, base, pin, outputs
 
 

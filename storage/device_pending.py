@@ -2,8 +2,8 @@
 
 Call inside the verified binding transaction (Store flock, then SQLite).
 Writers require the caller's explicit BEGIN IMMEDIATE. Only the active envelope
-owner can supply a drain. This slice grants recovery on wake only. A later live
-notification must independently prove a fresh completion on a live connection.
+owner can supply a drain. A live notification independently
+proves a fresh completion on a live connection.
 """
 from __future__ import annotations
 
@@ -59,6 +59,16 @@ class Result:
 
 
 @dataclass(frozen=True)
+class _OutputFacts:
+    delivery_id: str
+    turn_id: str
+    keys: tuple[OutputKey, ...]
+    rows: list[dict]
+    recent_same_device: bool
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
 class Envelope:
     result: Result
     connection_epoch: str
@@ -99,7 +109,9 @@ def _load(conn, scope):
         raise ValueError('invalid recovery window')
     for entry in entries.values():
         if (not isinstance(entry['delivery'], str) or not isinstance(entry['settled'], dict)
-                or any(not isinstance(rev, str) for rev in entry['settled'].values())):
+                or any(not isinstance(rev, str) for rev in entry['settled'].values())
+                or ('audio_too_long' in entry and (not isinstance(entry['audio_too_long'], str)
+                                                  or len(entry['audio_too_long']) != 64))):
             raise ValueError('invalid recovery entry')
     return entries
 
@@ -185,7 +197,7 @@ def _recent_same_device(admitted_at, terminal_at):
         return False
 
 
-def _result(conn, binding, scope, rid, entry, playable):
+def _output_facts(conn, binding, scope, rid, entry):
     state = surface_text._status(conn, binding, rid)
     delivery_id = entry['delivery']
     if (state['original_delivery_id'] != delivery_id or not state['completed']
@@ -218,24 +230,41 @@ def _result(conn, binding, scope, rid, entry, playable):
             outputs.append(output)
     if not outputs:
         return None
-    projection = playable(outputs)
-    if (not isinstance(projection, Projection) or not projection.covered
-            or type(projection.over_budget) is not bool
-            or bool(projection.parts) == projection.over_budget):
-        return None
-    # Check an exact ordered partition of the current page. A duplicate, stale
-    # revision, omission or extra key cannot become a partial receipt.
-    skipped = set(projection.skipped)
-    if (projection.skipped != tuple(key for key in keys if key in skipped)
-            or projection.covered != tuple(key for key in keys if key not in skipped)):
-        return None
-    return Result(scope, rid, delivery_id, state["turn_id"], projection.covered, projection.skipped,
-                  projection.parts, projection.over_budget, _recent_same_device(event.get("at"), terminal_at), expires)
+    return _OutputFacts(delivery_id, state['turn_id'], tuple(keys), outputs,
+                        _recent_same_device(event.get('at'), terminal_at), expires)
 
 
-def _safe_result(conn, binding, scope, rid, entry, playable):
+def _complete_partition(keys, covered, skipped):
+    # Preserve page order and account for every current revision exactly once.
+    skipped_keys = set(skipped)
+    return (bool(covered) and skipped == tuple(key for key in keys if key in skipped_keys)
+            and covered == tuple(key for key in keys if key not in skipped_keys))
+
+
+def _rendered_revision(turn_id, covered, skipped, parts):
+    """One receipt-free fingerprint for the whole rendered envelope, never its text."""
+    encoded = json.dumps((turn_id, covered, skipped, parts), separators=(',', ':'))
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _result(conn, binding, scope, rid, entry, playable):
+    facts = _output_facts(conn, binding, scope, rid, entry)
+    if facts is None:
+        return None
+    projection = playable(facts.rows)
+    if (not isinstance(projection, Projection) or type(projection.over_budget) is not bool
+            or bool(projection.parts) == projection.over_budget
+            or not _complete_partition(facts.keys, projection.covered, projection.skipped)):
+        return None
+    oversized = projection.over_budget or ('audio_too_long' in entry and entry['audio_too_long'] ==
+        _rendered_revision(facts.turn_id, projection.covered, projection.skipped, projection.parts))
+    return Result(scope, rid, facts.delivery_id, facts.turn_id, projection.covered, projection.skipped,
+                  () if oversized else projection.parts, oversized, facts.recent_same_device, facts.expires_at)
+
+
+def _safe_read(read, *args):
     try:
-        return _result(conn, binding, scope, rid, entry, playable)
+        return read(*args)
     except (SurfaceError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return None
     except OperationalError as error:
@@ -266,7 +295,7 @@ def awaiting_wake(conn, store, binding, playable, *, include_news=False):
     scope, entries = _window(conn, store, binding)
     results = []
     for rid, entry in entries.items():
-        result = _safe_result(conn, binding, scope, rid, entry, playable)
+        result = _safe_read(_result, conn, binding, scope, rid, entry, playable)
         if result and (include_news or not result.over_budget):
             results.append(result)
     return tuple(results)
@@ -276,10 +305,24 @@ def current_result(conn, store, binding, request_id, playable):
     """Revalidate one offered revision rather than scanning the entire badge."""
     scope, entries = _window(conn, store, binding)
     entry = entries.get(request_id)
-    return _safe_result(conn, binding, scope, request_id, entry, playable) if entry else None
+    return _safe_read(_result, conn, binding, scope, request_id, entry, playable) if entry else None
 
 
-def settle(conn, store, binding, active, receipt, *, phase, playable):
+def mark_audio_too_long(conn, store, binding, prepared, playable):
+    """Mark one verified pre-start whole rendering in its existing request entry."""
+    scope, entries = _window(conn, store, binding)
+    entry = entries.get(prepared.request_id)
+    if scope != prepared.scope or not entry or not prepared.parts or prepared.over_budget:
+        return False
+    current = _safe_read(_result, conn, binding, scope, prepared.request_id, entry, playable)
+    if current != prepared or current.parts != prepared.parts:
+        return False
+    entry['audio_too_long'] = _rendered_revision(prepared.turn_id, prepared.outputs, prepared.skipped, prepared.parts)
+    _save(conn, scope, entries)
+    return True
+
+
+def settle(conn, store, binding, active, receipt, *, phase):
     """Only the current owner's full drain can advance these exact revisions."""
     if (phase != 'drained' or active is None or active != receipt or not active.segments
             or active.result.over_budget):
@@ -295,9 +338,12 @@ def settle(conn, store, binding, active, receipt, *, phase, playable):
     entry = entries.get(result.request_id)
     if not entry:
         return False
-    # The original request or its attested carry can disappear mid-playback.
-    current = _safe_result(conn, binding, scope, result.request_id, entry, playable)
-    if current != result:
+    # Admission proved the spoken partition. Recheck its original durable
+    # revisions and lifetime, not how current display names would render them.
+    facts = _safe_read(_output_facts, conn, binding, scope, result.request_id, entry)
+    if (facts is None or facts.delivery_id != result.delivery_id or facts.turn_id != result.turn_id
+            or facts.expires_at != result.expires_at or facts.recent_same_device != result.recent_same_device
+            or not _complete_partition(facts.keys, result.outputs, result.skipped)):
         return False
     entry['settled'].update(result.outputs)
     _save(conn, scope, entries)

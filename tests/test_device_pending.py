@@ -141,7 +141,7 @@ def test_expiry_uses_terminal_time_across_reopen_and_reconnect(receipt_owner, mo
     assert not recover(h)
     with transaction(h) as conn:
         assert not pending.settle(conn, h.store, h.conversation.binding, active, active,
-                                  phase='drained', playable=projector(h))
+                                  phase='drained')
     reopen(h)
     assert not recover(h)
     assert h.counts() == original
@@ -169,7 +169,7 @@ def test_unproven_age_is_web_only_after_reopen(receipt_owner, monkeypatch, stamp
     assert not recover(h)
     with transaction(h) as conn:
         assert not pending.settle(conn, h.store, h.conversation.binding, active, active,
-                                  phase='drained', playable=projector(h))
+                                  phase='drained')
         assert conn.scalar(select(session_turns.c.terminal_at)) == stamp
     assert h.counts() == (1, 1, 2)
 
@@ -195,7 +195,7 @@ def test_only_prose_drains_and_an_edited_link_can_be_spoken(receipt_owner):
     envelope = pending.Envelope(result, 'epoch', 'notify', 'play', 'capture', ('s1',))
     with transaction(h) as conn:
         assert pending.settle(conn, h.store, h.conversation.binding, envelope, envelope,
-                              phase='drained', playable=projector(h))
+                              phase='drained')
         raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == setting.PENDING_KEY))
         assert list(json.loads(raw)['requests'][rid]['settled']) == [prose['id']]
     reopen(h)
@@ -257,7 +257,7 @@ def test_request_lost_before_drain_refuses_without_writing(receipt_owner):
         window = select(state_meta.c.value_json).where(state_meta.c.key == setting.PENDING_KEY)
         before = conn.scalar(window)
         assert not pending.settle(conn, h.store, h.conversation.binding, envelope, envelope,
-                                  phase='drained', playable=projector(h))
+                                  phase='drained')
         assert conn.scalar(window) == before
     reopen(h)
     assert not recover(h)
@@ -275,7 +275,7 @@ def test_only_matching_full_drain_settles_exact_committed_revision(receipt_owner
     def settle(receipt, phase='drained'):
         with transaction(h) as conn:
             return pending.settle(conn, h.store, h.conversation.binding, active, receipt,
-                                  phase=phase, playable=projector(h))
+                                  phase=phase)
 
     for phase in ('shown', 'ready', 'started', 'cancelled'):
         assert not settle(active, phase)
@@ -348,7 +348,7 @@ def test_retired_target_never_reappears_after_new_write(receipt_owner, monkeypat
     # previous target. The original window can still be physically present.
     with transaction(h) as conn:
         assert not pending.settle(conn, h.store, h.conversation.binding, active, active,
-                                  phase='drained', playable=projector(h))
+                                  phase='drained')
         raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == setting.PENDING_KEY))
         if change in ('unpair', 'retarget'):
             assert rid in json.loads(raw)['requests']
@@ -501,3 +501,39 @@ def test_malformed_optional_window_withholds_recovery_but_keeps_new_work(receipt
     h.complete(fresh, 'Second.')
     assert not recover(h)
     assert h.counts()[0] == 2
+
+
+def test_audio_limit_witness_belongs_to_the_whole_prepared_rendering(receipt_owner):
+    h = receipt_owner
+    rid, _ = reserve(h)
+    h.complete(rid, '@<bot:main> delivered.')
+    with transaction(h) as conn:
+        state = surface_text._status(conn, h.conversation.binding, rid)
+        second = messages_service.append(conn, scope_id=None, session_id='ses_main', platform='avibe',
+            author='agent', source='agent', message_type='result', text='Also done.', content={'kind': 'result'},
+            metadata={'turn_id': state['turn_id']})
+
+    binding = h.conversation.binding
+    original, = recover(h)
+    assert original.parts == ('Vibey delivered.', 'Also done.')
+
+    def renamed(outputs):
+        return h.owner._project(outputs, 'Named partner', binding.bot)
+
+    with transaction(h) as conn:
+        # The raw revisions still match, but the new presentation was not oversized.
+        assert not pending.mark_audio_too_long(conn, h.store, binding, original, renamed)
+        assert pending.mark_audio_too_long(conn, h.store, binding, original, projector(h))
+    reopen(h)
+    binding = h.conversation.binding
+    assert not recover(h)
+    assert not h.pending_entries[rid]['settled']
+    with transaction(h) as conn:
+        news, = pending.awaiting_wake(conn, h.store, binding, projector(h), include_news=True)
+        assert news.over_budget and not news.parts and news.outputs == original.outputs
+        changed, = pending.awaiting_wake(conn, h.store, binding, renamed)
+        assert changed.parts == ('Named partner delivered.', 'Also done.')
+        conn.execute(messages.update().where(messages.c.id == second['id']).values(content_text='https://example.org/report'))
+    reduced, = recover(h)
+    assert reduced.parts == ('Vibey delivered.',)
+    assert reduced.outputs == original.outputs[:1] and not h.pending_entries[rid]['settled']

@@ -236,3 +236,44 @@ valid-open argument simplification and is not an exact-6674241 run. Because
 these follow-ups change the idle loop, the fixed follow-up head needs its own
 real-duration isolated soak alongside independent review. Neither soak is
 physical device or acoustic evidence.
+
+## Review follow-up: arm speech, settle the original revision
+
+The follow-up preserves the approved draft 3.5 contract. It fixes four separate
+boundaries exposed by the simulated board and two consumers missed by the first
+local gate. The original exact-head evidence remains attached to its own SHA.
+
+- Configuration: the three quiet preferences go through both full serializers.
+  The internal Settings merge base retains the saved values when an unrelated
+  patch omits them. The public payload and Settings controls need no new fields.
+- Projection: #6966 resolves known Contacts names from the existing scoped
+  snapshot alongside the same host projector. The original committed text still
+  determines the output revision. Unavailable names fall back to the local
+  label already used by Surface; names are never copied to the window.
+- Wire start and drain are separate checks. After TTS/encoding, a wake result
+  must still be eligible at the current owner's actual tts/start. The managed
+  listener uses the existing wire/takeover lock and `playback(started)` call.
+  Notice still revalidates quiet policy after ready. A full drain rechecks the
+  durable request, Turn, TTL and exact partition of current unreceived output
+  revisions. It does not re-render the audio: a changed display name cannot
+  refuse a receipt for the unchanged raw revision that actually played.
+- A chime handoff can retain one validated wake while waiting for the matching
+  current notify terminal. The firmware can abandon and return to Idle without
+  acknowledging a crossed cancel. A matching abandoned or cancelled is valid
+  in the cancel wait; the ready timeout still requires abandoned. No change to
+  the earlier busy retry, negotiated frames or any existing deadline.
+- A verified pre-start whole envelope that produces too many encoded frames
+  records one fingerprint of its prepared output partition and rendering in
+  that existing request entry. Identical retry can skip to the next result,
+  including across a legacy reconnect. A changed output or a new rendering is
+  eligible again. The marker is separate from heard receipts; it retains the
+  badge and Web result until the usual TTL/scope invalidation. Provider/codec
+  failure and invalid speech never get that durable marker. An already enabled
+  Settings write keeps the old switch stamp; true off still clears the window
+  in its original transaction.
+
+The known old-writer and official restore boundaries above remain. The hour
+soak proved the previous exact head's idle timer, keepalive and silent wake on
+one epoch. The follow-up does not change those loop timings; the changed
+notification terminal and playback transitions instead need direct managed WSS
+checks. No physical board, service or provider test is implied.
