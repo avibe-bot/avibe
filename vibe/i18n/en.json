@@ -869,7 +869,7 @@
     "agentPidsLimitUnavailable": "unknown or unlimited",
     "agentMemoryLimit": "The shared Agent cgroup recorded a memory limit event; concurrent Agent processes may be affected.",
     "claudeCredentialTypeInvalid": "Choose either API key or auth token for the Claude Code credential.",
-    "claudeSessionNotFound": "Claude Code can't open this chat right now, and your message wasn't sent. You can try sending it again.",
+    "chatNotOpened": "{backend} can't open this chat right now, and your message wasn't sent. You can try sending it again.",
     "claudeInputRuntimeChanged": "Your message was not sent because the Claude connection changed before the native write. Your conversation and background work are preserved; retry the pending message when ready.",
     "claudeInterruptFailed": "Claude couldn't be interrupted; it is still on the earlier work.",
     "sessionGeneric": "An error occurred: {error}",
