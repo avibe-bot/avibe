@@ -386,6 +386,21 @@ def test_the_press_waits_until_it_is_registered_and_then_the_partner_is_told(man
     assert not page["registering"] and "waits" not in page
 
 
+@pytest.mark.parametrize("registered", [False, True])
+def test_what_rc41_left_half_open_is_tried_again_or_closed(management_http, asked, monkeypatch, registered):
+    """Its partner was told of a mailbox by that version. If there is none after all, it is told that too, once."""
+    client, headers = _personal()
+    with get_cached_sqlite_engine().begin() as conn:
+        mail_names.edit(conn, "open", {"bot": "main", "name": "desk"}, label="home")
+    before = _names()
+    monkeypatch.setattr(mailboxes, "_registered", lambda engine, context: registered)
+    answer = client.request("POST", ROOT + "/open", json={"bot": "main"}, headers=headers)
+    assert answer.status_code == (200 if registered else 409)
+    (name,), (was,) = _names(), before
+    assert name[0] == "desk" and name[7] != was[7] and bool(name[5]) != registered  # Another generation: the exchange does not wait for its next try.
+    assert _lines() == ["You have a mailbox now: desk@home." if registered else mail_lines.CLOSED]
+
+
 def test_registered_at_the_last_moment_stays_open(management_http, asked, monkeypatch):
     client, headers = _personal()
 

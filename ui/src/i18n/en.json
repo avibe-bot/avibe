@@ -10889,7 +10889,6 @@
         "unreached": "avibe.bot can’t be reached right now, so no letters come or go.",
         "waitsAllow": "Click Allow on the Mac that runs Avibe, so that the key can be stored.",
         "waitsPairAgain": "This Avibe has to be paired with avibe.bot again.",
-        "waitsLater": "Not registered yet; it tries again by itself. Until then nobody can find this address.",
         "deletedNote": "Removed · Held for this Bot for 30 days",
         "restore": "Bring back",
         "restoreFailed": "Could not bring it back. Try again.",

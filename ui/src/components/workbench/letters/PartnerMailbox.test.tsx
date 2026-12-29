@@ -582,9 +582,9 @@ describe('PartnerMailbox (Cut 1)', () => {
   });
 
   it.each([
-    ['allow', '在运行 Avibe 的 Mac 上点一次允许，钥匙才能存进去。', '在运行 Avibe 的 Mac 上点一次允许，钥匙才能存进去。'],
-    ['pair_again', '这台 Avibe 要重新和 avibe.bot 配对一次。', '这台 Avibe 要重新和 avibe.bot 配对一次。'],
-    ['later', '还没登记上，会自己再试。登记好以前，别人找不到这个地址。', '现在连不上 avibe.bot，信暂时收不到，也寄不出。'],
+    ['allow', '没有开通。在运行 Avibe 的 Mac 上点一次允许，钥匙才能存进去。', '在运行 Avibe 的 Mac 上点一次允许，钥匙才能存进去。'],
+    ['pair_again', '没有开通。这台 Avibe 要重新和 avibe.bot 配对一次。', '这台 Avibe 要重新和 avibe.bot 配对一次。'],
+    ['later', '没有开通。现在连不上 avibe.bot，过一会儿再试一次。', '现在连不上 avibe.bot，信暂时收不到，也寄不出。'],
   ] as const)('shows an address only when it works, and says what is in the way (%s): before it is registered and after', async (waits, before, after) => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const made = (more: object) => createFakePartnerMailboxServer({ avibe: 'studio', bots: MAILBOX_SCENE_FIXTURES.registering.bots, ...more });
@@ -601,8 +601,12 @@ describe('PartnerMailbox (Cut 1)', () => {
     server = made({ registering: true, waits });
     await next();
     expect(await screen.findByText(before)).toBeTruthy();
+    expect(screen.queryByText(/正在开通/)).toBeNull();
     nothingToTake();
-    server = made({});
+    server = made({}); // Whoever left it like that, one press is enough.
+    server.setActionRefusal('open', { error: 'later' });
+    fireEvent.click(screen.getByRole('button', { name: '再试一次' }));
+    await waitFor(() => expect(apiFetchMock.mock.calls.some(([path, init]) => path === '/api/mail/mailboxes/open' && JSON.parse(String(init?.body)).bot === 'main')).toBe(true));
     await next();
     expect(await screen.findByText('helper@studio')).toBeTruthy();
     expect(document.querySelector('[data-mailbox-waits]')).toBeNull();

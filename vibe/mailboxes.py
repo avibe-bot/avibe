@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from threading import BoundedSemaphore
 from time import monotonic, sleep
 
@@ -114,10 +115,10 @@ def _offered(engine, context) -> None:
 def request_mailbox(get_engine, context: AuthorizationContext, action: str, data: dict, *, ring=None) -> tuple[dict, int]:
     """Off-loop. Retry admission and the complete transaction, never its notification."""
     require_room_owner(context)
-    was, address = [], ""
+    was, address, again = [], "", False
 
     def attempt():
-        nonlocal was, address
+        nonlocal was, address, again
         reading = action in ("list", "suggest")
         with owner_access(get_engine(), context, write=not reading, history=reading) as (conn, config):
             if action == "suggest":
@@ -144,9 +145,12 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
                     strangers["waits"] = why
                 return dict(available=True, avibe=label, bots=bots, **strangers, registering=registering)
             address = instance_label(config) + mail_names.address_suffix(conn)
-            if action == "open":
+            if action == "open" and isinstance(data, dict) and data.keys() == {"bot"} and not registration_known(conn, config, instance_label(config)):
+                again = (result := mail_names.open_anew(conn, data["bot"])) is not None
+            if action == "open" and not again:
                 was = mail_names.as_it_was(conn, data["bot"]) if isinstance(data, dict) and isinstance(data.get("bot"), str) else []
-            result = mail_names.edit(conn, action, data, label=address, told=False)
+            if not again:
+                result = mail_names.edit(conn, action, data, label=address, told=False)
             if action == "open":
                 mail_handover.opened(conn, config)
             return result
@@ -177,7 +181,7 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
     if action == "open":
         try:
             registered = _registered(get_engine(), context)
-            if why := retry_sqlite_write(lambda: _settle(get_engine(), context, data["bot"], was, address, registered)):
+            if why := retry_sqlite_write(lambda: _settle(get_engine(), context, data["bot"], None if again else was, address, registered)):
                 result, status = {"error": "not_registered", "why": why}, 409
                 if ring is not None:
                     ring.nudge(wake=True)  # Should it be registered at this very moment, avibe.bot is told to forget it.
@@ -203,14 +207,18 @@ def _registered(engine, context) -> bool:
         sleep(.3)
 
 
-def _settle(engine, context, bot: str, was: list[dict], address: str, registered: bool) -> str | None:
-    """Its partner is told, or the opening is taken back whole and nothing goes on behind it. Then: why. Looked at once more under the lock."""
+def _settle(engine, context, bot: str, was: list[dict] | None, address: str, registered: bool) -> str | None:
+    """Its partner is told, or the opening is taken back whole and nothing goes on behind it. Then: why. Looked at once more under the lock.
+    ``was`` None: an earlier version had left it half open, and has told the partner of it. So it is closed, and the partner is told that as well."""
     with owner_access(engine, context, write=True) as (conn, config):
-        now = mail_names.as_it_was(conn, bot)
-        if not mail_names.writer(conn, bot) or now == was:
+        if not mail_names.writer(conn, bot):
             return None  # Closed again meanwhile, by himself.
         if registered or registration_known(conn, config, instance_label(config)):
-            mail_names.opened(conn, bot, address)
+            if was is not None:
+                mail_names.opened(conn, bot, address)
             return None
-        mail_names.take_back(conn, bot, was)
+        if was is None:
+            mail_names.close_mailbox(conn, bot, datetime.now(timezone.utc))
+        else:
+            mail_names.take_back(conn, bot, was)
         return mail_names.waits(conn, at_once=True) or "later"

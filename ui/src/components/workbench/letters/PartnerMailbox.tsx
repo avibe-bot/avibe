@@ -23,7 +23,7 @@ import {
 } from './partnerMailboxApi';
 import { AddressText } from './AddressText';
 import { AddNameSheet, CloseMailboxSheet, NameDetailSheet, OpenMailboxSheet } from './PartnerMailboxSheets';
-import { notOpenedText, openingText, unreachedText } from './mailboxWaits';
+import { notOpenedText, unreachedText } from './mailboxWaits';
 import { useMountedRef } from './useLettersResource';
 import { useCopyAddressFeedback, usePartnerMailbox } from './usePartnerMailbox';
 
@@ -62,6 +62,8 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
   const recoverableNames = useMemo(() => recoverableMailboxNames(mailbox.entry), [mailbox.entry]);
   // An address is shown only when it works: until avibe.bot knows it, it is no open mailbox.
   const opening = mailbox.registering && mailbox.entry?.open === true;
+  // One that an earlier version has left like that does not open by itself any more. After a minute it says so, and why.
+  const stuck = opening ? mailbox.snapshot?.waits : undefined;
   const isOpen = !opening && mailbox.entry?.open === true && activeNames.length > 0;
 
   // Clear transient card errors only when this partner's entry genuinely differs in content.
@@ -244,20 +246,20 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
       <section aria-labelledby={sectionHeadingId} className="flex flex-col gap-1.5">
         {heading}
         <div className="flex flex-col gap-3 rounded-xl border border-dashed border-border-strong px-4 py-4 text-sm leading-relaxed text-muted">
-          <p>{opening ? t('letters.mailbox.card.opening') : isPreviouslyClosed ? t('letters.mailbox.closed.body') : t('letters.mailbox.empty.body')}</p>
-          {opening && mailbox.snapshot?.waits ? (
-            <p data-mailbox-waits={mailbox.snapshot.waits} className="text-foreground">{openingText(mailbox.snapshot.waits, t)}</p>
-          ) : null}
+          <p data-mailbox-waits={stuck}>
+            {stuck ? notOpenedText(stuck, t) : opening ? t('letters.mailbox.card.opening') : isPreviouslyClosed ? t('letters.mailbox.closed.body') : t('letters.mailbox.empty.body')}
+          </p>
           {visibleReopenError ? <p role="alert" className="text-xs text-destructive-ink">{visibleReopenError}</p> : null}
-          {opening ? null : <Button
+          {opening && !stuck && !reopening ? null : <Button
             type="button"
             variant="secondary"
             size="sm"
             className={cn(CARD_BUTTON, 'self-start')}
-            disabled={canDirectReopen && reopening}
-            onClick={() => (canDirectReopen ? void handleReopen() : setActiveSheet({ kind: 'open' }))}
+            disabled={reopening}
+            onClick={() => (stuck || canDirectReopen ? void handleReopen() : setActiveSheet({ kind: 'open' }))}
           >
-            {isPreviouslyClosed ? t(reopening ? 'letters.mailbox.open.submitting' : 'letters.mailbox.closed.reopenAction') : t('letters.mailbox.empty.openAction')}
+            {t(reopening ? 'letters.mailbox.open.submitting' : stuck ? 'letters.mailbox.open.tryAgain'
+              : isPreviouslyClosed ? 'letters.mailbox.closed.reopenAction' : 'letters.mailbox.empty.openAction')}
           </Button>}
         </div>
         <OpenMailboxSheet

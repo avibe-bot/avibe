@@ -294,6 +294,14 @@ def _claim(conn: Connection, bot: str, name: str, note: str | None, writes_from:
     return values["note"]
 
 
+def open_anew(conn: Connection, bot: str) -> dict | None:
+    """An earlier version left a mailbox open that never was registered. A new generation, and the exchange tries at once. None: there is none open."""
+    reserve_write_lock(conn)
+    if not isinstance(bot, str) or not conn.execute(names.update().filter_by(bot=bot, closed_at=None).values(generation=uuid4().hex)).rowcount:
+        return None
+    return mailbox(conn, bot)
+
+
 def opened(conn: Connection, bot: str, label: str) -> None:
     mail_lines.mailbox(conn, bot, mail_lines.OPENED, f"{writer(conn, bot)}@{label}")
 
