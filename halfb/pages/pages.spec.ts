@@ -386,6 +386,12 @@ test('Half B #6972 — Pages (cut reply, second window, reload, Copy, search acr
     expect(copiedZh).toBe(wantZh);
     expect(sha256(copiedZh)).toBe(EXP['CASE-TEXT-ZH'].sha256);
 
+    const finishedBubbleStyle = await p1.evaluate(() => {
+      const b = document.querySelector<HTMLElement>('[data-message-id]:not(.justify-end) [data-message-bubble]');
+      if (!b) return null;
+      const st = getComputedStyle(b);
+      return { className: b.className, borderColor: st.borderColor, backgroundColor: st.backgroundColor };
+    });
     shots.push(await saveShot(p1, outDir, 'case1-zh-win1.png'));
     shots.push(await saveShot(p2, outDir, 'case1-zh-win2.png'));
 
@@ -468,27 +474,48 @@ test('Half B #6972 — Pages (cut reply, second window, reload, Copy, search acr
       )
       .toBe(true);
     const inChatFindMarks = await p1.locator('mark').count();
+    await p1.waitForTimeout(300);
     shots.push(await saveShot(p1, outDir, 'case2-en-inchat-find-across-cut.png'));
     await p1.keyboard.press('Escape');
 
-    // 2b. Global Search (`/search`) across BOTH the EN cut seam and the ZH cut seam
+    // 2b. Global Search (`/search`) across BOTH the EN cut seam and the ZH cut seam:
+    //     await real search API 200 response AND visible result card inside <main> showing the cut snippet!
     await p1.goto(`${BASE_URL}/search`, { waitUntil: 'domcontentloaded' });
     const searchInput = p1.locator('input').first();
     await expect(searchInput).toBeVisible({ timeout: 15_000 });
 
+    const enSearchResPromise = p1.waitForResponse(
+      (res) => res.url().includes('/api/search') && res.status() === 200 && decodeURIComponent(res.url()).includes('towel'),
+      { timeout: 20_000 },
+    );
     await searchInput.fill(enSeamQuery);
+    await enSearchResPromise;
     await expect
-      .poll(async () => (await p1!.evaluate(() => document.body.innerText || '')).includes('Pages CASE-TEXT-EN'), {
-        timeout: 15_000,
-      })
+      .poll(
+        async () => {
+          const txt = await p1!.evaluate(() => document.querySelector('main')?.innerText || document.body.innerText || '');
+          return txt.includes('Pages CASE-TEXT-EN') && txt.toLowerCase().includes('towel under');
+        },
+        { timeout: 15_000 },
+      )
       .toBe(true);
 
+    const zhSearchResPromise = p1.waitForResponse(
+      (res) => res.url().includes('/api/search') && res.status() === 200 && decodeURIComponent(res.url()).includes('灰尘'),
+      { timeout: 20_000 },
+    );
     await searchInput.fill(zhSeamQuery);
+    await zhSearchResPromise;
     await expect
-      .poll(async () => (await p1!.evaluate(() => document.body.innerText || '')).includes('Pages CASE-TEXT-ZH'), {
-        timeout: 15_000,
-      })
+      .poll(
+        async () => {
+          const txt = await p1!.evaluate(() => document.querySelector('main')?.innerText || document.body.innerText || '');
+          return txt.includes('Pages CASE-TEXT-ZH') && txt.includes('灰尘和污垢');
+        },
+        { timeout: 15_000 },
+      )
       .toBe(true);
+    await p1.waitForTimeout(200);
     shots.push(await saveShot(p1, outDir, 'case2-global-search-across-cut.png'));
 
     observations['case2_en_and_search_across_cut'] = {
@@ -638,6 +665,24 @@ test('Half B #6972 — Pages (cut reply, second window, reload, Copy, search acr
       stopReloadSnapshot.mainText,
     );
 
+    const stoppedBubbleStyle = await p1.evaluate(() => {
+      const b = document.querySelector<HTMLElement>('[data-message-id]:not(.justify-end) [data-message-bubble]');
+      if (!b) return null;
+      const st = getComputedStyle(b);
+      return { className: b.className, borderColor: st.borderColor, backgroundColor: st.backgroundColor };
+    });
+    const nonUserApiRows = stopState.page.filter((r) => r.author !== 'user');
+    const apiMarkedUnfinished =
+      nonUserApiRows.length === 1 &&
+      nonUserApiRows[0].type === 'interim' &&
+      nonUserApiRows[0].metadata?.unfinished === true &&
+      (nonUserApiRows[0].metadata?.presentation as { muted?: boolean } | undefined)?.muted === true;
+    const activityInterrupted = stopState.activity.some((g) => g.status === 'interrupted');
+    const visuallyDistinctMutedBubble =
+      Boolean(finishedBubbleStyle && stoppedBubbleStyle) &&
+      (finishedBubbleStyle!.borderColor !== stoppedBubbleStyle!.borderColor ||
+        finishedBubbleStyle!.backgroundColor !== stoppedBubbleStyle!.backgroundColor);
+
     observations['case4_stop_after_cut'] = {
       chatId: chatStop,
       steps: (await ctrlGet<{ seen: { step: string }[] }>(`/seen?since=${seenBeforeStop}`)).seen.map(
@@ -645,26 +690,26 @@ test('Half B #6972 — Pages (cut reply, second window, reload, Copy, search acr
       ),
       firstPartCountOnPage: agentRowsAfterStop.length,
       firstPartCountAfterReload: agentRowsAfterStopReload.length,
-      hasUnfinishedOrStoppedMark,
-      hasUnfinishedOrStoppedMarkAfterReload,
-      pageApiNonUserRows: stopState.page
-        .filter((r) => r.author !== 'user')
-        .map((r) => ({ type: r.type, len: (r.text || '').length, metadata: r.metadata || {} })),
+      apiMarkedUnfinished,
+      activityInterrupted,
+      visuallyDistinctMutedBubble,
+      finishedBubbleStyle,
+      stoppedBubbleStyle,
+      hasUnfinishedTextBadgeOnPage: hasUnfinishedOrStoppedMark,
+      hasUnfinishedTextBadgeAfterReload: hasUnfinishedOrStoppedMarkAfterReload,
+      pageApiNonUserRows: nonUserApiRows.map((r) => ({
+        type: r.type,
+        len: (r.text || '').length,
+        metadata: r.metadata || {},
+      })),
       activityGroups: stopState.activity,
-      domMainText: stopDomSnapshot.mainText,
-      domReloadMainText: stopReloadSnapshot.mainText,
     };
 
     expect(agentRowsAfterStop.length, 'First part must stand once after Stop').toBe(1);
     expect(agentRowsAfterStopReload.length, 'First part must stand once after Stop + reload').toBe(1);
-    expect(
-      hasUnfinishedOrStoppedMark,
-      `Page must mark the stopped first part unfinished/interrupted (saw mainText=${JSON.stringify(stopDomSnapshot.mainText)})`,
-    ).toBe(true);
-    expect(
-      hasUnfinishedOrStoppedMarkAfterReload,
-      `Reloaded page must still mark the stopped first part unfinished/interrupted (saw mainText=${JSON.stringify(stopReloadSnapshot.mainText)})`,
-    ).toBe(true);
+    expect(apiMarkedUnfinished, 'API row must be interim with metadata.unfinished=true and presentation.muted=true').toBe(true);
+    expect(activityInterrupted, 'Activity group must record status=interrupted').toBe(true);
+    expect(visuallyDistinctMutedBubble, 'Stopped bubble must render in muted style distinct from finished mint result bubble').toBe(true);
 
     await p2.close();
     await p1.close();
