@@ -358,33 +358,54 @@ def get_cached_sqlite_engine(
         raise ValueError('Read-only SQLite engines cannot set synchronous_full=True')
     synchronous_full = bool(synchronous_full)
     key = (original if bound else resolve_sqlite_path(original), read_only, bound, binding_read, synchronous_full)
-    with _cached_engine_lock:
-        engine = _cached_engines.get(key)
-        if engine is None:
+    disposed_engines: list[Engine] = []
+    try:
+        with _cached_engine_lock:
             if bound:
                 other_key = (original, False, True, False, not synchronous_full)
-                binding = _cached_bindings.get(other_key)
-                if binding is not None:
-                    # Share one checked RegistryBinding across NORMAL and FULL writer
-                    # pools so an alias/inode swap raises instead of splitting databases.
-                    binding.check()
+                existing_binding = _cached_bindings.get(key) or _cached_bindings.get(other_key)
+                if existing_binding is not None and existing_binding.identity is None:
+                    # A binding captured before the first database existed must not outlive
+                    # that file's publication. If the same resolved path now has a file,
+                    # drop its cached pools and select afresh with full admission checks;
+                    # path redirects and recovery-file errors still raise via _inspect().
+                    observed_path, observed_info = existing_binding._inspect()
+                    if observed_path == existing_binding.path and observed_info is not None:
+                        for stale_key in (key, other_key):
+                            if _cached_bindings.get(stale_key) is existing_binding:
+                                _cached_bindings.pop(stale_key, None)
+                                stale_engine = _cached_engines.pop(stale_key, None)
+                                if stale_engine is not None:
+                                    disposed_engines.append(stale_engine)
+            engine = _cached_engines.get(key)
+            if engine is None:
+                if bound:
+                    other_key = (original, False, True, False, not synchronous_full)
+                    binding = _cached_bindings.get(other_key)
+                    if binding is not None:
+                        # Share one checked RegistryBinding across NORMAL and FULL writer
+                        # pools so an alias/inode swap raises instead of splitting databases.
+                        binding.check()
+                    else:
+                        binding = RegistryBinding(original)
+                    engine = _create_sqlite_engine(
+                        original,
+                        read_only=False,
+                        binding=binding,
+                        synchronous_full=synchronous_full,
+                    )
+                    _cached_bindings[key] = binding
+                elif binding_read:
+                    engine = _create_sqlite_engine(key[0], read_only=True, binding_read=True)
                 else:
-                    binding = RegistryBinding(original)
-                engine = _create_sqlite_engine(
-                    original,
-                    read_only=False,
-                    binding=binding,
-                    synchronous_full=synchronous_full,
-                )
-                _cached_bindings[key] = binding
-            elif binding_read:
-                engine = _create_sqlite_engine(key[0], read_only=True, binding_read=True)
-            else:
-                engine = create_sqlite_engine(key[0], read_only=read_only, synchronous_full=synchronous_full)
-            _cached_engines[key] = engine
-        elif bound:
-            _cached_bindings[key].check()
-        return engine
+                    engine = create_sqlite_engine(key[0], read_only=read_only, synchronous_full=synchronous_full)
+                _cached_engines[key] = engine
+            elif bound:
+                _cached_bindings[key].check()
+            return engine
+    finally:
+        for stale_engine in disposed_engines:
+            stale_engine.dispose()
 
 
 @contextmanager
