@@ -1845,12 +1845,12 @@ class ManagedWatchService:
         return result(True)
 
     @staticmethod
-    def _recover_stale_worker(entry: dict[str, Any], pid: int, label: str) -> bool:
+    def _recover_stale_worker(entry: dict[str, Any], pid: int, label: str, *, retry_reads: bool = True) -> bool:
         """Startup and recheck have the same authority: only the persisted tree."""
         try:
             expected = _process_identity_from_runtime_entry(entry, pid)
             if expected is not None:
-                outcome = reap_orphaned_process_tree(logger, label, expected_identity=expected)
+                outcome = reap_orphaned_process_tree(logger, label, expected_identity=expected, retry_reads=retry_reads)
                 return outcome != "unconfirmed"
             # Legacy records can prove exit or reuse, never authorize a signal.
             if not runtime.pid_alive(pid):
@@ -1896,7 +1896,8 @@ class ManagedWatchService:
             pid = entry.get("pid")
             if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid == os.getpid():
                 continue
-            if not self._recover_stale_worker(entry, pid, f"blocked stale watch {watch_id}"):
+            # The next scan is the retry. Never stack per-worker backoffs in front of new Watches.
+            if not self._recover_stale_worker(entry, pid, f"blocked stale watch {watch_id}", retry_reads=False):
                 continue
             logger.info("Unblocking recovered watch_id=%s", watch_id)
             unblocked.append(watch_id)

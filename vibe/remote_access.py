@@ -599,9 +599,12 @@ def _cloudflared_pid_state(pid: int | None) -> str:
         return "unknown"
     if not command:
         return "unknown"
-    if _command_starts_with_cloudflared(command) and not pid_belongs_to_another_home(pid):
-        return "cloudflared"
-    return "other"
+    if not _command_starts_with_cloudflared(command):
+        return "other"
+    other_home = pid_belongs_to_another_home(pid)
+    if other_home is None:
+        return "unknown"
+    return "other" if other_home else "cloudflared"
 
 
 def _allocate_metrics_url() -> str:

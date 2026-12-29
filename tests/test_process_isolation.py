@@ -211,7 +211,7 @@ def test_identity_keeps_an_unreadable_environment_distinct_from_an_exit(
 
     assert probe_process_liveness(12345) == "alive"
     assert inspect_process_identity(12345) == ProcessIdentity(
-        pid=12345, create_time=123.0, worker_fingerprint=None, marker_readable=False,
+        pid=12345, create_time=123.0, worker_fingerprint=None, marker_readable=False, home_readable=False,
     )
 
 
@@ -768,13 +768,51 @@ def test_process_identity_is_decided_by_marker_not_a_shifted_birth_time(
     assert process_identity_recycled(expected, live) is recycled
 
 
-def test_unreadable_marker_with_a_shifted_birth_time_is_not_recycled() -> None:
-    expected = PersistedProcessIdentity(pid=4321, create_time=123.0, worker_fingerprint=fingerprint_process_marker("m"))
-    unreadable = ProcessIdentity(pid=4321, create_time=456.0, worker_fingerprint=None, marker_readable=False)
-    stranger = ProcessIdentity(pid=4321, create_time=456.0, worker_fingerprint=None)
+@pytest.mark.parametrize(
+    ("platform", "uid", "birth", "reused"),
+    [
+        ("posix", 0, 123.0, True),
+        ("posix", 501, 456.0, False),  # POSIX clock shift
+        ("posix", 501, 123.0, False),
+        ("posix", None, 456.0, False),  # owner denied as well
+        ("nt", None, 456.0, True),
+        ("nt", None, 123.0, False),
+        ("nt", None, 123.4, False),
+        ("nt", None, 124.0, False),
+        ("nt", None, 0.0, False),
+    ],
+)
+def test_denied_marker_only_releases_a_proven_stranger(monkeypatch, platform, uid, birth, reused):
+    """SCT-040: a system process reusing the number must not pin a schedule or Watch."""
+    expected = _persisted_identity()
+    logger = logging.getLogger(__name__)
+    waits = []
 
-    assert process_identity_recycled(expected, unreadable) is False
-    assert process_identity_recycled(expected, stranger) is True
+    class Occupant:
+        def __init__(self, pid):
+            assert pid == expected.pid
+
+        def create_time(self):
+            return birth
+
+        def environ(self):
+            raise psutil.AccessDenied(expected.pid)
+
+        def uids(self):
+            assert platform == "posix"
+            if uid is None:
+                raise psutil.AccessDenied(expected.pid)
+            return SimpleNamespace(real=uid)
+
+    monkeypatch.setattr(psutil, "Process", Occupant)
+    monkeypatch.setattr(process_isolation, "os", SimpleNamespace(name=platform, getuid=lambda: 501))
+    monkeypatch.setattr(process_isolation, "time", SimpleNamespace(sleep=waits.append, monotonic=time.monotonic))
+    monkeypatch.setattr(process_isolation, "process_group_exists", lambda *_: False)
+    monkeypatch.setattr(process_isolation, "terminate_process_tree_by_pid", lambda *a, **kw: pytest.fail("signal"))
+    presence = process_isolation.orphaned_process_tree_presence(logger, "task", expected_identity=expected)
+    outcome = reap_orphaned_process_tree(logger, "watch", expected_identity=expected)
+    assert (presence, outcome) == (("gone", "reaped") if reused else ("unknown", "unconfirmed"))
+    assert bool(waits) is not reused
 
 
 def test_open_process_identity_reports_an_unreadable_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -857,6 +895,45 @@ def test_marker_scan_skips_processes_it_cannot_inspect(monkeypatch: pytest.Monke
         )
         == "gone"
     )
+
+
+def test_marker_sweep_keeps_an_unverified_stamped_home(tmp_path, monkeypatch):
+    """A readable marker in a copied store does not override a denied home lookup."""
+    owner = tmp_path / "original"
+    copy = tmp_path / "copy"
+    owner.mkdir()
+    copy.mkdir()
+    monkeypatch.setenv("AVIBE_HOME", str(copy))
+    env = {PROCESS_IDENTITY_ENV: TEST_MARKER, process_isolation.PROCESS_HOME_ENV: str(owner)}
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    user = psutil.Process().username()
+    signals = []
+    worker = SimpleNamespace(
+        pid=os.getpid() + 1,
+        info={"uids": SimpleNamespace(real=uid, effective=uid, saved=uid), "username": user},
+        environ=lambda: env,
+        terminate=lambda: signals.append("terminate"),
+        kill=lambda: signals.append("kill"),
+    )
+
+    def process_iter(_attrs):
+        return iter([worker])
+
+    process_iter.cache_clear = lambda: None
+    monkeypatch.setattr(psutil, "process_iter", process_iter)
+    monkeypatch.setattr(psutil, "wait_procs", lambda victims, timeout: (victims, []))
+    stat = os.stat
+
+    def deny(path, *args, **kwargs):
+        if path == str(owner):
+            raise PermissionError
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", deny)
+    assert processes_carrying_marker(TEST_FINGERPRINT) == [worker]  # Hub restoration is read-only.
+    outcome = reap_marked_processes(logging.getLogger(__name__), "copy", worker_fingerprint=TEST_FINGERPRINT)
+    assert signals == []
+    assert outcome == "unconfirmed"
 
 
 def test_terminate_process_tree_by_pid_refuses_changed_marker(monkeypatch: pytest.MonkeyPatch) -> None:
