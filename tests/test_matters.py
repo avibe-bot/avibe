@@ -579,5 +579,30 @@ def test_what_is_looked_up_in_a_long_session_is_a_short_look(h):
 
     statement, plan = _plan(h, lambda conn: closing_slip._writes_before(conn, LEAD))
     assert 'uq_messages_session_context_seq' in plan and 'LIMIT 400' in statement
+    _, plan = _plan(h, lambda conn: matters._has_heard(conn, LEAD, DESIGN, '2026-12-29T09:00:00.123+00:00', 'n'))
+    assert 'ix_agent_messages_pair (sender_session_id=? AND receiver_session_id=? AND created_at>?)' in plan
     _, plan = _plan(h, lambda conn: matters.user_is_awaited(conn, [{'on_number': 77}]))
     assert 'ix_messages_session_type_created_id (session_id=? AND type=? AND created_at>?)' in plan and 'SCAN his' not in plan and 'SCAN said' not in plan, plan
+
+
+@pytest.mark.parametrize('since,heard', [
+    ('2026-12-29T09:00:01.500+00:00', True), ('2026-12-29T09:00:01.501+00:00', False), ('2026-12-29T09:00:01.500900Z', True), ('2026-12-29T09:00:01Z', True), ('2026-12-29T09:00:02Z', False)])
+def test_a_word_since_then_counts_however_its_time_is_written(h, since, heard):
+    with h.engine.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO agent_messages (sender_session_id, receiver_session_id, wished, reply_wanted, created_at) "
+                             "VALUES (?, ?, 'p3', 0, '2026-12-29T09:00:01.500123+00:00')", (LEAD, WRITER))
+        assert matters._has_heard(conn, LEAD, WRITER, since, 'n') is heard
+
+
+@pytest.mark.asyncio
+async def test_new_words_between_the_look_and_the_question_keep_it(h):
+    """He is asked once. On words that he has just written the question would be spent, and nobody would ask again."""
+    busy(h, LEAD, False)
+    hold(h, LEAD, {'rc36': 'signing'})
+    wait(h, DESIGN, 'cards', 'sesA/rc36')
+    [found], _ = h.lane.scan(limit=8, occupied=frozenset(), cursor=None)
+    hold(h, LEAD, {'rc36': 'uploading'}, at=NOW + timedelta(minutes=1))
+    assert await h.lane.process(found)
+    with h.engine.connect() as conn:
+        assert [row['asked_at'] for row in matters.in_hand(conn, LEAD)] == [None] and not matters.has_news(conn, LEAD)
+    assert [above for _, above, _ in await told(h)] == ['1 is waiting for your rc36, which still says "uploading"']  # Later, and with the new words.

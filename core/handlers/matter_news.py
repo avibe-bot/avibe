@@ -69,7 +69,7 @@ class MatterNews:
         """Once for each matter. The question is news like any other."""
         with run_update_event_transaction(self.service.request_store.sqlite_backend.engine) as conn:
             reserve_write_lock(conn)
-            matters.ask(conn, observation["session_id"], observation["key"], datetime.now(timezone.utc))
+            matters.ask(conn, observation["session_id"], observation["key"], datetime.now(timezone.utc), seen=observation["set_at"])
         self.service._wake_runtime_work(RuntimeWorkLane.MATTER_NEWS)
         return False
 

@@ -199,9 +199,9 @@ def _has_come(conn: Connection, wait: Mapping[str, Any], heard: str) -> None:
 def _has_heard(conn: Connection, session_id: str, asked_by: str, since: str | None, stamp: str) -> bool:
     """Whether the maker has written to whoever asked since the matter began. One that began and ended in the same Turn: since that Turn began."""
     since = since or conn.execute(sql("SELECT max(started_at) FROM session_turns WHERE session_id = :sid AND state = 'active'"), {"sid": session_id}).scalar() or stamp
-    return conn.execute(sql(
-        "SELECT 1 FROM agent_messages WHERE sender_session_id = :sid AND receiver_session_id = :to AND substr(created_at, 1, 23) >= substr(:since, 1, 23) LIMIT 1"),
-        {"sid": session_id, "to": asked_by, "since": since}).first() is not None
+    return conn.execute(sql(  # As text, so that the index of the pair bounds it: to the millisecond, or to the second where there is no more.
+        "SELECT 1 FROM agent_messages WHERE sender_session_id = :sid AND receiver_session_id = :to AND created_at >= :since LIMIT 1"),
+        {"sid": session_id, "to": asked_by, "since": since[:23].rstrip("Z")}).first() is not None
 
 
 def _own(wait: Mapping[str, Any]) -> dict[str, Any]:
@@ -512,13 +512,15 @@ def makers(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> list[tuple[s
     return found
 
 
-def ask(conn: Connection, session_id: str, key: str, now: datetime) -> bool:
-    """Ask the maker once where a matter stands that others wait for."""
+def ask(conn: Connection, session_id: str, key: str, now: datetime, *, seen: str | None = None) -> bool:
+    """Ask the maker once where a matter stands that others wait for. ``seen``: since when its words had stood when he was found to
+    rest. New ones have answered it meanwhile, and the one question stays."""
     if not (waiting := waiting_for(conn, session_id).get(key)):
         return False  # Nobody any more: the one question stays for whoever comes to wait.
     row = conn.execute(sql(
-        "UPDATE session_matters SET asked_at = :at WHERE session_id = :sid AND key = :key AND ended IS NULL AND asked_at IS NULL RETURNING *"),
-        {"at": now.isoformat(timespec="milliseconds"), "sid": session_id, "key": key}).mappings().first()
+        "UPDATE session_matters SET asked_at = :at WHERE session_id = :sid AND key = :key AND ended IS NULL AND asked_at IS NULL "
+        "AND set_at = coalesce(:seen, set_at) RETURNING *"),
+        {"at": now.isoformat(timespec="milliseconds"), "sid": session_id, "key": key, "seen": seen}).mappings().first()
     if row is None:
         return False
     _tell(conn, session_id, {"kind": "ask", "matter": row["name"], "line": row["line"], "waiting": waiting, "authority_json": row["authority_json"]},
