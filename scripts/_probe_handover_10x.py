@@ -39,9 +39,11 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import _opencode_cut_helper as oc_helper  # noqa: E402
 import _probe_rc37_row3_signed as row3  # noqa: E402
+import macos_ax_helper as ax_helper  # noqa: E402
 
 HOPS = int(os.environ.get("HANDOVER_HOPS", "10"))
 FORCED_FAULT = os.environ.get("HANDOVER_FORCED_FAULT", "0") == "1"
+PRE_7003 = os.environ.get("HANDOVER_PRE_7003", "0") == "1"
 
 
 def _read_handover_json(avibe_home: Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -57,16 +59,21 @@ def _read_handover_json(avibe_home: Path) -> tuple[dict[str, Any] | None, str | 
 def _start_code2_handover_fault(avibe_home: Path, v1_runtime_id: str, v1_svc_pid: int) -> subprocess.Popen[str]:
     """External process (NO AVIBE_DESKTOP_RUNTIME_ID) that waits until V1's real
     service PID exits during stop_desktop_runtime (after found-scan / refusal=None),
-    then grabs flock(service.lock) AND spawns a dummy service child carrying
-    v1_runtime_id so _settle_desktop_roles reports a real survivor -> genuine
-    exit status 2 (HandoverFailed) with desktop-handover.json written."""
+    then grabs flock(service.lock) AND spawns a dummy `<tmp>/vibe/service_main.py`
+    child carrying v1_runtime_id so `_is_desktop_service_command` classifies it as
+    role 'service' -> genuine exit status 2 (HandoverFailed) with desktop-handover.json."""
     lock_path = avibe_home / "runtime" / "service.lock"
     code = (
-        "import fcntl, os, signal, subprocess, sys, time\n"
+        "import fcntl, os, pathlib, shutil, signal, subprocess, sys, tempfile, time\n"
         "lock_p, rt_id, svc_pid = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
         "stop = False\n"
         "child = None\n"
         "fd = None\n"
+        "tmpd = pathlib.Path(tempfile.mkdtemp(prefix='avibe-code2-'))\n"
+        "dummy_vibe = tmpd / 'vibe'\n"
+        "dummy_vibe.mkdir(parents=True, exist_ok=True)\n"
+        "dummy_script = dummy_vibe / 'service_main.py'\n"
+        "dummy_script.write_text('import time; time.sleep(180)\\n', encoding='utf-8')\n"
         "def _h(*_): global stop; stop = True\n"
         "signal.signal(signal.SIGTERM, _h)\n"
         "while not stop:\n"
@@ -83,10 +90,10 @@ def _start_code2_handover_fault(avibe_home: Path, v1_runtime_id: str, v1_svc_pid
         "    cenv = dict(os.environ)\n"
         "    cenv['AVIBE_DESKTOP_RUNTIME_ID'] = rt_id\n"
         "    child = subprocess.Popen(\n"
-        "        [sys.executable, '-c', 'import time; time.sleep(120)', 'vibe/service_main.py'],\n"
+        "        [sys.executable, str(dummy_script)],\n"
         "        env=cenv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
         "    )\n"
-        "    print(f'ARMED_CODE2 lock_held=1 dummy_pid={child.pid}', flush=True)\n"
+        "    print(f'ARMED_CODE2 lock_held=1 dummy_pid={child.pid} script={dummy_script}', flush=True)\n"
         "    while not stop:\n"
         "        time.sleep(0.05)\n"
         "if child is not None:\n"
@@ -95,6 +102,7 @@ def _start_code2_handover_fault(avibe_home: Path, v1_runtime_id: str, v1_svc_pid
         "if fd is not None:\n"
         "    try: fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)\n"
         "    except Exception: pass\n"
+        "shutil.rmtree(tmpd, ignore_errors=True)\n"
     )
     clean_env = {k: v for k, v in os.environ.items() if not k.startswith("AVIBE_DESKTOP_RUNTIME")}
     return subprocess.Popen(
@@ -151,10 +159,18 @@ def _stop_proc(proc: subprocess.Popen[str] | None) -> str:
             return ""
 
 
-def _click_try_again_button(evidence_png: Path) -> dict[str, Any]:
-    """Foreground Avibe.app, capture its window, locate the primary green #retry
-    ('Try again') button in the lower half of the bootstrap card, and click it
-    via real macOS CGEvent mouse down+up."""
+def _click_try_again_button(
+    evidence_png: Path,
+    *,
+    app_pid: int | None = None,
+) -> dict[str, Any]:
+    """Foreground Avibe.app and click the real #retry ('Try again') button.
+
+    Primary path: semantic macOS Accessibility walk via scripts/macos_ax_helper.py
+    (AXWebArea dom_id='retry' / 'Try again', AXPress -> CGEvent at live AX center),
+    matching smoke_desktop_case_d.py on hosted macos-26.
+    Fallback path: screencapture + green #retry button centroid + CGEvent click.
+    """
     import ctypes
     from PIL import Image
 
@@ -171,7 +187,49 @@ def _click_try_again_button(evidence_png: Path) -> dict[str, Any]:
     )
     time.sleep(0.8)
 
-    # Read Avibe window frame via System Events (fallback to 1024x768 full screen).
+    # Resolve live avibe-desktop PID if not provided
+    live_pid = app_pid
+    if not live_pid:
+        for p in psutil.process_iter(["pid", "name"]):
+            try:
+                if (p.info.get("name") or "").lower() == "avibe-desktop":
+                    live_pid = int(p.info["pid"])
+                    break
+            except (psutil.Error, OSError):
+                pass
+
+    ax_trusted = ax_helper.is_ax_trusted()
+    ax_res: dict[str, Any] = {"ax_trusted": ax_trusted, "app_pid": live_pid, "clicked": False}
+    if ax_trusted and live_pid:
+        dl = time.monotonic() + 18.0
+        while time.monotonic() < dl:
+            res = ax_helper.click_matching_element(
+                live_pid,
+                roles=frozenset({"AXButton"}),
+                in_web_area=True,
+                dom_ids=frozenset({"retry"}),
+                label_substrings=("try again", "重试"),
+                require_frame=True,
+                verify_after=lambda nodes: not ax_helper.match_nodes(
+                    nodes,
+                    roles=frozenset({"AXButton"}),
+                    in_web_area=True,
+                    dom_ids=frozenset({"retry"}),
+                    label_substrings=("try again", "重试"),
+                    require_frame=True,
+                ),
+                settle_seconds=1.2,
+            )
+            ax_res = {"ax_trusted": True, "app_pid": live_pid, **res}
+            if res.get("clicked"):
+                return {
+                    "ok": True,
+                    "method": f"macos_ax_helper:{res.get('method')}",
+                    "ax_result": ax_res,
+                }
+            time.sleep(1.5)
+
+    # Fallback: Read Avibe window frame via System Events (or 1024x768) + green button centroid.
     cp_win = subprocess.run(
         [
             "/usr/bin/osascript",
@@ -196,7 +254,7 @@ def _click_try_again_button(evidence_png: Path) -> dict[str, Any]:
         check=False,
     )
     if not evidence_png.is_file():
-        return {"ok": False, "error": "screencapture_failed", "window": [wx, wy, ww, wh]}
+        return {"ok": False, "error": "screencapture_failed", "window": [wx, wy, ww, wh], "ax_result": ax_res}
 
     im = Image.open(evidence_png).convert("RGB")
     iw, ih = im.size
@@ -222,6 +280,7 @@ def _click_try_again_button(evidence_png: Path) -> dict[str, Any]:
             "window": [wx, wy, ww, wh],
             "img_size": [iw, ih],
             "png": evidence_png.name,
+            "ax_result": ax_res,
         }
 
     # Pick median x/y of the detected green button pixels -> immune to stray pixels!
@@ -254,6 +313,8 @@ def _click_try_again_button(evidence_png: Path) -> dict[str, Any]:
 
     return {
         "ok": True,
+        "method": "pixel_centroid_cgevent",
+        "ax_result": ax_res,
         "window": [wx, wy, ww, wh],
         "img_size": [iw, ih],
         "matched_pixels_sampled": len(xs),
@@ -913,38 +974,40 @@ def main() -> int:
                     driver_children=driver_children,
                 )
 
-        # Explicit clean App quit + reopen check on V2 (covers List A.8 inside A.1)
-        t_reopen0 = time.monotonic()
-        reopen_quit_s = _quit_and_reopen_app(
-            app_dest=app_dest,
-            case_root=case_root,
-            desktop_env=desktop_env,
-            owned_pids=owned_pids,
-            tracker=tracker,
-            driver_children=driver_children,
-        )
-        s_v2_reopened = row3.verify_station_processes(
-            stage="final_v2_quit_and_reopen",
-            case_root=case_root,
-            avibe_home=avibe_home,
-            api=api,
-            expected_pkg_ver=v2_spec.package_version,
-            tracker=tracker,
-            check_clean_env=False,
-            driver_children=driver_children,
-        )
-        report["final_app_quit_reopen"] = {
-            "ok": True,
-            "quit_relaunch_s": reopen_quit_s,
-            "total_ready_s": round(time.monotonic() - t_reopen0, 2),
-            "version": s_v2_reopened["version"],
-        }
-        row3._log(f"[h10x] Final clean App quit+reopen PASS: {report['final_app_quit_reopen']}")
+        # Explicit clean App quit + reopen check on V2 (ordinary start with no pending update)
+        s_v2_reopened: dict[str, Any] | None = None
+        if HOPS > 0:
+            t_reopen0 = time.monotonic()
+            reopen_quit_s = _quit_and_reopen_app(
+                app_dest=app_dest,
+                case_root=case_root,
+                desktop_env=desktop_env,
+                owned_pids=owned_pids,
+                tracker=tracker,
+                driver_children=driver_children,
+            )
+            s_v2_reopened = row3.verify_station_processes(
+                stage="final_v2_quit_and_reopen",
+                case_root=case_root,
+                avibe_home=avibe_home,
+                api=api,
+                expected_pkg_ver=v2_spec.package_version,
+                tracker=tracker,
+                check_clean_env=False,
+                driver_children=driver_children,
+            )
+            report["final_app_quit_reopen"] = {
+                "ok": True,
+                "quit_relaunch_s": reopen_quit_s,
+                "total_ready_s": round(time.monotonic() - t_reopen0, 2),
+                "version": s_v2_reopened["version"],
+            }
+            row3._log(f"[h10x] Final clean App quit+reopen PASS: {report['final_app_quit_reopen']}")
 
-        # Forced-fault checks (HANDOVER_FORCED_FAULT=1, required for rc44 List A.2 / #7003):
-        #   Scenario A: Forced code 2 (HandoverFailed) -> cleared during 30s pause -> App auto-retries by itself -> V2 up!
-        #   Scenario B: Forced code 2 -> held past 30s pause (2nd try abstains -> today's screen) -> click 'Try again' heals V2!
-        #   Scenario C: Ordinary non-update failed launch (service.lock held) -> release lock -> click 'Try again' heals V2!
+        # Forced-fault checks (HANDOVER_FORCED_FAULT=1, required for rc45 List A.2 / #7003):
+        #   Scenario A (skipped when PRE_7003=1): Forced code 2 (HandoverFailed) -> cleared during 30s pause -> App auto-retries by itself -> V2 up!
+        #   Scenario B: Forced code 2 -> held past 30s pause (or 3s when PRE_7003=1) -> failure card -> click 'Try again' heals V2!
+        #   Scenario C: Clean ordinary start (if HOPS==0) + ordinary non-update failed launch (service.lock held) -> click 'Try again' heals V2!
         if FORCED_FAULT:
             def _reset_to_v1(tag: str, cur_rt: str) -> dict[str, Any]:
                 off = log_file.stat().st_size if log_file.is_file() else 0
@@ -964,6 +1027,12 @@ def main() -> int:
                     check_clean_env=False,
                     driver_children=driver_children,
                 )
+
+            def _live_app_pid() -> int | None:
+                c = row3.inspect_case_processes(case_root, tracker=tracker)
+                if c.app_pids:
+                    return int(sorted(c.app_pids)[-1])
+                return None
 
             def _wait_boot_contains(boot_off: int, needle: str, timeout: float = 120.0) -> tuple[bool, str]:
                 dl = time.monotonic() + timeout
@@ -991,58 +1060,65 @@ def main() -> int:
                     time.sleep(0.3)
                 return False, round(time.monotonic() - t0, 2)
 
-            # ---- Scenario A: Forced exit code 2 -> clear within 1s -> App auto-retries after 30s pause! ----
-            row3._log("[h10x] ===== FORCED FAULT A: Code 2 -> App auto-retries by itself (#7003) =====")
-            s_fa = _reset_to_v1("ff_a", s_v2_reopened["desktop_runtime_id"])
-            blocker_a = _start_code2_handover_fault(avibe_home, s_fa["desktop_runtime_id"], int(s_fa["service_pid"]))
-            try:
-                boot_off_a = bootstrap_path.stat().st_size if bootstrap_path.is_file() else 0
-                row3.gate._trigger_self_update_install(
-                    v1_spec, v2_spec, plan["check_action"], s_fa["app_pid"], status_path, channel_path
-                )
-                hit_code2_a, bnew_a = _wait_boot_contains(boot_off_a, 'outcome="HandoverFailed"', timeout=120.0)
-                if not hit_code2_a:
-                    hit_code2_a = 'exit="exit status: 2"' in bnew_a
-            finally:
-                blocker_a_out = _stop_proc(blocker_a)
+            ff_a_rec: dict[str, Any] | None = None
+            s_fa_up: dict[str, Any] | None = None
+            if not PRE_7003:
+                # ---- Scenario A: Forced exit code 2 -> clear within 1s -> App auto-retries after 30s pause! ----
+                row3._log("[h10x] ===== FORCED FAULT A: Code 2 -> App auto-retries by itself (#7003) =====")
+                s_fa = _reset_to_v1("ff_a", s_v2_reopened["desktop_runtime_id"]) if s_v2_reopened else s_v1
+                blocker_a = _start_code2_handover_fault(avibe_home, s_fa["desktop_runtime_id"], int(s_fa["service_pid"]))
+                try:
+                    boot_off_a = bootstrap_path.stat().st_size if bootstrap_path.is_file() else 0
+                    row3.gate._trigger_self_update_install(
+                        v1_spec, v2_spec, plan["check_action"], s_fa["app_pid"], status_path, channel_path
+                    )
+                    hit_code2_a, bnew_a = _wait_boot_contains(boot_off_a, 'outcome="HandoverFailed"', timeout=120.0)
+                    if not hit_code2_a:
+                        hit_code2_a = 'exit="exit status: 2"' in bnew_a
+                finally:
+                    blocker_a_out = _stop_proc(blocker_a)
 
-            ho_a, _ = _read_handover_json(avibe_home)
-            # Do NOT click or relaunch — wait for #7003's 30s pause + automatic second start!
-            auto_ok_a, auto_s_a = _wait_v2_ready(timeout=90.0)
-            s_fa_up = None
-            if auto_ok_a:
-                s_fa_up = row3.verify_station_processes(
-                    stage="ff_a_after_auto_retry",
-                    case_root=case_root,
-                    avibe_home=avibe_home,
-                    api=api,
-                    expected_pkg_ver=v2_spec.package_version,
-                    tracker=tracker,
-                    check_clean_env=False,
-                    driver_children=driver_children,
+                ho_a, _ = _read_handover_json(avibe_home)
+                # Do NOT click or relaunch — wait for #7003's 30s pause + automatic second start!
+                auto_ok_a, auto_s_a = _wait_v2_ready(timeout=90.0)
+                if auto_ok_a:
+                    s_fa_up = row3.verify_station_processes(
+                        stage="ff_a_after_auto_retry",
+                        case_root=case_root,
+                        avibe_home=avibe_home,
+                        api=api,
+                        expected_pkg_ver=v2_spec.package_version,
+                        tracker=tracker,
+                        check_clean_env=False,
+                        driver_children=driver_children,
+                    )
+                bnew_a_full = (
+                    bootstrap_path.read_bytes()[boot_off_a:].decode("utf-8", errors="replace")
+                    if bootstrap_path.is_file()
+                    else ""
                 )
-            bnew_a_full = (
-                bootstrap_path.read_bytes()[boot_off_a:].decode("utf-8", errors="replace")
-                if bootstrap_path.is_file()
-                else ""
-            )
-            ff_a_rec = {
-                "hit_code2_handover_failed": hit_code2_a,
-                "blocker_out": blocker_a_out,
-                "desktop_handover_json": ho_a,
-                "auto_retry_recovered": auto_ok_a,
-                "auto_retry_seconds": auto_s_a,
-                "version": s_fa_up["version"] if s_fa_up else None,
-                "bootstrap_lines": [ln for ln in bnew_a_full.splitlines() if ln.strip()][-30:],
-            }
-            row3._log(f"[h10x] FORCED FAULT A RESULT: {json.dumps(ff_a_rec, indent=2)}")
-            if not (hit_code2_a and auto_ok_a):
-                report["forced_fault_a"] = ff_a_rec
-                raise RuntimeError(f"forced_fault_a_failed:hit_code2={hit_code2_a},auto_ok={auto_ok_a}")
+                ff_a_rec = {
+                    "hit_code2_handover_failed": hit_code2_a,
+                    "blocker_out": blocker_a_out,
+                    "desktop_handover_json": ho_a,
+                    "auto_retry_recovered": auto_ok_a,
+                    "auto_retry_seconds": auto_s_a,
+                    "version": s_fa_up["version"] if s_fa_up else None,
+                    "bootstrap_lines": [ln for ln in bnew_a_full.splitlines() if ln.strip()][-30:],
+                }
+                row3._log(f"[h10x] FORCED FAULT A RESULT: {json.dumps(ff_a_rec, indent=2)}")
+                if not (hit_code2_a and auto_ok_a):
+                    report["forced_fault_a"] = ff_a_rec
+                    raise RuntimeError(f"forced_fault_a_failed:hit_code2={hit_code2_a},auto_ok={auto_ok_a}")
 
-            # ---- Scenario B: Forced code 2 -> held 36s (past 30s pause -> 2nd try abstains) -> click Try again heals! ----
+            # ---- Scenario B: Forced code 2 -> held past 30s pause (2nd try abstains) -> click Try again heals! ----
             row3._log("[h10x] ===== FORCED FAULT B: Code 2 + 2nd try fails -> click Try again heals =====")
-            s_fb = _reset_to_v1("ff_b", s_fa_up["desktop_runtime_id"])
+            if s_fa_up is not None:
+                s_fb = _reset_to_v1("ff_b", s_fa_up["desktop_runtime_id"])
+            elif s_v2_reopened is not None:
+                s_fb = _reset_to_v1("ff_b", s_v2_reopened["desktop_runtime_id"])
+            else:
+                s_fb = s_v1
             blocker_b = _start_code2_handover_fault(avibe_home, s_fb["desktop_runtime_id"], int(s_fb["service_pid"]))
             try:
                 boot_off_b = bootstrap_path.stat().st_size if bootstrap_path.is_file() else 0
@@ -1053,7 +1129,7 @@ def main() -> int:
                 if not hit_code2_b:
                     hit_code2_b = 'exit="exit status: 2"' in bnew_b
                 # Hold lock + dummy survivor PAST #7003's 30s pause so post_pause_retry_state() returns Abstain!
-                time.sleep(36.0)
+                time.sleep(3.0 if PRE_7003 else 36.0)
             finally:
                 blocker_b_out = _stop_proc(blocker_b)
 
@@ -1064,7 +1140,10 @@ def main() -> int:
             )
             ho_b, _ = _read_handover_json(avibe_home)
             boot_before_click_b = bootstrap_path.stat().st_size if bootstrap_path.is_file() else 0
-            click_b = _click_try_again_button(row3.EVIDENCE_DIR / "forced-code2-try-again.png")
+            click_b = _click_try_again_button(
+                row3.EVIDENCE_DIR / "forced-code2-try-again.png",
+                app_pid=_live_app_pid(),
+            )
             ta_ok_b, ta_s_b = _wait_v2_ready(timeout=75.0)
             s_fb_up = None
             if ta_ok_b:
@@ -1097,12 +1176,41 @@ def main() -> int:
             }
             row3._log(f"[h10x] FORCED FAULT B RESULT: {json.dumps(ff_b_rec, indent=2)}")
             if not (hit_code2_b and ff_b_view["health_http"] is None and click_b.get("ok") and ta_ok_b):
-                report["forced_fault_a"] = ff_a_rec
+                if ff_a_rec is not None:
+                    report["forced_fault_a"] = ff_a_rec
                 report["forced_fault_b"] = ff_b_rec
                 raise RuntimeError(
                     f"forced_fault_b_failed:code2={hit_code2_b},down={ff_b_view['health_http'] is None},"
                     f"click={click_b.get('ok')},recovered={ta_ok_b}"
                 )
+
+            if HOPS == 0:
+                t_reopen0 = time.monotonic()
+                reopen_quit_s = _quit_and_reopen_app(
+                    app_dest=app_dest,
+                    case_root=case_root,
+                    desktop_env=desktop_env,
+                    owned_pids=owned_pids,
+                    tracker=tracker,
+                    driver_children=driver_children,
+                )
+                s_v2_reopened = row3.verify_station_processes(
+                    stage="final_v2_quit_and_reopen",
+                    case_root=case_root,
+                    avibe_home=avibe_home,
+                    api=api,
+                    expected_pkg_ver=v2_spec.package_version,
+                    tracker=tracker,
+                    check_clean_env=False,
+                    driver_children=driver_children,
+                )
+                report["final_app_quit_reopen"] = {
+                    "ok": True,
+                    "quit_relaunch_s": reopen_quit_s,
+                    "total_ready_s": round(time.monotonic() - t_reopen0, 2),
+                    "version": s_v2_reopened["version"],
+                }
+                row3._log(f"[h10x] Ordinary clean App quit+reopen PASS: {report['final_app_quit_reopen']}")
 
             # ---- Scenario C: Ordinary failed launch (no update, lock held) -> click Try again heals! ----
             row3._log("[h10x] ===== FORCED FAULT C: Ordinary failed launch -> click Try again heals =====")
@@ -1144,7 +1252,7 @@ def main() -> int:
                 owned_pids.add(proc_c.pid)
                 tracker.observe(proc_c.pid)
                 driver_children.append(proc_c)
-                hit_fail_c, _ = _wait_boot_contains(boot_off_c, 'outcome="Failed"', timeout=60.0)
+                hit_fail_c, bnew_c_fail = _wait_boot_contains(boot_off_c, 'outcome="Failed"', timeout=60.0)
                 time.sleep(2.0)
             finally:
                 blocker_c_out = _stop_proc(blocker_c)
@@ -1155,7 +1263,10 @@ def main() -> int:
                 status_path=status_path, bootstrap_path=bootstrap_path, boot_off=boot_off_c,
             )
             boot_before_click_c = bootstrap_path.stat().st_size if bootstrap_path.is_file() else 0
-            click_c = _click_try_again_button(row3.EVIDENCE_DIR / "ordinary-try-again.png")
+            click_c = _click_try_again_button(
+                row3.EVIDENCE_DIR / "ordinary-try-again.png",
+                app_pid=_live_app_pid() or proc_c.pid,
+            )
             ta_ok_c, ta_s_c = _wait_v2_ready(timeout=75.0)
             s_fc_up = None
             if ta_ok_c:
@@ -1176,6 +1287,7 @@ def main() -> int:
             )
             ff_c_rec = {
                 "hit_ordinary_fail": hit_fail_c,
+                "no_handover_pause_on_ordinary_fail": ("HandoverFailed" not in bnew_c_fail and "hand_over=\"true\"" not in bnew_c_fail),
                 "blocker_out": blocker_c_out,
                 "down_before_click": ff_c_view["health_http"] is None,
                 "click_try_again": click_c,
@@ -1185,7 +1297,8 @@ def main() -> int:
                 "bootstrap_lines_after_click": [ln for ln in bnew_c_click.splitlines() if ln.strip()][-20:],
             }
             row3._log(f"[h10x] FORCED FAULT C RESULT: {json.dumps(ff_c_rec, indent=2)}")
-            report["forced_fault_a"] = ff_a_rec
+            if ff_a_rec is not None:
+                report["forced_fault_a"] = ff_a_rec
             report["forced_fault_b"] = ff_b_rec
             report["forced_fault_c"] = ff_c_rec
             if not (hit_fail_c and click_c.get("ok") and ta_ok_c):

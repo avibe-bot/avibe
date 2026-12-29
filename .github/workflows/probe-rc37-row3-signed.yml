@@ -44,7 +44,7 @@ jobs:
           which opencode
           opencode --version
 
-      - name: Run rc44 List A.2 (10-hop rc43 -> rc44 button handover + OpenCode + desktop-handover.json)
+      - name: Dry-run rc45 forced code-2 + macos_ax_helper Try again click (on rc43 -> rc44)
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
@@ -60,8 +60,9 @@ jobs:
           ROW3_REQUIRE_BUTTON: "1"
           ROW3_T1_ONLY: "0"
           ROW3_WITH_OPENCODE: "1"
-          HANDOVER_HOPS: "10"
-          HANDOVER_FORCED_FAULT: "0"
+          HANDOVER_HOPS: "0"
+          HANDOVER_FORCED_FAULT: "1"
+          HANDOVER_PRE_7003: "1"
           ROW3_BACK_SH_SHA256: 510faf29972c43a997571e198346cd6fae49da043fe7f87ad55767044fc18300
           ROW3_EVIDENCE_DIR: ${{ runner.temp }}/row3-evidence
         run: |
