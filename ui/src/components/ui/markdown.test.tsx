@@ -1027,6 +1027,17 @@ describe('Markdown plain-text fallback for very large or deeply nested text', ()
     partialRange.setStart(textNode, 1);
     partialRange.setEnd(textNode, 5);
     expect(selectedMarkdown(partialRange, container)).toBe('line');
+
+    const spacedContent = `${'>'.repeat(30)} alphabet alpha `;
+    const spaced = render(
+      <Markdown content={spacedContent} findQuery="alpha " findActiveOccurrence={0} />,
+    );
+    const spacedMarks = spaced.container.querySelectorAll('mark[data-chat-find-occ]');
+    expect(spacedMarks.length).toBe(1);
+    expect(spacedMarks[0].textContent).toBe('alpha ');
+    expect(spacedMarks[0].getAttribute('data-chat-find-occ')).toBe('0');
+    expect(spacedMarks[0].getAttribute('data-chat-find-mark')).toBe('active');
+    spaced.unmount();
   });
 
   it('does not flip between Markdown and plain text while streaming a fenced code block or crossing a bound', () => {

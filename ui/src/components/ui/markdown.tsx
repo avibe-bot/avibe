@@ -1317,6 +1317,7 @@ export const Markdown = React.memo(function Markdown({
   // the active class in-place via `useLayoutEffect` so Next/Prev does zero
   // Markdown AST re-parses.
   const trimmedFindQuery = findQuery?.trim() ?? '';
+  const activeFindQuery = trimmedFindQuery ? findQuery! : '';
   const effectiveRehypePlugins = React.useMemo(
     () =>
       trimmedFindQuery || (interactive && passages)
@@ -1349,7 +1350,7 @@ export const Markdown = React.memo(function Markdown({
       mark.className = CHAT_FIND_ACTIVE_MARK_CLASS;
     }
     activeMarksRef.current = nextActive;
-  }, [findActiveOccurrence, trimmedFindQuery, plain, remarkPlugins, effectiveRehypePlugins, urlTransform, prepared.text, renderContextValue]);
+  }, [findActiveOccurrence, activeFindQuery, plain, remarkPlugins, effectiveRehypePlugins, urlTransform, prepared.text, renderContextValue]);
 
   React.useLayoutEffect(() => {
     if (!stableBlocks) return;
@@ -1368,9 +1369,9 @@ export const Markdown = React.memo(function Markdown({
   return (
     <div ref={sourceRef} className={cn('vr-markdown', className)}>
       {plain ? (
-        <PlainMarkdown content={content} findQuery={trimmedFindQuery} />
+        <PlainMarkdown content={content} findQuery={activeFindQuery} />
       ) : (
-        <MarkdownRenderBoundary resetKey={prepared.text} content={content} findQuery={trimmedFindQuery}>
+        <MarkdownRenderBoundary resetKey={prepared.text} content={content} findQuery={activeFindQuery}>
           <MarkdownRenderContext.Provider value={renderContextValue}>
             {stableBlocks ? (
               <StableBlocksMarkdown

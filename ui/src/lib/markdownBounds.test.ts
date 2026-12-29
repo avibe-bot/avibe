@@ -72,10 +72,15 @@ describe('exceededMarkdownBound', () => {
     const inlineBracketCode = `**Example**: \`${'['.repeat(25)}0${']'.repeat(25)}\``;
     const inlineDoubleTickCode = `\`\`${'*a **b '.repeat(300)}${' c** d*'.repeat(300)}\`\``;
     const unclosedTickOver = `\`${'['.repeat(30)}0${']'.repeat(30)}`;
+    const distinctUnmatchedTicks = `Example ${Array.from({ length: 900 }, (_, i) => '`'.repeat(i + 1)).join(' x ')}`;
 
     expect(exceededMarkdownBound(inlineBracketCode)).toBeNull();
     expect(exceededMarkdownBound(inlineDoubleTickCode)).toBeNull();
     expect(exceededMarkdownBound(unclosedTickOver)).toBe('bracket-depth');
+
+    const t0 = performance.now();
+    expect(exceededMarkdownBound(distinctUnmatchedTicks)).toBeNull();
+    expect(performance.now() - t0).toBeLessThan(100);
   });
 
   it('keeps ordinary long answers within bounds', () => {

@@ -662,9 +662,9 @@ export function exceededMarkdownBound(text: string): MarkdownBoundReason | null 
 
     // 8. Inline scan for emphasis/strikethrough delimiters, brackets, links, and footnotes.
     // Matched inline backtick code spans are skipped so literal code does not count as
-    // Markdown nesting; failed backtick lengths are memoized per line to keep scanning linear.
-    let noCloseTickMask = 0;
-    let noCloseTickLong: Set<number> | null = null;
+    // Markdown nesting; backtick runs on a line are indexed once on demand to stay O(n).
+    let tickRunsByLen: Map<number, number[]> | null = null;
+    let tickRunPos: Map<number, number> | null = null;
     for (let k = i; k < lineEnd; k += 1) {
       const ch = text.charCodeAt(k);
       if (ch === CH_BACKSLASH) {
@@ -672,33 +672,37 @@ export function exceededMarkdownBound(text: string): MarkdownBoundReason | null 
         continue;
       }
       if (ch === CH_BACKTICK) {
-        const tickStart = k;
-        while (k + 1 < lineEnd && text.charCodeAt(k + 1) === CH_BACKTICK) k += 1;
-        const tickLen = k - tickStart + 1;
-        const alreadyMissing =
-          tickLen < 32
-            ? (noCloseTickMask & (1 << tickLen)) !== 0
-            : noCloseTickLong?.has(tickLen) === true;
-        if (!alreadyMissing) {
-          let scan = k + 1;
-          let closeEnd = -1;
+        if (tickRunsByLen === null) {
+          tickRunsByLen = new Map();
+          tickRunPos = new Map();
+          let scan = k;
           while (scan < lineEnd) {
             if (text.charCodeAt(scan) === CH_BACKTICK) {
               const runStart = scan;
               while (scan + 1 < lineEnd && text.charCodeAt(scan + 1) === CH_BACKTICK) scan += 1;
-              if (scan - runStart + 1 === tickLen) {
-                closeEnd = scan;
-                break;
+              const runLen = scan - runStart + 1;
+              let list = tickRunsByLen.get(runLen);
+              if (!list) {
+                list = [];
+                tickRunsByLen.set(runLen, list);
               }
+              list.push(runStart, scan);
             }
             scan += 1;
           }
-          if (closeEnd !== -1) {
-            k = closeEnd;
-          } else if (tickLen < 32) {
-            noCloseTickMask |= 1 << tickLen;
+        }
+        const tickStart = k;
+        while (k + 1 < lineEnd && text.charCodeAt(k + 1) === CH_BACKTICK) k += 1;
+        const tickLen = k - tickStart + 1;
+        const runs = tickRunsByLen.get(tickLen);
+        if (runs) {
+          let cursor = tickRunPos!.get(tickLen) ?? 0;
+          while (cursor < runs.length && runs[cursor] <= k) cursor += 2;
+          if (cursor < runs.length) {
+            k = runs[cursor + 1];
+            tickRunPos!.set(tickLen, cursor + 2);
           } else {
-            (noCloseTickLong ??= new Set()).add(tickLen);
+            tickRunPos!.set(tickLen, cursor);
           }
         }
         continue;
