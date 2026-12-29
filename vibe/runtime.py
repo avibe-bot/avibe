@@ -2677,12 +2677,18 @@ def _stop_runtime_pid(
     return stopped
 
 
+def _read_positive_pid(pid_path: Path) -> int:
+    pid = int(read_snapshot(pid_path, encoding="utf-8").strip())
+    if pid <= 0:
+        raise ValueError("Invalid pid")
+    return pid
+
+
 def _read_pid_file(pid_path: Path) -> int | None:
     try:
-        pid = int(read_snapshot(pid_path, encoding="utf-8").strip())
+        return _read_positive_pid(pid_path)
     except (OSError, ValueError):
         return None
-    return pid if pid > 0 else None
 
 
 def service_lock_held_by(pid: int) -> bool:
@@ -3936,18 +3942,27 @@ def ui_pid_file_points_to_running_ui(pid_path: Path | None = None) -> bool:
     return bool(pid and pid_alive(pid) and _pid_matches_ui_server(pid))
 
 
-def recorded_ui_is_gone(pid_path: Path | None = None) -> bool:
+def recorded_ui_is_gone(pid_path: Path | None = None, *, require_readable: bool = False) -> bool:
     """Whether no UI runs under the recorded pid, as far as can be known.
 
     Gone means no record, a dead pid, or a pid now running another program. A
     live pid whose command cannot be read is not gone: it may be the UI, and one
-    started beside it would only die on its port.
+    started beside it would only die on its port. Handover with survivors
+    also requires a readable record if one exists.
     """
 
-    pid = _read_pid_file(pid_path or paths.get_runtime_ui_pid_path())
-    if not pid or not pid_alive(pid):
+    try:
+        pid = _read_positive_pid(pid_path or paths.get_runtime_ui_pid_path())
+    except FileNotFoundError:
         return True
-    command = get_process_command(pid)
+    except (OSError, ValueError):
+        return not require_readable
+    try:
+        if not pid_alive(pid):
+            return True
+        command = get_process_command(pid)
+    except OverflowError:
+        return False
     return command is not None and not _is_ui_server_command(command)
 
 
@@ -5059,6 +5074,11 @@ def _settle_desktop_roles(
                 try:
                     role = _desktop_process_role(entry.process)
                 except psutil.NoSuchProcess:
+                    del survivors[pid]
+                    continue
+                # Reading argv uses the numeric pid, which may have changed
+                # hands while we were looking. Never report its successor.
+                if _desktop_process_gone(entry.process):
                     del survivors[pid]
                 else:
                     report = DesktopRuntimeProcess(pid, role, entry.report.name)

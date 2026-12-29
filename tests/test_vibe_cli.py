@@ -1959,13 +1959,28 @@ def test_desktop_handover_with_survivors(monkeypatch, capsys, roles, presence, u
     result = runtime.DesktopRuntimeStopResult(remaining=remaining)
     _superseded_controller(monkeypatch, result)
     monkeypatch.setattr(runtime, "desktop_service_lock_presence", lambda: runtime.DesktopRuntimePresence[presence])
-    monkeypatch.setattr(runtime, "recorded_ui_is_gone", lambda: ui_gone)
+    monkeypatch.setattr(runtime, "recorded_ui_is_gone", lambda **_: ui_gone)
 
     assert cli._handover_superseded_desktop_runtime(allowed=True) == status
     assert result.outcome is runtime.DesktopRuntimeStopOutcome.FAILED  # A scoped stop is still strict.
     if status == 0:
         diagnostic = capsys.readouterr().err
         assert "4242" in diagnostic and "python" in diagnostic and roles[0] in diagnostic
+
+
+@pytest.mark.parametrize("record", ["corrupt", "unreadable"])
+def test_desktop_handover_does_not_assume_a_bad_ui_record_means_absent(tmp_path, monkeypatch, record):
+    survivor = runtime.DesktopRuntimeProcess(pid=fake_pid(), role="unknown", name="python")
+    _superseded_controller(monkeypatch, runtime.DesktopRuntimeStopResult(remaining=(survivor,)))
+    monkeypatch.setattr(runtime, "desktop_service_lock_presence", lambda: runtime.DesktopRuntimePresence.ABSENT)
+    path = tmp_path / "ui.pid"
+    monkeypatch.setattr(paths, "get_runtime_ui_pid_path", lambda: path)
+    assert cli._handover_superseded_desktop_runtime(allowed=True) == 0
+    if record == "corrupt":
+        path.write_text("invalid", encoding="utf-8")
+    else:
+        path.mkdir()  # reading it as a file raises OSError even as root
+    assert cli._handover_superseded_desktop_runtime(allowed=True) == 2
 
 
 def test_desktop_start_does_not_take_over_on_a_stop_refusal(monkeypatch):
@@ -1975,7 +1990,10 @@ def test_desktop_start_does_not_take_over_on_a_stop_refusal(monkeypatch):
 
 @pytest.mark.parametrize(
     ("lifetime", "readable_at", "failure"),
-    [(0, None, None), (0.5, None, None), (1, None, None), (10, None, "unknown"), (10, 0.5, "service")],
+    [
+        (0, None, None), (0.5, None, None), (1, None, None), (10, None, "unknown"),
+        (10, 0.5, "service"), (10, "reused", None),
+    ],
 )
 def test_desktop_stop_waits_only_for_surviving_handles(monkeypatch, lifetime, readable_at, failure):
     from vibe import desktop_backends
@@ -1988,14 +2006,20 @@ def test_desktop_stop_waits_only_for_surviving_handles(monkeypatch, lifetime, re
         elapsed += seconds
         assert elapsed <= 2.01
 
+    reused = False
+
     def cmdline():
-        if readable_at is None or elapsed < readable_at:
+        nonlocal reused
+        if readable_at == "reused" and elapsed:
+            reused = True  # pid changed hands during the first retry
+            return ["another-program"]
+        if readable_at is None or readable_at == "reused" or elapsed < readable_at:
             raise runtime.psutil.AccessDenied()
         return ["python", "/old/vibe/service_main.py"]
 
     child = SimpleNamespace(
         pid=fake_pid(), environ=lambda: {}, name=lambda: "python", cmdline=cmdline, cwd=lambda: "/old",
-        is_running=lambda: elapsed < lifetime, status=lambda: runtime.psutil.STATUS_RUNNING,
+        is_running=lambda: not reused and elapsed < lifetime, status=lambda: runtime.psutil.STATUS_RUNNING,
     )
 
     def scan(*args, **kwargs):
@@ -2009,7 +2033,9 @@ def test_desktop_stop_waits_only_for_surviving_handles(monkeypatch, lifetime, re
     monkeypatch.setattr(desktop_backends, "reap_abandoned_desktop_backend_installs", lambda _: True)
     result = runtime.stop_desktop_runtime("a" * 64)
     assert result.failure == failure
-    if lifetime == 0:
+    if readable_at == "reused":
+        assert reused and not result.left_running and elapsed <= 0.11
+    elif lifetime == 0:
         assert elapsed == 0
     else:
         assert min(lifetime, 2) <= elapsed <= min(lifetime + 0.11, 2)

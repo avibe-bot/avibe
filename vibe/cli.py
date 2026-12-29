@@ -13458,7 +13458,7 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
         if (
             any(item.role not in ("installer", "opencode", "unknown") for item in result.remaining)
             or runtime.desktop_service_lock_presence() is not runtime.DesktopRuntimePresence.ABSENT
-            or not runtime.recorded_ui_is_gone()
+            or not runtime.recorded_ui_is_gone(require_readable=True)
         ):
             print(f"Failed to stop the {superseded}: {result.failure}", file=sys.stderr)
             return 2
