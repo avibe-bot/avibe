@@ -218,6 +218,10 @@ class BackendRequestError(Exception):
         self.payload = payload
 
 
+class _DeviceWithdrawn(BackendRequestError):
+    """Explicit withdrawal from the validated revision reader."""
+
+
 class _CompletedInvalidBackendReply(RuntimeError):
     """The pinned peer's whole response was read; its success body was not a JSON object."""
 
@@ -354,7 +358,7 @@ _USER_WAIT = object()
 
 
 @contextmanager
-def _connector_lifecycle(*, timeout: Any = _USER_WAIT):
+def _connector_lifecycle(*, timeout: Any = _USER_WAIT, required: bool = False):
     """Hold the cross-process connector lifecycle lock (L).
 
     The UI server, its monitor and recovery threads, and the ``vibe remote`` CLI
@@ -366,7 +370,7 @@ def _connector_lifecycle(*, timeout: Any = _USER_WAIT):
     a user start or stop does; ``timeout=0`` is a try-lock for steps a later
     tick repeats, and record cleanups that nothing repeats wait
     ``CLEANUP_LOCK_WAIT_SECONDS``. A lock file that cannot be opened leaves
-    only the per-process locks.
+    only the per-process locks unless the caller requires the shared lock.
     """
 
     # Import lazily because storage's package initializer imports V2Config.
@@ -381,6 +385,8 @@ def _connector_lifecycle(*, timeout: Any = _USER_WAIT):
     except MigrationLockTimeout as exc:
         raise _ConnectorLifecycleBusy(str(exc)) from exc
     except OSError:
+        if required:
+            raise
         logger.warning("Tunnel connector lifecycle lock is unavailable", exc_info=True)
         yield
         return
@@ -2593,6 +2599,9 @@ def sync_authorization_revision_once(
             observe = True
             try:
                 result = read_revision(config)
+                # Break a withdrawal run even if storing the watermark fails.
+                # Only the completed update below clears a persisted rejection.
+                observation = "accepted_pending_write"
             except BackendRequestError:
                 # The validated reader raises this only for the exact device rejection.
                 raise
@@ -2626,7 +2635,7 @@ def sync_authorization_revision_once(
     except BackendRequestError as exc:
         error = exc.payload.get("error")
         if not fallback and exc.status == 401 and exc.payload == {"error": "invalid_device_secret"}:
-            observation = "rejected"
+            observation = "withdrawn" if isinstance(exc, _DeviceWithdrawn) else "rejected"
         return {
             "ok": False,
             "error": error if isinstance(error, str) and error else "authorization_revision_sync_failed",
@@ -2643,8 +2652,8 @@ def sync_authorization_revision_once(
         return {"ok": False, "error": error}
     finally:
         try:
-            if observe:
-                monitor.observe(config, observation, time.monotonic())
+            if observe and monitor.observe(config, observation, time.monotonic()):
+                _stop_withdrawn_connector(monitor.epoch)
         except Exception:
             logger.warning("Binding health observation could not be recorded")
         finally:
@@ -5305,6 +5314,29 @@ def stop(config: V2Config | None = None) -> dict[str, Any]:
             return result
     except _ConnectorLifecycleBusy:
         return {"ok": False, "error": "remote_access_busy", "stopped": False}
+
+
+def _stop_withdrawn_connector(epoch: str) -> None:
+    """Recheck the observed pairing under the same lock as connector publication."""
+    from vibe import binding_health
+    from vibe.binding_admission import reset_in_progress
+
+    if _read_pid() is None and not _state_connector('candidate') and not _state_connector('draining'):
+        return
+    try:
+        with _connector_lifecycle(timeout=0, required=True):
+            config = V2Config.load()
+            if (runtime.database_migration_in_progress() or reset_in_progress()
+                    or not config.remote_access.vibe_cloud.enabled or binding_health.pairing_epoch(config) != epoch
+                    or binding_health.withdrawn_at_epoch(epoch) is None):
+                return
+            journal, error = _read_pending_pairing_record()
+            if error or (journal and not _issuer_replay_refused(journal)):
+                return
+            if _stop_connector(config).get('stopped'):
+                logger.info('Stopped tunnel connector: device registration withdrawn')
+    except _ConnectorLifecycleBusy:
+        return  # Retry on the next confirmed observation.
 
 
 def stop_connector() -> dict[str, Any]:
