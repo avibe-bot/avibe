@@ -1732,6 +1732,7 @@ def _unmanaged_service_env(desktop_env: dict[str, str], src_root: Path) -> dict[
     env["PYTHONPATH"] = str(src_root)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["AVIBE_PORT"] = str(PORT)
+    env["AVIBE_ALLOW_DEV_STATE_MIGRATION"] = "1"
     return env
 
 
