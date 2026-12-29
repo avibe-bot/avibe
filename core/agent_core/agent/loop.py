@@ -1343,12 +1343,10 @@ class Agent:
                 try:
                     async with aclosing(self._scope.iter_stream(stream)) as events:
                         async for event in events:
-                            # Upload alone proves nothing about admission. Publish the accepted view before any
-                            # output escapes, including a partial or tool call delivered only at the terminal.
+                            # Every Done accepts the request, even a quiet tick or a silent refusal. Only a
+                            # provider error without partial output leaves the trial unconfirmed.
                             if (ladder.drop is not None or ladder.edits) and (
-                                not isinstance(event, (Done, ProviderError))
-                                or isinstance(event, Done) and event.message.content
-                                or isinstance(event, ProviderError) and event.partial and event.partial.content
+                                not isinstance(event, ProviderError) or event.partial and event.partial.content
                             ):
                                 self._scope.check()
                                 try:

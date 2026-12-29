@@ -2314,6 +2314,34 @@ async def test_only_the_accepted_overflow_view_is_published_before_its_output(en
     assert good.requests[0].messages[:-1] == expected
 
 
+@pytest.mark.parametrize("stop", ["stop", "refusal"])
+async def test_an_empty_done_accepts_the_smaller_overflow_view(stop):
+    # No delta precedes a quiet tick or silent refusal. Losing the accepted cut makes every tick pay again
+    # and sends the one refusal replacement at the original, rejected size.
+    store = InMemoryTranscriptStore()
+    await _history_on_a_large_window(store, [3_000] * 8)
+
+    def provider(request):
+        if len(_calls(request)) > 5:
+            return [OVERFLOW]
+        return [Done(assistant("", stop_reason=stop))]
+
+    model = Model([provider] * 4, [[OVERFLOW]] * 2)
+    agent = make_agent(model, store=store, selection=LARGE, speaks_by_send=True)
+    events = await run(agent, "tick", row="tick")
+    requests = model.conversation_requests
+    assert len(_calls(requests[0])) == 8 and len(_calls(requests[1])) == 4
+    if stop == "refusal":
+        assert [e.kind for e in events if isinstance(e, AgentError)] == ["refusal"]
+        assert len(requests) == 4 and requests[1].messages == requests[2].messages
+        assert _calls(requests[3]) == _calls(requests[1])
+    else:
+        assert events[-1].reason == "completed" and len(requests) == 2
+    again = Model([[Done(assistant("ok"))]])
+    await run(make_agent(again, store=store, selection=LARGE), "next", row="next")
+    assert _calls(again.requests[0]) == _calls(requests[1])
+
+
 @pytest.mark.parametrize("partial", [False, True])
 async def test_a_second_interruption_before_an_answer_cannot_take_another_cut(partial):
     # A false overflow after every first word must not consume the entire thread in successive Turns.

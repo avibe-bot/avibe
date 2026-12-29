@@ -585,8 +585,10 @@ estimated size (a summary can be larger than what it replaces):
 
   After a provider refusal these mechanical changes are provisional. Keep just the latest drop and last edit per
   result on the request, projecting them over real rows (including new steers). No checkpoint from that trial.
-  Publish in one transaction before the first output, not on upload. If the write fails, do not admit that
-  answer or execute its tools. A Stop, disconnect or total refusal before output leaves no trial cut behind.
+  Publish in one transaction before the first output or `Done`, not on upload. Even an empty `Done` accepts
+  the smaller request: a quiet tick and a silent refusal both need that view on the next send. If the write
+  fails, do not admit that answer or execute its tools. A Stop, disconnect or overflow at every size before
+  acceptance leaves no trial cut behind.
   Attempt audits still record the sends. An actual checkpoint, local preflight before refusal, and the single
   reduction for the next request after terminal overflow (§3) are not provisional.
 - (d) **Stop**: when the request and its minimal request (what the drop would leave of it: the drop's own row, §8 c,
