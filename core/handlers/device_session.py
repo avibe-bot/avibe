@@ -79,6 +79,8 @@ class Envelope:
     playback_id: str | None = None
     notify: bool = False
     retried: bool = False
+    requires_recent: bool = False
+    daytime_chime: bool = False
 
     @property
     def segments(self):
@@ -584,10 +586,12 @@ class DeviceSessions:
 
     async def recover(self, peer, conversation, rid, emit, *, explicit=False):
         outcome = None
+        requires_recent = conversation.idle_link and not explicit
         for result in await self.recovery_results(peer, conversation):
-            if conversation.idle_link and not explicit and not result.recent_same_device:
+            if requires_recent and not result.recent_at(device_pending.utc_now()):
                 continue
-            envelope = Envelope(rid, result.request_id, result.outputs, result.parts, result=result)
+            envelope = Envelope(rid, result.request_id, result.outputs, result.parts, result=result,
+                                requires_recent=requires_recent)
             break
         else:
             if explicit:
@@ -651,27 +655,42 @@ class DeviceSessions:
                     self._retire(conversation, envelope.result or envelope.news)
                 conversation.signal.set()
 
+    async def _can_start_audio(self, peer, conversation, envelope):
+        if envelope.notify:
+            return await self.idle_validate(peer, conversation.id, envelope.request_id)
+        if envelope.result is None:
+            return True
+        current = await asyncio.to_thread(self._read_current_result, peer, conversation, envelope.result)
+        return (current == envelope.result
+                and (not envelope.requires_recent or current.recent_at(device_pending.utc_now())))
+
     async def playback(self, peer, cid, rid, segments, *, phase="drained", deadline=None, playback_id=None):
         conversation, envelope = await self._envelope(peer, cid, rid, segments)
+        check_first_frame = envelope.notify or envelope.requires_recent
         if phase == "started" and envelope.phase == "prepared":
             # This freezes eligibility before wire playback, never a heard receipt.
             if conversation.epoch is not None:
                 playback_id = identifier(playback_id)
-            if envelope.notify:
-                if not await self.idle_validate(peer, cid, rid):
+            if not await self._can_start_audio(peer, conversation, envelope):
+                if envelope.notify:
                     raise ValueError("device_playback_mismatch")
-            elif envelope.result is not None:
-                current = await asyncio.to_thread(self._read_current_result, peer, conversation, envelope.result)
-                if current != envelope.result:
-                    if conversation.envelope is envelope:
-                        conversation.envelope = None
-                        if conversation.idle_link:
-                            conversation.signal.set()
-                    raise ValueError("speech_withheld")
+                if conversation.envelope is envelope:
+                    conversation.envelope = None
+                    if conversation.idle_link:
+                        conversation.signal.set()
+                raise ValueError("speech_withheld")
             if conversation.closed or conversation.envelope is not envelope or envelope.phase != "prepared":
                 raise ValueError("device_playback_mismatch")
             envelope.playback_id = playback_id
             envelope.phase = "started"
+            return check_first_frame
+        if phase == "first_frame":
+            if not check_first_frame or envelope.phase != "started" or envelope.playback_id != playback_id:
+                raise ValueError("device_playback_mismatch")
+            if not await self._can_start_audio(peer, conversation, envelope):
+                raise ValueError("speech_withheld")
+            if conversation.closed or conversation.envelope is not envelope or envelope.phase != "started":
+                raise ValueError("device_playback_mismatch")
             return
         if (phase != "drained" or envelope.phase != "started"
                 or envelope.playback_id != playback_id):
@@ -713,9 +732,9 @@ class DeviceSessions:
             conversation.signal.set()
         return settled
 
-    def _daytime(self, conversation):
+    def _daytime(self, conversation, now=None):
         policy = conversation.quiet_policy
-        return policy.daytime(self.controller.config) if policy is not None else None
+        return policy.daytime(self.controller.config, now) if policy is not None else None
 
     def before_terminal(self, session_id):
         """Snapshot a positively online epoch before the terminal write."""
@@ -744,9 +763,9 @@ class DeviceSessions:
                 conversation.live_turns.pop(next(iter(conversation.live_turns)))
         conversation.loop.call_soon_threadsafe(conversation.signal.set)
 
-    def _allowed(self, conversation, selected, opportunity):
-        day = self._daytime(conversation)
-        return (selected.recent_same_device or day is not None and day == opportunity.daytime)
+    @staticmethod
+    def _allowed(recent, day, opportunity):
+        return recent or day is not None and day == opportunity.daytime
 
     def _retire(self, conversation, selected):
         with self._owners_lock:
@@ -821,56 +840,94 @@ class DeviceSessions:
         if not allow_offer:
             return {"count": len(results)}
         selected = opportunity = None
+        now = device_pending.utc_now()
+        day = self._daytime(conversation, now)
         with self._owners_lock:
             for item in results:
                 live = conversation.live_turns.get(item.turn_id)
                 if not live or item.request_id in live.attempted:
                     continue
-                if not self._allowed(conversation, item, live):
+                recent = item.recent_at(now)
+                if not self._allowed(recent, day, live):
                     live.attempted.add(item.request_id)
                 elif selected is None:
-                    selected, opportunity = item, live
+                    selected, opportunity, selected_recent = item, live, recent
         if selected is None:
             return {"count": len(results)}
         rid = str(uuid4())
-        if selected.recent_same_device and not selected.over_budget and len(selected.parts) == 1:
-            envelope = Envelope(rid, selected.request_id, selected.outputs, selected.parts, result=selected, notify=True)
-            kind = "result"
+        if selected_recent and not selected.over_budget and len(selected.parts) == 1:
+            envelope = Envelope(rid, selected.request_id, selected.outputs, selected.parts, result=selected,
+                                notify=True, requires_recent=True)
         else:
-            from avibe_device.sentence import is_complete_sentence
-
-            name = " ".join((conversation.display_name or "").split())
-            notice = self._copy("sessionCompletedNotice", name=name)
-            if not name or len(notice) > 120 or len(list(sentences(notice))) != 1 or not is_complete_sentence(notice):
-                notice = self._copy("sessionCompletedNoticeGeneric")
-            envelope = Envelope(rid, None, (), (notice,), news=selected, notify=True)
-            kind = "notice"
+            envelope = self._completion_notice(conversation, rid, selected)
         conversation.envelope = envelope
-        return {"count": len(results), "offer": {"notify_id": rid, "kind": kind, "text": envelope.parts[0],
-                                                  "segment_ids": envelope.segments, "committed_ns": opportunity.committed_ns}}
+        return {"count": len(results), "offer": self._offer_payload(envelope, opportunity)}
 
-    async def idle_validate(self, peer, cid, rid):
+    def _completion_notice(self, conversation, rid, selected):
+        from avibe_device.sentence import is_complete_sentence
+
+        name = " ".join((conversation.display_name or "").split())
+        notice = self._copy("sessionCompletedNotice", name=name)
+        if not name or len(notice) > 120 or len(list(sentences(notice))) != 1 or not is_complete_sentence(notice):
+            notice = self._copy("sessionCompletedNoticeGeneric")
+        return Envelope(rid, None, (), (notice,), news=selected, notify=True)
+
+    @staticmethod
+    def _offer_payload(envelope, opportunity):
+        return {"notify_id": envelope.request_id, "kind": "result" if envelope.result else "notice",
+                "text": envelope.parts[0], "segment_ids": envelope.segments, "committed_ns": opportunity.committed_ns}
+
+    async def _current_offer(self, peer, cid, rid):
         conversation = self._conversation(cid)
         envelope = conversation.envelope
         if not conversation.online or not conversation.idle or not envelope or not envelope.notify or envelope.request_id != rid:
-            return False
+            return None
         selected = envelope.result or envelope.news
         with self._owners_lock:
             live = conversation.live_turns.get(selected.turn_id)
             if live is None or selected.request_id in live.attempted:
-                return False
+                return None
 
         # Resolve the zone before reading current durable eligibility. A voice
         # off write can commit while that worker is still resolving the zone.
         await self._refresh_quiet_policy(conversation, for_send=True)
         current = await asyncio.to_thread(self._read_current_result, peer, conversation, selected)
         if current != selected:
-            return False
+            return None
         with self._owners_lock:
-            return (not conversation.closed and conversation.online and conversation.idle
-                    and conversation.envelope is envelope and envelope.request_id == rid
-                    and conversation.live_turns.get(selected.turn_id) is live
-                    and selected.request_id not in live.attempted and self._allowed(conversation, selected, live))
+            if (conversation.closed or not conversation.online or not conversation.idle
+                    or conversation.envelope is not envelope or envelope.request_id != rid
+                    or conversation.live_turns.get(selected.turn_id) is not live
+                    or selected.request_id in live.attempted):
+                return None
+        now = device_pending.utc_now()
+        return conversation, envelope, selected, live, selected.recent_at(now), self._daytime(conversation, now)
+
+    async def idle_notify_authorize(self, peer, cid, rid, allow_notice):
+        current = await self._current_offer(peer, cid, rid)
+        if current is None:
+            return {"valid": False}
+        conversation, envelope, selected, live, recent, day = current
+        if envelope.phase != "prepared" or not self._allowed(recent, day, live):
+            return {"valid": False}
+        if envelope.requires_recent and not recent:
+            if not allow_notice or envelope.retried:
+                return {"valid": False}
+            # The original daytime opportunity is still current and nothing
+            # has gone to the board. Replace this preparation only once.
+            notice = self._completion_notice(conversation, rid, selected)
+            conversation.envelope = notice
+            return {"valid": False, "notice": self._offer_payload(notice, live)}
+        envelope.daytime_chime = day is not None
+        return {"valid": True}
+
+    async def idle_validate(self, peer, cid, rid):
+        current = await self._current_offer(peer, cid, rid)
+        if current is None:
+            return False
+        _, envelope, _, live, recent, day = current
+        return (self._allowed(recent, day, live) and (not envelope.requires_recent or recent)
+                and (not envelope.daytime_chime or day is not None))
 
     async def idle_retry(self, peer, cid, rid):
         conversation = self._conversation(cid)

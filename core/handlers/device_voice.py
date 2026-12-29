@@ -492,6 +492,11 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
             payload = await sessions.idle_status(peer, args["conversation_id"], allow_offer=args["allow_offer"])
         elif action == "idle_validate" and set(args) == {"action", "conversation_id", "request_id"}:
             payload = {"valid": await sessions.idle_validate(peer, args["conversation_id"], args["request_id"])}
+        elif action == "idle_validate" and set(args) == {"action", "conversation_id", "request_id", "allow_notice"}:
+            if type(args["allow_notice"]) is not bool:
+                raise ValueError("invalid_device_request")
+            payload = await sessions.idle_notify_authorize(peer, args["conversation_id"], args["request_id"],
+                                                          args["allow_notice"])
         elif action == "idle_retry" and set(args) == {"action", "conversation_id", "request_id"}:
             payload = {"notify_id": await sessions.idle_retry(peer, args["conversation_id"], args["request_id"])}
         elif action == "idle_release" and set(args) == {"action", "conversation_id", "request_id", "retire"}:
@@ -545,10 +550,13 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
               and set(args) in ({"action", "conversation_id", "request_id", "segment_ids"},
                                 {"action", "conversation_id", "request_id", "segment_ids", "phase"},
                                 {"action", "conversation_id", "request_id", "segment_ids", "phase", "playback_id"})):
-            settled = await sessions.playback(peer, args["conversation_id"], args["request_id"], args["segment_ids"],
-                                    phase=args.get("phase", "drained"), deadline=request.deadline,
-                                    playback_id=args.get("playback_id"))
-            payload = {"result_settled": True} if settled and args.get("playback_id") is not None else {}
+            phase = args.get("phase", "drained")
+            accepted = await sessions.playback(peer, args["conversation_id"], args["request_id"], args["segment_ids"],
+                                    phase=phase, deadline=request.deadline, playback_id=args.get("playback_id"))
+            if phase == "started":
+                payload = {"check_first_frame": True} if accepted else {}
+            else:
+                payload = {"result_settled": True} if accepted and args.get("playback_id") is not None else {}
         elif action == "playback_unavailable" and set(args) == {
                 "action", "conversation_id", "request_id", "segment_ids", "reason"}:
             await sessions.playback_unavailable(peer, args["conversation_id"], args["request_id"],

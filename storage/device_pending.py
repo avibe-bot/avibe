@@ -26,6 +26,7 @@ from storage.models import session_turns, state_meta
 logger = logging.getLogger(__name__)
 MAX_PENDING = 128
 RETENTION = timedelta(hours=24)
+RECENT = timedelta(seconds=180)
 OutputKey = tuple[str, str]
 
 
@@ -54,8 +55,13 @@ class Result:
     # Transient projection, never saved or compared for receipt identity.
     parts: tuple[str, ...] = field(compare=False, repr=False)
     over_budget: bool
-    recent_same_device: bool
+    # The attributed immutable admission instant. Its age is checked only
+    # before audio starts; a matching drain must survive the passage of time.
+    requested_at: datetime | None
     expires_at: datetime
+
+    def recent_at(self, now: datetime) -> bool:
+        return self.requested_at is not None and timedelta(0) <= now - self.requested_at <= RECENT
 
 
 @dataclass(frozen=True)
@@ -64,7 +70,7 @@ class _OutputFacts:
     turn_id: str
     keys: tuple[OutputKey, ...]
     rows: list[dict]
-    recent_same_device: bool
+    requested_at: datetime | None
     expires_at: datetime
 
 
@@ -187,16 +193,6 @@ def _eligible_until(terminal_at: str | None) -> datetime | None:
     return None
 
 
-def _recent_same_device(admitted_at, terminal_at):
-    admitted, completed = _instant(admitted_at), _instant(terminal_at)
-    if admitted is None or completed is None:
-        return False
-    try:
-        return timedelta(0) <= completed - admitted <= timedelta(seconds=180)
-    except (ValueError, OverflowError):
-        return False
-
-
 def _output_facts(conn, binding, scope, rid, entry):
     state = surface_text._status(conn, binding, rid)
     delivery_id = entry['delivery']
@@ -230,8 +226,11 @@ def _output_facts(conn, binding, scope, rid, entry):
             outputs.append(output)
     if not outputs:
         return None
+    requested_at = _instant(event.get('at'))
+    if requested_at is not None and requested_at > expires - RETENTION:
+        requested_at = None
     return _OutputFacts(delivery_id, state['turn_id'], tuple(keys), outputs,
-                        _recent_same_device(event.get('at'), terminal_at), expires)
+                        requested_at, expires)
 
 
 def _complete_partition(keys, covered, skipped):
@@ -259,7 +258,7 @@ def _result(conn, binding, scope, rid, entry, playable):
     oversized = projection.over_budget or ('audio_too_long' in entry and entry['audio_too_long'] ==
         _rendered_revision(facts.turn_id, projection.covered, projection.skipped, projection.parts))
     return Result(scope, rid, facts.delivery_id, facts.turn_id, projection.covered, projection.skipped,
-                  () if oversized else projection.parts, oversized, facts.recent_same_device, facts.expires_at)
+                  () if oversized else projection.parts, oversized, facts.requested_at, facts.expires_at)
 
 
 def _safe_read(read, *args):
@@ -342,7 +341,7 @@ def settle(conn, store, binding, active, receipt, *, phase):
     # revisions and lifetime, not how current display names would render them.
     facts = _safe_read(_output_facts, conn, binding, scope, result.request_id, entry)
     if (facts is None or facts.delivery_id != result.delivery_id or facts.turn_id != result.turn_id
-            or facts.expires_at != result.expires_at or facts.recent_same_device != result.recent_same_device
+            or facts.expires_at != result.expires_at or facts.requested_at != result.requested_at
             or not _complete_partition(facts.keys, result.outputs, result.skipped)):
         return False
     entry['settled'].update(result.outputs)

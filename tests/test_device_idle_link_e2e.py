@@ -294,16 +294,11 @@ async def test_notify_ready_rechecks_quiet_boundary(device_runtime, monkeypatch,
             assert runtime.speech_texts[-1] == (SHORT if recent else NOTICE)
             clock[0] = datetime(2026, 12, 29, 22, tzinfo=timezone.utc)
             await ready(ws, offer)
-            if recent:
-                await playback(ws, notify_id=offer["notify_id"])
-                await expect_badge(ws, sid, 0)
-                assert _pending_window(runtime)["requests"][rid]["settled"]
-            else:
-                cancel = await ws.receive_json(timeout=8)
-                assert cancel == {"type": "notify", "state": "cancel", "session_id": sid, "notify_id": offer["notify_id"]}
-                await ws.send_json({**cancel, "state": "cancelled"})
-                await no_wire(ws)
-                assert not _pending_window(runtime)["requests"][rid]["settled"]
+            cancel = await ws.receive_json(timeout=8)
+            assert cancel == {"type": "notify", "state": "cancel", "session_id": sid, "notify_id": offer["notify_id"]}
+            await ws.send_json({**cancel, "state": "cancelled"})
+            await no_wire(ws)
+            assert not _pending_window(runtime)["requests"][rid]["settled"]
 
 
 async def test_new_signed_epoch_revokes_old_playback_and_only_recovers_badge(device_runtime, monkeypatch):
@@ -1047,18 +1042,13 @@ async def test_host_zone_change_is_checked_before_notify_and_after_ready(device_
                 assert runtime.speech_texts[-1] == expected
                 monkeypatch.setenv("TZ", "Asia/Tokyo")
                 await ready(ws, offer)
-                if recent:
-                    await playback(ws, notify_id=offer["notify_id"])
-                    await expect_badge(ws, sid, 0)
-                    assert _pending_window(runtime)["requests"][rid]["settled"]
-                    return
                 cancel = await ws.receive_json(timeout=4)
                 assert cancel == {"type": "notify", "state": "cancel", "session_id": sid, "notify_id": offer["notify_id"]}
                 await ws.send_json({**cancel, "state": "cancelled"})
             [owner] = runtime.controller.device_sessions.conversations.values()
             await _until(lambda: owner.envelope is None, "old zone's offer retired without playback")
             await no_wire(ws, .4)
-            assert runtime.speech_texts[-1] == NOTICE
+            assert runtime.speech_texts[-1] == expected
             assert not _pending_window(runtime)["requests"][rid]["settled"]
             clock[0] = datetime(2026, 12, 29, 23, tzinfo=timezone.utc)  # 08:00 in Tokyo.
             owner.signal.set()

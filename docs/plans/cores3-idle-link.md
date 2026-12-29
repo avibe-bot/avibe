@@ -1,6 +1,6 @@
 # CoreS3 managed idle link — implementation and acceptance
 
-Contract: CoreS3 idle draft 3.6 and HOST-ACCEPTANCE-en.md. The durable storage
+Contract: CoreS3 idle draft 3.7 and HOST-ACCEPTANCE-en.md. The durable storage
 and managed wake-recovery checkpoint is independently reviewed and pinned at
 `800f808fe13bd53a1b8c57326345d59a0d01621c`. The idle candidate is a separate
 local worktree. No firmware, installation, live service, route-v2, UI, database
@@ -68,23 +68,24 @@ zone override use the verifiable host local IANA zone; default quiet 22:00–08:
 Invalid or changed unresolved settings are quiet. The terminal boundary uses
 only the cached, validated policy. Idle workers refresh changed settings and
 periodically verify the default host zone apart from badge selection. Each
-wire send revalidates against current settings; the system-zone path forces a
-fresh tzlocal observation before both notify/start and tts/start. Resolve the
+wire authorization revalidates against current settings; the system-zone path
+forces a fresh tzlocal observation before notify/start, tts/start, and the
+first audio frame of a notification. Resolve the
 zone before the final durable eligibility read. The current scope, revision,
 owner and offer checks then follow, with no further zone wait before the send
 is authorized. A named IANA zone is required, so a fallback ZoneInfo with no
 verifiable host name is quiet.
 A DST/policy/daytime interval change cannot revive a day opportunity.
 
-The same-device test compares the attested original durable voice admission
-event `at` and the successful Turn `terminal_at`: the elapsed time must be
-between zero and 180 seconds, inclusive. Use the immutable admission event,
-never mutable `submitted_at`, retries, carry, callback time or current time.
+For implicit speech, compute age from the attested original durable voice
+admission event `at` to the current time: zero to 180 seconds, inclusive.
+The successful Turn's `terminal_at` still proves completion and anchors 24h
+retention; it cannot freeze the request's age. Do not substitute mutable
+`submitted_at`, retry, carry or callback time for the original admission.
 Missing, naive, invalid or reversed times do not qualify. During quiet hours
-(including an unknown time zone), eligible results that fail this test are
-badge-only. During a qualifying daytime opportunity they can receive the
-fixed notice, even if the result itself is only one short sentence.
-Check immediately before notify/start and again after ready before tts/start.
+(including an unknown time zone), an older eligible result is badge-only.
+During a qualifying daytime opportunity it can receive a fixed notice even
+when its result is a single short sentence.
 A reconnect between admission and completion is allowed for the same verified
 device/binding; the new connection must already be online at the actual commit
 and maintain that epoch through playback. A result committed while offline or
@@ -93,19 +94,33 @@ notification at 08:00, after a lost tick or after restart.
 
 An empty capture on a negotiated idle link skips every non-recent result
 before constructing a result envelope, so an older queue head cannot hide
-eligible recent work. A voiced `read it`, `读一下`, or the existing full
+eligible recent work. That envelope must still be recent before tts/start
+and before its first audio frame. A voiced `read it`, `读一下`, or the existing full
 English or Chinese read command uses the same local recovery without this
 filter. It does not submit a Delivery and still requires the current scoped,
 complete result within its original 24-hour retention and playback limits.
 An unnegotiated legacy wake retains its existing recovery policy.
 
-Read-only selection runs off-loop under `_bound`; revalidate a single offered
-request at notify/start and after ready. The existing receiver arbitrates wake
+Read-only selection runs off-loop under `_bound`; revalidate one offered
+request at notify/start, after ready before tts/start, and after the device's
+matching `playback/started` before the first binary frame. If a daytime
+result ages out during preparation before its first notify/start, its
+unchanged daytime opportunity can prepare one fixed notice using the remaining
+preparation and notify budget. There is no extra deep scan. After notify/start,
+a result that ages out or a daytime chime that crosses into quiet hours
+cancels on the existing matching terminal; it cannot start a second chime.
+An initial chime in quiet hours is allowed while its request is still recent.
+The existing receiver arbitrates wake
 against notification preparation, without waiting for TTS on a winning wake.
 A busy response without a wake gets one repeat after a one-second backoff,
 with a fresh notify ID for the same prepared audio and request. A wake during
 that wait wins. A second busy retires the live opportunity; it cannot settle
 or remove the pending result. Only the new round's matching ready opens TTS.
+After tts/start, a late started acknowledgement that removes eligibility
+closes the connection with no binary frames, empty tts/stop, cancel, or receipt.
+The badge remains recoverable on reconnect. Audio already started in time
+finishes without truncation; the full matching drain remains about immutable
+output identity and 24h eligibility, not the age at drain.
 
 The five-second idle wait maintains liveness and observes the commit signal;
 it does not scan the window on ordinary timeouts. Initial connection, commit,

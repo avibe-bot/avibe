@@ -87,7 +87,8 @@ def test_quiet_exception_uses_attested_original_admission_not_last_write(receipt
         h.complete(rid, "Result.")
         with transaction(h) as conn:
             result = pending.current_result(conn, h.store, h.conversation.binding, rid, projector(h))
-            assert result and result.recent_same_device is qualifies
+            assert result and result.recent_at(completed) is qualifies
+            assert not result.recent_at(completed + timedelta(hours=6))
             if seconds != 15:
                 continue
             original = deliveries.get_delivery(conn, result.delivery_id)
@@ -99,7 +100,7 @@ def test_quiet_exception_uses_attested_original_admission_not_last_write(receipt
                 conn.execute(message_deliveries.update().where(message_deliveries.c.id == result.delivery_id).values(
                     delivery_history_json=json.dumps(history), updated_at=completed.isoformat()))
                 selected = pending.current_result(conn, h.store, h.conversation.binding, rid, projector(h))
-                assert selected and not selected.recent_same_device
+                assert selected and not selected.recent_at(completed)
             history["events"][0]["at"] = admitted.isoformat()
             history["events"][0]["context"]["surface_request"]["origin"] = "another_surface"
             conn.execute(message_deliveries.update().where(message_deliveries.c.id == result.delivery_id).values(

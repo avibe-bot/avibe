@@ -147,11 +147,20 @@ class ConnectionScope:
         async with self.owner_lock:
             return await self._effect(write)
 
-    async def send_bytes(self, value):
+    async def send_bytes(self, value, *, authorize=None):
         if self.activate is not None and not self.acquired:
             raise ScopeEnded("device_scope_ended")
+
+        async def write():
+            if authorize is not None and not await authorize():
+                return False
+            if self.ended:
+                raise ScopeEnded("device_scope_ended")
+            await self.ws.send_bytes(value)
+            return True
+
         async with self.owner_lock:
-            await self._effect(lambda: self.ws.send_bytes(value))
+            return await self._effect(write)
 
     async def watch(self):
         while True:
@@ -571,12 +580,8 @@ class Conversation:
         async def release(retire=False):
             await self.host.call("idle_release", conversation_id=cid, request_id=rid, retire=retire)
 
-        async def valid():
-            reply = await self.host.call("idle_validate", conversation_id=cid, request_id=rid)
-            return reply.get("valid") is True
-
-        async def prepare():
-            async with asyncio.timeout(10):
+        async def prepare(until):
+            async with asyncio.timeout_at(until):
                 response = await self.host.call("speech", text=offer["text"])
                 frames = self.codec.output_frames(base64.b64decode(response["audio"], validate=True), reset=True)
                 if not frames:
@@ -592,41 +597,73 @@ class Conversation:
         if (wake := self._queued()) is not None:
             await release()
             return wake
-        try:
-            wake, frames = await self._wake_or(prepare())
-        except _PlaybackUnavailable:
-            await self.host.call("playback_unavailable", conversation_id=cid, request_id=rid,
-                                 segment_ids=segments, reason="audio_too_long")
-            return None
-        except HostFailure as error:
-            if error.reason == "invalid_speech":
+        loop = asyncio.get_running_loop()
+        prepare_until = loop.time() + 10
+
+        async def prepare_offer(until):
+            if (wake := self._queued()) is not None:
+                await release()
+                return wake, None
+            try:
+                wake, frames = await self._wake_or(prepare(until))
+            except _PlaybackUnavailable:
                 await self.host.call("playback_unavailable", conversation_id=cid, request_id=rid,
-                                     segment_ids=segments, reason="invalid_speech")
-            else:
+                                     segment_ids=segments, reason="audio_too_long")
+            except HostFailure as error:
+                if error.reason == "invalid_speech":
+                    await self.host.call("playback_unavailable", conversation_id=cid, request_id=rid,
+                                         segment_ids=segments, reason="invalid_speech")
+                else:
+                    await release(retire=True)
+            except (ValueError, asyncio.TimeoutError):
                 await release(retire=True)
-            return None
-        except (ValueError, asyncio.TimeoutError):
-            await release(retire=True)
-            return None
-        if wake is not None:
-            await release()
+            else:
+                if wake is not None:
+                    await release()
+                else:
+                    self._timing("first_audio_validated")
+                return wake, frames
+            return None, None
+
+        wake, frames = await prepare_offer(prepare_until)
+        if frames is None:
             return wake
-        self._timing("first_audio_validated")
-        withdrawn = False
+
         async def may_notify():
-            nonlocal withdrawn
+            nonlocal withdrawn, replacement
             if not self.incoming.empty():
                 return False
-            withdrawn = not await valid()
+            reply = await self.host.call("idle_validate", conversation_id=cid, request_id=rid,
+                                         allow_notice=attempt == 0 and offer["kind"] == "result")
+            withdrawn = reply.get("valid") is not True
+            replacement = reply.get("notice")
             return not withdrawn and self.incoming.empty()
 
         self.phase = "notify"
         for attempt in range(2):
             control = {"type": "notify", "session_id": self.session_id, "notify_id": rid}
-            async with asyncio.timeout(5):
-                if not await self.scope.send_json({**control, "state": "start", "mode": "speak"}, authorize=may_notify):
+            notify_until = loop.time() + 5
+            while True:
+                withdrawn, replacement = False, None
+                async with asyncio.timeout_at(notify_until):
+                    sent = await self.scope.send_json({**control, "state": "start", "mode": "speak"},
+                                                      authorize=may_notify, deadline=notify_until)
+                if sent:
+                    break
+                if replacement is None:
                     await release(retire=withdrawn)
                     return self._queued()
+                if attempt or offer["kind"] != "result" or replacement["notify_id"] != rid or replacement["kind"] != "notice":
+                    raise ValueError("invalid_control")
+                offer = replacement
+                segments = offer["segment_ids"]
+                log["kind"] = "notice"
+                # The replacement uses the remaining preparation and initial
+                # notify time, not a new chime attempt or synthesis budget.
+                wake, frames = await prepare_offer(min(prepare_until, notify_until))
+                if frames is None:
+                    return wake
+            async with asyncio.timeout_at(notify_until):
                 self._timing("notify_start")
                 wake = None
                 while True:
@@ -720,7 +757,8 @@ class Conversation:
         self.notify_playing = True
         self.notify_drain_seen = False
         try:
-            await asyncio.wait_for(self._play(stream(), log, played, started_deadline=playback_deadline),
+            await asyncio.wait_for(self._play(stream(), log, played, started_deadline=playback_deadline,
+                                              first_frame=self._first_frame_check(segments)),
                                    max(0, playback_deadline - time.monotonic()))
             self.phase = "trigger"
             self.diagnostics("notify", outcome="ok", **log)
@@ -958,16 +996,21 @@ class Conversation:
         self._timing("first_audio_validated")
         self.playback_id = str(uuid4())
         started_deadline = None
+        first_frame = None
+        segments = [segment_id for segment_id, _ in encoded]
 
         async def authorize():
+            nonlocal first_frame
             try:
-                await self.host.call("playback", conversation_id=self.conversation_id, request_id=self.request_id,
-                    segment_ids=[segment_id for segment_id, _ in encoded], phase="started",
+                reply = await self.host.call("playback", conversation_id=self.conversation_id, request_id=self.request_id,
+                    segment_ids=segments, phase="started",
                     **({"playback_id": self.playback_id} if self.epoch_receipts else {}))
             except HostFailure as error:
                 if error.reason == "speech_withheld":
                     return False
                 raise
+            if reply.get("check_first_frame") is True:
+                first_frame = self._first_frame_check(segments)
             return True
 
         if self.epoch_receipts:
@@ -1004,7 +1047,8 @@ class Conversation:
         if started_deadline is None:
             await asyncio.wait_for(self._play(frame_stream(), log, played), PLAYBACK_SECONDS)
         else:
-            await asyncio.wait_for(self._play(frame_stream(), log, played, started_deadline=started_deadline),
+            await asyncio.wait_for(self._play(frame_stream(), log, played, started_deadline=started_deadline,
+                                              first_frame=first_frame),
                                    max(0, started_deadline - time.monotonic()))
 
     async def _answer_and_play(self, utterance, deadline, enter, log):
@@ -1200,7 +1244,15 @@ class Conversation:
         enter("playback")
         await asyncio.wait_for(self._play(frame_stream(), log, played), PLAYBACK_SECONDS)
 
-    async def _play(self, frames, log, played, *, started_deadline=None):
+    def _first_frame_check(self, segments):
+        async def authorize():
+            await self.host.call("playback", conversation_id=self.conversation_id, request_id=self.request_id,
+                                 segment_ids=segments, phase="first_frame", playback_id=self.playback_id)
+            return True
+
+        return authorize
+
+    async def _play(self, frames, log, played, *, started_deadline=None, first_frame=None):
         deadline = started_deadline if started_deadline is not None else time.monotonic() + PLAYBACK_SECONDS
         if not self.session_mode:
             self.playback_id = str(uuid4())
@@ -1223,7 +1275,12 @@ class Conversation:
             # A synthesis gap must not turn the next sentence into a burst
             # that overflows the board's bounded decoder queue.
             due = max(due, time.monotonic())
-            await self.scope.send_bytes(frame)
+            if first_frame is None:
+                await self.scope.send_bytes(frame)
+            else:
+                if not await self.scope.send_bytes(frame, authorize=first_frame):
+                    raise ValueError("speech_withheld")
+                first_frame = None
             self._timing("first_frame")
             log["speech_frames"] += 1
             due += FRAME_MS / 1000
