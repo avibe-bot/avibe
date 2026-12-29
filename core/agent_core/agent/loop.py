@@ -110,7 +110,7 @@ from core.agent_core.harness.context import (
     MAX_CONTEXT_IMAGES,
     MAX_CONTEXT_IMAGE_BYTES,
     UNPRODUCTIVE_CHECKPOINTS,
-    MAX_OVERFLOWS,
+    MAX_BATCH_HALVINGS,
     MAX_ROLLS,
     PROMPT_VERSION,
     MEMO_FILE,
@@ -170,6 +170,7 @@ from core.agent_core.harness.context import (
     unit_tokens,
 )
 from core.agent_core.harness.projection import (
+    is_conversation_reset,
     ContextView,
     ProjectionError,
     _borrowed_context_view,
@@ -376,9 +377,23 @@ class _Ladder:
     compacted: bool = False
     summary_failed: bool = False
     rolls: int = 0
-    overflows: int = 0
+    batch_halvings: int = 0
     #: The provider refused the request as overflow: the next stage takes a ladder step whatever it measures.
     refused: bool = False
+    # Provisional projections belong to this one request. Never put a pretend row in the writer's transcript.
+    drop: Mapping[str, Any] | None = None
+    edits: dict[str, Mapping[str, Any]] = field(default_factory=dict)
+
+    def project(self, rows: Sequence[ContextEntry], sid: str) -> tuple[ContextEntry, ...]:
+        entries = list(rows)
+        for kind, payload in self.pending():
+            seq = entries[-1].context_seq + 1
+            entries.append(ContextEntry(sid, seq, kind, f"uncommitted-{seq}", payload=payload))
+        return tuple(entries)
+
+    def pending(self) -> list[tuple[str, Mapping[str, Any]]]:
+        rows = [("compaction", self.drop)] if self.drop is not None else []
+        return [*rows, *(("context_edit", edit) for edit in self.edits.values())]
 
 
 @dataclass
@@ -841,10 +856,9 @@ class Agent:
         self._rows.append(row)
         self._turn_inputs.add(row.context_seq)
 
-    def _inputs_unanswered(self) -> tuple[str, ...]:
-        """The input rows of this Session behind its last response, oldest first, as far as the context still holds them."""
+    def _inputs_unanswered(self, cut: Mapping[str, Any] | None = None) -> tuple[str, ...]:
+        """The input rows of this Session behind its last response, oldest first, as far as the sent view holds them."""
         ids = []
-        cut: Mapping[str, Any] | None = None  # The latest checkpoint's: what it moved out does not go out any more.
         for row in reversed(self._rows):
             if row.kind == "response" or row.session_id != self.session_id:
                 break
@@ -1009,6 +1023,7 @@ class Agent:
         if self._consumer_closed:
             raise asyncio.CancelledError()
         await emit(RunEnded, reason=self._outcome.reason, cause=self._outcome.cause,
+                   overflow_relieved=self._outcome.overflow_relieved,
                    refusal_notice=None if self._outcome.reason == "aborted" else self._pending_notice)
 
     async def _error(
@@ -1183,11 +1198,6 @@ class Agent:
         prompt and its own turn), or ``ProviderProtocolViolation`` is raised before anyone acts on it.
         """
         ladder = _Ladder()
-        if compose is None:
-
-            async def compose(selection: ModelSelection) -> tuple[ModelRequest, dict[str, Tool], int | None]:
-                return await self._compose(system, selection, emit, ladder, steerable=steerable)
-
         first = len(self._attempts)
         failure: Optional[BaseException] = None
         aborted = False
@@ -1225,7 +1235,13 @@ class Agent:
                     yield retry_error, {}
                     return
                 route = selected
-                request, tools, measured_tokens = await compose(self._refusals.render(selected, portable=portable))
+                rendered = self._refusals.render(selected, portable=portable)
+                prepared = None
+                if compose is None:
+                    prepared = await self._compose(system, rendered, emit, ladder, steerable=steerable)
+                    request, tools, measured_tokens = prepared.request, prepared.tools, prepared.measured_tokens
+                else:
+                    request, tools, measured_tokens = await compose(rendered)
                 selected, refused, portable = None, None, False
                 if retry_error is not None and time.monotonic() - started >= self.retry.max_elapsed_s:
                     yield retry_error, tools
@@ -1308,7 +1324,7 @@ class Agent:
                         ordinary=self._refusals.ordinary_images, body=body,
                     )
                     request = replace(request, image_trial=trial)
-                pending_inputs = self._inputs_unanswered() if purpose == "conversation" else ()
+                pending_inputs = self._inputs_unanswered(ladder.drop) if purpose == "conversation" else ()
 
                 async def uploaded() -> None:
                     nonlocal pending_inputs
@@ -1327,6 +1343,22 @@ class Agent:
                 try:
                     async with aclosing(self._scope.iter_stream(stream)) as events:
                         async for event in events:
+                            # Every Done accepts the request, even a quiet tick or a silent refusal. Only a
+                            # provider error without partial output leaves the trial unconfirmed.
+                            if (ladder.drop is not None or ladder.edits) and (
+                                not isinstance(event, ProviderError) or event.partial and event.partial.content
+                            ):
+                                self._scope.check()
+                                try:
+                                    await self._publish_relief(ladder, emit)
+                                except (_Aborted, asyncio.CancelledError):
+                                    raise
+                                except Exception as exc:
+                                    served = (event.message if isinstance(event, Done) else
+                                              event.partial if isinstance(event, ProviderError) else None)
+                                    self._attempts.append(_Attempt(purpose, served, cache=cache))
+                                    self._outcome.diagnostic(type(exc).__name__, "Overflow relief write failed")
+                                    raise self._exhausted(prepared.request, prepared.view, prepared.budget, kind="overflow") from exc
                             if pending_inputs and not isinstance(event, ProviderError):
                                 # Providers without a transport callback: output proves admission.
                                 await uploaded()
@@ -1503,6 +1535,17 @@ class Agent:
                                 recovering or (refused_request is not None and refused_request == request)
                             )
                         yield terminal, tools
+                        # The caller has committed any partial and fixed the primary cause. A streamed answer or a
+                        # one-shot request cannot be replayed. Cut the *sent* view, never the new partial as a unit.
+                        if (prepared is not None and prepared.budget is not None
+                                and isinstance(terminal, ProviderError) and terminal.kind == "overflow"
+                                and self._outcome.cause is not None and self._outcome.cause.kind == "overflow"
+                                and not self._unanswered_cut(prepared.view.context_seq)):
+                            await self._prefetch_typed(prepared.view)
+                            self._outcome.overflow_relieved = await self._reduce_context(
+                                system, rendered, prepared.request, prepared.view, prepared.budget, emit,
+                                refused=ladder, terminal=True,
+                            )
                         return
                 finally:
                     try:
@@ -1560,16 +1603,7 @@ class Agent:
                         refused = route.endpoint
                     continue
                 if relieve:
-                    ladder.overflows += 1
                     ladder.refused = True
-                    if ladder.overflows >= MAX_OVERFLOWS:
-                        view = _borrowed_context_view(self._rows)
-                        plan = budget(
-                            request, route.capabilities, transcript=view.messages, anchor=borrowed_last_anchor(self._rows, view)
-                        )
-                        movable = half_cut(view.units, turn_inputs=self._turn_inputs, pinned=view.pinned) is not None
-                        kind = "context_exhausted" if movable else self._cause(view, plan, refused=True)
-                        raise self._exhausted(request, view, plan, kind=kind)
                     retries, started, retry_error = 0, time.monotonic(), None
                     continue
                 retry_error = terminal
@@ -1758,7 +1792,9 @@ class Agent:
                             emit, terminal.kind, terminal.message, origin, cause=decided, provider_error=terminal
                         )
                         if terminal.partial is not None:
-                            row = await self._response(terminal.partial, final=False)
+                            partial = (replace(terminal.partial, error_kind="overflow")
+                                       if terminal.kind == "overflow" else terminal.partial)
+                            row = await self._response(partial, final=False)
                             await emit(MessageCommitted, message_id=row.row_id, context_seq=row.context_seq, final=False)
                         return reason
                 if malformed_recovery is None:
@@ -2304,10 +2340,14 @@ class Agent:
             return {}
         return found if isinstance(found, Mapping) else {}
 
-    async def _prepare_conversation(self, system: str, selected: ModelSelection) -> _PreparedConversation:
+    async def _prepare_conversation(
+        self, system: str, selected: ModelSelection, ladder: _Ladder | None = None,
+    ) -> _PreparedConversation:
         """Compose and budget before any context transition; also used by dry_tick."""
+        rows = (ladder.project(self._rows, self.session_id)
+                if ladder and (ladder.drop is not None or ladder.edits) else tuple(self._rows))
         view, history, anchor = await self._scope.call(lambda: read_in_worker(
-            conversation_history, tuple(self._rows), self.context is not None,
+            conversation_history, rows, self.context is not None,
         ))
         reset = view.reset
         if (history and isinstance(history[0], UserMessage) and reset is not None
@@ -2412,7 +2452,7 @@ class Agent:
         ladder: _Ladder,
         *,
         steerable: bool = False,
-    ) -> tuple[ModelRequest, dict[str, Tool], int | None]:
+    ) -> _PreparedConversation:
         """Prepare, apply any required context transition, and prepare again.
 
         ``steerable``: a steer queued since the last boundary, while the route was resolved, an attempt was retried,
@@ -2421,7 +2461,7 @@ class Agent:
         while True:
             if steerable:
                 await self._drain_steers(emit)
-            prepared = await self._prepare_conversation(system, selected)
+            prepared = await self._prepare_conversation(system, selected, ladder)
             if prepared.budget is None or not await self._stage(
                 system,
                 selected,
@@ -2432,7 +2472,7 @@ class Agent:
                 ladder,
                 image_sizes=prepared.image_sizes,
             ):
-                return prepared.request, prepared.tools, prepared.measured_tokens
+                return prepared
 
     async def _stage(
         self,
@@ -2451,6 +2491,16 @@ class Agent:
         Whether the run still takes checkpoints is read from its live bound at every decision, never kept: a
         checkpoint attempt in this pass can use it up.
         """
+        if ladder.drop is not None or ladder.edits:
+            # No checkpoint, clearing or local edit may publish on top of a provisional view. A new steer
+            # was committed on the real rows; on recompose it follows the same retained prefix.
+            if not ladder.refused and plan.can_fit:
+                return False
+            refused, ladder.refused = ladder.refused, False
+            await self._prefetch_typed(view)
+            if await self._reduce_context(system, selected, request, view, plan, emit, refused=ladder):
+                return True
+            raise self._exhausted(request, view, plan, kind=self._cause(view, plan, refused=refused))
         pending = None
         if self._check_for_work:
             self._check_for_work = False
@@ -2706,19 +2756,72 @@ class Agent:
                     return True
                 ladder.summary_failed = True
                 continue
-            cut = half_cut(units, turn_inputs=self._turn_inputs, pinned=view.pinned)
-            if cut is not None:
-                carry = await self._carries(system, selected, request, view, plan)
-                await self._drop(request, view, plan, cut, emit, carry=carry)
+            if await self._reduce_context(
+                system, selected, request, view, plan, emit, refused=ladder if refused else None,
+            ):
                 return True
-            # Nothing more can move out. A refused request's newest tool batch is cut to half of what the model read
-            # (the provider counts more than the estimate), down to its notes; the refusals bound the halvings.
-            if ladder.overflows and await self._fit_batch(view, plan, (self._batch_tokens(view, plan) // 2,), floor=True):
-                return True
-            if ladder.overflows or not plan.can_fit:
-                kind = self._cause(view, plan, refused=bool(ladder.overflows))
-                raise self._exhausted(request, view, plan, kind=kind)
+            if refused or not plan.can_fit:
+                raise self._exhausted(request, view, plan, kind=self._cause(view, plan, refused=refused))
             return False
+
+    def _unanswered_cut(self, through: int) -> bool:
+        """Only a successor already in the sent view can count, never the partial just committed."""
+        for row in reversed(self._rows):
+            if row.context_seq > through:
+                continue
+            if row.kind == "compaction":
+                return row.payload.get("mode") == "dropped" and not is_conversation_reset(row)
+            if row.kind == "context_edit" and row.payload.get("reason") == "fit_tool_result":
+                return True
+            if (row.kind == "response" and row.message.error_kind != "overflow"
+                    and row.message.stop_reason not in ("error", "aborted", "refusal")
+                    and (has_reply(row.message) or row.message.tool_calls)):
+                return False
+        return False
+
+    async def _publish_relief(self, ladder: _Ladder, emit: Callable[..., Awaitable[None]]) -> None:
+        if ladder.drop is not None:
+            await emit(CompactionStarted, reason="overflow")
+        rows = await self._commit_context(ladder.pending())
+        ladder.drop = None
+        ladder.edits.clear()
+        if rows[0].kind == "compaction":
+            await self._drop_finished(rows[0], emit)
+
+    async def _reduce_context(
+        self, system: str, selected: ModelSelection, request: ModelRequest, view: ContextView, plan: Budget,
+        emit: Callable[..., Awaitable[None]], *, refused: _Ladder | None, terminal: bool = False,
+    ) -> bool:
+        """One mechanical step. Each legal cut removes at least one non-Turn unit; steers add only kept inputs.
+        Once none can move, only the newest batch can shrink, with its own bounded allowance.
+        """
+        pending = None if terminal else refused
+        cut = half_cut(view.units, turn_inputs=self._turn_inputs, pinned=view.pinned, movable=refused is not None)
+        if cut is not None:
+            carry = await self._carries(system, selected, request, view, plan)
+            # No automatic retry will judge an interruption. Compare like-for-like projections, not the
+            # provider's usage anchor. If the memo framing costs the saving, try the last legal cut once.
+            before = messages_tokens(view.messages, extra=plan.extra) if terminal else None
+            for candidate in dict.fromkeys((cut, len(view.units) - 1)):
+                if await self._drop(request, view, plan, candidate, emit, carry=carry, smaller_than=before, pending=pending):
+                    return True
+        if refused is None or refused.batch_halvings >= MAX_BATCH_HALVINGS:
+            return False
+        batch = self._batch_tokens(view, plan)
+        room = batch // 2
+        if terminal:
+            # A partial already belongs to the next history. Do not replace a whole result with a note
+            # unless the saving can cover that newly committed response too.
+            latest = self._rows[-1] if self._rows else None
+            extra = (message_tokens(latest.message, extra=plan.extra)
+                     if latest and latest.context_seq > view.context_seq and latest.kind == "response" else 0)
+            room = min(room, batch - extra - 1)
+            if batch - extra <= notes_tokens([entry.message for entry, _ in self._newest_batch(view)], extra=plan.extra):
+                return False
+        if not await self._fit_batch(view, plan, (room,), floor=True, pending=pending):
+            return False
+        refused.batch_halvings += 1
+        return True
 
     @staticmethod
     def _newest_batch(view: ContextView) -> list[tuple[ContextEntry, Message]]:
@@ -2731,7 +2834,9 @@ class Agent:
     def _batch_tokens(self, view: ContextView, plan: Budget) -> int:
         return sum(message_tokens(message, extra=plan.extra) for _, message in self._newest_batch(view))
 
-    async def _fit_batch(self, view: ContextView, plan: Budget, rooms: Sequence[int], *, floor: bool = False) -> bool:
+    async def _fit_batch(
+        self, view: ContextView, plan: Budget, rooms: Sequence[int], *, floor: bool = False, pending: _Ladder | None = None,
+    ) -> bool:
         """Section 3: cut the newest tool batch, which nothing can move out, to the first of ``rooms`` (tokens) it can
         fit, or with ``floor`` to its notes when none can; True when it committed the cuts as ``fit_tool_result``
         edits.
@@ -2755,11 +2860,14 @@ class Agent:
         edits = [
             ("context_edit", fit_edit(entry, cut))
             for (entry, message), cut in zip(results, texts)
-            if cut is not None and message.content != (text(cut),)
+            if cut is not None and (not floor or entry.row_id not in view.omitted) and message.content != (text(cut),)
         ]
         if not edits:
             return False
-        await self._commit_context(edits)
+        if pending is None:
+            await self._commit_context(edits)
+        else:
+            pending.edits.update((edit["target_event_id"], edit) for _, edit in edits)
         return True
 
     def _cause(self, view: ContextView, measured: Budget, *, refused: bool = False) -> str:
@@ -3682,10 +3790,14 @@ class Agent:
         emit: Callable[..., Awaitable[None]],
         *,
         carry: bool,
-    ) -> None:
+        smaller_than: int | None,
+        pending: _Ladder | None,
+    ) -> bool:
         """Section 8 (c): the earliest part moves out with no model call; the previous checkpoint stays when it can
-        fit (``_carries``)."""
-        await emit(CompactionStarted, reason="overflow")
+        fit (``_carries``). A terminal drop is published only if it saves space, including any partial just written.
+        """
+        if smaller_than is None and pending is None:
+            await emit(CompactionStarted, reason="overflow")
         hosted = await self._hosted(view, cut)
         try:
             dropped = await self._dropped(view, cut, carry=carry, window=plan.window)
@@ -3699,8 +3811,23 @@ class Agent:
             # What it would carry cannot be gathered (the host, the mind's copy): the drop must still free the room.
             logger.warning("Cannot gather what a drop would carry; dropping without it", exc_info=True)
             dropped = await self._dropped(view, cut, carry=False, window=plan.window)
-        payload, _ = await self._compaction(request, view, plan, cut, **dropped, hosted=hosted)
+        payload, after = await self._compaction(request, view, plan, cut, **dropped, hosted=hosted)
+        if pending is not None:
+            if pending.drop is not None:
+                # It takes the place of the provisional cut, whose own row is never written.
+                payload = {**payload, "previous_compaction_id": pending.drop["previous_compaction_id"]}
+            pending.drop = payload
+            return True
+        if smaller_than is not None:
+            if messages_tokens(after.messages, extra=plan.extra) >= smaller_than:
+                return False
+            await emit(CompactionStarted, reason="overflow")
         (row,) = await self._commit_context([("compaction", payload)])
+        await self._drop_finished(row, emit)
+        return True
+
+    @staticmethod
+    async def _drop_finished(row: ContextEntry, emit: Callable[..., Awaitable[None]]) -> None:
         await emit(
             CompactionFinished,
             event_id=row.row_id,

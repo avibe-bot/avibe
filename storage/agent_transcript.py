@@ -609,6 +609,8 @@ class SQLiteTranscriptStore:
         if not isinstance(message, AssistantMessage):
             raise TypeError("append_response takes an AssistantMessage")
         row_metadata = dict(metadata or {})
+        if message.error_kind == "overflow":
+            row_metadata["overflow_partial"] = True
         if message.refusal_omitted is not None:
             row_metadata["refusal_omitted"] = list(message.refusal_omitted)
         if message.refusal_recovery is not None:
@@ -1817,6 +1819,8 @@ def _turn_context_entries(conn: Connection, session_id: str, turn_id: str) -> li
 def _with_response_metadata(message: AssistantMessage, metadata: Mapping[str, Any]) -> AssistantMessage:
     """Optional response facts never make an otherwise valid historical row unreadable."""
     changes: dict[str, Any] = {}
+    if metadata.get("overflow_partial") is True:
+        changes["error_kind"] = "overflow"
     if metadata.get("hosted_call_unretained") is True:
         changes["hosted_call_unretained"] = True
     for key in ("hosted_render_epoch", "hosted_render_rule"):
