@@ -158,6 +158,19 @@ async def test_a_wait_goes_with_its_question_to_the_new_message(talk, here, turn
     assert (await takes(engine, wakes[-1], 'turn_a'))[0] == ['go']
 
 
+async def test_a_fault_of_the_waits_costs_no_new_question(talk, here, turn, monkeypatch):  # noqa: F811
+    engine, owner, _ = talk
+    _, ref = await _one(talk, here, turn)
+
+    def broken(*_, **__):
+        raise RuntimeError('a fault of ours')
+
+    monkeypatch.setattr(matters, 'moved', broken)
+    async with turn(here) as vibe:  # noqa: F811
+        await vibe('send', ref, '--todo', 'choose A or B', words='Once more: A or B?')
+    assert page(owner, here)['messages'][-1]['text'].startswith('Once more')
+
+
 async def test_the_same_wait_after_his_answer_is_a_habit_and_another_one_is_not(talk, here, turn):  # noqa: F811
     engine, owner, wakes = talk
     row, ref = await _one(talk, here, turn)
