@@ -143,14 +143,14 @@ def _send_ordinary(exchange, store, config, sid, address, answer, args, place=(N
     return dict(ok=True, outcome=state, **fields, **(dict(answers=answer) if answer else {}), **(dict(attempted_at=attempted) if attempted else {}))
 
 
-def _send_numbered(exchange, store, sid, target, body, parent, answer, place=(None, None), *, queued_at=None, queue_budget=None):
+def _send_numbered(exchange, store, sid, target, body, parent, answer, place=lambda: (None, None), *, queued_at=None, queue_budget=None):
     # Runs on the mail-send worker, including the read after the exchange commit.
     address = str(target)
     if exchange is None or (queued_at is not None and _monotonic() - queued_at >= queue_budget):
         return dict(ok=False, code="no_exchange", avibe=target.label, address=address.removesuffix(mail._SUFFIX))
     uid = None
     try:
-        result = exchange.send(sid, target, "", body, reply_to=parent, topic=place[0])
+        result = exchange.send(sid, target, "", body, reply_to=parent, topic=lambda: place()[0])
     except (MailError, LookupError) as exc:
         reply = _error_response(exc)
         code = reply["code"]
@@ -195,7 +195,7 @@ def _send_numbered(exchange, store, sid, target, body, parent, answer, place=(No
     if answer:
         fields["answers"] = answer
     if code == "asks":
-        return dict(ok=True, outcome=code, why="asks_stranger", stands_in=place[1], **fields)
+        return dict(ok=True, outcome=code, why="asks_stranger", stands_in=place()[1], **fields)
     for key in ("attempted_at", "answers_quiet", "stranger"):
         if key in reply:
             fields[key] = reply[key]
@@ -231,7 +231,9 @@ def _execute(
                 return _error_response(MailError("not_offered"))
             address = args.address.partition("/")[0]
             return {**_error_response(exc), "address": address, "avibe": address.partition("@")[2].removesuffix(mail._SUFFIX)}
-        deliver = functools.partial(_send_numbered, exchange, store, session_id, target, args.message, parent, answer, _topic(store, session_id, begun))
+        # Only a letter to an Avibe that is no friend gets a card. All others go their way without this, as whoever calls is known only here.
+        place = functools.cache(functools.partial(contextvars.copy_context().run, _topic, store, session_id, begun))
+        deliver = functools.partial(_send_numbered, exchange, store, session_id, target, args.message, parent, answer, place)
         return _submit(deliver, str(target), defer_remote, send_executor)
     if verb not in ("log", "purge"):
         raise MailError("invalid_arguments")

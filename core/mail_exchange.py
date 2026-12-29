@@ -276,7 +276,7 @@ class _Round:
         self.target: Address | None = None
         self.author: str | None = None
         self.stranger = False
-        self.topic: str | None = None  # Where the card of a letter stands that his user has to see first.
+        self.topic: Callable[[], str | None] | None = None  # Where the card stands of a letter that his user has to see first.
         self.snapshot: identity.MailKeySnapshot | None = None
         with self.engine.connect() as conn:
             self.generation = open_generation(conn)
@@ -661,8 +661,9 @@ class _Round:
             raise MailError("not_found")
         self.target = Address(self.target.bot, peer.label)
         if self.stranger:
+            topic = self.topic() if self.topic else None
             queued = self.commit(self.store.queue_stranger, session_id, peer, self.target.bot, subject, body, reply_to=reply_to,
-                                 epoch=self.scope.pairing_epoch, topic=self.topic)
+                                 epoch=self.scope.pairing_epoch, topic=topic)
         else:
             queued = self.commit(self.store.queue, session_id, peer, self.target.bot, subject, body, reply_to=reply_to,
                                  from_pin=from_pin)
@@ -1135,7 +1136,7 @@ class MailExchange:
                 self._receipt_waits.release()
         return sent  # The letter is stored: nothing above may turn that into a refusal.
 
-    def send(self, session_id: str, address: Address | None, subject: str, body: str, *, reply_to: str | None = None, topic: str | None = None) -> Result:
+    def send(self, session_id: str, address: Address | None, subject: str, body: str, *, reply_to: str | None = None, topic: Callable[[], str | None] | None = None) -> Result:
         """Bot submission. No acceptance claim until the relay answers. Local validation uses MailError."""
         started = time.monotonic()
         end = started + _SUBMIT_BUDGET

@@ -235,6 +235,18 @@ def _block(homes):
         mail_friends._put(conn, asdict(homes.store("One").binding), "blocked", "Two", dict(label="two", address="bob", name=None), mail._now())
 
 
+def test_a_letter_to_a_friend_does_not_depend_on_where_a_card_would_stand(homes, shell, monkeypatch):
+    from core.handlers import mail as handler
+
+    def breaks(*args):
+        raise RuntimeError("nobody has asked for it")
+
+    homes.start()
+    monkeypatch.setattr(handler, "_topic", breaks)
+    code, said = shell("One", "send", "bob@two", text="hello")
+    assert code == 0 and said.startswith("Sent as bob@two/1")
+
+
 def test_the_sixth_is_refused_with_the_reason(homes, shell):
     _open(homes)
     for n in range(5):
