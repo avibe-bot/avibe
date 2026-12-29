@@ -537,7 +537,8 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     return inboxSessions.filter((s) => (unreadBySession[s.session_id] ?? 0) > 0);
   }, [activeFilter, inboxSessions, unreadBySession]);
 
-  const capturePosition = useInboxScrollRestoration(listRef, entryKey, activeFilter, visible);
+  const drawnFrom = useMemo(() => ({ visible, todos }), [visible, todos]);
+  const capturePosition = useInboxScrollRestoration(listRef, entryKey, activeFilter, drawnFrom);
 
   const leavingRef = useRef<{ id: string; next: string[] } | null>(null);
   const onListClickCapture = (event: ReactMouseEvent<HTMLDivElement>) => {

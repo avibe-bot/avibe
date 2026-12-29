@@ -204,7 +204,8 @@ async function serveInboxTwo(page: Page, options: MockInboxOptions = {}) {
     wsRoute?.send(`event: inbox.unread.changed\ndata: ${JSON.stringify(unreadEnvelope)}\n\n`);
   };
 
-  return { denied, markReadCalls, emitUnreadChanged, hasSocket: () => wsRoute !== null };
+  const emit = (type: string, data: object) => wsRoute?.send(`event: ${type}\ndata: ${JSON.stringify({ type, data })}\n\n`);
+  return { denied, markReadCalls, emit, emitUnreadChanged, hasSocket: () => wsRoute !== null };
 }
 
 async function touchDrag(
@@ -385,11 +386,11 @@ test('the tab changes only when a person taps it: with the last one read, Unread
 // Owner, 2026-12-29: whoever comes to the Inbox stands on Unread; going back finds the tab and the place.
 for (const device of ['desktop', 'phone'] as const) {
   test(`to-dos are worked through one by one: back finds the tab and the place, coming anew opens Unread (${device})`, async ({ page }) => {
-    const { denied } = await serveInboxTwo(page, { lang: 'zh', unreadBySession: { ses_pm: 1 } });
-    const todos = Array.from({ length: 40 }, (_, index) => ({
+    const { denied, emit } = await serveInboxTwo(page, { lang: 'zh', unreadBySession: { ses_pm: 1 } });
+    let todos = Array.from({ length: 60 }, (_, index) => ({
       id: `td-${index}`, kind: 'message', session_id: 'ses_pm', message_id: `msg_td_${index}`, n: index + 1,
       line: `待办第 ${index} 条`, words: null, hurry: null, partner: 'main', topic: '发布清单',
-      by: { kind: 'me' }, at: ago(5 + index), answered_at: null, answered_by: null,
+      by: { kind: 'me' }, at: ago(5 + index), answered_at: null as string | null, answered_by: null as { kind: 'me' } | null,
     }));
     await page.route('**/api/todos', (route) => route.fulfill({ json: { todos, struck_today: [], server_time: new Date().toISOString() } }));
     // The conversation the to-dos stand in.
@@ -431,6 +432,29 @@ for (const device of ['desktop', 'phone'] as const) {
       await chosen('todo');
       await expect.poll(async () => Math.abs((await top()) - before)).toBeLessThan(2);
     }
+
+    // The topmost one in view is answered in its chat and moves down to the answered ones: he stays
+    // where he was, with the next one to do, and does not follow it to the end of the list.
+    const next = page.locator('[data-todo="td-26"]');
+    const nextTop = () => next.evaluate((node) => node.getBoundingClientRect().top);
+    await page.evaluate(() => {
+      const shell = document.getElementById('app-shell-scroll')!;
+      const owner = getComputedStyle(shell).overflowY === 'visible' ? document.scrollingElement! : shell;
+      const edge = owner === document.scrollingElement ? 0 : owner.getBoundingClientRect().top;
+      owner.scrollTop += document.querySelector('[data-todo="td-25"]')!.getBoundingClientRect().top - edge;
+    });
+    const place = await nextTop();
+    // Pressed where it stands: a driven click would first scroll a row at the very edge.
+    await row.getByRole('link').evaluate((node: HTMLElement) => node.click());
+    await expect(page.locator('[data-chat-header]')).toBeVisible();
+    todos = [...todos.filter((todo) => todo.id !== 'td-25'), { ...todos[25], answered_at: new Date().toISOString(), answered_by: { kind: 'me' } }];
+    const reread = page.waitForResponse('**/api/todos');
+    emit('todos.changed', { session_id: 'ses_pm' });
+    await reread;
+    await page.goBack();
+    await chosen('todo');
+    await expect(row).toHaveAttribute('data-todo-answered', '');
+    await expect.poll(async () => Math.abs((await nextTop()) - place)).toBeLessThan(2);
 
     // From another page, and after a fresh start, it is Unread.
     await page.evaluate(() => window.scrollTo(0, 0));

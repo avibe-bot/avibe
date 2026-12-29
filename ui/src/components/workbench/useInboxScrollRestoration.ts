@@ -20,7 +20,13 @@ export const POSITION_KEPT_MS = 60 * 60 * 1000;
  *  (`FlipList`), which are pictures of a whole row, its card included. */
 const CARDS = ['data-inbox-session-id', 'data-todo', 'data-crossed']
   .map((id) => `[${id}]:not([data-flip-ghost] *)`).join(', ');
-const cardId = ({ dataset }: HTMLElement) => dataset.inboxSessionId ?? dataset.todo ?? dataset.crossed;
+// A to-do keeps its id when it is answered or crossed off and moves to another part of the list, where
+// the place he left is not: it counts as the same card only in the same part.
+const cardId = ({ dataset }: HTMLElement) => {
+  if (dataset.inboxSessionId) return `session ${dataset.inboxSessionId}`;
+  if (dataset.todo) return `${dataset.todoAnswered === undefined ? 'todo' : 'answered'} ${dataset.todo}`;
+  return `crossed ${dataset.crossed}`;
+};
 
 function scrollOwner(root: HTMLElement): HTMLElement | null {
   const shell = root.closest<HTMLElement>(`#${APP_SHELL_SCROLL_ID}`);
@@ -37,7 +43,8 @@ export function useInboxScrollRestoration(
   rootRef: RefObject<HTMLDivElement | null>,
   entryKey: string,
   filter: InboxFilter,
-  visible: readonly { session_id: string }[],
+  /** What the list is drawn from: a new value means its rows may have arrived. */
+  rows: unknown,
 ) {
   const pending = useRef(saved);
 
@@ -55,13 +62,13 @@ export function useInboxScrollRestoration(
 
     const restore = () => {
       if (pending.current !== snapshot) return;
-      const rows = new Map(Array.from(root.querySelectorAll<HTMLElement>(CARDS))
+      const cards = new Map(Array.from(root.querySelectorAll<HTMLElement>(CARDS))
         .map((row) => [cardId(row), row]));
       // A returning route may paint before its cached/reconciled rows arrive.
       // Do not consume the position while the content is still empty.
-      if (rows.size === 0) return;
-      const anchor = snapshot.anchors.find(({ id }) => rows.has(id));
-      const row = anchor && rows.get(anchor.id);
+      if (cards.size === 0) return;
+      const anchor = snapshot.anchors.find(({ id }) => cards.has(id));
+      const row = anchor && cards.get(anchor.id);
       const top = snapshot.scrollTop === 0 ? 0 : row && anchor
         ? owner.scrollTop + row.getBoundingClientRect().top - viewportTop(owner) - anchor.top
         : 0;
@@ -89,7 +96,7 @@ export function useInboxScrollRestoration(
       observer?.disconnect();
       inputs.forEach((event) => owner.removeEventListener(event, stop, true));
     };
-  }, [entryKey, filter, rootRef, visible]);
+  }, [entryKey, filter, rootRef, rows]);
 
   return useCallback(() => {
     const root = rootRef.current;
@@ -102,7 +109,7 @@ export function useInboxScrollRestoration(
       const offset = rect.top - top;
       const bottom = rect.bottom - top;
       return {
-        id: cardId(row)!,
+        id: cardId(row),
         top: bottom > 0 && offset < height
           ? offset
           : Math.max(0, Math.min(offset, height - rect.height)),
