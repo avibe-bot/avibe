@@ -284,6 +284,21 @@ describe('voice hardware settings', () => {
   });
   const notInstalled = (overrides: Record<string, unknown> = {}) => ({ installed: false, reason: null, ...common(overrides) });
 
+  it.each([
+    ['switched off', notInstalled({ enabled: false }), 'switch', 'Turn on voice hardware'],
+    ['not installed', notInstalled(), 'button', 'Install'],
+    ['not connected', { ...common(), ...installed() }, 'button', 'Turn on'],
+    ['waiting for a code', { ...common(), ...installed({ running: true, ota_address: OTA }) }, 'button', 'Bind'],
+    ['paired and stopped', { ...common(), ...installed({ paired: true, binding }) }, 'button', 'Turn on'],
+    ['paired and on', { ...common(), ...installed({ running: true, paired: true, binding, ota_address: OTA }) }, 'button', 'Stop'],
+  ])('says once, before the press, where recordings go: %s', async (_state, status, role, name) => {
+    routeApi({ [`GET ${BASE}`]: () => answer(status) });
+    await renderPage('owner');
+    const press = await screen.findByRole(role, { name });
+    const note = screen.getByText(/what you say to it is recorded and goes through avibe\.bot to a speech provider .* may include Health data you asked about/);
+    expect(note.compareDocumentPosition(press) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it('turns voice hardware on from the page, then offers the install', async () => {
     let state = notInstalled({ enabled: false });
     routeApi({

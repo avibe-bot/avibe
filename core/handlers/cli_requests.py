@@ -153,7 +153,7 @@ def _command_arguments(operation: str, path: tuple[str, ...], arguments: dict[st
     if operation in ('letter.send', 'letter.retract', 'mail.propose'):
         required = {'letter.send': {'address', 'message'}, 'mail.propose': {'address', 'note'}, 'letter.retract': {'address'}}
         words, files = {k: v for k, v in arguments.items() if k != 'files'}, arguments.get('files')
-        more = {'subject', 'files', 'sends_as'} if operation == 'letter.send' else set()  # The first two are an ordinary mail's.
+        more = {'subject', 'files', 'sends_as', 'folder'} if operation == 'letter.send' else set()  # But for `sends_as` an ordinary mail's.
         if (not required[operation] <= arguments.keys() <= required[operation] | more or not all(isinstance(v, str) for v in words.values())
                 or files is not None and not _is_strings(files)):
             raise ValueError('invalid_request')

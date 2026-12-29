@@ -4268,6 +4268,7 @@
         "title": "Voice hardware",
         "summary": "Talk to an AI partner using voice-enabled hardware.",
         "subtitle": "Pair a voice-capable hardware device with this computer and talk with an AI partner through it.",
+        "recordingNote": "Once it is on, what you say to it is recorded and goes through avibe.bot to a speech provider (Alibaba Cloud); what it reads aloud is made there too, and may include Health data you asked about.",
         "pair": {
           "title": "Pair a device",
           "descriptionOn": "Once the voice hardware is online it shows six digits on its screen. Type them here and it is bound.",
@@ -11095,6 +11096,8 @@
         "notSent": "Not sent",
         "noSuchAddress": "Came back: no such address",
         "notTaken": "Came back: their server did not take it for two days",
+        "tooLargeThere": "Came back: too large for their mailbox",
+        "fileRefusedThere": "Came back: their mailbox takes no file of this kind",
         "rejected": "Came back: their server refused it as unwanted mail",
         "complained": "The receiver marked this one as spam"
       },

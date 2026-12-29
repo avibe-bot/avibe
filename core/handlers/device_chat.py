@@ -42,6 +42,10 @@ class ConsultationFailed(ValueError):
     """A failed Vibey answer keeps the existing terminal sentence-path semantics."""
 
 
+class ChatStreamInterrupted(ConsultationFailed):
+    """An isolated Responses reply stopped after text had begun streaming."""
+
+
 def identifier(value: object) -> str:
     if not isinstance(value, str) or str(UUID(value)) != value:
         raise ValueError("invalid_device_identity")
@@ -327,6 +331,8 @@ class DeviceChat:
                     self, {"conversation_id": conversation_id, "request_id": request_id, "text": question},
                     projected, generate=generate,
                 )
+            except ChatStreamInterrupted:
+                raise
             except Exception:
                 raise ConsultationFailed("device_chat_unavailable") from None
 
@@ -424,7 +430,7 @@ class DeviceChat:
             conversation.messages.extend([("user", text), ("assistant", answer)])
             conversation.messages = conversation.messages[-16:]
             return answer
-        except ToolsForbidden:
+        except (ToolsForbidden, ChatStreamInterrupted):
             raise
         except Exception:
             # Provider/config errors never expose credentials or response bodies.
@@ -476,6 +482,9 @@ class DeviceChat:
                     if isinstance(event, (ToolCallStart, ToolCallDelta)):
                         raise ToolsForbidden("device_chat_tools_forbidden")
                     if isinstance(event, ProviderError):
+                        if (on_text is not None and streamed_chars and endpoint.protocol == "openai_responses"
+                                and event.kind in {"interrupted", "network", "overloaded"}):
+                            raise ChatStreamInterrupted("chat_interrupted")
                         raise ValueError("device_chat_response_refused")
                     if isinstance(event, TextDelta) and event.delta:
                         streamed_chars += len(event.delta)

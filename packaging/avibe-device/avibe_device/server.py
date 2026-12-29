@@ -15,7 +15,7 @@ from aiohttp import WSMsgType, web
 from .attempt import confirm
 from .codec import FRAME_MS, MAX_FRAMES, NO_SPEECH_FRAMES, SHORT_CLIP_FRAMES, Codec, Utterance
 from .controls import DeviceControls
-from .host import Host, HostFailure, failure_detail
+from .host import REASONS, Host, HostFailure, failure_detail
 from .pairing import Pairing
 
 WAKE_IDS = {"xiaowai-xiaowai", "hi-xiaowai", "xiaowai-tongxue"}
@@ -34,7 +34,7 @@ MAX_PLAYBACK_FRAMES = int((PLAYBACK_SECONDS - 2 * ACK_SECONDS) * 1000 // FRAME_M
 # Fixed vocabularies for diagnostics: nothing else is ever written.
 PHASES = ("hello", "trigger", "open", "start", "capture", "stop", "realtime", "stt", "answer", "tts", "playback", "settle")
 OUTCOMES = ("ok", "no_trigger", "no_speech", "silent", "not_heard", "farewell", "timeout", "deadline", "failed", "rejected",
-            "disconnected", "aborted", "ended", "cancelled")
+            "disconnected", "aborted", "ended", "cancelled", "interrupted")
 CODES = {"voice_capability_required", "invalid_wake", "control_mismatch", "invalid_drain_evidence",
          "unexpected_hello", "unexpected_detect", "unexpected_control", "unexpected_audio", "invalid_control",
          "queue_full", "device_disconnected", "device_aborted", "device_scope_ended", "request_mismatch",
@@ -42,9 +42,6 @@ CODES = {"voice_capability_required", "invalid_wake", "control_mismatch", "inval
          "deadline_expired", "invalid_device_request", "local_device_only", "invalid_scope_operation",
          "device_target_missing", "device_target_disabled", "device_target_not_bot", "device_target_backend",
          "device_target_model", "device_target_invalid", "invalid_audio", "truncated_cloud_wav", "deadline"}
-# Why the host could not do it (from its fixed list); the phase says which step: stt, answer or tts.
-REASONS = {"voice_unavailable", "voice_upstream_unavailable", "voice_response_too_large", "audio_too_large",
-           "invalid_speech", "speech_withheld", "invalid_device_id", "chat_failed"}
 AUDIO_PHASES = {"start", "capture", "stop"}  # Audio may arrive around the listen echoes.
 CONTROL_PHASES = {"hello", "trigger", "start", "stop", "playback"}  # Where an echo or event is due.
 AUDIO = {"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60}
@@ -412,7 +409,7 @@ class Conversation:
                     log["outcome"] = "not_heard"
                     continue  # Nothing to answer: listen again; five quiet seconds end it as usual.
                 enter("settle")
-                log["outcome"] = "ok"
+                log["outcome"] = "interrupted" if frames == "interrupted" else "ok"
                 await asyncio.sleep(self.settling)
             except BaseException as caught:
                 error = caught
@@ -601,8 +598,8 @@ class Conversation:
     async def _answer_and_play(self, utterance, deadline, enter, log):
         enter("realtime")
         # At most fifty 600-ms PCM segments, a host transition and two Vibey
-        # sentences, plus two fallback sentences and the terminal marker. Keep
-        # network completion independent of paced device playback.
+        # sentences, plus two fallback sentences, an interruption notice and
+        # the terminal marker. Network completion is independent of playback.
         sentences = asyncio.Queue(maxsize=64)
         tasks, realtime_segments, played = [], [], []
         failed = asyncio.get_running_loop().create_future()
@@ -671,7 +668,7 @@ class Conversation:
                 except ScopeEnded:
                     raise
                 except (ValueError, asyncio.TimeoutError) as error:
-                    if getattr(error, "reason", None) in {"chat_failed", "speech_withheld"}:
+                    if getattr(error, "reason", None) in {"chat_failed", "speech_withheld", "chat_interrupted"}:
                         producer_phase = "answer"
                         raise
                     log["realtime_fallback"] = 1
@@ -682,8 +679,6 @@ class Conversation:
                             segment.discarded = True
                             segment.audio.cancel()
                 else:
-                    self._timing("answer_complete")
-                    await sentences.put(None)
                     return
             producer_phase = "stt"
             stage("stt")
@@ -705,10 +700,22 @@ class Conversation:
                                                     request_id=self.request_id, text=text, output=reply)
                     await emit({"event": "sentence", "text": reply, "at_ns": time.monotonic_ns(),
                                 "segment_id": recorded["segment_id"]})
+        async def produce():
+            nonlocal outcome
+            try:
+                await answer()
+            except HostFailure as error:
+                if error.speech_notice is None:
+                    raise
+                # Preserve any complete sentences. The notice is local to this
+                # envelope, with no segment ID or model transcript attribution.
+                outcome = "interrupted"
+                log["host_reason"] = error.reason
+                await emit({"event": "sentence", "text": error.speech_notice, "at_ns": time.monotonic_ns()})
             self._timing("answer_complete")
             await sentences.put(None)
 
-        model = asyncio.create_task(guarded(None, answer))
+        model = asyncio.create_task(guarded(None, produce))
         playback = asyncio.create_task(self._play_sentences(sentences, deadline, enter, log, played))
         tasks.extend([model, playback])
         try:
@@ -718,7 +725,7 @@ class Conversation:
                 enter(phase)
                 raise error
             await playback
-            if outcome == "played" and not log.get("speech_frames"):
+            if outcome in {"played", "interrupted"} and not log.get("speech_frames"):
                 raise ValueError("invalid_audio")
             return outcome
         finally:

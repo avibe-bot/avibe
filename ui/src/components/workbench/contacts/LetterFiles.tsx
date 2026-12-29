@@ -14,30 +14,21 @@ import { defaultFriendsClient } from '@/components/workbench/letters/friendsApi'
 import type { LargeFile, LetterFile } from '@/components/workbench/letters/lettersWire';
 import { formatBytes } from '@/lib/formatBytes';
 
+import { drawnAtOnce } from './drawnAtOnce';
 import { sanitizeDisplayText } from './friendsModel';
-
-/** Points and bytes of all the pictures drawn at once. What is beyond is looked at one by one: one letter must not take
- *  the page down, nor load for minutes over a phone's connection before anybody asked. */
-const AT_ONCE = { points: 100_000_000, bytes: 20 * 1024 * 1024 };
 
 const urlOf = (file: LetterFile) => (file.id ? `/api/media/${file.id}` : null);
 
 const whichOf = (file: { name: string; size: number }) => `${file.size}:${file.name}`;
 
-function drawnAtOnce(files: LetterFile[]) {
-  let { points, bytes } = AT_ONCE;
-  return files.filter((file) => {
-    if (!file.picture) return false;
-    points -= file.picture.width * file.picture.height;
-    bytes -= file.size;
-    return points >= 0 && bytes >= 0;
-  });
-}
-
 export interface LetterFilesProps {
   files: LetterFile[];
   /** Junk, or somebody posing: a picture is what such a letter works with, so it is seen when he asks for it. */
   veiled?: boolean;
+  /** 1-based positions of pictures already drawn inline in formatted mail HTML (never duplicated as thumbnails). */
+  inText?: ReadonlySet<number>;
+  /** E19: list every file by name and size under the letter, including pictures and inline images. */
+  listEveryFile?: boolean;
   /** Files too large for the letter, that are not here. */
   later?: LargeFile[];
   until?: string | null;
@@ -45,16 +36,29 @@ export interface LetterFilesProps {
   onChanged?: () => void;
 }
 
-export function LetterFiles({ files, veiled = false, later = [], until = null, letterId, onChanged }: LetterFilesProps) {
+export function LetterFiles({
+  files,
+  veiled = false,
+  inText,
+  listEveryFile = false,
+  later = [],
+  until = null,
+  letterId,
+  onChanged,
+}: LetterFilesProps) {
   // What he fetched while the page is open stays the row it was: nothing jumps up among the pictures under his finger.
   const [waited, setWaited] = useState<readonly string[]>([]);
   const fresh = later.map(whichOf).filter((which) => !waited.includes(which));
   if (fresh.length > 0) setWaited([...waited, ...fresh]);
-  const drawn = veiled ? [] : drawnAtOnce(files.filter((file) => !waited.includes(whichOf(file))));
-  const rows = files.filter((file) => !drawn.includes(file));
+  const notInText = files.filter((file, index) => !waited.includes(whichOf(file)) && !inText?.has(index + 1));
+  const drawn = veiled ? [] : drawnAtOnce(notInText);
+  const rows = listEveryFile ? files : files.filter((file) => !drawn.includes(file));
   if (files.length === 0 && later.length === 0) return null;
+  const viewerImages = listEveryFile
+    ? files.filter((file) => file.picture && urlOf(file)).map((file) => urlOf(file)!)
+    : drawn.map((file) => urlOf(file)!);
   return (
-    <ImageViewerProvider images={drawn.map((file) => urlOf(file)!)}>
+    <ImageViewerProvider images={viewerImages}>
       <div data-letter-files="" className="mt-1 flex flex-col gap-1.5 border-t border-border pt-3">
         {drawn.length > 0 ? (
           <div data-letter-pictures="" className="flex flex-wrap items-end gap-x-2">

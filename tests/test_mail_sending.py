@@ -264,7 +264,7 @@ def test_what_he_put_into_the_chat_goes_out_under_its_own_name(out, tmp_path):
     twice = str(folder / "in" / ".." / his.name)  # Another way to the same file.
     assert out.send("Here.", *(part for file in (his, twice, hers, back) for part in ("--file", str(file))))[0] == 0
     call, = out.relay.amazon
-    assert [file["name"] for file in call["files"]] == ["时间安排.txt", "时间安排.txt", "0ff1ce00-aaaa_.txt", "0badcafe_.txt"]
+    assert [file["name"] for file in call["files"]] == ["时间安排.txt", "时间安排 (2).txt", "0ff1ce00-aaaa_.txt", "0badcafe_.txt"]
     with out.homes.use("Two").engine.connect() as conn:
         assert mail_sending._called(conn, ["/no/\ud800"]) == mail_sending._called(conn, []) == {}
     assert "files of this kind" in out.send("Here.", "--file", str(gone))[1] and len(out.relay.amazon) == 1  # And what it was is what counts for its kind.
@@ -658,6 +658,16 @@ def test_a_subject_taken_from_the_other_one_says_what_it_says_too(out):
     out.shell("Two", "inbox", "read")
     assert out.send(to=f"{LI}/{number}", subject=None)[0] == 0
     assert "=?" not in out.relay.amazon[0]["subject"]
+
+
+def test_a_place_in_their_subject_is_their_own_words(out, tmp_path):
+    (tmp_path / "a.txt").write_text("x")
+    file = "--file", str(tmp_path / "a.txt")
+    out.post(message_id="<first@acme.example>", subject=f"Error in {tmp_path}/a.log", **{"from": "li@acme.example"})
+    number = _number(out.homes, _last(out.homes).id)
+    out.shell("Two", "inbox", "read")
+    assert out.send("Yes.", *file, to=f"{LI}/{number}", subject=None)[0] == 0 and out.relay.amazon[0]["subject"] == f"Re: Error in {tmp_path}/a.log"
+    assert out.send("Yes.", *file, to=f"{LI}/{number}", subject=f"Re: Error in {tmp_path}/a.log")[0] == 1  # In his own words it is his place.
 
 
 def test_an_automatic_mail_is_not_answered_without_him(out):

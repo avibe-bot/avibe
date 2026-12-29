@@ -336,8 +336,7 @@ async def test_room_second_stop_during_early_signal_shares_acceptance(managers, 
     finally:
         release.set()
     assert await asyncio.wait_for(asyncio.gather(first, second), 3) == [True, True]
-    if note := manager._early_stops.get(tid):
-        await asyncio.wait_for(asyncio.shield(note.task), 3)
+    await _wait_for_stop_record(manager, tid)
     signal.assert_awaited_once()
     send.assert_not_awaited()
 
@@ -373,6 +372,12 @@ async def test_room_does_not_wait_for_a_finished_ambiguous_interrupt(managers):
     manager._joined_interrupt_accepted.assert_not_awaited()
 
 
+async def _wait_for_stop_record(manager, tid):
+    # Under contention the person gets the answer before the receipt writer finishes.
+    if note := manager._early_stops.get(tid):
+        await asyncio.wait_for(asyncio.shield(note.task), 3)
+
+
 @pytest.mark.parametrize("case", ["im", "web", "cleanup", "refusal", "not_person", "completed", "refresh"])
 async def test_control_winner_and_accepted_native_successor(managers, case):
     manager, restarted, db, _, starts = managers
@@ -400,6 +405,7 @@ async def test_control_winner_and_accepted_native_successor(managers, case):
     else:
         result = await manager.cancel("ses_fsm", person_stop=case != "not_person")
         assert result["ok"] == (case != "refusal")
+    await _wait_for_stop_record(manager, turn_id)
     with db.begin() as conn:
         before = store.get_turn(conn, turn_id)
         assert not before["terminal_at"]
@@ -509,9 +515,7 @@ async def test_person_origin_survives_control_entry(managers, monkeypatch, entry
             assert (await manager.cancel("ses_fsm"))["ok"]
         manager._active_identity = lambda *_: None
         assert (await manager.cancel("ses_fsm", person_stop=True))["reason"] == "runtime_gone"
-    # Under contention the person gets the answer before the receipt writer finishes.
-    if note := manager._early_stops.get(tid):
-        await asyncio.wait_for(asyncio.shield(note.task), 3)
+    await _wait_for_stop_record(manager, tid)
     with db.begin() as conn:
         if entry in ("web", "running", "running_busy", "inline"):
             assert store.get_turn(conn, tid)["control_receipt_outcome"] == "accepted"

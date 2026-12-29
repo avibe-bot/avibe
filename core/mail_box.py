@@ -10,7 +10,7 @@ from core.mail_friends import contacts
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.models import (
     mail_friend_work as work, mail_friends as friends, mail_known as known_to, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs,
-    messages, runtime_records,
+    mail_sending, messages, runtime_records,
 )
 from config.v2_config import V2Config
 from vibe.authorization import InstanceAuthorizationError, current_invocation_authority, instance_owner_context, require_room_owner
@@ -390,7 +390,7 @@ _REFUSED = {"refused", "no_such_bot", "unreadable", "unverified_sender", "key_re
             "no_mailbox", "key_changed", "held", "blocked", "given_up", "withdrawn", "pairing_reset", "failed",
             # Ordinary mail.
             "not_out", "not_offered", "declined", "undecided", "contact_blocked", "day_full", "address_full", "stopped", "stopped_still", "label_changed",
-            "not_yours", "kind_refused", "too_many_avibes"} | mail.SENDING_NOTES - {"complained"}
+            "not_yours", "kind_refused", "too_many_avibes", "too_large_there", "file_refused_there"} | mail.SENDING_NOTES - {"complained"}
 
 
 def _state(row, now):
@@ -408,7 +408,7 @@ def _state(row, now):
         return "waiting", None
     if row.state == "failed" and row.reason == "taken_back":
         return "withdrawn", None
-    reason = row.reason if row.state == "failed" else "held" if row.state == "held" else "unknown"
+    reason = mail.came_back(row.reason, row.why) if row.state == "failed" else "held" if row.state == "held" else "unknown"
     if reason == "complained":  # He has it, and did not want it.
         return "delivered", reason
     if reason == "address_changed":
@@ -473,7 +473,8 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
     if incoming:
         query = query.add_columns(c.read_at, c.quiet, c.stranger)
     else:
-        query = query.add_columns(o.state, o.reason, o.attempted_at, o.accepted_at, o.queued_at, o.stranger, numbers.c.ended_at)
+        query = query.add_columns(o.state, o.reason, o.attempted_at, o.accepted_at, o.queued_at, o.stranger, numbers.c.ended_at,
+                                  select(mail_sending.c.reason).where(mail_sending.c.row_id == c.id).scalar_subquery().label("why"))
     if words:
         query = query.add_columns(case((c.read_at.is_not(None), c.body)).label("body") if incoming else c.body)
     debts = {}
@@ -687,6 +688,9 @@ def withdraw(conn, bot, number, *, address=None):
         if changed.rowcount != 1:
             raise RuntimeError("mailbox_changed")
         conn.execute(letters.update().where(letters.c.id == row.id).values(body="", subject="", size_bytes=0))
+        from core.mail_sending import forget_page
+
+        forget_page(conn, row.id)
         # Only where a card stands in the chat: it is put there a moment after the mail is written, and not any more once this is done.
         carded = conn.scalar(select(messages.c.id).where(
             messages.c.platform == "avibe", messages.c.scope_id.is_(None), messages.c.native_message_id == f"mail-send:{row.id}").limit(1))

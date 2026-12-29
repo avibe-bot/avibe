@@ -10,6 +10,7 @@ import clsx from 'clsx';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
+import { ImageViewerProvider } from '@/components/ui/image-viewer';
 import { InfoHint } from '@/components/ui/info-hint';
 import { Markdown } from '@/components/ui/markdown';
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
@@ -19,10 +20,12 @@ import { copyTextToClipboard } from '@/lib/utils';
 import { CARD_BUTTON } from '../contactsPrimitives';
 import { EXCHANGED_STATE_KEYS, NOT_DELIVERED } from '../lettersListModel';
 import { sanitizeDisplayText, sanitizeStrangerName, senderReasonKey } from '../friendsModel';
+import { drawnAtOnce } from '../drawnAtOnce';
 import { LetterFiles } from '../LetterFiles';
 import { LetterText } from '../LetterText';
 import { TalkButton } from '../TalkButton';
 import { SentFrom } from '../SentFrom';
+import { plainMailHtml, readMailHtmlWithFiles } from './mailHtml';
 import { PartyFace } from './PartyFace';
 import {
   CAME_BACK,
@@ -415,7 +418,7 @@ function LetterHeadRow({
             {letter.mine && letter.state === 'asks' ? (
               <span className="mr-1.5 font-medium text-mint-ink">{t(SEND_STATE_KEYS.asks)}</span>
             ) : null}
-            <bdi>{firstWords(letter)}</bdi>
+            <bdi>{(isFormattedOrdinaryOutgoing(letter) ? plainMailHtml(letter.html!, letter.files) : null) ?? firstWords(letter)}</bdi>
           </p>
         ) : (
           <>
@@ -450,33 +453,79 @@ function LetterHeadRow({
   );
 }
 
+/** Formatted outgoing ordinary mail carries server-built E13 HTML; never re-parsed as Markdown. */
+function isFormattedOrdinaryOutgoing(letter: MailLetter): boolean {
+  return (
+    letter.mine
+    && (letter.who.kind === 'address' || letter.who.kind === 'person')
+    && typeof letter.html === 'string'
+    && letter.html.length > 0
+  );
+}
+
 /** Letters between Avibes (`friend`, `stranger`, `own` — theirs and ours) render safe Markdown;
- *  ordinary mail stays plain text both ways (`LetterText`, incoming with link-mismatch marks). */
+ *  ordinary mail without formatted HTML stays plain text both ways (`LetterText`). */
 function usesMarkdownBody(letter: MailLetter): boolean {
   return letter.who.kind === 'friend' || letter.who.kind === 'stranger' || letter.who.own === true;
 }
 
-/** The words and the files of one letter. `clamp`: in a card, a long one says how much follows without breaking Markdown blocks. */
+/** The words and the files of one letter. `clamp`: in a card, a long one says how much follows without breaking rich blocks. */
 function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: { letter: MailLetter; clamp?: boolean; veiled?: boolean; onFilesChanged?: () => void }) {
   const { t } = useTranslation();
   const [whole, setWhole] = useState(!clamp);
-  const markdown = usesMarkdownBody(letter);
+  const hasHtml = isFormattedOrdinaryOutgoing(letter);
+  const markdown = !hasHtml && usesMarkdownBody(letter);
   // Markdown letters receive the raw text so `letterReading.ts` cleans unseen signs while keeping real joiners (e.g. 👩‍💻).
   const text = markdown ? letter.text : sanitizeDisplayText(letter.text);
   const visibleText = markdown ? stripInvisibleSigns(text) : text;
+  // What is too much to draw at once is its name in the text, and a press away in the list below.
+  const drawable = hasHtml ? drawnAtOnce(letter.files) : [];
+  const htmlResult = hasHtml ? readMailHtmlWithFiles(letter.html!, letter.files.map((file) => (drawable.includes(file) ? file : { ...file, picture: null }))) : null;
+  const htmlRefused = hasHtml && htmlResult === null;
+  const inlineImages = htmlResult && htmlResult.inlineFiles.size > 0
+    ? letter.files
+        .filter((file, index) => htmlResult.inlineFiles.has(index + 1) && Boolean(file.id) && Boolean(file.picture))
+        .map((file) => `/api/media/${file.id}`)
+    : [];
+  const rich = (hasHtml && !htmlRefused) || markdown;
   const lines = visibleText.split('\n');
   const SHOWN = 10;
-  const cutByLines = !whole && lines.length > SHOWN + 2;
-  const cutByChars = !whole && markdown && !cutByLines && visibleText.length > 800;
+  const cutByLines = !whole && !htmlRefused && lines.length > SHOWN + 2;
+  const cutByChars = !whole && rich && !cutByLines && visibleText.length > 800;
   const cut = cutByLines || cutByChars;
   const left = letter.left ?? [];
   const moreLeft = letter.moreLeft ?? 0;
   const filesShown = letter.files.length > 0 || (letter.later?.length ?? 0) > 0;
   // Longer than what is taken in: said under the text, in the words a single letter has for it today.
   const unreadable = letter.cut === true && !visibleText.trim() && !filesShown && left.length === 0;
+  const formattedBody = hasHtml && htmlResult ? (
+    <div
+      data-letter-body=""
+      data-letter-html="ok"
+      data-untrusted-markdown=""
+      className={clsx(
+        'vr-markdown vr-markdown--inherit-size min-w-0 max-w-full text-sm leading-relaxed text-foreground',
+        cut ? 'relative max-h-[15rem] overflow-hidden' : 'overflow-x-auto',
+      )}
+    >
+      {htmlResult.content}
+      {cut ? (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-surface to-transparent"
+        />
+      ) : null}
+    </div>
+  ) : null;
   return (
     <>
-      {markdown ? (
+      {formattedBody ? (
+        inlineImages.length > 0 ? <ImageViewerProvider images={inlineImages}>{formattedBody}</ImageViewerProvider> : formattedBody
+      ) : htmlRefused ? (
+        <div data-letter-body="" data-letter-html="refused" className="min-w-0 whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
+          {letter.html}
+        </div>
+      ) : markdown ? (
         <div
           data-letter-body=""
           data-letter-markdown=""
@@ -510,11 +559,20 @@ function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: {
           onClick={() => setWhole(true)}
           className="self-start text-xs font-medium text-mint-ink underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          {/* How many lines follow is known of bare text alone; Markdown is clamped by height. */}
-          {cutByLines && !markdown ? t('contacts.mail.send.wholeText', { count: lines.length - SHOWN }) : t('contacts.mail.send.showAll')}
+          {/* How many lines follow is known of bare text alone; rich bodies are clamped by height. */}
+          {cutByLines && !rich ? t('contacts.mail.send.wholeText', { count: lines.length - SHOWN }) : t('contacts.mail.send.showAll')}
         </button>
       ) : null}
-      <LetterFiles files={letter.files} veiled={veiled} later={letter.later} until={letter.laterUntil} letterId={letter.id} onChanged={onFilesChanged} />
+      <LetterFiles
+        files={letter.files}
+        veiled={veiled}
+        inText={htmlResult?.inlineFiles}
+        listEveryFile={hasHtml && !htmlRefused}
+        later={letter.later}
+        until={letter.laterUntil}
+        letterId={letter.id}
+        onChanged={onFilesChanged}
+      />
       {/* What stayed behind stands with the files, in their form, and says so itself. */}
       {left.length > 0 || moreLeft > 0 ? (
         <div data-letter-left="" className={clsx('flex flex-col gap-1.5', !filesShown && 'mt-1 border-t border-border pt-3')}>

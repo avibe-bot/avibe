@@ -295,7 +295,7 @@ async def cloud_audio(config, action: str, value: str) -> dict:
 
 async def _handle_legacy_device_voice(controller, request: ControlRequest, *, run_sync=asyncio.to_thread, emit=None) -> dict:
     """Trusted private IPC; model execution is always the isolated chat-only path."""
-    from core.handlers.device_chat import DeviceChat, ToolsForbidden, TargetBotError
+    from core.handlers.device_chat import ChatStreamInterrupted, DeviceChat, ToolsForbidden, TargetBotError
     from vibe import cli
 
     if request.expired:
@@ -412,6 +412,10 @@ async def _handle_legacy_device_voice(controller, request: ControlRequest, *, ru
         from vibe.i18n import t
 
         response["payload"]["hint"] = t("device.targetHint", getattr(controller.config, "language", "en"))
+        return response
+    except ChatStreamInterrupted:
+        response = _failure(controller, "device_voice_unavailable", "chatInterrupted")
+        response["payload"]["reason"] = "chat_interrupted"
         return response
     except (ValueError, TypeError, OSError, asyncio.TimeoutError) as error:
         response = _failure(controller, "device_voice_unavailable", "unavailable")

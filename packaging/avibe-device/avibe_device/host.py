@@ -20,7 +20,7 @@ class TargetUnavailable(ValueError):
 # Fixed failure codes the host may name; anything else stays host_voice_unavailable.
 HOST_CODES = {"device_voice_unavailable", "deadline_expired", "invalid_device_request", "local_device_only"}
 REASONS = {"voice_unavailable", "voice_upstream_unavailable", "voice_response_too_large", "audio_too_large",
-           "invalid_speech", "speech_withheld", "invalid_device_id", "chat_failed"}
+           "invalid_speech", "speech_withheld", "invalid_device_id", "chat_failed", "chat_interrupted"}
 
 
 def failure_detail(value: object) -> int | str | None:
@@ -35,10 +35,13 @@ def failure_detail(value: object) -> int | str | None:
 class HostFailure(ValueError):
     """A host refusal with a fixed code and, when the host knows it, a fixed reason."""
 
-    def __init__(self, code, reason=None, detail=None):
+    def __init__(self, code, reason=None, detail=None, *, speech_notice=None):
         self.code = code
         self.reason = reason if reason in REASONS else None
         self.detail = failure_detail(detail)
+        self.speech_notice = speech_notice if (
+            self.reason == "chat_interrupted" and is_complete_sentence(speech_notice) and len(speech_notice) <= 120
+        ) else None
         super().__init__(code)
 
 
@@ -104,7 +107,8 @@ class Host:
                 raise TargetUnavailable(payload["code"])
             code = payload.get("code")
             raise HostFailure(code if code in HOST_CODES else "host_voice_unavailable", payload.get("reason"),
-                              payload.get("failure_detail"))
+                              payload.get("failure_detail"),
+                              speech_notice=payload.get("error") if action in {"chat_stream", "voice_turn"} else None)
         return payload
 
     async def answer(self, conversation_id: str, request_id: str, text: str, *, emit=None) -> str:

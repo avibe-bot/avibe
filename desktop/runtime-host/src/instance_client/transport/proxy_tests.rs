@@ -1,5 +1,6 @@
 use super::*;
 use avibe_system_proxy::Policy;
+use std::sync::OnceLock;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -43,36 +44,46 @@ async fn connect(proxy: &TcpListener) -> TcpStream {
 }
 
 fn fixture() -> (TlsAcceptor, Vec<u8>) {
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path();
-    let conf = "[req]\nprompt=no\ndistinguished_name=dn\n[dn]\nCN=test-only\n[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n[leaf]\nbasicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:unit-app.avibe.bot\nextendedKeyUsage=serverAuth\n";
-    std::fs::write(dir.join("fixture.cnf"), conf).unwrap();
-    let openssl = if cfg!(windows) && std::path::Path::new(r"C:\Program Files\Git\usr\bin\openssl.exe").is_file() {
-        r"C:\Program Files\Git\usr\bin\openssl.exe"
-    } else {
-        "openssl"
-    };
-    for args in [
-        "req -config fixture.cnf -x509 -extensions ca -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -keyout ca.key -out ca.pem",
-        "req -config fixture.cnf -subj /CN=unit-app.avibe.bot -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout leaf.key -out leaf.csr",
-        "x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -set_serial 2 -days 1 -extfile fixture.cnf -extensions leaf -outform DER -out leaf.der",
-        "x509 -in ca.pem -outform DER -out ca.der",
-        "pkcs8 -topk8 -nocrypt -in leaf.key -outform DER -out key.der",
-    ] {
-        let output = std::process::Command::new(openssl).env("OPENSSL_CONF",dir.join("fixture.cnf")).current_dir(dir).args(args.split_ascii_whitespace()).output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    }
-    let read = |name| std::fs::read(dir.join(name)).unwrap();
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![read("leaf.der").into()],
-            PrivatePkcs8KeyDer::from(read("key.der")).into(),
-        )
-        .unwrap();
-    (TlsAcceptor::from(Arc::new(config)), read("ca.der"))
+    static FIXTURE: OnceLock<(TlsAcceptor, Vec<u8>)> = OnceLock::new();
+    FIXTURE
+        .get_or_init(|| {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let conf = "[req]\nprompt=no\ndistinguished_name=dn\n[dn]\nCN=test-only\n[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n[leaf]\nbasicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:unit-app.avibe.bot\nextendedKeyUsage=serverAuth\n";
+            std::fs::write(dir.join("fixture.cnf"), conf).unwrap();
+            let openssl = if cfg!(windows) && std::path::Path::new(r"C:\Program Files\Git\usr\bin\openssl.exe").is_file() {
+                r"C:\Program Files\Git\usr\bin\openssl.exe"
+            } else {
+                "openssl"
+            };
+            for args in [
+                "req -config fixture.cnf -x509 -extensions ca -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -keyout ca.key -out ca.pem",
+                "req -config fixture.cnf -subj /CN=unit-app.avibe.bot -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout leaf.key -out leaf.csr",
+                "x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -set_serial 2 -days 1 -extfile fixture.cnf -extensions leaf -outform DER -out leaf.der",
+                "x509 -in ca.pem -outform DER -out ca.der",
+                "pkcs8 -topk8 -nocrypt -in leaf.key -outform DER -out key.der",
+            ] {
+                let output = std::process::Command::new(openssl)
+                    .env("OPENSSL_CONF", dir.join("fixture.cnf"))
+                    .current_dir(dir)
+                    .args(args.split_ascii_whitespace())
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            }
+            let read = |name| std::fs::read(dir.join(name)).unwrap();
+            let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![read("leaf.der").into()],
+                    PrivatePkcs8KeyDer::from(read("key.der")).into(),
+                )
+                .unwrap();
+            (TlsAcceptor::from(Arc::new(config)), read("ca.der"))
+        })
+        .clone()
 }
 
 fn transport(proxy: &TcpListener, origin: &TcpListener) -> (HttpTransport, TlsAcceptor) {
@@ -140,7 +151,9 @@ async fn loopback_never_contacts_proxy() {
 }
 
 async fn bounded(future: impl std::future::Future<Output = ()>) {
-    tokio::time::timeout(Duration::from_secs(3), future)
+    // Must exceed proxy.rs's 3 s dial timeout plus debug-mode TLS handshake
+    // under parallel CI load while staying below CONNECT_TIMEOUT (20 s).
+    tokio::time::timeout(Duration::from_secs(15), future)
         .await
         .expect("fixture did not receive the request");
 }

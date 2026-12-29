@@ -1850,8 +1850,8 @@ pre,
 .vr-markdown img { max-width: 100%; border-radius: 8px; }
 .vr-markdown strong { font-weight: 700; }
 
-/* Letters (untrusted Markdown): code and tables ALWAYS wrap so 300 spaces or
-   wide columns cannot push words out of sight off the right edge. */
+/* Letters (untrusted Markdown & formatted outgoing mail): code and tables ALWAYS
+   wrap so long lines or wide columns cannot push words out of sight to the right. */
 .vr-markdown[data-untrusted-markdown] pre {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -1860,6 +1860,10 @@ pre,
 .vr-markdown[data-untrusted-markdown] pre code {
   white-space: inherit;
   overflow-wrap: inherit;
+}
+/* What cannot shrink so far (thirty columns on a phone) can still be reached. */
+.vr-markdown[data-untrusted-markdown] .vr-table-scroll {
+  overflow-x: auto;
 }
 .vr-markdown[data-untrusted-markdown] table {
   width: 100%;

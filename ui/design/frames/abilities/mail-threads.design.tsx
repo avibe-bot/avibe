@@ -7,7 +7,7 @@ import { teamFixtures } from '../../shell/teamFixtures';
 import { settingsConfig } from '../settings/fixtures';
 import { phoneShell, workbenchFixtures } from '../workbench/fixtures';
 import photoUrl from '../../assets/blog-header-night.jpg';
-import { PICTURE_ID, ProposalCardsScene, SendCardsScene, ThreadsDeskScene, ThreadsPhoneScene, type ThreadsScene } from './mailThreadsScenes';
+import { FormattedSendCardScene, PICTURE_ID, ProposalCardsScene, SendCardsScene, ThreadsDeskScene, ThreadsPhoneScene, type ThreadsScene } from './mailThreadsScenes';
 
 const shellBots = [
   bot('main', '', '你的第一联系人：和你商量，替你分派和跟进', { kind: 'mascot' }),
@@ -104,6 +104,16 @@ const designFrames = frames([
     route: ROUTE,
     fixtures,
     render: () => <SendCardsScene />,
+  },
+  {
+    name: 'phone-formatted-card',
+    title: '手机 · 发出前卡片（带格式的普通邮件：列表、表格、文字与地址不同的链接、长代码行）',
+    width: 390,
+    height: 760,
+    status: 'shipped',
+    route: ROUTE,
+    fixtures,
+    render: () => <FormattedSendCardScene />,
   },
   {
     name: 'phone-proposal-cards',

@@ -93,6 +93,7 @@ from storage.models import (
 )
 from storage.settings_service import upsert_scope
 from tests.agent_core.fakes import ORIGIN, FakeJobHost, FakeTool, ScriptedProvider, assistant
+from tests.two_rooms import hearer, in_every_room, open_conversation, wait_here
 from vibe.i18n import t as i18n_t
 
 NOW = "2026-10-02T00:00:00.000000Z"
@@ -479,7 +480,8 @@ class _Harness:
             state=state,
             snapshot=message_deliveries.message_snapshot(
                 scope_id=_SCOPES[self.platform], session_id=self.session_id, platform=self.platform,
-                author=author, source=author, message_type=author, message_kind=message_kind, text=body,
+                author=author, source=author, message_type="agent_initiated" if author == "agent" else author,
+                message_kind=message_kind, text=body,
                 metadata=metadata, author_name=author_name,
             ),
             dispatch_text=body,
@@ -2673,6 +2675,58 @@ async def test_malformed_hosted_tool_does_not_emit_tool_activity(
 
     assert tool.calls == []
     assert not any(item.startswith("🔧 web_search") for item in harness.controller.im_client.sent)
+
+
+@pytest.mark.parametrize("author", ["user", "harness", "agent"])
+async def test_steering_after_a_cut_keeps_the_old_answer_separate(
+    engine, session, tmp_path, published, continuation_policy, author,
+):
+    from core.agent_core.ai.provider import ProviderError
+
+    continuation_policy(initial_delay_s=0)
+    origin = Origin("test-provider", "openai_responses", "test-model")
+    partial = AssistantMessage((text("X is a system that"),), origin, "error", error_kind="interrupted")
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def interrupted(_request, _cancel):
+        started.set()
+        await release.wait()
+        yield ProviderError("interrupted", "connection lost", False, partial=partial, continuable=True)
+
+    harness = _Harness(engine, tmp_path, "avibe", [interrupted, [Done(assistant("Y is a database."))]])
+    request = harness.request("Explain X.")
+    running = asyncio.create_task(harness.agent.handle_message(request))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        await _admit_during_command(harness, request, author=author)
+    finally:
+        release.set()
+        await asyncio.wait_for(running, 10)
+    assert [row["content_text"] for row in harness.rows("result")] == ["Y is a database."]
+    assert [row["content_text"] for row in harness.rows("interim")] == ["X is a system that"]
+
+
+@pytest.mark.parametrize("suffix", [" check that.", ""])
+async def test_continued_prose_belongs_to_the_first_text_bearing_response(
+    engine, session, tmp_path, published, continuation_policy, suffix,
+):
+    from core.agent_core.ai.provider import ProviderError
+
+    continuation_policy(initial_delay_s=0)
+    origin = Origin("test-provider", "openai_responses", "test-model")
+    partial = AssistantMessage((text("Let me"),), origin, "error", error_kind="interrupted")
+    cut = ProviderError("interrupted", "connection lost", False, partial=partial, continuable=True)
+    tool = FakeTool("echo")
+    call = ToolCallBlock(id="call_1", name="echo", arguments={})
+    harness = _Harness(engine, tmp_path, "avibe", [
+        [cut], [Done(assistant(suffix, calls=(call,)))], [Done(assistant("Done." if suffix else " finish."))],
+    ], tools=[tool])
+    await harness.agent.handle_message(harness.request("Check it."))
+    assert len(tool.calls) == 1
+    assert [row["content_text"] for row in harness.rows("assistant") if "check that." in (row["content_text"] or "")] == (
+        ["Let me check that."] if suffix else []
+    )
+    assert [row["content_text"] for row in harness.rows("result")] == ["Done." if suffix else "Let me finish."]
 
 
 async def test_a_continuation_reuses_a_committed_tool_result_without_rerunning_the_tool(
@@ -6760,6 +6814,473 @@ _THINKING_DROPS = {
         "server",
     ),
 }
+
+
+@pytest.fixture
+def conversation(request, session):
+    return session if request.param == "chat" else open_conversation(request.param)
+
+
+@in_every_room
+@pytest.mark.parametrize("code", ["upstream_http2_stream_error", "upstream_stream_read_error"])
+@pytest.mark.parametrize("envelope", ["error", "nested_error", "response.failed"])
+@pytest.mark.parametrize("cuts", [1, 2])
+async def test_responses_transport_cut_keeps_the_written_prefix_and_continues(
+    engine, conversation, tmp_path, published, continuation_policy, code, envelope, cuts,
+):
+    """Resume the same Turn from visible text only, keeping unsent partner drafts private."""
+    import httpx
+
+    from modules.agents.vibey.models import registry_providers
+
+    continuation_policy(initial_delay_s=0)
+    prefixes = ["Clean the", " hinge with  纸巾"][:cuts]
+    # Partners speak only through explicit sends. Their unsent drafts stay private.
+    partner = conversation != SESSION
+    suffix = "" if partner else (" hinge." if cuts == 1 else "，擦干。")
+    answer = "Clean the hinge." if cuts == 1 else "Clean the hinge with  纸巾，擦干。"
+    error = {"code": code, "message": "upstream transport failed"}
+    frames = {
+        "error": {"type": "error", **error},
+        "nested_error": {"type": "error", "error": error},
+        "response.failed": {"type": "response.failed", "response": {"status": "failed", "error": error}},
+    }
+    frame = frames[envelope]
+
+    def interrupted(prefix):
+        return _sse_lines(
+            {"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1"}},
+            {"type": "response.reasoning_summary_text.delta", "output_index": 0, "delta": "private thinking"},
+            {"type": "response.output_item.added", "output_index": 1, "item": {"type": "message", "id": "msg_1"}},
+            {"type": "response.output_text.delta", "output_index": 1, "delta": prefix},
+            {"type": "response.output_item.added", "output_index": 2, "item": {
+                "type": "function_call", "id": "fc_cut", "call_id": "call_cut", "name": "echo", "arguments": "",
+            }},
+            {"type": "response.function_call_arguments.delta", "output_index": 2, "delta": '{"path":'},
+            frame,
+        )
+
+    completed = _TEXT_STREAMS["openai_responses"][1].replace('"hi"', json.dumps(suffix))
+    bodies = [*(interrupted(prefix) for prefix in prefixes), completed]
+    sent = []
+
+    def gateway(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=bodies.pop(0))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
+        tool = FakeTool("echo")
+        harness = _Harness(engine, tmp_path, "avibe", [], tools=[tool], session_id=hearer(conversation),
+                           providers=registry_providers(media_loader=None, client=client))
+        harness.controller.hub_protocol = "openai_responses"
+        prompt = "Write the sentences."
+        with engine.begin() as conn:
+            delivery = wait_here(conn, conversation, prompt, scope_id=_SCOPES["avibe"])
+        await harness.agent.handle_message(harness.request(prompt, queued_id=delivery["id"]))
+
+    assert len(sent) == cuts + 1
+    for index, request in enumerate(sent[1:], 1):
+        previous = sent[index - 1]["input"]
+        assert request["input"][:len(previous)] == previous
+        assert "private thinking" not in json.dumps(request["input"])
+        assert "call_cut" not in json.dumps(request["input"])
+        assistant_texts = [part["text"] for item in request["input"] if item.get("role") == "assistant"
+                           for part in item["content"] if part.get("type") == "output_text"]
+        if partner:
+            assert not assistant_texts
+            assert request["input"] == previous
+            continue
+        assert assistant_texts == prefixes[:index]
+        assert "Continue at the very character" in request["input"][-1]["content"][0]["text"]
+    assert tool.calls == []
+    with engine.connect() as conn:
+        page = messages_service.list_session_messages(conn, session_id=conversation, types=["interim", "result", "user"])
+        assert [row["text"] for row in page["messages"]] == ([prompt] if partner else [prompt, answer])
+        if not partner:
+            [result] = harness.rows("result")
+            assert result["content_text"] == answer
+            assert messages_service.search_messages(conn, query="the hinge", types=["result"])["total"] == 1
+            assert not harness.rows("interim")
+            shown = [row for name, row in published if name == "message.new" and row["type"] in {"interim", "result"}]
+            assert [(row["id"], row["text"]) for row in shown] == [(result["id"], answer)]
+        if conversation != harness.session_id:
+            main = messages_service.list_session_messages(conn, session_id=harness.session_id, types=["interim", "result"])
+            assert not main["messages"]
+    assert not harness.rows("notify")
+    assert [terminal["is_error"] for terminal in harness.controller.terminals] == [False]
+    partials = [row.message for row in await harness.context_rows()
+                if row.kind == "response" and row.message.stop_reason == "error"]
+    assert len(partials) == cuts
+    assert all(partial.error_message == "upstream transport failed" for partial in partials)
+    assert [block.text for partial in partials for block in partial.content if isinstance(block, TextBlock)] == prefixes
+
+
+@pytest.mark.parametrize("platform,style,restart", [
+    ("slack", "concise", False), ("discord", "off", False), ("telegram", "verbose", False),
+    ("slack", "concise", True),
+])
+async def test_responses_transport_cut_delivers_the_complete_im_reply_once(
+    engine, session, tmp_path, published, continuation_policy, monkeypatch, platform, style, restart,
+):
+    """Repeated cuts rejoin a mixed-language sentence in the one final IM reply."""
+    from dataclasses import replace
+
+    import httpx
+
+    from modules.agents.vibey.models import registry_providers
+
+    continuation_policy(initial_delay_s=0)
+    if platform not in _SCOPES:
+        with engine.begin() as conn:
+            scope_id = upsert_scope(conn, platform=platform, scope_type="channel", native_id="C1", now=NOW)
+        monkeypatch.setitem(_SCOPES, platform, scope_id)
+    prefixes = ["已验证", "，bui", "ld ", " 42", " passed  并开始预"]
+    suffix = "热。"
+    expected = "已验证，build 42 passed  并开始预热。"
+    stream = _TEXT_STREAMS["openai_responses"][1]
+    prefix_stream = stream[:stream.index('data: {"type":"response.completed"')]
+    cut = _sse_lines({"type": "error", "code": "upstream_stream_read_error", "message": "upstream stream failed"})
+    bodies = [prefix_stream.replace('"hi"', json.dumps(part, ensure_ascii=False)) + cut for part in prefixes]
+    bodies.append(stream.replace('"hi"', json.dumps(suffix, ensure_ascii=False)))
+    sent = []
+
+    def gateway(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=bodies.pop(0))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
+        harness = _Harness(engine, tmp_path, platform, [], providers=registry_providers(media_loader=None, client=client))
+        harness.controller.hub_protocol = "openai_responses"
+        harness.controller.get_progress_style_for_context = lambda _context: style
+        request = harness.request("Report the verification and what happens next.")
+        if restart:
+            async def before_delivery(_run):
+                pass
+
+            with monkeypatch.context() as boundary:
+                boundary.setattr(harness.agent, "_settle", before_delivery)
+                await harness.agent.handle_message(request)
+            [committed] = harness.rows("result")
+            assert committed["content_text"] == expected
+            turn_id = _turn(request.context)
+            with engine.begin() as conn:
+                turn = message_deliveries.get_turn(conn, turn_id)
+                assert message_deliveries.rotate_restart_generation(
+                    conn, turn_id, expected_version=int(turn["version"]), streak=1,
+                    response_seq=committed["context_seq"],
+                )
+            harness.controller.message_dispatcher = ConsolidatedMessageDispatcher(harness.controller)
+            harness.new_agent()
+            context = _context(platform, SESSION, turn_id=turn_id, delivery_id=request.context.platform_specific["delivery_id"])
+            context.platform_specific.update({"vibey_resume": True, "vibey_source_turn_id": turn_id})
+            request = replace(request, context=context, message="", user_message="")
+        await harness.agent.handle_message(request)
+
+    assert len(sent) == len(prefixes) + 1
+    assert harness.controller.im_client.routes == [("C1", "reply", expected)]
+    assert [terminal["is_error"] for terminal in harness.controller.terminals] == [False]
+    assert not harness.rows("notify")
+
+
+@pytest.mark.parametrize("surface", ["avibe", "telegram"])
+@pytest.mark.parametrize("end", [
+    "stop", "exhausted", "suppressed", "private-exhausted", "envelope-exhausted", "repeated-private-exhausted",
+])
+async def test_an_incomplete_reply_keeps_only_the_available_answer_text(
+    engine, session, tmp_path, published, continuation_policy, end, surface,
+):
+    """A follow-up sees exactly the prose delivered when the previous answer stopped or failed."""
+    from core.agent_core.ai.provider import ProviderError
+    from core.agent_core.ai.transform import transform_messages
+
+    continuation_policy(initial_delay_s=0)
+    origin = Origin("test-provider", "openai_responses", "test-model")
+    prefixes = ["读取 build", " 42：", "检查  ", "已完"]
+    tail = "成，ready"
+    raw_tail = f"{tail}\n<silent>private draft"
+    if end == "private-exhausted":
+        prefixes = ["Hello <si"]
+        raw_tail = "lent>private"
+    if end == "repeated-private-exhausted":
+        prefixes = ["Hello <si", "lent>private"]
+        raw_tail = " more private"
+    if end == "envelope-exhausted":
+        prefixes = ['Hello\n<envelope subject="hid']
+        raw_tail = "den"
+    started = asyncio.Event()
+
+    def cut(body, *, retry_after=None):
+        partial = AssistantMessage((text(body),), origin, "error", error_kind="interrupted")
+        return ProviderError(
+            "interrupted", "upstream interrupted", False, partial=partial, continuable=True, retry_after_s=retry_after,
+        )
+
+    async def until_stopped(_request, cancel):
+        started.set()
+        await cancel.wait()
+        yield ProviderError("aborted", "stopped", False, partial=AssistantMessage((text(raw_tail),), origin, "aborted"))
+
+    last_attempt = until_stopped if end == "stop" else [cut(raw_tail, retry_after=121)]
+    harness = _Harness(
+        engine, tmp_path, surface, [[cut(prefix)] for prefix in prefixes] + [last_attempt, [Done(assistant("Next."))]],
+    )
+    harness.controller.settings_manager.hidden.add("assistant")
+    request = harness.request("Report the configuration check.")
+    if end == "suppressed":
+        request.context.platform_specific["suppress_delivery"] = True
+    if end == "stop":
+        running = asyncio.create_task(harness.agent.handle_message(request))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            assert await harness.agent.handle_stop(request)
+        finally:
+            await asyncio.wait_for(running, 5)
+    else:
+        await harness.agent.handle_message(request)
+
+    assert len(harness.provider.requests) == len(prefixes) + 1
+    body = "读取 build 42：检查  已完" if end == "stop" else "读取 build 42：检查  已完成，ready"
+    if end.endswith("-exhausted"):
+        body = "Hello"
+    if surface == "avibe":
+        with engine.connect() as conn:
+            page = messages_service.list_session_messages(conn, session_id=session, types=["interim", "result"])
+            assert [row["text"] for row in page["messages"]] == ([] if end == "suppressed" else [body])
+    else:
+        replies = [sent for _, route, sent in harness.controller.im_client.routes if route == "reply"]
+        assert replies == ([] if end == "suppressed" else [body])
+    [terminal] = harness.controller.terminals
+    if end == "stop":
+        assert terminal["settled_by"] == "stopped"
+        assert not harness.rows("notify")
+    else:
+        assert terminal["is_error"] and len(harness.rows("notify")) == 1
+    if surface != "avibe" and end != "suppressed":
+        assert harness.controller.im_client.sent[0] == body
+        assert len(harness.controller.im_client.sent) == (1 if end == "stop" else 2)
+
+    with engine.begin() as conn:
+        message_deliveries.terminalize_turn(
+            conn, _turn(request.context), outcome="canceled" if end == "stop" else "failed",
+            settled_by=terminal["settled_by"], evidence_kind="terminal_result",
+        )
+    await harness.agent.handle_message(harness.request("Continue where you left off."))
+    assert len(harness.provider.requests) == len(prefixes) + 2
+    wire = transform_messages(harness.provider.requests[-1].messages, origin).messages
+    assistant_texts = [
+        block.text for message in wire if isinstance(message, AssistantMessage)
+        for block in message.content if isinstance(block, TextBlock)
+    ]
+    if end.endswith("-exhausted"):
+        assert assistant_texts == (["Hello\n"] if end == "envelope-exhausted" else ["Hello"])
+    else:
+        assert assistant_texts == ([*prefixes, tail] if end == "exhausted" else prefixes)
+
+
+@pytest.mark.parametrize("platform", ["avibe", "telegram"])
+@pytest.mark.parametrize("prefix,suffix,kept,continued,shown", [
+    pytest.param(
+        'Use `<silent` <silent>secretword</silent> ok', ' and the rest of the answer.',
+        'Use `<silent`', ' and the rest of the answer.', 'Use `<silent` and the rest of the answer.',
+        id="inline-before-closed-silent",
+    ),
+    pytest.param(
+        'Hi <silent>x</silent> <envelope subject="hid', 'den" />\nWorld and more.',
+        'Hi', 'World and more.', 'HiWorld and more.', id="closed-before-envelope",
+    ),
+    pytest.param(
+        ('Hi <silent>x</silent> <envelope subject="hid', 'den'), '" />\nWorld and more.',
+        'Hi', 'World and more.', 'HiWorld and more.', id="closed-before-repeated-envelope",
+    ),
+    pytest.param(
+        ('Hi <silent>x</silent> <si', 'lent>secretword'), '</silent> world',
+        'Hi', ' world', 'Hi world', id="closed-before-repeated-silent",
+    ),
+    pytest.param(
+        ('Hello\n<envelope subject="hid', 'den'), '" />\nWorld', 'Hello\n', 'World', 'Hello\nWorld',
+        id="repeated-envelope-attribute",
+    ),
+    pytest.param(
+        ('Hello\n<envelope subject="hid', 'den'), 'World', 'Hello\n', 'World', 'Hello\nWorld',
+        id="repeated-envelope-fresh",
+    ),
+    pytest.param(
+        ('Hello\n<en', 've'), 'lope subject="hidden" />\nWorld', 'Hello\n', 'World', 'Hello\nWorld',
+        id="repeated-envelope-name",
+    ),
+    pytest.param(
+        ('Hello <si', 'lent subject="hid'), 'den">secret</silent> world', 'Hello', ' world', 'Hello world',
+        id="repeated-silent-attribute",
+    ),
+    pytest.param(
+        ('Hello <si', 'lent '), '>secret</silent> world', 'Hello', ' world', 'Hello world',
+        id="repeated-silent-space",
+    ),
+    pytest.param(
+        ('Use `<en', 've'), 'lope />` here.', ('Use `<en', 've'), 'lope />` here.', 'Use `<envelope />` here.',
+        id="repeated-envelope-inline",
+    ),
+    pytest.param(
+        ('```xml\n<en', 've'), 'lope />\n```', ('```xml\n<en', 've'), 'lope />\n```', '```xml\n<envelope />\n```',
+        id="repeated-envelope-fence",
+    ),
+    pytest.param(
+        ("Use `<si", "le"), "nt>literal</silent>` here.", ("Use `<si", "le"), "nt>literal</silent>` here.",
+        "Use `<silent>literal</silent>` here.", id="silent-name-twice-inline",
+    ),
+    pytest.param(
+        ("Hello <si", "lent>private", " more private"), "</silent> world", "Hello", " world", "Hello world",
+        id="repeated-private-close",
+    ),
+    pytest.param(
+        ("Hello <si", "lent>private", " more private"), " world", "Hello", " world", "Hello world",
+        id="repeated-private-fresh",
+    ),
+    pytest.param(
+        ("Hello <si", "lent>private"), "</silent> world", "Hello", " world", "Hello world", id="silent-cut-close",
+    ),
+    pytest.param(
+        ("Hello <si", "lent>private"), " world", "Hello", " world", "Hello world", id="silent-cut-fresh",
+    ),
+    pytest.param(
+        ("Hello <si", "le"), "nt>private</silent> world", "Hello", " world", "Hello world", id="silent-name-twice",
+    ),
+    pytest.param(
+        ("```xml\n<si", "lent>literal"), "</silent>\n```", ("```xml\n<si", "lent>literal"), "</silent>\n```",
+        "```xml\n<silent>literal</silent>\n```", id="silent-cut-code",
+    ),
+    pytest.param(
+        "Hello <si", "lent>private</silent> world", "Hello", " world", "Hello world", id="split-silent-name",
+    ),
+    pytest.param(
+        "Hello <sil", " world", "Hello", " world", "Hello world", id="split-name-fresh",
+    ),
+    pytest.param(
+        "Use `<sil", "ent>example</silent>` here.", "Use `<sil", "ent>example</silent>` here.",
+        "Use `<silent>example</silent>` here.", id="split-name-inline",
+    ),
+    pytest.param(
+        "```xml\n<si", "lent>example</silent>\n```", "```xml\n<si", "lent>example</silent>\n```",
+        "```xml\n<silent>example</silent>\n```", id="split-name-fenced",
+    ),
+    pytest.param(
+        ("Hello\n", "<silent>secret"), " World", "Hello\n", " World", "Hello\n World", id="control-only-fresh",
+    ),
+    pytest.param(
+        ("Hello\n", "<silent>secret"), "</silent> World", "Hello\n", " World", "Hello\n World", id="control-only-close",
+    ),
+    pytest.param(
+        ("Hello ", "<envel"), 'ope subject="hidden" />\nWorld', "Hello ", "World", "Hello World",
+        id="control-only-envelope",
+    ),
+    pytest.param(
+        "Hello <silent>priv", "world.", "Hello ", "world.", "Hello world.", id="fresh-prose",
+    ),
+    pytest.param(
+        "Hello <silent>priv", "world. <silent>note</silent> end", "Hello ", "world. <silent>note</silent> end",
+        "Hello world.  end", id="new-control",
+    ),
+    pytest.param(
+        "Use `<envel", 'ope subject="example" />` here.', "Use `<envel", 'ope subject="example" />` here.',
+        'Use `<envelope subject="example" />` here.', id="inline-code",
+    ),
+    pytest.param(
+        "Hello <silent>priv", "ate</silent> world", "Hello ", " world", "Hello world", id="private-tail",
+    ),
+    pytest.param(
+        ("```xml\n<root>\n", "<silent>example</silent>\n"), "</root>\n```",
+        ("```xml\n<root>\n", "<silent>example</silent>\n"), "</root>\n```",
+        "```xml\n<root>\n<silent>example</silent>\n</root>\n```", id="fence-two-cuts",
+    ),
+    pytest.param(
+        "```xml\n<root>\n", "<silent>example</silent>\n</root>\n```",
+        "```xml\n<root>\n", "<silent>example</silent>\n</root>\n```",
+        "```xml\n<root>\n<silent>example</silent>\n</root>\n```", id="literal-in-fence",
+    ),
+    pytest.param(
+        "```xml\n<root>\n", "</root>\n```\n<silent>private</silent>Done.",
+        "```xml\n<root>\n", "</root>\n```\n<silent>private</silent>Done.",
+        "```xml\n<root>\n</root>\n```\nDone.", id="control-after-fence",
+    ),
+    pytest.param(
+        "```python\nclass Box:\n   ", "    def get(self):\n        return 1\n```",
+        "```python\nclass Box:\n", "    def get(self):\n        return 1\n```",
+        "```python\nclass Box:\n    def get(self):\n        return 1\n```", id="indentation",
+    ),
+    pytest.param(
+        "Hello\n<envel", 'ope subject="hidden" />\nWorld', "Hello\n", "World", "Hello\nWorld", id="envelope",
+    ),
+    pytest.param(
+        'Hello\n<envelope subject="hid', 'den" />\nWorld', "Hello\n", "World", "Hello\nWorld",
+        id="envelope-attribute",
+    ),
+    pytest.param(
+        "```html\n<envel", 'ope subject="example" />\n```',
+        "```html\n<envel", 'ope subject="example" />\n```', '```html\n<envelope subject="example" />\n```',
+        id="code-example",
+    ),
+])
+async def test_responses_transport_cut_rejoins_only_visible_text(
+    engine, session, tmp_path, published, continuation_policy, platform, prefix, suffix, kept, continued, shown,
+):
+    """A cut in indentation or a private control preserves the visible answer and its model history."""
+    import httpx
+
+    from modules.agents.vibey.models import registry_providers
+
+    continuation_policy(initial_delay_s=0)
+    stream = _TEXT_STREAMS["openai_responses"][1]
+    cut = stream[:stream.index('data: {"type":"response.completed"')]
+    cut += _sse_lines({"type": "error", "code": "upstream_stream_read_error", "message": "stream cut"})
+    prefixes = prefix if isinstance(prefix, tuple) else (prefix,)
+    fragments = kept if isinstance(kept, tuple) else (kept,)
+    bodies = [cut.replace('"hi"', json.dumps(part)) for part in prefixes]
+    bodies.extend([stream.replace('"hi"', json.dumps(suffix)), stream])
+    sent = []
+
+    def gateway(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=bodies.pop(0))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
+        harness = _Harness(engine, tmp_path, platform, [], providers=registry_providers(media_loader=None, client=client))
+        harness.controller.hub_protocol = "openai_responses"
+        request = harness.request("Write the answer.")
+        committed = []
+        settle = harness.agent._settle
+
+        async def record_before_dispatch(run):
+            if run.final_row:
+                committed.extend(row["content_text"] for row in harness.rows("result"))
+            await settle(run)
+
+        harness.agent._settle = record_before_dispatch
+        await harness.agent.handle_message(request)
+        harness.agent._settle = settle
+        assert committed == [shown]
+        if platform == "avibe":
+            with engine.connect() as conn:
+                page = messages_service.list_session_messages(conn, session_id=session, types=["result", "interim"])
+            displayed = [row["text"] for row in page["messages"]]
+        else:
+            displayed = list(harness.controller.im_client.sent)
+        with engine.begin() as conn:
+            message_deliveries.terminalize_turn(
+                conn, _turn(request.context), outcome="completed", settled_by="result", evidence_kind="terminal_result",
+            )
+        await harness.agent.handle_message(harness.request("What was the previous answer?"))
+
+    def assistant_texts(request):
+        return [
+            part["text"] for item in request["input"] if item.get("role") == "assistant"
+            for part in item["content"] if part["type"] == "output_text"
+        ]
+
+    assert len(sent) == len(prefixes) + 2
+    assert displayed == [shown]
+    for index in range(1, len(prefixes) + 1):
+        assert assistant_texts(sent[index]) == list(fragments[:index])
+    assert assistant_texts(sent[-1]) == [*fragments, continued]
 
 
 @pytest.mark.parametrize("drop", sorted(_THINKING_DROPS))

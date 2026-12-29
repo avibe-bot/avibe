@@ -58,6 +58,8 @@ export type SendState =
   // It came back.
   | 'no_such_address'
   | 'not_taken'
+  | 'too_large_there'
+  | 'file_refused_there'
   | 'rejected'
   /** It arrived, and the receiver marked it as spam. */
   | 'complained';
@@ -79,6 +81,8 @@ export const SEND_STATE_KEYS = {
   not_sent: 'contacts.mail.state.notSent',
   no_such_address: 'contacts.mail.state.noSuchAddress',
   not_taken: 'contacts.mail.state.notTaken',
+  too_large_there: 'contacts.mail.state.tooLargeThere',
+  file_refused_there: 'contacts.mail.state.fileRefusedThere',
   rejected: 'contacts.mail.state.rejected',
   complained: 'contacts.mail.state.complained',
 } as const satisfies Record<SendState, string>;
@@ -87,7 +91,7 @@ export const SEND_STATE_KEYS = {
  *  decided, the partner took it back) did not go either, and stands in grey. */
 export const NOT_GONE: ReadonlySet<SendState> = new Set<SendState>(['day_full', 'address_full', 'stopped', 'known_dead', 'virus', 'label_changed', 'not_sent']);
 /** It went, and came back or was marked as spam. */
-export const CAME_BACK: ReadonlySet<SendState> = new Set<SendState>(['no_such_address', 'not_taken', 'rejected', 'complained']);
+export const CAME_BACK: ReadonlySet<SendState> = new Set<SendState>(['no_such_address', 'not_taken', 'too_large_there', 'file_refused_there', 'rejected', 'complained']);
 
 /** A file that stayed behind: too many or too large. */
 export interface LeftFile {
@@ -105,6 +109,8 @@ export interface MailLetter {
   text: string;
   /** First words for the folded row, with Markdown already removed by the server when formatted. */
   preview?: string;
+  /** Formatted HTML of an outgoing ordinary mail, made once on this Avibe; rendered without re-parsing Markdown. */
+  html?: string;
   files: LetterFile[];
   /** Files too large for the letter: they wait until somebody wants them, as on a single letter today. */
   later?: LargeFile[];

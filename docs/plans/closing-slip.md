@@ -47,7 +47,8 @@ time in it is the half hour a maker rests before he is asked.
 
 - **A name** is found without regard to capitals and spaces. `after` is `SESSION/NAME`, as `vibe who` shows it, or the
   address of a message the Session sent the user. Every wait of the Turn that would not be kept comes back in the same Turn,
-  once, with the reason (`closing_slip.refused`): nobody would ever wake a Session that sleeps on a wrong name.
+  once, with the reason (`closing_slip.refused`): nobody would ever wake a Session that sleeps on a wrong name. A wait for the
+  answer to a letter of its own is not needed, for that wakes it by itself; it hears so with its next input.
 - **An end** (`done`, `dropped`, or `null`) takes the matter out of hand and wakes everybody who waits for it, once, with
   the maker's words and the waiter's own `message`. The last twenty ends stay to be found: who names one meanwhile is woken
   at once. An end that is said again tells nobody, and the same wait, word for word, for an end its Session was told of is
