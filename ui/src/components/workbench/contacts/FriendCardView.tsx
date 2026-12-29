@@ -22,6 +22,7 @@ import { CARD_BUTTON, CARD_MENU_ITEM, ContactsGroup, ContactsRow, PartnerCardBod
 import { EditFriendDialog } from './EditFriendDialog';
 import { OwnAccountWarning } from './OwnAccountWarning';
 import {
+  blockQuestion,
   formatFriendsRefusal,
   formatShortLocalDate,
   monogramInitial,
@@ -70,6 +71,8 @@ export interface FriendCardViewProps {
   /** He was asked whether this friend's Avibe is his and said 「不是我的」: it stays the friend it was, the card
    *  says so, and says what an Avibe in his account that is not his may mean. */
   keptAsFriend?: { accountHref?: string | null } | null;
+  /** Everybody in Contacts: a block takes one address or a whole Avibe, by who else of it stands there. */
+  friends?: readonly LetterFriend[];
   onBack?: () => void;
 }
 
@@ -88,6 +91,7 @@ export function FriendCardView({
   onBlockFriend,
   own = null,
   keptAsFriend = null,
+  friends = [],
   onBack,
 }: FriendCardViewProps) {
   const { t, i18n } = useTranslation();
@@ -141,6 +145,10 @@ export function FriendCardView({
   const displayName = cleanName || friend.address;
   // Never let a name stand alone in the block confirmation without the verified address beside it.
   const blockConfirmTarget = cleanName ? `${cleanName} (${friend.address})` : friend.address;
+  // An ordinary address is a person, whatever its domain.
+  const blockPrompt = friend.outside
+    ? t('contacts.mailFriends.card.blockConfirmPrompt', { target: blockConfirmTarget })
+    : blockQuestion(t, i18n.language, { address: friend.address, avibe: friend.avibe, target: blockConfirmTarget }, friends);
   const monoTitle = !cleanName;
   const isOwnOtherAvibe = friend.same_owner === true;
   const { outside } = friend;
@@ -366,7 +374,7 @@ export function FriendCardView({
       {askingBlock ? (
         <div
           role="region"
-          aria-label={t('contacts.mailFriends.card.blockConfirmPrompt', { target: blockConfirmTarget })}
+          aria-label={blockPrompt}
           onKeyDown={(event) => {
             if (event.key === 'Escape') {
               event.stopPropagation();
@@ -377,7 +385,7 @@ export function FriendCardView({
           className="flex flex-col gap-2.5 rounded-xl border border-pink/40 bg-field px-3.5 py-3"
         >
           <p className="text-xs leading-relaxed text-foreground">
-            {t('contacts.mailFriends.card.blockConfirmPrompt', { target: blockConfirmTarget })}
+            {blockPrompt}
           </p>
           <div className="flex items-center gap-2">
             <Button

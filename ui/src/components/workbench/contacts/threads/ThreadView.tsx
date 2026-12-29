@@ -632,7 +632,8 @@ export function ThreadView({
   const statusLine = status.reduce((all, each) => (all ? t('contacts.mail.thread.statusJoin', { first: all, second: each }) : each), '');
   const talk = junk ? undefined : onTalk;
 
-  const addHint = t(outside ? 'contacts.mailFriends.strangers.addOutsideHint' : 'contacts.mailFriends.strangers.addHint', { partner });
+  const atOnce = outside || thread.beside === true; // Nobody is asked.
+  const addHint = t(outside ? 'contacts.mailFriends.strangers.addOutsideHint' : atOnce ? 'contacts.mailFriends.strangers.addBesideHint' : 'contacts.mailFriends.strangers.addHint', { partner, avibe: aboutDomain });
   const blockHint = t('contacts.mailFriends.strangers.blockHint');
   const hints: string[] = [];
   const acts: ReactNode[] = [];
@@ -654,7 +655,7 @@ export function ThreadView({
           }}
         >
           <UserPlus aria-hidden="true" />
-          {t(outside ? 'contacts.mailFriends.strangers.addOutside' : 'contacts.mailFriends.strangers.add')}
+          {t(atOnce ? 'contacts.mailFriends.strangers.addOutside' : 'contacts.mailFriends.strangers.add')}
         </Button>
       </Explained>,
     );

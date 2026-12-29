@@ -230,13 +230,14 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
         onTalk={bot && botForHandle(bot) ? talk : undefined}
         onAddPerson={async (address) => {
           const kind = thread.letters.find((letter) => letter.who.address === address)?.who.kind;
-          if (kind === 'friend' || kind === 'stranger') {
+          const add = thread.beside && kind === 'stranger' ? friends.addBeside : friends.addPerson;
+          if (!thread.beside && (kind === 'friend' || kind === 'stranger')) {
             onAddFriend(address); // Another Avibe: both sides agree, so there is a dialog.
             return false;
           }
-          if (!friends.addPerson) return false;
+          if (!add) return false;
           return act(async () => {
-            const done = await friends.addPerson!({ address });
+            const done = await add({ address });
             return done.ok ? { ok: true } : { ok: false, message: formatFriendsRefusal(done.refusal, t, { context: 'add', timedOut: done.timedOut }) };
           });
         }}

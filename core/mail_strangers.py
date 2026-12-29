@@ -19,7 +19,7 @@ from core.mail_pins import Peer, blocked, validate_peer
 from core.ulid import ulid
 from storage.agent_messages import reserve_number
 from storage.models import (
-    mail_decisions as decisions, mail_known as known, mail_letters as letters, mail_numbers,
+    mail_decisions as decisions, mail_letters as letters, mail_numbers,
     mail_open_limits as limits, mail_peer_refs as refs,
 )
 
@@ -109,6 +109,9 @@ class StrangerStore:
             validate_peer(peer, self.binding, self.peers.local_label)
         except (ValueError, RecursionError, mail.MailError):
             return Taken(), None
+        friend = self.peers._friend(conn, peer.instance_id) if standing == "friend" else None
+        if friend and not mail_friends.stands(conn, self.scope, friend, value.from_name):
+            standing = None  # Another partner of a friend's Avibe.
         if value.type != "stranger" or (standing is None and mail_names.reserved(value.from_name)):
             return Taken(), None
         bot = mail_names.recipient(conn, value.to_name)
@@ -119,12 +122,11 @@ class StrangerStore:
         away, standing = standing == "away", None if standing == "away" else standing
         if not bot:
             quiet = "no_name"
-        elif standing == "blocked" or blocked(conn, self.binding, peer.instance_id) or mail_friends._entry(
-                conn, self.scope, "blocked", peer.instance_id):
+        elif standing == "blocked" or blocked(conn, self.binding, peer.instance_id) or self.peers._shut(
+                conn, peer.instance_id, f"{value.from_name}@{peer.instance_id}"):
             quiet = "blocked"
         if standing is None:
-            wrote = None if away else conn.scalar(select(known.c.key_id).filter_by(**self.scope, bot=bot or "", who=peer.instance_id))
-            stranger = None if wrote == peer.key_id else "new_key" if wrote else "avibe"
+            stranger = "avibe" if away else self.peers.known(conn, peer, value.from_name, bot)
         now = mail._now()
         # A friend's letter keeps to the friend's threads, whichever way it came.
         scope = _ref_scope(self.binding, peer.instance_id if standing else stranger_scope(peer))

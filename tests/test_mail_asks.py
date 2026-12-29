@@ -56,7 +56,7 @@ def test_it_waits_and_goes_with_his_yes_and_an_answer_then_wakes(homes):
     assert _yes(homes, "One", sent.row_id) == "sending"
     assert homes.services["One"].friends_dirty()  # The exchange is woken, and does not wait for its next round.
     homes.tick("One")
-    assert len(homes.relay.strangers) == 1 and _states(homes) == [("accepted", None)] and _questions(homes) == [] and _known(homes) == ["Two"]
+    assert len(homes.relay.strangers) == 1 and _states(homes) == [("accepted", None)] and _questions(homes) == [] and _known(homes) == ["bob@Two"]
     assert not homes.services["One"].friends_dirty() and "state" not in _card(homes, sent.row_id)
     _pull(homes)
     letter, = _rows(homes, "Two")

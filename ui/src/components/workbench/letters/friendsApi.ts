@@ -179,6 +179,8 @@ export type FriendFindResult =
   | { result: 'found'; avibe: string; same_owner: boolean | null; former?: boolean }
   | { result: 'known'; kind: FriendKnownKind; id: string; name: string | null }
   | { result: 'self' }
+  /** Another partner of a friend's Avibe: nobody has to be asked. */
+  | { result: 'beside'; avibe: string; address: string }
   /** An ordinary address. `name` is what its newest letter calls its writer. */
   | { result: 'outside'; address: string; name: string | null };
 
@@ -479,6 +481,10 @@ export function parseFriendFindResult(raw: unknown): FriendFindResult | null {
     const address = nonEmptyStr(raw.address);
     return address ? { result: 'outside', address, name: nullableStr(raw.name) } : null;
   }
+  if (raw.result === 'beside') {
+    const address = nonEmptyStr(raw.address), avibe = nonEmptyStr(raw.avibe);
+    return address && avibe ? { result: 'beside', avibe, address } : null;
+  }
   if (raw.result === 'found') {
     const avibe = nonEmptyStr(raw.avibe);
     if (!avibe) return null;
@@ -676,11 +682,11 @@ export function createFriendsClient() {
         },
         parseLetterSentRequest,
       ),
-    /** An ordinary address: no request goes out, and it is there at once. */
+    /** An ordinary address, or another partner of a friend's Avibe: no request goes out, and it is there at once. */
     addPerson: ({ address, name }: { address: string; name?: string }) =>
       postParsed('/api/mail/friends/add', { address, ...(name ? { name } : {}) }, (raw) => {
         const entry = parseLetterFriend(raw);
-        return entry?.outside ? entry : null;
+        return entry?.outside || entry?.state === 'friend' ? entry : null;
       }),
     /** `partner`: of an Avibe of his own the one that he means, by the name it writes from. */
     editFriend: ({ id, name, remark, partner }: { id: string; name?: string; remark?: string; partner?: string }) =>

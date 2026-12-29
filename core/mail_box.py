@@ -6,6 +6,7 @@ from sqlalchemy import case, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from core import mail, mail_failures, mail_fetch, mail_files, mail_names, mail_own
+from core.mail_friends import contacts
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.models import (
     mail_friend_work as work, mail_friends as friends, mail_known as known_to, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs,
@@ -69,6 +70,8 @@ def describe(conn, out, bot, *, own=False, group=None):
         """, (bot, origin, local, origin, local, mail._now().isoformat())).all()
         # `called` is his own name for them, `display` what they call themselves.
         items = [dict(address=address, state=state, **({"called": his} if his else {})) for state, address, his in rows if state != "writer"]
+        items += [dict(address=f"{one.name}@{one.row.label}", state="blocked" if one.row.blocked_at else one.row.state, **({"called": one.nickname} if one.nickname else {}))
+                  for one in contacts(conn, dict(backend_origin=origin, local_instance_id=local)).values() if one.also]
         items += [dict(address=f"{each['name']}@{entry['avibe']}", state="own", **{key: each[key] for key in ("called", "display") if each[key]})
                   for entry in mail_own.listed(conn, dict(backend_origin=origin, local_instance_id=local), {})[0] if entry["state"] == "friend"
                   for each in entry["names"]]

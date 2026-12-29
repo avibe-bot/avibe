@@ -23,6 +23,7 @@ from storage.models import (
 
 LIFETIME = timedelta(days=30)
 _ACTIVE = ("friend", "asked", "stopped")
+ALSO = "also"  # One more address of a friend's Avibe that stands in Contacts: "name@number".
 ASKS_AS = "asks_as"  # Whom he has let ask, where he chose. It is that address that the other side adds, so a second try asks as the same one.
 
 
@@ -30,8 +31,101 @@ def changed(conn: Connection) -> None:
     conn.execution_options(mail_friends_changed=True)
 
 
+@dataclass(frozen=True)
+class Contact:
+    id: str
+    row: object  # The friendship.
+    name: str
+    nickname: str | None
+    remark: str | None
+    since: str | None
+    display_name: str | None
+    added_by: str | None
+    also: bool
+
+    @property
+    def shown(self) -> str | None:
+        return self.nickname or self.display_name
+
+
 def _entry(conn, scope, kind, slot):
     return conn.execute(select(work).filter_by(**scope, kind=kind, slot=slot)).first()
+
+
+def contacts(conn, scope, instance: str | None = None) -> dict[str, Contact]:
+    """Everybody who stands in Contacts as a friend, by the address: "name@number", as a letter names its writer and its receiver. The friendship,
+    its pair of keys and its threads are the Avibe's; who stands there is an address, for an Avibe has many partners and he knows one of them
+    (the owner, 12-24). The first one lies with the friendship, every other one beside it."""
+    here = {} if instance is None else dict(instance_id=instance)
+    rows = {row.instance_id: row for row in conn.execute(select(friends).filter_by(**scope, **here).where(
+        friends.c.state.in_(("friend", "stopped")), friends.c.added_by.is_distinct_from("@own")))}
+    found = {f"{row.name or ''}@{key}": Contact(row.entry_id, row, row.name, row.nickname, row.remark, row.since, row.display_name, row.added_by, False) for key, row in rows.items()}
+    query = select(work).filter_by(**scope, kind=ALSO)
+    for each in conn.execute(query if instance is None else query.where(work.c.slot.endswith("@" + instance, autoescape=True))):
+        name, _, key = each.slot.rpartition("@")
+        if row := rows.get(key):
+            data = json.loads(each.payload_json)
+            found[each.slot] = Contact(each.id, row, name, data.get("nickname"), data.get("remark"), each.created_at, None, None, True)
+    return found
+
+
+def of(found: dict[str, Contact], who: str) -> Contact | None:
+    """Whose card this address is under. A friendship from before 12-24 that names nobody is the whole Avibe's."""
+    return found.get(who) or found.get("@" + who.rpartition("@")[2])
+
+
+def contact(conn, scope, uid: str) -> Contact | None:
+    return next((each for each in contacts(conn, scope).values() if each.id == uid), None)
+
+
+def stands(conn, scope, friend, name: str) -> bool:
+    """Whether this very address stands in Contacts. Of his other Avibes everybody does. Before 12-24 none was written down: then it is the Avibe."""
+    return friend.added_by == "@own" or friend.name in (None, name) or _entry(conn, scope, ALSO, f"{name}@{friend.instance_id}") is not None
+
+
+def also(conn, scope, friend, name: str, now, *, nickname=None, remark=None) -> None:
+    """One more address of an Avibe that is a friend. Nobody is asked: the two know each other. What it wrote as a stranger is a friend's now."""
+    who = f"{name}@{friend.instance_id}"
+    if conn.scalar(select(func.count()).select_from(work).filter_by(**scope, kind=ALSO)) >= 5000:
+        raise MailError("limit", retry_after=60)
+    conn.execute(work.delete().filter_by(**scope, kind="blocked", slot=who))
+    _put(conn, scope, ALSO, who, dict(nickname=nickname, remark=remark), now)
+    # A partner had proposed this very address. Its user has said yes, whichever way.
+    proposed = conn.execute(select(work.c.id, work.c.payload_json).filter_by(**scope, kind="proposal", slot=friend.label)).first()
+    if proposed and (said := json.loads(proposed.payload_json))["address"] == f"{name}@{friend.label}":
+        conn.execute(work.delete().filter_by(**scope, id=proposed.id))
+        _tell_proposer(conn, said["bot"], mail_lines.FRIEND, said["address"], instance=friend.instance_id)
+    mail_quiet.befriended(conn, scope, _peer(friend), now, name=name)
+    changed(conn)
+
+
+def beside(conn, binding: Binding, label: str, name: str):
+    """The friendship under which this address can be added with nobody asked: another one of that Avibe stands in Contacts already. Only under the
+    name that it has now: an earlier one may be somebody else's by this time, and he means the one that he has read."""
+    friend = resolve(conn, binding, label)
+    if friend and friend.label == label and friend.state == "friend" and not friend.blocked_at and friend.added_by != "@own" and not stands(conn, asdict(binding), friend, name):
+        return friend
+    return None
+
+
+def annotate(conn, scope, each: Contact, *, nickname, remark) -> None:
+    if each.also:
+        conn.execute(work.update().filter_by(**scope, id=each.id).values(payload_json=json.dumps(dict(nickname=nickname, remark=remark), separators=(",", ":"))))
+    else:
+        conn.execute(friends.update().filter_by(**scope, entry_id=each.id).values(nickname=nickname, remark=remark))
+    changed(conn)
+
+
+def take_out(conn, scope, each: Contact) -> None:
+    """One address out of Contacts, while another one of that Avibe stands there. The friendship goes on under the next."""
+    if each.also:
+        conn.execute(work.delete().filter_by(**scope, id=each.id))
+    else:
+        after = min((one for one in contacts(conn, scope, each.row.instance_id).values() if one.also), key=lambda one: (one.since, one.name))
+        conn.execute(work.delete().filter_by(**scope, id=after.id))
+        conn.execute(friends.update().filter_by(**scope, instance_id=each.row.instance_id).values(
+            entry_id=after.id, name=after.name, nickname=after.nickname, remark=after.remark, since=after.since, display_name=None, added_by=None, asked_us=False, note=None))
+    changed(conn)
 
 
 def _put(conn, scope, kind, slot, payload, now, *, due=None):
@@ -203,7 +297,7 @@ def promote(conn, binding, instance, now, *, sender=None, display_name=None):
             friends.c.added_by, friends.c.proposal_bot, friends.c.name, *(friends.c[k] for k in Peer.__dataclass_fields__))).first()
     if row:
         changed(conn)
-        mail_quiet.befriended(conn, scope, _peer(row), now)
+        mail_quiet.befriended(conn, scope, _peer(row), now, name=row.name)
         _tell_proposer(conn, row.proposal_bot or row.added_by, mail_lines.ACCEPTED,
                        f"{sender or row.name}@{row.label}", instance=instance)
     conn.execute(work.delete().filter_by(**scope, kind="request", slot=instance))
@@ -296,7 +390,7 @@ class Friends:
         bot = _schedule(conn, self.scope, peer, request, name, now, proposer=asks_as or proposer, note=note,
                         addressed=incoming and incoming["to"])
         if incoming:
-            mail_quiet.befriended(conn, self.scope, peer, now)
+            mail_quiet.befriended(conn, self.scope, peer, now, name=name)
             if bot != proposal_bot:
                 mail_lines.enqueue(conn, bot, mail_lines.FRIEND.format(to=f"{name}@{peer.label}"),
                                    slot=f"friend:{peer.instance_id}")
@@ -320,12 +414,23 @@ class Friends:
         data = json.loads(row.payload_json)
         if answer == "agree":
             peer = Peer(**data["peer"])
+            friend = _friend(conn, self.scope, peer.instance_id)
+            if friend and friend.state in ("friend", "stopped"):  # Another partner of a friend's Avibe, or it has asked anew after it had ended it.
+                if friend.state != "friend" or peer.keys() != _peer(friend).keys():
+                    raise MailError("changed")
+                if not stands(conn, self.scope, friend, data["from"]):
+                    also(conn, self.scope, friend, data["from"], now)
+                _schedule(conn, self.scope, peer, data["request"], data["from"], now, addressed=data["to"])
+                conn.execute(work.delete().filter_by(id=entry_id))
+                return changed(conn)
             # The yes gives the name to this one, unless an active friend has it.
             return self._grant(conn, peer, data["from"], now, incoming=data,
                                claim=resolve(conn, self.binding, peer.label) is None)
         if answer == "block":
-            _put(conn, self.scope, "blocked", row.slot, dict(label=data["peer"]["label"], address=data["from"],
-                                                          name=data["subject"]), now)
+            friend = _friend(conn, self.scope, row.slot)  # Where somebody else of that Avibe stands in Contacts, it is this address alone.
+            beside_him = friend and friend.state in ("friend", "stopped") and not stands(conn, self.scope, friend, data["from"])
+            _put(conn, self.scope, "blocked", f"{data['from']}@{row.slot}" if beside_him else row.slot,
+                 dict(label=data["peer"]["label"], address=data["from"], name=data["subject"]), now)
         elif answer != "dismiss":
             raise MailError("invalid_request")
         conn.execute(work.delete().filter_by(id=entry_id))
@@ -341,6 +446,7 @@ class Friends:
     def remove_in(self, conn, row):
         now = mail._now()
         _withdraw(conn, self.scope, row.instance_id)
+        conn.execute(work.delete().filter_by(**self.scope, kind=ALSO).where(work.c.slot.endswith("@" + row.instance_id, autoescape=True)))
         conn.execute(work.delete().filter_by(backend_origin="", kind="notice", slot=f"friend:{row.instance_id}")
                      .where(work.c.local_instance_id > ""))
         key = dict(**self.scope, instance_id=row.instance_id)
@@ -360,8 +466,13 @@ class Friends:
             self.unblock_in(conn, entry_id)
 
     def unblock_in(self, conn, entry_id):
-        if not conn.execute(work.delete().filter_by(**self.scope, kind="blocked", id=entry_id)).rowcount:
+        row = conn.execute(work.delete().filter_by(**self.scope, kind="blocked", id=entry_id).returning(work.c.slot, work.c.payload_json)).first()
+        if not row:
             raise MailError("changed")
+        name, _, instance = row.slot.rpartition("@")
+        friend, was = _friend(conn, self.scope, instance), json.loads(row.payload_json).get("was")
+        if was is not None and friend and friend.state in ("friend", "stopped") and not stands(conn, self.scope, friend, name):
+            also(conn, self.scope, friend, name, mail._now(), **was)  # It stood in Contacts beside somebody else of its Avibe, and does again.
         changed(conn)
 
     def candidate(self, facts, value: Content) -> bool:
@@ -401,7 +512,7 @@ class Friends:
             instance = peer.instance_id
             identity = dict(**self.scope, kind=1, sender_id=instance, letter_id=value.request)
             friend = _friend(conn, self.scope, instance)
-            if _current(friend, now):
+            if _current(friend, now) and (friend.state == "asked" or stands(conn, self.scope, friend, value.from_name)):
                 try:
                     follow(conn, self.binding, self.label, peer, now)
                 except MailError as exc:
@@ -410,8 +521,10 @@ class Friends:
                     return
                 promote(conn, self.binding, instance, now, sender=value.from_name, display_name=value.subject)
                 changed(conn)
+                # The name stays the one that he has agreed to. Where the two have asked each other, he had asked for another one there, perhaps:
+                # then this one is a stranger, whom he can add.
                 conn.execute(friends.update().filter_by(**self.scope, instance_id=instance).values(
-                    request=value.request, name=value.from_name, same_owner=same_owner))
+                    request=value.request, same_owner=same_owner))
                 _schedule(conn, self.scope, peer, value.request, value.from_name, now, addressed=value.to_name)
             else:
                 uid = _put(conn, self.scope, "incoming", instance, {

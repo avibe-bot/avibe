@@ -649,3 +649,17 @@ export function outsideFactsKey(letter: { reason: QuietSenderReason; address: st
 
 /** Stands where a mail named no sender that can be used (`core/mail_outside.py` NOBODY). */
 export const NO_SENDER = 'unknown@unknown.invalid';
+
+/** What a block takes. Where somebody else of that Avibe stands in Contacts it is this one address, and he reads who stays; else it is the
+ *  whole Avibe, for whoever runs it writes under the next name. `target`: how the page calls him, with his address. */
+export function blockQuestion(
+  t: TFunction,
+  language: string,
+  { address, avibe, target = address }: { address: string; avibe: string; target?: string },
+  friends: readonly { address: string; avibe: string; outside?: unknown }[],
+): string {
+  const others = friends.filter((item) => !item.outside && item.avibe === avibe && item.address !== address).map((item) => item.address);
+  return others.length
+    ? t('contacts.mailFriends.block.oneAddress', { target, others: new Intl.ListFormat(language, { style: 'narrow', type: 'conjunction' }).format(others) })
+    : t('contacts.mailFriends.block.wholeAvibe', { avibe });
+}

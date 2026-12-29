@@ -379,6 +379,8 @@ export function useFriends() {
     addFriend,
     /** Only while ordinary mail comes in. */
     addPerson: live?.ordinary ? addPerson : undefined,
+    /** Another partner of a friend's Avibe: into Contacts at once, too. */
+    addBeside: addPerson,
     editFriend,
     answerRequest,
     answerProposal,

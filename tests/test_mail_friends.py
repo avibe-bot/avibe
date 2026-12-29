@@ -588,7 +588,7 @@ def test_approved_new_friend_cannot_take_an_existing_alias(homes):
     row, = homes.relay.rows.values()
     two.receive(source, parse_content(_content(homes, row), letter_id=request), False, homes.relay.keys["Two"].key_id)
     two.answer(_rows(two, "incoming")[0].id, "agree")
-    assert homes.store("Two").preflight("ses_bob", Address("alice", source.label), "", "message")[1] == "First"
+    assert homes.store("Two").preflight("ses_bob", Address("first", source.label), "", "message")[1] == "First"
     with two.store.engine.connect() as conn:
         assert conn.scalar(select(mail_addresses.c.instance_id).filter_by(label=source.label)) == "First"
 

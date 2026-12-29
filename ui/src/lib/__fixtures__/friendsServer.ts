@@ -329,9 +329,19 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       rt.checkRefusal('list', makeError);
       return toFriendsSnapshot(state);
     },
-    // Ordinary addresses are not part of this fake; a test that adds one answers the path itself.
-    addPerson: async () => {
-      throw makeError(422, { error: 'invalid_address' });
+    // Of what comes in with nobody asked only another partner of a friend's Avibe: ordinary addresses are not part of this fake, and a test
+    // that adds one answers the path itself.
+    addPerson: async ({ address, name }) => {
+      const parsed = splitAddress(address);
+      const beside = parsed && state.friends.find((f) => f.avibe === parsed.avibe && f.state === 'friend' && !f.outside);
+      if (!parsed || !beside || state.friends.some((f) => f.address === `${parsed.name}@${parsed.avibe}`)) throw makeError(422, { error: 'invalid_address' });
+      const entry: LetterFriend = {
+        ...cloneFriend(beside), id: `fr_${seq++}`, address: `${parsed.name}@${parsed.avibe}`, name: name?.trim() || null, named: Boolean(name?.trim()), remark: null,
+        since: new Date(nowFn()).toISOString(), added_by: { kind: 'owner', bot: null }, with: [], last: null,
+      };
+      state.friends = [entry, ...state.friends];
+      rt.emitMutated();
+      return cloneFriend(entry);
     },
     findFriend: async ({ address }): Promise<FriendFindResult> => {
       rt.checkRefusal('find', makeError);
@@ -340,7 +350,10 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       const normalized = `${parsed.name}@${parsed.avibe}`;
       if (parsed.avibe === selfAvibe) return { result: 'self' };
       if (!hasOwnMailbox) throw makeError(409, { error: 'no_own_mailbox' });
-      const existingFriend = state.friends.find((f) => f.address === normalized || f.avibe === parsed.avibe);
+      const existingFriend = state.friends.find((f) => f.address === normalized) ?? state.friends.find((f) => f.avibe === parsed.avibe);
+      if (existingFriend && existingFriend.address !== normalized && existingFriend.state === 'friend') {
+        return { result: 'beside', avibe: parsed.avibe, address: normalized };
+      }
       if (existingFriend) {
         return { result: 'known', kind: 'friend', id: existingFriend.id, name: existingFriend.name };
       }
@@ -766,6 +779,11 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
         return rt.execute('find', () => client.findFriend({ address: String(body.address ?? '') }));
       }
       if (action === 'add') {
+        const to = splitAddress(String(body.address ?? ''));
+        const there = to ? state.friends.filter((f) => f.avibe === to.avibe && f.state === 'friend') : [];
+        if (to && there.length && !there.some((f) => f.address === `${to.name}@${to.avibe}`)) {
+          return rt.execute('add', () => client.addPerson({ address: String(body.address), ...(typeof body.name === 'string' ? { name: body.name } : {}) }));
+        }
         return rt.execute('add', () => client.addFriend({
           address: String(body.address ?? ''),
           ...(typeof body.name === 'string' ? { name: body.name } : {}),

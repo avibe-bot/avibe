@@ -9,6 +9,7 @@ import { Ban, Check, ChevronLeft, UserCheck, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import type {
   FriendsRefusal,
+  LetterFriend,
   LetterFriendProposal,
   LetterIncomingRequest,
 } from '@/components/workbench/letters/friendsApi';
@@ -16,6 +17,7 @@ import type { FriendsActionResult } from '@/components/workbench/letters/useFrie
 
 import { formatRelativeTimestamp } from './contactsModel';
 import {
+  blockQuestion,
   extractAvibeFromAddress,
   formatFriendsRefusal,
   monogramInitial,
@@ -48,6 +50,8 @@ export interface FriendRequestsViewProps {
    *  place of its question, with what an Avibe in his account that is not his may mean. */
   keptAsFriends?: readonly { id: string; avibe: string; accountHref?: string | null }[];
   requests: readonly LetterIncomingRequest[];
+  /** Everybody in Contacts: see `blockQuestion`. */
+  friends?: readonly LetterFriend[];
   proposals: readonly LetterFriendProposal[];
   cannotCheck: boolean;
   /** Letters come in from Avibes that are no friends too. Then an agreement decides what wakes a partner, not what comes in.
@@ -79,6 +83,7 @@ export function FriendRequestsView({
   onAnswerOwn,
   keptAsFriends = [],
   requests,
+  friends = [],
   proposals,
   cannotCheck,
   strangersWrite = false,
@@ -94,7 +99,7 @@ export function FriendRequestsView({
   onBack,
   focusId = null,
 }: FriendRequestsViewProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const shownRef = useRef<string | null>(null);
   useEffect(() => {
@@ -451,7 +456,7 @@ export function FriendRequestsView({
             {askingBlock ? (
               <div className="flex flex-col gap-2.5 rounded-lg border border-pink/40 bg-field px-3 py-2.5">
                 <p className="text-xs leading-relaxed text-foreground">
-                  {t('contacts.mailFriends.requests.blockConfirmPrompt', { address: request.address })}
+                  {blockQuestion(t, i18n.language, request, friends)}
                 </p>
                 <div className="flex items-center gap-2">
                   <Button

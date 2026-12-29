@@ -11230,7 +11230,6 @@
         "agree": "Agree",
         "decline": "Decline",
         "block": "Block",
-        "blockConfirmPrompt": "Block {{address}}? Future friend requests from it will not appear, and it will not be told.",
         "blockConfirmAction": "Block",
         "cannotCheck": "Cannot verify keys right now",
         "ignoreHint": "Do nothing: it disappears after 30 days, and the other side is not notified.",
@@ -11289,7 +11288,12 @@
         "retryFind": "Try again",
         "titleOutside": "Add to Contacts",
         "submitOutside": "Add to Contacts",
-        "findOutside": "This is an outside address. Once added, its letters wake your Bots; the other side need not agree and is not told."
+        "findOutside": "This is an outside address. Once added, its letters wake your Bots; the other side need not agree and is not told.",
+        "findBeside": "Somebody on {{avibe}} is your friend already, so nobody has to agree. Once added, its letters wake your Bots."
+      },
+      "block": {
+        "wholeAvibe": "Block the Avibe {{avibe}}? Letters from all its partners stop appearing, and it is not told.",
+        "oneAddress": "Block {{target}}? Its letters stop appearing, and it is not told. {{others}}: not affected."
       },
       "refusal": {
         "invalidAddress": "An address needs both halves: name@their-avibe.",
@@ -11399,6 +11403,7 @@
         "addOutside": "Add to Contacts",
         "addingOutside": "Adding…",
         "addOutsideHint": "Add to Contacts: its letters wake {{partner}} from now on. The other side need not agree and is not told.",
+        "addBesideHint": "Add to Contacts: from then on its letters wake {{partner}}. Somebody on {{avibe}} is your friend already, so nobody has to agree.",
         "askElsewhere": "To be sure who it is, ask in some other way.",
         "outside": {
           "reason": {

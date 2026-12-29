@@ -341,7 +341,7 @@ def _friends_of_old(his, homes):  # noqa: F811
     his.relay.owned = {"One": "he", "Two": "he"}
     for name in ("One", "Two"):
         with his.use(name).engine.begin() as conn:
-            conn.execute(F.update().values(entry_id="entry", name="somebody", nickname="Harbor"))
+            conn.execute(F.update().values(entry_id="entry", name="bob" if name == "One" else "alice", nickname="Harbor"))
     his.relay.advance(3700)
 
 
@@ -489,8 +489,11 @@ def test_whatever_he_does_in_whatever_order_nothing_wrong_is_asked_and_nothing_g
     def look():
         page = _api(his, "Two")
         asks = page.get("own_asks", [])
-        places = [each["avibe"] for key in ("friends", "own", "sent", "blocked") for each in page.get(key, [])]
+        # An Avibe stands in one place, and among the friends each of its partners once. Blocked beside a friend is one address of it.
+        page["blocked"] = [each for each in page["blocked"] if each["avibe"] not in {one["avibe"] for one in page["friends"] if one["address"] != each["address"]}]
+        places = [avibe for key in ("friends", "own", "sent", "blocked") for avibe in {each["avibe"] for each in page.get(key, [])}]
         assert len(places) == len(set(places)), page
+        assert len(page["friends"]) == len({each["address"] for each in page["friends"]}), page
         for ask in asks:
             assert ask["avibe"] not in {each["avibe"] for key in ("own", "sent", "blocked") for each in page.get(key, [])}, page
             assert ask["friend"] == (ask["avibe"] in {each["avibe"] for each in page["friends"]}), page
@@ -734,7 +737,7 @@ def test_what_he_called_a_friend_outlives_a_changed_key(homes, his):  # noqa: F8
     his.relay.owned["One"] = "nobody"
     his.rounds(1, "Two")
     with his.use("Two").engine.connect() as conn:
-        assert conn.execute(select(F.c.name, F.c.nickname, F.c.added_by).filter_by(instance_id="One")).one() == ("somebody", "Harbor", None)
+        assert conn.execute(select(F.c.name, F.c.nickname, F.c.added_by).filter_by(instance_id="One")).one() == ("alice", "Harbor", None)
 
 
 def test_one_that_was_in_comes_back_without_a_word_also_when_the_door_is_shut(his):

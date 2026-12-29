@@ -11230,7 +11230,6 @@
         "agree": "同意",
         "decline": "不加",
         "block": "拉黑",
-        "blockConfirmPrompt": "拉黑 {{address}}？它以后的好友申请不会再出现，对方不会知道。",
         "blockConfirmAction": "拉黑",
         "cannotCheck": "现在核对不了钥匙",
         "ignoreHint": "不理它：30 天后自己消失，对方不会知道。",
@@ -11289,7 +11288,12 @@
         "retryFind": "再试一次",
         "titleOutside": "加进通讯录",
         "submitOutside": "加进通讯录",
-        "findOutside": "这是外面的邮箱。加进来以后，它来信就叫醒伙伴；对方不用同意，也不会知道。"
+        "findOutside": "这是外面的邮箱。加进来以后，它来信就叫醒伙伴；对方不用同意，也不会知道。",
+        "findBeside": "{{avibe}} 上已经有你的好友，对方不用再同意。加进来以后，它来信就叫醒伙伴。"
+      },
+      "block": {
+        "wholeAvibe": "拉黑 {{avibe}} 这台 Avibe？它上面所有伙伴的信都不再出现，对方不会知道。",
+        "oneAddress": "拉黑 {{target}}？它的信不再出现，对方不会知道。{{others}} 不受影响。"
       },
       "refusal": {
         "invalidAddress": "地址要两半：名字@那台 Avibe。",
@@ -11399,6 +11403,7 @@
         "addOutside": "加进通讯录",
         "addingOutside": "正在加…",
         "addOutsideHint": "加进通讯录：以后它来信就叫醒{{partner}}。对方不用同意，也不会知道。",
+        "addBesideHint": "加进通讯录：以后它来信就叫醒{{partner}}。{{avibe}} 上已经有你的好友，对方不用再同意。",
         "askElsewhere": "要确认是不是他，用别的办法问一声。",
         "outside": {
           "reason": {

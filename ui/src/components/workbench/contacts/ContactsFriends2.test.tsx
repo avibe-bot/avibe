@@ -268,14 +268,14 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     expect(screen.getByText(/20.*你加的/)).toBeTruthy();
     openCardMenu();
     fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
-    const confirmRegion = screen.getByRole('region', { name: /Cedar 运维 \(ops@cedar\)/ });
+    const confirmRegion = screen.getByRole('region', { name: /拉黑 cedar 这台 Avibe/ });
     expect(confirmRegion).toBeTruthy();
     const cancelBtn = screen.getByRole('button', { name: '取消' });
     expect(document.activeElement).toBe(cancelBtn);
 
     // Press Escape directly on the focused element -> closes confirmation & returns focus to the ⋯.
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
-    expect(screen.queryByRole('region', { name: /Cedar 运维/ })).toBeNull();
+    expect(screen.queryByRole('region', { name: /拉黑/ })).toBeNull();
 
     // Confirm block: 502 HTML first -> NO ANSWER copy + re-read (#1), then real block succeeds.
     openCardMenu();

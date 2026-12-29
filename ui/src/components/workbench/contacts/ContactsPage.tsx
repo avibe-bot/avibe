@@ -1018,6 +1018,7 @@ export function ContactsPage({
         onAnswerOwn={handleAnswerOwn}
         keptAsFriends={kept.filter((item) => item.on === 'requests').map(({ id, avibe }) => ({ id, avibe, accountHref: AVIBE_BOT_APP_URL }))}
         requests={friendsState.requests}
+        friends={friendsState.friends}
         proposals={friendsState.proposals}
         cannotCheck={friendsState.cannotCheck}
         strangersWrite={strangersWrite}
@@ -1067,6 +1068,7 @@ export function ContactsPage({
         <FriendCardView
           key={ownMatch ? outsideKey : targetId}
           friend={friendMatch}
+          friends={friendsState.friends}
           own={
             ownMatch
               ? {
@@ -1203,6 +1205,7 @@ export function ContactsPage({
           onAddFriend={friendsState.addFriend}
           senders={friendsState.senders.map((item) => ({ ...item, name: resolveBotName(item.bot) }))}
           onAddPerson={friendsState.addPerson}
+          onAddBeside={friendsState.addBeside}
           onAddedPerson={(entry) => openFriendsDetail({ kind: 'friend', id: entry.id })}
           onAdded={(entry) => {
             setRecentlyCreatedSent((prev) => ({ ...prev, [entry.id]: entry }));

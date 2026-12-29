@@ -70,6 +70,8 @@ export interface AddFriendDialogProps {
   onAdded?: (entry: LetterSentRequest) => void;
   /** Absent where ordinary addresses cannot be added. */
   onAddPerson?: (input: { address: string; name?: string }) => Promise<FriendsActionResult<LetterFriend>>;
+  /** Another partner of a friend's Avibe: nobody is asked for it either. */
+  onAddBeside?: (input: { address: string; name?: string }) => Promise<FriendsActionResult<LetterFriend>>;
   onAddedPerson?: (entry: LetterFriend) => void;
   onOpenKnown?: (target: { kind: FriendKnownKind; id: string }) => void;
   /** SPA navigator (passes `settingsOverlayContinuationState` for Settings links). */
@@ -104,6 +106,7 @@ export function AddFriendDialog({
   senders = [],
   onAdded,
   onAddPerson,
+  onAddBeside,
   onAddedPerson,
   onOpenKnown,
   onNavigate,
@@ -237,15 +240,18 @@ export function AddFriendDialog({
       : null;
   const isChecking = findState.status === 'checking' && findState.query === trimmedAddress;
 
-  // An ordinary address: nobody is asked, so there is no word to send along either.
+  // An ordinary address, or another partner of a friend's Avibe: nobody is asked, so there is no word to send along either.
   const person = currentFind?.result === 'outside' && onAddPerson ? currentFind : null;
+  const beside = currentFind?.result === 'beside' && onAddBeside ? currentFind : null;
+  const atOnce = person ?? beside;
 
   const submitPerson = async () => {
-    if (!person || !onAddPerson || submitting) return;
+    const add = person ? onAddPerson : onAddBeside;
+    if (!atOnce || !add || submitting) return;
     const seq = ++submitSeqRef.current;
     setRefusalState(null);
     const cleanedName = sanitizeFriendNameInput(name).trim();
-    const res = await onAddPerson({ address: person.address, ...(cleanedName ? { name: cleanedName } : {}) });
+    const res = await add({ address: atOnce.address, ...(cleanedName ? { name: cleanedName } : {}) });
     if (!mountedRef.current || seq !== submitSeqRef.current) return;
     if (res.ok) {
       handleOpenChange(false);
@@ -297,7 +303,7 @@ export function AddFriendDialog({
       onOpenKnown(target);
       return;
     }
-    if (person) {
+    if (atOnce) {
       void submitPerson();
       return;
     }
@@ -334,6 +340,8 @@ export function AddFriendDialog({
     }
   } else if (person) {
     findLine = { text: t('contacts.mailFriends.add.findOutside'), tone: 'plain' };
+  } else if (beside) {
+    findLine = { text: t('contacts.mailFriends.add.findBeside', { avibe: beside.avibe }), tone: 'ok' };
   } else if (currentFind?.result === 'self') {
     findLine = { text: t('contacts.mailFriends.add.findSelf'), tone: 'plain' };
   } else if (currentFind?.result === 'known') {
@@ -379,14 +387,14 @@ export function AddFriendDialog({
 
   const isKnownWithOpener = currentFind?.result === 'known' && Boolean(onOpenKnown);
   const canSubmitAdd = onFindFriend
-    ? (currentFind?.result === 'found' || person !== null) && !submitting
+    ? (currentFind?.result === 'found' || atOnce !== null) && !submitting
     : Boolean(trimmedAddress) && !submitting;
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="sm:max-w-md" closeLabel={t('common.close')}>
         <DialogHeader>
-          <DialogTitle>{t(person ? 'contacts.mailFriends.add.titleOutside' : 'contacts.mailFriends.add.title')}</DialogTitle>
+          <DialogTitle>{t(atOnce ? 'contacts.mailFriends.add.titleOutside' : 'contacts.mailFriends.add.title')}</DialogTitle>
         </DialogHeader>
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-4">
@@ -458,7 +466,7 @@ export function AddFriendDialog({
             />
           </div>
 
-          <div className={cn('flex flex-col gap-1.5', person && 'hidden')}>
+          <div className={cn('flex flex-col gap-1.5', atOnce && 'hidden')}>
             <label htmlFor={noteId} className="text-xs font-medium text-muted">
               {t('contacts.mailFriends.add.noteLabel')}
             </label>
@@ -476,7 +484,7 @@ export function AddFriendDialog({
             />
           </div>
 
-          {person || !sender ? null : senders.length === 1 ? (
+          {atOnce || !sender ? null : senders.length === 1 ? (
             <p className="text-xs leading-relaxed text-muted [overflow-wrap:anywhere]">{t('contacts.mailFriends.add.sentFrom', { address: sender.address })}</p>
           ) : (
             // The line itself is what he taps: the list of the system lies over it, unseen, so it opens as every other one does here and on a phone.
@@ -563,12 +571,12 @@ export function AddFriendDialog({
               {isKnownWithOpener
                 ? t('contacts.mailFriends.add.openExisting')
                 : submitting
-                  ? t(person ? 'contacts.mailFriends.strangers.addingOutside' : 'contacts.mailFriends.add.submitting')
-                  : t(person ? 'contacts.mailFriends.add.submitOutside' : 'contacts.mailFriends.add.submit')}
+                  ? t(atOnce ? 'contacts.mailFriends.strangers.addingOutside' : 'contacts.mailFriends.add.submitting')
+                  : t(atOnce ? 'contacts.mailFriends.add.submitOutside' : 'contacts.mailFriends.add.submit')}
             </Button>
           ) : null}
 
-          {person ? null : (
+          {atOnce ? null : (
             <p className="text-xs leading-relaxed text-muted">
               {t('contacts.mailFriends.add.footer')}
             </p>
