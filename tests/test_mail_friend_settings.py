@@ -131,7 +131,6 @@ def test_proposal_is_local_bound_to_the_actual_bot_and_does_not_grant_mail(homes
 def test_owner_approval_and_promotion_notify_once_then_private_removal_and_explicit_readd(homes, monkeypatch):
     one, two = _two(homes)
     events = []
-    monkeypatch.setattr(inbox_events, "is_controller_process", lambda: False)
     monkeypatch.setattr(internal_client, "publish_event_sync", lambda topic, data, **kw: events.append((topic, data)))
     assert _propose(homes)["ok"]
     proposal, = _api(homes, "One")["proposals"]
