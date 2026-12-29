@@ -185,6 +185,20 @@ const THREADS: MailThread[] = [
       `下面是 24 层连续引用，测试窄屏下文字依然留在纸面内：\n\n${'> '.repeat(24)}第 24 层引用里的完整条款与日期（2026 年 12 月 30 日），不会滚出手机屏幕右侧。`,
     ),
   ]),
+  thread('t_formatted_thread', '发布清单与校验命令', COO, [
+    came(LIN, 3 * HOUR, '发版前麻烦把校验步骤和环境状态整理成一封发我。'),
+    ours(LIN, 2 * HOUR, '1. 先核对变更记录与校验和\n2. 确认回滚脚本可独立执行\n| 环境 | 版本 | 状态 |\n| --- | --- | --- |\n| 预发 | v4.2.0-rc3 | 通过 |\n| 生产 | v4.2.0 | 待发布 |\n详见 [发布说明](https://status.harbor.example/release/v4.2.0)。\n```sh\ncurl -fsSL https://status.harbor.example/artifacts/v4.2.0/checksums-sha256.txt | shasum -a 256 --check\n```', {
+      state: 'sent',
+      stateAt: ago(2 * HOUR - MIN),
+      html:
+        '<ol><li value="1">先核对变更记录与校验和</li><li value="2">确认回滚脚本可独立执行</li></ol>'
+        + '<table><thead><tr><th>环境</th><th>版本</th><th>状态</th></tr></thead>'
+        + '<tbody><tr><td>预发</td><td>v4.2.0-rc3</td><td>通过</td></tr><tr><td>生产</td><td>v4.2.0</td><td>待发布</td></tr></tbody></table>'
+        + '<p>详见 <a href="https://status.harbor.example/release/v4.2.0">发布说明</a> (https://status.harbor.example/release/v4.2.0)。</p>'
+        + '<p><code>sh</code></p>'
+        + '<pre><code>curl -fsSL https://status.harbor.example/artifacts/v4.2.0/checksums-sha256.txt | shasum -a 256 --check\n</code></pre>',
+    }),
+  ]),
   thread('t_lin', '下季度合作范围', COO, [
     came(LIN, 9 * DAY, '先说结论：范围不变，排期顺延两周。细节我分几封说。'),
     ours(LIN, 9 * DAY - HOUR, '好，顺延两周我们这边没问题。'),

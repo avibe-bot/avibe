@@ -2,7 +2,7 @@
 // Matches `core/mail_html.py` `check` and `avibe-bot-backend/lib/mail/outgoing/html.ts` `takes`
 // character-for-character: never uses dangerouslySetInnerHTML or DOMParser, and returns `null`
 // at the first deviation so the caller shows the whole string verbatim as plain text.
-import { createElement, Fragment, type ReactNode } from 'react';
+import { createElement, Fragment, type CSSProperties, type ReactNode } from 'react';
 
 import { ChatImage } from '@/components/ui/chat-image';
 import type { LetterFile } from '@/components/workbench/letters/lettersWire';
@@ -254,9 +254,21 @@ function renderNodes(nodes: readonly MailHtmlNode[], prefix = ''): ReactNode[] {
       );
     }
     if (node.tag === 'ol') {
-      // A long number (1986.) stands left of its words, and a card cuts off what is left of the list.
+      // A long number (1986.) stands left of its words via `--vr-ol-indent` so the depth-5+ CSS cap still overrides it.
       const digits = Math.max(1, ...node.children.map((item) => (typeof item !== 'string' && item.kind === 'el' && item.value !== undefined ? String(item.value).length : 1)));
-      return createElement('ol', { key, ...(digits > 1 ? { style: { paddingLeft: `calc(${digits}ch + 1em)` } } : {}) }, ...children);
+      return createElement(
+        'ol',
+        {
+          key,
+          ...(digits > 1
+            ? {
+                'data-ol-digits': String(digits),
+                style: { '--vr-ol-indent': `calc(${digits}ch + 1em)` } as CSSProperties,
+              }
+            : {}),
+        },
+        ...children,
+      );
     }
     if (node.tag === 'li' && node.value !== undefined) {
       return createElement('li', { key, value: node.value }, ...children);

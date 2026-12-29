@@ -1553,7 +1553,7 @@ const UntrustedMarkdown = React.memo(function UntrustedMarkdown({
   }
   return (
     <div data-untrusted-markdown="" className={cn('vr-markdown min-w-0 max-w-full', className)}>
-      <MarkdownRenderBoundary resetKey={content} content={content} findQuery="">
+      <MarkdownRenderBoundary resetKey={content} content={stripInvisibleSigns(content)} findQuery="">
         <MemoReactMarkdown
           remarkPlugins={REMARK_PLUGINS_UNTRUSTED}
           rehypePlugins={REHYPE_PLUGINS_UNTRUSTED}

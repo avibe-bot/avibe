@@ -126,6 +126,7 @@ const designFrames = frames([
     render: () => <ProposalCardsScene />,
   },
   phone('phone-deep-quote', '邮件 · 手机 · 24 层嵌套引用：缩进封顶后文字仍留在纸面内', { open: 't_deep_quote' }, { height: 540 }),
+  phone('phone-formatted-thread', '邮件 · 手机 · 线程里发出的带格式普通邮件（打开）', { open: 't_formatted_thread' }, { height: 920 }),
 ]);
 
 export default designFrames;

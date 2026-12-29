@@ -504,13 +504,19 @@ describe('a mail thread, open', () => {
     expect(popCopy.className).toContain('size-11');
   });
 
-  it('preserves ZWJ emoji joiners through ThreadView for Avibe Markdown letters while stripping RLO, and keeps horizontal scroll fallback when expanded', () => {
-    const msg = letter(false, island, { id: 'zwj-md', text: '👩‍💻 ok \u202ebad' });
-    render(view(strange([msg], { box: 'all', reason: null, deleteOn: null })));
+  it('preserves ZWJ emoji joiners through ThreadView for Avibe Markdown letters (open and folded) while stripping RLO, and keeps horizontal scroll fallback when expanded', () => {
+    const foldedMsg = letter(false, island, { id: 'zwj-folded', text: '👩‍💻 folded \u202ebad' });
+    const msg = letter(false, island, { id: 'zwj-md', text: '👩‍💻 ok \u202ebad', html: '<p><strong>must be ignored on Avibe mail</strong></p>' });
+    render(view(strange([foldedMsg, msg], { box: 'all', reason: null, deleteOn: null }), { open: new Set([msg.id]) }));
+    const foldedHead = document.querySelector<HTMLElement>(`[data-letter-head="${foldedMsg.id}"]`)!;
+    expect(foldedHead.textContent).toContain('👩‍💻');
+    expect(foldedHead.textContent).not.toContain('\u202e');
     const body = document.querySelector<HTMLElement>('[data-letter-markdown]')!;
+    expect(body.getAttribute('data-letter-html')).toBeNull();
     expect(body.textContent).toContain('👩‍💻');
     expect(body.textContent).toContain('ok bad');
     expect(body.textContent).not.toContain('\u202e');
+    expect(body.textContent).not.toContain('must be ignored');
     expect(body.className).toContain('overflow-x-auto');
   });
 

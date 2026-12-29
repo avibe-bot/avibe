@@ -7,8 +7,9 @@ import type { LargeFile, LetterFile } from '@/components/workbench/letters/lette
 import type { QuietSenderReason } from '@/components/workbench/letters/quietMailApi';
 import type { BotAvatar as BotAvatarSpec } from '@/lib/bots';
 import { formatBytes } from '@/lib/formatBytes';
+import { stripInvisibleSigns } from '@/lib/letterReading';
 
-import { sanitizeDisplayText, sanitizeStrangerName } from '../friendsModel';
+import { sanitizeStrangerName } from '../friendsModel';
 
 /** Who stands on the other side of a letter. A name a stranger gave itself is its own claim. */
 export interface MailParty {
@@ -199,7 +200,7 @@ export interface MailThread extends ThreadFacts {
   addable?: boolean;
 }
 
-const oneLine = (raw: string) => sanitizeDisplayText(raw).replace(/\s+/g, ' ').trim();
+const oneLine = (raw: string) => stripInvisibleSigns(raw).replace(/\s+/g, ' ').trim();
 
 export const partyName = (who: MailParty) => (who.name && sanitizeStrangerName(who.name).trim()) || who.address;
 
