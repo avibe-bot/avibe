@@ -192,6 +192,9 @@ def _list_webkit_pids() -> dict[str, list[int]]:
         except ValueError:
             continue
         cmd = parts[1]
+        # Never attribute standalone Safari.app Cryptex XPC helpers to Avibe.app's WKWebView.
+        if "StagedFrameworks/Safari/" in cmd:
+            continue
         if "com.apple.WebKit.WebContent" in cmd:
             out["webcontent"].append(pid)
         elif "com.apple.WebKit.GPU" in cmd:
@@ -1314,13 +1317,19 @@ def _diff_cpu_rss(
         total_sys = 0.0
         max_rss = 0.0
         active_pids: list[int] = []
+        per_pid: dict[str, dict[str, float]] = {}
         for pid, a in after.get(role, {}).items():
             active_pids.append(pid)
             max_rss += a["rss_mib"]
             b = before.get(role, {}).get(pid)
-            if b:
-                total_user += max(0.0, a["cpu_user"] - b["cpu_user"])
-                total_sys += max(0.0, a["cpu_sys"] - b["cpu_sys"])
+            du = max(0.0, a["cpu_user"] - b["cpu_user"]) if b else 0.0
+            ds = max(0.0, a["cpu_sys"] - b["cpu_sys"]) if b else 0.0
+            total_user += du
+            total_sys += ds
+            per_pid[str(pid)] = {
+                "cpu_pct": round(((du + ds) / denom) * 100.0, 1),
+                "rss_mib": a["rss_mib"],
+            }
         total_cpu = total_user + total_sys
         out[role] = {
             "pids": active_pids,
@@ -1328,6 +1337,7 @@ def _diff_cpu_rss(
             "user_s": round(total_user, 3),
             "sys_s": round(total_sys, 3),
             "rss_mib": round(max_rss, 1),
+            "per_pid": per_pid,
         }
     return out
 
@@ -1498,9 +1508,12 @@ class ProbeControllerServer:
 
                 if self.path == "/ready":
                     pid_tok = str(body.get("probe_id") or "")
+                    ua = str(body.get("ua") or "")
                     vp = (body.get("page") or {}).get("viewport") or {}
-                    # Only accept a full desktop main window WebView (ignore secondary/hidden panes).
-                    if int(vp.get("width") or 0) < 800:
+                    # Reject standalone Safari.app tabs; only accept Avibe.app's real WKWebView
+                    # (whose UA ends with AppleWebKit/... (KHTML, like Gecko) without Safari/).
+                    if "Safari/" in ua or int(vp.get("width") or 0) < 800:
+                        _log(f"WKWebView /ready REJECTED probe_id={pid_tok} ua={ua[:80]} vp={vp}")
                         self._send({"ok": True, "accepted": False})
                         return
                     with ctrl._owner_lock:
@@ -1511,7 +1524,7 @@ class ProbeControllerServer:
                             accepted = True
                         else:
                             accepted = (ctrl.owner_probe_id == pid_tok)
-                    _log(f"WKWebView /ready probe_id={pid_tok} accepted={accepted} vp={vp}")
+                    _log(f"WKWebView /ready probe_id={pid_tok} accepted={accepted} ua={ua[:80]} vp={vp}")
                     self._send({"ok": True, "accepted": accepted})
                     return
 
@@ -1782,7 +1795,7 @@ def _start_unmanaged_service(
 ) -> None:
     env = _unmanaged_service_env(desktop_env, src_root)
     cp = subprocess.run(
-        [str(python_bin), "-B", "-m", "vibe", "start"],
+        [str(python_bin), "-B", "-m", "vibe", "start", "--no-open-browser"],
         cwd=src_root,
         env=env,
         capture_output=True,
@@ -2024,10 +2037,9 @@ def main() -> int:
         def _get_tracked_pids() -> dict[str, list[int]]:
             cur_wk = _list_webkit_pids()
             out: dict[str, list[int]] = {
-                "webcontent": [p for p in cur_wk["webcontent"] if p not in pre_webkit["webcontent"]]
-                or cur_wk["webcontent"],
-                "gpu": [p for p in cur_wk["gpu"] if p not in pre_webkit["gpu"]] or cur_wk["gpu"],
-                "networking": [p for p in cur_wk["networking"] if p not in pre_webkit["networking"]],
+                "webcontent": cur_wk["webcontent"],
+                "gpu": cur_wk["gpu"],
+                "networking": cur_wk["networking"],
                 "app": [relaunch_pid_holder["app"]] if relaunch_pid_holder["app"] else [],
             }
             # Also track runtime service + ui
@@ -2078,7 +2090,8 @@ def main() -> int:
         )
 
         # ---------------- PHASE 4: Launch unmodified signed Avibe.app (adopts unmanaged service) ----------------
-        _log("Phase 4: Launching unmodified signed Avibe.app to adopt baseline 8bcfe90626...")
+        subprocess.run(["/usr/bin/pkill", "-x", "Safari"], capture_output=True, check=False)
+        _log(f"Phase 4: Launching unmodified signed Avibe.app to adopt baseline {UI_REF}...")
         relaunch_proc = subprocess.Popen(
             [str(app_ref["binary"])],
             cwd=case_root,
@@ -2105,19 +2118,22 @@ def main() -> int:
         if int(arch_check.get("total") or 0) < ARCHIVED_COUNT:
             raise TraceError(f"archived_total_too_low:{report['api_check']}")
 
-        # Activate Avibe.app window (best-effort) so WKWebView is foregrounded on hosted macOS.
-        time.sleep(2.0)
+        _log("Waiting for real Avibe.app WKWebView probe to connect...")
+        if not ctrl.ready_event.wait(timeout=60.0):
+            raise TraceError("wkwebview_probe_never_connected")
+        # Foreground & show Avibe.app main window AFTER its WKWebView connects.
         subprocess.run(
-            ["/usr/bin/osascript", "-e", 'tell application id "bot.avibe.desktop" to activate'],
+            [
+                "/usr/bin/osascript",
+                "-e", 'tell application id "bot.avibe.desktop" to reopen',
+                "-e", 'tell application id "bot.avibe.desktop" to activate',
+            ],
             capture_output=True,
             text=True,
             timeout=10,
             check=False,
         )
-
-        _log("Waiting for real Avibe.app WKWebView probe to connect...")
-        if not ctrl.ready_event.wait(timeout=60.0):
-            raise TraceError("wkwebview_probe_never_connected")
+        time.sleep(1.5)
         report["webview_ready"] = ctrl.ready_payload
         report["tracked_pids"] = _get_tracked_pids()
         _log(
@@ -2307,7 +2323,7 @@ def main() -> int:
                 api=api,
             )
             _log(f"Phase 5: Relaunching unmodified signed Avibe.app to adopt candidate {CANDIDATE_UI_REF}...")
-            pre_webkit = _list_webkit_pids()
+            subprocess.run(["/usr/bin/pkill", "-x", "Safari"], capture_output=True, check=False)
             relaunch_proc = subprocess.Popen(
                 [str(app_ref["binary"])],
                 cwd=case_root,
@@ -2320,16 +2336,20 @@ def main() -> int:
             relaunch_pid_holder["app"] = relaunch_proc.pid
             owned_pids.add(relaunch_proc.pid)
 
-            time.sleep(2.0)
+            if not ctrl.ready_event.wait(timeout=60.0):
+                raise TraceError("candidate_wkwebview_probe_never_connected")
             subprocess.run(
-                ["/usr/bin/osascript", "-e", 'tell application id "bot.avibe.desktop" to activate'],
+                [
+                    "/usr/bin/osascript",
+                    "-e", 'tell application id "bot.avibe.desktop" to reopen',
+                    "-e", 'tell application id "bot.avibe.desktop" to activate',
+                ],
                 capture_output=True,
                 text=True,
                 timeout=10,
                 check=False,
             )
-            if not ctrl.ready_event.wait(timeout=60.0):
-                raise TraceError("candidate_wkwebview_probe_never_connected")
+            time.sleep(1.5)
 
             ctrl.run_cmd("set_theme", theme="light")
             cand_open = ctrl.run_cmd("open_archived")
