@@ -7,14 +7,13 @@ import pytest
 
 from tests.test_model_hub_l3 import _source
 from tests.test_model_hub_retry_lifecycle import configured_service, gateway_client, loopback_engine
-from tests.test_model_hub_streamed_overload import event, ending, output
+from tests.test_model_hub_streamed_overload import THINKING, event, ending, output
 
 
 CODE = "upstream_http2_stream_error"
 DETAIL = "Upstream HTTP/2 stream failed"
 READ_ERROR = "upstream_stream_read_error"
 READ_DETAIL = "Upstream response stream was interrupted"
-THINKING = event({"type": "response.reasoning_summary_text.delta", "delta": "private thinking"})
 
 
 def failure(error):
@@ -39,11 +38,11 @@ def read_failure(envelope, *, output_snapshot=None, **fields):
 
 @pytest.mark.parametrize("first,prefix,tools,retry", [
     ({"code": CODE, "message": "different wording"}, b"", [], True),
-    ({"error": {"code": CODE, "message": DETAIL}}, output("private"), [{"type": "function", "name": "fixture_tool"}], True),
-    ({"message": DETAIL}, output("keep"), [], False),
-    ({"code": CODE, "error": {"code": "conflict"}, "message": DETAIL}, output("keep"), [], False),
-    ({"code": "unrelated", "message": DETAIL}, output("keep"), [], False),
-    ({"message": DETAIL + "."}, output("keep"), [], False),
+    ({"error": {"code": CODE, "message": DETAIL}}, THINKING, [{"type": "function", "name": "fixture_tool"}], True),
+    ({"message": DETAIL}, THINKING, [], False),
+    ({"code": CODE, "error": {"code": "conflict"}, "message": DETAIL}, THINKING, [], False),
+    ({"code": "unrelated", "message": DETAIL}, THINKING, [], False),
+    ({"message": DETAIL + "."}, THINKING, [], False),
     ({"code": CODE, "message": DETAIL}, b"", [{"type": "web_search"}], True),
     ({"code": CODE, "message": DETAIL}, event({"type": "response.web_search_call.searching"}), [], False),
     ({"code": CODE, "message": DETAIL}, event({"type": "response.output_item.added", "item": {"type": "web_search_call"}}), [], False),
@@ -236,3 +235,53 @@ async def test_stop_before_replacement_admission(tmp_path, monkeypatch, caplog):
             assert adapter._active_transports == 0
     assert calls == 1 and clock.delays == []
     assert "resent=False resend_outcome=not_resent" in caplog.text
+
+
+@pytest.mark.parametrize("first_output", [
+    pytest.param(event({"type": "response.output_text.delta", "delta": "hello"}), id="text"),
+    pytest.param(event({"type": "response.output_item.added", "item": {
+        "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "fixture_tool", "arguments": "",
+    }}), id="tool-start"),
+])
+@pytest.mark.parametrize("terminal", [ending(error="server_error"), failure({"code": CODE}),
+                                      read_failure("response.failed")], ids=["overload", "http2", "read-error"])
+async def test_first_output_flushes_prefix_and_blocks_replay(tmp_path, first_output, terminal):
+    """A real client must receive the complete prefix before upstream can finish."""
+    service, clock, models = configured_service(tmp_path)
+    continue_stream = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+    # A tool can be the first event. Split reasoning and text across upstream reads.
+    thinking = THINKING if b"output_text" in first_output else b""
+    prefix = thinking + first_output
+    next_chunk = event({"type": "response.output_text.delta", "delta": "next"})
+
+    async def respond(request):
+        calls.append(await request.json())
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        if thinking:
+            await response.write(thinking)
+            await asyncio.sleep(0.05)
+        await response.write(first_output)
+        await continue_stream.wait()
+        await response.write(next_chunk)
+        await release.wait()
+        await response.write(terminal)
+        return response
+
+    async with loopback_engine(tmp_path, service, respond):
+        async with gateway_client(service, "codex", models["codex"]) as (gateway, client, url, headers):
+            try:
+                async with client.post(url, headers=headers, json={"model": "shared-model", "stream": True}, timeout=3) as response:
+                    assert response.status == 200
+                    assert await response.content.readexactly(len(prefix)) == prefix
+                    continue_stream.set()
+                    assert await response.content.readexactly(len(next_chunk)) == next_chunk
+                    release.set()
+                    assert await response.read() == terminal
+            finally:
+                continue_stream.set()
+                release.set()
+            await gateway._drain_turn_requests("turn_lifecycle")
+    assert len(calls) == 1 and clock.delays == []

@@ -732,6 +732,85 @@ async def test_consultation_uses_remaining_processing_budget_without_restarting_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "code", "language", "prefix", "notice"), [
+    ("early_error", "upstream_http2_stream_error", "en", [FIRST], "The reply was interrupted."),
+    ("function_only", "upstream_stream_read_error", "zh", ["我问问 Vibey。", FIRST], "回复中断了。"),
+    ("early_error", None, "en", [], "The reply was interrupted."),
+])
+async def test_responses_disconnect_drains_playable_prefix_and_speaks_a_short_notice(
+        plugin, controller, monkeypatch, tmp_path, route, code, language, prefix, notice):  # noqa: F811
+    replay = Replay(route)
+    replay.release_input.set()
+    release_error = asyncio.Event()
+    model_inputs, transcriptions = [], []
+
+    async def model(request):
+        model_inputs.append(await request.json())
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        start = {"type": "response.output_item.added", "output_index": 0,
+                 "item": {"type": "message", "id": "item-1", "role": "assistant", "content": []}}
+        await response.write(f"data: {json.dumps(start)}\n\n".encode())
+        deltas = [FIRST, "unfinished fragment"] if prefix else ["unfinished fragment"]
+        for delta in deltas:
+            event = {"type": "response.output_text.delta", "item_id": "item-1", "output_index": 0,
+                     "content_index": 0, "delta": delta}
+            await response.write(f"data: {json.dumps(event)}\n\n".encode())
+        await release_error.wait()
+        if code:
+            error = {"type": "error", "code": code, "message": "SYNTHETIC PRIVATE UPSTREAM DETAILS"}
+            await response.write(f"data: {json.dumps(error)}\n\n".encode())
+        return response
+
+    async def transcribe(_):
+        transcriptions.append(True)
+        return web.json_response({"text": "A synthetic question"})
+
+    replay.model, replay.transcribe = model, transcribe
+    controller.config.language = language
+    if not prefix:
+        release_error.set()
+    async with serving(controller, monkeypatch, tmp_path, replay, protocol="openai_responses") as runtime:
+        async with aiohttp.ClientSession() as client:
+            ws, _ = await start_turn(client, runtime)
+            try:
+                start = await ws.receive_json(timeout=5)
+                assert (start["type"], start["state"]) == ("tts", "start")
+                await ws.send_json({**start, "type": "playback", "state": "started"})
+                # Release the failure only once the first model sentence has
+                # reached the device, past any spoken handoff.
+                packets = 0
+                if prefix:
+                    packets = 2 * len(prefix) - 1
+                    for _ in range(packets):
+                        assert (await ws.receive(timeout=5)).type == aiohttp.WSMsgType.BINARY
+                    release_error.set()
+                while True:
+                    frame = await ws.receive(timeout=5)
+                    if frame.type != aiohttp.WSMsgType.BINARY:
+                        assert frame.type == aiohttp.WSMsgType.TEXT, "Speech closed before the interruption notice"
+                        assert json.loads(frame.data) == {**start, "state": "stop"}
+                        break
+                    packets += 1
+                assert packets == 2 * (len(prefix) + 1)
+                await ws.send_json({**start, "type": "playback", "state": "drained",
+                                    "boundary": "queues_empty_after_output_write", "tail_guard_ms": 80})
+                assert (await ws.receive_json(timeout=5))["type"] == "listen"
+                assert replay.synthesis == [*prefix, notice]
+                assert len(model_inputs) == replay.commits == 1
+                assert len(transcriptions) == (1 if route == "early_error" else 0)
+                turn = next(fields for action, fields in runtime.records if action == "turn")
+                assert turn["outcome"] == "interrupted" and turn["host_reason"] == "chat_interrupted"
+                record, = controller.device_chat.active.records
+                assert record["status"] == "refused" and record["vibey_output"] is None
+                if prefix:
+                    assert record["playback_status"] == "drained"
+            finally:
+                release_error.set()
+                await ws.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fault", ["tool", "model", "second_tts", "invalid_wav"])
 async def test_consultation_failure_keeps_terminal_sentence_behavior(
         plugin, controller, monkeypatch, tmp_path, fault):  # noqa: F811

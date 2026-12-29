@@ -96,6 +96,7 @@ from core.agent_core.messages import (
     RefusalRecovery,
     HostedRecord,
     HostedToolBlock,
+    Origin,
     TextBlock,
     ToolResultMessage,
     has_reply,
@@ -704,6 +705,30 @@ class SQLiteTranscriptStore:
 
         return await self._write(session_id, work, images=(stored_message, prepared))
 
+    async def append_stream_continuation(
+        self, session_id: str, turn_id: str, row_id: str, origin: Origin, body: str,
+    ) -> None:
+        """Keep the shown prose and a resume instruction, without replaying the failed response's native parts."""
+        def work(conn: Connection) -> None:
+            mid = f"continue:{row_id}"
+            if conn.scalar(select(messages.c.id).where(messages.c.id == mid)):
+                return
+            at = utc_now_iso_z(timespec="microseconds")
+            _append_half_copy(conn, session_id, turn_id, f"half:{row_id}", at, origin, body)
+            fact = UserMessage((TextBlock(
+                text="[The connection to the model was lost while writing the preceding answer. "
+                "Continue from its last words without repeating the text already written.]",
+            ),))
+            conn.execute(messages.insert().values(
+                id=mid, session_id=session_id, platform="avibe", author="system", source="harness",
+                type="agent_initiated", content_json=json.dumps({"model": {
+                    "version": PAYLOAD_VERSION, "message": message_to_dict(fact),
+                }}), metadata_json=json.dumps({"half_of_turn": turn_id}),
+                created_at=at, updated_at=at, read_at=at, context_seq=_next_context_seq(conn, session_id),
+            ))
+
+        await self._write(session_id, work)
+
     async def append_tool_result(
         self,
         session_id: str,
@@ -1166,16 +1191,22 @@ def append_shown_half(conn: Connection, turn: Mapping[str, Any]) -> bool:
             break
     if origin is None:
         return False  # The bubble is an earlier Turn's.
-    half = AssistantMessage((TextBlock(text=shown.content_text),), origin, "stop")
-    conn.execute(messages.insert().values(
-        id=f"half:{turn['id']}", session_id=turn["session_id"], platform="avibe", author="agent", source="agent",
-        type="assistant", content_json=json.dumps({"model": {"version": PAYLOAD_VERSION, "message": message_to_dict(half)}}),
-        # The chat already shows these words. Not the Turn's ``turn_id``: this is no work of the Turn.
-        metadata_json=json.dumps({TRANSCRIPT_COPY_KEY: "interim", "half_of_turn": turn["id"]}),
-        created_at=turn["terminal_at"], updated_at=turn["terminal_at"], read_at=turn["terminal_at"],
-        context_seq=_next_context_seq(conn, turn["session_id"]),
-    ))
+    _append_half_copy(conn, turn["session_id"], turn["id"], f"half:{turn['id']}", turn["terminal_at"], origin,
+                      shown.content_text)
     return True
+
+
+def _append_half_copy(
+    conn: Connection, session_id: str, turn_id: str, row_id: str, at: str, origin: Origin, body: str,
+) -> None:
+    half = AssistantMessage((TextBlock(text=body),), origin, "stop")
+    conn.execute(messages.insert().values(
+        id=row_id, session_id=session_id, platform="avibe", author="agent", source="agent",
+        type="assistant", content_json=json.dumps({"model": {"version": PAYLOAD_VERSION, "message": message_to_dict(half)}}),
+        # The chat already shows these words. This copy is context, not a new response of the Turn.
+        metadata_json=json.dumps({TRANSCRIPT_COPY_KEY: "interim", "half_of_turn": turn_id}),
+        created_at=at, updated_at=at, read_at=at, context_seq=_next_context_seq(conn, session_id),
+    ))
 
 
 def append_stop_fact(conn: Connection, turn: Mapping[str, Any], model_text: str, *, tools_settled: bool = False) -> bool:

@@ -171,6 +171,7 @@
       "brightness": "Brightness is now {target}%."
     },
     "consultVibey": "I'll ask Vibey.",
+    "chatInterrupted": "The reply was interrupted.",
     "sessionHandoffGeneric": "I've passed that along.",
     "sessionHandoff": "I'll ask {name} to handle it.",
     "fallbackTime": "It's {time} here.",

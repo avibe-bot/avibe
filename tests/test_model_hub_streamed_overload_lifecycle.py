@@ -19,8 +19,8 @@ from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
 from tests.test_model_hub_l3 import _source, _usage_of
 from tests.test_model_hub_retry_policy import Clock, WIRE
 from tests.test_model_hub_vibey_consumer import _vibey_service
-from tests.test_model_hub_retry_lifecycle import configured_service, gateway_client, loopback_engine
-from tests.test_model_hub_streamed_overload import OVERLOAD, output, ending, event
+from tests.test_model_hub_retry_lifecycle import BACKENDS, configured_service, gateway_client, loopback_engine
+from tests.test_model_hub_streamed_overload import OVERLOAD, THINKING, output, ending, event
 
 
 @pytest.mark.parametrize("pinned,transport", [(False, False), (True, False), (True, True)])
@@ -33,7 +33,7 @@ def test_vibey_overload_uses_backup_without_leaking_origin_or_pinned_content(tmp
         clock = Clock()
         service.now, service.recovery = clock.now, clock.policy()
         calls = []
-        first = output("discarded") + (
+        first = THINKING + (
             event({"type": "error", "error": {"code": "upstream_http2_stream_error"}})
             if transport else ending(error="server_error")
         )
@@ -103,7 +103,7 @@ async def test_vibey_single_send_keeps_full_first_byte_patience(tmp_path, monkey
         calls.append(await request.json())
         if replay and len(calls) == 1:
             dropped = event({'type': 'error', 'error': {'code': 'upstream_http2_stream_error'}})
-            return web.Response(body=output('discarded') + dropped, content_type='text/event-stream')
+            return web.Response(body=THINKING + dropped, content_type='text/event-stream')
         await asyncio.sleep(0.3)
         return web.Response(body=final, content_type='text/event-stream')
 
@@ -129,12 +129,31 @@ async def test_vibey_single_send_keeps_full_first_byte_patience(tmp_path, monkey
             await gateway.close()
 
 
+async def test_opencode_replaces_a_private_tool_attempt_without_exposing_it(tmp_path, monkeypatch):
+    """MH-RETRY-OVERLOAD-002: OpenCode must never execute a discarded call."""
+    service, clock, models = configured_service(tmp_path)
+    monkeypatch.setitem(BACKENDS, "opencode", ("responses", "openai_responses"))
+    attempts = [output("discarded") + ending(error="server_error"), output("winner") + ending()]
+    calls = []
+
+    async def respond(request):
+        calls.append(await request.json())
+        return web.Response(body=attempts[len(calls) - 1], content_type="text/event-stream")
+
+    async with loopback_engine(tmp_path, service, respond):
+        async with gateway_client(service, "opencode", models["opencode"]) as (_, client, url, headers):
+            async with client.post(url, headers=headers, json={"model": "shared-model", "stream": True}) as response:
+                assert await response.read() == attempts[1]
+    assert len(calls) == 2 and clock.delays == [30]
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_initial_response_waits_for_terminal_and_owns_spool_until_cleanup(tmp_path, monkeypatch, cancel):
     """MH-RETRY-OVERLOAD-002: no early downstream bytes, bounded RAM, disconnect cleanup."""
     async def run():
         service, _clock, models = configured_service(tmp_path)
-        rolled_to_disk, release, upstream_closed = (asyncio.Event() for _ in range(3))
+        monkeypatch.setitem(BACKENDS, "opencode", ("responses", "openai_responses"))
+        rolled_to_disk, release, upstream_closed, spool_closed = (asyncio.Event() for _ in range(4))
         loop = asyncio.get_running_loop()
         body = output("before-terminal-" + "x" * 300_000)
         files = []
@@ -143,6 +162,10 @@ def test_initial_response_waits_for_terminal_and_owns_spool_until_cleanup(tmp_pa
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
                 files.append(self)
+
+            def close(self):
+                super().close()
+                loop.call_soon_threadsafe(spool_closed.set)
 
             def rollover(self):
                 super().rollover()
@@ -164,7 +187,7 @@ def test_initial_response_waits_for_terminal_and_owns_spool_until_cleanup(tmp_pa
                 upstream_closed.set()
 
         async with loopback_engine(tmp_path, service, respond) as (adapter, _):
-            async with gateway_client(service, "codex", models["codex"]) as (gateway, client, url, headers):
+            async with gateway_client(service, "opencode", models["opencode"]) as (_, client, url, headers):
                 task = asyncio.create_task(client.post(url, headers=headers, json={"model": "shared-model", "stream": True}))
                 try:
                     await asyncio.wait_for(rolled_to_disk.wait(), 2)
@@ -178,16 +201,17 @@ def test_initial_response_waits_for_terminal_and_owns_spool_until_cleanup(tmp_pa
                         release.set()
                         response = await asyncio.wait_for(task, 2)
                         assert await response.read() == body + ending()
-                    await gateway._drain_turn_requests("turn_lifecycle")
+                    # OpenCode shares a server across turns, so a turn drain cannot observe cleanup.
+                    await asyncio.wait_for(spool_closed.wait(), 2)
                     assert adapter._active_transports == 0
                     assert files and all(payload.closed for payload in files)
                     assert any(payload._rolled for payload in files)
-                    assert _usage_of(service, service.store.load().sources[0].id)["requests"] == 1
                 finally:
                     release.set()
                     if not task.done():
                         task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
+            assert _usage_of(service, service.store.load().sources[0].id)["requests"] == 1
     asyncio.run(run())
 
 
@@ -197,7 +221,7 @@ def test_replay_keeps_preoutput_recovery_window(tmp_path, late_seconds, expected
     async def run():
         service, clock, models = configured_service(tmp_path)
         calls = []
-        first = output("discarded") + ending(error="server_error")
+        first = THINKING + ending(error="server_error")
         final = output("final") + ending()
 
         async def respond(request):
@@ -276,9 +300,9 @@ def test_spool_io_failure_is_local_metered_and_never_replayed(tmp_path, monkeypa
         files = []
         calls = 0
         upstream_closed = asyncio.Event()
-        body = output("answer") + ending() if terminal else event({
+        body = THINKING + ending() if terminal else event({
             "type": "response.created", "response": {"usage": {"input_tokens": 13, "output_tokens": 1}},
-        }) + output("answer")
+        }) + THINKING
 
         def faulty_spool(*args, **kwargs):
             payload = original(*args, **kwargs)
@@ -347,7 +371,7 @@ def test_cancellation_during_replay_wait_keeps_only_the_metered_failed_attempt(t
         async def respond(request):
             nonlocal calls
             calls += 1
-            return web.Response(body=output("discarded") + ending(error="server_error"), content_type="text/event-stream")
+            return web.Response(body=THINKING + ending(error="server_error"), content_type="text/event-stream")
 
         async with loopback_engine(tmp_path, service, respond) as (adapter, _):
             async with gateway_client(service, "codex", models["codex"]) as (gateway, client, url, headers):

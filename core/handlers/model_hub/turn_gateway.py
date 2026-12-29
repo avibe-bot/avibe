@@ -305,9 +305,9 @@ class _TurnExecution:
     # A large buffered JSON body whose headers have already left. A local disk
     # failure can no longer replace its HTTP status or append an SSE ending.
     buffered_response: web.StreamResponse | None = None
-    # An initial Responses stream is held until its terminal is known. This
-    # flag is armed only after the entire body is safely stored, never during
-    # cancellation or a failed spool write.
+    # Only a fully private, settled body can authorize replay. A live prefix
+    # transfers to downstream delivery together with the remaining iterator.
+    live_prefix: BinaryIO | None = None
     buffered_stream: BinaryIO | None = None
     allow_buffered_replay: bool = False
     replay_audits: list[_StreamReplayAudit] = field(default_factory=list)
@@ -1384,6 +1384,7 @@ class ModelHubTurnGateway:
 
         protocol = "google" if google_request else _REQUEST_PROTOCOLS[endpoint]
         buffer_responses = stream and protocol == "openai_responses" and self.service.recovery.window_seconds > 0
+        commit_on_output = stream and protocol == "openai_responses" and backend != "opencode"
         replayed = False
 
         def adopt(resolved: ResolvedInvocation) -> None:
@@ -1399,9 +1400,12 @@ class ModelHubTurnGateway:
             adopt(resolved)
             if replayed or resolved.outcome is not None or execution.handle is None:
                 return None
-            outcome, settlement = await self._buffer_responses_stream(
-                execution, terminalizer, resources, request_body=payload,
+            prepared = await self._buffer_responses_stream(
+                execution, terminalizer, resources, request_body=payload, commit_on_output=commit_on_output,
             )
+            if prepared is None:
+                return None
+            outcome, settlement = prepared
             if settlement.decision is None or settlement.decision.action != "fallback":
                 return None
             # The first partial text/tool calls never reached the consumer. Its
@@ -1438,6 +1442,7 @@ class ModelHubTurnGateway:
                         payload,
                         protocol=protocol,
                         buffer_responses=buffer_responses,
+                        commit_on_output=commit_on_output,
                         vibey_stream=execution.vibey_stream,
                         headers=caller_headers,
                         thread_calls=thread_calls,
@@ -1634,11 +1639,18 @@ class ModelHubTurnGateway:
         resources: AsyncExitStack,
         *,
         request_body: Mapping[str, Any],
-    ) -> tuple[RawCallOutcome, HandleSettlement]:
-        """Observe and settle one uncommitted stream; no content leaves here."""
+        commit_on_output: bool,
+    ) -> tuple[RawCallOutcome, HandleSettlement] | None:
+        """Return a settled private attempt or hand the live producer to delivery."""
 
         handle = execution.handle
         assert handle is not None and handle.stream is not None
+        # The production engine may already have read through the release
+        # boundary. Its iterator owns that whole prelude, including the first
+        # deliverable frame. Avoid spooling those bytes a second time.
+        observed = execution.upstream_observation
+        if commit_on_output and observed is not None and observed.responses_delivery_started:
+            return None
         payload = tempfile.SpooledTemporaryFile(max_size=_BUFFERED_RESPONSE_MEMORY_BYTES)
         execution.buffered_stream = payload
         resources.push_async_callback(run_owned_in_thread, payload.close)
@@ -1652,6 +1664,11 @@ class ModelHubTurnGateway:
                 if buffered_bytes > _MAX_REPLAY_BUFFER_BYTES:
                     raise OSError(errno.EFBIG, "Model Hub response replay buffer limit exceeded")
                 await run_owned_in_thread(payload.write, chunk)
+                if commit_on_output and wire_state.responses_delivery_started:
+                    await run_owned_in_thread(payload.seek, 0)
+                    execution.live_prefix = payload
+                    execution.buffered_stream = None
+                    return None
             execution.completed_at = self._now()
             # Match the bounded wire facts before the engine's display/code
             # sanitizers can elide an unknown code or normalize message text.
@@ -1842,12 +1859,21 @@ class ModelHubTurnGateway:
         # whether a terminal is still owed or a partial frame needs invalidating.
         wire_state = ProtocolSSEState(protocol)
         execution.wire_state = wire_state
-        body = self._read_buffered_stream(buffered) if buffered is not None else handle.stream
+
+        async def delivery() -> AsyncIterator[bytes]:
+            prefix = execution.live_prefix if execution.live_prefix is not None else buffered
+            if prefix is not None:
+                async for chunk in self._read_buffered_stream(prefix):
+                    yield chunk
+            if buffered is None:
+                async for chunk in handle.stream:
+                    yield chunk
+
         tool_name_rewriter = StreamingToolNameRewriter(execution.response_tool_aliases)
         rendered: _RenderedTurnOutcome | None = None
         opaque_committed = False
         try:
-            async for chunk in body:
+            async for chunk in delivery():
                 if opaque_observer is not None and not opaque_committed:
                     await run_owned_in_thread(opaque_observer.feed, chunk)
                 output_started_before = wire_state.model_output_started

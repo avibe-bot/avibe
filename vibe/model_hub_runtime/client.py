@@ -695,6 +695,7 @@ class EngineClient:
         """
 
         buffer_responses = getattr(request, "buffer_responses", False)
+        commit_on_output = getattr(request, "commit_on_output", False)
         request_protocol = request_protocol or source.protocol
         bound = _BUFFERED_RESPONSE_MAX_BYTES.get(request_protocol)
         if request_protocol == "google_images":
@@ -1127,6 +1128,7 @@ class EngineClient:
             prelude_outcome = await _read_stream_prelude(
                 response=response,
                 first=first,
+                commit_on_output=commit_on_output,
                 prelude=prelude,
                 wire_state=wire_state,
                 source=source,
@@ -2359,6 +2361,7 @@ async def _read_response_into(
 async def _read_stream_prelude(
     *,
     response: aiohttp.ClientResponse,
+    commit_on_output: bool = False,
     first: bytes,
     prelude: _StreamPrelude,
     wire_state: ProtocolSSEState,
@@ -2367,7 +2370,7 @@ async def _read_stream_prelude(
     read_timeout: float | None,
     response_correlation_ids: tuple[tuple[str, str], ...] = (),
 ) -> RawCallOutcome | None:
-    """Buffer transport metadata until the sole first-model-output fact.
+    """Buffer metadata until model output or a deliverable tool call.
 
     The tracker belongs to the caller: this coroutine can also end by raising a
     transport error, and what the wire reported before that has to survive the
@@ -2375,7 +2378,7 @@ async def _read_stream_prelude(
     """
 
     await _received(first, prelude=prelude, wire_state=wire_state)
-    while not wire_state.model_output_started:
+    while not wire_state.model_output_started and not (commit_on_output and wire_state.responses_delivery_started):
         outcome = _observed_stream_terminal_outcome(
             wire_state,
             source,

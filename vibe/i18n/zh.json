@@ -171,6 +171,7 @@
       "brightness": "亮度调到{target}%了。"
     },
     "consultVibey": "我问问 Vibey。",
+    "chatInterrupted": "回复中断了。",
     "sessionHandoffGeneric": "已经转交了。",
     "sessionHandoff": "我让{name}去办。",
     "fallbackTime": "这里现在是{time}。",

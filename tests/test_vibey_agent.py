@@ -6762,6 +6762,78 @@ _THINKING_DROPS = {
 }
 
 
+@pytest.mark.parametrize("code", ["upstream_http2_stream_error", "upstream_stream_read_error"])
+@pytest.mark.parametrize("envelope", ["error", "nested_error", "response.failed"])
+@pytest.mark.parametrize("cuts", [1, 2])
+async def test_responses_transport_cut_keeps_the_written_prefix_and_continues(
+    engine, session, tmp_path, published, continuation_policy, code, envelope, cuts,
+):
+    """A real Responses SSE cut after text resumes with that text and finishes the same Turn."""
+    import httpx
+
+    from modules.agents.vibey.models import registry_providers
+
+    continuation_policy(initial_delay_s=0)
+    prefixes = [f"Sentence {index + 1}." for index in range(cuts)]
+    suffix = "Last sentence."
+    error = {"code": code, "message": "upstream transport failed"}
+    frames = {
+        "error": {"type": "error", **error},
+        "nested_error": {"type": "error", "error": error},
+        "response.failed": {"type": "response.failed", "response": {"status": "failed", "error": error}},
+    }
+    frame = frames[envelope]
+    def interrupted(prefix):
+        return _sse_lines(
+            {"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1"}},
+            {"type": "response.reasoning_summary_text.delta", "output_index": 0, "delta": "private thinking"},
+            {"type": "response.output_item.added", "output_index": 1, "item": {"type": "message", "id": "msg_1"}},
+            {"type": "response.output_text.delta", "output_index": 1, "delta": prefix},
+            {"type": "response.output_item.added", "output_index": 2, "item": {
+                "type": "function_call", "id": "fc_cut", "call_id": "call_cut", "name": "echo", "arguments": "",
+            }},
+            {"type": "response.function_call_arguments.delta", "output_index": 2, "delta": '{"path":'},
+            frame,
+        )
+
+    completed = _TEXT_STREAMS["openai_responses"][1].replace('"hi"', json.dumps(suffix))
+    bodies = [*(interrupted(prefix) for prefix in prefixes), completed]
+    sent = []
+
+    def gateway(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=bodies.pop(0))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
+        tool = FakeTool("echo")
+        harness = _Harness(engine, tmp_path, "avibe", [], tools=[tool],
+                           providers=registry_providers(media_loader=None, client=client))
+        harness.controller.hub_protocol = "openai_responses"
+        await harness.agent.handle_message(harness.request("Write the sentences."))
+
+    assert len(sent) == cuts + 1
+    for index, request in enumerate(sent[1:], 1):
+        previous = sent[index - 1]["input"]
+        assert request["input"][:len(previous)] == previous
+        assistant_texts = [part["text"] for item in request["input"] if item.get("role") == "assistant"
+                           for part in item["content"] if part.get("type") == "output_text"]
+        assert assistant_texts == prefixes[:index]
+        assert "private thinking" not in json.dumps(request["input"])
+        assert "call_cut" not in json.dumps(request["input"])
+        assert "Continue from its last words" in request["input"][-1]["content"][0]["text"]
+    assert tool.calls == []
+    assert [row["content_text"] for row in harness.rows("interim")] == prefixes
+    assert [row["content_text"] for row in harness.rows("result")] == [suffix]
+    assert len(harness.rows("user")) == 1
+    assert not harness.rows("notify")
+    assert [terminal["is_error"] for terminal in harness.controller.terminals] == [False]
+    partials = [row.message for row in await harness.context_rows()
+                if row.kind == "response" and row.message.stop_reason == "error"]
+    assert len(partials) == cuts
+    assert all(partial.error_message == "upstream transport failed" for partial in partials)
+    assert [block.text for partial in partials for block in partial.content if isinstance(block, TextBlock)] == prefixes
+
+
 @pytest.mark.parametrize("drop", sorted(_THINKING_DROPS))
 @pytest.mark.parametrize("drops", [1, 2])
 async def test_a_stream_that_drops_after_thinking_alone_gets_provider_retry_then_transcript_continuation(

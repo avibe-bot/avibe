@@ -601,8 +601,12 @@ class VibeyAgent(BaseAgent):
                 # Accepted P1 inputs enter context unless the native continuation still
                 # requires a tool-result-only user message; those restore to its queue.
                 await self._settle_left_open(runtime)
+                ready = await self._wait_auto_continue(turn)
+                if ready:
+                    # A kept prefix precedes any steer admitted for the next request.
+                    await self._keep_interrupted_prefix(turn)
                 resume_turn_inputs = await self._admit_returned_inputs(turn, defer_continuation=True)
-                if await self._wait_auto_continue(turn):
+                if ready:
                     turn.continuations += 1
                     turn.reason = None
                     turn.cause = None
@@ -2966,11 +2970,27 @@ class VibeyAgent(BaseAgent):
         """A non-final response through the same process path as the other backends' narration."""
         await self._emit_non_final(run, row_id, reply=False)
 
-    async def _release_half(self, run: _Run, *, ended: bool = False) -> None:
-        """An answer that broke off is part of the chat only if the Turn ended on it, and nobody stopped it.
+    async def _keep_interrupted_prefix(self, run: _Run) -> None:
+        """Continue an explicitly interrupted Responses stream from its human-facing text."""
+        row_id = run.half
+        message = run.responses.get(row_id) if row_id else None
+        if (
+            run.stop_requested or row_id is None or message is None or message.error_kind != "interrupted"
+            or message.origin.api != "openai_responses"
+            or (run.request.context.platform_specific or {}).get("speaks_by_send")
+        ):
+            return
+        body = self._committed_display(message, final=False)
+        if not body.strip():
+            return
+        await self._release_half(run, ended=True)
+        await self._transcript.append_stream_continuation(run.session_id, run.turn_id, row_id, message.origin, body)
 
-        An automatic new try writes the answer again. The beginning it replaces stays process log, and so
-        does one whose Turn was stopped before the new try.
+    async def _release_half(self, run: _Run, *, ended: bool = False) -> None:
+        """Show the retained part of a broken answer or leave it in the process log.
+
+        Keep it in the chat when the Turn ends on it or an explicit stream continuation uses it as its prefix.
+        An attempt that replaces the answer leaves the old one in the process log, as does a stopped Turn.
         """
         row_id, run.half = run.half, None
         ended = ended and not run.stop_requested

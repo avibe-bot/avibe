@@ -119,7 +119,7 @@ class Upstream:
 
 
 @asynccontextmanager
-async def serving(controller, monkeypatch, tmp_path, upstream):
+async def serving(controller, monkeypatch, tmp_path, upstream, *, protocol="openai_chat"):
     from avibe_device.host import Host
     from avibe_device.pairing import Pairing
     from avibe_device import server
@@ -129,12 +129,17 @@ async def serving(controller, monkeypatch, tmp_path, upstream):
     cloud = web.Application()
     if hasattr(upstream, "voice"):
         cloud.router.add_get("/v1/voice/conversations", upstream.voice)
-    cloud.router.add_post("/v1/chat/completions", upstream.model)
+    cloud.router.add_post("/v1/responses" if protocol == "openai_responses" else "/v1/chat/completions", upstream.model)
     cloud.router.add_post("/v1/audio/speech", upstream.speech)
     cloud.router.add_post("/v1/audio/transcriptions",
                           getattr(upstream, "transcribe", lambda _: web.json_response({"text": "Synthetic question"})))
     cloud_runner, cloud_port = await site(cloud)
-    controller.model_hub_runtime = SyntheticHub(f"http://127.0.0.1:{cloud_port}/v1")
+
+    class Hub(SyntheticHub):
+        async def resolve_hop(self, model, **kwargs):
+            return {**(await super().resolve_hop(model, **kwargs)), "protocol": protocol}
+
+    controller.model_hub_runtime = Hub(f"http://127.0.0.1:{cloud_port}/v1")
     monkeypatch.setattr("core.audio_asr.AudioAsrService._runtime_config", lambda _: SimpleNamespace(
         base_url=f"http://127.0.0.1:{cloud_port}", instance_id="synthetic", device_secret="synthetic"))
     records = []

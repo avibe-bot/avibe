@@ -187,6 +187,7 @@ def classify_error(
         message=f"{message.strip()}\n{body}",
         exc=exc,
         code=effective_code,
+        protocol=protocol,
     )
     retryable = kind in RETRYABLE_ERROR_KINDS and not streamed
     return ProviderError(
@@ -294,6 +295,7 @@ def _classify_kind(
     message: str,
     exc: BaseException | None,
     code: str | None = None,
+    protocol: str | None = None,
 ) -> str:
     if status == 413:
         return "overflow"
@@ -310,9 +312,10 @@ def _classify_kind(
     if status in {408, 409, 425}:
         return "server"
     normalized_code = (code or "").lower().replace("-", "_")
-    if normalized_code == "modelhub.errors.stream_interrupted":
-        # Model Hub's own frame, the one code of the gateway's that names a cause: the upstream stream ended after
-        # output without a terminal.
+    if normalized_code == "modelhub.errors.stream_interrupted" or (
+        protocol == "openai_responses" and normalized_code in {"upstream_http2_stream_error", "upstream_stream_read_error"}
+    ):
+        # The relay or Model Hub reports that the upstream stream ended without a terminal.
         return "interrupted"
     if normalized_code in {
         "authentication_error",
