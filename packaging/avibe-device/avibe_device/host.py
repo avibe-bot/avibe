@@ -24,9 +24,14 @@ REASONS = {"voice_unavailable", "voice_upstream_unavailable", "voice_response_to
 class HostFailure(ValueError):
     """A host refusal with a fixed code and, when the host knows it, a fixed reason."""
 
-    def __init__(self, code, reason=None):
+    def __init__(self, code, reason=None, detail=None):
         self.code = code
         self.reason = reason if reason in REASONS else None
+        self.detail = None
+        if (type(detail) is int and 100 <= detail <= 599) or (
+            isinstance(detail, str) and detail in {"cooldown", "not_configured", "upstream", "protocol", "network", "timeout"}
+        ):
+            self.detail = detail
         super().__init__(code)
 
 
@@ -90,7 +95,8 @@ class Host:
             if payload.get("code") in TARGET_CODES:
                 raise TargetUnavailable(payload["code"])
             code = payload.get("code")
-            raise HostFailure(code if code in HOST_CODES else "host_voice_unavailable", payload.get("reason"))
+            raise HostFailure(code if code in HOST_CODES else "host_voice_unavailable", payload.get("reason"),
+                              payload.get("failure_detail"))
         return payload
 
     async def answer(self, conversation_id: str, request_id: str, text: str, *, emit=None) -> str:

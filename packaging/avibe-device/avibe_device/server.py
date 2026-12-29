@@ -14,7 +14,7 @@ from aiohttp import WSMsgType, web
 
 from .attempt import confirm
 from .codec import FRAME_MS, MAX_FRAMES, NO_SPEECH_FRAMES, SHORT_CLIP_FRAMES, Codec, Utterance
-from .host import Host
+from .host import Host, HostFailure
 from .pairing import Pairing
 
 WAKE_IDS = {"xiaowai-xiaowai", "hi-xiaowai", "xiaowai-tongxue"}
@@ -339,7 +339,8 @@ class Conversation:
             def enter(phase):
                 now = time.monotonic()
                 if self.phase in marks:
-                    log[self.phase + "_ms"] = int((now - marks[self.phase]) * 1000)
+                    # A failed producer re-enters its phase before final cleanup.
+                    log.setdefault(self.phase + "_ms", int((now - marks[self.phase]) * 1000))
                 self.phase = phase
                 marks[phase] = now
 
@@ -423,6 +424,8 @@ class Conversation:
                                conversation_id=self.conversation_id, request_id=self.request_id),
                 max(0.0, deadline - time.monotonic()))
         except ValueError as error:
+            if isinstance(error, HostFailure) and error.detail is not None:
+                self.turn_log["stt_failure"] = error.detail
             if short and getattr(error, "reason", None) == "voice_upstream_unavailable":
                 return "", "not_heard"
             raise
@@ -514,6 +517,8 @@ class Conversation:
                     producer_phase = "answer"
                     raise
                 log["realtime_fallback"] = 1
+                if isinstance(error, HostFailure) and error.detail is not None:
+                    log["realtime_failure"] = error.detail
                 for segment in realtime_segments:
                     if not segment.started:
                         segment.discarded = True
