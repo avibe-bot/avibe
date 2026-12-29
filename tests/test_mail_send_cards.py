@@ -199,6 +199,17 @@ def test_the_partner_takes_back_what_waits(out, cards):
     assert [_open(out.homes, cards[0][1], **more)["letters"][0]["state"] for more in (dict(alone="1"), {})] == ["taken_back"] * 2
 
 
+def test_who_reads_only_the_json_hears_the_same(out, cards):
+    """A small model writes its mails with --json. It said the whole mail once more, for nothing told it of the card."""
+    said = json.loads(out.send("At three.", "--json", to=WU)[1])
+    assert said.keys() == {"address", "number", "run_id", "outcome", "note"} and said["outcome"] == "waiting_for_your_user"
+    assert said["note"].startswith("Your user gets this mail on a card") and "do not repeat" in said["note"]
+    back = json.loads(out.shell("Two", "send", "--json", "--withdraw", f"{WU}/1")[1])
+    assert back["note"] == "Its card says so to your user."
+    out.send(go=False)  # To somebody in his Contacts there is no card, and no word of one.
+    assert "note" not in json.loads(out.shell("Two", "send", "--json", "--withdraw", f"{LI}/1")[1])
+
+
 def test_a_mail_written_anew_is_one_row(out, cards):
     """Changed twice at his word, as Product did on 12-29: one matter, one row, with the words that wait for him."""
     for n, words in enumerate(("At three.", "At four.", "At five."), 1):

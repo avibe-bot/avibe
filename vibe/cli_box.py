@@ -566,6 +566,7 @@ def cmd_box(args: argparse.Namespace) -> int:
                 _pos(payload.get("number")),
                 run_id=None,
                 human="",
+                note="Its card says so to your user." if payload.get("card") is True else None,
             )
             return 0
         sys.stdout.write(_render(op, response["payload"], args))
