@@ -10,6 +10,7 @@ import socket
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -339,13 +340,13 @@ async def test_local_page_uses_independent_worker(connector, lookups, monkeypatc
             assert len(lookups) == 1
 
 
-def _accepted(stack, server, table, *, finished=False):
+def _accepted(stack, server, table, *, finished=False, payload=b'queued'):
     peer = stack.enter_context(socket.create_connection(server.getsockname(), timeout=2))
     sock = stack.enter_context(server.accept()[0])
     scope = {'type': 'http', 'method': 'GET', 'path': '/api/session', 'client': sock.getpeername(),
              'server': sock.getsockname(), 'state': {local_origin._KEY: local_origin._Connection(table, sock)}}
     if finished:
-        peer.sendall(b'queued')
+        assert peer.send(payload) > 0
         peer.close()
     return scope
 
@@ -392,7 +393,8 @@ async def test_busy_origin_workers_have_one_deadline(bound, monkeypatch, caplog)
 
 @pytest.mark.parametrize(('case', 'status', 'checks'), [
     ('connector', 503, 1), ('local', 200, 1), ('permission', 200, 2), ('unsupported', 200, 2),
-    ('unexpected', 503, 2), ('process', 503, 2), ('record', 503, 1), ('pid', 503, 1), ('candidate_pid', 503, 1),
+    ('unexpected', 200, 2), ('interrupted', 200, 2), ('thread', 503, 2), ('memory', 503, 2),
+    ('process', 503, 2), ('record', 503, 1), ('pid', 503, 1), ('candidate_pid', 503, 1),
 ])
 async def test_origin_outcomes_and_lifetime(bound, monkeypatch, case, status, checks):
     _record()
@@ -415,7 +417,8 @@ async def test_origin_outcomes_and_lifetime(bound, monkeypatch, case, status, ch
             return original(process, kind=kind)
         if fail and case not in files and case != 'local':
             raise {'permission': psutil.AccessDenied(), 'unsupported': OSError(errno.ENOPROTOOPT, 'test'),
-                   'unexpected': RuntimeError(), 'process': failure}[case]
+                   'unexpected': RuntimeError(), 'interrupted': InterruptedError(errno.EINTR, 'test'),
+                   'thread': RuntimeError("can't start new thread"), 'memory': MemoryError(), 'process': failure}[case]
         return []
 
     monkeypatch.setattr(Path, 'open', open_file)
@@ -432,6 +435,264 @@ async def test_origin_outcomes_and_lifetime(bound, monkeypatch, case, status, ch
         assert first.status_code == status
         assert second.status_code == (503 if case == 'connector' else 200)
         assert len(calls) == checks
+
+
+@pytest.mark.parametrize('source', ['intact', 'record', 'empty', 'pid', 'candidate_pid', 'settings',
+                                    'process', 'named', 'volume'])
+async def test_local_session_with_partial_sources(bound, monkeypatch, tmp_path, caplog, source):
+    release = threading.Event()
+    if source in ('record', 'empty'):
+        remote_access._state_path().write_text('{' if source == 'record' else '')
+    elif source in ('pid', 'candidate_pid'):
+        (remote_access._pid_path() if source == 'pid' else remote_access._candidate_pid_path()).write_text('')
+    elif source == 'settings':
+        paths.get_config_path().write_text('{')
+    elif source in ('process', 'named'):
+        if source == 'named':
+            _record(offset=-500)
+        monkeypatch.setattr(type(psutil.Process()._proc), 'exe', Mock(side_effect=RuntimeError()))
+    elif source == 'volume':
+        path = str(tmp_path / 'bin' / 'custom')
+        bound.remote_access.vibe_cloud.cloudflared_path = path
+        bound.save()
+        original = local_origin._canonical
+
+        def resolve(value):
+            if str(value) == path:
+                release.wait(5)
+            return original(value)
+
+        monkeypatch.setattr(local_origin, '_canonical', resolve)
+    try:
+        async with _listener() as client:
+            for _ in range(4):
+                reply = await client.get('/api/session', headers={'Connection': 'close'})
+                assert reply.status_code == 200 and reply.json()['author_id'] == 'local'
+        if source != 'intact':
+            assert any('Local origin inspection unavailable' in line and 'incomplete_scan' not in line
+                       for line in caplog.messages)
+    finally:
+        release.set()
+
+
+async def test_connector_executable_with_partial_sources(bound, monkeypatch, lookups):
+    remote_access._state_path().write_text('{')
+    remote_access._pid_path().write_text('')
+    async with _client_process() as (pid, ask):
+        scanned = threading.Event()
+
+        def binaries(process):
+            if process.pid != pid:
+                raise RuntimeError()
+            scanned.set()
+            return str(paths.get_runtime_dir() / 'cloudflared/versions/previous/cloudflared')
+
+        monkeypatch.setattr(psutil, 'pids', lambda: [os.getpid(), pid])
+        monkeypatch.setattr(type(psutil.Process()._proc), 'exe', binaries)
+        async with _listener() as client:
+            assert await asyncio.to_thread(scanned.wait, 2)
+            assert (await client.get('/api/session')).status_code == 200
+            _nonlocal(await ask(client))
+            assert any(process == pid for process, _, _ in lookups)
+
+
+async def test_path_resolution_retry_on_same_connection(bound, monkeypatch, tmp_path):
+    path = str(tmp_path / 'bin' / 'custom')
+    bound.remote_access.vibe_cloud.cloudflared_path = path
+    bound.save()
+    original = local_origin._canonical
+    clock = Mock(return_value=100.)
+    monkeypatch.setattr(local_origin, 'time', SimpleNamespace(monotonic=clock))
+    attempts = []
+
+    def resolve(value):
+        if str(value) == path:
+            attempts.append(clock())
+            if len(attempts) == 1:
+                from core.folder_health import FolderTimeout
+                raise FolderTimeout(path, started=True)
+        return original(value)
+
+    monkeypatch.setattr(local_origin, '_canonical', resolve)
+    monkeypatch.setattr(type(psutil.Process()._proc), 'exe', lambda process: original(path))
+    table = local_origin._Connectors()
+    await _settled(table)
+    with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+        live = _accepted(stack, server, table)
+
+        async def request():
+            return await local_origin.check({**live, 'state': live['state'].copy()})
+
+        assert await request()
+        clock.return_value = 129.9
+        assert await request() and attempts == [100.]
+        clock.return_value = 130.1
+        await _settled(table)
+        assert attempts == [100., 130.1] and not await request()
+
+
+@pytest.mark.parametrize('read', ['_connected', '_unread'])
+@pytest.mark.parametrize(('error', 'local'), [(errno.ECONNRESET, False), (errno.EBADF, False),
+                                             (errno.ENOPROTOOPT, True), (errno.EMFILE, False)])
+async def test_socket_read_failure(bound, monkeypatch, read, error, local):
+    monkeypatch.setattr(local_origin, read, Mock(side_effect=OSError(error, 'test')))
+    table = local_origin._Connectors()
+    await _settled(table)
+    with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+        scope = _accepted(stack, server, table)
+        assert await local_origin.check(scope) is local
+        assert not await local_origin.confirmed(scope)
+
+
+@pytest.mark.parametrize('error', [psutil.NoSuchProcess, psutil.ZombieProcess])
+async def test_missing_candidate_and_missing_holder(bound, monkeypatch, error):
+    _record()
+    table = local_origin._Connectors()
+    await _settled(table)
+    monkeypatch.setattr(psutil, 'Process', Mock(side_effect=error(os.getpid())))
+    with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+        assert await local_origin.check(_accepted(stack, server, table))
+        monkeypatch.setattr(local_origin, '_unread', lambda sock: 1)
+        monkeypatch.setattr(local_caller, '_at_the_other_end', lambda *pair: os.getpid())
+        assert not await local_origin.check(_accepted(stack, server, table))
+
+
+async def test_candidate_rows_check_ports_then_addresses(bound, monkeypatch, caplog):
+    _record()
+    table = local_origin._Connectors()
+    await _settled(table)
+    with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+        scope = _accepted(stack, server, table)
+        client, endpoint = scope['client'], scope['server']
+        rows = [SimpleNamespace(laddr=('unavailable', 0), raddr=endpoint),
+                SimpleNamespace(laddr=('127.0.0.2', client[1]), raddr=endpoint)]
+        monkeypatch.setattr(psutil.Process, 'net_connections', lambda process, kind: rows)
+        assert await local_origin.confirmed(scope)
+        assert 'reason=ValueError' not in caplog.text
+        rows.extend([SimpleNamespace(laddr=('unavailable', client[1]), raddr=endpoint),
+                     SimpleNamespace(laddr=client, raddr=endpoint)])
+        assert not await local_origin.check({**scope, 'state': {local_origin._KEY: local_origin._Connection(
+            table, scope['state'][local_origin._KEY].sock)}})
+
+
+async def test_resource_failure_precedes_partial_read(bound, monkeypatch):
+    _record()
+    table = local_origin._Connectors()
+    await _settled(table)
+    monkeypatch.setattr(psutil.Process, 'net_connections', Mock(side_effect=OSError(errno.ENFILE, 'test')))
+    monkeypatch.setattr(local_origin, '_unread', Mock(side_effect=NotImplementedError()))
+    with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+        assert not await local_origin.check(_accepted(stack, server, table))
+
+
+async def test_current_worker_lifetimes(bound, monkeypatch, caplog):
+    _record()
+    table = local_origin._Connectors()
+    await _settled(table)
+    original = psutil.Process.net_connections
+    gates = [threading.Event(), threading.Event()]
+    started = [threading.Event(), threading.Event()]
+    entered = []
+    clock = Mock(return_value=100.)
+    monkeypatch.setattr(local_origin, 'time', SimpleNamespace(monotonic=clock))
+
+    def held(process, kind):
+        index = len(entered)
+        entered.append(clock())
+        if index < 2:
+            started[index].set()
+            gates[index].wait(5)
+        return original(process, kind=kind)
+
+    monkeypatch.setattr(psutil.Process, 'net_connections', held)
+    with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+        waiting = []
+        try:
+            for index in range(2):
+                clock.return_value += 61
+                waiting.append(asyncio.create_task(local_origin.check(_accepted(stack, server, table))))
+                assert await asyncio.to_thread(started[index].wait, 1)
+            clock.return_value += 59
+            recent = asyncio.create_task(local_origin.check(_accepted(stack, server, table)))
+            waiting.append(recent)
+            await asyncio.wait({recent}, timeout=.03)
+            assert not recent.done()
+            clock.return_value += 2
+            live = _accepted(stack, server, table)
+            after = {**live, 'state': live['state'].copy()}
+            assert await asyncio.wait_for(local_origin.check(live), .5)
+            assert not await local_origin.confirmed(live) and 'reason=workers_stalled' in caplog.text
+            gates[0].set()
+            assert not await waiting[0] and not await recent
+            assert not await local_origin.check(after) and len(entered) == 4
+        finally:
+            for gate in gates:
+                gate.set()
+            await asyncio.gather(*waiting)
+
+
+async def test_busy_pool_tracks_individual_work(bound, monkeypatch):
+    _record()
+    table = local_origin._Connectors()
+    await _settled(table)
+    original = psutil.Process.net_connections
+    # Keep both slots occupied for 16 simulated seconds, one second per pair.
+    clock = Mock(return_value=100.)
+    monkeypatch.setattr(local_origin, 'time', SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(local_origin, '_STALLED_AFTER', 10., raising=False)
+    gates = [threading.Event() for _ in range(16)]
+    calls = []
+
+    def brief(process, kind):
+        calls.append(clock())
+        gates[(len(calls) - 1) // 2].wait(3)
+        return original(process, kind=kind)
+
+    monkeypatch.setattr(psutil.Process, 'net_connections', brief)
+    with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+        pending = []
+        try:
+            for index, gate in enumerate(gates):
+                pending.extend(asyncio.create_task(local_origin.check(_accepted(stack, server, table))) for _ in range(2))
+                if index:
+                    await asyncio.sleep(.005)
+                    gates[index - 1].set()
+                for _ in range(100):
+                    if len(calls) == len(pending):
+                        break
+                    await asyncio.sleep(.005)
+                assert len(calls) == len(pending)
+                clock.return_value += 1
+        finally:
+            for gate in gates:
+                gate.set()
+            results = await asyncio.gather(*pending)
+        assert not any(results) and calls[-1] - calls[0] == 15
+
+
+async def test_queued_clients_and_local_request(bound, monkeypatch, listed_pids):
+    monkeypatch.setattr(psutil, 'pids', listed_pids)
+    _record()
+    results = []
+    connected = local_origin._connected
+    queued = set()
+    # Hold the state observation at established while the body is still queued.
+    monkeypatch.setattr(local_origin, '_connected', lambda sock: sock in queued or connected(sock))
+
+    async def observe(scope, receive, send):
+        table = scope['state'][local_origin._KEY].table
+        with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            closed = [_accepted(stack, server, table, finished=True, payload=b'x' * 65536) for _ in range(40)]
+            queued.update(s['state'][local_origin._KEY].sock for s in closed)
+            batch = [local_origin.check(s) for s in closed]
+            batch.insert(20, ui.app(scope, receive, send))
+            results.extend(await asyncio.gather(*batch))
+
+    async with _client_process() as (_, ask), _listener(observe) as client:
+        reply = await ask(client)
+        assert reply.status_code == 200 and reply.json()['author_id'] == 'local'
+    assert results == [False] * 20 + [None] + [False] * 20
 
 
 async def test_completed_worker_after_loop_pause(bound, monkeypatch, caplog):
