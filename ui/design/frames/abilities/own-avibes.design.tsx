@@ -22,7 +22,7 @@ const fixtures: WorkbenchFixtures = workbenchFixtures(
   { ...teamFixtures, bots: shellBots, botStatus: {}, unreadBySession: {}, inboxSessions: [] },
 );
 
-const ROUTE = '/agents';
+const ROUTE = '/contacts';
 const phoneFrame = (name: string, title: string, node: ReactNode, height = 844): FrameSpec => ({
   name,
   title,

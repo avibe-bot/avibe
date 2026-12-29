@@ -52,12 +52,11 @@ def test_another_partner_of_a_friends_avibe_is_a_stranger_until_he_takes_it_in(h
     strangers, _ = _boxes(homes)
     assert strangers["count"] == 1 and strangers["senders"][0]["address"] == "carol@one"
     thread = _api(homes, "Two", "thread", id=carol.id)
-    assert thread["box"] == "strangers" and thread["beside"] is True
-    assert "beside" not in _api(homes, "Two", "thread", id=alice.id)
+    assert thread["box"] == "strangers"
 
     calls = homes.relay.calls.copy()
     assert _api(homes, "Two", "find", address="alice@one")["kind"] == "friend"
-    assert _api(homes, "Two", "find", address="carol@one") == dict(result="beside", avibe="one", address="carol@one")
+    assert _api(homes, "Two", "find", address="carol@one") == dict(result="found", avibe="one", same_owner=None)
     entry = _api(homes, "Two", "add", address="carol@one", name="Carol there")
     assert (entry["address"], entry["name"], entry["named"], entry["state"]) == ("carol@one", "Carol there", True, "friend")
     assert homes.relay.calls == calls  # Nobody was asked, there or at avibe.bot.

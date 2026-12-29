@@ -231,8 +231,13 @@ def _whoever(history, instance):
     return sorted(found.values(), key=lambda each: each["last"], reverse=True)
 
 
+def _by(names, bot, asked_us=False):
+    """Who brought it in: he himself, a partner with his yes, or, of a friendship from before 12-29, the other side."""
+    return dict(kind="them" if asked_us else "bot" if bot else "owner", **_bot(names, bot))
+
+
 def _entry(row, names, dates, history):
-    by = dict(kind="owner", **_bot(names, None))
+    by = _by(names, row.added_by, row.asked_us)
     base = dict(id=row.entry_id, avibe=row.label, address=f"{row.name}@{row.label}" if row.name else row.label,
                 name=row.nickname or row.display_name, named=bool(row.nickname))
     changed = dict(on=row.key_changed, ask_at=None) if row.key_changed else None
@@ -255,7 +260,7 @@ def _beside(one, names, dates, history):
     """One more address of a friend's Avibe: what is the Avibe's is that of the friendship."""
     people = history.get((one.row.instance_id, one.name), [])
     return dict(_entry(one.row, names, dates, {}), id=one.id, address=f"{one.name}@{one.row.label}", name=one.shown, named=bool(one.nickname), remark=one.remark, since=one.since,
-                added_by=dict(kind="owner", **_bot(names, None)), last=people[0]["last"] if people else None, **{"with": people})
+                added_by=_by(names, one.added_by), last=people[0]["last"] if people else None, **{"with": people})
 
 
 def _put_out(row, was):
@@ -426,7 +431,8 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
     if expected:
         if not peer or target(conn, book, action, data) != expected:
             raise MailError("changed")
-        book.take_in(conn, peer, expected.name, now, confirmed=data.get("confirmed", False), nickname=data.get("name") or None, same_owner=same_owner)
+        by = json.loads(_work(conn, book, uid).payload_json)["bot"] if action == "answer" else None
+        book.take_in(conn, peer, expected.name, now, confirmed=data.get("confirmed", False), nickname=data.get("name") or None, same_owner=same_owner, by=by)
         return _one(conn, book, peer.instance_id)
     if action == "add":
         return _add_beside(conn, book, *_address(data["address"], book.label), now, nickname=data.get("name") or None)
@@ -434,7 +440,7 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
         row = _work(conn, book, uid)
         said = json.loads(row.payload_json)
         if data["answer"] == "agree":
-            return _add_beside(conn, book, *_address(said["address"], book.label), now)
+            return _add_beside(conn, book, *_address(said["address"], book.label), now, by=said["bot"])
         grants.decline(conn, said)
         conn.execute(work.delete().filter_by(**book.scope, id=uid))
         grants.changed(conn)

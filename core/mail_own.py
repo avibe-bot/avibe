@@ -402,7 +402,10 @@ class OwnAvibes:
             return {row.slot: row.created_at for row in conn.execute(select(work).filter_by(**self.scope, kind=NAMES))}
 
     def content(self, conn, kind, body, letter_id) -> bytes:
-        _, name = grants._sender(conn)
+        n = mail_names.names.c
+        name = mail_names.writer(conn, "main") or conn.scalar(select(n.name).filter_by(closed_at=None, writes_from=True).order_by(n.since, n.name).limit(1))
+        if not name:
+            raise MailError("no_own_mailbox")
         return build_content(Content(name, name, "", mail._now().isoformat(), 0, letter_id, None, None, body, self.book.label, letter_id, None, type=kind))
 
     def told(self, peer: Peer, kind: str, settles: str) -> None:

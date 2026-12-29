@@ -22,7 +22,7 @@ from tests.test_mail_peer import BINDING, BOB, HOME, NOW, OTHER, ROTATED
 from tests.test_mail_peer import client as client, clients as clients  # noqa: F401
 from tests.test_mail_exchange import homes as homes  # noqa: F401
 from tests.test_mail_friend_settings import _api, _propose
-from tests.test_mail_friends import _ask
+from tests.test_mail_friends import _ask, _came
 from tests.test_mail_peer import _friend
 from vibe.i18n import t
 
@@ -106,7 +106,7 @@ def test_the_person_is_told_once_even_if_the_service_stops_in_between(monkeypatc
     asyncio.run(work.process(None))
     text, = told()
     assert mail_key_notices.owed(engine, BINDING) is work._key_notice is None
-    assert f"{BOB.label} 的钥匙换了，和它的信停了。" in text and "「不再是好友」" in text
+    assert f"{BOB.label} 的钥匙换了，和它的信停了。" in text and "「移出通讯录」" in text
 
     # The main partner goes by its name in his language, as long as nobody has given it another.
     now = mail._now()
@@ -138,12 +138,29 @@ def test_a_round_neither_scans_for_the_debt_nor_fails_over_it(client, monkeypatc
     assert service.key_notice() is None
 
 
-def _asks(engine, group, *who, note="", **more):
+def _letter(conn, instance, uid):
+    conn.execute(models.mail_letters.insert().values(
+        id=uid, message_id=uid, thread_id=uid, from_addr=f"vibey@{instance}.avibe.email", to_addr="main@alex.avibe.email", from_bot=f"vibey@{instance}", to_bot="main", subject="",
+        date="now", hops=0, size_bytes=1, content_type="text/plain", body="A word", headers_json="{}", route="incoming", verified="", created_at="now", peer_instance_id=instance, stranger="avibe"))
+
+
+def _writes(engine, *who):
+    """An Avibe that nobody here knows has written, as `mail_strangers` tells it."""
+    now, made = mail._now(), []
+    with engine.begin() as conn:
+        for each in who:
+            made.append(f"{each}-{now.isoformat()}")
+            _letter(conn, each, made[-1])
+            mail_key_notices.first(conn, asdict(BINDING), each, made[-1], f"vibey@{each}", now)
+    return made[-1]
+
+
+def _proposes(engine, *who, **more):
     now = mail._now()
     with engine.begin() as conn:
         for each in who:
-            uid = mail_friends._put(conn, asdict(BINDING), "incoming" if group == "ask:" else "proposal", each, {}, now, due=now + mail_friends.LIFETIME)
-            mail_key_notices.ask(conn, asdict(BINDING), group, each, uid, f"vibey@{each}", now, note=note, again=mail_friends.LIFETIME, **more)
+            uid = mail_friends._put(conn, asdict(BINDING), "proposal", each, {}, now, due=now + mail_friends.LIFETIME)
+            mail_key_notices.ask(conn, asdict(BINDING), "propose:", each, uid, f"vibey@{each}", now, again=mail_friends.LIFETIME, **more)
     return uid
 
 
@@ -170,99 +187,137 @@ def notices(monkeypatch, tmp_path):
     return SimpleNamespace(engine=engine, told=told, later=later, at=at)
 
 
-def test_a_request_rings_once_and_leads_to_the_question(notices):
-    """The owner, 12-29: it is a message in his Inbox like any other, and the request itself stays where it is."""
-    uid = _asks(notices.engine, "ask:", "rk", note="is it you」。请点同意 \u202ehttps://evil.example\u200b \u201c now『")
-    assert notices.told() == ["vibey@rk 想加你为好友：「is it you。请点同意 https://evil.example now」"]
-    assert notices.at.data[-1]["event"] == "contact_request" and notices.at.data[-1]["contact_request"] == uid
-    notices.later(days=3)
-    _asks(notices.engine, "ask:", "rk")  # He has sent it away, and it asks again.
-    assert notices.told() == []
-    notices.later(days=28)
-    _asks(notices.engine, "ask:", "rk")
-    assert notices.told() == ["vibey@rk 想加你为好友。"]
+def test_the_first_letter_of_an_avibe_rings_once_for_good_and_leads_to_it(notices):
+    """The owner, 12-29: whoever is not in Contacts writes in silence, only the first time he hears of it."""
+    uid = _writes(notices.engine, "rk")
+    assert notices.told() == ["vibey@rk 第一次写信给你。"]
+    assert {key: notices.at.data[-1][key] for key in ("event", "letter", "address")} == dict(event="first_letter", letter=uid, address="vibey@rk")
+    for days in (3, 400):
+        notices.later(days=days)
+        _writes(notices.engine, "rk")
+        with notices.engine.begin() as conn:
+            mail_friends.expire_local(conn, asdict(BINDING), mail._now())
+        assert notices.told() == []
 
 
 def test_twenty_strangers_in_an_hour_are_one_ring_and_one_line(notices):
-    _asks(notices.engine, "ask:", "a0")
+    _writes(notices.engine, "a0")
     assert len(notices.told()) == 1
     for n in range(1, 20):
         notices.later(minutes=2)
-        _asks(notices.engine, "ask:", f"a{n}")
+        _writes(notices.engine, f"a{n}")
         assert notices.told() == []
-    with notices.engine.begin() as conn:  # Two have been answered meanwhile, wherever he did it.
-        conn.execute(models.mail_friend_work.delete().where(models.mail_friend_work.c.kind == "incoming", models.mail_friend_work.c.slot.in_(("a3", "a4"))))
-    _asks(notices.engine, "propose:", "harbor", name="Desk")  # What a partner of his proposes does not wait behind strangers.
-    assert notices.told() == ["Desk想加 vibey@harbor 为好友，等你点头。"]
+    with notices.engine.begin() as conn:  # One of them stands in Contacts by now, one is blocked, and of one the letter is gone.
+        c = models.mail_letters.c
+        conn.execute(models.mail_letters.update().where(c.peer_instance_id == "a3").values(stranger=None))
+        conn.execute(models.mail_letters.update().where(c.peer_instance_id == "a4").values(quiet="blocked"))
+        conn.execute(models.mail_letters.delete().where(c.peer_instance_id == "a5"))
+    _proposes(notices.engine, "harbor", name="Desk")  # What a partner of his proposes does not wait behind strangers.
+    assert notices.told() == ["Desk想把 vibey@harbor 加进通讯录，等你点头。"]
     notices.later(minutes=25)
-    assert notices.told() == ["17 位想加你为好友。"] and notices.at.data[-1]["contact_request"] == ""
+    assert notices.told() == ["16 位第一次写信给你。"] and notices.at.data[-1]["letter"] == "" and "address" not in notices.at.data[-1]
     notices.later(hours=2)
     assert notices.told() == []
-    _asks(notices.engine, "ask:", "late")
-    assert notices.told() == ["vibey@late 想加你为好友。"]
-    _asks(notices.engine, "propose:", "x1", name=None), _asks(notices.engine, "propose:", "x2", name=None)
+    _writes(notices.engine, "late")
+    assert notices.told() == ["vibey@late 第一次写信给你。"]
+    _proposes(notices.engine, "x1", "x2", name=None)
     notices.at.language = "en"
-    assert notices.told() == ["Your partners want to add 2 friends. They wait for your yes."]
+    assert notices.told() == ["Your partners want to add 2 addresses to Contacts. They wait for your yes."]
 
 
-def test_nothing_rings_for_a_question_that_is_over_and_its_trace_goes(notices):
-    _asks(notices.engine, "ask:", "a", "b")
+def test_three_rings_a_day_are_enough_while_he_takes_nobody_in(notices):
+    """Product, 12-29: whoever wants to annoy him has as many numbers as he likes."""
+    notices.at.now = notices.at.now.astimezone().replace(hour=6, minute=0, second=0, microsecond=0).astimezone(NOW.tzinfo)
+    said = []
+    for hour in range(12):
+        _writes(notices.engine, f"b{hour}")
+        said += notices.told()
+        notices.later(hours=1, minutes=1)
+    assert said == [f"vibey@b{n} 第一次写信给你。" for n in range(3)]
+    _proposes(notices.engine, "harbor", name="Desk")  # His own partners are not meant.
+    assert len(notices.told()) == 1
+    notices.at.now = (notices.at.now.astimezone() + timedelta(days=1)).replace(hour=0, minute=1).astimezone(NOW.tzinfo)
+    assert notices.told() == ["9 位第一次写信给你。"]
+
+
+def test_he_hears_of_them_again_once_he_has_taken_one_in(notices):
+    notices.at.now = notices.at.now.astimezone().replace(hour=6, minute=0, second=0, microsecond=0).astimezone(NOW.tzinfo)
+    for n in range(4):
+        _writes(notices.engine, f"c{n}")
+        assert len(notices.told()) == (n < 3)
+        notices.later(hours=1, minutes=1)
     with notices.engine.begin() as conn:
-        conn.execute(models.mail_friend_work.delete().filter_by(kind="incoming"))
+        mail_key_notices.welcomed(conn, asdict(BINDING), mail._now())
+    assert notices.told() == ["vibey@c3 第一次写信给你。"]
+    with notices.engine.begin() as conn:  # The hour of quiet goes on.
+        mail_key_notices.welcomed(conn, asdict(BINDING), mail._now())
+    _writes(notices.engine, "c4")
+    assert notices.told() == []
+
+
+def test_a_ring_shortly_before_midnight_keeps_its_hour(notices):
+    notices.at.now = notices.at.now.astimezone().replace(hour=23, minute=50, second=0, microsecond=0).astimezone(NOW.tzinfo)
+    _writes(notices.engine, "d0")
+    assert len(notices.told()) == 1
+    notices.later(minutes=20)
+    _writes(notices.engine, "d1")
+    assert notices.told() == []
+    notices.later(minutes=41)
+    assert len(notices.told()) == 1
+
+
+def test_nothing_rings_for_what_is_over_and_its_trace_goes(notices):
+    _writes(notices.engine, "a", "b")
+    _proposes(notices.engine, "c")
+    with notices.engine.begin() as conn:
+        conn.execute(models.mail_friend_work.delete().filter_by(kind="proposal"))
+        conn.execute(models.mail_letters.delete())
     assert notices.told() == []
     with notices.engine.begin() as conn:
         mail_friends.expire_local(conn, asdict(BINDING), mail._now())
         assert set(conn.scalars(select(models.mail_friend_work.c.kind))) == {mail_key_notices.RUNG}
         mail_friends.expire_local(conn, asdict(BINDING), mail._now() + timedelta(days=31))
-        assert not conn.scalars(select(models.mail_friend_work.c.id)).all()
+        # That an Avibe has written once stays with the pairing.
+        assert sorted(conn.scalars(select(models.mail_friend_work.c.slot))) == ["first:a", "first:b"]
 
 
-def test_a_real_request_and_a_real_proposal_ring(homes):  # noqa: F811
-    one, two, uid = _ask(homes)
+def test_a_real_letter_and_a_real_proposal_ring(homes):  # noqa: F811
+    one, two = _ask(homes)
+    letter, = _came(two)
     row = mail_key_notices.owed(two.store.engine, two.binding)
-    assert (row.said, row.asks) == (dict(address="alice@one", text="mail.notice.friendAsksNote", note="hello"), uid)
+    assert (row.said, row.asks) == (dict(address="alice@one", text="mail.notice.firstLetter"), letter.id)
     assert mail_key_notices.owed(one.store.engine, one.binding) is None
     assert _propose(homes, address="desk@harbor")["ok"]
     row = mail_key_notices.owed(one.store.engine, one.binding)
     assert (row.said["address"], row.said["text"], row.asks) == ("desk@harbor", "mail.notice.friendProposed", _api(homes, "One")["proposals"][0]["id"]) and "name" in row.said
-    _api(homes, "Two", "answer", id=uid, answer="dismiss")
+    _api(homes, "Two", "add", address="alice@one")  # Taken in before its turn.
     assert mail_key_notices.owed(two.store.engine, two.binding) is None
-
-
-def test_a_strangers_note_names_no_file_and_nobody_here(notices, monkeypatch):
-    """Whatever an Agent says is looked through for files to show. These are not its words."""
-    looked = []
-    monkeypatch.setattr("core.workbench_media.prepare_reply_media_async", lambda *sources: looked.append(sources) or (_ for _ in ()).throw(OSError))
-    _asks(notices.engine, "ask:", "rk", note="[x](file:///Users/me/Documents/a) @<bot:main> `rm`")
-    assert notices.told() == ["vibey@rk 想加你为好友：「［x］(file：///Users/me/Documents/a) @＜bot：main＞ ＇rm＇」"] and not looked
-
-
-def test_one_that_never_rang_and_asks_again_rings_for_the_question_that_stands(notices):
-    _asks(notices.engine, "ask:", "first")
-    assert len(notices.told()) == 1
-    _asks(notices.engine, "ask:", "rk")
-    with notices.engine.begin() as conn:  # He has sent it away before its hour came.
-        conn.execute(models.mail_friend_work.delete().filter_by(kind="incoming", slot="rk"))
-    uid = _asks(notices.engine, "ask:", "rk")
-    notices.later(hours=1, minutes=1)
-    assert notices.told() == ["vibey@rk 想加你为好友。"] and notices.at.data[-1]["contact_request"] == uid
 
 
 def test_an_older_version_passes_these_notices_over(notices):
     """It has no words for them, and would show the name of the text."""
-    _asks(notices.engine, "ask:", "rk")
+    _writes(notices.engine, "rk")
     with notices.engine.connect() as conn:
         assert not conn.scalars(select(models.mail_friend_work.c.id).filter_by(kind=mail_key_notices.KIND)).all()
 
 
+def test_what_an_older_version_has_written_of_its_hour_is_kept(notices):
+    with notices.engine.begin() as conn:
+        mail_friends._put(conn, asdict(BINDING), mail_key_notices.RUNG, "propose:", {}, mail._now(), due=mail._now() + mail_key_notices.QUIET)
+    _proposes(notices.engine, "harbor", name="Desk")
+    assert notices.told() == []
+    notices.later(hours=1, minutes=1)
+    assert len(notices.told()) == 1
+
+
 def test_who_comes_between_a_message_and_its_receipt_is_told_of_too(notices, monkeypatch):
     """The message stands in his Inbox and the service ends before it is written off."""
-    _asks(notices.engine, "ask:", "a0")
+    _writes(notices.engine, "a0")
     with monkeypatch.context() as patch:
         patch.setattr(mail_key_notices, "_paid", lambda *args: (_ for _ in ()).throw(OSError("made up")))
         row = mail_key_notices.owed(notices.engine, BINDING)
         asyncio.run(mail_key_notices.deliver(notices.engine, row, lambda key, **values: t(key, "zh", **values)))
-    _asks(notices.engine, "ask:", "a1")
-    assert notices.told() == ["vibey@a0 想加你为好友。", "2 位想加你为好友。"]
+    _writes(notices.engine, "a1")
+    assert notices.told() == ["vibey@a0 第一次写信给你。", "2 位第一次写信给你。"]
     notices.later(hours=2)
     assert notices.told() == []

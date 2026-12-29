@@ -362,7 +362,7 @@ def test_complete_registered_api_management_inventory():
     # + 4 shared to-do and private keep reads and writes.
     # + 3 his mail by threads: the list, one open thread, and up to where he has seen it.
     # + 1 his answer to a mail that waits for 「发送」.
-    assert len(endpoints) == 544
+    assert len(endpoints) == 542
     assert ("GET", "/api/settings/experimental/topic-list") not in endpoints
     assert ("PUT", "/api/settings/experimental/topic-list") not in endpoints
     assert ("DELETE", "/api/sessions/{session_id}/empty") in endpoints

@@ -46,7 +46,7 @@ const lookedUp = (former: boolean): WorkbenchFixtures => ({
   api: { ...fixtures.api, '/api/mail/friends/find': { result: 'found', avibe: 'harbor', same_owner: false, former } },
 });
 
-const ROUTE = '/agents';
+const ROUTE = '/contacts';
 const phoneFrame = (name: string, title: string, node: ReactNode, height = 844): FrameSpec => ({
   name,
   title,

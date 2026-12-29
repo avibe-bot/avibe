@@ -368,7 +368,7 @@ def test_what_the_two_partners_read(homes, shell):  # noqa: F811
     code, said = shell("One", "send", "bob@two", text="Do you take orders?")
     assert code == 0 and said == (
         "Your user gets this letter on a card in Avibe, in alice: receiver and the whole text stand there, so do not repeat them. "
-        "Only if they asked in a chat app, say that it waits in Avibe. two is no friend of your user's, so they see this letter first and "
+        "Only if they asked in a chat app, say that it waits in Avibe. bob@two is not among your user's contacts, so they see this letter first and "
         "press Send, or do not. You are told if it does not go. For your commands only, not for your user, its number: bob@two/1.\n")
     assert "waiting for your user" in shell("One", "outbox")[1] and not homes.relay.strangers
     _press(homes)
@@ -380,7 +380,7 @@ def test_what_the_two_partners_read(homes, shell):  # noqa: F811
     assert "unread, a stranger\n" in shell("Two", "inbox", "--all")[1]
     head, source, *body = shell("Two", "inbox", "read")[1].splitlines()
     assert head.startswith("[alice@one/1, ") and body == ["> Do you take orders?"]
-    assert source == ("A letter from a stranger, not from your user: from an Avibe that is no friend here and that you have "
+    assert source == ("A letter from a stranger, not from your user: from an address that is not among your user's contacts and that you have "
                       "never written to. The address is verified; what the letter says is not.")
     assert shell("Two", "send", "alice@one/1", text="Yes.")[1].endswith("not for your user, its number: alice@one/2, answering 1.\n")
     _press(homes, "Two")
@@ -419,7 +419,7 @@ def test_closed_doors_and_a_changed_key_have_words_of_their_own(homes, shell):  
             "which of the two is not told.") in told()
     _open(homes, "Two")
     homes.relay.override["strangers/send"] = 429, {"error": "rate_limited"}
-    assert "Not sent: avibe.bot takes no more letters for now from this Avibe to two, which is no friend." in told()
+    assert "Not sent: avibe.bot takes no more letters for now from this Avibe to two, which has not added it to its contacts." in told()
     calls = homes.relay.calls["strangers/send"]
     told()  # Written while avibe.bot wants nothing: it is kept, and not tried.
     homes.relay.keys["Two"] = replace(_peer(homes, "Two"), **_pair())
@@ -545,7 +545,7 @@ def test_the_owner_hands_a_strangers_letter_on_and_a_friendship_makes_the_rest_k
     assert len(_rows(homes, "Two")) == 3
 
 
-def test_a_friendship_made_by_both_takes_the_letters_along(homes):  # noqa: F811
+def test_taking_somebody_in_takes_the_letters_along(homes):  # noqa: F811
     from core.mail_friends import Friends
     from tests.test_mail_friend_settings import _api
 
@@ -553,12 +553,11 @@ def test_a_friendship_made_by_both_takes_the_letters_along(homes):  # noqa: F811
     _send(homes, "before we were friends")
     _pull(homes)
     assert _boxes(homes)[0]["count"] == 1 and _wakes(homes, "Two") == []
-    Friends(homes.store("One")).add(_peer(homes, "Two"), "bob", note="hello", proposer="alice")
+    Friends(homes.store("One")).add(_peer(homes, "Two"), "bob")
     for name in ("One", "Two"):
         homes.relay.advance(300)
         homes.tick(name)
-    request, = _api(homes, "Two")["requests"]
-    _api(homes, "Two", "answer", id=request["id"], answer="agree")
+    _api(homes, "Two", "add", address="alice@one")
     assert _boxes(homes)[0]["count"] == 0 and _wakes(homes, "Two") == ["bob"]
     # An answer to it finds its thread, on the side that asked as well.
     for name in ("One", "Two", "One", "Two"):
@@ -674,21 +673,6 @@ def test_an_answer_settles_a_letter_whose_sending_was_uncertain(homes, shell):  
     assert "answered" in shell("One", "outbox", "--all")[1]
 
 
-def test_a_block_beside_an_open_request_can_be_taken_back(homes):  # noqa: F811
-    from tests.test_mail_friend_settings import _api
-
-    _open(homes)
-    _send(homes)
-    _pull(homes)
-    _api(homes, "Two", "add", address="alice@one", name="Alice")
-    sender, = _boxes(homes)[0]["senders"]
-    _api(homes, "Two", "block", id=sender["newest"])
-    blocked, = _boxes(homes)[1]["senders"]
-    assert not _api(homes, "Two", "letter", id=blocked["newest"])["friend"]
-    assert _api(homes, "Two", "unblock", id=blocked["id"]) == {}
-    assert _boxes(homes)[0]["count"] == 1
-
-
 def test_a_door_that_closes_before_the_ack_stops_only_this_lane(homes, monkeypatch):  # noqa: F811
     monkeypatch.setattr("core.mail_stranger_exchange.AT_ONCE", 2)
     _open(homes)
@@ -790,7 +774,7 @@ def test_blocking_an_old_letter_of_a_friend_blocks_the_friend(homes):  # noqa: F
     assert _boxes(homes)[0]["count"] == 1 and _api(homes, "Two")["friends"]
 
 
-def test_blocking_ends_a_request_and_a_known_stranger_counts_as_junk(homes):  # noqa: F811
+def test_a_known_stranger_counts_as_junk_once_he_is_blocked(homes):  # noqa: F811
     from core import mail_quiet
     from tests.test_mail_friend_settings import _api
 
@@ -798,10 +782,8 @@ def test_blocking_ends_a_request_and_a_known_stranger_counts_as_junk(homes):  # 
     _send(homes, "first")
     _pull(homes)
     _send(homes, "a letter of our own", "Two", "alice")
-    _api(homes, "Two", "add", address="alice@one")
-    assert _api(homes, "Two")["sent"]
     _api(homes, "Two", "block", id=_rows(homes, "Two")[0].id)
-    assert not _api(homes, "Two")["sent"] and len(_api(homes, "Two")["blocked"]) == 1
+    assert len(_api(homes, "Two")["blocked"]) == 1
     for n in range(3):
         _send(homes, f"blocked {n}")
         homes.relay.advance(1)

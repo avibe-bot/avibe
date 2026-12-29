@@ -763,7 +763,7 @@ async def test_authorized_submission_uses_the_mail_worker_and_never_resubmits_on
             assert conn.scalars(select(models.mail_numbers.c.number)).all() == [1]
 
 
-def test_only_the_original_bot_can_retract_a_proposal_or_user_approved_request(homes):  # noqa: F811
+def test_only_the_original_bot_can_retract_its_proposal(homes):  # noqa: F811
     def act(verb, sid=ALICE, address="bob@two"):
         note = {"note": "why"} if verb == "mail.propose" else {}
         return _operation(homes, "One", sid, verb, address=address, **note)
@@ -776,10 +776,7 @@ def test_only_the_original_bot_can_retract_a_proposal_or_user_approved_request(h
     assert act(add)["ok"]
     proposal, = _api(homes, "One")["proposals"]
     _api(homes, "One", "answer", id=proposal["id"], answer="agree")
-    assert act(remove, CAROL)["code"] == "no_open_request"
-    assert act(remove)["was"] == "request"
-    _api(homes, "One", "add", address="bob@two")
-    assert act(remove)["code"] == "no_open_request"
+    assert act(remove)["code"] == "is_friend" and _api(homes, "One")["friends"]  # Whom his user has let in stays with his user.
 
 
 def test_who_separates_private_notes_from_another_bots_writing_address(homes):  # noqa: F811
