@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
 import { bindCitations, bodyDigest, type CitationSource } from '@/lib/citations';
+import { selectedMarkdown } from '@/lib/markdownSource';
 import { RouteSurfaceActiveContext } from '../../lib/routeSurfaceActivity';
 import { Markdown } from './markdown';
 
@@ -940,5 +941,118 @@ describe('Markdown code block wrapping', () => {
         value: originalExecCommand,
       });
     }
+  });
+});
+
+describe('Markdown plain-text fallback for very large or deeply nested text', () => {
+  const makeSparseTable = (cols: number, rows: number) =>
+    `${'|a'.repeat(cols)}|\n${'|-'.repeat(cols)}|\n${'|\n'.repeat(rows)}`;
+
+  const makeTable = (cols: number, rows: number) => {
+    const header = `|${Array.from({ length: cols }, (_, i) => `c${i}`).join('|')}|\n`;
+    const sep = `|${Array.from({ length: cols }, () => '---').join('|')}|\n`;
+    const row = `|${Array.from({ length: cols }, () => '1').join('|')}|\n`;
+    return header + sep + row.repeat(rows);
+  };
+
+  it('shows a very large table, deeply nested quotes, and deeply nested lists as plain text', () => {
+    const largeTable = makeSparseTable(1_000, 2_000);
+    const deepQuotes = `${'>'.repeat(32_000)} tail`;
+    const deepLists = `${'- '.repeat(16_000)}item`;
+
+    for (const content of [largeTable, deepQuotes, deepLists]) {
+      const { container, unmount } = render(<Markdown content={content} />);
+      const plain = container.querySelector('.vr-markdown-plain');
+      expect(plain).not.toBeNull();
+      expect(plain?.textContent).toBe(content);
+      expect(container.querySelector('table, blockquote, ul, ol')).toBeNull();
+      unmount();
+    }
+  });
+
+  it('keeps content just under each bound, real big tables, and long fenced code blocks as Markdown', () => {
+    const quotesUnder = `${'>'.repeat(24)} ok`;
+    const listsUnder = `${'- '.repeat(24)}ok`;
+    const realBigTable = makeTable(30, 500);
+    const longQuotedCode = `\`\`\`\n${'> line\n'.repeat(3_000)}\`\`\`\n`;
+
+    {
+      const { container, unmount } = render(<Markdown content={quotesUnder} />);
+      expect(container.querySelector('.vr-markdown-plain')).toBeNull();
+      expect(container.querySelectorAll('blockquote').length).toBe(24);
+      unmount();
+    }
+    {
+      const { container, unmount } = render(<Markdown content={listsUnder} />);
+      expect(container.querySelector('.vr-markdown-plain')).toBeNull();
+      expect(container.querySelectorAll('ul').length).toBe(24);
+      unmount();
+    }
+    {
+      const { container, unmount } = render(<Markdown content={realBigTable} />);
+      expect(container.querySelector('.vr-markdown-plain')).toBeNull();
+      expect(container.querySelector('table')).not.toBeNull();
+      expect(container.querySelectorAll('tbody tr').length).toBe(500);
+      unmount();
+    }
+    {
+      const { container, unmount } = render(<Markdown content={longQuotedCode} interactive={false} />);
+      expect(container.querySelector('.vr-markdown-plain')).toBeNull();
+      expect(container.querySelector('pre code')?.textContent).toBe('> line\n'.repeat(3_000));
+      unmount();
+    }
+  });
+
+  it('supports whole and partial selection copy and find highlights in plain-text mode', () => {
+    const content = `${'>'.repeat(30)} alpha\nsecond alpha line`;
+    const { container } = render(
+      <Markdown content={content} findQuery="alpha" findActiveOccurrence={1} />,
+    );
+    const plain = container.querySelector('.vr-markdown-plain')!;
+    expect(plain).not.toBeNull();
+    expect(plain.textContent).toBe(content);
+
+    const marks = container.querySelectorAll('mark[data-chat-find-occ]');
+    expect(marks.length).toBe(2);
+    expect(marks[0].getAttribute('data-chat-find-mark')).toBe('match');
+    expect(marks[1].getAttribute('data-chat-find-mark')).toBe('active');
+
+    const wholeRange = document.createRange();
+    wholeRange.selectNodeContents(plain);
+    expect(selectedMarkdown(wholeRange, container)).toBe(content);
+
+    const textNode = plain.lastChild as Text;
+    const partialRange = document.createRange();
+    partialRange.setStart(textNode, 1);
+    partialRange.setEnd(textNode, 5);
+    expect(selectedMarkdown(partialRange, container)).toBe('line');
+  });
+
+  it('does not flip between Markdown and plain text while streaming a fenced code block or crossing a bound', () => {
+    const codeChunks = [
+      'Here is output:\n```sh\n',
+      `Here is output:\n\`\`\`sh\n${'> line\n'.repeat(1_000)}`,
+      `Here is output:\n\`\`\`sh\n${'> line\n'.repeat(2_500)}`,
+      `Here is output:\n\`\`\`sh\n${'> line\n'.repeat(2_500)}\`\`\`\nDone.`,
+    ];
+    const { container, rerender } = render(<Markdown content={codeChunks[0]} interactive={false} />);
+    for (const chunk of codeChunks) {
+      rerender(<Markdown content={chunk} interactive={false} />);
+      expect(container.querySelector('.vr-markdown-plain')).toBeNull();
+      expect(container.querySelector('pre code')).not.toBeNull();
+    }
+
+    const crossingChunks = [
+      `${'>'.repeat(10)} a`,
+      `${'>'.repeat(24)} a`,
+      `${'>'.repeat(25)} a`,
+      `${'>'.repeat(40)} a\nmore`,
+    ];
+    const modes: boolean[] = [];
+    for (const chunk of crossingChunks) {
+      rerender(<Markdown content={chunk} interactive={false} />);
+      modes.push(container.querySelector('.vr-markdown-plain') !== null);
+    }
+    expect(modes).toEqual([false, false, true, true]);
   });
 });

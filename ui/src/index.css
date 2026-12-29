@@ -1627,6 +1627,10 @@ pre,
   color: var(--foreground);
   word-break: break-word;
 }
+.vr-markdown .vr-markdown-plain {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .vr-markdown--inherit-size { font-size: inherit; }
 .vr-markdown > :first-child { margin-top: 0; }
 .vr-markdown > :last-child { margin-bottom: 0; }

@@ -1,0 +1,124 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  MARKDOWN_BOUNDS,
+  exceededMarkdownBound,
+  shouldShowPlainMarkdown,
+} from './markdownBounds';
+
+function makeTable(cols: number, bodyRows: number, cell = 'v'): string {
+  const header = `|${Array.from({ length: cols }, (_, i) => `c${i}`).join('|')}|\n`;
+  const sep = `|${Array.from({ length: cols }, () => '---').join('|')}|\n`;
+  const row = `|${Array.from({ length: cols }, () => cell).join('|')}|\n`;
+  return header + sep + row.repeat(bodyRows);
+}
+
+function makeSparseTable(cols: number, bodyRows: number): string {
+  const header = `${'|a'.repeat(cols)}|\n${'|-'.repeat(cols)}|\n`;
+  return header + '|\n'.repeat(bodyRows);
+}
+
+describe('exceededMarkdownBound', () => {
+  it('flags very large tables and allows tables just under the cell limit', () => {
+    expect(exceededMarkdownBound(makeSparseTable(1_000, 2_000))).toBe('table-cells');
+    expect(exceededMarkdownBound(makeTable(50, 399, 'x'))).toBeNull();
+    expect(exceededMarkdownBound(makeTable(50, 400, 'x'))).toBe('table-cells');
+    expect(exceededMarkdownBound(makeTable(30, 500, '123'))).toBeNull();
+  });
+
+  it('flags deeply nested blockquotes and allows nesting just under the limit', () => {
+    expect(exceededMarkdownBound(`${'>'.repeat(MARKDOWN_BOUNDS.maxBlockDepth)} text`)).toBeNull();
+    expect(exceededMarkdownBound(`${'>'.repeat(MARKDOWN_BOUNDS.maxBlockDepth + 1)} text`)).toBe('block-depth');
+    expect(exceededMarkdownBound(`${'>'.repeat(32_000)} text`)).toBe('block-depth');
+  });
+
+  it('flags deeply nested lists and allows nesting just under the limit', () => {
+    const depth = MARKDOWN_BOUNDS.maxBlockDepth;
+    expect(exceededMarkdownBound(`${'- '.repeat(depth)}item`)).toBeNull();
+    expect(exceededMarkdownBound(`${'- '.repeat(depth + 1)}item`)).toBe('block-depth');
+    expect(exceededMarkdownBound(`${'- '.repeat(16_000)}item`)).toBe('block-depth');
+
+    const stairUnder = Array.from({ length: depth }, (_, i) => `${'  '.repeat(i)}- item`).join('\n');
+    const stairOver = Array.from({ length: depth + 1 }, (_, i) => `${'  '.repeat(i)}- item`).join('\n');
+    expect(exceededMarkdownBound(stairUnder)).toBeNull();
+    expect(exceededMarkdownBound(stairOver)).toBe('block-depth');
+  });
+
+  it('keeps fenced and indented code blocks with many quote or pipe lines within bounds', () => {
+    const quotedCode = `\`\`\`\n${'> line\n'.repeat(5_000)}\`\`\`\n`;
+    const pipedCode = `\`\`\`\n${'|a|b|c|d|\n'.repeat(5_000)}\`\`\`\n`;
+    const unclosedCode = `\`\`\`sh\n${'> line\n'.repeat(5_000)}`;
+    const blockquoteCode = `> \`\`\`\n${'> > line\n'.repeat(5_000)}> \`\`\`\n`;
+    const indentedCode = '    > line\n'.repeat(5_000);
+
+    expect(shouldShowPlainMarkdown(quotedCode)).toBe(false);
+    expect(shouldShowPlainMarkdown(pipedCode)).toBe(false);
+    expect(shouldShowPlainMarkdown(unclosedCode)).toBe(false);
+    expect(shouldShowPlainMarkdown(blockquoteCode)).toBe(false);
+    expect(shouldShowPlainMarkdown(indentedCode)).toBe(false);
+  });
+
+  it('keeps ordinary long answers within bounds', () => {
+    const deepSaneList = Array.from({ length: 12 }, (_, i) => `${'  '.repeat(i)}- level ${i}`).join('\n');
+    const diff = (
+      '--- a/src/example.ts\n' +
+      '+++ b/src/example.ts\n' +
+      '@@ -1,4 +1,4 @@\n' +
+      '-const old_var_name = a * b;\n' +
+      '+const new_var_name = a * b + 1;\n'
+    ).repeat(400);
+    const log = '2026-12-30 INFO [worker_pool] task_runner_id_123: a * b = ok_status\n'.repeat(2_000);
+    const prose = 'Here is **bold** and *italic* prose with `code`, a_b_c, and [a link](https://example.com).\n\n'.repeat(1_000);
+    const rule = `${'-'.repeat(60)}\n\ntext`;
+
+    expect(shouldShowPlainMarkdown(deepSaneList)).toBe(false);
+    expect(shouldShowPlainMarkdown(diff)).toBe(false);
+    expect(shouldShowPlainMarkdown(log)).toBe(false);
+    expect(shouldShowPlainMarkdown(prose)).toBe(false);
+    expect(shouldShowPlainMarkdown(rule)).toBe(false);
+  });
+
+  it('flags very high emphasis, bracket, link, footnote, container, and length counts', () => {
+    expect(exceededMarkdownBound('*a '.repeat(MARKDOWN_BOUNDS.maxEmphasisUnitsPerBlock))).toBeNull();
+    expect(exceededMarkdownBound('*a '.repeat(MARKDOWN_BOUNDS.maxEmphasisUnitsPerBlock + 1))).toBe('emphasis');
+    expect(exceededMarkdownBound(`${'*'.repeat(2_000)}a${'*'.repeat(2_000)}`)).toBe('emphasis');
+
+    expect(exceededMarkdownBound(`${'['.repeat(MARKDOWN_BOUNDS.maxBracketDepth)}a${']'.repeat(MARKDOWN_BOUNDS.maxBracketDepth)}`)).toBeNull();
+    expect(exceededMarkdownBound(`${'['.repeat(MARKDOWN_BOUNDS.maxBracketDepth + 1)}a`)).toBe('bracket-depth');
+
+    expect(exceededMarkdownBound('[a]('.repeat(MARKDOWN_BOUNDS.maxLinkOpenersPerBlock))).toBeNull();
+    expect(exceededMarkdownBound('[a]('.repeat(MARKDOWN_BOUNDS.maxLinkOpenersPerBlock + 1))).toBe('link-openers');
+
+    expect(exceededMarkdownBound(`${'[^a]'.repeat(MARKDOWN_BOUNDS.maxFootnoteRefs)}\n\nnote`)).toBeNull();
+    expect(exceededMarkdownBound(`${'[^a]'.repeat(MARKDOWN_BOUNDS.maxFootnoteRefs + 1)}\n\n[^a]: x`)).toBe('footnotes');
+
+    expect(exceededMarkdownBound(`${'- '.repeat(20)}a\n`.repeat(400))).toBe('block-containers');
+    expect(exceededMarkdownBound('a'.repeat(MARKDOWN_BOUNDS.maxChars + 1))).toBe('chars');
+  });
+
+  it('does not flip back from plain text to Markdown while streaming prefixes', () => {
+    const samples = [
+      makeTable(100, 250, 'v'),
+      `Intro\n\n${'>'.repeat(35)} quote\n\nmore`,
+      `Intro\n\n${'- '.repeat(30)}item\n\nmore`,
+      `Before:\n\`\`\`sh\n${'> line\n'.repeat(400)}\`\`\`\nAfter`,
+      `Start ${'*a **b '.repeat(140)}${' c** d*'.repeat(140)} end`,
+      `Text ${'[^a]'.repeat(240)}\n\n[^a]: note`,
+      `Text ${'[a]('.repeat(430)}tail`,
+      `${'- '.repeat(MARKDOWN_BOUNDS.maxBlockDepth)}-word`,
+    ];
+
+    for (const full of samples) {
+      let tripped = false;
+      const step = full.length > 4_000 ? 19 : 1;
+      for (let end = 1; end <= full.length; end += step) {
+        const over = shouldShowPlainMarkdown(full.slice(0, end));
+        if (over) {
+          tripped = true;
+        } else {
+          expect(tripped).toBe(false);
+        }
+      }
+    }
+  });
+});

@@ -46,8 +46,10 @@ import {
   parseFindRangesAttr,
   rehypeFindHighlights,
   splitTextByFindRanges,
+  splitTextForFind,
   type FindHighlightRange,
 } from '@/lib/chatFind';
+import { shouldShowPlainMarkdown } from '@/lib/markdownBounds';
 import { AgentMentionChip } from './agent-mention-chip';
 import { BotMentionChip } from './bot-mention-chip';
 import { SessionMentionChip } from './session-mention-chip';
@@ -1116,6 +1118,70 @@ export type MarkdownProps = {
   onOpenPassage?: (passage: MarkedPassage) => void;
 };
 
+const EMPTY_PASSES: readonly (readonly TextEdit[])[] = [];
+const PLAIN_BLOCK_KEYS: readonly string[] = ['plain'];
+
+const PlainMarkdown = React.memo(function PlainMarkdown({
+  content,
+  findQuery,
+}: {
+  content: string;
+  findQuery: string;
+}) {
+  const body = React.useMemo(() => {
+    if (!findQuery) return content;
+    let occ = 0;
+    return splitTextForFind(content, findQuery, null).map((seg, idx) =>
+      seg.kind === 'plain' ? (
+        seg.text
+      ) : (
+        <mark
+          key={idx}
+          data-chat-find-mark="match"
+          data-chat-find-occ={String(occ++)}
+          className={CHAT_FIND_PASSIVE_MARK_CLASS}
+        >
+          {seg.text}
+        </mark>
+      ),
+    );
+  }, [content, findQuery]);
+
+  return (
+    <div className="vr-markdown-plain" data-md-start={0} data-md-end={content.length}>
+      {body}
+    </div>
+  );
+});
+
+class MarkdownRenderBoundary extends React.Component<
+  { resetKey: string; content: string; findQuery: string; children: React.ReactNode },
+  { failed: boolean; key: string }
+> {
+  state = { failed: false, key: this.props.resetKey };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  static getDerivedStateFromProps(
+    props: { resetKey: string },
+    state: { failed: boolean; key: string },
+  ) {
+    if (props.resetKey !== state.key) {
+      return { failed: false, key: props.resetKey };
+    }
+    return null;
+  }
+
+  render() {
+    if (this.state.failed) {
+      return <PlainMarkdown content={this.props.content} findQuery={this.props.findQuery} />;
+    }
+    return this.props.children;
+  }
+}
+
 export const Markdown = React.memo(function Markdown({
   content,
   className,
@@ -1156,7 +1222,11 @@ export const Markdown = React.memo(function Markdown({
     }
     return map.size > 0 ? map : EMPTY_AGENT_REF_MAP;
   }, [references]);
+  const plain = React.useMemo(() => shouldShowPlainMarkdown(content), [content]);
   const prepared = React.useMemo(() => {
+    if (plain) {
+      return { text: content, binding: null, passes: EMPTY_PASSES, quoted: undefined };
+    }
     let text = content;
     let binding = citations ?? null;
     const passes: TextEdit[][] = [];
@@ -1189,7 +1259,7 @@ export const Markdown = React.memo(function Markdown({
       passes.push(pass.edits);
     }
     return { text, binding, passes, quoted };
-  }, [content, references, agentMentions, secretRequests, citations, sentences]);
+  }, [plain, content, references, agentMentions, secretRequests, citations, sentences]);
   const rootElRef = React.useRef<HTMLDivElement | null>(null);
   const stableBlockKeysRef = React.useRef<readonly string[] | null>(null);
   const activeMarksRef = React.useRef<HTMLElement[]>([]);
@@ -1279,12 +1349,12 @@ export const Markdown = React.memo(function Markdown({
       mark.className = CHAT_FIND_ACTIVE_MARK_CLASS;
     }
     activeMarksRef.current = nextActive;
-  }, [findActiveOccurrence, trimmedFindQuery, remarkPlugins, effectiveRehypePlugins, urlTransform, prepared.text, renderContextValue]);
+  }, [findActiveOccurrence, trimmedFindQuery, plain, remarkPlugins, effectiveRehypePlugins, urlTransform, prepared.text, renderContextValue]);
 
   React.useLayoutEffect(() => {
     if (!stableBlocks) return;
     const root = rootElRef.current;
-    const keys = stableBlockKeysRef.current;
+    const keys = plain ? PLAIN_BLOCK_KEYS : stableBlockKeysRef.current;
     if (!root || !keys) return;
     const children = root.children;
     for (let i = 0; i < children.length && i < keys.length; i += 1) {
@@ -1293,31 +1363,37 @@ export const Markdown = React.memo(function Markdown({
         child.dataset.revBlockKey = keys[i];
       }
     }
-  }, [stableBlocks, prepared.text, effectiveRehypePlugins]);
+  }, [stableBlocks, plain, prepared.text, effectiveRehypePlugins]);
 
   return (
     <div ref={sourceRef} className={cn('vr-markdown', className)}>
-      <MarkdownRenderContext.Provider value={renderContextValue}>
-        {stableBlocks ? (
-          <StableBlocksMarkdown
-            text={prepared.text}
-            remarkPlugins={remarkPlugins}
-            rehypePlugins={effectiveRehypePlugins}
-            components={components}
-            urlTransform={urlTransform}
-            keysRef={stableBlockKeysRef}
-          />
-        ) : (
-          <MemoReactMarkdown
-            remarkPlugins={remarkPlugins}
-            rehypePlugins={effectiveRehypePlugins}
-            components={components}
-            urlTransform={urlTransform}
-          >
-            {prepared.text}
-          </MemoReactMarkdown>
-        )}
-      </MarkdownRenderContext.Provider>
+      {plain ? (
+        <PlainMarkdown content={content} findQuery={trimmedFindQuery} />
+      ) : (
+        <MarkdownRenderBoundary resetKey={prepared.text} content={content} findQuery={trimmedFindQuery}>
+          <MarkdownRenderContext.Provider value={renderContextValue}>
+            {stableBlocks ? (
+              <StableBlocksMarkdown
+                text={prepared.text}
+                remarkPlugins={remarkPlugins}
+                rehypePlugins={effectiveRehypePlugins}
+                components={components}
+                urlTransform={urlTransform}
+                keysRef={stableBlockKeysRef}
+              />
+            ) : (
+              <MemoReactMarkdown
+                remarkPlugins={remarkPlugins}
+                rehypePlugins={effectiveRehypePlugins}
+                components={components}
+                urlTransform={urlTransform}
+              >
+                {prepared.text}
+              </MemoReactMarkdown>
+            )}
+          </MarkdownRenderContext.Provider>
+        </MarkdownRenderBoundary>
+      )}
     </div>
   );
 });
