@@ -22,34 +22,34 @@ describe('MailMentionChip & Markdown rendering', () => {
   it('shows owner display_name with address tooltip and shows address alone for non-owner readers', () => {
     const { container, rerender } = render(
       <Markdown
-        content="Ping @<mail:pm@littlemax> and @<mail:wai@test>"
+        content="Ping @<mail:pm@example> and @<mail:wai@sample>"
         references={[
-          { kind: 'mail', address: 'pm@littlemax', display_name: 'max' },
-          { kind: 'mail', address: 'wai@test', display_name: '歪比 · test' },
+          { kind: 'mail', address: 'pm@example', display_name: 'Sam' },
+          { kind: 'mail', address: 'wai@sample', display_name: '歪比 · sample' },
         ]}
       />,
     );
     const ownerChips = Array.from(container.querySelectorAll<HTMLElement>('[data-mail-mention]'));
     expect(ownerChips).toHaveLength(2);
-    expect(ownerChips[0].textContent).toBe('@max');
-    expect(ownerChips[0].getAttribute('title')).toBe('pm@littlemax');
-    expect(writtenOf(ownerChips[0])).toBe('@<mail:pm@littlemax>');
-    expect(ownerChips[1].textContent).toBe('@歪比 · test');
-    expect(ownerChips[1].getAttribute('title')).toBe('wai@test');
-    expect(writtenOf(ownerChips[1])).toBe('@<mail:wai@test>');
+    expect(ownerChips[0].textContent).toBe('@Sam');
+    expect(ownerChips[0].getAttribute('title')).toBe('pm@example');
+    expect(writtenOf(ownerChips[0])).toBe('@<mail:pm@example>');
+    expect(ownerChips[1].textContent).toBe('@歪比 · sample');
+    expect(ownerChips[1].getAttribute('title')).toBe('wai@sample');
+    expect(writtenOf(ownerChips[1])).toBe('@<mail:wai@sample>');
 
     // Non-owner receives refs without display_name -> address alone.
     rerender(
       <Markdown
-        content="Ping @<mail:pm@littlemax> and @<mail:wai@test>"
+        content="Ping @<mail:pm@example> and @<mail:wai@sample>"
         references={[
-          { kind: 'mail', address: 'pm@littlemax' },
-          { kind: 'mail', address: 'wai@test' },
+          { kind: 'mail', address: 'pm@example' },
+          { kind: 'mail', address: 'wai@sample' },
         ]}
       />,
     );
     const memberChips = Array.from(container.querySelectorAll<HTMLElement>('[data-mail-mention]'));
-    expect(memberChips.map((el) => el.textContent)).toEqual(['@pm@littlemax', '@wai@test']);
+    expect(memberChips.map((el) => el.textContent)).toEqual(['@pm@example', '@wai@sample']);
   });
 });
 
@@ -57,7 +57,7 @@ describe('friendsModel contact mention helpers', () => {
   it('formats ownPartnerLabel with called first, else display · avibe, and includes ordinary email contacts', () => {
     const sampleOwn = {
       id: 'own1',
-      avibe: 'test',
+      avibe: 'sample',
       since: '2026-12-19T00:00:00Z',
       last: '2026-12-29T09:00:00Z',
       state: 'friend' as const,
@@ -65,7 +65,7 @@ describe('friendsModel contact mention helpers', () => {
       friend: false,
       names: [],
     };
-    expect(ownPartnerLabel(sampleOwn, { name: 'wai', display: '歪比', called: null, last: null, with: [] })).toBe('歪比 · test');
+    expect(ownPartnerLabel(sampleOwn, { name: 'wai', display: '歪比', called: null, last: null, with: [] })).toBe('歪比 · sample');
     expect(ownPartnerLabel(sampleOwn, { name: 'wai', display: '歪比', called: '老歪', last: null, with: [] })).toBe('老歪');
     expect(ownPartnerLabel(sampleOwn, { name: 'wai', display: null, called: null, last: null, with: [] })).toBeNull();
 
@@ -73,9 +73,9 @@ describe('friendsModel contact mention helpers', () => {
       [
         {
           id: 'fr1',
-          avibe: 'littlemax',
-          address: 'pm@littlemax',
-          name: 'max',
+          avibe: 'example',
+          address: 'pm@example',
+          name: 'Sam',
           named: true,
           since: '2026-12-20T00:00:00Z',
           added_by: { kind: 'owner', bot: null },
@@ -90,7 +90,7 @@ describe('friendsModel contact mention helpers', () => {
           id: 'fr2',
           avibe: 'example.com',
           address: 'alice@example.com',
-          name: 'max',
+          name: 'Sam',
           named: true,
           since: '2026-12-21T00:00:00Z',
           added_by: { kind: 'owner', bot: null },
@@ -104,8 +104,8 @@ describe('friendsModel contact mention helpers', () => {
         },
         {
           id: 'fr3',
-          avibe: 'harbor',
-          address: 'ops@harbor',
+          avibe: 'sandbox',
+          address: 'ops@sandbox',
           name: null,
           named: false,
           since: '2026-12-22T00:00:00Z',
@@ -121,7 +121,7 @@ describe('friendsModel contact mention helpers', () => {
       [
         {
           id: 'own1',
-          avibe: 'test',
+          avibe: 'sample',
           since: '2026-12-19T00:00:00Z',
           last: '2026-12-29T09:00:00Z',
           state: 'friend',
@@ -134,10 +134,10 @@ describe('friendsModel contact mention helpers', () => {
 
     // Ordered by newest last, keeping both same-named contacts distinct by address.
     expect(entries).toEqual([
-      { kind: 'mail', address: 'pm@littlemax', display_name: 'max', has_name: true },
-      { kind: 'mail', address: 'wai@test', display_name: '歪比 · test', has_name: true },
-      { kind: 'mail', address: 'alice@example.com', display_name: 'max', has_name: true },
-      { kind: 'mail', address: 'ops@harbor', display_name: 'ops@harbor', has_name: false },
+      { kind: 'mail', address: 'pm@example', display_name: 'Sam', has_name: true },
+      { kind: 'mail', address: 'wai@sample', display_name: '歪比 · sample', has_name: true },
+      { kind: 'mail', address: 'alice@example.com', display_name: 'Sam', has_name: true },
+      { kind: 'mail', address: 'ops@sandbox', display_name: 'ops@sandbox', has_name: false },
     ]);
   });
 

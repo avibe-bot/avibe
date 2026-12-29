@@ -379,7 +379,7 @@ _SILENT_REPLIES_RE = re.compile(r"## Silent replies\n.*?(?=\n\n## Send files)", 
 
 _MENTIONS = "`@<agent:vibey>` and `#<sesabc1234567>` name a Bot, an Agent and a Session;"
 _TOPIC_MENTIONS = "`@<agent:vibey>`, `#<sesabc1234567>` and `#<topk7m2x9qf4c>` name a Bot, an Agent, a Session and a topic;"
-_CONTACT_MENTION = ", `@<mail:pm@littlemax>` a contact outside, to whom you write with `vibe send pm@littlemax`"
+_CONTACT_MENTION = ", `@<mail:pm@example>` a contact outside, to whom you write with `vibe send pm@example`"
 
 
 def _with_mentions(block: RenderedPromptBlock, *, topics: bool, contacts: bool) -> RenderedPromptBlock:

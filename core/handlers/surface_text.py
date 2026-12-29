@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from collections.abc import Mapping
 import hashlib
 import logging
 import re
@@ -36,7 +37,26 @@ def transcript(frame: dict) -> tuple[str, str]:
     return rid, text.strip()
 
 
-def spoken_text(text: str, display_name: str, bot: str = "main") -> str:
+_SPOKEN_MAIL_MENTION_RE = re.compile(r"@<mail:([^>]+)>")
+
+
+def _spoken_mail_mention(address: str, mail_names: Mapping[str, str | None] | None) -> str:
+    """Speak the owner's given name for a contact, never the address; unnamed falls back to the part before @."""
+    addr = address.strip()
+    if mail_names:
+        name = mail_names.get(addr)
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    local, sep, _ = addr.partition("@")
+    return local.strip() if sep else ""
+
+
+def spoken_text(
+    text: str,
+    display_name: str,
+    bot: str = "main",
+    mail_names: Mapping[str, str | None] | None = None,
+) -> str:
     """Project Markdown prose; code, HTML, links and internal addresses are not speech."""
     from core.citations import without_citation_markers
     from core.handlers.device_voice import speech_prose
@@ -46,6 +66,7 @@ def spoken_text(text: str, display_name: str, bot: str = "main") -> str:
     text = without_citation_markers(strip_silent_blocks(text))
     # Mention labels are resolved at presentation time, never spoken as routing IDs.
     text = re.sub(r"@<bot:([^>]+)>", lambda match: display_name if match[1] == bot else "", text)
+    text = _SPOKEN_MAIL_MENTION_RE.sub(lambda match: _spoken_mail_mention(match[1], mail_names), text)
     text = re.sub(r"(?:@<agent:[^>]+>|#<(?:ses|top)[^>]+>)", "", text)
     value = speech_prose(text)
     value = re.sub(r"\b(?:https?://|www\.)\S+", "", value)
@@ -90,10 +111,30 @@ class TextConversation:
                 display_name = name
             if not isinstance(display_name, str) or not display_name.strip():
                 raise wire.SurfaceError("presentation_unavailable", 503)
+        mail_addrs = [
+            match[1].strip()
+            for row in page["outputs"]
+            if "@<mail:" in row["text"]
+            for match in _SPOKEN_MAIL_MENTION_RE.finditer(row["text"])
+            if match[1].strip()
+        ]
+        resolved_mail_names: dict[str, str | None] = {}
+        if mail_addrs:
+            try:
+                resolved_mail_names = await asyncio.to_thread(
+                    store.mail_names, self.connection.link, mail_addrs
+                )
+            except Exception:
+                resolved_mail_names = {}
+
         def project():
             outputs = []
             for row in page["outputs"]:
-                text = spoken_text(row["text"], display_name, self.connection.link.bot)
+                text = (
+                    spoken_text(row["text"], display_name, self.connection.link.bot, resolved_mail_names)
+                    if resolved_mail_names
+                    else spoken_text(row["text"], display_name, self.connection.link.bot)
+                )
                 outputs.append({**row, "turn_id": state["turn_id"], "text": text,
                     "revision": hashlib.sha256(text.encode("utf-8")).hexdigest(),
                     "sentences": [{"sentence_index": i, "start": start, "end": end, "text": part}

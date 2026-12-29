@@ -51,7 +51,7 @@ export type BotReference = {
 
 export type MailReference = {
   kind: 'mail';
-  /** The contact's address (`pm@littlemax`, `wai@test`, `alice@example.com`). */
+  /** The contact's address (`pm@example`, `wai@sample`, `alice@example.com`). */
   address: string;
   /** Owner-only display name (his name first, else its own); omitted for other readers. */
   display_name?: string | null;

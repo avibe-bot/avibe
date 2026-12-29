@@ -1,15 +1,17 @@
-"""Tests for `@<mail:<address>>` Contacts mentions across resolution, privacy, input facts, and prompt."""
+"""Tests for `@<mail:<address>>` Contacts mentions across resolution, privacy, input facts, speech, and prompt."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlparse
 
 from sqlalchemy import create_engine, insert
 
 from core import mail_box, mail_own, mail_people
 from core.agent_input import AgentInputMetadata, MentionedEntry, RoomInputEntry, title_in_sight
+from core.handlers.surface_text import spoken_text
 from core.managed_skills import ManagedSkill
 from core.mention_resolution import (
     enrich_message_rows_in_conn,
@@ -34,53 +36,53 @@ def _memory_conn():
 def _seed_contacts(conn, origin: str, local: str):
     now = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc).isoformat()
     scope = dict(backend_origin=origin, local_instance_id=local)
-    # 1. Active Avibe friend named by owner ("max")
+    # 1. Active Avibe friend named by owner ("Sam")
     conn.execute(
         insert(mail_friends).values(
             **scope,
-            instance_id="inst_littlemax",
-            label="littlemax",
+            instance_id="inst_example",
+            label="example",
             seal_key="sk1",
             sign_key="vk1",
             key_id="kid1",
-            nickname="max",
-            display_name="Max Original",
+            nickname="Sam",
+            display_name="Sam Original",
             request="req1",
             state="friend",
             name="pm",
             since=now,
-            entry_id="fr_max",
+            entry_id="fr_sam",
         )
     )
-    # 2. Active Avibe friend with same display name as an ordinary email friend (address is identity!)
+    # 2. Active Avibe friend using its own display name
     conn.execute(
         insert(mail_friends).values(
             **scope,
-            instance_id="inst_other",
-            label="harbor",
+            instance_id="inst_sandbox",
+            label="sandbox",
             seal_key="sk2",
             sign_key="vk2",
             key_id="kid2",
             nickname=None,
-            display_name="Harbor Ops",
+            display_name="Sandbox Ops",
             request="req2",
             state="friend",
             name="ops",
             since=now,
-            entry_id="fr_harbor",
+            entry_id="fr_sandbox",
         )
     )
     # 3. Blocked Avibe friend (must return None)
     conn.execute(
         insert(mail_friends).values(
             **scope,
-            instance_id="inst_blocked",
-            label="noisy",
+            instance_id="inst_staging",
+            label="staging",
             seal_key="sk3",
             sign_key="vk3",
             key_id="kid3",
             nickname="Blocked Person",
-            display_name="Noisy",
+            display_name="Staging",
             blocked_at=now,
             request="req3",
             state="friend",
@@ -93,8 +95,8 @@ def _seed_contacts(conn, origin: str, local: str):
     conn.execute(
         insert(mail_friends).values(
             **scope,
-            instance_id="inst_asked",
-            label="pending",
+            instance_id="inst_preview",
+            label="preview",
             seal_key="sk4",
             sign_key="vk4",
             key_id="kid4",
@@ -107,12 +109,12 @@ def _seed_contacts(conn, origin: str, local: str):
             entry_id="fr_asked",
         )
     )
-    # 5. Own other Avibe ("test") with partner "wai" ("歪比")
+    # 5. Own other Avibe ("sample") with partners "wai" ("歪比"), "nick" (owner-called "老歪"), and "unnamed"
     conn.execute(
         insert(mail_friends).values(
             **scope,
-            instance_id="inst_test",
-            label="test",
+            instance_id="inst_sample",
+            label="sample",
             seal_key="sk5",
             sign_key="vk5",
             key_id="kid5",
@@ -120,14 +122,14 @@ def _seed_contacts(conn, origin: str, local: str):
             state="friend",
             added_by=mail_own.OWN,
             since=now,
-            entry_id="own_test",
+            entry_id="own_sample",
         )
     )
     conn.execute(
         insert(mail_friend_work).values(
             **scope,
             kind=mail_own.NAMES,
-            slot="inst_test",
+            slot="inst_sample",
             id="work_own_names",
             created_at=now,
             payload_json=json.dumps(
@@ -142,10 +144,10 @@ def _seed_contacts(conn, origin: str, local: str):
         )
     )
     own_row = conn.execute(
-        mail_friends.select().filter_by(**scope, instance_id="inst_test")
+        mail_friends.select().filter_by(**scope, instance_id="inst_sample")
     ).one()
     mail_own.call(conn, scope, own_row, "nick", {"name": "老歪", "remark": None})
-    # 6. Ordinary email friend ("alice@example.com") with nickname "max" (same name as pm@littlemax!)
+    # 6. Ordinary email friend ("alice@example.com") with nickname "Sam" (same name as pm@example!)
     conn.execute(
         insert(mail_friend_work).values(
             **scope,
@@ -153,7 +155,7 @@ def _seed_contacts(conn, origin: str, local: str):
             slot="alice@example.com",
             id="work_alice",
             created_at=now,
-            payload_json=json.dumps({"address": "Alice@Example.com", "name": "Alice S.", "nickname": "max"}),
+            payload_json=json.dumps({"address": "Alice@Example.com", "name": "Alice S.", "nickname": "Sam"}),
         )
     )
     # 7. Blocked ordinary email friend (must return None)
@@ -213,51 +215,51 @@ def test_shown_names_resolves_all_contact_kinds_by_address_and_fails_closed(monk
         names = mail_box.shown_names(
             conn,
             [
-                "pm@littlemax",
-                "ops@harbor",
-                "wai@test",
-                "nick@test",
-                "unnamed@test",
+                "pm@example",
+                "ops@sandbox",
+                "wai@sample",
+                "nick@sample",
+                "unnamed@sample",
                 "Alice@Example.com",
-                "spam@noisy",
-                "hi@pending",
+                "spam@staging",
+                "hi@preview",
                 "mute@example.com",
-                "stranger@nowhere",
+                "stranger@dev",
             ],
         )
         assert names == {
-            "pm@littlemax": "max",
-            "ops@harbor": "Harbor Ops",
-            "wai@test": "歪比 · test",
-            "nick@test": "老歪",
-            "unnamed@test": None,
-            "Alice@Example.com": "max",
-            "spam@noisy": None,
-            "hi@pending": None,
+            "pm@example": "Sam",
+            "ops@sandbox": "Sandbox Ops",
+            "wai@sample": "歪比 · sample",
+            "nick@sample": "老歪",
+            "unnamed@sample": None,
+            "Alice@Example.com": "Sam",
+            "spam@staging": None,
+            "hi@preview": None,
             "mute@example.com": None,
-            "stranger@nowhere": None,
+            "stranger@dev": None,
         }
 
         # When outside ordinary mail is off, ordinary email addresses resolve to None.
         _patch_mail_env(monkeypatch, letters_on=True, outside_on=False)
-        assert mail_box.shown_names(conn, ["pm@littlemax", "alice@example.com"]) == {
-            "pm@littlemax": "max",
+        assert mail_box.shown_names(conn, ["pm@example", "alice@example.com"]) == {
+            "pm@example": "Sam",
             "alice@example.com": None,
         }
 
         # When letters are off, everything fails closed to None.
         _patch_mail_env(monkeypatch, letters_on=False, outside_on=True)
-        assert mail_box.shown_names(conn, ["pm@littlemax", "wai@test", "alice@example.com"]) == {
-            "pm@littlemax": None,
-            "wai@test": None,
+        assert mail_box.shown_names(conn, ["pm@example", "wai@sample", "alice@example.com"]) == {
+            "pm@example": None,
+            "wai@sample": None,
             "alice@example.com": None,
         }
 
         # When unpaired, shown_names fails closed without touching sealed credentials.
         _patch_mail_env(monkeypatch, letters_on=True, outside_on=True, paired=False)
-        assert mail_box.shown_names(conn, ["pm@littlemax", "wai@test"]) == {
-            "pm@littlemax": None,
-            "wai@test": None,
+        assert mail_box.shown_names(conn, ["pm@example", "wai@sample"]) == {
+            "pm@example": None,
+            "wai@sample": None,
         }
 
 
@@ -282,12 +284,12 @@ def test_shown_names_queries_stay_indexed_and_bounded_to_requested_addresses(mon
         event.listen(engine, "before_cursor_execute", _explain)
         try:
             assert mail_box.shown_names(
-                conn, ["pm@littlemax", "wai@test", "nick@test", "alice@example.com"]
+                conn, ["pm@example", "wai@sample", "nick@sample", "alice@example.com"]
             ) == {
-                "pm@littlemax": "max",
-                "wai@test": "歪比 · test",
-                "nick@test": "老歪",
-                "alice@example.com": "max",
+                "pm@example": "Sam",
+                "wai@sample": "歪比 · sample",
+                "nick@sample": "老歪",
+                "alice@example.com": "Sam",
             }
         finally:
             event.remove(engine, "before_cursor_execute", _explain)
@@ -298,13 +300,13 @@ def test_shown_names_queries_stay_indexed_and_bounded_to_requested_addresses(mon
 
 def test_extract_mail_mention_addresses_respects_markdown_fences_and_keeps_candidates_tuple():
     text = (
-        "Write to @<mail:pm@littlemax>, `@<mail:wai@test>`, [Alice](@<mail:alice+tag@example.com>), "
+        "Write to @<mail:pm@example>, `@<mail:wai@sample>`, [Alice](@<mail:alice+tag@example.com>), "
         "@<bot:main>, @<mail:invalid-no-at>, @<mail:bad space@x>, "
         "`code @<mail:inside@code>` and\n```\n@<mail:fenced@code>\n```\n"
     )
     assert extract_mail_mention_addresses(text) == [
-        "pm@littlemax",
-        "wai@test",
+        "pm@example",
+        "wai@sample",
         "alice+tag@example.com",
     ]
     # Existing 3-tuple contract for extract_mention_candidates stays intact.
@@ -337,17 +339,17 @@ def test_shared_project_member_and_viewer_see_address_alone_never_private_name(m
         _seed_contacts(conn, "https://avibe.bot", "inst_local")
         stored_user_row = lambda: {
             "author": "user",
-            "text": "Ask @<mail:pm@littlemax> and @<mail:wai@test>",
+            "text": "Ask @<mail:pm@example> and @<mail:wai@sample>",
             "content": {
                 "references": [
-                    {"kind": "mail", "address": "pm@littlemax", "display_name": "Stale Private Name"},
-                    {"kind": "mail", "address": "wai@test", "display_name": "Stale Own Name"},
+                    {"kind": "mail", "address": "pm@example", "display_name": "Stale Private Name"},
+                    {"kind": "mail", "address": "wai@sample", "display_name": "Stale Own Name"},
                 ]
             },
         }
         stored_agent_row = lambda: {
             "author": "agent",
-            "text": "I wrote to @<mail:pm@littlemax> and @<mail:alice@example.com>.",
+            "text": "I wrote to @<mail:pm@example> and @<mail:alice@example.com>.",
             "content": {},
         }
 
@@ -355,12 +357,12 @@ def test_shared_project_member_and_viewer_see_address_alone_never_private_name(m
         owner_rows = [stored_user_row(), stored_agent_row()]
         enrich_message_rows_in_conn(conn, owner_rows, authorization_context=owner_ctx)
         assert owner_rows[0]["content"]["references"] == [
-            {"kind": "mail", "address": "pm@littlemax", "display_name": "max"},
-            {"kind": "mail", "address": "wai@test", "display_name": "歪比 · test"},
+            {"kind": "mail", "address": "pm@example", "display_name": "Sam"},
+            {"kind": "mail", "address": "wai@sample", "display_name": "歪比 · sample"},
         ]
         assert owner_rows[1]["content"]["references"] == [
-            {"kind": "mail", "address": "pm@littlemax", "display_name": "max"},
-            {"kind": "mail", "address": "alice@example.com", "display_name": "max"},
+            {"kind": "mail", "address": "pm@example", "display_name": "Sam"},
+            {"kind": "mail", "address": "alice@example.com", "display_name": "Sam"},
         ]
 
         # Member, Viewer, delegated email admin, and Organization owner NEVER receive display_name.
@@ -368,25 +370,25 @@ def test_shared_project_member_and_viewer_see_address_alone_never_private_name(m
             rows = [stored_user_row(), stored_agent_row()]
             enrich_message_rows_in_conn(conn, rows, authorization_context=ctx)
             assert rows[0]["content"]["references"] == [
-                {"kind": "mail", "address": "pm@littlemax"},
-                {"kind": "mail", "address": "wai@test"},
+                {"kind": "mail", "address": "pm@example"},
+                {"kind": "mail", "address": "wai@sample"},
             ]
             assert rows[1]["content"]["references"] == [
-                {"kind": "mail", "address": "pm@littlemax"},
+                {"kind": "mail", "address": "pm@example"},
                 {"kind": "mail", "address": "alice@example.com"},
             ]
 
         # Plain previews and inbox summaries follow the exact same owner vs non-owner boundary.
-        sample = "Ping @<mail:pm@littlemax> and @<mail:wai@test>"
-        assert render_plain_mentions_in_conn(conn, sample, authorization_context=owner_ctx) == "Ping @max and @歪比 · test"
-        assert render_plain_mentions_in_conn(conn, sample, authorization_context=member_ctx) == "Ping @pm@littlemax and @wai@test"
-        assert render_plain_mentions_in_conn(conn, sample, authorization_context=delegated_email_owner_ctx) == "Ping @pm@littlemax and @wai@test"
-        assert render_plain_mentions_in_conn(conn, sample, authorization_context=None) == "Ping @pm@littlemax and @wai@test"
+        sample = "Ping @<mail:pm@example> and @<mail:wai@sample>"
+        assert render_plain_mentions_in_conn(conn, sample, authorization_context=owner_ctx) == "Ping @Sam and @歪比 · sample"
+        assert render_plain_mentions_in_conn(conn, sample, authorization_context=member_ctx) == "Ping @pm@example and @wai@sample"
+        assert render_plain_mentions_in_conn(conn, sample, authorization_context=delegated_email_owner_ctx) == "Ping @pm@example and @wai@sample"
+        assert render_plain_mentions_in_conn(conn, sample, authorization_context=None) == "Ping @pm@example and @wai@sample"
 
         owner_known = topic_summary.resolve_names(conn, [[("text", sample)]], owner_ctx)
         member_known = topic_summary.resolve_names(conn, [[("text", sample)]], member_ctx)
-        assert topic_summary.for_reader([("text", sample)], owner_known) == {"text": "Ping @max and @歪比 · test"}
-        assert topic_summary.for_reader([("text", sample)], member_known) == {"text": "Ping @pm@littlemax and @wai@test"}
+        assert topic_summary.for_reader([("text", sample)], owner_known) == {"text": "Ping @Sam and @歪比 · sample"}
+        assert topic_summary.for_reader([("text", sample)], member_known) == {"text": "Ping @pm@example and @wai@sample"}
 
 
 def test_input_mentions_and_facts_line_resolve_contact_names_for_owner_only(monkeypatch):
@@ -396,7 +398,7 @@ def test_input_mentions_and_facts_line_resolve_contact_names_for_owner_only(monk
     member_ctx = AuthorizationContext(
         instance_role="member", is_remote=True, instance_kind="personal", instance_id="inst_local"
     )
-    text = "Tell @<mail:pm@littlemax>, @<mail:wai@test>, and @<mail:unnamed@test> about Friday."
+    text = "Tell @<mail:pm@example>, @<mail:wai@sample>, and @<mail:unnamed@sample> about Friday."
 
     with engine.begin() as conn:
         _seed_contacts(conn, "https://avibe.bot", "inst_local")
@@ -405,8 +407,8 @@ def test_input_mentions_and_facts_line_resolve_contact_names_for_owner_only(monk
             conn, text, authorization_context=owner_ctx, receiver_session_id="ses_main"
         )
         assert owner_entries == (
-            MentionedEntry(address="pm@littlemax", title="max"),
-            MentionedEntry(address="wai@test", title="歪比 · test"),
+            MentionedEntry(address="pm@example", title="Sam"),
+            MentionedEntry(address="wai@sample", title="歪比 · sample"),
         )
         # Non-owner (and delegated email admin) cannot extract private friend nicknames into the facts header.
         assert resolve_input_mentions(
@@ -428,27 +430,65 @@ def test_input_mentions_and_facts_line_resolve_contact_names_for_owner_only(monk
             mentions=owner_entries,
         ).render(text, SimpleNamespace(include_time_info=False, include_user_info=False))
         first_line = rendered.splitlines()[0]
-        assert first_line == '[Topic ses_main/42, mentions pm@littlemax "max", wai@test "歪比 · test"]'
+        assert first_line == '[Topic ses_main/42, mentions pm@example "Sam", wai@sample "歪比 · sample"]'
         # Widened _MENTION_ITEM_RE lets title_in_sight recognize mail addresses for cross-turn dedupe.
-        assert title_in_sight([first_line], "pm@littlemax", "max") is True
-        assert title_in_sight([first_line], "wai@test", "歪比 · test") is True
-        assert title_in_sight([first_line], "pm@littlemax", "renamed") is False
+        assert title_in_sight([first_line], "pm@example", "Sam") is True
+        assert title_in_sight([first_line], "wai@sample", "歪比 · sample") is True
+        assert title_in_sight([first_line], "pm@example", "renamed") is False
 
 
-def test_find_and_quote_helpers_handle_mail_mentions():
-    text = "Check @<mail:pm@littlemax> for status"
+def test_find_quote_and_spoken_helpers_handle_mail_mentions():
+    text = "Check @<mail:pm@example> for status"
     owner_norm = messages_service.normalize_transcript_text(
-        text, {"references": [{"kind": "mail", "address": "pm@littlemax", "display_name": "max"}]}
+        text, {"references": [{"kind": "mail", "address": "pm@example", "display_name": "Sam"}]}
     )
     member_norm = messages_service.normalize_transcript_text(
-        text, {"references": [{"kind": "mail", "address": "pm@littlemax"}]}
+        text, {"references": [{"kind": "mail", "address": "pm@example"}]}
     )
-    assert owner_norm == "Check @max for status"
-    assert member_norm == "Check @pm@littlemax for status"
+    assert owner_norm == "Check @Sam for status"
+    assert member_norm == "Check @pm@example for status"
 
-    # Quote standing treats @<mail:pm@littlemax> as one mention unit matching letters.ts.
-    standing = message_quotes.places("Ask @<mail:pm@littlemax> today")
-    assert standing("@<mail:pm@littlemax>") == [(4, 24)]
+    # Quote standing treats @<mail:pm@example> as one mention unit matching letters.ts.
+    standing = message_quotes.places("Ask @<mail:pm@example> today")
+    assert standing("@<mail:pm@example>") == [(4, 22)]
+
+    # Spoken text reads the owner's given name, never the address; unnamed falls back to local part before @.
+    assert spoken_text(
+        "Wrote to @<mail:pm@example> and @<mail:unnamed@sample>.",
+        "Partner",
+        mail_names={"pm@example": "Sam", "unnamed@sample": None},
+    ) == "Wrote to Sam and unnamed."
+    assert spoken_text("Ping @<mail:ops@sandbox>.", "Partner") == "Ping ops."
+
+
+def test_surface_text_conversation_resolves_mail_names_and_falls_back_on_error(monkeypatch):
+    import asyncio
+    from core.handlers.surface_text import TextConversation
+    from storage import surface_text as surface_store
+
+    link = SimpleNamespace(bot="main", surface_id="sf_1")
+    conv = TextConversation(SimpleNamespace(link=link), dispatch=None, display_name="Partner")
+    monkeypatch.setattr(surface_store, "presentation", lambda _link: "Partner")
+    monkeypatch.setattr(
+        surface_store,
+        "mail_names",
+        lambda _link, addrs: {a: ("Sam" if a == "pm@example" else None) for a in addrs},
+    )
+    page = {
+        "outputs": [
+            {"output_id": "m1", "request_id": "r1", "text": "Sent to @<mail:pm@example> and @<mail:ops@sandbox>."}
+        ]
+    }
+    outputs = asyncio.run(conv._outputs({"turn_id": "t1"}, page))
+    assert outputs[0]["text"] == "Sent to Sam and ops."
+
+    # Optional contact-name lookup failure never blocks speech; falls back to local part before @.
+    def _boom(_link, _addrs):
+        raise RuntimeError("db busy")
+
+    monkeypatch.setattr(surface_store, "mail_names", _boom)
+    fallback = asyncio.run(conv._outputs({"turn_id": "t1"}, page))
+    assert fallback[0]["text"] == "Sent to pm and ops."
 
 
 def test_waiting_and_claimed_delivery_rows_hide_private_contact_name_from_non_owners(monkeypatch):
@@ -472,7 +512,7 @@ def test_waiting_and_claimed_delivery_rows_hide_private_contact_name_from_non_ow
     )
 
     def _delivery_row(state: str, *, stored_display_name: str | None) -> dict:
-        ref = {"kind": "mail", "address": "pm@littlemax"}
+        ref = {"kind": "mail", "address": "pm@example"}
         if stored_display_name is not None:
             ref["display_name"] = stored_display_name
         return {
@@ -486,8 +526,8 @@ def test_waiting_and_claimed_delivery_rows_hide_private_contact_name_from_non_ow
                     "type": "user",
                     "source": "user",
                     "platform": "avibe",
-                    "content_text": "Ask @<mail:pm@littlemax> now",
-                    "content_json": json.dumps({"text": "Ask @<mail:pm@littlemax> now", "references": [ref]}),
+                    "content_text": "Ask @<mail:pm@example> now",
+                    "content_json": json.dumps({"text": "Ask @<mail:pm@example> now", "references": [ref]}),
                     "metadata_json": "{}",
                 }
             ),
@@ -500,19 +540,19 @@ def test_waiting_and_claimed_delivery_rows_hide_private_contact_name_from_non_ow
             row = _delivery_row(state, stored_display_name=stored_name)
             owner_out = message_deliveries.public_delivery_payloads([row], conn, owner_ctx)[0]
             assert owner_out["content"]["references"] == [
-                {"kind": "mail", "address": "pm@littlemax", "display_name": "max"}
+                {"kind": "mail", "address": "pm@example", "display_name": "Sam"}
             ]
             for reader in (member_ctx, viewer_ctx, delegated_ctx):
                 other_out = message_deliveries.public_delivery_payloads([row], conn, reader)[0]
                 assert other_out["content"]["references"] == [
-                    {"kind": "mail", "address": "pm@littlemax"}
+                    {"kind": "mail", "address": "pm@example"}
                 ]
 
 
 def test_http_message_create_strips_mail_display_name_before_delivery_snapshot(
     tmp_path, monkeypatch
 ):
-    """Owner sends @<mail:pm@littlemax> into a shared topic on a personal instance:
+    """Owner sends @<mail:pm@example> into a shared topic on a personal instance:
     stored snapshot holds no private display_name; Member queue read, Viewer active-input
     read, and delegated email admin read never see display_name; owner sees live display_name."""
     from sqlalchemy import select, update
@@ -523,7 +563,7 @@ def test_http_message_create_strips_mail_display_name_before_delivery_snapshot(
     from storage import projects_service, topic_list_setting, workbench_sessions_service as sessions
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
-    from storage.models import message_deliveries as deliveries_table
+    from storage.models import message_deliveries as deliveries_table, session_turns
     from tests.ui_server_test_helpers import (
         _save_config,
         csrf_headers,
@@ -551,7 +591,8 @@ def test_http_message_create_strips_mail_display_name_before_delivery_snapshot(
     monkeypatch.setattr(mail_box.mail_names, "letters_released", lambda _c: True)
     monkeypatch.setattr(mail_box.mail_names, "outside_released", lambda _c: True)
 
-    base_url = "https://alex.avibe.bot"
+    base_url = config.remote_access.vibe_cloud.public_url.rstrip("/")
+    cookie_domain = urlparse(base_url).hostname or "localhost"
 
     def _connect(role: str, *, access_source: str):
         client = ui_server.app.test_client()
@@ -564,7 +605,7 @@ def test_http_message_create_strips_mail_display_name_before_delivery_snapshot(
                 role=role,
                 access_source=access_source,
             ),
-            domain="alex.avibe.bot",
+            domain=cookie_domain,
         )
         headers = csrf_headers(client, base_url=base_url)
 
@@ -613,11 +654,11 @@ def test_http_message_create_strips_mail_display_name_before_delivery_snapshot(
             "POST",
             f"/api/sessions/{topic_id}/messages",
             payload={
-                "text": "Ask @<mail:pm@littlemax>",
+                "text": "Ask @<mail:pm@example>",
                 "content": {
-                    "text": "Ask @<mail:pm@littlemax>",
+                    "text": "Ask @<mail:pm@example>",
                     "references": [
-                        {"kind": "mail", "address": "pm@littlemax", "display_name": "max"},
+                        {"kind": "mail", "address": "pm@example", "display_name": "Sam"},
                     ],
                 },
             },
@@ -653,18 +694,16 @@ def test_http_message_create_strips_mail_display_name_before_delivery_snapshot(
         member_queue = member_req("GET", f"/api/sessions/{topic_id}/queue").get_json()
         delegated_queue = delegated_req("GET", f"/api/sessions/{topic_id}/queue").get_json()
         assert _mail_refs(owner_queue.get("queued")) == [
-            {"kind": "mail", "address": "pm@littlemax", "display_name": "max"}
+            {"kind": "mail", "address": "pm@example", "display_name": "Sam"}
         ]
         assert _mail_refs(member_queue.get("queued")) == [
-            {"kind": "mail", "address": "pm@littlemax"}
+            {"kind": "mail", "address": "pm@example"}
         ]
         assert _mail_refs(delegated_queue.get("queued")) == [
-            {"kind": "mail", "address": "pm@littlemax"}
+            {"kind": "mail", "address": "pm@example"}
         ]
 
         # 2. Claimed unmaterialized input via /bootstrap: Viewer & delegated admin never see display_name; owner does.
-        from storage.models import session_turns
-
         now_iso = datetime(2026, 12, 29, 12, 5, tzinfo=timezone.utc).isoformat()
         with db.begin() as conn:
             dlv_id = conn.scalar(
@@ -680,7 +719,7 @@ def test_http_message_create_strips_mail_display_name_before_delivery_snapshot(
                     state="active",
                     backend="vibey",
                     start_attempt_id="attempt_mail_mention_test",
-                    dispatch_text="Ask @<mail:pm@littlemax>",
+                    dispatch_text="Ask @<mail:pm@example>",
                     dispatch_sha256="0" * 64,
                     start_receipt_outcome="accepted",
                     created_at=now_iso,
@@ -696,13 +735,13 @@ def test_http_message_create_strips_mail_display_name_before_delivery_snapshot(
         viewer_boot = viewer_req("GET", f"/api/sessions/{topic_id}/bootstrap").get_json()
         delegated_boot = delegated_req("GET", f"/api/sessions/{topic_id}/bootstrap").get_json()
         assert _mail_refs(owner_boot.get("messages")) == [
-            {"kind": "mail", "address": "pm@littlemax", "display_name": "max"}
+            {"kind": "mail", "address": "pm@example", "display_name": "Sam"}
         ]
         assert _mail_refs(viewer_boot.get("messages")) == [
-            {"kind": "mail", "address": "pm@littlemax"}
+            {"kind": "mail", "address": "pm@example"}
         ]
         assert _mail_refs(delegated_boot.get("messages")) == [
-            {"kind": "mail", "address": "pm@littlemax"}
+            {"kind": "mail", "address": "pm@example"}
         ]
     finally:
         store.close()
@@ -746,7 +785,7 @@ def test_system_prompt_mentions_sentence_matches_product_spec_and_scopes_to_mail
     expected_with_topics = (
         "`@<bot:main>`, `@<agent:vibey>`, `#<sesabc1234567>` and `#<topk7m2x9qf4c>` "
         "name a Bot, an Agent, a Session and a topic, "
-        "`@<mail:pm@littlemax>` a contact outside, to whom you write with `vibe send pm@littlemax`; "
+        "`@<mail:pm@example>` a contact outside, to whom you write with `vibe send pm@example`; "
         "an untyped `@<name>` in older messages is an Agent."
     )
     assert expected_with_topics in with_topics
@@ -756,7 +795,7 @@ def test_system_prompt_mentions_sentence_matches_product_spec_and_scopes_to_mail
     expected_no_topics = (
         "`@<bot:main>`, `@<agent:vibey>` and `#<sesabc1234567>` "
         "name a Bot, an Agent and a Session, "
-        "`@<mail:pm@littlemax>` a contact outside, to whom you write with `vibe send pm@littlemax`; "
+        "`@<mail:pm@example>` a contact outside, to whom you write with `vibe send pm@example`; "
         "an untyped `@<name>` in older messages is an Agent."
     )
     assert expected_no_topics in no_topics

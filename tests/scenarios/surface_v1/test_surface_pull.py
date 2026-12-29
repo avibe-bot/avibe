@@ -399,6 +399,12 @@ def test_text_validation_and_scalar_spans():
     assert spoken_text("Hello **world**. `secret()`\n\n```py\nhidden()\n```\n\nDone.", "Partner") == "Hello world. Done."
     assert spoken_text("topologically topographical sesquicentennial", "Partner") == "topologically topographical sesquicentennial"
     assert spoken_text("@<bot:main> and @<bot:crypto> #<ses1234567890> @<agent:codex>.", "Partner") == "Partner and ."
+    assert spoken_text(
+        "Wrote to @<mail:pm@example> and @<mail:ops@sample>.",
+        "Partner",
+        mail_names={"pm@example": "Sam", "ops@sample": None},
+    ) == "Wrote to Sam and ops."
+    assert spoken_text("Ping @<mail:ops@sample> and @<mail:bad>.", "Partner") == "Ping ops and ."
 
 async def _foreground(engine, runtime, context, text, *, answer=None):
     """Invoke the real foreground CLI control handler, including its live-call fence."""

@@ -422,10 +422,10 @@ describe('MentionEditor typed mentions', () => {
             onSubmit={vi.fn()}
             onSearchAgents={async () => [
               { kind: 'bot', handle: 'main', display_name: '歪比', avatar: null },
-              { kind: 'mail', address: 'pm@littlemax', display_name: 'max', has_name: true },
-              { kind: 'mail', address: 'wai@test', display_name: '歪比 · test', has_name: true },
-              { kind: 'mail', address: 'alice@example.com', display_name: 'max', has_name: true },
-              { kind: 'mail', address: 'ops@harbor', display_name: 'ops@harbor', has_name: false },
+              { kind: 'mail', address: 'pm@example', display_name: 'Sam', has_name: true },
+              { kind: 'mail', address: 'wai@sample', display_name: '歪比 · sample', has_name: true },
+              { kind: 'mail', address: 'alice@example.com', display_name: 'Sam', has_name: true },
+              { kind: 'mail', address: 'ops@sandbox', display_name: 'ops@sandbox', has_name: false },
               { kind: 'agent', name: 'vibey', backend: 'vibey' },
             ]}
             onSearchSessions={async () => []}
@@ -454,15 +454,15 @@ describe('MentionEditor typed mentions', () => {
     expect(headings[0].textContent).toBe(i18n.t('contacts.title'));
 
     // Contact rows show name + quiet address; unnamed contact does not duplicate the address.
-    expect(items[1].textContent).toContain('max');
-    expect(items[1].textContent).toContain('pm@littlemax');
-    expect(items[2].textContent).toContain('歪比 · test');
-    expect(items[2].textContent).toContain('wai@test');
-    expect(items[3].textContent).toContain('max');
+    expect(items[1].textContent).toContain('Sam');
+    expect(items[1].textContent).toContain('pm@example');
+    expect(items[2].textContent).toContain('歪比 · sample');
+    expect(items[2].textContent).toContain('wai@sample');
+    expect(items[3].textContent).toContain('Sam');
     expect(items[3].textContent).toContain('alice@example.com');
     const unnamedMonoSpans = Array.from(items[4].querySelectorAll('span.font-mono'));
     expect(unnamedMonoSpans).toHaveLength(1);
-    expect(unnamedMonoSpans[0].textContent).toBe('ops@harbor');
+    expect(unnamedMonoSpans[0].textContent).toBe('ops@sandbox');
 
     // Picking the second same-named contact serializes its exact address, not the first's.
     act(() => {
@@ -472,7 +472,7 @@ describe('MentionEditor typed mentions', () => {
       const last = onChange.mock.calls.at(-1);
       expect(last?.[0]).toBe('@<mail:alice@example.com>');
       expect(last?.[1]).toEqual([
-        { kind: 'mail', address: 'alice@example.com', display_name: 'max' },
+        { kind: 'mail', address: 'alice@example.com', display_name: 'Sam' },
       ]);
     });
 

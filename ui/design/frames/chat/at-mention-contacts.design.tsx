@@ -1,8 +1,8 @@
 // Open `@` mention picker in a partner's chat with the Contacts (通讯录) group
-// between local partners and enabled Agents — covering an Avibe friend (`max`
-// `pm@littlemax`), a partner on one of his own other Avibes (`歪比 · test`
-// `wai@test`), an ordinary email contact (`Alice` `alice@example.com`), and an
-// unnamed address (`ops@harbor`), plus resulting contact chips in the transcript.
+// between local partners and enabled Agents — covering an Avibe friend (`Sam`
+// `pm@example`), a partner on one of his own other Avibes (`歪比 · sample`
+// `wai@sample`), an ordinary email contact (`Alice` `alice@example.com`), and an
+// unnamed address (`ops@sandbox`), plus resulting contact chips in the transcript.
 import { Route, Routes } from 'react-router-dom';
 
 import { ChatPage } from '@/components/workbench/ChatPage';
@@ -24,10 +24,10 @@ const friendsFixture = {
   ordinary: true,
   friends: [
     {
-      id: 'fr_max',
-      avibe: 'littlemax',
-      address: 'pm@littlemax',
-      name: 'max',
+      id: 'fr_sam',
+      avibe: 'example',
+      address: 'pm@example',
+      name: 'Sam',
       named: true,
       remark: null,
       since: at(240),
@@ -57,9 +57,9 @@ const friendsFixture = {
       with: [{ bot: 'main', name: main.display_name, letters: 2, last: at(35) }],
     },
     {
-      id: 'fr_harbor',
-      avibe: 'harbor',
-      address: 'ops@harbor',
+      id: 'fr_sandbox',
+      avibe: 'sandbox',
+      address: 'ops@sandbox',
       name: null,
       named: false,
       remark: null,
@@ -75,8 +75,8 @@ const friendsFixture = {
   ],
   own: [
     {
-      id: 'own_test',
-      avibe: 'test',
+      id: 'own_sample',
+      avibe: 'sample',
       since: at(360),
       last: at(20),
       state: 'friend',
@@ -107,15 +107,15 @@ const messages = [
       'm_contact_ask',
       'user',
       pick(
-        '给 @<mail:pm@littlemax> 和 @<mail:wai@test> 各发一封信，同步一下今天发版的时间窗口。',
-        'Send a letter to @<mail:pm@littlemax> and @<mail:wai@test> with today’s release window.',
+        '给 @<mail:pm@example> 和 @<mail:wai@sample> 各发一封信，同步一下今天发版的时间窗口。',
+        'Send a letter to @<mail:pm@example> and @<mail:wai@sample> with today’s release window.',
       ),
       8,
     ),
     content: {
       references: [
-        { kind: 'mail' as const, address: 'pm@littlemax', display_name: 'max' },
-        { kind: 'mail' as const, address: 'wai@test', display_name: pick('歪比 · test', 'Vibey · test') },
+        { kind: 'mail' as const, address: 'pm@example', display_name: 'Sam' },
+        { kind: 'mail' as const, address: 'wai@sample', display_name: pick('歪比 · sample', 'Vibey · sample') },
       ],
     },
   },
@@ -125,15 +125,15 @@ const messages = [
       'm_contact_reply',
       'agent',
       pick(
-        '好的，我先给 @<mail:pm@littlemax> 和 @<mail:wai@test> 发信，有回复马上转给你。',
-        'On it — I’ll write to @<mail:pm@littlemax> and @<mail:wai@test> now and pass along their replies.',
+        '好的，我先给 @<mail:pm@example> 和 @<mail:wai@sample> 发信，有回复马上转给你。',
+        'On it — I’ll write to @<mail:pm@example> and @<mail:wai@sample> now and pass along their replies.',
       ),
       6,
     ),
     content: {
       references: [
-        { kind: 'mail' as const, address: 'pm@littlemax', display_name: 'max' },
-        { kind: 'mail' as const, address: 'wai@test', display_name: pick('歪比 · test', 'Vibey · test') },
+        { kind: 'mail' as const, address: 'pm@example', display_name: 'Sam' },
+        { kind: 'mail' as const, address: 'wai@sample', display_name: pick('歪比 · sample', 'Vibey · sample') },
       ],
     },
   },

@@ -149,6 +149,17 @@ def presentation(link: registry.Link) -> str | None:
         return name if isinstance(name, str) and name.strip() else None
 
 
+def mail_names(link: registry.Link, addresses) -> dict[str, str | None]:
+    """Optional contact names for speech projection, never blocking output delivery."""
+    from core import mail_box
+
+    with registry.request_reader(link) as conn:
+        try:
+            return mail_box.shown_names(conn, addresses)
+        except Exception:
+            return {}
+
+
 def output_page(link: registry.Link, request_id: str, turn_id: str | None, after: int = 0) -> dict:
     """A bounded authorized page, separate from the always-readable lifecycle.
 

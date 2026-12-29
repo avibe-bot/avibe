@@ -407,7 +407,7 @@ describe('linkifyMentions', () => {
 describe('referenceToMarker', () => {
   it('writes the kind into every @ marker', () => {
     expect(referenceToMarker({ kind: 'bot', handle: 'cso', display_name: '首席安全官' })).toBe('@<bot:cso>');
-    expect(referenceToMarker({ kind: 'mail', address: 'pm@littlemax', display_name: 'max' })).toBe('@<mail:pm@littlemax>');
+    expect(referenceToMarker({ kind: 'mail', address: 'pm@example', display_name: 'Sam' })).toBe('@<mail:pm@example>');
     expect(referenceToMarker({ kind: 'agent', name: 'reviewer' })).toBe('@<agent:reviewer>');
     expect(referenceToMarker({ kind: 'session', session_id: 'ses6jr7c5h2q6' })).toBe('#<ses6jr7c5h2q6>');
     expect(referenceToMarker({ kind: 'session', session_id: 'topk7m2x9qf4c' })).toBe('#<topk7m2x9qf4c>');
@@ -416,69 +416,69 @@ describe('referenceToMarker', () => {
 
 describe('mail contact mentions', () => {
   it('linkifies @<mail:...> with owner display_name when present and address alone for other readers', () => {
-    const input = 'Ask @<mail:pm@littlemax>, `@<mail:wai@test>`, and @<mail:alice@example.com> plus @<mail:not-an-address>.';
+    const input = 'Ask @<mail:pm@example>, `@<mail:wai@sample>`, and @<mail:alice@example.com> plus @<mail:not-an-address>.';
     const owner = linkifyMentions(input, [
-      { kind: 'mail', address: 'pm@littlemax', display_name: 'max' },
-      { kind: 'mail', address: 'wai@test', display_name: '歪比 · test' },
+      { kind: 'mail', address: 'pm@example', display_name: 'Sam' },
+      { kind: 'mail', address: 'wai@sample', display_name: '歪比 · sample' },
       { kind: 'mail', address: 'alice@example.com' },
     ]);
     const ownerReplaced = verifyEdits(input, owner.text, owner.edits);
     expect(ownerReplaced).toEqual([
-      ['@<mail:pm@littlemax>', '[@max](avibe-mention:mail:pm%40littlemax)'],
-      ['`@<mail:wai@test>`', '[@歪比 · test](avibe-mention:mail:wai%40test)'],
+      ['@<mail:pm@example>', '[@Sam](avibe-mention:mail:pm%40example)'],
+      ['`@<mail:wai@sample>`', '[@歪比 · sample](avibe-mention:mail:wai%40sample)'],
       ['@<mail:alice@example.com>', '[@alice@example.com](avibe-mention:mail:alice%40example.com)'],
       ['@<mail:not-an-address>', '@\\<mail:not-an-address>'],
     ]);
 
     // Non-owner receives refs without display_name -> renders address alone.
     const member = linkifyMentions(input, [
-      { kind: 'mail', address: 'pm@littlemax' },
-      { kind: 'mail', address: 'wai@test' },
+      { kind: 'mail', address: 'pm@example' },
+      { kind: 'mail', address: 'wai@sample' },
     ]);
-    expect(member.text).toContain('[@pm@littlemax](avibe-mention:mail:pm%40littlemax)');
-    expect(member.text).toContain('[@wai@test](avibe-mention:mail:wai%40test)');
-    expect(member.text).not.toContain('[@max]');
+    expect(member.text).toContain('[@pm@example](avibe-mention:mail:pm%40example)');
+    expect(member.text).toContain('[@wai@sample](avibe-mention:mail:wai%40sample)');
+    expect(member.text).not.toContain('[@Sam]');
     expect(member.text).not.toContain('歪比');
 
     // Agent reply resolves mail contacts when present in references and round-trips hrefs.
     const reply = linkifyMentions(
-      'Wrote to @<mail:pm@littlemax>, [max](@<mail:wai@test>), and `@<mail:alice@example.com>`.',
+      'Wrote to @<mail:pm@example>, [Sam](@<mail:wai@sample>), and `@<mail:alice@example.com>`.',
       [
-        { kind: 'mail', address: 'pm@littlemax', display_name: 'max' },
-        { kind: 'mail', address: 'wai@test' },
+        { kind: 'mail', address: 'pm@example', display_name: 'Sam' },
+        { kind: 'mail', address: 'wai@sample' },
         { kind: 'mail', address: 'alice@example.com', display_name: 'Alice' },
       ],
       { agentReply: true },
     );
     expect(reply.text).toBe(
-      'Wrote to [@max](avibe-mention:mail:pm%40littlemax), [@wai@test](avibe-mention:mail:wai%40test), and [@Alice](avibe-mention:mail:alice%40example.com).',
+      'Wrote to [@Sam](avibe-mention:mail:pm%40example), [@wai@sample](avibe-mention:mail:wai%40sample), and [@Alice](avibe-mention:mail:alice%40example.com).',
     );
-    expect(parseMentionHref('avibe-mention:mail:pm%40littlemax')).toEqual({
+    expect(parseMentionHref('avibe-mention:mail:pm%40example')).toEqual({
       kind: '@',
       target: 'mail',
-      value: 'pm@littlemax',
+      value: 'pm@example',
     });
     expect(dedupeReferences([
-      { kind: 'mail', address: 'pm@littlemax', display_name: 'max' },
-      { kind: 'mail', address: 'PM@littlemax', display_name: 'max' },
-      { kind: 'mail', address: 'max@example.com', display_name: 'max' },
+      { kind: 'mail', address: 'pm@example', display_name: 'Sam' },
+      { kind: 'mail', address: 'PM@example', display_name: 'Sam' },
+      { kind: 'mail', address: 'sam@example.com', display_name: 'Sam' },
     ])).toHaveLength(2);
   });
 
   it('formats resolved mail contacts in plain-text summaries for owner and non-owner', () => {
-    const line = 'Ping @<mail:pm@littlemax> and `@<mail:wai@test>`';
+    const line = 'Ping @<mail:pm@example> and `@<mail:wai@sample>`';
     expect(
       formatMentionsPlainText(line, [
-        { kind: 'mail', address: 'pm@littlemax', display_name: 'max' },
-        { kind: 'mail', address: 'wai@test', display_name: '歪比 · test' },
+        { kind: 'mail', address: 'pm@example', display_name: 'Sam' },
+        { kind: 'mail', address: 'wai@sample', display_name: '歪比 · sample' },
       ]),
-    ).toBe('Ping @max and @歪比 · test');
+    ).toBe('Ping @Sam and @歪比 · sample');
     expect(
       formatMentionsPlainText(line, [
-        { kind: 'mail', address: 'pm@littlemax' },
-        { kind: 'mail', address: 'wai@test' },
+        { kind: 'mail', address: 'pm@example' },
+        { kind: 'mail', address: 'wai@sample' },
       ]),
-    ).toBe('Ping @pm@littlemax and @wai@test');
+    ).toBe('Ping @pm@example and @wai@sample');
   });
 });
 
