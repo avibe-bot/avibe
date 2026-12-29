@@ -151,7 +151,7 @@ if err == .success, let wins = winsObj as? [AXUIElement], let win = wins.first {
 """
 
 SEED_INBOX_CODE = r"""
-import json
+import json, os
 from datetime import datetime, timedelta, timezone
 from core.bots import BotService
 from storage import messages_service as svc, projects_service, workbench_sessions_service as sessions
@@ -163,12 +163,15 @@ now = datetime.now(timezone.utc)
 with BotService() as bots:
     bots.ensure_main_bot()
 
+ws_dir = os.path.join(os.environ["AVIBE_HOME"], "glow-check-ws")
+os.makedirs(ws_dir, exist_ok=True)
+
 with engine.begin() as conn:
     projects = projects_service.list_projects(conn)
     if projects:
         scope_id = projects[0]["scope_id"]
     else:
-        proj = projects_service.create_project(conn, name="Glow Check Workspace", path="/tmp/glow-check-ws")
+        proj = projects_service.create_project(conn, ws_dir, display_name="Glow Check Workspace")
         scope_id = proj["scope_id"]
 
     created = []
@@ -636,7 +639,9 @@ def main() -> int:
             # 3. Seed 25 unread Inbox sessions via Avibe.app's OWN bundled runtime Python
             bundled_py = find_bundled_python(home, manifest)
             evidence["bundled_python"] = str(bundled_py)
-            seed_res = run_cmd([str(bundled_py), "-I", "-B", "-c", SEED_INBOX_CODE], env=env, timeout=60)
+            seed_res = run_cmd([str(bundled_py), "-I", "-B", "-c", SEED_INBOX_CODE], env=env, timeout=60, check=False)
+            if seed_res.returncode != 0:
+                raise RuntimeError(f"seed failed rc={seed_res.returncode} stdout={seed_res.stdout} stderr={seed_res.stderr}")
             evidence["seed"] = json.loads(seed_res.stdout.strip().splitlines()[-1])
 
             # 4. Wait for WKWebView AX tree and resize window cleanly to 1280x760
@@ -647,7 +652,7 @@ def main() -> int:
 
             wait_for(_web_ready, 45, "WKWebView AX tree ready")
             time.sleep(2.0)
-            resize_out = run_cmd([str(resize_bin), str(app_proc.pid), "60", "45", "1280", "760"], check=False).stdout.strip()
+            resize_out = run_cmd([str(resize_bin), str(app_proc.pid), "0", "31", "1024", "720"], check=False).stdout.strip()
             time.sleep(0.8)
             evidence["window_resize"] = resize_out
             evidence["initial_window"] = get_window_info(win_bin, app_proc.pid)
