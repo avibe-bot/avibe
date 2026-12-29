@@ -12,18 +12,46 @@ from threading import Event, Lock
 import json
 import os
 import secrets
+import sqlite3
 import stat
 import time
 
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
 
 from config.v2_config import V2Config
+from core.mobile_health_contract import ChannelRegistryUnavailable, PairedSourceLocked
 from vibe.health_refusal_log import log_device_cause
 from vibe.system_secrets import try_remote_config_lock as try_config_file_lock
 from storage.db import try_admitted_sqlite_writer
+from storage.device_cutover_admission import CutoverBusy
+from storage.lock import MigrationLockTimeout
 from storage import mobile_read_proof as proof
 from storage import device_channel_registry as registry
 from storage.device_channel_registry import active_link_locked, active_link_idle_cutoff_locked
+
+
+def _proof_busy(exc):
+    try:
+        if isinstance(exc, (MigrationLockTimeout, PairedSourceLocked)):
+            return True
+        if isinstance(exc, TimeoutError):
+            # Credential generation changes also raise TimeoutError, but are not lock contention.
+            return exc.args in (('config is busy',), ('database factory busy',))
+        if isinstance(exc, (ChannelRegistryUnavailable, CutoverBusy)):
+            # read_links raises from None; the original SQLite error is still its context.
+            exc = exc.__cause__ or exc.__context__
+        if isinstance(exc, DBAPIError):
+            exc = exc.orig
+        if not isinstance(exc, sqlite3.OperationalError):
+            return False
+        code = getattr(exc, 'sqlite_errorcode', None)
+        if code is not None:
+            return code & 0xff in (5, 6)  # SQLITE_BUSY / SQLITE_LOCKED, including extended codes
+        # Python 3.10 has no result code. Never format the exception.
+        return exc.args[0].partition(':')[0] in ('database is locked', 'database table is locked', 'database schema is locked')
+    except Exception:
+        return False  # A diagnostic cannot break an optional operation.
 
 
 def _optional(fn):
@@ -33,11 +61,12 @@ def _optional(fn):
     def attempt(*args, **kwargs):
         try:
             return fn(*args, **kwargs)
-        except Exception:
-            cause = {'has_witness': 'witness_read_failed', 'reserve': 'reservation_failed',
-                     '_stage': 'stage_failed', 'publish_base': 'publish_failed'}.get(fn.__name__)
-            if cause:
-                log_device_cause('schedule_proof', cause)
+        except Exception as exc:
+            step = {'has_witness': 'witness_read', 'reserve': 'reservation',
+                    '_stage': 'stage', 'publish_base': 'publish'}.get(fn.__name__)
+            if step:
+                cause = step + ('_busy' if _proof_busy(exc) else '_failed')
+                log_device_cause('schedule_proof', cause, error=exc)
             return None
     return attempt
 
