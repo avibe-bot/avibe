@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import event
 
 from storage import message_deliveries as store, projects_service, room_numbers, rooms, topic_list_setting, turn_speech
 from tests.test_partner_topic_talk import create, end, send, start, talk  # noqa: F401
@@ -492,6 +493,56 @@ async def test_a_turn_that_has_begun_is_answered_whatever_the_switch_says_by_now
     with engine.connect() as conn:  # The next one is a Turn as before, and without the key what is said there loses its number.
         assert not turn_speech.marked(conn, after)
         assert room_numbers.number_for(conn, sid, next(row['id'] for row in rows(engine, sid) if row['text'] == 'And now?')) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('before', ['spoke', 'wrote a letter', 'answered a script', 'nothing'])
+async def test_who_has_learnt_to_speak_is_told_when_its_final_message_is_shown_again(chat, monkeypatch, before):
+    """The switch is turned back, and the chat goes on as it remembers. As a letter its words would come back to itself, and
+    he would never see them. Who never spoke that way writes itself a letter, as ever."""
+    from core.speech_route import send_room
+    from tests.test_agent_messages import _send
+    from tests.test_speech_route import _request
+
+    engine, owner, wakes, sid = chat
+    if before == 'answered a script':  # Its final message was shown while the switch was on, and has a number.
+        await answer_a_script(engine, owner, wakes, sid)
+        with engine.connect() as conn:
+            assert room_numbers.number_for(conn, sid, rows(engine, sid)[-1]['id'])
+    send(owner, sid, 'What is left?', key='one')
+    tid = await begin(engine, wakes[-1])
+    if before == 'spoke':
+        await step(engine, tid, 'a', address=sid, words='Two things.', person=sid)
+    elif before == 'wrote a letter':
+        for receiver in ('ses_main', sid):
+            _send(engine, f'out {receiver}', sender=sid, receiver=receiver)
+        with engine.begin() as conn:
+            assert conn.exec_driver_sql('UPDATE agent_messages SET sender_turn_id=? WHERE sender_session_id=?', (tid, sid)).rowcount == 2
+    assert end(engine, tid, text='Answered.')
+    with engine.begin() as conn:
+        turn_speech.set_every_session(conn, False)
+    monkeypatch.setenv('AVIBE_SESSION_ID', sid)
+    assert send_room(None, _request(sid)) is None  # Nothing runs: a script of its own wakes it.
+    send(owner, sid, 'And now?', key='two')
+    await begin(engine, wakes[-1], 'turn_after')
+    refused = dict(ok=False, code='room_final_is_read', handle=sid)
+    assert send_room(None, _request(sid)) == send_room(None, _request(f'{sid}/1')) == (refused if before == 'spoke' else None)
+    # What it plainly means for itself stays a letter, and so does the word of its Watch.
+    assert send_room(None, _request(sid, queue=True)) is send_room(None, _request(sid, later=True)) is None
+    monkeypatch.setenv('AVIBE_CALLER_SOURCE', 'watch')
+    assert send_room(None, _request(sid)) is None
+
+
+def test_whether_it_has_spoken_is_looked_up_by_the_pair(chat):
+    """In every letter a Session writes to itself while the switch is off, and some have written thousands to others."""
+    engine, _, _, sid = chat
+    seen = []
+    with engine.connect() as conn:
+        event.listen(conn, 'before_cursor_execute', lambda _c, _cur, statement, values, *_: seen.append((statement, values)))
+        assert turn_speech._has_spoken(conn, sid) is False
+        (statement, values), = seen
+        plan = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, values)]
+    assert plan == ['SEARCH agent_messages USING INDEX ix_agent_messages_pair (sender_session_id=? AND receiver_session_id=?)']
 
 
 @pytest.mark.asyncio
