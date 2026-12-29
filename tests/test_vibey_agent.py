@@ -3821,16 +3821,16 @@ def _settle_speech(engine, tid, outcome, evidence):
     return result
 
 
-@pytest.mark.parametrize('mark', [True])
 @pytest.mark.parametrize('body', ['private-final-491', ''])
 async def test_partner_end_uses_the_start_snapshot_even_after_switch_changes(
-    engine, speech_partner, tmp_path, published, continuation_policy, mark, body,
+    engine, speech_partner, tmp_path, published, continuation_policy, body,
 ):
-    """Freeze the marked partner reply policy on the Turn's start snapshot."""
+    """Freeze the marked partner reply policy on the Turn's start snapshot. Words that nobody was told are asked about once
+    (``core.closing_slip``), and what is written then is shown to nobody either."""
     from storage import turn_speech
 
     continuation_policy(initial_delay_s=0)
-    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(body))], [Done(assistant('second'))]],
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(body))], [Done(assistant('private-second-492'))]],
                        session_id='ses_main')
     request = harness.request('answer', message_kind='original')
     tid = _turn(request.context)
@@ -3839,26 +3839,21 @@ async def test_partner_end_uses_the_start_snapshot_even_after_switch_changes(
     await harness.agent.handle_message(request)
     [terminal] = harness.controller.terminals
     assert not terminal['is_error']
-    assert len(harness.provider.requests) == (1 if mark or body else 2)
+    said = [body, 'private-second-492'] if body else ['']
+    assert len(harness.provider.requests) == len(said)
     [evidence] = harness.controller.terminal_evidence
     assert not harness.rows('notify') and not harness.rows('error')
-    if mark:
-        assert not harness.rows('result') and evidence['result_text'] == ''
-        [hidden] = harness.rows('assistant')
-        assert hidden['content_text'] == ''
-        if body:
-            assert (await harness.context_rows())[-1].message.content[0] == text(body)
-            assert body not in repr(published) and body not in repr(evidence)
-    else:
-        [result] = harness.rows('result')
-        assert result['content_text'] == (body or 'second')
-        assert evidence['result_text'] == (body or 'second')
-        assert 'speech_footer' not in evidence and 'final_empty' not in evidence
+    assert not harness.rows('result') and evidence['result_text'] == ''
+    assert [row['content_text'] for row in harness.rows('assistant')] == [''] * len(said)
+    if body:
+        answers = [row.message.content[0].text for row in await harness.context_rows() if row.kind == 'response']
+        assert answers == said
+        assert not any(words in repr(published) + repr(evidence) for words in said)
     assert _settle_speech(engine, tid, 'completed', evidence)['changed']
     assert not _settle_speech(engine, tid, 'completed', evidence)['changed']
     with engine.connect() as conn:
         turn = message_deliveries.get_turn(conn, tid)
-        assert turn_speech.marked(conn, tid) is bool(mark)
+        assert turn_speech.marked(conn, tid)
         facts = json.loads(turn['terminal_evidence_json'])
         assert 'speech' not in facts and 'at_rest' not in facts
         assert facts['delegation_receipt_eligible'] is True
