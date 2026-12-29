@@ -236,6 +236,26 @@ Foreground delivery is the unpatched driver's own `delivery_mode:
 are forwarded unchanged since #3050; neither is an implicit fallback for this
 patch, whose raw selector stays background-only.
 
+## Whole-desktop typing (macOS and Windows)
+
+`0009-macos-desktop-typing.patch` follows `0008` on macOS. Windows includes
+this behavior in `0007-windows-desktop-control.patch`. Both accept 1–2000
+Unicode scalars per `type` action. The full scene and target checks remain
+before and after the audit and before the first key. Later keys recheck frame
+expiry, live policy and platform permissions or token/desktop availability,
+then only the visible focused window. Its PID, window ID, layer, app name and
+bundle ID (macOS) or process image (Windows) must still match. Windows also
+rechecks target integrity. A changed document title or resized editor alone
+no longer interrupts typing. macOS reuses one event source for Unicode text.
+
+An interrupted `type` reports `characters_sent` alongside `dispatched: null`
+in the fresh frame's `refusal`, or in the driver error when there is no fresh
+frame. `desktop_input_failed` also carries the count for typing. It measures
+the dispatched input prefix in Unicode scalars, not verified document edits:
+CR and LF each send Return, while CRLF sends one Return and counts as two.
+Pre-dispatch refusals and other actions omit the field. No automatic retry,
+tool snapshot, policy or profile marker change is involved.
+
 ## Windows desktop control
 
 Patch: `patches/0007-windows-desktop-control.patch`, applied after `0001` and

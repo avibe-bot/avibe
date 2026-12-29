@@ -251,10 +251,10 @@ index d1f2a44..0f87877 100644
      // for A-Z and 0-9. Resolve the documented alphanumeric vocabulary
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_admission.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_admission.rs
 new file mode 100644
-index 0000000..48c7919
+index 0000000..33d58e5
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_admission.rs
-@@ -0,0 +1,717 @@
+@@ -0,0 +1,727 @@
 +//! Capture-side admission and target attribution for Windows desktop control.
 +//!
 +//! This module creates no input events. Capture blanks Avibe's own native
@@ -405,6 +405,16 @@ index 0000000..48c7919
 +    pub app_name: String,
 +    pub title: String,
 +    #[serde(skip)]
++    pub process_image: Option<String>,
++}
++
++/// The stable portion of a focused window; editing can change its title and bounds.
++#[derive(Clone, Debug)]
++pub(super) struct TypingIdentity {
++    pub pid: u32,
++    pub window_id: u64,
++    pub layer: i32,
++    pub app_name: String,
 +    pub process_image: Option<String>,
 +}
 +
@@ -974,10 +984,10 @@ index 0000000..48c7919
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_control.rs
 new file mode 100644
-index 0000000..ff50159
+index 0000000..475f2cf
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_control.rs
-@@ -0,0 +1,1970 @@
+@@ -0,0 +1,2196 @@
 +//! Guarded Windows full-desktop observation and input tools for Avibe.
 +//!
 +//! Registration is gated on embedded mode, a managed policy ceiling listing
@@ -1002,6 +1012,7 @@ index 0000000..ff50159
 +use std::sync::{Arc, OnceLock};
 +use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 +
++const MAX_TYPE_CHARS: usize = 2000;
 +const FRAME_LIFETIME: Duration = Duration::from_secs(60);
 +const OBSERVE_TOOL: &str = "get_avibe_desktop_state";
 +const INPUT_TOOL: &str = "avibe_desktop_input";
@@ -1522,8 +1533,13 @@ index 0000000..ff50159
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub(super) enum DispatchError {
 +    Refused(Refusal),
-+    Interrupted(Refusal),
-+    Input,
++    Interrupted {
++        reason: Refusal,
++        characters_sent: Option<usize>,
++    },
++    Input {
++        characters_sent: Option<usize>,
++    },
 +}
 +
 +impl From<Refusal> for DispatchError {
@@ -1575,7 +1591,7 @@ index 0000000..ff50159
 +    for step in 1..=steps {
 +        if let Err(reason) = recheck_policy() {
 +            // Guard drops on return and emits button_up at the last cursor position.
-+            return Err(DispatchError::Interrupted(reason));
++            return Err(DispatchError::interrupted(reason));
 +        }
 +        let (x, y) = if step == steps {
 +            to
@@ -1602,7 +1618,7 @@ index 0000000..ff50159
 +                let slice = remaining.min(25);
 +                sleep_step(Duration::from_millis(slice));
 +                remaining -= slice;
-+                recheck_policy().map_err(DispatchError::Interrupted)?;
++                recheck_policy().map_err(DispatchError::interrupted)?;
 +            }
 +        }
 +    }
@@ -1613,6 +1629,19 @@ index 0000000..ff50159
 +        return Err(err);
 +    }
 +    Ok(())
++}
++
++fn parse_action(value: &Value) -> Result<Action, Refusal> {
++    let action = serde_json::from_value::<Action>(value.clone())
++        .map_err(|_| Refusal::TargetUnverified)?;
++    if matches!(&action, Action::Type { text } if text.is_empty() || text.chars().count() > MAX_TYPE_CHARS)
++        || matches!(&action, Action::Hotkey { modifiers, .. } if modifiers.is_empty() || modifiers.len() > 4)
++        || matches!(&action, Action::Drag { steps: Some(steps), .. } if *steps == 0 || *steps > MAX_DRAG_STEPS)
++        || matches!(&action, Action::Drag { duration_ms: Some(duration_ms), .. } if *duration_ms > MAX_DRAG_DURATION_MS)
++    {
++        return Err(Refusal::TargetUnverified);
++    }
++    Ok(action)
 +}
 +
 +impl DesktopControl {
@@ -1713,61 +1742,96 @@ index 0000000..ff50159
 +                "Desktop input dispatched. Observe the desktop to verify its effect.",
 +            )
 +            .with_structured(json!({"effect": "unverifiable"})),
-+            Err(
-+                DispatchError::Refused(Refusal::TargetChanged)
-+                | DispatchError::Interrupted(Refusal::TargetChanged),
-+            ) => {
-+                let interrupted = matches!(status, Err(DispatchError::Interrupted(_)));
-+                let mut fresh = Self::observe(&mut frames, &session, policy_path);
-+                if fresh.is_error != Some(true) {
-+                    if let Some(data) = fresh.structured_content.as_mut() {
-+                        data["refusal"] = json!({
-+                            "code": "desktop_target_changed",
-+                            "dispatched": if interrupted { None } else { Some(false) },
-+                        });
-+                    }
-+                    return fresh;
-+                }
-+                // Preserve terminal runtime/desktop/policy refusals rather
-+                // than masking them as `desktop_target_changed` when no input
-+                // was dispatched.
-+                if !interrupted
-+                    && fresh
-+                        .structured_content
-+                        .as_ref()
-+                        .and_then(|v| v.get("code"))
-+                        .and_then(Value::as_str)
-+                        .is_some_and(|code| {
-+                            matches!(
-+                                code,
-+                                "administrator_runtime_refused"
-+                                    | "desktop_unavailable"
-+                                    | "desktop_mode_disabled"
-+                            )
-+                        })
-+                {
-+                    return fresh;
-+                }
-+                refusal_with_dispatch(
-+                    Refusal::TargetChanged,
-+                    if interrupted { None } else { Some(false) },
-+                )
-+            }
-+            Err(DispatchError::Refused(reason)) => refusal(reason),
-+            Err(DispatchError::Interrupted(reason)) => refusal_with_dispatch(reason, None),
-+            Err(DispatchError::Input) => ToolResult::error(
-+                "Desktop input may have been partially dispatched. Observe again before taking another action.",
-+            )
-+            .with_structured(json!({"code": "desktop_input_failed"})),
++            Err(error) => error.into_result(|| Self::observe(&mut frames, &session, policy_path)),
 +        }
 +    }
 +}
 +
-+fn refusal(reason: Refusal) -> ToolResult {
-+    refusal_with_dispatch(reason, Some(false))
++impl DispatchError {
++    fn interrupted(reason: Refusal) -> Self {
++        Self::Interrupted {
++            reason,
++            characters_sent: None,
++        }
++    }
++
++    fn into_result(self, refresh: impl FnOnce() -> ToolResult) -> ToolResult {
++        let (reason, dispatched, characters_sent) = match self {
++            Self::Refused(reason) => (reason, Some(false), None),
++            Self::Interrupted {
++                reason,
++                characters_sent,
++            } => (reason, None, characters_sent),
++            Self::Input { characters_sent } => {
++                let mut payload = json!({"code": "desktop_input_failed"});
++                if let Some(sent) = characters_sent {
++                    payload["characters_sent"] = json!(sent);
++                }
++                return ToolResult::error(
++                    "Desktop input may have been partially dispatched. Observe again before taking another action.",
++                )
++                .with_structured(payload);
++            }
++        };
++        if reason == Refusal::TargetChanged {
++            let mut fresh = refresh();
++            if fresh.is_error != Some(true) {
++                if let Some(data) = fresh.structured_content.as_mut() {
++                    data["refusal"] = json!({"code": reason.code(), "dispatched": dispatched});
++                    if let Some(sent) = characters_sent {
++                        data["refusal"]["characters_sent"] = json!(sent);
++                    }
++                    return fresh;
++                }
++            }
++            // Preserve terminal runtime/desktop/policy refusals rather
++            // than masking them as `desktop_target_changed` when no input
++            // was dispatched.
++            if dispatched == Some(false)
++                && fresh
++                    .structured_content
++                    .as_ref()
++                    .and_then(|v| v.get("code"))
++                    .and_then(Value::as_str)
++                    .is_some_and(|code| {
++                        matches!(
++                            code,
++                            "administrator_runtime_refused"
++                                | "desktop_unavailable"
++                                | "desktop_mode_disabled"
++                        )
++                    })
++            {
++                return fresh;
++            }
++        }
++        refusal_with_dispatch(reason, dispatched, characters_sent)
++    }
 +}
 +
-+fn refusal_with_dispatch(reason: Refusal, dispatched: Option<bool>) -> ToolResult {
++fn interruption_message(
++    message: &str,
++    characters_sent: Option<usize>,
++    payload: &mut Value,
++) -> String {
++    match characters_sent {
++        Some(sent) => {
++            payload["characters_sent"] = json!(sent);
++            format!("{message} Typing stopped after {sent} characters were sent.")
++        }
++        None => message.to_owned(),
++    }
++}
++
++fn refusal(reason: Refusal) -> ToolResult {
++    refusal_with_dispatch(reason, Some(false), None)
++}
++
++fn refusal_with_dispatch(
++    reason: Refusal,
++    dispatched: Option<bool>,
++    characters_sent: Option<usize>,
++) -> ToolResult {
 +    let message = match reason {
 +        Refusal::DesktopSceneUnavailable => "The Windows desktop scene is currently unavailable.",
 +        Refusal::DesktopUnavailable => {
@@ -1791,12 +1855,13 @@ index 0000000..ff50159
 +    };
 +    let mut payload = json!({
 +        "code": reason.code(),
-+        "message": message,
 +        "dispatched": dispatched,
 +    });
 +    if let Some(reason_tag) = reason.reason() {
 +        payload["params"] = json!({ "reason": reason_tag });
 +    }
++    let message = interruption_message(message, characters_sent, &mut payload);
++    payload["message"] = json!(message);
 +    ToolResult::error(message).with_structured(payload)
 +}
 +
@@ -1827,39 +1892,19 @@ index 0000000..ff50159
 +        .collect()
 +}
 +
-+/// Focused-window revalidation for subsequent characters of an in-flight
-+/// `type` action. Tolerates expected in-place document title changes (such as
-+/// unsaved-document markers like `*Untitled - Notepad`) while strictly
-+/// enforcing display layout, window handle/PID/layer/process identity, and
-+/// live focus.
-+fn checked_typing_continuation<'a>(seen: &Scene, live: &'a Scene) -> Result<&'a Window, Refusal> {
-+    if seen.displays != live.displays {
-+        return Err(Refusal::TargetChanged);
-+    }
-+    match (seen.focused(), live.focused()) {
++fn checked_typing_continuation(
++    observed: Option<&Window>,
++    current: Option<&admission::TypingIdentity>,
++) -> Result<(), Refusal> {
++    match (observed, current) {
 +        (Some(observed), Some(current))
 +            if observed.pid == current.pid
 +                && observed.window_id == current.window_id
 +                && observed.layer == current.layer
 +                && observed.app_name == current.app_name
-+                && observed.process_image == current.process_image =>
-+        {
-+            Ok(current)
-+        }
-+        (None, None) => Err(Refusal::TargetUnverified),
++                && observed.process_image == current.process_image => Ok(()),
 +        _ => Err(Refusal::TargetChanged),
 +    }
-+}
-+
-+fn verify_live_typing_continuation(frame: &Frame, policy_path: &Path) -> Result<(), Refusal> {
-+    verify_policy_and_runtime(frame, policy_path)?;
-+    let live = Scene::read().map_err(|_| Refusal::DesktopSceneUnavailable)?;
-+    let target = checked_typing_continuation(&frame.scene, &live)?;
-+    if let Err(err) = crate::security::ensure_window_target_allowed(target.window_id) {
-+        return Err(admission::map_security_error(&err));
-+    }
-+    verify_policy_and_runtime(frame, policy_path)?;
-+    Ok(())
 +}
 +
 +fn verify_policy_and_runtime(frame: &Frame, policy_path: &Path) -> Result<(), Refusal> {
@@ -1952,9 +1997,9 @@ index 0000000..ff50159
 +        let sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
 +        if sent != 1 {
 +            if !crate::diagnostics::desktop_state().action_desktop_is_available() {
-+                return Err(DispatchError::Interrupted(Refusal::DesktopUnavailable));
++                return Err(DispatchError::interrupted(Refusal::DesktopUnavailable));
 +            }
-+            return Err(DispatchError::Input);
++            return Err(DispatchError::Input { characters_sent: None });
 +        }
 +    }
 +    Ok(())
@@ -1962,6 +2007,7 @@ index 0000000..ff50159
 +
 +fn send_keyboard_inputs(
 +    events: &[windows::Win32::UI::Input::KeyboardAndMouse::INPUT],
++    typed: Option<std::ops::Range<usize>>,
 +) -> Result<(), DispatchError> {
 +    use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
 +    if events.is_empty() {
@@ -1969,10 +2015,15 @@ index 0000000..ff50159
 +    }
 +    let sent = unsafe { SendInput(events, std::mem::size_of::<INPUT>() as i32) };
 +    if sent as usize != events.len() {
++        // Partial SendInput: only count the scalar if its last UTF-16 key down
++        // (or Return down) was accepted. The missing final key up is not text.
++        let characters_sent = typed.map(|range| {
++            if sent as usize + 1 == events.len() { range.end } else { range.start }
++        });
 +        if !crate::diagnostics::desktop_state().action_desktop_is_available() {
-+            return Err(DispatchError::Interrupted(Refusal::DesktopUnavailable));
++            return Err(DispatchError::Interrupted { reason: Refusal::DesktopUnavailable, characters_sent });
 +        }
-+        return Err(DispatchError::Input);
++        return Err(DispatchError::Input { characters_sent });
 +    }
 +    Ok(())
 +}
@@ -1998,6 +2049,38 @@ index 0000000..ff50159
 +            })
 +        })
 +        .collect()
++}
++
++// Check the entire audited target immediately before the first event. After that,
++// only live admission and the focused identity can authorize another keystroke.
++fn type_checked(
++    text: &str,
++    observed: &Window,
++    first: impl FnOnce() -> Result<(), Refusal>,
++    mut continuation: impl FnMut() -> Result<Option<admission::TypingIdentity>, Refusal>,
++    mut send: impl FnMut(char, std::ops::Range<usize>) -> Result<(), DispatchError>,
++) -> Result<(), DispatchError> {
++    first()?;
++    let mut sent_chars = 0;
++    let mut chars = text.chars().peekable();
++    while let Some(ch) = chars.next() {
++        let characters_sent = Some(sent_chars);
++        if sent_chars > 0 {
++            continuation()
++                .and_then(|current| checked_typing_continuation(Some(observed), current.as_ref()))
++                .map_err(|reason| DispatchError::Interrupted {
++                    reason,
++                    characters_sent,
++                })?;
++        }
++        // CRLF is one Return but consumes two input scalars. Never count UTF-16 units.
++        let crlf = ch == '\r' && chars.next_if_eq(&'\n').is_some();
++        let key = if ch == '\r' { '\n' } else { ch };
++        let next = sent_chars + 1 + usize::from(crlf);
++        send(key, sent_chars..next)?;
++        sent_chars = next;
++    }
++    Ok(())
 +}
 +
 +fn dispatch(
@@ -2062,7 +2145,7 @@ index 0000000..ff50159
 +                    if pair == 0 {
 +                        DispatchError::Refused(reason)
 +                    } else {
-+                        DispatchError::Interrupted(reason)
++                        DispatchError::interrupted(reason)
 +                    }
 +                })?;
 +                let release_err = std::cell::Cell::new(None);
@@ -2123,7 +2206,7 @@ index 0000000..ff50159
 +                crate::input::keyboard::key_input(vk, false),
 +                crate::input::keyboard::key_input(vk, true),
 +            ];
-+            send_keyboard_inputs(&events)
++            send_keyboard_inputs(&events, None)
 +        }
 +        Action::Hotkey { key, modifiers } => {
 +            let vk = crate::input::keyboard::key_name_to_vk(&key)
@@ -2143,43 +2226,36 @@ index 0000000..ff50159
 +            for mvk in mod_vks.iter().rev() {
 +                events.push(crate::input::keyboard::key_input(*mvk, true));
 +            }
-+            send_keyboard_inputs(&events)
++            send_keyboard_inputs(&events, None)
 +        }
-+        Action::Type { text } => {
-+            let mut prev_was_cr = false;
-+            for (index, ch) in text.chars().enumerate() {
-+                if ch == '\n' && prev_was_cr {
-+                    prev_was_cr = false;
-+                    continue;
-+                }
-+                if index == 0 {
-+                    verify_live_targets(frame, &points, policy_path)
-+                        .map(|_| ())
-+                        .map_err(DispatchError::Refused)?;
++        Action::Type { text } => type_checked(
++            &text,
++            targets[0].ok_or(Refusal::TargetUnverified)?,
++            || verify_live_targets(frame, &points, policy_path).map(|_| ()),
++            || {
++                verify_policy_and_runtime(frame, policy_path)?;
++                desktop_frame::focused_typing_identity()
++            },
++            |ch, range| {
++                if ch == '\n' {
++                    send_keyboard_inputs(
++                        &[
++                            crate::input::keyboard::key_input(VK_RETURN, false),
++                            crate::input::keyboard::key_input(VK_RETURN, true),
++                        ],
++                        Some(range),
++                    )
 +                } else {
-+                    verify_live_typing_continuation(frame, policy_path)
-+                        .map_err(DispatchError::Interrupted)?;
-+                }
-+                if matches!(ch, '\n' | '\r') {
-+                    prev_was_cr = ch == '\r';
-+                    let events = [
-+                        crate::input::keyboard::key_input(VK_RETURN, false),
-+                        crate::input::keyboard::key_input(VK_RETURN, true),
-+                    ];
-+                    send_keyboard_inputs(&events)?;
-+                } else {
-+                    prev_was_cr = false;
 +                    let mut buf = [0u16; 2];
 +                    let mut events = Vec::with_capacity(4);
 +                    for unit in ch.encode_utf16(&mut buf) {
 +                        events.push(crate::input::keyboard::unicode_key_input(*unit, false));
 +                        events.push(crate::input::keyboard::unicode_key_input(*unit, true));
 +                    }
-+                    send_keyboard_inputs(&events)?;
++                    send_keyboard_inputs(&events, Some(range))
 +                }
-+            }
-+            Ok(())
-+        }
++            },
++        ),
 +    }
 +}
 +
@@ -2267,16 +2343,9 @@ index 0000000..ff50159
 +            else {
 +                return refusal(Refusal::TargetUnverified);
 +            };
-+            let Ok(action) = serde_json::from_value::<Action>(args["action"].clone()) else {
++            let Ok(action) = parse_action(&args["action"]) else {
 +                return refusal(Refusal::TargetUnverified);
 +            };
-+            if matches!(&action, Action::Type { text } if text.is_empty() || text.chars().count() > 64)
-+                || matches!(&action, Action::Hotkey { modifiers, .. } if modifiers.is_empty() || modifiers.len() > 4)
-+                || matches!(&action, Action::Drag { steps: Some(steps), .. } if *steps == 0 || *steps > MAX_DRAG_STEPS)
-+                || matches!(&action, Action::Drag { duration_ms: Some(ms), .. } if *ms > MAX_DRAG_DURATION_MS)
-+            {
-+                return refusal(Refusal::TargetUnverified);
-+            }
 +            Some((id, action))
 +        } else {
 +            None
@@ -2636,7 +2705,7 @@ index 0000000..ff50159
 +            },
 +            |_| {},
 +        );
-+        assert_eq!(res, Err(DispatchError::Interrupted(Refusal::DesktopDisabled)));
++        assert_eq!(res, Err(DispatchError::interrupted(Refusal::DesktopDisabled)));
 +        let rev_log = rev_log.into_inner();
 +        assert_eq!(rev_log.iter().filter(|e| e.0 == "down").count(), 1);
 +        assert_eq!(rev_log.iter().filter(|e| e.0 == "up").count(), 1);
@@ -2653,7 +2722,7 @@ index 0000000..ff50159
 +            |x, y| {
 +                moves += 1;
 +                if moves == 3 {
-+                    return Err(DispatchError::Input);
++                    return Err(DispatchError::Input { characters_sent: None });
 +                }
 +                err_log.borrow_mut().push(("move", x, y));
 +                Ok(())
@@ -2669,7 +2738,7 @@ index 0000000..ff50159
 +            || Ok(()),
 +            |_| {},
 +        );
-+        assert_eq!(res, Err(DispatchError::Input));
++        assert_eq!(res, Err(DispatchError::Input { characters_sent: None }));
 +        let err_log = err_log.into_inner();
 +        assert_eq!(err_log.iter().filter(|e| e.0 == "up").count(), 1);
 +
@@ -2703,7 +2772,7 @@ index 0000000..ff50159
 +            || if elapsed.get() == 0 { Ok(()) } else { Err(Refusal::DesktopDisabled) },
 +            |delay| elapsed.set(elapsed.get() + delay.as_millis() as u64),
 +        );
-+        assert_eq!(result, Err(DispatchError::Interrupted(Refusal::DesktopDisabled)));
++        assert_eq!(result, Err(DispatchError::interrupted(Refusal::DesktopDisabled)));
 +        assert_eq!(released_at, Some(25));
 +
 +        // 5. Panic while button is down STILL triggers RAII Drop release.
@@ -2792,6 +2861,174 @@ index 0000000..ff50159
 +        assert_eq!(std::fs::read_to_string(&audit).unwrap(), "existing\n");
 +    }
 +
++    fn typing_identity(window: &Window) -> admission::TypingIdentity {
++        admission::TypingIdentity {
++            pid: window.pid,
++            window_id: window.window_id,
++            layer: window.layer,
++            app_name: window.app_name.clone(),
++            process_image: window.process_image.clone(),
++        }
++    }
++
++    fn typing_accepts_long_unicode_and_only_relaxes_presentation_after_first_key() {
++        let text = "中文A🦀".repeat(500);
++        for invalid in [String::new(), format!("{text}x")] {
++            assert!(matches!(
++                parse_action(&json!({"kind": "type", "text": invalid})),
++                Err(Refusal::TargetUnverified)
++            ));
++        }
++        let Ok(Action::Type { text }) = parse_action(&json!({"kind": "type", "text": text})) else {
++            panic!("2000 scalars should be accepted");
++        };
++        let scene = fixture_scene();
++        let observed = scene.focused().unwrap();
++        let mut edited = observed.clone();
++        edited.title = "● Fixture — Edited".into();
++        edited.bounds.height += 10.0;
++        let mut sent = String::new();
++        let result = type_checked(
++            &text,
++            observed,
++            || Ok(()),
++            || Ok(Some(typing_identity(&edited))),
++            |ch, _| {
++                sent.push(ch);
++                Ok(())
++            },
++        );
++        assert_eq!(result, Ok(()));
++        assert_eq!(sent, text);
++
++        let error = type_checked(
++            &text,
++            observed,
++            || admission::same_target(Some(observed), Some(&edited)).map(|_| ()),
++            || panic!("no continuation before the first key"),
++            |_, _| panic!("must not send the first key"),
++        )
++        .unwrap_err();
++        assert_eq!(error, DispatchError::Refused(Refusal::TargetChanged));
++        let fresh = error
++            .into_result(|| ToolResult::text("fresh").with_structured(json!({"frame_id": "f"})));
++        assert_eq!(
++            fresh.structured_content.unwrap()["refusal"],
++            json!({
++                "code": "desktop_target_changed", "dispatched": false
++            })
++        );
++    }
++
++    fn typing_stops_at_identity_or_policy_change_with_exact_scalar_suffix() {
++        let scene = fixture_scene();
++        let observed = scene.focused().unwrap();
++        let live = typing_identity(observed);
++        let text = "中🦀\r\nleft";
++        let mut changes = vec![Ok(None)]; // lost focus or no visible window
++        for field in 0..5 {
++            let mut changed = live.clone();
++            match field {
++                0 => changed.pid += 1,
++                1 => changed.window_id += 1,
++                2 => changed.layer += 1,
++                3 => changed.app_name.push('!'),
++                _ => changed.process_image = None,
++            }
++            changes.push(Ok(Some(changed)));
++        }
++        changes.extend([
++            Err(Refusal::DesktopDisabled),
++            Err(Refusal::DesktopUnavailable),
++            Err(Refusal::ProtectedWindowAdministrator),
++            Err(Refusal::ProtectedWindowHigherIntegrity),
++        ]);
++        for change in changes {
++            let reason = change
++                .as_ref()
++                .err()
++                .copied()
++                .unwrap_or(Refusal::TargetChanged);
++            let mut checks = [Ok(Some(live.clone())), Ok(Some(live.clone())), change].into_iter();
++            let mut sent = String::new();
++            let error = type_checked(
++                text,
++                observed,
++                || Ok(()),
++                || checks.next().unwrap(),
++                |ch, _| {
++                    sent.push(ch);
++                    Ok(())
++                },
++            )
++            .unwrap_err();
++            assert_eq!(sent, "中🦀\n");
++            assert_eq!(
++                error,
++                DispatchError::Interrupted {
++                    reason,
++                    characters_sent: Some(4)
++                }
++            );
++            if reason == Refusal::TargetChanged {
++                let fresh = error.into_result(|| {
++                    ToolResult::text("fresh").with_structured(json!({"frame_id":"f"}))
++                });
++                assert_eq!(
++                    fresh.structured_content.unwrap()["refusal"],
++                    json!({
++                        "code":"desktop_target_changed", "dispatched":null, "characters_sent":4
++                    })
++                );
++            }
++            let failure = error.into_result(|| ToolResult::error("no refresh"));
++            let data = failure.structured_content.unwrap();
++            assert_eq!(data["code"], reason.code());
++            assert_eq!(data.get("dispatched"), Some(&Value::Null));
++            let count = data["characters_sent"].as_u64().unwrap() as usize;
++            assert_eq!(text.chars().skip(count).collect::<String>(), "left");
++            assert!(matches!(&failure.content[0], Content::Text { text, .. }
++                if text.contains("after 4 characters were sent")));
++        }
++    }
++
++    fn typing_counts_only_successful_input_and_omits_progress_for_other_actions() {
++        let scene = fixture_scene();
++        let observed = scene.focused().unwrap();
++        let mut sent = String::new();
++        let error = type_checked(
++            "\r中\nx",
++            observed,
++            || Ok(()),
++            || Ok(Some(typing_identity(observed))),
++            |ch, range| {
++                if ch == 'x' {
++                    return Err(DispatchError::Input {
++                        characters_sent: Some(range.start),
++                    });
++                }
++                sent.push(ch);
++                Ok(())
++            },
++        )
++        .unwrap_err();
++        assert_eq!(sent, "\n中\n");
++        let result = error.into_result(|| panic!("input failure does not refresh"));
++        assert_eq!(
++            result.structured_content.unwrap(),
++            json!({
++                "code":"desktop_input_failed", "characters_sent":3
++            })
++        );
++        let error = DispatchError::interrupted(Refusal::DesktopDisabled);
++        let result = error.into_result(|| panic!("disabled policy does not refresh"));
++        assert!(result
++            .structured_content
++            .unwrap()
++            .get("characters_sent")
++            .is_none());
++    }
++
 +    #[test]
 +    fn frame_checks_focus_expiry_and_bare_desktop_drag_destination() {
 +        let control = DesktopControl::default();
@@ -2805,7 +3042,7 @@ index 0000000..ff50159
 +            Err(Refusal::TargetChanged)
 +        );
 +        assert_eq!(
-+            checked_typing_continuation(&scene, &shifted),
++            checked_typing_continuation(scene.focused(), shifted.focused().map(typing_identity).as_ref()),
 +            Err(Refusal::TargetChanged)
 +        );
 +        // In-place document title update (e.g. unsaved marker) is tolerated
@@ -2817,12 +3054,11 @@ index 0000000..ff50159
 +            checked_targets(&scene, &edited_title, &[]),
 +            Err(Refusal::TargetChanged)
 +        );
-+        assert_eq!(
-+            checked_typing_continuation(&scene, &edited_title)
-+                .unwrap()
-+                .window_id,
-+            0x100
-+        );
++        // Keep the continuation matrix in the hosted exact-selector focus test.
++        typing_accepts_long_unicode_and_only_relaxes_presentation_after_first_key();
++        typing_stops_at_identity_or_policy_change_with_exact_scalar_suffix();
++        typing_counts_only_successful_input_and_omits_progress_for_other_actions();
++
 +        // Cross-display drag targets both verify cleanly when unchanged.
 +        let both = checked_targets(&scene, &scene, &[(-50.0, 50.0), (50.0, 50.0)]).unwrap();
 +        assert_eq!(both.len(), 2);
@@ -2950,10 +3186,10 @@ index 0000000..ff50159
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_frame.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_frame.rs
 new file mode 100644
-index 0000000..bafe0cb
+index 0000000..8607cba
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_frame.rs
-@@ -0,0 +1,758 @@
+@@ -0,0 +1,794 @@
 +//! Multi-monitor Windows display capture, Z-order window enumeration, and
 +//! capture-side blanking of Avibe surfaces.
 +
@@ -3480,30 +3716,27 @@ index 0000000..bafe0cb
 +    }
 +}
 +
-+fn enumerate_desktop_windows() -> Result<Vec<Window>> {
-+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE};
-+    use windows::Win32::Graphics::Dwm::{
-+        DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
-+    };
++fn image_name(process_image: Option<&str>) -> String {
++    process_image
++        .and_then(|p| p.rsplit(['\\', '/']).next())
++        .unwrap_or("")
++        .to_owned()
++}
++
++// Share visibility, shell exclusions and topmost attribution with the full scene.
++fn visible_window_owner(hwnd: windows::Win32::Foundation::HWND) -> Option<(u32, i32)> {
++    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 +    use windows::Win32::UI::WindowsAndMessaging::{
-+        EnumWindows, GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect,
-+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-+        GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TOPMOST,
-+        WS_EX_TRANSPARENT,
++        GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic,
++        IsWindowVisible, GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
++        WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 +    };
-+
-+    struct EnumState {
-+        windows: Vec<Window>,
-+        images: HashMap<u32, Option<String>>,
-+    }
-+
-+    unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-+        let state = &*(lparam.0 as *const Mutex<EnumState>);
++    unsafe {
 +        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-+            return TRUE;
++            return None;
 +        }
 +        if desktop_background(hwnd) {
-+            return TRUE;
++            return None;
 +        }
 +        let mut cloaked = 0u32;
 +        if DwmGetWindowAttribute(
@@ -3515,7 +3748,7 @@ index 0000000..bafe0cb
 +        .is_ok()
 +            && cloaked != 0
 +        {
-+            return TRUE;
++            return None;
 +        }
 +        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
 +        if ex_style & WS_EX_LAYERED.0 != 0 {
@@ -3527,14 +3760,62 @@ index 0000000..bafe0cb
 +                || (GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
 +                    && flags.0 & LWA_ALPHA.0 != 0 && alpha == 0)
 +            {
-+                return TRUE;
++                return None;
 +            }
 +        }
 +        let mut pid = 0u32;
 +        let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
 +        if thread == 0 || pid == 0 {
-+            return TRUE;
++            return None;
 +        }
++        let layer = if ex_style & WS_EX_TOPMOST.0 != 0 { 8 } else { 0 };
++        Some((pid, layer))
++    }
++}
++
++pub(super) fn focused_typing_identity() -> Result<Option<admission::TypingIdentity>, Refusal> {
++    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
++    let hwnd = unsafe { GetForegroundWindow() };
++    if hwnd.0.is_null() {
++        return Ok(None);
++    }
++    let Some((pid, layer)) = visible_window_owner(hwnd) else {
++        return Ok(None);
++    };
++    let window_id = hwnd.0 as usize as u64;
++    let process_image = query_process_image(pid);
++    crate::security::ensure_window_target_allowed(window_id)
++        .map_err(|err| admission::map_security_error(&err))?;
++    // SendInput is foreground-routed: do not act if focus moved during the token read.
++    if unsafe { GetForegroundWindow() } != hwnd {
++        return Ok(None);
++    }
++    Ok(Some(admission::TypingIdentity {
++        pid,
++        window_id,
++        layer,
++        app_name: image_name(process_image.as_deref()),
++        process_image,
++    }))
++}
++
++fn enumerate_desktop_windows() -> Result<Vec<Window>> {
++    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE};
++    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
++    use windows::Win32::UI::WindowsAndMessaging::{
++        EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
++    };
++
++    struct EnumState {
++        windows: Vec<Window>,
++        images: HashMap<u32, Option<String>>,
++    }
++
++    unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
++        let state = &*(lparam.0 as *const Mutex<EnumState>);
++        let Some((pid, layer)) = visible_window_owner(hwnd) else {
++            return TRUE;
++        };
 +        let mut rect = RECT::default();
 +        if DwmGetWindowAttribute(
 +            hwnd,
@@ -3561,22 +3842,13 @@ index 0000000..bafe0cb
 +        } else {
 +            String::new()
 +        };
-+        let layer = if ex_style & WS_EX_TOPMOST.0 != 0 {
-+            8
-+        } else {
-+            0
-+        };
 +        if let Ok(mut guard) = state.lock() {
 +            let process_image = guard
 +                .images
 +                .entry(pid)
 +                .or_insert_with(|| query_process_image(pid))
 +                .clone();
-+            let app_name = process_image
-+                .as_deref()
-+                .and_then(|p| p.rsplit(['\\', '/']).next())
-+                .unwrap_or("")
-+                .to_owned();
++            let app_name = image_name(process_image.as_deref());
 +            let z_index = guard.windows.len();
 +            guard.windows.push(Window {
 +                pid,

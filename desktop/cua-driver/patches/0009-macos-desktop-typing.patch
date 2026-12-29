@@ -1,0 +1,609 @@
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/input/keyboard.rs b/libs/cua-driver/rust/crates/platform-macos/src/input/keyboard.rs
+index dca9973..dad45d7 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/input/keyboard.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/input/keyboard.rs
+@@ -45,9 +45,12 @@ pub fn press_key(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()>
+     let key_code = key_name_to_code(key)?;
+     let flags = modifier_flags(modifiers);
+
+-    post_key(pid, key_code, true, flags)?;
++    // In particular, a typed Return must not fail allocation after its key down.
++    let down = key_event(key_code, true, flags)?;
++    let up = key_event(key_code, false, flags)?;
++    post_keyboard_event(pid, &down);
+     std::thread::sleep(std::time::Duration::from_millis(8));
+-    post_key(pid, key_code, false, flags)?;
++    post_keyboard_event(pid, &up);
+     Ok(())
+ }
+
+@@ -57,22 +60,24 @@ pub fn type_text(pid: i32, text: &str) -> anyhow::Result<()> {
+         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+
+     for ch in text.chars() {
+-        let ch_str = ch.to_string();
+-        let down = CGEvent::new_keyboard_event(source.clone(), 0, true)
+-            .map_err(|_| anyhow::anyhow!("CGEvent keyboard down failed"))?;
+-        down.set_string(&ch_str);
+-        // Always zero flags: Chrome inspects the flags field to infer modifier
+-        // state; without this, uppercase chars (e.g. 'E') are seen as Shift+e
+-        // and the modifier leaks into the next character (Swift fix: event.flags = []).
+-        down.set_flags(CGEventFlags::CGEventFlagNull);
+-        post_keyboard_event(pid, &down);
+-        std::thread::sleep(std::time::Duration::from_millis(8));
++        type_single_char(pid, &source, ch)?;
++    }
++    Ok(())
++}
+
+-        let up = CGEvent::new_keyboard_event(source.clone(), 0, false)
+-            .map_err(|_| anyhow::anyhow!("CGEvent keyboard up failed"))?;
+-        up.set_string(&ch_str);
+-        up.set_flags(CGEventFlags::CGEventFlagNull);
+-        post_keyboard_event(pid, &up);
++pub(crate) fn type_single_char(pid: i32, source: &CGEventSource, ch: char) -> anyhow::Result<()> {
++    // Allocate both events before posting either: failure cannot strand a key down.
++    let down = CGEvent::new_keyboard_event(source.clone(), 0, true)
++        .map_err(|_| anyhow::anyhow!("CGEvent keyboard down failed"))?;
++    let up = CGEvent::new_keyboard_event(source.clone(), 0, false)
++        .map_err(|_| anyhow::anyhow!("CGEvent keyboard up failed"))?;
++    let mut buf = [0; 4];
++    let text = ch.encode_utf8(&mut buf);
++    for event in [&down, &up] {
++        event.set_string(text);
++        // Chrome infers modifier state from flags; never leak Shift into the next character.
++        event.set_flags(CGEventFlags::CGEventFlagNull);
++        post_keyboard_event(pid, event);
+         std::thread::sleep(std::time::Duration::from_millis(8));
+     }
+     Ok(())
+@@ -622,6 +627,11 @@ pub(super) fn post_keyboard_event(pid: i32, event: &CGEvent) {
+ }
+
+ fn post_key(pid: i32, key_code: u16, key_down: bool, flags: CGEventFlags) -> anyhow::Result<()> {
++    post_keyboard_event(pid, &key_event(key_code, key_down, flags)?);
++    Ok(())
++}
++
++fn key_event(key_code: u16, key_down: bool, flags: CGEventFlags) -> anyhow::Result<CGEvent> {
+     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+     let event = CGEvent::new_keyboard_event(source, key_code, key_down)
+@@ -630,8 +640,7 @@ fn post_key(pid: i32, key_code: u16, key_down: bool, flags: CGEventFlags) -> any
+     // the event flags, including the empty case, so an unrelated Shift/Caps
+     // state cannot leak into a targeted key press.
+     event.set_flags(flags);
+-    post_keyboard_event(pid, &event);
+-    Ok(())
++    Ok(event)
+ }
+
+ fn post_key_no_auth(
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
+index bdcdd25..b659d77 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
+@@ -107,6 +107,31 @@ impl From<crate::windows::WindowInfo> for Window {
+     }
+ }
+
++/// The stable portion of a focused window; editing can change its title and bounds.
++#[derive(Clone, Debug)]
++pub(super) struct TypingIdentity {
++    pub pid: i32,
++    pub window_id: u32,
++    pub layer: i32,
++    pub app_name: String,
++    pub bundle_id: Option<String>,
++}
++
++pub(super) fn same_typing_identity(
++    observed: Option<&Window>,
++    current: Option<&TypingIdentity>,
++) -> Result<(), Refusal> {
++    match (observed, current) {
++        (Some(observed), Some(current))
++            if observed.pid == current.pid
++                && observed.window_id == current.window_id
++                && observed.layer == current.layer
++                && observed.app_name == current.app_name
++                && observed.bundle_id == current.bundle_id => Ok(()),
++        _ => Err(Refusal::TargetChanged),
++    }
++}
++
+ pub(super) fn same_target<'a>(
+     observed: Option<&Window>,
+     live: Option<&'a Window>,
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
+index 9e02d41..2c3fed0 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
+@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
+ use std::sync::{Arc, OnceLock};
+ use std::time::{Duration, Instant};
+
++const MAX_TYPE_CHARS: usize = 2000;
+ const FRAME_LIFETIME: Duration = Duration::from_secs(60);
+ const OBSERVE_TOOL: &str = "get_avibe_desktop_state";
+ const INPUT_TOOL: &str = "avibe_desktop_input";
+@@ -216,7 +217,7 @@ impl Action {
+ fn parse_action(value: &Value) -> Result<Action, Refusal> {
+     let action = serde_json::from_value::<Action>(value.clone())
+         .map_err(|_| Refusal::TargetUnverified)?;
+-    if matches!(&action, Action::Type { text } if text.is_empty() || text.chars().count() > 64)
++    if matches!(&action, Action::Type { text } if text.is_empty() || text.chars().count() > MAX_TYPE_CHARS)
+         || matches!(&action, Action::Hotkey { modifiers, .. } if modifiers.is_empty() || modifiers.len() > 4)
+         || matches!(&action, Action::Drag { steps: Some(steps), .. } if *steps == 0 || *steps > MAX_DRAG_STEPS)
+         || matches!(&action, Action::Drag { duration_ms: Some(duration_ms), .. } if *duration_ms > MAX_DRAG_DURATION_MS)
+@@ -304,35 +305,25 @@ impl DesktopControl {
+             _ => Err(DispatchError::Refused(Refusal::TargetChanged)),
+         };
+         match status {
+-            Ok(()) => ToolResult::text("Desktop input dispatched. Observe the desktop to verify its effect.")
+-                .with_structured(json!({"effect":"unverifiable"})),
+-            Err(DispatchError::Refused(Refusal::TargetChanged) | DispatchError::Interrupted(Refusal::TargetChanged)) => {
+-                let interrupted = matches!(status, Err(DispatchError::Interrupted(_)));
+-                let mut fresh = Self::observe(&mut frames, &session, policy_path);
+-                if fresh.is_error != Some(true) {
+-                    if let Some(data) = fresh.structured_content.as_mut() {
+-                        data["refusal"] = json!({
+-                            "code":"desktop_target_changed",
+-                            "dispatched": if interrupted { None } else { Some(false) },
+-                        });
+-                    }
+-                    return fresh;
+-                }
+-                refusal_with_dispatch(Refusal::TargetChanged, if interrupted { None } else { Some(false) })
+-            }
+-            Err(DispatchError::Refused(reason)) => refusal(reason),
+-            Err(DispatchError::Interrupted(reason)) => refusal_with_dispatch(reason, None),
+-            Err(DispatchError::Input) => ToolResult::error("Desktop input may have been partially dispatched. Observe again before taking another action.")
+-                .with_structured(json!({"code":"desktop_input_failed"})),
++            Ok(()) => ToolResult::text(
++                "Desktop input dispatched. Observe the desktop to verify its effect.",
++            )
++            .with_structured(json!({"effect": "unverifiable"})),
++            Err(error) => error.into_result(|| Self::observe(&mut frames, &session, policy_path)),
+         }
+     }
+ }
+
+-#[derive(Clone, Copy, Debug)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum DispatchError {
+     Refused(Refusal),
+-    Interrupted(Refusal),
+-    Input,
++    Interrupted {
++        reason: Refusal,
++        characters_sent: Option<usize>,
++    },
++    Input {
++        characters_sent: Option<usize>,
++    },
+ }
+
+ impl From<Refusal> for DispatchError {
+@@ -341,12 +332,72 @@ impl From<Refusal> for DispatchError {
+     }
+ }
+
++impl DispatchError {
++    fn interrupted(reason: Refusal) -> Self {
++        Self::Interrupted {
++            reason,
++            characters_sent: None,
++        }
++    }
++
++    fn into_result(self, refresh: impl FnOnce() -> ToolResult) -> ToolResult {
++        let (reason, dispatched, characters_sent) = match self {
++            Self::Refused(reason) => (reason, Some(false), None),
++            Self::Interrupted {
++                reason,
++                characters_sent,
++            } => (reason, None, characters_sent),
++            Self::Input { characters_sent } => {
++                let mut payload = json!({"code": "desktop_input_failed"});
++                if let Some(sent) = characters_sent {
++                    payload["characters_sent"] = json!(sent);
++                }
++                return ToolResult::error(
++                    "Desktop input may have been partially dispatched. Observe again before taking another action.",
++                )
++                .with_structured(payload);
++            }
++        };
++        if reason == Refusal::TargetChanged {
++            let mut fresh = refresh();
++            if fresh.is_error != Some(true) {
++                if let Some(data) = fresh.structured_content.as_mut() {
++                    data["refusal"] = json!({"code": reason.code(), "dispatched": dispatched});
++                    if let Some(sent) = characters_sent {
++                        data["refusal"]["characters_sent"] = json!(sent);
++                    }
++                    return fresh;
++                }
++            }
++        }
++        refusal_with_dispatch(reason, dispatched, characters_sent)
++    }
++}
++
++fn interruption_message(
++    message: &str,
++    characters_sent: Option<usize>,
++    payload: &mut Value,
++) -> String {
++    match characters_sent {
++        Some(sent) => {
++            payload["characters_sent"] = json!(sent);
++            format!("{message} Typing stopped after {sent} characters were sent.")
++        }
++        None => message.to_owned(),
++    }
++}
++
+ fn refusal(reason: Refusal) -> ToolResult {
+-    refusal_with_dispatch(reason, Some(false))
++    refusal_with_dispatch(reason, Some(false), None)
+ }
+
+-fn refusal_with_dispatch(reason: Refusal, dispatched: Option<bool>) -> ToolResult {
+-    ToolResult::error(match reason {
++fn refusal_with_dispatch(
++    reason: Refusal,
++    dispatched: Option<bool>,
++    characters_sent: Option<usize>,
++) -> ToolResult {
++    let message = match reason {
+         Refusal::DesktopSceneUnavailable => "The desktop or its existing permissions are unavailable.",
+         Refusal::DesktopDisabled => "Desktop control is not enabled for this Avibe instance.",
+         Refusal::AuditUnavailable => "Avibe cannot write the local desktop input audit.",
+@@ -354,8 +405,10 @@ fn refusal_with_dispatch(reason: Refusal, dispatched: Option<bool>) -> ToolResul
+             "The desktop target changed. Observe the desktop again before acting."
+         }
+         Refusal::TargetUnverified => "The driver could not verify the desktop input target.",
+-    })
+-    .with_structured(json!({"code":reason.code(), "dispatched":dispatched}))
++    };
++    let mut payload = json!({"code": reason.code(), "dispatched": dispatched});
++    ToolResult::error(interruption_message(message, characters_sent, &mut payload))
++        .with_structured(payload)
+ }
+
+ fn map_action_points(scene: &Scene, action: &Action) -> Result<Vec<(f64, f64)>, Refusal> {
+@@ -489,6 +542,39 @@ fn verify_live_targets(
+     Ok(targets.into_iter().map(|w| w.cloned()).collect())
+ }
+
++// Check the entire audited target immediately before the first event. After that,
++// only live admission and the focused identity can authorize another keystroke.
++fn type_checked(
++    text: &str,
++    observed: &Window,
++    first: impl FnOnce() -> Result<(), Refusal>,
++    mut continuation: impl FnMut() -> Result<Option<admission::TypingIdentity>, Refusal>,
++    mut send: impl FnMut(char) -> anyhow::Result<()>,
++) -> Result<(), DispatchError> {
++    first()?;
++    let mut sent_chars = 0;
++    let mut chars = text.chars().peekable();
++    while let Some(ch) = chars.next() {
++        let characters_sent = Some(sent_chars);
++        if sent_chars > 0 {
++            continuation()
++                .and_then(|current| {
++                    admission::same_typing_identity(Some(observed), current.as_ref())
++                })
++                .map_err(|reason| DispatchError::Interrupted {
++                    reason,
++                    characters_sent,
++                })?;
++        }
++        // CRLF is one Return but consumes two input scalars. Never count UTF-16 units.
++        let crlf = ch == '\r' && chars.next_if_eq(&'\n').is_some();
++        let key = if ch == '\r' { '\n' } else { ch };
++        send(key).map_err(|_| DispatchError::Input { characters_sent })?;
++        sent_chars += 1 + usize::from(crlf);
++    }
++    Ok(())
++}
++
+ fn dispatch(
+     session: &str,
+     frame: &Frame,
+@@ -603,19 +689,39 @@ fn dispatch(
+             keyboard::hotkey(target.pid, &key, &modifiers)
+         }
+         Action::Type { text } => {
+-            for character in text.chars() {
+-                let current = recheck(&points).map_err(DispatchError::Interrupted)?;
+-                let window = current[0].as_ref().ok_or(DispatchError::Input)?;
+-                keyboard::type_text(window.pid, &character.to_string())
+-                    .map_err(|_| DispatchError::Input)?;
+-            }
+-            Ok(())
++            use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
++            let target = targets[0].as_ref().ok_or(Refusal::TargetUnverified)?;
++            let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
++                .map_err(|_| Refusal::DesktopSceneUnavailable)?;
++            return type_checked(
++                &text,
++                target,
++                || recheck(&points).map(|_| ()),
++                || {
++                    if frame.expires <= Instant::now()
++                        || DesktopPolicy::read(policy_path)? != frame.policy
++                    {
++                        return Err(Refusal::TargetChanged);
++                    }
++                    if !crate::permissions::status::current_status().all_granted() {
++                        return Err(Refusal::DesktopSceneUnavailable);
++                    }
++                    Ok(desktop_frame::focused_typing_identity())
++                },
++                |ch| {
++                    if ch == '\n' {
++                        keyboard::press_key(target.pid, "return", &[])
++                    } else {
++                        keyboard::type_single_char(target.pid, &source, ch)
++                    }
++                },
++            );
+         }
+     };
+     sent.map_err(|_| {
+         interruption
+             .get()
+-            .map_or(DispatchError::Input, DispatchError::Interrupted)
++            .map_or(DispatchError::Input { characters_sent: None }, DispatchError::interrupted)
+     })
+ }
+
+@@ -733,6 +839,173 @@ mod tests {
+         }
+     }
+
++    fn typing_identity(window: &Window) -> admission::TypingIdentity {
++        admission::TypingIdentity {
++            pid: window.pid,
++            window_id: window.window_id,
++            layer: window.layer,
++            app_name: window.app_name.clone(),
++            bundle_id: window.bundle_id.clone(),
++        }
++    }
++
++    #[test]
++    fn typing_accepts_long_unicode_and_only_relaxes_presentation_after_first_key() {
++        let text = "中文A🦀".repeat(500);
++        for invalid in [String::new(), format!("{text}x")] {
++            assert!(matches!(
++                parse_action(&json!({"kind": "type", "text": invalid})),
++                Err(Refusal::TargetUnverified)
++            ));
++        }
++        let Ok(Action::Type { text }) = parse_action(&json!({"kind": "type", "text": text})) else {
++            panic!("2000 scalars should be accepted");
++        };
++        let scene = scene();
++        let observed = scene.focused().unwrap();
++        let mut edited = observed.clone();
++        edited.title = "● Fixture — Edited".into();
++        edited.bounds.height += 10.0;
++        let mut sent = String::new();
++        let result = type_checked(
++            &text,
++            observed,
++            || Ok(()),
++            || Ok(Some(typing_identity(&edited))),
++            |ch| {
++                sent.push(ch);
++                Ok(())
++            },
++        );
++        assert_eq!(result, Ok(()));
++        assert_eq!(sent, text);
++
++        let error = type_checked(
++            &text,
++            observed,
++            || admission::same_target(Some(observed), Some(&edited)).map(|_| ()),
++            || panic!("no continuation before the first key"),
++            |_| panic!("must not send the first key"),
++        )
++        .unwrap_err();
++        assert_eq!(error, DispatchError::Refused(Refusal::TargetChanged));
++        let fresh = error
++            .into_result(|| ToolResult::text("fresh").with_structured(json!({"frame_id": "f"})));
++        assert_eq!(
++            fresh.structured_content.unwrap()["refusal"],
++            json!({
++                "code": "desktop_target_changed", "dispatched": false
++            })
++        );
++    }
++
++    #[test]
++    fn typing_stops_at_identity_or_policy_change_with_exact_scalar_suffix() {
++        let scene = scene();
++        let observed = scene.focused().unwrap();
++        let live = typing_identity(observed);
++        let text = "中🦀\r\nleft";
++        let mut changes = vec![Ok(None)]; // lost focus or no visible window
++        for field in 0..5 {
++            let mut changed = live.clone();
++            match field {
++                0 => changed.pid += 1,
++                1 => changed.window_id += 1,
++                2 => changed.layer += 1,
++                3 => changed.app_name.push('!'),
++                _ => changed.bundle_id = None,
++            }
++            changes.push(Ok(Some(changed)));
++        }
++        changes.extend([
++            Err(Refusal::DesktopDisabled),
++            Err(Refusal::DesktopSceneUnavailable),
++        ]);
++        for change in changes {
++            let reason = change
++                .as_ref()
++                .err()
++                .copied()
++                .unwrap_or(Refusal::TargetChanged);
++            let mut checks = [Ok(Some(live.clone())), Ok(Some(live.clone())), change].into_iter();
++            let mut sent = String::new();
++            let error = type_checked(
++                text,
++                observed,
++                || Ok(()),
++                || checks.next().unwrap(),
++                |ch| {
++                    sent.push(ch);
++                    Ok(())
++                },
++            )
++            .unwrap_err();
++            assert_eq!(sent, "中🦀\n");
++            assert_eq!(
++                error,
++                DispatchError::Interrupted {
++                    reason,
++                    characters_sent: Some(4)
++                }
++            );
++            if reason == Refusal::TargetChanged {
++                let fresh = error.into_result(|| {
++                    ToolResult::text("fresh").with_structured(json!({"frame_id":"f"}))
++                });
++                assert_eq!(
++                    fresh.structured_content.unwrap()["refusal"],
++                    json!({
++                        "code":"desktop_target_changed", "dispatched":null, "characters_sent":4
++                    })
++                );
++            }
++            let failure = error.into_result(|| ToolResult::error("no refresh"));
++            let data = failure.structured_content.unwrap();
++            assert_eq!(data["code"], reason.code());
++            assert_eq!(data.get("dispatched"), Some(&Value::Null));
++            let count = data["characters_sent"].as_u64().unwrap() as usize;
++            assert_eq!(text.chars().skip(count).collect::<String>(), "left");
++            assert!(matches!(&failure.content[0], Content::Text { text, .. }
++                if text.contains("after 4 characters were sent")));
++        }
++    }
++
++    #[test]
++    fn typing_counts_only_successful_input_and_omits_progress_for_other_actions() {
++        let scene = scene();
++        let observed = scene.focused().unwrap();
++        let mut sent = String::new();
++        let error = type_checked(
++            "\r中\nx",
++            observed,
++            || Ok(()),
++            || Ok(Some(typing_identity(observed))),
++            |ch| {
++                if ch == 'x' {
++                    return Err(anyhow::anyhow!("send failed"));
++                }
++                sent.push(ch);
++                Ok(())
++            },
++        )
++        .unwrap_err();
++        assert_eq!(sent, "\n中\n");
++        let result = error.into_result(|| panic!("input failure does not refresh"));
++        assert_eq!(
++            result.structured_content.unwrap(),
++            json!({
++                "code":"desktop_input_failed", "characters_sent":3
++            })
++        );
++        let error = DispatchError::interrupted(Refusal::DesktopDisabled);
++        let result = error.into_result(|| panic!("disabled policy does not refresh"));
++        assert!(result
++            .structured_content
++            .unwrap()
++            .get("characters_sent")
++            .is_none());
++    }
++
+     #[tokio::test]
+     async fn desktop_drag_validates_arguments_and_requires_a_fresh_frame() {
+         let directory = tempfile::tempdir().unwrap();
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
+index 4ab6ed1..8619146 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
+@@ -16,6 +16,22 @@ pub(super) struct Scene {
+     pub focus: Option<(i32, u32)>,
+ }
+
++pub(super) fn focused_typing_identity() -> Option<admission::TypingIdentity> {
++    let pid = crate::apps::frontmost_pid()?;
++    let window_id = crate::ax::bindings::focused_window_id_of_pid(pid)?;
++    let window = crate::windows::desktop_typing_window(window_id)?;
++    if window.pid != pid {
++        return None;
++    }
++    Some(admission::TypingIdentity {
++        pid,
++        window_id,
++        layer: window.layer,
++        app_name: window.app_name,
++        bundle_id: crate::apps::bundle_id_for_pid(pid),
++    })
++}
++
+ impl Scene {
+     pub(super) fn read() -> Result<Self> {
+         let mut displays = CGDisplay::active_displays()
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/windows.rs b/libs/cua-driver/rust/crates/platform-macos/src/windows.rs
+index 2e9e15b..418299a 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/windows.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/windows.rs
+@@ -46,6 +46,8 @@ const kCGWindowListExcludeDesktopElements: u32 = 16;
+ #[allow(non_upper_case_globals)]
+ const kCGWindowListOptionOnScreenOnly: u32 = 1;
+ #[allow(non_upper_case_globals)]
++const kCGWindowListOptionIncludingWindow: u32 = 1 << 3;
++#[allow(non_upper_case_globals)]
+ const kCGNullWindowID: u32 = 0;
+
+ // ── Internal CGWindowInfo parsing ─────────────────────────────────────────────
+@@ -123,14 +125,28 @@ fn enumerate_windows(options: u32, layers: LayerFilter) -> WindowEnumeration {
+ /// The desktop inventory excludes desktop elements. Look up just the actual
+ /// hit, without that filter; a missing/unreadable layer must not grant a drop.
+ pub(crate) fn desktop_hit_layer(window_id: u32) -> Option<i32> {
+-    const INCLUDING_WINDOW: u32 = 1 << 3; // kCGWindowListOptionIncludingWindow
+-    window_list(INCLUDING_WINDOW, window_id, LayerFilter::AnyLayer)
++    window_list(kCGWindowListOptionIncludingWindow, window_id, LayerFilter::AnyLayer)
+         .windows
+         .into_iter()
+         .find(|w| w.window_id == window_id)
+         .map(|w| w.layer)
+ }
+
++/// Ask WindowServer only for the focused ID, never the desktop stack or Spaces.
++pub(crate) fn desktop_typing_window(window_id: u32) -> Option<WindowInfo> {
++    if window_id == kCGNullWindowID {
++        return None;
++    }
++    window_list(
++        kCGWindowListOptionIncludingWindow | kCGWindowListOptionOnScreenOnly,
++        window_id,
++        LayerFilter::AnyLayer,
++    )
++    .windows
++    .into_iter()
++    .find(|w| w.window_id == window_id && w.is_on_screen)
++}
++
+ fn window_list(options: u32, relative_to: u32, layers: LayerFilter) -> WindowEnumeration {
+     use core_foundation::{
+         array::CFArray,

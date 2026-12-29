@@ -1984,6 +1984,15 @@ def test_result_folding_preserves_driver_error_code_params_and_detail(code, para
     assert result["structuredContent"] == payload
 
 
+@pytest.mark.parametrize(("code", "count"), [("desktop_mode_disabled", 4), ("desktop_input_failed", 0)])
+def test_desktop_type_failure_without_refresh_keeps_progress_in_error_params(code, count) -> None:
+    result = _fold_tool_result(
+        {"result": {"isError": True, "structuredContent": {"code": code, "characters_sent": count}}},
+        tool_name="avibe_desktop_input",
+    )
+    assert result["structuredContent"] == {"code": code, "params": {"characters_sent": count}}
+
+
 def test_result_folding_keeps_the_driver_not_dispatched_marker() -> None:
     result = _fold_tool_result(
         {

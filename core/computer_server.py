@@ -759,6 +759,11 @@ def _driver_error_params(
     for key in ("refusal", "reason", "diagnostics", "pid", "window_id", "effect", "status"):
         if key in value:
             params[key] = _driver_diagnostic_value(value[key])
+    if tool_name == "avibe_desktop_input":
+        # Without a refresh frame, typing progress arrives on the driver error itself.
+        sent = value.get("characters_sent")
+        if isinstance(sent, int) and not isinstance(sent, bool) and sent >= 0:
+            params["characters_sent"] = sent
     if tool_name == "invoke_menu":
         # Menu navigation/preparation can have effects before a later hop
         # refuses. Preserve the native attempts and restoration facts without
