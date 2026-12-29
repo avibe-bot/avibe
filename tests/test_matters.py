@@ -23,18 +23,30 @@ LEAD, DESIGN, WRITER = 'sesA', 'sesB', 'sesC'
 @pytest.fixture
 def h(harness):  # noqa: F811
     harness.lane = MatterNews(harness.service)
+    busy(harness, LEAD)
     return harness
+
+
+def busy(h, sid, on=True):
+    """A Watch of his stands, as it always does with a lead."""
+    with h.engine.begin() as conn:
+        conn.exec_driver_sql("DELETE FROM run_definitions WHERE id = 'w'")
+        if on:
+            conn.exec_driver_sql("INSERT INTO run_definitions (id, definition_type, session_id, enabled, created_at, updated_at, metadata_json) "
+                                 "VALUES ('w', 'watch', ?, 1, '2026-12-29T09:00:00Z', '2026-12-29T09:00:00Z', '{}')", (sid,))
 
 
 def turn(conn, sid, tid, *, at=NOW, state='terminal', began=None):
     """A Turn of this Session; ``began``: the Session whose letter it began with."""
     stamp = at.strftime('%Y-%m-%dT%H:%M:%SZ')
     conn.exec_driver_sql(
-        "INSERT INTO message_deliveries (id, session_id, priority, state, dispatch_text, snapshot_json, snapshot_sha256, dispatch_sha256, delivery_history_json, version, submitted_at, updated_at, turn_id, turn_position) "
-        "VALUES (?, ?, 'p3', 'claimed', 'x', '{}', '', '', '{\"version\":1,\"events\":[]}', 1, ?, ?, ?, 0)", (f'd_{tid}', sid, stamp, stamp, tid))
+        "INSERT INTO message_deliveries (id, session_id, priority, state, dispatch_text, snapshot_json, snapshot_sha256, dispatch_sha256, delivery_history_json, version, submitted_at, updated_at) "
+        "VALUES (?, ?, 'p3', 'retired', 'x', '{}', '', '', '{\"version\":1,\"events\":[]}', 1, ?, ?)", (f'd_{tid}', sid, stamp, stamp))
     conn.exec_driver_sql(
-        "INSERT INTO session_turns (id, session_id, initial_delivery_id, state, backend, start_receipt_json, terminal_evidence_json, control_receipt_json, version, created_at, updated_at, started_at, terminal_at) "
-        "VALUES (?, ?, ?, ?, 'vibey', '{}', '{}', '{}', 1, ?, ?, ?, ?)", (tid, sid, f'd_{tid}', state, stamp, stamp, stamp, stamp if state == 'terminal' else None))
+        "INSERT INTO session_turns (id, session_id, initial_delivery_id, state, backend, runtime_key, start_attempt_id, start_receipt_outcome, dispatch_text, dispatch_sha256, start_receipt_json, "
+        "terminal_evidence_json, control_receipt_json, version, created_at, updated_at, started_at, terminal_at, terminal_outcome) "
+        "VALUES (?, ?, ?, ?, 'vibey', 'k', ?, 'accepted', 'x', '', '{}', '{}', '{}', 1, ?, ?, ?, ?, ?)",
+        (tid, sid, f'd_{tid}', state, f'att_{tid}', stamp, stamp, stamp, *((stamp, 'completed') if state == 'terminal' else (None, None))))
     if began:
         conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, source_kind, source_actor, session_id, delivery_id, created_at, updated_at, metadata_json) "
                              "VALUES (?, 'agent_run', 'succeeded', 'agent', ?, ?, ?, ?, ?, '{}')", (f'r_{tid}', began, sid, f'd_{tid}', stamp, stamp))
@@ -126,14 +138,12 @@ async def test_done_and_nobody_waits_is_told_to_whoever_asked(h, wrote):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('ended,busy,asks', [(9, True, False), (10, True, True), (0, False, True)])
-async def test_the_maker_is_asked_once_where_somebody_waits(h, ended, busy, asks):
+@pytest.mark.parametrize('ended,watches,asks', [(9, True, False), (10, True, True), (0, False, True)])
+async def test_the_maker_is_asked_once_where_somebody_waits(h, ended, watches, asks):
     """After ten Turns with the same words, or when he does nothing any more. A Watch of a lead always stands, so he never is idle."""
     with h.engine.begin() as conn:
         turn(conn, LEAD, 'first')
-        if busy:
-            conn.exec_driver_sql("INSERT INTO run_definitions (id, definition_type, session_id, enabled, created_at, updated_at, metadata_json) "
-                                 "VALUES ('w', 'watch', ?, 1, '2026-12-29T09:00:00Z', '2026-12-29T09:00:00Z', '{}')", (LEAD,))
+    busy(h, LEAD, watches)
     hold(h, LEAD, {'rc36': 'signing', 'nobody waits for this': 'x'}, tid='first')
     wait(h, DESIGN, 'cards', 'sesA/rc36')
     with h.engine.begin() as conn:
@@ -152,12 +162,20 @@ async def test_new_words_are_an_answer_to_the_question_before_it_is_asked(h):
     with h.engine.begin() as conn:
         for n in range(12):
             turn(conn, LEAD, f't{n}', at=NOW + timedelta(minutes=n))
-        conn.exec_driver_sql("INSERT INTO run_definitions (id, definition_type, session_id, enabled, created_at, updated_at, metadata_json) "
-                             "VALUES ('w', 'watch', ?, 1, '2026-12-29T09:00:00Z', '2026-12-29T09:00:00Z', '{}')", (LEAD,))
     hold(h, LEAD, {'rc36': 'signing'}, tid='t0')
     wait(h, DESIGN, 'cards', 'sesA/rc36')
     hold(h, LEAD, {'rc36': 'uploading'}, tid='t11', at=NOW + timedelta(minutes=11))
     assert await told(h) == []
+
+
+@pytest.mark.asyncio
+async def test_a_maker_who_waits_for_somebody_himself_is_not_asked(h):
+    busy(h, LEAD, False)
+    hold(h, LEAD, {'rc36': 'waits for the walk'})
+    hold(h, WRITER, {'walk': 'x'})
+    wait(h, LEAD, 'rc36', 'sesC/walk')
+    wait(h, DESIGN, 'cards', 'sesA/rc36')
+    assert [sid for sid, _, _ in await told(h)] == [WRITER]  # Who rests at the end of the line is the one to ask.
 
 
 @pytest.mark.asyncio

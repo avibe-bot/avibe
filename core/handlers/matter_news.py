@@ -41,7 +41,9 @@ class MatterNews:
             if len(items) <= limit:
                 for row in conn.execute(sql(matters.SOMEBODY_WAITS)).mappings():
                     key = f"ask:{row['session_id']}"
-                    if key not in occupied and (row["turns"] >= matters.SAME_WORDS or does_nothing(conn, row["session_id"], row["set_at"])):
+                    # One who waits for something himself will be woken: he rests, and nothing is forgotten.
+                    if key not in occupied and (row["turns"] >= matters.SAME_WORDS or (
+                            not matters.waits(conn, row["session_id"]) and does_nothing(conn, row["session_id"], row["set_at"]))):
                         items.append(RuntimeWorkItem(key, dict(row)))
         return items[:limit], len(items) > limit
 
