@@ -503,4 +503,14 @@ describe('a mail thread, open', () => {
     const popCopy = await waitFor(() => document.querySelector<HTMLButtonElement>('[data-popover-copy]')!);
     expect(popCopy.className).toContain('size-11');
   });
+
+  it('preserves ZWJ emoji joiners through ThreadView for Avibe Markdown letters while stripping RLO, and keeps horizontal scroll fallback when expanded', () => {
+    const msg = letter(false, island, { id: 'zwj-md', text: '👩‍💻 ok \u202ebad' });
+    render(view(strange([msg], { box: 'all', reason: null, deleteOn: null })));
+    const body = document.querySelector<HTMLElement>('[data-letter-markdown]')!;
+    expect(body.textContent).toContain('👩‍💻');
+    expect(body.textContent).toContain('ok bad');
+    expect(body.textContent).not.toContain('\u202e');
+    expect(body.className).toContain('overflow-x-auto');
+  });
 });

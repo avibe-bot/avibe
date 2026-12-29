@@ -178,6 +178,13 @@ const THREADS: MailThread[] = [
     ours(ISLAND, 9 * HOUR, '周五两点先连一次。议程我列了三项，你看一下有没有漏。', { delivery: 'taken' }),
     came(ISLAND, 8 * HOUR, ISLAND_MARKDOWN),
   ]),
+  thread('t_deep_quote', '', WAIBI, [
+    came(
+      ISLAND,
+      7 * HOUR,
+      `下面是 24 层连续引用，测试窄屏下文字依然留在纸面内：\n\n${'> '.repeat(24)}第 24 层引用里的完整条款与日期（2026 年 12 月 30 日），不会滚出手机屏幕右侧。`,
+    ),
+  ]),
   thread('t_lin', '下季度合作范围', COO, [
     came(LIN, 9 * DAY, '先说结论：范围不变，排期顺延两周。细节我分几封说。'),
     ours(LIN, 9 * DAY - HOUR, '好，顺延两周我们这边没问题。'),

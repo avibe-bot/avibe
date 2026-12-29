@@ -28,11 +28,111 @@ class ExpandedContentBoundError extends Error {
 }
 
 // Bidi overrides/isolates/marks and zero-width characters that can visually disguise text or URLs.
-// Preserves ZWNJ (\u200C, Persian) and ZWJ (\u200D, joined emoji like 👩‍💻).
 export const INVISIBLE_SIGN_RE = /[\u061C\u180E\u200B\u200E\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
 
+// Match `core/mail_html.py` `_JOINER`: keep ZWNJ (U+200C) and ZWJ (U+200D) only when
+// immediately preceded by an emoji or a joining script (Arabic/Persian/Indic/Khmer/etc.).
+function allowsFollowingJoiner(cp: number): boolean {
+  return (
+    (cp >= 0x0600 && cp <= 0x109f)
+    || (cp >= 0x1780 && cp <= 0x18af)
+    || (cp >= 0x1900 && cp <= 0x1cff)
+    || (cp >= 0xa800 && cp <= 0xabff)
+    || (cp >= 0xfb50 && cp <= 0xfdff)
+    || cp === 0xfe0f
+    || (cp >= 0xfe70 && cp <= 0xfefc)
+    || (cp >= 0x10a00 && cp <= 0x11fff)
+    || (cp >= 0x2600 && cp <= 0x27bf)
+    || (cp >= 0x1f000 && cp <= 0x1faff)
+  );
+}
+
+function stripStrayJoiners(value: string): string {
+  if (!value.includes('\u200c') && !value.includes('\u200d')) return value;
+  let out = '';
+  let prevCp = -1;
+  for (const ch of value) {
+    const cp = ch.codePointAt(0)!;
+    if (cp === 0x200c || cp === 0x200d) {
+      if (allowsFollowingJoiner(prevCp)) {
+        out += ch;
+      }
+      prevCp = cp;
+      continue;
+    }
+    out += ch;
+    prevCp = cp;
+  }
+  return out;
+}
+
 export function stripInvisibleSigns(value: string): string {
-  return value.replace(INVISIBLE_SIGN_RE, '');
+  return stripStrayJoiners(value.replace(INVISIBLE_SIGN_RE, ''));
+}
+
+export type ParsedUntrustedLetterUrl = {
+  href: string;
+  displayHref: string;
+  host: string;
+  protocol: 'http:' | 'https:' | 'mailto:';
+  hasUserinfo: boolean;
+  hasSearchOrHash: boolean;
+};
+
+/** Reject any ASCII control character (including CR/LF/TAB) or whitespace in a URL before parsing. */
+export function hasControlOrBlank(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return /\s/.test(value);
+}
+
+/** Single URL validator shared by `remarkRevealLetterContent` and `Markdown` (`untrusted`):
+ *  rejects control chars / blanks up front and returns the exact canonical spelling that is drawn. */
+export function parseUntrustedLetterUrl(
+  raw: string,
+  options: { allowMailto: boolean },
+): ParsedUntrustedLetterUrl | null {
+  const trimmed = stripInvisibleSigns(raw).trim();
+  if (!trimmed || hasControlOrBlank(trimmed)) return null;
+  const lower = trimmed.toLowerCase();
+  const isHttp = lower.startsWith('http://') || lower.startsWith('https://');
+  const isMailto = options.allowMailto && lower.startsWith('mailto:');
+  if (!isHttp && !isMailto) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'mailto:') {
+    return null;
+  }
+  if (parsed.protocol === 'mailto:') {
+    if (!options.allowMailto) return null;
+    const addressPart = parsed.pathname.trim();
+    if (!addressPart || addressPart.startsWith('//')) return null;
+    const safeHref = stripInvisibleSigns(parsed.href);
+    return {
+      href: safeHref,
+      displayHref: safeHref,
+      host: '',
+      protocol: 'mailto:',
+      hasUserinfo: false,
+      hasSearchOrHash: parsed.search !== '' || parsed.hash !== '',
+    };
+  }
+  if (!parsed.hostname) return null;
+  const safeHref = stripInvisibleSigns(parsed.href);
+  return {
+    href: safeHref,
+    displayHref: safeHref,
+    host: parsed.host,
+    protocol: parsed.protocol,
+    hasUserinfo: parsed.username !== '' || parsed.password !== '',
+    hasSearchOrHash: parsed.search !== '' || parsed.hash !== '',
+  };
 }
 
 export type LetterMdastNode = {
@@ -81,36 +181,6 @@ function hasVisibleLinkContent(node: LetterMdastNode): boolean {
     }
   }
   return false;
-}
-
-function isAllowedAbsoluteLinkUrl(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  const lower = trimmed.toLowerCase();
-  if (!lower.startsWith('http://') && !lower.startsWith('https://') && !lower.startsWith('mailto:')) return false;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'mailto:') {
-      const addr = parsed.pathname.trim();
-      return addr.length > 0 && !addr.startsWith('//');
-    }
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname.length > 0;
-  } catch {
-    return false;
-  }
-}
-
-function isAllowedHttpImageUrl(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  const lower = trimmed.toLowerCase();
-  if (!lower.startsWith('http://') && !lower.startsWith('https://')) return false;
-  try {
-    const parsed = new URL(trimmed);
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname.length > 0;
-  } catch {
-    return false;
-  }
 }
 
 /** Extract the exact fence info line behind opening backticks/tildes when available. */
@@ -206,7 +276,9 @@ export function remarkRevealLetterContent() {
             }
           } else {
             keptUsedDefs.add(id);
-            node.url = stripInvisibleSigns(node.url ?? '');
+            const cleanedDefUrl = stripInvisibleSigns(node.url ?? '');
+            const parsedDef = parseUntrustedLetterUrl(cleanedDefUrl, { allowMailto: true });
+            node.url = parsedDef ? parsedDef.href : cleanedDefUrl;
             node.title = null;
             out.push(node);
           }
@@ -331,13 +403,14 @@ export function remarkRevealLetterContent() {
           } else if (cleanTitle) {
             addExpandedChars(cleanTitle.length + 3);
           }
+          const parsedLink = parseUntrustedLetterUrl(cleanUrl, { allowMailto: true });
           if (node.type === 'link') {
-            node.url = cleanUrl;
+            node.url = parsedLink ? parsedLink.href : cleanUrl;
             node.title = null;
           }
           transformChildren(node);
 
-          if (!isAllowedAbsoluteLinkUrl(cleanUrl)) {
+          if (!parsedLink) {
             if (hasVisibleLinkContent(node)) {
               for (const child of node.children ?? []) out.push(child);
               if (cleanUrl) out.push({ type: 'text', value: ` (${cleanUrl})` });
@@ -346,9 +419,15 @@ export function remarkRevealLetterContent() {
               out.push({ type: 'text', value: raw });
             }
           } else if (!hasVisibleLinkContent(node)) {
-            node.children = [{ type: 'text', value: cleanUrl }];
+            node.children = [{ type: 'text', value: parsedLink.displayHref }];
+            const data = (node.data ??= {});
+            const props = (data.hProperties ??= {});
+            props['data-raw-url'] = cleanUrl;
             out.push(node);
           } else {
+            const data = (node.data ??= {});
+            const props = (data.hProperties ??= {});
+            props['data-raw-url'] = cleanUrl;
             out.push(node);
           }
 
@@ -373,7 +452,8 @@ export function remarkRevealLetterContent() {
           if (node.type === 'imageReference' && def) {
             addExpandedChars(cleanUrl.length + cleanTitle.length);
           }
-          if (!isAllowedHttpImageUrl(cleanUrl)) {
+          const parsedImage = parseUntrustedLetterUrl(cleanUrl, { allowMailto: false });
+          if (!parsedImage) {
             const parts: string[] = [];
             if (cleanAlt && cleanUrl) parts.push(`${cleanAlt} (${cleanUrl})`);
             else if (cleanUrl) parts.push(cleanUrl);
@@ -384,13 +464,14 @@ export function remarkRevealLetterContent() {
             continue;
           }
           if (node.type === 'image') {
-            node.url = cleanUrl;
+            node.url = parsedImage.href;
             node.title = cleanTitle || null;
           }
           node.alt = cleanAlt;
+          const data = (node.data ??= {});
+          const props = (data.hProperties ??= {});
+          props['data-raw-url'] = cleanUrl;
           if (cleanTitle) {
-            const data = (node.data ??= {});
-            const props = (data.hProperties ??= {});
             props['data-image-title'] = cleanTitle;
           }
           out.push(node);

@@ -150,10 +150,17 @@
     "mustHaveTypes": ["list", "listItem"]
   },
   {
-    "name": "ZWJ emoji joiner is preserved while RLO is stripped",
-    "input": "👩‍💻 ok \u202ebad",
+    "name": "ZWJ emoji and Persian ZWNJ joiners are preserved while stray joiners and RLO are stripped",
+    "input": "👩‍💻 می‌خواهم hello\u200dworld 👩\u200d\u200d💻 \u202ebad",
     "mode": "markdown",
-    "mustContain": ["👩‍💻", "ok", "bad"],
-    "mustNotContain": ["\u202e"]
+    "mustContain": ["👩‍💻", "می‌خواهم", "helloworld", "bad"],
+    "mustNotContain": ["\u202e", "hello\u200dworld", "\u200d\u200d"]
+  },
+  {
+    "name": "URLs with decoded control characters or blanks are rejected and revealed as text",
+    "input": "[doc](https://exam&#10;ple.com/cancel-contract) and ![pic](https://exam&#10;ple.com/cancel-contract.png) and [sp](<https://example.com/a b>) and ![spic](<https://example.com/a b.png>)",
+    "mode": "markdown",
+    "mustContain": ["doc", "cancel-contract", "pic", "cancel-contract.png", "sp", "(https://example.com/a b)", "spic (https://example.com/a b.png)"],
+    "mustNotHaveTypes": ["link", "image"]
   }
 ]

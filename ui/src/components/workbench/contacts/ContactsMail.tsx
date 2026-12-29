@@ -1,6 +1,6 @@
 // 「邮件」 joined to its data: the list of `useThreads`, the open thread of `useThread`, and the way back.
 // `ThreadsPageView` and `ThreadView` draw; everything here only decides what is shown and where a tap leads.
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft } from 'lucide-react';
 
@@ -73,8 +73,12 @@ export function ContactsMail(props: ContactsMailProps) {
   const { t } = useTranslation();
   const { tab, card, name = null, bot, like = null, open } = selection;
   const [search, setSearch] = useState('');
+  const [openThread, setOpenThread] = useState<{ open: string; threadId: string } | null>(null);
   const list = useThreads({ tab, card, name, bot, like, q: search });
   const partner = usePartner(botForHandle, resolveBotName);
+  const rememberThreadId = useCallback((forOpen: string, threadId: string) => {
+    setOpenThread((was) => (was?.open === forOpen && was.threadId === threadId ? was : { open: forOpen, threadId }));
+  }, []);
 
   const own = card ? friends.own.find((item) => item.id === card) : undefined;
   const friend = own ? ownPartnerAsFriend(own, name) : card ? friends.friends.find((item) => item.id === card) : undefined;
@@ -117,22 +121,32 @@ export function ContactsMail(props: ContactsMailProps) {
       onRetry={list.reason ? undefined : () => void list.refresh()}
       now={now}
       onOpen={(row) => {
-        if (row.id !== open && row.newest.id !== open) onGo({ ...selection, open: row.newest.id, from: null }, { from: `[data-thread="${row.id}"]` });
+        if (row.id !== open && row.newest.id !== open) {
+          rememberThreadId(row.newest.id, row.id);
+          onGo({ ...selection, open: row.newest.id, from: null }, { from: `[data-thread="${row.id}"]` });
+        }
       }}
-      selectedId={list.threads.find((row) => open === row.id || open === row.newest.id)?.id ?? open}
+      selectedId={
+        list.threads.find((row) => open === row.id || open === row.newest.id)?.id
+        ?? (open && openThread?.open === open ? openThread.threadId : null)
+        ?? open
+      }
       detailId={open}
-      detail={open ? <OpenThread key={open} {...props} letterId={open} /> : null}
+      detail={open ? <OpenThread key={open} {...props} letterId={open} onThreadId={rememberThreadId} /> : null}
       onBack={onLeave}
       backLabel={fromInbox ? t('workbench.inbox.title') : (isDesktop || !open ? (home === 'card' ? otherName : home === 'partner' ? partnerName : null) : null)}
     />
   );
 }
 
-function OpenThread({ letterId, selection, fromInbox = false, now, isDesktop, botForHandle, botsListed, resolveBotName, friends, junk, onGo, onCloseLetter, onAskAgain, onTalk, onOpenCard, onOpenPartner }:
-  ContactsMailProps & { letterId: string }) {
+function OpenThread({ letterId, onThreadId, selection, fromInbox = false, now, isDesktop, botForHandle, botsListed, resolveBotName, friends, junk, onGo, onCloseLetter, onAskAgain, onTalk, onOpenCard, onOpenPartner }:
+  ContactsMailProps & { letterId: string; onThreadId: (forOpen: string, threadId: string) => void }) {
   const { t } = useTranslation();
   const finePointer = useFinePointer();
   const { thread: read, gone, loadError, refreshError, reason, loadingEarlier, earlier, look, refresh } = useThread(letterId);
+  useEffect(() => {
+    if (read?.id) onThreadId(letterId, read.id);
+  }, [letterId, onThreadId, read?.id]);
   const send = useSendDecision(refresh);
   const partner = usePartner(botForHandle, resolveBotName);
   const [overrides, setOverrides] = useState<ReadonlyMap<string, boolean>>(new Map());

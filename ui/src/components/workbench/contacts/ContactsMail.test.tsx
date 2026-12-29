@@ -760,7 +760,8 @@ describe('「邮件」 in 通讯录', () => {
     }
   });
 
-  it('opens a multi-letter thread from the list on its newest letter so only the newest stands open', async () => {
+  it('opens a multi-letter thread from the list on its newest letter so only the newest stands open, and keeps the list row highlighted when a newer letter arrives', async () => {
+    desktop.is = true;
     const l1 = { id: 'm1', at: '2026-12-26T01:00:00Z', mine: false, who: LETTER, text: 'older letter', files: [], later: [], missing: [], more_missing: 0, cut: false };
     const l2 = { id: 'm2', at: '2026-12-26T02:00:00Z', mine: false, who: LETTER, text: 'newest letter', files: [], later: [], missing: [], more_missing: 0, cut: false };
     const multi = {
@@ -776,6 +777,19 @@ describe('「邮件」 in 通讯录', () => {
     await element('[data-letter="m2"][data-letter-open]');
     expect(where()).toBe('/contacts?view=mail&open=m2');
     expect(document.querySelector('[data-letter="m1"][data-letter-open]')).toBeNull();
+    expect((await threadRow('m1')).getAttribute('aria-current')).toBe('true');
+
+    // A newer letter arrives while reading: row.newest.id moves to m3, yet the row stays highlighted.
+    const l3 = { id: 'm3', at: '2026-12-26T03:00:00Z', mine: false, who: LETTER, text: 'arrived while reading', files: [], later: [], missing: [], more_missing: 0, cut: false };
+    state.pages['box=all'] = {
+      threads: [{ ...multi, count: 3, newest: { id: 'm3', at: '2026-12-26T03:00:00Z', mine: false, text: 'arrived while reading' } }],
+      more: false,
+    };
+    state.threads['m2'] = { ...multi, letters: [l1, l2, l3], earlier: null, last: 'm3', blockable: false };
+    document.dispatchEvent(new Event('visibilitychange'));
+    await waitFor(() => expect(document.querySelector('[data-letter="m3"]')).not.toBeNull());
+    await waitFor(async () => expect((await threadRow('m1')).textContent).toContain('arrived while reading'));
+    expect((await threadRow('m1')).getAttribute('aria-current')).toBe('true');
   });
 });
 

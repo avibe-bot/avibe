@@ -13,6 +13,7 @@ import { Button } from '@/components/ui/button';
 import { InfoHint } from '@/components/ui/info-hint';
 import { Markdown } from '@/components/ui/markdown';
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { stripInvisibleSigns } from '@/lib/letterReading';
 import { copyTextToClipboard } from '@/lib/utils';
 
 import { CARD_BUTTON } from '../contactsPrimitives';
@@ -459,25 +460,30 @@ function usesMarkdownBody(letter: MailLetter): boolean {
 function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: { letter: MailLetter; clamp?: boolean; veiled?: boolean; onFilesChanged?: () => void }) {
   const { t } = useTranslation();
   const [whole, setWhole] = useState(!clamp);
-  const text = sanitizeDisplayText(letter.text);
   const markdown = usesMarkdownBody(letter);
-  const lines = text.split('\n');
+  // Markdown letters receive the raw text so `letterReading.ts` cleans unseen signs while keeping real joiners (e.g. 👩‍💻).
+  const text = markdown ? letter.text : sanitizeDisplayText(letter.text);
+  const visibleText = markdown ? stripInvisibleSigns(text) : text;
+  const lines = visibleText.split('\n');
   const SHOWN = 10;
   const cutByLines = !whole && lines.length > SHOWN + 2;
-  const cutByChars = !whole && markdown && !cutByLines && text.length > 800;
+  const cutByChars = !whole && markdown && !cutByLines && visibleText.length > 800;
   const cut = cutByLines || cutByChars;
   const left = letter.left ?? [];
   const moreLeft = letter.moreLeft ?? 0;
   const filesShown = letter.files.length > 0 || (letter.later?.length ?? 0) > 0;
   // Longer than what is taken in: said under the text, in the words a single letter has for it today.
-  const unreadable = letter.cut === true && !text.trim() && !filesShown && left.length === 0;
+  const unreadable = letter.cut === true && !visibleText.trim() && !filesShown && left.length === 0;
   return (
     <>
       {markdown ? (
         <div
           data-letter-body=""
           data-letter-markdown=""
-          className={clsx('min-w-0 max-w-full text-sm leading-relaxed text-foreground', cut && 'relative max-h-[15rem] overflow-hidden')}
+          className={clsx(
+            'min-w-0 max-w-full text-sm leading-relaxed text-foreground',
+            cut ? 'relative max-h-[15rem] overflow-hidden' : 'overflow-x-auto',
+          )}
         >
           <Markdown content={text} untrusted className="vr-markdown--inherit-size" />
           {cut ? (

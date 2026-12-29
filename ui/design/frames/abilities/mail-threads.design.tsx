@@ -115,6 +115,7 @@ const designFrames = frames([
     fixtures,
     render: () => <ProposalCardsScene />,
   },
+  phone('phone-deep-quote', '邮件 · 手机 · 24 层嵌套引用：缩进封顶后文字仍留在纸面内', { open: 't_deep_quote' }, { height: 540 }),
 ]);
 
 export default designFrames;

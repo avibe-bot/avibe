@@ -1328,7 +1328,34 @@ describe('Markdown untrusted mode (letters from outside)', () => {
     expect(lists).toHaveLength(2);
     expect([...lists[0].querySelectorAll('li')].map((li) => li.getAttribute('value'))).toEqual(['1', '5']);
     expect(lists[1].querySelector('li')?.getAttribute('value')).toBe('1986');
-    expect(lists[1].style.paddingLeft).toBe('calc(4ch + 1em)');
+    expect(lists[1].getAttribute('data-ol-digits')).toBe('4');
+    expect(lists[1].style.getPropertyValue('--vr-ol-indent')).toBe('calc(4ch + 1em)');
+  });
+
+  it('reveals link and image destinations containing decoded control characters or blanks instead of dropping them', () => {
+    const { container } = renderUntrusted({
+      content: '[doc](https://exam&#10;ple.com/cancel-contract) and ![pic](https://exam&#10;ple.com/cancel-contract.png) and [sp](<https://example.com/a b>)',
+    });
+    expect(container.querySelectorAll('a, img, [data-untrusted-image]')).toHaveLength(0);
+    expect(container.textContent).toContain('doc');
+    expect(container.textContent).toContain('cancel-contract');
+    expect(container.textContent).toContain('pic');
+    expect(container.textContent).toContain('cancel-contract.png');
+    expect(container.textContent).toContain('sp (https://example.com/a b)');
+  });
+
+  it('keeps deeply nested blockquotes inside the untrusted markdown root where CSS caps indentation', async () => {
+    const deep = `${'> '.repeat(24)}deeply nested clause`;
+    const { container } = renderUntrusted({ content: deep });
+    expect(container.querySelector('[data-untrusted-markdown]')).not.toBeNull();
+    expect(container.querySelectorAll('blockquote').length).toBe(24);
+    expect(container.textContent).toContain('deeply nested clause');
+
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
+    expect(css).toMatch(/\.vr-markdown\[data-untrusted-markdown\][\s\S]*:is\(blockquote, ul, ol\)[\s\S]*padding-left:\s*0/);
+    expect(css).toMatch(/\.vr-markdown\[data-untrusted-markdown\][\s\S]*blockquote\s*\{\s*border-left-width:\s*0/);
   });
 
   it('shows the whole address for web images with break-all and reveals every unique word across 500 seeded random letters', () => {
@@ -1368,6 +1395,11 @@ describe('Markdown untrusted mode (letters from outside)', () => {
       () => ` "${W()}"`, () => '&amp;', () => '---\n', () => ':',
       () => `[${W()}][${'abc'[rnd(3)]}]`,
       () => `\n[${'abc'[rnd(3)]}]: https://b.example/${W()} '${W()}'\n`,
+      () => `[${W()}](https://ex&#10;ample.com/${W()})`,
+      () => `![${W()}](https://ex&#9;ample.com/${W()}.png)`,
+      () => `[${W()}](<https://a.example/${W()} ${W()}>)`,
+      () => `${'> '.repeat(12)}${W()}\n`,
+      () => `&#8238;${W()}&#x200B;\u202e`,
     ];
 
     let missingCount = 0;

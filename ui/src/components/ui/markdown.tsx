@@ -57,9 +57,11 @@ import { MailMentionChip } from './mail-mention-chip';
 import { SessionMentionChip } from './session-mention-chip';
 import {
   INVISIBLE_SIGN_RE,
+  parseUntrustedLetterUrl,
   readLetter,
   remarkRevealLetterContent,
   stripInvisibleSigns,
+  type ParsedUntrustedLetterUrl,
 } from '@/lib/letterReading';
 import { cn, copyTextToClipboard } from '@/lib/utils';
 
@@ -395,14 +397,7 @@ function hasBidiOrZeroWidth(value: string): boolean {
   return INVISIBLE_SIGN_RE.test(value);
 }
 
-type ParsedUntrustedUrl = {
-  href: string;
-  displayHref: string;
-  host: string;
-  protocol: 'http:' | 'https:' | 'mailto:';
-  hasUserinfo: boolean;
-  hasSearchOrHash: boolean;
-};
+type ParsedUntrustedUrl = ParsedUntrustedLetterUrl;
 
 function parseUntrustedUrl(
   raw: string,
@@ -412,42 +407,8 @@ function parseUntrustedUrl(
   if (!trimmed) return null;
   const lower = trimmed.toLowerCase();
   const isHttp = lower.startsWith('http://') || lower.startsWith('https://');
-  const isMailto = options.allowMailto && lower.startsWith('mailto:');
-  if (!isHttp && !isMailto) return null;
   const candidate = isHttp && options.literalAuthority ? repairIpv6Authority(trimmed) : trimmed;
-  let parsed: URL;
-  try {
-    parsed = new URL(candidate);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'mailto:') {
-    return null;
-  }
-  if (parsed.protocol === 'mailto:') {
-    if (!options.allowMailto) return null;
-    const addressPart = parsed.pathname.trim();
-    if (!addressPart || addressPart.startsWith('//')) return null;
-    const safeHref = stripInvisibleSigns(parsed.href);
-    return {
-      href: safeHref,
-      displayHref: safeHref,
-      host: '',
-      protocol: 'mailto:',
-      hasUserinfo: false,
-      hasSearchOrHash: parsed.search !== '' || parsed.hash !== '',
-    };
-  }
-  if (!parsed.hostname) return null;
-  const safeHref = stripInvisibleSigns(parsed.href);
-  return {
-    href: safeHref,
-    displayHref: safeHref,
-    host: parsed.host,
-    protocol: parsed.protocol,
-    hasUserinfo: parsed.username !== '' || parsed.password !== '',
-    hasSearchOrHash: parsed.search !== '' || parsed.hash !== '',
-  };
+  return parseUntrustedLetterUrl(candidate, { allowMailto: options.allowMailto });
 }
 
 function stripTrailingSlash(value: string): string {
@@ -602,7 +563,8 @@ const UntrustedImage = React.memo<{ src: string; host: string; displayHref: stri
   );
 });
 
-const UntrustedImgNode: NonNullable<Components['img']> = ({ src, alt, title, node }) => {
+const UntrustedImgNode: NonNullable<Components['img']> = function UntrustedImgNodeInner({ src, alt, title, node }) {
+  const { t } = useTranslation();
   const hastProps = (node as HastLikeNode | undefined)?.properties;
   const rawTitle = typeof title === 'string' && title
     ? title
@@ -611,16 +573,25 @@ const UntrustedImgNode: NonNullable<Components['img']> = ({ src, alt, title, nod
       : typeof hastProps?.['data-image-title'] === 'string'
         ? hastProps['data-image-title']
         : undefined;
+  const rawUrlProp = typeof hastProps?.dataRawUrl === 'string'
+    ? hastProps.dataRawUrl
+    : typeof hastProps?.['data-raw-url'] === 'string'
+      ? hastProps['data-raw-url']
+      : '';
   const parsed = src ? parseUntrustedUrl(String(src), { allowMailto: false }) : null;
   if (!parsed) {
     const altText = alt?.trim() || null;
     const titleText = rawTitle?.trim() || null;
-    const rawSrc = src ? stripInvisibleSigns(String(src)).trim() : '';
+    const rawSrc = stripInvisibleSigns(src ? String(src) : rawUrlProp).trim();
     if (!altText && !titleText && !rawSrc) return null;
     return (
       <span className="inline-flex flex-wrap gap-1">
         {altText ? <bdi>{altText}</bdi> : null}
-        {rawSrc ? <bdi className="break-all font-mono text-xs text-muted">{rawSrc}</bdi> : null}
+        {rawSrc ? (
+          <bdi className="break-all font-mono text-xs text-muted">
+            {altText ? t('contacts.mail.thread.linkAddress', { url: rawSrc, interpolation: { escapeValue: false } }) : rawSrc}
+          </bdi>
+        ) : null}
         {titleText ? <bdi>{titleText}</bdi> : null}
       </span>
     );
@@ -631,7 +602,24 @@ const UntrustedImgNode: NonNullable<Components['img']> = ({ src, alt, title, nod
 const UntrustedAnchorNode: NonNullable<Components['a']> = function UntrustedAnchorNodeInner({ href, children, node }) {
   const { t } = useTranslation();
   const parsed = href ? parseUntrustedUrl(String(href), { allowMailto: true }) : null;
-  if (!parsed) return <>{children}</>;
+  if (!parsed) {
+    const hastProps = (node as HastLikeNode | undefined)?.properties;
+    const rawUrlProp = typeof hastProps?.dataRawUrl === 'string'
+      ? hastProps.dataRawUrl
+      : typeof hastProps?.['data-raw-url'] === 'string'
+        ? hastProps['data-raw-url']
+        : '';
+    const rawUrl = stripInvisibleSigns(rawUrlProp).trim();
+    if (!rawUrl || linkText(children).trim() === rawUrl) return <>{children}</>;
+    return (
+      <>
+        {children}
+        <bdi data-untrusted-href="" className="ml-1 break-all font-mono text-xs text-muted">
+          {t('contacts.mail.thread.linkAddress', { url: rawUrl, interpolation: { escapeValue: false } })}
+        </bdi>
+      </>
+    );
+  }
   // Never nest an image's tap-to-load <button> inside an <a>: keep them siblings
   // so tapping to load the image stays valid HTML and never navigates away.
   if (hastHasTag(node, 'img')) {
@@ -1184,7 +1172,11 @@ const UntrustedOlNode: NonNullable<Components['ol']> = ({ children, node, start 
   const rawDigits = hastProps?.dataOlDigits ?? hastProps?.['data-ol-digits'];
   const digits = typeof rawDigits === 'string' || typeof rawDigits === 'number' ? Number(rawDigits) : 1;
   return (
-    <ol start={start} style={digits > 1 ? { paddingLeft: `calc(${digits}ch + 1em)` } : undefined}>
+    <ol
+      start={start}
+      data-ol-digits={digits > 1 ? String(digits) : undefined}
+      style={digits > 1 ? ({ '--vr-ol-indent': `calc(${digits}ch + 1em)` } as React.CSSProperties) : undefined}
+    >
       {children}
     </ol>
   );
