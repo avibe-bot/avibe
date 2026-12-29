@@ -11600,7 +11600,7 @@ class SessionTurnManager:
         existing = pending_map.get(logical_turn_id)
         if existing is not None and not existing.task.done():
             return existing.task
-        handed_at = delivery_store.turn_now_iso()
+        handed_at = self._handed_unrecorded.pop(logical_turn_id, None) or delivery_store.turn_now_iso()
         execution_raw = payload.get("vibey_execution" if backend == "vibey" else "run_route")
         execution = dict(execution_raw) if isinstance(execution_raw, dict) else None
         handoff_id = str(payload.get(BACKEND_HANDOFF_TURN_KEY) or "").strip()
@@ -15523,6 +15523,7 @@ class SessionTurnManager:
             self._early_stop_waits.clear()
             self._unknown_interrupts.clear()
             self._unwritten_acceptances.clear()
+            self._handed_unrecorded.clear()
 
     async def _flush_service_shutdown(self) -> int:
         if not self._durable_schema_available():
