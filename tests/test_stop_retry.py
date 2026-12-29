@@ -237,7 +237,7 @@ async def test_receipt_outlives_press_and_is_not_replayed(managers, monkeypatch)
 async def test_silent_adapter_releases_the_signal_before_retry(managers, monkeypatch):
     manager, _, _, _, _ = managers
     await _activate(manager)
-    monkeypatch.setattr(manager, "INTERRUPT_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(manager, "INTERRUPT_TIMEOUT_SECONDS", 0.05, raising=False)
     ended = asyncio.Event()
 
     async def stop(ctx):
