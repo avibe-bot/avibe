@@ -38,7 +38,7 @@ _FENCE = re.compile(r'(?:(?<=\n)|(?<![\s\S]))[ \t]*```[A-Za-z]*\Z')
 #: The end of a sentence, in bold or in brackets too. Words that end otherwise point at what follows: "like this:", "### Example".
 _SENTENCE = re.compile(r"""[.!?。！？][*_~)\]}）】》」』"'”’]*\Z""")
 #: The empty slip and one without a plan, in a fence too. Shown to somebody it may be an answer; nothing is lost with it.
-_SAYS_NOTHING = re.compile(r'\s*(?:```[A-Za-z]*\s*)?\{\s*(?:"next"\s*:\s*(?:null|\{\s*(?:"[^"]*"\s*:\s*null\s*,?\s*)*\})\s*)?\}\s*(?:```\s*)?')
+_SAYS_NOTHING = re.compile(r'\s*(?:```[A-Za-z]*\s*)?\{\s*(?:"next"\s*:\s*(?:null|\{\s*(?:"[^"]*"\s*:\s*null\s*(?:,\s*)?)*\})\s*)?\}\s*(?:```\s*)?')
 _FENCED_END = re.compile(r"\s*```[ \t]*(?=\n|\Z)")
 #: Never fails on what it starts, so that a text without an end is walked once: an open string ends with the text.
 _BRACKETS = re.compile(r'"(?:[^"\\]+|\\.?)*(?:"|\Z)|[\[\]{}]', re.DOTALL)
@@ -330,15 +330,18 @@ def _open_question(conn: Connection, turn_id: str) -> tuple[list[str], Mapping[s
     from storage.message_revisions import goes_on_from
     from storage.session_delegations import turn_took_person_input
 
-    turns, waiting = [], [turn_id]
+    turns, waiting = [], {turn_id}
     while waiting and len(turns) < 50:
-        if (turn := waiting.pop(0)) in turns:
-            continue
+        # Where more than one was cut, what he said last counts.
+        turn = conn.execute(sql("SELECT id FROM session_turns WHERE id IN (SELECT value FROM json_each(:ids)) ORDER BY created_at DESC, id DESC LIMIT 1"),
+                            {"ids": json.dumps(sorted(waiting))}).scalar()
+        if turn is None:
+            break
         turns.append(turn)
         heard = _heard_last(conn, turn)
         if heard or turn_took_person_input(conn, turn, own=True):
             return turns, heard
-        waiting += sorted(goes_on_from(conn, turn))
+        waiting = (waiting | goes_on_from(conn, turn)) - set(turns)
     return [], None
 
 
