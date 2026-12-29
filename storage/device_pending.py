@@ -53,8 +53,9 @@ class Result:
     skipped: tuple[OutputKey, ...]
     # Transient projection, never saved or compared for receipt identity.
     parts: tuple[str, ...] = field(compare=False, repr=False)
-    over_budget: bool = False
-    recent_same_device: bool = False
+    over_budget: bool
+    recent_same_device: bool
+    expires_at: datetime
 
 
 @dataclass(frozen=True)
@@ -160,16 +161,18 @@ def _instant(value):
         return None
 
 
-def _within_retention(terminal_at: str | None) -> bool:
-    """Use the original completion instant on every read, including at drain."""
+def _eligible_until(terminal_at: str | None) -> datetime | None:
+    """Derive the refresh deadline from the original terminal instant."""
     completed = _instant(terminal_at)
-    if completed is None:
-        return False
-    try:
-        age = utc_now() - completed
-    except (ValueError, OverflowError):
-        return False
-    return timedelta(0) <= age < RETENTION
+    if completed is not None:
+        try:
+            now = utc_now()
+            expires = completed + RETENTION
+            if completed <= now < expires:
+                return expires
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return None
 
 
 def _recent_same_device(admitted_at, terminal_at):
@@ -191,7 +194,8 @@ def _result(conn, binding, scope, rid, entry, playable):
     # Surface status intentionally exposes no terminal timestamp on the wire.
     # Read just the accepted Turn's timestamp in the caller's same snapshot.
     terminal_at = conn.scalar(select(session_turns.c.terminal_at).where(session_turns.c.id == state['turn_id']))
-    if not _within_retention(terminal_at):
+    expires = _eligible_until(terminal_at)
+    if expires is None:
         return None
     original = message_deliveries.get_delivery(conn, delivery_id)
     event = message_deliveries.initial_delivery_event(original)
@@ -226,7 +230,7 @@ def _result(conn, binding, scope, rid, entry, playable):
             or projection.covered != tuple(key for key in keys if key not in skipped)):
         return None
     return Result(scope, rid, delivery_id, state["turn_id"], projection.covered, projection.skipped,
-                  projection.parts, projection.over_budget, _recent_same_device(event.get("at"), terminal_at))
+                  projection.parts, projection.over_budget, _recent_same_device(event.get("at"), terminal_at), expires)
 
 
 def _safe_result(conn, binding, scope, rid, entry, playable):

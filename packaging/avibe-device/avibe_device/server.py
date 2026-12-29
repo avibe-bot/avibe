@@ -28,6 +28,7 @@ MAX_SPEECH_SECONDS = MAX_FRAMES * FRAME_MS / 1000 + 0.5
 # Nested limits. The board waits 60 s for a reply after listening and 45 s for playback to drain.
 PROCESS_SECONDS = 40  # STT + answer + TTS + encoding, from the listen/stop echo; past it, no playback.
 ACK_SECONDS = 5  # Each control echo.
+NOTIFY_BUSY_BACKOFF = 1  # One repeat of a refused offer, with wake still live.
 PLAYBACK_SECONDS = 40  # tts/start to playback/drained, both echoes included.
 MAX_PLAYBACK_FRAMES = int((PLAYBACK_SECONDS - 2 * ACK_SECONDS) * 1000 // FRAME_MS)  # 30 s of speech.
 # Fixed vocabularies for diagnostics: nothing else is ever written.
@@ -105,7 +106,7 @@ class ConnectionScope:
         return await self.spawn(invoke())
 
     async def call(self, action, **arguments):
-        if action not in {"status", "open", "transcribe", "speech", "playback", "playback_unavailable", "chat_stream", "device_control", "idle_connected", "idle_begin", "idle_end", "idle_wait", "idle_status", "idle_validate", "idle_release"}:
+        if action not in {"status", "open", "transcribe", "speech", "playback", "playback_unavailable", "chat_stream", "device_control", "idle_connected", "idle_begin", "idle_end", "idle_wait", "idle_status", "idle_validate", "idle_retry", "idle_release"}:
             raise ValueError("invalid_scope_operation")
 
         async def invoke():
@@ -224,7 +225,6 @@ class Conversation:
         self.badge_count = None
         self.badge_ack = None
         self.badge_expected = None
-        self.notify_busy = False
         self.end_ack_seen = False
         self.notify_playing = False
         self.notify_drain_seen = False
@@ -490,8 +490,8 @@ class Conversation:
                 if wake is None:
                     wake = self._queued()
                 if wake is None:
-                    wake, _ = await self._wake_or(self.host.call("idle_wait", conversation_id=self.conversation_id))
-                    if wake is None:
+                    wake, waited = await self._wake_or(self.host.call("idle_wait", conversation_id=self.conversation_id))
+                    if wake is None and waited.get("refresh") is True:
                         wake = await self._idle_tick()
                 if wake is None:
                     continue
@@ -507,7 +507,6 @@ class Conversation:
                 if await self.event(3) != end:
                     raise ValueError("control_mismatch")
                 await self.host.call("idle_end", conversation_id=self.conversation_id)
-                self.notify_busy = False
         finally:
             keepalive.cancel()
             await asyncio.gather(keepalive, return_exceptions=True)
@@ -528,7 +527,7 @@ class Conversation:
 
     async def _idle_tick(self):
         cid = self.conversation_id
-        snapshot = await self.host.call("idle_status", conversation_id=cid, allow_offer=not self.notify_busy)
+        snapshot = await self.host.call("idle_status", conversation_id=cid, allow_offer=True)
         count = snapshot.get("count")
         if type(count) is not int or not 0 <= count <= 128:
             raise ValueError("invalid_control")
@@ -598,29 +597,40 @@ class Conversation:
             return not withdrawn and self.incoming.empty()
 
         self.phase = "notify"
-        control = {"type": "notify", "session_id": self.session_id, "notify_id": rid}
-        async with asyncio.timeout(5):
-            if not await self.scope.send_json({**control, "state": "start", "mode": "speak"}, authorize=may_notify):
-                await release(retire=withdrawn)
-                return self._queued()
-            self._timing("notify_start")
-            wake = None
-            while True:
-                message = await self.incoming.get()
-                if isinstance(message, dict) and message.get("type") == "listen" and message.get("state") == "detect" and wake is None:
-                    self._wake(message)
-                    wake = message
-                    continue
-                if not isinstance(message, dict) or any(message.get(k) != v for k, v in control.items()):
-                    raise ValueError("control_mismatch")
-                if message.get("state") == "busy":
-                    self.notify_busy = True
-                    await release()
-                    return wake
-                if message.get("state") != "ready" or wake is not None:
-                    raise ValueError("control_mismatch")
+        for attempt in range(2):
+            control = {"type": "notify", "session_id": self.session_id, "notify_id": rid}
+            async with asyncio.timeout(5):
+                if not await self.scope.send_json({**control, "state": "start", "mode": "speak"}, authorize=may_notify):
+                    await release(retire=withdrawn)
+                    return self._queued()
+                self._timing("notify_start")
+                wake = None
+                while True:
+                    message = await self.incoming.get()
+                    if (isinstance(message, dict) and message.get("type") == "listen"
+                            and message.get("state") == "detect" and wake is None):
+                        wake = message  # Validate/log once when the main loop enters the wake.
+                        continue
+                    if not isinstance(message, dict) or any(message.get(k) != v for k, v in control.items()):
+                        raise ValueError("control_mismatch")
+                    state = message.get("state")
+                    if state not in {"busy", "ready"} or (state == "ready" and wake is not None):
+                        raise ValueError("control_mismatch")
+                    break
+            if state == "ready":
                 self._timing("notify_ready")
                 break
+            wake = wake if wake is not None else self._queued()
+            if wake is None and attempt == 0:
+                wake, _ = await self._wake_or(asyncio.sleep(NOTIFY_BUSY_BACKOFF))
+                if wake is None:
+                    # Rotate only this prepared envelope. The next start is
+                    # revalidated and cannot accept the first attempt's ready.
+                    reply = await self.host.call("idle_retry", conversation_id=cid, request_id=rid)
+                    rid = self.request_id = reply["notify_id"]
+                    continue
+            await release(retire=wake is None)
+            return wake
         self.playback_id = str(uuid4())
         # Revalidate after the chime under the listener's wire/takeover lock.
         # No scheduling or ownership wait separates the marker and tts/start.

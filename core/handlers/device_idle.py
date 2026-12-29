@@ -6,7 +6,7 @@ from datetime import datetime, time, timedelta, timezone
 import re
 from zoneinfo import ZoneInfo
 
-from tzlocal import get_localzone_name
+from tzlocal import get_localzone_name, reload_localzone
 
 
 def _clock(value):
@@ -15,7 +15,7 @@ def _clock(value):
     return time.fromisoformat(value)
 
 
-def _settings(config):
+def quiet_settings(config):
     runtime = getattr(config, "runtime", None)
     return (getattr(runtime, "voice_hardware_timezone", None),
             getattr(runtime, "voice_hardware_quiet_start", "22:00"),
@@ -35,7 +35,7 @@ class QuietHours:
         A changed configuration is quiet until it can be resolved off the
         writer. Offsets distinguish repeated wall-clock intervals around DST.
         """
-        if _settings(config) != self.settings:
+        if quiet_settings(config) != self.settings:
             return None
         now = datetime.now(timezone.utc) if now is None else now
         try:
@@ -52,12 +52,19 @@ class QuietHours:
         return self.zone.key, self.start, self.end, day, local.utcoffset()
 
 
-def resolve_quiet_hours(config):
+def _host_zone_name():
+    # The normal accessor caches its first answer. Reload the system settings,
+    # but require an independently named zone rather than a UTC/local fallback.
+    observed = reload_localzone()
+    name = get_localzone_name()
+    return name if name is not None and getattr(observed, "key", None) == name else None
+
+
+def resolve_quiet_hours(settings):
     """Resolve zone files outside the terminal writer and event loop."""
-    settings = _settings(config)
     zone, start, end = settings
     try:
-        name = get_localzone_name() if zone is None else zone
+        name = _host_zone_name() if zone is None else zone
         if not isinstance(name, str) or not name:
             return None
         return QuietHours(settings, ZoneInfo(name), _clock(start), _clock(end))
@@ -66,5 +73,5 @@ def resolve_quiet_hours(config):
 
 
 def daytime_window(config, now=None):
-    policy = resolve_quiet_hours(config)
+    policy = resolve_quiet_hours(quiet_settings(config))
     return policy.daytime(config, now) if policy is not None else None

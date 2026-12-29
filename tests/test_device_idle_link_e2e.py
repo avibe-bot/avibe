@@ -375,6 +375,9 @@ async def test_notification_phase_failures_preserve_result_or_require_matching_d
                 await playback(ws)  # Device wake, never the refused notify.
                 await expect_badge(ws, sid, 0)
                 assert _pending_window(runtime)["requests"][rid]["settled"]
+                log = (voicebox_settings.state_dir() / "plugin.log").read_text().splitlines()
+                assert sum(row.get("action") == "conversation" and row.get("trigger") == "wake"
+                           for row in map(json.loads, log)) == 2  # Original capture, then the crossing wake.
                 return
             if fault == "missing_cancel":
                 clock[0] = datetime(2026, 12, 29, 22, tzinfo=timezone.utc)
@@ -720,8 +723,7 @@ async def test_live_badge_expires_or_is_invalidated_without_replaying_work(devic
                 conversation.signal.set()
                 await no_wire(ws, .3)
                 clock[0] = completed + timedelta(hours=24)
-                conversation.signal.set()
-                await expect_badge(ws, sid, 0)
+                await expect_badge(ws, sid, 0)  # Expiry itself schedules the scan.
                 assert not _pending_window(runtime)["requests"][rid]["settled"]
             elif change == "off":
                 with runtime.engine.begin() as conn:
@@ -845,3 +847,165 @@ async def test_real_commit_callback_cannot_transfer_opportunity_to_new_epoch(dev
                     assert _pending_window(runtime)["requests"][rid]["settled"]
             finally:
                 release.set()
+
+
+@pytest.mark.parametrize("reconnect_before_commit", [True, False])
+async def test_quiet_recent_same_device_uses_epoch_that_spans_commit(device_runtime, monkeypatch, reconnect_before_commit):
+    """A new live epoch can hear future work; reconnect never replays a completed offer."""
+    runtime = device_runtime
+    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T23:00:00", seconds=15)
+    use_result(runtime, SHORT)
+    owner = runtime.controller.device_sessions
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, voicebox_settings.state_dir())
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as old:
+            earlier = await idle_hello(old)
+            rid, _ = await begin_work(old, earlier, runtime)
+        await _until(lambda: not owner.conversations, "old epoch retired before reconnect")
+        if not reconnect_before_commit:
+            await await_commit(runtime, clock, completed)
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as new:
+            later = await idle_hello(new, 0 if reconnect_before_commit else 1)
+            assert later != earlier
+            if reconnect_before_commit:
+                original, turn = await await_commit(runtime, clock, completed)
+                original_at = datetime.fromisoformat(deliveries.initial_delivery_event(original)["at"])
+                assert (datetime.fromisoformat(turn["terminal_at"]) - original_at).total_seconds() == 15
+                await expect_badge(new, later, 1)
+                offer = await expect_notification(new, later)
+                await ready(new, offer)
+                receipt = await playback(new, notify_id=offer["notify_id"], drain=False)
+                assert not _pending_window(runtime)["requests"][rid]["settled"]
+                await new.send_json(receipt)
+            else:
+                await no_wire(new, .5)
+                assert runtime.speech_texts == ["I'll ask Vibey to handle it."]
+                await wake(new, later)
+                await _capture(new, silent=True)
+                await playback(new)
+            await expect_badge(new, later, 0)
+            assert len(_pending_window(runtime)["requests"][rid]["settled"]) == 1
+            assert runtime.speech_texts[-1] == SHORT
+            assert len(runtime.tool.calls) == 1
+
+
+@pytest.mark.parametrize("response", ["ready", "busy", "stale_ready"])
+async def test_busy_without_wake_retries_once_with_its_own_ack(device_runtime, monkeypatch, response):
+    runtime = device_runtime
+    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T12:00:00", seconds=600)
+    use_result(runtime, SHORT)
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, voicebox_settings.state_dir())
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            sid = await idle_hello(ws)
+            rid, end = await begin_work(ws, sid, runtime)
+            await await_commit(runtime, clock, completed)
+            await ws.send_json(end)
+            await expect_badge(ws, sid, 1)
+            first = await expect_notification(ws, sid)
+            await ws.send_json({k: v for k, v in {**first, "state": "busy"}.items() if k != "mode"})
+            await no_wire(ws, .25)  # Neither audio nor a tight retry.
+            retry = await expect_notification(ws, sid)
+            assert retry["notify_id"] != first["notify_id"]
+            assert runtime.speech_texts == ["I'll ask Vibey to handle it.", SHORT]  # Reuse prepared audio.
+            if response == "ready":
+                await ready(ws, retry)
+                await playback(ws, notify_id=retry["notify_id"])
+                await expect_badge(ws, sid, 0)
+            elif response == "busy":
+                await ws.send_json({k: v for k, v in {**retry, "state": "busy"}.items() if k != "mode"})
+                await no_wire(ws, 1.25)
+                assert not _pending_window(runtime)["requests"][rid]["settled"]
+                await wake(ws, sid)
+                await _capture(ws, silent=True)
+                await playback(ws)
+                await expect_badge(ws, sid, 0)
+            else:
+                await ready(ws, first)
+                frame = await ws.receive(timeout=4)
+                assert frame.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+                assert not _pending_window(runtime)["requests"][rid]["settled"]
+                return
+            assert len(_pending_window(runtime)["requests"][rid]["settled"]) == 1
+            assert len(runtime.tool.calls) == 1
+
+
+@pytest.mark.parametrize("point,recent", [("prepared", False), ("ready", False), ("ready", True)])
+async def test_host_zone_change_is_checked_before_notify_and_after_ready(device_runtime, monkeypatch, point, recent):
+    import tzlocal.unix
+    from core.handlers import device_voice
+
+    runtime = device_runtime
+    clock, completed = clocked(runtime, monkeypatch, zone=None, completed_at="2026-12-29T14:00:00", seconds=15 if recent else 600)
+    # Exercise the real tzlocal public reload, without altering the host zone or
+    # leaving its process-local test cache behind for other tests.
+    monkeypatch.setattr(tzlocal.unix, "_cache_tz", tzlocal.unix._cache_tz)
+    monkeypatch.setattr(tzlocal.unix, "_cache_tz_name", tzlocal.unix._cache_tz_name)
+    monkeypatch.setenv("TZ", "UTC")
+    use_result(runtime, SHORT)
+    preparing, release = asyncio.Event(), asyncio.Event()
+    actual = device_voice.cloud_audio
+
+    async def held(config, action, value):
+        if action == "speech" and value == SHORT and point == "prepared":
+            preparing.set()
+            await release.wait()
+        return await actual(config, action, value)
+
+    monkeypatch.setattr(device_voice, "cloud_audio", held)
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, voicebox_settings.state_dir())
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            sid = await idle_hello(ws)
+            rid, end = await begin_work(ws, sid, runtime)
+            await await_commit(runtime, clock, completed)
+            await ws.send_json(end)
+            await expect_badge(ws, sid, 1)
+            if point == "prepared":
+                try:
+                    await asyncio.wait_for(preparing.wait(), 3)
+                    monkeypatch.setenv("TZ", "Asia/Tokyo")  # 14 UTC is 23 local.
+                finally:
+                    release.set()
+            else:
+                offer = await expect_notification(ws, sid)
+                monkeypatch.setenv("TZ", "Asia/Tokyo")
+                await ready(ws, offer)
+                if recent:
+                    await playback(ws, notify_id=offer["notify_id"])
+                    await expect_badge(ws, sid, 0)
+                    assert _pending_window(runtime)["requests"][rid]["settled"]
+                    return
+                cancel = await ws.receive_json(timeout=4)
+                assert cancel == {"type": "notify", "state": "cancel", "session_id": sid, "notify_id": offer["notify_id"]}
+                await ws.send_json({**cancel, "state": "cancelled"})
+            [owner] = runtime.controller.device_sessions.conversations.values()
+            await _until(lambda: owner.envelope is None, "old zone's offer retired without playback")
+            await no_wire(ws, .4)
+            assert not _pending_window(runtime)["requests"][rid]["settled"]
+            clock[0] = datetime(2026, 12, 29, 23, tzinfo=timezone.utc)  # 08:00 in Tokyo.
+            owner.signal.set()
+            await no_wire(ws, .5)
+
+
+async def test_valid_quiet_settings_recover_on_same_connection(device_runtime, monkeypatch):
+    runtime = device_runtime
+    clock, completed = clocked(runtime, monkeypatch, zone="invalid/zone", completed_at="2026-12-29T12:00:00", seconds=600)
+    use_result(runtime, SHORT)
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, voicebox_settings.state_dir())
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            sid = await idle_hello(ws)
+            [owner] = runtime.controller.device_sessions.conversations.values()
+            assert owner.quiet_policy is None
+            runtime.controller.config.runtime.voice_hardware_timezone = "UTC"
+            await _until(lambda: owner.quiet_policy is not None, "idle worker reloads the changed quiet settings", timeout=7)
+            rid, end = await begin_work(ws, sid, runtime)
+            await await_commit(runtime, clock, completed)
+            await ws.send_json(end)
+            await expect_badge(ws, sid, 1)
+            offer = await expect_notification(ws, sid)
+            await ready(ws, offer)
+            await playback(ws, notify_id=offer["notify_id"])
+            await expect_badge(ws, sid, 0)
+            assert _pending_window(runtime)["requests"][rid]["settled"]

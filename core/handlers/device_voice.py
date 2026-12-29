@@ -482,8 +482,7 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
             await sessions.idle_connected(peer, args["conversation_id"])
             payload = {}
         elif action == "idle_wait" and set(args) == {"action", "conversation_id"}:
-            await sessions.idle_wait(peer, args["conversation_id"])
-            payload = {}
+            payload = {"refresh": await sessions.idle_wait(peer, args["conversation_id"])}
         elif action in {"idle_begin", "idle_end"} and set(args) == {"action", "conversation_id"}:
             await sessions.idle_transition(peer, args["conversation_id"], idle=action == "idle_end")
             payload = {}
@@ -493,6 +492,8 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
             payload = await sessions.idle_status(peer, args["conversation_id"], allow_offer=args["allow_offer"])
         elif action == "idle_validate" and set(args) == {"action", "conversation_id", "request_id"}:
             payload = {"valid": await sessions.idle_validate(peer, args["conversation_id"], args["request_id"])}
+        elif action == "idle_retry" and set(args) == {"action", "conversation_id", "request_id"}:
+            payload = {"notify_id": await sessions.idle_retry(peer, args["conversation_id"], args["request_id"])}
         elif action == "idle_release" and set(args) == {"action", "conversation_id", "request_id", "retire"}:
             if type(args["retire"]) is not bool:
                 raise ValueError("invalid_device_request")

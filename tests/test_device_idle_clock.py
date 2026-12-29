@@ -2,10 +2,10 @@
 from datetime import datetime, timezone
 
 import pytest
-from zoneinfo import ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from config.v2_config import V2Config
-from core.handlers.device_idle import daytime_window, resolve_quiet_hours
+from core.handlers.device_idle import daytime_window, quiet_settings, resolve_quiet_hours
 
 
 def config(zone, start="22:00", end="08:00"):
@@ -70,24 +70,31 @@ def test_bad_optional_settings_round_trip_but_never_enable_audio(zone, start, en
 
 def test_missing_host_zone_does_not_fall_back_to_utc(monkeypatch):
     cfg = config(None)
-    monkeypatch.setattr("core.handlers.device_idle.get_localzone_name", lambda: None)
+    monkeypatch.setattr("core.handlers.device_idle._host_zone_name", lambda: None)
     assert not daytime_window(cfg, utc("2026-12-29T12:00:00"))
 
     def unavailable():
         raise ZoneInfoNotFoundError("unknown host zone")
 
-    monkeypatch.setattr("core.handlers.device_idle.get_localzone_name", unavailable)
+    monkeypatch.setattr("core.handlers.device_idle._host_zone_name", unavailable)
     assert not daytime_window(cfg, utc("2026-12-29T12:00:00"))
 
 
 def test_resolved_policy_needs_no_zone_lookup_at_commit_and_fences_changed_config(monkeypatch):
     cfg = config(None)
-    monkeypatch.setattr("core.handlers.device_idle.get_localzone_name", lambda: "Asia/Kathmandu")
-    policy = resolve_quiet_hours(cfg)
+    monkeypatch.setattr("core.handlers.device_idle._host_zone_name", lambda: "Asia/Kathmandu")
+    policy = resolve_quiet_hours(quiet_settings(cfg))
     def unexpected():
         pytest.fail("zone resolution inside a terminal write")
-    monkeypatch.setattr("core.handlers.device_idle.get_localzone_name", unexpected)
+    monkeypatch.setattr("core.handlers.device_idle._host_zone_name", unexpected)
     assert policy.daytime(cfg, utc("2026-12-29T08:00:00"))
     assert not policy.daytime(cfg, datetime(2026, 12, 29, 12))
     cfg.runtime.voice_hardware_quiet_end = "bad"
     assert not policy.daytime(cfg, utc("2026-12-29T08:00:00"))
+
+
+@pytest.mark.parametrize("name", [None, "Asia/Tokyo"])
+def test_unproven_system_reload_does_not_accept_utc_fallback(monkeypatch, name):
+    monkeypatch.setattr("core.handlers.device_idle.reload_localzone", lambda: ZoneInfo("UTC"))
+    monkeypatch.setattr("core.handlers.device_idle.get_localzone_name", lambda: name)
+    assert not daytime_window(config(None), utc("2026-12-29T12:00:00"))

@@ -5,6 +5,7 @@ import asyncio
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 import threading
 import time
 from uuid import uuid4
@@ -14,7 +15,7 @@ from sqlalchemy import select
 from core import surface_v1 as wire
 from core.bots import bot_from_agent, bot_session_id, voice_target_refusal
 from core.handlers.device_chat import identifier
-from core.handlers.device_idle import QuietHours, resolve_quiet_hours
+from core.handlers.device_idle import QuietHours, quiet_settings, resolve_quiet_hours
 from core.handlers.device_voice_fallback import direct_reply, normalized_utterance
 from core.handlers.surface_text import sentences, spoken_text, transcript
 from core.runtime_work import land_step
@@ -28,6 +29,9 @@ POLICY = "device_voice_session_v1"
 REPLY_MARGIN_SECONDS = .2
 WRITE_RETRY_SECONDS = 2
 MAX_OPEN_FENCES = 128
+IDLE_WAIT_SECONDS = 5
+BADGE_CALIBRATION_SECONDS = 60
+LOCAL_ZONE_REFRESH_SECONDS = 60
 
 
 class _WriterBusy(Exception):
@@ -74,6 +78,7 @@ class Envelope:
     news: device_pending.Result | None = None
     playback_id: str | None = None
     notify: bool = False
+    retried: bool = False
 
     @property
     def segments(self):
@@ -115,6 +120,10 @@ class Conversation:
     idle: bool = False
     online: bool = False
     quiet_policy: QuietHours | None = None
+    quiet_observation: tuple | None = None
+    zone_refresh_at: float = 0
+    badge_refresh_at: float = 0
+    badge_expires_at: datetime | None = None
     loop: asyncio.AbstractEventLoop | None = None
     signal: asyncio.Event = field(default_factory=asyncio.Event)
     live_turns: dict[str, LiveTurn] = field(default_factory=dict)
@@ -266,7 +275,7 @@ class DeviceSessions:
         candidate = None
         acquiring = False
         published = False
-        policy = None
+        policy = settings = None
 
         def publish():
             nonlocal acquiring, published
@@ -314,7 +323,9 @@ class DeviceSessions:
             with self._bound(peer, binding_id=args["binding_id"], generation=args["generation"],
                              after_read=publish, cancelled=cancelled) as (conn, binding):
                 candidate = Conversation(str(uuid4()), binding, display_name=self._display_name(conn, binding),
-                                         epoch=epoch, counter=args.get("counter"), idle_link=idle, quiet_policy=policy, loop=loop)
+                                         epoch=epoch, counter=args.get("counter"), idle_link=idle, quiet_policy=policy,
+                                         quiet_observation=settings, zone_refresh_at=time.monotonic() + LOCAL_ZONE_REFRESH_SECONDS,
+                                         loop=loop)
             return candidate
 
         def revoke():
@@ -329,7 +340,9 @@ class DeviceSessions:
         try:
             # Register before any timezone or database worker can stall. An
             # exact close can revoke even an open whose response has no cid.
-            policy = await asyncio.to_thread(resolve_quiet_hours, self.controller.config) if idle else None
+            if idle:
+                settings = quiet_settings(self.controller.config)
+                policy = await asyncio.to_thread(resolve_quiet_hours, settings)
             if cancelled.is_set():
                 raise ValueError("device_session_unavailable")
             task = asyncio.create_task(asyncio.to_thread(resolve))
@@ -718,24 +731,50 @@ class DeviceSessions:
         if idle:
             conversation.signal.set()
 
+    async def _refresh_quiet_policy(self, conversation, *, for_send=False):
+        settings = quiet_settings(self.controller.config)
+        if (settings == conversation.quiet_observation
+                and (settings[0] is not None or not for_send and time.monotonic() < conversation.zone_refresh_at)):
+            return
+        policy = await asyncio.to_thread(resolve_quiet_hours, settings)
+        if not conversation.closed and settings == quiet_settings(self.controller.config):
+            conversation.quiet_policy = policy
+            conversation.quiet_observation = settings
+            conversation.zone_refresh_at = time.monotonic() + LOCAL_ZONE_REFRESH_SECONDS
+
+    @staticmethod
+    def _badge_delay(conversation):
+        delay = conversation.badge_refresh_at - time.monotonic()
+        if conversation.badge_expires_at is not None:
+            delay = min(delay, (conversation.badge_expires_at - device_pending.utc_now()).total_seconds())
+        return delay
+
     async def idle_wait(self, peer, cid):
         conversation = self._conversation(cid)
         await self.check(peer, conversation)
         if not conversation.online or not conversation.idle:
             raise ValueError("device_session_unavailable")
-        # The commit signal is immediate; the periodic read also handles TTL,
-        # edits and lost signals. No dispatch poll or durable notification queue.
-        try:
-            await asyncio.wait_for(conversation.signal.wait(), 5)
-        except asyncio.TimeoutError:
-            pass
-        conversation.signal.clear()
+        await self._refresh_quiet_policy(conversation)
+        delay = self._badge_delay(conversation)
+        if delay > 0 and not conversation.signal.is_set():
+            try:
+                await asyncio.wait_for(conversation.signal.wait(), min(delay, IDLE_WAIT_SECONDS))
+            except asyncio.TimeoutError:
+                pass
+        # Liveness waits do not consume the signal. Only the scan clears it,
+        # before taking its snapshot, so a racing commit or wake cannot lose it.
+        return conversation.signal.is_set() or self._badge_delay(conversation) <= 0
 
     async def idle_status(self, peer, cid, *, allow_offer=True):
         conversation = self._conversation(cid)
         if not conversation.online or (allow_offer and not conversation.idle) or conversation.envelope is not None:
             raise ValueError("device_session_unavailable")
+        conversation.signal.clear()
         results = await self.recovery_results(peer, conversation, include_news=True)
+        conversation.badge_refresh_at = time.monotonic() + BADGE_CALIBRATION_SECONDS
+        conversation.badge_expires_at = min((item.expires_at for item in results), default=None)
+        if not allow_offer:
+            return {"count": len(results)}
         selected = opportunity = None
         with self._owners_lock:
             for item in results:
@@ -744,7 +783,7 @@ class DeviceSessions:
                     continue
                 if not self._allowed(conversation, item, live):
                     live.attempted.add(item.request_id)
-                elif allow_offer and selected is None:
+                elif selected is None:
                     selected, opportunity = item, live
         if selected is None:
             return {"count": len(results)}
@@ -775,7 +814,7 @@ class DeviceSessions:
         selected = envelope.result or envelope.news
         with self._owners_lock:
             live = conversation.live_turns.get(selected.turn_id)
-            if live is None or selected.request_id in live.attempted or not self._allowed(conversation, selected, live):
+            if live is None or selected.request_id in live.attempted:
                 return False
 
         def read():
@@ -784,8 +823,25 @@ class DeviceSessions:
                 return device_pending.current_result(conn, Store(binding.launch.root), binding, selected.request_id,
                     lambda outputs: self._project(outputs, name, binding.bot, conversation.unavailable_outputs))
         current = await asyncio.to_thread(read)
-        return (not conversation.closed and conversation.envelope is envelope and current == selected
-                and self._allowed(conversation, selected, live))
+        if current != selected:
+            return False
+        await self._refresh_quiet_policy(conversation, for_send=True)
+        with self._owners_lock:
+            return (not conversation.closed and conversation.online and conversation.idle
+                    and conversation.envelope is envelope and envelope.request_id == rid
+                    and conversation.live_turns.get(selected.turn_id) is live
+                    and selected.request_id not in live.attempted and self._allowed(conversation, selected, live))
+
+    async def idle_retry(self, peer, cid, rid):
+        conversation = self._conversation(cid)
+        await self.check(peer, conversation)
+        envelope = conversation.envelope
+        if (not conversation.idle or not envelope or not envelope.notify or envelope.request_id != rid
+                or envelope.phase != "prepared" or envelope.retried):
+            raise ValueError("device_playback_mismatch")
+        envelope.retried = True
+        envelope.request_id = str(uuid4())
+        return envelope.request_id
 
     async def idle_release(self, peer, cid, rid, *, retire=False):
         conversation = self._conversation(cid)

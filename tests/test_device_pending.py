@@ -161,7 +161,7 @@ def test_unproven_age_is_web_only_after_reopen(receipt_owner, monkeypatch, stamp
     if stamp is None:
         # The current schema forbids NULL on terminal rows. Exercise missing
         # evidence without bypassing that constraint or changing the Turn.
-        assert not pending._within_retention(None)
+        assert not pending._eligible_until(None)
         return
     with transaction(h) as conn:
         conn.execute(session_turns.update().where(session_turns.c.state == 'terminal').values(terminal_at=stamp))

@@ -1,6 +1,6 @@
 # CoreS3 managed idle link — implementation and acceptance
 
-Contract: CoreS3 idle draft 3.4 and HOST-ACCEPTANCE-en.md. The durable storage
+Contract: CoreS3 idle draft 3.5 and HOST-ACCEPTANCE-en.md. The durable storage
 and managed wake-recovery checkpoint is independently reviewed and pinned at
 `800f808fe13bd53a1b8c57326345d59a0d01621c`. The idle candidate is a separate
 local worktree. No firmware, installation, live service, route-v2, UI, database
@@ -66,9 +66,13 @@ scope invalidation as speakable results.
 `runtime.voice_hardware_timezone`, `runtime.voice_hardware_quiet_start` and
 `runtime.voice_hardware_quiet_end` are optional persisted preferences. With no
 zone override use the verifiable host local IANA zone; default quiet 22:00–08:00.
-Invalid or changed unresolved settings are quiet. Zone resolution is off-loop;
-use the cached validated policy at the terminal boundary and before both wire
-controls. A DST/policy/daytime interval change cannot revive a day opportunity.
+Invalid or changed unresolved settings are quiet. The terminal boundary uses
+only the cached, validated policy. Idle workers refresh changed settings and
+periodically verify the default host zone apart from badge selection. Each
+wire send revalidates against current settings; the system-zone path forces a
+fresh tzlocal observation before both notify/start and tts/start. A named IANA
+zone is required, so a fallback ZoneInfo with no verifiable host name is quiet.
+A DST/policy/daytime interval change cannot revive a day opportunity.
 
 During quiet hours (including unknown timezone), the same CoreS3 can speak only
 if the attested original durable voice admission event `at` and the actual
@@ -79,12 +83,28 @@ invalid or reversed times do not qualify. A result from another source or older
 admission is badge-only when otherwise eligible. This exception changes only
 quiet policy, not connection ownership, output attribution or playback budget.
 Check immediately before notify/start and again after ready before tts/start.
-No retroactive notification at 08:00, from a lost tick, on reconnect or restart.
+A reconnect between admission and completion is allowed for the same verified
+device/binding; the new connection must already be online at the actual commit
+and maintain that epoch through playback. A result committed while offline or
+under a superseded epoch never gets a new proactive opportunity. No retroactive
+notification at 08:00, after a lost tick or after restart.
 
 Read-only selection runs off-loop under `_bound`; revalidate a single offered
 request at notify/start and after ready. The existing receiver arbitrates wake
 against notification preparation, without waiting for TTS on a winning wake.
-Idle heartbeat and five-second badge refresh do not dispatch work. Preserve
+A busy response without a wake gets one repeat after a one-second backoff,
+with a fresh notify ID for the same prepared audio and request. A wake during
+that wait wins. A second busy retires the live opportunity; it cannot settle
+or remove the pending result. Only the new round's matching ready opens TTS.
+
+The five-second idle wait maintains liveness and observes the commit signal;
+it does not scan the window on ordinary timeouts. Initial connection, commit,
+after drain or a known invalidation, returning to idle, and the earliest
+known expiry call for selection; unsignalled edits have a 60-second bounded
+calibration. Expiry uses the same durable terminal deadline as eligibility.
+An event holding a signal until a scan takes its snapshot preserves racing
+commits when a wake interrupts waiting. No new observer or durable queue.
+Heartbeat, liveness and the calibration do not dispatch work. Preserve
 control → direct rule → durable handoff (#6906/#6946), the legacy 40-second
 playback budget and all reviewed bounded receipt retries. The negotiated notify
 phases use the contract's five-second ready/response, two-second cancel and
@@ -177,3 +197,32 @@ receipt. The upstream order suite is a separate unchanged control.
   physical-device reconnect or sound timing from this test.
 
 Exact combined validation and independent review remain required for release.
+
+## Follow-up to the independent review of 6674241e71
+
+The independent review found four second-stage categories. Draft 3.5 resolves
+request admission versus completion epoch without changing the persisted origin:
+`test_quiet_recent_same_device_uses_epoch_that_spans_commit` runs both real
+managed orders (23:00, 15 seconds after original admission). The earlier
+`test_real_commit_callback_cannot_transfer_opportunity_to_new_epoch` also
+remains in the combined gate. No admission epoch or new durable field is used.
+
+The other changes refresh and validate the current clock policy off the
+terminal writer, bound busy to one separately acknowledged repeat, and make
+full badge selection signal/deadline driven with low-frequency calibration.
+A live 128-entry fixture with actual five-second waits and 25-second heartbeat
+observed 20 read SQL statements, five Controller flock acquisitions totaling
+7.5 ms, and zero additional full scans before its intentionally shortened
+30-second calibration. That calibration projected an unsignalled edit (128→127).
+A separate real held-flock scan still allows WSS Pong and services queued
+capture after release. Production calibration remains 60 seconds. The existing
+bundled tzlocal 5.4.5 graph is unchanged; direct project and lock metadata and
+the generated constraints fingerprint make the dependency explicit.
+
+The prior real-duration soak passed: 3600.4 seconds on one signed managed
+connection, 144 alive messages, maximum interval 25.008 seconds; a silent wake
+returned to idle on that same epoch. It started before the final equivalent
+valid-open argument simplification and is not an exact-6674241 run. Because
+these follow-ups change the idle loop, the fixed follow-up head needs its own
+real-duration isolated soak alongside independent review. Neither soak is
+physical device or acoustic evidence.
