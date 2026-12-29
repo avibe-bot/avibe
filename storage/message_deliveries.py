@@ -495,7 +495,7 @@ def delivery_admission_context(delivery: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def initial_delivery_event(delivery: dict[str, Any]) -> Mapping[str, Any]:
+def initial_delivery_event(delivery: Mapping[str, Any]) -> Mapping[str, Any]:
     """The event recorded when this Delivery was reserved, not later annotations."""
     events = _history(delivery.get("delivery_history_json"))["events"]
     first = events[0] if events else None
@@ -705,6 +705,37 @@ def person_input(conn: Connection, row: dict[str, Any], *, snapshot: Mapping[str
     snapshot = snapshot or _json_object(row.get("snapshot_json"))
     human = snapshot.get("source") == "user" and snapshot.get("author") == "user"
     return (human or _owner_topic(row)) and not agent_run_ids_for_delivery(conn, row)
+
+
+def _partner_words(row: Mapping[str, Any]) -> bool:
+    # Bot IM carries its origin in a Harness-shaped snapshot. The admission
+    # decision, not the author's name or supplied metadata, identifies it.
+    from storage.agent_session_rows import is_bot_session_id
+
+    policy = initial_delivery_event(row).get("policy")
+    reason = policy.get("reason") if isinstance(policy, dict) else None
+    return reason in ("bot_conversation", OWNER_TOPIC_REASON) or (
+        reason == "source:im" and is_bot_session_id(row["session_id"])
+    )
+
+
+def earlier_partner_input(conn: Connection, row: dict[str, Any], turn_id: str | None) -> str | None:
+    """Nearest still-unclaimed input, including a steer still preparing or awaiting its receipt.
+
+    SQLite serializes inserts; compare rowids only within this statement, never
+    save one as an identity. IM timestamps can have whole-second precision and
+    delivery IDs can be allocated before the reserving transaction starts.
+    """
+    if row["priority"] != "p1" or not _partner_words(row):
+        return None
+    rows = conn.execute(text(
+        "SELECT rowid AS seq, id, session_id, delivery_history_json FROM message_deliveries "
+        "WHERE session_id = :sid AND priority = 'p1' AND state IN ('reserved', 'pending_steer', 'steering') "
+        "AND CASE WHEN state = 'reserved' THEN 1 ELSE current_target_turn_id = :turn END "
+        "AND rowid < (SELECT rowid FROM message_deliveries WHERE id = :did)"
+    ), {"sid": row["session_id"], "turn": turn_id, "did": row["id"]})
+    previous = max((r for r in rows.mappings() if _partner_words(r)), key=lambda r: r["seq"], default=None)
+    return previous["id"] if previous else None
 
 
 def _person_to_bot(conn: Connection, row: dict[str, Any]) -> bool:
@@ -4012,18 +4043,28 @@ def recoverable_reservations(
 ) -> list[dict[str, Any]]:
     """Pre-write producer reservations safe to re-enter through admission."""
 
-    query = select(message_deliveries).where(
+    query = select(message_deliveries, literal_column("rowid").label("seq")).where(
         message_deliveries.c.state == "reserved",
         text(_LIVE_DELIVERY_INDEX_PREDICATE),
     )
     if session_id:
         query = query.where(message_deliveries.c.session_id == session_id)
-    return [
-        dict(row)
-        for row in conn.execute(
-            query.order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
-        ).mappings()
-    ]
+    # Restart wakes reservations serially. It must not wait on an earlier
+    # input whose wake is itself later in this loop (e.g. tied timestamps).
+    # Only permute each partner's ordinary P1 slots, never other priorities.
+    reservations = []
+    slots: dict[str, list[tuple[int, int]]] = {}
+    for row in conn.execute(query.order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)).mappings():
+        delivery = dict(row)
+        seq = delivery.pop("seq")
+        if delivery["priority"] == "p1" and _partner_words(delivery):
+            slots.setdefault(delivery["session_id"], []).append((seq, len(reservations)))
+        reservations.append(delivery)
+    for group in slots.values():
+        ordered = [reservations[i] for _, i in sorted(group)]
+        for (_, i), delivery in zip(group, ordered):
+            reservations[i] = delivery
+    return reservations
 
 
 def session_ids_with_live_turns(conn: Connection) -> set[str]:

@@ -89,7 +89,7 @@ from storage.agent_session_rows import (
     require_runnable_session, reserve_write_lock,
 )
 from storage.agent_session_rows import try_reserve_write_lock as _try_reserve_write_lock
-from storage.db import _is_sqlite_busy, get_cached_sqlite_engine, retry_sqlite_write
+from storage.db import SQLITE_BUSY_TIMEOUT_MS, _is_sqlite_busy, get_cached_sqlite_engine, retry_sqlite_write
 from storage.background import (
     OWED_FAILURE_NOTICE_KEY,
     SQLiteBackgroundTaskStore,
@@ -986,6 +986,9 @@ class SessionTurnManager:
     """
 
     POINT_WRITER_WAIT_SECONDS = 3.0
+    # One database lookup budget for the whole overlap, including any slow
+    # steer receipt. Never cancel another writer or infer a refusal on expiry.
+    INPUT_ORDER_SECONDS = SQLITE_BUSY_TIMEOUT_MS / 1000
     END_ANSWER_SECONDS = 25.0  # Inside the 30 s End and Send now IPC deadlines.
     END_QUEUE_LIMIT_SECONDS = 75.0  # Allow Claude's 60 s interrupt; Codex may still be waiting.
 
@@ -1032,6 +1035,7 @@ class SessionTurnManager:
         self._inflight_terminals: dict[str, _InFlightTerminalize] = {}
         self._inflight_admissions: dict[str, _InFlightAdmission] = {}
         self._dispatching_steers: set[str] = set()
+        self._input_waiters: weakref.WeakValueDictionary[str, asyncio.Event] = weakref.WeakValueDictionary()
         self._dispatching_interrupts: dict[str, object] = {}
         # Proof of a signal awaiting its receipt, not proof of who sent it.
         self._unwritten_acceptances: set[str] = set()
@@ -4504,6 +4508,8 @@ class SessionTurnManager:
             )
         finally:
             self._dispatching_steers.discard(attempt_id)
+            for row in deliveries:
+                self._wake_next_input(row["id"])
 
     async def _send_steer_batch(
         self,
@@ -5209,12 +5215,50 @@ class SessionTurnManager:
             reason=retry_denial,
         )
 
+    def _wake_next_input(self, delivery_id: str) -> None:
+        if event := self._input_waiters.pop(delivery_id, None):
+            event.set()
+
+    async def _wait_for_input(self, previous: str, deadline: float) -> None:
+        # A withdrawal, another process or a failed wake may give us no signal.
+        # Poll the one predecessor, not the Session queue, outside both locks.
+        def still_waiting() -> bool:
+            with self._sqlite_engine().connect() as conn:
+                row = delivery_store.get_delivery(conn, previous)
+                return bool(row and row["state"] in ("reserved", "pending_steer", "steering"))
+
+        event = self._input_waiters.setdefault(previous, asyncio.Event())
+        while not event.is_set() and time.monotonic() < deadline:
+            if not await self._run_off_loop(still_waiting):
+                break
+            with suppress(TimeoutError):
+                await asyncio.wait_for(event.wait(), min(0.1, deadline - time.monotonic()))
+
     async def _admit_p1(
         self,
         request: DeliveryRequest,
         backend: str,
         context: "MessageContext",
     ) -> DeliveryResult:
+        deadline = time.monotonic() + self.INPUT_ORDER_SECONDS
+        try:
+            while True:
+                result = await self._claim_p1(request, backend, context, deadline)
+                if isinstance(result, DeliveryResult):
+                    return result
+                await self._wait_for_input(result, deadline)
+        finally:
+            if request.delivery_id:
+                self._wake_next_input(request.delivery_id)
+
+    async def _claim_p1(
+        self,
+        request: DeliveryRequest,
+        backend: str,
+        context: "MessageContext",
+        deadline: float,
+    ) -> DeliveryResult | str:
+        """Claim this input or return the earlier Delivery id to wait for."""
         if request.content is None:
             if request.delivery_id is not None:
                 # Acceptance drops dispatch_text. Redelivering a named input is
@@ -5274,7 +5318,7 @@ class SessionTurnManager:
                     start_owner = replace(start_owner, admitted=False)
 
                 @track_read_op("delivery_tx")
-                def _admit_p1_tx() -> tuple[
+                def _admit_p1_tx() -> str | tuple[
                     DeliveryResult | None,
                     dict[str, Any] | None,
                     str | None,
@@ -5369,6 +5413,10 @@ class SessionTurnManager:
                             if waits is None:
                                 raise RuntimeError("Topic input lost after writer reservation")
                             tx_delivery = waits
+                        elif time.monotonic() < deadline and (previous := delivery_store.earlier_partner_input(
+                            conn, tx_delivery, current["id"] if current else None,
+                        )):
+                            return previous
                         elif same_active:
                             tx_attempt_id = delivery_store.new_attempt_id()
                             inflight.steer_attempt_id = tx_attempt_id
@@ -5501,6 +5549,10 @@ class SessionTurnManager:
                 step, cancelled = await land_step(self._run_off_loop(_admit_p1_tx))
                 if cancelled and (step.cancelled() or step.exception() is not None):
                     answer_caught_cancellation(step)
+                if isinstance(step.result(), str):
+                    if cancelled:
+                        answer_caught_cancellation(step)
+                    return step.result()
                 (
                     early_result,
                     committed_delivery,
