@@ -379,10 +379,12 @@ def test_desktop_control_uses_a_separate_macos_profile_and_patch_chain() -> None
     consent_patch = "patches/0005-macos-desktop-instance-consent.patch"
     continuation_patch = "patches/0006-macos-dialog-continuation.patch"
     hit_test_patch = "patches/0008-macos-desktop-hit-test.patch"
+    typing_patch = "patches/0009-macos-desktop-typing.patch"
     assert [entry["file"] for entry in macos_chain] == [
         driver["patch"]["file"], desktop_patch, dialog_patch, consent_patch, continuation_patch, hit_test_patch,
+        typing_patch,
     ]
-    assert {desktop_patch, dialog_patch, consent_patch, continuation_patch, hit_test_patch}.isdisjoint(
+    assert {desktop_patch, dialog_patch, consent_patch, continuation_patch, hit_test_patch, typing_patch}.isdisjoint(
         entry["file"] for entry in windows_chain
     )
     base = Path("desktop/cua-driver")

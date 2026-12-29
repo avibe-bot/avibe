@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 from typing import Any, Awaitable, Callable, Mapping, Protocol
 
 # Managed MCP launches this file as an absolute script with Python isolated
@@ -43,6 +44,7 @@ from core.computer_desktop import (
     DESKTOP_TOOLS,
     desktop_control_enabled,
     publish_desktop_policy,
+    republish_desktop_policy_revision,
 )
 from core.computer_use import (
     COMPUTER_USE_AGENT_FORBIDDEN_TOOLS,
@@ -759,6 +761,11 @@ def _driver_error_params(
     for key in ("refusal", "reason", "diagnostics", "pid", "window_id", "effect", "status"):
         if key in value:
             params[key] = _driver_diagnostic_value(value[key])
+    if tool_name == "avibe_desktop_input":
+        # Without a refresh frame, typing progress arrives on the driver error itself.
+        sent = value.get("characters_sent")
+        if isinstance(sent, int) and not isinstance(sent, bool) and sent >= 0:
+            params["characters_sent"] = sent
     if tool_name == "invoke_menu":
         # Menu navigation/preparation can have effects before a later hop
         # refuses. Preserve the native attempts and restoration facts without
@@ -1254,6 +1261,59 @@ class ComputerUseServer:
         self._upstream_lock = asyncio.Lock()
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._sessions: dict[str, _SessionState] = {}
+        self._in_flight_desktop_inputs: dict[str, int] = {}
+        self._desktop_interrupts: set[asyncio.Task[None]] = set()
+
+    def interrupt_desktop_input(self, session_id: str) -> bool:
+        """Request native interruption without waiting for policy I/O on Stop."""
+        if self._in_flight_desktop_inputs.get(session_id.strip(), 0) <= 0:
+            return False
+        # The global desktop lease permits one dispatch. Stop and its Turn's
+        # finally block can request the same interrupt before the write finishes.
+        if self._desktop_interrupts:
+            return True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            threading.Thread(target=self._write_desktop_interrupt, daemon=True).start()
+        else:
+            task = loop.create_task(self._republish_desktop_policy_for_interrupt())
+            self._desktop_interrupts.add(task)
+            task.add_done_callback(self._desktop_interrupts.discard)
+        return True
+
+    def _write_desktop_interrupt(self) -> None:
+        try:
+            if not republish_desktop_policy_revision(self._state_path):
+                logger.warning("Desktop input interruption could not publish policy")
+        except Exception:
+            logger.warning("Desktop input interruption failed", exc_info=True)
+
+    async def _republish_desktop_policy_for_interrupt(self) -> None:
+        try:
+            await asyncio.to_thread(self._write_desktop_interrupt)
+        except Exception:
+            logger.warning("Desktop input interruption worker unavailable", exc_info=True)
+
+    async def _drain_desktop_interrupts(self) -> None:
+        if self._desktop_interrupts:
+            await asyncio.gather(*(asyncio.shield(task) for task in self._desktop_interrupts))
+
+    async def _dispatch_desktop_input(
+        self, upstream: Upstream, session: str, arguments: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        active = self._in_flight_desktop_inputs
+        active[session] = active.get(session, 0) + 1
+        try:
+            return await self._upstream_call(upstream, DESKTOP_INPUT, arguments)
+        except asyncio.CancelledError:
+            # Cancelling the proxy waiter does not cancel native input already sent.
+            self.interrupt_desktop_input(session)
+            raise
+        finally:
+            active[session] -= 1
+            if not active[session]:
+                del active[session]
 
     def _surface_for(self, state: ComputerUseState) -> _ToolSurface:
         """Reload the checked snapshot when the published daemon changes.
@@ -1712,16 +1772,16 @@ class ComputerUseServer:
                             self._revalidate_daemon_key,
                             surface.key,
                         )
-                        if is_desktop and not await asyncio.to_thread(
-                            publish_desktop_policy, self._state_path
-                        ):
-                            return _error_result("desktop_mode_disabled", dispatched=False)
+                        if is_desktop:
+                            # A delayed Stop must not revoke a subsequent caller's new frame.
+                            await self._drain_desktop_interrupts()
+                            if not await asyncio.to_thread(publish_desktop_policy, self._state_path):
+                                return _error_result("desktop_mode_disabled", dispatched=False)
                         pre_forward = False
-                        result = await self._upstream_call(
-                            upstream,
-                            name,
-                            forwarded,
-                        )
+                        if name == DESKTOP_INPUT:
+                            result = await self._dispatch_desktop_input(upstream, session, forwarded)
+                        else:
+                            result = await self._upstream_call(upstream, name, forwarded)
                         if _driver_session_ended(result):
                             if revival_available:
                                 raise _DriverSessionEnded(name)
@@ -1982,6 +2042,7 @@ class ComputerUseServer:
         }
 
     async def close(self) -> None:
+        await self._drain_desktop_interrupts()
         async with self._upstream_lock:
             upstream = self._upstream
             self._upstream = None

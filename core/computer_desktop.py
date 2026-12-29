@@ -8,7 +8,9 @@ import os
 from pathlib import Path
 import socket
 import sys
+import threading
 from urllib.parse import urlsplit
+import uuid
 
 import psutil
 
@@ -22,6 +24,10 @@ DESKTOP_OBSERVE = "get_avibe_desktop_state"
 DESKTOP_INPUT = "avibe_desktop_input"
 DESKTOP_TOOLS = frozenset({DESKTOP_OBSERVE, DESKTOP_INPUT})
 DESKTOP_POLICY_FILE = "desktop-control-policy.json"
+
+_policy_lock = threading.Lock()
+_policy_boot = uuid.uuid4().hex[:8]
+_policy_revision_generation = 0
 
 
 def _config_stamp(path: Path) -> list[int]:
@@ -120,11 +126,25 @@ def publish_desktop_policy(state_path: Path) -> bool:
     The native helper rechecks this revision on dispatch. A concurrent config
     write can therefore revoke old observations even if no Python caller returns.
     """
+    return _publish_desktop_policy(state_path, interrupt=False)
+
+
+def republish_desktop_policy_revision(state_path: Path) -> bool:
+    """Revoke outstanding desktop frames without modifying the user's config."""
+    try:
+        return _publish_desktop_policy(state_path, interrupt=True)
+    except Exception:
+        # Even an unexpected config or filesystem failure must not break Stop.
+        return False
+
+
+def _publish_desktop_policy(state_path: Path, *, interrupt: bool) -> bool:
+    global _policy_revision_generation
     if sys.platform not in {"darwin", "win32"}:
         return False
     try:
         path = get_config_path().absolute()
-        revision = _config_stamp(path)
+        stamp = _config_stamp(path)
         config = V2Config.load(path, recover=False)
         if not _admits_desktop(config):
             return False
@@ -136,18 +156,26 @@ def publish_desktop_policy(state_path: Path) -> bool:
         ordered_ports = sorted(ports)
         payload = {
             "enabled": True,
-            "revision": ".".join(map(str, revision)),
             "configuration_path": str(path),
-            "configuration_stamp": revision,
+            "configuration_stamp": stamp,
             "protected_local_ports": ordered_ports,
             "protected_origins": _protected_origins(config, ordered_ports),
         }
-        if _config_stamp(path) != revision:
-            return False
-        _write_policy(
-            state_path.with_name(DESKTOP_POLICY_FILE),
-            json.dumps(payload, separators=(",", ":")),
-        )
+        # Pick the generation and replace the file in one critical section. Even
+        # a publish started before Stop must retain the latest interruption.
+        with _policy_lock:
+            if _config_stamp(path) != stamp:
+                return False
+            if interrupt:
+                _policy_revision_generation += 1
+            revision = ".".join(map(str, stamp))
+            if _policy_revision_generation:
+                revision += f":{_policy_boot}:{_policy_revision_generation}"
+            payload["revision"] = revision
+            _write_policy(
+                state_path.with_name(DESKTOP_POLICY_FILE),
+                json.dumps(payload, separators=(",", ":")),
+            )
         return True
     except (OSError, ValueError, psutil.Error):
         return False
