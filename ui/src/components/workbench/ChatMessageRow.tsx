@@ -1,5 +1,6 @@
 import { HealthRequestCard } from '../health/HealthRequest';
 import { SendLetterRow } from './letters/SendLetterRow';
+import { MailProposalRow } from './letters/MailProposalRow';
 import { readHealthRequest } from '../../lib/healthRequests';
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -745,6 +746,18 @@ const MessageRowInner = memo(function MessageRowInner({
     return <div data-message-id={message.id} className={rowClass('justify-start')}>
       <div className="group/message flex w-full flex-col gap-1">
         <SendLetterRow key={waitingLetter} letterId={waitingLetter} line={message.text ?? ''} readOnly={readOnly} />
+        {time}
+      </div>
+    </div>;
+  }
+
+  // ----- A partner proposes adding somebody to Contacts, in its own chat. -----
+  const mailProposalId = agentAuthored && typeof message.metadata?.mail_proposal === 'string' ? message.metadata.mail_proposal : null;
+  if (mailProposalId) {
+    const proposalAddress = typeof message.metadata?.address === 'string' ? message.metadata.address : '';
+    return <div data-message-id={message.id} className={rowClass('justify-start')}>
+      <div className="group/message flex w-full flex-col gap-1">
+        <MailProposalRow key={mailProposalId} proposalId={mailProposalId} address={proposalAddress} line={message.text ?? ''} readOnly={readOnly} />
         {time}
       </div>
     </div>;

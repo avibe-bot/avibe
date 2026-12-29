@@ -437,3 +437,14 @@ def test_a_stranger_writes_his_first_words_and_no_more_into_the_row(notices):
     notices.told()
     (_, text), = _stand(notices)
     assert text.startswith("one two x") and len(text) == 160
+
+
+def test_first_letter_row_strips_markdown_marks(notices):
+    with notices.engine.begin() as conn:
+        _letter(conn, "rk", "md")
+        conn.execute(models.mail_letters.update().filter_by(id="md").values(body="## 会议纪要\n\n方案**定了**，细节见 `config.yaml`。"))
+        mail_key_notices.first(conn, asdict(BINDING), "rk", "md", "vibey@rk", mail._now())
+    notices.told()
+    (_, text), = _stand(notices)
+    assert "**" not in text and "##" not in text and "`" not in text
+    assert "会议纪要" in text and "方案定了" in text and "config.yaml" in text

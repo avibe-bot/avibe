@@ -11379,7 +11379,9 @@
         "plain": "{{partner}} wants to add {{address}}",
         "withReason": "{{partner}} wants to add {{address}}: “{{reason}}”",
         "add": "Add",
-        "dont": "Don't add"
+        "dont": "Don't add",
+        "inContacts": "{{address}} is in your Contacts.",
+        "notInContacts": "{{address}} is not in your Contacts."
       }
     }
   },

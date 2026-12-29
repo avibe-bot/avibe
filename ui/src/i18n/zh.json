@@ -11379,7 +11379,9 @@
         "plain": "{{partner}}想加 {{address}}",
         "withReason": "{{partner}}想加 {{address}}：「{{reason}}」",
         "add": "加进来",
-        "dont": "不加"
+        "dont": "不加",
+        "inContacts": "{{address}} 在通讯录里。",
+        "notInContacts": "{{address}} 不在通讯录里。"
       }
     }
   },

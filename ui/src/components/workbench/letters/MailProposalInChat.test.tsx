@@ -1,0 +1,343 @@
+/* @vitest-environment jsdom */
+// A partner's proposal to add somebody to Contacts, shown inside that partner's chat:
+// three states (waiting with reason, settled in Contacts with card link, settled not in Contacts),
+// answered elsewhere via `mail.friends.updated`, second confirmation question, non-owner / read-only /
+// unread list fallback to plain line (never false "not in your Contacts"), and two presses at once.
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import i18n from '@/i18n';
+import { ApiContext } from '@/context/apiContextInstance';
+import type { ApiContextType, WorkbenchEventHandlers, WorkbenchMessage } from '@/context/ApiContext';
+import { BotsContext, type BotsState } from '@/context/BotsContext';
+import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
+import type { Bot } from '@/lib/bots';
+import { RouteSurfaceActiveContext } from '@/lib/routeSurfaceActivity';
+import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
+
+const apiFetchMock = vi.hoisted(() => vi.fn<(path: string, init?: RequestInit) => Promise<Response>>());
+vi.mock('@/lib/apiFetch', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/apiFetch')>()),
+  apiFetch: (path: string, init?: RequestInit) => apiFetchMock(path, init),
+}));
+
+import { ToastProvider } from '@/context/ToastProvider';
+import { MessageRow } from '../ChatMessageRow';
+import MailProposalInChat from './MailProposalInChat';
+
+const PM_BOT = {
+  handle: 'pm',
+  display_name: '产品伙伴',
+  avatar: { kind: 'emoji', emoji: '🧭', hue: 42 },
+  role: '',
+  agent_name: 'pm',
+  session_id: 'ses_pm',
+  builtin: false,
+  hide_details: false,
+  line: '',
+  line_set_at: null,
+} as unknown as Bot;
+
+const LINE = '产品伙伴想加 vibey@rk 进通讯录。';
+const PROPOSAL = {
+  id: 'prop_1',
+  bot: 'pm',
+  bot_name: '产品伙伴',
+  address: 'vibey@rk',
+  reason: '联调需要互相写信',
+  at: '2026-12-30T01:00:00Z',
+  session: 'ses_pm',
+};
+
+const FRIEND = {
+  id: 'fr_rk',
+  avibe: 'rk',
+  address: 'vibey@rk',
+  name: 'RK 歪比',
+  named: true,
+  remark: null,
+  since: '2026-12-30T01:05:00Z',
+  state: 'friend',
+  added_by: { kind: 'them', bot: null },
+  key_changed: null,
+  same_owner: false,
+  with: [],
+  last: null,
+};
+
+const jsonResp = (body: object, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+function LocSpy() {
+  const { pathname, search } = useLocation();
+  return <span data-testid="loc">{pathname + search}</span>;
+}
+
+function mountCard({
+  owner = true,
+  letters = true,
+  readOnly = false,
+  onHandlers,
+  address = 'vibey@rk',
+  proposalId = 'prop_1',
+}: {
+  owner?: boolean;
+  letters?: boolean;
+  readOnly?: boolean;
+  onHandlers?: (h: WorkbenchEventHandlers) => void;
+  address?: string;
+  proposalId?: string;
+} = {}) {
+  const api = {
+    connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
+      onHandlers?.(h);
+      return () => undefined;
+    }),
+  } as unknown as ApiContextType;
+  const bots = {
+    bots: [PM_BOT],
+    loaded: true,
+    listed: true,
+    rosterReadOrder: 1,
+    limit: { count: 1, max: 10 },
+    mainBotUnavailable: null,
+    botForHandle: (h?: string | null) => (h === 'pm' ? PM_BOT : undefined),
+    botForSession: () => undefined,
+    displayName: (b: Bot) => b.display_name,
+    holdOrder: () => () => {},
+    refresh: vi.fn(async () => undefined),
+  } as unknown as BotsState;
+
+  return render(
+    <MemoryRouter initialEntries={['/chat/ses_pm']}>
+      <RouteSurfaceActiveContext.Provider value>
+        <ApiContext.Provider value={api}>
+          <InstanceAuthorizationContext.Provider
+            value={{
+              capabilities: owner ? OWNER_INSTANCE_CAPABILITIES : DENIED_INSTANCE_CAPABILITIES,
+              letters,
+            } as never}
+          >
+            <BotsContext.Provider value={bots}>
+              <Routes>
+                <Route
+                  path="/chat/:id"
+                  element={<MailProposalInChat proposalId={proposalId} address={address} line={LINE} readOnly={readOnly} />}
+                />
+                <Route path="/contacts" element={<LocSpy />} />
+              </Routes>
+            </BotsContext.Provider>
+          </InstanceAuthorizationContext.Provider>
+        </ApiContext.Provider>
+      </RouteSurfaceActiveContext.Provider>
+    </MemoryRouter>,
+  );
+}
+
+describe('MailProposalInChat', () => {
+  beforeEach(async () => {
+    apiFetchMock.mockReset();
+    await i18n.changeLanguage('zh');
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('shows the proposal card with reason, then turns into a quiet card link once in Contacts, or a quiet line when not in Contacts', async () => {
+    let snapshot: object = { cannot_check: false, friends: [], proposals: [PROPOSAL], blocked: [], own: [], own_asks: [] };
+    apiFetchMock.mockImplementation(async (path) => {
+      if (path === '/api/mail/friends') return jsonResp(snapshot);
+      return jsonResp({ ok: true });
+    });
+
+    const { unmount } = mountCard();
+    expect(await screen.findByText(/联调需要互相写信/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '加进来' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '不加' })).toBeTruthy();
+    unmount();
+
+    // Settled -> in Contacts (case-insensitive match) with link to card.
+    snapshot = { cannot_check: false, friends: [FRIEND], proposals: [], blocked: [], own: [], own_asks: [] };
+    mountCard({ address: 'Vibey@RK' });
+    const link = await waitFor(() => {
+      const el = document.querySelector<HTMLAnchorElement>('[data-mail-proposal-settled="in"]');
+      if (!el) throw new Error('missing in-contacts link');
+      return el;
+    });
+    expect(link.textContent).toBe('Vibey@RK 在通讯录里。');
+    fireEvent.click(link);
+    expect((await screen.findByTestId('loc')).textContent).toBe('/contacts?friend=fr_rk');
+    cleanup();
+
+    // Settled -> not in Contacts.
+    snapshot = { cannot_check: false, friends: [], proposals: [], blocked: [], own: [], own_asks: [] };
+    mountCard({ address: 'vibey@rk' });
+    const out = await waitFor(() => {
+      const el = document.querySelector('[data-mail-proposal-settled="out"]');
+      if (!el) throw new Error('missing not-in-contacts line');
+      return el;
+    });
+    expect(out.textContent).toBe('vibey@rk 不在通讯录里。');
+  });
+
+  it('updates live when answered elsewhere via mail.friends.updated', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let handlers: WorkbenchEventHandlers | undefined;
+    let answered = false;
+    apiFetchMock.mockImplementation(async (path) => {
+      if (path === '/api/mail/friends') {
+        return jsonResp(
+          answered
+            ? { cannot_check: false, friends: [FRIEND], proposals: [], blocked: [], own: [], own_asks: [] }
+            : { cannot_check: false, friends: [], proposals: [PROPOSAL], blocked: [], own: [], own_asks: [] },
+        );
+      }
+      return jsonResp({ ok: true });
+    });
+
+    mountCard({ onHandlers: (h) => { handlers = h; } });
+    expect(await screen.findByRole('button', { name: '加进来' })).toBeTruthy();
+
+    answered = true;
+    act(() => { handlers?.onFriendsUpdated?.(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_200); });
+    await waitFor(() => expect(document.querySelector('[data-mail-proposal-settled="in"]')?.textContent).toBe('vibey@rk 在通讯录里。'));
+  });
+
+  it('handles the second confirmation question when the server asks to confirm a changed key or Avibe', async () => {
+    const bodies: unknown[] = [];
+    let confirmed = false;
+    apiFetchMock.mockImplementation(async (path, init) => {
+      if (path === '/api/mail/friends') {
+        return jsonResp(
+          confirmed
+            ? { cannot_check: false, friends: [FRIEND], proposals: [], blocked: [], own: [], own_asks: [] }
+            : { cannot_check: false, friends: [], proposals: [PROPOSAL], blocked: [], own: [], own_asks: [] },
+        );
+      }
+      if (path === '/api/mail/friends/answer') {
+        const parsed = JSON.parse(String(init?.body ?? '{}'));
+        bodies.push(parsed);
+        if (!parsed.confirmed) {
+          return jsonResp({ error: 'confirm', key_changed_on: '2026-12-28' }, 409);
+        }
+        confirmed = true;
+        return jsonResp({ ok: true, friend: FRIEND });
+      }
+      return jsonResp({ ok: true });
+    });
+
+    mountCard();
+    fireEvent.click(await screen.findByRole('button', { name: '加进来' }));
+    const confirmBtn = await screen.findByRole('button', { name: '仍然加进来' });
+    fireEvent.click(confirmBtn);
+    await waitFor(() => expect(document.querySelector('[data-mail-proposal-settled="in"]')).not.toBeNull());
+    expect(bodies).toEqual([
+      { id: 'prop_1', answer: 'agree' },
+      { id: 'prop_1', answer: 'agree', confirmed: true },
+    ]);
+  });
+
+  it('keeps the plain message line with no buttons for non-owners, read-only views, and unreadable lists (never false not-in-Contacts)', async () => {
+    // Non-owner: zero /api/mail/friends calls.
+    mountCard({ owner: false });
+    expect(screen.getByText(LINE)).toBeTruthy();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(document.querySelector('[data-mail-proposal-settled]')).toBeNull();
+    expect(apiFetchMock).not.toHaveBeenCalled();
+    cleanup();
+
+    // Read-only view: plain line, zero requests.
+    mountCard({ readOnly: true });
+    expect(screen.getByText(LINE)).toBeTruthy();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(apiFetchMock).not.toHaveBeenCalled();
+    cleanup();
+
+    // List fails to load -> plain line, NEVER "不在通讯录里。".
+    apiFetchMock.mockResolvedValue(jsonResp({ error: 'later' }, 503));
+    mountCard();
+    await waitFor(() => expect(apiFetchMock).toHaveBeenCalledTimes(1));
+    expect(screen.getByText(LINE)).toBeTruthy();
+    expect(document.querySelector('[data-mail-proposal-settled]')).toBeNull();
+  });
+
+  it('sends only one request when both buttons or the same button are pressed twice at once', async () => {
+    let resolvePost: (() => void) | null = null;
+    const postCalls: unknown[] = [];
+    apiFetchMock.mockImplementation(async (path, init) => {
+      if (path === '/api/mail/friends') {
+        return jsonResp({ cannot_check: false, friends: [], proposals: [PROPOSAL], blocked: [], own: [], own_asks: [] });
+      }
+      if (path === '/api/mail/friends/answer') {
+        postCalls.push(JSON.parse(String(init?.body ?? '{}')));
+        await new Promise<void>((resolve) => { resolvePost = resolve; });
+        return jsonResp({ ok: true, friend: FRIEND });
+      }
+      return jsonResp({ ok: true });
+    });
+
+    mountCard();
+    const addBtn = await screen.findByRole('button', { name: '加进来' });
+    const dontBtn = screen.getByRole('button', { name: '不加' });
+    fireEvent.click(addBtn);
+    fireEvent.click(dontBtn);
+    fireEvent.click(addBtn);
+    await waitFor(() => expect(postCalls).toHaveLength(1));
+    expect(postCalls[0]).toEqual({ id: 'prop_1', answer: 'agree' });
+    await act(async () => { resolvePost?.(); });
+    expect(postCalls).toHaveLength(1);
+  });
+
+  it('renders MailProposalRow from MessageRow for metadata.mail_proposal', async () => {
+    apiFetchMock.mockResolvedValue(
+      jsonResp({ cannot_check: false, friends: [], proposals: [PROPOSAL], blocked: [], own: [], own_asks: [] }),
+    );
+    const message = {
+      id: 'msg_prop_1',
+      type: 'result',
+      author: 'agent',
+      source: 'agent',
+      text: LINE,
+      metadata: { mail_proposal: 'prop_1', address: 'vibey@rk' },
+      content: {},
+      created_at: '2026-12-30T01:00:00Z',
+    } as unknown as WorkbenchMessage;
+    const api = { connectWorkbenchEvents: vi.fn(() => () => undefined) } as unknown as ApiContextType;
+    const bots = {
+      bots: [PM_BOT],
+      loaded: true,
+      listed: true,
+      rosterReadOrder: 1,
+      limit: { count: 1, max: 10 },
+      mainBotUnavailable: null,
+      botForHandle: (h?: string | null) => (h === 'pm' ? PM_BOT : undefined),
+      botForSession: () => undefined,
+      displayName: (b: Bot) => b.display_name,
+      holdOrder: () => () => {},
+      refresh: vi.fn(async () => undefined),
+    } as unknown as BotsState;
+
+    render(
+      <ToastProvider>
+        <MemoryRouter initialEntries={['/chat/ses_pm']}>
+          <RouteSurfaceActiveContext.Provider value>
+            <ApiContext.Provider value={api}>
+              <InstanceAuthorizationContext.Provider value={{ capabilities: OWNER_INSTANCE_CAPABILITIES, letters: true } as never}>
+                <BotsContext.Provider value={bots}>
+                  <MessageRow message={message} agentDisplayName="产品伙伴" messageFontSize={14} />
+                </BotsContext.Provider>
+              </InstanceAuthorizationContext.Provider>
+            </ApiContext.Provider>
+          </RouteSurfaceActiveContext.Provider>
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+    expect(await screen.findByText(/联调需要互相写信/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '加进来' })).toBeTruthy();
+  });
+});

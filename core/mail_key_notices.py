@@ -148,7 +148,7 @@ def _new_to_him(conn, uids) -> set[str]:
 def rows(conn) -> list[dict]:
     """The first letters that stand in his Inbox, newest first. Only for the owner, and only while the letter is a stranger's that he has not seen. No
     pairing is asked for: a reset clears the rows with everything else of it."""
-    from core import mail_names
+    from core import mail_list, mail_names
 
     c = letters.c
     found = conn.execute(select(work.c.id, work.c.created_at, c.id.label("letter"), c.from_addr, c.to_bot, c.date, func.substr(c.body, 1, 300).label("text")).join(
@@ -157,7 +157,7 @@ def rows(conn) -> list[dict]:
         return []
     new = _new_to_him(conn, [row.letter for row in found])
     return [dict(id=row.id, letter=row.letter, address=row.from_addr.removesuffix(mail._SUFFIX), partner=row.to_bot, name=mail_names._bots(conn).get(row.to_bot) or None,
-                 at=row.date, rang_at=row.created_at, text=" ".join(row.text.split())[:160]) for row in found if row.letter in new]
+                 at=row.date, rang_at=row.created_at, text=" ".join(mail_list._spoken(row.text).split())[:160]) for row in found if row.letter in new]
 
 
 def settle(conn, scope, instance) -> None:
