@@ -295,7 +295,7 @@ def test_asked_again_when_it_leaves(out):
 
 
 def test_a_lost_answer_is_asked_for_and_never_sent_twice(out):
-    out.relay.losses.update({"outside/send": "after", "outside/outcomes": "before"})
+    out.relay.losses.update({"outside/send": "after", "outside/outcomes": [None, "before"]})
     out.send()
     assert out.standing() == ("waiting", None, True, "sending") and "not certain" in out.box() and len(out.relay.amazon) == 1
     out.later(20)
@@ -304,10 +304,9 @@ def test_a_lost_answer_is_asked_for_and_never_sent_twice(out):
 
 @pytest.mark.parametrize("status, error", [(429, "rate_limited"), (409, "state_changed"), (401, "invalid_device_secret"), (409, "rebind_required"), (404, "not_found")])
 def test_a_no_before_it_has_looked_says_nothing_of_the_first_try(out, status, error):
-    out.relay.losses.update({"outside/send": "after", "outside/outcomes": "before"})
+    out.relay.losses.update({"outside/send": "after", "outside/outcomes": [None, "before"]})
     out.send()
-    out.relay.early, out.relay.losses["outside/outcomes"] = [(status, dict(error=error))], "before"
-    out.lane.asked_at = 0
+    out.relay.early, out.relay.losses["outside/outcomes"] = [(status, dict(error=error))], "silent"
     out.later(20)
     assert out.standing()[:3] == ("waiting", None, True), out.standing()
     assert out.shell("Two", "send", "--withdraw", f"{LI}/1")[0] == 1  # Nobody says that it has not gone.
@@ -316,10 +315,10 @@ def test_a_no_before_it_has_looked_says_nothing_of_the_first_try(out, status, er
 
 
 def test_a_call_that_is_wrong_says_nothing_of_the_first_try_either(out):
-    out.relay.losses.update({"outside/send": "after", "outside/outcomes": "before"})
+    out.relay.losses.update({"outside/send": "after", "outside/outcomes": [None, "before"]})
     out.send()
     out.relay.early = [(400, dict(error="invalid_request"))]
-    out.relay.losses["outside/outcomes"] = "before"
+    out.relay.losses["outside/outcomes"] = "silent"
     out.later(20)
     assert out.standing()[:2] == ("failed", "not_confirmed") and "may have gone out" in out.box()
 
@@ -341,9 +340,9 @@ def test_what_he_forbids_while_the_way_is_opened_stays_here(out, monkeypatch, wh
     from core import mail_names
 
     if earlier:
-        out.relay.losses.update({"outside/send": "after", "outside/outcomes": "before"})
+        out.relay.losses.update({"outside/send": "after", "outside/outcomes": [None, "before"]})
         out.send()
-        out.relay.losses["outside/outcomes"] = "before"
+        out.relay.losses["outside/outcomes"] = "silent"
     else:
         out.send(go=False)
     real, seen = mail_sending.parted, out.relay.calls["outside/send"]
@@ -400,7 +399,7 @@ def test_while_one_service_has_it_in_hand_no_other_takes_it(out, monkeypatch):
 
 def test_after_a_slow_failure_it_rests_and_the_next_one_goes(out, monkeypatch):
     out.send()
-    out.relay.losses.update({"outside/send": "after", "outside/outcomes": "before"})
+    out.relay.losses.update({"outside/send": "after", "outside/outcomes": [None, "silent"]})
     out.send(go=False), out.send(go=False)
     real = mail_sending.parted
     with monkeypatch.context() as patch:
