@@ -1,0 +1,355 @@
+"""Crash and downgrade evidence for the optional CoreS3 recovery window.
+
+Use the existing receipt fixture's real Store and Delivery writers. Its peer
+is a double. No device, service, listener or Agent is started here.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from uuid import uuid4
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import event, select
+from sqlalchemy.exc import OperationalError
+
+from core.handlers.device_session import Pending
+from storage import device_pending as pending, voice_hardware_setting as setting
+from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
+from storage.models import messages, state_meta
+from tests.test_device_session_receipts import receipt_owner  # noqa: F401
+
+pytestmark = pytest.mark.skipif(os.name == 'nt', reason='POSIX pairing Store')
+PLUGIN = Path(__file__).parents[1] / 'packaging' / 'avibe-device'
+
+
+@pytest.fixture(autouse=True)
+def plugin(monkeypatch):
+    monkeypatch.syspath_prepend(str(PLUGIN))
+
+
+@contextmanager
+def transaction(h):
+    with h.engine.connect() as conn, h.store._locked(), conn.begin():
+        conn.exec_driver_sql('BEGIN IMMEDIATE')
+        yield conn
+
+
+def reserve(h, rid=None, *, protected=None):
+    rid = rid or str(uuid4())
+    with transaction(h) as conn:
+        state, created = pending.reserve(conn, h.store, h.conversation.binding, rid,
+                                         'Original question', protected=protected)
+    h.states[rid] = state
+    return rid, created
+
+
+def projector(h):
+    # Exercise the actual released projection, including its sentence and size
+    # limits. The next slice passes this projection without the in-memory map.
+    def project(outputs):
+        rid = outputs[0]['request_id']
+        binding = h.conversation.binding
+        h.owner.pending[binding] = {rid: Pending(rid, 'projection-only')}
+        try:
+            return h.owner._project(h.conversation, rid, {'outputs_complete': True, 'outputs': outputs}, 'Vibey')
+        finally:
+            h.owner.pending.clear()
+
+    return project
+
+
+def recover(h):
+    with transaction(h) as conn:
+        return pending.awaiting_wake(conn, h.store, h.conversation.binding, projector(h))
+
+
+def reopen(h):
+    from avibe_device.v2 import Store
+
+    dispose_cached_sqlite_engines()
+    h.engine = get_cached_sqlite_engine(synchronous_full=True)
+    h.store = Store(h.store.root)
+    binding = h.conversation.binding
+    h.conversation.binding = replace(binding, launch=replace(binding.launch, launch_id=str(uuid4())))
+    h.owner.pending.clear()
+
+
+def admit(h):
+    counter, signature = h.board.sign('ws', h.board.public)
+    return h.store.admit(fingerprint=h.board.fingerprint, public_key=h.board.public,
+                         counter=counter, signature=signature)
+
+
+def crash(h, program, *args):
+    # A real process exit drops all Python cleanup and notification callbacks.
+    env = {**os.environ, 'PYTHONPATH': os.pathsep.join((str(PLUGIN), str(PLUGIN.parents[1])))}
+    process = subprocess.run([sys.executable, '-c', program, str(h.store.root), *args],
+                             env=env, cwd=h.store.root, timeout=30, check=False)
+    assert process.returncode == 73
+    reopen(h)
+
+
+def test_lost_tick_after_terminal_commit_survives_offline_and_morning(receipt_owner, monkeypatch):
+    h = receipt_owner
+    rid, _ = reserve(h)
+    assert not recover(h)
+    crash(h, '''
+import json, os, sys
+from types import SimpleNamespace
+from storage.db import get_cached_sqlite_engine
+from tests.test_device_session_receipts import ReceiptHarness
+rid, state = sys.argv[2:]
+h = SimpleNamespace(engine=get_cached_sqlite_engine(synchronous_full=True), states={rid: json.loads(state)})
+ReceiptHarness.complete(h, rid, 'The count is 42.')
+os._exit(73)
+''', rid, json.dumps(h.states[rid]))
+    h.states.clear()
+    before = h.counts()
+    for hour in (23, 8, 12):
+        # Recovery has no live completion event. Even a fresh daytime launch
+        # must derive only the wake set, with no time-based promotion.
+        from datetime import datetime, timezone
+        now = datetime(2026, 12, 29, hour, tzinfo=timezone.utc)
+        monkeypatch.setattr('time.time', lambda: now.timestamp())
+        from avibe_device.v2 import Identity
+        assert h.store.initialize(Identity(h.store.root)) == h.board.fingerprint
+        h.store.reset_requests()
+        h.board.claim(h.store, {})
+        admit(h)
+        reopen(h)
+        assert [item.request_id for item in recover(h)] == [rid]
+    assert h.counts() == before
+    with h.engine.connect() as conn:
+        data = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == setting.PENDING_KEY))
+        assert '42.' not in data and 'Original question' not in data
+
+
+def test_only_matching_full_drain_settles_exact_committed_revision(receipt_owner):
+    h = receipt_owner
+    rid, _ = reserve(h)
+    row = h.complete(rid, 'One result.')
+    second, _ = reserve(h)
+    h.complete(second, 'Another result.')
+    result, other = recover(h)
+    active = pending.Envelope(result, 'socket-1', 'notify-1', 'play-1', 'capture-2', ('s1', 's2'))
+
+    def settle(receipt, phase='drained'):
+        with transaction(h) as conn:
+            return pending.settle(conn, h.store, h.conversation.binding, active, receipt,
+                                  phase=phase, playable=projector(h))
+
+    for phase in ('shown', 'ready', 'started', 'cancelled'):
+        assert not settle(active, phase)
+    for change in ({'connection_epoch': 'socket-0'}, {'notify_id': 'earlier'}, {'playback_id': 'wrong'},
+                   {'request_id': rid}, {'segments': ('s1',)}, {'result': other}):
+        assert not settle(replace(active, **change))
+    reopen(h)
+    assert recover(h) == (result, other)
+    old = active
+    active = replace(active, connection_epoch='socket-2', notify_id='notify-2', playback_id='play-2')
+    assert not settle(old)
+    assert settle(active)
+    reopen(h)
+    assert recover(h) == (other,)
+    assert not settle(active)
+    with transaction(h) as conn:
+        conn.execute(messages.update().where(messages.c.id == row['id']).values(content_text='Correction.'))
+    assert not settle(active)
+    assert [item.request_id for item in recover(h)] == [rid, second]
+
+
+@pytest.mark.parametrize('change', ['retarget', 'unpair', 'off', 'missing', 'link_failure'])
+def test_retired_target_never_reappears_after_new_write(receipt_owner, monkeypatch, change):
+    h = receipt_owner
+    rid, _ = reserve(h)
+    h.complete(rid, 'Private result.')
+    initial, = recover(h)
+    if change == 'retarget':
+        from avibe_device.continuity import verified_revision
+
+        h.store.set_bot('main', running=False)
+        assert recover(h) == (initial,)
+        h.store.set_bot('other', running=False)
+        assert not recover(h)
+        with h.store._locked():
+            middle = verified_revision(h.store.path, h.store._read())
+        h.store.set_bot('main', running=False)
+        with h.store._locked():
+            returned = verified_revision(h.store.path, h.store._read())
+        assert middle and returned and len({initial.scope[2], middle, returned}) == 3
+    elif change == 'unpair':
+        h.store.unpair(h.bound['binding_id'])
+        h.pair()
+        h.conversation.binding = replace(h.conversation.binding, binding_id=h.bound['binding_id'],
+                                         generation=h.bound['generation'])
+    elif change == 'off':
+        with transaction(h) as conn:
+            setting.set_enabled(conn, False)
+            assert not conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == setting.PENDING_KEY))
+        reopen(h)
+        assert not recover(h)
+        with transaction(h) as conn:
+            setting.set_enabled(conn, True)
+    elif change == 'missing':
+        for slot in h.store.root.glob('v2.witness-*'):
+            slot.unlink()
+    else:
+        with monkeypatch.context() as patch:
+            def fail_link(*args):
+                raise OSError('hard links unsupported')
+
+            patch.setattr(os, 'link', fail_link)
+            assert admit(h) == h.bound
+    reopen(h)
+    assert not recover(h)
+    admit(h)
+    assert not recover(h)
+    fresh, _ = reserve(h)
+    h.complete(fresh, 'New result.')
+    assert [item.request_id for item in recover(h)] == [fresh]
+
+
+@pytest.mark.parametrize('cut', ['before', 'after'])
+@pytest.mark.parametrize('operation', ['counter', 'target'])
+def test_actual_exit_on_either_side_of_atomic_replace(receipt_owner, cut, operation):
+    h = receipt_owner
+    rid, _ = reserve(h)
+    h.complete(rid, 'Still pending.')
+    assert recover(h)
+    crash(h, '''
+import os, sys
+from pathlib import Path
+from avibe_device.v2 import Store
+root, cut, operation, body = sys.argv[1:]
+store = Store(Path(root))
+replace = os.replace
+def stop(source, destination):
+    if destination == store.path:
+        if cut == 'after':
+            replace(source, destination)
+        os._exit(73)
+    return replace(source, destination)
+os.replace = stop
+if operation == 'counter':
+    import json
+    store.claim(**json.loads(body), codes={})
+else:
+    store.set_bot('other', running=False)
+''', cut, operation, json.dumps(dict(h.board.claim_body(), fingerprint=h.board.fingerprint)))
+    if operation == 'target' and cut == 'after':
+        assert h.store.status()['binding']['bot'] == 'other'
+        h.store.set_bot('main', running=False)
+        assert not recover(h)
+    else:
+        assert [item.request_id for item in recover(h)] == [rid]
+    admit(h)
+    assert len(list(h.store.root.glob('v2.witness-*'))) == 1
+    assert len(recover(h)) == (0 if operation == 'target' and cut == 'after' else 1)
+
+
+def test_mixed_failed_and_unplayable_outputs_do_not_count(receipt_owner):
+    h = receipt_owner
+    for body, options in [('Private Web result.', {'mixed': True}), ('Stopped.', {'outcome': 'canceled'}),
+                          ('A' * 121 + '.', {}), ('Addressed.', {'mixed': True, 'addressed': True})]:
+        rid, _ = reserve(h)
+        h.complete(rid, body, **options)
+    reopen(h)
+    assert [item.request_id for item in recover(h)] == [rid]
+
+
+def test_failed_optional_savepoint_and_eviction_never_reject_work_or_restore_on_retry(receipt_owner):
+    h = receipt_owner
+    def fail(conn, cursor, sql, parameters, context, many):
+        if sql.startswith('INSERT INTO state_meta') and setting.PENDING_KEY in parameters:
+            raise OperationalError(sql, parameters, RuntimeError('optional window unavailable'))
+
+    event.listen(h.engine, 'before_cursor_execute', fail)
+    try:
+        lost, created = reserve(h)
+    finally:
+        event.remove(h.engine, 'before_cursor_execute', fail)
+    assert created
+    h.complete(lost, 'Web only.')
+    assert not reserve(h, lost)[1]
+    protected, _ = reserve(h)
+    h.complete(protected, 'Playing.')
+    old, _ = reserve(h)
+    h.complete(old, 'Evicted.')
+    for _ in range(127):
+        assert reserve(h, protected=protected)[1]
+    assert not reserve(h, old)[1]
+    reopen(h)
+    assert [item.request_id for item in recover(h)] == [protected]
+    assert h.counts()[0] == 130
+
+
+def test_restore_boundary_only_post_cut_windows_are_eligible(receipt_owner):
+    from storage.backups import _check_restore_boundaries
+    from storage.migrations import IncompatibleDatabaseRevisionError
+
+    h = receipt_owner
+    rid, _ = reserve(h)
+    h.complete(rid, 'Pending.')
+    assert recover(h)
+    candidate = Path(h.engine.url.database)
+    dispose_cached_sqlite_engines()
+    # Admission only. Do not create, copy, or install another database.
+    with pytest.raises(IncompatibleDatabaseRevisionError, match='before its device update'):
+        _check_restore_boundaries(candidate, candidate.with_name('missing.sqlite'))
+
+
+def test_pre_cut_parent_cannot_authorize_recovery(tmp_path):
+    from storage import migrations
+    from storage.device_migration_target import device_boundary
+
+    db = tmp_path / 'vibe.sqlite'
+    graph = migrations._script_directory(migrations.alembic_config(db))
+    migrations.run_migrations(db, revision=device_boundary(graph).down_revision)
+    engine = get_cached_sqlite_engine(db, read_only=True, binding_read=True)
+    try:
+        with engine.begin() as conn:
+            assert conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == setting.PENDING_KEY)) is None
+            assert conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == 'compatibility_epoch')) == '3'
+            # A pre-cut image must never consult a pairing file or project outputs.
+            assert pending.awaiting_wake(conn, SimpleNamespace(), SimpleNamespace(), None) == ()
+    finally:
+        dispose_cached_sqlite_engines(db)
+
+
+def test_reservation_and_window_share_the_outer_rollback(receipt_owner):
+    h = receipt_owner
+    before = h.counts()
+    rid = str(uuid4())
+    with pytest.raises(RuntimeError, match='cancel before commit'):
+        with transaction(h) as conn:
+            pending.reserve(conn, h.store, h.conversation.binding, rid, 'Original question')
+            assert conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == setting.PENDING_KEY))
+            raise RuntimeError('cancel before commit')
+    reopen(h)
+    assert h.counts() == before
+    with transaction(h) as conn:
+        assert conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == setting.PENDING_KEY)) is None
+    assert reserve(h, rid)[1]
+
+
+def test_malformed_optional_window_withholds_recovery_but_keeps_new_work(receipt_owner):
+    h = receipt_owner
+    rid, _ = reserve(h)
+    h.complete(rid, 'First.')
+    assert recover(h)
+    with transaction(h) as conn:
+        conn.execute(state_meta.update().where(state_meta.c.key == setting.PENDING_KEY).values(value_json='{'))
+    reopen(h)
+    assert not recover(h)
+    fresh, created = reserve(h)
+    assert created
+    h.complete(fresh, 'Second.')
+    assert not recover(h)
+    assert h.counts()[0] == 2

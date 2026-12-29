@@ -8,6 +8,7 @@ from sqlalchemy.engine import Connection
 
 from storage.models import state_meta
 
+PENDING_KEY = "experimental.voice_hardware.cores3.pending.v1"
 _ENABLED_KEY = "experimental.voice_hardware.enabled"
 _DESIRED_RUNNING_PREFIX = "experimental.voice_hardware.desired_running."
 
@@ -21,9 +22,17 @@ def enabled(conn: Connection) -> bool:
     return conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _ENABLED_KEY)) == "true"
 
 
+def enabled_stamp(conn: Connection) -> str | None:
+    """An extra invalidation hint for older writers, never proof of continuity."""
+    return conn.scalar(select(state_meta.c.updated_at).where(
+        state_meta.c.key == _ENABLED_KEY, state_meta.c.value_json == "true"))
+
+
 def set_enabled(conn: Connection, value: bool) -> None:
     if not isinstance(value, bool):
         raise ValueError("enabled must be a boolean")
+    if not value:
+        conn.execute(state_meta.delete().where(state_meta.c.key == PENDING_KEY))
     stmt = insert(state_meta).values(
         key=_ENABLED_KEY,
         value_json="true" if value else "false",

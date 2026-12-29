@@ -29,6 +29,8 @@ import threading
 import time
 from pathlib import Path
 
+from . import continuity
+
 PROTOCOL = "avibe-device-v2"
 CODE_SECONDS = 300
 REQUEST_SECONDS = 1800
@@ -218,7 +220,7 @@ def descriptor(host: str, port: int, fingerprint: str) -> str:
     return f"https://{host}:{port}/device/v2#{fingerprint}"
 
 
-def _atomic_write(path: Path, data: bytes, mode: int) -> None:
+def _atomic_write(path: Path, data: bytes, mode: int, *, witness: bool = False) -> None:
     fd, name = tempfile.mkstemp(dir=path.parent)
     try:
         os.fchmod(fd, mode)
@@ -226,10 +228,13 @@ def _atomic_write(path: Path, data: bytes, mode: int) -> None:
             out.write(data)
             out.flush()
             os.fsync(out.fileno())
-        os.replace(name, path)
         dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
+            slot = continuity.stage(path, name, dirfd) if witness else None
+            os.replace(name, path)
             os.fsync(dirfd)
+            if witness:
+                continuity.prune(path, slot)
         finally:
             os.close(dirfd)
     finally:
@@ -330,7 +335,10 @@ class Store:
         return row
 
     def _write(self, row: dict) -> None:
-        _atomic_write(self.path, json.dumps(row, sort_keys=True).encode(), 0o600)
+        witness = continuity.prepare(self.path, row)
+        _atomic_write(self.path, json.dumps(row, sort_keys=True).encode(), 0o600, witness=witness)
+        if not witness:
+            continuity.prune(self.path, None)
 
     def initialize(self, identity: "Identity") -> str:
         """Listener start, under its lease: create or verify state and identity, crash-consistently.
@@ -367,6 +375,7 @@ class Store:
             identity.key_path.unlink(missing_ok=True)
             identity.cert_path.unlink(missing_ok=True)
             self.path.unlink(missing_ok=True)
+            continuity.prune(self.path, None)
 
     def _code_hash(self, row: dict, request_id: str, code: str) -> str:
         return hmac.new(bytes.fromhex(row["pepper"]), f"{request_id}:{code}".encode(), "sha256").hexdigest()

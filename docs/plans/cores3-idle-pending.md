@@ -19,12 +19,14 @@ idle draft 3.1. Integration follows the fallback PR, before route-v2.
   same writer transaction. Optional metadata failure rolls back its savepoint
   and never rejects a valid submission. Keep the latest 128 requests, protecting
   the active envelope. No output body or independent dispatch queue is stored.
+  Both creation and consumption require a served post-cut epoch. The official
+  restore gate rejects those snapshots before publication.
 - Rebuild from `surface_text._status` and `_output_page` under the verified
   binding. Only successful terminal, complete, attributable and playable
   output contributes to the count. A missed notification needs no repair.
-  Recovered and offline results await wake. A quiet observation latches that
-  disposition across morning. A live daytime completion needs positive evidence
-  from the current connection; reconnect never grants it.
+  Every durable entry defaults to awaiting wake. A recovered result stays in
+  that set across morning. Only a future, positively established live completion
+  can grant a daytime attempt. A notification tick cannot reconstruct it.
 - Settle only a full drain matching the active connection, notification,
   playback, segments, source request and exact committed output revisions.
   Recheck under the same binding and SQLite writer. A notice, partial receipt,
@@ -38,6 +40,12 @@ Next slice: use the existing verified `DeviceSessions._bound` transaction
 window at reservation, projection and drain. Reuse the existing sentence
 projection and current envelope owner. Never infer a live opportunity from a
 notification tick alone. No session, IPC, transport or UI edits in this slice.
+
+The caller supplies the existing speech projection over the eligible outputs.
+The result carries transient parts and exact covered keys. The active envelope
+must come from the current connection owner, never from the receipt itself.
+The projection and entire receipt are rechecked at settlement. A lost receipt
+allows a full retry. A change of presentation name does not change a revision.
 
 `tests/test_device_pending.py` exercises real Store writes, old replacement,
 process exits, reopened SQLite, binding and switch changes, lost receipts,
