@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { ExternalLink, Fingerprint, KeyRound, Loader2, Lock, RefreshCw, ScanFace, ShieldCheck, Sparkles } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import type { TFunction } from 'i18next';
 
 import type { VaultPasskeyKeySummary, VaultPasskeyStatus } from '@/context/ApiContext';
 import { useOptionalApi } from '@/context/apiContextInstance';
@@ -10,6 +9,7 @@ import { isVaultPasskeyFallback, useVaultPasskeyHandoff, useVaultPasskeyPrfFallb
 import { vaultEntryIssue } from '@/lib/vaultEntry';
 import { VaultEntryNotice } from './vault-entry-notice';
 import { vaultErrorMessage } from '@/lib/vaultErrors';
+import { friendlyProtectedUnlockError as friendlyError } from '@/lib/vaultProtectedUnlockError';
 import {
   formatVaultPasskeyName,
   formatVaultPasskeyShort,
@@ -76,33 +76,6 @@ function extractMatchedCopyIndices(err: unknown): number[] {
     }
   }
   return Array.from(seen).sort((a, b) => a - b);
-}
-
-/** Map thrown codes / WebAuthn DOMExceptions to a friendly localized message. `setup`: the panel is
- *  setting up a first passkey (where a new one can be saved elsewhere), not unlocking with one. */
-function friendlyError(t: TFunction, raw: string, setup: boolean): string {
-  if (raw === 'passkey_wrong_credential' || raw === 'passkey_uv_missing' || raw === 'passkey_prf_mismatch') {
-    return t(`errors.${raw}`);
-  }
-  if (raw.includes('passkey-prf-unavailable')) {
-    return t(setup ? 'vaults.protectedUnlock.errors.prfUnavailable' : 'vaults.protectedUnlock.errors.prfUnavailableUnlock');
-  }
-  if (
-    raw.includes('passkey-cancelled')
-    || raw.includes('operation-cancelled')
-    || raw.includes('NotAllowed')
-    || raw.includes('AbortError')
-  ) {
-    return t('vaults.protectedUnlock.errors.cancelled');
-  }
-  if (raw.includes('passkey-not-configured')) return t('vaults.protectedUnlock.errors.noPasskey');
-  if (raw.includes('vault-already-initialized')) return t('vaults.protectedUnlock.errors.alreadyInitialized');
-  if (raw.includes('vmk-discovery-failed')) return t('vaults.protectedUnlock.errors.discoveryFailed');
-  // unwrapVmk throws when no copy decrypts → wrong factor.
-  if (raw.includes('decrypt') || raw.includes('No matching') || raw.includes('wrap')) {
-    return t('vaults.protectedUnlock.errors.wrongFactor');
-  }
-  return raw;
 }
 
 const PANEL = 'flex flex-col gap-4 rounded-2xl border border-edge bg-surface px-6 pb-5 pt-6 shadow-elevation-0';

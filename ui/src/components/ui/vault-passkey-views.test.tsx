@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { createInstance } from 'i18next';
-import { cleanup, render, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, within } from '@testing-library/react';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -9,7 +9,7 @@ import type { VaultPasskeyKeySummary, VaultPasskeyStatus } from '@/context/ApiCo
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
 import { Dialog } from './dialog';
-import { VaultPasskeySettingsView } from './vault-passkey-views';
+import { VaultPasskeySettingsView, type VaultPasskeyRowNote } from './vault-passkey-views';
 
 function makeI18n(lng: 'en' | 'zh' = 'zh') {
   const inst = createInstance();
@@ -34,7 +34,20 @@ const makeKey = (overrides: Partial<VaultPasskeyKeySummary> = {}): VaultPasskeyK
   ...overrides,
 });
 
-function renderSettings(keys: VaultPasskeyKeySummary[], lng: 'en' | 'zh' = 'zh') {
+function renderSettings(
+  keys: VaultPasskeyKeySummary[],
+  lng: 'en' | 'zh' = 'zh',
+  opts: {
+    rowNote?: VaultPasskeyRowNote;
+    highlightedKeyId?: string | null;
+    passkeyOverrides?: Partial<VaultPasskeyStatus>;
+    needsBrowserForAdd?: boolean;
+    entryIssue?: 'address' | 'browser' | null;
+    actionBusy?: boolean;
+    unlocking?: boolean;
+    onUnlockNow?: () => void;
+  } = {},
+) {
   const passkey: VaultPasskeyStatus = {
     configured: true,
     protected_count: 3,
@@ -45,6 +58,7 @@ function renderSettings(keys: VaultPasskeyKeySummary[], lng: 'en' | 'zh' = 'zh')
     can_change: true,
     can_add: keys.length < 2,
     is_owner: true,
+    ...opts.passkeyOverrides,
   };
   return render(
     <I18nextProvider i18n={makeI18n(lng)}>
@@ -55,13 +69,19 @@ function renderSettings(keys: VaultPasskeyKeySummary[], lng: 'en' | 'zh' = 'zh')
           unlockWindow="600"
           strict={false}
           passkey={passkey}
-          rowNote={null}
+          rowNote={opts.rowNote ?? null}
+          highlightedKeyId={opts.highlightedKeyId ?? null}
           error={null}
           twoPasskeysEnabled
+          needsBrowserForAdd={opts.needsBrowserForAdd}
+          entryIssue={opts.entryIssue}
+          actionBusy={opts.actionBusy}
+          unlocking={opts.unlocking}
           onUnlockWindowChange={vi.fn()}
           onStrictChange={vi.fn()}
           onStartChange={vi.fn()}
           onStartAdd={vi.fn()}
+          onUnlockNow={opts.onUnlockNow}
           onStartReset={vi.fn()}
           onOpenLost={vi.fn()}
         />
@@ -260,5 +280,97 @@ describe('VaultPasskeySettingsView same-day passkey name_tag', () => {
     rows = twoTied.container.querySelectorAll('li');
     expect(within(rows[0]).queryByText(noteText)).toBeNull();
     expect(within(rows[1]).getByText(noteText)).toBeTruthy();
+  });
+
+  it('uses shorter noteUnplacedJustAdded right after adding or replacing an unidentified-store key, and full noteUnplaced on ordinary visits', () => {
+    const keys = [
+      makeKey({ id: 'k1', provider_id: 'apple_passwords', is_legacy: false, created_at: day1Morning }),
+      makeKey({ id: 'k2', provider_id: 'unknown', is_legacy: false, created_at: day1Afternoon }),
+    ];
+
+    // Just added (zh): omits the trailing "请自己确认它和第一把不在同一个位置。"
+    const justAddedZh = renderSettings(keys, 'zh', { rowNote: 'added', highlightedKeyId: 'k2' });
+    expect(justAddedZh.getByText(zh.vaults.settings.passkey.noteUnplacedJustAdded)).toBeTruthy();
+    expect(justAddedZh.queryByText(zh.vaults.settings.passkey.noteUnplaced)).toBeNull();
+    justAddedZh.unmount();
+
+    // Just replaced (en): omits the trailing "make sure it isn't in the same place as the first one."
+    const justReplacedEn = renderSettings(keys, 'en', { rowNote: 'changed', highlightedKeyId: 'k2' });
+    expect(justReplacedEn.getByText(en.vaults.settings.passkey.noteUnplacedJustAdded)).toBeTruthy();
+    expect(justReplacedEn.queryByText(en.vaults.settings.passkey.noteUnplaced)).toBeNull();
+    justReplacedEn.unmount();
+
+    // Ordinary visit (rowNote = null) or different highlighted key: full noteUnplaced remains.
+    const ordinaryZh = renderSettings(keys, 'zh', { rowNote: null, highlightedKeyId: null });
+    expect(ordinaryZh.getByText(zh.vaults.settings.passkey.noteUnplaced)).toBeTruthy();
+    expect(ordinaryZh.queryByText(zh.vaults.settings.passkey.noteUnplacedJustAdded)).toBeNull();
+    ordinaryZh.unmount();
+
+    const otherHighlighted = renderSettings(keys, 'zh', { rowNote: 'changed', highlightedKeyId: 'k1' });
+    expect(otherHighlighted.getByText(zh.vaults.settings.passkey.noteUnplaced)).toBeTruthy();
+    expect(otherHighlighted.queryByText(zh.vaults.settings.passkey.noteUnplacedJustAdded)).toBeNull();
+  });
+
+  it('renders inline Open it now button beside noteRevokeRollbackPending only when actionable', () => {
+    const onUnlockNow = vi.fn();
+    const keys = [makeKey({ id: 'k1', provider_id: '1password', created_at: day1Morning })];
+
+    const actionable = renderSettings(keys, 'zh', {
+      passkeyOverrides: { revoke_rollback_pending: true, can_add: false, can_change: false },
+      onUnlockNow,
+    });
+    expect(actionable.getByText(zh.vaults.settings.passkey.noteRevokeRollbackPending)).toBeTruthy();
+    const btn = actionable.getByRole('button', { name: zh.vaults.settings.passkey.openNow }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(false);
+    fireEvent.click(btn);
+    expect(onUnlockNow).toHaveBeenCalledTimes(1);
+    actionable.unmount();
+
+    // Disabled without spinning Open it now while actionBusy (another action) is true.
+    const busyView = renderSettings(keys, 'en', {
+      passkeyOverrides: { revoke_rollback_pending: true, can_add: false, can_change: false },
+      actionBusy: true,
+      onUnlockNow,
+    });
+    const busyOpenBtn = busyView.getByRole('button', { name: en.vaults.settings.passkey.openNow }) as HTMLButtonElement;
+    expect(busyOpenBtn.disabled).toBe(true);
+    expect(busyOpenBtn.getAttribute('aria-busy')).toBeNull();
+    expect(busyOpenBtn.querySelector('.animate-spin')).toBeNull();
+    busyView.unmount();
+
+    // When unlocking is true: spinner + aria-busy ONLY on Open it now; Change & Add are disabled without spinners.
+    const unlockingView = renderSettings(keys, 'zh', {
+      passkeyOverrides: { revoke_rollback_pending: true, can_add: false, can_change: false },
+      unlocking: true,
+      onUnlockNow,
+    });
+    const unlockBtn = unlockingView.getByRole('button', { name: zh.vaults.settings.passkey.openNow }) as HTMLButtonElement;
+    const changeBtn = unlockingView.getByRole('button', { name: zh.vaults.settings.passkey.change }) as HTMLButtonElement;
+    const addBtn = unlockingView.getByRole('button', { name: zh.vaults.settings.passkey.addSecond }) as HTMLButtonElement;
+    expect(unlockBtn.disabled).toBe(true);
+    expect(unlockBtn.getAttribute('aria-busy')).toBe('true');
+    expect(unlockBtn.querySelector('.animate-spin')).not.toBeNull();
+    expect(unlockBtn.className).toContain("max-md:after:content-['']");
+    expect(changeBtn.disabled).toBe(true);
+    expect(changeBtn.querySelector('.animate-spin')).toBeNull();
+    expect(addBtn.disabled).toBe(true);
+    expect(addBtn.querySelector('.animate-spin')).toBeNull();
+    unlockingView.unmount();
+
+    // Hidden when needsBrowserForAdd or entryIssue is set.
+    const browserView = renderSettings(keys, 'zh', {
+      passkeyOverrides: { revoke_rollback_pending: true },
+      needsBrowserForAdd: true,
+      onUnlockNow,
+    });
+    expect(browserView.queryByRole('button', { name: zh.vaults.settings.passkey.openNow })).toBeNull();
+    browserView.unmount();
+
+    const blockedView = renderSettings(keys, 'zh', {
+      passkeyOverrides: { revoke_rollback_pending: true },
+      entryIssue: 'address',
+      onUnlockNow,
+    });
+    expect(blockedView.queryByRole('button', { name: zh.vaults.settings.passkey.openNow })).toBeNull();
   });
 });

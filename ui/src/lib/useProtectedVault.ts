@@ -107,6 +107,37 @@ function sandboxClientFor(root: string) {
   return getVaultSandboxClient();
 }
 
+/**
+ * When an already-open tab still holds a previous root (e.g., passkey replaced/revoked on another
+ * device with no cross-tab BroadcastChannel), clear the iframe's cached VMK and re-bind its root
+ * via `lock()` + `status(attemptedRoot)` before calling `reveal`/`approveRelease`/`sign`.
+ * Never calls `resetVaultSandboxClient()`, which would close pre-opened `authorizationWindow`s.
+ */
+async function prepareSandboxForRoot(
+  sandbox: Pick<Awaited<ReturnType<typeof getVaultSandboxClient>>, 'lock' | 'status'>,
+  attemptedRoot: string | null,
+  epochAt: number,
+): Promise<void> {
+  if (!attemptedRoot || sessionVault.durableSetupPending || rootEpoch !== epochAt) return;
+  const knownDifferent =
+    (sandboxRoot !== null && !sameRoot(sandboxRoot, attemptedRoot))
+    || (sessionVault.wrapMeta !== null && !sameRoot(sessionVault.wrapMeta, attemptedRoot));
+  if (!knownDifferent) return;
+  if (typeof sandbox.lock === 'function' && typeof sandbox.status === 'function') {
+    await sandbox.lock();
+    if (rootEpoch !== epochAt) return;
+    await sandbox.status(attemptedRoot);
+    if (rootEpoch !== epochAt) return;
+    sandboxRoot = null;
+  }
+}
+
+function bumpRootEpoch(): number {
+  rootEpoch += 1;
+  setActiveProtectedVaultRoot(sessionVault.wrapMeta, rootEpoch);
+  return rootEpoch;
+}
+
 /** Every change to what this tab knows about the Vault root goes through here. */
 function writeRoot(
   wrapMeta: string | null,
@@ -122,19 +153,20 @@ function writeRoot(
   if (sessionVault.wrapMeta !== null && !sameRoot(sessionVault.wrapMeta, wrapMeta)) {
     clearCachedProtectedPasskeyKeys();
   }
-  if (
+  const rootChanged =
     !sameRoot(sessionVault.wrapMeta, wrapMeta)
     || sessionVault.freshSetup !== freshSetup
     || sessionVault.authzFactorRegistration !== authzFactorRegistration
-    || sessionVault.durableSetupPending !== durableSetupPending
-  ) {
-    rootEpoch += 1;
-  }
+    || sessionVault.durableSetupPending !== durableSetupPending;
   sessionVault.wrapMeta = wrapMeta;
   sessionVault.freshSetup = freshSetup;
   sessionVault.authzFactorRegistration = authzFactorRegistration;
   sessionVault.durableSetupPending = durableSetupPending;
-  setActiveProtectedVaultRoot(wrapMeta, rootEpoch);
+  if (rootChanged) {
+    bumpRootEpoch();
+  } else {
+    setActiveProtectedVaultRoot(wrapMeta, rootEpoch);
+  }
   if (completedPendingSetup) notifyVaultPasskeyStatusChanged();
 }
 
@@ -332,7 +364,58 @@ async function reportProtectedPasskeyVerified(
   }
 }
 
-function reportProtectedOpUnlockTelemetry(
+const VERIFIED_TELEMETRY_AWAIT_TIMEOUT_MS = 2500;
+
+async function awaitBestEffortVerifiedTelemetry(promise: Promise<void>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, VERIFIED_TELEMETRY_AWAIT_TIMEOUT_MS);
+      }),
+    ]);
+  } catch {
+    // Best-effort telemetry must never reject or interfere with a completed operation.
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function isRealUnlockResult<T extends { copyIndex?: unknown }>(
+  result: T | null | undefined,
+): result is T & { copyIndex: number } {
+  return typeof result?.copyIndex === 'number' && Number.isInteger(result.copyIndex) && result.copyIndex >= 0;
+}
+
+/**
+ * On a fresh/reloaded page (`sessionVault.wrapMeta === null`) or an already-open tab whose cached
+ * root predates a passkey change made on another device (`!sameRoot(sessionVault.wrapMeta, attemptedRoot)`),
+ * adopt the unlocked record's root BEFORE firing `/passkey/verified` so `finally -> syncProtectedOperationStatus`
+ * does not bump `rootEpoch` while verification is in flight and drop `rollback_clear_proof`.
+ * Preserves the concurrent-rotation fence: if `rootEpoch` already moved during this op (or a durable
+ * setup is pending), never adopt and let `resolveBoundProtectedFactorId` discard stale telemetry.
+ */
+function resolveOpVerifiedRootEpoch(
+  result: { copyIndex?: unknown } | null | undefined,
+  attemptedRoot: string | null,
+  epochAt: number,
+): number {
+  if (
+    isRealUnlockResult(result)
+    && !sessionVault.durableSetupPending
+    && rootEpoch === epochAt
+    && attemptedRoot
+    && !sameRoot(sessionVault.wrapMeta, attemptedRoot)
+  ) {
+    writeRoot(attemptedRoot);
+    sandboxRoot = sessionVault.wrapMeta;
+    return rootEpoch;
+  }
+  return epochAt;
+}
+
+async function reportProtectedOpUnlockTelemetry(
   api: Partial<
     Pick<
       ApiContextType,
@@ -353,12 +436,23 @@ function reportProtectedOpUnlockTelemetry(
   attemptedRoot: string | null,
   expectedRootEpoch: number,
   flow: VaultPasskeyDiagnosticFlow,
-): void {
+): Promise<void> {
   reportDriftedFailover(api, result, attemptedRoot, expectedRootEpoch, flow);
   // Only report verified on approval/reveal/sign when the sandbox explicitly names the opening
   // `copyIndex` (proving a real passkey unlock happened during this op, not a cached-VMK hit).
-  if (typeof result?.copyIndex === 'number' && Number.isInteger(result.copyIndex) && result.copyIndex >= 0) {
-    void reportProtectedPasskeyVerified(api, attemptedRoot, result, expectedRootEpoch, false);
+  if (isRealUnlockResult(result)) {
+    const verifiedPromise = reportProtectedPasskeyVerified(
+      api,
+      attemptedRoot,
+      result,
+      expectedRootEpoch,
+      false,
+    );
+    if (result.rootUnlockProof) {
+      await awaitBestEffortVerifiedTelemetry(verifiedPromise);
+    } else {
+      void verifiedPromise;
+    }
   }
 }
 
@@ -461,7 +555,7 @@ function lockAndResetAllTabs(): void {
 function applyPasskeyResetState(): void {
   const prevRootEpoch = rootEpoch;
   writeRoot(null);
-  if (rootEpoch === prevRootEpoch) rootEpoch += 1;
+  if (rootEpoch === prevRootEpoch) bumpRootEpoch();
   vaultLockExpiresAt = null;
   lockEpoch += 1;
   passkeyResetEpoch += 1;
@@ -489,7 +583,7 @@ function applyPasskeyChangedLocal(newWrapMeta: string): void {
   }
   const prevRootEpoch = rootEpoch;
   writeRoot(normalized);
-  if (rootEpoch === prevRootEpoch) rootEpoch += 1;
+  if (rootEpoch === prevRootEpoch) bumpRootEpoch();
   vaultLockExpiresAt = null;
   lockEpoch += 1;
   passkeyResetEpoch += 1;
@@ -551,9 +645,7 @@ function safeBaseVmkWrapMeta(wrapMeta: string | null | undefined): string | null
 
 function baseVmkWrapMeta(wrapMeta: string): string {
   const parsed = JSON.parse(wrapMeta) as Record<string, unknown>;
-  delete parsed.dek_nonce;
-  delete parsed.wrapped_dek;
-  delete parsed.record_meta;
+  for (const field of RECORD_ONLY_FIELDS) delete parsed[field];
   return JSON.stringify(parsed);
 }
 
@@ -821,7 +913,7 @@ export function useProtectedVault() {
     });
   }, []);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (options?: { force?: boolean; throwOnError?: boolean }) => {
     const call = ++latestRefresh.current;
     // Even direct hook callers must stop before discovery/preparation, including
     // a stale mirrored unlocked state left by another surface.
@@ -830,9 +922,10 @@ export function useProtectedVault() {
     } catch (error) {
       setStatus('error');
       setError(vaultErrorMessage(t, error, t('errors.sandbox_entry_unavailable')));
+      if (options?.throwOnError) throw error;
       return;
     }
-    if (sessionVault.status === 'unlocked' && !sessionVault.durableSetupPending) {
+    if (!options?.force && sessionVault.status === 'unlocked' && !sessionVault.durableSetupPending) {
       // Already unlocked and kept honest by the event stream — don't flash a "checking" state or
       // re-query (a `status` call is silent but pointless here).
       setStatus('unlocked');
@@ -840,13 +933,14 @@ export function useProtectedVault() {
     }
     setStatus('checking');
     setError(null);
-    const discovery = await discoverVaultRoot(api);
+    const discovery = await discoverVaultRoot(api, options?.force ? { cache: false } : undefined);
     // A newer refresh of this hook settles it instead. A superseded one resolves quietly: rejecting
     // would surface an outdated error through its caller.
     if (call !== latestRefresh.current) return;
     if (discovery.outcome === 'failed') {
       setStatus('error');
       setError(vaultErrorMessage(t, discovery.error, 'vmk-discovery-failed'));
+      if (options?.throwOnError) throw discovery.error ?? new Error('vmk-discovery-failed');
       return;
     }
     setStatus(vaultStatusNow());
@@ -881,8 +975,13 @@ export function useProtectedVault() {
     const verifiedRootEpoch = rootEpoch;
     setStatus('unlocked');
     setError(null);
-    void reportProtectedPasskeyVerified(api, activeWrapMeta, result, verifiedRootEpoch);
     reportDriftedFailover(api, result, activeWrapMeta, verifiedRootEpoch, 'unlock');
+    const verifiedPromise = reportProtectedPasskeyVerified(api, activeWrapMeta, result, verifiedRootEpoch);
+    if (result.rootUnlockProof) {
+      await awaitBestEffortVerifiedTelemetry(verifiedPromise);
+    } else {
+      void verifiedPromise;
+    }
   }, [api]);
 
   const sealValue = useCallback(
@@ -977,13 +1076,17 @@ export function useProtectedVault() {
     if (sessionVault.wrapMeta) notifyVaultPasskeyStatusChanged();
   }, []);
 
-  const syncProtectedOperationStatus = useCallback(async (wrapMeta: string) => {
+  const syncProtectedOperationStatus = useCallback(async (wrapMeta: string, expectedRootEpoch?: number) => {
     if (sessionVault.durableSetupPending) return;
-    const rootAt = rootEpoch;
+    const rootAt = expectedRootEpoch ?? rootEpoch;
+    if (rootAt !== rootEpoch) {
+      setStatus(vaultStatusNow());
+      return;
+    }
+    const baseWrapMeta = baseVmkWrapMeta(wrapMeta);
     const askedAt = lockEpoch;
     // The sandbox has just opened this record, so a key it holds is this record's root's.
     const sandbox = await getVaultSandboxClient();
-    const baseWrapMeta = baseVmkWrapMeta(wrapMeta);
     const answer = await sandbox.status(baseWrapMeta);
     // A root learned or dropped since this operation started (a new setup, a discard) is newer.
     if (rootAt !== rootEpoch) {
@@ -1008,11 +1111,13 @@ export function useProtectedVault() {
       authorizationWindow?: string,
     ): Promise<SignatureResult> => {
       assertDurableSetupReady();
-      const sandbox = await getVaultSandboxClient();
       const attemptedRoot = safeBaseVmkWrapMeta(material.envelope.wrap_meta);
       const epochAt = rootEpoch;
+      let opRootEpoch = epochAt;
+      const sandbox = await getVaultSandboxClient();
       const passkeyKeys = getFailoverPasskeyKeys(attemptedRoot);
       try {
+        await prepareSandboxForRoot(sandbox, attemptedRoot, epochAt);
         // Approval cards include display metadata (kind/field); the sign RPC accepts
         // only the record identity and ciphertext envelope, not that UI metadata.
         const signed = await sandbox.sign({
@@ -1020,7 +1125,8 @@ export function useProtectedVault() {
           scheme, signingContext, context,
           ...(passkeyKeys ? { passkeyKeys } : {}),
         }, authorizationWindow);
-        reportProtectedOpUnlockTelemetry(api, signed, attemptedRoot, epochAt, 'sign');
+        opRootEpoch = resolveOpVerifiedRootEpoch(signed, attemptedRoot, epochAt);
+        await reportProtectedOpUnlockTelemetry(api, signed, attemptedRoot, opRootEpoch, 'sign');
         // Strip unlock telemetry & rollback proofs before returning to callers so no caller can
         // accidentally forward `rootUnlockProof`, `rootSha256`, or diagnostics to another endpoint.
         const {
@@ -1037,7 +1143,7 @@ export function useProtectedVault() {
         reportPrfMismatchError(api, err, attemptedRoot, epochAt, 'sign');
         throw err;
       } finally {
-        void syncProtectedOperationStatus(material.envelope.wrap_meta).catch(() => undefined);
+        void syncProtectedOperationStatus(material.envelope.wrap_meta, opRootEpoch).catch(() => undefined);
       }
     },
     [api, syncProtectedOperationStatus],
@@ -1052,23 +1158,26 @@ export function useProtectedVault() {
     async (items: ApproveReleaseItem[], authorizationWindow?: string): Promise<BlindBox[]> => {
       if (items.length === 0) return [];
       assertDurableSetupReady();
-      const sandbox = await getVaultSandboxClient();
       const attemptedRoot = safeBaseVmkWrapMeta(items[0]?.material.envelope.wrap_meta);
       const epochAt = rootEpoch;
+      let opRootEpoch = epochAt;
+      const sandbox = await getVaultSandboxClient();
       const passkeyKeys = getFailoverPasskeyKeys(attemptedRoot);
       try {
+        await prepareSandboxForRoot(sandbox, attemptedRoot, epochAt);
         const result = await sandbox.approveRelease(
           { items, ...(passkeyKeys ? { passkeyKeys } : {}) },
           authorizationWindow,
         );
-        reportProtectedOpUnlockTelemetry(api, result, attemptedRoot, epochAt, 'approve_release');
+        opRootEpoch = resolveOpVerifiedRootEpoch(result, attemptedRoot, epochAt);
+        await reportProtectedOpUnlockTelemetry(api, result, attemptedRoot, opRootEpoch, 'approve_release');
         return result.blindBoxes;
       } catch (err) {
         reportPrfMismatchError(api, err, attemptedRoot, epochAt, 'approve_release');
         throw err;
       } finally {
         const wrapMeta = items[0]?.material.envelope.wrap_meta;
-        if (wrapMeta) void syncProtectedOperationStatus(wrapMeta).catch(() => undefined);
+        if (wrapMeta) void syncProtectedOperationStatus(wrapMeta, opRootEpoch).catch(() => undefined);
       }
     },
     [api, syncProtectedOperationStatus],
@@ -1087,25 +1196,28 @@ export function useProtectedVault() {
     ): Promise<{ completed: boolean }> => {
       assertDurableSetupReady();
       if (items.length === 0) throw new Error('reveal-needs-a-field');
-      const sandbox = await getVaultSandboxClient();
       const attemptedRoot = safeBaseVmkWrapMeta(items[0]?.material.envelope.wrap_meta);
       const epochAt = rootEpoch;
+      let opRootEpoch = epochAt;
+      const sandbox = await getVaultSandboxClient();
       const passkeyKeys = getFailoverPasskeyKeys(attemptedRoot);
       try {
+        await prepareSandboxForRoot(sandbox, attemptedRoot, epochAt);
         const revealed = await sandbox.reveal(
           items.length === 1
             ? { ...items[0], ...(passkeyKeys ? { passkeyKeys } : {}) }
             : { items, defaultFieldLabel, ...(passkeyKeys ? { passkeyKeys } : {}) },
           authorizationWindow,
         );
-        reportProtectedOpUnlockTelemetry(api, revealed, attemptedRoot, epochAt, 'reveal');
+        opRootEpoch = resolveOpVerifiedRootEpoch(revealed, attemptedRoot, epochAt);
+        await reportProtectedOpUnlockTelemetry(api, revealed, attemptedRoot, opRootEpoch, 'reveal');
         // Strip unlock telemetry & rollback proofs so callers receive only `{ completed }`.
         return { completed: Boolean(revealed.completed) };
       } catch (err) {
         reportPrfMismatchError(api, err, attemptedRoot, epochAt, 'reveal');
         throw err;
       } finally {
-        void syncProtectedOperationStatus(items[0].material.envelope.wrap_meta).catch(() => undefined);
+        void syncProtectedOperationStatus(items[0].material.envelope.wrap_meta, opRootEpoch).catch(() => undefined);
       }
     },
     [api, syncProtectedOperationStatus],
@@ -1144,7 +1256,7 @@ export function useProtectedVault() {
       sessionVault.status = 'needs-setup';
       notifyVaultLockChange();
     }
-    rootEpoch += 1;
+    bumpRootEpoch();
     await refresh();
   }, [refresh]);
 
