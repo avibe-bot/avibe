@@ -87,6 +87,23 @@ pub struct ConnectionState {
     pub committed: ClientTarget,
     pub pending: Option<ClientTarget>,
 }
+/// Display for the bundled Instances document, scoped to the state's generation.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct InstanceSwitch {
+    pub instance_id: String,
+    pub name: Option<String>,
+    pub phase: SwitchPhase,
+    pub slow: bool,
+    pub retryable: bool,
+    pub error_code: Option<String>,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchPhase {
+    Verifying,
+    Connecting,
+    LoadingWorkbench,
+}
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum EnrollmentStatus {
@@ -174,6 +191,8 @@ pub struct ClientState {
     #[serde(default)]
     pub instance_update: Option<super::instance_update::InstanceUpdate>,
     pub consent: Option<ConsentState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_switch: Option<InstanceSwitch>,
     pub remote_auxiliary: RemoteAuxiliary,
     /// The ways in avibe.bot's public configuration switches on; empty until read.
     #[serde(default)]
@@ -228,6 +247,7 @@ impl ClientState {
             instance_update: None,
             current_instance: None,
             consent: None,
+            instance_switch: None,
             remote_auxiliary: RemoteAuxiliary::Local,
             sign_in: SignInMethodsState::default(),
         }
@@ -293,6 +313,8 @@ pub enum ClientAction {
     SelectInstance {
         instance_id: String,
     },
+    /// Start the current slow or failed switch again from catalog verification.
+    RetryInstanceSwitch,
     DecideConsent {
         approve: bool,
     },
@@ -351,6 +373,7 @@ impl std::fmt::Debug for ClientAction {
             Self::RetryEnrollment => "RetryEnrollment",
             Self::RetryLocalRemoteAccess => "RetryLocalRemoteAccess",
             Self::SelectInstance { .. } => "SelectInstance",
+            Self::RetryInstanceSwitch => "RetryInstanceSwitch",
             Self::DecideConsent { .. } => "DecideConsent",
             Self::InstanceUpdateRefresh {} => "InstanceUpdateRefresh",
             Self::InstanceUpdateCheck {} => "InstanceUpdateCheck",

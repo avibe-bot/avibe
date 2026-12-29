@@ -154,3 +154,40 @@ it('keeps Back to this device enabled while another remote instance is pending',
   view(onRemote('remote_unreachable', [studio]), { pendingId: 'studio' });
   expect(screen.getByRole('button', { name: en.desktopAccount.backLocal }).hasAttribute('disabled')).toBe(false);
 });
+
+it('announces the native phase and makes recovery actions usable outside the busy list', () => {
+  const retry = vi.fn();
+  const local = vi.fn();
+  view(base([item('local', true), studio], {
+    instance_switch: { instance_id: 'studio', name: 'Studio', phase: 'loading_workbench', slow: true, retryable: true, error_code: null },
+  }), { pendingId: 'studio', busy: true, onRetrySwitch: retry, onLocal: local });
+  const notice = screen.getByRole('status');
+  expect(notice.textContent).toBe('Opening Studio is taking longer than usual.');
+  expect(screen.getByText('Loading Workbench…')).toBeTruthy();
+  const panel = notice.parentElement!;
+  expect(panel.closest('[aria-busy="true"]')).toBeNull();
+  fireEvent.click(within(panel).getByRole('button', { name: en.common.retry }));
+  fireEvent.click(within(panel).getByRole('button', { name: en.desktopAccount.backLocal }));
+  expect(retry).toHaveBeenCalledOnce();
+  expect(local).toHaveBeenCalledOnce();
+});
+
+it('keeps Back available when the native switch has begun replacing the old view', () => {
+  const local = vi.fn();
+  view(base([item('local', true), studio], {
+    instance_switch: { instance_id: 'studio', name: 'Studio', phase: 'loading_workbench', slow: true, retryable: false, error_code: null },
+  }), { pendingId: 'studio', busy: true, onLocal: local });
+  const panel = screen.getByRole('status').parentElement!;
+  expect(within(panel).queryByRole('button', { name: en.common.retry })).toBeNull();
+  fireEvent.click(within(panel).getByRole('button', { name: en.desktopAccount.backLocal }));
+  expect(local).toHaveBeenCalledOnce();
+});
+
+it('reports a terminal deadline without leaving the instance list busy', () => {
+  view(base([item('local', true), studio], {
+    instance_switch: { instance_id: 'studio', name: 'Studio', phase: 'connecting', slow: true, retryable: true, error_code: 'instance_switch_timeout' },
+  }));
+  expect(screen.getByRole('alert').textContent).toBe('Could not open Studio in time.');
+  expect(document.querySelector('[data-instance-list]')?.getAttribute('aria-busy')).toBe('false');
+  expect(screen.getByRole('button', { name: en.desktopAccount.backLocal })).toBeTruthy();
+});

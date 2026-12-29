@@ -527,6 +527,9 @@ impl Views {
     }
 }
 struct RuntimeDocument {
+    // Separate from the view result: cancelling its waiter cannot retire
+    // the profile until native creation has stopped registering the child.
+    creating: Option<tokio::sync::oneshot::Receiver<()>>,
     direct: Option<PreparedRoute>,
     label: String,
     window: u64,
@@ -1085,6 +1088,7 @@ pub fn window_created(app: &AppHandle) -> Option<u64> {
     retire_stale_link(app);
     let mut views = client.view.views.lock().expect("views");
     views.runtime = Some(RuntimeDocument {
+        creating: None,
         direct: None,
         label: MAIN_WINDOW.into(),
         window,
@@ -2987,6 +2991,12 @@ async fn retire_document_step(
     view_gone: impl FnOnce() -> bool,
     remove_timeout: std::time::Duration,
 ) -> Result<(), ClientError> {
+    if let Some(creating) = role.creating.as_mut() {
+        // Closure exit (including failed dispatch) is the receipt. Borrow the
+        // receiver so dropping this retirement preserves it in RetiredRoleGuard.
+        let _ = creating.await;
+        role.creating = None;
+    }
     let retired = retire_view.await;
     let removed = if view_gone() {
         match role.directory.as_ref().map(|dir| dir.path().to_owned()) {
@@ -3070,6 +3080,7 @@ impl NativeView {
             // Authority is already gone. Keep the exact old store as a
             // cleanup obligation; never recover its account admission.
             self.views.lock().expect("views").retired.push(RuntimeDocument {
+                creating: None,
                 direct: None,
                 label: account.label,
                 window: account.window,
@@ -3382,7 +3393,6 @@ impl NativeView {
     }
     async fn retire_runtime_in_place(&self, role: &mut RuntimeDocument) -> Result<(), ClientError> {
         drop(role.direct.take());
-        crate::desktop_voice::stop_for_webview(&self.app, &role.label, "background");
         crate::app_windows::close_runtime_completed(&self.app, &role.label, role.window)
             .await
             .map_err(failure)?;
@@ -3396,11 +3406,15 @@ impl NativeView {
             .lock()
             .expect("presentation intent")
             .window;
-        let destroyed = role.window != physical;
+        // Only the original Runtime label can refer to another physical window.
+        // A replacement child uses its own label even if its parent closed
+        // while WebView2 was still registering it.
+        let destroyed = role.window != physical && role.label == MAIN_WINDOW;
         let check_label = role.label.clone();
         retire_document_step(
             role,
             async move {
+                crate::desktop_voice::stop_for_webview(&app, &label, "background");
                 tokio::task::spawn_blocking(move || {
                     if destroyed {
                         return Ok(());
@@ -3476,6 +3490,9 @@ impl NativeView {
             None
         };
         let path = directory.as_ref().map(|directory| directory.path().to_owned());
+        let owner = self.app.state::<Client>().coordinator.presentation_owner();
+        // A stale candidate must not acquire the newer action's owner.
+        epoch.check()?;
         let physical = self
             .app
             .state::<Client>()
@@ -3483,18 +3500,20 @@ impl NativeView {
             .lock()
             .expect("presentation intent")
             .window;
+        let (creation, creating) = tokio::sync::oneshot::channel();
         let label = {
             let mut views = self.views.lock().expect("views");
             views.next += 1;
             let label = format!("main-runtime-{}", views.next);
             views.candidate = Some(RuntimeDocument {
+                creating: Some(creating),
                 direct: None,
                 label: label.clone(),
                 window: physical,
                 destination: destination.clone(),
                 disposable,
                 directory,
-                owner: self.app.state::<Client>().coordinator.presentation_owner(),
+                owner,
                 document: 0,
                 started_url: None,
             });
@@ -3519,6 +3538,9 @@ impl NativeView {
                     )
                     .ok_or_else(|| failure("create child"))
                 });
+                // A cancelled waiter leaves the role and profile with the
+                // retirement owner, which can now find any registered view.
+                drop(creation);
                 let _ = tx.send(result);
             })
             .map_err(failure)?;
@@ -3575,6 +3597,12 @@ impl NativeView {
             destination: destination.clone(),
             completed: loaded,
         });
+        epoch.check()?;
+        if disposable {
+            if let Some(client) = self.app.try_state::<Client>() {
+                client.coordinator.switch_loading_workbench(&epoch);
+            }
+        }
         epoch.check()?;
         window.navigate(destination).map_err(failure)?;
         let result = tokio::time::timeout(std::time::Duration::from_secs(30), navigation)
@@ -3890,7 +3918,13 @@ impl ClientView for NativeView {
         });
     }
     fn changed(&self, state: &ClientState) {
-        self.presentation.lock().expect("presentation").state = state.clone();
+        {
+            let mut presentation = self.presentation.lock().expect("presentation");
+            if state.revision < presentation.state.revision {
+                return;
+            }
+            presentation.state = state.clone();
+        }
         retire_stale_link(&self.app);
         if self.windows.try_lock().is_ok() {
             if let Some(runtime) = runtime_webview(&self.app) {
@@ -3898,12 +3932,14 @@ impl ClientView for NativeView {
                 let _ = runtime.eval(self.script(false, None));
                 self.describe_device(&runtime);
             }
-            if let Some(account) = active_webview(&self.app) {
-                let client = self.app.state::<Client>();
-                if trusted_page(&client, &account) {
-                    if let Ok(url) = account.url() {
-                        let _ = account.eval(self.script(false, Some(&url)));
-                    }
+        }
+        // The active Account document remains admitted while a blank candidate
+        // owns the window lock; it must still see progress and recovery actions.
+        if let Some(account) = active_webview(&self.app) {
+            let client = self.app.state::<Client>();
+            if trusted_page(&client, &account) {
+                if let Ok(url) = account.url() {
+                    let _ = account.eval(self.script(false, Some(&url)));
                 }
             }
         }
@@ -3940,6 +3976,12 @@ impl ClientView for NativeView {
     }
     async fn abort_commit(&self, epoch: Epoch) -> Result<(), ClientError> {
         let _windows = self.windows.lock().await;
+        {
+            let mut pending = self.navigation.lock().expect("navigation");
+            if pending.as_ref().is_some_and(|item| item.epoch.value == epoch.value) {
+                pending.take();
+            }
+        }
         let current = self
             .views
             .lock()
@@ -3999,7 +4041,10 @@ impl ClientView for NativeView {
             epoch.check()?;
             // From this point onward the old role is terminal. Its cookies and
             // URL can never be used as a restoration snapshot.
-            self.views.lock().expect("views").terminal = Some(epoch.value);
+            let client = self.app.state::<Client>();
+            client.coordinator.begin_terminal_view(&epoch, || {
+                self.views.lock().expect("views").terminal = Some(epoch.value);
+            })?;
             self.retire_current().await?;
             epoch.check()?;
             self.close_account().await?;
@@ -4175,6 +4220,7 @@ mod tests {
     fn home_roles(current: &Url, remote: bool) -> (Views, Presentation) {
         let views = Views {
             runtime: Some(RuntimeDocument {
+                creating: None,
                 direct: None,
                 label: "main-runtime-1".into(),
                 window: 1,
@@ -4433,6 +4479,7 @@ mod tests {
         let url = Url::parse("tauri://localhost/account/index.html?view=account").unwrap();
         let views = |account: Option<(bool, bool)>| Views {
             runtime: Some(RuntimeDocument {
+                creating: None,
                 direct: None,
                 label: "main-runtime-1".into(),
                 window: 1,
@@ -4564,6 +4611,7 @@ mod tests {
     fn a_local_bootstrap_candidate_admits_only_its_exact_bundled_destination() {
         let bundle: Url = "tauri://localhost/".parse().unwrap();
         let mut candidate = RuntimeDocument {
+            creating: None,
             direct: None,
             label: "main-runtime-1".into(),
             window: 1,
@@ -4880,6 +4928,7 @@ mod tests {
         let window = queue.window_created();
         let mut views = Views {
             runtime: Some(RuntimeDocument {
+                creating: None,
                 direct: None,
                 label: MAIN_WINDOW.into(),
                 window,
@@ -5530,6 +5579,7 @@ mod tests {
         role.destination = account_url(&bundle, "claim", Some("en")).unwrap();
         let mut views = Views {
             runtime: Some(RuntimeDocument {
+                creating: None,
                 direct: None,
                 label: "main-runtime-1".into(),
                 window: 2,
@@ -5568,6 +5618,7 @@ mod tests {
 
     fn disposable_role(label: &str, directory: Option<tempfile::TempDir>) -> RuntimeDocument {
         RuntimeDocument {
+            creating: None,
             direct: None,
             label: label.into(),
             window: 1,
@@ -5624,6 +5675,57 @@ mod tests {
                 drop(self._handle);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_candidate_retires_late_creation_before_removing_its_profile() {
+        let profiles = tempfile::tempdir().unwrap();
+        let cancelled = tempfile::tempdir_in(profiles.path()).unwrap();
+        let cancelled_path = cancelled.path().to_owned();
+        let successor = tempfile::tempdir_in(profiles.path()).unwrap();
+        let registry = Mutex::new(std::collections::HashSet::from(["successor"]));
+        let mut role = disposable_role("cancelled", Some(cancelled));
+        let (creation, creating) = tokio::sync::oneshot::channel();
+        role.creating = Some(creating);
+
+        // The switch no longer awaits WebView creation. The native builder
+        // has entered, but has not registered the child at cancellation.
+        let (result, waiter) = tokio::sync::oneshot::channel();
+        drop(waiter);
+        async fn retire(
+            role: &mut RuntimeDocument,
+            registry: &Mutex<std::collections::HashSet<&str>>,
+        ) -> Result<(), ClientError> {
+            retire_document_step(
+                role,
+                async move {
+                    registry.lock().unwrap().remove("cancelled");
+                    Ok(())
+                },
+                move || !registry.lock().unwrap().contains("cancelled"),
+                std::time::Duration::ZERO,
+            )
+            .await
+        }
+        {
+            let first = retire(&mut role, &registry);
+            tokio::pin!(first);
+            assert!(futures_util::poll!(first).is_pending());
+        } // Even a dropped retirement waiter leaves the receipt with the role.
+        let second = retire(&mut role, &registry);
+        tokio::pin!(second);
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
+        assert!(cancelled_path.exists());
+        registry.lock().unwrap().insert("cancelled");
+        drop(creation);
+        assert!(result.send(()).is_err());
+        second.await.unwrap();
+        assert!(!cancelled_path.exists());
+        assert_eq!(
+            *registry.lock().unwrap(),
+            std::collections::HashSet::from(["successor"])
+        );
+        assert!(successor.path().exists());
     }
 
     #[tokio::test]

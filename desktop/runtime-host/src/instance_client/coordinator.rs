@@ -25,6 +25,7 @@ pub mod claims;
 mod kept;
 mod local_upgrade;
 mod show_intent;
+mod switching;
 mod updates;
 use super::instance_update::InstanceUpdate;
 use crate::LoopbackOrigin;
@@ -119,6 +120,8 @@ struct Inner {
     /// A claim step found this computer's Runtime without the claim protocol
     /// (`local_upgrade.rs`). Kept across descriptor refreshes, which cannot see it.
     claim_protocol_missing: bool,
+    switch_elapsed: std::time::Duration,
+    switch_active: bool,
 }
 
 /// An ordinary transaction publishes a working copy, so it excludes both descriptor
@@ -189,6 +192,7 @@ pub struct Coordinator {
     binding: Mutex<claim_binding::BindingSlot>,
     generation: Arc<AtomicU64>,
     action_generation: Arc<AtomicU64>,
+    switch_invalidated: tokio::sync::Notify,
     // Read/check may queue behind the descriptor monitor, never behind a grant as authority to retry it.
     descriptor_refresh: tokio::sync::Mutex<()>,
     operation: Operations,
@@ -256,11 +260,14 @@ impl Coordinator {
                 committed_view_generation: None,
                 display_account: None,
                 claim_protocol_missing: false,
+                switch_elapsed: std::time::Duration::ZERO,
+                switch_active: false,
             })),
             claims: Arc::new(Mutex::new(claims::Claims::default())),
             binding: Mutex::new(claim_binding::BindingSlot::default()),
             generation,
             action_generation,
+            switch_invalidated: tokio::sync::Notify::new(),
             descriptor_refresh: tokio::sync::Mutex::new(()),
             operation: Operations {
                 account: Default::default(),
@@ -495,6 +502,8 @@ impl Coordinator {
         }
         let value = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         inner.state.generation = value;
+        inner.clear_switch();
+        self.switch_invalidated.notify_waiters();
         self.claims.lock().expect("claim owner").retire();
         inner.selection = None;
         inner.state.consent = None;
@@ -583,6 +592,8 @@ impl Coordinator {
         }
         let value = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         inner.state.generation = value;
+        inner.clear_switch();
+        self.switch_invalidated.notify_waiters();
         self.claims.lock().expect("claim owner").retire();
         inner.state.revision += 1;
         self.action_generation.store(value, Ordering::SeqCst);
@@ -633,7 +644,7 @@ impl Coordinator {
         result
     }
 
-    async fn request_owned(&self, request: ClientRequest, restoring: bool) -> ClientReply {
+    async fn request_owned(&self, mut request: ClientRequest, restoring: bool) -> ClientReply {
         if request.version != 1 || request.request_id.is_empty() || request.request_id.len() > 128 {
             return self.reply(request.request_id, Err(ClientError::new("invalid_request")));
         }
@@ -686,7 +697,19 @@ impl Coordinator {
             let result = self.instance_action(request.expected_generation, request.action).await;
             return self.reply(request.request_id, result.map(|_| None));
         }
-        let _operation = if provider.is_some() {
+        let retry = if matches!(request.action, ClientAction::RetryInstanceSwitch) {
+            match self.retry_switch(request.expected_generation) {
+                Ok((epoch, instance_id)) => {
+                    request.expected_generation = epoch.value;
+                    request.action = ClientAction::SelectInstance { instance_id };
+                    Some(epoch)
+                }
+                Err(error) => return self.reply(request.request_id, Err(error)),
+            }
+        } else {
+            None
+        };
+        let _operation = if provider.is_some() || retry.is_some() {
             // The person finished in the browser: wait for short work rather than refuse.
             self.operation.lock().await
         } else {
@@ -741,7 +764,7 @@ impl Coordinator {
             Some((epoch, attempt, code)) => (Some(epoch), Some((attempt, code))),
             None => (None, None),
         };
-        let epoch = if let Some(epoch) = epoch {
+        let epoch = if let Some(epoch) = epoch.or(retry) {
             epoch
         } else if matches!(
             request.action,
@@ -777,9 +800,21 @@ impl Coordinator {
                 | ClientAction::SignInWithPasskey
         );
         let owner = self.presentation_owner();
-        let result = self
-            .execute(&mut working, request.action, &epoch, provider.as_mut())
-            .await;
+        let clock = self.start_switch(&request.action, &epoch, restoring);
+        let result = match self
+            .watch_switch(
+                clock,
+                &epoch,
+                self.execute(&mut working, request.action, &epoch, provider.as_mut()),
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(()) => {
+                let result = self.expire_switch(&epoch, ClientError::new(switching::TIMEOUT)).await;
+                return self.reply(request.request_id, result);
+            }
+        };
         if epoch.check().is_err() || (result.is_err() && self.view.terminal_commit(&epoch)) {
             let error = result.err().unwrap_or_else(|| ClientError::new("stale_generation"));
             self.recover_commit(&epoch, owner, &error).await;
@@ -801,13 +836,28 @@ impl Coordinator {
             return self.reply(request.request_id, cleanup.and(result));
         }
         if let Err(error) = &result {
+            if clock.is_some() {
+                self.switch_failed(&epoch, error);
+            }
             self.recover_commit(&epoch, owner, error).await;
             working.selection = None;
             working.state.consent = None;
             working.state.connection.pending = None;
             working.state.connection.status = committed_status(&working.state);
         }
-        let persistence = self.persist(working, &epoch).await;
+        if clock.is_some() {
+            self.project_switch_result(&mut working, &epoch, result.as_ref().err());
+        }
+        let persistence = self
+            .watch_switch(clock, &epoch, self.persist(working, &epoch, clock))
+            .await;
+        let persistence = match persistence {
+            Ok(result) if !switching::timed_out(&result) => result,
+            _ => {
+                let result = self.expire_switch(&epoch, ClientError::new(switching::TIMEOUT)).await;
+                return self.reply(request.request_id, result);
+            }
+        };
         if persistence.is_err() || epoch.check().is_err() {
             let error = persistence
                 .as_ref()
@@ -1024,6 +1074,7 @@ impl Coordinator {
             .identity
             .as_ref()
             .ok_or_else(|| ClientError::new("authentication_required"))?;
+        self.switch_phase(epoch, SwitchPhase::Connecting, Some(&selection.instance.name));
         let rendezvous = NativeRendezvous::new(account.id.clone(), selection.session.clone());
         self.view
             .commit(
@@ -1065,7 +1116,12 @@ impl Coordinator {
         Ok(())
     }
 
-    async fn persist(&self, mut working: Inner, epoch: &Epoch) -> Result<(), ClientError> {
+    async fn persist(
+        &self,
+        mut working: Inner,
+        epoch: &Epoch,
+        clock: Option<switching::SwitchClock>,
+    ) -> Result<(), ClientError> {
         let commit = AccountCommit {
             inner: self.inner.clone(),
             claims: self.claims.clone(),
@@ -1077,7 +1133,7 @@ impl Coordinator {
         let mut owned = self.credential_io.clone().lock_owned().await;
         // This is the handoff. Cancelling the wait below cannot unlock another
         // writer between snapshot, publication, rollback, and key retirement.
-        tokio::task::spawn_blocking(move || commit.finish(&mut working, &epoch, &mut owned))
+        tokio::task::spawn_blocking(move || commit.finish(&mut working, &epoch, &mut owned, clock))
             .await
             .map_err(|_| ClientError::new("credentials_unavailable"))?
     }
@@ -1097,7 +1153,13 @@ fn store_call<T>(f: impl FnOnce() -> Result<T, ClientError>) -> Result<T, Client
         .unwrap_or_else(|_| Err(ClientError::new("credentials_unavailable")))
 }
 impl AccountCommit {
-    fn finish(&self, working: &mut Inner, epoch: &Epoch, owned: &mut CredentialWrites) -> Result<(), ClientError> {
+    fn finish(
+        &self,
+        working: &mut Inner,
+        epoch: &Epoch,
+        owned: &mut CredentialWrites,
+        clock: Option<switching::SwitchClock>,
+    ) -> Result<(), ClientError> {
         epoch.check()?;
         if let Some(error) = &owned.cleanup_error {
             return Err(error.clone());
@@ -1174,6 +1236,10 @@ impl AccountCommit {
                 working.state.instance_update.clone_from(&current.state.instance_update);
                 working.update_session.clone_from(&current.update_session);
             }
+            let expired = clock.is_some_and(switching::SwitchClock::expired);
+            if expired {
+                saved = Err(ClientError::new(switching::TIMEOUT));
+            }
             if saved.is_ok() && epoch.check().is_ok() && opened {
                 saved = self.view.committed(epoch.clone());
             }
@@ -1186,7 +1252,7 @@ impl AccountCommit {
                 let record = current.record.clone();
                 // First-factor/one-time-result state stays readable on a
                 // storage error. A failed target selection never publishes.
-                if epoch.check().is_ok() && !opened {
+                if epoch.check().is_ok() && !opened && !expired {
                     working.state.enrollment.error_code = Some(error.code.clone());
                     working.record = record.clone();
                     working.state.sign_in = current.state.sign_in.clone();
@@ -1204,6 +1270,9 @@ impl AccountCommit {
                         local.clone()
                     }
                 });
+                if let Some(clock) = clock.filter(|_| working.state.consent.is_some()) {
+                    working.switch_elapsed = clock.elapsed();
+                }
                 working.state.desktop = current.state.desktop.clone();
                 // The public switches are not the account's: a read that
                 // landed during this operation stays.
@@ -1619,7 +1688,7 @@ impl Coordinator {
                 .await?;
             return Err(ClientError::new("account_changed"));
         }
-        self.persist(working, &epoch).await?;
+        self.persist(working, &epoch, None).await?;
         self.view.changed(&self.state());
         drop(_operation);
         if let ClientTarget::Remote {
