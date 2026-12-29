@@ -98,13 +98,15 @@ from core.services.agent_steering import (
 from core.backend_failure import emit_backend_failure, harness_failure_origin_run_id
 from core.agent_output import Narration, Notice, Reply, ToolActivity, TurnEnd, TurnOutcome, emit_output
 from storage.agent_session_rows import is_bot_session, reserve_write_lock
-from core.im_reply import has_bound_room, recorded_send
-from modules.agents.vibey.reply import ReplyTool, receipt_result
+from core.bots import bot_handle_for_session_id
+from core.im_reply import has_bound_room
 from core.citations import CitationBundle, register_citations, register_text_citations
 from core.hosted_activity import HostedActivity, hosted_line, native_activities, proxy_activity
 from core.message_output import MessageOutput, terminal_output_for
 from core.tool_activity import PROJECTION_KEY, PROJECTION_VERSION, SOURCE_KEY, relative_to as _relative_to, source_link
-from core.native_dispatch_phase import mark_backend_dispatch_attempted
+from core.native_dispatch_phase import (
+    mark_backend_dispatch_attempted, mark_prewrite_input_retired, mark_prewrite_recovery_required,
+)
 from core.seen import inputs_went_out
 from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.message_dispatcher import turn_owes_direct_reply
@@ -115,7 +117,7 @@ from modules.agents.vibey.context import (
     budgeted,
     mark_skill_loads,
 )
-from modules.agents.vibey.errors import error_text
+from modules.agents.vibey.errors import RESET_HELPS, error_key, error_text, refusal_notice_text
 from core.folder_health import FolderFlushing, FolderTimeout, read_folder
 from core.prompt_registry import RenderedPromptBlock
 from modules.agents.vibey.instructions import InstructionFile, load_instruction_files
@@ -144,6 +146,7 @@ from storage.agent_transcript import (
     MESSAGE_TURN_ID_SQL,
     RESPONSE_TYPES,
     SQLiteTranscriptStore,
+    TranscriptError,
     call_instance_result,
     committed_final,
     final_outcome,
@@ -198,6 +201,24 @@ def _loggable(text: str, limit: int = _LOGGED_DIAGNOSTIC_CHARS) -> str:
 def _hub_error_kind(kind: Optional[str]) -> Optional[str]:
     """The failure's kind as Model Hub records it: a kind the engine names, never an unexpected exception's class."""
     return kind if kind in NAMED_ERROR_KINDS else None
+
+
+def _is_quiet_refusal(message: Optional[AssistantMessage]) -> bool:
+    """Whether a silent refusal ends (or yields to a steer) quietly with a partner notice."""
+    return bool(message is not None and getattr(message, "refusal_quiet", False))
+
+
+def _terminal_refusal_notice(message: Optional[AssistantMessage]) -> Any:
+    """The refusal notice carried by a failing silent refusal that ends the Turn."""
+    if (
+        message is None
+        or _is_quiet_refusal(message)
+        or message.stop_reason != "refusal"
+        or has_reply(message)
+        or message.tool_calls
+    ):
+        return None
+    return getattr(message, "refusal_notice", None)
 
 
 @dataclass(frozen=True, repr=False)
@@ -277,9 +298,13 @@ class _Run:
     stop_requested: bool = False
     #: The texts of this Turn are read for a slip (``turn_speech.keep_slip``).
     slip: bool = False
+    #: Whether its prompt says who writes in a room of a chat app.
+    app_rooms: bool = False
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     # When each tool call started (monotonic, ISO-8601), for hosted duration and fallback display facts.
     tool_started: dict[str, tuple[float, str]] = field(default_factory=dict)
+    # Committed response rows whose refusal recovery notice was already emitted in this run.
+    announced_refusals: set[str] = field(default_factory=set)
 
     @property
     def came_back(self) -> bool:
@@ -304,6 +329,7 @@ class _Run:
         self.tool_calls.clear()
         self.tool_responses.clear()
         self.tool_started.clear()
+        self.announced_refusals.clear()
         # Keep admission evidence for steers already in flight.
 
     @property
@@ -510,11 +536,12 @@ class VibeyAgent(BaseAgent):
             return await self._settle_stopped(turn)
         folder = inputs.result()
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
-        offer_reply = await asyncio.to_thread(has_bound_room, self._engine, session_id)
-        self._start_agent(turn, cwd, folder.environment, offer_reply=offer_reply, speaks_by_send=speaks_by_send)
+        turn.app_rooms = await asyncio.to_thread(has_bound_room, self._engine, session_id)
+        self._start_agent(turn, cwd, folder.environment, speaks_by_send=speaks_by_send)
         turn.agent.defer_command_path = folder.defer_command_path
         prompt_state = (await self._prepare_prompt(
             turn.agent, request, turn.router, folder, builtin_agent=builtin_agent, speaks_by_send=speaks_by_send,
+            app_rooms=turn.app_rooms,
         )).state
         turn.instructions_notice = prompt_state.notice
         if speaks_by_send:
@@ -617,7 +644,7 @@ class VibeyAgent(BaseAgent):
         row_id, message_type, message, display = found
         run.final_row, run.reason = row_id, "completed"
         run.responses[row_id] = message
-        run.replied[row_id] = message_type != "error"
+        run.replied[row_id] = _is_quiet_refusal(message) or message_type != "error"
         run.committed_display = display
         return True
 
@@ -644,7 +671,16 @@ class VibeyAgent(BaseAgent):
             return None
         if not isinstance(message, AssistantMessage):
             return None
-        display = None if "kind" in content else str(row.content_text or "")
+        quiet = bool(getattr(final, "refusal_quiet", False))
+        notice = getattr(final, "refusal_notice", None)
+        changes: dict[str, Any] = {}
+        if quiet and hasattr(message, "refusal_quiet"):
+            changes["refusal_quiet"] = True
+        if notice is not None and hasattr(message, "refusal_notice"):
+            changes["refusal_notice"] = notice
+        if changes:
+            message = replace(message, **changes)
+        display = "" if quiet else (None if "kind" in content else str(row.content_text or ""))
         return final.row_id, final.message_type, message, display
 
     def _cut_by_service_stop(self, run: _Run) -> bool:
@@ -795,7 +831,15 @@ class VibeyAgent(BaseAgent):
         async with self._held(session_id, wait=False) as runtime:
             if runtime is None:
                 return {"ok": False, "code": "session_reset_busy"}
-            if not await self._settle_left_open(runtime):
+            try:
+                settled = await self._settle_left_open(runtime, resetting=True)
+            except TranscriptError as error:
+                # Never infer that T2/T3 are empty from a failed read. Storage
+                # must prove both independently before it can accept this cut.
+                if error.model_row is None:
+                    return {"ok": False, "code": "session_reset_busy"}
+                return await self.store.reset_conversation(session_id, notice=notice, unreadable=error)
+            if not settled:
                 return {"ok": False, "code": "session_reset_busy"}
             # An accepted input may not have entered the old transcript yet (T3). It belongs before the cut.
             for item in await self._recovered_inputs(session_id):
@@ -1139,10 +1183,10 @@ class VibeyAgent(BaseAgent):
                 return steer_result(SteerOutcome.REFUSED, reason="attempt_unknown")
             if not await asyncio.to_thread(self._may_join, request.attempt_id, run.turn_id):
                 return steer_result(SteerOutcome.REFUSED, reason="waits_for_final_message")
-            # A first binding can arrive after this Turn froze its tools and trust rule.
+            # A first binding can arrive after this Turn froze its prompt, which then does not say who writes in such a room.
             # Refuse before admission so the normal queue starts a fresh Turn instead.
-            if bot_im and (run.agent is None or not any(tool.spec.name == "reply" for tool in run.agent.tools)):
-                return steer_result(SteerOutcome.REFUSED, reason="reply_tool_unavailable")
+            if bot_im and not run.app_rooms:
+                return steer_result(SteerOutcome.REFUSED, reason="prompt_without_app_rooms")
             message = await self._render_input(
                 request.target_session_id, request.text, request.files, request.input_metadata
             )
@@ -1431,14 +1475,13 @@ class VibeyAgent(BaseAgent):
         cwd: str,
         environment: Mapping[str, str],
         *,
-        offer_reply: bool,
         speaks_by_send: bool = False,
     ) -> None:
         hooks = self.controller.model_hub_runtime.local_source_filter_hooks(turn.turn_id)
         turn.source_filter = filters_jobs(hooks)
         turn.agent = self._build_agent(
             turn.request, turn.session_id, turn.router, cwd, environment,
-            source_filter_hooks=hooks, offer_reply=offer_reply, speaks_by_send=speaks_by_send,
+            source_filter_hooks=hooks, speaks_by_send=speaks_by_send,
         )
         turn.cwd = cwd
 
@@ -1495,6 +1538,12 @@ class VibeyAgent(BaseAgent):
         except Exception:
             logger.warning("The closing slip of Turn=%s was left out", run.turn_id, exc_info=True)
 
+    async def _for_people(self, session_id: str, body: str, message: AssistantMessage, *, final: bool) -> str:
+        """``core.closing_slip``: what is shown never ends with a slip. The row was written by the same rule."""
+        from core.closing_slip import for_people
+
+        return await asyncio.to_thread(for_people, self._engine, session_id, body, message, final=final) if "{" in body else body
+
     def _bring_back(self, session_id: str, turn_id: str, message: AssistantMessage) -> tuple[str, str] | None:
         """``core.closing_slip``: the line for words that reached nobody. A fault here never costs the Turn its end."""
         from core import closing_slip
@@ -1518,7 +1567,6 @@ class VibeyAgent(BaseAgent):
         cwd: str,
         environment: Mapping[str, str],
         *,
-        offer_reply: bool,
         source_filter_hooks: LocalFilter | None = None,
         speaks_by_send: bool = False,
     ) -> Agent:
@@ -1546,6 +1594,7 @@ class VibeyAgent(BaseAgent):
             discard_blank_final=None if speaks_by_send else discard_blank_final,
             closing=closing if speaks_by_send else None,
             speaks_by_send=speaks_by_send,
+            speaks_in_apps=bot_handle_for_session_id(session_id) is not None,
             models=router,
             tools=(),
             hooks=(),
@@ -1571,18 +1620,12 @@ class VibeyAgent(BaseAgent):
                 *suite.create_tools(agent.jobs, self.media.image_sink(session_id)),
             ), source_filter_hooks, lambda key, **values: i18n_t(key, self._language(), **values),
         ))
-        if offer_reply:
-            def live() -> bool:
-                run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
-                return run is not None and run.request is request and not run.stop_requested and not run.settled
-
-            tools = (*tools, ReplyTool(self.controller, self._engine, session_id, live))
         agent.set_tools(tools)
         return agent
 
     async def _prepare_prompt(
         self, agent: Agent, request: AgentRequest, router: HubModelRouter,
-        folder: _FolderInputs, *, builtin_agent: bool, persist: bool = True, speaks_by_send: bool = False,
+        folder: _FolderInputs, *, builtin_agent: bool, persist: bool = True, speaks_by_send: bool = False, app_rooms: bool = False,
     ) -> _PreparedPrompt:
         """Read, compare and publish optional prefix state off the loop, once per Turn."""
         # Preview uses the same carry-aware prefix decisions without publishing a capsule.
@@ -1595,7 +1638,7 @@ class VibeyAgent(BaseAgent):
             candidate = candidate_prefix(
                 tuple(agent.tools), endpoint, folder.sections, folder.files, builtin_agent=builtin_agent,
                 rg=folder.rg, catalog=folder.catalog if persist else None, folder_key=folder.key, reuse=folder.reuse,
-                speaks_by_send=speaks_by_send,
+                speaks_by_send=speaks_by_send, app_rooms=app_rooms,
             )
             previous = self.prompt_snapshots.load(agent.session_id)
             prefix = previous.snapshot.prefix if previous is not None else candidate
@@ -1718,11 +1761,11 @@ class VibeyAgent(BaseAgent):
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
         agent = self._build_agent(
             request, session_id, router, cwd, folder.environment,
-            offer_reply=await asyncio.to_thread(has_bound_room, self._engine, session_id),
             speaks_by_send=speaks_by_send,
         )
         prepared = await self._prepare_prompt(
             agent, request, router, folder, builtin_agent=builtin_agent, persist=False, speaks_by_send=speaks_by_send,
+            app_rooms=await asyncio.to_thread(has_bound_room, self._engine, session_id),
         )
         return agent, router, prepared
 
@@ -1740,6 +1783,9 @@ class VibeyAgent(BaseAgent):
             if message is not None:
                 run.tool_calls.update({call.id: call for call in message.tool_calls})
                 run.tool_responses.update({call.id: event.message_id for call in message.tool_calls})
+                refusal_notice = getattr(message, "refusal_notice", None)
+                if refusal_notice is not None and not (event.final and _terminal_refusal_notice(message) is not None):
+                    await self._emit_refusal_notice(run, event.message_id, refusal_notice)
             # A response's native hosted calls show before the text that reads their results.
             await self._emit_native_hosted(run, event.message_id)
             await self.controller.message_dispatcher.publish_tool_projection(
@@ -1813,6 +1859,9 @@ class VibeyAgent(BaseAgent):
             run.errors.append(event)
         elif isinstance(event, RunEnded):
             run.reason, run.cause = event.reason, event.cause
+            if event.refusal_notice is not None and not self._service_stopping(run):
+                decision_row_id, refusal_notice = event.refusal_notice
+                await self._emit_refusal_notice(run, decision_row_id, refusal_notice)
         elif isinstance(event, CompactionFinished):
             # Silent (C-9 section 10); the session's occupancy snapshot drops with the context.
             self._note_total(run, event.tokens_after_estimate)
@@ -1858,13 +1907,22 @@ class VibeyAgent(BaseAgent):
             await self._release_half(run, ended=True)
             if final and run.stop_requested and reason == 'aborted':
                 reason = 'completed'
-            explained = final.stop_reason if final and not run.came_back and final.stop_reason in _EXPLAINED_STOPS else None
+            quiet_refusal = _is_quiet_refusal(final) if not run.came_back else False
+            explained = (
+                final.stop_reason
+                if final and not run.came_back and not quiet_refusal and final.stop_reason in _EXPLAINED_STOPS
+                else None
+            )
             if reason not in _COMPLETED or explained:
                 kind = kind or explained
                 self._log_failure(run, reason, kind, origin, diagnostic)
-                return await self._fail(request, kind, diagnostic, reason=reason, refusal=run.refusal,
+                terminal_notice = _terminal_refusal_notice(final) if not run.came_back else None
+                notice_copy = refusal_notice_text(terminal_notice, self._language()) if terminal_notice is not None else None
+                return await self._fail(request, kind, diagnostic, reason=reason, refusal=run.refusal or notice_copy,
                                         source=source, lost=lost, cause=run.refusal_cause if run.refusal else None)
-            if run.slip and run.final_row:
+            if quiet_refusal and run.final_row and getattr(final, "refusal_notice", None) is not None:
+                await self._emit_refusal_notice(run, run.final_row, final.refusal_notice)
+            if run.slip and run.final_row and not quiet_refusal:
                 await asyncio.to_thread(self._take_slip, run)
             return await self.emit_result_message(context, '', subtype='success', started_at=request.started_at,
                                                   request=request, output=terminal_output_for(request))
@@ -1872,18 +1930,22 @@ class VibeyAgent(BaseAgent):
             if run.stop_requested and reason == "aborted":
                 reason = "completed"
             run_failed_after_commit = reason not in _COMPLETED
+            quiet_refusal = _is_quiet_refusal(final)
+            if quiet_refusal and not run_failed_after_commit and run.final_row and getattr(final, "refusal_notice", None) is not None:
+                await self._emit_refusal_notice(run, run.final_row, final.refusal_notice)
             # Whether the final replies is the run's decision, committed with its row (``final_outcome``).
-            replied = run.replied.get(run.final_row)
+            replied = True if quiet_refusal else run.replied.get(run.final_row)
             failed = final_outcome(final, replied=replied) == "failed" or run_failed_after_commit
             if failed:
                 self._log_failure(run, reason, kind, origin, diagnostic)
             body, citations = self._display_with_citations(final, final=True, replied=bool(replied))
             if run.committed_display is not None and citations is None:
                 body = run.committed_display
+            body = await self._for_people(run.session_id, body, final, final=True)
             if failed and not body.strip():
                 # A silent final whose run failed after the commit: like a final without text
                 # of its own (``_display_source``), its row carries the explanation.
-                body = error_text(kind or "empty_response", self._language(), reason=reason)
+                body = await self._failure_copy(context, kind or "empty_response", reason)
             if failed and source:
                 await self.record_model_hub_native_failure(
                     context, diagnostic or (kind or "failed final"), error_kind=_hub_error_kind(kind)
@@ -1897,11 +1959,13 @@ class VibeyAgent(BaseAgent):
                     if error_kind:
                         output = replace(output, metadata={**output.metadata, "error_kind": error_kind})
                     # Record the concise localized reason, never a possibly multi-KB partial/full reply body.
-                    terminal_error = error_text(
-                        error_kind,
-                        self._language(),
-                        reason=reason,
-                    )
+                    terminal_notice = _terminal_refusal_notice(final)
+                    if terminal_notice is not None:
+                        terminal_error = refusal_notice_text(terminal_notice, self._language())
+                    elif run.committed_display and error_kind == "refusal" and not has_reply(final):
+                        terminal_error = run.committed_display
+                    else:
+                        terminal_error = await self._failure_copy(context, error_kind, reason)
                 await self.emit_result_message(
                     context,
                     body,
@@ -2119,7 +2183,7 @@ class VibeyAgent(BaseAgent):
             logger.exception("Vibey could not rebuild sender facts for input %s", delivery.get("id"))
             return None
 
-    async def _settle_left_open(self, runtime: _SessionRuntime) -> bool:
+    async def _settle_left_open(self, runtime: _SessionRuntime, *, resetting: bool = False) -> bool:
         """T2 as soon as a run ends without completing (a Stop, a failure), not at the Session's next resume.
 
         The calls the run was executing then carry what their jobs recorded, such as a
@@ -2128,7 +2192,9 @@ class VibeyAgent(BaseAgent):
         try:
             if await self._settle_open_calls(runtime) is True:
                 return True
-        except Exception:
+        except Exception as exc:
+            if resetting and isinstance(exc, TranscriptError) and exc.model_row is not None:
+                raise
             # The calls stay open, and the recovery owner settles them once this Turn releases the Session.
             logger.exception("Vibey could not settle the calls a run left open in Session %s", runtime.session_id)
         self._schedule_recovery()
@@ -2164,16 +2230,10 @@ class VibeyAgent(BaseAgent):
             self._response_owner, open_calls[0][0].row_id,
         )
 
-        def evidence() -> tuple[dict[CallInstance, str], list[CallInstance], dict[CallInstance, ToolResult]]:
+        def evidence() -> tuple[dict[CallInstance, str], list[CallInstance]]:
             found = {}
             missing = []
-            recorded = {}
             for owner, call in open_calls:
-                if call.name == "reply":
-                    instance = CallInstance(owner.session_id, owner.row_id, owner.context_seq, call.id)
-                    if (receipt := recorded_send(self._engine, instance)) is not None:
-                        recorded[instance] = receipt_result(receipt)
-                    continue
                 if call.name in {"read", "write", "edit"}:
                     continue  # File tools never launch a shell job.
                 if suite.find_legacy_jobs is not None and call.name not in {"bash", "powershell"}:
@@ -2190,9 +2250,9 @@ class VibeyAgent(BaseAgent):
                     instance.session_id, instance.response_id, instance.tool_call_id,
                     "hit" if job_id is not None else "miss", time.monotonic() - started,
                 )
-            return found, missing, recorded
+            return found, missing
 
-        job_ids, missing, recorded = await asyncio.to_thread(evidence)
+        job_ids, missing = await asyncio.to_thread(evidence)
         legacy: dict[CallInstance, asyncio.Future[Optional[str]]] = {}
         if missing:
             if not uses_slot:
@@ -2250,7 +2310,6 @@ class VibeyAgent(BaseAgent):
                 jobs=suite.jobs,
                 job_ids=job_ids,
                 render_result=render_recovered,
-                recorded_results=recorded,
                 wait_running=wait_running,
             )
         for instance in legacy:
@@ -2570,8 +2629,13 @@ class VibeyAgent(BaseAgent):
         never shows nothing for a failed Turn (loop-control.md section 2).
         """
         value = render_text(message)
+        if _is_quiet_refusal(message):
+            return ""
         # A textless normal stop needs no explanation if the Turn already replied.
         if final and not value.strip() and not replied:
+            terminal_notice = _terminal_refusal_notice(message)
+            if terminal_notice is not None:
+                return refusal_notice_text(terminal_notice, self._language())
             kind = message.stop_reason if message.stop_reason in _EXPLAINED_STOPS else "empty_response"
             return error_text(kind, self._language())
         return _visible(message)(value)
@@ -2819,6 +2883,71 @@ class VibeyAgent(BaseAgent):
 
     # --- output helpers ------------------------------------------------------
 
+    async def _emit_refusal_notice(self, run: _Run, row_id: str, notice: Any) -> None:
+        if row_id in run.announced_refusals:
+            return
+        run.announced_refusals.add(row_id)
+        copy = refusal_notice_text(notice, self._language())
+        external = isinstance(getattr(notice, "who", None), str) and bool(notice.who.strip())
+        skipped_id = getattr(notice, "message_id", None)
+        skipped_message_id = skipped_id if isinstance(skipped_id, str) and skipped_id else None
+        context = run.request.context
+        payload = context.platform_specific or {}
+        if "delivery_override" in payload:
+            trimmed = dict(payload)
+            trimmed.pop("delivery_override", None)
+            context = replace(context, platform_specific=trimmed)
+        from core.message_mirror import scope_id_for_context
+
+        context_scope_id = scope_id_for_context(context) if context.platform != "avibe" else None
+        context_delivery_id = str((context.platform_specific or {}).get("delivery_id") or "") or None
+
+        def persist() -> tuple[Optional[str], Optional[dict[str, Any]]]:
+            from storage.refusal_notices import record_web_notice, resolve_destination
+
+            with self._engine.begin() as conn:
+                destination = resolve_destination(
+                    conn,
+                    session_id=run.session_id,
+                    context_platform=context.platform,
+                    context_scope_id=context_scope_id,
+                    context_thread_id=context.thread_id,
+                    context_delivery_id=context_delivery_id,
+                    skipped_message_id=skipped_message_id,
+                    external=external,
+                )
+                if destination is None:
+                    return None, None
+                if destination.platform != "avibe":
+                    return destination.platform, None
+                row = record_web_notice(
+                    conn,
+                    destination=destination,
+                    turn_id=run.turn_id,
+                    response_id=row_id,
+                    skipped_message_id=skipped_message_id,
+                    text=copy,
+                )
+                return "avibe", row
+
+        try:
+            platform, row = await asyncio.to_thread(persist)
+        except Exception:
+            logger.exception("Vibey could not persist refusal notice %s", row_id)
+            return
+        if platform is None:
+            return
+        if platform == "avibe":
+            if row is not None and not (context.platform_specific or {}).get("suppress_delivery"):
+                from core.message_mirror import _publish_session_message
+
+                _publish_session_message(row)
+            return
+        try:
+            await emit_output(self.controller, context, Notice(copy))
+        except Exception:
+            logger.exception("Vibey could not show refusal notice %s", row_id)
+
     async def _emit_narration(self, run: _Run, row_id: str) -> None:
         """A non-final response through the same process path as the other backends' narration."""
         await self._emit_non_final(run, row_id, reply=False)
@@ -2852,6 +2981,8 @@ class VibeyAgent(BaseAgent):
             from core.closing_slip import read
 
             body = read(body).prose
+        elif body:
+            body = await self._for_people(run.session_id, body, message, final=reply)
         if not body.strip():
             return
         event: Reply | Narration
@@ -3131,6 +3262,20 @@ class VibeyAgent(BaseAgent):
         except Exception:
             logger.debug("Vibey token note failed", exc_info=True)
 
+    async def _failure_copy(self, context: Any, kind: Optional[str], reason: Optional[str]) -> str:
+        """The failure's words. Whether the chat is a partner's is only looked up where a reset would help it."""
+        partner = False
+        if error_key(kind, reason=reason) in RESET_HELPS:
+            def look() -> bool:
+                with self._engine.connect() as conn:
+                    return is_bot_session(conn, self._session_id(context))
+
+            try:
+                partner = await asyncio.to_thread(look)
+            except Exception:
+                logger.warning("Could not tell whether a failed chat is a partner's", exc_info=True)
+        return error_text(kind, self._language(), reason=reason, partner=partner)
+
     async def _fail(
         self,
         request: AgentRequest,
@@ -3158,8 +3303,17 @@ class VibeyAgent(BaseAgent):
             output = replace(output, metadata={**output.metadata, "error_kind": kind})
         if lost:
             output = replace(output, metadata={**output.metadata, "connection_lost": True})
-        user_copy = refusal or error_text(kind, self._language(), reason=reason)
         context = request.context
+        user_copy = refusal or await self._failure_copy(context, kind, reason)
+        if kind == "TranscriptError":
+            from modules.agents.model_hub import said_in_a_topic
+
+            # Each start would read the same rows. Told once, the input goes back as not sent and holds up no other; of a
+            # topic the Turn's owner tells it, in the main chat.
+            if said_in_a_topic(context):
+                mark_prewrite_recovery_required(context, "history_unreadable")
+            else:
+                mark_prewrite_input_retired(context, "history_unreadable", unsent=True)
         turn_id = (context.platform_specific or {}).get("turn_token")
         # Watch/Task-only failures are routed by Harness as before. An exhausted
         # empty reply to a person who steered such a Turn also owes them a notice.
@@ -3295,7 +3449,7 @@ class VibeyAgent(BaseAgent):
         return None
 
     def _attempt_leader(self, attempt_id: str, turn_id: str | None = None) -> tuple[Optional[str], bool, bool]:
-        """Steer id, whether it needs ReplyTool, and whether a person sent it."""
+        """Steer id, whether it comes from a room of a chat app, and whether a person sent it."""
         with self._engine.connect() as conn:
             rows = delivery_store.attempt_deliveries(conn, attempt_id) if attempt_id else []
             return (str(rows[0]['id']), *self._sender(conn, rows[0])) if rows else (None, False, False)

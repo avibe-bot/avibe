@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionRuntimeState, VibeAgentBrief, WorkbenchSession } from '../../context/ApiContext';
 import { ApiProvider } from '../../context/ApiContext';
 import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localSnapshots';
-import { AT_HAND } from '../../lib/reactionEmojis';
+import { AT_HAND } from '../../lib/atHand';
 import { sessionDraftQuotes } from '../../lib/sessionDraftQuotes';
 import { passages } from '../../lib/passages';
 import { UNACKNOWLEDGED_SEND_PREFIX } from '../../lib/unacknowledgedSends';

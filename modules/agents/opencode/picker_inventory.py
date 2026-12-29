@@ -341,7 +341,7 @@ async def discover(controller, binary: str, cwd: str) -> list[PickerModel]:
                 and rule.get("effect") == "deny"
                 for rule in policies
             )
-            valid_v2_plugins = isinstance(v2_plugins, list) and all(
+            valid_v2_plugins = isinstance(v2_plugins, list) and bool(v2_plugins) and all(
                 isinstance(entry, dict) and entry.get("package") == expected_v2_plugin
                 for entry in v2_plugins
             )

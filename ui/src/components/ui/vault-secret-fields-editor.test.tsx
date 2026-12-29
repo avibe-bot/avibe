@@ -965,4 +965,22 @@ describe('2FA auto-detection', () => {
     change('Value for totp', uri);
     expect(isTotp('Value for totp')).toBe(true);
   });
+
+  it('discards stale root and renders plain unlock-again copy when a Protected edit hits 409 vault_already_initialized', async () => {
+    const discardAndRefresh = vi.fn().mockResolvedValue(undefined);
+    Object.assign(vault, { discardAndRefresh });
+    api.updateVaultSecretFields.mockRejectedValueOnce(
+      new ApiError('A different Vault setup is already saved.', 409, 'vault_already_initialized'),
+    );
+    renderEditor({ ...secret, protection: 'protected' });
+    change('Value for username', 'updated-after-renewal');
+    let ok = true;
+    await act(async () => {
+      ok = await commitRef.current!.commit();
+    });
+    expect(ok).toBe(false);
+    expect(discardAndRefresh).toHaveBeenCalledOnce();
+    expect(screen.getByRole('alert').textContent).toBe('The vault just changed elsewhere. Please unlock again.');
+    expect(screen.getByRole('alert').textContent).not.toContain('different Vault setup');
+  });
 });

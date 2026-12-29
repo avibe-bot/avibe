@@ -164,11 +164,16 @@ async def test_primary_outcome_cross_cleanup_keeps_reason_rows_and_event_order(
         expected_rows.append("response")
     if has_tools:
         expected_rows.extend(["tool_result", "response"])
+    if primary == "refusal":
+        # The first refusal retries unchanged. Commit the second as a nonfinal
+        # omission decision before the one changed request, which also fails here.
+        expected_rows.append("response")
+        assert rows[1].message.refusal_omitted == ("input",)
     assert [row.kind for row in rows] == expected_rows
     expected_closes = (
         [["input", "response"], expected_rows]
         if has_tools
-        else [["input"], expected_rows]
+        else [["input"], ["input", "response"], expected_rows]
         if primary == "refusal"
         else [expected_rows]
     )
@@ -177,10 +182,12 @@ async def test_primary_outcome_cross_cleanup_keeps_reason_rows_and_event_order(
     responses = [row for row in rows if row.kind == "response"]
     assert [event.message_id for event in committed] == [row.row_id for row in responses]
     assert [event.final for event in committed] == (
-        [False, True] if has_tools else [primary not in {"partial", "empty_response"}] if responses else []
+        [False, True]
+        if has_tools or primary == "refusal"
+        else [primary not in {"partial", "empty_response"}] if responses else []
     )
     assert len(tool.calls) == (1 if has_tools else 0)
-    assert provider.calls == (2 if (has_tools or primary == "refusal") else 1)
+    assert provider.calls == (3 if primary == "refusal" else 2 if has_tools else 1)
     if primary.startswith("tool_"):
         result = next(row.message for row in rows if row.kind == "tool_result")
         assert result.is_error

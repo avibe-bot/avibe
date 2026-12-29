@@ -305,7 +305,7 @@ def _strings(value: Any) -> dict[str, str]:
 def candidate_prefix(
     tools: Sequence[Tool], endpoint: ModelEndpoint, blocks: Sequence[RenderedPromptBlock],
     files: Sequence[instructions.InstructionFile], *, builtin_agent: bool, rg: bool,
-    catalog: Mapping[str, Any] | None = None, speaks_by_send: bool = False,
+    catalog: Mapping[str, Any] | None = None, speaks_by_send: bool = False, app_rooms: bool = False,
     folder_key: list[str] | None = None, reuse: Prefix | None = None,
 ) -> Prefix:
     """Compose the system and diagnostic components from the same sources."""
@@ -330,13 +330,14 @@ def candidate_prefix(
         project_context=context,
         leading_sections=join_prompt_blocks(leading_blocks),
         speaks_by_send=speaks_by_send,
+        app_rooms=app_rooms,
     )
     hosted_names = endpoint.hosted_tools
     specs = tuple(tool.spec for tool in tools)
     hosted = hosted_declarations(endpoint)
     components = [
         Component("agent-identity", preamble(builtin_agent)),
-        Component("coding-rules", coding_prompt(names, builtin_agent=False, rg=False, speaks_by_send=speaks_by_send)),
+        Component("coding-rules", coding_prompt(names, builtin_agent=False, rg=False, speaks_by_send=speaks_by_send, app_rooms=app_rooms)),
         Component(
             "prefix-contract",
             system_prompt(

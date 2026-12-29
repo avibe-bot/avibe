@@ -40,10 +40,11 @@ class _Subscription:
     that subscriber's stream tell it that its view has a hole in it.
     """
 
-    __slots__ = ("queue", "dropped", "closed", "show_session")
+    __slots__ = ("queue", "dropped", "closed", "show_session", "user_key")
 
-    def __init__(self, queue: asyncio.Queue, show_session: str | None = None) -> None:
+    def __init__(self, queue: asyncio.Queue, show_session: str | None = None, user_key: str | None = None) -> None:
         self.show_session = show_session
+        self.user_key = user_key
         self.queue = queue
         self.dropped = 0
         self.closed = False
@@ -66,10 +67,10 @@ class SSEBroker:
         # guard the read with a short-held lock.
         self._lock = threading.Lock()
 
-    def subscribe(self) -> tuple[int, asyncio.Queue]:
+    def subscribe(self, *, user_key: str | None = None) -> tuple[int, asyncio.Queue]:
         """Register a new subscriber. Must be called from an event-loop coroutine."""
 
-        return self._subscribe(None)
+        return self._subscribe(None, user_key=user_key)
 
     def subscribe_show(self, session_id: str) -> tuple[int, asyncio.Queue]:
         """Route only this page's data, plus authorization and shutdown wakeups."""
@@ -81,19 +82,19 @@ class SSEBroker:
         """HMR monitors receive control signals but never page or Workbench data."""
         return self._subscribe("")
 
-    def _subscribe(self, session_id: str | None) -> tuple[int, asyncio.Queue]:
+    def _subscribe(self, session_id: str | None, *, user_key: str | None = None) -> tuple[int, asyncio.Queue]:
         self._loop = asyncio.get_event_loop()
         queue: asyncio.Queue = asyncio.Queue(maxsize=200)
         with self._lock:
             sub_id = self._next_id
             self._next_id += 1
             if self._closed:
-                subscription = _Subscription(queue)
+                subscription = _Subscription(queue, user_key=user_key)
                 subscription.closed = True
                 queue.put_nowait((SSE_BROKER_CLOSED_EVENT, ""))
                 total = len(self._subscribers)
             else:
-                self._subscribers[sub_id] = _Subscription(queue, session_id)
+                self._subscribers[sub_id] = _Subscription(queue, session_id, user_key=user_key)
                 bucket = self._general if session_id is None else self._show.setdefault(session_id, set())
                 bucket.add(sub_id)
                 total = len(self._subscribers)
@@ -191,6 +192,9 @@ class SSEBroker:
         loop = self._loop
         if loop is None:
             return
+        only_user_key = data.get("only_user_key") if isinstance(data, dict) else None
+        if not isinstance(only_user_key, str) or not only_user_key:
+            only_user_key = None
         # Snapshot under the lock so a concurrent subscribe/unsubscribe on
         # the event loop thread cannot mutate the dict mid-iteration.
         with self._lock:
@@ -205,8 +209,12 @@ class SSEBroker:
                     if isinstance(session_id, str) and session_id and session_id in self._show:
                         ids = ids | self._show[session_id]
                 subscriptions = [self._subscribers[key] for key in ids]
+            if only_user_key is not None:
+                subscriptions = [sub for sub in subscriptions if sub.user_key == only_user_key]
         if not subscriptions:
             return
+        # Retain ``only_user_key`` on the queued internal frame so delivery authorization
+        # recognizes deleted creator-private events; ui_server strips it before wire emission.
         payload = json.dumps({"type": event_type, "data": data}, sort_keys=True, separators=(",", ":"))
         for subscription in subscriptions:
             try:

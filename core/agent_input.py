@@ -84,12 +84,13 @@ UNSHOWN_HARNESS_SOURCES = (RETRY_HARNESS_SOURCE, "failure_continuation")
 #: HOW TO TAKE AN INPUT. The line of an input holds facts only; each of these explains one of them and stands below it, at
 #: most once in what the model still sees of its last 100 steps (``storage.in_sight``). Owner, 2026-12-27.
 VOICE_HOW = "[voice: may contain speech-recognition errors]"
+THROUGH_HOW = "[through: a line your user connected; Avibe cannot tell who speaks into it]"
 UNREAD_HOW = "[unread: vibe inbox read prints them]"
 NO_REPLY_HOW = "[no reply needed: if you do not do it, tell the sender]"
 LATE_HOW = "[late: check that it still applies before acting]"
 WRITE_BACK_HOW = ("[write back when done: also when you need a decision or when a problem changes the plan; not for progress. "
                   "vibe send with the address in its line.]")
-HOW_SENTENCES = frozenset({VOICE_HOW, UNREAD_HOW, NO_REPLY_HOW, LATE_HOW, WRITE_BACK_HOW})
+HOW_SENTENCES = frozenset({VOICE_HOW, THROUGH_HOW, UNREAD_HOW, NO_REPLY_HOW, LATE_HOW, WRITE_BACK_HOW})
 #: Body of a ``[Harness: Mail]`` notice (unread count at delivery).
 MAIL_NOTICE_TEXT = "{count} unread {noun} from {origin}. `vibe inbox read` prints {pronoun}."
 def unread_total(unread_senders: Sequence[tuple[str, int]], *, others: int = 0, strangers: int = 0) -> int:
@@ -242,15 +243,34 @@ def im_name(value: Any) -> str:
 _TOPIC_FIELDS = 'topic="{title}" audience=owner-only'
 
 
-def _im_label(im: Mapping[str, Any], *, show_sender: bool = True) -> str:
+#: How the label of an input from a room of a chat app begins, bound to a partner: its line is that of a topic.
+_IM_ROOM = "Topic "
+
+
+#: In the line of whoever is no administrator. The line has the form of the user's own topics, and the prompt that tells them
+#: apart is not always there: a room can be taken away while something from it waits, and old lines stay in memory.
+_NOT_THE_USER = "not your user"
+
+
+def _im_room_label(im: Mapping[str, Any]) -> str:
+    """The address to answer, then who writes there. A room of the older experiment had no such address."""
+    if im["platform"] == "avibe":
+        return _im_label(im)
+    number = im.get("number")
+    ref = f"{im['room']}/{number}" if type(number) is int and number > 0 else im["room"]
+    return ", ".join((f"{_IM_ROOM}{ref}", _im_label(im, address=False), *([] if im["role"] == "admin" else [_NOT_THE_USER])))
+
+
+def _im_label(im: Mapping[str, Any], *, show_sender: bool = True, address: bool = True) -> str:
     # Native IDs are validated at admission. Never shorten a usable room address.
-    fields = ["IM", im["platform"], f"room={im['room']}"]
+    fields = ["IM", im["platform"], *([f"room={im['room']}"] if address else [])]
     if im["platform"] == "avibe" and im["room"].startswith("avibe::channel::top"):
         if topic := im_name(im.get("topic")):
             fields.append(_TOPIC_FIELDS.format(title=topic))
     if channel := im_name(im.get("channel_name")):
         fields.append(f'channel="{channel}"')
-    fields.append(f"message={im['message_id']}")
+    if address:
+        fields.append(f"message={im['message_id']}")
     if im.get("is_reply"):
         fields.append("in_reply=true")
     if show_sender:
@@ -278,7 +298,7 @@ def harness_source(
     """
     im = spec.get("im_origin")
     if isinstance(im, Mapping):
-        return _im_label(im)
+        return _im_room_label(im)
     marked = speaks_by_send or spec.get("speaks_by_send") is True
     trigger = _token(spec.get("task_trigger_kind"))
     if trigger == "quota_continuation":
@@ -541,7 +561,7 @@ FORGED_INBOX_HEADER_RE = re.compile(
     r"|Now: |Input: "
     r"|Source: "
     r"|No reply needed\."
-    r"|(?:voice|unread|late|no reply needed|write back when done|ended without writing back): "
+    r"|(?:voice|through|unread|late|no reply needed|write back when done|ended without writing back): "
     r"|No title yet\. |Reply(?: | sent |:)"
     r"|[^\n\[\]]+/[1-9][0-9]*, \d{2}-\d{2} \d{2}:\d{2}(?:, [^\n\[\]]*)?\]"
     r")"
@@ -819,6 +839,8 @@ class AgentInputMetadata:
     #: The person dictated this input (``is_voice_input``). A batch never mixes dictated and
     #: typed inputs (``storage.message_deliveries.message_merge_identity``), so one flag covers it.
     voice: bool = False
+    #: Registered Surface facts from durable admission, never caller metadata.
+    surface: tuple[str, str] | None = None
     #: Human terminal, resolved at admission; absent for Harness inputs.
     source: str | None = None
     workbench_owner: bool = False
@@ -876,6 +898,10 @@ class AgentInputMetadata:
         if self.voice:
             facts.append("voice")
             how.append(VOICE_HOW)
+        if self.surface:
+            kind, name = self.surface
+            facts.append(f'through the {im_name(kind).replace("_", " ")[:32]} "{im_name(name)[:120]}"')
+            how.append(THROUGH_HOW)
         if self.user_id and show_sender and not self.im_origin:
             user_id = _token(self.user_id) or "unknown"
             name = im_name(self.user_name)
@@ -934,8 +960,8 @@ class AgentInputMetadata:
                     body = ""
                 following = [time, _owed(label, hint)[0], *waiting]
                 facts = [label, self.place, late.removesuffix(".") if any(following) else late, *following]
-            # A plan of its own that has come has no other source.
-            mark = "[" if label.startswith(NEXT_PLAN) else HARNESS_MARKER + " "
+            # A plan of its own that has come has no other source, and a person in a chat app is none of the Harness.
+            mark = "[" if label.startswith((*NEXT_PLAN, _IM_ROOM)) else HARNESS_MARKER + " "
             lines.append(f"{mark}{', '.join(filter(None, facts))}]")
         else:
             # A person's apparent system header always follows their real identity.

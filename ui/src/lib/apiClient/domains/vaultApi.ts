@@ -14,6 +14,9 @@ import type {
 import { ApiError, type ApiTransport } from '../transport';
 import { createInitialVaultApi } from './initialCoreApi';
 import type {
+  PasskeyRotateRewrappedRecord,
+} from '../../vaultPasskeyChangeWire';
+import type {
   AvaultAuthorizationStatus,
   SigningAddresses,
   SystemCredentialsHealth,
@@ -28,18 +31,24 @@ import type {
   VaultGrantDuration,
   VaultMetadataUpdatePayload,
   VaultPasskeyChangeAuthorizeResult,
+  VaultPasskeyChangeBeginPayload,
   VaultPasskeyChangeBeginResult,
   VaultPasskeyChangeCancelResult,
   VaultPasskeyChangeCommitResult,
   VaultPasskeyChangeRegistrationPayload,
+  VaultPasskeyChangeRevokePayload,
+  VaultPasskeyChangeRevokeResult,
   VaultPasskeyChangeStageResult,
+  VaultPasskeyDriftedPayload,
   VaultPasskeyResetResult,
+  VaultPasskeyStatusRecordResult,
+  VaultPasskeyVerifiedPayload,
   VaultRequest,
   VaultRevealContextResult,
   VaultSandboxRootMetadataResult,
   VaultSecret,
-  VaultSettings,
   VaultSettingsResult,
+  VaultSettingsUpdatePayload,
   VaultTotpCodeResult,
   VaultVmkResult,
   VaultWebAuthnAuthz,
@@ -116,12 +125,14 @@ export function createVaultApi(transport: ApiTransport) {
       ),
     getVaultSettings: (): Promise<VaultSettingsResult> =>
       getJson<VaultSettingsResult>('/api/vault/settings', { handleError: false }),
-    saveVaultSettings: (payload: Partial<VaultSettings>): Promise<VaultSettingsResult> =>
+    saveVaultSettings: (payload: VaultSettingsUpdatePayload): Promise<VaultSettingsResult> =>
       patchJson<VaultSettingsResult>('/api/vault/settings', payload, { handleError: false }),
     resetVaultPasskey: (): Promise<VaultPasskeyResetResult> =>
       postJson<VaultPasskeyResetResult>('/api/vault/passkey/reset', {}, { handleError: false }),
-    beginVaultPasskeyChange: (): Promise<VaultPasskeyChangeBeginResult> =>
-      postJson<VaultPasskeyChangeBeginResult>('/api/vault/passkey/change/begin', {}, { handleError: false }),
+    beginVaultPasskeyChange: (
+      payload: VaultPasskeyChangeBeginPayload = {},
+    ): Promise<VaultPasskeyChangeBeginResult> =>
+      postJson<VaultPasskeyChangeBeginResult>('/api/vault/passkey/change/begin', payload, { handleError: false }),
     authorizeVaultPasskeyChange: (payload: {
       rotation_id: string;
       challenge_id: string;
@@ -133,6 +144,8 @@ export function createVaultApi(transport: ApiTransport) {
       new_wrap_meta: string;
       registration: VaultPasskeyChangeRegistrationPayload;
       tag1: string;
+      rewrapped_records?: PasskeyRotateRewrappedRecord[];
+      confirm_legacy_not_apple?: boolean;
     }): Promise<VaultPasskeyChangeStageResult> =>
       postJson<VaultPasskeyChangeStageResult>('/api/vault/passkey/change/stage', payload, { handleError: false }),
     commitVaultPasskeyChange: (payload: {
@@ -142,8 +155,20 @@ export function createVaultApi(transport: ApiTransport) {
       tag2: string;
     }): Promise<VaultPasskeyChangeCommitResult> =>
       postJson<VaultPasskeyChangeCommitResult>('/api/vault/passkey/change/commit', payload, { handleError: false }),
+    revokeVaultPasskeyChange: (
+      payload: VaultPasskeyChangeRevokePayload,
+    ): Promise<VaultPasskeyChangeRevokeResult> =>
+      postJson<VaultPasskeyChangeRevokeResult>('/api/vault/passkey/change/revoke', payload, { handleError: false }),
     cancelVaultPasskeyChange: (payload: { rotation_id?: string } = {}): Promise<VaultPasskeyChangeCancelResult> =>
       postJson<VaultPasskeyChangeCancelResult>('/api/vault/passkey/change/cancel', payload, { handleError: false }),
+    recordVaultPasskeyVerified: (
+      payload: VaultPasskeyVerifiedPayload,
+    ): Promise<VaultPasskeyStatusRecordResult> =>
+      postJson<VaultPasskeyStatusRecordResult>('/api/vault/passkey/verified', payload, { handleError: false }),
+    recordVaultPasskeyDrifted: (
+      payload: VaultPasskeyDriftedPayload,
+    ): Promise<VaultPasskeyStatusRecordResult> =>
+      postJson<VaultPasskeyStatusRecordResult>('/api/vault/passkey/drifted', payload, { handleError: false }),
     createVaultRevealContext: (
       name: string,
       payload?: { session_label?: string; field?: string },

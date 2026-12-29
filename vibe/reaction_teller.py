@@ -23,14 +23,17 @@ class ReactionTeller:
     def __init__(self, engine: Callable[[], Engine | None]) -> None:
         self._engine = engine
         self._changed = asyncio.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._task: asyncio.Task | None = None
 
     def wake(self) -> None:
-        self._changed.set()
+        """From any thread: a route that is no coroutine runs in a worker, and the event belongs to the loop that waits for it."""
+        if self._loop is not None and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._changed.set)
 
     async def start(self) -> None:
         if self._task is None or self._task.done():
-            self._changed = asyncio.Event()
+            self._loop, self._changed = asyncio.get_running_loop(), asyncio.Event()
             self._task = asyncio.create_task(self._serve(), name="reaction-teller")
 
     async def stop(self) -> None:

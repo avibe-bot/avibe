@@ -100,6 +100,19 @@ def _line(children):
     return ''.join(parts)
 
 
+def shown_links(text):
+    """(is it a picture, its address) of all its bubble links to and shows, as the page reads them. An example in code is none."""
+    if '[' not in text and 'avibe-secret:' not in text:
+        return []
+    return [(token.type == 'image', str(token.attrs.get('src') or token.attrs.get('href') or ''))
+            for block in _parser().parse(text, {'asks': False}) for token in block.children or () if token.type in ('image', 'link_open')]
+
+
+def shown_files(text):
+    """The tokens of the hosted files and pictures its bubble shows."""
+    return {re.split('[/?#]', address[len('/api/media/'):], maxsplit=1)[0] for _, address in shown_links(text) if address.startswith('/api/media/')}
+
+
 @lru_cache(maxsize=256)
 def shown_words(text, asks=False):
     """``asks``: in a partner's words ``$<NAME>`` is a card, and no text."""

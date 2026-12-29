@@ -9,6 +9,9 @@ export interface ArchivedChatsRowProps {
   variant: 'phone' | 'sidebar';
   /** Optional explicit count (for views/tests); omits the live ``limit=0`` hook when provided. */
   count?: number | null;
+  /** When inside a `FlipList`, keeps a zero-height anchor at this id while count is 0/unknown so
+   *  the row glides with the list (including on its 0 -> 1 appearance) without flashing on load. */
+  flipId?: string;
   onOpen?: () => void;
 }
 
@@ -49,16 +52,44 @@ function ArchivedChatsRowLink({
   );
 }
 
-function LiveArchivedChatsRow({
+function ArchivedChatsSlot({
   variant,
+  count,
+  flipId,
   onOpen,
 }: {
   variant: 'phone' | 'sidebar';
+  count: number | null;
+  flipId?: string;
+  onOpen?: () => void;
+}) {
+  const shown = count !== null && count > 0;
+  if (!flipId) {
+    if (!shown) return null;
+    return <ArchivedChatsRowLink variant={variant} count={count} onOpen={onOpen} />;
+  }
+  return (
+    <div
+      data-flip-id={flipId}
+      aria-hidden={!shown || undefined}
+      className={shown ? undefined : (variant === 'phone' ? '-mt-2 h-0' : '-mt-0.5 h-0')}
+    >
+      {shown ? <ArchivedChatsRowLink variant={variant} count={count} onOpen={onOpen} /> : null}
+    </div>
+  );
+}
+
+function LiveArchivedChatsRow({
+  variant,
+  flipId,
+  onOpen,
+}: {
+  variant: 'phone' | 'sidebar';
+  flipId?: string;
   onOpen?: () => void;
 }) {
   const count = useArchivedChatsCount();
-  if (count === null || count <= 0) return null;
-  return <ArchivedChatsRowLink variant={variant} count={count} onOpen={onOpen} />;
+  return <ArchivedChatsSlot variant={variant} count={count} flipId={flipId} onOpen={onOpen} />;
 }
 
 /**
@@ -66,10 +97,9 @@ function LiveArchivedChatsRow({
  * Hidden while count is unknown or 0. Placed at the end of both the phone list
  * and the desktop sidebar, whether the one-list switch is on or off.
  */
-export function ArchivedChatsRow({ variant, count, onOpen }: ArchivedChatsRowProps) {
+export function ArchivedChatsRow({ variant, count, flipId, onOpen }: ArchivedChatsRowProps) {
   if (count !== undefined) {
-    if (count === null || count <= 0) return null;
-    return <ArchivedChatsRowLink variant={variant} count={count} onOpen={onOpen} />;
+    return <ArchivedChatsSlot variant={variant} count={count} flipId={flipId} onOpen={onOpen} />;
   }
-  return <LiveArchivedChatsRow variant={variant} onOpen={onOpen} />;
+  return <LiveArchivedChatsRow variant={variant} flipId={flipId} onOpen={onOpen} />;
 }

@@ -471,10 +471,13 @@ _LINK_SUFFIX = (
     r"(?:\((?:<https?://[^>\n]+>|" + _PLAIN_URL + r"|" + _PLACEHOLDER_TARGET + r")\))?"
 )
 
+# Each blank between two tokens has ONE place in the expression. With two, a text that ends in anything else than a
+# button is tried in every combination: "---" and a line with 22 footnotes took 0.7 s, two more four times as long,
+# and every reply of every backend goes through here on the event loop.
 _BUTTON_BLOCK_RE = re.compile(
-    r"\n-{3,}\s*\n"  # --- separator line
-    r"((?:\s*(?:\[[^\]]+\]" + _LINK_SUFFIX + r"|<https?://[^|>\n]+\|[^>\n]+>)\s*(?:[|｜]\s*)?)+)"  # button tokens
-    r"\s*$",  # trailing whitespace / end of string
+    r"\n-{3,}[^\S\n]*\n"  # --- separator line
+    r"(\s*(?:(?:\[[^\]]+\]" + _LINK_SUFFIX + r"|<https?://[^|>\n]+\|[^>\n]+>)\s*(?:[|｜]\s*)?)+)"  # button tokens
+    r"$",  # end of string
 )
 
 # Compatibility form for replies that omit the ``---`` line. Keep this more
@@ -508,7 +511,7 @@ _BUTTON_TOKEN_RE = re.compile(
 # buttons only when an explicit separator or another unambiguous token is present.
 # (Detection matches the whole block instead of scanning for ``|``, which a URL
 # may itself contain.)
-_PLAIN_LINKS_ONLY_RE = re.compile(r"(?:\s*\[[^\]]+\]\(" + _PLAIN_URL + r"\)\s*)+")
+_PLAIN_LINKS_ONLY_RE = re.compile(r"\s*(?:\[[^\]]+\]\(" + _PLAIN_URL + r"\)\s*)+")
 _LINK_ONLY_BUTTON_ROW_RE = re.compile(
     r"\s*(?:\[[^\]\r\n]+\]\((?:<https?://[^>\r\n]+>|"
     + _PLAIN_URL
@@ -741,6 +744,11 @@ def _clean_envelope_value(value: str) -> str:
         )
     )
     return " ".join(without_controls.split())
+
+
+def references(text: str) -> Tuple[List[FileLink], List[SecretRequest]]:
+    """The files and the requests for a secret in words as they stand: no control is taken out of them first."""
+    return (_extract_file_links(text) if "[" in text else []), _extract_secret_requests(text)
 
 
 def strip_file_links(text: str) -> str:
@@ -2348,6 +2356,12 @@ def _raw_html_end(
         return None
     match = HTML_TAG_RE.match(text[start:closer])
     return closer if match is not None and match.end() == closer - start else None
+
+
+def button_block(text: str) -> str:
+    """The block behind a ``---`` line that a text ends with, as it stands there; empty without one."""
+    match = _BUTTON_BLOCK_RE.search(text) if "\n---" in text else None
+    return match.group() if match else ""
 
 
 def _extract_buttons(

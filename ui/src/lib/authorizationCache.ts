@@ -4,6 +4,8 @@ const AUTHORIZATION_SENSITIVE_READ_PREFIXES = [
   '/api/sessions',
   '/api/topic-list',
   '/api/inbox',
+  '/api/todos',
+  '/api/keeps',
   '/api/search',
   '/api/show-pages',
   '/api/agents',

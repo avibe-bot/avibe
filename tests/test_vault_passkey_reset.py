@@ -40,9 +40,13 @@ FUTURE = "2099-01-01T00:00:00.000Z"
 EMPTY = {
     "configured": False, "protected_count": 0, "can_reset": False,
     "reset_blocked_reason": None, "is_owner": True, "legacy": False,
-    "can_change": False, "change_blocked_reason": "no_protected_items", "staged_change_state": None,
+    "staged_change_state": None,
 }
 READY = {**EMPTY, "configured": True, "can_reset": True}
+EMPTY_STATUS = {**EMPTY, "can_change": False, "change_blocked_reason": "no_protected_items",
+                "can_add": False, "add_blocked_reason": "no_protected_items", "key_count": 0,
+                "keys": [], "max_keys": 2, "single_key_notice_dismissed": False,
+                "extra_authz_factor_count": 0, "revoke_rollback_pending": False}
 
 
 @pytest.fixture
@@ -63,7 +67,8 @@ def http(monkeypatch):
 def status(http):
     response = http("GET", "/api/vault/settings")
     assert response.status_code == 200
-    return response.get_json()["passkey"]
+    result = response.get_json()["passkey"]
+    return {k: result[k] for k in EMPTY} if result["is_owner"] else result
 
 
 def candidate(http, label):
@@ -111,16 +116,16 @@ def test_last_delete_then_explicit_reset_forgets_only_enrollment_and_rotates_han
     assert http("POST", "/api/vault/secrets", json=protected).status_code == 200
     assert status(http) == {
         **READY, "can_reset": False, "protected_count": 1, "reset_blocked_reason": "protected_items_exist",
-        "can_change": True, "change_blocked_reason": None,
     }
     refused(http, "vault_passkey_reset_protected_items_exist")
     assert http("DELETE", "/api/vault/secrets/REMOVE").status_code == 200
     assert status(http) == READY
-    keep = {"vault_settings", "vault.daemon_agent_binding_key.v1", "vault.wal_cleanup_owed.v1", "vault.wal_cleanup_generation.v1"}
+    keep = {"vault_settings", "vault.daemon_agent_binding_key.v1"}
     with api._vault_engine().begin() as conn:
         vs.save_vault_settings(conn, {"strict_approvals": True})
-        for key in keep - {"vault_settings"}:
-            conn.execute(state_meta.insert().values(key=key, value_json='"sentinel"', updated_at=PAST))
+        conn.execute(state_meta.insert().values(key="vault.daemon_agent_binding_key.v1", value_json='"sentinel"', updated_at=PAST))
+        # Reset shares the WAL generation but cannot acknowledge a still-Standard row.
+        owed = vs.mark_wal_cleanup_owed(conn, "KEEP")
         vs.create_secret(conn, name="KEEP", sealed=Sealed("opaque", "nonce", "wrap"), policy={"always_ask": True})
         request = vs.create_access_request(conn, "KEEP")
         option = request["card"]["grant_options"][0]
@@ -130,8 +135,13 @@ def test_last_delete_then_explicit_reset_forgets_only_enrollment_and_rotates_han
     before = snapshot()
     published = []
     monkeypatch.setattr(api, "_publish_vaults_updated", lambda *, scope: published.append((scope, api.get_vault_vmk()["exists"])))
+    monkeypatch.setattr(api, "schedule_vault_wal_cleanup_retry", lambda engine: None)
     reset = http("POST", RESET)
-    assert reset.status_code == 200 and reset.get_json() == {"ok": True, "reset": True, "passkey": EMPTY}
+    assert reset.status_code == 200 and reset.get_json() == {"ok": True, "reset": True, "passkey": EMPTY_STATUS}
+    with api._vault_engine().connect() as conn:
+        remaining = vs.read_wal_cleanup_owed(conn)
+    assert remaining["secrets"] == ["KEEP"] and remaining["generation"] == owed["generation"] + 1
+    assert not remaining.get("passkey")
     assert published == [("setup", False)]
     assert http("GET", "/api/vault/vmk").get_json()["exists"] is False
     after = snapshot()
@@ -146,6 +156,7 @@ def test_last_delete_then_explicit_reset_forgets_only_enrollment_and_rotates_han
     assert event["requester"] is None and event["secret_name"] is None
     assert json.loads(event["delivery"]) == {
         "had_setup_row": True, "removed_factor_count": 1, "cleared_open_challenge_count": 0, "cleared_user_handle": True,
+        "cleared_revoke_rollback": False,
     }
     assert [r for r in after[vault_audit] if r != event] == before[vault_audit]
     refused(http, "vault_passkey_not_configured")
@@ -183,7 +194,7 @@ def test_legacy_or_corrupt_setup_can_be_replaced_only_after_reset(http, history)
         _, attempt = candidate(http, b"blocked")
         blocked = http("POST", SETUP, json=attempt)
         assert blocked.status_code == 409 and blocked.get_json()["code"] == "vault_policy_factor_unavailable"
-    assert http("POST", RESET, json={}).get_json()["passkey"] == EMPTY
+    assert http("POST", RESET, json={}).get_json()["passkey"] == EMPTY_STATUS
     assert not snapshot()[vault_auth_factors]
     enroll(http, b"replacement")
     assert status(http) == READY
@@ -195,7 +206,6 @@ def test_every_protected_item_blocks_even_without_setup_or_factor(http, kind):
         insert_legacy_record(conn, name="KEEP", kind=kind, sealed=Sealed("opaque", "nonce", "wrap"))
     assert status(http) == {
         **EMPTY, "configured": True, "legacy": True, "protected_count": 1, "reset_blocked_reason": "protected_items_exist",
-        "change_blocked_reason": "factor_unavailable",
     }
     refused(http, "vault_passkey_reset_protected_items_exist")
 
@@ -224,8 +234,7 @@ def test_live_stage_or_commit_blocks_and_refusal_rolls_back_expired_purge(http, 
         if blocker != "stage":
             challenge(conn, blocker)
     before = snapshot()
-    assert status(http) == {**READY, "can_reset": False, "reset_blocked_reason": "conversion_in_flight",
-                            "change_blocked_reason": "conversion_in_flight"}
+    assert status(http) == {**READY, "can_reset": False, "reset_blocked_reason": "conversion_in_flight"}
     assert snapshot() == before
     refused(http, "vault_passkey_reset_conversion_in_flight")
 
@@ -332,8 +341,8 @@ def test_service_refuses_member_and_unbound_owner_cannot_reset_over_http(http, m
     monkeypatch.setattr(ui_server, "_is_direct_loopback_connection", lambda: False)
     monkeypatch.setattr(ui_server, "_is_trusted_docker_loopback_request", lambda: False)
     monkeypatch.setattr(ui_server, "_trusted_public_origin_local_request", lambda config: False)
-    assert status(http) == {**READY, "is_owner": False, "can_reset": False, "reset_blocked_reason": "not_owner",
-                            "change_blocked_reason": "not_owner"}
+    assert status(http) == {"configured": True, "protected_count": 0, "key_count": 1, "is_owner": False,
+                            "can_reset": False, "can_change": False, "can_add": False}
     refused(http, "vault_secret_access_denied", status_code=403)
 
 

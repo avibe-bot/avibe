@@ -35,6 +35,7 @@ import { TopicMoreRow } from './TopicMoreRow';
 import { TopicRow } from './TopicRow';
 import { TopicRowsSkeleton } from './TopicRowsSkeleton';
 import type { TopicMenuHandler } from './topicMenuTypes';
+import type { TopicMark } from './useMarkTopic';
 
 const MenuItem: React.FC<{ icon: LucideIcon; onClick: () => void; danger?: boolean; children: ReactNode }> = ({
   icon: Icon,
@@ -73,6 +74,7 @@ export interface TopicGroupProps {
   onLoadMore: (projectId: string) => void;
   onTopicMenu?: TopicMenuHandler;
   onTopicLeave?: (topic: TopicRowData) => void;
+  onTopicMark?: (topic: TopicRowData, mark: TopicMark) => void;
   renamingSessionId?: string | null;
   onRenameDone?: () => void;
   onNewTopicInProject?: (projectId: string) => void;
@@ -101,6 +103,7 @@ export const TopicGroup = memo(function TopicGroup({
   onLoadMore,
   onTopicMenu,
   onTopicLeave,
+  onTopicMark,
   renamingSessionId,
   onRenameDone,
   onNewTopicInProject,
@@ -344,6 +347,7 @@ export const TopicGroup = memo(function TopicGroup({
                 unread={unread.of(topic.id)}
                 onMenu={onTopicMenu}
                 onLeave={onTopicLeave}
+                onMark={onTopicMark}
                 onOpen={onLeaveToChat}
                 renaming={renamingSessionId === topic.id}
                 onRenameDone={onRenameDone}

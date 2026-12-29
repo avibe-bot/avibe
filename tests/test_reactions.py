@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from core import reactions
-from core.reaction_emojis import AT_HAND, GROUPS, known
+from core.reaction_emojis import AT_HAND, known
 from core.session_turns import DeliveryRequest
 from storage import message_deliveries as store, message_reactions, messages_service
 from storage.agent_session_rows import reserve_write_lock
@@ -390,7 +390,7 @@ async def test_who_may_and_on_what(talk, here, management_http):  # noqa: F811
     other = create(owner, "main")
     assert _react(owner, other, said["id"], "👍").status_code == 404
     assert _react(owner, here, "missing", "👍").status_code == 404
-    assert _react(owner, here, said["id"], "🧭").status_code == 400
+    assert _react(owner, here, said["id"], "🇫🇷").status_code == 400
     viewer = management_http("viewer")
     assert _react(viewer, here, said["id"], "👍").status_code in (403, 404)
     assert _on(owner, here, said["id"]) == []
@@ -513,7 +513,7 @@ async def test_a_partner_is_told_why_not(talk, here, vibe):  # noqa: F811
     other = create(owner)  # A topic of another partner.
     for emoji, ref, reason in (
         ("👀", f"{room}/{his['number']}", "👀 says that you have seen it"),
-        ("🧭", f"{room}/{his['number']}", "not in the set the page can show"),
+        ("🇫🇷", f"{room}/{his['number']}", "Any single one will do, but no flag"),
         ("👍", f"{room}/{own.number}", f"{room}/{own.number} is not a message of the user"),
         ("👍", f"{room}/999999", "is not a message of the user"),
         ("👍", f"{other}/1", "is not a message of the user"),
@@ -543,27 +543,16 @@ async def test_words_he_put_an_emoji_on_are_not_changed_under_it(talk, here, vib
 
 
 def test_the_set():
-    everything = [emoji for group in GROUPS for emoji in group.split()]
-    assert len(everything) == len(set(everything)) and set(AT_HAND) <= set(everything)
-    assert "👀" not in everything and known("👀") is None and known("") is None and known(None) is None
+    assert all(known(emoji) == emoji for emoji in (*AT_HAND, "🧭", "🧑‍🚀", "❤️‍🔥", "🏁"))
+    assert not any(known(emoji) for emoji in ("👀", "🇫🇷", "👍👍", "ok", "", None))
     assert known("👍🏿") == "👍" and known("❤") == "❤️" and known(" ✅ ") == "✅"
-
-
-def test_the_page_offers_the_same_ones():
-    import re
-    from pathlib import Path
-
-    page = (Path(__file__).parents[1] / "ui/src/lib/reactionEmojis.ts").read_text(encoding="utf-8")
-    listed, at_hand = page.split("];", 1)
-    assert [emoji for group in re.findall("'([^']+)'", listed) for emoji in group.split()] == [e for g in GROUPS for e in g.split()]
-    assert re.findall("'([^']+)'", at_hand.split("AT_HAND", 1)[1]) == list(AT_HAND)
 
 
 def test_the_partner_is_told_of_it_in_one_sentence():
     from core.speaking_texts import speaking_section
 
     section = speaking_section("product", topics=True)
-    assert "`vibe send --react 👍 product/50433` puts an emoji on a message where a word would say no more; it notifies nobody." in section
+    assert "`vibe send --react 👍 product/50433` puts an emoji on a message where a word would say no more; it notifies nobody. What came out differently than asked needs words." in section
     assert "--react" not in speaking_section("product")
 
 

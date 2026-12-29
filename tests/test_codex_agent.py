@@ -19,7 +19,7 @@ from core.resource_governance import AgentResourceFailure
 from core.runtime_activation import RuntimeActivationRegistry
 from core.runtime_ownership import RuntimeTargetOwnershipSnapshot, SessionRuntimeDisposition
 from modules.agents.base import BaseAgent as RealBaseAgent
-from modules.agents.codex.transport import CodexResponseTooLargeError, CodexRPCError
+from modules.agents.codex.transport import CodexResponseTooLargeError, CodexRPCError, codex_words
 from modules.agents.codex.session import CodexSessionManager as RealCodexSessionManager
 from modules.agents.codex.turn_state import CodexTurnRegistry
 from tests.codex_generation_support import (
@@ -139,6 +139,7 @@ _transport_module = types.ModuleType("modules.agents.codex.transport")
 setattr(_transport_module, "CodexTransport", object)
 setattr(_transport_module, "CodexRPCError", CodexRPCError)
 setattr(_transport_module, "CodexResponseTooLargeError", CodexResponseTooLargeError)
+setattr(_transport_module, "codex_words", codex_words)
 
 _turn_state_module = types.ModuleType("modules.agents.codex.turn_state")
 setattr(_turn_state_module, "CodexTurnRegistry", object)
@@ -2323,7 +2324,7 @@ class CodexAgentHandleMessageTests(unittest.IsolatedAsyncioTestCase):
         # The admission binding is released, so the generation can retire.
         self.assertEqual(agent._units["/tmp/work"].current.bindings, 0)
 
-    async def test_permanent_resume_failure_holds_only_proven_unwritten_input(self):
+    async def test_permanent_resume_failure_gives_back_only_proven_unwritten_input(self):
         for error in (
             CodexResponseTooLargeError(), _MODULE.CodexResumeUnavailableError("thread-old"),
             TimeoutError("no start acknowledgement"),
@@ -2368,7 +2369,7 @@ class CodexAgentHandleMessageTests(unittest.IsolatedAsyncioTestCase):
                     transport.stop.assert_not_awaited()
                     self.assertEqual(
                         prewrite_failure_evidence(context),
-                        {"reason": "codex_resume_unavailable", "requires_explicit_retry": True}
+                        {"reason": "codex_thread_unopened", "retire_input": True, "unsent": True}
                         if phase == DISPATCH_PHASE_PREWRITE and not isinstance(error, TimeoutError) else {},
                     )
                     self.assertTrue(agent.controller.emit_agent_message.await_args.kwargs["is_error"])
@@ -2841,7 +2842,8 @@ class CodexAgentPayloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(method, "thread/resume")
         self.assertEqual(params["modelProvider"], "openai-managed")
 
-    async def test_resume_thread_overrides_stale_session_model_provider(self):
+    async def test_a_thread_of_another_managed_provider_goes_on_in_a_copy(self):
+        """From the ChatGPT sign-in to a key saved in Avibe: Codex refuses to resume it there."""
         agent = init_generation_state(object.__new__(CodexAgent))
         agent.controller = SimpleNamespace(config=SimpleNamespace(platform="slack", reply_enhancements=True))
         agent.codex_config = SimpleNamespace(default_model=None)
@@ -2849,6 +2851,7 @@ class CodexAgentPayloadTests(unittest.IsolatedAsyncioTestCase):
         agent.sessions = SimpleNamespace(
             get_agent_session_id=Mock(return_value="thread-existing"),
             ensure_agent_session_id=Mock(return_value="sesk8m4q2p7x"),
+            replace_agent_session_native=Mock(return_value="sesk8m4q2p7x"),
         )
         request = SimpleNamespace(
             working_path="/tmp/work",
@@ -2870,20 +2873,23 @@ class CodexAgentPayloadTests(unittest.IsolatedAsyncioTestCase):
                 side_effect=[
                     {"config": {"model_provider": "openai-managed"}},
                     {"thread": {"id": "thread-existing", "modelProvider": "openai"}},
-                    {"thread": {"id": "thread-existing"}},
+                    {"thread": {"id": "thread-copy"}},
                 ]
             )
         )
 
         thread_id = await agent._start_or_resume_thread(transport, request)
 
-        self.assertEqual(thread_id, "thread-existing")
+        self.assertEqual(thread_id, "thread-copy")
         self.assertEqual(transport.send_request.await_args_list[0].args[0], "config/read")
         self.assertEqual(transport.send_request.await_args_list[0].args[1]["cwd"], "/tmp/work")
         self.assertEqual(transport.send_request.await_args_list[1].args[0], "thread/read")
         method, params = transport.send_request.await_args_list[2].args
-        self.assertEqual(method, "thread/resume")
+        self.assertEqual((method, params["threadId"]), ("thread/fork", "thread-existing"))
         self.assertEqual(params["modelProvider"], "openai-managed")
+        agent.sessions.replace_agent_session_native.assert_called_once_with(
+            "sesk8m4q2p7x", expected_native_session_id="thread-existing", replacement_native_session_id="thread-copy",
+        )
 
     async def test_resume_thread_prefers_reserved_native_for_main_turn(self):
         # avibe main turn: resume the native bound to the reserved row (by PK),

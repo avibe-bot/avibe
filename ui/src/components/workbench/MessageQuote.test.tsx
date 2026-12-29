@@ -10,9 +10,8 @@ import zh from '../../i18n/zh.json';
 import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { InstanceAuthorizationProvider } from '../../context/InstanceAuthorizationProvider';
 import { ToastProvider } from '../../context/ToastProvider';
-import { atHand } from '../../lib/atHand';
+import { AT_HAND, atHand } from '../../lib/atHand';
 import { applyMessageUpdateById, fenceWindowAgainstHeld } from '../../lib/messageRevision';
-import { AT_HAND } from '../../lib/reactionEmojis';
 import { normalizeSessionInfo } from '../../lib/sessionInfo';
 import { placed } from '../../lib/passages';
 import { mergeById } from '../../lib/transcriptOrder';
@@ -323,8 +322,8 @@ describe('a tap on a bubble', () => {
     const quote = vi.fn();
     open([his('one', 1), its('two', 2)], { onQuoteMessage: quote, onReact: vi.fn() });
     tap(bubble('one'));
-    expect(bar()?.querySelectorAll('button')).toHaveLength(8);
-    expect(bar()?.textContent).toContain('引用复制');
+    expect(bar()?.querySelectorAll('button')).toHaveLength(9);
+    expect(bar()?.textContent).toContain('引用复制收藏');
     tap(bubble('one'));
     expect(bar()).toBeNull();
     tap(bubble('two'));
@@ -358,10 +357,12 @@ describe('a tap on a bubble', () => {
     expect(bar()).toBeNull();
   });
 
-  it('does nothing where he may only read, and on what cannot be quoted yet', () => {
+  it('offers only Copy and Save where he may only read, and nothing on what cannot be quoted yet', () => {
     open([his('one', 1)], { onQuoteMessage: vi.fn(), onReact: vi.fn(), readOnly: true });
     tap(bubble('one'));
-    expect(bar()).toBeNull();
+    expect(bar()?.textContent).toBe('复制收藏');
+    expect(bar()?.querySelector('[data-bar-todo]')).toBeNull();
+    expect(bar()?.querySelector('[data-bar-keep]')).toBeTruthy();
     cleanup();
     open([{ ...his('one', 1), delivery_pending: true }], { onQuoteMessage: vi.fn(), onReact: vi.fn() });
     tap(bubble('one'));
@@ -375,11 +376,13 @@ describe('a tap on a bubble', () => {
     };
     const quoting = (id: string, more: object) => row(id, 2, { quote: { message_id: 'letter:L1', number: null, author: 'letter', author_name: null, at: at(1), state: 'ok', kind: 'letter', ...more } });
     const goTo = vi.fn();
-    open([quoting('m1', { letter }), quoting('m2', {}), quoting('m3', { state: 'withdrawn' })], { onGoToMessage: goTo });
+    // What a partner on another Avibe of his is called there is its own claim: the address stands instead.
+    const own = { ...letter, who: { ...letter.who, own: true } };
+    open([quoting('m1', { letter }), quoting('m4', { letter: own }), quoting('m2', {}), quoting('m3', { state: 'withdrawn' })], { onGoToMessage: goTo });
     const shown = [...document.querySelectorAll<HTMLButtonElement>('[data-message-quote]')];
-    expect(shown.map((each) => [each.textContent, each.disabled])).toEqual([['小王 · 周五的验收', false], ['一封信', true], ['信已经不在了', true]]);
+    expect(shown.map((each) => [each.textContent, each.disabled])).toEqual([['小王 · 周五的验收', false], ['wang@harbor · 周五的验收', false], ['一封信', true], ['信已经不在了', true]]);
     fireEvent.click(shown[0]);
     expect(goTo).not.toHaveBeenCalled();
-    expect(screen.getByTestId('path').textContent).toBe('/contacts?view=mail&of=f1&by=release&read=L1');
+    expect(screen.getByTestId('path').textContent).toBe('/contacts?view=mail&open=L1');
   });
 });

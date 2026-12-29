@@ -13,7 +13,7 @@ import re
 import secrets
 import threading
 import weakref
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic as _monotonic
@@ -1783,6 +1783,29 @@ class BoundedProvenanceStore:
             return None
 
 
+def _with_words_already_heard(
+    outcome: TurnOutcomeProjectionInput | None, earlier: TurnOutcomeProjectionInput | None,
+) -> TurnOutcomeProjectionInput | None:
+    """Keep what a provider said to an earlier request of this Turn when a later one is refused for the same reason.
+
+    Claude Code asks with a request of its own before it sends the person's: that one hears the provider, and the
+    person's only the saved state. The same Source must block the same model for the same reason: what it said about
+    another model or a malformed request does not explain this refusal.
+    """
+
+    said = earlier.last_upstream_failure if earlier is not None else None
+    if (
+        earlier is None or said is None or not said.source_id or outcome is None or outcome.outcome != "no_candidate"
+        or outcome.last_upstream_failure is not None or earlier.outcome not in {"exhausted", "no_candidate"}
+    ):
+        return outcome
+    before, now = (
+        {(facts.model, blocker.reason) for blocker in facts.blockers if blocker.source_id == said.source_id} if facts else set()
+        for facts in (earlier.supply_facts, outcome.supply_facts)
+    )
+    return replace(outcome, last_upstream_failure=said) if before & now else outcome
+
+
 class TurnCorrelationRegistry:
     """Correlate process credentials to the existing Workbench turn token."""
 
@@ -3117,7 +3140,7 @@ class TurnCorrelationRegistry:
         with self._lock:
             trace = self._traces.get(turn_id)
             if trace is not None and not trace.outcome_frozen:
-                trace.terminal_outcome = turn_outcome
+                trace.terminal_outcome = _with_words_already_heard(turn_outcome, trace.terminal_outcome)
                 trace.ending_quota_cut = None
                 trace.ending_quota_cut = quota_cut_or_none(
                     lambda: (

@@ -264,7 +264,7 @@ from .provenance import (
     produce_turn_outcome,
     quota_cut_or_none,
 )
-from .opaque_provenance import OpaqueProvenanceRegistry, filter_opaque_history
+from .opaque_provenance import OpaqueProvenanceRegistry, compacted_pasts, filter_opaque_history, without_compacted_pasts
 from .fast_mode import FAST_SPEED, FastModeCatalog, FastTierObservations, load_fast_mode_catalog
 from .request import ModelHubRequest, without_opaque_history
 from .reasoning_tiers import catalog_wire_efforts, ordered_efforts, rederive_persisted_tiers, resolve_reasoning_tiers
@@ -1069,6 +1069,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # Opaque provider continuations are process-local by design. Unlike turn
         # provenance and capability evidence, this registry never touches disk.
         self.opaque_provenance = opaque_provenance or OpaqueProvenanceRegistry()
+        # Which account refused which compacted history, by fingerprint. Forgotten, it is learned again by one refusal.
+        self.refused_pasts = OpaqueProvenanceRegistry()
         # Execution identity comes from the adapter/producing admission, never
         # a packaged stamp. The static overlays below are still startup-cached.
         self.engine_stamp = UNKNOWN_ENGINE_RELEASE
@@ -9303,6 +9305,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         identity=identity,
                         registry=self.opaque_provenance,
                     )
+                    if pasts := compacted_pasts(attempt_request):
+                        attempt_request = without_compacted_pasts(
+                            attempt_request, pasts - self._pasts_to_ask(source, attempt_request))
                 if fast_catalog is not None:
                     # Read on this final snapshot: a hop asks for the fast tier only
                     # where its exact Source and model can carry the field.
@@ -9346,6 +9351,20 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             # Use its existing owner outside the lock, then revalidate the plan.
             await self._prepare_engine_for_demand()
 
+    def _pasts_to_ask(self, source: ModelHubSourceConfig, request: Mapping[str, Any]) -> frozenset[str]:
+        """The compacted histories this Source may read: OpenAI itself says if one is another account's.
+
+        Any other provider cannot read them, and might not say so."""
+
+        if source.vendor != "openai" or not (
+            source.kind == "subscription" or source.base_url is None
+            or is_official_api_key_endpoint(source.vendor, source.base_url)
+        ):
+            return frozenset()
+        identity = identity_digest(source)
+        return frozenset(
+            past for past in compacted_pasts(request) if not self.refused_pasts.accepts(identity, past, identity))
+
     async def _invoke(
         self,
         *,
@@ -9372,6 +9391,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         acquired_handle: InvokeHandle | None = None
         generation: int | None = None
+        asked_pasts = self._pasts_to_ask(source, request) if backend != "vibey" else frozenset()
 
         def admitted(value: int, listed: bool) -> None:
             nonlocal generation
@@ -9461,6 +9481,21 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 self.recovery.release(source.id, model_id, generation)
                 raise cancelled
 
+        if (
+            cancelled is None and asked_pasts and not (recovery_request and recovery_request.resending) and outcome is not None
+            and outcome.rejection is not None and outcome.rejection.foreign_encrypted_content
+        ):
+            # Another account compacted this chat. Once more without that part, and without it from now on.
+            identity = identity_digest(source)
+            for past in asked_pasts:
+                self.refused_pasts.observe(identity, past, identity)
+            self.recovery.release(source.id, model_id, generation)
+            return await self._invoke(
+                source=source, model_id=model_id, request=request, stream=stream, backend=backend,
+                requested_model_id=requested_model_id, excluded_source_ids=excluded_source_ids,
+                excluded_hops=excluded_hops, supply_channel=supply_channel, exact_retry=True, on_admitted=on_admitted,
+                recovery_request=recovery_request, hosted=hosted, fast_catalog=fast_catalog,
+            )
         if (
             cancelled is None and not (recovery_request and recovery_request.resending)
             and _fast_tier_refused(outcome)
@@ -10299,7 +10334,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             raise AssertionError("exhausted outcome must carry supply facts")
         raise ModelHubError(
             RECOVERY_EXHAUSTED_CODE if window_closed else "mapping_target_unavailable",
-            status=400 if refused_sources and final_facts.supply_state == "interrupted" else 503,
+            # 503 asks the client to come again. Where only the person can help, the answer with the provider's own
+            # words is the last one: a second request would hear of the state alone. A Source that cannot take
+            # this one model is left out of the final chain and may still be ready.
+            status=(
+                400 if refused_sources and final_facts.supply_state == "interrupted"
+                else 409 if attempted and not unsupported_hops and final_resolution.needs_person else 503
+            ),
             supply_state=final_facts.supply_state,
             data=(
                 _recovery_cause(failed_reason or (recovery_request.reason if recovery_request is not None else None))

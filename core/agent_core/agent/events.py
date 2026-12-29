@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Literal, Optional, Union, get_args
 
 from core.agent_core.ai.provider import ErrorKind
-from core.agent_core.messages import StopReason
+from core.agent_core.messages import RefusalNotice, StopReason
 
 RunEndReason = Literal["completed", "aborted", "error", "ended_by_hook", "context_exhausted"]
 CompactionReason = Literal["threshold", "overflow"]
@@ -176,6 +176,8 @@ class RunEnded:
     reason: RunEndReason
     #: The error that decided ``reason``, the first cause; None when no error did. A diagnostic never does.
     cause: Optional[AgentError] = None
+    #: In-process handoff if no response carried the notice for a committed omission.
+    refusal_notice: tuple[str, RefusalNotice] | None = None
 
 
 @dataclass(frozen=True)

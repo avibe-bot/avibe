@@ -78,6 +78,34 @@ describe('DialogContent focus lifecycle', () => {
     const replacement = await screen.findByRole('dialog', { name: 'Replacement' });
     expect(replacement.contains(document.activeElement)).toBe(true);
   });
+
+  it('restores focus on close with preventScroll: true so lists behind dialogs do not jump', async () => {
+    const user = userEvent.setup();
+    const Harness = () => {
+      const [open, setOpen] = useState(false);
+      return (
+        <>
+          <button type="button" onClick={() => setOpen(true)}>open-dialog</button>
+          <Dialog open={open} onOpenChange={setOpen}>
+            <DialogContent aria-describedby={undefined}>
+              <DialogTitle>Confirm</DialogTitle>
+            </DialogContent>
+          </Dialog>
+        </>
+      );
+    };
+
+    render(<Harness />);
+    const trigger = screen.getByRole('button', { name: 'open-dialog' });
+    const focusSpy = vi.spyOn(trigger, 'focus');
+    await user.click(trigger);
+    focusSpy.mockClear();
+    await user.keyboard('{Escape}');
+
+    await waitFor(() => expect(screen.queryByRole('heading', { name: 'Confirm' })).toBeNull());
+    await waitFor(() => expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true }));
+    expect(document.activeElement).toBe(trigger);
+  });
 });
 
 describe('DialogContent layout safety', () => {

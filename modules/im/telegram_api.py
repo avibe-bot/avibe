@@ -67,7 +67,9 @@ async def call_api(
             raise SendRejected("RICH_MESSAGE_PHOTO_NO_MEDIA_FOUND")
         if method == "getMe" and data.get("error_code") in (401, 403):
             raise PermissionError("Telegram authorization failed")
-        raise SendRejected("Telegram API call failed")
+        refused = SendRejected("Telegram API call failed")
+        refused.reason = description  # For who sent it (``one_try.refusal``), never in a log: it can quote the text.
+        raise refused
     return data
 
 

@@ -22,6 +22,7 @@ from core.native_dispatch_phase import (
     backend_dispatch_attempted,
     mark_prewrite_input_retired,
     mark_prewrite_recovery_required,
+    prewrite_failure_evidence,
 )
 from storage.agent_session_rows import is_bot_session_id
 from vibe.i18n import t as i18n_t
@@ -270,6 +271,15 @@ def _model_hub_failure(
             projection,
         )
     return None
+
+
+def refused_by_model_hub(controller: Any, context: Any, backend: str) -> bool:
+    """Whether the Hub itself refused this Turn for want of a usable provider, by its own record of the Turn."""
+
+    from modules.agents.model_hub import refusal_fixed_in_models
+
+    hub_failure = _model_hub_failure(controller, context, None, backend)
+    return hub_failure is not None and refusal_fixed_in_models(outcome=hub_failure[2])
 
 
 def backend_failure_notification_output(
@@ -524,6 +534,9 @@ async def emit_backend_failure(
     error, visible = _failure_texts(backend_name, diagnostic, display_text)
     hub_failure = None if folder_timeout else _model_hub_failure(controller, context, request, backend_name)
     terminal = _terminal_output(request, output)
+    if prewrite_failure_evidence(context).get("unsent"):
+        # The message goes back as not sent and is sent again from there. A Retry would find nothing to take.
+        terminal = replace(terminal, metadata={**terminal.metadata, "input_unsent": True})
     if (hub_failure is not None and terminal.metadata.get("error_kind") == "stalled"
             and hub_failure[2].source_transition_persisted is False and hub_failure[2].last_upstream_failure is None):
         # The backend measured the silence; the Hub only knows that its answer ended.
@@ -640,6 +653,8 @@ async def emit_backend_failure(
     maybe_recover = getattr(auth_service, "maybe_emit_auth_recovery_message", None)
     if (not harness_run_id and callable(maybe_recover) and not isinstance(cause, FolderTimeout)
             and not is_model_hub_refusal(cause)
+            # Given back as not sent, the adapter knows the cause. Its text may quote any word.
+            and not terminal.metadata.get("input_unsent")
             and not private_diagnostic(context)):
         try:
             handled_auth = await maybe_recover(

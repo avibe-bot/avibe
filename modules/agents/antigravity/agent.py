@@ -34,6 +34,7 @@ from core.managed_skills import (
 from core.message_output import process_ended, terminal_output_for
 from core.native_dispatch_phase import (
     mark_backend_dispatch_attempted,
+    mark_prewrite_input_retired,
     mark_prewrite_recovery_required,
 )
 from core.processing_indicator import STOPPED_REACTION_EMOJI
@@ -98,6 +99,7 @@ from modules.agents.antigravity.models import (
     resolve_requested_model_and_effort,
 )
 from modules.agents.antigravity.rules import render_session_rules
+from modules.agents.codex.transport import codex_words
 from modules.agents.base import (
     AgentRequest,
 )
@@ -145,15 +147,12 @@ _LIVE_CONFIG_FIELDS = frozenset({"idle_timeout_seconds", "auto_update"})
 _SELECTION_METADATA_KEY = "antigravity_selection"
 _MAX_CACHED_SELECTION_STATES = 512
 class AntigravityResumeUnavailableError(RuntimeError):
-    """Raised when a stored Antigravity native session cannot be resumed."""
+    """A stored Antigravity native session cannot be resumed. Told in Antigravity's words, without its internal id;
+    no empty conversation is started instead, which would lose the context in silence."""
 
-    def __init__(self, native_session_id: str, detail: str = "") -> None:
+    def __init__(self, native_session_id: str, detail: str) -> None:
         self.native_session_id = native_session_id
-        msg = (
-            f"Could not resume Antigravity session ({native_session_id}); "
-            "not starting an empty conversation to avoid silently losing context."
-        )
-        super().__init__(f"{msg} ({detail})" if detail else msg)
+        super().__init__(codex_words(detail.replace(native_session_id, "…")) or "session/resume refused")
 
 
 class AntigravityCapabilityError(RuntimeError):
@@ -758,9 +757,7 @@ class AntigravityAgent(AcpRuntimeBase):
                     except AcpRpcError as exc:
                         if exc.code == ACP_AUTH_REQUIRED:
                             raise
-                        raise AntigravityResumeUnavailableError(stored_native_id, str(exc)) from exc
-                    except AcpTransportError as exc:
-                        raise AntigravityResumeUnavailableError(stored_native_id, str(exc)) from exc
+                        raise AntigravityResumeUnavailableError(stored_native_id, exc.message) from exc
                     native_session_id = str(resp.get("sessionId") or stored_native_id)
                     if refresh is not None and native_session_id != stored_native_id:
                         raise AcpTransportError("Antigravity catalog refresh resumed a different session")
@@ -1363,7 +1360,8 @@ class AntigravityAgent(AcpRuntimeBase):
                 )
             await self._persist_session_selection_state(session)
         except AntigravityResumeUnavailableError as exc:
-            mark_prewrite_recovery_required(request.context, "native_session_not_found")
+            logger.warning("Antigravity session %s was not resumed: %s", exc.native_session_id, exc.__cause__ or exc)
+            mark_prewrite_input_retired(request.context, "native_session_not_found", unsent=True)
             await self._settle_turn_failure(session, None, request, exc)
             return
         except AntigravityModelSelectionError as exc:

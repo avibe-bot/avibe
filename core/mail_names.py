@@ -74,7 +74,28 @@ def outside_released(conn: Connection) -> bool:
         select(state_meta.c.key).filter_by(key="letters.outside", value_json="true").exists()))))
 
 
+SENDING_RELEASED = False
+
+
+def sending_released(conn: Connection, to: str | None = None) -> bool:
+    """Ordinary mail out of here. Only ever together with the mail that comes in, which it answers. While it is being tried, the row
+    names the only addresses that get one: nobody has to remember not to write to others."""
+    if not outside_released(conn):
+        return False
+    row = True if SENDING_RELEASED else _json(conn.scalar(select(state_meta.c.value_json).filter_by(key="letters.sending")))
+    return row is True or isinstance(row, list) and any(isinstance(one, str) and one and (to is None or one.lower() == to.lower()) for one in row)
+
+
+def _json(raw: str | None):
+    try:
+        return json.loads(raw or "null")
+    except ValueError:
+        return None
+
+
 OUTSIDE_WORD = "letters.outside_word"
+SEEN = "letters.seen."  # And after it a thread: up to when its user has seen it.
+SENDING_WORD = "letters.sending_word"  # What avibe.bot said last about sending from here.
 
 
 def outside_word(conn: Connection) -> str | None:

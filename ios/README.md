@@ -104,6 +104,8 @@ and Web resizing cannot both run.
   This uses a private WebKit class, an App Review risk the owner accepted on
   2026-11-08 (`docs/plans/ios-app.md` section 5). Keyboard QuickType
   suggestions are unaffected. The bundled sign-in page keeps the default bar.
+- A shake offers to undo typing only while the keyboard is up (`ShakeToUndo`).
+- Coarse long-press-drag selection in primary-instance chat bubbles (`[data-message-bubble]`, `[data-own-bubble]`) can stop beside a CJK or full-width punctuation mark via an isolated-world script (`SelectionEndGuard`) fed touch points from `NativeHoldTouchObserver`.
 - External application schemes from top-level browsing contexts use
   `UIApplication`.
 - JavaScript alerts, confirmations, and prompts use native alerts. Their

@@ -138,6 +138,34 @@ describe('FlipList', () => {
     expect(on('a')).toEqual([]);
   });
 
+  it('copies a leaving row as it is seen: what an animation shows inside it, not the pose written under it', () => {
+    const Rows = ({ ids }: { ids: string[] }) => (
+      <FlipList ids={ids}>
+        {ids.map((id) => (
+          <article key={id} data-flip-id={id}>
+            <div data-testid={`${id}-slider`} style={{ transform: 'translateX(78px)' }}><span>{id}</span></div>
+            <i style={{ transform: 'translateX(5px)' }} />
+          </article>
+        ))}
+      </FlipList>
+    );
+    const view = render(<Rows ids={['a', 'b']} />);
+    const row = document.querySelector<HTMLElement>('[data-flip-id="a"]')!;
+    const slider = view.getByTestId('a-slider');
+    const computed = window.getComputedStyle.bind(window);
+    vi.spyOn(window, 'getComputedStyle').mockImplementation((element, pseudo) =>
+      element === slider
+        ? ({ transform: 'matrix(1, 0, 0, 1, 4, 0)', opacity: '1' } as CSSStyleDeclaration)
+        : computed(element, pseudo));
+    row.getAnimations = () => [{ effect: { target: slider, pseudoElement: null } }] as unknown as Animation[];
+
+    view.rerender(<Rows ids={['b']} />);
+    frame();
+    const [ghost] = ghosts();
+    expect(ghost.querySelector('div')!.style.transform).toBe('matrix(1, 0, 0, 1, 4, 0)');
+    expect(ghost.querySelector('i')!.style.transform).toBe('translateX(5px)');
+  });
+
   it('under reduced motion nothing travels: what changed fades out and in on `fast`', () => {
     const view = render(<List ids={['a', 'b', 'c', 'd']} reduced />);
     view.rerender(<List ids={['c', 'a', 'b', 'd']} reduced />);

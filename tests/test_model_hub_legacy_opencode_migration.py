@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from config import v2_config
-from config.v2_config import ModelHubBackendModelConfig, ModelHubConfig, V2Config
+from config.v2_config import ModelHubBackendModelConfig, ModelHubConfig, V2Config, update_config_fields
 from core.services.settings import default_config
 from vibe import api
 
@@ -64,6 +64,83 @@ def _assert_migrated(path, original):
     # that requires the migration helper to read it (also the pre-fix parser).
     assert ModelHubConfig.from_payload(persisted["model_hub"]).to_payload() == loaded.model_hub.to_payload()
     return loaded
+
+
+def _pre_v5_opencode_payload(policy):
+    payload = _payload()
+    opencode = {
+        "backend": "opencode",
+        "mode": "direct",
+        "menu_kind": "open",
+        "mappings": [],
+        "menu": {"view": "featured", "checked": []},
+    }
+    ids = ["src_migration01", "src_migration02"]
+    preferred = list(reversed(ids))
+    payload["model_hub"] = {
+        "sources": [_source(source_id, "openai_responses", []) for source_id in ids],
+        "agents": {"opencode": opencode},
+        "subscription_hub_experimental": False,
+    }
+    if policy == "priority":
+        payload["model_hub"]["priority_order"] = preferred
+    else:
+        opencode["sources"] = {"policy": policy, "order": preferred}
+    payload["memory"] = {"enabled": False}
+    return payload
+
+
+@pytest.mark.parametrize("policy", ["priority", "follow", "custom"])
+def test_pre_v5_opencode_upgrade_clears_recovery_and_keeps_backups(tmp_path, caplog, policy):
+    """MODEL-HUB-MIGRATION-001: the v3.0.8/v3.0.9 empty OpenCode menus remain usable."""
+    payload = _pre_v5_opencode_payload(policy)
+    path, original = _write(tmp_path, payload)
+    recovery_backup = path.with_name("config.json.bak-recovery-20261228000000000000")
+    recovery_backup.write_bytes(original)
+
+    observer = V2Config.load(config_path=path)
+    assert api.client_config_payload(observer)["config_recovery"]["required"] is False
+    assert path.read_bytes() == original
+
+    started = V2Config.load(config_path=path, persist_migrations=True)
+    assert api.client_config_payload(started)["config_recovery"]["required"] is False
+    assert started.model_hub.agents["opencode"].mode == "direct"
+    assert started.model_hub.agents["opencode"].models == []
+    assert started.model_hub.agents["opencode"].sources.order == {
+        "priority": ["src_migration02", "src_migration01"],
+        "follow": ["src_migration01", "src_migration02"],
+        "custom": ["src_migration02", "src_migration01"],
+    }[policy]
+    assert "memory" not in json.loads(path.read_bytes())
+    [migration_backup] = tmp_path.glob("config.json.bak-model-hub-migration-*")
+    assert migration_backup.read_bytes() == recovery_backup.read_bytes() == original
+
+    update_config_fields(lambda config: setattr(config, "show_duration", False), config_path=path)
+    rewritten = path.read_bytes()
+    # The normal settings write produces a document the strict current parser accepts.
+    assert ModelHubConfig.from_payload(json.loads(rewritten)["model_hub"]).agents["opencode"].models == []
+    for persist in (False, True):
+        reloaded = V2Config.load(config_path=path, persist_migrations=persist)
+        assert api.client_config_payload(reloaded)["config_recovery"]["required"] is False
+        assert reloaded.show_duration is False
+        assert path.read_bytes() == rewritten
+    assert set(tmp_path.glob("config.json.bak-*")) == {recovery_backup, migration_backup}
+    assert migration_backup.read_bytes() == recovery_backup.read_bytes() == original
+    assert "Started with a recovered config" not in caplog.text
+
+
+def test_pre_v5_opencode_migration_does_not_clear_unrelated_recovery(tmp_path, caplog):
+    payload = _pre_v5_opencode_payload("follow")
+    payload["ui"]["chat_message_font_size"] = {"invalid": True}
+    path, original = _write(tmp_path, payload)
+
+    started = V2Config.load(config_path=path, persist_migrations=True)
+    assert api.client_config_payload(started)["config_recovery"]["required"] is True
+    assert started.recovered_sections == ("ui.chat_message_font_size",)
+    assert "Started with a recovered config" in caplog.text
+    assert path.read_bytes() == original
+    [backup] = tmp_path.glob("config.json.bak-recovery-*")
+    assert backup.read_bytes() == original
 
 
 @pytest.mark.parametrize("mode", ["direct", "hub"])

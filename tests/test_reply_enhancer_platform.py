@@ -2394,5 +2394,31 @@ class ReplyEnhancerPlatformTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(controller.im_client.uploaded_markdowns, [])
 
 
+@pytest.mark.parametrize('text', [
+    # A rule and the sources under it: twenty more of them took a million times as long.
+    'Text.\n\n---\n' + ' '.join(f'[{n}]' for n in range(400)) + ' are the sources.',
+    'Text.\n\n---\n' + '[a]\n' * 400 + 'word',
+    'Text.\n\n---\n' + '[a] | ' * 400 + 'word',
+    # Links, and one label that is none.
+    'Text.\n\n---\n' + '[a](https://example.org)\n' * 400 + '[b]',
+])
+def test_what_looks_like_a_row_of_buttons_never_stalls_the_reply(text):
+    """Every reply goes through here on the event loop. Its own processor time, however busy the machine is."""
+    begun = time.thread_time()
+    process_reply(text)
+    assert time.thread_time() - begun < 1
+
+
+@pytest.mark.parametrize('block,labels', [
+    ('\n---\n[Go] | [Stop]', ['Go', 'Stop']), ('\n----  \n\n [Go]\n[Stop] \n', ['Go', 'Stop']), ('\n---\n[Go]|[Stop]|', ['Go', 'Stop']),
+    ('\n---\n[Go](https://example.org/a_(b)) ｜ <https://example.org|Stop>', ['Go', 'Stop']), ('\n---\n[Go](#) [Stop]()', ['Go', 'Stop']),
+    ('\n---\n[a](https://example.org)\n\n[b](https://example.org)', []), ('\n---\n[1] [2] are the sources.', []), ('\n---\n[Go] | [Stop]\nword', []),
+])
+def test_what_is_a_row_of_buttons(block, labels):
+    reply = process_reply('Text.\n' + block)
+    assert [button.text for button in reply.buttons] == labels
+    assert reply.text.strip() == ('Text.' if labels else ('Text.\n' + block).strip())
+
+
 if __name__ == "__main__":
     unittest.main()

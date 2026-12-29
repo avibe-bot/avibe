@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import io
+import json
 import sys
 from unittest.mock import Mock
 
@@ -284,6 +285,46 @@ def test_send_letter_all_outcome_refusals_never_double_prefix_or_claim_not_sent_
             assert rc == 1 and text.startswith("Not sent: ")
 
 
+@pytest.mark.parametrize("code", ["not_confirmed", "missing_receipt"])
+def test_send_letter_uncertain_outcome_json_is_structured_success(send_invoke, code):
+    run, submit, _ = send_invoke
+    submit.return_value = result({
+        "ok": False,
+        "code": code,
+        "number": 50433,
+        "address": "qa@harbor",
+    })
+
+    assert run("qa@harbor", "--json") == (
+        0,
+        '{"address":"qa@harbor","number":50433,"run_id":null,"outcome":"not_certain"}\n',
+    )
+
+
+@pytest.mark.parametrize("payload, outcome", [
+    (dict(outcome="accepted"), "accepted"), (dict(outcome="accepted", stranger=True), "accepted"), (dict(outcome="taken"), "taken"), (dict(outcome="waiting"), "waiting"),
+    (dict(outcome="waiting", attempted_at="2026-12-28T10:00:00+00:00"), "not_certain"), (dict(outcome="not_confirmed"), "not_certain"), (dict(outcome="unknown"), "not_certain")])
+def test_a_program_reads_how_far_a_letter_has_come_as_a_partner_does(send_invoke, payload, outcome):
+    """An address and a number alone would say that it was sent."""
+    run, submit, _ = send_invoke
+    submit.return_value = result(dict(ok=True, address="qa@harbor", number=7, **payload))
+    code, line = run("qa@harbor", "--json")
+    assert code == 0 and json.loads(line) == dict(address="qa@harbor", number=7, run_id=None, outcome=outcome)
+    assert run("qa@harbor")[0] == 0
+
+
+def test_the_help_of_a_partner_with_a_mailbox_names_the_outcomes():
+    from vibe.cli_send import _HELP, _HELP_MAILBOX
+
+    assert "outcome: accepted, taken, waiting, waiting_for_your_user or not_certain" in _HELP_MAILBOX and "outcome" not in _HELP
+
+
+def test_an_outcome_of_a_later_version_is_an_error_for_both(send_invoke):
+    run, submit, _ = send_invoke
+    submit.return_value = result(dict(ok=True, address="qa@harbor", number=7, outcome="something_new"))
+    assert run("qa@harbor")[0] == run("qa@harbor", "--json")[0] == 1
+
+
 def test_send_letter_flags_refused_locally_and_never_retries_on_loss(send_invoke, monkeypatch, tmp_path):
     run, submit, _ = send_invoke
     monkeypatch.setattr("vibe.cli_send.caller_has_mailbox", lambda: True)
@@ -376,7 +417,7 @@ def test_send_help_mentions_letters_only_for_open_mailbox(monkeypatch, capsys):
     assert on_exit.value.code == 0
     on_help = capsys.readouterr().out
     assert "Send a message to a Bot or a Session of this Avibe, or a letter to another one. The text comes from standard input.\n" in on_help
-    assert "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), qa@harbor (on another Avibe), or product/50414 to answer that message\n" in on_help
+    assert "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), discord::channel::123 (a room of a chat app bound to you), qa@harbor (on another Avibe), or product/50414 to answer that message\n" in on_help
 
 
 def test_inbox_combines_messages_and_letters_and_escapes_text(box_invoke):
@@ -566,6 +607,14 @@ def test_box_6383_features_with_letters(box_invoke):
     # ADDRESS/NUMBER with @ on send --withdraw passes both address and number.
     submit.return_value = result({"ok": True, "number": 50433, "address": "qa@harbor", "already": False, "letter": True})
     assert run("send", "--withdraw", "qa@harbor/50433") == (0, "Withdrawn: 50433 to qa@harbor. It was not sent.\n")
+    assert submit.call_args.args[0]["arguments"] == {"number": 50433, "address": "qa@harbor"}
+
+    submit.reset_mock()
+    submit.return_value = result({"ok": True, "number": 50433, "address": "qa@harbor", "already": False, "letter": True})
+    assert run("send", "--withdraw", "qa@harbor/50433", "--json") == (
+        0,
+        '{"address":"qa@harbor","number":50433,"run_id":null}\n',
+    )
     assert submit.call_args.args[0]["arguments"] == {"number": 50433, "address": "qa@harbor"}
 
     # Bare NUMBER on inbox read quotes EVERY line of a letter (never _quote_forged_headers only),
@@ -1032,18 +1081,24 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
 
     expected_helps = {
         ("send", "--help"): (
-            "usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]\n"
+            "usage: vibe send [--react EMOJI | --edit | --withdraw | --done] ADDRESS[/N] [--todo LINE [--urgent | --no-rush]] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]\n"
             "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
-            "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), or product/50414 to answer that message\n"
+            "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), discord::channel::123 (a room of a chat app bound to you), or product/50414 to answer that message\n"
             "  --react EMOJI     put 👍 or another emoji on message N of the user, where a word would say no more; takes no text and notifies nobody. A question needs words\n"
             "  --edit            replace message N of yours to the user, until they write below it in that topic; one they have read notifies again. The earlier words stay readable (--withdraw removes them)\n"
             "  --withdraw        take message N back: one to the user, until they write below it, or one the other has not read yet\n"
+            "  --todo LINE       keeps this message on the user's to-do list until it is settled; LINE says in one line what they have to do. As ADDRESS/N, N being an open to-do of yours, it takes that one's place\n"
+            "  --urgent          with --todo: goes wrong if the user does not do it today\n"
+            "  --no-rush         with --todo: can lie for a week\n"
+            "  --done            strikes to-do N off that list, or N-1, one the user put there. The text says why, and they can read it\n"
+            "  --edit --todo LINE   gives to-do N-1 a clearer line; takes no text and changes no message\n"
             "  --text-file FILE  read the text from a UTF-8 file instead\n"
             "  --no-reply        no answer wanted\n"
             "  --when now        joins the running Turn, or starts one (default)\n"
             "  --when next       waits until the running Turn has ended\n"
             "  --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody\n"
             "  --reopen          into a topic that was ended: it comes back to the user, unread\n"
+            "  --json            print one JSON line with address, number, and run_id (null when no Run is created)\n"
             "example:\n"
             "  vibe send product <<'MSG_END'\n"
             "  The build is done.\n"
@@ -1133,6 +1188,13 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
     submit.return_value = result({"ok": True, "number": 50415, "address": "product", "already": False})
     assert cmd_send(parser.parse_args(["send", "--withdraw", "product/50415"])) == 0
     assert capsys.readouterr() == ("Withdrawn: 50415 to product. It was not read.\n", "")
+
+    submit.return_value = result({"ok": True, "number": 50415, "address": "product", "already": False})
+    assert cmd_send(parser.parse_args(["send", "--withdraw", "product/50415", "--json"])) == 0
+    assert capsys.readouterr() == (
+        '{"address":"product","number":50415,"run_id":null}\n',
+        "",
+    )
 
     you = _base_who_you()
     assert render_who(you) == (

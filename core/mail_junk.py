@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
-from core import mail, mail_names
+from core import mail, mail_names, mail_quiet
 from core.bots import list_bots_in
 from core.quick_ask import ask
 from core.runtime_work import RuntimeWorkItem
@@ -119,6 +119,7 @@ class JunkJudge:
             reserve_write_lock(conn)
             if conn.execute(letters.update().where(
                     c.id == uid, c.read_at.is_(None), c.quiet.is_(None), c.stranger == "outside").values(quiet=word)).rowcount:
+                mail_quiet.days_again(conn, [uid], mail._now())  # Junk has an end, whoever answered it once.
                 conn.execution_options(mail_friends_changed=True)
 
     async def process(self, item: RuntimeWorkItem) -> None:

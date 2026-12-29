@@ -1367,7 +1367,10 @@ class BrowserMainFlowHarness:
 
     def public_info(self) -> dict[str, Any]:
         """Sanitized metadata for test clients (never includes secrets or cookies)."""
+        cert = x509.load_pem_x509_certificate(self.cert_path.read_bytes())
+        spki = cert.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
         return {
+            "tls_spki_sha256": base64.b64encode(hashlib.sha256(spki).digest()).decode("ascii"),
             "control_url": self.control_url,
             "idp_origin": self.idp.issuer,
             "instances": {

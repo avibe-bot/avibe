@@ -173,6 +173,36 @@ OUTCOME_SENTENCES: dict[str, str] = {
     # A state or reason of a version this one does not know.
     "unknown": _UNKNOWN,
 }
+# To an ordinary address. Amazon has it, or has said why not.
+_ORDINARY_OUTCOME_SENTENCES: dict[str, str] = {
+    "accepted": "It is out to {to_addr}. If it comes back, you are told; that it was read is never told.",
+    "waiting": "Not sent yet. Avibe keeps trying by itself for up to 24 hours.",
+    "not_out": "Not sent: it could not go out within 24 hours. It is not sent again by itself.",
+    "not_confirmed": "Not confirmed: the mail to {to_addr} may have gone out, and nobody can say more.",
+    "withdrawn": "Not sent: the name it was written from is closed. It is not sent again by itself.",
+    "not_offered": "Not sent: ordinary mail cannot go out from this Avibe.",
+    "asks_stranger": "{to_addr} is not among your user's contacts, so they see this mail first and press Send, or do not. You are told if it does not go.",
+    "asks_automatic": "It answers an automatic mail, so your user sees it first and presses Send, or does not. You are told if it does not go.",
+    "asks_complained": "Somebody has reported a mail from this Avibe as spam. For 30 days your user sees each one first and presses Send, or does not.",
+    "declined": "Not sent: your user decided against it. Ask them what should be different before you write it again.",
+    "undecided": "Not sent: your user has not decided within seven days.",
+    "contact_blocked": "Not sent: your user has blocked {to_addr}.",
+    "day_full": "Not sent: today's number of ordinary mails from this Avibe is used up. It does not go tomorrow by itself: write it again then.",
+    "address_full": "Not sent: {to_addr} has got enough mail from this Avibe for one day. It does not go tomorrow by itself: write it again then.",
+    "stopped": "Not sent: avibe.bot has stopped ordinary mail from here, because mails were reported as spam or went to addresses that do not exist. Only avibe.bot can open it again; tell your user.",
+    "stopped_still": "Not sent: ordinary mail from this Avibe is still stopped. You were asked to tell your user about it; once is enough.",
+    "label_changed": "Not sent: this Avibe has another name now. Write it again, and it goes out under the new one.",
+    "not_yours": "Not sent: ordinary mail under this Avibe's name belongs to somebody who had the name before.",
+    "too_many_avibes": "Not sent: your user has too many Avibes that send ordinary mail.",
+    "kind_refused": "Not sent: files of this kind are not taken by mail.",
+    "not_accepted": "Not sent: the mail service did not take it.",
+    "no_such_address": "Not delivered: {to_addr} does not exist.",
+    "rejected": "Not delivered: the server of {to_addr} refuses it for good.",
+    "not_taken": "Not delivered: the server of {to_addr} did not take it. The mailbox may be full, or the mail too large for it.",
+    "virus": "Not sent: a virus was found in one of its files.",
+    "known_dead": "Not sent: earlier mail to {to_addr} came back for good.",
+    "complained": "{to_addr} has reported this mail as spam. Do not write there again.",
+}
 # To an Avibe that is no friend. It never sends anything back.
 _STRANGER_OUTCOME_SENTENCES: dict[str, str] = {
     "accepted": "Left at avibe.bot for {to_addr}. {avibe} is no friend, so whether it came is never told.",
@@ -196,6 +226,7 @@ ANSWERS_QUIET = (
     "Your user has blocked {avibe}; {avibe} is not told. "
     "As long as the block stands, its answers come without a notice and are deleted after 30 days."
 )
+WAITING_UNCONFIRMED_ORDINARY = "Not certain: the mail may have gone out. It is not sent again by itself; what is heard of it stands here."
 WAITING_UNCONFIRMED = "Not confirmed yet: the letter may have left. Avibe keeps asking for up to 24 hours."
 _ERRORS = {
     "mailbox_disabled": "Mailboxes aren't available on this Avibe.",
@@ -264,8 +295,11 @@ def outcome_sentence(outcome: str, to_addr: str, *, attempted_at: str | None = N
     ``attempted_at`` is set while an earlier try may have arrived. "Not sent
     yet" would then claim too much.
     """
+    ordinary = "." in _shown_addr(to_addr).rpartition("@")[2]
     if outcome == "waiting" and attempted_at:
-        template = WAITING_UNCONFIRMED
+        template = WAITING_UNCONFIRMED_ORDINARY if ordinary else WAITING_UNCONFIRMED
+    elif ordinary and outcome in _ORDINARY_OUTCOME_SENTENCES:
+        template = _ORDINARY_OUTCOME_SENTENCES[outcome]
     elif stranger and outcome in _STRANGER_OUTCOME_SENTENCES:
         template = _STRANGER_OUTCOME_SENTENCES[outcome]
     elif owner and outcome in _OWNER_OUTCOME_SENTENCES:
@@ -287,10 +321,12 @@ def outgoing_outcome(outgoing: dict | None) -> str:
     if not isinstance(outgoing, dict):
         return "missing_receipt"
     state, reason = outgoing.get("state"), outgoing.get("reason")
+    if state == "waiting" and reason in ("asks_stranger", "asks_automatic", "asks_complained"):
+        return reason
     if state == "failed":
         if reason == "address_changed":
             return "failed"
-        if isinstance(reason, str) and reason in OUTCOME_SENTENCES and reason not in NON_ERROR_OUTCOMES:
+        if isinstance(reason, str) and (reason in OUTCOME_SENTENCES or reason in _ORDINARY_OUTCOME_SENTENCES) and reason not in NON_ERROR_OUTCOMES:
             return reason
         return "unknown"
     if isinstance(state, str) and state in NON_ERROR_OUTCOMES:

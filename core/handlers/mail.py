@@ -29,7 +29,7 @@ _REMOTE_SEND_MARGIN_SECONDS = 10.0
 # Known refusals before storage. Never forward a new code as a lost receipt.
 _UNQUEUED = frozenset({
     "not_offered", "not_a_bot", "no_own_mailbox", "invalid_address", "outside_address", "not_a_friend", "asked", "no_text",
-    "too_large", "reply_name_closed", "unread_answer", "hop_limit", "rate_limited", "blocked", "key_changed",
+    "too_large", "reply_name_closed", "unproven_answer", "unread_answer", "hop_limit", "rate_limited", "blocked", "key_changed",
     "no_mailbox", "mailbox_full", "no_exchange", "not_paired", "pair_again", "later", "instance_access_forbidden",
 })
 
@@ -67,7 +67,8 @@ def _no_exchange(to_addr: str) -> dict:
     }
 
 
-def _numbered(store, session_id, args):
+def _admitted(store, session_id):
+    """The pairing, if this caller has a mailbox to write from."""
     from vibe.mailboxes import availability
     authority = mail_box.owner()
     with store.engine.connect() as conn:
@@ -79,10 +80,10 @@ def _numbered(store, session_id, args):
         raise MailError("not_paired") from None
     if reason := availability(authority, config):
         raise MailError(reason)
-    bot = store.require_writer(session_id)
-    name, label, answer = mail_box.parse(args.address)
-    if "." in label:
-        raise MailError("outside_address")
+    return config, store.require_writer(session_id)
+
+
+def _numbered(store, config, bot, name, label, answer):
     target = Address(name, label)
     with store._connection(history=True) as conn:
         if label in (instance_label(config), "local"):
@@ -90,6 +91,56 @@ def _numbered(store, session_id, args):
             raise MailError("this_avibe", bot=local, own=local == bot)
         parent = mail_box.parent(conn, bot, f"{name}@{label}", answer) if answer else None
     return target, parent, answer
+
+
+_ORDINARY_WAIT = 25.0
+
+
+def _topic(store, sid, begun) -> tuple[str | None, str | None]:
+    """The topic where its user spoke last in the Turn that writes, so where he waits: should he be asked, the card stands there.
+    And the same as the partner reads it. Looked up here, while it is known who calls."""
+    from storage import rooms
+    from storage.resource_access_service import resolve_resource_access_context
+
+    reader = resolve_resource_access_context()
+    with store._connection(history=True) as conn:
+        topic = rooms.card_topic_unnamed(conn, reader, sid, begun)
+        return topic, rooms.card_stands_in(conn, reader, sid, topic)
+
+
+def _send_ordinary(exchange, store, config, sid, address, answer, args, place=(None, None), *, queued_at=None, queue_budget=None):
+    """Kept here first, then its own lane takes it. Most are out within seconds, so that is waited for."""
+    from core import mail_sending
+
+    if exchange is None or (queued_at is not None and _monotonic() - queued_at >= queue_budget):
+        return dict(ok=False, code="no_exchange", address=address)
+    try:
+        uid = mail_sending.write(store, config, sid, address, args.message, subject=getattr(args, "subject", None),
+                                 files=getattr(args, "files", None) or (), answers=answer, topic=place[0])
+    except (MailError, LookupError) as exc:
+        reply = _error_response(exc)
+        if answer and reply["code"] == "not_found":
+            reply["code"] = "wrong_answer"
+        return {**reply, "address": address, **(dict(number=answer) if answer else {})}
+    # Two at a time wait, as for a friend's receipt: the letters between Avibes go through the same few workers.
+    slot = exchange._receipt_waits.acquire(blocking=False)
+    until = _monotonic() + (_ORDINARY_WAIT if slot else 0)
+    try:
+        while True:
+            with store._connection(history=True) as conn:
+                number, state, reason, attempted, bot, known = conn.execute(mail_sending.standing(uid)).one()
+            if state != "waiting" or known in ("uncertain", "asks") or _monotonic() >= until or exchange.stop.wait(.25):
+                break
+    finally:
+        if slot:
+            exchange._receipt_waits.release()
+    fields = dict(address=address, number=number, ordinary=True)
+    if state == "failed":
+        store.acknowledge_failure(bot, sid, uid)  # He reads it right here.
+        return dict(ok=False, code=reason, **fields)
+    if known == "asks":
+        return dict(ok=True, outcome="asks", why=reason, stands_in=place[1], **fields, **(dict(answers=answer) if answer else {}))
+    return dict(ok=True, outcome=state, **fields, **(dict(answers=answer) if answer else {}), **(dict(attempted_at=attempted) if attempted else {}))
 
 
 def _send_numbered(exchange, store, sid, target, body, parent, answer, *, queued_at=None, queue_budget=None):
@@ -157,6 +208,7 @@ def _execute(
     exchange: Any = None,
     defer_remote: bool = False,
     send_executor: Any = None,
+    begun: str | None = None,
 ):
     verb = args.mail_command
     if verb in ("propose", "retract"):
@@ -164,7 +216,14 @@ def _execute(
         return propose(store, session_id, args)
     if verb == "letter":
         try:
-            target, parent, answer = _numbered(store, session_id, args)
+            config, bot = _admitted(store, session_id)
+            name, label, answer = mail_box.parse(args.address)
+            if "." in label:
+                deliver = functools.partial(_send_ordinary, exchange, store, config, session_id, f"{name}@{label}", answer, args, _topic(store, session_id, begun))
+                return _submit(deliver, f"{name}@{label}", defer_remote, send_executor)
+            if getattr(args, "subject", None) or getattr(args, "files", None):
+                raise MailError("only_ordinary")
+            target, parent, answer = _numbered(store, config, bot, name, label, answer)
         except MailError as exc:
             if exc.code == "mailbox_disabled":
                 return _error_response(MailError("not_offered"))
@@ -216,6 +275,7 @@ def execute_mail(
     exchange: Any = None,
     defer_remote: bool = False,
     send_executor: Any = None,
+    begun: str | None = None,
 ):
     try:
         result = _execute(
@@ -225,6 +285,7 @@ def execute_mail(
             exchange=exchange,
             defer_remote=defer_remote,
             send_executor=send_executor,
+            begun=begun,
         )
     except (MailError, LookupError) as exc:
         return _error_response(exc)

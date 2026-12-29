@@ -417,6 +417,11 @@ export class ShowPageVoiceDictation {
     this.keeper?.forget();
   }
 
+  /** Move this take's durable recovery target onto a real session once pending creation adopts. */
+  retarget(sessionId: string): void {
+    this.keeper?.retarget(sessionId);
+  }
+
   /**
    * The surface holding this take is gone (unmounted, navigated away). Nothing is sent from it,
    * but nothing is lost either: a take still recording finishes (what was heard is kept), one

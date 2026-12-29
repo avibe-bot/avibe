@@ -5,6 +5,7 @@ import hashlib
 import json
 from dataclasses import replace
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -33,6 +34,7 @@ from tests.test_vibey_agent import (  # noqa: F401 (fixtures)
     _Harness,
     _insert_session,
     _owner_settled,
+    _turn,
     engine,
     session,
 )
@@ -116,6 +118,359 @@ async def test_reset_is_a_silent_drop_and_prefixes_only_the_first_model_request(
     assert b"old user conversation" not in _wire_bytes(first) + _wire_bytes(second)
     assert b"old Bot reply" not in _wire_bytes(first) + _wire_bytes(second)
     assert b"Conversation reset" not in _wire_bytes(first) + _wire_bytes(second)
+
+
+@pytest.mark.parametrize('damage', ['json', 'version', 'input', 'overlong'])
+async def test_partner_reset_survives_cold_reopen_without_rewriting_history(engine, session, tmp_path, damage, monkeypatch):
+    sid = 'ses_main'
+    with engine.begin() as conn:
+        _insert_session(conn, sid, _SCOPES['avibe'])
+    replies = ('fresh', 'again') if damage == 'overlong' else ('reply one', 'fresh', 'again')
+    bot = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(t))] for t in replies], session_id=sid)
+    first = bot.request('old input' if damage != 'overlong' else 'x' * 120_000)
+    await bot.agent.handle_message(first)
+    await bot.agent.store.append_payload(sid, 'replay_refusal', {
+        'version': 1, 'source_identity': 'old-source', 'payloads': ['signature'],
+    })
+    if damage == 'overlong':
+        assert not bot.provider.requests and bot.controller.terminals[-1]['is_error']
+        _owner_settled(engine, first)
+    else:
+        with engine.begin() as conn:
+            mid, raw = conn.exec_driver_sql(
+                'SELECT id,content_json FROM messages WHERE session_id=? AND context_seq=?',
+                (sid, 1 if damage == 'input' else 2),
+            ).one()
+            data = json.loads(raw)
+            data['model']['version'] = 999
+            broken = json.dumps(data) if damage == 'version' else '{'
+            conn.exec_driver_sql('UPDATE messages SET content_json=? WHERE id=?', (broken, mid))
+        bot.new_agent()
+        failed = bot.request('does not reach the provider')
+        await bot.agent.handle_message(failed)
+        assert len(bot.provider.requests) == 1 and bot.controller.terminals[-1]['is_error']
+        # The adapter fails before accepting this Delivery. A real reset joins
+        # its owner; exercise both sides of the definitive not-written receipt.
+        assert not (await bot.agent.reset_conversation(sid, notice='blocked'))['ok']
+        with engine.begin() as conn:
+            tid = _turn(failed.context)
+            delivery, = message_deliveries.deliveries_for_turn(conn, tid)
+            assert message_deliveries.terminalize_turn(
+                conn, tid, outcome='not_written', settled_by='adapter', evidence_kind='prewrite',
+            )['changed']
+        assert not (await bot.agent.reset_conversation(sid, notice='blocked'))['ok']
+        with engine.begin() as conn:
+            assert message_deliveries.record_definitive_attempt(
+                conn, delivery['id'], expected_version=delivery['version'], expected_states=('claimed',),
+                outcome='not_written', next_state='retired',
+            )
+
+    def original():
+        with engine.connect() as conn:
+            return conn.exec_driver_sql(
+                'SELECT * FROM messages WHERE session_id=? ORDER BY id', (sid,),
+            ).all()
+
+    if damage == 'version':
+        from storage import agent_transcript as transcript
+
+        # A newer reader understands both generations. No write to the old row.
+        read_version = transcript._is_current_version
+        with monkeypatch.context() as upgraded:
+            upgraded.setattr(transcript, '_is_current_version', lambda p: p.get('version') == 999 or read_version(p))
+            prior = await bot.agent.store.load_for_preview(sid)
+            assert any(r.row_id == mid for r in prior.entries)
+    before = original()
+    cut = await bot.agent.reset_conversation(sid, notice='Conversation reset')
+    assert cut['ok'] and cut['changed']
+    assert set(before) <= set(original())
+    engine.dispose()  # Reopen from disk with no warm connections or adapter state.
+    bot.new_agent()
+    await bot.agent.handle_message(bot.request('new question'))
+    assert not bot.controller.terminals[-1]['is_error']
+    assert b'new question' in _wire_bytes(bot.provider.requests[-1])
+    assert b'conversation reset by the user' in _wire_bytes(bot.provider.requests[-1])
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_events SET metadata_json='{}' WHERE session_id=? AND event_type='context_compaction'", (sid,))
+        if damage == 'version':
+            monkeypatch.setattr(transcript, '_is_current_version', lambda p: p.get('version') == 999 or read_version(p))
+            assert conn.exec_driver_sql('SELECT content_json FROM messages WHERE id=?', (mid,)).scalar_one() == broken
+    bot.new_agent()
+    await bot.agent.handle_message(bot.request('later question'))
+    assert not bot.controller.terminals[-1]['is_error']
+    assert set(before) <= set(original())
+    wire = _wire_bytes(bot.provider.requests[-1])
+    assert b'fresh' in wire and b'new question' in wire and b'later question' in wire
+    assert b'conversation reset by the user' not in wire
+    for request in bot.provider.requests[-2:]:
+        assert ('old-source', 'signature') in request.endpoint.opaque_refused
+        body = _wire_bytes(request)
+        assert b'old input' not in body and b'reply one' not in body and b'x' * 1000 not in body
+
+
+MARKER = 'words-of-the-damaged-row'
+
+
+def _refused_as(caplog, why, row):
+    """One line for whoever reads the log: the condition and the row, nothing the row holds."""
+    lines = [record.getMessage() for record in caplog.records if record.name == 'storage.unreadable_reset']
+    assert lines == ([] if why is None else [
+        f'Reset over an unreadable history refused: {why}, Session=ses_main, row={row}'])
+    assert MARKER not in caplog.text
+
+
+@pytest.mark.parametrize(('risk', 'why'), [
+    ('busy', 'open_work'), ('lineage', 'fork_or_return'), ('returned', 'fork_or_return'),
+    ('unsettled', 'missing_completion_facts'), ('several', 'several_damaged_rows'),
+    ('open', 'missing_completion_facts'), ('slot', 'missing_completion_facts'), ('race', 'lost_race'), ('replace', 'lost_race'),
+    ('read_fault', None), ('accepted', 'open_work'), ('lock', 'database_busy'),
+    ('unknown_call', 'missing_completion_facts'),
+])
+async def test_reset_never_treats_uncertainty_as_empty_history(engine, session, tmp_path, monkeypatch, caplog, risk, why):
+    from storage.agent_transcript import TranscriptError
+
+    sid = 'ses_main'
+    with engine.begin() as conn:
+        _insert_session(conn, sid, _SCOPES['avibe'])
+    bot = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('answer'))]], session_id=sid)
+    first = bot.request('before')
+    await bot.agent.handle_message(first)
+    if risk == 'accepted':
+        tid = _turn(first.context)
+        delivery, attempt = bot.open_steer('not consumed yet', tid, bot.controller.started[-1])
+        bot.accept_steer(delivery, attempt, tid)
+    with engine.begin() as conn:
+        if risk != 'busy':
+            message_deliveries.terminalize_turn(
+                conn, _turn(first.context), outcome='failed' if risk in ('unsettled', 'several') else 'completed',
+                settled_by='adapter', evidence_kind='test',
+            )
+        if risk == 'unknown_call':
+            conn.exec_driver_sql(
+                "UPDATE messages SET content_json=json_set(content_json, '$.model.version', 999, "
+                "'$.model.message.content[0].type', 'tool_call') WHERE session_id=? AND context_seq=2", (sid,),
+            )
+        else:
+            conn.exec_driver_sql('UPDATE messages SET content_json=? WHERE session_id=? AND context_seq=2', ('{' + MARKER, sid))
+        if risk == 'several':
+            conn.exec_driver_sql('UPDATE messages SET content_json=? WHERE session_id=? AND context_seq=1', ('{' + MARKER, sid))
+        if risk == 'slot':
+            conn.exec_driver_sql(
+                "UPDATE messages SET metadata_json=json_set(metadata_json, '$.call_job_slot_v1', 1) "
+                'WHERE session_id=? AND context_seq=2', (sid,),
+            )
+        if risk == 'lineage':
+            conn.exec_driver_sql(
+                "UPDATE agent_sessions SET metadata_json=json_set(metadata_json, '$.fork_source_session_id', 'other') "
+                'WHERE id=?', (sid,),
+            )
+    store = bot.agent.store
+    if risk == 'open':
+        call = ToolCallBlock(id='unresolved', name='bash', arguments={})
+        await store.append_response(sid, assistant('', calls=(call,)), final=False)
+    if risk == 'read_fault':
+        monkeypatch.setattr(store, 'load_for_run', AsyncMock(side_effect=TranscriptError('not a decoder fault')))
+    if risk == 'returned':
+        from storage import unreadable_reset
+
+        monkeypatch.setattr(unreadable_reset, 'read_projection', lambda *_: SimpleNamespace(boundary=object()))
+    if risk in ('race', 'replace'):
+        reset = store.reset_conversation
+
+        async def write_before_cut(*args, **kwargs):
+            if risk == 'race':
+                await store.append_response(sid, assistant('other writer'), final=True)
+            else:
+                with engine.begin() as conn:
+                    conn.exec_driver_sql("UPDATE messages SET content_json='{}' WHERE session_id=? AND context_seq=2", (sid,))
+            return await reset(*args, **kwargs)
+
+        monkeypatch.setattr(store, 'reset_conversation', write_before_cut)
+    with engine.connect() as blocker:
+        if risk == 'lock':
+            blocker.exec_driver_sql('BEGIN IMMEDIATE')
+        assert await bot.agent.reset_conversation(sid, notice='blocked') == {'ok': False, 'code': 'session_reset_busy'}
+    assert not bot.rows('notify')
+    with engine.connect() as conn:
+        row = conn.exec_driver_sql('SELECT id FROM messages WHERE session_id=? AND context_seq=2', (sid,)).scalar_one()
+    _refused_as(caplog, why, row)
+    with engine.connect() as conn:
+        assert not conn.exec_driver_sql(
+            "SELECT id FROM agent_events WHERE session_id=? AND event_type='context_compaction'", (sid,),
+        ).first()
+
+
+@pytest.mark.parametrize('damaged', ['step', 'result', 'second_result', 'older_step', 'older_result', 'version_step', 'version_result'])
+async def test_reset_crosses_a_settled_tool_batch_without_replaying_it(engine, session, tmp_path, damaged):
+    from storage.agent_transcript import TranscriptError
+
+    sid = 'ses_main'
+    with engine.begin() as conn:
+        _insert_session(conn, sid, _SCOPES['avibe'])
+    call = ToolCallBlock('reused', 'read', {})
+    calls = (call, ToolCallBlock('sibling', 'read', {})) if damaged == 'second_result' else (call,)
+    scripts = [[Done(assistant('old step', calls=calls))], [Done(assistant('old answer'))]]
+    if damaged.startswith('older'):
+        scripts.append([Done(assistant('later answer'))])
+    scripts.extend([[Done(assistant('new step', calls=(call,)))], [Done(assistant('new answer'))]])
+    bot = _Harness(engine, tmp_path, 'avibe', scripts, session_id=sid)
+    first = bot.request('old question')
+    await bot.agent.handle_message(first)
+    assert not bot.controller.terminals[-1]['is_error'] and len(bot.provider.requests) == 2
+    last = first
+    if damaged.startswith('older'):
+        last = bot.request('later question')
+        await bot.agent.handle_message(last)
+    table = 'messages' if damaged.endswith('step') else 'agent_events'
+    seq = 2 if damaged.endswith('step') else 4 if damaged == 'second_result' else 3
+    with engine.begin() as conn:
+        assert message_deliveries.terminalize_turn(
+            conn, _turn(last.context), outcome='completed', settled_by='adapter', evidence_kind='test',
+        )['changed']
+        if damaged.startswith('version'):
+            path = '$.model.version' if table == 'messages' else '$.version'
+            change = 'json_set(content_json, ?, 999)'
+            args = (path, sid, seq)
+        else:
+            change = "'{'"
+            args = (sid, seq)
+        assert conn.exec_driver_sql(
+            f'UPDATE {table} SET content_json={change} WHERE session_id=? AND context_seq=?', args,
+        ).rowcount == 1
+
+    def history():
+        with engine.connect() as conn:
+            return {tuple(row) for name in ('messages', 'agent_events') for row in conn.exec_driver_sql(
+                f'SELECT id,context_seq,content_json,metadata_json FROM {name} WHERE session_id=? AND context_seq IS NOT NULL',
+                (sid,),
+            )}
+
+    before = history()
+    bot.new_agent()
+    with pytest.raises(TranscriptError):
+        await bot.agent.store.load_for_run(sid)
+    sent = len(bot.provider.requests)
+    assert (await bot.agent.reset_conversation(sid, notice='reset'))['ok']
+    assert len(bot.provider.requests) == sent
+    engine.dispose()
+    bot.new_agent()
+    await bot.agent.handle_message(bot.request('new question'))
+    assert not bot.controller.terminals[-1]['is_error'] and len(bot.provider.requests) == sent + 2
+    assert before <= history()
+    for request in bot.provider.requests[-2:]:
+        body = _wire_bytes(request)
+        assert b'new question' in body and b'old question' not in body and b'old step' not in body
+        assert b'old answer' not in body and b'later answer' not in body
+    assert b'new step' in _wire_bytes(bot.provider.requests[-1])
+
+
+@pytest.mark.parametrize('risk', [
+    'failed', 'no_successor', 'wrong_turn', 'unrecorded', 'other_open', 'changed_answer', 'wrong_id', 'extra_call',
+])
+async def test_tool_damage_requires_independent_settlement(engine, session, tmp_path, monkeypatch, caplog, risk):
+    from storage import unreadable_reset
+
+    sid = 'ses_main'
+    with engine.begin() as conn:
+        _insert_session(conn, sid, _SCOPES['avibe'])
+    call = ToolCallBlock('read_1', 'read', {})
+    bot = _Harness(engine, tmp_path, 'avibe', [
+        [Done(assistant('', calls=(call,)))], [Done(assistant('answer'))],
+    ], session_id=sid)
+    first = bot.request('before')
+    await bot.agent.handle_message(first)
+    with engine.begin() as conn:
+        assert message_deliveries.terminalize_turn(
+            conn, _turn(first.context), outcome='failed' if risk == 'failed' else 'completed',
+            settled_by='adapter', evidence_kind='test',
+        )['changed']
+        if risk == 'extra_call':
+            conn.exec_driver_sql(
+                "UPDATE messages SET content_json=json_set(content_json, '$.model.version', 999, "
+                "'$.model.message.content[#]', json_object('type','tool_call','id','missing','name','read','arguments',json('{}'))) "
+                'WHERE session_id=? AND context_seq=2', (sid,),
+            )
+        elif risk == 'wrong_id':
+            conn.exec_driver_sql(
+                "UPDATE agent_events SET content_json=json_set(content_json, '$.version', 999, '$.message.tool_call_id', 'other') "
+                'WHERE session_id=? AND context_seq=3', (sid,),
+            )
+        else:
+            assert conn.exec_driver_sql(
+                "UPDATE agent_events SET content_json='{' WHERE session_id=? AND context_seq=3", (sid,),
+            ).rowcount == 1
+        if risk == 'no_successor':
+            conn.exec_driver_sql('UPDATE messages SET context_seq=NULL WHERE session_id=? AND context_seq=4', (sid,))
+        if risk == 'wrong_turn':
+            conn.exec_driver_sql("UPDATE agent_events SET turn_id='other' WHERE session_id=? AND context_seq=3", (sid,))
+        if risk == 'unrecorded':
+            conn.exec_driver_sql(
+                "UPDATE messages SET metadata_json=json_remove(metadata_json, '$.tool_projection.calls') "
+                'WHERE session_id=? AND context_seq=2', (sid,),
+            )
+    if risk == 'other_open':
+        await bot.agent.store.append_response(sid, assistant('', calls=(call,)), final=False)
+    if risk == 'changed_answer':
+        reserve = unreadable_reset.try_reserve_write_lock
+        raced = []
+
+        def change_before_reservation(conn):
+            with engine.begin() as other:
+                other.exec_driver_sql("UPDATE messages SET content_json='{}' WHERE session_id=? AND context_seq=4", (sid,))
+            raced.append(True)
+            return reserve(conn)
+
+        monkeypatch.setattr(unreadable_reset, 'try_reserve_write_lock', change_before_reservation)
+    assert await bot.agent.reset_conversation(sid, notice='reset') == {'ok': False, 'code': 'session_reset_busy'}
+    assert not bot.rows('notify')
+    if risk == 'changed_answer':
+        assert raced == [True]
+    with engine.connect() as conn:
+        table, seq = ('messages', 2) if risk == 'extra_call' else ('agent_events', 3)
+        row = conn.exec_driver_sql(f'SELECT id FROM {table} WHERE session_id=? AND context_seq=?', (sid, seq)).scalar_one()
+    _refused_as(caplog, 'lost_race' if risk == 'changed_answer' else 'missing_completion_facts', row)
+
+
+@pytest.mark.parametrize('change', ['elsewhere', 'same_row', 'turn'])
+async def test_reset_checks_local_evidence_not_database_wide_quiescence(engine, session, tmp_path, monkeypatch, change):
+    from storage import unreadable_reset
+
+    sid = 'ses_main'
+    with engine.begin() as conn:
+        _insert_session(conn, sid, _SCOPES['avibe'])
+    bot = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('answer'))]], session_id=sid)
+    first = bot.request('before')
+    await bot.agent.handle_message(first)
+    tid = _turn(first.context)
+    with engine.begin() as conn:
+        assert message_deliveries.terminalize_turn(
+            conn, tid, outcome='completed', settled_by='adapter', evidence_kind='test',
+        )['changed']
+        conn.exec_driver_sql("UPDATE messages SET content_json='{' WHERE session_id=? AND context_seq=2", (sid,))
+
+    # Commit during the expensive read, not while the final writer is held.
+    read = unreadable_reset._range
+    competed = []
+
+    def concurrent_commit(*args, **kwargs):
+        rows = read(*args, **kwargs)
+        with engine.begin() as other:
+            if change == 'same_row':
+                other.exec_driver_sql("UPDATE messages SET content_json='{}' WHERE session_id=? AND context_seq=2", (sid,))
+            elif change == 'turn':
+                other.exec_driver_sql("UPDATE session_turns SET terminal_outcome='failed' WHERE id=?", (tid,))
+            else:
+                other.exec_driver_sql("INSERT INTO state_meta(key,value_json,updated_at) VALUES ('unrelated','1','now')")
+        competed.append(True)
+        return rows
+
+    monkeypatch.setattr(unreadable_reset, '_range', concurrent_commit)
+    result = await bot.agent.reset_conversation(sid, notice='reset')
+    assert competed == [True]
+    if change == 'elsewhere':
+        assert result['ok'] and result['changed'] and len(bot.rows('notify')) == 1
+    else:
+        assert result == {'ok': False, 'code': 'session_reset_busy'} and not bot.rows('notify')
 
 
 @pytest.mark.parametrize("retry_on_wire", [True, False])
@@ -439,7 +794,12 @@ async def test_unread_words_run_once_after_a_stop_and_a_reset(engine, session, t
         assert new_wire.count(first) == new_wire.count(second) == 1
         assert new_wire.index(b"conversation reset by the user") < new_wire.index(first) < new_wire.index(second)
         expected = ["discard old work", *steers, "Conversation reset"]
-        assert visible == (expected if forwarded else [*expected, "answer after reset"])
+        assert visible == expected
+        if not forwarded:
+            assert any(
+                row.kind == "response" and "answer after reset" in repr(row.message.content)
+                for row in await bot.context_rows()
+            )
     finally:
         running.cancel()
         if reset is not None:
@@ -752,8 +1112,11 @@ async def test_cli_reset_recovers_a_repeatedly_rejected_bot(engine, session, tmp
         _owner_settled(engine, failed)
     assert len(bot.provider.requests) == 3
     assert len(bot.rows("notify")) == 2
-    history = [*bot.rows("user"), *bot.rows("result")]
-    assert any(row["content_text"] == "old reply" for row in history)
+    history = [*bot.rows("user"), *bot.rows("assistant")]
+    assert any(
+        row.kind == "response" and "old reply" in repr(row.message.content)
+        for row in await bot.context_rows()
+    )
 
     controller = TurnController()
     controller.agent_service.agents["vibey"] = bot.agent
@@ -785,7 +1148,7 @@ async def test_cli_reset_recovers_a_repeatedly_rejected_bot(engine, session, tmp
         assert await asyncio.to_thread(cli.cmd_session_reset, args) == 1
         denied = json.loads(capsys.readouterr().err)
         assert denied["details"]["minimum_role"] == "member"
-        assert [*bot.rows("user"), *bot.rows("result")] == history
+        assert [*bot.rows("user"), *bot.rows("assistant")] == history
         for key, value in CallerContext(
             session_id=bot_id, is_remote=True, resource_user_context=_snapshot("member"),
         ).to_env().items():
@@ -801,15 +1164,18 @@ async def test_cli_reset_recovers_a_repeatedly_rejected_bot(engine, session, tmp
         assert await asyncio.to_thread(cli.cmd_session_reset, args) == 0
         receipt = json.loads(capsys.readouterr().out)
     assert receipt["ok"] and receipt["session_id"] == bot_id
-    assert [*bot.rows("user"), *bot.rows("result")] == history
+    assert [*bot.rows("user"), *bot.rows("assistant")] == history
     assert any(row["id"] == receipt["message_id"] and row["content_text"] == "已重置对话"
                for row in bot.rows("notify"))
     assert context_view(await bot.context_rows()).messages == ()
     await bot.agent.handle_message(bot.request("new input"))
+    assert any(
+        row.kind == "response" and "recovered reply" in repr(row.message.content)
+        for row in await bot.context_rows()
+    )
     with engine.connect() as conn:
         readable = messages_service.list_session_messages(conn, session_id=bot_id)["messages"]
-    assert any(row["text"] == "recovered reply" for row in readable)
-    assert {row["id"] for row in history} <= {row["id"] for row in readable}
+    assert {row["id"] for row in bot.rows("user") if row["content_text"] != "new input"} <= {row["id"] for row in readable}
     controller.cli_control_stores.close()
 
 

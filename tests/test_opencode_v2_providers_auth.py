@@ -1629,3 +1629,331 @@ async def test_disconnect_cannot_confirm_removal_while_login_remains(monkeypatch
     with pytest.raises(OpenCodeV2CredentialReadError):
         await client.remove_provider_auth("openai")
     assert deleted == (["/api/credential/c_oai"] if case == "delete_404" else [])
+
+
+@pytest.mark.asyncio
+async def test_v2_offline_auth_and_custom_provider_delete_ignore_stale_v1_auth_json(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Contract: Provider auth/custom-provider deletion checks the running server protocol first (so a running 1.x server still revokes auth.json even when 2.x is on PATH), and ignores stale V1 auth.json when running V2 or disabled on V2."""
+    stale_auth = {
+        "openai": {"type": "api", "key": "sk-stale-oai"},
+        "my-relay": {"type": "api", "key": "sk-stale-relay"},
+    }
+    _setup_auth_save_case(
+        monkeypatch,
+        tmp_path,
+        cli_version="2.0.32",
+        enabled=False,
+        legacy_auth=stale_auth,
+    )
+    cfg_path = _user_config_path(tmp_path)
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "openai": {"settings": {"apiKey": "sk-cfg-oai"}},
+                    "my-relay": {
+                        "package": "@ai-sdk/openai-compatible",
+                        "settings": {"baseURL": "https://relay.example/v1", "apiKey": "sk-cfg-relay"},
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    res_auth = await api.delete_opencode_provider_auth_async("openai")
+    assert res_auth["ok"] is True
+    res_custom = await api.delete_opencode_custom_provider_async("my-relay")
+    assert res_custom["ok"] is True
+    assert json.loads(opencode_config.get_opencode_auth_path().read_text(encoding="utf-8")) == stale_auth
+    saved = opencode_config.load_first_opencode_user_config().config or {}
+    assert "my-relay" not in (saved.get("providers") or {})
+
+    v2_server = SimpleNamespace(protocol=PROTOCOL_V2, remove_provider_auth=AsyncMock(return_value=True))
+    v2_release = AsyncMock()
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=SimpleNamespace(server=v2_server, release=v2_release)))
+    res_live_v2 = await api.delete_opencode_provider_auth_async("openai")
+    assert res_live_v2["ok"] is True
+    v2_server.remove_provider_auth.assert_not_awaited()
+    v2_release.assert_awaited_once()
+
+    v1_server = SimpleNamespace(protocol="v1", remove_provider_auth=AsyncMock(return_value=True))
+    v1_release = AsyncMock()
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=SimpleNamespace(server=v1_server, release=v1_release)))
+    res_live_v1 = await api.delete_opencode_provider_auth_async("openai")
+    assert res_live_v1["ok"] is True
+    v1_server.remove_provider_auth.assert_awaited_once_with("openai")
+    v1_release.assert_awaited_once()
+
+    v1_fail_server = SimpleNamespace(
+        protocol="v1",
+        remove_provider_auth=AsyncMock(side_effect=RuntimeError("v1 delete failed")),
+    )
+    monkeypatch.setattr(
+        api,
+        "_opencode_lease",
+        AsyncMock(return_value=SimpleNamespace(server=v1_fail_server, release=AsyncMock())),
+    )
+    res_live_v1_fail = await api.delete_opencode_provider_auth_async("openai")
+    assert res_live_v1_fail["ok"] is False
+
+    monkeypatch.setattr(
+        api,
+        "detect_cli_async",
+        AsyncMock(return_value={"found": True, "status": "ok", "version": "1.19.6", "path": "opencode"}),
+    )
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=None))
+    res_offline_v1 = await api.delete_opencode_provider_auth_async("openai")
+    assert res_offline_v1["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_v2_direct_picker_providers_guards_hub_and_preserves_proof_fields_and_requires_nonempty_plugins(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Contract: V2 direct_picker_providers refuses Hub-active clients, preserves settings/env proof fields (while get_providers strips them), and picker_inventory rejects empty plugins."""
+    _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    cwd = (tmp_path / "proj").resolve()
+    cwd.mkdir()
+    fake_bin = tmp_path / "opencode"
+    fake_bin.write_text("#!/bin/sh\necho opencode v2.0.32\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    cfg_path = _user_config_path(tmp_path)
+    cfg_path.write_text(
+        json.dumps({"providers": {"openai": {"settings": {"apiKey": "sk-v2-disk"}}}}),
+        encoding="utf-8",
+    )
+
+    gen_id = "ocg_picker_v2_proof"
+    expected_plugin = str(v2_generation_plugin_dir(generation_records_dir(), gen_id))
+    proof = picker_inventory.launch_proof(str(fake_bin), dict(os.environ))
+    assert proof is not None
+
+    state = {
+        "plugins": [{"package": expected_plugin}],
+        "live_key": "sk-v2-disk",
+    }
+
+    async def handle_location(_req):
+        return web.json_response({"data": {"directory": str(cwd)}})
+
+    async def handle_config(_req):
+        return web.json_response(
+            {
+                "data": [
+                    {
+                        "info": {
+                            "providers": {"openai": {"settings": {"apiKey": "sk-v2-disk"}}},
+                            "plugins": state["plugins"],
+                            "policies": [{"action": "tool.use", "resource": "skill", "effect": "deny"}],
+                        }
+                    }
+                ]
+            }
+        )
+
+    async def handle_provider(_req):
+        return web.json_response(
+            {
+                "data": [
+                    {
+                        "id": "openai",
+                        "name": "OpenAI",
+                        "integrationID": "openai",
+                        "activation": "enabled",
+                        "settings": {"apiKey": state["live_key"]},
+                    }
+                ]
+            }
+        )
+
+    async def handle_model(_req):
+        return web.json_response(
+            {
+                "data": [
+                    {"id": "gpt-5", "providerID": "openai", "name": "GPT-5"},
+                ]
+            }
+        )
+
+    async def handle_integration(_req):
+        return web.json_response({"data": []})
+
+    runner, base_url = await _start_mock_v2_server(
+        {
+            "routes": [
+                ("GET", "/api/location", handle_location),
+                ("GET", "/api/config", handle_config),
+                ("GET", "/api/provider", handle_provider),
+                ("GET", "/api/model", handle_model),
+                ("GET", "/api/integration", handle_integration),
+            ]
+        }
+    )
+    hub_client = OpenCodeV2ServerClient(
+        base_url,
+        auth_secret="s",
+        model_hub_provider_ids=("avibe-openai",),
+    )
+    direct_client = OpenCodeV2ServerClient(base_url, auth_secret="s")
+    direct_client.generation_id = gen_id
+    direct_client.picker_launch_proof = proof
+    direct_client.has_served_directory = lambda d: d == str(cwd)  # type: ignore[method-assign]
+    try:
+        with pytest.raises(ValueError, match="not a direct picker read"):
+            await hub_client.direct_picker_providers(str(cwd))
+
+        public_providers = await direct_client.get_providers()
+        assert all("settings" not in entry for entry in public_providers["all"])
+
+        @asynccontextmanager
+        async def borrow():
+            yield direct_client
+
+        controller = SimpleNamespace(
+            agent_service=SimpleNamespace(agents={"opencode": SimpleNamespace(borrow_picker_server=borrow)})
+        )
+
+        models = await picker_inventory.discover(controller, str(fake_bin), str(cwd))
+        assert [m.id for m in models] == ["openai/gpt-5"]
+
+        state["live_key"] = "sk-v2-wrong"
+        with pytest.raises(ValueError, match="different effective provider credential"):
+            await picker_inventory.discover(controller, str(fake_bin), str(cwd))
+
+        state["live_key"] = "sk-v2-disk"
+        state["plugins"] = []
+        with pytest.raises(ValueError, match="unproven effective OpenCode config"):
+            await picker_inventory.discover(controller, str(fake_bin), str(cwd))
+    finally:
+        await hub_client.close_http_session()
+        await direct_client.close_http_session()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_opencode_permission_and_settings_read_jsonc_refuse_jsonc_overwrite_and_align_xdg_profile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Contract: opencode.jsonc is read cleanly under XDG_CONFIG_HOME without being overwritten by Settings, and V1 diagnostics align XDG config and data profiles."""
+    from modules.agents.opencode.client import OpenCodeServerClient
+
+    _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    custom_xdg = tmp_path / "custom-xdg"
+    xdg_jsonc = custom_xdg / "opencode" / "opencode.jsonc"
+    xdg_jsonc.parent.mkdir(parents=True, exist_ok=True)
+    initial_jsonc = '// keep my comment\n{"permission": "prompt"}\n'
+    xdg_jsonc.write_text(initial_jsonc, encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(custom_xdg))
+    monkeypatch.setattr(
+        api,
+        "detect_cli",
+        lambda *_a, **_kw: {"found": True, "status": "ok", "version": "1.19.6", "path": "opencode"},
+    )
+
+    status = api.opencode_permission_status()
+    assert status["ok"] is True
+    assert status["permission_allowed"] is False
+    assert status["config_path"] == str(xdg_jsonc)
+
+    refused = api.setup_opencode_permission()
+    assert refused["ok"] is False
+    assert "opencode.jsonc" in refused["message"]
+    assert xdg_jsonc.read_text(encoding="utf-8") == initial_jsonc
+
+    monkeypatch.setattr(
+        api,
+        "detect_cli_async",
+        AsyncMock(return_value={"found": True, "status": "ok", "version": "2.0.32", "path": "opencode"}),
+    )
+    save_refused = await api.save_opencode_provider_auth_async("openai", {"api_key": "sk-test-jsonc"})
+    assert save_refused["ok"] is False
+    assert "opencode.jsonc" in save_refused["message"]
+    assert xdg_jsonc.read_text(encoding="utf-8") == initial_jsonc
+
+    db_path = tmp_path / "data" / "opencode" / "opencode.db"
+    _write_v2_credential_db(
+        db_path,
+        [
+            ("cred_oai", "openai", 1, None, None, '{"type":"key","key":"sk-v2-oai"}'),
+            ("cred_rel", "my-relay", 1, None, None, '{"type":"key","key":"sk-v2-rel"}'),
+        ],
+    )
+    jsonc_with_providers = (
+        '// keep provider comments\n'
+        '{"providers": {"openai": {"settings": {"apiKey": "sk-cfg-oai"}}, '
+        '"my-relay": {"package": "@ai-sdk/openai-compatible", '
+        '"settings": {"baseURL": "https://relay.example/v1", "apiKey": "sk-cfg-rel"}}}}\n'
+    )
+    xdg_jsonc.write_text(jsonc_with_providers, encoding="utf-8")
+    no_revoke_lease = AsyncMock(side_effect=AssertionError("must not revoke login before jsonc writability check"))
+    monkeypatch.setattr(api, "_opencode_lease", no_revoke_lease)
+
+    del_auth_refused = await api.delete_opencode_provider_auth_async("openai")
+    assert del_auth_refused["ok"] is False
+    assert "opencode.jsonc" in del_auth_refused["message"]
+    del_custom_refused = await api.delete_opencode_custom_provider_async("my-relay")
+    assert del_custom_refused["ok"] is False
+    assert "opencode.jsonc" in del_custom_refused["message"]
+    no_revoke_lease.assert_not_awaited()
+    assert xdg_jsonc.read_text(encoding="utf-8") == jsonc_with_providers
+    db_path.unlink()
+
+    allowed_jsonc = '// v2 policy\n{"policies": [{"action": "tool.use", "resource": "*", "effect": "allow"}]}\n'
+    xdg_jsonc.write_text(allowed_jsonc, encoding="utf-8")
+    monkeypatch.setattr(
+        api,
+        "detect_cli",
+        lambda *_a, **_kw: {"found": True, "status": "ok", "version": "2.0.32", "path": "opencode"},
+    )
+    allowed_status = api.opencode_permission_status()
+    assert allowed_status["ok"] is True
+    assert allowed_status["permission_allowed"] is True
+    noop_setup = api.setup_opencode_permission()
+    assert noop_setup["ok"] is True
+    assert xdg_jsonc.read_text(encoding="utf-8") == allowed_jsonc
+
+    hits: list[str] = []
+
+    async def handle_chat(req):
+        hits.append(req.headers.get("authorization", ""))
+        return web.Response(text="<!doctype html><html><body>Login</body></html>", content_type="text/html")
+
+    runner, base_url = await _start_mock_v2_server({"routes": [("POST", "/chat/completions", handle_chat)]})
+    try:
+        xdg_jsonc.unlink()
+        xdg_json = custom_xdg / "opencode" / "opencode.json"
+        xdg_json.write_text(
+            json.dumps(
+                {
+                    "provider": {
+                        "my-relay": {
+                            "npm": "@ai-sdk/openai-compatible",
+                            "options": {"baseURL": base_url},
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        default_auth = tmp_path / "home" / ".local" / "share" / "opencode" / "auth.json"
+        default_auth.parent.mkdir(parents=True, exist_ok=True)
+        default_auth.write_text(json.dumps({"my-relay": {"type": "api", "key": "sk-home-old"}}), encoding="utf-8")
+        monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+
+        v1_client = OpenCodeServerClient(base_url=base_url)
+        assert await v1_client.get_provider_api_diagnostic("my-relay", "gpt-test") is None
+        assert hits == []
+
+        alt_data = tmp_path / "custom-data"
+        alt_auth = alt_data / "opencode" / "auth.json"
+        alt_auth.parent.mkdir(parents=True, exist_ok=True)
+        alt_auth.write_text(json.dumps({"my-relay": {"type": "api", "key": "sk-alt-profile"}}), encoding="utf-8")
+        monkeypatch.setenv("XDG_DATA_HOME", str(alt_data))
+        diag = await v1_client.get_provider_api_diagnostic("my-relay", "gpt-test")
+        assert diag is not None and "HTML page" in diag
+        assert hits == ["Bearer sk-alt-profile"]
+    finally:
+        await runner.cleanup()

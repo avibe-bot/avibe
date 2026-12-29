@@ -9,7 +9,7 @@ import type { InboxSession } from '../../context/ApiContext';
 import { InboxRow } from './InboxRow';
 
 // A finger swipes an unread Inbox row sideways, either way, to mark it read (`useCardSwipe`'s rule), as
-// the row's handlers see a finger: it follows once the finger has gone 10 px more across than down; let
+// the row's handlers see a finger: it follows once the finger has gone 8 px across (up to ~50 deg); let
 // go past 30% of its width, or flicked, it marks read through the row's own 「Mark read」 path; any other
 // release springs it back. A touch that goes down first is the page's scroll, the left screen edge is the
 // system's Back, a mouse never swipes, and a row that moved never opens. jsdom has no pointer input or
@@ -101,12 +101,12 @@ describe.each([
   ['left', -1],
   ['right', 1],
 ] as const)('an unread card swiped %s', (_name, direction) => {
-  it('follows the finger once it has gone 10 px across, and springs back when let go short of 30%', () => {
+  it('follows the finger once it has gone 8 px across, and springs back when let go short of 30%', () => {
     mount();
     pointer('pointerdown', 150, 100, 0);
     pointer('pointermove', 150 + direction * 6, 101, 16);
     expect(slider().style.transform).toBe('');
-    // Measured from where it started moving, so it does not jump by the first 10 px.
+    // Measured from where it started moving, so it does not jump by the first 8 px.
     pointer('pointermove', 150 + direction * 12, 101, 32);
     pointer('pointermove', 150 + direction * 72, 102, 48);
     expect(slider().style.transform).toBe(`translateX(${direction * 60}px)`);
@@ -260,5 +260,33 @@ describe('what does not swipe', () => {
     expect(onMarkRead).not.toHaveBeenCalled();
     swipe(across(1, 12, 150));
     expect(onMarkRead).toHaveBeenCalledTimes(1);
+  });
+
+  it('commits and returns to 0 when pointerup is delivered to another element (iOS WebKit diagonal release)', () => {
+    mount();
+    const other = document.createElement('div');
+    document.body.appendChild(other);
+    try {
+      pointer('pointerdown', 280, 100, 0);
+      pointer('pointermove', 268, 107, 16);
+      pointer('pointermove', 160, 170, 32);
+      expect(action()!.style.getPropertyValue('--swipe-armed')).toBe('1');
+      const up = new Event('pointerup', { bubbles: true, cancelable: true });
+      Object.defineProperties(up, {
+        pointerId: { value: 1 },
+        pointerType: { value: 'touch' },
+        isPrimary: { value: true },
+        button: { value: 0 },
+        clientX: { value: 160 },
+        clientY: { value: 170 },
+        timeStamp: { value: 532 },
+      });
+      act(() => { other.dispatchEvent(up); });
+      expect(onMarkRead).toHaveBeenCalledTimes(1);
+      expect(onMarkRead).toHaveBeenCalledWith('ses_a');
+      expect(slider().style.transform).toBe('');
+    } finally {
+      other.remove();
+    }
   });
 });

@@ -18,6 +18,7 @@ from typing import Any, Callable, Literal, Mapping, Optional, Sequence
 
 from core.agent_core.ai.provider import OPAQUE_PAYLOADS
 from core.agent_core.cloning import clone_message, clone_messages
+from core.agent_core.harness import refused as refusals
 from core.agent_core.harness.store import ContextEntry
 from core.agent_core.messages import (
     AssistantMessage,
@@ -94,6 +95,8 @@ class ContextView:
     #: The most recent reset and whether an admitted response answered it.
     reset: Optional[ContextEntry] = None
     reset_answered: bool = False
+    #: Input and result identities hidden from the model, including the memo's independent input read.
+    omitted: frozenset[str] = frozenset()
 
     @property
     def messages(self) -> tuple[Message, ...]:
@@ -331,7 +334,9 @@ def open_tool_calls(entries: Sequence[ContextEntry]) -> tuple[tuple[ContextEntry
     return tuple(deepcopy(list(pending.values())))
 
 
-def context_view(entries: Sequence[ContextEntry], *, fork_point: Optional[int] = None) -> ContextView:
+def context_view(
+    entries: Sequence[ContextEntry], *, fork_point: Optional[int] = None, originals: bool = False,
+) -> ContextView:
     """The context in units: the in-flight Turn's inputs the latest checkpoint keeps, that checkpoint's message, then
     the rows from its ``first_kept_seq`` (``ContextView.prefix``).
 
@@ -341,7 +346,7 @@ def context_view(entries: Sequence[ContextEntry], *, fork_point: Optional[int] =
     Units (including their rows/messages) and state are detached; the compaction
     row retains its existing borrowed ownership.
     """
-    view = _borrowed_context_view(entries, fork_point=fork_point)
+    view = _borrowed_context_view(entries, fork_point=fork_point, originals=originals)
 
     def detach(row: ContextEntry | None, shown: Message) -> tuple[ContextEntry | None, Message]:
         message = clone_message(shown)
@@ -356,7 +361,9 @@ def context_view(entries: Sequence[ContextEntry], *, fork_point: Optional[int] =
     return replace(view, units=units, state=deepcopy(view.state))
 
 
-def _borrowed_context_view(entries: Sequence[ContextEntry], *, fork_point: Optional[int] = None) -> ContextView:
+def _borrowed_context_view(
+    entries: Sequence[ContextEntry], *, fork_point: Optional[int] = None, originals: bool = False,
+) -> ContextView:
     """Validate and build without mutating or detaching the input graph.
 
     Internal readers may borrow this view for validation, budgeting and selecting a runtime window.
@@ -437,7 +444,22 @@ def _borrowed_context_view(entries: Sequence[ContextEntry], *, fork_point: Optio
         checkpoint = UserMessage(
             (text(compaction.payload["summary"]), *(text(item) for item in compaction.payload["state"]))
         )
+    omitted = refusals.history(rows).omitted
+    if omitted and not originals:
+        for index, unit in enumerate(units):
+            if not any(row and row.row_id in omitted for row, _ in unit.entries):
+                continue
+            rendered = []
+            for row, message in unit.entries:
+                if row and row.row_id in omitted:
+                    if isinstance(message, UserMessage):
+                        message = refusals.omitted_message(row)
+                    elif isinstance(message, ToolResultMessage):
+                        message = message.with_projected_content((text(refusals.RESULT),))
+                rendered.append((row, message))
+            units[index] = replace(unit, entries=tuple(rendered))
     return ContextView(
+        omitted=omitted,
         compaction=compaction,
         checkpoint=checkpoint,
         units=tuple(units),

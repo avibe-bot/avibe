@@ -1,4 +1,4 @@
-import { expect, stubVoiceWorklet, test } from '../support/browserTest';
+import { expect, stubVoiceWorklet } from '../support/browserTest';
 import {
   approveSyntheticIdpLogin,
   assertZeroLoopbackViolations,
@@ -17,8 +17,10 @@ import {
 // origin, while server-side cross-instance rejection connects directly to
 // 127.0.0.1 with explicit TLS SNI and Host header so Node never relies on OS
 // DNS for *.localhost and verifies both distinct hostnames stay on loopback.
+const harness = new ManagedHarness();
+const { test } = harness;
+
 test.describe.serial('real cross-instance isolation across distinct local hostnames (Chromium)', () => {
-  const harness = new ManagedHarness();
   const evidence: EvidenceRecord[] = [];
   let originA = '';
   let originB = '';
@@ -57,7 +59,7 @@ test.describe.serial('real cross-instance isolation across distinct local hostna
 
   test('BSMOKE-006 & BSMOKE-006-NEG: browser isolation and server rejection across distinct hostnames', async ({ browser }, testInfo) => {
     const engine = testInfo.project.name;
-    const context = await browser.newContext({ ignoreHTTPSErrors: true, locale: 'en-US' });
+    const context = await browser.newContext({ ignoreHTTPSErrors: false, locale: 'en-US' });
     await stubVoiceWorklet(context);
     const browserViolations = await installBrowserLoopbackGuard(context);
     const pageA = await context.newPage();

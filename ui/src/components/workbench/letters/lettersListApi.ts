@@ -1,41 +1,47 @@
-// 「邮件」, the one list of letters (`GET /api/mail/letters`): received and sent, newest first, in pages.
-// Code-only: zero copy. The row itself is `LetterRow` of the view that draws it.
-import type { LetterRow, LettersTab } from '../contacts/LettersListView';
-import { exchangedLetterState, FriendsApiError, parseFriendsRefusal } from './friendsApi';
-import {
-  fetchLettersJson,
-  isRecord,
-  nonEmptyStr,
-  nullableStr,
-  parseItems,
-  parseUnavailableReason,
-  strOrEmpty,
-  wholeNonNegInt,
-  type LettersUnavailableReason,
-} from './lettersWire';
-import { parseQuietReason } from './quietMailApi';
+// One letter as a quote in a chat carries it (`core/mail_list.py quoted`). Code-only: zero copy.
+import type { BotAvatar as BotAvatarSpec } from '@/lib/bots';
+
+import { exchangedLetterState, type ExchangedLetterState } from './friendsApi';
+import { isRecord, nonEmptyStr, nullableStr, strOrEmpty, wholeNonNegInt } from './lettersWire';
+import { parseQuietReason, type QuietSenderReason } from './quietMailApi';
+
+/** One letter in a list. `title`, `first`, and for a stranger or a bare address also `who.name`, are what the
+ *  letter itself claims: the row shows them as the letter's words, never as ours. */
+export type LetterRow = {
+  id: string;
+  /** When it was written; the list is newest first. */
+  at: string;
+  /** A partner here wrote it. */
+  mine: boolean;
+  who: {
+    /** A friend's Avibe, an ordinary address in 通讯录, a strange Avibe, a strange ordinary address. */
+    kind: 'friend' | 'person' | 'stranger' | 'address';
+    /** Its card, for a friend and a person. */
+    id: string | null;
+    name: string | null;
+    address: string;
+    /** For a letter that uses the address of somebody he knows without proof: that one's name, to say whose. */
+    known?: string | null;
+    /** A partner on another Avibe of his. `name` is what it is called there. */
+    own?: true;
+  };
+  partner: { bot: string | null; name: string; avatar?: BotAvatarSpec | null };
+  /** Empty when the letter has none, as most letters between Avibes. */
+  title: string;
+  /** The first words of the text, one line. */
+  first: string;
+  files: number;
+  /** The PARTNER has read it. Whether the reader of this page has is not known, and nothing here says so. */
+  read: boolean;
+  /** Only for `mine`: how far it got. */
+  state: ExchangedLetterState | null;
+  /** Only strangers and junk: why it lies there. */
+  reason: QuietSenderReason | null;
+};
 
 /** Where a letter opens: with a friend or a person he knows, or in one of the two boxes. */
 export type LetterBox = 'letters' | 'strangers' | 'junk';
 export type ListedLetter = LetterRow & { box: LetterBox };
-
-export interface LettersQuery {
-  tab: LettersTab;
-  /** A card: only letters with that friend, person or blocked sender. */
-  card: string | null;
-  bot: string | null;
-  /** A letter in one of the two boxes: only what its writer wrote there. */
-  like: string | null;
-}
-
-export interface LettersPage {
-  available: boolean;
-  reason?: LettersUnavailableReason;
-  letters: ListedLetter[];
-  next: string | null;
-  /** Narrowed by `like`: whose letters these are. */
-  of?: string | null;
-}
 
 const BOXES: ReadonlySet<unknown> = new Set<LetterBox>(['letters', 'strangers', 'junk']);
 const KINDS: ReadonlySet<unknown> = new Set<LetterRow['who']['kind']>(['friend', 'person', 'stranger', 'address']);
@@ -59,6 +65,7 @@ export function parseListedLetter(raw: unknown): ListedLetter | null {
     who: {
       kind: raw.who.kind as LetterRow['who']['kind'], id: nonEmptyStr(raw.who.id), name: nullableStr(raw.who.name), address,
       known: nullableStr(raw.who.known),
+      ...(raw.who.own === true ? { own: true as const } : {}),
     },
     partner: { bot, name },
     title: strOrEmpty(raw.title),
@@ -68,25 +75,4 @@ export function parseListedLetter(raw: unknown): ListedLetter | null {
     state: raw.mine ? exchangedLetterState(raw.state, raw.reason, raw.uncertain === true) : null,
     reason,
   };
-}
-
-export function parseLettersPage(raw: unknown): LettersPage | null {
-  if (!isRecord(raw)) return null;
-  if (raw.available === false) {
-    const reason = parseUnavailableReason(raw.reason);
-    return { available: false, ...(reason !== undefined ? { reason } : {}), letters: [], next: null };
-  }
-  return Array.isArray(raw.letters)
-    ? { available: true, letters: parseItems(raw.letters, parseListedLetter), next: nonEmptyStr(raw.next), of: nonEmptyStr(raw.of) }
-    : null;
-}
-
-export async function getLetters({ tab, card, bot, like }: LettersQuery, before: string | null, signal?: AbortSignal): Promise<LettersPage> {
-  const query = new URLSearchParams({ box: tab, ...(card ? { card } : {}), ...(bot ? { bot } : {}), ...(like ? { like } : {}), ...(before ? { before } : {}) });
-  const makeError = (status: number, refusal: ReturnType<typeof parseFriendsRefusal>, message?: string, noServerAnswer = false) =>
-    new FriendsApiError(status, refusal, message, noServerAnswer);
-  const { status, body } = await fetchLettersJson(`/api/mail/letters?${query}`, signal ? { signal } : undefined, makeError, parseFriendsRefusal);
-  const page = parseLettersPage(body);
-  if (!page) throw makeError(status, { error: 'later' }, 'Invalid response from /api/mail/letters', true);
-  return page;
 }

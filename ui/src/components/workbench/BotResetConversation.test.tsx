@@ -383,6 +383,27 @@ describe('safety refusal error action', () => {
     expect(onReset).toHaveBeenCalledTimes(1);
   });
 
+  it('offers the reset where the row records an unreadable history, without asking for provenance', () => {
+    const onReset = vi.fn();
+    const provenanceSpy = vi.spyOn(modelsApi, 'getTurnProvenance');
+    const row = failureNotice('turn-unreadable');
+    const unreadable = { ...row, metadata: { ...row.metadata, error_kind: 'TranscriptError' } };
+
+    render(wrap(<FailureResetConversation message={unreadable} onReset={onReset} />));
+    fireEvent.click(screen.getByRole('button', { name: 'Reset conversation' }));
+    expect(onReset).toHaveBeenCalledTimes(1);
+
+    cleanup();
+    // The line about a topic's message carries no Turn: nothing may be tried again from the main chat.
+    render(wrap(<FailureResetConversation message={{ ...unreadable, metadata: { ...unreadable.metadata, turn_id: undefined } }} onReset={onReset} />));
+    expect(screen.getByRole('button', { name: 'Reset conversation' })).toBeTruthy();
+
+    cleanup();
+    render(wrap(<FailureResetConversation message={unreadable} readOnly onReset={onReset} />));
+    expect(screen.queryByRole('button', { name: 'Reset conversation' })).toBeNull();
+    expect(provenanceSpy).not.toHaveBeenCalled();
+  });
+
   it('does not render the Reset conversation button or fetch provenance on readOnly or non-manage instances', () => {
     const provenanceSpy = vi.spyOn(modelsApi, 'getTurnProvenance');
 

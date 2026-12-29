@@ -598,8 +598,24 @@ async def test_cross_process_resume_and_explicit_missing_resume_failure(tmp_path
         await h2.agent.handle_message(
             make_request(message="hello", workdir=workdir, base_session_id="slack_999.9", platform_specific={"agent_session_target": {"id": "ses_missing", "agent_backend": "antigravity", "native_session_id": "sess-does-not-exist"}})
         )
-        assert "Could not resume Antigravity session" in h2.controller.events("notify")[0][1] and h2.controller.events("result")[0][2].get("is_error") is True
+        assert h2.controller.events("notify")[0][1] == "❌ Antigravity error: Session not found: …" and h2.controller.events("result")[0][2].get("is_error") is True
         assert list(json.loads(h2.state_file.read_text(encoding="utf-8"))["sessions"].keys()) == ["sess-1"]
+
+
+@pytest.mark.asyncio
+async def test_a_connection_that_breaks_during_resume_is_tried_again_like_any_start(tmp_path: Path, monkeypatch) -> None:
+    async def broken(*_args, **_kwargs):
+        raise agy_agent_module.AcpTransportError("ACP connection closed")
+
+    monkeypatch.setattr(agy_agent_module.AcpClient, "session_resume", broken)
+    async with make_agent_harness(tmp_path) as h:
+        req = make_request(message="hello", workdir=h.workdir, platform_specific={"agent_session_target": {
+            "id": "ses_there", "agent_backend": "antigravity", "native_session_id": "sess-there"}})
+        set_dispatch_phase(req.context, DISPATCH_PHASE_PREWRITE)
+        await h.agent.handle_message(req)
+        # Neither given back as not sent nor held for the person: the ordinary retry of an unwritten input takes it.
+        assert prewrite_failure_evidence(req.context) == {}
+        assert "ACP connection closed" in h.controller.events("notify")[0][1]
 
 
 @pytest.mark.asyncio

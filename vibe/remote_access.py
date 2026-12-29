@@ -37,6 +37,7 @@ from config import paths
 from config.atomic_io import write_atomic
 from config.home_record import rebase_into_home
 from config.v2_config import CONFIG_LOCK, V2Config, config_recovery_refusal
+from core.process_isolation import pid_belongs_to_another_home
 from vibe.system_secrets import remote_config_lock as config_file_lock, require_remote_access, resolve_remote_access
 from vibe import api, cloudflare_network, desktop_redeem_evidence, runtime
 from vibe import instance_address, tunnel_quality
@@ -232,6 +233,8 @@ class AuthorizationResolution:
     refresh_pending: bool = False
     bounded_freshness: bool = False
     claims_refresh_at: int | None = None
+    # Only the exact cached row this decision admitted can stand in for a current row.
+    admitted_stale_record: Mapping[str, Any] | None = None
 
     @classmethod
     def from_grant(
@@ -593,7 +596,7 @@ def _cloudflared_pid_state(pid: int | None) -> str:
         return "unknown"
     if not command:
         return "unknown"
-    if _command_starts_with_cloudflared(command):
+    if _command_starts_with_cloudflared(command) and not pid_belongs_to_another_home(pid):
         return "cloudflared"
     return "other"
 
@@ -722,6 +725,17 @@ def _connector_environment(config: V2Config, protocol: str) -> dict[str, str]:
     else:
         environment.pop("TUNNEL_EDGE_BIND_ADDRESS", None)
     return environment
+
+
+def _spawn_connector(config: V2Config, protocol: str, command: list[str], *, candidate: bool = False) -> int:
+    return runtime.spawn_background(
+        command,
+        _candidate_pid_path() if candidate else _pid_path(),
+        _candidate_cloudflared_stdout_path().name if candidate else "remote_access_cloudflared_stdout.log",
+        _candidate_cloudflared_stderr_path().name if candidate else "remote_access_cloudflared_stderr.log",
+        env=_connector_environment(config, protocol),
+        bind_process_home=True,
+    )
 
 
 def _connector_command(binary: str, metrics_url: str) -> list[str]:
@@ -2485,6 +2499,36 @@ def _device_json_request(
     secret only travels in the required request header.
     """
 
+    from vibe import browser_account_transport
+
+    if browser_account_transport.handles(suffix):
+        try:
+            response = browser_account_transport.request(
+                config,
+                method,
+                suffix,
+                payload,
+                timeout=timeout,
+            )
+        except (OSError, ValueError, TimeoutError, http.client.HTTPException) as exc:
+            raise RuntimeError("resource_acl_device_unavailable") from exc
+        if 300 <= response.status < 400:
+            raise BackendRequestError(
+                response.status,
+                {"error": "backend_http_redirect_blocked"},
+            )
+        if response.status >= 400:
+            error_payload = (
+                response.payload
+                if isinstance(response.payload, dict)
+                else {}
+            )
+            error_payload.setdefault("error", "resource_acl_device_rejected")
+            raise BackendRequestError(response.status, error_payload)
+        if not isinstance(response.payload, dict):
+            raise RuntimeError("resource_acl_device_invalid_response")
+        return response.payload
+
     cloud = config.remote_access.vibe_cloud
     headers = {
         "Accept": "application/json",
@@ -3949,13 +3993,7 @@ def _start_candidate_connector(
     if reason := connector_start_denial(config):
         raise RuntimeError(reason)
     metrics_url = _allocate_metrics_url()
-    candidate_pid = runtime.spawn_background(
-        _connector_command(binary, metrics_url),
-        _candidate_pid_path(),
-        _candidate_cloudflared_stdout_path().name,
-        _candidate_cloudflared_stderr_path().name,
-        env=_connector_environment(config, requested_protocol),
-    )
+    candidate_pid = _spawn_connector(config, requested_protocol, _connector_command(binary, metrics_url), candidate=True)
     candidate = _connector_record(
         candidate_pid,
         metrics_url,
@@ -4594,11 +4632,14 @@ def _exited_connector_requested(config: V2Config | None) -> bool:
     may hold ``_CONNECTOR_LOCK``.
     """
 
+    return connector_requested() and _connector_can_start_in_monitor(config)
+
+
+def _connector_can_start_in_monitor(config: V2Config | None) -> bool:
     if config is None or config.remote_access.provider != "vibe_cloud":
         return False
     cloud = config.remote_access.vibe_cloud
-    # A path that is not a regular file (one a stop could not remove) is no request.
-    if not cloud.enabled or not cloud.has_credential('tunnel_token') or not _connector_requested_path().is_file():
+    if not cloud.enabled or not cloud.has_credential('tunnel_token'):
         return False
     from vibe.binding_health import connector_start_denial
     if connector_start_denial(config):
@@ -4656,7 +4697,7 @@ def _restart_exited_connector(
             schedule.due_at = None
             schedule.attempts += 1
             schedule.delay_seconds = _connector_retry_delay(schedule.attempts + 1)
-            logger.warning("Tunnel connector exited; restarting it")
+            logger.info("Starting requested tunnel connector")
             # Only explicit starts record the request and only stop() withdraws it.
             result = _start(None, record_request=False, install_failure=install_failure)
     except _ConnectorLifecycleBusy:
@@ -5489,13 +5530,7 @@ def _start(
         def spawn_connector(protocol: str) -> tuple[int, str, dict[str, Any]]:
             _clear_cloudflared_logs()
             metrics_url = _allocate_metrics_url()
-            pid = runtime.spawn_background(
-                _connector_command(binary, metrics_url),
-                _pid_path(),
-                "remote_access_cloudflared_stdout.log",
-                "remote_access_cloudflared_stderr.log",
-                env=_connector_environment(config, protocol),
-            )
+            pid = _spawn_connector(config, protocol, _connector_command(binary, metrics_url))
             _write_state(
                 pid,
                 config,
@@ -6607,6 +6642,34 @@ def _continue_requested_after_pairing(config: V2Config) -> dict[str, Any] | None
         return {'ok': False, 'error': 'remote_access_busy', 'started': False}
 
 
+def _queue_connector_after_cli_pairing(config: V2Config, *, was_bound: bool) -> bool:
+    """Hand an outstanding start to the local UI's connector monitor."""
+    if not runtime.ui_pid_file_points_to_running_ui() or not _cloudflared_pin_needed(config):
+        return False
+    try:
+        with _connector_lifecycle(timeout=0):
+            live = V2Config.load()
+            if (
+                _pairing_identity_from_cloud(live.remote_access.vibe_cloud)
+                != _pairing_identity_from_cloud(config.remote_access.vibe_cloud)
+                or not _connector_can_start_in_monitor(live)
+                or resolve_remote_access(live)[1].error
+            ):
+                return False
+            if connector_requested():
+                return True
+            if was_bound:
+                return False  # A concurrent Stop withdrew the request.
+            request = _connector_requested_path()
+            request.parent.mkdir(parents=True, exist_ok=True)
+            request.touch(exist_ok=False)
+            _record_device_access_switch(live, True)
+            return True
+    except (OSError, _ConnectorLifecycleBusy):
+        # The caller still owns a foreground start if handoff was unavailable.
+        return False
+
+
 def _pairing_result_status(config: V2Config, *, start_result: dict[str, Any] | None = None) -> dict[str, Any]:
     result = {**status(config), "ok": True, "pairing": {"ok": True}}
     if start_result is not None:
@@ -6836,6 +6899,18 @@ def pair(
         if record and record.get('desktop_enrollment') and record['phase'] == 'prepared' and record.get('redeem_request'):
             return _resume_installation_request(record)
     return _pair_key(pairing_key, backend_url, device_name, unbound_only=unbound_only)
+
+
+def pair_for_cli(
+    pairing_key: str, backend_url: str, device_name: str, *, on_bound: Callable[[], None],
+) -> dict[str, Any]:
+    """Observe publication for this CLI invocation, including a journal replay."""
+    previous = getattr(_pairing_worker, "on_cli_bound", None)
+    _pairing_worker.on_cli_bound = on_bound
+    try:
+        return pair(pairing_key, backend_url, device_name)
+    finally:
+        _pairing_worker.on_cli_bound = previous
 
 
 @pairing_operation
@@ -7570,7 +7645,15 @@ def _persist_pairing_impl(
         # Older sealed records have no source credential flag: preserve their
         # conservative Off behavior when an instance ID was already present.
         was_bound = record.get('source_was_bound', bool(record['source_instance_id']))
-        start_result = _continue_requested_after_pairing(config) if was_bound else start(config)
+        on_cli_bound = getattr(_pairing_worker, "on_cli_bound", None)
+        if on_cli_bound is not None and (not was_bound or connector_requested()):
+            if _queue_connector_after_cli_pairing(config, was_bound=was_bound):
+                start_result = {"pending": True, "started": False}
+            # A closed terminal can interrupt this write. Publish any handoff
+            # first, and still report the binding before a foreground download.
+            on_cli_bound()
+        if start_result is None:
+            start_result = _continue_requested_after_pairing(config) if was_bound else start(config)
         if start_result is not None:
             _check_pairing_home()
             _report_runtime_status_async(config, event="pair", last_error=start_result.get("error"))
@@ -8781,14 +8864,21 @@ def resolve_current_authorization(
             "invalid_identity",
             reason="authorization_record_missing",
         )
+    stale = record is not None and record.get("authorization_state") == "stale"
+    # Older releases invalidated even a denial. Only the denied response
+    # writer stores a checked revision separately from the signed one.
+    revoked = record is not None and (
+        record.get("authorization_state") == "revoked"
+        or (stale and _AUTHORIZATION_CHECKED_REVISION_KEY in record["claims"])
+    )
     if require_live:
-        if record is not None and record.get('authorization_state') == 'revoked':
+        if revoked:
             return AuthorizationResolution('revoked', reason='access_denied')
         if not allow_refresh or not _runtime_pairing_available(config):
             return AuthorizationResolution('unavailable', reason='authorization_context_unavailable')
         # No recent result, owner background refresh, or outage grace.
         return _refresh_authorization_context(config, identity, record, now=current, force=True)
-    if record is not None and record.get("authorization_state") == "revoked":
+    if revoked:
         claims = record.get("claims")
         record_revision = (
             _authorization_checked_revision(claims)
@@ -8866,13 +8956,22 @@ def resolve_current_authorization(
         )
 
     grant = AuthorizationResolution.from_grant(payload, policy=instance_kind)
-    if instance_kind is not None and not grant.bounded_freshness:
-        if (
-            current_revision is not None
-            and signed_revision is not None
-            and current_revision != signed_revision
-            and allow_refresh
+    if stale:
+        # Revalidate before any outage grace. A pre-kind owner keeps only the
+        # legacy freshness checks below, never the durable Personal policy.
+        legacy_owner = (instance_kind is None and payload["vibe_instance_role"] == "owner"
+                        and payload["vibe_instance_access_source"] == "owner")
+        if not legacy_owner and not is_personal_owner_grant(
+            instance_kind, payload["vibe_instance_role"], payload["vibe_instance_access_source"],
         ):
+            if allow_refresh:
+                return _refresh_authorization_context(config, identity, record, now=current)
+            return AuthorizationResolution("unavailable", reason="authorization_context_missing")
+        grant = replace(grant, admitted_stale_record=record)
+    if instance_kind is not None and not grant.bounded_freshness:
+        if allow_refresh and (stale or (
+            current_revision is not None and signed_revision is not None and current_revision != signed_revision
+        )):
             _schedule_authorization_refresh(config, identity, record, now=current)
             return replace(grant, refresh_pending=True)
         return grant
@@ -8928,6 +9027,9 @@ def resolve_current_authorization(
         and not _authorization_refresh_due(payload, now=current)
     )
     if legacy_current:
+        if stale and allow_refresh:
+            _schedule_authorization_refresh(config, identity, record, now=current)
+            return replace(grant, refresh_pending=True)
         return grant
     if allow_refresh:
         return _refresh_authorization_context(config, identity, record, now=current)

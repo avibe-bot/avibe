@@ -25,7 +25,7 @@ import {
   ContactsPage,
   InboxPage,
   LazyAccessBlocked,
-  NewTopicPage,
+  RedirectNewTopic,
   PermissionsPage,
   preloadInitialRoute,
   ProjectsPage,
@@ -45,7 +45,6 @@ import {
   ContextRewriteSessionPickerPage,
   ContextRewritePage,
   SettingsVoiceboxPage,
-  SettingsTopicListPage,
   SettingsDiagnosticsPage,
   SettingsGeneralPage,
   SettingsLayout,
@@ -73,6 +72,7 @@ import { useInstanceAuthorization } from './context/InstanceAuthorizationContext
 import { BootSkeleton } from './components/BootSkeleton';
 import { BotsProvider } from './context/BotsProvider';
 import { BotHoldProvider } from './components/workbench/bots/BotHold';
+import { TodosProvider } from './components/workbench/todo/TodosProvider';
 import { ToastProvider } from './context/ToastProvider';
 import { ThemeProvider } from './context/ThemeProvider';
 import { VaultSandboxAppearanceBridge } from './components/VaultSandboxAppearanceBridge';
@@ -1266,7 +1266,7 @@ const settingsRoute = () => (
     />
     <Route
       path="experimental/topics"
-      element={<InstanceManageGate><SettingsTopicListPage /></InstanceManageGate>}
+      element={<Navigate to="/settings/experimental" replace />}
     />
   </Route>
 );
@@ -1304,7 +1304,7 @@ const WorkbenchRouteSurface = () => {
     <Route path="/vaults" element={<VaultsPage />} />
     <Route path="/projects" element={<ProjectsPage />} />
     <Route path="/archived" element={<ArchivedChatsPage />} />
-    <Route path="/topics/new" element={<NewTopicPage />} />
+    <Route path="/topics/new" element={<RedirectNewTopic />} />
     <Route path="/topics/:place" element={<TopicsPlacePage />} />
     <Route path="/more" element={<Navigate to="/" replace />} />
 
@@ -1411,7 +1411,9 @@ const router = createBrowserRouter(
           <AuthGuard>
             <BotsProvider>
               <BotHoldProvider>
-                <AppShell />
+                <TodosProvider>
+                  <AppShell />
+                </TodosProvider>
               </BotHoldProvider>
             </BotsProvider>
           </AuthGuard>

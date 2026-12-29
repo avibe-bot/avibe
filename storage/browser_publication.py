@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -23,6 +24,7 @@ from storage.models import state_meta
 PAIRING_REQUIRED = "browser_publication_pairing_required"
 VERIFICATION_PENDING = "browser_publication_verification_pending"
 _FAILED_CHECKPOINT_PREFIX = "browser_account_channel.publication_checkpoint_failed:"
+_V2_MARKER = "browser_account_channel.publication.v2"
 _MAX_JOURNAL_BYTES = 16 * 1024
 
 
@@ -129,6 +131,10 @@ def _path(database: Path | None = None) -> Path:
     return (get_sqlite_state_path() if database is None else database).with_name("browser-publication.json")
 
 
+def _journal_path(database: Path | None = None) -> Path:
+    return _path(database).with_name("browser-publication-v2.json")
+
+
 def registration_lock(*, timeout_seconds: float = 10) -> MigrationFileLock:
     return MigrationFileLock(get_state_dir() / "browser-channel-registration.lock", timeout_seconds=timeout_seconds)
 
@@ -154,7 +160,7 @@ def _restore_path(database):
 
 def note_restore(database: Path) -> None:
     """Invalidate existing publication continuity before replacing its SQLite image."""
-    if any(_exists(path) for path in (_path(database), database.with_name("browser-channel-key.json"))):
+    if any(_exists(path) for path in (_path(database), _journal_path(database), database.with_name("browser-channel-key.json"))):
         write_atomic(_restore_path(database), secrets.token_hex(16), require_directory_sync=True)
 
 
@@ -168,9 +174,8 @@ def _restore_stamp():
     return stamp
 
 
-def _read() -> Journal | Legacy | None:
+def _document(path):
     try:
-        path = _path()
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or (os.name != "nt" and stat.S_IMODE(info.st_mode) != 0o600):
             raise ValueError("Invalid browser publication journal file")
@@ -185,8 +190,12 @@ def _read() -> Journal | Legacy | None:
     value = json.loads(encoded, object_pairs_hook=_unique_fields)
     if not isinstance(value, dict):
         raise ValueError("Invalid browser publication journal")
-    if value.get("version") == 2 and type(value.pop("version")) is int:
-        return Journal.read(value)
+    return value
+
+
+def _legacy(value):
+    if value is None:
+        return None
     if (value.keys() != Legacy.__dataclass_fields__.keys() or not isinstance(value["scope"], list)
             or len(value["scope"]) != 3 or not all(isinstance(part, str) and part for part in value["scope"])
             or not lifecycle.valid_id(value["incarnation"])
@@ -207,10 +216,74 @@ def _unique_fields(items):
     return result
 
 
-def store(journal: Journal) -> Journal:
-    write_atomic(_path(), json.dumps({"version": 2, **asdict(journal)}, separators=(",", ":")),
-                 require_directory_sync=True)
+def _digest(document):
+    raw = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _blocked(journal, document):
+    # v1 treats incarnation as an opaque 32-character ID. Bind it to the
+    # entire journal, including changes within the same Controller lifetime.
+    stamp = journal.stamp or journal.proposed
+    binding = journal.ack.binding_id if journal.ack else journal.replaced_binding
+    return Legacy(stamp.decision.scope, journal.high, _digest(document)[:32], journal.restore, "blocked", binding)
+
+
+def _read(*, staged=False, pending=False) -> Journal | Legacy | None:
+    witness = _legacy(_document(_path()))
+    document = _document(_journal_path())
+    if document is None:
+        return witness
+    if (witness is None or witness.phase != "blocked" or type(document.get("version")) is not int
+            or document["version"] != 2):
+        raise ValueError("Missing or invalid browser publication witness")
+    prepare = document.pop("prepare", None)
+    journal = Journal.read({k: v for k, v in document.items() if k != "version"})
+    if prepare is not None:
+        # Only a preparation can name the previous witness. A committed
+        # document must never accept a rollback to that witness.
+        if (not isinstance(prepare, dict) or prepare.keys() != {"previous", "checksum"}
+                or prepare["checksum"] != _digest([prepare["previous"], document])
+                or not isinstance(prepare["previous"], str) or not re.fullmatch(r"[0-9a-f]{64}", prepare["previous"])):
+            raise ValueError("Invalid browser publication preparation")
+        if not (staged or (pending and (journal.put or journal.claim))):
+            raise ValueError("Unconfirmed browser publication preparation")
+        if prepare["previous"] == _digest(asdict(witness)):
+            return journal
+    if witness != _blocked(journal, document):
+        raise ValueError("Browser publication files disagree")
     return journal
+
+
+def _write_witness(witness):
+    write_atomic(_path(), json.dumps(asdict(witness), separators=(",", ":")), require_directory_sync=True)
+
+
+def store(journal: Journal) -> Journal:
+    # Fence an old reader before installing any v2 evidence. For updates,
+    # preserve the intent in a preparation before changing the witness. The
+    # final strict write removes the temporary predecessor before any send.
+    witness = _legacy(_document(_path()))
+    if _exists(_journal_path()):
+        _read(staged=True)  # Never overwrite unrelated files, even during recovery.
+    document = {"version": 2, **asdict(journal)}
+    blocked = _blocked(journal, document)
+    if witness is not None and witness != blocked:
+        if witness.phase != "blocked":
+            witness = replace(witness, phase="blocked")
+            _write_witness(witness)
+        previous = _digest(asdict(witness))
+        prepare = {"previous": previous, "checksum": _digest([previous, document])}
+        write_atomic(_journal_path(), json.dumps({**document, "prepare": prepare}, separators=(",", ":")),
+                     require_directory_sync=True)
+    # A previous witness replacement may have failed its directory sync.
+    _write_witness(blocked)
+    write_atomic(_journal_path(), json.dumps(document, separators=(",", ":")), require_directory_sync=True)
+    return journal
+
+
+def _has_v2(db):
+    return db.scalar(select(state_meta.c.key).where(state_meta.c.key == _V2_MARKER)) is not None
 
 
 def _checkpoint_failed(db, scope):
@@ -256,25 +329,17 @@ def _aligned_journal(journal: Journal, prior) -> Journal | None:
     return journal
 
 
-def has_retirement_anchor(prior) -> bool:
-    """Preserve only an exact witness, never authority to open a listener."""
-    if prior is None:
-        return False
-    try:
-        journal = _read()
-        if journal is None or journal.restore != _restore_stamp():
-            return False
-        if isinstance(journal, Legacy):
-            return _legacy_matches_prior(journal, prior)
-        aligned = _aligned_journal(journal, prior)
-        return aligned is not None and aligned.stamp is not None
-    except (OSError, ValueError, RecursionError):
-        return False
-
-
 def _recover_local(db, prior, decision, *, existing_key, scope):
     restore = _restore_stamp()
-    journal = _read()
+    journal = _read(staged=True)
+    has_v2 = _has_v2(db)
+    if has_v2 and not isinstance(journal, Journal):
+        return None
+    if isinstance(journal, Journal) and prior is not None and not has_v2:
+        # The first migration may have staged a legacy replacement before
+        # committing the v2 marker and proposed Controller together.
+        if journal.proposed is None or journal.stamp is None or not journal.stamp.matches(prior):
+            return None
     if _checkpoint_failed(db, scope) or _exists(_attempt_path(scope)):
         return None
     if journal is None:
@@ -314,21 +379,26 @@ def reserve(db, prior, decision, *, existing_key: bool) -> Journal | None:
     if number > MAX_SEQUENCE:
         raise ValueError("Browser Controller sequence exhausted")
     proposed = Incarnation(decision, number, secrets.token_hex(16))
-    return store(replace(current, proposed=proposed, high=number))
+    reservation = store(replace(current, proposed=proposed, high=number))
+    if not _has_v2(db):
+        lifecycle._write_meta(db, _V2_MARKER, True)
+    return reservation
 
 
 def finalize(reservation: Journal) -> None:
+    if _read() != reservation:
+        raise ValueError("Browser publication reservation changed before finalization")
     store(_confirmed_stage(reservation))
 
 
 def require(lifetime, *, db=None) -> Journal:
     try:
-        current = _read()
+        current = _read(pending=True)
         if (isinstance(current, Journal) and current.proposed is None and not current.conflict
                 and current.stamp == Incarnation(lifetime.decision, lifetime.number, lifetime.incarnation)
                 and current.restore == _restore_stamp()
                 and not _exists(_attempt_path(lifetime.scope))
-                and (db is None or not _checkpoint_failed(db, lifetime.scope))):
+                and (db is None or (_has_v2(db) and not _checkpoint_failed(db, lifetime.scope)))):
             return current
     except (OSError, ValueError, RecursionError):
         pass

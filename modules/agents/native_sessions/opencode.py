@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -140,9 +141,21 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
         by_id: dict[str, NativeResumeSession] = {}
         dir_candidates = self._directory_candidates(working_path)
         try:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 tables = self._table_names(conn)
+                v2_known_ids: set[str] = set()
                 if "session_v2" in tables:
+                    v2_cols = self._table_columns(conn, "session_v2")
+                    if "id" in v2_cols and "directory" in v2_cols:
+                        placeholders = ", ".join("?" for _ in dir_candidates)
+                        v2_known_ids = {
+                            str(row[0])
+                            for row in conn.execute(
+                                f"SELECT id FROM session_v2 WHERE directory IN ({placeholders})",
+                                dir_candidates,
+                            ).fetchall()
+                            if row and row[0]
+                        }
                     for item in self._query_session_table_metadata(
                         conn, "session_v2", "v2", working_path, dir_candidates
                     ):
@@ -151,6 +164,8 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
                     for item in self._query_session_table_metadata(
                         conn, "session", "v1", working_path, dir_candidates
                     ):
+                        if item.native_session_id in v2_known_ids:
+                            continue
                         existing = by_id.get(item.native_session_id)
                         if existing is None or item.sort_ts > existing.sort_ts:
                             by_id[item.native_session_id] = item
@@ -214,7 +229,7 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
             return item
         store = str(item.locator.get("store") or "").strip().lower()
         try:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 tables = self._table_names(conn)
                 has_v2 = "session_message" in tables
                 has_v1 = "part" in tables and "message" in tables
@@ -313,7 +328,7 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
     def fork_point_after_idle(self, native_session_id: str, idle_id: str) -> OpenCodeForkPoint:
         """Translate an inclusive reservation to the V2 API's exclusive before ID."""
         try:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 row = conn.execute(
                     """
                     SELECT (
@@ -444,7 +459,7 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
             return OpenCodeForkPoint(available=False)
         normalized_protocol = str(protocol or "").strip().lower() or None
         try:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 if busy_timeout_ms is not None:
                     conn.execute(f"PRAGMA busy_timeout = {max(0, int(busy_timeout_ms))}")
                 tables = self._table_names(conn)
@@ -512,7 +527,7 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
             placeholders = ", ".join("?" for _ in dir_candidates)
             row = None
             try:
-                with self._connect() as conn:
+                with closing(self._connect()) as conn:
                     tables = self._table_names(conn)
                     for table in ("session_v2", "session"):
                         if table not in tables:

@@ -19,6 +19,7 @@ from core.process_isolation import (
     PersistedProcessIdentity,
     fingerprint_process_marker,
     process_group_identity_status,
+    process_identity_subprocess_env,
 )
 
 
@@ -56,14 +57,14 @@ def _wait_for_pid_file(path: Path, *, timeout: float = 5.0) -> int:
 
 def test_watch_worker_hides_supervisor_identity_and_preserves_empty_arguments() -> None:
     marker = "supervisor-only-marker"
-    env = dict(os.environ)
-    env[PROCESS_IDENTITY_ENV] = marker
+    env = process_identity_subprocess_env(marker)
     spec = watch_worker.encode_watch_worker_spec(
         command=[
             sys.executable,
             "-c",
             (
                 "import os,sys; "
+                "assert 'AVIBE_PROCESS_HOME' not in os.environ; "
                 "print(os.environ.get('AVIBE_PROCESS_IDENTITY', 'missing')); "
                 "print(repr(sys.argv[1])); "
                 "print('worker-stderr', file=sys.stderr)"
@@ -249,11 +250,13 @@ def test_posix_watch_worker_waits_for_descendant_after_command_root_exits() -> N
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process group identity contract")
 def test_posix_watch_worker_leaves_identity_anchor_if_supervisor_is_killed(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch,
 ) -> None:
     marker = "surviving-anchor-marker"
-    env = dict(os.environ)
-    env[watch_worker.PROCESS_IDENTITY_ENV] = marker
+    home = tmp_path / "home-a"
+    home.mkdir()
+    monkeypatch.setenv("AVIBE_HOME", str(home))
+    env = process_identity_subprocess_env(marker)
     waiter_pid_path = tmp_path / "waiter.pid"
     process = subprocess.Popen(
         _supervisor_command(),
@@ -293,6 +296,9 @@ def test_posix_watch_worker_leaves_identity_anchor_if_supervisor_is_killed(
         process.wait(timeout=10)
 
         assert psutil.pid_exists(waiter_pid)
+        with monkeypatch.context() as m:
+            m.setenv("AVIBE_HOME", str(shutil.copytree(home, tmp_path / "home-b")))
+            assert process_group_identity_status(process.pid, expected, logging.getLogger(__name__), "copy") == "foreign"
         assert (
             process_group_identity_status(
                 process.pid,

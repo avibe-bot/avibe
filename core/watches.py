@@ -44,6 +44,7 @@ from core.process_isolation import (
     process_group_exists,
     process_group_identity_status,
     process_identity_from_payload,
+    process_identity_is_foreign,
     process_identity_matches,
     process_identity_recycled,
     serialize_process_identity,
@@ -1859,6 +1860,8 @@ class ManagedWatchService:
                         )
                         block(watch_id, entry)
                         continue
+                    if process_group_identity_status(pid, expected_identity, logger, f"stale watch {watch_id}") == "foreign":
+                        continue
                     logger.warning(
                         "Reaping stale watch process group pgid=%s watch_id=%s after its leader exited",
                         pid,
@@ -1919,6 +1922,8 @@ class ManagedWatchService:
                     watch_id,
                 )
                 block(watch_id, entry)
+                continue
+            if process_identity_is_foreign(expected_identity, live_identity):
                 continue
             if process_identity_recycled(expected_identity, live_identity):
                 logger.info(
@@ -2001,7 +2006,7 @@ class ManagedWatchService:
                             logger,
                             label,
                         )
-                        if group_status != "mismatch":
+                        if group_status not in {"mismatch", "foreign"}:
                             continue
                         worker_is_gone = True
                 else:
@@ -2015,7 +2020,9 @@ class ManagedWatchService:
                             live_identity.create_time,
                         )
                     else:
-                        worker_is_gone = process_identity_recycled(expected_identity, live_identity)
+                        worker_is_gone = process_identity_is_foreign(
+                            expected_identity, live_identity
+                        ) or process_identity_recycled(expected_identity, live_identity)
             except Exception:
                 logger.debug(
                     "Failed to recheck blocked stale watch pid=%s watch_id=%s",
@@ -2817,7 +2824,7 @@ class ManagedWatchService:
             error=self._t(outcome.error_key, **outcome.error_args) if outcome.error_key else None,
             event_detected=outcome.event_detected,
             disable=True,
-            prompt=_build_prompt(watch.message or watch.prefix, outcome.report),
+            prompt=_build_prompt(watch.message or watch.prefix, outcome.report) if outcome.report else None,
             metadata_updates={
                 WATCH_TARGET_METADATA_KEY: {
                     **target,
@@ -3815,6 +3822,9 @@ def _job_outcome(watch: ManagedWatch, target: Mapping[str, Any]) -> _JobOutcome:
     job_id = target["job_id"]
     meta = host.meta(job_id)
     status = host.status(job_id)
+    if status.state == "gone" and host.belongs_to_another_home(job_id):
+        # A copy never owned this job. Release its Watch without a failure or a follow-up.
+        return _JobOutcome("", None, None, {}, False, event_detected=False)
     if status.state == "running":
         raise _JobStillRunning(f"job {job_id} is still running")
     output = JobOutput(host, job_id)

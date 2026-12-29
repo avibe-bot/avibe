@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 KEPT = timedelta(days=6)  # Theirs goes after seven at the latest. What is offered here is still there.
 PER_DAY = 500 << 20  # What comes without anybody asking.
 _BUDGET = _WORK = dict(backend_origin="", local_instance_id="", kind="fetch")
-_SECONDS, _SLOWEST, _LONGEST, _TRIES = 60.0, 600, 3600, 3  # avibe.bot may ask for an hour. Nothing waits longer.
+_SLOWEST, _LONGEST, _TRIES = 600, 3600, 3  # avibe.bot may ask for an hour. Nothing waits longer.
 
 
 class _Bad(Exception):
@@ -103,14 +103,46 @@ def _here(uid: str, n: int) -> int:
         return 0
 
 
-class LargeFiles:
-    """The exchange holds pairing and key. While it is not ready, nothing is fetched and nothing is lost."""
+class Beside:
+    """A lane beside the exchange, which holds pairing and key. While that is not ready, nothing goes and nothing is lost."""
+
+    seconds = 60.0
 
     def __init__(self, exchange: ExchangeWork):
         self.exchange = exchange
         self.engine = exchange.engine
         self.stop = None
-        exchange.large_files = self
+        exchange.beside.append(self)
+
+    def _ready(self) -> bool:
+        service = self.exchange.service
+        return service is not None and service.state == "ready" and not self.exchange.stopped
+
+    def _relay(self):
+        from core.mail_exchange import _Round
+        from core.mail_relay import Failure, Relay, RelayError, RelayStop
+        from vibe import mail_identity as identity
+
+        service = self.exchange.service
+        if service is None:
+            raise RelayError(Failure.UNAVAILABLE)
+        if self.stop is None:
+            self.stop = RelayStop()
+        turn = _Round(service)
+        turn.snapshot = identity.read_snapshot(config=turn.config)
+        if turn.snapshot.current is None:
+            raise RelayError(Failure.UNAVAILABLE)
+        relay = Relay(turn._credentials, turn.check, stop=self.stop)
+        relay.deadline = time.monotonic() + self.seconds
+        return relay, turn
+
+    def close(self) -> None:
+        if self.stop is not None:
+            self.stop.set()
+
+
+class LargeFiles(Beside):
+    """Fetches what waits at avibe.bot."""
 
     def scan(self, *, limit: int, occupied: frozenset[str], cursor: str | None) -> tuple[list[RuntimeWorkItem], bool]:
         # There is one item, always the same, so a cursor says nothing: after a piece the next one is due at once.
@@ -256,28 +288,6 @@ class LargeFiles:
                 os.replace(place, path)  # No letter names it. The next try takes it from where it was.
             raise
 
-    def _ready(self) -> bool:
-        service = self.exchange.service
-        return service is not None and service.state == "ready" and not self.exchange.stopped
-
-    def _relay(self):
-        from core.mail_exchange import _Round
-        from core.mail_relay import Failure, Relay, RelayError, RelayStop
-        from vibe import mail_identity as identity
-
-        service = self.exchange.service
-        if service is None:
-            raise RelayError(Failure.UNAVAILABLE)
-        if self.stop is None:
-            self.stop = RelayStop()
-        turn = _Round(service)
-        turn.snapshot = identity.read_snapshot(config=turn.config)
-        if turn.snapshot.current is None:
-            raise RelayError(Failure.UNAVAILABLE)
-        relay = Relay(turn._credentials, turn.check, stop=self.stop)
-        relay.deadline = time.monotonic() + _SECONDS
-        return relay, turn
-
     def _fetched(self, later: dict, item: dict, piece: int) -> bytes:
         from core.mail_outside import GATEWAY, GATEWAY_KEYS, PIECE, parse_piece
         from vibe import mail_custody as custody, mail_identity as identity
@@ -303,7 +313,3 @@ class LargeFiles:
             relay.drop_pieces(turn.snapshot.current.key_id, later["place"], pieces)
         except Exception as exc:
             logger.info("The pieces of a file that is here were not dropped: %s", type(exc).__name__)
-
-    def close(self) -> None:
-        if self.stop is not None:
-            self.stop.set()

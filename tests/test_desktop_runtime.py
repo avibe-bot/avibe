@@ -227,6 +227,50 @@ def test_a_caller_outside_any_tree_has_only_its_env_provenance(desktop_tree, mon
     assert desktop_caller_provenance() == {desktop_tree.runtime_id}
 
 
+@pytest.mark.parametrize(
+    ("node_entrypoint", "path_node", "launcher_node", "expected_version"),
+    [
+        ("tools/bin/node", False, False, "22.23.4"),
+        ("tools/bin/node", True, False, "22.23.4"),
+        ("tools/bin/node", True, True, "22.23.4"),
+        ("tools/bin/missing", True, False, "24.1.0"),
+        ("tools/bin/missing", False, False, None),
+        ("../outside-node", True, False, "24.1.0"),
+    ],
+)
+def test_doctor_node_status_prefers_its_own_desktop_bundle(
+    desktop_tree, monkeypatch, tmp_path, node_entrypoint, path_node, launcher_node, expected_version
+):
+    from vibe.api import dependencies_status
+
+    def write_node(path, version):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"#!/bin/sh\nprintf '%s\\n' 'v{version}'\n", encoding="utf-8")
+        path.chmod(0o755)
+
+    bundled = desktop_tree.root / "tools/bin/node"
+    write_node(bundled, "22.23.4")
+    write_node(desktop_tree.root.parent / "outside-node", "23.0.0")
+    _write_marker(
+        desktop_tree.root / ".avibe-runtime.json",
+        {**_host_marker(desktop_tree.runtime_id), "node_entrypoint": node_entrypoint},
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    if path_node:
+        write_node(bin_dir / "node", "24.1.0")
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.delenv("VIBE_SHOW_RUNTIME_NODE_BIN", raising=False)
+    if launcher_node:
+        monkeypatch.setenv("VIBE_SHOW_RUNTIME_NODE_BIN", str(bundled))
+    monkeypatch.setattr(sys, "executable", str(desktop_tree.interpreter))
+
+    [node] = dependencies_status(offline=True, dependency_ids=["node"])["deps"]
+
+    assert node["version"] == expected_version
+    assert node["status"] == ("ready" if expected_version else "missing")
+
+
 # Every interpreter layout a desktop bundle ships, from the bundle's own sources.
 _BUNDLE_PYTHON_ENTRYPOINTS = sorted(
     {

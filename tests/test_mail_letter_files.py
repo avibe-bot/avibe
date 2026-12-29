@@ -167,7 +167,7 @@ def test_whoever_is_shown_the_letter_gets_its_files_and_nobody_else(homes, post)
     refs, work = models.mail_peer_refs, models.mail_friend_work
     person, *_, unpaired, late, gone = sorted(mails)
     for statement in (refs.delete().where(refs.c.row_id == unpaired), work.update().where(work.c.slot == late).values(due_at="2020-01-01T00:00:00+00:00"),
-                      models.mail_letters.delete().where(c.id == gone), work.delete().where(work.c.kind == "outside")):
+                      models.mail_letters.delete().where(c.id == gone), work.update().where(work.c.kind == "outside").values(kind="blocked")):
         before = check()
         with engine.begin() as conn:
             conn.execute(statement)

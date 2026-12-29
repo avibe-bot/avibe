@@ -1096,7 +1096,10 @@ which inputs the Turn has accepted at the time of the read. If it already took
 a person's input, the CLI omits reply text; for a terminal Run it gives a short
 outcome instead. If a native steer is still unresolved and no person input
 is known, the CLI sets `run.result_withheld: true` without quoting the reply.
-Harness-only replies and the reason for a Run that never reached a Turn remain
+Every `vibe runs show` row also includes `result_withheld_reason`:
+`person_input` when accepted person input makes the reply private, `unknown`
+when safety is unresolved, and `null` when no result is withheld. Harness-only
+replies and the reason for a Run that never reached a Turn remain
 available. A read doesn't retract text shown before a later message arrives.
 The Web transcript and Runs view retain the full record.
 

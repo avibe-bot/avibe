@@ -121,6 +121,7 @@ def normalize_metadata(payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+@vs._secure_vault_write
 def commit_generated(
     conn: Connection, snapshot: dict[str, Any], sealed: Sealed, *, recipe: dict[str, Any],
     metadata: dict[str, Any], session_id: str | None, release_scopes: list[dict[str, str]],

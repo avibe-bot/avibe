@@ -27,7 +27,8 @@ branch to the existing worktree at each session turn boundary.
 - Self-heal only provably Avibe-owned or dangling state, bound retained history,
   keep static dot-path denial strict while preserving Vite dependency assets on
   the hardened runtime proxy, and publish ownership-gated Git guidance from the
-  running checkpoint service's startup-latched capability state.
+  running checkpoint service's capability state. The service sets it at startup
+  and refreshes it after a Git Runtime repair.
 
 ## Local checkpoint retention
 

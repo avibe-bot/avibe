@@ -10,6 +10,7 @@ import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { Plus } from 'lucide-react';
 
+import { AVIBE_BOT_APP_URL } from '@/components/devices/paths';
 import { Button } from '@/components/ui/button';
 import { ApiError, useApi } from '@/context/ApiContext';
 import { useBots } from '@/context/BotsContext';
@@ -24,11 +25,11 @@ import { useIsDesktop } from '@/lib/useIsDesktop';
 import { useMinute } from '@/lib/useMinute';
 
 import { CapabilityTabs } from '../CapabilityTabs';
-import type { FriendKnownKind, LetterSentRequest } from '../letters/friendsApi';
+import type { FriendKnownKind, LetterSentRequest, OwnAnswer } from '../letters/friendsApi';
 import { hangLetter } from '../letters/hangLetter';
 import type { ListedLetter } from '../letters/lettersListApi';
 import { PartnerMailbox } from '../letters/PartnerMailbox';
-import { useFriends } from '../letters/useFriends';
+import { useFriends, type FriendsActionResult } from '../letters/useFriends';
 import { useFriendsCount } from '../letters/useFriendsCount';
 import { useHasOpenMailbox, useQuietMail } from '../letters/useQuietMail';
 import { newTopicPath } from '../topics/newTopicPath';
@@ -52,9 +53,14 @@ import { FriendRequestsView } from './FriendRequestsView';
 import {
   buildBlockedRows,
   buildFriendAndSentRows,
+  buildOwnRows,
   buildPartnerDealings,
+  ownKey,
+  ownPartnerAsFriend,
+  readOwnKey,
   resolveContactsHeaderState,
   type FriendListRowModel,
+  type OwnListRowModel,
 } from './friendsModel';
 import { mailPath, readMailSelection, type MailSelection } from './mailRoute';
 import { PartnerAddressesReadOnly } from './PartnerAddressesReadOnly';
@@ -65,7 +71,8 @@ import { SentRequestCardView } from './SentRequestCardView';
 type FriendsDetailSelection =
   | { kind: 'requests' }
   | { kind: 'mail'; mail: MailSelection }
-  | { kind: 'friend'; id: string }
+  /** `name`: of 「我的实例」, which partner of that Avibe. */
+  | { kind: 'friend'; id: string; name?: string | null }
   | { kind: 'sent'; id: string }
   | { kind: 'blocked'; id: string };
 
@@ -75,7 +82,7 @@ function readFriendsDetailFromSearch(search: string): FriendsDetailSelection | n
   const mail = readMailSelection(params);
   if (mail) return { kind: 'mail', mail };
   const friendId = params.get('friend');
-  if (friendId) return { kind: 'friend', id: friendId };
+  if (friendId) return { kind: 'friend', id: friendId, name: params.get('name') || null };
   const sentId = params.get('sent');
   if (sentId) return { kind: 'sent', id: sentId };
   const blockedId = params.get('blocked');
@@ -94,7 +101,8 @@ function readDepth(state: unknown, key: 'contactsListDepth' | 'mailDepth'): numb
 function friendsDetailPath(selection: FriendsDetailSelection): string {
   if (selection.kind === 'requests') return '/contacts?view=requests';
   if (selection.kind === 'mail') return mailPath(selection.mail);
-  return `/contacts?${selection.kind}=${encodeURIComponent(selection.id)}`;
+  const name = selection.kind === 'friend' && selection.name ? `&name=${encodeURIComponent(selection.name)}` : '';
+  return `/contacts?${selection.kind}=${encodeURIComponent(selection.id)}${name}`;
 }
 
 function scrollOwner(root: HTMLElement | null): HTMLElement | null {
@@ -184,6 +192,9 @@ export function ContactsPage({
   // displays the real entry instead of claiming it is gone.
   const [recentlyCreatedSent, setRecentlyCreatedSent] = useState<Record<string, LetterSentRequest>>({});
 
+  // Friends of whose Avibe he just said 「不是我的」, and on which page: there it is said that they stay friends.
+  const [kept, setKept] = useState<readonly { id: string; avibe: string; on: string }[]>([]);
+
   const routeHandle = propHandle ?? params.handle ?? null;
   const activeFriendsDetail = useMemo(
     () => (lettersEnabled && routeHandle === null ? readFriendsDetailFromSearch(location.search) : null),
@@ -225,7 +236,7 @@ export function ContactsPage({
     let fallback: string | null = null;
     if (prev.letterOpen && !letterOpen && activeFriendsDetail?.kind === 'mail') {
       selector = letterTriggerSelectorRef.current;
-      fallback = '[data-letters-tab][aria-selected="true"], [data-letters-narrowed]';
+      fallback = '[data-mail-tab][aria-selected="true"], [data-mail-narrowed]';
     } else if (prev.detailOpen && !detailOpen) {
       selector = listTriggerSelectorRef.current;
       fallback = '[data-contacts-title]';
@@ -590,6 +601,11 @@ export function ContactsPage({
     [openFriendsDetail],
   );
 
+  const handleSelectOwn = useCallback(
+    (row: OwnListRowModel) => openFriendsDetail({ kind: 'friend', ...readOwnKey(row.key) }, `[data-contact-handle="${row.key}"]`),
+    [openFriendsDetail],
+  );
+
   const handleSelectBlocked = useCallback(
     (id: string) => {
       openFriendsDetail({ kind: 'blocked', id }, `[data-contact-handle="blocked:${id}"]`);
@@ -631,7 +647,7 @@ export function ContactsPage({
       if (from) letterTriggerSelectorRef.current = from;
       // Beside the list there is one step for the open letter, whichever it is: Back never walks through all he read.
       // Another list is another step.
-      const sameList = (['tab', 'card', 'bot', 'like'] as const).every((key) => (activeMail?.[key] ?? null) === (mail[key] ?? null));
+      const sameList = (['tab', 'card', 'name', 'bot', 'like'] as const).every((key) => (activeMail?.[key] ?? null) === (mail[key] ?? null));
       if (replace || (isDesktop && mailDepth > 0 && sameList)) {
         navigate(mailPath(mail), { replace: true, state: location.state });
         return;
@@ -658,7 +674,7 @@ export function ContactsPage({
   const leaveMail = useCallback(() => {
     if (!mailHome) handleBackToList();
     else if (currentListDepth > mailDepth) navigate(-(mailDepth + 1));
-    else if (mailHome === 'card') navigate(friendsDetailPath({ kind: 'friend', id: activeMail!.card! }), { replace: true });
+    else if (mailHome === 'card') navigate(friendsDetailPath({ kind: 'friend', id: activeMail!.card!, name: activeMail!.name }), { replace: true });
     else navigate(contactCardPath(activeMail!.bot!), { replace: true });
   }, [activeMail, currentListDepth, handleBackToList, mailDepth, mailHome, navigate]);
 
@@ -692,6 +708,11 @@ export function ContactsPage({
     [lettersEnabled, friendsState.available, friendsState.friends, friendsState.sent, t, now, resolveBotName],
   );
 
+  const ownRows = useMemo(
+    () => (lettersEnabled && friendsState.available ? buildOwnRows(friendsState.own, t, now, resolveBotName) : []),
+    [lettersEnabled, friendsState.available, friendsState.own, t, now, resolveBotName],
+  );
+
   const blockedRows = useMemo(
     () =>
       lettersEnabled && friendsState.available
@@ -707,7 +728,7 @@ export function ContactsPage({
     if (!lettersEnabled) return null;
     if (friendsState.loaded) {
       if (friendsState.available) {
-        return friendsState.requests.length + friendsState.proposals.length;
+        return friendsState.requests.length + friendsState.proposals.length + friendsState.ownAsks.length;
       }
       if (friendsState.reason !== null) return 0;
     }
@@ -725,6 +746,7 @@ export function ContactsPage({
     friendsState.reason,
     friendsState.requests.length,
     friendsState.proposals.length,
+    friendsState.ownAsks.length,
     friendsCountState.loaded,
     friendsCountState.available,
     friendsCountState.reason,
@@ -736,8 +758,8 @@ export function ContactsPage({
 
   const headerState = useMemo(
     () =>
-      resolveContactsHeaderState(waitingRequestsCount, lettersEnabled, t),
-    [lettersEnabled, waitingRequestsCount, t],
+      resolveContactsHeaderState(waitingRequestsCount, lettersEnabled, t, friendsState.ownAsks.length > 0),
+    [lettersEnabled, waitingRequestsCount, t, friendsState.ownAsks.length],
   );
 
   const waitsRow = useMemo(
@@ -829,9 +851,9 @@ export function ContactsPage({
   const partnerDealings = useMemo(
     () =>
       lettersEnabled && friendsState.available && activePartner
-        ? buildPartnerDealings(activePartner.handle, friendsState.friends, t, now)
+        ? buildPartnerDealings(activePartner.handle, friendsState.friends, t, now, friendsState.own)
         : [],
-    [lettersEnabled, friendsState.available, activePartner, friendsState.friends, t, now],
+    [lettersEnabled, friendsState.available, activePartner, friendsState.friends, friendsState.own, t, now],
   );
 
   const clearDetailIfMatching = useCallback(
@@ -892,13 +914,41 @@ export function ContactsPage({
     [clearDetailIfMatching, friendsState],
   );
 
+  /** 「是我的 / 不是我的」, wherever he is asked. The answer says what became of it. */
+  const handleAnswerOwn = useCallback(
+    async (id: string, answer: OwnAnswer) => {
+      const res = await friendsState.answerOwn({ id, answer });
+      const on = activeFriendsDetailRef.current;
+      if (!res.ok || !mountedRef.current || !on || on.kind === 'mail') return res;
+      if (res.data.kind === 'friend') {
+        const { id: friendId, avibe } = res.data.entry;
+        setKept((prev) => [...prev.filter((item) => item.id !== friendId), { id: friendId, avibe, on: on.kind }]);
+      } else if (on.kind === 'requests' || on.id === id) {
+        // Its card says what followed and what an Avibe in his account that is not his may mean.
+        if (res.data.kind === 'blocked') {
+          const depth = currentListDepthRef.current;
+          navigate(friendsDetailPath({ kind: 'blocked', id: res.data.entry.id }), {
+            replace: true,
+            ...(depth > 0 ? { state: { contactsListDepth: depth } } : {}),
+          });
+        } else clearDetailIfMatching(id);
+      }
+      return res;
+    },
+    [clearDetailIfMatching, friendsState, navigate],
+  );
+  const answerOwnCard = async (id: string, answer: OwnAnswer): Promise<FriendsActionResult<void>> => {
+    const res = await handleAnswerOwn(id, answer);
+    return res.ok ? { ok: true } : res;
+  };
+
   const friendsFirstLoadPending = friendsState.loading && !friendsState.loaded;
   const friendsUnreadError = !friendsState.loaded && friendsState.loadError;
 
   // An entry keeps ONE id across its whole friendship (`sent` <-> `friends` <-> `blocked`), so an open
   // card follows the id seamlessly when a waiting request becomes a friend, a friend is blocked, or a
   // blocked friend is unblocked.
-  let resolvedOutsideKind: 'friend' | 'sent' | 'blocked' | null = null;
+  let outsideKey: string | null = null;
   let detail = null;
   if (effectiveHandle) {
     let emailSlot = null;
@@ -935,14 +985,18 @@ export function ContactsPage({
         }
         newTopicHref={topicsEnabled && capabilities.can_chat ? newTopicPath({ partner: effectiveHandle, projectId: null }) : null}
         topics={partnerTopics}
-        onSelectDealingFriend={(friendId) =>
-          openMail({ card: friendId, bot: effectiveHandle }, undefined, { fromPartner: true })
-        }
+        onSelectDealingFriend={(key) => {
+          const { id, name } = readOwnKey(key);
+          openMail({ card: id, name, bot: effectiveHandle }, undefined, { fromPartner: true });
+        }}
       />
     );
   } else if (activeFriendsDetail?.kind === 'requests') {
     detail = (
       <FriendRequestsView
+        ownAsks={friendsState.ownAsks}
+        onAnswerOwn={handleAnswerOwn}
+        keptAsFriends={kept.filter((item) => item.on === 'requests').map(({ id, avibe }) => ({ id, avibe, accountHref: AVIBE_BOT_APP_URL }))}
         requests={friendsState.requests}
         proposals={friendsState.proposals}
         cannotCheck={friendsState.cannotCheck}
@@ -965,7 +1019,10 @@ export function ContactsPage({
     activeFriendsDetail?.kind === 'blocked'
   ) {
     const targetId = activeFriendsDetail.id;
-    const friendMatch = friendsState.friends.find((item) => item.id === targetId) ?? null;
+    const ownMatch = friendsState.own.find((item) => item.id === targetId);
+    const ownName = activeFriendsDetail.kind === 'friend' ? activeFriendsDetail.name ?? null : null;
+    const friendMatch = ownMatch ? ownPartnerAsFriend(ownMatch, ownName) : friendsState.friends.find((item) => item.id === targetId) ?? null;
+    const partnerName = ownMatch ? ownMatch.names.find((item) => item.name === ownName)?.name ?? ownMatch.names[0]?.name ?? null : null;
     const sentMatch =
       friendsState.sent.find((item) => item.id === targetId) ??
       (!friendsState.loaded ? recentlyCreatedSent[targetId] ?? null : null);
@@ -983,20 +1040,31 @@ export function ContactsPage({
       else if (sentMatch) effectiveKind = 'sent';
     }
 
-    resolvedOutsideKind = effectiveKind;
+    outsideKey = ownMatch && effectiveKind === 'friend' ? ownKey(targetId, partnerName ?? '') : `${effectiveKind}:${targetId}`;
     if (effectiveKind === 'friend') {
       detail = (
         <FriendCardView
-          key={targetId}
+          key={ownMatch ? outsideKey : targetId}
           friend={friendMatch}
+          own={
+            ownMatch
+              ? {
+                  avibe: ownMatch.avibe,
+                  friend: ownMatch.friend,
+                  onNotMine: () => answerOwnCard(targetId, 'not_mine'),
+                  onMine: () => answerOwnCard(targetId, 'mine'),
+                }
+              : null
+          }
+          keptAsFriend={kept.some((item) => item.id === targetId && item.on === 'friend') ? { accountHref: AVIBE_BOT_APP_URL } : null}
           pending={friendsState.isPending(targetId)}
           loading={friendsFirstLoadPending}
           unreadError={friendsUnreadError}
           now={now}
           resolveBotName={resolveBotName}
           botForHandle={botForHandle}
-          onOpenLetters={(bot) => openMail({ card: targetId, bot })}
-          onOpenAllLetters={() => openMail({ card: targetId })}
+          onOpenLetters={(bot) => openMail({ card: targetId, name: partnerName, bot })}
+          onOpenAllLetters={() => openMail({ card: targetId, name: partnerName })}
           onEditFriend={friendsState.editFriend}
           onRemoveFriend={handleRemoveFriend}
           onBlockFriend={friendsState.blockFriend}
@@ -1042,6 +1110,9 @@ export function ContactsPage({
           unreadError={friendsUnreadError}
           now={now}
           onOpenQuietBox={(senderId) => openMail({ tab: 'junk', card: senderId })}
+          wasOwn={blockedMatch?.was === 'own'}
+          onMine={(id) => answerOwnCard(id, 'mine')}
+          accountHref={AVIBE_BOT_APP_URL}
           onUnblock={handleUnblockFriend}
           onRetryRefresh={() => void friendsState.refresh()}
           onBack={!isDesktop ? handleBackToList : undefined}
@@ -1050,36 +1121,25 @@ export function ContactsPage({
     }
   }
 
-  const selectedOutsideKey =
-    isDesktop &&
-    activeFriendsDetail &&
-    (activeFriendsDetail.kind === 'friend' ||
-      activeFriendsDetail.kind === 'sent' ||
-      activeFriendsDetail.kind === 'blocked') &&
-    resolvedOutsideKind
-      ? `${resolvedOutsideKind}:${activeFriendsDetail.id}`
-      : null;
+  const selectedOutsideKey = isDesktop ? outsideKey : null;
 
   return (
     <div ref={rootRef}>
       {activeMail ? (
         <ContactsMail
-          key={JSON.stringify([activeMail.tab, activeMail.card, activeMail.bot, activeMail.like])}
+          key={JSON.stringify([activeMail.tab, activeMail.card, activeMail.name, activeMail.bot, activeMail.like])}
           selection={activeMail}
           home={mailHome}
           now={now}
           isDesktop={isDesktop}
-          botsListed={botsListed}
           botForHandle={botForHandle}
+          botsListed={botsListed}
           resolveBotName={resolveBotName}
           friends={friendsState}
           junk={quietState}
-          strangers={strangersState}
           onGo={goInMail}
           onCloseLetter={closeLetter}
           onLeave={leaveMail}
-          onOpenCard={(id) => openFriendsDetail({ kind: 'friend', id })}
-          onOpenPartner={handleSelectPartner}
           onAddFriend={openAddDialog}
           onTalk={talkAboutLetter}
         />
@@ -1090,6 +1150,8 @@ export function ContactsPage({
         headerActions={headerActions}
         requestsRow={requestsRow}
         partners={partnerRows}
+        ownPartners={ownRows}
+        onSelectOwn={handleSelectOwn}
         outsideFriends={outsideFriends}
         blocked={blockedRows}
         inviteHint={inviteHint}

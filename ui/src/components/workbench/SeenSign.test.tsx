@@ -124,6 +124,21 @@ describe('the sign on the last message that went out to the model', () => {
     expect(page.travelling()).toBe(1);
   });
 
+  it('goes there alone when his own emoji stands beside it, and not at all once the partner has put one in its place', () => {
+    const [mine, its_] = [{ emoji: '👍', by: 'user' as const, mine: true }, { emoji: '👌', by: 'agent' as const }];
+    const page = open([his('one', 1, 2)]);
+    page.show([{ ...his('one', 1, 2), reactions: [mine] }]);
+    page.show([{ ...his('one', 1, 2), reactions: [mine] }, its('answer', 5)]);
+    expect(page.travelling()).toBe(1);
+    expect(document.querySelectorAll('.z-20 [data-drawing]')).toHaveLength(1);
+    expect(document.querySelectorAll('.z-20 [data-pupils]')).toHaveLength(1);
+    cleanup();
+    const other = open([his('one', 1, 2)]);
+    other.show([{ ...his('one', 1, 2), reactions: [its_] }]);
+    other.show([{ ...his('one', 1, 2), reactions: [its_] }, its('answer', 5)]);
+    expect(other.travelling()).toBe(0);
+  });
+
   it('MESSAGE-DELIVERY-347 comes to a message sent while the partner wrote an answer to an older one, though that answer stands below it', () => {
     const page = open([his('one', 1, 2), his('two', 3), its('answer to one', 5)]);
     expect(page.signed()).toEqual([]);

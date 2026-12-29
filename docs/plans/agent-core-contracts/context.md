@@ -646,8 +646,8 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
   input's environment delta against the inputs the projected context keeps, so the input carries every field the
   context no longer shows, and forgets what it sent when a checkpoint commits.
 - The one user-visible text of context management, through `vibe/i18n`: when a run ends `context_exhausted`, the stop
-  message says the conversation has grown too long to continue reliably and suggests starting a new session with
-  `/new`. Compaction itself, a failed checkpoint included, shows nothing. A failure is recorded against the Model Hub
+  message says the chat has grown too long to continue reliably and suggests starting a new one, with `/new` in a
+  chat app. Compaction itself, a failed checkpoint included, shows nothing. A failure is recorded against the Model Hub
   route only when the served source produced it, which the loop states on every `error` event (`origin`, set where the
   error is raised): `source` for a C-2 provider error other than an overflow (our request was too large) or the loop's
   own abort, an answer the loop rejected (a failed or empty answer, a refusal, tool calls under `length` past the

@@ -665,10 +665,14 @@ vibe doctor repair show-runtime --yes
 vibe doctor repair tmux --yes
 ```
 
+Repairing Git Runtime also enables Show Page checkpointing in the running
+service for subsequent turns.
+
 **Checks:**
 - Configuration file validity
 - Slack token configuration
-- Agent CLI availability (Claude Code, OpenCode, Codex)
+- CLI availability for enabled native Agent backends
+- `uv` availability and architecture for Avibe CLI installations updated through `uv tool`
 - Runtime home migration state
 - Runtime process, install, and restart metadata state
 - Stable `vibe` launchers that select different installed versions (fails with both paths and versions; `stable-launchers` points them all at the newest one, and changes nothing when two installs tie as the last activation)
@@ -783,8 +787,8 @@ apply independently.
 **Flow:**
 - The CLI explains what remote access does before asking for anything.
 - Open `https://avibe.bot`, sign up or log in, create a new remote-access bot, claim your personal domain, and copy the one-time pairing key.
-- Press Enter in the CLI, paste the pairing key, and Avibe saves the config and starts the managed tunnel automatically.
-- On success, the CLI prints your remote URL and the next commands for checking or stopping the tunnel. When you open the URL, sign in with the same avibe.bot account.
+- Press Enter in the CLI and paste the pairing key. The CLI reports as soon as the binding is saved. If a tunnel download is needed and the running Avibe can take over, pairing returns while Avibe prepares the tunnel in the background. Otherwise the CLI also reports the result of the tunnel start.
+- The CLI prints your remote URL and the next commands for checking or stopping the tunnel. `vibe remote status` shows the cloudflared download in bytes while it is in progress. When you open the URL, sign in with the same avibe.bot account.
 
 If you already have a pairing key and want to skip the guided copy, use:
 
@@ -800,7 +804,7 @@ vibe remote start
 vibe remote stop
 ```
 
-Use `--json` on these subcommands for the JSON envelope.
+Use `--json` on these subcommands for the JSON envelope. When pairing hands off a tunnel start, its exit code is 0 and the result includes `pairing.ok: true` and `start.pending: true`. Check `vibe remote status --json` for download progress and whether the tunnel is running. A foreground start failure still returns a nonzero exit code and includes the successful pairing and failed start in the result. Any immediate binding notice is written to stderr in JSON mode.
 
 To bind a computer again, run this by hand in a terminal on that computer (an SSH session works):
 
@@ -953,7 +957,10 @@ Avibe-injected Agent run and defaults to `AVIBE_RUN_ID`. It prints the full
 record once: status and timing, `error`, the callback fields, the text sent to
 the Agent as `message`, the reply as `result_text`, and where the Run ran and
 came from (Agent, Session, `source_kind`, `source_session_id`,
-`parent_run_id`). Reply text delivered beside the final reply, such as a
+`parent_run_id`). `result_withheld_reason` is `person_input` when a person's
+accepted input makes the reply private, `unknown` when the CLI cannot yet prove
+the reply safe to show, and `null` when no result is withheld. Reply text
+delivered beside the final reply, such as a
 message sent mid-turn, is `other_outputs`; delivery bookkeeping, turn and
 process ids, and copies of other fields are not printed. `--brief` prints the
 same compact row as `vibe runs list`, for status checks.
@@ -1226,6 +1233,12 @@ vibe send --withdraw product/50415
 vibe send --edit topk7m2x9qf4c/50441 <<'MSG_END'
 The second draft is ready.
 MSG_END
+vibe send product --todo 'choose A or B' <<'MSG_END'
+A is cheaper, B can be had tomorrow. Which one?
+MSG_END
+vibe send --done product/50414 <<'MSG_END'
+You took A.
+MSG_END
 ```
 
 - `ADDRESS` names a Bot handle (`product`), a Session id (`sesr3l8q5w2n7`), or
@@ -1240,6 +1253,14 @@ MSG_END
   an Agent Session, and is refused while the receiver is waiting for your answer
   or when answering an unread message).
 - `--no-reply` marks informational messages: no answer is wanted.
+- `--json` prints exactly one JSON line with `address`, `number`, and `run_id`.
+  `run_id` is `null` when the command creates no Run: a message kept with
+  `--when later`, a letter to another Avibe, a message spoken directly into a
+  room, or an edit, withdrawal, or reaction. A letter to another Avibe also has
+  `outcome`, since a number alone does not say that it has left: `accepted`
+  (avibe.bot has it), `taken` (its Avibe has it), `waiting` (kept here, it goes
+  out by itself) or `not_certain` (it may have been sent; `vibe outbox` shows
+  what is known). Failures use the CLI's standard JSON error envelope.
 - On success, stdout prints `Sent as product/50415.` (or `Kept for product
   as 50415, until it reads its inbox.` for `--when later`, with `, answering
   50414` when answering). If the receiver has set a `--when` card (shown once
@@ -1260,6 +1281,14 @@ MSG_END
   or in one of its [topics](#vibe-topic). There, `ADDRESS/NUMBER` quotes that
   message. The own command of a Watch or a Task speaks to nobody: what it sends to
   the Session it belongs to, by handle or id, wakes that Session.
+- A Bot also speaks with it in a room of a chat app bound to it: a Slack, Discord, Telegram, Lark or WeChat group,
+  thread or direct chat. The address stands in the first line of an input from there,
+  `[Topic discord::channel::840512723741966396/50433, IM discord channel="tea" sender="Alex"<7> role=member, not your user, ...]`,
+  with the number of that message. A number belongs to its room: with the address of another one nothing is sent. Telegram
+  quotes the message, Slack and Lark answer in its thread. Files and pictures (`[name](file:///path)`, `![name](file:///path)`)
+  go along behind the text, a picture as a picture where the app has a way of its own for them; each app has its own limit
+  of size. Whatever an app does not take is named with its reason, and where an app gives no clear answer, nothing is sent
+  a second time. The binding is checked again before every part. What stands there cannot be changed or withdrawn from here.
 - A topic that was ended takes nothing at first: the command says who ended it and
   when, and sends nothing. An answer the user asked for still belongs in it: send it
   again with `--reopen`, and the topic comes back to the user with it, unread.
@@ -1269,6 +1298,16 @@ MSG_END
   or a card cannot be changed. A message to a Bot or a Session cannot be changed.
   The earlier words stay readable behind the mark under the message; to remove
   them, use `--withdraw`.
+- `--todo LINE` keeps the message on the user's to-do list until it is settled; `LINE` says in one line, 200 characters
+  at most, what they have to do. It is for what they ask the Bot to note for them, and for what only they can do or decide
+  and the Bot cannot go on without; not for what a card asks them already. A message with buttons is not one by itself, and
+  news never is. `--urgent` says that something goes wrong if they do not do it today, `--no-rush` that it can lie for a
+  week. Only messages in the Bot's own chats on the page can be on the list. Sent as
+  `ADDRESS/NUMBER`, the number being an open to-do of the Bot's own, the new one takes the old one's place.
+- `--done ADDRESS/NUMBER` strikes a to-do off the list, with the reason on standard input, which the user can read. An answer
+  of the user does not strike it. To-dos the user put on a message themselves are `ADDRESS/NUMBER-1`, `-2` and so on: the Bot
+  can strike them, and `--edit ADDRESS/NUMBER-1 --todo LINE` gives one a clearer line without changing the message.
+  `vibe topic` lists what is open.
 - `--withdraw ADDRESS/NUMBER` takes a message back: in a topic the Bot's latest
   one, on the same conditions; elsewhere one the receiver has not received yet,
   whose stored text is erased. Repeated withdrawal reports it as withdrawn
@@ -1279,7 +1318,7 @@ MSG_END
 ### `vibe topic`
 
 A Bot's topics with the user: rooms with a title and their own messages. Needs
-the running service, and topics turned on. A Bot opens and changes its own topics
+the running service. A Bot opens and changes its own topics
 and reads those of the user's other Bots. A Turn that runs for somebody who may
 only read this Avibe is refused.
 
@@ -1296,7 +1335,9 @@ vibe topic title topk7m2x9qf4c 'Voice cards'
 vibe topic title topk7m2x9qf4c 'Voice cards' --if-untitled
 vibe topic move topk7m2x9qf4c --project avibe
 vibe topic move topk7m2x9qf4c --no-project
-vibe topic archive topk7m2x9qf4c
+vibe topic end topk7m2x9qf4c <<'MSG_END'
+Both drafts are merged.
+MSG_END
 vibe topic restore topk7m2x9qf4c
 ```
 
@@ -1314,11 +1355,16 @@ vibe topic restore topk7m2x9qf4c
 - `title` names one of the Bot's topics. With `--if-untitled`, it writes only
   when neither the user nor the Bot has given the topic a title; otherwise it
   reports no change and shows the preserved title.
-- `archive` ends a topic: it leaves the list and keeps its messages; `restore`
+- `end` asks the user whether a topic can end; they decide with a button in the topic or on their to-do list, and read the
+  one sentence from standard input. Only the user ends a topic. It is not asked while a to-do of that topic is not struck,
+  nor again after they wanted to go on, until they have written something new there. A second question takes the place of
+  the first. Neither button starts a Turn; the Bot reads what became of it with the user's next words. `archive`, which ended
+  a topic, now names this command and does nothing.
+- An ended topic leaves the list and keeps its messages; `restore`
   brings it back. A Bot that writes to an ended topic, or links to one in a
   message, is told who ended it and when.
 - `#<topk7m2x9qf4c>` in a message is shown as a link to that topic.
-- When a Bot asks for a secret, an approval or a browser tab, the card stands
+- When a Bot asks for a secret, an approval, a browser tab or the Send of a mail, the card stands
   where the user spoke to it last in the running Turn, or in its main chat.
   `--topic ADDRESS` on the `vibe vault` command or on `vibe device tab request`
   names another of its topics. The answer says where the card stands.
@@ -1364,15 +1410,23 @@ vibe inbox fetch li@acme.example/50414
   friend, and `*@harbor` filters) and are printed marked and every line quoted
   in `vibe inbox read`. Where strangers may write (an Avibe that is no friend),
   their letters stand in the same lists as `a stranger`, wake nobody, come after
-  everybody else's in `vibe inbox read`, and are deleted after 30 days; the count
+  everybody else's in `vibe inbox read`, and are deleted after 30 days, but where a
+  partner here has written in the same thread; the count
   line at the start of a Turn names only how many there are (`strangers 1`).
+- Where ordinary mail goes out, `vibe send li@acme.example --subject 'The offer' --file offer.pdf`
+  sends one. To somebody in the user's contacts it goes at once; to any other address, in
+  answer to an automatic mail, and for 30 days after somebody has reported a mail as spam,
+  the user sees that very mail first, in the partner's chat, and presses Send or does not
+  (`"outcome": "waiting_for_your_user"`). At most five may wait, for seven days.
+  `vibe outbox` shows what became of a mail: that it waits for the user, that it is out,
+  that it came back and why, never that it was read. It is never sent twice; one whose fate
+  nobody knows is shown as not certain.
 - Where ordinary mail comes in (`li@acme.example`), it stands in the same lists.
   `vibe inbox read` says first what is proven about its sender, then the name it
   gives itself, its subject and its text, and last its files with the path of
   each; nobody has checked them. A long text is shown to 16 KB, with the path of
   the whole. `junk` in `--all` is a letter nobody was told about; reading it by
-  number says why. None can be written to such an address yet, and nobody outside is told
-  when a mail went to a name nobody has here.
+  number says why. Nobody outside is told when a mail went to a name nobody has here.
 - A file too large for the letter can wait at avibe.bot, sealed for this Avibe,
   for 6 days at most (25 MB and ten files in one mail; what found no room there
   is named as left behind). With a letter that wakes you such files come by

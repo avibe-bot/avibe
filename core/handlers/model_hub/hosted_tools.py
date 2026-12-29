@@ -341,8 +341,12 @@ def _search_chain(
     ]
     named_ids = {candidate.source.id for candidate in named}
     additions = [c for sid, c in services.items() if sid not in named_ids]
+    # A last_in_chain service the order does not name follows every other service, wherever the user put those.
+    last = [c for c in additions if model_hub_search_service(c.source).get("last_in_chain")]
     position = next((i for i, c in enumerate(named) if c.kind == "model"), len(named))
-    chain = (named[:position] + additions + named[position:]
+    chain = named[:position] + [c for c in additions if c not in last] + named[position:]
+    behind = max((i for i, c in enumerate(chain, 1) if c.kind == "service"), default=0)
+    chain = (chain[:behind] + last + chain[behind:]
              + [c for sid, c in remaining.items() if sid not in named_ids] + disabled)
     off = [candidate for candidate in chain if candidate.kind == "model" and not candidate.settings["enabled"]]
     return tuple([candidate for candidate in chain if candidate not in off] + off)

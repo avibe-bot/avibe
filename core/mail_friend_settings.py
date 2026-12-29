@@ -6,9 +6,9 @@ from datetime import timedelta
 import json
 import re
 
-from sqlalchemy import func, select, tuple_, union_all
+from sqlalchemy import case, func, select, tuple_, union_all
 
-from core import mail, mail_friends as grants, mail_names, mail_people, mail_pins, mail_quiet
+from core import mail, mail_friends as grants, mail_names, mail_own, mail_people, mail_pins, mail_quiet
 from core.mail import MailError
 from core.mail_content import _CONTROL
 from core.mail_friends import Friends, friends, work
@@ -108,11 +108,24 @@ def _between(scope, route, *columns):
     """Letters of this pairing in one direction. A reset takes the binding off
     the rows and keeps the history, so no later pairing or owner calls it a
     friend's, even when the same number returns. Quiet ones have their own page, and
-    so has what it wrote as a stranger, under a key that is not the friend's."""
+    so has what it wrote as a stranger, under a key that is not the friend's, also after it was let through (`_abroad`)."""
     c = mail_letters.c
     seal = mail_peer_refs if route == "incoming" else mail_outbox
+    where = (c.stranger.is_(None), ~seal.c.peer_instance_id.contains("#")) if route == "incoming" else (seal.c.stranger.is_(None),)
     return select(*columns).join(seal, seal.c.row_id == c.id).where(
-        c.route == route, c.quiet.is_(None), (c if route == "incoming" else mail_outbox.c).stranger.is_(None), *(seal.c[k] == v for k, v in scope.items()))
+        c.route == route, c.quiet.is_(None), *where, *(seal.c[k] == v for k, v in scope.items()))
+
+
+def _abroad(scope, route, *columns):
+    """What a partner wrote to an Avibe that is no friend, and what came back or was let through by him. It is in no box, for
+    whoever was written to is known; and it is under no card, for nobody made a friend of it. Not of one he has blocked, as with friends."""
+    c, shut = mail_letters.c, work.alias("shut_out").c
+    blocked = (select(shut.id).where(*(shut[k] == v for k, v in scope.items()), shut.kind == "blocked", shut.slot == c.peer_instance_id).exists()
+               | select(friends.c.instance_id).filter_by(**scope).where(friends.c.instance_id == c.peer_instance_id, friends.c.blocked_at.is_not(None)).exists())
+    seal = mail_peer_refs if route == "incoming" else mail_outbox
+    where = (c.stranger.is_(None), c.outside.is_(None), seal.c.peer_instance_id.contains("#")) if route == "incoming" else (seal.c.stranger.is_(True),)
+    return select(*columns).join(seal, seal.c.row_id == c.id).where(
+        c.route == route, c.quiet.is_(None), ~blocked, *where, *(seal.c[k] == v for k, v in scope.items()))
 
 
 def _history(conn, book, names):
@@ -133,9 +146,28 @@ def _history(conn, book, names):
     return result
 
 
-def sent_state(row) -> dict:
+def _dealings(conn, book, names, instances) -> dict:
+    """As ``_history``, for each partner of these Avibes by its name there: (instance, name) -> with whom here."""
+    c, result = mail_letters.c, {}
+    if not instances:
+        return result
+
+    def direction(route, bot, address):
+        return _between(book.scope, route, c.peer_instance_id.label("peer"), func.substr(address, 1, func.instr(address, "@") - 1).label("name"),
+                        bot.label("bot"), c.date.label("at")).where(c.peer_instance_id.in_(instances), bot != "")
+
+    both = union_all(direction("incoming", c.to_bot, c.from_addr), direction("outgoing", c.from_bot, c.to_addr)).subquery().c
+    last = func.max(both.at)
+    for peer, name, bot, count, at in conn.execute(select(both.peer, both.name, both.bot, func.count(), last).group_by(both.peer, both.name, both.bot).order_by(last.desc())):
+        result.setdefault((peer, name), []).append(dict(**_bot(names, bot), letters=count, last=at))
+    return result
+
+
+def sent_state(row, *, stranger=False) -> dict:
     """What is known about a letter of ours, as its page and its row in the list say it."""
     state, reason = row.state or "unknown", row.reason
+    if stranger and state == "accepted":
+        return dict(state="left", reason=None, uncertain=False)  # Whether it came is never told, so no day ends the waiting.
     if state == "accepted" and row.accepted_at and row.accepted_at <= (mail._now() - timedelta(days=14)).isoformat():
         state, reason = "failed", "expired"  # Gone from avibe.bot, also before the exchange has swept it.
     return dict(state=state, reason=reason, uncertain=bool(state == "waiting" and row.attempted_at))
@@ -146,11 +178,17 @@ def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
 
     For the owner, read only: the partner's own read state never changes, and
     the letters are the ones that ``_history`` counts on the friend's card.
+    With an Avibe that is no friend there is no card: ``uid`` is the letter's own.
     """
     c, o = mail_letters.c, mail_outbox.c
     friend = conn.execute(select(friends).filter_by(**book.scope, entry_id=uid)).first()
     contact = None if friend else mail_people.find(conn, book.scope, uid)
-    if not contact and (not friend or friend.blocked_at or friend.state not in ("friend", "stopped")):
+    abroad = None if friend or contact or not mail_names.strangers_released(conn) else next(filter(None, (
+        conn.scalar(_abroad(book.scope, route, c.peer_instance_id).where(c.id == uid, side == bot))
+        for route, side in (("incoming", c.to_bot), ("outgoing", c.from_bot)))), None)
+    if abroad:
+        at = at or uid
+    elif not contact and (not friend or friend.blocked_at or friend.state not in ("friend", "stopped")):
         raise MailError("changed")
     data = json.loads(contact.payload_json) if contact else {}
 
@@ -160,7 +198,7 @@ def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
             return
         # One index per direction. A single OR over both would sort the whole box.
         for route, side in (("incoming", c.to_bot), ("outgoing", c.from_bot)):
-            yield _between(book.scope, route, *columns).where(side == bot, c.peer_instance_id == friend.instance_id)
+            yield (_abroad if abroad else _between)(book.scope, route, *columns).where(side == bot, c.peer_instance_id == (abroad or friend.instance_id))
 
     def newest(*where):
         rows = [conn.execute(query.where(*where).order_by(c.date.desc(), c.id.desc()).limit(1)).first()
@@ -171,24 +209,35 @@ def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
     if not row:
         raise MailError("changed")
     before = tuple_(c.date, c.id) < (row.date, row.id)
+    if friend and friend.added_by == mail_own.OWN:  # A card there is one partner's, and so is what is older.
+        theirs = case((c.route == "incoming", c.from_addr), else_=c.to_addr)
+        theirs = func.substr(theirs, 1, func.instr(theirs, "@") - 1)  # Its Avibe may have had another name then.
+        before &= theirs == conn.scalar(select(theirs).where(c.id == row.id))
     older = newest(before)
     more = sum(conn.scalar(query.where(before)) for query in sides(func.count())) if older else 0
     full = conn.execute(select(c.id, c.from_addr, c.to_addr, c.route, c.outside, c.subject, c.body, o.state, o.reason, o.attempted_at,
                                o.accepted_at).outerjoin(mail_outbox, o.row_id == c.id).where(c.id == row.id)).one()
     mine = full.route == "outgoing"
-    return dict(id=row.id, mine=mine, partner=_bot(_partners(conn), bot),
-                friend=dict(address=(full.to_addr if mine else full.from_addr).removesuffix(mail._SUFFIX),
-                            name=data.get("nickname") or data.get("name") if contact else friend.nickname or friend.display_name),
+    address = (full.to_addr if mine else full.from_addr).removesuffix(mail._SUFFIX)
+    if abroad:
+        name = None
+    elif contact:
+        name = data.get("nickname") or data.get("name")
+    elif friend.added_by == mail_own.OWN:
+        name = mail_own.called(conn, book.scope)[friend.entry_id].get(address.split("@")[0])
+    else:
+        name = friend.nickname or friend.display_name
+    return dict(id=row.id, mine=mine, partner=_bot(_partners(conn), bot), friend=dict(address=address, name=name),
                 address=full.from_addr.removesuffix(mail._SUFFIX), at=row.date, subject=full.subject, text=full.body,
-                **(sent_state(full) if mine else dict(state=None, reason=None, uncertain=False)),
-                older=older.id if older else None, more=more,
+                **(sent_state(full, stranger=bool(abroad)) if mine else dict(state=None, reason=None, uncertain=False)),
+                older=older.id if older else None, more=more, **(dict(stranger=True) if abroad else {}),
                 **(dict(proof=json.loads(full.outside)["proof"], **mail_quiet._facts(conn, full)) if full.outside else {}))
 
 
 def _entry(row, names, dates, history):
     kind = "them" if row.asked_us else "bot" if row.added_by else "owner"
     by = dict(kind=kind, **_bot(names, row.added_by))
-    base = dict(id=row.entry_id, avibe=row.label, address=f"{row.name}@{row.label}",
+    base = dict(id=row.entry_id, avibe=row.label, address=f"{row.name}@{row.label}" if row.name else row.label,
                 name=row.nickname or row.display_name, named=bool(row.nickname))
     if row.state in ("asked", "no_answer"):
         return dict(**base, note=row.note or "", by=by, at=row.since,
@@ -207,12 +256,17 @@ def _one(conn, book, instance):
     return _entry(row, _partners(conn), {instance: date}, {})
 
 
+def _put_out(row, was):
+    data = json.loads(row.payload_json)
+    return dict(id=row.id, at=row.created_at, was=was, avibe=data["label"], name=data["name"] or None, address=f"{data['address']}@{data['label']}")
+
+
 def _incoming(conn, book, row, data, names):
     peer = Peer(**data["peer"])
     known = grants.resolve(conn, book.binding, peer.label)
     warning = None
     if known and known.instance_id != row.slot:
-        warning = dict(kind="other_avibe", friend=f"{known.name}@{known.label}")
+        warning = dict(kind="other_avibe", friend=f"{known.name}@{known.label}" if known.name else known.label)
     elif not known and grants.another(conn, book.scope, peer.label, row.slot):
         warning = dict(kind="other_avibe", friend=f"{data['from']}@{peer.label}", former=True)
     pin = mail_pins._pin(conn, book.binding, row.slot)
@@ -226,7 +280,8 @@ def read(conn, book: Friends, *, count: bool) -> dict:
     now = mail._now().isoformat()
     if count:
         waiting = select(func.count()).select_from(work).filter_by(**book.scope).where(
-            work.c.kind.in_(("incoming", "proposal")), work.c.due_at > now)
+            work.c.kind.in_(("incoming", "proposal", mail_own.ASK)),  # An answered question may have a day of its own, and counts no more.
+            (work.c.kind != mail_own.ASK) & (work.c.due_at > now) | mail_own.open_question(book.scope))
         return dict(waiting=conn.scalar(waiting))
     result = dict(cannot_check=False, friends=[], requests=[], proposals=[], sent=[], blocked=[])
     names = _partners(conn)
@@ -235,7 +290,12 @@ def read(conn, book: Friends, *, count: bool) -> dict:
     pending = conn.execute(select(work).filter_by(**book.scope).where(work.c.kind.in_(("incoming", "proposal", "blocked")))).all()
     quiet = mail_quiet.counts(conn, book) if any(r.blocked_at for r in rows) or any(r.kind == "blocked" for r in pending) else {}
     dates = dict(conn.execute(select(pins.c.instance_id, pins.c.key_since).filter_by(**book.scope)).all())
+    dealings = _dealings(conn, book, names, [row.instance_id for row in rows if row.added_by == mail_own.OWN])
+    result.update((key, found) for key, found in zip(("own", "own_asks"), mail_own.listed(conn, book.scope, dealings)) if found)
+    refused = set(conn.scalars(select(work.c.slot).filter_by(**book.scope, kind=mail_own.NO)))
     for row in rows:
+        if row.added_by == mail_own.OWN:
+            continue
         if row.blocked_at:
             result["blocked"].append(dict(id=row.entry_id, avibe=row.label, address=f"{row.name}@{row.label}",
                                           name=row.nickname or row.display_name, at=row.blocked_at, was="friend",
@@ -257,9 +317,7 @@ def read(conn, book: Friends, *, count: bool) -> dict:
         elif row.kind == "proposal":
             result["proposals"].append(dict(id=row.id, at=row.created_at, name=names.get(data["bot"]) or data["bot"], **data))
         else:
-            result["blocked"].append(dict(id=row.id, at=row.created_at, was="request", quiet=quiet.get(row.slot, 0),
-                                          avibe=data["label"], name=data["name"] or None,
-                                          address=f"{data['address']}@{data['label']}"))
+            result["blocked"].append(dict(_put_out(row, "own" if row.slot in refused else "request"), quiet=quiet.get(row.slot, 0)))
     return result
 
 
@@ -275,18 +333,24 @@ class Target:
 def validate(action, data):
     keys = {"add": {"address", "name", "note", "confirmed"}, "answer": {"id", "answer", "confirmed"},
             "edit": {"id", "name", "remark"}, "find": {"address"}, "again": {"id", "confirmed"},
-            "read": {"id", "bot", "at"}, "hand_over": {"id", "all"}, "fetch": {"id", "n"}, "letters": {"box", "card", "bot", "before", "like"}}.get(action, {"id"})
+            "read": {"id", "bot", "at"}, "hand_over": {"id", "all", "thread"}, "fetch": {"id", "n"}, "own": {"id", "answer"}, "letters": {"box", "card", "bot", "before", "like", "name", "q"},
+            "threads": {"box", "card", "bot", "pages", "like", "name", "q"}, "thread": {"id", "before", "alone"}, "decide": {"id", "answer", "digest"}}.get(action, {"id"})
+    listing = action in ("letters", "threads")
     if (not isinstance(data, dict) or data.keys() - keys or type(data.get("confirmed", False)) is not bool
-            or type(data.get("all", False)) is not bool
-            or any(not isinstance(data[k], str) or _CONTROL.search(data[k]) for k in data.keys() - {"confirmed", "all"})
-            or (action not in ("add", "find", "letters") and not data.get("id"))
-            or (action == "letters" and (max(map(len, data.values()), default=0) > 256 or data.get("box", "all") not in ("all", "strangers", "junk") or not all(data.values())
+            or type(data.get("all", False)) is not bool or type(data.get("thread", False)) is not bool
+            or any(not isinstance(data[k], str) or _CONTROL.search(data[k]) for k in data.keys() - {"confirmed", "all", "thread"})
+            or (action not in ("add", "find") and not listing and not data.get("id"))
+            or (listing and (max(map(len, data.values()), default=0) > 256 or data.get("box", "all") not in ("all", "strangers", "junk") or not all(data.values())
                                          or {"card", "like"} <= data.keys()
-                                         or "before" in data and not all(data["before"].partition("|"))))
+                                         or "before" in data and not all(data["before"].partition("|"))
+                                         or "pages" in data and not re.fullmatch("[1-9][0-9]{0,2}", data["pages"])))
             or (action in ("add", "find") and "address" not in data)
             or (action == "edit" and not data.keys() & {"name", "remark"})
             or (action == "read" and not data.get("bot"))
             or (action == "fetch" and not re.fullmatch("[0-9]", data.get("n", "")))
+            or ("name" in data and listing and ("card" not in data or not re.fullmatch("[a-z0-9-]{2,32}", data["name"])))
+            or (action == "decide" and (data.get("answer") not in ("send", "decline") or not data.get("digest")))
+            or (action == "own" and data.get("answer") not in ("mine", "not_mine"))
             or (action == "answer" and data.get("answer") not in ("agree", "dismiss", "decline", "block"))):
         raise MailError("invalid_request")
     _line(data.get("name", ""), 64)
@@ -398,14 +462,28 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
             grants.changed(conn)
         else:
             raise MailError("invalid_request")
+    elif action == "own":
+        instance = (conn.scalar(select(friends.c.instance_id).filter_by(**book.scope, entry_id=uid))
+                    or conn.scalar(select(work.c.slot).filter_by(**book.scope, id=uid)))
+        mail_own.OwnAvibes(book).answer(conn, uid, data["answer"] == "mine")
+        if data["answer"] == "not_mine":  # What became of it, for the page that asked: out, or his friend as before.
+            if held := grants._entry(conn, book.scope, "blocked", instance):
+                return _put_out(held, "own")
+            if not grants._friend(conn, book.scope, instance).blocked_at:
+                return _one(conn, book, instance)
+    elif conn.scalar(select(friends.c.instance_id).filter_by(**book.scope, entry_id=uid, added_by=mail_own.OWN)) and action in ("block", "remove"):
+        raise MailError("invalid_request")  # It is his. There is one way out, 「不是我的」.
     elif action in ("block", "unblock", "hand_over"):
+        let_go = conn.scalar(select(work.c.slot).filter_by(**book.scope, kind="blocked", id=uid)) if action == "unblock" else None
         person = mail_people.find(conn, book.scope, uid) if action == "block" else None
         if person:
             held = json.loads(person.payload_json)
             mail_people.block(conn, book.scope, person.slot, held.get("nickname") or held.get("name"), now)
             mail_quiet._hush(conn, book.scope, mail_people.person(person.slot))
         else:
-            mail_quiet.change(conn, book, action, uid, everything=data.get("all") is True)
+            mail_quiet.change(conn, book, action, uid, everything=data.get("all") is True, thread=data.get("thread") is True)
+            if let_go:
+                mail_own.OwnAvibes(book).unblocked(conn, let_go)
     elif action == "remove" and (person := mail_people.find(conn, book.scope, uid)):
         mail_people.remove(conn, person)
     elif action in ("withdraw", "remove"):

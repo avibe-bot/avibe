@@ -1042,7 +1042,7 @@ describe('WaitsPage', () => {
       apiRef.current = createFakeApi(pagedResult);
       renderWaitsPage();
       await screen.findByText('第一页');
-      expect(observedOptions.at(-1)).toEqual({ root: null, rootMargin: '200px 0px' });
+      await waitFor(() => expect(observedOptions.at(-1)).toEqual({ root: null, rootMargin: '200px 0px' }));
 
       cleanup();
       observedOptions.length = 0;
@@ -1052,7 +1052,7 @@ describe('WaitsPage', () => {
       apiRef.current = createFakeApi(pagedResult);
       renderWaitsPage();
       await screen.findByText('第一页');
-      expect(observedOptions.at(-1)).toEqual({ root: shell, rootMargin: '200px 0px' });
+      await waitFor(() => expect(observedOptions.at(-1)).toEqual({ root: shell, rootMargin: '200px 0px' }));
     } finally {
       shell.remove();
       window.IntersectionObserver = OrigIO;
