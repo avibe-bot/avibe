@@ -65,31 +65,28 @@ describe('letterReading bounds against pathological 32 KiB inputs (gate deputy b
     return h + '|\n'.repeat(Math.floor((k - h.length) / 2));
   };
 
-  const payloads: Array<[string, string, 'plain' | 'markdown', string | null]> = [
-    ['quotes (32k >)', `${'>'.repeat(K - 2)} a`, 'plain', 'markers'],
-    ['emph (4000 nested * **)', `${'*a **b '.repeat(2000)}${' c** d*'.repeat(2000)}`, 'plain', 'runs'],
-    ['table (32 KiB wide empty rows)', tab(K), 'plain', 'cells'],
-    ['foot (8192 footnote marks)', `${'[^a]'.repeat(K / 4)}\n\n[^a]: x`, 'plain', 'marks'],
-    ['links (8192 unclosed [a]()', '[a]('.repeat(K / 4), 'markdown', null],
-    ['lists (16k nested - )', `${'- '.repeat(K / 2 - 1)}a`, 'plain', 'markers'],
-    ['nums (10k nested 1. )', `${'1. '.repeat(10000)}a`, 'plain', 'markers'],
-    ['lines (780 x 20 markers)', `${'- '.repeat(20)}a\n`.repeat(780), 'plain', 'deep'],
-    ['stair (175 indented list levels)', Array.from({ length: 175 }, (_, i) => `${'  '.repeat(i)}- a`).join('\n'), 'plain', 'deep'],
-    ['table8k (8 KiB wide empty rows)', tab(8192), 'plain', 'cells'],
-    ['emph500 (1000 nested * **)', `${'*a **b '.repeat(500)}${' c** d*'.repeat(500)}`, 'plain', 'deep'],
-    ['stars1990 (1990 runs)', '*a '.repeat(1990), 'markdown', null],
-    ['rule (60 hyphens)', `${'-'.repeat(60)}\n\ntext`, 'markdown', null],
-    ['normal (300-row 2-col table)', `| a | b |\n|---|---|\n${'| 1 | 2 |\n'.repeat(300)}\n> hi\n\n- a\n  - b\n    - c`, 'markdown', null],
+  const payloads: Array<[string, string, 'plain' | 'markdown']> = [
+    ['quotes (32k >)', `${'>'.repeat(K - 2)} a`, 'plain'],
+    ['emph (4000 nested * **)', `${'*a **b '.repeat(2000)}${' c** d*'.repeat(2000)}`, 'plain'],
+    ['table (32 KiB wide empty rows)', tab(K), 'plain'],
+    ['foot (8192 footnote marks)', `${'[^a]'.repeat(K / 4)}\n\n[^a]: x`, 'plain'],
+    ['links (8192 unclosed [a]()', '[a]('.repeat(K / 4), 'plain'],
+    ['lists (16k nested - )', `${'- '.repeat(K / 2 - 1)}a`, 'plain'],
+    ['nums (10k nested 1. )', `${'1. '.repeat(10000)}a`, 'plain'],
+    ['lines (780 x 20 markers)', `${'- '.repeat(20)}a\n`.repeat(780), 'plain'],
+    ['stair (175 indented list levels)', Array.from({ length: 175 }, (_, i) => `${'  '.repeat(i)}- a`).join('\n'), 'plain'],
+    ['table8k (8 KiB wide empty rows)', tab(8192), 'plain'],
+    ['emph500 (1000 nested * **)', `${'*a **b '.repeat(500)}${' c** d*'.repeat(500)}`, 'plain'],
+    ['stars1990 (1990 runs)', '*a '.repeat(1990), 'plain'],
+    ['rule (60 hyphens)', `${'-'.repeat(60)}\n\ntext`, 'markdown'],
+    ['normal (300-row 2-col table)', `| a | b |\n|---|---|\n${'| 1 | 2 |\n'.repeat(300)}\n> hi\n\n- a\n  - b\n    - c`, 'markdown'],
   ];
 
-  it.each(payloads)('handles %s without hanging', (_label, input, expectedMode, expectedReason) => {
+  it.each(payloads)('handles %s without hanging', (_label, input, expectedMode) => {
     const start = performance.now();
     const result = readLetter(input);
     const elapsed = performance.now() - start;
     expect(result.mode).toBe(expectedMode);
-    if (result.mode === 'plain' && expectedReason) {
-      expect(result.reason).toBe(expectedReason);
-    }
-    expect(elapsed).toBeLessThan(5000);
+    expect(elapsed).toBeLessThan(1000);
   });
 });

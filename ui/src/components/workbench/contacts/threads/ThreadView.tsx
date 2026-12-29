@@ -558,7 +558,7 @@ function SendDecision({
   deciding: 'send' | 'decline' | null;
   changed: boolean;
   from?: string;
-  onChooseFrom?: (address: string) => void;
+  onChooseFrom: (address: string) => void;
   onAddPerson?: (address: string) => void;
   onDecide?: SendAnswer;
 }) {

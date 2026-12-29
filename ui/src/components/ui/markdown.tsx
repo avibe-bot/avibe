@@ -1434,7 +1434,6 @@ export type MarkdownProps = {
   onOpenPassage?: (passage: MarkedPassage) => void;
 };
 
-<<<<<<< HEAD
 const EMPTY_PASSES: readonly (readonly TextEdit[])[] = [];
 const PLAIN_BLOCK_KEYS: readonly string[] = ['plain'];
 
@@ -1467,43 +1466,10 @@ const PlainMarkdown = React.memo(function PlainMarkdown({
   return (
     <div className="vr-markdown-plain" data-md-start={0} data-md-end={content.length}>
       {body}
-=======
-const UntrustedMarkdown = React.memo(function UntrustedMarkdown({
-  content,
-  className,
-}: {
-  content: string;
-  className?: string;
-}) {
-  const reading = React.useMemo(() => readLetter(content), [content]);
-  if (reading.mode === 'plain') {
-    return (
-      <div
-        data-untrusted-markdown=""
-        data-untrusted-plain={reading.reason}
-        className={cn('vr-markdown min-w-0 max-w-full whitespace-pre-wrap break-words', className)}
-      >
-        <bdi>{reading.text}</bdi>
-      </div>
-    );
-  }
-  return (
-    <div data-untrusted-markdown="" className={cn('vr-markdown min-w-0 max-w-full', className)}>
-      <MemoReactMarkdown
-        remarkPlugins={REMARK_PLUGINS_UNTRUSTED}
-        rehypePlugins={REHYPE_PLUGINS_UNTRUSTED}
-        allowedElements={UNTRUSTED_ALLOWED_ELEMENTS}
-        components={UNTRUSTED_COMPONENTS}
-        urlTransform={URL_TRANSFORM_UNTRUSTED}
-      >
-        {content}
-      </MemoReactMarkdown>
->>>>>>> c14f0c37f4 (feat(mail): edge-to-edge letter folding, safe Avibe Markdown, and coloured contact faces)
     </div>
   );
 });
 
-<<<<<<< HEAD
 class MarkdownRenderBoundary extends React.Component<
   { resetKey: string; content: string; findQuery: string; children: React.ReactNode },
   { failed: boolean; key: string }
@@ -1532,10 +1498,43 @@ class MarkdownRenderBoundary extends React.Component<
   }
 }
 
-export const Markdown = React.memo(function Markdown({
-=======
+const UntrustedMarkdown = React.memo(function UntrustedMarkdown({
+  content,
+  className,
+}: {
+  content: string;
+  className?: string;
+}) {
+  const reading = React.useMemo(() => readLetter(content), [content]);
+  if (reading.mode === 'plain') {
+    return (
+      <div
+        data-untrusted-markdown=""
+        data-untrusted-plain={reading.reason}
+        className={cn('vr-markdown min-w-0 max-w-full whitespace-pre-wrap break-words', className)}
+      >
+        <bdi>{reading.text}</bdi>
+      </div>
+    );
+  }
+  return (
+    <div data-untrusted-markdown="" className={cn('vr-markdown min-w-0 max-w-full', className)}>
+      <MarkdownRenderBoundary resetKey={content} content={content} findQuery="">
+        <MemoReactMarkdown
+          remarkPlugins={REMARK_PLUGINS_UNTRUSTED}
+          rehypePlugins={REHYPE_PLUGINS_UNTRUSTED}
+          allowedElements={UNTRUSTED_ALLOWED_ELEMENTS}
+          components={UNTRUSTED_COMPONENTS}
+          urlTransform={URL_TRANSFORM_UNTRUSTED}
+        >
+          {content}
+        </MemoReactMarkdown>
+      </MarkdownRenderBoundary>
+    </div>
+  );
+});
+
 const TrustedMarkdown = React.memo(function TrustedMarkdown({
->>>>>>> c14f0c37f4 (feat(mail): edge-to-edge letter folding, safe Avibe Markdown, and coloured contact faces)
   content,
   className,
   interactive = true,

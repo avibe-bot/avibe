@@ -2,9 +2,8 @@
 // text in -> either a repaired mdast tree (`mode: 'markdown'`) or safe plain text (`mode: 'plain'`).
 //
 // Enforces two invariants before any letter is drawn:
-// 1. Bounds (from the gate deputy's `bounds.mjs` — aligned to swap to the shared `markdownBounds.ts`
-//    helper once that PR lands on master): rejects pathological nesting, emphasis runs, huge tables,
-//    footnote floods, or parser throws and falls back to bare text.
+// 1. Bounds: reuses the shared `exceededMarkdownBound` from `markdownBounds.ts` (no second copy)
+//    plus parser-throw fallback to bare text.
 // 2. Nothing may vanish or reverse direction: converts dropped HTML comments/tags, unused link
 //    definitions, footnotes (used and unused), table cells beyond the header row, fenced code info
 //    strings, link titles, and empty links into visible content, and strips bidi/zero-width signs
@@ -15,13 +14,9 @@ import remarkGfm from 'remark-gfm';
 import remarkBreaks from 'remark-breaks';
 import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly';
 
-export const LETTER_MAX_LINE_MARKERS = 20;
-export const LETTER_MAX_EMPHASIS_RUNS = 2000;
-export const LETTER_MAX_AST_DEPTH = 20;
-export const LETTER_MAX_TABLE_CELLS = 5000;
-export const LETTER_MAX_FOOTNOTE_MARKS = 200;
+import { exceededMarkdownBound, type MarkdownBoundReason } from './markdownBounds';
 
-export type LetterBoundReason = 'markers' | 'runs' | 'deep' | 'cells' | 'marks' | 'parse';
+export type LetterBoundReason = MarkdownBoundReason | 'parse';
 
 // Bidi overrides/isolates/marks and zero-width characters that can visually disguise text or URLs.
 export const INVISIBLE_SIGN_RE = /[\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
@@ -30,42 +25,6 @@ export function stripInvisibleSigns(value: string): string {
   return value.replace(INVISIBLE_SIGN_RE, '');
 }
 
-const EXCESSIVE_LINE_MARKERS_RE = /^(?:[ \t]*(?:>|[*+-](?=[ \t])|\d{1,9}[.)](?=[ \t]))){21}/m;
-const EMPHASIS_RUN_RE = /[*_~]+/g;
-const TABLE_DELIMITER_LINE_RE = /^[ \t]*\|?[ \t]*:?-{1,}:?[ \t]*(?:\|[ \t]*:?-{1,}:?[ \t]*)+\|?[ \t]*$/;
-
-function exceedsPreParseTableCells(text: string): boolean {
-  if (!text.includes('|') || !text.includes('-')) return false;
-  const lines = text.split('\n');
-  let totalCells = 0;
-  for (let i = 1; i < lines.length; i += 1) {
-    const line = lines[i];
-    if (!line.includes('|') || !line.includes('-') || !TABLE_DELIMITER_LINE_RE.test(line)) continue;
-    const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
-    const cols = trimmed.split('|').length;
-    if (cols < 2) continue;
-    // Count header + consecutive non-blank lines that GFM table may consume as rows.
-    let rows = 1;
-    let j = i + 1;
-    while (j < lines.length && lines[j].trim() !== '') {
-      rows += 1;
-      j += 1;
-    }
-    totalCells += cols * rows;
-    if (totalCells > LETTER_MAX_TABLE_CELLS) return true;
-    i = j;
-  }
-  return false;
-}
-
-/** Pre-parse bound: catches catastrophic nesting/backtracking/wide-table inputs before the parser runs. */
-export function checkLetterPreParseBound(text: string): LetterBoundReason | null {
-  if (EXCESSIVE_LINE_MARKERS_RE.test(text)) return 'markers';
-  const runs = text.match(EMPHASIS_RUN_RE);
-  if (runs && runs.length > LETTER_MAX_EMPHASIS_RUNS) return 'runs';
-  if (exceedsPreParseTableCells(text)) return 'cells';
-  return null;
-}
 export type LetterMdastNode = {
   type: string;
   value?: string;
@@ -88,38 +47,6 @@ export type LetterMdastNode = {
 export type LetterReadResult =
   | { mode: 'plain'; reason: LetterBoundReason; text: string }
   | { mode: 'markdown'; tree: LetterMdastNode };
-
-/** Iterative (non-recursive) post-parse bound check on the raw mdast tree. */
-export function checkLetterTreeBound(tree: LetterMdastNode): LetterBoundReason | null {
-  let cells = 0;
-  let marks = 0;
-  const stack: Array<[LetterMdastNode, number]> = [[tree, 0]];
-  while (stack.length > 0) {
-    const [node, depth] = stack.pop()!;
-    if (depth > LETTER_MAX_AST_DEPTH) return 'deep';
-    if (node.type === 'table') {
-      const rows = node.children ?? [];
-      let maxCols = node.align?.length ?? 0;
-      for (const row of rows) {
-        const len = row.children?.length ?? 0;
-        if (len > maxCols) maxCols = len;
-      }
-      cells += rows.length * Math.max(maxCols, 1);
-      if (cells > LETTER_MAX_TABLE_CELLS) return 'cells';
-    }
-    if (node.type === 'footnoteReference') {
-      marks += 1;
-      if (marks > LETTER_MAX_FOOTNOTE_MARKS) return 'marks';
-    }
-    const children = node.children;
-    if (children) {
-      for (let i = children.length - 1; i >= 0; i -= 1) {
-        stack.push([children[i], depth + 1]);
-      }
-    }
-  }
-  return null;
-}
 
 const BLOCK_CONTAINERS = new Set(['root', 'blockquote', 'listItem', 'footnoteDefinition']);
 
@@ -392,16 +319,12 @@ const letterParser = unified()
 
 /** Parse a letter into either a bounded, repaired mdast tree or bare plain text. */
 export function readLetter(rawText: string): LetterReadResult {
-  const preReason = checkLetterPreParseBound(rawText);
-  if (preReason) {
-    return { mode: 'plain', reason: preReason, text: stripInvisibleSigns(rawText) };
+  const boundReason = exceededMarkdownBound(rawText);
+  if (boundReason) {
+    return { mode: 'plain', reason: boundReason, text: stripInvisibleSigns(rawText) };
   }
   try {
     const parsed = letterParser.parse(rawText) as unknown as LetterMdastNode;
-    const postReason = checkLetterTreeBound(parsed);
-    if (postReason) {
-      return { mode: 'plain', reason: postReason, text: stripInvisibleSigns(rawText) };
-    }
     const transformed = letterParser.runSync(parsed as never, { value: rawText } as never) as unknown as LetterMdastNode;
     return { mode: 'markdown', tree: transformed };
   } catch {

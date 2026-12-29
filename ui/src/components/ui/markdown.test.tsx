@@ -1216,7 +1216,7 @@ describe('Markdown untrusted mode (letters from outside)', () => {
   it('falls back to bare plain text when a pathological letter exceeds bounds', () => {
     const huge = `${'>'.repeat(30000)} hi`;
     const { container } = renderUntrusted({ content: huge });
-    expect(container.querySelector('[data-untrusted-plain="markers"]')).not.toBeNull();
+    expect(container.querySelector('[data-untrusted-plain="block-depth"]')).not.toBeNull();
     expect(container.querySelector('blockquote')).toBeNull();
   });
 
