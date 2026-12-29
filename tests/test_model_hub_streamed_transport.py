@@ -246,7 +246,7 @@ async def test_stop_before_replacement_admission(tmp_path, monkeypatch, caplog):
 @pytest.mark.parametrize("terminal", [ending(error="server_error"), failure({"code": CODE}),
                                       read_failure("response.failed")], ids=["overload", "http2", "read-error"])
 async def test_first_output_flushes_prefix_and_blocks_replay(tmp_path, first_output, terminal):
-    """A real client must receive the complete prefix before upstream can finish."""
+    """MH-RETRY-HTTP2-001: a client must receive the complete prefix before upstream can finish."""
     service, clock, models = configured_service(tmp_path)
     continue_stream = asyncio.Event()
     release = asyncio.Event()

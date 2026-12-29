@@ -93,6 +93,7 @@ from storage.models import (
 )
 from storage.settings_service import upsert_scope
 from tests.agent_core.fakes import ORIGIN, FakeJobHost, FakeTool, ScriptedProvider, assistant
+from tests.two_rooms import hearer, in_every_room, open_conversation, wait_here
 from vibe.i18n import t as i18n_t
 
 NOW = "2026-10-02T00:00:00.000000Z"
@@ -6762,20 +6763,28 @@ _THINKING_DROPS = {
 }
 
 
+@pytest.fixture
+def conversation(request, session):
+    return session if request.param == "chat" else open_conversation(request.param)
+
+
+@in_every_room
 @pytest.mark.parametrize("code", ["upstream_http2_stream_error", "upstream_stream_read_error"])
 @pytest.mark.parametrize("envelope", ["error", "nested_error", "response.failed"])
 @pytest.mark.parametrize("cuts", [1, 2])
 async def test_responses_transport_cut_keeps_the_written_prefix_and_continues(
-    engine, session, tmp_path, published, continuation_policy, code, envelope, cuts,
+    engine, conversation, tmp_path, published, continuation_policy, code, envelope, cuts,
 ):
-    """A real Responses SSE cut after text resumes with that text and finishes the same Turn."""
+    """Resume the same Turn from visible text only, keeping unsent partner drafts private."""
     import httpx
 
     from modules.agents.vibey.models import registry_providers
 
     continuation_policy(initial_delay_s=0)
     prefixes = [f"Sentence {index + 1}." for index in range(cuts)]
-    suffix = "Last sentence."
+    # Partners speak only through explicit sends. Their unsent drafts stay private.
+    partner = conversation != SESSION
+    suffix = "" if partner else "Last sentence."
     error = {"code": code, "message": "upstream transport failed"}
     frames = {
         "error": {"type": "error", **error},
@@ -6783,6 +6792,7 @@ async def test_responses_transport_cut_keeps_the_written_prefix_and_continues(
         "response.failed": {"type": "response.failed", "response": {"status": "failed", "error": error}},
     }
     frame = frames[envelope]
+
     def interrupted(prefix):
         return _sse_lines(
             {"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1"}},
@@ -6806,25 +6816,35 @@ async def test_responses_transport_cut_keeps_the_written_prefix_and_continues(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
         tool = FakeTool("echo")
-        harness = _Harness(engine, tmp_path, "avibe", [], tools=[tool],
+        harness = _Harness(engine, tmp_path, "avibe", [], tools=[tool], session_id=hearer(conversation),
                            providers=registry_providers(media_loader=None, client=client))
         harness.controller.hub_protocol = "openai_responses"
-        await harness.agent.handle_message(harness.request("Write the sentences."))
+        prompt = "Write the sentences."
+        with engine.begin() as conn:
+            delivery = wait_here(conn, conversation, prompt, scope_id=_SCOPES["avibe"])
+        await harness.agent.handle_message(harness.request(prompt, queued_id=delivery["id"]))
 
     assert len(sent) == cuts + 1
     for index, request in enumerate(sent[1:], 1):
         previous = sent[index - 1]["input"]
         assert request["input"][:len(previous)] == previous
-        assistant_texts = [part["text"] for item in request["input"] if item.get("role") == "assistant"
-                           for part in item["content"] if part.get("type") == "output_text"]
-        assert assistant_texts == prefixes[:index]
         assert "private thinking" not in json.dumps(request["input"])
         assert "call_cut" not in json.dumps(request["input"])
+        assistant_texts = [part["text"] for item in request["input"] if item.get("role") == "assistant"
+                           for part in item["content"] if part.get("type") == "output_text"]
+        if partner:
+            assert not assistant_texts
+            assert request["input"] == previous
+            continue
+        assert assistant_texts == prefixes[:index]
         assert "Continue from its last words" in request["input"][-1]["content"][0]["text"]
     assert tool.calls == []
-    assert [row["content_text"] for row in harness.rows("interim")] == prefixes
-    assert [row["content_text"] for row in harness.rows("result")] == [suffix]
-    assert len(harness.rows("user")) == 1
+    with engine.connect() as conn:
+        page = messages_service.list_session_messages(conn, session_id=conversation, types=["interim", "result", "user"])
+        assert [row["text"] for row in page["messages"]] == ([prompt] if partner else [prompt, *prefixes, suffix])
+        if conversation != harness.session_id:
+            main = messages_service.list_session_messages(conn, session_id=harness.session_id, types=["interim", "result"])
+            assert not main["messages"]
     assert not harness.rows("notify")
     assert [terminal["is_error"] for terminal in harness.controller.terminals] == [False]
     partials = [row.message for row in await harness.context_rows()
