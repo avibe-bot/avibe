@@ -18,10 +18,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from urllib.parse import quote, urlparse
 
 from playwright.sync_api import Page, sync_playwright
+
+SAFE_STATE_RE = re.compile(r"^[A-Za-z0-9_:-]+$")
 
 COPY = {
     "en": {
@@ -108,8 +111,8 @@ def run_check(
     timeout_ms: int,
 ) -> dict[str, object]:
     base = base_url.rstrip("/")
-    _assert(_is_loopback(base), f"refusing non-loopback base_url: {base_url!r}")
-    _assert(lang in COPY, f"unsupported lang: {lang!r}")
+    _assert(_is_loopback(base), "non_loopback_base_url")
+    _assert(lang in COPY, "unsupported_lang")
     strings = COPY[lang]
 
     chat_url = f"{base}/chat/{quote(session_id, safe='')}"
@@ -148,16 +151,16 @@ def run_check(
         stage = "init"
         try:
             stage = "goto_chat"
+            # Do not wait for networkidle: the Workbench keeps a live SSE stream open.
             page.goto(chat_url, wait_until="domcontentloaded")
-            page.wait_for_load_state("networkidle")
-            _assert(
-                f"/chat/{quote(session_id, safe='')}" in page.url,
-                "redirected_away_from_partner_chat",
-            )
 
             stage = "wait_transcript"
             transcript = page.get_by_test_id("chat-transcript")
             transcript.wait_for(state="visible")
+            _assert(
+                f"/chat/{quote(session_id, safe='')}" in page.url,
+                "redirected_away_from_partner_chat",
+            )
 
             if send_message is not None:
                 stage = "send_message"
@@ -173,7 +176,7 @@ def run_check(
             notice_locator = transcript.get_by_text(strings["unreadable_partner"], exact=False)
             notice_locator.first.wait_for(state="visible")
             dom_told_before = notice_locator.count()
-            _assert(dom_told_before == 1, f"dom_notice_count_before={dom_told_before}")
+            _assert(dom_told_before == 1, f"dom_notice_count_before:{dom_told_before}")
 
             stage = "check_api_before"
             api_msgs_before = _fetch_session_messages(page, session_id)
@@ -186,7 +189,7 @@ def run_check(
             ]
             _assert(
                 len(unreadable_rows_before) == 1,
-                f"api_transcript_error_rows_before={len(unreadable_rows_before)}",
+                f"api_transcript_error_rows_before:{len(unreadable_rows_before)}",
             )
             _assert(
                 strings["unreadable_partner"] in str(unreadable_rows_before[0].get("text") or ""),
@@ -197,7 +200,7 @@ def run_check(
             stage = "wait_reset_button"
             reset_btn = transcript.get_by_role("button", name=strings["reset_button"], exact=True)
             reset_btn.first.wait_for(state="visible")
-            _assert(reset_btn.count() == 1, f"reset_button_count_before={reset_btn.count()}")
+            _assert(reset_btn.count() == 1, f"reset_button_count_before:{reset_btn.count()}")
             _assert(reset_btn.first.is_enabled(), "reset_button_disabled")
 
             # 3. Person accepts reset through the confirmation dialog.
@@ -219,7 +222,7 @@ def run_check(
             reset_status = reset_resp.status
             csrf_sent = bool(reset_resp.request.headers.get("x-vibe-csrf-token"))
             reset_body = reset_resp.json()
-            _assert(reset_status == 200, f"reset_post_status={reset_status}")
+            _assert(reset_status == 200, f"reset_post_status:{reset_status}")
             _assert(reset_body.get("ok") is True, "reset_response_not_ok")
             _assert(reset_body.get("session_id") == session_id, "reset_session_id_mismatch")
             _assert(isinstance(reset_body.get("message_id"), str) and reset_body["message_id"], "reset_missing_message_id")
@@ -231,22 +234,21 @@ def run_check(
             stage = "wait_divider"
             divider = transcript.get_by_role("separator").filter(has_text=strings["divider"])
             divider.first.wait_for(state="visible")
-            _assert(divider.count() == 1, f"divider_count_before_reload={divider.count()}")
+            _assert(divider.count() == 1, f"divider_count_before_reload:{divider.count()}")
             stage = "wait_reset_button_detached"
             reset_btn.first.wait_for(state="detached")
-            _assert(reset_btn.count() == 0, f"reset_button_count_after_reset={reset_btn.count()}")
+            _assert(reset_btn.count() == 0, f"reset_button_count_after_reset:{reset_btn.count()}")
 
             # 4. Reload once to confirm divider persists and failed Turn is still told once.
             stage = "reload_chat"
             page.reload(wait_until="domcontentloaded")
-            page.wait_for_load_state("networkidle")
             transcript.wait_for(state="visible")
             stage = "check_after_reload"
             divider.first.wait_for(state="visible")
-            _assert(divider.count() == 1, f"divider_count_after_reload={divider.count()}")
+            _assert(divider.count() == 1, f"divider_count_after_reload:{divider.count()}")
             dom_told_after = notice_locator.count()
-            _assert(dom_told_after == 1, f"dom_notice_count_after_reload={dom_told_after}")
-            _assert(reset_btn.count() == 0, f"reset_button_count_after_reload={reset_btn.count()}")
+            _assert(dom_told_after == 1, f"dom_notice_count_after_reload:{dom_told_after}")
+            _assert(reset_btn.count() == 0, f"reset_button_count_after_reload:{reset_btn.count()}")
 
             stage = "check_api_after_reload"
             api_msgs_after = _fetch_session_messages(page, session_id)
@@ -265,15 +267,15 @@ def run_check(
             ]
             _assert(
                 len(unreadable_rows_after) == 1,
-                f"api_transcript_error_rows_after={len(unreadable_rows_after)}",
+                f"api_transcript_error_rows_after:{len(unreadable_rows_after)}",
             )
             _assert(
                 len(reset_rows_after) == 1,
-                f"api_reset_divider_rows_after={len(reset_rows_after)}",
+                f"api_reset_divider_rows_after:{len(reset_rows_after)}",
             )
             stage = "check_browser_errors"
-            _assert(not console_errors, f"console_error_count={len(console_errors)}")
-            _assert(not page_errors, f"page_error_count={len(page_errors)}")
+            _assert(not console_errors, f"console_error_count:{len(console_errors)}")
+            _assert(not page_errors, f"page_error_count:{len(page_errors)}")
 
             return {
                 "ok": True,
@@ -298,7 +300,18 @@ def run_check(
                 "pre_save_masking": "N/A (no screenshots or pages saved)",
             }
         except BaseException as exc:
-            state = str(exc) if isinstance(exc, AssertionError) else type(exc).__name__
+            raw_state = str(exc) if isinstance(exc, AssertionError) else type(exc).__name__
+            if stage in {"goto_chat", "wait_transcript", "reload_chat"} and not isinstance(exc, AssertionError):
+                path = urlparse(page.url).path
+                if path.startswith("/setup"):
+                    raw_state = f"{raw_state}:route_setup"
+                elif path.startswith("/login"):
+                    raw_state = f"{raw_state}:route_login"
+                elif path == "/":
+                    raw_state = f"{raw_state}:route_root"
+                elif not path.startswith("/chat/"):
+                    raw_state = f"{raw_state}:route_other"
+            state = raw_state if SAFE_STATE_RE.match(raw_state) else type(exc).__name__
             print(f"rc39-reset-ui: stage={stage} state={state}", file=sys.stderr)
             raise
         finally:
