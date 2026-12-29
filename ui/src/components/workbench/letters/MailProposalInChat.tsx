@@ -2,6 +2,7 @@
 // Reuses `ProposedContact` (no duplicate proposal logic) inside the `SendLetterCard` frame,
 // reads live state from `useFriends` (synced via `mail.friends.updated`), and turns into one
 // quiet line once answered.
+import { useContext } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { ChevronRight } from 'lucide-react';
@@ -11,6 +12,7 @@ import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext
 
 import { ProposedContact } from '../contacts/ContactQuestions';
 import { resolvePartnerDisplayName, sanitizeDisplayText } from '../contacts/friendsModel';
+import { ChatMailFriendsContext } from './chatMailFriendsContext';
 import type { LetterFriend, LetterFriendProposal, OwnAvibe } from './friendsApi';
 import { AVIBE_MAIL_SUFFIX } from './partnerMailboxApi';
 import { useFriends } from './useFriends';
@@ -105,7 +107,9 @@ function MailProposalLive({
   line: string;
 }) {
   const { botForHandle, displayName } = useBots();
-  const friends = useFriends();
+  const sharedFriends = useContext(ChatMailFriendsContext);
+  const localFriends = useFriends({ enabled: sharedFriends === null });
+  const friends = sharedFriends ?? localFriends;
 
   const listReady = friends.enabled && friends.loaded && friends.available && !friends.loadError;
 

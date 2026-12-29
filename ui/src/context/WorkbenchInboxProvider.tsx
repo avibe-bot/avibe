@@ -2144,14 +2144,14 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     [unreadSplit.bot, unreadSplit.session],
   );
   const badgeTotal = useMemo(
-    () => loudUnread(unreadByCategory, preferences) + firstLetters.length,
+    () => loudUnread({ bot: unreadByCategory.bot, session: unreadByCategory.session + firstLetters.length }, preferences),
     [firstLetters.length, unreadByCategory, preferences],
   );
   // OS app-icon badge (PWA setAppBadge / native badge / Android notifications) keeps
   // the server's number until held "Mark all read" writes actually go.
   const appBadgeUnreadSplit = splitUnread(appBadgeUnreadBySession, roster.sessionIds, categoryBySession);
   const appBadgeTotal = useMemo(
-    () => loudUnread({ bot: appBadgeUnreadSplit.bot, session: appBadgeUnreadSplit.session }, preferences) + appBadgeFirstLettersCount,
+    () => loudUnread({ bot: appBadgeUnreadSplit.bot, session: appBadgeUnreadSplit.session + appBadgeFirstLettersCount }, preferences),
     [appBadgeFirstLettersCount, appBadgeUnreadSplit.bot, appBadgeUnreadSplit.session, preferences],
   );
   const badgeKnown = unreadLoaded && preferencesLoaded && roster.known;

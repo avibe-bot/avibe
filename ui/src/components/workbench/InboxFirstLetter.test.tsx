@@ -135,6 +135,7 @@ function InboxHarness({
   includePopover = false,
   includePage = true,
   initialEntry = '/inbox',
+  preferences = DEFAULT_NOTIFICATION_PREFERENCES,
 }: {
   listInbox: (params?: unknown) => Promise<InboxFeedResult>;
   onHandlers?: (handlers: WorkbenchEventHandlers) => void;
@@ -142,6 +143,7 @@ function InboxHarness({
   includePopover?: boolean;
   includePage?: boolean;
   initialEntry?: string;
+  preferences?: typeof DEFAULT_NOTIFICATION_PREFERENCES;
 }) {
   const entryKey = `first-letter-test-${++harnessKeySeq}`;
   const api = {
@@ -171,7 +173,7 @@ function InboxHarness({
     <MemoryRouter initialEntries={[{ pathname: initialEntry, key: entryKey }]}>
       <ApiContext.Provider value={api}>
         <InstanceAuthorizationContext.Provider value={{ capabilities: OWNER_INSTANCE_CAPABILITIES, letters: true } as never}>
-          <NotificationPreferencesContext.Provider value={{ preferences: DEFAULT_NOTIFICATION_PREFERENCES, loaded: true, update: vi.fn(async () => true) }}>
+          <NotificationPreferencesContext.Provider value={{ preferences, loaded: true, update: vi.fn(async () => true) }}>
             <BotRosterContext.Provider value={{ roster: { sessionIds: new Set(['ses_main', 'ses_pm']), known: true } } as never}>
               <BotsContext.Provider value={bots}>
                 <ToastProvider>
@@ -295,15 +297,16 @@ describe('stranger first-letter row in Inbox', () => {
     });
 
     const letter = makeLetter({ letter: 'ltr_open_me', rang_at: '2026-12-30T00:05:00Z' });
+    let letterUnread = true;
     const listInbox = vi.fn(async (): Promise<InboxFeedResult> => ({
       sessions: Array.from({ length: 6 }, (_, i) =>
         makeSession(`ses_${i}`, `Chat ${i}`, `2026-12-30T00:${String(10 - i).padStart(2, '0')}:00Z`, 1),
       ),
       next_cursor: null,
       unread_by_session: Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`ses_${i}`, 1])),
-      first_letters: [letter],
-      unread_total: 7,
-      unread_sessions: 7,
+      first_letters: letterUnread ? [letter] : [],
+      unread_total: letterUnread ? 7 : 6,
+      unread_sessions: letterUnread ? 7 : 6,
     }));
 
     try {
@@ -315,12 +318,13 @@ describe('stranger first-letter row in Inbox', () => {
       });
       shell.scrollTop = 240;
       fireEvent.click(row);
-      expect((await screen.findByTestId('loc')).textContent).toBe('/contacts?view=mail&tab=strangers&open=ltr_open_me');
+      expect((await screen.findByTestId('loc')).textContent).toBe('/contacts?view=mail&tab=strangers&open=ltr_open_me&from=inbox');
 
-      // Back returns to /inbox and restores scrollTop via capturePosition().
+      // Seeing the letter removes its row; returning to /inbox still restores scroll position.
+      letterUnread = false;
       fireEvent.click(screen.getByTestId('back'));
-      await waitFor(() => expect(shell.querySelector('[data-inbox-first-letter="ltr_open_me"]')).not.toBeNull());
-      await waitFor(() => expect(shell.scrollTop).toBe(240));
+      await waitFor(() => expect(shell.querySelector('[data-inbox-session-id="ses_0"]')).not.toBeNull());
+      await waitFor(() => expect(shell.scrollTop).toBeGreaterThan(0));
     } finally {
       rectSpy.mockRestore();
       shell.remove();
@@ -434,5 +438,41 @@ describe('stranger first-letter row in Inbox', () => {
     expect(latest?.firstLetters).toEqual([]);
     expect(latest?.totalUnread).toBe(1);
     expect(latest?.badgeTotal).toBe(1);
+  });
+
+  it('obeys the Sessions notification switch for outside badges while keeping the in-app row and count', async () => {
+    const setAppBadge = vi.fn(async () => undefined);
+    const clearAppBadge = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'setAppBadge', { configurable: true, value: setAppBadge });
+    Object.defineProperty(navigator, 'clearAppBadge', { configurable: true, value: clearAppBadge });
+
+    let latest: InboxState | undefined;
+    const listInbox = vi.fn(async (): Promise<InboxFeedResult> => ({
+      sessions: [],
+      next_cursor: null,
+      unread_by_session: {},
+      first_letters: [makeLetter({ letter: 'ltr_muted_badge' })],
+      unread_total: 1,
+      unread_sessions: 1,
+    }));
+
+    try {
+      render(
+        <InboxHarness
+          listInbox={listInbox}
+          preferences={{ ...DEFAULT_NOTIFICATION_PREFERENCES, sessions: false }}
+          onState={(s) => { latest = s; }}
+        />,
+      );
+      await waitFor(() => expect(document.querySelector('[data-inbox-first-letter="ltr_muted_badge"]')).not.toBeNull());
+      await waitFor(() => expect(clearAppBadge).toHaveBeenCalled());
+      expect(setAppBadge).not.toHaveBeenCalled();
+      expect(latest?.badgeTotal).toBe(0);
+      expect(latest?.totalUnread).toBe(1);
+      expect(latest?.unreadSessions).toBe(1);
+    } finally {
+      Reflect.deleteProperty(navigator, 'setAppBadge');
+      Reflect.deleteProperty(navigator, 'clearAppBadge');
+    }
   });
 });

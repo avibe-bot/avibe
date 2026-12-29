@@ -19,6 +19,7 @@ import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext
 import type { HarnessWaitsCounts } from '@/lib/apiClient/types';
 import { botSessionPath, nextBotActivityReadOrder } from '@/lib/bots';
 import { APP_SHELL_SCROLL_ID, writeAppShellScrollTop } from '@/lib/mobileProjectsListMemory';
+import { hasInAppBackEntry } from '@/lib/navigationHistory';
 import { isSettingsEntryPath, settingsOverlayContinuationState } from '@/lib/settingsOverlay';
 import { usePartnerTopics } from '@/lib/topicList/usePartnerTopics';
 import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
@@ -645,6 +646,22 @@ export function ContactsPage({
   }, [currentListDepth, navigate]);
 
   const activeMail = activeFriendsDetail?.kind === 'mail' ? activeFriendsDetail.mail : null;
+  const coldPushStrangerLetter = Boolean(
+    activeMail
+    && activeMail.tab === 'strangers'
+    && activeMail.open
+    && !activeMail.card
+    && !activeMail.bot
+    && !activeMail.like
+    && mailDepth === 0
+    && currentListDepth === 0
+    && !hasInAppBackEntry(window.history.state),
+  );
+  const mailFromInbox = Boolean(activeMail?.open && (activeMail.from === 'inbox' || coldPushStrangerLetter));
+  const goBackToInbox = useCallback(() => {
+    if (hasInAppBackEntry(window.history.state)) navigate(-1);
+    else navigate('/inbox');
+  }, [navigate]);
   const goInMail = useCallback(
     (mail: MailSelection, { replace = false, from }: { replace?: boolean; from?: string } = {}) => {
       if (from) letterTriggerSelectorRef.current = from;
@@ -668,18 +685,26 @@ export function ContactsPage({
   );
   const closeLetter = useCallback(() => {
     if (!activeMail) return;
+    if (mailFromInbox) {
+      goBackToInbox();
+      return;
+    }
     if (!isDesktop && mailDepth > 0) navigate(-1);
-    else goInMail({ ...activeMail, open: null }, { replace: true });
-  }, [activeMail, goInMail, isDesktop, mailDepth, navigate]);
+    else goInMail({ ...activeMail, open: null, from: null }, { replace: true });
+  }, [activeMail, goBackToInbox, goInMail, isDesktop, mailDepth, mailFromInbox, navigate]);
   // Where 「邮件」 was opened: the card it is narrowed to, of the two the one he came from; else the contacts.
   const cameFromPartner = (location.state as { fromPartner?: boolean } | null)?.fromPartner === true;
   const mailHome = !activeMail || (!activeMail.card && !activeMail.bot) ? null : activeMail.bot && (cameFromPartner || !activeMail.card) ? 'partner' : 'card';
   const leaveMail = useCallback(() => {
+    if (mailFromInbox) {
+      goBackToInbox();
+      return;
+    }
     if (!mailHome) handleBackToList();
     else if (currentListDepth > mailDepth) navigate(-(mailDepth + 1));
     else if (mailHome === 'card') navigate(friendsDetailPath({ kind: 'friend', id: activeMail!.card!, name: activeMail!.name }), { replace: true });
     else navigate(contactCardPath(activeMail!.bot!), { replace: true });
-  }, [activeMail, currentListDepth, handleBackToList, mailDepth, mailHome, navigate]);
+  }, [activeMail, currentListDepth, goBackToInbox, handleBackToList, mailDepth, mailFromInbox, mailHome, navigate]);
 
   const resolveBotName = useCallback(
     (handle: string): string => {
@@ -1078,6 +1103,7 @@ export function ContactsPage({
           key={JSON.stringify([activeMail.tab, activeMail.card, activeMail.name, activeMail.bot, activeMail.like])}
           selection={activeMail}
           home={mailHome}
+          fromInbox={mailFromInbox}
           now={now}
           isDesktop={isDesktop}
           botForHandle={botForHandle}

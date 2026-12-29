@@ -11,7 +11,7 @@ export function firstLetterFlipId(letter: Pick<InboxFirstLetter, 'id'>): string 
 }
 
 export function firstLetterHref(letterId: string): string {
-  return mailPath({ tab: 'strangers', card: null, bot: null, like: null, open: letterId });
+  return mailPath({ tab: 'strangers', card: null, bot: null, like: null, open: letterId, from: 'inbox' });
 }
 
 function compareTimestampDesc(aTime: string, bTime: string, aId: string, bId: string): number {

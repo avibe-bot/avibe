@@ -24,7 +24,9 @@ vi.mock('@/lib/apiFetch', async (importOriginal) => ({
 
 import { ToastProvider } from '@/context/ToastProvider';
 import { MessageRow } from '../ChatMessageRow';
+import { ChatMailFriendsContext } from './chatMailFriendsContext';
 import MailProposalInChat from './MailProposalInChat';
+import { useFriends } from './useFriends';
 
 const PM_BOT = {
   handle: 'pm',
@@ -339,5 +341,85 @@ describe('MailProposalInChat', () => {
     );
     expect(await screen.findByText(/联调需要互相写信/)).toBeTruthy();
     expect(screen.getByRole('button', { name: '加进来' })).toBeTruthy();
+  });
+
+  it('shares a single /api/mail/friends read across many proposal cards on the same chat page', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let handlers: WorkbenchEventHandlers | undefined;
+    let getCount = 0;
+    let proposals = [PROPOSAL];
+    let friends: object[] = [];
+
+    apiFetchMock.mockImplementation(async (path) => {
+      if (path === '/api/mail/friends') {
+        getCount += 1;
+        return jsonResp({ cannot_check: false, friends, proposals, blocked: [], own: [], own_asks: [] });
+      }
+      return jsonResp({ ok: true });
+    });
+
+    function SharedChatProposals() {
+      const shared = useFriends();
+      return (
+        <ChatMailFriendsContext.Provider value={shared}>
+          {['prop_1', 'prop_old_1', 'prop_old_2', 'prop_old_3', 'prop_old_4'].map((id) => (
+            <MailProposalInChat
+              key={id}
+              proposalId={id}
+              address={id === 'prop_1' ? 'vibey@rk' : `${id}@example`}
+              line={LINE}
+            />
+          ))}
+        </ChatMailFriendsContext.Provider>
+      );
+    }
+
+    const api = {
+      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
+        handlers = h;
+        return () => undefined;
+      }),
+    } as unknown as ApiContextType;
+    const bots = {
+      bots: [PM_BOT],
+      loaded: true,
+      listed: true,
+      rosterReadOrder: 1,
+      limit: { count: 1, max: 10 },
+      mainBotUnavailable: null,
+      botForHandle: (h?: string | null) => (h === 'pm' ? PM_BOT : undefined),
+      botForSession: () => undefined,
+      displayName: (b: Bot) => b.display_name,
+      holdOrder: () => () => {},
+      refresh: vi.fn(async () => undefined),
+    } as unknown as BotsState;
+
+    render(
+      <ToastProvider>
+        <MemoryRouter initialEntries={['/chat/ses_pm']}>
+          <RouteSurfaceActiveContext.Provider value>
+            <ApiContext.Provider value={api}>
+              <InstanceAuthorizationContext.Provider value={{ capabilities: OWNER_INSTANCE_CAPABILITIES, letters: true } as never}>
+                <BotsContext.Provider value={bots}>
+                  <SharedChatProposals />
+                </BotsContext.Provider>
+              </InstanceAuthorizationContext.Provider>
+            </ApiContext.Provider>
+          </RouteSurfaceActiveContext.Provider>
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+
+    expect(await screen.findByRole('button', { name: '加进来' })).toBeTruthy();
+    expect(document.querySelectorAll('[data-mail-proposal-settled="out"]')).toHaveLength(4);
+    expect(getCount).toBe(1);
+
+    // One mail.friends.updated event refreshes the shared snapshot once (not 5 times).
+    proposals = [];
+    friends = [{ id: 'fr_rk', avibe: 'rk', address: 'vibey@rk', name: 'RK', named: true, remark: null, since: '2026-12-30T01:05:00Z', state: 'friend', added_by: { kind: 'owner', bot: null }, key_changed: null, same_owner: false, last: null, with: [] }];
+    act(() => { handlers?.onFriendsUpdated?.(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(5500); });
+    await waitFor(() => expect(document.querySelector('[data-mail-proposal-settled="in"]')).not.toBeNull());
+    expect(getCount).toBe(2);
   });
 });

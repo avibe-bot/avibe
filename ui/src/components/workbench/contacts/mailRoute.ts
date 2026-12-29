@@ -12,6 +12,8 @@ export interface MailSelection {
   like?: string | null;
   /** Any letter of the thread that stands open. */
   open: string | null;
+  /** Where the letter was opened from (`inbox`: back leads to Inbox via `goBack`). */
+  from?: 'inbox' | null;
 }
 
 export function readMailSelection(params: URLSearchParams): MailSelection | null {
@@ -23,6 +25,7 @@ export function readMailSelection(params: URLSearchParams): MailSelection | null
   if (view === 'mail') {
     const tab = get('tab');
     const like = get('like');
+    const from = get('from') === 'inbox' ? 'inbox' : null;
     return {
       tab: tab === 'strangers' || tab === 'junk' ? tab : 'all',
       card: get('friend'),
@@ -30,6 +33,7 @@ export function readMailSelection(params: URLSearchParams): MailSelection | null
       bot: get('with'),
       ...(like && !get('friend') && (tab === 'strangers' || tab === 'junk') ? { like } : {}),
       open,
+      ...(from ? { from } : {}),
     };
   }
   if (view === 'quiet' || view === 'strangers') {
@@ -47,7 +51,7 @@ export function readMailSelection(params: URLSearchParams): MailSelection | null
     : null;
 }
 
-export function mailPath({ tab, card, name, bot, like, open }: MailSelection): string {
+export function mailPath({ tab, card, name, bot, like, open, from }: MailSelection): string {
   const query = new URLSearchParams({ view: 'mail' });
   if (tab !== 'all') query.set('tab', tab);
   if (card) query.set('friend', card);
@@ -55,5 +59,6 @@ export function mailPath({ tab, card, name, bot, like, open }: MailSelection): s
   if (bot) query.set('with', bot);
   if (like) query.set('like', like);
   if (open) query.set('open', open);
+  if (from === 'inbox') query.set('from', 'inbox');
   return `/contacts?${query}`;
 }
