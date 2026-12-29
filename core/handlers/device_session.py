@@ -822,10 +822,12 @@ class DeviceSessions:
                 name = self._display_name(conn, binding)
                 return device_pending.current_result(conn, Store(binding.launch.root), binding, selected.request_id,
                     lambda outputs: self._project(outputs, name, binding.bot, conversation.unavailable_outputs))
+        # Resolve the zone before reading current durable eligibility. A voice
+        # off write can commit while that worker is still resolving the zone.
+        await self._refresh_quiet_policy(conversation, for_send=True)
         current = await asyncio.to_thread(read)
         if current != selected:
             return False
-        await self._refresh_quiet_policy(conversation, for_send=True)
         with self._owners_lock:
             return (not conversation.closed and conversation.online and conversation.idle
                     and conversation.envelope is envelope and envelope.request_id == rid

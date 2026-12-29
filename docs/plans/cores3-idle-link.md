@@ -70,8 +70,11 @@ Invalid or changed unresolved settings are quiet. The terminal boundary uses
 only the cached, validated policy. Idle workers refresh changed settings and
 periodically verify the default host zone apart from badge selection. Each
 wire send revalidates against current settings; the system-zone path forces a
-fresh tzlocal observation before both notify/start and tts/start. A named IANA
-zone is required, so a fallback ZoneInfo with no verifiable host name is quiet.
+fresh tzlocal observation before both notify/start and tts/start. Resolve the
+zone before the final durable eligibility read. The current scope, revision,
+owner and offer checks then follow, with no further zone wait before the send
+is authorized. A named IANA zone is required, so a fallback ZoneInfo with no
+verifiable host name is quiet.
 A DST/policy/daytime interval change cannot revive a day opportunity.
 
 During quiet hours (including unknown timezone), the same CoreS3 can speak only
@@ -218,6 +221,13 @@ A separate real held-flock scan still allows WSS Pong and services queued
 capture after release. Production calibration remains 60 seconds. The existing
 bundled tzlocal 5.4.5 graph is unchanged; direct project and lock metadata and
 the generated constraints fingerprint make the dependency explicit.
+
+A pre-review WSS regression held the zone worker after ready while voice off
+committed and cleared the window. The provisional follow-up sent `tts/start`
+using the earlier durable read. The shared send validator now resolves the
+zone first. `test_quiet_policy_worker_cannot_send_after_voice_off_commits`
+requires cancellation or close with no TTS and no result settlement. This was
+found during author validation of the provisional follow-up.
 
 The prior real-duration soak passed: 3600.4 seconds on one signed managed
 connection, 144 alive messages, maximum interval 25.008 seconds; a silent wake

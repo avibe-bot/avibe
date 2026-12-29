@@ -1009,3 +1009,54 @@ async def test_valid_quiet_settings_recover_on_same_connection(device_runtime, m
             await playback(ws, notify_id=offer["notify_id"])
             await expect_badge(ws, sid, 0)
             assert _pending_window(runtime)["requests"][rid]["settled"]
+
+
+async def test_quiet_policy_worker_cannot_send_after_voice_off_commits(device_runtime, monkeypatch):
+    import threading
+    import tzlocal.unix
+    from core.handlers import device_session
+    from storage import voice_hardware_setting
+
+    runtime = device_runtime
+    clock, completed = clocked(runtime, monkeypatch, zone=None, completed_at="2026-12-29T14:00:00", seconds=600)
+    monkeypatch.setattr(tzlocal.unix, "_cache_tz", tzlocal.unix._cache_tz)
+    monkeypatch.setattr(tzlocal.unix, "_cache_tz_name", tzlocal.unix._cache_tz_name)
+    monkeypatch.setenv("TZ", "UTC")
+    use_result(runtime, SHORT)
+    loop = asyncio.get_running_loop()
+    resolving, release = asyncio.Event(), threading.Event()
+    armed = False
+    resolve = device_session.resolve_quiet_hours
+
+    def blocked(settings):
+        if armed:
+            loop.call_soon_threadsafe(resolving.set)
+            assert release.wait(4)
+        return resolve(settings)
+
+    monkeypatch.setattr(device_session, "resolve_quiet_hours", blocked)
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, voicebox_settings.state_dir())
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            sid = await idle_hello(ws)
+            _, end = await begin_work(ws, sid, runtime)
+            await await_commit(runtime, clock, completed)
+            await ws.send_json(end)
+            await expect_badge(ws, sid, 1)
+            offer = await expect_notification(ws, sid)
+            armed = True
+            await ready(ws, offer)
+            try:
+                await asyncio.wait_for(resolving.wait(), 3)
+                with runtime.engine.begin() as conn:
+                    voice_hardware_setting.set_enabled(conn, False)
+            finally:
+                release.set()
+            reply = await ws.receive(timeout=5)
+            if reply.type == aiohttp.WSMsgType.TEXT:
+                cancel = {"type": "notify", "state": "cancel", "session_id": sid, "notify_id": offer["notify_id"]}
+                assert json.loads(reply.data) == cancel
+                await ws.send_json({**cancel, "state": "cancelled"})
+                reply = await ws.receive(timeout=5)
+            assert reply.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+            assert not _pending_window(runtime)
