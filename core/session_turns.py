@@ -6611,7 +6611,11 @@ class SessionTurnManager:
                 # controller for another busy_timeout to join an acceptance.
                 if not _try_reserve_write_lock(conn):
                     if request.stop_target.turn_id in self._unwritten_acceptances:
-                        return DeliveryResult(None, None, "waiting_terminal", request.stop_target.turn_id)
+                        with suppress(Exception):
+                            owner = delivery_store.active_turn(conn, request.session_id)
+                            if (owner and owner["id"] == request.stop_target.turn_id and owner["control_mode"] != "replace"
+                                    and not owner["control_successor_turn_id"] and not owner["control_successor_delivery_id"]):
+                                return DeliveryResult(None, None, "waiting_terminal", owner["id"])
                     return DeliveryResult(None, None, "reconciling", request.stop_target.turn_id, "stop_error")
             else:
                 reserve_write_lock(conn)

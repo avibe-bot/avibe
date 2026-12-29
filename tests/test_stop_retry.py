@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from core.handlers.command_handlers import CommandHandlers
 from core.session_turns import DeliveryRequest, Turn
@@ -23,7 +23,7 @@ from storage.models import session_turns
 from tests.test_claude_agent_sessions import _StubController
 from tests.test_control_writer_contention import SID, _eventually, _pending, _turn, _writer
 from tests.test_opencode_stop_receipt import _agent as opencode_agent
-from tests.test_session_delivery_fsm import _activate, _context, _fsm_schema_template, managers  # noqa: F401
+from tests.test_session_delivery_fsm import _activate, _context, _fsm_schema_template, _row, managers  # noqa: F401
 from tests.test_workbench_stop_wait import _active
 
 BACKENDS = ("vibey", "claude", "codex", "opencode", "antigravity", "acp")
@@ -218,8 +218,9 @@ async def test_press_during_a_failed_signal_is_not_a_retry(managers):
     assert (await manager.cancel(SID, person_stop=True))["ok"] and signal.await_count == 2
 
 
-async def test_receipt_outlives_press_and_is_not_replayed(managers, monkeypatch):
-    manager, _, engine, other, _ = managers
+@pytest.mark.parametrize("replacement", [None, "agent", "user"])
+async def test_receipt_outlives_press_and_is_not_replayed(managers, monkeypatch, replacement):
+    manager, _, engine, other, starts = managers
     tid, _ = await _activate(manager)
     monkeypatch.setattr(db, "SQLITE_BUSY_TIMEOUT_MS", 80)
 
@@ -229,13 +230,36 @@ async def test_receipt_outlives_press_and_is_not_replayed(managers, monkeypatch)
 
     signal = manager.controller.command_handler.handle_stop = AsyncMock(side_effect=stop)
     with _writer(other) as (hold, released):
-        assert (await manager.cancel(SID, person_stop=True))["interrupt_accepted"]
-        assert not released.is_set() and _turn(engine, tid)["control_state"] == "interrupting"
+        if replacement:
+            request = DeliveryRequest(SID, "p0", "next", source=replacement, author=replacement)
+            with pytest.raises(OperationalError) as busy:
+                await manager.deliver(request, context=_context())
+            assert db._is_sqlite_busy(busy.value)
+        else:
+            assert (await manager.cancel(SID, person_stop=True))["interrupt_accepted"]
+        row = _turn(engine, tid)
+        assert not released.is_set() and row["control_state"] == "interrupting"
         assert not await manager._run_pending_interrupt(SID, tid)
-        assert (await manager.cancel(SID, person_stop=True))["ok"] and not released.is_set()
+        # One press while the receipt writer is blocked. Joining an accepted
+        # signal is not enough when Stop must also supersede a replacement.
+        answer = await asyncio.wait_for(manager.cancel(SID, person_stop=True), 1)
+        assert not released.is_set()
+        if replacement:
+            assert not answer["ok"] and answer["code"] == "stop_unknown"
+        else:
+            assert answer["ok"]
     await _eventually(lambda: _turn(engine, tid)["control_receipt_outcome"] == "accepted")
-    await manager.cancel(SID, person_stop=True)
+    assert (await manager.cancel(SID, person_stop=True))["ok"]
     signal.assert_awaited_once()
+    if replacement:
+        delivery = _row(engine, row["control_successor_delivery_id"])
+        assert delivery["state"] == ("retired" if replacement == "agent" else "queued")
+        result = await manager._terminalize_durable_turn_async(tid, "canceled", settled_by="stopped")
+        if result.get("successor_turn_id"):
+            await manager._start_persisted_turn(result["successor_turn_id"])
+        else:
+            await manager._resume_post_terminal(SID)
+        assert [text for _, text in starts] == (["primary"] if replacement == "agent" else ["primary", "next"])
 
 
 async def test_silent_folder_cannot_hold_the_signal_or_cancel_accepted_cleanup(managers):
@@ -333,8 +357,8 @@ async def test_accepted_interrupt_after_receipt_rollback(managers, first):
     if first == "busy":
         with _writer(other) as (hold, released):
             hold()
-            assert (await asyncio.wait_for(manager.cancel(SID, person_stop=True), 1))["ok"]
-            assert not released.is_set()
+            answer = await asyncio.wait_for(manager.cancel(SID, person_stop=True), 1)
+            assert not released.is_set() and not answer["ok"] and answer["code"] == "stop_unknown"
     assert (await manager.cancel(SID, person_stop=True))["ok"]
     manager.controller.command_handler.handle_stop.assert_awaited_once()
     assert _turn(engine, tid)["control_receipt_outcome"] == "accepted"
