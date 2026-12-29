@@ -4,7 +4,6 @@ Every IM entry point calls ``check_auth`` before dispatching to handlers.
 This eliminates duplicated inline auth checks across 8 separate code paths.
 """
 
-import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -74,13 +73,6 @@ class AuthResult:
     allowed: bool
     denial: str = ""  # "" | "unbound_dm" | "unauthorized_channel" | "not_admin"
     is_dm: bool = False
-
-
-def log_partner_stop(platform: str, is_dm: bool, outcome: str) -> None:
-    logging.getLogger(__name__).info(
-        "IM partner Stop platform=%s room=%s allowed=%s outcome=%s",
-        platform, "direct" if is_dm else "group", outcome != "denied", outcome,
-    )
 
 
 def check_auth(
