@@ -101,6 +101,14 @@ def outside_word(conn: Connection) -> str | None:
     return json.loads(word) if word else None
 
 
+def address_suffix(conn: Connection) -> str:
+    """What makes an address of here one for everybody. Without it only another Avibe finds the way, and where ordinary mail does not come in
+    nobody else shall try. Until avibe.bot has spoken it comes in, as on the page."""
+    from core.mail import _SUFFIX
+
+    return _SUFFIX if outside_released(conn) and outside_word(conn) in (None, "open") else ""
+
+
 def remember_outside(conn: Connection, word: str) -> None:
     values = dict(value_json=json.dumps(word), updated_at=datetime.now(timezone.utc).isoformat())
     conn.execute(insert(state_meta).values(key=OUTSIDE_WORD, **values).on_conflict_do_update(index_elements=["key"], set_=values))
