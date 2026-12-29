@@ -179,11 +179,14 @@ class Template:
     home: object
     lifetime: object
     decision_id: str
-    account_row: dict
+    account_row: dict | None
 
 
-def prepare(home) -> Template:
-    """Build the expensive part once. Runs under its own patch context."""
+def prepare(home, *, published=True) -> Template:
+    """Build the expensive part once. Runs under its own patch context.
+
+    ``published=False`` stops before the first publication: no receipt, no
+    account registration and no acknowledgement in the journal."""
     import pytest
     from vibe import browser_channel_setting as setting
 
@@ -208,7 +211,8 @@ def prepare(home) -> Template:
         require(device_channel_release.controller_number(lifetime) is not None, "no Controller lifetime")
         account = Account()
         patch.setattr(publication_recovery, "request", account.request)
-        identity.register_browser_identity(generation=lifetime, publish_sequence=1)
+        if published:
+            identity.register_browser_identity(generation=lifetime, publish_sequence=1)
         return Template(home, lifetime, decision_id, account.row)
 
 
@@ -245,7 +249,7 @@ def build(monkeypatch, tmp_path, template: Template) -> World:
         return account.request(config, method, payload)
 
     monkeypatch.setattr(publication_recovery, "request", publication_request)
-    registration = identity.load_registered_browser_identity()
+    registration = identity.load_registered_browser_identity() if template.account_row is not None else None
     world = World(monkeypatch, owner, lifetime, account, registration, authority, observer, publication)
     world.account_session_id = str(uuid4())
     world.credential = encoded(secrets.token_bytes(32))

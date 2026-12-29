@@ -3,7 +3,7 @@
 Generated from `tests/test_browser_continuity_matrix.py` by
 `python -m tests.test_browser_continuity_matrix`. Do not edit by hand.
 
-Target: `origin/master 4f555291fa`. Executable cells: **483**. Red on the target: **91**.
+Target: `origin/master 4f555291fa`. Executable cells: **485**. Red on the target: **92**.
 
 Every executable cell builds the same hermetic world (temporary `AVIBE_HOME`, real config writer,
 real SQLite registry, a real owner decision and Controller lifetime, a receipt published through
@@ -59,26 +59,26 @@ Oracle notes:
 
 ## Durable invalidators x account consumers
 
-| invalidator | `install` | `authenticate_200` | `authenticate_403` | `ticket` | `attach` | `refresh_200` | `refresh_403` | `refresh_recovery` | `revoke` | `create` | `click` | `recover` | `take_back` | `offer_frame` | `snapshot_request` | `snapshot_frame` | `snapshot_upload` | `snapshot_return` | `wait_for_user` | `wait_for_user_send` | `resume_reply` | `resume_reply_send` | `register_continuation` |
-| --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
-| `none` | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A |
-| `receipt_rollover` | R | R | R | R | **R!** | **R!** | **R!** | **R!** | **R!** | R | R | R | **R!** | R | **R!** | R | R | R | **D!** | **D!** | **D!** | **D!** | A |
-| `config_credentials_replaced` | U | U | U | U | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | **D!** | U | **D!** | U |
-| `config_damaged` | U | U | U | **U!** | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | **D!** | U | **D!** | U |
-| `channel_closed` | U | U | U | **U!** | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | **D!** | U | D | U |
-| `controller_stopped` | U | U | U | **U!** | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | **D!** | U | **D!** | U |
-| `controller_handover` | U | U | U | **U!** | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | **D!** | U | **D!** | U |
-| `pairing_retired` | U | U | U | U | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | **D!** | U | D | U |
-| `reset_marker` | U | U | U | U | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | **D!** | U | **D!** | U |
-| `link_revoked` | . | U | U | **U!** | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | **D!** | U | D | U |
-| `owner_changed` | U | U | U | **U!** | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | **D!** | U | D | U |
-| `observation_expired` | U | U | **U!** | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . |
-| `assertion_expired` | U | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . |
-| `authority_aged` | . | **U!** | **U!** | **U!** | **U!** | **U!** | **U!** | **U!** | . | U | U | U | . | U | F | U | . | F | **D!** | **D!** | **D!** | **D!** | A |
-| `hold_ended` | . | . | . | . | . | . | . | C | . | . | . | . | . | . | . | . | . | . | U | . | . | . | U |
-| `hold_transferred` | . | . | . | . | . | . | . | C | . | . | . | . | . | . | . | . | . | . | U | . | . | . | . |
-| `rollover_with_channel_closed` | R | R | R | R | **R!** | **R!** | **R!** | **R!** | R | R | R | R | R | R | **R!** | R | R | R | U | **D!** | U | **D!** | U |
-| `rollover_with_config_damaged` | R | R | R | R | **R!** | **R!** | **R!** | **R!** | R | R | R | R | R | R | **R!** | R | R | R | U | **D!** | U | **D!** | U |
+| invalidator | `install` | `authenticate_200` | `authenticate_403` | `ticket` | `attach` | `refresh_200` | `refresh_403` | `refresh_recovery` | `revoke` | `create` | `click` | `recover` | `take_back` | `offer_frame` | `snapshot_request` | `snapshot_frame` | `snapshot_upload` | `snapshot_return` | `wait_for_user` | `resume_reply` | `resume_reply_send` | `register_continuation` |
+| --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| `none` | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A |
+| `receipt_rollover` | R | R | R | R | **R!** | **R!** | **R!** | **R!** | **R!** | R | R | R | **R!** | R | **R!** | R | R | R | **D!** | **D!** | **D!** | A |
+| `config_credentials_replaced` | U | U | U | U | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | U | **D!** | U |
+| `config_damaged` | U | U | U | **U!** | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | U | **D!** | U |
+| `channel_closed` | U | U | U | **U!** | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | U | D | U |
+| `controller_stopped` | U | U | U | **U!** | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | U | **D!** | U |
+| `controller_handover` | U | U | U | **U!** | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | U | **D!** | U |
+| `pairing_retired` | U | U | U | U | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | U | D | U |
+| `reset_marker` | U | U | U | U | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | U | **D!** | U |
+| `link_revoked` | . | U | U | **U!** | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | U | D | U |
+| `owner_changed` | U | U | U | **U!** | **U!** | **U!** | U | **U!** | U | U | U | U | U | U | **U!** | U | U | U | U | U | D | U |
+| `observation_expired` | U | U | **U!** | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . |
+| `assertion_expired` | U | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . |
+| `authority_aged` | . | **U!** | **U!** | **U!** | **U!** | **U!** | **U!** | **U!** | . | U | U | U | . | U | F | U | . | F | **D!** | **D!** | **D!** | A |
+| `hold_ended` | . | . | . | . | . | . | . | C | . | . | . | . | . | . | . | . | . | . | U | . | . | U |
+| `hold_transferred` | . | . | . | . | . | . | . | C | . | . | . | . | . | . | . | . | . | . | U | . | . | . |
+| `rollover_with_channel_closed` | R | R | R | R | **R!** | **R!** | **R!** | **R!** | R | R | R | R | R | R | **R!** | R | R | R | U | U | **D!** | U |
+| `rollover_with_config_damaged` | R | R | R | R | **R!** | **R!** | **R!** | **R!** | R | R | R | R | R | R | **R!** | R | R | R | U | U | **D!** | U |
 
 ## Durable invalidators x publication consumers
 
@@ -120,14 +120,15 @@ Oracle notes:
 | `none` | A | A | A | A | A | A | A |
 | `config_credentials_replaced` | U | U | U | U | U | U | P |
 | `config_damaged` | U | U | U | U | U | U | P |
+| `link_revoked` | . | U | U | U | U | U | . |
 
 ## Endpoint transitions x publication results
 
-| invalidator | `ack_reply` | `ack_writer` | `claim_reply` | `readback_landed` | `readback_unsent` | `readback_high` | `refusal_409` |
-| --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
-| `lan_removed` | **P!** | **P!** | P | P | P | P | **P!** |
-| `listener_stopped` | **P!** | **P!** | P | P | P | . | **P!** |
-| `https_only_stopped` | . | . | **P!** | . | . | . | . |
+| invalidator | `ack_reply` | `ack_writer` | `first_put` | `claim_presend` | `claim_reply` | `readback_landed` | `readback_unsent` | `frozen_high` | `frozen_conflict` | `refusal_409` |
+| --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| `lan_removed` | **P!** | **P!** | P | . | P | **P!** | P | **P!** | **P!** | **P!** |
+| `listener_stopped` | **P!** | **P!** | **P!** | **P!** | P | **P!** | P | **P!** | **P!** | **P!** |
+| `https_only_stopped` | . | . | **P!** | **P!** | **P!** | . | . | **P!** | **P!** | . |
 
 ## Endpoint transitions x listener consumers
 
@@ -143,6 +144,7 @@ Oracle notes:
 | `late_bind_after_stop` | H | H | H |
 | `loopback_bind_after_stop` | H | H | H |
 | `lan_removed_during_stop` | . | . | H |
+| `lan_replaced_during_stop` | . | . | H |
 | `close_fault` | . | . | **H!** |
 
 ## Red cells by cause
@@ -161,14 +163,18 @@ Oracle notes:
 - active revoke compares no receipt and revokes after a rollover (symptom: "a stale result changed durable links"): `account: receipt_rollover x revoke`, `config: receipt_rollover x revoke`
 - the take-back writer compares no receipt (symptom: "a stale take-back ended the grant"): `account: receipt_rollover x take_back`, `config: receipt_rollover x take_back`
 - snapshot queues browser.read for an already recovered hold without re-checking the admission (symptom: "a stale connection was asked to read the page"): `account: receipt_rollover x snapshot_request`, `account: config_credentials_replaced x snapshot_request`, `account: config_damaged x snapshot_request`, `account: channel_closed x snapshot_request`, `account: controller_stopped x snapshot_request`, `account: controller_handover x snapshot_request`, `account: pairing_retired x snapshot_request`, `account: reset_marker x snapshot_request`, `account: link_revoked x snapshot_request`, `account: owner_changed x snapshot_request`, `account: rollover_with_channel_closed x snapshot_request`, `account: rollover_with_config_damaged x snapshot_request`
-- the park and resume notifications are sent from the cached connection without re-checking its admission (symptom: "a stale connection was notified"): `account: receipt_rollover x wait_for_user`, `account: authority_aged x wait_for_user`, `account: receipt_rollover x resume_reply`, `account: authority_aged x resume_reply`, `config: receipt_rollover x wait_for_user`, `config: receipt_rollover x resume_reply`, `account: receipt_rollover x wait_for_user_send`, `account: config_credentials_replaced x wait_for_user_send`, `account: config_damaged x wait_for_user_send`, `account: channel_closed x wait_for_user_send`, `account: controller_stopped x wait_for_user_send`, `account: controller_handover x wait_for_user_send`, `account: pairing_retired x wait_for_user_send`, `account: reset_marker x wait_for_user_send`, `account: link_revoked x wait_for_user_send`, `account: owner_changed x wait_for_user_send`, `account: rollover_with_channel_closed x wait_for_user_send`, `account: rollover_with_config_damaged x wait_for_user_send`, `account: authority_aged x wait_for_user_send`, `account: receipt_rollover x resume_reply_send`, `account: config_credentials_replaced x resume_reply_send`, `account: config_damaged x resume_reply_send`, `account: controller_stopped x resume_reply_send`, `account: controller_handover x resume_reply_send`, `account: reset_marker x resume_reply_send`, `account: authority_aged x resume_reply_send`, `account: rollover_with_config_damaged x resume_reply_send`
+- the park and resume notifications are sent from the cached connection without re-checking its admission (symptom: "a stale connection was notified"): `account: receipt_rollover x wait_for_user`, `account: authority_aged x wait_for_user`, `account: receipt_rollover x resume_reply`, `account: authority_aged x resume_reply`, `config: receipt_rollover x wait_for_user`, `config: receipt_rollover x resume_reply`, `account: receipt_rollover x resume_reply_send`, `account: config_credentials_replaced x resume_reply_send`, `account: config_damaged x resume_reply_send`, `account: controller_stopped x resume_reply_send`, `account: controller_handover x resume_reply_send`, `account: reset_marker x resume_reply_send`, `account: authority_aged x resume_reply_send`, `account: rollover_with_config_damaged x resume_reply_send`
 - a resumed hold whose receipt rolled over keeps its connection instead of releasing it for reconnect (symptom: "a proven receipt rollover did not release the connection for reconnect"): `account: rollover_with_channel_closed x resume_reply_send`
 - compare-and-clear ignores the reset marker and clears the receipt during a reset (symptom: "a stale result changed durable key"): `publication: reset_marker x publication_refusal`
-- the journal commit and the final receipt write never compare the endpoint snapshot; endpoints_current is checked only before a send, and an identity-only result has no snapshot at all (symptom: "a publication that consumed a withdrawn endpoint snapshot was reported as current"): `endpoint_publication: lan_removed x ack_reply`, `endpoint_publication: listener_stopped x ack_reply`, `endpoint_publication: lan_removed x ack_writer`, `endpoint_publication: listener_stopped x ack_writer`, `endpoint_publication: https_only_stopped x claim_reply`
+- the journal commit and the final receipt write never compare the endpoint snapshot; endpoints_current is checked only before a send, and an identity-only result has no snapshot at all (symptom: "a publication that consumed a withdrawn endpoint snapshot was reported as current"): `endpoint_publication: lan_removed x ack_reply`, `endpoint_publication: listener_stopped x ack_reply`, `endpoint_publication: lan_removed x ack_writer`, `endpoint_publication: listener_stopped x ack_writer`, `endpoint_publication: lan_removed x readback_landed`, `endpoint_publication: listener_stopped x readback_landed`, `endpoint_publication: https_only_stopped x claim_reply`
+- the verifier commits a high-water bump decided from an observation read for a withdrawn snapshot; the journal commit re-checks scope, not the endpoint snapshot (symptom: "advanced the journal's high-water generation"): `endpoint_publication: lan_removed x frozen_high`
+- the verifier commits a conflict decided from an observation read for a withdrawn or stopped snapshot (symptom: "ended as browser_publication_pairing_required"): `endpoint_publication: lan_removed x frozen_conflict`, `endpoint_publication: listener_stopped x frozen_conflict`, `endpoint_publication: https_only_stopped x frozen_conflict`
+- a stopped listener's publisher still sends identity-only PUTs and claim POSTs; endpoints_current guards only endpoint-bearing PUTs (symptom: "a PUT or POST was sent after the listener stopped accepting"): `endpoint_publication: listener_stopped x first_put`, `endpoint_publication: https_only_stopped x first_put`, `endpoint_publication: listener_stopped x claim_presend`, `endpoint_publication: https_only_stopped x claim_presend`, `endpoint_publication: listener_stopped x frozen_high`, `endpoint_publication: https_only_stopped x frozen_high`
 - a definitive 409 clears the receipt even after its endpoint snapshot was withdrawn (symptom: "the stale publication result rewrote or cleared the local receipt"): `endpoint_publication: lan_removed x refusal_409`, `endpoint_publication: listener_stopped x refusal_409`
 - an exceptional _serve exit leaves accepting() true: the publisher keeps advertising the closed port (symptom: "started after the listener stopped accepting"): `listener: listener_crashed x endpoint_presend`
 - an exceptional _serve exit never lets the listener thread return (symptom: "the listener thread did not finish"): `listener: listener_crashed x endpoint_liveness`, `listener: listener_crashed x listener_close`
 - a raising close aborts the final gather, so sibling closes never complete (symptom: "close never completed"): `listener: close_fault x listener_close`
+- a late 200 folds _require_connection's owner refusal into authorization_unavailable, so a current owner change pauses the connection while a late 403 ends it as invalid_link (symptom: "a proven current revocation did not end the connection as invalid_link"): `account: owner_changed x refresh_200`, `account: owner_changed x refresh_recovery`
 
 ## Invalidators
 
@@ -205,6 +211,7 @@ Oracle notes:
 | endpoint (listener) | `late_bind_after_stop` | vibe/browser_loopback.py:145-150 |
 | endpoint (listener) | `loopback_bind_after_stop` | vibe/browser_loopback.py:89-92 (initial loopback bind) |
 | endpoint (listener) | `lan_removed_during_stop` | vibe/browser_loopback.py:133-142 (removed, shutdown not yet scheduled) |
+| endpoint (listener) | `lan_replaced_during_stop` | vibe/browser_loopback.py:133-142,145-156 (replaced network removed, stop before the replacement is decided) |
 | endpoint (listener) | `close_fault` | vibe/browser_loopback.py:32-39,164 |
 
 ## Consumers and their decisive window
@@ -230,9 +237,8 @@ Oracle notes:
 | `snapshot_upload` | core/handlers/browser_channel.py:646-659 | Upload acceptance: the change lands as the upload arrives, before its gate. |
 | `snapshot_return` | core/handlers/browser_channel.py:568-600 | Return to the agent: the change lands after the upload, before the return's gates. |
 | `wait_for_user` | core/handlers/browser_channel.py:783-801,1044-1049 | Wait for user: after its decision capture, before the park writer and notification. |
-| `wait_for_user_send` | core/handlers/browser_channel.py:787-792 | Wait for user: after the park writer committed, before its notification. |
 | `resume_reply` | core/handlers/browser_channel.py:809-848,1075-1081 | Resume: after its decision capture, before the resume writer and notification. |
-| `resume_reply_send` | core/handlers/browser_channel.py:822-844 | Resume: after the resume writer returned its payload, before the notification. |
+| `resume_reply_send` | core/handlers/browser_channel.py:822-844 (awaited _project_ended at 823-824) | Resume: during the awaited end projection between the resume writer and its notification. |
 | `register_continuation` | core/handlers/browser_channel.py:803-807,1052-1060 | Continuation: after its decision capture, before the successor writer. |
 | `publication_put` | vibe/browser_publication_recovery.py:58-73; vibe/browser_channel_identity.py:400-405,424-438 | Endpoint PUT acknowledgement and its journal commit and receipt write. |
 | `publication_claim` | vibe/browser_publication_recovery.py:75-85 | Claim acknowledgement by a newly started Controller. |
@@ -242,33 +248,36 @@ Oracle notes:
 | `publication_refusal` | vibe/browser_channel_identity.py:318-333,389-396 | Definitive registrar refusal (late 409) and its compare-and-clear. |
 | `ack_reply` | vibe/browser_publication_recovery.py:58-73 (PUT reply) | Endpoint PUT: the account reply is held while the snapshot is withdrawn. |
 | `ack_writer` | vibe/browser_channel_identity.py:400-405 (journal commit writer) | Endpoint PUT: the snapshot is withdrawn as the journal commit opens its SQLite writer. |
+| `first_put` | vibe/browser_publication_recovery.py:121-141 (GET-null, first PUT) | First publication with no registration: the GET-null reply is held while the snapshot is withdrawn, before the first PUT. |
+| `claim_presend` | vibe/browser_publication_recovery.py:121-124,171-172 (GET before a new Controller's claim) | Claim by a new Controller: the GET reply is held while the snapshot is withdrawn, before the claim POST. |
 | `claim_reply` | vibe/browser_publication_recovery.py:75-85 (claim POST reply) | Claim by a new Controller: the POST reply is held while the snapshot is withdrawn. |
 | `readback_landed` | vibe/browser_publication_recovery.py:121-160 (GET after a landed, lost reply) | A landed PUT whose reply was lost: the settling GET reply is held. |
 | `readback_unsent` | vibe/browser_publication_recovery.py:121-170 (GET after a PUT that never landed) | A PUT lost before landing: the settling GET reply is held. |
-| `readback_high` | vibe/browser_publication_recovery.py:162-170 (frozen intent fenced by a high-water claim) | A PUT lost before landing, withdrawn meanwhile: the next publication fences its intent. |
+| `frozen_high` | vibe/browser_publication_recovery.py:121-124,160-172 (frozen intent fenced by a high-water claim) | A frozen predecessor intent: the decisive GET reply is held while the snapshot is withdrawn, before the high-water bump and its claim. |
+| `frozen_conflict` | vibe/browser_publication_recovery.py:121-124,160-161 (observation matching neither the acknowledgement nor the frozen intent) | A frozen predecessor intent: the decisive GET observes a foreign registration that lands after the snapshot is withdrawn. |
 | `refusal_409` | vibe/browser_channel_identity.py:318-333,389-396 (late 409 CLEAR) | A definitive 409 for the PUT arrives after the snapshot was withdrawn. |
-| `endpoint_presend` | vibe/browser_loopback.py:103-110; vibe/browser_channel_identity.py:382-386 | No side-effecting PUT starts with a snapshot withdrawn before it was consumed. |
+| `endpoint_presend` | vibe/browser_loopback.py:103-110; vibe/browser_channel_identity.py:382-386 | No side-effecting PUT or POST starts with a snapshot withdrawn before it was consumed. |
 | `endpoint_liveness` | vibe/browser_loopback.py:96-121,161-167 | Withdrawal republishes the current snapshot; every exit lets _serve return. |
 | `listener_close` | vibe/browser_loopback.py:32-39,132-142,161-167 | Every adopted listener closes exactly once; a retired one cuts its streams and admits nothing. |
 
 ## Not applicable
 
-- install creates the link, so there is no installed link to revoke (2 cells).
-- only install and authenticate hold an owner-observation ticket (20 cells).
-- only install consumes a link assertion (22 cells).
+- install creates the link, so there is no installed link to revoke (3 cells).
+- only install and authenticate hold an owner-observation ticket (19 cells).
+- only install consumes a link assertion (21 cells).
 - install produces the authority; revoke and take-back only reduce privilege; an upload keeps its age exemption until its return (4 cells).
-- a grant change is judged where a consumer applies a result to a grant revision it read earlier (paused recovery, park, continuation); every other consumer reads and writes its grant in one writer, or checks it immediately before a synchronous delivery (41 cells).
+- a grant change is judged where a consumer applies a result to a grant revision it read earlier (paused recovery, park, continuation); every other consumer reads and writes its grant in one writer, or checks it immediately before a synchronous delivery (39 cells).
 - registration_lock (vibe/browser_channel_identity.py:265-271) serializes every receipt writer and Controller start, so none can commit inside a publication (25 cells).
-- publication consumes no browser link or account-session facts (7 cells).
+- publication consumes no browser link or account-session facts (8 cells).
 - publication consumes no owner observation (6 cells).
 - publication holds no owner-observation ticket (6 cells).
 - publication consumes no link assertion (6 cells).
 - publication consumes no account authority (6 cells).
 - publication consumes no hold (12 cells).
-- only a withdrawal leaves a later publication in this process to fence the frozen intent (1 cells).
-- an acknowledged identity-only registration sends nothing; only a new Controller's claim reaches the account (6 cells).
+- a claim carries no endpoints; the current snapshot needs the same claim (1 cells).
+- the cached identity-only acknowledgement sends nothing; first_put, claim_presend, claim_reply and the frozen-intent columns reach the account (5 cells).
 - an HTTPS-only Controller binds no local listener (1 cells).
-- a close fault or a retirement racing stop occurs after publication has stopped (4 cells).
+- a close fault or a retirement racing stop occurs after publication has stopped (6 cells).
 
 ## Deliberately outside the matrix
 
@@ -277,6 +286,7 @@ Oracle notes:
 - cancel, finish_turn, take_back_from_chat, chat_handovers: use the caller's decision and grant authority, not a connection's cached account authority (core/handlers/browser_channel.py:418-438,661-671,874-910).
 - take_back(connection_id): ends an already owned in-memory hold; no durable or account-service result (core/handlers/browser_channel.py:316-322).
 - status: read-only projection for the caller (core/handlers/browser_channel.py:687-704).
+- wait_for_user notification after the park writer: sent synchronously from the writer's own payload with no intervening await (core/handlers/browser_channel.py:787-793), so a change after the park writer is a later event; wait_for_user covers a change before that writer.
 - purely remote cloud sign-out with no local fact change: out of the immediate local guarantee by design; the next authority check and the existing age limits own it.
 - key-version rollover: the Controller publishes only key_version 1 (vibe/browser_channel_identity.py:39); a new key needs a new pairing, covered by config_credentials_replaced and pairing_retired.
 - binding rollover without re-pairing: a different registrar binding is refused as PAIRING_REQUIRED (vibe/browser_channel_identity.py:207,407-408); it can only arrive through re-pairing.

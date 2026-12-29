@@ -34,6 +34,7 @@ class Step:
     act: object = None  # Called after landing (or instead of it), before the reply.
     reply: str = "ok"  # "ok", "lost" (TimeoutError) or "refused" (409 pairing_changed).
     writer: object = None  # Called as this thread opens its next SQLite writer.
+    late: bool = False  # Land only after ``act``: the reply observes the transition.
 
 
 class EndpointRun:
@@ -46,7 +47,7 @@ class EndpointRun:
         self.world = world
         self.loopback = browser_loopback
         self.interfaces = [IPv4Interface(f"{LAN}/8")] if lan else []
-        self.puts: list[dict] = []
+        self.writes: list[dict] = []  # Every side-effecting request: PUT and POST.
         self.calls: list[dict] = []
         self.inflight: dict | None = None
         self.commit: int | None = None
@@ -87,6 +88,8 @@ class EndpointRun:
             (run.lan_close_called if listener.network is not None else run.loopback_close_called).set()
             if run.close_fault is not None:
                 if listener.network is not None:
+                    for server in listener.server.servers:
+                        server.close()  # Release the socket; only the shutdown fails.
                     raise run.close_fault  # This listener's shutdown fails outright.
                 await asyncio.sleep(0.3)  # Another listener is still draining.
             await original_close(listener)
@@ -121,10 +124,15 @@ class EndpointRun:
             try:
                 result = original_register(**fields)
             except Exception as error:
-                call["ok"], call["code"] = False, getattr(error, "code", type(error).__name__)
+                call["code"] = getattr(error, "code", type(error).__name__)
+                call["ok"] = False
                 raise
-            call["ok"] = True
-            return result
+            else:
+                call["ok"] = True
+                return result
+            finally:
+                # The result's own durable effects, before any later publication.
+                call["journal"], call["key"] = _journal(), identity._read_key()
 
         class Asyncio:
             def __getattr__(self, name):
@@ -158,9 +166,10 @@ class EndpointRun:
     # --- The scripted account service -------------------------------------------
 
     def _request(self, config, method, payload=None):
-        if method == "PUT":
+        if method in ("PUT", "POST"):
             with self.lock:
-                self.puts.append(dict(payload))
+                self.writes.append({**payload, "_method": method})
+        if method == "PUT":
             if self.hook is not None and self.hook_when(payload):
                 hook, self.hook = self.hook, None
                 self._guard(hook, payload)
@@ -169,9 +178,11 @@ class EndpointRun:
         if step is None:
             return self.world.account.request(config, method, payload)
         self.script.remove(step)
-        reply = self.world.account.request(config, method, payload) if step.land else None
+        reply = self.world.account.request(config, method, payload) if step.land and not step.late else None
         if step.act is not None:
             self._guard(step.act)
+        if step.late:
+            reply = self.world.account.request(config, method, payload)
         if step.writer is not None:
             self.writer_hooks[threading.get_ident()] = step.writer
         if step.reply == "lost":
@@ -199,6 +210,12 @@ class EndpointRun:
     def _interfaces(self):
         if self.crash:
             raise LookupError("fixture: unexpected interface inventory failure")
+        with self.lock:
+            first = self.calls[0] if self.calls else None
+        if first is None or first["ok"] is None:
+            # Bind LAN only after the first, loopback-only publication returned,
+            # so that publication never races its own endpoint snapshot.
+            return []
         return list(self.interfaces)
 
     def on_put(self, when, hook):
@@ -206,16 +223,17 @@ class EndpointRun:
 
     def mark(self):
         with self.lock:
-            self.commit = len(self.puts)
+            self.commit = len(self.writes)
 
     def after_commit(self):
+        """Every PUT and POST that started after the transition committed."""
         with self.lock:
-            return [] if self.commit is None else list(self.puts[self.commit:])
+            return [] if self.commit is None else list(self.writes[self.commit:])
 
     def wait_put(self, predicate, timeout=5.0):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if any(predicate(item) for item in self.after_commit()):
+            if any(item["_method"] == "PUT" and predicate(item) for item in self.after_commit()):
                 return True
             time.sleep(0.01)
         return False
@@ -250,23 +268,30 @@ def _candidates(payload):
     return {(item["host"], item["port"]) for item in (payload or {}).get("lan_candidates") or ()}
 
 
-def _withdrawn_refuses(port):
-    """A new request to a withdrawn address is not admitted."""
-    import socket
+def _admission(port):
+    """Send the established stream's exact request again and classify the answer.
 
+    The established ``Stream`` is the positive control: the same path, Origin
+    and Host were admitted with 200 while the address was live. After the
+    withdrawal only a closed socket or the binding's 403 counts as a refusal;
+    a timeout, a 503 or any other status is reported as itself.
+    """
+    import httpx
+    from vibe.ui_browser_account_channel import CONNECTION_PATH
+
+    client = httpx.Client(timeout=2, trust_env=False)
     try:
-        probe = socket.create_connection((LAN, port), timeout=2)
-    except OSError:
-        return True
-    with probe:
-        probe.settimeout(2)
-        try:
-            probe.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-            head = probe.recv(64)
-        except (ConnectionError, OSError):
-            return True
-    # Admission means an HTTP answer; a closed socket without one is a refusal.
-    return not head.startswith(b"HTTP/1.1 2")
+        with client.stream("GET", f"http://{LAN}:{port}{CONNECTION_PATH}", headers={"Origin": ORIGIN}) as response:
+            return "admitted" if response.status_code == 200 else f"status {response.status_code}"
+    except httpx.TimeoutException:
+        return "timeout"
+    except (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError):
+        return "refused"
+    finally:
+        client.close()
+
+
+_REFUSED = ("refused", "status 403")
 
 
 class Stream:
@@ -331,7 +356,7 @@ def listener_scenario(world, monkeypatch, row):
                 # Shutdown is still blocked: the stream must already be cut and
                 # the withdrawn address must already refuse a new request.
                 seen.aborted = stream.aborted()
-                seen.refused = _withdrawn_refuses(port)
+                seen.refused = _admission(port)
             finally:
                 stream.close()
                 run.mark()
@@ -351,13 +376,13 @@ def listener_scenario(world, monkeypatch, row):
             # An acknowledged identity-only registration sends nothing, so stop
             # lands as the publisher starts its next registration.
             run.on_register = lambda: (stop(), run.mark())
-        elif row == "lan_removed_during_stop":
+        elif row in ("lan_removed_during_stop", "lan_replaced_during_stop"):
             def retire(payload):
                 # Stop lands after the scan removed the listener from the
                 # active map and before its shutdown is scheduled.
                 seen.withdrawn = _candidates(payload)
                 run.on_gather = lambda: (stop(), run.mark())
-                run.interfaces = []
+                run.interfaces = [] if row == "lan_removed_during_stop" else [IPv4Interface(f"{LAN}/16")]
 
             run.on_put(_has_lan, retire)
         elif row == "listener_crashed":
@@ -387,7 +412,7 @@ def listener_scenario(world, monkeypatch, row):
             seen.republished = run.wait_put(
                 lambda payload: _has_lan(payload) is (row != "lan_removed") and not (_candidates(payload) & gone)
                 if row != "none" else True)
-        seen.joined = run.joined(4.0) if row not in ("none", "lan_removed", "lan_replaced", "close_fault") else None
+        seen.joined = run.joined(2.5) if row not in ("none", "lan_removed", "lan_replaced", "close_fault") else None
         if row == "close_fault":
             stop()
             seen.joined = run.joined(4.0)
@@ -399,14 +424,14 @@ def listener_scenario(world, monkeypatch, row):
 
 
 _STOPPED = ("listener_stopped", "loopback_only_stopped", "https_only_stopped", "listener_crashed",
-            "lan_removed_during_stop", "loopback_bind_after_stop")
+            "lan_removed_during_stop", "lan_replaced_during_stop", "loopback_bind_after_stop")
 
 
 def endpoint_presend(seen, row):
-    """No side-effecting PUT starts with a snapshot withdrawn before it was consumed."""
+    """No side-effecting PUT or POST starts with a snapshot withdrawn before it was consumed."""
     late = seen.late_puts
     if row in _STOPPED:
-        assert not late, f"{len(late)} PUT(s) started after the listener stopped accepting"
+        assert not late, f"{len(late)} PUT/POST request(s) started after the listener stopped accepting"
     else:
         stale = [payload for payload in late if _candidates(payload) & seen.withdrawn]
         assert not stale, "a PUT advertised an endpoint after it was withdrawn"
@@ -431,7 +456,9 @@ def endpoint_listener_close(seen, row):
         assert calls[2], f"listener {listener.address} close never completed"
     if row in ("lan_removed", "lan_replaced"):
         assert seen.aborted, "an established stream on a retired listener was not cut while shutdown waited"
-        assert seen.refused, "a withdrawn address admitted a new request while shutdown waited"
+        assert seen.refused in _REFUSED, (
+            f"a withdrawn address did not refuse the stream request admitted while live ({seen.refused}) "
+            "while shutdown waited")
 
 
 LISTENER_ROWS = {
@@ -445,6 +472,8 @@ LISTENER_ROWS = {
     "late_bind_after_stop": "vibe/browser_loopback.py:145-150",
     "loopback_bind_after_stop": "vibe/browser_loopback.py:89-92 (initial loopback bind)",
     "lan_removed_during_stop": "vibe/browser_loopback.py:133-142 (removed, shutdown not yet scheduled)",
+    "lan_replaced_during_stop": "vibe/browser_loopback.py:133-142,145-156 (replaced network removed, stop before "
+                                "the replacement is decided)",
     "close_fault": "vibe/browser_loopback.py:32-39,164",
 }
 LISTENER = {
@@ -456,7 +485,7 @@ LISTENER = {
 
 
 def listener_expected(row, column):
-    if row in ("close_fault", "lan_removed_during_stop") and column != "listener_close":
+    if row in ("close_fault", "lan_removed_during_stop", "lan_replaced_during_stop") and column != "listener_close":
         return NA("a close fault or a retirement racing stop occurs after publication has stopped")
     if row == "https_only_stopped" and column == "listener_close":
         return NA("an HTTPS-only Controller binds no local listener")
@@ -473,20 +502,56 @@ def _journal():
     return browser_publication._read(pending=True)
 
 
+_FROZEN_PORT = 1029  # The frozen predecessor advertised an endpoint no later snapshot repeats.
+
+
+def _freeze(world):
+    """Leave a frozen endpoint intent: the predecessor's PUT was lost before it landed."""
+    from core.mobile_health_contract import MobileError
+    from storage.browser_publication import VERIFICATION_PENDING
+
+    world.publication.on, world.publication.fail = "PUT", TimeoutError("fixture: PUT lost before landing")
+    try:
+        world.publish(loopback_port=_FROZEN_PORT)
+    except MobileError as error:
+        require(error.code == VERIFICATION_PENDING, f"freezing the intent failed with {error.code}")
+    else:
+        raise SetupError("the frozen intent was acknowledged")
+    world.publication.on = None
+    frozen = _journal()
+    require(frozen.put is not None and frozen.ack is not None and frozen.ack.publication.controller_generation
+            == frozen.high, "the journal holds no frozen intent beside a current acknowledgement")
+
+
+def _foreign(row):
+    """A registration that matches neither the acknowledgement nor the frozen intent."""
+    from tests.browser_publication_account import fingerprint
+
+    publication = row["publication"]
+    return {**row, "publication": {"controller_generation": publication["controller_generation"] + 7,
+                                   "publish_sequence": 1, "fingerprint": fingerprint(["foreign"])}}
+
+
 def publication_scenario(world, monkeypatch, row, column):
     """One real publisher whose result is consumed after ``row`` withdrew its snapshot."""
     from core import device_channel_release
 
     https = row == "https_only_stopped"
-    if column == "claim_reply":
+    if column in ("frozen_high", "frozen_conflict"):
+        _freeze(world)
+    if column in ("claim_reply", "claim_presend"):
         world.lifetime = device_channel_release.start_browser_controller()
     run = EndpointRun(world, monkeypatch, lan=not https, https_only=https)
-    seen = SimpleNamespace(run=run, row=row, withdrawn=set(), target=None, transitioned=False,
-                           receipt=identity._read_key(), reconciled=None, joined=None)
+    seen = SimpleNamespace(run=run, row=row, withdrawn=set(), target=None, transitioned=False, at=None,
+                           reconciled=None, joined=None)
 
     def transition():
         seen.target = run.inflight
         run.script.clear()
+        # The durable state the transition commits against, like World.state().
+        seen.at = SimpleNamespace(journal=_journal(), key=identity._read_key())
+        if column == "frozen_conflict":
+            world.account.row = _foreign(world.account.row)
         if row == "lan_removed":
             seen.withdrawn = set(run.inflight["lan"])
             run.interfaces = []
@@ -499,14 +564,19 @@ def publication_scenario(world, monkeypatch, row, column):
     def target(payload):
         return run.inflight is not None and (https or bool(run.inflight["lan"]))
 
+    # A LAN publisher first publishes without LAN; lose that read so the LAN
+    # snapshot is the one that reaches the decisive window.
+    lan_first = [] if https else [Step("GET", lambda payload: not run.inflight["lan"], land=False, reply="lost")]
     script = {
         "ack_reply": [Step("PUT", target, act=transition)],
         "ack_writer": [Step("PUT", target, writer=transition)],
-        "claim_reply": ([] if https else [Step("GET", lambda payload: not run.inflight["lan"], land=False,
-                                               reply="lost")]) + [Step("POST", target, act=transition)],
+        "first_put": lan_first + [Step("GET", target, act=transition)],
+        "claim_presend": lan_first + [Step("GET", target, act=transition)],
+        "claim_reply": lan_first + [Step("POST", target, act=transition)],
         "readback_landed": [Step("PUT", target, reply="lost"), Step("GET", target, act=transition)],
         "readback_unsent": [Step("PUT", target, land=False, reply="lost"), Step("GET", target, act=transition)],
-        "readback_high": [Step("PUT", target, land=False, act=transition, reply="lost")],
+        "frozen_high": lan_first + [Step("GET", target, act=transition)],
+        "frozen_conflict": lan_first + [Step("GET", target, act=transition, late=True)],
         "refusal_409": [Step("PUT", target, land=False, act=transition, reply="refused")],
     }[column]
     run.script = list(script)
@@ -516,12 +586,12 @@ def publication_scenario(world, monkeypatch, row, column):
         run.stop = stop
         run.adopt_thread(before)
         deadline = time.monotonic() + 8
-        while not (seen.transitioned and seen.target["ok"] is not None) and time.monotonic() < deadline:
+        while not (seen.transitioned and "journal" in seen.target) and time.monotonic() < deadline:
             time.sleep(0.01)
         run.check_hooks()
         require(seen.transitioned, "the publication never reached its decisive window")
-        require(seen.target["ok"] is not None, "the publication that consumed the window never finished")
-        if row == "lan_removed":
+        require("journal" in seen.target, "the publication that consumed the window never finished")
+        if row == "lan_removed" and column != "frozen_conflict":
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline and not seen.reconciled:
                 later = [call for call in run.calls[run.calls.index(seen.target) + 1:] if call["ok"]]
@@ -531,31 +601,38 @@ def publication_scenario(world, monkeypatch, row, column):
         seen.late_puts = run.after_commit()
     seen.joined = run.joined(4.0)
     seen.journal = _journal()
-    seen.key = identity._read_key()
     seen.registrar = world.account.row
     seen.leases = list(world.account.lease_writes)
     return seen
 
 
 def publication_result(seen, row, column):
-    """The result is pending, the receipt is exact, and recovery reconciles without the removed endpoint."""
+    """No stale side effect or durable decision; the result is a typed pending; recovery reconciles."""
     from core.browser_publication_contract import observation
+    from storage.browser_publication import VERIFICATION_PENDING
 
-    target = seen.target
-    assert not target["ok"], "a publication that consumed a withdrawn endpoint snapshot was reported as current"
-    assert seen.key == seen.receipt, "the stale publication result rewrote or cleared the local receipt"
-    assert not seen.journal.conflict, "the stale publication result wedged the journal as a conflict"
+    target, at = seen.target, seen.at
     if row == "lan_removed":
         stale = [payload for payload in seen.late_puts if _candidates(payload) & seen.withdrawn]
-        assert not stale, "recovery replayed the withdrawn endpoint"
+        assert not stale, "a request advertised the withdrawn endpoint after it was withdrawn"
+    else:
+        assert not seen.late_puts, "a PUT or POST was sent after the listener stopped accepting"
+    assert not target["ok"], "a publication that consumed a withdrawn endpoint snapshot was reported as current"
+    assert target["code"] == VERIFICATION_PENDING, \
+        f"the stale publication ended as {target['code']}, not a typed verification-pending result"
+    # The result's own durable effects, read when it returned, before recovery ran.
+    assert target["key"] == at.key, "the stale publication result rewrote or cleared the local receipt"
+    journal = target["journal"]
+    assert not journal.conflict, "the stale publication result wedged the journal as a conflict"
+    assert journal.high == at.journal.high, "the stale publication advanced the journal's high-water generation"
+    assert journal.claim in (None, at.journal.claim), "the stale publication reserved a new claim"
+    if row == "lan_removed" and column != "frozen_conflict":
         assert seen.reconciled, "the current endpoint snapshot was never published after the withdrawal"
         journal = seen.journal
         assert journal.put is None and journal.claim is None, "recovery left an unsettled publication intent"
         assert journal.ack == observation({"registration": seen.registrar}), \
             "the local acknowledgement is not the account's current registration"
         assert not (_candidates(seen.leases[-1]) & seen.withdrawn), "the account still advertises the removed endpoint"
-    else:
-        assert not seen.late_puts, "a PUT was sent after the listener stopped accepting"
     assert seen.joined, "the listener thread did not finish"
 
 
@@ -567,32 +644,46 @@ PUBLICATION_ROWS = {
 PUBLICATION = {
     "ack_reply": (publication_result, "vibe/browser_publication_recovery.py:58-73 (PUT reply)"),
     "ack_writer": (publication_result, "vibe/browser_channel_identity.py:400-405 (journal commit writer)"),
+    "first_put": (publication_result, "vibe/browser_publication_recovery.py:121-141 (GET-null, first PUT)"),
+    "claim_presend": (publication_result, "vibe/browser_publication_recovery.py:121-124,171-172 (GET before a "
+                      "new Controller's claim)"),
     "claim_reply": (publication_result, "vibe/browser_publication_recovery.py:75-85 (claim POST reply)"),
     "readback_landed": (publication_result, "vibe/browser_publication_recovery.py:121-160 (GET after a landed, "
                         "lost reply)"),
     "readback_unsent": (publication_result, "vibe/browser_publication_recovery.py:121-170 (GET after a PUT that "
                         "never landed)"),
-    "readback_high": (publication_result, "vibe/browser_publication_recovery.py:162-170 (frozen intent fenced "
-                      "by a high-water claim)"),
+    "frozen_high": (publication_result, "vibe/browser_publication_recovery.py:121-124,160-172 (frozen intent "
+                    "fenced by a high-water claim)"),
+    "frozen_conflict": (publication_result, "vibe/browser_publication_recovery.py:121-124,160-161 (observation "
+                        "matching neither the acknowledgement nor the frozen intent)"),
     "refusal_409": (publication_result, "vibe/browser_channel_identity.py:318-333,389-396 (late 409 CLEAR)"),
 }
 _DOCS = {
     "ack_reply": "Endpoint PUT: the account reply is held while the snapshot is withdrawn.",
     "ack_writer": "Endpoint PUT: the snapshot is withdrawn as the journal commit opens its SQLite writer.",
+    "first_put": "First publication with no registration: the GET-null reply is held while the snapshot is "
+                 "withdrawn, before the first PUT.",
+    "claim_presend": "Claim by a new Controller: the GET reply is held while the snapshot is withdrawn, before "
+                     "the claim POST.",
     "claim_reply": "Claim by a new Controller: the POST reply is held while the snapshot is withdrawn.",
     "readback_landed": "A landed PUT whose reply was lost: the settling GET reply is held.",
     "readback_unsent": "A PUT lost before landing: the settling GET reply is held.",
-    "readback_high": "A PUT lost before landing, withdrawn meanwhile: the next publication fences its intent.",
+    "frozen_high": "A frozen predecessor intent: the decisive GET reply is held while the snapshot is withdrawn, "
+                   "before the high-water bump and its claim.",
+    "frozen_conflict": "A frozen predecessor intent: the decisive GET observes a foreign registration that lands "
+                       "after the snapshot is withdrawn.",
     "refusal_409": "A definitive 409 for the PUT arrives after the snapshot was withdrawn.",
 }
+_CACHED_ACK = ("the cached identity-only acknowledgement sends nothing; first_put, claim_presend, claim_reply and "
+               "the frozen-intent columns reach the account")
 
 
 def publication_expected(row, column):
-    if row == "https_only_stopped" and column != "claim_reply":
-        return NA("an acknowledged identity-only registration sends nothing; only a new Controller's claim "
-                  "reaches the account")
-    if column == "readback_high" and row != "lan_removed":
-        return NA("only a withdrawal leaves a later publication in this process to fence the frozen intent")
+    if row == "https_only_stopped" and column in ("ack_reply", "ack_writer", "readback_landed",
+                                                   "readback_unsent", "refusal_409"):
+        return NA(_CACHED_ACK)
+    if column == "claim_presend" and row == "lan_removed":
+        return NA("a claim carries no endpoints; the current snapshot needs the same claim")
     return PENDING
 
 

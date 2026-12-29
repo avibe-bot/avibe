@@ -28,7 +28,7 @@ import asyncio
 import json
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import pytest
@@ -61,6 +61,11 @@ _REVOKING = {"link_revoked", "owner_changed", "pairing_retired"}
 @pytest.fixture(scope="module")
 def template(tmp_path_factory):
     return world_kit.prepare(tmp_path_factory.mktemp("continuity-template"))
+
+
+@pytest.fixture(scope="module")
+def unpublished(tmp_path_factory):
+    return world_kit.prepare(tmp_path_factory.mktemp("continuity-unpublished"), published=False)
 
 
 @pytest.fixture
@@ -298,11 +303,13 @@ class LockedInvalidation(Invalidation):
     thread commits under its own locks first, so a consumer that re-reads its
     facts only before the writer observes the change only inside it.
 
-    ``sqlite``: the consumer is about to open its SQLite writer. The other
-    thread commits only if it can take the config lock without waiting, which
+    ``sqlite``: the consumer is about to open its SQLite writer. A config
+    writer commits only if it can take the config lock without waiting, which
     is possible exactly when the consumer pinned its config and released the
     lock before SQLite. Otherwise the two are serialized with the consumer
-    first, and its effect is expected to apply.
+    first, and its effect is expected to apply. A SQLite-only writer
+    (``_SQLITE_ONLY``) needs no config lock, so it always wins, even while the
+    consumer still holds config.
     """
 
     def __init__(self, row, world, phase):
@@ -324,7 +331,7 @@ class LockedInvalidation(Invalidation):
         def run():
             self.helper = threading.get_ident()
             try:
-                if self.phase == "sqlite":
+                if self.phase == "sqlite" and self.row not in _SQLITE_ONLY:
                     try:
                         with v2_config.try_config_file_lock():
                             pass
@@ -553,7 +560,26 @@ async def consumer_ticket(world, monkeypatch, name, inv, outcome):
 
     await asyncio.to_thread(world_kit.install, world)
     service = world_kit.channel(world)
-    _after(monkeypatch, browser_account_channel, "authenticate_browser_link", inv)
+    authenticate = browser_account_channel.authenticate_browser_link
+    loop = asyncio.get_running_loop()
+    seeded = {}
+
+    def change():
+        inv()
+        if name == "receipt_rollover":
+            # The current registration is admitted inside the window; the
+            # stale admission's rejection must leave that ticket usable.
+            current = world.replacement
+            checked_at = time.monotonic()
+            result = authenticate(current, world.digest, decision=world.decision)
+            admission = replace(result.admission, account=browser_channel.AccountGrant(
+                current.binding_id, current.key_version, current.receipt_id, result.account_session_id,
+                result.authority, checked_at, current.key_fingerprint,
+            ))
+            seeded["ticket"] = asyncio.run_coroutine_threadsafe(
+                service.issue_admission_ticket(admission), loop).result(5)
+
+    _after(monkeypatch, browser_account_channel, "authenticate_browser_link", change)
     envelopes = CredentialEnvelopes()
     recipient = envelopes.issue()
     registration = world.registration
@@ -565,9 +591,14 @@ async def consumer_ticket(world, monkeypatch, name, inv, outcome):
     if outcome == APPLIED:
         assert error is None and result["ticket"] and service._tickets, f"no ticket: {error!r}"
         return
-    assert error is not None and not service._tickets, "a ticket was issued for a stale admission"
+    current = {registry.digest(seeded["ticket"])} if seeded else set()
+    assert error is not None and set(service._tickets) == current, "a ticket was issued for a stale admission"
     _refusal(error, name)
     _unchanged(world, inv)
+    if seeded:
+        attached = await service.attach(seeded["ticket"])
+        assert attached.admission.account.receipt_id == world.replacement.receipt_id, \
+            "the current registration's ticket was not usable after the stale admission was rejected"
 
 
 async def consumer_attach(world, monkeypatch, name, inv, outcome):
@@ -612,7 +643,7 @@ def _check_supervisor(world, name, inv, outcome, connection, original, *, deny):
     assert connection.admission is original, "stale authority was installed"
     _unchanged(world, inv)
     if name in _REVOKING:
-        # The current row already says the link is gone; ending on it is truth.
+        _revoked_disposition(connection, name)
         return
     assert connection.terminal_code is None, "a stale result failed the link"
     if outcome == RECONNECT:
@@ -620,6 +651,25 @@ def _check_supervisor(world, name, inv, outcome, connection, original, *, deny):
     else:
         assert connection.authority_paused and not connection.closed.is_set(), \
             "an unknown result did not pause the connection"
+
+
+# One disposition per proven current revocation, whether the late reply was a
+# 200 or a 403. A revoked link ends as invalid_link; a retired pairing makes
+# the whole channel unavailable, so the channel-wide pause applies instead.
+_REVOKED_ENDS = {"link_revoked": True, "owner_changed": True, "pairing_retired": False}
+
+
+def _revoked_disposition(connection, name):
+    """The current row decides the disposition, independent of the late reply."""
+    ended = connection.terminal_code == "invalid_link" and connection.closed.is_set()
+    paused = (connection.terminal_code is None and connection.authority_paused
+              and not connection.closed.is_set())
+    if _REVOKED_ENDS[name]:
+        assert ended, ("a proven current revocation did not end the connection as invalid_link "
+                       f"(terminal={connection.terminal_code!r}, paused={connection.authority_paused})")
+    else:
+        assert paused, ("a retired pairing did not pause the connection like any unavailable channel "
+                        f"(terminal={connection.terminal_code!r}, closed={connection.closed.is_set()})")
 
 
 async def consumer_refresh_200(world, monkeypatch, name, inv, outcome):
@@ -655,13 +705,19 @@ async def consumer_refresh_recovery(world, monkeypatch, name, inv, outcome):
         assert attached and not connection.authority_paused, "the paused hold did not recover"
         return
     if outcome == CURRENT:
+        # The change lands before the recovery reads the row (the pre-read
+        # control); after that read only a synchronous attach follows.
         assert connection.admission is not paused and not connection.authority_paused, "current authority was lost"
         assert not attached, "the recovery attached a hold whose current row no longer allows it"
+        assert connection.recovered_hold_id is None, "the recovery recorded a hold its current row does not allow"
+        if name == "hold_ended":
+            assert connection.verified_hold_id is None, "the recovery kept an ended hold as verified"
         return
     assert not attached, "a stale refresh re-attached the hold"
     assert connection.admission is paused, "stale authority was installed"
     _unchanged(world, inv)
     if name in _REVOKING:
+        _revoked_disposition(connection, name)
         return
     if outcome == RECONNECT:
         assert connection.closed.is_set() and connection.terminal_code is None, \
@@ -816,13 +872,22 @@ async def consumer_snapshot_request(world, monkeypatch, name, inv, outcome):
     """Snapshot: the change lands after the grant read, before the read is queued."""
     _, _, task = await _pending_snapshot(world, monkeypatch, inv)
     reads = _frames(world, "browser.read")
+    ended = task.done() and not task.cancelled()
+    error = task.exception() if ended else None
     await _finish(task)
     if outcome == APPLIED:
         assert reads, "no read was queued"
-    elif outcome == FRESH:
-        assert not reads or _fresh_after(world, inv), "an aged grant queued a read without a fresh authority check"
+        return
+    if outcome == FRESH and reads and _fresh_after(world, inv):
+        return
+    if outcome == FRESH:
+        assert not reads, "an aged grant queued a read without a fresh authority check"
     else:
         assert not reads, "a stale connection was asked to read the page"
+    # Still waiting for a current connection is allowed; an end must be a typed refusal.
+    if ended:
+        assert error is not None, "the snapshot ended without a read and without a typed refusal"
+        _refusal(error, name)
 
 
 async def _queued_read(world, monkeypatch):
@@ -870,11 +935,15 @@ async def consumer_snapshot_return(world, monkeypatch, name, inv, outcome):
     returned = error is None and result.get("snapshot") == "page"
     if outcome == APPLIED:
         assert returned, f"the snapshot was not returned: {error!r}"
-    elif outcome == FRESH:
-        assert not returned or _fresh_after(world, inv), \
-            "an aged grant returned the page without a fresh authority check"
+        return
+    if outcome == FRESH and returned and _fresh_after(world, inv):
+        return
+    if outcome == FRESH:
+        assert not returned, "an aged grant returned the page without a fresh authority check"
     else:
         assert not returned, "a stale upload was returned to the agent"
+    assert error is not None, f"the stale return ended without a typed refusal: {result!r}"
+    _refusal(error, name)
 
 
 # ---------------------------------------------------------------------------
@@ -915,15 +984,6 @@ async def consumer_wait_for_user(world, monkeypatch, name, inv, outcome):
                         _grant(hold_id)["wait_started_at"] is not None, _frames(world, "hold.waiting_for_user"))
 
 
-async def consumer_wait_for_user_send(world, monkeypatch, name, inv, outcome):
-    """Wait for user: after the park writer committed, before its notification."""
-    connection, hold_id = await _waiting_setup(world, monkeypatch)
-    _after(monkeypatch, browser_channel, "_park_grant", inv)
-    _, error = await _attempt(world.service.wait_for_user(world.caller, hold_id))
-    _check_grant_action(world, name, inv, outcome, connection, error,
-                        _grant(hold_id)["wait_started_at"] is not None, _frames(world, "hold.waiting_for_user"))
-
-
 async def _resume_setup(world):
     connection = await _live_connection(world)
     hold_id = await world_kit.hold(world, connection)
@@ -954,9 +1014,27 @@ async def consumer_resume_reply(world, monkeypatch, name, inv, outcome):
 
 
 async def consumer_resume_reply_send(world, monkeypatch, name, inv, outcome):
-    """Resume: after the resume writer returned its payload, before the notification."""
+    """Resume: during the awaited end projection between the resume writer and its notification."""
     connection, hold_id, next_turn, delivery = await _resume_setup(world)
-    _after(monkeypatch, browser_channel, "_resume_grants", inv)
+    service = world.service
+    write, project = service._write_operation, service._project_ended
+    wrote = []
+
+    async def write_operation(*args, **kwargs):
+        try:
+            return await write(*args, **kwargs)
+        finally:
+            wrote.append(True)
+
+    async def project_ended(connection):
+        # Resume holds the channel lock, so the first projection after its
+        # writer is resume's own.
+        if wrote and not inv.reached:
+            await asyncio.to_thread(inv)
+        return await project(connection)
+
+    monkeypatch.setattr(service, "_write_operation", write_operation)
+    monkeypatch.setattr(service, "_project_ended", project_ended)
     _, error = await _attempt(world.service.resume_reply(
         world.caller.session_id, next_turn, role=_turn_role(delivery), delivery_ids=(delivery,)))
     # The reply pipeline cannot act on a refusal, so resume may absorb one.
@@ -1011,9 +1089,9 @@ ACCOUNT = {
     "snapshot_upload": (consumer_snapshot_upload, "core/handlers/browser_channel.py:646-659"),
     "snapshot_return": (consumer_snapshot_return, "core/handlers/browser_channel.py:568-600"),
     "wait_for_user": (consumer_wait_for_user, "core/handlers/browser_channel.py:783-801,1044-1049"),
-    "wait_for_user_send": (consumer_wait_for_user_send, "core/handlers/browser_channel.py:787-792"),
     "resume_reply": (consumer_resume_reply, "core/handlers/browser_channel.py:809-848,1075-1081"),
-    "resume_reply_send": (consumer_resume_reply_send, "core/handlers/browser_channel.py:822-844"),
+    "resume_reply_send": (consumer_resume_reply_send, "core/handlers/browser_channel.py:822-844 (awaited "
+                          "_project_ended at 823-824)"),
     "register_continuation": (consumer_register_continuation, "core/handlers/browser_channel.py:803-807,1052-1060"),
 }
 
@@ -1164,7 +1242,7 @@ _ROLLOVER = {"receipt_rollover", "rollover_with_channel_closed", "rollover_with_
 # decision or scope check, or a revocation that ended the grant).
 _GRANT_INTACT = {"receipt_rollover", "authority_aged"}
 _GRANT_ACTIONS = {"wait_for_user", "resume_reply"}
-_GRANT_SENDS = {"wait_for_user_send", "resume_reply_send"}
+_GRANT_SENDS = {"resume_reply_send"}
 _HOLD_ROWS = {"hold_ended", "hold_transferred"}
 _HOLD_SCOPE = {
     "hold_ended": {"refresh_recovery", "wait_for_user", "register_continuation"},
@@ -1180,7 +1258,7 @@ _CLOCK_SCOPE = {
     "authority_aged": (
         {"authenticate_200", "authenticate_403", "refresh_200", "refresh_403", "refresh_recovery", "ticket",
          "attach", "create", "click", "recover", "offer_frame", "snapshot_request", "snapshot_frame",
-         "snapshot_return", "wait_for_user", "wait_for_user_send", "resume_reply", "resume_reply_send",
+         "snapshot_return", "wait_for_user", "resume_reply", "resume_reply_send",
          "register_continuation"},
         "install produces the authority; revoke and take-back only reduce privilege; an upload keeps its age "
         "exemption until its return",
@@ -1228,8 +1306,10 @@ LOCKED_COLUMNS = {
 }
 LOCKED_ROWS = {
     "config": ("none", "receipt_rollover", "config_credentials_replaced", "channel_closed", "link_revoked"),
-    "sqlite": ("none", "config_credentials_replaced", "config_damaged"),
+    "sqlite": ("none", "config_credentials_replaced", "config_damaged", "link_revoked"),
 }
+# Lifecycle writers that take only the SQLite writer, never the config lock.
+_SQLITE_ONLY = {"link_revoked"}
 
 
 def locked_expected(phase, row, column):
@@ -1303,7 +1383,6 @@ _RED_FAMILIES: dict[str, tuple[str, list[tuple[str, str, str]]]] = {
         _NOTIFIED,
         _cells("account", ["wait_for_user", "resume_reply"], ["receipt_rollover", "authority_aged"])
         + _cells("config", ["wait_for_user", "resume_reply"], ["receipt_rollover"])
-        + _cells("account", ["wait_for_user_send"], [*_STALE_ADMISSION, "authority_aged"])
         + _cells("account", ["resume_reply_send"], [
             "receipt_rollover", "config_credentials_replaced", "config_damaged", "controller_stopped",
             "controller_handover", "reset_marker", "authority_aged", "rollover_with_config_damaged"])),
@@ -1315,8 +1394,22 @@ _RED_FAMILIES: dict[str, tuple[str, list[tuple[str, str, str]]]] = {
     "the journal commit and the final receipt write never compare the endpoint snapshot; endpoints_current is "
     "checked only before a send, and an identity-only result has no snapshot at all": (
         "a publication that consumed a withdrawn endpoint snapshot was reported as current",
-        _cells("endpoint_publication", ["ack_reply", "ack_writer"], ["lan_removed", "listener_stopped"])
+        _cells("endpoint_publication", ["ack_reply", "ack_writer", "readback_landed"],
+               ["lan_removed", "listener_stopped"])
         + _cells("endpoint_publication", ["claim_reply"], ["https_only_stopped"])),
+    "the verifier commits a high-water bump decided from an observation read for a withdrawn snapshot; the "
+    "journal commit re-checks scope, not the endpoint snapshot": (
+        "advanced the journal's high-water generation",
+        _cells("endpoint_publication", ["frozen_high"], ["lan_removed"])),
+    "the verifier commits a conflict decided from an observation read for a withdrawn or stopped snapshot": (
+        "ended as browser_publication_pairing_required",
+        _cells("endpoint_publication", ["frozen_conflict"], ["lan_removed", "listener_stopped",
+                                                             "https_only_stopped"])),
+    "a stopped listener's publisher still sends identity-only PUTs and claim POSTs; endpoints_current guards "
+    "only endpoint-bearing PUTs": (
+        "a PUT or POST was sent after the listener stopped accepting",
+        _cells("endpoint_publication", ["first_put", "claim_presend", "frozen_high"],
+               ["listener_stopped", "https_only_stopped"])),
     "a definitive 409 clears the receipt even after its endpoint snapshot was withdrawn": (
         "the stale publication result rewrote or cleared the local receipt",
         _cells("endpoint_publication", ["refusal_409"], ["lan_removed", "listener_stopped"])),
@@ -1327,6 +1420,10 @@ _RED_FAMILIES: dict[str, tuple[str, list[tuple[str, str, str]]]] = {
         _cells("listener", ["endpoint_liveness", "listener_close"], ["listener_crashed"])),
     "a raising close aborts the final gather, so sibling closes never complete": (
         "close never completed", _cells("listener", ["listener_close"], ["close_fault"])),
+    "a late 200 folds _require_connection's owner refusal into authorization_unavailable, so a current owner "
+    "change pauses the connection while a late 403 ends it as invalid_link": (
+        "a proven current revocation did not end the connection as invalid_link",
+        _cells("account", ["refresh_200", "refresh_recovery"], ["owner_changed"])),
 }
 RED: dict[tuple[str, str, str], Red] = {}
 
@@ -1420,8 +1517,11 @@ def _endpoint_cells():
 
 
 @pytest.mark.parametrize(("section", "row", "column"), list(_endpoint_cells()))
-def test_endpoint_cell(world, monkeypatch, section, row, column):
+def test_endpoint_cell(request, monkeypatch, tmp_path, section, row, column):
     red = RED.get((section, row, column))
+    # The first publication needs a Controller that never published.
+    world = world_kit.build(monkeypatch, tmp_path, request.getfixturevalue(
+        "unpublished" if column == "first_put" else "template"))
     if section == "listener":
         seen = endpoint.listener_scenario(world, monkeypatch, row)
         oracle = endpoint.LISTENER[column][0]
@@ -1454,6 +1554,9 @@ EXCLUDED_CONSUMERS = {
     "take_back(connection_id)": "ends an already owned in-memory hold; no durable or account-service result "
     "(core/handlers/browser_channel.py:316-322)",
     "status": "read-only projection for the caller (core/handlers/browser_channel.py:687-704)",
+    "wait_for_user notification after the park writer": "sent synchronously from the writer's own payload with no "
+    "intervening await (core/handlers/browser_channel.py:787-793), so a change after the park writer is a later "
+    "event; wait_for_user covers a change before that writer",
 }
 EXCLUDED_INVALIDATORS = {
     "purely remote cloud sign-out with no local fact change": "out of the immediate local guarantee by design; the "
