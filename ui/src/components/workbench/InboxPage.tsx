@@ -20,6 +20,7 @@ import { useInstanceAuthorization } from '../../context/InstanceAuthorizationCon
 import { useBots } from '../../context/BotsContext';
 import { useNotificationPreferences } from '../../context/NotificationPreferencesContext';
 import { useBotRoster } from '../../context/BotRosterContext';
+import { selectNothingWhileHeld } from '../../lib/fingerHold';
 import { inboxCategory, isCategoryLoud } from '../../lib/notificationPreferences';
 import type { InboxSession } from '../../context/ApiContext';
 import { formatInboxTabCount } from '../../lib/conversationRowSummary';
@@ -730,7 +731,9 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
         onDeviceRequestNotPending={onDeviceRequestNotPending}
       />
 
-      <div className="flex flex-col gap-1.5">
+      {/* A finger held anywhere on the lists selects nothing: iOS would take the text beside a row that is
+          not selectable itself. Here for all of them, so no row has to remember it. */}
+      <div className="flex flex-col gap-1.5" onPointerDown={selectNothingWhileHeld}>
         <InboxControlsRow
           filter={activeFilter}
           unreadSessions={unreadSessions}
