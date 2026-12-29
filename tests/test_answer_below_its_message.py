@@ -1,0 +1,121 @@
+"""A quick answer can be stored before the record that the program took its message. It still stands below it."""
+
+import asyncio
+import sqlite3
+import threading
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
+
+from core.session_turns import DeliveryRequest, SessionTurnManager
+from storage import messages_service
+from tests.test_controller_loop_writers_perf import _context, _minimal_controller, _seed_session, isolated_loop_census  # noqa: F401
+
+SID = "ses_quick"
+
+
+@pytest.fixture
+def started(isolated_loop_census, monkeypatch):  # noqa: F811
+    tmp_path, engine = isolated_loop_census
+    _seed_session(engine, SID, backend="claude", workdir=str(tmp_path))
+    controller = _minimal_controller()
+    manager = controller.session_turns = SessionTurnManager(controller, build_context=lambda sid: _context(sid, backend="claude"))
+
+    async def not_run(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(manager, "_run", not_run)
+    monkeypatch.setattr(manager, "NATIVE_START_RECORD_RETRY_DELAYS", (0.01,))
+    manager._active_identity = lambda _backend, _sid, turn: (turn, f"native-{turn}")
+
+    async def start():
+        turn = str((await manager.deliver(DeliveryRequest(session_id=SID, priority="p1", content="the question"),
+                                          context=_context(SID, backend="claude"))).turn_id)
+        context = _context(SID, backend="claude")
+        context.platform_specific["turn_token"] = turn
+        return turn, manager.schedule_native_start(context, backend="claude", runtime_key="key", runtime_turn_id="runtime")
+
+    def answer():
+        with engine.begin() as conn:
+            messages_service.append(conn, scope_id=None, session_id=SID, platform="avibe", author="agent", message_type="result", text="the answer")
+
+    def page():
+        with engine.connect() as conn:
+            return [row["text"] for row in messages_service.list_session_messages(conn, session_id=SID)["messages"]]
+
+    return manager, engine, start, answer, page
+
+
+def test_the_answer_comes_before_the_record(started, monkeypatch):
+    manager, _engine, start, answer, page = started
+    real, go = manager._commit_native_start_db, threading.Event()
+
+    def late(**kwargs):
+        assert go.wait(10)
+        return real(**kwargs)
+
+    monkeypatch.setattr(manager, "_commit_native_start_db", late)
+
+    async def scene():
+        _turn, record = await start()
+        answer()
+        go.set()
+        await record
+
+    asyncio.run(scene())
+    assert page() == ["the question", "the answer"]
+
+
+@pytest.mark.parametrize("taken", [True, False])
+def test_the_end_records_what_the_start_could_not(started, monkeypatch, taken):
+    """``taken`` False: the program never had it. The message goes back to wait, and has no time of this attempt."""
+    manager, engine, start, answer, page = started
+
+    def locked(**_kwargs):
+        raise OperationalError("BEGIN IMMEDIATE", (), sqlite3.OperationalError("database is locked"))
+
+    monkeypatch.setattr(manager, "_commit_native_start_db", locked)
+
+    async def scene():
+        turn, record = await start()
+        await record
+        assert turn in manager._handed_unrecorded
+        if taken:
+            answer()
+            manager._observe_active_delivery_turn(SID)  # The program is seen at work on it: only this proves it.
+        ended = manager._terminalize_durable_turn(
+            turn, outcome="completed" if taken else "not_written", settled_by="terminal_result" if taken else "failed",
+            evidence_kind="terminal_result" if taken else "definitive_prewrite_failure", evidence={}, resume_successors=False)
+        assert ended["changed"] is True, ended
+
+    asyncio.run(scene())
+    assert manager._handed_unrecorded == {}
+    with engine.connect() as conn:
+        (delivery,) = conn.execute(text("SELECT state, materialized_at, message_id FROM message_deliveries")).all()
+    if taken:
+        assert page() == ["the question", "the answer"] and delivery.state == "accepted"
+    else:
+        assert page() == [] and tuple(delivery) == ("queued", None, None)
+
+
+def test_the_recovery_records_what_the_start_could_not(started, monkeypatch):
+    manager, _engine, start, answer, page = started
+    real, busy = manager._commit_native_start_db, [True]
+
+    def locked(**kwargs):
+        if busy:
+            raise OperationalError("BEGIN IMMEDIATE", (), sqlite3.OperationalError("database is locked"))
+        return real(**kwargs)
+
+    monkeypatch.setattr(manager, "_commit_native_start_db", locked)
+
+    async def scene():
+        _turn, record = await start()
+        await record
+        answer()
+        busy.clear()
+        await manager.recover_durable_delivery_state()
+
+    asyncio.run(scene())
+    assert page() == ["the question", "the answer"]
