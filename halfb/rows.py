@@ -180,6 +180,8 @@ def slack(s):
             time.sleep(0.4)
             tape.PACE[0] = 0.03 if case == "TWEEN-ZH" else 0.2
             s.until(lambda: "his message in between" in steps(since), 90, f"{case}: his message is read {steps(since)}")
+            tape.PACE[0] = 0.03
+            s.until(lambda: any(slackd.text_of(p)[0] == both["answer"] for p in slackd.LIVE.values()) or time.time() - tape.SEEN[-1]["t"] > 40, 60, f"{case}: the answer to his message")
             want = [both["first"] + (tape.second(case[-2:]) if len(steps(since)) == 3 else ""), both["answer"]]  # joined the running Turn, or waited for the next
         else:
             s.until(lambda: len(tape.SEEN) >= since + len(planned(case)), 90, f"{case}: all its requests {steps(since)}")
