@@ -37,6 +37,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -1776,12 +1777,25 @@ def _start_unmanaged_service(
         raise TraceError("unmanaged_vibe_ready_timeout")
 
     # Verify served HTML + same-origin proxy BEFORE launching Avibe.app!
-    with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
-        root_html = r.read().decode("utf-8", errors="replace")
+    # Allow brief warm-up right after /ready while ui_server finishes first-request imports.
+    root_html = ""
+    ping: dict[str, Any] = {}
+    verify_deadline = time.monotonic() + 30.0
+    last_exc: Exception | None = None
+    while time.monotonic() < verify_deadline:
+        try:
+            with api.opener.open(f"http://127.0.0.1:{PORT}/", timeout=15) as r:
+                root_html = r.read().decode("utf-8", errors="replace")
+            with api.opener.open(f"http://127.0.0.1:{PORT}/__perf_probe_api/ping", timeout=15) as r:
+                ping = json.loads(r.read().decode("utf-8"))
+            break
+        except Exception as exc:
+            last_exc = exc
+            time.sleep(0.5)
+    else:
+        raise TraceError(f"unmanaged_verify_failed:{last_exc!r}")
     if "__perf_probe.js" not in root_html:
         raise TraceError(f"served_index_missing_probe len={len(root_html)}")
-    with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/__perf_probe_api/ping", timeout=5) as r:
-        ping = json.loads(r.read().decode("utf-8"))
     if not ping.get("ok"):
         raise TraceError(f"same_origin_probe_proxy_failed:{ping}")
     _log(f"Unmanaged vibe ready at {src_root} (has_probe=True, proxy_ping=ok)")
@@ -2339,7 +2353,8 @@ def main() -> int:
         return 0
     except Exception as exc:
         report["error"] = f"{type(exc).__name__}: {exc}"
-        _log(f"TRACE FAILED: {report['error']}")
+        report["traceback"] = traceback.format_exc()
+        _log(f"TRACE FAILED: {report['error']}\n{report['traceback']}")
         return 1
     finally:
         if ctrl is not None:
