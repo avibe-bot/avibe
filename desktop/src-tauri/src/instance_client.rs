@@ -794,7 +794,10 @@ pub(crate) fn init(app: &AppHandle, bundle: &Url) -> Result<(), ClientError> {
             store,
             local_origin: app.state::<Shell>().active_origin.clone(),
         },
-        Arc::new(HttpTransport::new(&app.package_info().version.to_string())?),
+        Arc::new(
+            HttpTransport::new(&app.package_info().version.to_string())?
+                .with_diagnostics(app.state::<Shell>().diagnostics.clone()),
+        ),
         credentials,
         Arc::new(crate::instance_passkeys::NativePasskeys::new(app.clone())),
     );
