@@ -9121,7 +9121,7 @@ class SessionTurnManager:
             self._publish_materialized_delivery(materialized_id, *successors)
         if result.get("changed"):
             self._unknown_interrupts.discard(turn_id)
-            if (note := self._early_stops.get(turn_id)) and (note.task is None or note.task.done()):
+            if (note := self._early_stops.get(turn_id)) and (note.task.done() if note.task else note.signaled):
                 self._forget_early_stop(turn_id)
             if result.get("retired_quota_owner"):
                 quota_notices.publish(self._sqlite_engine(), result["retired_quota_owner"])
