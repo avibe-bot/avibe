@@ -143,6 +143,7 @@ struct Private(
     AtomicBool,
     Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     AtomicBool,
+    Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 );
 impl Credentials for Private {
     fn read(&self, id: &str) -> Result<Option<Vec<u8>>, ClientError> {
@@ -167,6 +168,10 @@ impl Credentials for Private {
     fn erase(&self, id: &str) -> Result<(), ClientError> {
         if self.2.load(Ordering::SeqCst) {
             return Err(ClientError::new("credentials_unavailable"));
+        }
+        if let Some((entered, release)) = self.5.lock().unwrap().take() {
+            let _ = entered.send(());
+            release.recv().unwrap();
         }
         self.0.lock().unwrap().remove(id);
         Ok(())
@@ -199,8 +204,14 @@ struct View {
     finalizing: Mutex<Option<(Arc<Notify>, oneshot::Receiver<()>)>>,
     terminal_epoch: Mutex<Option<u64>>,
     loading: Mutex<Option<std::sync::Weak<Coordinator>>>,
+    local_view: Mutex<Option<LocalView>>,
     /// What the page does on a change, as it runs; `true` once it has acted.
     on_changed: Mutex<Option<ChangeHandler>>,
+}
+struct LocalView {
+    client: std::sync::Weak<Coordinator>,
+    owner: Option<u64>,
+    shown: Arc<Notify>,
 }
 type ChangeHandler = Box<dyn FnMut(&ClientState) -> bool + Send>;
 #[async_trait]
@@ -310,15 +321,29 @@ impl ClientView for View {
     }
     async fn restore(
         &self,
-        _: Epoch,
+        epoch: Epoch,
         target: ClientTarget,
         destination: RestoreDestination,
     ) -> Result<(), ClientError> {
+        if let Some(local) = self.local_view.lock().unwrap().as_mut() {
+            assert!(target.is_local());
+            local.client.upgrade().unwrap().presentation_epoch(epoch.value)?;
+            local.owner = Some(local.owner.map_or(epoch.value, |owner| owner.max(epoch.value)));
+            local.shown.notify_one();
+        }
         self.restored.lock().unwrap().push(target);
         self.destinations.lock().unwrap().push(destination);
         Ok(())
     }
-    async fn signed_out(&self, _: Epoch, _: ClientTarget, _: bool) -> Result<(), ClientError> {
+    async fn signed_out(&self, epoch: Epoch, _: ClientTarget, cleanup_failed: bool) -> Result<(), ClientError> {
+        if let Some(local) = self.local_view.lock().unwrap().as_mut() {
+            if local.owner.is_some_and(|owner| owner <= epoch.value) {
+                local.owner = None;
+            }
+            if !cleanup_failed && local.client.upgrade().unwrap().presentation_epoch(epoch.value).is_ok() {
+                local.owner = Some(epoch.value);
+            }
+        }
         self.signout_reached_view.notify_one();
         if self.retirement_failure.load(Ordering::SeqCst) {
             Err(ClientError::new("window_unavailable"))
@@ -2359,6 +2384,56 @@ async fn switch_timeout_and_back_restore_local_before_a_held_credential_write_fi
         assert_eq!(*f.private.0.lock().unwrap(), before);
         assert!(f.store.load("unused").unwrap().last_committed.is_local());
     }
+}
+
+#[tokio::test]
+async fn back_owns_the_reused_local_view_while_an_older_signout_erases_credentials() {
+    use std::time::Duration;
+    let f = fixture(vec![]);
+    sign_in(&f, catalog("account-a", &["one"])).await;
+    assert_eq!(f.client.state().account.status, AccountStatus::SignedIn);
+    assert_eq!(f.private.0.lock().unwrap().len(), 1);
+    let shown = Arc::new(Notify::new());
+    *f.view.local_view.lock().unwrap() = Some(LocalView {
+        client: Arc::downgrade(&f.client),
+        owner: Some(f.client.presentation_owner()),
+        shown: shown.clone(),
+    });
+
+    let (entered, erasing) = oneshot::channel();
+    let (release, hold) = std::sync::mpsc::channel();
+    *f.private.5.lock().unwrap() = Some((entered, hold));
+    let client = f.client.clone();
+    let signout = tokio::spawn(async move { action(&client, ClientAction::SignOut { intent_id: None }).await });
+    tokio::time::timeout(Duration::from_secs(5), erasing)
+        .await
+        .expect("sign-out did not enter erasure")
+        .unwrap();
+    let signout_owner = f.client.presentation_owner();
+
+    let client = f.client.clone();
+    let back = tokio::spawn(async move { action(&client, ClientAction::ReturnLocal).await });
+    // The view can be shown immediately; the RPC receipt still waits for storage.
+    let shown_while_erasing = tokio::time::timeout(Duration::from_secs(5), shown.notified()).await;
+    let back_owner = f.client.presentation_owner();
+    release.send(()).unwrap();
+    shown_while_erasing.expect("Back waited for sign-out's credential erasure");
+    assert!(back_owner > signout_owner);
+    let back = back.await.unwrap();
+    assert!(back.ok, "{:?}", back.error);
+    let signout = signout.await.unwrap();
+    assert!(signout.ok, "{:?}", signout.error);
+
+    assert_eq!(
+        f.view.local_view.lock().unwrap().as_ref().unwrap().owner,
+        Some(back_owner)
+    );
+    assert!(f.private.0.lock().unwrap().is_empty());
+    let state = action(&f.client, ClientAction::GetState).await;
+    assert!(state.ok, "{:?}", state.error);
+    assert!(state.state.connection.committed.is_local());
+    assert_eq!(state.state.connection.status, ConnectionStatus::Local);
+    assert_eq!(state.state.account.status, AccountStatus::SignedOut);
 }
 
 #[tokio::test(start_paused = true)]

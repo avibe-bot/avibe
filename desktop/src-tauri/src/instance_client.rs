@@ -452,6 +452,25 @@ struct Views {
     account: Option<AccountDocument>,
 }
 impl Views {
+    fn adopt_runtime(&mut self, label: &str, owner: u64) -> bool {
+        let Some(runtime) = self.runtime.as_mut().filter(|role| role.label == label) else {
+            return false;
+        };
+        // Reuse transfers ownership too: an earlier sign-out may still be
+        // erasing credentials and can only retire its own or older roles.
+        runtime.owner = runtime.owner.max(owner);
+        true
+    }
+
+    fn take_signed_out(&mut self, owner: u64) {
+        for role in [&mut self.runtime, &mut self.candidate] {
+            if role.as_ref().is_some_and(|view| view.owner <= owner) {
+                self.retired.extend(role.take());
+            }
+        }
+        self.terminal = None;
+    }
+
     // Capture the actual Runtime document, never a candidate or an instance hidden by a sheet.
     fn workbench(&self, label: &str, window: u64) -> Option<(String, u64)> {
         let runtime = self.runtime.as_ref()?;
@@ -4099,6 +4118,9 @@ impl ClientView for NativeView {
                 }
             });
             if same {
+                if !self.views.lock().expect("views").adopt_runtime(runtime.label(), owner) {
+                    return Err(ClientError::new("stale_generation"));
+                }
                 if destination == RestoreDestination::Home {
                     let url = runtime.url().map_err(failure)?;
                     return self.return_home(owner, &runtime, &url).await;
@@ -4122,18 +4144,7 @@ impl ClientView for NativeView {
         let owner = epoch.value;
         // A newer escape may already have replaced every old role. Never erase
         // that successor while completing the earlier cleanup obligation.
-        {
-            let mut views = self.views.lock().expect("views");
-            if views.runtime.as_ref().is_some_and(|view| view.owner <= owner) {
-                let role = views.runtime.take();
-                views.retired.extend(role);
-            }
-            if views.candidate.as_ref().is_some_and(|view| view.owner <= owner) {
-                let role = views.candidate.take();
-                views.retired.extend(role);
-            }
-            views.terminal = None;
-        }
+        self.views.lock().expect("views").take_signed_out(owner);
         let retired = settle_retired_roles(&self.views, &self.retire_settle, self).await;
         if self.presentation_epoch(owner).is_err() {
             return retired;
@@ -4272,6 +4283,36 @@ mod tests {
             remote: remote.then(|| current.clone()),
         };
         (views, presentation)
+    }
+
+    #[test]
+    fn reused_runtime_is_retired_only_by_an_owner_that_covers_it() {
+        let url = "http://127.0.0.1:4080/".parse().unwrap();
+        let (mut roles, _) = home_roles(&url, false);
+        let runtime = roles.runtime.as_mut().unwrap();
+        runtime.owner = 4;
+        let label = runtime.label.clone();
+        // Also keep a candidate owned by the older sign-out in scope.
+        let (mut staging, _) = home_roles(&url, true);
+        roles.candidate = staging.runtime.take();
+        assert!(roles.adopt_runtime(&label, 6));
+        roles.take_signed_out(5);
+        assert_eq!(roles.runtime.as_ref().map(|role| role.owner), Some(6));
+        assert!(roles.candidate.is_none());
+        assert_eq!(roles.retired.len(), 1);
+
+        let (mut unclaimed, _) = home_roles(&url, false);
+        unclaimed.runtime.as_mut().unwrap().owner = 4;
+        unclaimed.take_signed_out(5);
+        assert!(unclaimed.runtime.is_none());
+        assert_eq!(unclaimed.retired[0].owner, 4);
+
+        let runtime = roles.runtime.as_mut().unwrap();
+        runtime.owner = 7;
+        assert!(!roles.adopt_runtime("another-document", 8));
+        assert_eq!(roles.runtime.as_ref().unwrap().owner, 7);
+        assert!(roles.adopt_runtime(&label, 6));
+        assert_eq!(roles.runtime.as_ref().unwrap().owner, 7);
     }
 
     #[cfg(any(target_os = "macos", windows))]
