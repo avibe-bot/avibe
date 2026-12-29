@@ -140,7 +140,7 @@ export function useFriends() {
   );
 
   const addFriend = useCallback(
-    (input: { address: string; name?: string; confirmed?: boolean }) =>
+    (input: { address: string; name?: string; confirmed?: boolean; letter?: string }) =>
       actWithTimeout(
         { dedupeKey: `add:${JSON.stringify({ address: input.address, name: input.name ?? '', confirmed: input.confirmed === true })}`, mark: ADD_MARK },
         () => defaultFriendsClient.addFriend(input),
