@@ -23,13 +23,16 @@ import { useDesktopPetSettings } from '@/lib/useDesktopPetSettings';
 import { desktopPetOwnsBotShortcut } from '@/lib/desktopPetShortcuts';
 
 // A slot is 50px wide (the 40px avatar, its 2px ring, and room for the name) with
-// 4px between slots and 2px of padding at either end: the main Bot, two more,
-// and "Add" fill the default 216px sidebar column exactly.
+// 4px between slots and 2px of padding at either end: four slots fill the
+// default 216px sidebar column exactly.
 const SLOT_WIDTH = 50;
 const SLOT_GAP = 4;
 const STRIP_PADDING = 4;
 // How long an avatar takes to slide to its new place when the order changes.
 const REORDER_MS = 220;
+// How long the pointer rests on one avatar before its card opens: in the sidebar, where the
+// pointer passes all day, only a deliberate stay opens it (owner, 2026-12-29).
+const CARD_DELAY_MS = { sidebar: 5000, page: 350 } as const;
 
 const unreadLabel = (count: number) => (count > 99 ? '99+' : String(count));
 
@@ -43,40 +46,44 @@ const samePoint = (a: PointerPoint, b: PointerPoint) =>
 
 // Slides each avatar from its old place to its new one when the order changes
 // (docs/plans/bots.md D13), and moves it at once for a user who asks for reduced
-// motion. Slots are measured within the strip, so a scroll is not a move.
-function useSlideOnReorder(scroller: RefObject<HTMLDivElement | null>, order: string) {
-  const placed = useRef<{ order: string; lefts: Map<string, number> } | null>(null);
+// motion. Slots are measured within the strip, so a scroll is not a move, and again
+// when its width changes, which may wrap them anew.
+function useSlideOnReorder(scroller: RefObject<HTMLDivElement | null>, order: string, width: number | null) {
+  const placed = useRef<{ order: string; places: Map<string, { left: number; top: number }> } | null>(null);
   useLayoutEffect(() => {
     const root = scroller.current;
     if (!root) return;
-    const lefts = new Map<string, number>();
+    const places = new Map<string, { left: number; top: number }>();
     root.querySelectorAll<HTMLElement>('[data-bot-handle]').forEach((slot) => {
-      lefts.set(slot.dataset.botHandle ?? '', slot.offsetLeft);
+      places.set(slot.dataset.botHandle ?? '', { left: slot.offsetLeft, top: slot.offsetTop });
     });
     const before = placed.current;
-    placed.current = { order, lefts };
+    placed.current = { order, places };
     if (!before || before.order === order) return;
     if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
     root.querySelectorAll<HTMLElement>('[data-bot-handle]').forEach((slot) => {
-      const from = before.lefts.get(slot.dataset.botHandle ?? '');
-      const to = lefts.get(slot.dataset.botHandle ?? '');
-      if (from === undefined || to === undefined || from === to || typeof slot.animate !== 'function') return;
-      slot.animate([{ transform: `translateX(${from - to}px)` }, { transform: 'none' }], {
+      const from = before.places.get(slot.dataset.botHandle ?? '');
+      const to = places.get(slot.dataset.botHandle ?? '');
+      if (!from || !to || typeof slot.animate !== 'function') return;
+      if (from.left === to.left && from.top === to.top) return;
+      slot.animate([{ transform: `translate(${from.left - to.left}px, ${from.top - to.top}px)` }, { transform: 'none' }], {
         duration: REORDER_MS,
         easing: 'ease-out',
       });
     });
-  }, [scroller, order]);
+  }, [scroller, order, width]);
 }
 
-// The Bots strip (docs/plans/bots.md D5): the Owner's standing members as a row
+// The Bots strip (docs/plans/bots.md D5): the Owner's standing members as rows
 // of 40px avatars in the Inbox's old place, the main Bot first, then by when the
 // user last wrote to each (D13). A Bot does not move while the pointer is on the
 // strip or a card or menu is open over it; it slides there once they are gone.
 // The open Bot has
-// a mint ring, unread is a cyan count, a running Turn a pulsing mint dot. With
-// room to spare "Add" follows the avatars; once they overflow they scroll
-// sideways with a fading right edge and "Add" stays pinned at the right. With
+// a mint ring, unread is a cyan count, a running Turn a pulsing mint dot. In the
+// sidebar the slots wrap, two rows at most, and more scroll up and down with
+// "Add" last among them. On a phone's page they are one row: with room to spare
+// "Add" follows the avatars; once they overflow they scroll sideways with a
+// fading right edge and "Add" stays pinned at the right. With
 // every place for a custom Bot taken there is no "Add" at all (D12; ui/design:
 // sidebar/bots/at-limit): the strip's room goes to the Bots, and the Agents page
 // says why adding waits.
@@ -126,7 +133,8 @@ export const BotStrip = memo(function BotStrip({
   // The Bot whose removal waits on the confirmation; the strip has one dialog for all its slots.
   const [removing, setRemoving] = useState<Bot | null>(null);
   const [rowWidth, setRowWidth] = useState<number | null>(null);
-  const [fade, setFade] = useState(false);
+  // Which edges have more slots past them: `end` is the bottom in the sidebar, the right on a page.
+  const [fade, setFade] = useState({ start: false, end: false });
   const rowRef = useRef<HTMLDivElement | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   // The pointer on the strip holds the order (D13): nothing moves under it.
@@ -151,7 +159,7 @@ export const BotStrip = memo(function BotStrip({
     section.addEventListener('touchmove', onTouchMove, { passive: false });
     return () => section.removeEventListener('touchmove', onTouchMove);
   }, [visible]);
-  useSlideOnReorder(scrollerRef, bots.map((bot) => bot.handle).join(' '));
+  useSlideOnReorder(scrollerRef, bots.map((bot) => bot.handle).join(' '), rowWidth);
   // Scrolling takes the hover card away at once, and no card opens again until
   // the pointer itself moves onto an avatar: a scroll slides avatars under a
   // still pointer, and the enter the browser reports for that is not the user
@@ -191,19 +199,24 @@ export const BotStrip = memo(function BotStrip({
     return () => observer.disconnect();
   }, [visible]);
 
-  // Inline while every avatar and "Add" (owner-only) fit; pinned "Add" once they do not.
+  // In the sidebar the slots wrap and "Add" (owner-only) is the last of them. On a page it is
+  // inline while everything fits, and pinned once it does not.
+  const wraps = placement === 'sidebar';
   const showAdd = canManage && !atLimit;
   const slots = bots.length + (showAdd ? 1 : 0);
-  const inline = rowWidth === null || slots * SLOT_WIDTH + (slots - 1) * SLOT_GAP + STRIP_PADDING <= rowWidth;
+  const inline = wraps || rowWidth === null || slots * SLOT_WIDTH + (slots - 1) * SLOT_GAP + STRIP_PADDING <= rowWidth;
 
   const updateFade = useCallback(() => {
     const scroller = scrollerRef.current;
     if (!scroller) return;
-    setFade(scroller.scrollLeft + scroller.clientWidth < scroller.scrollWidth - 2);
-  }, []);
+    const next = wraps
+      ? { start: scroller.scrollTop > 2, end: scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 2 }
+      : { start: false, end: scroller.scrollLeft + scroller.clientWidth < scroller.scrollWidth - 2 };
+    setFade((prev) => (prev.start === next.start && prev.end === next.end ? prev : next));
+  }, [wraps]);
   useEffect(() => {
     updateFade();
-  }, [updateFade, bots.length, inline, rowWidth]);
+  }, [updateFade, slots, inline, rowWidth]);
 
   if (!visible) return null;
 
@@ -218,6 +231,7 @@ export const BotStrip = memo(function BotStrip({
       unread: unavailable ? 0 : (unreadBySession[bot.session_id] ?? 0),
       status: unavailable ? undefined : statusBySession[bot.session_id],
       canManage,
+      placement,
       openProfile,
       holdOrder,
       scrollEpoch,
@@ -273,9 +287,12 @@ export const BotStrip = memo(function BotStrip({
           className={clsx(
             // `bot-strip-scroller` gives the selected avatar's halo room inside this
             // scroll box, which would otherwise clip it to a hard-edged rectangle.
-            'bot-strip-scroller flex min-w-0 items-start gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
+            'bot-strip-scroller flex min-w-0 items-start gap-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
+            wraps ? 'bot-strip-rows flex-1 flex-wrap overflow-y-auto overflow-x-hidden' : 'overflow-x-auto',
+            wraps && fade.start && 'bot-strip-more-above',
+            wraps && fade.end && 'bot-strip-more-below',
             !inline && 'flex-1',
-            !inline && fade && 'bot-strip-fade',
+            !inline && fade.end && 'bot-strip-fade',
           )}
         >
           {bots.map((bot, index) => <BotSlot key={bot.handle} {...slotProps(bot, index)} />)}
@@ -398,6 +415,7 @@ type BotSlotProps = {
   unread: number;
   status: BotRuntimeStatus | undefined;
   canManage: boolean;
+  placement: 'sidebar' | 'page';
   openProfile: (request: BotProfileRequest) => void;
   holdOrder: () => () => void;
   /** Bumped when the strip starts to scroll: an open or pending card closes at once. */
@@ -416,6 +434,7 @@ const BotSlot = memo(function BotSlot({
   unread,
   status,
   canManage,
+  placement,
   openProfile,
   holdOrder,
   scrollEpoch,
@@ -448,7 +467,11 @@ const BotSlot = memo(function BotSlot({
   const openTimer = useRef<number | null>(null);
   const closeTimer = useRef<number | null>(null);
   const slotRef = useRef<HTMLDivElement | null>(null);
-  // The open Bot stays in view on a strip that scrolls sideways, also when it moves.
+  // In the sidebar the browser's own tooltip repeats the name only where the slot cuts it off.
+  const nameRef = useRef<HTMLSpanElement | null>(null);
+  const [nameCut, setNameCut] = useState(false);
+  const nameTitle = placement === 'page' || nameCut ? name : undefined;
+  // The open Bot stays in view on a strip that scrolls, also when it moves.
   useEffect(() => {
     if (selected) slotRef.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }, [selected, index]);
@@ -470,7 +493,7 @@ const BotSlot = memo(function BotSlot({
     openTimer.current = window.setTimeout(() => {
       openTimer.current = null;
       setHoverEpoch(epoch);
-    }, 350);
+    }, CARD_DELAY_MS[placement]);
   };
   const queueClose = () => {
     if (openTimer.current !== null) window.clearTimeout(openTimer.current);
@@ -536,7 +559,11 @@ const BotSlot = memo(function BotSlot({
           ref={slotRef}
           data-bot-handle={bot.handle}
           className="flex w-[50px] shrink-0 flex-col items-center gap-1"
-          onMouseEnter={queueOpen}
+          onMouseEnter={(event) => {
+            const label = nameRef.current;
+            setNameCut(Boolean(label && label.scrollWidth > label.clientWidth));
+            queueOpen(event);
+          }}
           onMouseLeave={queueClose}
         >
           <button
@@ -575,7 +602,7 @@ const BotSlot = memo(function BotSlot({
             }}
             aria-label={unavailable ? name : label}
             aria-describedby={unavailable ? unavailableNoteId : undefined}
-            title={unavailable ? t('workbench.home.mainBotUnavailable') : shortcut ? t('bots.shortcutTooltip', { name, shortcut }) : name}
+            title={unavailable ? t('workbench.home.mainBotUnavailable') : shortcut ? t('bots.shortcutTooltip', { name, shortcut }) : nameTitle}
             aria-keyshortcuts={shortcut ? `${shortcut.startsWith('⌘') ? 'Meta' : 'Control'}+${index + 1}` : undefined}
             aria-current={selected && !unavailable ? 'page' : undefined}
             className={clsx(
@@ -607,11 +634,12 @@ const BotSlot = memo(function BotSlot({
             )}
           </button>
           <span
+            ref={nameRef}
             className={clsx(
               'w-full truncate text-center text-[11px] leading-tight',
               unavailable ? 'text-muted opacity-50' : selected ? 'font-semibold text-foreground' : 'text-muted',
             )}
-            title={unavailable ? t('workbench.home.mainBotUnavailable') : name}
+            title={unavailable ? t('workbench.home.mainBotUnavailable') : nameTitle}
           >
             {name}
           </span>

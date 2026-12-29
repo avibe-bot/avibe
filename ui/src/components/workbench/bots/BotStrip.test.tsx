@@ -90,11 +90,11 @@ const state = (extra: Partial<BotsState> = {}): BotsState => ({
   ...extra,
 });
 
-const renderStrip = (value: BotsState) => render(
+const renderStrip = (value: BotsState, placement?: 'sidebar' | 'page') => render(
   <UnsavedChangesContext.Provider value={{ setRegistration: () => {}, authorizeRouteAction: () => null }}>
     <BotsContext.Provider value={value}>
       <MemoryRouter>
-        <BotStrip unreadBySession={{}} />
+        <BotStrip unreadBySession={{}} placement={placement} />
       </MemoryRouter>
     </BotsContext.Provider>
   </UnsavedChangesContext.Provider>,
@@ -174,7 +174,7 @@ describe('BotStrip', () => {
     input.focus();
     fireEvent.keyDown(input, { code: 'Digit2', metaKey: true });
     expect(screen.getByTestId('path').textContent).toBe('/');
-    expect(screen.getByRole('button', { name: 'Vibey' }).title).toBe('Vibey');
+    expect(screen.getByRole('button', { name: 'Vibey' }).title).toBe('');
 
     Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
     view.rerender(<Strip />);
@@ -287,12 +287,80 @@ describe('BotStrip', () => {
       summary: { text: 'Fix both today', speaker: { kind: 'you' } },
       last_activity_at: new Date().toISOString(),
     }] });
+    vi.useFakeTimers();
     renderStrip(state());
     fireEvent.mouseEnter(document.querySelector('[data-bot-handle="cso"]')!);
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
 
-    expect(await screen.findByText(/^topics\.summary\.you.*Fix both today/, undefined, { timeout: 2_000 })).toBeTruthy();
+    expect(screen.getByText(/^topics\.summary\.you.*Fix both today/)).toBeTruthy();
     expect(screen.queryByText(/Found 2 issues/)).toBeNull();
     expect(api.listInbox).toHaveBeenCalledWith(expect.objectContaining({ onlySession: 'ses_cso', limit: 1 }));
+  });
+
+  it('opens the card after five seconds on one avatar in the sidebar, and begins anew on the next', () => {
+    vi.useFakeTimers();
+    api.listInbox.mockReturnValue(new Promise(() => {}));
+    renderStrip(state());
+    const slot = (handle: string) => document.querySelector(`[data-bot-handle="${handle}"]`)!;
+    fireEvent.mouseEnter(slot('cso'));
+    act(() => vi.advanceTimersByTime(4_900));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    fireEvent.mouseLeave(slot('cso'));
+    fireEvent.mouseEnter(slot('main'));
+    act(() => vi.advanceTimersByTime(4_900));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    act(() => vi.advanceTimersByTime(100));
+    expect(screen.getByRole('dialog').textContent).toContain('"handle":"main"');
+  });
+
+  it("keeps the phone page's card and tooltips as they are", () => {
+    vi.useFakeTimers();
+    api.listInbox.mockReturnValue(new Promise(() => {}));
+    renderStrip(state(), 'page');
+    expect(screen.getByRole('button', { name: 'Security lead' }).title).toBe('Security lead');
+    fireEvent.mouseEnter(document.querySelector('[data-bot-handle="cso"]')!);
+    act(() => vi.advanceTimersByTime(350));
+    expect(screen.getByRole('dialog')).toBeTruthy();
+  });
+
+  it('repeats a name in the browser tooltip only where the slot cuts it off', () => {
+    renderStrip(state());
+    const slot = document.querySelector('[data-bot-handle="cso"]')!;
+    const button = screen.getByRole('button', { name: 'Security lead' });
+    const label = within(slot as HTMLElement).getByText('Security lead');
+    fireEvent.mouseEnter(slot);
+    expect([button.title, label.title]).toEqual(['', '']);
+    fireEvent.mouseLeave(slot);
+    Object.defineProperty(label, 'scrollWidth', { configurable: true, value: 70 });
+    Object.defineProperty(label, 'clientWidth', { configurable: true, value: 50 });
+    fireEvent.mouseEnter(slot);
+    expect([button.title, label.title]).toEqual(['Security lead', 'Security lead']);
+  });
+
+  it('slides an avatar from its old row to its new one', () => {
+    const at = (element: HTMLElement) => Array.from(element.parentElement!.children).indexOf(element);
+    vi.spyOn(HTMLElement.prototype, 'offsetLeft', 'get').mockImplementation(function (this: HTMLElement) { return (at(this) % 4) * 54; });
+    vi.spyOn(HTMLElement.prototype, 'offsetTop', 'get').mockImplementation(function (this: HTMLElement) { return Math.floor(at(this) / 4) * 66; });
+    const moved: Record<string, string> = {};
+    const animate = function (this: HTMLElement, frames: Keyframe[]) { moved[this.dataset.botHandle!] = String(frames[0].transform); };
+    Object.defineProperty(HTMLElement.prototype, 'animate', { configurable: true, value: animate });
+    try {
+      const six = ['main', 'a', 'b', 'c', 'd', 'e'].map((handle) => bot(handle, handle));
+      const tree = (ordered: Bot[]) => (
+        <UnsavedChangesContext.Provider value={{ setRegistration: () => {}, authorizeRouteAction: () => null }}>
+          <BotsContext.Provider value={state({ bots: ordered })}>
+            <MemoryRouter><BotStrip unreadBySession={{}} /></MemoryRouter>
+          </BotsContext.Provider>
+        </UnsavedChangesContext.Provider>
+      );
+      const view = render(tree(six));
+      view.rerender(tree([six[0], six[4], six[1], six[2], six[3], six[5]]));
+      expect(moved).toEqual({
+        a: 'translate(-54px, 0px)', b: 'translate(-54px, 0px)', c: 'translate(162px, -66px)', d: 'translate(-54px, 66px)',
+      });
+    } finally {
+      Reflect.deleteProperty(HTMLElement.prototype, 'animate');
+    }
   });
 
   it('leaves the Bot in place when the confirmation is cancelled', async () => {
