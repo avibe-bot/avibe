@@ -208,7 +208,15 @@ def test_actor_mismatch_cannot_write(github):
 
 
 def test_real_ledger_concurrent_repeat_and_limits(github, monkeypatch):
-    worker = load_worker()
+    # Both modules must see the same minute and day, even across a wall-clock boundary.
+    clock = SimpleNamespace(time=lambda: 1_800_000_000.0)
+
+    def load_at_fixed_time():
+        module = load_worker()
+        monkeypatch.setattr(module, "time", clock)
+        return module
+
+    worker = load_at_fixed_time()
     payload = worker._parse_payload(make_payload())
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda _: worker.reserve(payload), range(8)))
@@ -219,7 +227,7 @@ def test_real_ledger_concurrent_repeat_and_limits(github, monkeypatch):
         worker.reserve(worker._parse_payload(make_payload()))
     assert err.value.status == 429
     # A new process/module shares the durable counters.
-    fresh = load_worker()
+    fresh = load_at_fixed_time()
     with pytest.raises(fresh.FeedbackError):
         fresh.reserve(worker._parse_payload(make_payload()))
     with worker._database() as db:
