@@ -34,10 +34,10 @@ def verify(journal: Journal, *, key, version, endpoints, next_sequence, send, co
     def pending():
         raise MobileError(VERIFICATION_PENDING, 503)
 
-    def write(**changes):
+    def write(*, winner_proven=False, **changes):
         nonlocal journal
         updated = replace(journal, **changes)
-        commit(journal, updated)
+        commit(journal, updated, winner_proven=winner_proven)
         journal = updated
 
     def conflict():
@@ -47,9 +47,10 @@ def verify(journal: Journal, *, key, version, endpoints, next_sequence, send, co
     def acknowledge(value, *, clear_put, clear_claim):
         # A write may fail after rename. Always strictly sync the exact ack
         # before a separate replacement can forget the intent that proves it.
-        write(ack=value)
+        write(ack=value, winner_proven=True)
         if clear_put or clear_claim:
-            write(put=None if clear_put else journal.put, claim=None if clear_claim else journal.claim)
+            write(put=None if clear_put else journal.put, claim=None if clear_claim else journal.claim,
+                  winner_proven=True)
 
     def matches(value, attempt):
         return (value is not None and attempt is not None and value.binding_id != journal.replaced_binding
