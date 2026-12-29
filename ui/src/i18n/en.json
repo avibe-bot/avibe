@@ -10868,6 +10868,8 @@
         "failed": "Could not open the mailbox. Try again.",
         "meansAnyoneOutside": "Anybody can write to it, also from ordinary mail (Gmail and the like). A stranger’s letter does not wake it.",
         "footerOutside": "Writing to ordinary mail addresses is not open yet. Amazon and avibe.bot can read an ordinary mail while it is handed over.",
+        "footerOutsideNotSaid": "Amazon and avibe.bot can read an ordinary mail while it is handed over.",
+        "footerOutsideSends": "It can write to ordinary mail addresses too. If the recipient is not in Contacts, you see the mail before it goes. Amazon and avibe.bot can read an ordinary mail while it is handed over.",
         "footerTaken": "The name {{avibe}} was somebody else’s before. Ordinary mail stays with that person and does not arrive here."
       },
       "nameError": {
@@ -11265,7 +11267,7 @@
         "retryFind": "Try again",
         "titleOutside": "Add to Contacts",
         "submitOutside": "Add to Contacts",
-        "findOutside": "This is an outside address. Once added, its letters wake your Bots; the other side need not agree and is not told. You cannot write to it yet."
+        "findOutside": "This is an outside address. Once added, its letters wake your Bots; the other side need not agree and is not told."
       },
       "refusal": {
         "invalidAddress": "An address needs both halves: name@their-avibe.",

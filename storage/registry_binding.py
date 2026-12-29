@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -90,6 +91,8 @@ class RegistryBinding:
         self.original = original.expanduser().absolute()
         self.path, info = self._inspect()
         self.identity = (info.st_dev, info.st_ino) if info is not None else None
+        self._state_lock = threading.Lock()
+        self._retired = False
 
     def _inspect(self):
         try:
@@ -111,16 +114,19 @@ class RegistryBinding:
             from storage.lock import MigrationFileLock, migration_lock_path_for
 
             with MigrationFileLock(migration_lock_path_for(self.path), timeout_seconds=None):
-                self.check()
-                if self.identity is None:
-                    fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                    try:
-                        info = os.fstat(fd)
-                        self.identity = info.st_dev, info.st_ino
-                        ordinary = _missing_selection.get()
-                        if ordinary is not None and ordinary.target == self.path and ordinary.created is None:
-                            ordinary.created = self.identity
-                    finally:
-                        os.close(fd)
+                with self._state_lock:
+                    if self._retired:
+                        raise IncompatibleDatabaseRevisionError('Registry path or identity changed since selection')
+                    self.check()
+                    if self.identity is None:
+                        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                        try:
+                            info = os.fstat(fd)
+                            self.identity = info.st_dev, info.st_ino
+                            ordinary = _missing_selection.get()
+                            if ordinary is not None and ordinary.target == self.path and ordinary.created is None:
+                                ordinary.created = self.identity
+                        finally:
+                            os.close(fd)
         self.check()
         return connect(self.path.as_uri() + '?mode=rw', **{**kwargs, 'uri': True})

@@ -71,16 +71,15 @@ def outside_released(conn: Connection) -> bool:
     return strangers_released(conn) and not conn.scalar(select(_stopped(OUTSIDE)))
 
 
-SENDING_RELEASED = False
-
-
 def sending_released(conn: Connection, to: str | None = None) -> bool:
-    """Ordinary mail out of here. Only ever together with the mail that comes in, which it answers. While it is being tried, the row
-    names the only addresses that get one: nobody has to remember not to write to others."""
+    """Ordinary mail out of here, as far as this computer decides. Only ever together with the mail that comes in, which it answers. No row
+    stops nothing, as above. A row can also name the only addresses that get one, and what it says otherwise, or cannot be read, stops all.
+    Whether avibe.bot sends for this Avibe is its own word: `mail_sending.offered`."""
     if not outside_released(conn):
         return False
-    row = True if SENDING_RELEASED else _json(conn.scalar(select(state_meta.c.value_json).filter_by(key="letters.sending")))
-    return row is True or isinstance(row, list) and any(isinstance(one, str) and one and (to is None or one.lower() == to.lower()) for one in row)
+    raw = conn.scalar(select(state_meta.c.value_json).filter_by(key="letters.sending"))
+    row = _json(raw)
+    return raw is None or row is True or isinstance(row, list) and any(isinstance(one, str) and one and (to is None or one.lower() == to.lower()) for one in row)
 
 
 def _json(raw: str | None):
