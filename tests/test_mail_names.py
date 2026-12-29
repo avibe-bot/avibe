@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import func, select
 
 from config.v2_config import V2Config
-from core import mail_lines, mail_names
+from core import mail_box, mail_lines, mail_names
 from core.bots import BotError, BotService, bot_directory
 from core.mail_relay import Failure, Relay, RelayError
 from storage import migrations, models
@@ -260,10 +260,20 @@ def test_service_names_and_avibe_cannot_be_claimed_but_a_name_somebody_has_keeps
 
 @pytest.fixture
 def asked(monkeypatch):
-    """avibe.bot, asked by the page before a mailbox opens. ``says``: None, or what comes instead of an answer. No service runs here, so what
-    it would register is said to be registered."""
-    monkeypatch.setattr(mailboxes, "_registered", lambda engine, context: True)
-    seen = SimpleNamespace(times=0, says=None)
+    """avibe.bot, asked by the page before a mailbox opens. ``says``: None, or what comes instead of an answer. And the service, that registers the
+    key while whoever has pressed waits: with his first nap, or after ``during``, or never. The clock goes by his naps."""
+    seen = SimpleNamespace(times=0, says=None, naps=[], registers=True, during=None)
+
+    def nap(seconds):
+        seen.naps.append(seconds)
+        if seen.during:
+            seen.during()
+        if seen.registers:
+            with get_cached_sqlite_engine().begin() as conn:
+                _registers(conn)
+
+    monkeypatch.setattr(mailboxes, "sleep", nap)
+    monkeypatch.setattr(mailboxes, "monotonic", lambda: sum(seen.naps))
 
     def get(relay):
         assert relay.deadline - monotonic() <= 5
@@ -325,9 +335,6 @@ def test_everybody_may_open_a_mailbox_and_one_row_stops_letters_at_once(manageme
     assert released() == [True, True, False, False]
 
 
-WAITS_FOR = mailboxes._registered
-
-
 def _names():
     with get_cached_sqlite_engine().connect() as conn:
         return [tuple(row) for row in conn.execute(select(models.mail_names).order_by(models.mail_names.c.name))]
@@ -344,83 +351,174 @@ def _registers(conn):
 
     cloud = V2Config.load().remote_access.vibe_cloud
     made = dict(binding=binding_tag(cloud.backend_url.rstrip("/"), cloud.instance_id), withdraw=True, registered_label=mailboxes.instance_label(V2Config.load()))
+    conn.execute(models.state_meta.delete().filter_by(key="mail.exchange"))
     conn.execute(models.state_meta.insert().values(key="mail.exchange", value_json=json.dumps(made), updated_at="now"))
 
 
-@pytest.mark.parametrize("why, waited", [("allow", True), ("later", True), ("pair_again", False), (None, True)])
-def test_an_opening_that_is_not_registered_never_was(management_http, asked, monkeypatch, why, waited):
+def _forgets(conn):
+    conn.execute(models.state_meta.delete().filter_by(key="mail.exchange"))
+
+
+def _press(client, headers, action="open", **more):
+    answer = client.request("POST", ROOT + "/" + action, json={"bot": "main", **more}, headers=headers)
+    return answer.status_code, answer.get_json()
+
+
+OPENED = "You have a mailbox now: desk@{}.avibe.email."
+
+
+def _told():
+    return OPENED.format(mailboxes.instance_label(V2Config.load()))
+
+
+@pytest.mark.parametrize("why, waited", [("allow", True), ("no_key", True), ("later", True), ("pair_again", False), ("other_computer", False), (None, True)])
+def test_an_opening_that_is_not_registered_never_was(management_http, asked, why, waited):
     """The owner, 12-29: an address that is shown and does not work contradicts itself."""
     client, headers = _personal()
-    naps = []
-    monkeypatch.setattr(mailboxes, "_registered", WAITS_FOR), monkeypatch.setattr(mailboxes, "sleep", naps.append)
-    monkeypatch.setattr(mailboxes, "monotonic", lambda: sum(naps))
-    if why:
-        with get_cached_sqlite_engine().begin() as conn:
-            mail_names.remember_waits(conn, why)
-    press = lambda **more: client.request("POST", ROOT + "/open", json={"bot": "main", **more}, headers=headers)
-    answer = press(name="desk")
-    assert answer.status_code == 409 and answer.get_json() == {"error": "not_registered", "why": why or "later"}
-    assert (sum(naps) >= mailboxes._WAIT) == waited and sum(naps) < 21
+
+    def service():
+        if why:
+            with get_cached_sqlite_engine().begin() as conn:
+                mail_names.remember_waits(conn, why)
+
+    asked.registers, asked.during = False, service
+    assert _press(client, headers, name="desk") == (409, {"error": "not_registered", "why": why or "later"})
+    assert (sum(asked.naps) >= mailboxes._WAIT) == waited and sum(asked.naps) < 21
     assert _names() == [] and _lines() == [] and not client.get(ROOT).get_json()["bots"][0]["open"]
-    monkeypatch.setattr(mailboxes, "_registered", lambda engine, context: True)
-    assert press(name="desk").status_code == 200 and _lines() == [f"You have a mailbox now: desk@{mailboxes.instance_label(V2Config.load())}.avibe.email."]
-    assert client.request("POST", ROOT + "/close", json={"bot": "main"}, headers=headers).status_code == 200
+    asked.registers, asked.during, asked.naps[:] = True, None, []  # The word of before does not end this try.
+    assert _press(client, headers, name="desk")[0] == 200 and _lines() == [_told()]
+    assert _press(client, headers, "close")[0] == 200
+    with get_cached_sqlite_engine().begin() as conn:
+        _forgets(conn)
     was, told = _names(), _lines()
-    monkeypatch.setattr(mailboxes, "_registered", WAITS_FOR)
-    naps.clear()
-    assert press().status_code == 409 and _names() == was and _lines() == told and was[0][5]  # Closed as it was, to the day it can come back.
+    asked.registers = False
+    assert _press(client, headers)[0] == 409 and _names() == was and _lines() == told and was[0][5]  # Closed as it was, to the day it can come back.
 
 
-def test_the_press_waits_until_it_is_registered_and_then_the_partner_is_told(management_http, asked, monkeypatch):
+def test_a_name_that_was_anothers_goes_back_to_him(management_http, asked):
+    client, headers = _personal()
+    with BotService() as bots:
+        bots.create_bot(display_name="Product", handle="product")
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(models.mail_names.insert().values(name="desk", bot="product", note="his", writes_from=True, since="2026-01-01T00:00:00+00:00",
+                                                       closed_at="2026-01-02T00:00:00+00:00", removed=False, generation="g"))
+    was, asked.registers = _names(), False
+    assert _press(client, headers, name="desk")[0] == 409 and _names() == was
+
+
+def test_the_press_waits_until_it_is_registered_and_then_the_partner_is_told(management_http, asked):
     client, headers = _personal()
 
-    def nap(_):
+    def meanwhile():
         # From within the press, so not by the page itself, which is still busy with it.
         page, status = mailboxes.request_mailbox(get_cached_sqlite_engine, instance_owner_context(), "list", {})
-        assert _lines() == [] and status == 200 and page["registering"]
-        with get_cached_sqlite_engine().begin() as conn:
-            _registers(conn)
+        with get_cached_sqlite_engine().connect() as conn:
+            shown = {}
+            mail_box.describe(conn, shown, "main", own=True)
+        assert _lines() == [] and status == 200 and page["registering"] and shown["letters"] == dict(open=False, addresses=[])
 
-    monkeypatch.setattr(mailboxes, "_registered", WAITS_FOR), monkeypatch.setattr(mailboxes, "sleep", nap)
-    answer = client.request("POST", ROOT + "/open", json={"bot": "main", "name": "desk"}, headers=headers)
-    assert answer.status_code == 200 and answer.get_json()["open"] and len(_lines()) == 1
+    asked.during = meanwhile
+    status, answer = _press(client, headers, name="desk")
+    assert status == 200 and answer["open"] and _lines() == [_told()] and len(asked.naps) == 1
     page = client.get(ROOT).get_json()
     assert not page["registering"] and "waits" not in page
 
 
+def _service():
+    """The running service, in a round in which avibe.bot had the key."""
+    with get_cached_sqlite_engine().begin() as conn:
+        _registers(conn)
+        return mail_names.all_opened(conn)
+
+
+@pytest.mark.parametrize("gone", ["the page was started anew", "it could not be looked up"])
+def test_the_partner_is_told_also_where_nobody_waits_any_more(management_http, asked, monkeypatch, gone):
+    client, headers = _personal()
+    asked.registers = False
+    with monkeypatch.context() as patch:
+        patch.setattr(mailboxes, "_wait", lambda *a: (_ for _ in ()).throw(SystemExit if gone.startswith("the page") else RuntimeError))
+        if gone.startswith("the page"):
+            with pytest.raises(BaseException):
+                _press(client, headers, name="desk")
+        else:
+            assert _press(client, headers, name="desk") == (503, {"error": "later"})
+    assert _lines() == [] and client.get(ROOT).get_json()["registering"]  # Its card shows no address, and the service goes on.
+    assert _service() and _lines() == [_told()] and not _service()
+    assert _lines() == [_told()] and not client.get(ROOT).get_json()["registering"]
+
+
+def test_a_second_window_goes_on_with_it_and_only_one_of_them_decides(management_http, asked):
+    client, headers = _personal()
+    asked.registers, inner = False, []
+
+    def second():
+        asked.during = None
+        inner.append(mailboxes.request_mailbox(get_cached_sqlite_engine, instance_owner_context(), "open", {"bot": "main"}))
+
+    asked.during = second
+    # The second one fails and takes back what the first has begun: never does the first say that it is open.
+    assert _press(client, headers, name="desk") == (409, {"error": "changed"})
+    assert inner == [({"error": "not_registered", "why": "later"}, 409)] and _names() == [] and _lines() == []
+    asked.during, asked.naps[:] = second, []
+
+    def registered_for_the_second():
+        asked.registers = True
+        second()
+
+    asked.during = registered_for_the_second
+    assert _press(client, headers, name="desk")[0] == 200 and inner[1][1] == 200 and _lines() == [_told()]
+
+
+def test_closed_and_opened_again_while_the_first_one_waits(management_http, asked):
+    client, headers = _personal()
+    asked.registers = False
+    ask = lambda action, **more: mailboxes.request_mailbox(get_cached_sqlite_engine, instance_owner_context(), action, {"bot": "main", **more})  # noqa: E731
+
+    def meanwhile():
+        asked.during = None
+        assert ask("close")[1] == 200 and _lines() == []  # Nobody hears of the end of what he never heard of.
+        asked.registers = True
+        assert ask("open")[1] == 200
+
+    asked.during = meanwhile
+    status, _ = _press(client, headers, name="desk")
+    assert status == 200 and _lines() == [_told()] and not _names()[0][5]
+
+
 @pytest.mark.parametrize("registered", [False, True])
-def test_what_rc41_left_half_open_is_tried_again_or_closed(management_http, asked, monkeypatch, registered):
+def test_what_rc41_left_half_open_is_tried_again_or_closed(management_http, asked, registered):
     """Its partner was told of a mailbox by that version. If there is none after all, it is told that too, once."""
     client, headers = _personal()
     with get_cached_sqlite_engine().begin() as conn:
         mail_names.edit(conn, "open", {"bot": "main", "name": "desk"}, label="home")
-    before = _names()
-    monkeypatch.setattr(mailboxes, "_registered", lambda engine, context: registered)
-    answer = client.request("POST", ROOT + "/open", json={"bot": "main"}, headers=headers)
-    assert answer.status_code == (200 if registered else 409)
+    before, asked.registers = _names(), registered
+    assert _press(client, headers)[0] == (200 if registered else 409)
     (name,), (was,) = _names(), before
     assert name[0] == "desk" and name[7] != was[7] and bool(name[5]) != registered  # Another generation: the exchange does not wait for its next try.
     assert _lines() == ["You have a mailbox now: desk@home." if registered else mail_lines.CLOSED]
 
 
+def test_one_that_was_registered_is_never_closed_by_a_try(management_http, asked):
+    """The Avibe has another name by now, and avibe.bot is not reached: that is no mailbox that never was."""
+    client, headers = _personal()
+    assert _press(client, headers, name="desk")[0] == 200
+    with get_cached_sqlite_engine().begin() as conn:
+        raw = json.loads(conn.scalar(select(models.state_meta.c.value_json).filter_by(key="mail.exchange")))
+        conn.execute(models.state_meta.update().filter_by(key="mail.exchange").values(value_json=json.dumps(dict(raw, registered_label="another-name"))))
+    was, asked.registers = _names(), False
+    assert not client.get(ROOT).get_json()["registering"]  # Its address stays where it is.
+    assert _press(client, headers) == (409, {"error": "changed"}) and _names() == was and _lines() == [_told()]
+
+
 def test_registered_at_the_last_moment_stays_open(management_http, asked, monkeypatch):
     client, headers = _personal()
 
-    def late(engine, context):
+    def late(engine, context, bot, token):
         with engine.begin() as conn:
             _registers(conn)
-        return False
 
-    monkeypatch.setattr(mailboxes, "_registered", late)
-    assert client.request("POST", ROOT + "/open", json={"bot": "main", "name": "desk"}, headers=headers).status_code == 200 and len(_names()) == len(_lines()) == 1
-
-
-def test_what_cannot_be_looked_up_while_he_waits_is_no_yes(management_http, asked, monkeypatch):
-    client, headers = _personal()
-    monkeypatch.setattr(mailboxes, "_registered", lambda engine, context: 1 / 0)
-    answer = client.request("POST", ROOT + "/open", json={"bot": "main", "name": "desk"}, headers=headers)
-    assert answer.status_code == 503 and answer.get_json() == {"error": "later"} and _lines() == []
-    assert client.get(ROOT).get_json()["registering"]  # So its card shows no address, and the service goes on.
+    monkeypatch.setattr(mailboxes, "_wait", late)
+    assert _press(client, headers, name="desk")[0] == 200 and len(_names()) == len(_lines()) == 1
 
 
 def test_the_page_says_what_is_in_the_way_after_a_minute(management_http, asked):

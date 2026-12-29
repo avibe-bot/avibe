@@ -10889,6 +10889,8 @@
         "unreached": "现在连不上 avibe.bot，信暂时收不到，也寄不出。",
         "waitsAllow": "在运行 Avibe 的 Mac 上点一次允许，钥匙才能存进去。",
         "waitsPairAgain": "这台 Avibe 要重新和 avibe.bot 配对一次。",
+        "waitsOtherComputer": "这个邮箱登记在另一台电脑上，信到不了这里。",
+        "waitsNoKey": "这台电脑现在拿不到邮箱的钥匙，过一会儿再试一次。",
         "deletedNote": "已删掉 · 30 天内只有它能拿回来",
         "restore": "拿回来",
         "restoreFailed": "没有拿回来，再试一次。",

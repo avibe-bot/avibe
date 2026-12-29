@@ -28,7 +28,7 @@ from core.mail_friend_exchange import FriendExchange
 from core.mail_key_exchange import KeyListExchange
 from core.mail_own_exchange import OwnExchange
 from core.mail_stranger_exchange import Hand, StrangerExchange
-from core.mail_exchange_work import binding_tag, read_marker
+from core.mail_exchange_work import binding_tag, read_marker, registered
 from core.mail_peer import Decision, Opened, PeerMailStore, Sealed, Wait, retry_deadline
 from core.mail_pins import Binding, Peer
 from core.mail_relay import BATCH, PULL_BYTES, Failure, Receipt, Relay, RelayError, RelayStop, Returned, Row
@@ -123,8 +123,8 @@ def _unexpected(place: str, exc: Exception) -> None:
     logging.getLogger(__name__).warning("Mail exchange %s: %s", place, type(exc).__name__)
 
 
-#: What a user can do about it. Everything else ends by itself.
-_WAITS = {State.KEYCHAIN: "allow", State.REBIND: "pair_again", State.AUTH: "pair_again"}
+#: What a user can do about it, or has to know. Everything else is that avibe.bot is not reached, and ends by itself.
+_WAITS = {State.KEYCHAIN: "allow", State.REBIND: "pair_again", State.AUTH: "pair_again", State.OWNER: "other_computer", State.CUSTODY: "no_key"}
 
 
 def _future(stamp: float) -> bool:
@@ -495,6 +495,7 @@ class _Round:
         token = hashlib.sha256(record.state.encode()).hexdigest()
         if record.on or not self.marker.deleting or self.marker.deleting == token:
             self.marker.deleting = token
+            self.marker.registered_label = ""  # Opened again meanwhile, it has to be registered anew.
             self.commit(self.marker.save, self.engine)
             self.relay.delete(record.state)
         self._remember(withdraw=False)
@@ -979,7 +980,6 @@ class MailExchange:
         self.strangers: Hand | None = None
         self.polled_at: float | None = None
         self.paused: tuple[State, str] | None = None  # What the log has been told last.
-        self.waits: str | None = ""  # What the page has been told last. At the start nobody knows what an earlier run has left.
         self.lane_busy = False
         self._scope = None
 
@@ -1118,18 +1118,20 @@ class MailExchange:
         if self.state == State.READY and self._fetch_failed():
             return
         why = None if self.state in (State.READY, State.OFF, State.UNPAIRED) else _WAITS.get(self.state, "later")
-        if why == self.waits:
-            return
         try:
-            if why or mail_names.waiting(self.engine):  # Without a word to take back nothing is written: so it is at every start of nearly everybody.
+            # The service has seen a registration that nobody waits for any more: the one who pressed went away, or the page was started anew.
+            opened = self.state == State.READY and mail_names.any_opening(self.engine)
+            config = V2Config.load(recover=False, persist_migrations=False) if opened else None
+            if opened or why != mail_names.waiting(self.engine):  # Else nothing is written: so it is in nearly every round of nearly everybody.
                 with mail.transaction(self.engine) as conn:
                     reserve_write_lock(conn)
                     changed = mail_names.remember_waits(conn, why)
+                    if opened and registered(conn, config):
+                        changed = mail_names.all_opened(conn) or changed
                 if changed:
                     publish_mailboxes_updated()
         except Exception as exc:
-            return _unexpected("reason", exc)  # A round never fails over it. The next one tells it.
-        self.waits = why
+            _unexpected("reason", exc)  # A round never fails over it. The next one tells it.
 
     def tick(self, *, wake: bool = False, links_back: bool = False) -> float:
         """Run on the supervisor's worker; never let data-bearing exceptions reach its logger."""

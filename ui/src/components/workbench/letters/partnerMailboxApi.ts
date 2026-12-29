@@ -64,7 +64,8 @@ export interface PartnerMailboxBot {
 }
 
 /** What stands between a mailbox and avibe.bot: the key that this computer has to allow, a pairing, or what ends by itself. */
-export type MailboxWaits = 'allow' | 'pair_again' | 'later';
+export type MailboxWaits = (typeof MAILBOX_WAITS)[number];
+const MAILBOX_WAITS = ['allow', 'pair_again', 'other_computer', 'no_key', 'later'] as const;
 
 export interface PartnerMailboxesSnapshot {
   available: boolean;
@@ -148,7 +149,7 @@ export function parsePartnerMailboxBot(raw: unknown): PartnerMailboxBot | null {
   };
 }
 
-const parseWaits = (raw: unknown): MailboxWaits => (raw === 'allow' || raw === 'pair_again' ? raw : 'later');
+const parseWaits = (raw: unknown): MailboxWaits => MAILBOX_WAITS.find((each) => each === raw) ?? 'later';
 
 export function parsePartnerMailboxesSnapshot(raw: unknown): PartnerMailboxesSnapshot {
   if (!isRecord(raw)) return { available: true, avibe: null, bots: [] };
@@ -242,7 +243,10 @@ export function validateMailboxName(
   for (const botEntry of snapshot?.bots ?? []) {
     for (const entry of botEntry.names) {
       if (entry.name !== rawName) continue;
-      if (botEntry.open && entry.closed_at === null) return { error: 'name_taken', bot: botEntry.bot };
+      if (botEntry.open && entry.closed_at === null) {
+        if (botEntry.bot === currentBot && snapshot?.registering) continue; // It is this very opening, and not through yet.
+        return { error: 'name_taken', bot: botEntry.bot };
+      }
       if (botEntry.bot !== currentBot) {
         if (entry.back_until) {
           const untilMs = Date.parse(entry.back_until);

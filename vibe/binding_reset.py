@@ -336,7 +336,8 @@ def _advance(record, *, open_source=None):
             from storage import device_proofs
             device_proofs.end(conn, int(time.time()))
             conn.execute(state_meta.delete().where(state_meta.c.key.in_(("mail.exchange", mail_names.OUTSIDE_WORD, mail_names.SENDING_WORD, mail_names.WAITS))
-                                                   | state_meta.c.key.startswith(mail_names.SEEN, autoescape=True)))
+                                                   | state_meta.c.key.startswith(mail_names.SEEN, autoescape=True)
+                                                   | state_meta.c.key.startswith(mail_names.OPENING, autoescape=True)))
             # A new pairing must not inherit correspondents, wire references
             # or delivery work. Replay decisions follow the key in artifacts.
             # Keep a detached receipt with the local history, never an address,

@@ -10889,6 +10889,8 @@
         "unreached": "avibe.bot can’t be reached right now, so no letters come or go.",
         "waitsAllow": "Click Allow on the Mac that runs Avibe, so that the key can be stored.",
         "waitsPairAgain": "This Avibe has to be paired with avibe.bot again.",
+        "waitsOtherComputer": "This mailbox is registered on another computer, so nothing arrives here.",
+        "waitsNoKey": "This computer can’t get at the mailbox’s key right now. Try again in a while.",
         "deletedNote": "Removed · Held for this Bot for 30 days",
         "restore": "Bring back",
         "restoreFailed": "Could not bring it back. Try again.",

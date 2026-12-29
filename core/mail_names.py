@@ -102,16 +102,17 @@ def outside_word(conn: Connection) -> str | None:
 
 
 def waits(conn: Connection, *, at_once: bool = False) -> str | None:
-    """Why no letter goes or comes for longer than a minute: `allow` this computer the key, `pair_again`, or `later`, for whatever ends by itself."""
+    """Why no letter goes or comes for longer than a minute: `allow` this computer the key, `pair_again`, `other_computer`, `no_key` for the
+    moment, or `later`: avibe.bot is not reached."""
     from core.mail import _now
 
     said = _json(conn.scalar(select(state_meta.c.value_json).filter_by(key=WAITS))) or {}
     return said.get("why") if at_once or said.get("since", "~") <= (_now() - timedelta(minutes=1)).isoformat() else None
 
 
-def waiting(engine) -> bool:
+def waiting(engine) -> str | None:
     with engine.connect() as conn:
-        return conn.scalar(select(state_meta.c.key).filter_by(key=WAITS)) is not None
+        return waits(conn, at_once=True)
 
 
 def remember_waits(conn: Connection, why: str | None) -> bool:
@@ -262,9 +263,11 @@ def close_mailbox(conn: Connection, bot: str | None, now: datetime, *, removed=F
     if bot is not None:  # Pairing reset closes all mailboxes in one transaction.
         active = active.filter_by(bot=bot)
     changed = bool(conn.execute(active.values(closed_at=now.isoformat())).rowcount)
+    untold = bot is not None and (opening(conn, bot) or {}).get("was") is not None
+    conn.execute(state_meta.delete().where(state_meta.c.key.startswith(OPENING, autoescape=True) if bot is None else state_meta.c.key == OPENING + bot))
     if changed and bot is not None:  # Reset ends all outstanding letters as pairing_reset itself.
         _withdraw(conn, bot)
-        if not removed:
+        if not removed and not untold:  # Of the end of a mailbox that it never heard of nobody is told.
             mail_lines.mailbox(conn, bot, mail_lines.CLOSED)
     if removed and bot is not None:
         mail_lines.clear(conn, bot)
@@ -302,25 +305,76 @@ def open_anew(conn: Connection, bot: str) -> dict | None:
     return mailbox(conn, bot)
 
 
-def opened(conn: Connection, bot: str, label: str) -> None:
-    mail_lines.mailbox(conn, bot, mail_lines.OPENED, f"{writer(conn, bot)}@{label}")
+OPENING = "letters.opening."  # And after it a partner: its mailbox is open here, and avibe.bot does not know that yet.
 
 
-def as_it_was(conn: Connection, bot: str) -> list[dict]:
-    """The names of a partner before its mailbox opens, for `take_back`."""
-    return [dict(row) for row in conn.execute(select(names).filter_by(bot=bot)).mappings()]
+def opening(conn: Connection, bot: str) -> dict | None:
+    return _json(conn.scalar(select(state_meta.c.value_json).filter_by(key=OPENING + bot)))
 
 
-def take_back(conn: Connection, bot: str, was: list[dict]) -> None:
-    """The opening never was: nobody reached that address, and nobody has been told of it."""
-    conn.execute(names.delete().filter_by(bot=bot))
+def names_before(conn: Connection, bot: str, name: str | None) -> list[dict]:
+    """Of this partner, and the one it is about to take from another whose time for it is over: for `take_back`."""
+    return [dict(row) for row in conn.execute(select(names).where((names.c.bot == bot) | (names.c.name == name))).mappings()]
+
+
+def begin_opening(conn: Connection, bot: str, was: list[dict] | None, address: str) -> str:
+    """Written down with the opening itself, so that whoever sees the registration first says it to the partner, once, also when the one who
+    pressed is gone by then. ``was``: the names before. None: an earlier version has left it half open, and has told the partner of it."""
+    from core.mail import _now
+
+    token = uuid4().hex
+    values = dict(value_json=json.dumps(dict(token=token, was=was, address=address)), updated_at=_now().isoformat())
+    conn.execute(insert(state_meta).values(key=OPENING + bot, **values).on_conflict_do_update(index_elements=["key"], set_=values))
+    conn.execute(state_meta.delete().filter_by(key=WAITS))  # What stood in the way before is asked anew.
+    return token
+
+
+def _end_opening(conn: Connection, bot: str) -> None:
+    conn.execute(state_meta.delete().filter_by(key=OPENING + bot))
+
+
+def opened(conn: Connection, bot: str) -> None:
+    """avibe.bot knows it. Now the partner has a mailbox, and hears of it."""
+    said = opening(conn, bot)
+    _end_opening(conn, bot)
+    if said and said["was"] is not None and (name := writer(conn, bot)):
+        mail_lines.mailbox(conn, bot, mail_lines.OPENED, f"{name}@{said['address']}")
+
+
+def all_opened(conn: Connection) -> bool:
+    """For the exchange, after a round in which avibe.bot had its key. Whether there was any."""
+    bots = [key.removeprefix(OPENING) for key in conn.scalars(_openings())]
+    for bot in bots:
+        opened(conn, bot)
+    return bool(bots)
+
+
+def _openings():
+    return select(state_meta.c.key).where(state_meta.c.key.startswith(OPENING, autoescape=True))
+
+
+def any_opening(engine) -> bool:
+    with engine.connect() as conn:
+        return conn.scalar(_openings().limit(1)) is not None
+
+
+def not_opened(conn: Connection, bot: str) -> None:
+    """The opening never was: nobody reached that address, and nobody has been told of it. What an earlier version had told is taken back aloud."""
+    was = opening(conn, bot)["was"]
+    if was is None:
+        _end_opening(conn, bot)
+        close_mailbox(conn, bot, datetime.now(timezone.utc))
+        return
+    _withdraw(conn, bot)  # What the partner wrote in these seconds.
+    conn.execute(names.delete().where((names.c.bot == bot) | names.c.name.in_([row["name"] for row in was])))
     if was:
         conn.execute(names.insert(), was)
+    _end_opening(conn, bot)
 
 
 def edit(conn: Connection, action: str, data: dict, *, label: str = "local", told: bool = True) -> dict:
-    """Caller owns the transaction. A refused rename rolls back both halves. ``told``: whether the partner hears of an opening; else whoever
-    waits for it to be registered says `opened`."""
+    """Caller owns the transaction. A refused rename rolls back both halves. ``told``: the partner hears of an opening at once; else it does when
+    avibe.bot knows of it, and the caller has begun that (`begin_opening`)."""
     fields = {"open": {"bot", "name", "note"}, "add": {"bot", "name", "note", "writes_from"},
               "change": {"bot", "name", "new_name", "note", "writes_from"}, "close": {"bot", "name"}}
     if action not in fields or not isinstance(data, dict) or data.keys() - fields[action]:
@@ -355,7 +409,7 @@ def edit(conn: Connection, action: str, data: dict, *, label: str = "local", tol
         else:
             _claim(conn, bot, name, note, True, now)
         if told:
-            opened(conn, bot, label)
+            mail_lines.mailbox(conn, bot, mail_lines.OPENED, f"{writer(conn, bot)}@{label}")
     elif not current:
         raise Refused("changed")
     elif action == "add":

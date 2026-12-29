@@ -99,12 +99,13 @@ def _add_addresses(conn, card, context):
         return
     from config.v2_config import V2Config
     from core.mail import instance_label
+    from core.mail_exchange_work import registered
     from vibe.authorization import InstanceAuthorizationError
     from vibe.mailboxes import availability
 
     try:
         config = V2Config.load(recover=False)
-        if availability(context, config):
+        if availability(context, config) or not registered(conn, config):
             return
     except (OSError, ValueError, InstanceAuthorizationError):
         return

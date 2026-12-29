@@ -39,7 +39,7 @@ vi.mock('@/lib/apiFetch', async (importOriginal) => {
 });
 
 import { PartnerMailbox } from './PartnerMailbox';
-import { PAIR_AVIBE_HREF, RENAME_AVIBE_HREF, type PartnerMailboxBot } from './partnerMailboxApi';
+import { PAIR_AVIBE_HREF, RENAME_AVIBE_HREF, validateMailboxName, type PartnerMailboxBot } from './partnerMailboxApi';
 import { usePartnerMailbox } from './usePartnerMailbox';
 
 function createI18n(lng: 'zh' | 'en' = 'zh') {
@@ -328,7 +328,7 @@ describe('PartnerMailbox (Cut 1)', () => {
     // Focus lands on the section heading instead of falling onto document.body.
     expect(document.activeElement).not.toBe(document.body);
     expect(document.activeElement?.textContent).toContain('邮箱');
-    expect(screen.getByText('写信用这个')).toBeTruthy();
+    expect(screen.queryByText('写信用这个')).toBeNull(); // With one name there is nothing else it could write from.
     expect(screen.getByText('只有好友能给它写信。')).toBeTruthy();
   });
 
@@ -590,6 +590,7 @@ describe('PartnerMailbox (Cut 1)', () => {
   it.each([
     ['allow', '没有开通。在运行 Avibe 的 Mac 上点一次允许，钥匙才能存进去。', '在运行 Avibe 的 Mac 上点一次允许，钥匙才能存进去。'],
     ['pair_again', '没有开通。这台 Avibe 要重新和 avibe.bot 配对一次。', '这台 Avibe 要重新和 avibe.bot 配对一次。'],
+    ['no_key', '没有开通。这台电脑现在拿不到邮箱的钥匙，过一会儿再试一次。', '这台电脑现在拿不到邮箱的钥匙，过一会儿再试一次。'],
     ['later', '没有开通。现在连不上 avibe.bot，过一会儿再试一次。', '现在连不上 avibe.bot，信暂时收不到，也寄不出。'],
   ] as const)('shows an address only when it works, and says what is in the way (%s): before it is registered and after', async (waits, before, after) => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -623,6 +624,37 @@ describe('PartnerMailbox (Cut 1)', () => {
     await act(async () => { activeEventHandlers[0].onMailboxesUpdated?.(); await vi.advanceTimersByTimeAsync(6_000); });
     expect(await screen.findByText(after)).toBeTruthy();
     expect(screen.getByText('helper@studio')).toBeTruthy(); // It was registered, so the address stays.
+  });
+
+  it('offers no second try where the mailbox is registered on another computer, for none would help', async () => {
+    const server = createFakePartnerMailboxServer({ avibe: 'studio', bots: MAILBOX_SCENE_FIXTURES.registering.bots, registering: true, waits: 'other_computer' });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    renderMailbox({ bot: 'main' });
+    expect(await screen.findByText('没有开通。这个邮箱登记在另一台电脑上，信到不了这里。')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '再试一次' })).toBeNull();
+  });
+
+  it('keeps why it did not open again, also when the page reads anew what was opened while he waited and taken back', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let server = createFakePartnerMailboxServer({ avibe: 'studio', bots: MAILBOX_SCENE_FIXTURES.closed.bots });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    renderMailbox({ bot: 'product' });
+    const again = await screen.findByRole('button', { name: '重新开通' });
+    server.setActionRefusal('open', { error: 'not_registered', why: 'later' });
+    fireEvent.click(again);
+    const why = '没有开通。现在连不上 avibe.bot，过一会儿再试一次。';
+    expect(await screen.findByText(why)).toBeTruthy();
+    const closed = MAILBOX_SCENE_FIXTURES.closed.bots[0];
+    server = createFakePartnerMailboxServer({ avibe: 'studio', bots: [{ ...closed, names: closed.names.map((name) => ({ ...name, note: 'read anew' })) }] });
+    await act(async () => { window.dispatchEvent(new Event('focus')); await vi.advanceTimersByTimeAsync(20_000); });
+    expect(screen.getByText(why)).toBeTruthy();
+  });
+
+  it('does not call its own name taken while it is being opened under it', () => {
+    const snapshot = { available: true, avibe: 'studio', registering: true, bots: MAILBOX_SCENE_FIXTURES.registering.bots };
+    expect(validateMailboxName('helper', snapshot, 'main')).toBeNull();
+    expect(validateMailboxName('helper', snapshot, 'product')).toEqual({ error: 'name_taken', bot: 'main' });
+    expect(validateMailboxName('helper', { ...snapshot, registering: false }, 'main')).toEqual({ error: 'name_taken', bot: 'main' });
   });
 
   it('shows the address before it is open as one that is not there yet', async () => {

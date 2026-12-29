@@ -73,7 +73,7 @@ export function PartnerAddressesReadOnly({ addresses }: PartnerAddressesReadOnly
                   >
                     <AddressText value={item.address} />
                   </span>
-                  {item.writes_from ? (
+                  {item.writes_from && addresses.length > 1 ? (
                     <span className="shrink-0 text-xs text-muted">
                       {t('letters.mailbox.card.writesFrom')}
                     </span>

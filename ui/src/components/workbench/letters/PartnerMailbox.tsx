@@ -50,7 +50,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
 
   const [activeSheet, setActiveSheet] = useState<ActiveSheet | null>(null);
   const [reopening, setReopening] = useState(false);
-  const [reopenError, setReopenError] = useState<{ message: string; fallback?: string } | null>(null);
+  const [reopenError, setReopenError] = useState<{ message: string; fallback?: string; keep?: true } | null>(null);
   const [restoringName, setRestoringName] = useState<string | null>(null);
   const [restoreError, setRestoreError] = useState<{ message: string; fallback?: string } | null>(null);
 
@@ -72,13 +72,15 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
   const [prevEntrySignature, setPrevEntrySignature] = useState<string>(entrySignature);
   if (prevEntrySignature !== entrySignature) {
     setPrevEntrySignature(entrySignature);
-    if (reopenError !== null) setReopenError(null);
+    // Why it did not open stays until the next press: the entry changes with that very press, opened while he waited and taken back after.
+    if (reopenError !== null && !reopenError.keep) setReopenError(null);
     if (restoreError !== null) setRestoreError(null);
   }
 
   const [prevIsOpen, setPrevIsOpen] = useState(isOpen);
   if (prevIsOpen !== isOpen) {
     setPrevIsOpen(isOpen);
+    if (isOpen && reopenError !== null) setReopenError(null);
     if (!isOpen && activeSheet && activeSheet.kind !== 'open') setActiveSheet(null);
     else if (isOpen && activeSheet?.kind === 'open') setActiveSheet(null);
   }
@@ -163,7 +165,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
     ) {
       setReopenError({ message: t('contacts.mailFriends.refusal.changed') });
     } else if (result.refusal.error === 'not_registered') {
-      setReopenError({ message: notOpenedText(result.refusal.why, t) });
+      setReopenError({ message: notOpenedText(result.refusal.why, t), keep: true });
     } else if (result.refusal.error === 'not_paired') {
       setReopenError({ message: t('letters.mailbox.open.unpaired') });
     } else if (result.refusal.error === 'pair_again') {
@@ -251,7 +253,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
             {stuck ? notOpenedText(stuck, t) : opening ? t('letters.mailbox.card.opening') : isPreviouslyClosed ? t('letters.mailbox.closed.body') : t('letters.mailbox.empty.body')}
           </p>
           {visibleReopenError ? <p role="alert" className="text-xs text-destructive-ink">{visibleReopenError}</p> : null}
-          {opening && !stuck && !reopening ? null : <Button
+          {opening && !reopening && (!stuck || stuck === 'other_computer') ? null : <Button
             type="button"
             variant="secondary"
             size="sm"
@@ -314,7 +316,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
                       >
                         <AddressText value={fullAddress} />
                       </span>
-                      {item.writes_from ? <span className="shrink-0 text-xs text-muted">{t('letters.mailbox.card.writesFrom')}</span> : null}
+                      {item.writes_from && activeNames.length > 1 ? <span className="shrink-0 text-xs text-muted">{t('letters.mailbox.card.writesFrom')}</span> : null}
                     </span>
                     {item.note ? <span className="break-words text-xs text-muted">{item.note}</span> : null}
                   </span>
