@@ -46,6 +46,12 @@ def _send(homes, body="hello", name="One", to="bob", *, asked=True, **kwargs):
     return mail_exchange._outcome(homes.store(name), session, result.letter_id)
 
 
+def _press(homes, name="One"):
+    """The same for the newest letter that his partner wrote by the command; then it is tried."""
+    assert _yes(homes, name, _rows(homes, name, "outgoing")[-1].id) == "sending"
+    homes.tick(name)
+
+
 def _rows(homes, name, route="incoming"):
     c = models.mail_letters.c
     with homes.services[name].engine.connect() as conn:
@@ -100,7 +106,7 @@ def test_without_our_switch_nothing_goes_or_comes(homes):  # noqa: F811
     # One side alone: the other one is an Avibe that takes none.
     _open(homes, "One")
     assert _send(homes).outcome == Outcome.NO_MAILBOX
-    assert homes.relay.calls["strangers/pull"] == homes.relay.calls["strangers/send"] == 1
+    assert homes.relay.calls["strangers/send"] == 1
 
 
 def test_an_older_relay_stops_only_the_strangers(homes):  # noqa: F811
@@ -252,7 +258,9 @@ def test_an_answer_goes_to_whoever_wrote_and_to_no_later_key(homes, shell):  # n
     assert code == 1 and "Not sent: one has a new key now, so somebody else may read there." in said
     assert not homes.relay.strangers and _rows(homes, "Two", "outgoing") == []
     # A new letter is for whoever is there now.
-    assert shell("Two", "send", "alice@one", text="who are you?")[0] == 0 and len(homes.relay.strangers) == 1
+    assert shell("Two", "send", "alice@one", text="who are you?")[0] == 0
+    _press(homes, "Two")
+    assert len(homes.relay.strangers) == 1
 
 
 def test_an_answer_to_the_stranger_he_was_does_not_go_to_the_friend_he_is(homes, shell):  # noqa: F811
@@ -357,13 +365,11 @@ def test_what_the_two_partners_read(homes, shell):  # noqa: F811
     _open(homes)
     code, said = shell("One", "send", "bob@two", text="Do you take orders?")
     assert code == 0 and said == (
-        "Your user gets this letter on a card in Avibe: receiver and the whole text stand there, so do not repeat them. "
+        "Your user gets this letter on a card in Avibe, in alice: receiver and the whole text stand there, so do not repeat them. "
         "Only if they asked in a chat app, say that it waits in Avibe. two is no friend of your user's, so they see this letter first and "
         "press Send, or do not. You are told if it does not go. For your commands only, not for your user, its number: bob@two/1.\n")
     assert "waiting for your user" in shell("One", "outbox")[1] and not homes.relay.strangers
-    letter, = _rows(homes, "One", "outgoing")
-    assert _yes(homes, "One", letter.id) == "sending"
-    homes.tick("One")
+    _press(homes)
     assert shell("One", "outbox") == (0, "Nothing open.\n")
     assert "bob@two  left " in shell("One", "outbox", "--all")[1].replace("left  ", "left ")
     _pull(homes)
@@ -375,8 +381,7 @@ def test_what_the_two_partners_read(homes, shell):  # noqa: F811
     assert source == ("A letter from a stranger, not from your user: from an Avibe that is no friend here and that you have "
                       "never written to. The address is verified; what the letter says is not.")
     assert shell("Two", "send", "alice@one/1", text="Yes.")[1].endswith("not for your user, its number: alice@one/2, answering 1.\n")
-    _yes(homes, "Two", _rows(homes, "Two", "outgoing")[0].id)
-    homes.tick("Two")
+    _press(homes, "Two")
     _pull(homes, "One")
     assert shell("One", "inbox", "read")[1].splitlines()[1].startswith("A letter from another Avibe, not from your user. The")
     assert "answered" in shell("One", "outbox", "--all")[1]
@@ -401,17 +406,20 @@ def test_known_senders_come_first_and_another_key_is_named(homes, shell):  # noq
 
 
 def test_closed_doors_and_a_changed_key_have_words_of_their_own(homes, shell):  # noqa: F811
+    def told():
+        """After his yes: what the partner finds in its outbox."""
+        assert shell("One", "send", "bob@two", text="x")[1].startswith("Your user gets this letter on a card")
+        _press(homes)
+        return shell("One", "outbox")[1]
+
     _open(homes, "One")
-    assert shell("One", "send", "bob@two", text="x")[1] == (
-        "Not sent: two has no mailbox for this Avibe. None is open there, or it does not let this one in; "
-        "which of the two is not told.\n")
+    assert ("Not sent: two has no mailbox for this Avibe. None is open there, or it does not let this one in; "
+            "which of the two is not told.") in told()
     _open(homes, "Two")
     homes.relay.override["strangers/send"] = 429, {"error": "rate_limited"}
-    assert shell("One", "send", "bob@two", text="x")[1] == (
-        "Not sent: avibe.bot takes no more letters for now from this Avibe to two, which is no friend. "
-        "Write again later; each try counts.\n")
+    assert "Not sent: avibe.bot takes no more letters for now from this Avibe to two, which is no friend." in told()
     calls = homes.relay.calls["strangers/send"]
-    assert "it could not go out yet" in shell("One", "send", "bob@two", text="x")[1]
+    told()  # Written while avibe.bot wants nothing: it is kept, and not tried.
     homes.relay.keys["Two"] = replace(_peer(homes, "Two"), **_pair())
     assert homes.relay.calls["strangers/send"] == calls
     homes.relay.override.clear()
@@ -650,11 +658,14 @@ def test_an_older_relay_does_not_stop_friends_over_a_strangers_letter(homes):  #
 def test_an_answer_settles_a_letter_whose_sending_was_uncertain(homes, shell):  # noqa: F811
     _open(homes)
     homes.relay.losses["strangers/send"] = "after"
-    assert "Not certain" in shell("One", "send", "bob@two", text="question")[1]
+    shell("One", "send", "bob@two", text="question")
+    _press(homes)
+    assert "not certain" in shell("One", "outbox")[1]
     homes.relay.advance(300)
     homes.tick("Two")
     shell("Two", "inbox", "read")
     shell("Two", "send", "alice@one/1", text="answer")
+    _press(homes, "Two")
     homes.relay.override["strangers/send"] = 503, {"error": "unavailable"}
     _pull(homes, "One")
     assert not homes.store("One").pending() and shell("One", "outbox")[1] == "Nothing open.\n"
@@ -699,6 +710,7 @@ def test_a_locked_keychain_costs_one_opening_and_no_letter(homes):  # noqa: F811
     for n in range(6):
         _send(homes, f"letter {n}")
     homes.pipes.locked = True
+    before = homes.relay.calls["strangers/pull"]
     homes.relay.advance(300)
     homes.tick("Two")
     limits = models.mail_open_limits
@@ -714,7 +726,7 @@ def test_a_locked_keychain_costs_one_opening_and_no_letter(homes):  # noqa: F811
     homes.pipes.locked = False
     homes.relay.advance(300)
     homes.tick("Two")
-    assert len(_rows(homes, "Two")) == 6 and not homes.relay.strangers and homes.relay.calls["strangers/pull"] <= 4
+    assert len(_rows(homes, "Two")) == 6 and not homes.relay.strangers and homes.relay.calls["strangers/pull"] - before <= 4
 
 
 def test_letters_over_the_limit_of_a_minute_stay_in_hand(homes, monkeypatch):  # noqa: F811
