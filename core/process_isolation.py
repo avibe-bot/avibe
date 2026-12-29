@@ -242,6 +242,10 @@ def _open_process_identity(pid: int) -> tuple[psutil.Process, ProcessIdentity]:
     other_user = False
     try:
         env = process.environ()
+        # Linux can return zero bytes from /proc/PID/environ during exec.
+        # An empty mapping proves neither a missing marker nor a legacy home.
+        if psutil.LINUX and not env:
+            raise psutil.AccessDenied(pid)
         marker = env.get(PROCESS_IDENTITY_ENV)
         other_home = process_belongs_to_another_home(env)
     except (psutil.NoSuchProcess, ProcessLookupError):

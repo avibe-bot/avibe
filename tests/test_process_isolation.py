@@ -815,6 +815,44 @@ def test_denied_marker_only_releases_a_proven_stranger(monkeypatch, platform, ui
     assert bool(waits) is not reused
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX group signal revalidation")
+@pytest.mark.parametrize("case,expected_waits", [
+    ("ready", 1), ("still empty", 3), ("missing marker", 0), ("later scan", 0), ("changed", 1),
+])
+def test_linux_empty_environment_needs_fresh_worker_proof(monkeypatch, case, expected_waits):
+    """An empty exec-time read is not proof either way, even just before TERM."""
+    expected = _persisted_identity(pid=os.getpid() + 1)
+    reads, waits, signals = [], [], []
+
+    def environ():
+        reads.append(expected.pid)
+        if case == "missing marker":
+            return {"PATH": os.defpath}
+        if case == "changed" and len(reads) == 3:
+            return {PROCESS_IDENTITY_ENV: "replacement"}
+        if case == "still empty" or len(reads) == 1:
+            return {}
+        return {PROCESS_IDENTITY_ENV: TEST_MARKER}
+
+    def occupant(pid):
+        assert pid == expected.pid
+        return SimpleNamespace(create_time=lambda: expected.create_time, environ=environ,
+                               uids=lambda: SimpleNamespace(real=os.getuid()))
+
+    monkeypatch.setattr(psutil, "LINUX", True)
+    monkeypatch.setattr(psutil, "Process", occupant)
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(os, "getpgrp", lambda: 99999)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: signals.append((pgid, sig)))
+    monkeypatch.setattr(process_isolation, "_wait_for_process_group_exit", lambda *args, **kwargs: True)
+    monkeypatch.setattr(process_isolation, "time", SimpleNamespace(sleep=waits.append, monotonic=lambda: sum(waits)))
+    outcome = reap_orphaned_process_tree(logging.getLogger(__name__), "worker", expected_identity=expected,
+                                         retry_reads=case != "later scan")
+    assert len(waits) == expected_waits and sum(waits) <= 1
+    assert outcome == ("reaped" if case == "ready" else "unconfirmed")
+    assert signals == ([(expected.pid, signal.SIGTERM)] if case == "ready" else [])
+
+
 def test_open_process_identity_reports_an_unreadable_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     def deny(_process):
         raise psutil.AccessDenied(os.getpid())
