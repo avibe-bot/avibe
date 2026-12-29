@@ -95,6 +95,8 @@ def also(conn, scope, friend, name: str, now, *, nickname=None, remark=None, by=
     conn.execute(work.delete().filter_by(**scope, kind="blocked", slot=who))
     _put(conn, scope, ALSO, who, dict(nickname=nickname, remark=remark, **(dict(by=by) if by else {})), now)
     _proposed(conn, scope, friend, name, now)
+    if asked := _asked(conn, scope, _peer(friend), name, now):
+        conn.execute(friends.update().filter_by(**scope, instance_id=friend.instance_id).values(request=asked["request"]))
     mail_quiet.befriended(conn, scope, _peer(friend), now, name=name)
     mail_key_notices.welcomed(conn, scope, now)
     changed(conn)
@@ -271,6 +273,17 @@ def _yes(conn, scope, peer, asked: dict, now) -> None:
     _put(conn, scope, "yes", peer.instance_id, payload, now, due=now)
 
 
+def _asked(conn, scope, peer, name: str, now) -> dict | None:
+    """An older Avibe has asked under this name and waits. It hears yes."""
+    row = _entry(conn, scope, "incoming", peer.instance_id)
+    data = json.loads(row.payload_json) if row and row.due_at > now.isoformat() else None
+    if not data or data["from"] != name or Peer(**data["peer"]).keys() != peer.keys():
+        return None
+    conn.execute(work.delete().filter_by(**scope, id=row.id))
+    _yes(conn, scope, peer, data, now)
+    return data
+
+
 def _tell_proposer(conn, bot, template, address, *, instance=None):
     # An owner may decide on a proposal after its author lost the role.
     if bot and mail._recipient_enabled(conn, bot):
@@ -325,7 +338,7 @@ class Friends:
                 raise MailError("confirm", **warnings)
         peer = follow(conn, self.binding, self.label, peer, now, claim=True)
         conn.execute(work.delete().filter_by(**self.scope, kind="blocked", slot=peer.instance_id))
-        asked = self._asked(conn, peer, name, now)
+        asked = _asked(conn, self.scope, peer, name, now)
         keep = existing and not expired(existing, now)  # His name and his remark for it, where he has taken it out by mistake.
         values = dict(**asdict(peer), entry_id=str(uuid4()), request=asked["request"] if asked else str(uuid4()), state="friend", since=now.isoformat(), added_by=by, name=name,
                       note=None, proposal_bot=None, nickname=nickname if nickname is not None else existing.nickname if keep else None,
@@ -336,16 +349,6 @@ class Friends:
         _proposed(conn, self.scope, peer, name, now)
         mail_key_notices.welcomed(conn, self.scope, now)
         _invalidate(conn, self.binding, now)
-
-    def _asked(self, conn, peer: Peer, name: str, now) -> dict | None:
-        """An older Avibe has asked under this name and waits. It hears yes."""
-        row = _entry(conn, self.scope, "incoming", peer.instance_id)
-        data = json.loads(row.payload_json) if row and row.due_at > now.isoformat() else None
-        if not data or data["from"] != name or Peer(**data["peer"]).keys() != peer.keys():
-            return None
-        conn.execute(work.delete().filter_by(**self.scope, id=row.id))
-        _yes(conn, self.scope, peer, data, now)
-        return data
 
     def add(self, peer: Peer, name: str, *, confirmed=False) -> None:
         with self.store._connection(write=True) as conn:
@@ -464,9 +467,13 @@ class Friends:
             data = json.loads(row.payload_json)
             if "bot" not in data:  # Written by this version: its letter lies here already.
                 continue
-            peer = Peer(**data.pop("peer"))
-            del data["bot"]
-            value = Content(data["from"], data["to"], data["subject"], row.created_at, 0, data["request"], None, None, data["note"], peer.label, data["request"], None, type="request")
+            try:
+                peer = Peer(**data.pop("peer"))
+                del data["bot"]
+                value = Content(data["from"], data["to"], data["subject"], row.created_at, 0, data["request"], None, None, data["note"], peer.label, data["request"], None, type="request")
+            except (KeyError, TypeError, ValueError):  # Nobody can read it. It must not hold up every letter for that.
+                conn.execute(work.delete().filter_by(**self.scope, id=row.id))
+                continue
             conn.execute(work.update().filter_by(**self.scope, id=row.id).values(payload_json=json.dumps(dict(data, peer=asdict(peer)), separators=(",", ":"))))
             StrangerStore(self.peers).first_words(conn, peer, value, now)
 

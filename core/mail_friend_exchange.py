@@ -122,7 +122,6 @@ class FriendExchange:
 
     def run(self):
         turn = self.turn
-        turn.commit(self.store.expire)
         rev = self.synchronize()
         for row in self.store.due():
             if turn.network_failed or turn.exchange.submitting.is_set():

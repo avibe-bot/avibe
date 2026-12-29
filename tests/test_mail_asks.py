@@ -185,16 +185,16 @@ def test_what_forbids_it_by_now_forbids_it_after_his_yes_too(homes, what):
     assert not homes.relay.strangers and _states(homes)[0][0] == "failed" or what == "off" and not homes.relay.strangers
 
 
-@pytest.mark.parametrize("by_now", ["asked", "friend"])
-def test_who_becomes_a_friend_meanwhile_gets_it_all_the_same(homes, by_now):
+@pytest.mark.parametrize("by_now", ["here", "on both sides"])
+def test_who_becomes_a_contact_meanwhile_gets_it_all_the_same(homes, by_now):
     """He reads a stranger's letter, adds him, and then presses Send on the answer: nobody means that it shall not go."""
     _open(homes)
     uid = _send(homes, asked=False).row_id
-    if by_now == "asked":
+    if by_now == "here":
         _api(homes, "One", "add", address="bob@two", confirmed=True)
     else:
         homes.make_friends()
-    assert _card(homes, uid)["who"]["kind"] == ("friend" if by_now == "friend" else "stranger")
+    assert _card(homes, uid)["who"]["kind"] == "friend"
     assert _yes(homes, "One", uid) == "sending"
     homes.tick("One")
     _pull(homes)

@@ -919,6 +919,8 @@ class _Round:
         if submit:
             return self.queue(*submit)
         self.work("pair", mail_handover.remember, self)
+        if not self.work("contacts", self.commit, self.friends.store.expire):
+            return None  # Whom an older version has asked is no contact until then, and what he has written would be refused.
         self.work("in hand", self.decide)
         self.work("holds", self.release_holds)
         if service.submitting.is_set():

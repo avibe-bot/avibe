@@ -77,15 +77,9 @@ def test_reply_uses_the_addressed_name_not_the_handle_or_current_writer(client):
         client.queue("ses_alice", BOB, "other-desk", "", "letter", reply_to=parent.row_id)
 
 
-def test_only_the_named_request_from_the_asked_pair_can_accept_and_store(client):
+def test_only_the_pair_that_stands_in_contacts_can_store_and_only_once(client):
     engine = client.store.engine
     peer = mail_friends.c.instance_id == BOB.instance_id
-    with engine.begin() as conn:
-        conn.execute(mail_friends.update().where(peer).values(state="asked"))
-    with pytest.raises(MailError, match="asked"):
-        client.preflight("ses_alice", Address("bob", "there"), "", "letter")
-    assert _receive(client, ROTATED) == Decision("refused", "unreadable")
-    assert _receive(client, request=str(uuid4())) == Decision("refused", "refused")
     assert _receive(client, to="absent") == Decision("refused", "refused")
     opened = _opened()
 
@@ -99,13 +93,10 @@ def test_only_the_named_request_from_the_asked_pair_can_accept_and_store(client)
             _receive(client, opened=opened)
     finally:
         event.remove(engine, "before_cursor_execute", interrupt)
-    with engine.connect() as conn:
-        assert conn.scalar(select(mail_friends.c.state).where(peer)) == "asked"
     assert not client.store.log()
     saved = _receive(client, opened=opened)
     assert saved.arrival and saved.receipt == HEADER["receipt"]
     with engine.begin() as conn:
-        assert conn.scalar(select(mail_friends.c.state).where(peer)) == "friend"
         conn.execute(mail_friends.delete().where(peer))
     replay = _receive(client, opened=replace(opened, recipient_key_id="next"), receipt="B" * 42 + "A")
     assert replay == saved and not replay.arrival and len(client.store.log()) == 1
@@ -131,7 +122,7 @@ def test_matching_answer_after_readding_a_changed_friend_replaces_the_old_pin(cl
     assert _receive(client).arrival
     with client.store.engine.begin() as conn:
         conn.execute(mail_friends.delete().filter_by(instance_id=BOB.instance_id))
-        _friend(conn, ROTATED, state="asked")
+        _friend(conn, ROTATED)
     answer = _receive(client, ROTATED)
     assert answer.arrival and answer.receipt == HEADER["receipt"] and not _owner(client).questions()
     with client.store.engine.connect() as conn:
