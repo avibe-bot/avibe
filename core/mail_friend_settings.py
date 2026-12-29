@@ -284,7 +284,9 @@ def read(conn, book: Friends, *, count: bool) -> dict:
             work.c.kind.in_(("incoming", "proposal", mail_own.ASK)),  # An answered question may have a day of its own, and counts no more.
             (work.c.kind != mail_own.ASK) & (work.c.due_at > now) | mail_own.open_question(book.scope))
         return dict(waiting=conn.scalar(waiting))
-    result = dict(cannot_check=False, friends=[], requests=[], proposals=[], sent=[], blocked=[], senders=grants.senders(conn, book.label))
+    result = dict(cannot_check=False, friends=[], requests=[], proposals=[], sent=[], blocked=[])
+    if asking := grants.senders(conn, book.label):
+        result["senders"] = asking
     names = _partners(conn)
     rows = conn.execute(select(friends).filter_by(**book.scope).where(friends.c.state != "ended")).all()
     history = _history(conn, book, names) if any(not r.blocked_at and r.state in ("friend", "stopped") for r in rows) else {}

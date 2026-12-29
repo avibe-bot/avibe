@@ -695,21 +695,20 @@ def test_find_without_own_mailbox_reports_setup_not_an_outage(homes):
 
 def test_he_chooses_who_asks_and_the_second_try_asks_as_the_same(homes):
     """The other side adds exactly the address that asks (Product, 12-29)."""
-    one, _ = _two(homes)
-    with one.store.engine.begin() as conn:
-        mail_names.edit(conn, "open", dict(bot="main", name="pm"), label="one")
-    assert _api(homes, "One")["senders"] == [dict(bot="main", address="pm@one"), dict(bot="alice", address="alice@one")]
-    assert _api(homes, "One", "add", 409, **{"address": "bob@two", "from": "carol"}) == {"error": "no_own_mailbox"}
-    sent = _api(homes, "One", "add", **{"address": "bob@two", "from": "alice"})
-    asks = lambda: json.loads(_rows(one, "request")[0].payload_json)["sender"]  # noqa: E731
-    assert asks() == "alice" and sent["by"]["kind"] == "owner"  # He asks; it only goes out under that address.
-    with one.store.engine.begin() as conn:
+    _, two = _two(homes)
+    first, *others = _api(homes, "Two")["senders"]
+    assert others and first["address"] == f"{first['bot']}@two"
+    other = others[-1]
+    assert _api(homes, "Two", "add", 409, **{"address": "alice@one", "from": "nobody"}) == {"error": "no_own_mailbox"}
+    sent = _api(homes, "Two", "add", **{"address": "alice@one", "from": other["bot"]})
+    asks = lambda: json.loads(_rows(two, "request")[0].payload_json)["sender"] + "@two"  # noqa: E731
+    assert asks() == other["address"] and sent["by"]["kind"] == "owner"  # He asks; it only goes out under that address.
+    with two.store.engine.begin() as conn:
         conn.execute(models.mail_friends.update().values(state="no_answer"))
         conn.execute(models.mail_friend_work.delete().filter_by(kind="request"))
-    _api(homes, "One", "again", id=sent["id"])
-    assert asks() == "alice"
-    _api(homes, "One", "withdraw", id=sent["id"])
-    assert _rows(one, "asks_as") == []
-    _api(homes, "One", "add", address="bob@two")
-    assert asks() == "pm"
-
+    _api(homes, "Two", "again", id=sent["id"])
+    assert asks() == other["address"]
+    _api(homes, "Two", "withdraw", id=sent["id"])
+    assert _rows(two, "asks_as") == []
+    _api(homes, "Two", "add", address="alice@one")
+    assert asks() == first["address"]

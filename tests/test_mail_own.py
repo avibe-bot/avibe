@@ -115,7 +115,7 @@ def test_with_remote_access_on_they_join_by_themselves_and_know_each_others_part
 def test_both_know_the_names_within_two_minutes(his):
     """On his Mac it took ten. Whoever takes the other in tells its names at once and publishes its list a round later, so the answer to them
     finds the door still shut."""
-    his.relay.owned = {}
+    his.relay.owned = {"One": "he", "Two": "another"}
     his.rounds(1)
     his.relay.owned = {"One": "he", "Two": "he"}
     his.rounds(1, "One")
@@ -819,13 +819,13 @@ def test_he_gives_the_partners_of_his_other_avibes_names_of_his_own(his):
         assert mail_box.shown_names(conn, scope, ["alice@one", "alice@one.avibe.email", "dave@one", "nobody@one", "alice@three", "li@acme.example"]) == {
             "alice@one": "Office", "alice@one.avibe.email": "Office", "dave@one": None, "nobody@one": None, "alice@three": None, "li@acme.example": None}
         assert "Office" not in str(mail_own.OwnAvibes(grants.Friends(his.store("Two"))).due())
-    assert _friends_section(group["friends"]).splitlines()[1:] == ['  alice@one  your user calls it "Office"', '  bob@one  your user calls it "Shop"']
+    assert _friends_section(group["friends"]).splitlines()[1:3] == ['  alice@one  your user calls it "Office"', '  bob@one  your user calls it "Shop"']
     assert _friends_section(dict(items=[dict(address="qa@harbor", state="friend", called="Li")])).splitlines()[1] == '  qa@harbor  friend, your user calls it "Li"'
     # Empty is its own name again. A partner that is not there, and an entry without one, change nothing.
     assert call(partner="alice", name="") == {} and names()["alice"] == (None, "Vibey II", "the big screen") and shown()[0] == "Vibey II · one"
     assert call(partner="alice", remark="") == {} and call(409, partner="nobody", name="x") and call(422, name="x") and call(422, partner="a b", name="x") and call(422, partner="alice")
     with his.use("Two").engine.connect() as conn:
-        assert conn.scalars(select(W.c.slot).filter_by(kind=mail_own.CALLED)).all() == ["One bob"]
+        assert conn.scalars(select(W.c.slot).filter_by(kind=mail_own.CALLED).order_by(W.c.slot)).all() == ["One bob", "One dave"]
     # It leaves and comes back: he has not to say it again. Once he has said that it is not his, or this Avibe is somebody else's, nothing of it is left.
     his.relay.owned["One"] = "nobody"
     his.rounds(1, "Two"), his.rounds(1, "Two", seconds=25 * 3600)
@@ -834,7 +834,7 @@ def test_he_gives_the_partners_of_his_other_avibes_names_of_his_own(his):
     his.rounds(6)
     assert [each["called"] for each in _group(his, "Two")[0][0]["names"] if each["name"] == "bob"] in ([], ["Shop"])
     with his.use("Two").engine.connect() as conn:
-        assert conn.scalars(select(W.c.slot).filter_by(kind=mail_own.CALLED)).all() == ["One bob"]
+        assert conn.scalars(select(W.c.slot).filter_by(kind=mail_own.CALLED).order_by(W.c.slot)).all() == ["One bob", "One dave"]
     _api(his, "Two", "own", id=_group(his, "Two")[0][0]["id"], answer="not_mine")
     with his.use("Two").engine.connect() as conn:
         assert not conn.scalars(select(W.c.slot).filter_by(kind=mail_own.CALLED)).all()

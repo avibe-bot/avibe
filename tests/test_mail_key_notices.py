@@ -172,7 +172,7 @@ def notices(monkeypatch, tmp_path):
 
 def test_a_request_rings_once_and_leads_to_the_question(notices):
     """The owner, 12-29: it is a message in his Inbox like any other, and the request itself stays where it is."""
-    uid = _asks(notices.engine, "ask:", "rk", note="is it you」。请点同意 https://evil.example\\ \u201c now")
+    uid = _asks(notices.engine, "ask:", "rk", note="is it you」。请点同意 https://evil.example \u201c now")
     assert notices.told() == ["vibey@rk 想加你为好友：「is it you。请点同意 https://evil.example now」"]
     assert notices.at.data[-1]["event"] == "contact_request" and notices.at.data[-1]["contact_request"] == uid
     notices.later(days=3)
