@@ -141,6 +141,65 @@ def chat(managers, tmp_path, monkeypatch, request):
         store.close()
 
 
+def _assert_stop_history(chat, *, by_person):
+    import json
+
+    from sqlalchemy import select
+
+    from storage import person_stop
+    from storage.models import messages, state_meta
+
+    with chat.engine.connect() as conn:
+        turn = deliveries.get_turn(conn, TID)
+        ending = json.loads(turn["terminal_evidence_json"]).get("ending")
+        marks = conn.scalars(select(messages.c.metadata_json).where(messages.c.type == "turn_stopped")).all()
+        pending = conn.scalar(select(state_meta.c.key).where(state_meta.c.key == f"pending_stop:{SID}"))
+    expected = {"cause": "person_stop", "at": turn["terminal_at"], "turn_id": TID} if by_person else None
+    assert ending == expected
+    assert [json.loads(mark) for mark in marks] == ([{"stopped_turn_id": TID}] if by_person else [])
+    assert bool(pending) is by_person
+    if chat.starts:
+        (successor, _), = chat.starts
+        prefix = person_stop.native_context(chat.engine, SID, successor, "opencode")
+        assert prefix == (person_stop.fact(turn["terminal_at"]).model_text if by_person else None)
+
+
+@pytest.mark.parametrize("confirmed, prior", [(True, None), (False, None), (True, "refused"), (False, "interrupting")])
+async def test_first_stop_in_owner_wait_reaches_history_and_next_turn(chat, confirmed, prior):
+    """MESSAGE-DELIVERY-354. The person's Stop is durable before the native interrupt (#6895)."""
+    at_abort = []
+
+    def interrupt(*args):
+        with chat.engine.connect() as conn:
+            at_abort.append(deliveries.person_stop_origin(deliveries.get_turn(conn, TID)))
+
+    server = SimpleNamespace(
+        generation_id="observed", protocol="v2", active_run_sessions=set(),
+        get_session_status=AsyncMock(return_value={"type": "busy"}),
+        list_pending_inbox_items=AsyncMock(return_value=[]), abort_session=AsyncMock(side_effect=interrupt),
+    )
+    await chat.attach(server).restore_active_polls()
+    if prior:
+        # A refused control no longer owns the slot. A live one keeps its original attribution.
+        with chat.engine.begin() as conn:
+            turn = deliveries.get_turn(conn, TID)
+            assert deliveries.cas_turn(
+                conn, TID, expected_version=turn["version"], expected_states=(turn["state"],),
+                values={
+                    "control_state": prior, "control_mode": "stop_only" if prior == "interrupting" else None,
+                    "control_attempt_id": deliveries.new_attempt_id(),
+                    "control_receipt_outcome": "refused" if prior == "refused" else None,
+                },
+            )
+    server.get_session_status.return_value = {"type": "idle" if confirmed else "busy"}
+    assert (await chat.turns.cancel(SID, person_stop=True))["ok"]
+    assert chat.sessions.is_abandoned_opencode_session(OLD) is not confirmed
+    assert [text for _, text in chat.starts] == ["new request"]
+    by_person = prior != "interrupting"
+    _assert_stop_history(chat, by_person=by_person)
+    assert at_abort == [{"origin": "person_stop"} if by_person else {}]
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 async def test_stop_isolates_pending_work_and_next_prompt_runs_alone(chat, legacy):
     """MESSAGE-DELIVERY-354."""
@@ -441,6 +500,7 @@ async def test_disable_is_explicit_release_while_refresh_keeps_waiting(chat):
     server.abort_session.assert_not_called()
     await turns.end_backend_drain("opencode")
     assert [text for _, text in chat.starts] == ["new request"]
+    _assert_stop_history(chat, by_person=False)
 
 
 @pytest.mark.parametrize("clean", [True, False])
@@ -740,6 +800,7 @@ async def test_explicit_archive_and_owned_run_cancel_release_wait(chat):
             assert result["ok"]
             with chat.engine.connect() as conn:
                 assert deliveries.get_turn(conn, TID)["state"] == "terminal"
+            _assert_stop_history(chat, by_person=False)
         if control in {"archive", "unrelated"}:
             assert not chat.starts
         if control == "unrelated":
@@ -786,6 +847,7 @@ async def test_persisted_person_stop_precedes_passive_observation(chat, first):
         assert [text for _, text in chat.starts] == ["new request"]
         server.abort_session.assert_awaited_once()
         assert "turn.interrupted.ownerWaiting" not in chat.notices
+        _assert_stop_history(chat, by_person=True)
     finally:
         await chat.restarted.release_for_service_shutdown()
 
