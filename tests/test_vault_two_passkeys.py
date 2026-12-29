@@ -89,6 +89,7 @@ class Custody(PasskeyChange):
         if wrong:
             self.post("authorize", self.assertion(context, verify=False, credential=wrong, count=9), 403)
         auth = self.post("authorize", self.assertion(context, verify=False, count=len(self.base["copies"]) + 2))
+        self.authorized = auth
         self.handle, self.nonce = auth["vault_user_handle"], auth["server_nonce"]
         self.options = auth["authz_registration_options"]
         web = self.options["webauthn"]
@@ -96,7 +97,7 @@ class Custody(PasskeyChange):
         retained = mode == "add" or len(self.base["copies"]) == 2
         assert web.get("excludeCredentials", []) == ([{"type": "public-key", "id": self.old.credential_id_b64}] if retained else [])
         if mode == "add":
-            assert "records" not in auth
+            assert "records" not in auth and "sample_record" not in auth
         else:
             headers = auth["records"]
             assert [h["record_key"] for h in headers] == sorted(records())
@@ -251,6 +252,34 @@ def test_unknown_store_requires_its_own_confirmation_and_persists_raw_aaguid(exi
     assert second["provider_id"] == "unknown" and second["independence"] == "unverified"
     saved = next(row for row in rows(vault_auth_factors) if row["id"] == second["id"])
     assert (saved["aaguid"], saved["provider_id"]) == (str(new), "unknown")
+
+
+@pytest.mark.parametrize("size", [0, 1, 2])
+def test_two_key_replace_authorizes_current_sample_for_revoke(size):
+    """AUTH-SETUP-960: a halfway revoke skips stage, so it needs the unspliced sample now."""
+    flow = Custody(aaguid=APPLE.bytes)
+    populate(flow, size)
+    _, target = flow.add()
+    flow.start("replace", target["id"])
+    sample = flow.authorized["sample_record"]
+    if not size:
+        assert sample is None
+        return
+    row = next(r for r in rows(vault_secrets) if r["name"] == "ACCOUNT")
+    assert sample == {
+        "record_key": row["id"] + ":", "name": row["name"], "ciphertext": row["ciphertext"],
+        "nonce": row["nonce"], "wrap_meta": row["wrap_meta"],
+    }
+    # Headers sort by record key, but the sample is always first by secret name.
+    headers = flow.authorized["records"]
+    if size == 1:
+        assert sample["record_key"] == headers[0]["record_key"]
+    assert any(h["record_key"] == sample["record_key"] and h["field"] is None for h in headers)
+
+
+def test_legacy_authorize_omits_sample_record():
+    flow = Custody()
+    assert "sample_record" not in flow.post("authorize", flow.begin())
 
 
 def test_two_key_replace_requires_boolean_confirmation_for_unknown_store():

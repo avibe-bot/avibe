@@ -7995,6 +7995,18 @@ def _authorize_rotation(conn: Connection, state: dict, payload: dict, base: dict
         if state["mode"] == "replace":
             result["records"] = _rotation_headers(conn)
             state["headers_digest"] = rotation.records_digest(result["records"])
+            # Revoke skips stage, so the sandbox needs a current sample to test its rewrap now.
+            c = vault_secrets.c
+            row = conn.execute(select(c.id, c.name, c.ciphertext, c.nonce, c.wrap_meta).where(
+                c.protection == "protected",
+            ).order_by(c.name).limit(1)).mappings().one_or_none()
+            result["sample_record"] = None if row is None else {
+                "record_key": row["id"] + ":",
+                "name": row["name"],
+                "ciphertext": row["ciphertext"],
+                "nonce": row["nonce"],
+                "wrap_meta": row["wrap_meta"],
+            }
     state.update(state="authorized", server_nonce=secrets.token_urlsafe(32),
                  new_user_handle=options["webauthn"]["user"]["id"], registration_challenge_id=options["challenge_id"])
     _save_rotation_meta(conn, rotation.META_KEY, state)
