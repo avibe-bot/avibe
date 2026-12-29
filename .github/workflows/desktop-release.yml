@@ -936,6 +936,16 @@ jobs:
       actions: read
       contents: write
     steps:
+      # Stage with the frozen source's driver pins. The separate publication gate stays at workflow_sha.
+      - &checkout-stage-source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.resolve-desktop-release.outputs.source_sha }}
+          fetch-depth: 1
+          sparse-checkout: |
+            scripts
+            desktop
+          persist-credentials: false
       - &download-macos
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
@@ -983,7 +993,7 @@ jobs:
           set -euo pipefail
           args=()
           if [ "$UPDATER_ENABLED" = true ]; then args+=(--updater-enabled); fi
-          python release-gate/scripts/desktop_release.py stage --macos-only \
+          python scripts/desktop_release.py stage --macos-only \
             --directory desktop-dist --tag "$RELEASE_TAG" --source-sha "$SOURCE_SHA" \
             --repo "$GITHUB_REPOSITORY" ${args[@]+"${args[@]}"}
 
@@ -1007,14 +1017,7 @@ jobs:
       actions: read
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          ref: ${{ needs.resolve-desktop-release.outputs.source_sha }}
-          fetch-depth: 1
-          sparse-checkout: |
-            scripts
-            desktop
-          persist-credentials: false
+      - *checkout-stage-source
       - *download-macos
       - *download-windows
       - *stage-python
