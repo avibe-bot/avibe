@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 
 import { cn } from '../../lib/utils';
 import { badgeVariants, inlineMentionChipClassName } from './badge-variants';
@@ -18,10 +19,13 @@ export const MailMentionChip: React.FC<MailMentionChipProps> = ({
   fallback,
   className,
 }) => {
+  const { t } = useTranslation();
   const trimmedAddress = address.trim();
   const trimmedName = displayName?.trim() || '';
   const shown = trimmedName || trimmedAddress;
-  const displayNode = fallback ?? (shown ? `@${shown}` : '');
+  const translated = shown ? t('bots.mentionName', { name: shown }) : null;
+  const displayNode =
+    fallback ?? (translated && translated !== 'bots.mentionName' ? translated : shown);
 
   return (
     <span

@@ -124,8 +124,7 @@ import {
 import { useLatestRef } from '../../lib/useLatestRef';
 import { readVoiceTakesOrNull } from '../../lib/voiceTakeStore';
 import type { MentionSearchResult } from './MentionEditor';
-import { buildContactMentionEntries } from './contacts/friendsModel';
-import { useFriends } from './letters/useFriends';
+import { useContactMentionEntries } from './letters/useFriends';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
 import { ChatFindBar, ChatFindLoadingPill } from './ChatFindBar';
 import { loadRestoredLatestWindow, useChatFind, type ReloadLatestWindowOptions, type WindowSliceSnapshot } from './useChatFind';
@@ -624,13 +623,7 @@ export const ChatPage: React.FC = () => {
   const topicPartner = partnerTopic ? session.partner ?? null : null;
   const botConversation = mainChat || partnerTopic;
   // Contacts in the `@` picker belong solely to a partner's rooms (only partners can write letters).
-  const { friends: contactFriends, own: contactOwn } = useFriends({
-    enabled: botConversation && !closed,
-  });
-  const contactMentionEntries = useMemo(
-    () => (botConversation && !closed ? buildContactMentionEntries(contactFriends, contactOwn) : []),
-    [botConversation, closed, contactFriends, contactOwn],
-  );
+  const contactMentionEntries = useContactMentionEntries(botConversation && !closed);
   const answers = useConversationBot(botsState, { sessionId, mainChat, topic: partnerTopic, partner: topicPartner });
   const { detailsHidden, served: servedHidden, lastDetailAt, noteServed, noteDetail } = answers;
   const metadataWritable = sessionCanChat && !readOnly;

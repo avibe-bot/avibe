@@ -229,6 +229,38 @@ def test_shown_names_resolves_all_contact_kinds_by_address_and_fails_closed(monk
         }
 
 
+def test_shown_names_queries_stay_indexed_and_bounded_to_requested_addresses(monkeypatch):
+    from sqlalchemy import event
+
+    engine = _memory_conn()
+    _patch_mail_env(monkeypatch, letters_on=True, outside_on=True)
+    with engine.begin() as conn:
+        _seed_contacts(conn, "https://avibe.bot", "inst_local")
+        plans: list[str] = []
+
+        def _explain(conn_ev, cursor, statement, parameters, context, many):
+            if statement.lstrip().startswith("SELECT") and "mail_" in statement:
+                plans.extend(
+                    row[3]
+                    for row in cursor.connection.execute(
+                        "EXPLAIN QUERY PLAN " + statement, parameters
+                    )
+                )
+
+        event.listen(engine, "before_cursor_execute", _explain)
+        try:
+            assert mail_box.shown_names(conn, ["pm@littlemax", "wai@test", "alice@example.com"]) == {
+                "pm@littlemax": "max",
+                "wai@test": "歪比 · test",
+                "alice@example.com": "max",
+            }
+        finally:
+            event.remove(engine, "before_cursor_execute", _explain)
+
+        assert plans
+        assert all("SCAN " not in detail for detail in plans), plans
+
+
 def test_extract_mail_mention_addresses_respects_markdown_fences_and_keeps_candidates_tuple():
     text = (
         "Write to @<mail:pm@littlemax>, `@<mail:wai@test>`, [Alice](@<mail:alice+tag@example.com>), "

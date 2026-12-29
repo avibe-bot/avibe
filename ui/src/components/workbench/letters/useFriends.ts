@@ -1,7 +1,11 @@
 // Friends pages hook built directly on the shared `useLettersResource`.
 // Code-only: returns refusal codes (with optional `timedOut` flag on deadline abort), never user-facing sentences.
-import { useCallback, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 
+import {
+  buildContactMentionEntries,
+  type ContactMentionEntry,
+} from '@/components/workbench/contacts/friendsModel';
 import { LettersApiError } from './lettersWire';
 
 import {
@@ -370,3 +374,14 @@ export function useFriends(options?: { enabled?: boolean }) {
 }
 
 export type UseFriendsState = ReturnType<typeof useFriends>;
+
+const EMPTY_CONTACT_MENTIONS: readonly ContactMentionEntry[] = [];
+
+/** Contacts offered in the `@` picker of partner chats, loaded only while `enabled` is true. */
+export function useContactMentionEntries(enabled: boolean): readonly ContactMentionEntry[] {
+  const { friends, own } = useFriends({ enabled });
+  return useMemo(
+    () => (enabled ? buildContactMentionEntries(friends, own) : EMPTY_CONTACT_MENTIONS),
+    [enabled, friends, own],
+  );
+}
