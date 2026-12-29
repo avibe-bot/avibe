@@ -115,12 +115,10 @@ def is_opencode_auxiliary_request(body: dict[str, Any]) -> bool:
     return any(
         needle in raw
         for needle in (
-            "title generator",
+            "you are a title generator",
             "generate a title",
             "generate a brief title",
             "short title",
-            "summarize",
-            "summary",
             "compaction",
         )
     )
@@ -265,6 +263,9 @@ def handle_opencode_post(
     model_id = str(body.get("model") or default_model)
 
     if oc_plan is None:
+        # Never swallow a Vibey fixture request (check Vibey plan first).
+        if hasattr(upstream, "_resolve_plan") and upstream._resolve_plan(msgs) is not None:
+            return False
         if is_opencode_auxiliary_request(body):
             with upstream.lock:
                 upstream.oc_aux_requests += 1
