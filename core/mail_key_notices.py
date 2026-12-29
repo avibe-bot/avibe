@@ -29,6 +29,7 @@ QUESTION = "question_notice"  # A kind of its own: an older version, which has n
 FIRST, PROPOSED = "first:", "propose:"  # The beginnings of its slots.
 RUNG = "rung"  # That this Avibe has rung, for good; and under FIRST alone when any of them did.
 QUIET = timedelta(hours=1)
+AGAIN = timedelta(minutes=5)  # After a card that could not be written.
 ROW = "first_row"  # A first letter that has rung and that he has not seen: a row of its own in his Inbox, one for each ring.
 TIMES = 3  # A day, while he takes none of the strangers in: numbers are cheap for somebody who wants to annoy him.
 #: In the message, for its push and for the button under it.
@@ -74,9 +75,12 @@ def first(conn, scope, instance: str, uid: str, address: str, now) -> None:
     if not _entry(conn, scope, RUNG, FIRST + instance) and conn.scalar(select(c.id).filter_by(peer_instance_id=instance, route="incoming", quiet=None).where(c.id != uid).limit(1)):
         _put(conn, scope, RUNG, FIRST + instance, {}, now, due=now + timedelta(days=36500))
         return
-    before = _entry(conn, scope, RUNG, FIRST + instance)
-    if before and not _entry(conn, scope, QUESTION, FIRST + instance):
-        return  # He has been told. Else it still waits for its turn, and is told of the letter that stands by then.
+    before, waits = _entry(conn, scope, RUNG, FIRST + instance), _entry(conn, scope, QUESTION, FIRST + instance)
+    if waits and not _new_to_him(conn, [json.loads(waits.payload_json)["uid"]]):  # He found that one himself before its turn, so this one is not the first.
+        conn.execute(work.delete().filter_by(**scope, kind=QUESTION, slot=FIRST + instance))
+        waits = None
+    if before and not waits:
+        return  # He has been told, or knows. Else it still waits for its turn, and is told of the letter that stands by then.
     if not before:
         _put(conn, scope, RUNG, FIRST + instance, {}, now, due=now + timedelta(days=36500))
     _put(conn, scope, QUESTION, FIRST + instance, dict(address=address, text="mail.notice.firstLetter", uid=uid), now, due=now)
@@ -147,12 +151,14 @@ def _new_to_him(conn, uids) -> set[str]:
 
 def rows(conn) -> list[dict]:
     """The first letters that stand in his Inbox, newest first. Only for the owner, and only while the letter is a stranger's that he has not seen. No
-    pairing is asked for: a reset clears the rows with everything else of it."""
+    pairing is asked for: a reset clears the rows with everything else of it. Every page asks this at each turn, so only the rows of a pairing are looked at,
+    and never the many that belong to letters alone."""
     from core import mail_list, mail_names
 
     c = letters.c
     found = conn.execute(select(work.c.id, work.c.created_at, c.id.label("letter"), c.from_addr, c.to_bot, c.date, func.substr(c.body, 1, 300).label("text")).join(
-        letters, c.id == func.json_extract(work.c.payload_json, "$.uid")).where(work.c.kind == ROW, c.stranger.is_not(None), c.quiet.is_(None)).order_by(work.c.created_at.desc())).all()
+        letters, c.id == func.json_extract(work.c.payload_json, "$.uid")).where(
+            work.c.backend_origin > "", work.c.kind == ROW, c.stranger.is_not(None), c.quiet.is_(None)).order_by(work.c.created_at.desc())).all()
     if not found or not mail_names.letters_released(conn) or not mail_names.strangers_released(conn):
         return []
     new = _new_to_him(conn, [row.letter for row in found])
@@ -176,7 +182,7 @@ def owed(engine, binding):
             if text := mail_own.notice(conn, scope, row.slot, said.get("text", "mail.notice.keyChanged")):
                 asks = conn.scalar(select(work.c.id).filter_by(**scope, kind=mail_own.ASK, slot=row.slot.removeprefix("own:"))) if text.startswith("mail.notice.ownAsk") else None
                 return Owed(row.id, dict(said, text=text), (row.id,), None, asks, binding)
-        for row in conn.execute(notices.where(work.c.kind == QUESTION)).all():
+        for row in conn.execute(notices.where(work.c.kind == QUESTION, work.c.due_at <= mail._now().isoformat())).all():
             said, group = json.loads(row.payload_json), next((each for each in (FIRST, PROPOSED) if row.slot.startswith(each)), None)
             if not group or not conn.scalar(_stands(group, said["uid"])):
                 continue
@@ -208,6 +214,16 @@ def _paid(engine, row: Owed) -> bool:
             return bool(told)
 
     return retry_sqlite_write(write)
+
+
+def _later(engine, row: Owed) -> None:
+    """Its card could not be written: the next ones do not wait behind it."""
+    def write():
+        with transaction(engine) as conn:
+            reserve_write_lock(conn)
+            conn.execute(work.update().filter_by(kind=QUESTION, id=row.id).values(due_at=(mail._now() + AGAIN).isoformat()))
+
+    retry_sqlite_write(write)
 
 
 def _ring_first(engine, row: Owed, translate) -> None:
@@ -257,9 +273,11 @@ async def deliver(engine, row, translate) -> None:
         if row.group == FIRST:
             return await asyncio.to_thread(_ring_first, engine, row, translate)
         if row.group == PROPOSED:
-            said = row.said
-            if await mail_send_cards.propose(engine, row.asks, said.get("bot") or await asyncio.to_thread(_proposer, engine, row.asks), said["address"], said.get("topic"), translate):
-                await asyncio.to_thread(_paid, engine, row)
+            said, written = row.said, False
+            try:
+                written = await mail_send_cards.propose(engine, row.asks, said.get("bot") or await asyncio.to_thread(_proposer, engine, row.asks), said["address"], said.get("topic"), translate)
+            finally:
+                await asyncio.to_thread(_paid if written else _later, engine, row)
             return
         session, text = await asyncio.to_thread(prepare)
         context = MessageContext(user_id="avibe", channel_id=session, platform="avibe",

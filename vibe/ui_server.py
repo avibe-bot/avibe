@@ -6870,6 +6870,26 @@ def _letter_to_quote(session_id: str, quote) -> dict | None:
     return quotable(_projects_engine, context, message_quotes.letter_named(quote), bot_handle_for_session_id(person)) if person else None
 
 
+def _mail_friends(context, action: str, data, *, acts: bool) -> tuple[dict, int]:
+    """What he does with a stranger's first letter ends its row in the Inbox, so the number on his phone too."""
+    from core import web_push_notifications
+    from vibe.mail_friends import request_friends
+
+    def stand() -> int:
+        try:
+            with _projects_engine().connect() as conn:
+                return web_push_notifications.first_letters(conn, context)
+        except Exception as exc:  # Never in the way of what he does.
+            logger.warning("web push badge: the first letters could not be counted: %s", type(exc).__name__)
+            return 0
+
+    before = stand() if acts else 0
+    answer = request_friends(_projects_engine, context, action, data)
+    if before and stand() != before:
+        web_push_notifications.schedule_badge_reconciliation(_notification_user_key_for_context(context), context)
+    return answer
+
+
 # He waits until avibe.bot knows it, up to 20 seconds. The pool that every page shares has six threads on a small computer.
 _MAILBOX_OPENINGS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mailbox-opening")
 
@@ -6936,8 +6956,7 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 if path in _HIS_OWN_HAND:
                     road = await asyncio.to_thread(_by_his_own_hand, context, path, starlette_request.scope.get("client"), starlette_request.scope.get("server"))
             if path.startswith(("/api/mail/friends", "/api/mail/quiet", "/api/mail/strangers", "/api/mail/letters", "/api/mail/threads", "/api/mail/sending")):
-                from vibe.mail_friends import request_friends
-                result, status = await asyncio.to_thread(request_friends, _projects_engine, context, action, data)
+                result, status = await asyncio.to_thread(_mail_friends, context, action, data, acts=request.method != "GET")
             else:
                 ask = functools.partial(request_mailbox, _projects_engine, context, action, data, ring=app.mail_ring)
                 if action == "open":
@@ -17081,6 +17100,7 @@ def sessions_mark_read(session_id: str):
                     hidden_session_ids=hidden_session_ids,
                 )
                 bots = current_bot_session_ids(conn)
+                letters = web_push_notifications.first_letters(conn, authorization_context)
     except LookupError as err:
         return jsonify({"error": str(err)}), 404
 
@@ -17122,6 +17142,7 @@ def sessions_mark_read(session_id: str):
                 hidden_session_ids=hidden_session_ids,
             )
             bots = current_bot_session_ids(conn)
+            letters = web_push_notifications.first_letters(conn, authorization_context)
     elif seen:
         # A second device may have consumed the badge before this one saw the edit.
         try:
@@ -17136,6 +17157,7 @@ def sessions_mark_read(session_id: str):
     current_badge_total = notification_badge_total(
         unread_by_category,
         preferences,
+        letters,
     )
     counts = dict(marked_unread=marked_unread, unread_counts=unread_counts, unread_by_session=unread_by_session,
                   category_by_session=category_by_session, unread_by_category=unread_by_category, badge_total=current_badge_total)
@@ -17143,7 +17165,7 @@ def sessions_mark_read(session_id: str):
         previous = dict(unread_by_session)
         previous[session_id] = before_target.get(session_id, 0)
         previous_badge_total = notification_badge_total(
-            split_unread_counts(previous, bot_session_ids=bots), preferences,
+            split_unread_counts(previous, bot_session_ids=bots), preferences, letters,
         )
         broker.publish(
             "inbox.unread.changed",
@@ -17813,6 +17835,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
         badge_total as notification_badge_total,
         get_notification_preferences,
     )
+    from core.web_push_notifications import first_letters
     from storage import messages_service
 
     engine = _projects_engine()
@@ -17849,6 +17872,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
         current_badge_total = notification_badge_total(
             unread_by_category,
             get_notification_preferences(_notification_user_key_for_context(context)),
+            first_letters(conn, context),
         )
     return json.dumps(
         {
@@ -18337,14 +18361,15 @@ def inbox_list():
             bot_session_ids=bots,
         )
         result["unread_by_category"] = category_counts
-        result["badge_total"] = badge_total(
-            category_counts,
-            get_notification_preferences(_web_push_user_key()),
-        )
         if context is None or context.is_instance_owner:  # Beside the conversations, under a name of its own: the page adds it to each of its sums.
             from core import mail_key_notices
 
             result["first_letters"] = mail_key_notices.rows(conn)
+        result["badge_total"] = badge_total(
+            category_counts,
+            get_notification_preferences(_web_push_user_key()),
+            len(result.get("first_letters", ())),
+        )
     return jsonify(result)
 
 

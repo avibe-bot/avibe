@@ -174,6 +174,8 @@ def notices(monkeypatch, tmp_path):
 
     async def card(engine, uid, bot, address, topic, translate):
         at.cards.append((uid, bot, address, topic))
+        if bot == "gone":
+            raise LookupError("a partner that was removed")
         return at.taken
 
     monkeypatch.setattr("core.mail_send_cards.propose", card)
@@ -347,11 +349,23 @@ def test_a_proposal_is_a_card_of_that_partner_as_often_as_it_proposes(notices):
     assert mail_key_notices.owed(notices.engine, BINDING).asks == first
     asyncio.run(mail_key_notices.deliver(notices.engine, mail_key_notices.owed(notices.engine, BINDING), str))
     notices.at.taken = True
+    notices.later(minutes=6)
     assert notices.told() == [] and notices.at.cards == [(first, "desk", "vibey@harbor", "top1")] * 2
     with notices.engine.begin() as conn:  # Taken back, and proposed once more: that is another question, with a card of its own.
         conn.execute(models.mail_friend_work.delete().filter_by(id=first))
     second = _proposes(notices.engine, "harbor")
     assert notices.told() == [] and notices.at.cards[2:] == [(second, "desk", "vibey@harbor", None)]
+
+
+def test_nobody_waits_behind_a_card_that_cannot_be_written(notices):
+    """Each card goes to its own partner's chat now, so one of them can fail alone, and again and again."""
+    lost = _proposes(notices.engine, "harbor", bot="gone")
+    notices.later(seconds=1)
+    _proposes(notices.engine, "bay")
+    _writes(notices.engine, "rk")
+    assert notices.told() == ["vibey@rk 第一次写信给歪比。"] and [bot for _, bot, *_ in notices.at.cards] == ["gone", "desk"]
+    notices.later(minutes=6)
+    assert notices.told() == [] and notices.at.cards[2:] == [(lost, "gone", "vibey@harbor", None)]  # Still owed, and asked for now and then.
 
 
 def test_a_proposal_that_an_earlier_version_left_untold_finds_its_partner(notices):
@@ -402,6 +416,71 @@ def test_who_has_read_it_already_is_not_rung_for(notices):
     _sees(notices, "later")
     notices.later(hours=2)
     assert "vibey@rk 第一次写信给歪比。" not in notices.told() and [address for address, _ in _stand(notices)] == ["vibey@a0"]
+
+
+def test_after_a_letter_that_he_found_himself_the_next_one_is_not_the_first(notices):
+    """The ring was put off by the hour, and he has read it in 「邮件」 meanwhile. So he knows them: point 15 of the contract."""
+    _writes(notices.engine, "a0")
+    notices.told()
+    _sees(notices, _writes(notices.engine, "rk"))
+    notices.later(minutes=5)
+    _writes(notices.engine, "rk")
+    for _ in range(2):
+        notices.later(hours=2)
+        assert notices.told() == [] and [address for address, _ in _stand(notices)] == ["vibey@a0"]
+        _writes(notices.engine, "rk")
+
+
+def test_a_page_that_asks_for_the_rows_never_goes_through_the_whole_table(notices):
+    """It is asked by everybody at each turn, with mail off too, and a letter of a stranger or in Junk leaves a row there for each."""
+    plans = []
+
+    def capture(conn, cursor, sql, args, *rest):
+        plans.extend(row[3] for row in cursor.connection.execute("EXPLAIN QUERY PLAN " + sql, args))
+
+    event.listen(notices.engine, "before_cursor_execute", capture)
+    try:
+        assert _stand(notices) == []
+    finally:
+        event.remove(notices.engine, "before_cursor_execute", capture)
+    assert plans and not any(step.startswith("SCAN") for step in plans), plans
+
+
+def test_the_number_outside_the_page_goes_with_the_row(homes, monkeypatch):  # noqa: F811
+    """On the phone and in the Dock: what a ring has put there goes when he has read the letter, wherever he does."""
+    from core.web_push_notifications import _badge_count_for_user_key
+    from vibe import ui_server
+    from vibe.authorization import instance_owner_context
+
+    monkeypatch.setattr(mail_pages, "SINCE", "")
+    _, two = _ask(homes)
+    letter, = _came(two)
+    homes.use("Two")
+    engine, scheduled = two.store.engine, []
+    monkeypatch.setattr(ui_server, "_projects_engine", lambda: engine)
+    monkeypatch.setattr("core.web_push_notifications.schedule_badge_reconciliation", lambda *who: scheduled.append(who[0]))
+
+    def badge(**switches):
+        with engine.connect() as conn:
+            return _badge_count_for_user_key(conn, user_key="local", contexts={}, preferences=dict(dict(enabled=True, bots=True, sessions=True), **switches))
+
+    does = lambda action, acts=True, **data: ui_server._mail_friends(instance_owner_context(), action, data, acts=acts)[1]
+    assert does("seen", id=letter.id) == 200 and not scheduled  # It has not rung yet, so no number was there.
+    with engine.begin() as conn:
+        conn.execute(models.state_meta.delete().where(models.state_meta.c.key.startswith("letters.seen.")))
+    before = badge()
+    asyncio.run(mail_key_notices.deliver(engine, mail_key_notices.owed(engine, two.binding), lambda key, **values: t(key, "zh", **values)))
+    assert badge() == before + 1 and badge(bots=False) == badge(sessions=False) + 1  # What he has silenced leaves no number either.
+    assert does("thread", acts=False, id=letter.id) == 200 and does("find", address="alice@one") == 200 and not scheduled
+    assert does("seen", id=letter.id) == 200 and scheduled == ["local"] and badge() == before
+    assert does("seen", id=letter.id) == 200 and scheduled == ["local"]
+    monkeypatch.setattr("core.web_push_notifications.first_letters", lambda *args: (_ for _ in ()).throw(RuntimeError("made up")))
+    assert does("seen", id=letter.id) == 200  # Never in the way of what he does.
+
+
+def test_a_proposal_is_kept_when_nobody_can_say_in_which_topic(homes, monkeypatch):  # noqa: F811
+    monkeypatch.setattr("core.handlers.mail._topic", lambda *args: (_ for _ in ()).throw(RuntimeError("database is locked")))
+    assert _propose(homes, address="desk@harbor")["ok"] and [each["address"] for each in _api(homes, "One")["proposals"]] == ["desk@harbor"]
 
 
 @pytest.mark.parametrize("gone", ["taken in", "blocked", "deleted", "stopped"])

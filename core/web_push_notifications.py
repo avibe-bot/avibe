@@ -1358,13 +1358,14 @@ def _badge_count_for_user_key(
     )
     if preferences is None:
         preferences = get_notification_preferences(user_key)
-    return badge_total(category_counts, preferences) + (first_letters(conn) if user_key == "local" or contexts[user_key].is_instance_owner else 0)
+    return badge_total(category_counts, preferences, first_letters(conn, None if user_key == "local" else contexts[user_key]))
 
 
-def first_letters(conn) -> int:
+def first_letters(conn, context: AuthorizationContext | None) -> int:
+    """How many of them stand in his Inbox. They are the owner's alone; no context is this computer."""
     from core import mail_key_notices
 
-    return len(mail_key_notices.rows(conn))
+    return len(mail_key_notices.rows(conn)) if context is None or context.is_instance_owner else 0
 
 
 def _owner_delivery_lock(user_key: str):
@@ -1779,7 +1780,7 @@ def _on_screen(conn, session_id, message_id, owners, cutoff):
 def push_first_letter(text, letter, pending) -> None:
     """The first letter of somebody nobody here knows, to the owner alone. It is no message in any chat. ``letter``: a tap opens it; None: the page
     where they all lie. ``pending``: he has not seen it meanwhile."""
-    url = "/contacts?" + urllib.parse.urlencode({"view": "mail", "tab": "strangers", **({"open": letter} if letter else {})})
+    url = "/contacts?" + urllib.parse.urlencode({"view": "mail", "tab": "strangers", **({"open": letter, "from": "inbox"} if letter else {})})  # Back leads to the row's place.
     payload = dict(title="Avibe", body=text, tag=f"letter:{letter or 'first'}", url=url, session_id=WORKSPACE_NOTICE_SESSION_ID)
     threading.Thread(target=_send_to_enabled_subscriptions, args=(payload, pending), daemon=True).start()
 

@@ -180,6 +180,21 @@ def test_workspace_notice_realtime_api_and_push_badges_agree(isolated_state, mon
     with engine.connect() as conn:
         assert _badge_count_for_user_key(conn, user_key="local", contexts={}) == 1
 
+    # A stranger's first letter stands in the Inbox beside the conversations: one more in each of these numbers, by the switch of its push.
+    from core.notification_preferences import set_notification_preferences
+    from vibe import ui_server
+
+    monkeypatch.setattr("core.mail_key_notices.rows", lambda conn: [dict(id="row")])
+    for sessions, total in ((True, 2), (False, 0)):
+        set_notification_preferences("local", dict(enabled=True, bots=True, sessions=sessions))
+        inbox = client.get("/api/inbox?platform=avibe", base_url="http://127.0.0.1:5123").get_json()
+        assert (inbox["badge_total"], inbox["unread_total"], inbox["first_letters"]) == (total, 1, [dict(id="row")])
+        seen = client.post("/api/sessions/ordinary/mark-read", json=dict(mark_read=False), base_url="http://127.0.0.1:5123", headers=csrf_headers(client, "http://127.0.0.1:5123")).get_json()
+        told = json.loads(ui_server._workbench_event_payload_for_context(None, "inbox.unread.changed", json.dumps(dict(type="inbox.unread.changed", data=dict(session_id="ordinary")))))
+        assert (seen["badge_total"], told["data"]["badge_total"]) == (total, total)
+        with engine.connect() as conn:
+            assert _badge_count_for_user_key(conn, user_key="local", contexts={}) == total
+
 
 def test_partner_topic_category_by_session_parity(isolated_state, monkeypatch):
     """Partner topics carry server-declared ``category_by_session`` = 'bot' across API and SSE."""

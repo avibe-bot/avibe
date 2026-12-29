@@ -798,7 +798,7 @@ def test_a_first_letter_rings_for_the_owner_without_a_message_and_not_once_he_ha
     web_push_notifications.push_first_letter("3 位第一次写信给你。", None, lambda: True)
     web_push_notifications.push_first_letter("seen meanwhile", "l-4", lambda: False)
     assert [(each["subscription"]["user_key"], each["payload"]["body"], each["payload"]["url"]) for each in w.sent] == [
-        ("remote:alice", "vibey@rk 第一次写信给歪比。", "/contacts?view=mail&tab=strangers&open=l-3"),
+        ("remote:alice", "vibey@rk 第一次写信给歪比。", "/contacts?view=mail&tab=strangers&open=l-3&from=inbox"),
         ("remote:alice", "3 位第一次写信给你。", "/contacts?view=mail&tab=strangers")]
 
 
