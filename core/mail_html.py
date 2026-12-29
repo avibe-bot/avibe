@@ -15,7 +15,7 @@ from markdown_it import MarkdownIt
 from markdown_it.rules_block.table import escapedSplit
 from mdurl import encode
 
-TEXT, SIZE, DEPTH, CELLS, RUNS, MARKS = 32 * 1024, 256 * 1024, 10, 5000, 2000, 1000
+TEXT, SIZE, DEPTH, CELLS, RUNS, MARKS = 32 * 1024, 128 * 1024, 10, 5000, 2000, 1000
 #: What Markdown takes for itself, and what we put round an address. Everything else that was written has to be seen.
 _SIGNS = frozenset("*_~`#>|[]()!\\-+<")
 _UNSEEN = re.compile("[\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff\x00-\x08\x0b-\x1f\x7f-\x9f]")  # Not the joiners: 👨‍👩‍👧 is one.
@@ -160,7 +160,7 @@ _TAGS = ("p", "strong", "em", "del", "h1", "h2", "h3", "h4", "ul", "ol", "li", "
 #: What may stand directly in what. A browser moves everything else to another place, out of a table for one, and then an address stands no more behind its link.
 _BLOCKS, _INLINES = frozenset("p h1 h2 h3 h4 ul ol blockquote pre table hr".split()), frozenset(["strong", "em", "del", "code", "a", "br", ""])  # "": words
 _IN = {"": _BLOCKS, "blockquote": _BLOCKS, "li": _BLOCKS | _INLINES, "ul": {"li"}, "ol": {"li"}, "table": {"thead", "tbody"}, "thead": {"tr"}, "tbody": {"tr"}, "tr": {"th", "td"}, "pre": {"code"}, "code": {""}}
-_TOKEN = re.compile(r'<(/?)(' + "|".join(_TAGS) + r')(?: (value|href)="([^"<>]*)")?>|<(br|hr)>|([^<>&"]+)|(&(?:amp|lt|gt|quot);)')
+_TOKEN = re.compile(r'<(/?)(' + "|".join(_TAGS) + r')(?: (value|href)="((?:[^"<>&]|&(?:amp|lt|gt|quot);)*)")?>|<(br|hr)>|([^<>&"]+)|(&(?:amp|lt|gt|quot);)')
 
 
 def check(page: str) -> bool:

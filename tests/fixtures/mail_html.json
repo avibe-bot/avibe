@@ -124,6 +124,7 @@
 "words alone",
 "<a href=\"https://a.example/\">https://a.example/</a>",
 "<p><hr></p>",
-"<tr><td>1</td></tr>"
+"<tr><td>1</td></tr>",
+"<p><a href=\"https://b.example/?q=1&ampr=1\">https://b.example/?q=1&amp;r=1</a></p>"
 ]
 }
