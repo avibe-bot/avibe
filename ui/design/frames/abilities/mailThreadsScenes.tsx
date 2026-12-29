@@ -397,7 +397,7 @@ export function FormattedSendCardScene() {
       + '<table><thead><tr><th>环境</th><th>版本</th><th>状态</th></tr></thead>'
       + '<tbody><tr><td>预发</td><td>v4.2.0-rc3</td><td>通过</td></tr><tr><td>生产</td><td>v4.2.0</td><td>待发布</td></tr></tbody></table>'
       + '<p>详见 <a href="https://status.harbor.example/release/v4.2.0">发布说明</a> (https://status.harbor.example/release/v4.2.0)。</p>'
-      + '<p>sh</p>'
+      + '<p><code>sh</code></p>'
       + '<pre><code>curl -fsSL https://status.harbor.example/artifacts/v4.2.0/checksums-sha256.txt | shasum -a 256 --check\n</code></pre>',
   };
   return (

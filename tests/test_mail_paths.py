@@ -50,7 +50,7 @@ GOES = {
     "entity": ("[r](&#47;{V}/a.pdf)", "[r](a.pdf)"), "backslash": ("[r](\\/{V}/a.pdf)", "[r](a.pdf)"), "symlink": ("[r]({W}/ln.pdf)", "[r](a.pdf)"), "in a table": ("| f |\n|---|\n| ![x]({W}/p.png) |", "| f |\n|---|\n| ![x](p.png) |"),
     "in a quotation": ("> ![x\n> y]({W}/p.png)", "> ![x\n> y](p.png)"), "in a list": ("- a\n\n  - ![x]({W}/p.png)", "- a\n\n  - ![x](p.png)"), "over lines": ("[r](\n{W}/a.pdf\n)", "[r](\na.pdf\n)"), "a picture in a link": ("[![x]({W}/p.png)](https://a.example/)", "[![x](p.png)](https://a.example/)"),
     "in plain words": ("It is {W}/a.pdf, look.", "It is a.pdf, look."), "in plain words, at the end": ("It is {W}/a.pdf.", "It is a.pdf."), "in plain words, %20": ("It is {W}/my%20files/my%20plan.pdf", "It is my plan.pdf"), "between Chinese": ("文件在{W}/a.pdf的旁边", "文件在a.pdf的旁边"),
-    "the words of a link": ("[{W}/a.pdf](a.pdf)", "[a.pdf](a.pdf)"), "in code": ("`{W}/secret.pdf`", "`{W}/secret.pdf`"), "in a block of code": ("```\n[x]({W}/secret.pdf)\n```", "```\n[x]({W}/secret.pdf)\n```"), "indented": ("    [x]({W}/a.pdf)", "    [x]({W}/a.pdf)"),
+    "the words of a link": ("[{W}/a.pdf](a.pdf)", "[a.pdf](a.pdf)"), "in code": ("`{W}/secret.pdf`", "`{W}/secret.pdf`"), "behind the strokes of a block": ("```python {W}/secret.pdf\nx\n```",) * 2, "in a block of code": ("```\n[x]({W}/secret.pdf)\n```", "```\n[x]({W}/secret.pdf)\n```"), "indented": ("    [x]({W}/a.pdf)", "    [x]({W}/a.pdf)"),
     "the web": ("[x](https://a.example/) <https://a.example/b> <li@acme.example> [y](HTTPS://a.example) [z](mailto:li@acme.example)",) * 2, "a definition of the web": ("[x][r]\n\n[r]: https://a.example/",) * 2, "a footnote": ("x[^1]\n\n[^1]: Yes",) * 2, "a note": ("[重要]: 请在周五前回复\n[Note]: ~5 days, thanks!\n[1]: Smith 2020\n> [Alice]: hello",) * 2, "no words": ("![](docs/report.pdf) [](docs/report.pdf)", "![](report.pdf) [](report.pdf)"), "a word of an address": ("https://gitlab.example/tmp/x and /etc/hosts",) * 2,
 }
 REFUSED = {
@@ -67,7 +67,7 @@ def _written(text, desk):
     from urllib.parse import quote
 
     home = os.path.expanduser("~")
-    return text.format(W=desk, V=str(desk)[1:], Q=quote(str(desk) + "/", safe=""), H=home, HU=home.upper(), M=f"{home[:4]}**{home[4:]}**", B=home.replace("/", "\\/")) if "{" in text else text
+    return text.format(W=desk, V=str(desk)[1:], Q=quote(str(desk) + "/", safe=""), H=home, HU=home.upper(), M=f"{home[:-2]}**{home[-2:]}**", B=home.replace("/", "\\/")) if "{" in text else text
 
 
 @pytest.mark.parametrize("name", GOES)
@@ -98,6 +98,13 @@ def test_nothing_of_this_computer_is_touched_that_no_file_names(desk, monkeypatc
     monkeypatch.setattr(mail_paths, "read_folder_sync", lambda folder, look: reads.append(str(folder)) or (_ for _ in ()).throw(TimeoutError()))
     assert _settle(f"[r]({desk}/a.pdf) and [r]({desk}/docs/report.pdf)", desk / "a.pdf", desk / "docs/report.pdf", folder=desk).text == "[r](a.pdf) and [r](report.pdf)"
     assert reads == [str(desk)]
+
+
+def test_on_windows_a_file_url_leads_to_its_drive(monkeypatch):
+    monkeypatch.setattr(mail_paths.sys, "platform", "win32")
+    assert [mail_paths._path(said) for said in ("file:///C:/Users/me/a.pdf", "file://localhost/C:/a.pdf", "C:/a.pdf", "a/b.pdf")] == ["C:/Users/me/a.pdf", "C:/a.pdf", "C:/a.pdf", "a/b.pdf"]
+    monkeypatch.setattr(mail_paths.sys, "platform", "darwin")
+    assert mail_paths._path("file:///C:/a.pdf") == "/C:/a.pdf"
 
 
 def test_a_name_that_is_no_text_stops_nothing(desk):

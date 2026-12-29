@@ -17,7 +17,7 @@ import { copyTextToClipboard } from '@/lib/utils';
 import { CARD_BUTTON } from '../contactsPrimitives';
 import { EXCHANGED_STATE_KEYS, NOT_DELIVERED } from '../lettersListModel';
 import { sanitizeDisplayText, sanitizeStrangerName, senderReasonKey } from '../friendsModel';
-import { LetterFiles } from '../LetterFiles';
+import { drawnAtOnce, LetterFiles } from '../LetterFiles';
 import { LetterText } from '../LetterText';
 import { TalkButton } from '../TalkButton';
 import { SentFrom } from '../SentFrom';
@@ -263,7 +263,9 @@ function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: {
   const [whole, setWhole] = useState(!clamp);
   const text = sanitizeDisplayText(letter.text);
   const hasHtml = isFormattedOrdinaryOutgoing(letter);
-  const htmlResult = hasHtml ? readMailHtmlWithFiles(letter.html!, letter.files) : null;
+  // What is too much to draw at once is its name in the text, and a press away in the list below.
+  const drawable = hasHtml ? drawnAtOnce(letter.files) : [];
+  const htmlResult = hasHtml ? readMailHtmlWithFiles(letter.html!, letter.files.map((file) => (drawable.includes(file) ? file : { ...file, picture: null }))) : null;
   const htmlRefused = hasHtml && htmlResult === null;
   const inlineImages = htmlResult && htmlResult.inlineFiles.size > 0
     ? letter.files

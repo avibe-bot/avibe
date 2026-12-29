@@ -148,7 +148,7 @@ def _draw(text: str, tokens, files: Sequence[Shown] = ()) -> tuple[str, str, set
             _words(token.children, out, said, write, stand, line)
         elif token.type in ("fence", "code_block"):
             if info := (token.info or "").strip():
-                out.append("<p>"), write(info), out.append("</p>")
+                out.append("<p><code>"), write(info), out.append("</code></p>")  # Code like the rest of it: a path may stand here.
             out.append("<pre><code>"), write(token.content), out.append("</code></pre>")
         elif token.type == "hr":
             out.append("<hr>")

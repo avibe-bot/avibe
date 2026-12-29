@@ -24,7 +24,7 @@ const urlOf = (file: LetterFile) => (file.id ? `/api/media/${file.id}` : null);
 
 const whichOf = (file: { name: string; size: number }) => `${file.size}:${file.name}`;
 
-function drawnAtOnce(files: LetterFile[]) {
+export function drawnAtOnce(files: LetterFile[]) {
   let { points, bytes } = AT_ONCE;
   return files.filter((file) => {
     if (!file.picture) return false;

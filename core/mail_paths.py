@@ -62,6 +62,12 @@ def _reals(files: list[Enclosed], folder: str) -> dict[str, str]:
         return {path: os.path.abspath(path) for path in ours}
 
 
+def _path(said: str) -> str:
+    """What a destination says of a file: without `file://`, and on Windows without the stroke before its drive."""
+    path = os.path.expanduser(_FILE.sub("", said))
+    return path[1:] if sys.platform == "win32" and re.match(r"/[A-Za-z]:[\\/]", path) else path
+
+
 def _leads(written: str, files: list[Enclosed], folder: str) -> int | str | None:
     """The place of the file in the mail's list, `web`, `two` for a name that two of them have, or None: nowhere, for whoever gets it."""
     said = [each for each in dict.fromkeys((written.strip(), unquote(written.strip()))) if each]
@@ -71,7 +77,7 @@ def _leads(written: str, files: list[Enclosed], folder: str) -> int | str | None
         named = [n for n, file in enumerate(files) if unicodedata.normalize("NFC", each) in (file.own, unicodedata.normalize("NFC", os.path.basename(file.path)))]
         if named:
             return named[0] if len(named) == 1 else "two"
-    at = [os.path.join(folder or os.sep, os.path.expanduser(_FILE.sub("", each))) for each in said if "\0" not in each]
+    at = [os.path.join(folder or os.sep, _path(each)) for each in said if "\0" not in each]
     for path in at:
         for n, file in enumerate(files):
             if _key(path) in (_key(file.path), _key(file.real)):

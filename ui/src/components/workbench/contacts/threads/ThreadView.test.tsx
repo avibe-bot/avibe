@@ -318,6 +318,16 @@ describe('a mail thread, open', () => {
     expect(filesSection.textContent).toContain('plan.pdf');
     expect(filesSection.querySelector('[data-letter-pictures]')).toBeNull();
 
+    // Two that are too much together: the first is drawn, the other is its name in the text and stands in the list.
+    cleanup();
+    const large = { width: 9000, height: 5500 };
+    const many = letter(true, zhou, { ...waiting, html: '<p><img src="cid:1" alt="a.png"> <img src="cid:2" alt="b.png"> <img src="cid:3" alt="c.png"></p>',
+      files: ['a.png', 'b.png', 'c.png'].map((name, n) => ({ id: `pic_${n}`, name, size: 9_000, picture: large })) });
+    render(<SendLetterCard letter={many} partner={partner} subject="Large" now={NOW} inContacts={false} />);
+    expect([...document.querySelectorAll('[data-letter-body] img')].map((each) => each.getAttribute('alt'))).toEqual(['a.png', 'b.png']);
+    expect(document.querySelector('[data-letter-body]')!.textContent).toContain('c.png');
+    expect(document.querySelector('[data-letter-files]')!.textContent).toContain('c.png');
+
     // Anything else in <img> refuses the whole HTML string and shows it verbatim as plain text.
     cleanup();
     const badHtml = '<p><img src="https://evil.example/x.png" alt="photo.png"></p>';

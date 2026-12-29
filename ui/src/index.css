@@ -1858,8 +1858,9 @@ pre,
   white-space: inherit;
   overflow-wrap: inherit;
 }
+/* What cannot shrink so far (thirty columns on a phone) can still be reached. */
 .vr-markdown[data-untrusted-markdown] .vr-table-scroll {
-  overflow-x: visible;
+  overflow-x: auto;
 }
 .vr-markdown[data-untrusted-markdown] table {
   width: 100%;
