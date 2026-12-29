@@ -366,6 +366,8 @@
     "agentInitiatedContinuation": "Agent 主动发起的续接",
     "idleOwesAnswer": "它现在闲着，这边发给它的消息还没有回信。",
     "idleOwesWork": "它现在闲着，这边交给它的事还没有回信。",
+    "matterAsk": "它到哪一步了？已经结束的话，写 done 或 dropped。",
+    "matterNobodyWaits": "这件事是这边交给它的。接着往下交，或者就放着。",
     "promptEcho": {
       "scheduled": "⏰ 定时任务",
       "watch": "👀 监听",

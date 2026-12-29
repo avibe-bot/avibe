@@ -277,12 +277,13 @@ def session_ended(conn: Connection, session_id: str, now: datetime) -> None:
         conn.execute(sql(f"DELETE FROM {table} WHERE session_id = :sid"), {"sid": session_id})
 
 
-#: Matters somebody waits for, whose maker was not asked yet and has ended so many Turns since he last changed the words.
-UNCHANGED = (
-    "SELECT m.session_id, m.key, m.name, m.line, (SELECT count(*) FROM session_waits w WHERE w.on_session = m.session_id AND w.on_key = m.key) AS waiting "
-    "FROM session_matters m WHERE m.ended IS NULL AND m.asked_at IS NULL AND EXISTS (SELECT 1 FROM session_waits w WHERE w.on_session = m.session_id AND w.on_key = m.key) "
-    "AND (SELECT count(*) FROM (SELECT 1 FROM session_turns t WHERE t.session_id = m.session_id AND t.created_at > "
-    " coalesce((SELECT created_at FROM session_turns WHERE id = m.set_turn), m.set_at) AND t.state = 'terminal' LIMIT :turns)) >= :turns")
+#: Matters somebody waits for and whose maker was not asked yet, with how many of his Turns have ended since he last changed the
+#: words. Whoever waits is looked up first: that is a handful, however much is in hand.
+SOMEBODY_WAITS = (
+    "SELECT m.session_id, m.key, m.set_at, (SELECT count(*) FROM (SELECT 1 FROM session_turns t WHERE t.session_id = m.session_id "
+    f" AND t.created_at > coalesce((SELECT created_at FROM session_turns WHERE id = m.set_turn), m.set_at) AND t.state = 'terminal' LIMIT {SAME_WORDS})) AS turns "
+    "FROM (SELECT DISTINCT on_session, on_key FROM session_waits WHERE on_session IS NOT NULL) w "
+    "CROSS JOIN session_matters m ON m.session_id = w.on_session AND m.key = w.on_key WHERE m.ended IS NULL AND m.asked_at IS NULL")
 
 
 def ask(conn: Connection, session_id: str, key: str, now: datetime) -> bool:

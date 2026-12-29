@@ -253,6 +253,11 @@ def _goes_on(conn: Connection, session_id: str, since: str) -> bool:
     return False
 
 
+def does_nothing(conn: Connection, session_id: str, since: str) -> bool:
+    """Whether nothing will move this Session by itself any more, as the notice of an unanswered letter asks it."""
+    return not _goes_on(conn, session_id, since)
+
+
 def pending_return_queries(sender: str, recipient: str, run_id: str | None = None):
     """A return B→A still on its way defers the notice, not just the latest Run's callback.
 

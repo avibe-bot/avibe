@@ -1758,6 +1758,7 @@ class ScheduledTaskService:
                 "scheduled task service runtime work generation is already registered"
             )
         from core.handlers.delegation_safety_net import DelegationSafetyNet
+        from core.handlers.matter_news import MatterNews
 
         supervisor = self.controller.runtime_work_supervisor
         registered: list[RuntimeWorkRegistrationToken] = []
@@ -1770,9 +1771,11 @@ class ScheduledTaskService:
                 RuntimeWorkLane.FAILURE_NOTICES,
                 RuntimeWorkLane.STALE_RUNS,
                 RuntimeWorkLane.DELEGATION_SAFETY_NET,
+                RuntimeWorkLane.MATTER_NEWS,
             ):
                 handler = (
                     DelegationSafetyNet(self) if lane is RuntimeWorkLane.DELEGATION_SAFETY_NET
+                    else MatterNews(self) if lane is RuntimeWorkLane.MATTER_NEWS
                     else _ScheduledRuntimeWorkHandler(self, lane)
                 )
                 token = supervisor.register(
@@ -9046,7 +9049,7 @@ class ScheduledTaskService:
                 "source_kind": source_kind,
                 "source_actor": source_actor,
                 **{key: metadata[key] for key in ("message_number", "message_sender", "answers", "answers_words",
-                                                 "failed_message_number", "failed_message_target", "failed_message_words", "old_command")
+                                                 "failed_message_number", "failed_message_target", "failed_message_words", "old_command", "matter")
                    if metadata and key in metadata},
                 "source_session_id": (metadata or {}).get("source_session_id"),
                 "source_session_title": (metadata or {}).get("source_session_title"),

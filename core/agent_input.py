@@ -196,6 +196,7 @@ HARNESS_SOURCE_FIELDS = (
     "failed_message_target",
     "failed_message_words",
     "old_command",
+    "matter",
 )
 #: ``source_actor`` of a failure notice: ``<run>:notice:<status>`` (``core.scheduled_tasks``).
 _NOTICE_ACTOR_MARKER = ":notice:"
@@ -338,6 +339,8 @@ def harness_source(
         who = _token(spec.get("failed_message_target")) or (bot.group(1) if bot else session)
         what = f"your {_named(owed, spec.get('failed_message_words'))}" if type(owed) is int and owed > 0 else "the work you gave it"
         parts = [f"{who} is idle, {what}{_NO_ANSWER}"]
+    elif trigger == "agent_run" and source_kind == "callback" and isinstance(matter := spec.get("matter"), Mapping):
+        return _matter(matter)
     elif trigger == "agent_run" and source_kind == "callback" and actor.startswith("vault:"):
         parts = ["Vault request", _token(actor[len("vault:") :])]
     elif trigger == "agent_run" and source_kind == "callback" and _NOTICE_ACTOR_MARKER in actor:
@@ -381,6 +384,21 @@ def harness_source(
     else:
         parts = [trigger or "background input", run_id, origin]
     return " ".join(part for part in parts if part)
+
+
+def _matter(news: Mapping[str, Any]) -> str:
+    """What has happened to a matter that this Session waits for or has in hand (``core.handlers.matter_news``)."""
+    kind, name, who = news.get("kind"), " ".join(str(news.get("matter") or "").split()), _token(news.get("of"))
+    words = f': "{said}"' if (said := " ".join(str(news.get("words") or "").split()).replace('"', "'")) else ""
+    if kind == "ask":
+        waiting = news.get("waiting") or 1
+        line = " ".join(str(news.get("line") or "").split()).replace('"', "'")
+        return f'{waiting} {"is" if waiting == 1 else "are"} waiting for your {name}, which still says "{line}"'
+    if kind == "circle":
+        return f"nobody goes on here, each waits for the next: {' -> '.join(str(each) for each in news.get('ring') or ())}"
+    if kind == "gone":
+        return f"{who} is put away, and {name} with it"
+    return f'{name} of {who} {"was dropped" if kind == "dropped" else "is done"}{words}{"; nobody waits for it" if kind == "nobody_waits" else ""}'
 
 
 def _named(number: int, words: Any) -> str:
