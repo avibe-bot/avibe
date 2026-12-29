@@ -17,7 +17,10 @@ from core import command_runner, watch_worker
 from core.process_isolation import (
     PROCESS_IDENTITY_ENV,
     PersistedProcessIdentity,
+    capture_spawned_process_identity,
     fingerprint_process_marker,
+    new_process_identity_marker,
+    orphaned_process_tree_presence,
     process_group_identity_status,
     process_identity_subprocess_env,
 )
@@ -53,6 +56,39 @@ def _wait_for_pid_file(path: Path, *, timeout: float = 5.0) -> int:
             pass
         time.sleep(0.05)
     raise AssertionError(f"timed out waiting for valid pid in {path}")
+
+
+def test_live_supervisor_with_unreadable_marker_is_not_gone(monkeypatch):
+    """SCT-040: Windows has no surviving POSIX group to correct a false exit."""
+    marker = new_process_identity_marker()
+    # Keep the real supervisor waiting for its spec, before any command starts.
+    with subprocess.Popen(
+        _supervisor_command(), stdin=subprocess.PIPE, env=process_identity_subprocess_env(marker),
+        **_supervisor_isolation_kwargs(),
+    ) as worker:
+        try:
+            expected = capture_spawned_process_identity(worker.pid, marker)
+            assert expected is not None
+            denied = []
+            environ = psutil.Process.environ
+
+            def deny(process):
+                if process.pid == worker.pid:
+                    denied.append(process.pid)
+                    raise psutil.AccessDenied(process.pid)
+                return environ(process)
+
+            with monkeypatch.context() as m:
+                m.setattr(psutil.Process, "environ", deny)
+                presence = orphaned_process_tree_presence(
+                    logging.getLogger(__name__), "command worker", expected_identity=expected,
+                )
+            assert denied and worker.poll() is None
+            assert presence == "unknown"
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+            worker.wait(timeout=10)
 
 
 def test_watch_worker_hides_supervisor_identity_and_preserves_empty_arguments() -> None:

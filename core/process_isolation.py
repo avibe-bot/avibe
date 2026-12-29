@@ -890,7 +890,8 @@ def orphaned_process_tree_presence(
     copy, but for different reasons and with different remedies -- one is a running
     process, the other is a pass that could not look -- and only ``gone`` is proof
     that the recorded tree has stopped, which is what lets a caller both proceed and
-    retire the record.
+    retire the record. On Windows there is no process group to consult: an
+    occupied pid with an unreadable marker is still uncertain.
     """
 
     if not isinstance(expected_identity, PersistedProcessIdentity):

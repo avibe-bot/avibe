@@ -737,6 +737,45 @@ def test_marker_scan_skips_processes_it_cannot_inspect(monkeypatch: pytest.Monke
     )
 
 
+def test_marker_sweep_keeps_an_unverified_stamped_home(tmp_path, monkeypatch):
+    """A readable marker in a copied store does not override a denied home lookup."""
+    owner = tmp_path / "original"
+    copy = tmp_path / "copy"
+    owner.mkdir()
+    copy.mkdir()
+    monkeypatch.setenv("AVIBE_HOME", str(copy))
+    env = {PROCESS_IDENTITY_ENV: TEST_MARKER, process_isolation.PROCESS_HOME_ENV: str(owner)}
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    user = psutil.Process().username()
+    signals = []
+    worker = SimpleNamespace(
+        pid=os.getpid() + 1,
+        info={"uids": SimpleNamespace(real=uid, effective=uid, saved=uid), "username": user},
+        environ=lambda: env,
+        terminate=lambda: signals.append("terminate"),
+        kill=lambda: signals.append("kill"),
+    )
+
+    def process_iter(_attrs):
+        return iter([worker])
+
+    process_iter.cache_clear = lambda: None
+    monkeypatch.setattr(psutil, "process_iter", process_iter)
+    monkeypatch.setattr(psutil, "wait_procs", lambda victims, timeout: (victims, []))
+    stat = os.stat
+
+    def deny(path, *args, **kwargs):
+        if path == str(owner):
+            raise PermissionError
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", deny)
+    assert processes_carrying_marker(TEST_FINGERPRINT) == [worker]  # Hub restoration is read-only.
+    outcome = reap_marked_processes(logging.getLogger(__name__), "copy", worker_fingerprint=TEST_FINGERPRINT)
+    assert signals == []
+    assert outcome == "unconfirmed"
+
+
 def test_terminate_process_tree_by_pid_refuses_changed_marker(monkeypatch: pytest.MonkeyPatch) -> None:
     expected_identity = _persisted_identity()
     changed_identity = _live_identity(
