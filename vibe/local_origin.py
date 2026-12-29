@@ -490,12 +490,10 @@ async def _inspect(scope) -> _Origin:
     return state[_RESULT]
 
 
-async def check(scope) -> bool:
-    return _probe(scope) or (await _inspect(scope)).local
-
-
-async def confirmed(scope) -> bool:
-    return (await _inspect(scope)) is _Origin.LOCAL
+async def check(scope, *, challenge=False) -> bool:
+    if not challenge and _probe(scope):
+        return True
+    return (await _inspect(scope)).local
 
 
 def allowed(scope) -> bool:

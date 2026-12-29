@@ -4845,7 +4845,7 @@ async def health():
     if _DEVICE_LISTENER is not None and _is_direct_loopback_connection():
         from vibe.device_listener_readiness import CHALLENGE, _valid, acknowledgement
         challenge = request.headers.get(CHALLENGE)
-        if _valid(challenge) and await local_origin.confirmed(request._request.scope):
+        if _valid(challenge) and await local_origin.check(request._request.scope, challenge=True):
             result.headers.update(await acknowledgement(_DEVICE_LISTENER, challenge))
     return result
 

@@ -24,6 +24,7 @@ from websockets.exceptions import InvalidStatus
 from config import paths
 from config.v2_config import V2Config
 from core import surface_v1
+from tests.fixtures.device_serving_origin import joined_origin_scans
 from tests.ui_server_test_helpers import _save_config, remote_session_cookie
 from vibe import device_listener_readiness as proof, local_caller, local_origin, remote_access, runtime, ui_server as ui
 
@@ -32,7 +33,8 @@ from vibe import device_listener_readiness as proof, local_caller, local_origin,
 def listed_pids(monkeypatch):
     original = psutil.pids
     monkeypatch.setattr(psutil, 'pids', lambda: [os.getpid()])
-    return original
+    with joined_origin_scans(monkeypatch):
+        yield original
 
 
 @pytest.fixture
@@ -541,7 +543,7 @@ async def test_socket_read_failure(bound, monkeypatch, read, error, local):
     with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
         scope = _accepted(stack, server, table)
         assert await local_origin.check(scope) is local
-        assert not await local_origin.confirmed(scope)
+        assert scope['state'][local_origin._KEY].lookup is None
 
 
 @pytest.mark.parametrize('error', [psutil.NoSuchProcess, psutil.ZombieProcess])
@@ -567,7 +569,8 @@ async def test_candidate_rows_check_ports_then_addresses(bound, monkeypatch, cap
         rows = [SimpleNamespace(laddr=('unavailable', 0), raddr=endpoint),
                 SimpleNamespace(laddr=('127.0.0.2', client[1]), raddr=endpoint)]
         monkeypatch.setattr(psutil.Process, 'net_connections', lambda process, kind: rows)
-        assert await local_origin.confirmed(scope)
+        assert await local_origin.check(scope)
+        assert scope['state'][local_origin._KEY].lookup is not None
         assert 'reason=ValueError' not in caplog.text
         rows.extend([SimpleNamespace(laddr=('unavailable', client[1]), raddr=endpoint),
                      SimpleNamespace(laddr=client, raddr=endpoint)])
@@ -621,7 +624,7 @@ async def test_current_worker_lifetimes(bound, monkeypatch, caplog):
             live = _accepted(stack, server, table)
             after = {**live, 'state': live['state'].copy()}
             assert await asyncio.wait_for(local_origin.check(live), .5)
-            assert not await local_origin.confirmed(live) and 'reason=workers_stalled' in caplog.text
+            assert live['state'][local_origin._KEY].lookup is None and 'reason=workers_stalled' in caplog.text
             gates[0].set()
             assert not await waiting[0] and not await recent
             assert not await local_origin.check(after) and len(entered) == 4
@@ -763,16 +766,57 @@ async def test_exact_get_probes_do_not_set_connection_origin(ready_listener, loo
             assert (await client.request(method, path, headers={'Connection': 'close'})).status_code == 503
 
 
-async def test_health_challenge_requires_completed_local_lookup(ready_listener, monkeypatch):
+async def test_health_challenge_follows_request_origin(ready_listener, monkeypatch):
     monkeypatch.setattr(ui, '_DEVICE_LISTENER', 'c' * 32)
     attempts = Mock(side_effect=[psutil.AccessDenied(), OSError(errno.EMFILE, 'test'), []])
     monkeypatch.setattr(psutil.Process, 'net_connections', attempts)
     async with _listener() as client:
-        for expected in (False, False, True):
+        for expected in (True, False, True):
             r = await client.get('/health', headers={proof.CHALLENGE: 'd' * 32})
             assert r.status_code == 200 and r.json() == {'status': 'ok'}
             assert (proof.ACK in r.headers) is expected and (proof.LISTENER in r.headers) is expected
         assert attempts.call_count == 3
+
+
+async def test_first_device_probe_during_scan(ready_listener, monkeypatch):
+    remote_access._state_path().unlink()
+    monkeypatch.setattr(ui, '_DEVICE_LISTENER', 'c' * 32)
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def executable(process):
+        started.set()
+        release.wait(5)
+        return sys.executable
+
+    async def observe(scope, receive, send):
+        calls.append(scope['path'])
+        await ui.app(scope, receive, send)
+
+    monkeypatch.setattr(type(psutil.Process()._proc), 'exe', executable)
+    async with _listener(observe) as client:
+        monkeypatch.setenv('VIBE_UI_PORT', str(client.base_url.port))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            ticket = await ui.device_listener_ticket()
+            assert ticket == ('b' * 32, 'c' * 32, str(client.base_url).rstrip('/'))
+            assert calls == ['/health']
+        finally:
+            release.set()
+
+
+async def test_health_challenge_on_connector_connection(ready_listener, monkeypatch, lookups):
+    monkeypatch.setattr(ui, '_DEVICE_LISTENER', 'c' * 32)
+    async with _listener() as client:
+        invalid = await client.get('/health', headers={proof.CHALLENGE: 'invalid'})
+        assert not lookups and proof.ACK not in invalid.headers and proof.LISTENER not in invalid.headers
+        session = await client.get('/api/session')
+        _nonlocal(session)
+        reply = await client.get('/health', headers={proof.CHALLENGE: 'd' * 32})
+        assert invalid.extensions['network_stream'] is session.extensions['network_stream'] is reply.extensions['network_stream']
+        assert reply.status_code == 200 and reply.json() == {'status': 'ok'}
+        assert proof.ACK not in reply.headers and proof.LISTENER not in reply.headers
+        assert len(lookups) == 1
 
 
 async def test_signed_origin_probe_policy(ready_listener, lookups):
@@ -865,13 +909,15 @@ async def test_unprepared_local_origin_is_counted_once(bound, caplog):
 
 
 async def test_queued_peer_without_identity_keeps_local_decision(bound, monkeypatch, caplog):
+    table = local_origin._Connectors()
+    await _settled(table)
     monkeypatch.setattr(local_caller, '_at_the_other_end', lambda *ends: None)
     with socket.create_server(('127.0.0.1', 0)) as server, socket.create_connection(server.getsockname()) as client:
         with server.accept()[0] as sock:
             client.sendall(b'queued')
             assert sock.recv(1, socket.MSG_PEEK)
             scope = {'client': sock.getpeername(), 'server': sock.getsockname(), 'state': {
-                local_origin._KEY: local_origin._Connection(local_origin._Connectors(), sock),
+                local_origin._KEY: local_origin._Connection(table, sock),
             }}
             assert await local_origin.check(scope)
             assert 'reason=unidentified_peer' in caplog.text

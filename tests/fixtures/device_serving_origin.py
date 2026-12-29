@@ -5,8 +5,10 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 
 import httpx
+import psutil
 import pytest
 import uvicorn
 
@@ -21,7 +23,29 @@ from tests.fixtures.device_test_helpers import (
     start_until_ready,
 )
 from tests.test_internal_server import _build_controller_double
-from vibe import device_cutover_handoff as handoff, runtime, ui_server
+from vibe import device_cutover_handoff as handoff, local_origin, runtime, ui_server
+
+
+@contextmanager
+def joined_origin_scans(monkeypatch):
+    """Finish initial discovery and any scans it starts under this test's PID guard."""
+    threads = []
+
+    def tracked(**kwargs):
+        worker = threading.Thread(**kwargs)
+        threads.append(worker)
+        return worker
+
+    with monkeypatch.context() as patch:
+        patch.setattr(local_origin, 'threading', SimpleNamespace(
+            Thread=tracked, Lock=threading.Lock, get_ident=threading.get_ident,
+        ))
+        try:
+            yield
+        finally:
+            for worker in threads:
+                worker.join(WORKER_REAP_TIMEOUT_SECONDS)
+                assert not worker.is_alive(), 'origin scan did not finish'
 
 
 @contextmanager
@@ -119,5 +143,12 @@ def serving_prepared_origin(monkeypatch, prepare):
         port = sock.getsockname()[1]
         monkeypatch.setenv('VIBE_UI_PORT', str(port))
         stack.enter_context(ui_server.serving_device_listener())
+        # This in-process fixture has one listener and no external connector.
+        census = stack.enter_context(monkeypatch.context())
+        census.setattr(local_origin, 'psutil', SimpleNamespace(
+            pids=lambda: [os.getpid()], Process=psutil.Process, NoSuchProcess=psutil.NoSuchProcess,
+            AccessDenied=psutil.AccessDenied,
+        ))
+        stack.enter_context(joined_origin_scans(monkeypatch))
         stack.enter_context(_listening(ui_server.app, sock))
         yield f'http://127.0.0.1:{port}', controller
