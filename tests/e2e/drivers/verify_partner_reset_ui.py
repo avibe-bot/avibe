@@ -210,11 +210,11 @@ def run_check(
     reset_path = f"/api/sessions/{quote(session_id, safe='')}/reset"
     encoded_sid = quote(session_id, safe="")
     # Strictly attributed expected responses on an unpaired headless loopback fixture:
-    # - GET /api/show-pages/<sid> -> 404 (session has no Show Page)
+    # - GET /api/show-pages/<sid>/access -> 404 (ChatPage probeShowPageAccess when session has no Show Page)
     # - GET /api/sessions/<sid>/browser-handovers -> 404 (browser-channel extension disabled)
     # - GET /api/devices/requests/pending -> 403 (unpaired local fixture has no paired device viewer)
     expected_http_responses: set[tuple[str, str, int]] = {
-        ("GET", f"/api/show-pages/{encoded_sid}", 404),
+        ("GET", f"/api/show-pages/{encoded_sid}/access", 404),
         ("GET", f"/api/sessions/{encoded_sid}/browser-handovers", 404),
         ("GET", "/api/devices/requests/pending", 403),
     }
