@@ -364,18 +364,25 @@ function isRealUnlockResult<T extends { copyIndex?: unknown }>(
 }
 
 /**
- * On a fresh or reloaded page (`sessionVault.wrapMeta === null`), adopt the unlocked record's root
- * BEFORE firing `/passkey/verified` so `finally -> syncProtectedOperationStatus` does not bump
- * `rootEpoch` while the verification HTTP request is in flight and discard `rollback_clear_proof`.
- * Preserves the concurrent-rotation fence: if `rootEpoch` already moved or this tab holds a
- * different root, never adopt and let `resolveBoundProtectedFactorId` discard stale telemetry.
+ * On a fresh/reloaded page (`sessionVault.wrapMeta === null`) or an already-open tab whose cached
+ * root predates a passkey change made on another device (`!sameRoot(sessionVault.wrapMeta, attemptedRoot)`),
+ * adopt the unlocked record's root BEFORE firing `/passkey/verified` so `finally -> syncProtectedOperationStatus`
+ * does not bump `rootEpoch` while verification is in flight and drop `rollback_clear_proof`.
+ * Preserves the concurrent-rotation fence: if `rootEpoch` already moved during this op (or a durable
+ * setup is pending), never adopt and let `resolveBoundProtectedFactorId` discard stale telemetry.
  */
 function resolveOpVerifiedRootEpoch(
   result: { copyIndex?: unknown } | null | undefined,
   attemptedRoot: string | null,
   epochAt: number,
 ): number {
-  if (isRealUnlockResult(result) && sessionVault.wrapMeta === null && rootEpoch === epochAt && attemptedRoot) {
+  if (
+    isRealUnlockResult(result)
+    && !sessionVault.durableSetupPending
+    && rootEpoch === epochAt
+    && attemptedRoot
+    && !sameRoot(sessionVault.wrapMeta, attemptedRoot)
+  ) {
     writeRoot(attemptedRoot);
     return rootEpoch;
   }
@@ -1049,16 +1056,12 @@ export function useProtectedVault() {
       return;
     }
     const baseWrapMeta = baseVmkWrapMeta(wrapMeta);
-    if (sessionVault.wrapMeta !== null && !sameRoot(sessionVault.wrapMeta, baseWrapMeta)) {
-      setStatus(vaultStatusNow());
-      return;
-    }
     const askedAt = lockEpoch;
     // The sandbox has just opened this record, so a key it holds is this record's root's.
     const sandbox = await getVaultSandboxClient();
     const answer = await sandbox.status(baseWrapMeta);
     // A root learned or dropped since this operation started (a new setup, a discard) is newer.
-    if (rootAt !== rootEpoch || (sessionVault.wrapMeta !== null && !sameRoot(sessionVault.wrapMeta, baseWrapMeta))) {
+    if (rootAt !== rootEpoch) {
       setStatus(vaultStatusNow());
       return;
     }
