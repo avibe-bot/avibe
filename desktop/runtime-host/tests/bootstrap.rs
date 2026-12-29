@@ -4833,4 +4833,69 @@ async fn handover_code2_retries_once_without_failed_starts_and_checks_after_paus
         absent_host.post_pause_retry_state(Some(&orig), Some(&home)).await,
         PostPauseRetryState::Proceed
     );
+
+    // 5. bootstrap_after_handover_pause binds to the checked origin, runs without handover,
+    //    and abstains (None, 0 launches) if the endpoint moved or became occupied.
+    {
+        // (a) Endpoint changed from checked port to a different port -> abstains with 0 launches.
+        let other_origin = LoopbackOrigin::parse("http://127.0.0.1:5999").unwrap();
+        let moved_launcher = FakeLauncher::bundled();
+        let moved_host = runtime_host(
+            FakeProbe::serving([Served::Nothing]),
+            moved_launcher.clone(),
+            fast_settings(),
+        );
+        assert!(
+            moved_host
+                .bootstrap_after_handover_pause(&avibe_runtime_host::DiscardStatus, &other_origin)
+                .await
+                .is_none(),
+            "changed endpoint after pause must abstain"
+        );
+        assert_eq!(moved_launcher.calls(), 0);
+
+        // (b) Checked endpoint now shows Unknown, Foreign, Unmanaged, or Migrating -> abstains with 0 launches.
+        for served in [
+            Served::Starting,
+            Served::Migrating,
+            Served::Ready(None),
+            Served::Ready(Some(predecessor())),
+            Served::UiMismatch(bundle_id()),
+        ] {
+            let l = FakeLauncher::bundled();
+            let h = runtime_host(FakeProbe::serving([served]), l.clone(), fast_settings());
+            assert!(h
+                .bootstrap_after_handover_pause(&avibe_runtime_host::DiscardStatus, &orig)
+                .await
+                .is_none());
+            assert_eq!(l.calls(), 0);
+        }
+
+        // (c) Checked endpoint became ready Mine -> adopts with 0 launches.
+        let ready_launcher = FakeLauncher::bundled();
+        let ready_host = runtime_host(
+            FakeProbe::serving([Served::Ready(Some(bundle_id()))]),
+            ready_launcher.clone(),
+            fast_settings(),
+        );
+        let adopted = ready_host
+            .bootstrap_after_handover_pause(&avibe_runtime_host::DiscardStatus, &orig)
+            .await;
+        assert!(adopted.is_some_and(|s| s.phase == BootstrapPhase::Ready));
+        assert_eq!(ready_launcher.calls(), 0);
+
+        // (d) Checked endpoint is still Absent -> launches once WITHOUT handover (hand_over == false) and reaches Ready.
+        let retry_launcher = FakeLauncher::bundled();
+        let retry_host = runtime_host(
+            FakeProbe::serving([Served::Nothing, Served::Ready(Some(bundle_id()))]),
+            retry_launcher.clone(),
+            fast_settings(),
+        );
+        let retried = retry_host
+            .bootstrap_after_handover_pause(&avibe_runtime_host::DiscardStatus, &orig)
+            .await;
+        assert!(retried.is_some_and(|s| s.phase == BootstrapPhase::Ready));
+        assert_eq!(retry_launcher.calls(), 1);
+        assert_eq!(retry_launcher.handover_requests(), vec![false]);
+    }
 }

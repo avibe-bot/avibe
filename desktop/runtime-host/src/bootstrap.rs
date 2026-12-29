@@ -1394,6 +1394,33 @@ impl RuntimeHost {
 
     /// Runs the state machine once and returns its terminal status.
     pub async fn bootstrap(&self, sink: &dyn StatusSink, trigger: BootstrapTrigger) -> BootstrapStatus {
+        self.bootstrap_inner(sink, trigger, None)
+            .await
+            .expect("unrestricted bootstrap always produces a terminal status")
+    }
+
+    /// Runs the single automatic retry after a handover code-2 pause, bound to
+    /// `checked_origin` and without handover (`hand_over = false`).
+    ///
+    /// Returns `None` without launching anything if resolution moved to a
+    /// different origin, an external-home fence applies, or the endpoint no
+    /// longer proves `Presence::Absent` (or ready `Presence::Mine`, which is
+    /// adopted directly).
+    pub async fn bootstrap_after_handover_pause(
+        &self,
+        sink: &dyn StatusSink,
+        checked_origin: &LoopbackOrigin,
+    ) -> Option<BootstrapStatus> {
+        self.bootstrap_inner(sink, BootstrapTrigger::Recovery, Some(checked_origin))
+            .await
+    }
+
+    async fn bootstrap_inner(
+        &self,
+        sink: &dyn StatusSink,
+        trigger: BootstrapTrigger,
+        checked_absent_origin: Option<&LoopbackOrigin>,
+    ) -> Option<BootstrapStatus> {
         let (run, adopted_external) = {
             let mut state = self.launched_runtime();
             let run = state.begin_run();
@@ -1402,19 +1429,27 @@ impl RuntimeHost {
         let external_fence = matches!(trigger, BootstrapTrigger::Recovery | BootstrapTrigger::Retry)
             .then_some(adopted_external)
             .flatten();
-        publish(
-            sink,
-            if external_fence.is_some() {
-                BootstrapStatus::preparing_external_reconnect()
-            } else {
-                BootstrapStatus::preparing()
-            },
-        );
+        if checked_absent_origin.is_none() {
+            publish(
+                sink,
+                if external_fence.is_some() {
+                    BootstrapStatus::preparing_external_reconnect()
+                } else {
+                    BootstrapStatus::preparing()
+                },
+            );
+        }
         let (origin, resolved_launcher, resolved_home, forbid_launch_external_home, observed_presence) = match self
-            .resolve_for_bootstrap(run, sink, trigger, external_fence.as_ref())
+            .resolve_for_bootstrap(
+                run,
+                sink,
+                trigger,
+                external_fence.as_ref(),
+                checked_absent_origin.is_none(),
+            )
             .await
         {
-            Ok(BootstrapResolution::Adopted(status)) => return status,
+            Ok(BootstrapResolution::Adopted(status)) => return Some(status),
             Ok(BootstrapResolution::Endpoint {
                 origin,
                 launcher,
@@ -1423,15 +1458,23 @@ impl RuntimeHost {
                 observed,
             }) => (origin, launcher, home, forbid_launch_external_home, observed),
             Err(error) => {
-                return publish(
+                if checked_absent_origin.is_some() {
+                    return None;
+                }
+                return Some(publish(
                     sink,
                     BootstrapStatus::rejected(error.notice_code(), error.is_retryable()),
-                )
+                ));
             }
         };
         let same_external_origin = external_fence
             .as_ref()
             .is_some_and(|external| external.origin == origin);
+        if let Some(expected_origin) = checked_absent_origin {
+            if &origin != expected_origin || same_external_origin || forbid_launch_external_home {
+                return None;
+            }
+        }
         let identified = resolved_launcher
             .as_ref()
             .is_some_and(|launcher| launcher.expected_runtime_id().is_some());
@@ -1447,14 +1490,16 @@ impl RuntimeHost {
                 .is_some_and(|launcher| launcher.wants_runtime_replaced());
 
         let mut attempt = 1;
-        publish(
-            sink,
-            if same_external_origin || forbid_launch_external_home {
-                BootstrapStatus::reconnecting_external(&origin, attempt)
-            } else {
-                BootstrapStatus::probing(&origin, attempt)
-            },
-        );
+        if checked_absent_origin.is_none() {
+            publish(
+                sink,
+                if same_external_origin || forbid_launch_external_home {
+                    BootstrapStatus::reconnecting_external(&origin, attempt)
+                } else {
+                    BootstrapStatus::probing(&origin, attempt)
+                },
+            );
+        }
 
         // This app's Runtime and any Runtime that is not a desktop predecessor
         // are adopted. A predecessor with another desktop identity, and this
@@ -1468,97 +1513,125 @@ impl RuntimeHost {
             }
             None => self.observe_presence(run, &origin, resolved_launcher.as_ref()).await,
         };
-        match presence {
-            Presence::Unmanaged => {
-                return self
-                    .adopt(
-                        sink,
-                        &origin,
-                        (run, attempt),
-                        presence,
-                        resolved_launcher.as_ref(),
-                        resolved_home.as_deref(),
-                        BootstrapNoticeCode::Adopted,
-                    )
-                    .await;
+        if checked_absent_origin.is_some() {
+            match presence {
+                Presence::Mine { ready: true } => {
+                    return Some(
+                        self.adopt(
+                            sink,
+                            &origin,
+                            (run, attempt),
+                            presence,
+                            resolved_launcher.as_ref(),
+                            resolved_home.as_deref(),
+                            BootstrapNoticeCode::Ready,
+                        )
+                        .await,
+                    );
+                }
+                Presence::Absent => {}
+                _ => return None,
             }
-            _ if same_external_origin => {
-                return self
-                    .wait_for_external_reconnect(
-                        sink,
-                        run,
-                        &origin,
-                        resolved_launcher.as_ref(),
-                        resolved_home.as_deref(),
-                        attempt,
-                        presence,
-                        trigger,
-                        false,
-                    )
-                    .await;
+        } else {
+            match presence {
+                Presence::Unmanaged => {
+                    return Some(
+                        self.adopt(
+                            sink,
+                            &origin,
+                            (run, attempt),
+                            presence,
+                            resolved_launcher.as_ref(),
+                            resolved_home.as_deref(),
+                            BootstrapNoticeCode::Adopted,
+                        )
+                        .await,
+                    );
+                }
+                _ if same_external_origin => {
+                    return Some(
+                        self.wait_for_external_reconnect(
+                            sink,
+                            run,
+                            &origin,
+                            resolved_launcher.as_ref(),
+                            resolved_home.as_deref(),
+                            attempt,
+                            presence,
+                            trigger,
+                            false,
+                        )
+                        .await,
+                    );
+                }
+                Presence::Mine { ready: true } if replaces_own => {}
+                Presence::Mine { ready: true } => {
+                    return Some(
+                        self.adopt(
+                            sink,
+                            &origin,
+                            (run, attempt),
+                            presence,
+                            resolved_launcher.as_ref(),
+                            resolved_home.as_deref(),
+                            BootstrapNoticeCode::Adopted,
+                        )
+                        .await,
+                    );
+                }
+                Presence::Foreign { ready: true, .. } if !identified => {
+                    return Some(
+                        self.adopt(
+                            sink,
+                            &origin,
+                            (run, attempt),
+                            presence,
+                            resolved_launcher.as_ref(),
+                            resolved_home.as_deref(),
+                            BootstrapNoticeCode::Adopted,
+                        )
+                        .await,
+                    );
+                }
+                Presence::Foreign { .. }
+                    if identified && (!trigger.allows_handover() || forbid_launch_external_home) =>
+                {
+                    return Some(publish(sink, ownership_lost(&origin, attempt)));
+                }
+                _ if forbid_launch_external_home => {
+                    return Some(
+                        self.wait_for_external_reconnect(
+                            sink,
+                            run,
+                            &origin,
+                            resolved_launcher.as_ref(),
+                            resolved_home.as_deref(),
+                            attempt,
+                            presence,
+                            trigger,
+                            true,
+                        )
+                        .await,
+                    );
+                }
+                // A predecessor to hand over, starting, not provable, or nothing
+                // there. `vibe start` is idempotent and decides for itself whether
+                // a service already runs, and whether it may replace a predecessor.
+                _ => {}
             }
-            Presence::Mine { ready: true } if replaces_own => {}
-            Presence::Mine { ready: true } => {
-                return self
-                    .adopt(
-                        sink,
-                        &origin,
-                        (run, attempt),
-                        presence,
-                        resolved_launcher.as_ref(),
-                        resolved_home.as_deref(),
-                        BootstrapNoticeCode::Adopted,
-                    )
-                    .await;
-            }
-            Presence::Foreign { ready: true, .. } if !identified => {
-                return self
-                    .adopt(
-                        sink,
-                        &origin,
-                        (run, attempt),
-                        presence,
-                        resolved_launcher.as_ref(),
-                        resolved_home.as_deref(),
-                        BootstrapNoticeCode::Adopted,
-                    )
-                    .await;
-            }
-            Presence::Foreign { .. } if identified && (!trigger.allows_handover() || forbid_launch_external_home) => {
-                return publish(sink, ownership_lost(&origin, attempt));
-            }
-            _ if forbid_launch_external_home => {
-                return self
-                    .wait_for_external_reconnect(
-                        sink,
-                        run,
-                        &origin,
-                        resolved_launcher.as_ref(),
-                        resolved_home.as_deref(),
-                        attempt,
-                        presence,
-                        trigger,
-                        true,
-                    )
-                    .await;
-            }
-            // A predecessor to hand over, starting, not provable, or nothing
-            // there. `vibe start` is idempotent and decides for itself whether
-            // a service already runs, and whether it may replace a predecessor.
-            _ => {}
         }
 
         // A launcher may report its non-zero exit after an earlier bootstrap
         // timed out. Re-check the retained watch before deciding this run is
         // already waiting on a viable launch, reading its last verdict first.
         if let Some(notice) = self.retained_exit_failure(&origin).await {
-            return publish(sink, BootstrapStatus::failed(&origin, attempt, notice, true));
+            return Some(publish(sink, BootstrapStatus::failed(&origin, attempt, notice, true)));
         }
         // A development override points at another local Runtime and is treated
         // as externally managed. The shell must not start a differently
         // configured default Runtime and then wait on the override forever.
         let Some(launcher) = resolved_launcher.clone() else {
-            return publish(
+            return Some(publish(
                 sink,
                 BootstrapStatus::failed(
                     &origin,
@@ -1566,7 +1639,7 @@ impl RuntimeHost {
                     BootstrapNotice::new(BootstrapNoticeCode::RuntimeNotFound),
                     true,
                 ),
-            );
+            ));
         };
 
         // The login-shell PATH lookup can wait 10 s on a hanging startup file.
@@ -1586,7 +1659,7 @@ impl RuntimeHost {
         let launched = self.launch_if_needed(launcher.clone(), trigger.allows_handover(), prepared);
         drop(reservation);
         if let Err(error) = launched {
-            return publish(
+            return Some(publish(
                 sink,
                 BootstrapStatus::failed(
                     &origin,
@@ -1594,7 +1667,7 @@ impl RuntimeHost {
                     BootstrapNotice::new(error.notice_code()),
                     error.is_retryable(),
                 ),
-            );
+            ));
         }
 
         publish(sink, BootstrapStatus::starting(&origin, attempt));
@@ -1606,9 +1679,10 @@ impl RuntimeHost {
             .map(|attempt| attempt.watch.clone())
             .filter(|watch| watch.receipt_capable());
         if let Some(watch) = receipt_watch {
-            return self
-                .wait_for_startup_receipt(sink, run, origin, launcher, resolved_home, attempt, watch)
-                .await;
+            return Some(
+                self.wait_for_startup_receipt(sink, run, origin, launcher, resolved_home, attempt, watch)
+                    .await,
+            );
         }
 
         let mut budget = ReadyBudget::new(self.settings.ready_timeout);
@@ -1626,8 +1700,8 @@ impl RuntimeHost {
                 // one its start left.
                 Presence::Mine { ready: true } if replaces_own && !settled => {}
                 Presence::Mine { ready: true } => {
-                    return self
-                        .adopt(
+                    return Some(
+                        self.adopt(
                             sink,
                             &origin,
                             (run, attempt),
@@ -1636,11 +1710,12 @@ impl RuntimeHost {
                             resolved_home.as_deref(),
                             BootstrapNoticeCode::Ready,
                         )
-                        .await;
+                        .await,
+                    );
                 }
                 Presence::Unmanaged => {
-                    return self
-                        .adopt(
+                    return Some(
+                        self.adopt(
                             sink,
                             &origin,
                             (run, attempt),
@@ -1649,11 +1724,12 @@ impl RuntimeHost {
                             resolved_home.as_deref(),
                             BootstrapNoticeCode::Adopted,
                         )
-                        .await;
+                        .await,
+                    );
                 }
                 Presence::Foreign { ready: true, .. } if !identified => {
-                    return self
-                        .adopt(
+                    return Some(
+                        self.adopt(
                             sink,
                             &origin,
                             (run, attempt),
@@ -1662,7 +1738,8 @@ impl RuntimeHost {
                             resolved_home.as_deref(),
                             BootstrapNoticeCode::Adopted,
                         )
-                        .await;
+                        .await,
+                    );
                 }
                 _ => {}
             }
@@ -1670,15 +1747,15 @@ impl RuntimeHost {
             // wait would be spent polling an address that will never answer.
             // Its exit also says whether it declined or failed a handover.
             if let Some(code) = self.clear_failed_launch() {
-                return publish(
+                return Some(publish(
                     sink,
                     BootstrapStatus::failed(&origin, attempt, BootstrapNotice::new(code), true),
-                );
+                ));
             }
             // While the helper runs, a predecessor may be the one it is
             // replacing. Once it has exited, one still serving was not replaced.
             if identified && settled && matches!(presence, Presence::Foreign { .. }) {
-                return publish(sink, ownership_lost(&origin, attempt));
+                return Some(publish(sink, ownership_lost(&origin, attempt)));
             }
             publish(sink, budget.starting(&origin, attempt));
         }
@@ -1687,10 +1764,10 @@ impl RuntimeHost {
         // still failed the entire readiness budget. An unresolved launcher is
         // retained so Retry cannot overlap a command that is still running.
         self.clear_successful_launch();
-        publish(
+        Some(publish(
             sink,
             BootstrapStatus::failed(&origin, attempt, budget.timeout_notice(), true),
-        )
+        ))
     }
 
     /// Waits for an externally managed Runtime to answer during in-session
@@ -2013,6 +2090,7 @@ impl RuntimeHost {
         sink: &dyn StatusSink,
         trigger: BootstrapTrigger,
         external_fence: Option<&ExternalAdoption>,
+        allow_fast_adopt: bool,
     ) -> Result<BootstrapResolution, LaunchError> {
         if let Some(origin) = self.settings.origin_override.as_deref() {
             return LoopbackOrigin::parse(origin)
@@ -2041,53 +2119,55 @@ impl RuntimeHost {
             .map_err(|_| LaunchError::EndpointOutput)??;
 
         let mut hint_probe: Option<(LoopbackOrigin, Presence)> = None;
-        if let Some(hint_origin) = hint_origin {
-            let expected = resolved.expected_runtime_id();
-            let identified = expected.is_some();
-            let presence = self.probe.presence(&hint_origin, expected).await;
-            let same_external_origin = external_fence.is_some_and(|external| external.origin == hint_origin);
-            let fast_adoptable = if same_external_origin {
-                presence == Presence::Unmanaged
-            } else {
-                can_fast_adopt(
-                    &presence,
-                    identified,
-                    trigger,
-                    cfg!(target_os = "macos"),
-                    !forbid_launch_external_home && resolved.wants_runtime_replaced(),
-                )
-            };
-            if fast_adoptable {
-                if !self.receipt_run_current(run) {
-                    return Ok(BootstrapResolution::Adopted(publish(
-                        sink,
-                        receipt_invalid(&hint_origin, 1),
-                    )));
-                }
-                self.launched_runtime().observe(run, &presence, Some(&resolved));
-                resolved.record_bootstrap_event("endpoint.fast_path.adopted");
-                publish(
-                    sink,
-                    if external_fence.is_some() {
-                        BootstrapStatus::reconnecting_external(&hint_origin, 1)
-                    } else {
-                        BootstrapStatus::probing(&hint_origin, 1)
-                    },
-                );
-                let status = self
-                    .adopt(
-                        sink,
-                        &hint_origin,
-                        (run, 1),
-                        presence,
-                        Some(&resolved),
-                        resolved_home.as_deref(),
-                        BootstrapNoticeCode::Adopted,
+        if allow_fast_adopt {
+            if let Some(hint_origin) = hint_origin {
+                let expected = resolved.expected_runtime_id();
+                let identified = expected.is_some();
+                let presence = self.probe.presence(&hint_origin, expected).await;
+                let same_external_origin = external_fence.is_some_and(|external| external.origin == hint_origin);
+                let fast_adoptable = if same_external_origin {
+                    presence == Presence::Unmanaged
+                } else {
+                    can_fast_adopt(
+                        &presence,
+                        identified,
+                        trigger,
+                        cfg!(target_os = "macos"),
+                        !forbid_launch_external_home && resolved.wants_runtime_replaced(),
                     )
-                    .await;
-                return Ok(BootstrapResolution::Adopted(status));
+                };
+                if fast_adoptable {
+                    if !self.receipt_run_current(run) {
+                        return Ok(BootstrapResolution::Adopted(publish(
+                            sink,
+                            receipt_invalid(&hint_origin, 1),
+                        )));
+                    }
+                    self.launched_runtime().observe(run, &presence, Some(&resolved));
+                    resolved.record_bootstrap_event("endpoint.fast_path.adopted");
+                    publish(
+                        sink,
+                        if external_fence.is_some() {
+                            BootstrapStatus::reconnecting_external(&hint_origin, 1)
+                        } else {
+                            BootstrapStatus::probing(&hint_origin, 1)
+                        },
+                    );
+                    let status = self
+                        .adopt(
+                            sink,
+                            &hint_origin,
+                            (run, 1),
+                            presence,
+                            Some(&resolved),
+                            resolved_home.as_deref(),
+                            BootstrapNoticeCode::Adopted,
+                        )
+                        .await;
+                    return Ok(BootstrapResolution::Adopted(status));
+                }
+                hint_probe = Some((hint_origin, presence));
             }
-            hint_probe = Some((hint_origin, presence));
         }
 
         let endpoint_launcher = resolved.clone();
