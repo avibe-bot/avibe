@@ -60,10 +60,11 @@ APP_SHA256 = os.environ.get(
     "TRACE_APP_SHA256",
     "d5f5c5b551a01916a9e90854c3f0c067ef638e247828d609f26c6dddb9dc164d",
 ).strip()
-UI_DIST_DIR = Path(os.environ["TRACE_UI_DIST_DIR"]).resolve()
+UI_SRC_DIR = Path(os.environ["TRACE_UI_SRC_DIR"]).resolve()
+UI_DIST_DIR = UI_SRC_DIR / "ui" / "dist"
 UI_REF = os.environ.get("TRACE_UI_REF", "unknown")
-CANDIDATE_UI_DIST_RAW = os.environ.get("TRACE_CANDIDATE_UI_DIST_DIR", "").strip()
-CANDIDATE_UI_DIST_DIR = Path(CANDIDATE_UI_DIST_RAW).resolve() if CANDIDATE_UI_DIST_RAW else None
+CANDIDATE_UI_SRC_RAW = os.environ.get("TRACE_CANDIDATE_UI_SRC_DIR", "").strip()
+CANDIDATE_UI_SRC_DIR = Path(CANDIDATE_UI_SRC_RAW).resolve() if CANDIDATE_UI_SRC_RAW else None
 CANDIDATE_UI_REF = os.environ.get("TRACE_CANDIDATE_UI_REF", "").strip()
 ARCHIVED_COUNT = int(os.environ.get("TRACE_ARCHIVED_COUNT", "400"))
 INBOX_COUNT = int(os.environ.get("TRACE_INBOX_COUNT", "200"))
@@ -1450,6 +1451,9 @@ class ProbeControllerServer:
                 self.end_headers()
 
             def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/ping":
+                    self._send({"ok": True})
+                    return
                 if self.path == "/command":
                     try:
                         cmd = ctrl._cmd_q.get(timeout=0.5)
@@ -1633,18 +1637,34 @@ class ProbeControllerServer:
             self._thread = None
 
 
-def _install_same_origin_probe_proxy(*, python_bin: Path, probe_port: int) -> str:
-    """Append an outermost Starlette middleware to the isolated runtime's vibe/ui_server.py
-    proxying same-origin `/__perf_probe_api/*` to the local ProbeControllerServer so WKWebView
-    never hits cross-port CORS/CSP/CSRF blocks."""
-    cp = subprocess.run(
-        [str(python_bin), "-I", "-B", "-c", "import vibe.ui_server as u; print(u.__file__)"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=True,
+def _resolve_hydrated_python(home: Path) -> Path:
+    pointer_path = (
+        home / "Library" / "Application Support" / "bot.avibe.desktop" / "current-runtime.json"
     )
-    ui_server_path = Path(cp.stdout.strip())
+    if not pointer_path.is_file():
+        raise TraceError(f"missing_current_runtime_pointer:{pointer_path}")
+    pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+    return Path(str(pointer["python"]))
+
+
+def _patch_src_tree_for_probe(
+    *,
+    src_root: Path,
+    probe_port: int,
+    ui_ref: str,
+) -> dict[str, Any]:
+    """Inject `/__perf_probe.js` into `<src_root>/ui/dist/index.html` and add an outermost
+    same-origin `/__perf_probe_api/*` proxy middleware to `<src_root>/vibe/ui_server.py`.
+
+    Leaves `trees.noindex` and signed `Avibe.app` 100% untouched!
+    """
+    ui_server_path = src_root / "vibe" / "ui_server.py"
+    ui_dist = src_root / "ui" / "dist"
+    if not ui_server_path.is_file():
+        raise TraceError(f"missing_src_ui_server:{ui_server_path}")
+    if not (ui_dist / "index.html").is_file():
+        raise TraceError(f"missing_src_ui_dist:{ui_dist}")
+
     src = ui_server_path.read_text(encoding="utf-8")
     marker = "# __AVIBE_PERF_PROBE_PROXY__"
     if marker in src:
@@ -1677,70 +1697,122 @@ async def _avibe_perf_probe_proxy_mw(starlette_request, call_next):
     return await call_next(starlette_request)
 """
     ui_server_path.write_text(src + snippet, encoding="utf-8")
-    return str(ui_server_path)
 
-
-def _swap_ui_dist_and_inject_probe(
-    *,
-    home: Path,
-    ui_dist_src: Path,
-    probe_port: int,
-    ui_ref: str = UI_REF,
-) -> dict[str, Any]:
-    pointer_path = (
-        home / "Library" / "Application Support" / "bot.avibe.desktop" / "current-runtime.json"
-    )
-    if not pointer_path.is_file():
-        raise TraceError(f"missing_current_runtime_pointer:{pointer_path}")
-    pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
-    python_bin = Path(str(pointer["python"]))
-    proxy_file = _install_same_origin_probe_proxy(python_bin=python_bin, probe_port=probe_port)
-    cp = subprocess.run(
-        [str(python_bin), "-I", "-B", "-c", "from vibe.runtime import get_ui_dist_path; print(get_ui_dist_path())"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=True,
-    )
-    target_dist = Path(cp.stdout.strip())
-    if not (target_dist / "index.html").is_file():
-        raise TraceError(f"unexpected_target_ui_dist:{target_dist}")
-    if not (ui_dist_src / "index.html").is_file():
-        raise TraceError(f"missing_source_ui_dist:{ui_dist_src}")
-
-    backup_dist = target_dist.with_name("dist.orig")
-    if not backup_dist.exists():
-        shutil.move(str(target_dist), str(backup_dist))
-    else:
-        shutil.rmtree(target_dist)
-    shutil.copytree(ui_dist_src, target_dist)
-
-    # Remove any precompressed index.html.br so ui_server serves our modified index.html.
-    for br in (target_dist / "index.html.br", target_dist / "index.html.gz"):
+    for br in (ui_dist / "index.html.br", ui_dist / "index.html.gz"):
         if br.exists():
             br.unlink()
 
-    probe_js_path = target_dist / "__perf_probe.js"
-    probe_js_path.write_text(_build_probe_js("/__perf_probe_api"), encoding="utf-8")
+    (ui_dist / "__perf_probe.js").write_text(_build_probe_js("/__perf_probe_api"), encoding="utf-8")
 
-    index_path = target_dist / "index.html"
+    index_path = ui_dist / "index.html"
     html = index_path.read_text(encoding="utf-8")
     tag = f'<script src="/__perf_probe.js?ref={ui_ref[:10]}"></script>'
-    if "<head>" in html:
-        html = html.replace("<head>", f"<head>\n    {tag}", 1)
-    elif "</head>" in html:
-        html = html.replace("</head>", f"    {tag}\n  </head>", 1)
-    else:
-        html = tag + "\n" + html
-    index_path.write_text(html, encoding="utf-8")
+    if "__perf_probe.js" not in html:
+        if "<head>" in html:
+            html = html.replace("<head>", f"<head>\n    {tag}", 1)
+        elif "</head>" in html:
+            html = html.replace("</head>", f"    {tag}\n  </head>", 1)
+        else:
+            html = tag + "\n" + html
+        index_path.write_text(html, encoding="utf-8")
 
     return {
-        "runtime_python": str(python_bin),
-        "proxy_ui_server": proxy_file,
-        "target_ui_dist": str(target_dist),
-        "source_ui_dist": str(ui_dist_src),
+        "src_root": str(src_root),
+        "ui_dist": str(ui_dist),
         "ui_ref": ui_ref,
     }
+
+
+def _unmanaged_service_env(desktop_env: dict[str, str], src_root: Path) -> dict[str, str]:
+    env = {
+        k: v
+        for k, v in desktop_env.items()
+        if not k.startswith("AVIBE_DESKTOP_")
+    }
+    env["PYTHONPATH"] = str(src_root)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["AVIBE_PORT"] = str(PORT)
+    return env
+
+
+def _start_unmanaged_service(
+    *,
+    python_bin: Path,
+    src_root: Path,
+    desktop_env: dict[str, str],
+    api: LoopbackApiClient,
+) -> None:
+    env = _unmanaged_service_env(desktop_env, src_root)
+    cp = subprocess.run(
+        [str(python_bin), "-B", "-m", "vibe", "start"],
+        cwd=src_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    if cp.returncode != 0:
+        raise TraceError(
+            f"unmanaged_vibe_start_failed rc={cp.returncode} out={cp.stdout[-300:]} err={cp.stderr[-300:]}"
+        )
+
+    deadline = time.monotonic() + 60.0
+    while time.monotonic() < deadline:
+        try:
+            st, body = api.get_raw("/ready", timeout=2.0)
+            if (
+                st == 200
+                and body.get("product") == "avibe"
+                and body.get("ready") is True
+                and "desktop_runtime_id" not in body
+            ):
+                break
+        except Exception:
+            pass
+        time.sleep(0.3)
+    else:
+        raise TraceError("unmanaged_vibe_ready_timeout")
+
+    # Verify served HTML + same-origin proxy BEFORE launching Avibe.app!
+    with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
+        root_html = r.read().decode("utf-8", errors="replace")
+    if "__perf_probe.js" not in root_html:
+        raise TraceError(f"served_index_missing_probe len={len(root_html)}")
+    with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/__perf_probe_api/ping", timeout=5) as r:
+        ping = json.loads(r.read().decode("utf-8"))
+    if not ping.get("ok"):
+        raise TraceError(f"same_origin_probe_proxy_failed:{ping}")
+    _log(f"Unmanaged vibe ready at {src_root} (has_probe=True, proxy_ping=ok)")
+
+
+def _stop_unmanaged_service(
+    *,
+    python_bin: Path,
+    src_root: Path,
+    desktop_env: dict[str, str],
+    avibe_home: Path,
+) -> None:
+    env = _unmanaged_service_env(desktop_env, src_root)
+    subprocess.run(
+        [str(python_bin), "-B", "-m", "vibe", "stop"],
+        cwd=src_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    # Ensure vibe.pid and vibe-ui.pid are gone cleanly.
+    for pname in ("vibe.pid", "vibe-ui.pid"):
+        pfile = avibe_home / "runtime" / pname
+        if pfile.is_file():
+            try:
+                pid = int(pfile.read_text(encoding="utf-8").strip().splitlines()[0])
+                os.kill(pid, signal.SIGTERM)
+            except Exception:
+                pass
+    time.sleep(0.8)
 
 
 def main() -> int:
@@ -1936,16 +2008,24 @@ def main() -> int:
             get_tracked_pids=_get_tracked_pids,
         )
         probe_port = ctrl.start()
-        swap_info = _swap_ui_dist_and_inject_probe(
-            home=home,
-            ui_dist_src=UI_DIST_DIR,
+        hydrated_python = _resolve_hydrated_python(home)
+        active_src_root: Path | None = UI_SRC_DIR
+        swap_info = _patch_src_tree_for_probe(
+            src_root=UI_SRC_DIR,
             probe_port=probe_port,
+            ui_ref=UI_REF,
         )
-        report["ui_swap"] = swap_info
-        _log(f"Phase 3 done: swapped ui/dist at {swap_info['target_ui_dist']} (probe port={probe_port})")
+        report["ui_swap"] = {**swap_info, "runtime_python": str(hydrated_python)}
+        _log(f"Phase 3: Starting unmanaged baseline vibe from {UI_SRC_DIR} (probe port={probe_port})...")
+        _start_unmanaged_service(
+            python_bin=hydrated_python,
+            src_root=UI_SRC_DIR,
+            desktop_env=desktop_env,
+            api=api,
+        )
 
-        # ---------------- PHASE 4: Relaunch real signed Avibe.app & run traces ----------------
-        _log("Phase 4: Relaunching real signed Avibe.app with swapped ui/dist...")
+        # ---------------- PHASE 4: Launch unmodified signed Avibe.app (adopts unmanaged service) ----------------
+        _log("Phase 4: Launching unmodified signed Avibe.app to adopt baseline 8bcfe90626...")
         relaunch_proc = subprocess.Popen(
             [str(app_ref["binary"])],
             cwd=case_root,
@@ -1957,21 +2037,6 @@ def main() -> int:
         )
         relaunch_pid_holder["app"] = relaunch_proc.pid
         owned_pids.add(relaunch_proc.pid)
-
-        # Wait for HTTP /ready
-        deadline = time.monotonic() + 120.0
-        while time.monotonic() < deadline:
-            if relaunch_proc.poll() is not None:
-                raise TraceError(f"relaunch_exited_early rc={relaunch_proc.returncode}")
-            try:
-                st, body = api.get_raw("/ready", timeout=2.0)
-                if st == 200 and body.get("ready") is True:
-                    break
-            except Exception:
-                pass
-            time.sleep(0.5)
-        else:
-            raise TraceError("relaunch_ready_timeout")
 
         # Sanity-check backend sees our 400 archived & 200 inbox sessions
         arch_check = api.call("GET", "/api/archived-chats?limit=30")
@@ -1987,18 +2052,8 @@ def main() -> int:
         if int(arch_check.get("total") or 0) < ARCHIVED_COUNT:
             raise TraceError(f"archived_total_too_low:{report['api_check']}")
 
-        # Sanity-check served index.html carries our probe script + webkit PIDs exist
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
-                root_html = r.read().decode("utf-8", errors="replace")
-            _log(
-                f"GET / check: len={len(root_html)} has_probe={'__perf_probe.js' in root_html} "
-                f"webkit_pids={_list_webkit_pids()}"
-            )
-        except Exception as exc:
-            _log(f"GET / check failed: {exc!r}")
-
         # Activate Avibe.app window (best-effort) so WKWebView is foregrounded on hosted macOS.
+        time.sleep(2.0)
         subprocess.run(
             ["/usr/bin/osascript", "-e", 'tell application id "bot.avibe.desktop" to activate'],
             capture_output=True,
@@ -2153,27 +2208,38 @@ def main() -> int:
         except Exception:
             pass
 
-        # ---------------- PHASE 5 (OPTIONAL): Same-VM Candidate UI (e.g. PR #6949) ----------------
-        if CANDIDATE_UI_DIST_DIR is not None and CANDIDATE_UI_DIST_DIR.is_dir():
+        # ---------------- PHASE 5 (OPTIONAL): Same-VM Candidate UI+Backend (e.g. PR #6949) ----------------
+        if CANDIDATE_UI_SRC_DIR is not None and CANDIDATE_UI_SRC_DIR.is_dir():
             _log(
-                f"Phase 5: Stopping Avibe.app cleanly to swap ui/dist to candidate {CANDIDATE_UI_REF}..."
+                f"Phase 5: Stopping Avibe.app & baseline service to switch to candidate {CANDIDATE_UI_REF}..."
             )
             _stop_app_and_runtime(case_root, relaunch_proc.pid, owned_pids)
+            _stop_unmanaged_service(
+                python_bin=hydrated_python,
+                src_root=UI_SRC_DIR,
+                desktop_env=desktop_env,
+                avibe_home=avibe_home,
+            )
             owned_pids.clear()
             relaunch_proc = None
             relaunch_pid_holder["app"] = None
             ctrl.ready_event.clear()
             ctrl.ready_payload = {}
 
-            cand_swap = _swap_ui_dist_and_inject_probe(
-                home=home,
-                ui_dist_src=CANDIDATE_UI_DIST_DIR,
+            cand_swap = _patch_src_tree_for_probe(
+                src_root=CANDIDATE_UI_SRC_DIR,
                 probe_port=probe_port,
                 ui_ref=CANDIDATE_UI_REF or "candidate",
             )
-            _log(
-                f"Phase 5: Swapped ui/dist to candidate {CANDIDATE_UI_REF}; relaunching Avibe.app..."
+            active_src_root = CANDIDATE_UI_SRC_DIR
+            _log(f"Phase 5: Starting unmanaged candidate vibe from {CANDIDATE_UI_SRC_DIR}...")
+            _start_unmanaged_service(
+                python_bin=hydrated_python,
+                src_root=CANDIDATE_UI_SRC_DIR,
+                desktop_env=desktop_env,
+                api=api,
             )
+            _log(f"Phase 5: Relaunching unmodified signed Avibe.app to adopt candidate {CANDIDATE_UI_REF}...")
             pre_webkit = _list_webkit_pids()
             relaunch_proc = subprocess.Popen(
                 [str(app_ref["binary"])],
@@ -2187,22 +2253,7 @@ def main() -> int:
             relaunch_pid_holder["app"] = relaunch_proc.pid
             owned_pids.add(relaunch_proc.pid)
 
-            deadline = time.monotonic() + 120.0
-            while time.monotonic() < deadline:
-                if relaunch_proc.poll() is not None:
-                    raise TraceError(
-                        f"candidate_relaunch_exited_early rc={relaunch_proc.returncode}"
-                    )
-                try:
-                    st, body = api.get_raw("/ready", timeout=2.0)
-                    if st == 200 and body.get("ready") is True:
-                        break
-                except Exception:
-                    pass
-                time.sleep(0.5)
-            else:
-                raise TraceError("candidate_relaunch_ready_timeout")
-
+            time.sleep(2.0)
             subprocess.run(
                 ["/usr/bin/osascript", "-e", 'tell application id "bot.avibe.desktop" to activate'],
                 capture_output=True,
@@ -2308,6 +2359,18 @@ def main() -> int:
             relaunch_proc.pid if relaunch_proc is not None else None,
             owned_pids,
         )
+        try:
+            _py = _resolve_hydrated_python(home)
+            for _sr in (CANDIDATE_UI_SRC_DIR, UI_SRC_DIR):
+                if _sr is not None and _sr.is_dir():
+                    _stop_unmanaged_service(
+                        python_bin=_py,
+                        src_root=_sr,
+                        desktop_env=desktop_env,
+                        avibe_home=avibe_home,
+                    )
+        except Exception:
+            pass
         out_file = EVIDENCE_DIR / "trace-result.json"
         out_file.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
         _log(f"Wrote {out_file} (ok={report['ok']})")
