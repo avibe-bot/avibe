@@ -28,7 +28,7 @@ from modules.agents.vibey.tools import ToolSuite
 from storage import agent_events_service, message_deliveries, messages_service, tool_activity_service
 from storage.background import SQLiteBackgroundTaskStore
 from storage.models import agent_sessions
-from tests.agent_core.fakes import SELECTION, FakeJobHost, FakeModelRouter, ScriptedProvider, assistant
+from tests.agent_core.fakes import SELECTION, FakeJobHost, FakeModelRouter, ScriptedProvider, assistant, quiet_ends  # noqa: F401
 from tests.test_vibey_agent import (  # noqa: F401 (fixtures)
     _SCOPES,
     _Harness,
@@ -43,20 +43,7 @@ from tests.test_session_delivery_fsm import _context
 from tests.ui_server_test_helpers import csrf_headers, remote_peer, remote_session_cookie, save_config
 
 
-@pytest.fixture(autouse=True)
-def _ends_quietly(monkeypatch):
-    """These partners say everything in final messages, and are told each time that nobody reads them."""
-    from scripts.restore_point_guest import ends_quietly_when_asked_again
-    from tests.agent_core import fakes
-
-    begun = fakes.ScriptedProvider.__init__
-
-    def begin(self, scripts):
-        begun(self, scripts)
-        ends_quietly_when_asked_again(self)
-
-    monkeypatch.setattr(fakes.ScriptedProvider, "__init__", begin)
-
+pytestmark = pytest.mark.usefixtures("quiet_ends")
 
 
 def _wire_bytes(request):
