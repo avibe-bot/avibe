@@ -7108,17 +7108,15 @@ class SessionTurnManager:
                 else:
                     if stop_context.platform_specific is None:
                         stop_context.platform_specific = {}
-                    stop_context.platform_specific.update(
-                        {
-                            "turn_token": logical_turn_id,
-                            "agent_runtime_turn_key": str(
-                                durable_turn.get("runtime_key") or ""
-                            ),
-                            "agent_runtime_turn_token": str(
-                                durable_turn.get("runtime_turn_id") or ""
-                            ),
-                        }
-                    )
+                    stop_context.platform_specific["turn_token"] = logical_turn_id
+                    runtime = (str(durable_turn.get("runtime_key") or ""), str(durable_turn.get("runtime_turn_id") or ""))
+                    # A Turn that outlived its Avibe still names that one's runtime turn. Stamped with it, the Stop's own
+                    # ending would be dropped here as a superseded one, and the Turn would never end.
+                    owns = getattr(getattr(self.controller, "agent_service", None), "runtime_turn_is_current", None)
+                    if not callable(owns) or owns(*runtime):
+                        stop_context.platform_specific.update(
+                            agent_runtime_turn_key=runtime[0], agent_runtime_turn_token=runtime[1],
+                        )
         return runtime_turn, stop_context, unavailable_reason
 
     async def _signal_interrupt(
@@ -17070,6 +17068,8 @@ class SessionTurnManager:
             settled_by=(
                 str((sink or {}).get("settled_by") or "")
                 or (current.cancel_settled_by if current is not None else None)
+                # A Turn that outlived its Avibe has no runner here to say that it was stopped; its ending says so.
+                or (SETTLED_BY_STOPPED if latched_settlement == SETTLED_BY_STOPPED else None)
             ),
             terminal_evidence=(
                 dict(latch.get("terminal_evidence") or {})

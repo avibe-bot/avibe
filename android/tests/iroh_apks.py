@@ -1,5 +1,6 @@
 """Verify the native library matrix for direct downloads, test APKs and the release bundle."""
 
+import argparse
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -12,9 +13,14 @@ ABIS = ARM | {"x86", "x86_64"}
 
 def inspect(path: Path, abis: set[str], prefix: str = "") -> dict[str, bytes]:
     with ZipFile(path) as apk:
-        libraries = {
-            entry.filename: entry for entry in apk.infolist() if entry.filename.endswith((".so", ".dll", ".dylib"))
-        }
+        libraries = {}
+        for entry in apk.infolist():
+            name = entry.filename
+            if entry.is_dir() or not (name.startswith(f"{prefix}lib/") or name.endswith((".so", ".dll", ".dylib"))):
+                continue
+            if name in libraries:
+                raise SystemExit(f"{path.name}: duplicate library {name}")
+            libraries[name] = entry
         expected = {f"{prefix}lib/{abi}/{name}.so" for abi in abis for name in ("libiroh_ffi", "libjnidispatch")}
         if libraries.keys() != expected:
             raise SystemExit(
@@ -28,6 +34,13 @@ def inspect(path: Path, abis: set[str], prefix: str = "") -> dict[str, bytes]:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--release-apk", type=Path, help="Check only the direct-download APK before upload.")
+    args = parser.parse_args()
+    if args.release_apk is not None:
+        inspect(args.release_apk, ARM)
+        raise SystemExit(0)
+
     baseline = APK / "debug/app-debug.apk"
     qualified = APK / "irohProbe/app-irohProbe.apk"
     assets = inspect(baseline, ABIS)

@@ -153,9 +153,8 @@ async def test_restored_native_owner_needs_no_pre_restart_runtime_gate(managers)
     await manager.recover_durable_delivery_state(SID)
     agent.handle_stop.assert_awaited_once()
     payload = agent.handle_stop.await_args.args[0].context.platform_specific
-    assert payload["turn_token"] == tid and not service.runtime_turn_is_current(
-        payload["agent_runtime_turn_key"], payload["agent_runtime_turn_token"],
-    )
+    # Nor does the Stop name the runtime turn of the Avibe that is gone: its own ending would be dropped with it.
+    assert payload["turn_token"] == tid and "agent_runtime_turn_token" not in payload
     with engine.connect() as conn:
         assert store.get_turn(conn, tid)["control_receipt_outcome"] == "accepted"
 

@@ -11,6 +11,8 @@ on:
     paths:
       - '.github/workflows/android-release.yml'
       - 'android/scripts/sign_release_apk.sh'
+      - 'android/tests/iroh_apks.py'
+      - 'android/tests/test_iroh_apks.py'
       - 'scripts/android_apk_verify.py'
       - 'scripts/android_release_publish.py'
       - 'scripts/release_asset_download.py'
@@ -92,6 +94,9 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
+      - name: Test the release APK library check
+        if: github.event_name == 'pull_request'
+        run: python3 -ES android/tests/test_iroh_apks.py
       - name: Build release APK without secrets
         run: |
           export JAVA_HOME="$JAVA_HOME_17_X64"
@@ -100,6 +105,7 @@ jobs:
           npm ci --prefix ui
           ./android/gradlew --project-dir android --no-daemon :app:assembleRelease
           apk=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          python3 -ES android/tests/iroh_apks.py --release-apk "$apk"
           tools="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
           "$tools/aapt" dump badging "$apk" | sed -n '1p' | grep -F "package: name='bot.avibe.android' "
           if "$tools/apksigner" verify "$apk" >/dev/null 2>&1; then

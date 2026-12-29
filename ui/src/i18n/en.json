@@ -6449,7 +6449,6 @@
     "add": "Add",
     "addLabel": "Add a Bot",
     "slotLabelUnread": "{{name}}, {{count}} unread",
-    "shortcutTooltip": "{{name}} {{shortcut}}",
     "running": "Running",
     "latest": "Latest",
     "statusAt": "{{status}} · {{time}}",

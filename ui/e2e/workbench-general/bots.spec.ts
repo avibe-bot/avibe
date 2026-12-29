@@ -180,14 +180,14 @@ for (const theme of ['light'] as const) {
     expect((await add.boundingBox())!.x).toBeGreaterThan((await slots.last().boundingBox())!.x);
     // Three Bots and Add fit the default column: nothing scrolls or fades.
     const row = slots.first().locator('xpath=..');
-    expect(await row.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
-    await expect(row).not.toHaveClass(/bot-strip-fade/);
+    expect(await row.evaluate((node) => node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight)).toBe(true);
+    await expect(row).not.toHaveClass(/bot-strip-more/);
     await page.mouse.move(900, 600);
     await sidebar.screenshot({ animations: 'disabled', path: `${SHOTS}/bots-strip-${theme}.png` });
 
     await strip.getByRole('button', { name: 'Product Lead' }).hover();
     const card = page.getByRole('dialog').filter({ hasText: '@pm' });
-    await expect(card).toBeVisible();
+    await expect(card).toBeVisible({ timeout: 8_000 });
     await expect(card).toContainText('Owns the backlog and its priorities');
     await expect(card).toContainText('运行中');
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/bots-hover-${theme}.png`, clip: { x: 0, y: 0, width: 620, height: 460 } });
@@ -395,7 +395,7 @@ for (const theme of ['light'] as const) {
 
     await sidebarOf(page).getByRole('button', { name: '歪比', exact: true }).hover();
     const card = page.getByRole('dialog').filter({ hasText: '@main' });
-    await expect(card).toContainText('你的第一联系人：和你商量，替你分派和跟进');
+    await expect(card).toContainText('你的第一联系人：和你商量，替你分派和跟进', { timeout: 8_000 });
     await expect(card).not.toContainText(MAIN.role);
 
     // A custom Bot keeps the role the user wrote for it, under its greeting.
@@ -746,20 +746,80 @@ test("a Bot's replies read as the Bot, and its route as its model", async ({ pag
   expect(denied).toEqual([]);
 });
 
-test('with more Bots than fit, the strip scrolls and Add stays pinned at the right', async ({ page }) => {
-  const { denied } = await serveBots(page, 'en', [MAIN, CSO, PM, ...EXTRA]);
+// Owner, 2026-12-29: the sidebar's strip wraps, two rows at most, and more scroll up and down.
+const many = (count: number): FixtureBot[] => [MAIN, CSO, PM, ...EXTRA, ...Array.from({ length: 12 }, (_, n) => ({
+  handle: `more${n}`, display_name: `Helper ${n}`, avatar: { kind: 'emoji' as const, emoji: '🧪', hue: 30 * n }, role: 'Helps',
+}))].slice(0, count);
+
+test('the strip wraps: one row while it fits, two at most, then it scrolls with Add as its last slot', async ({ page }) => {
   await page.setViewportSize(DESKTOP);
-  await open(page, '/', { lang: 'en', theme: 'light' });
+  const { denied } = await serveBots(page, 'en', many(3));
+  let shown = many(3);
+  await page.route('**/api/bots', (route) => route.fulfill({ json: { ok: true, bots: shown.map((bot) => payload(bot)) } }));
   const strip = sidebarOf(page).getByRole('region', { name: 'Bots' });
-  const add = strip.getByRole('button', { name: 'Add a Bot' });
-  const stripBox = (await strip.boundingBox())!;
-  const addBox = (await add.boundingBox())!;
-  expect(addBox.x + addBox.width).toBeGreaterThan(stripBox.x + stripBox.width - 12);
-  const scroller = strip.locator('[data-bot-handle]').first().locator('xpath=..');
-  expect(await scroller.evaluate((node) => node.scrollWidth > node.clientWidth)).toBe(true);
-  await expect(scroller).toHaveClass(/bot-strip-fade/);
+  const scroller = strip.locator('.bot-strip-scroller');
+  const measure = async (count: number) => {
+    shown = many(count);
+    await open(page, '/', { lang: 'en', theme: 'light' });
+    await expect(strip.locator('[data-bot-handle]')).toHaveCount(count);
+    await page.mouse.move(900, 600);
+    await sidebarOf(page).screenshot({ animations: 'disabled', path: `${SHOTS}/bots-strip-${count + 1}-slots-light.png` });
+    return scroller.evaluate((node) => {
+      const slots = [...node.children].map((slot) => slot.getBoundingClientRect());
+      return {
+        perRow: slots.filter((slot) => Math.abs(slot.top - slots[0].top) < 1).length,
+        rows: new Set(slots.map((slot) => Math.round(slot.top))).size,
+        height: Math.round(node.closest('section')!.getBoundingClientRect().height),
+        scrolls: node.scrollHeight > node.clientHeight + 1,
+        sideways: node.scrollWidth > node.clientWidth + 1,
+      };
+    });
+  };
+  const one = await measure(3);
+  expect(one).toMatchObject({ perRow: 4, rows: 1, scrolls: false, sideways: false });
+  const two = await measure(7);
+  expect(two).toMatchObject({ perRow: 4, rows: 2, scrolls: false, sideways: false });
+  expect(two.height).toBeGreaterThan(one.height + 55);
+  // Taller lines (an emoji in every name, a browser's smallest font size) leave two full rows still.
+  expect(await scroller.evaluate((node) => {
+    const style = document.createElement('style');
+    style.textContent = '.bot-strip-rows > * > span { font-size: 12px !important; }';
+    document.head.append(style);
+    node.querySelectorAll('[data-bot-handle] > span').forEach((name) => { name.textContent = '🧪 测试'; });
+    const over = node.scrollHeight - node.clientHeight;
+    style.remove();
+    return over;
+  })).toBeLessThanOrEqual(0);
+  const more = await measure(12);
+  expect(more).toMatchObject({ perRow: 4, rows: 4, scrolls: true, sideways: false });
+  expect(Math.abs(more.height - two.height)).toBeLessThanOrEqual(1);
+
+  // The second row stays whole above the soft lower edge, its names included.
+  await expect(scroller).toHaveClass(/bot-strip-more-below/);
+  const spare = await scroller.evaluate((node) => {
+    const box = node.getBoundingClientRect();
+    return box.bottom - node.children[7].getBoundingClientRect().bottom;
+  });
+  expect(spare).toBeGreaterThanOrEqual(14);
+
+  // Add is the last slot: at the end of the scroll it stands whole, and nothing is left below.
+  const target = (await scroller.boundingBox())!;
+  await page.mouse.move(target.x + target.width / 2, target.y + 60);
+  await page.mouse.wheel(0, 600);
+  await expect(scroller).not.toHaveClass(/bot-strip-more-below/);
+  await expect(scroller).toHaveClass(/bot-strip-more-above/);
+  await expect(strip.getByRole('button', { name: 'Add a Bot' })).toBeInViewport({ ratio: 1 });
   await page.mouse.move(900, 600);
-  await sidebarOf(page).screenshot({ animations: 'disabled', path: `${SHOTS}/bots-strip-overflow-light.png` });
+  await sidebarOf(page).screenshot({ animations: 'disabled', path: `${SHOTS}/bots-strip-scrolled-light.png` });
+
+  // The open Bot is scrolled into view whole: neither its avatar nor its name lies under a soft edge.
+  await open(page, '/chat/ses_more5', { lang: 'en', theme: 'light' });
+  const openSlot = strip.locator('[data-bot-handle="more5"]');
+  await expect.poll(() => openSlot.evaluate((node) => {
+    const slot = node.getBoundingClientRect();
+    const box = node.parentElement!.getBoundingClientRect();
+    return slot.top - box.top >= 19 && box.bottom - slot.bottom >= 14;
+  })).toBe(true);
   expect(denied).toEqual([]);
 });
 
@@ -767,11 +827,13 @@ test('with more Bots than fit, the strip scrolls and Add stays pinned at the rig
 // scroll takes it away at once; avatars sliding under a still pointer open
 // nothing, and the next avatar the pointer moves onto opens its own card.
 test('scrolling the strip closes the hover card until the pointer moves onto an avatar', async ({ page }) => {
-  const { denied } = await serveBots(page, 'en', [MAIN, CSO, PM, ...EXTRA]);
+  // The card waits five seconds; the page's clock is moved on instead of sat out.
+  await page.clock.install();
+  const { denied } = await serveBots(page, 'en', many(12));
   await page.setViewportSize(DESKTOP);
   await open(page, '/', { lang: 'en' });
   const strip = sidebarOf(page).getByRole('region', { name: 'Bots' });
-  const scroller = strip.locator('[data-bot-handle]').first().locator('xpath=..');
+  const scroller = strip.locator('.bot-strip-scroller');
   const cards = page.getByRole('dialog');
   const centre = async (handle: string) => {
     const box = (await strip.locator(`[data-bot-handle="${handle}"] button`).boundingBox())!;
@@ -781,30 +843,37 @@ test('scrolling the strip closes the hover card until the pointer moves onto an 
   for (const scroll of ['wheel', 'drag or touch'] as const) {
     const start = await centre('cso');
     await page.mouse.move(start.x, start.y, { steps: 3 });
+    await page.clock.runFor(3_000);
+    await expect(cards).toHaveCount(0);
+    await page.clock.runFor(2_500);
     await expect(cards.filter({ hasText: '@cso' })).toBeVisible();
-    if (scroll === 'wheel') await page.mouse.wheel(120, 0);
+    if (scroll === 'wheel') await page.mouse.wheel(0, 66);
     // Any other scroll reaches the strip as the same scroll event.
-    else await scroller.evaluate((node) => node.scrollBy({ left: 120 }));
+    else await scroller.evaluate((node) => node.scrollBy({ top: 66 }));
     await expect(cards).toHaveCount(0);
     // Another avatar now sits under the still pointer: well past the open delay, no card.
-    await page.waitForTimeout(800);
+    await page.clock.runFor(6_000);
     await expect(cards).toHaveCount(0);
     // Moving within that avatar is not moving onto one.
     await page.mouse.move(start.x + 3, start.y + 1);
-    await page.waitForTimeout(500);
+    await page.clock.runFor(6_000);
     await expect(cards).toHaveCount(0);
     // The next avatar the pointer moves onto opens its card.
-    const next = await scroller.evaluate((node, x) => {
-      const slot = [...node.querySelectorAll<HTMLElement>('[data-bot-handle]')]
-        .find((item) => item.getBoundingClientRect().left > x + 10);
+    const next = await scroller.evaluate((node, at) => {
+      const slot = [...node.querySelectorAll<HTMLElement>('[data-bot-handle]')].find((item) => {
+        const box = item.getBoundingClientRect();
+        return box.left > at.x + 10 && box.top < at.y && box.bottom > at.y;
+      });
       return slot!.dataset.botHandle!;
-    }, start.x);
+    }, start);
     const target = await centre(next);
     await page.mouse.move(target.x, target.y, { steps: 3 });
+    await page.clock.runFor(5_500);
     await expect(cards.filter({ hasText: `@${next}` })).toBeVisible();
     await page.mouse.move(900, 600);
+    await page.clock.runFor(500);
     await expect(cards).toHaveCount(0);
-    await scroller.evaluate((node) => node.scrollTo({ left: 0 }));
+    await scroller.evaluate((node) => node.scrollTo({ top: 0 }));
   }
   expect(denied).toEqual([]);
 });
