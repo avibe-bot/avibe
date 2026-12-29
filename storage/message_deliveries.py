@@ -1861,7 +1861,7 @@ def open_steer_attempt(
             "current_expected_native_turn_id": expected_native_turn_id,
             "current_receipt_outcome": None,
             "current_receipt_json": "{}",
-            "current_attempt_opened_at": utc_now_iso(),
+            "current_attempt_opened_at": turn_now_iso(),  # Its Message is placed by it.
         },
         history_event={
             "kind": "steer",
@@ -2443,7 +2443,7 @@ def materialize_start_acceptance(
     if any(row["state"] != "claimed" for row in rows):
         raise RuntimeError("initial Delivery batch is only partially materialized")
     message_id = str(turn["initial_delivery_id"])
-    accepted_at = handed_at or turn_now_iso()
+    accepted_at = handed_at or turn["started_at"] or turn_now_iso()
     snapshot = _merged_initial_snapshot(rows)
     successors = _insert_message(
         conn,
@@ -2605,6 +2605,7 @@ def materialize_steer_acceptance(
     expected_attempt_id: str,
     turn_id: str,
     evidence: dict[str, Any],
+    handed_at: str | None = None,
 ) -> list[dict[str, Any]]:
     leader = get_delivery(conn, leader_delivery_id)
     if leader is None or leader.get("current_attempt_id") != expected_attempt_id:
@@ -2619,7 +2620,8 @@ def materialize_steer_acceptance(
     target_turn = get_turn(conn, turn_id)
     if target_turn is None or any(row["session_id"] != target_turn["session_id"] for row in rows):
         return []
-    now = turn_now_iso()
+    # When the program had it, or else when the attempt began: the receipt can be recorded later than the answer.
+    now = handed_at or leader["current_attempt_opened_at"] or turn_now_iso()
     message_id = str(rows[0]["id"])
     snapshot = _merged_initial_snapshot(rows)
     first_position = int(
