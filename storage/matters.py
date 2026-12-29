@@ -8,14 +8,18 @@ input of each, so that neither a restart nor a Session that cannot be reached ri
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 import json
-from typing import Any, Iterable, Mapping
+import logging
+from typing import Any, Iterable, Iterator, Mapping
 import unicodedata
 
 from sqlalchemy import text as sql
 from sqlalchemy.engine import Connection
+
+logger = logging.getLogger(__name__)
 
 #: Characters of a name, of a line, and of what a Session tells itself; and so many of each at once.
 LONGEST_NAME, LONGEST_LINE, LONGEST_MESSAGE, MOST = 80, 280, 4000, 20
@@ -23,6 +27,18 @@ LONGEST_NAME, LONGEST_LINE, LONGEST_MESSAGE, MOST = 80, 280, 4000, 20
 #: of his own Turns too, in which the words about the matter stayed the same.
 SAME_WORDS = 10
 HOWS = ("done", "dropped")
+
+
+@contextmanager
+def aside(conn: Connection, session_id: str) -> Iterator[None]:
+    """For what goes along in somebody else's transaction: a fault in here is undone and logged, and that one goes on."""
+    try:
+        with conn.begin_nested():
+            yield
+    except Exception:
+        if not conn.connection.driver_connection.in_transaction:
+            raise  # SQLite has rolled back everything, the other's part too.
+        logger.warning("What Session=%s has in hand and waits for was left as it stands", session_id, exc_info=True)
 
 
 class NotKept(ValueError):
@@ -153,7 +169,7 @@ def _tell(conn: Connection, session_id: str, facts: Mapping[str, Any], stamp: st
 
 def waits(conn: Connection, session_id: str) -> list[dict[str, Any]]:
     return [dict(row) for row in conn.execute(sql(
-        "SELECT * FROM session_waits WHERE session_id = :sid ORDER BY written_at, key"), {"sid": session_id}).mappings()]
+        "SELECT * FROM session_waits WHERE session_id = :sid AND came_with IS NULL ORDER BY written_at, key"), {"sid": session_id}).mappings()]
 
 
 def wait(conn: Connection, session_id: str, name: Any, plan: Any, now: datetime, *, authority: Mapping[str, Any] | None = None) -> None:
@@ -180,7 +196,7 @@ def wait(conn: Connection, session_id: str, name: Any, plan: Any, now: datetime,
         "INSERT INTO session_waits(session_id, key, name, message, address, on_session, on_key, on_number, written_at, authority_json) "
         "VALUES (:sid, :key, :name, :message, :address, :on_session, :on_key, :on_number, :at, :authority) "
         "ON CONFLICT(session_id, key) DO UPDATE SET message = excluded.message, address = excluded.address, on_session = excluded.on_session, "
-        "on_key = excluded.on_key, on_number = excluded.on_number, written_at = excluded.written_at, authority_json = excluded.authority_json"),
+        "on_key = excluded.on_key, on_number = excluded.on_number, written_at = excluded.written_at, authority_json = excluded.authority_json, came_with = NULL"),
         {"sid": session_id, "key": key, "name": old["name"] if old else shown, "message": message, **target,
          "at": now.isoformat(timespec="milliseconds"), "authority": json.dumps(authority) if authority else None})
     if target["on_session"] and (over := conn.execute(sql(  # It ended while this was being written: it comes back at once.
@@ -234,14 +250,79 @@ def _session_of(conn: Connection, address: str) -> str | None:
 def waiting_for(conn: Connection, session_id: str) -> dict[str, int]:
     """How many wait for each matter of this Session, by its key."""
     return dict(conn.execute(sql(
-        "SELECT on_key, count(*) FROM session_waits WHERE on_session = :sid GROUP BY on_key"), {"sid": session_id}).all())
+        "SELECT on_key, count(*) FROM session_waits WHERE on_session = :sid AND came_with IS NULL GROUP BY on_key"), {"sid": session_id}).all())
 
 
-def answered(conn: Connection, numbers: Iterable[int], now: datetime, words: str | None = None) -> list[dict[str, Any]]:
-    """His answer to these messages ends the waits on them. They come with that very input, so nothing is told besides."""
-    return [_own(row) for row in conn.execute(sql(
-        "DELETE FROM session_waits WHERE on_number IN (SELECT value FROM json_each(:numbers)) RETURNING *"),
-        {"numbers": json.dumps(sorted(set(numbers)))}).mappings()]
+def waiting_lines(conn: Connection, session_id: str) -> list[str]:
+    """What the maker hears above his next input: how many wait for what he has in hand, once for each number that has grown."""
+    return [f'[{count} {"is" if count == 1 else "are"} waiting for your {row["name"]}]' for row in in_hand(conn, session_id)
+            if (count := waiting_for(conn, session_id).get(row["key"], 0)) > row["told"]]
+
+
+def _answered(conn: Connection, session_id: str, delivery_ids: Iterable[str]) -> list[dict[str, Any]]:
+    """The waits that these inputs of the user answer: he quoted the message, all of it or a passage, or pressed one of its
+    buttons. What else he says in that room the Session reads and judges itself."""
+    ids = json.dumps(sorted(delivery_ids))
+    named = conn.execute(sql(
+        "SELECT json_extract(d.snapshot_json, '$.content_json'), json_extract(d.snapshot_json, '$.metadata_json'), m.content_json, m.metadata_json "
+        "FROM json_each(:ids) i CROSS JOIN message_deliveries d ON d.id = i.value LEFT JOIN messages m ON m.id = d.message_id "
+        "WHERE d.session_id = :sid AND coalesce(m.author, json_extract(d.snapshot_json, '$.author')) = 'user'"), {"ids": ids, "sid": session_id}).all()
+    from storage.message_quotes import KEY, PASSAGES
+
+    messages = set()
+    for content, metadata, kept_content, kept_metadata in named:
+        body, facts = _object(kept_content or content), _object(kept_metadata or metadata)
+        messages |= {ref.get("message_id") for ref in (body.get(KEY), *(body.get(PASSAGES) or ())) if isinstance(ref, dict)} | {facts.get("answers_message")}
+    if not (messages := {each for each in messages if isinstance(each, str)}):
+        return []
+    return [dict(row) for row in conn.execute(sql(
+        "SELECT w.* FROM json_each(:messages) i CROSS JOIN agent_messages a ON a.room_message_id = i.value AND a.sender_session_id = :sid "
+        "CROSS JOIN session_waits w ON w.on_number = a.number AND w.session_id = :sid AND w.came_with IS NULL"),
+        {"messages": json.dumps(sorted(messages)), "sid": session_id}).mappings()]
+
+
+def _object(raw: Any) -> dict[str, Any]:
+    value = json.loads(raw) if isinstance(raw, str) and raw else raw
+    return value if isinstance(value, dict) else {}
+
+
+def before(conn: Connection, session_id: str, delivery_ids: Iterable[str], *, message_id: str | None = None) -> list[str]:
+    """The Session's own words that stand before an input of the user which they waited for. Only a look: ``take_over`` decides.
+    What an accepted message has taken over it has also when it is read again after a restart."""
+    rows = _answered(conn, session_id, delivery_ids) if message_id is None else conn.execute(sql(
+        "SELECT * FROM session_waits WHERE session_id = :sid AND came_with = :message ORDER BY key"), {"sid": session_id, "message": message_id}).mappings().all()
+    return [f"{own_words(_own(row))}\n" for row in rows]
+
+
+def take_over(conn: Connection, session_id: str, delivery_ids: Iterable[str], message_id: str) -> None:
+    """In the very transaction that accepts these inputs as one message: what waited for them has come, and what the maker was
+    told of those who wait for him he has heard."""
+    answered = [row["key"] for row in _answered(conn, session_id, delivery_ids)]
+    conn.execute(sql("DELETE FROM session_waits WHERE session_id = :sid AND came_with IS NOT NULL AND came_with <> :message"), {"sid": session_id, "message": message_id})
+    conn.execute(sql("UPDATE session_waits SET came_with = :message WHERE session_id = :sid AND key IN (SELECT value FROM json_each(:keys))"),
+                 {"message": message_id, "sid": session_id, "keys": json.dumps(answered)})
+    for key, count in waiting_for(conn, session_id).items():
+        conn.execute(sql("UPDATE session_matters SET told = max(told, :count) WHERE session_id = :sid AND key = :key"), {"count": count, "sid": session_id, "key": key})
+
+
+def struck(conn: Connection, message_id: str, *, by_user: bool, why: str | None, stamp: str) -> None:
+    """A to-do is struck: the wait on that message has ended. The user strikes without a word to the Session, so it is told."""
+    for row in conn.execute(sql(
+            "DELETE FROM session_waits WHERE came_with IS NULL AND on_number = (SELECT number FROM agent_messages WHERE room_message_id = :mid AND sender_session_id IS NOT NULL) RETURNING *"),
+            {"mid": message_id}).mappings().all():
+        if by_user:
+            _tell(conn, row["session_id"], {"kind": "struck", "matter": row["address"], "words": _line(why or ""), "next": _own(row)}, stamp)
+
+
+def moved(conn: Connection, old: int, new: int) -> None:
+    """A to-do stands on a new message now, and so does the wait for its answer."""
+    conn.execute(sql("UPDATE session_waits SET on_number = :new WHERE on_number = :old"), {"old": old, "new": new})
+
+
+def own_words(own: Mapping[str, Any]) -> str:
+    """What a Session told itself, as it comes back: its own word is nobody's consent, and brings no more rights."""
+    written = datetime.fromisoformat(own["written_at"]).astimezone()
+    return f"[Next, written by you {written:%m-%d %H:%M}, not by the user]\n{own['message']}"
 
 
 def circles(conn: Connection, session_id: str, now: datetime) -> int:

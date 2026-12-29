@@ -282,7 +282,7 @@ def _im_label(im: Mapping[str, Any], *, show_sender: bool = True, address: bool 
     return " ".join(fields)
 
 
-#: The header of a plan the Session wrote itself (``core.session_plans``). Its own word: never consent, never more rights.
+#: The header of what the Session told itself (``storage.matters.own_words``). Its own word: never consent, never more rights.
 NEXT_PLAN = ("Next, written by ", "Next, changed at a terminal ")
 #: How the line ends that says somebody is idle and owes an answer (``core.handlers.delegation_safety_net``). It says it all.
 _NO_ANSWER = " has no answer"
@@ -319,10 +319,6 @@ def harness_source(
     origin = f"from {_mention(session)}" if session else ""
     if trigger == "watch":
         parts = ["Watch", definition, name]
-    elif trigger == "scheduled" and isinstance(plan := spec.get("task_plan"), Mapping):
-        from core.session_plans import alone
-
-        return alone(plan).strip("[]")
     elif trigger == "scheduled":
         parts = ["Task", definition, name]
     elif trigger == "mail":
@@ -396,6 +392,8 @@ def _matter(news: Mapping[str, Any]) -> str:
         return f'{waiting} {"is" if waiting == 1 else "are"} waiting for your {name}, which still says "{line}"'
     if kind == "circle":
         return f"nobody goes on here, each waits for the next: {' -> '.join(str(each) for each in news.get('ring') or ())}"
+    if kind == "struck":
+        return f"the user struck {name} off the list, which you wait for{words}"
     if kind == "gone":
         return f"{who} is put away, and {name} with it"
     return f'{name} of {who} {"was dropped" if kind == "dropped" else "is done"}{words}{"; nobody waits for it" if kind == "nobody_waits" else ""}'

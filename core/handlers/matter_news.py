@@ -87,13 +87,7 @@ class MatterNews:
                 "session_policy": "existing", "session_id": target.session_id, "legacy_session_key": target.session_key.to_key(),
                 "agent_id": target.agent_id, "agent_name": target.agent_name, "agent_backend": target.agent_backend,
                 "model": target.model, "reasoning_effort": target.reasoning_effort,
-                "prompt": own_words(own) if own else self.service._t("harness.matterAsk" if facts["kind"] == "ask" else "harness.matterNobodyWaits"),
+                "prompt": matters.own_words(own) if own else self.service._t("harness.matterAsk" if facts["kind"] == "ask" else "harness.matterNobodyWaits"),
                 "metadata_json": json.dumps(metadata, ensure_ascii=False), "created_at": now, "updated_at": now,
             })
         return True
-
-
-def own_words(own: Mapping[str, Any]) -> str:
-    from core.session_plans import header
-
-    return f"{header(own)}\n{own['message']}"

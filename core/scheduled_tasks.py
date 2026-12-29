@@ -2619,8 +2619,7 @@ class ScheduledTaskService:
                     replace_existing=True,
                     coalesce=True,
                     max_instances=1,
-                    # A Session's own plan remains runnable after any delay.
-                    misfire_grace_time=None if self._recovery.is_plan(task) else ONE_SHOT_MISFIRE_GRACE_SECONDS,
+                    misfire_grace_time=ONE_SHOT_MISFIRE_GRACE_SECONDS,
                     args=[
                         task.id,
                         task.run_at if task.schedule_type == "at" else None,
@@ -9026,8 +9025,6 @@ class ScheduledTaskService:
                 # Human label for the same definition, so an outward echo of the
                 # injected prompt can name what fired instead of an opaque id.
                 "task_definition_name": definition_name,
-                # A plan of the Session's own closing slip comes back under its own header (``core.session_plans``).
-                **({"task_plan": plan} if isinstance(plan := (metadata or {}).get("plan"), dict) else {}),
                 # The definition's STORED instruction, i.e. the part of this run's
                 # prompt a person actually wrote. A watch / hook / webhook prompt is
                 # composed for the agent to read and appends machine-generated

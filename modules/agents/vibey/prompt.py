@@ -143,9 +143,9 @@ def system_prompt(
 
 # --- environment block ---------------------------------------------------------
 
-ENVIRONMENT_FIELDS = ("session", "model", "cwd", "os", "shell", "watches", "plans", "instructions")
-#: Fields of several lines. ``plans`` is told only to a Session whose final message is a slip (``core.closing_slip``).
-ENVIRONMENT_LISTS = ("watches", "plans")
+ENVIRONMENT_FIELDS = ("session", "model", "cwd", "os", "shell", "watches", "matters", "waits", "instructions")
+#: Fields of several lines. ``matters`` and ``waits`` are told only to a Session whose final message is a slip (``core.closing_slip``).
+ENVIRONMENT_LISTS = ("watches", "matters", "waits")
 _BLOCK = re.compile(r"\A<environment>\n(?P<body>(?:[a-z]+: [^\n]*\n)*)</environment>\Z")
 
 

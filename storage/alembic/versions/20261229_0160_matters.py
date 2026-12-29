@@ -28,6 +28,7 @@ def upgrade() -> None:
         sa.Column("address", sa.Text(), nullable=False), sa.Column("on_session", sa.String()),
         sa.Column("on_key", sa.Text()), sa.Column("on_number", sa.Integer()),
         sa.Column("written_at", sa.String(), nullable=False), sa.Column("authority_json", sa.Text()),
+        sa.Column("came_with", sa.String()),
         if_not_exists=True,
     )
     op.create_index("ix_waits_matter", "session_waits", ["on_session", "on_key"], sqlite_where=sa.text("on_session IS NOT NULL"), if_not_exists=True)

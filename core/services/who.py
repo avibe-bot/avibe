@@ -1084,6 +1084,7 @@ class Roster:
             doing_source="own_line" if fresh else ("goal" if raw_goal else "none"),
             waits_detail=waits_detail,
             own_line=own,
+            in_hand=self.in_hand(sid),
             last=last or None,
             waits=waits,
             project=row["project"],
@@ -1092,6 +1093,12 @@ class Roster:
             backend=row["backend"],
             digest=None,
         )
+
+    def in_hand(self, sid):
+        """By name, so that somebody else can wait for it (``storage.matters``)."""
+        return [dict(name=name, line=line, waiting=waiting) for name, line, waiting in self.query(
+            "SELECT m.name, m.line, (SELECT count(*) FROM session_waits w WHERE w.on_session = m.session_id AND w.on_key = m.key AND w.came_with IS NULL) "
+            "FROM session_matters m WHERE m.session_id=? AND m.ended IS NULL ORDER BY m.begun_at, m.key", sid)]
 
     def dispatch_peers(self, sender, *, active_since=None):
         # One accepted dispatch per distinct peer, not one row per historical Run.

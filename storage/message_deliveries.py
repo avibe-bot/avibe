@@ -2322,13 +2322,14 @@ def claimed_workbench_message_payload(
 
 
 def _speech_accepted(conn, turn, rows) -> None:
-    """What stood before this input is its own now: a plan that waited for it, and what of the last slip was not kept."""
+    """What stood before this input is its own now: what waited for it, and what of the last slip was not kept."""
     if _json_object(turn.get("terminal_evidence_json")).get("slip") is True and turn.get("state") != "terminal":
-        from core import closing_slip, session_plans
+        from core import closing_slip
+        from storage import matters
 
         ids = [str(row["id"]) for row in rows]
-        with session_plans.aside(conn, turn["session_id"]):  # The input is what counts.
-            session_plans.take_over(conn, turn["session_id"], ids, rows[0]["message_id"])
+        with matters.aside(conn, turn["session_id"]):  # The input is what counts.
+            matters.take_over(conn, turn["session_id"], ids, rows[0]["message_id"])
             closing_slip.told_with(conn, turn["session_id"], rows[0]["message_id"])
 
 

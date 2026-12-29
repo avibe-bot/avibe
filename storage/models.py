@@ -325,6 +325,7 @@ session_waits = Table(
     Column("on_number", Integer),
     Column("written_at", String, nullable=False),
     Column("authority_json", Text),
+    Column("came_with", String),
     Index("ix_waits_matter", "on_session", "on_key", sqlite_where=text("on_session IS NOT NULL")),
     Index("ix_waits_number", "on_number", sqlite_where=text("on_number IS NOT NULL")),
 )

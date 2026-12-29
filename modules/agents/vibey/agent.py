@@ -2843,19 +2843,20 @@ class VibeyAgent(BaseAgent):
         if runtime is not None and runtime.run is not None and runtime.run.instructions_notice is not None:
             fields["instructions"] = runtime.run.instructions_notice
         if runtime is not None and runtime.run is not None and runtime.run.slip:
-            fields["plans"] = tuple(self._plan_lines(session_id))
+            fields["matters"], fields["waits"] = self._matters(session_id)
         return fields
 
-    def _plan_lines(self, session_id: str) -> list[str]:
-        """Names and times only, as for the Watches: after a checkpoint it must still know what it can change or drop."""
-        from core import session_plans
+    def _matters(self, session_id: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Names only, as for the Watches: after a checkpoint it must still know what it can change or end."""
+        from storage import matters
 
         try:
             with self._engine.connect() as conn:
-                return [session_plans.shown(plan) for plan in session_plans.standing(conn, session_id).values()]
+                return (tuple(f'"{row["name"]}"' for row in matters.in_hand(conn, session_id)),
+                        tuple(f'"{row["name"]}" after {row["address"]}' for row in matters.waits(conn, session_id)))
         except Exception:
-            logger.warning("Vibey could not list the plans of Session=%s", session_id, exc_info=True)
-            return []
+            logger.warning("Vibey could not list what Session=%s has in hand", session_id, exc_info=True)
+            return (), ()
 
     def _watch_lines(self, session_id: str) -> list[str]:
         service = getattr(self.controller, "watch_service", None)

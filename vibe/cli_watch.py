@@ -529,9 +529,9 @@ def _watch_update(args, invocation: _ServiceInvocation) -> dict:
                 help_command="vibe watch update --help",
                 example_command=f"vibe watch update {args.watch_id}",
             )
-            from core.session_plans import reworded
+            from storage.harness_delivery import reworded
 
-            reworded(metadata, watch.session_id, by=caller_context.session_id if caller_context else None)
+            reworded(metadata, by=caller_context.session_id if caller_context else None)
         else:
             message = getattr(watch, "message", None) or watch.prefix
         # Same three durable Agent-authority states ``vibe task update`` keeps, on the

@@ -42,7 +42,14 @@ def _say(text, size=100):
     return _quote(_clean(text, size).replace('"', "'").replace("「", "'").replace("」", "'"))
 
 
+def _in_hand(row, address=""):
+    """What it has in hand by its own words, each under the name another Session can wait for."""
+    return [f"{address}{_clean(each['name'], 80)}: {_quote(each['line'])}" + (f" ({each['waiting']} waiting)" if each["waiting"] else "") for each in row.get("in_hand") or ()]
+
+
 def _doing(row):
+    if held := _in_hand(row):
+        return f"in hand: {', '.join(held[:3])}{f' and {len(held) - 3} more' if len(held) > 3 else ''}"
     own = row["own_line"]
     if own and not own["possibly_stale"]:
         return f"doing: {_quote(row['doing'])}"
@@ -66,7 +73,8 @@ def _brief(row, *, lead=None, facts=None):
 def _session(row, *, full=False, show_waits=True):
     origin = f" · from {row['from']}" if row["from"] is not None else ""
     lines = [f"{row['ref']} {row['title']} · {_state(row)}{origin}"]
-    own = row["own_line"]
+    own = None if row.get("in_hand") else row["own_line"]
+    lines.extend(f"  in hand: {held}" for held in _in_hand(row, f"{row['session_id']}/"))
     if own:
         n = own["turns_since"]
         note = f"set {_age(own['age_seconds'])} ago, {n}{'+' if own['more_turns'] else ''} Turn{'s' if n != 1 else ''} since"

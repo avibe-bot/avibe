@@ -545,6 +545,11 @@ def take(conn: Connection, session_id: str, turn_id: str, row_id: str, facts: Ma
     _who(conn, session_id, facts, now)
 
 
+def _writes_before(conn: Connection, session_id: str) -> bool:
+    return conn.execute(sql(f"SELECT 1 FROM messages WHERE session_id = :sid AND json_extract(metadata_json, '$.{TAKEN}') IS NOT NULL LIMIT 1 OFFSET 1"),
+                        {"sid": session_id}).first() is not None
+
+
 def _who(conn: Connection, session_id: str, facts: Mapping[str, Any], now: datetime) -> None:
     """The one line others see of this Session (``vibe who``, its card), out of what it has in hand."""
     from core.services import who
@@ -554,6 +559,8 @@ def _who(conn: Connection, session_id: str, facts: Mapping[str, Any], now: datet
         line = "; ".join(f'{row["name"]}: {row["line"]}' for row in matters.in_hand(conn, session_id))
     elif "doing" in facts:
         line = facts["doing"]
+    elif not _writes_before(conn, session_id):
+        line = ""  # What ``vibe who set`` said before its first slip is older than all it says now (Product, 2026-12-29).
     else:
         return
     line = "".join(c for c in line if c.isprintable()).strip()
