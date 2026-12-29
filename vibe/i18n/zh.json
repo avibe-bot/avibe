@@ -172,7 +172,7 @@
     },
     "consultVibey": "我问问 Vibey。",
     "sessionHandoffGeneric": "已经转交了。",
-    "sessionHandoff": "我让{name}去办，好了告诉你。",
+    "sessionHandoff": "我让{name}去办。",
     "fallbackTime": "这里现在是{time}。",
     "fallbackDate": "这里今天是{year}年{month}月{day}日。",
     "fallbackMonths": "1|2|3|4|5|6|7|8|9|10|11|12",

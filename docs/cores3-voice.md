@@ -35,14 +35,17 @@ responses or Wi-Fi names. The released host's legacy history is unchanged.
 
 ## Replies and longer work
 
-Wake the device and speak. Simple requests for the current time or date, a
+Wake the device and speak. Simple requests for the current time or today's date, a
 short greeting, or thanks can be answered on the spot without entering the
 conversation. Time and date are local to the machine running Avibe.
+Ask “What's today's date?” for the local date. “What's the date?” goes to
+the partner so it can refer to something you just discussed.
 
 For work or other questions, Avibe hands your words to the bound partner.
-Once accepted, the device says who will handle it and does not wait for an
-answer. The partner continues in the conversation even after the device
-disconnects, and a later utterance can steer that work as usual.
+Once the partner's conversation accepts the request, the device says
+“I'll ask Vibey to handle it.” Work continues after a disconnect. A later
+utterance can steer that work as usual. To hear a result when it's ready,
+say “read the previous result” the next time the device listens.
 
 Each capture gets one audio envelope, with at most two complete sentences
 and 120 characters total. Avibe does not cut off an answer's final number,

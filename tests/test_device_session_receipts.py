@@ -191,6 +191,8 @@ async def test_fallback_greeting_is_local_and_cannot_acknowledge_pending_work(re
     ("WHAT’S TODAY’S DATE?", "Here, today's date is January 2, 2026."),
     ("现在几点了？", "这里现在是0:05。"),
     ("今天是几号？", "这里今天是2026年1月2日。"),
+    ("What’s the date?", None),
+    ("What is the date?", None),
     (" 好   吗？ ", None),
     ("THAnk   you.", "You're welcome!"),
     ("谢谢！", "不客气！"),
@@ -221,7 +223,7 @@ async def test_fallback_hands_off_a_compound_instruction_without_polling(receipt
 
     monkeypatch.setattr(h.owner, "read", must_not_poll)
     rid, _ = await h.answer("Hello, check the build.")
-    assert h.speech == ["I'll ask Vibey to handle it and let you know when it's done."]
+    assert h.speech == ["I'll ask Vibey to handle it."]
     assert h.conversation.envelope.source_request_id is None
     assert h.counts() == (before[0] + 1, before[1] + 1, before[2])
     with h.engine.connect() as conn:
@@ -295,6 +297,35 @@ async def test_playback_preparation_is_not_a_receipt_and_cannot_be_repeated(rece
     await h.answer()
     assert h.speech == ["Answer."]
     await h.drain()
+
+
+@pytest.mark.parametrize("text", ["", "read the previous result"])
+async def test_recovery_cancels_a_blocked_read_at_the_absolute_reply_deadline(receipt_owner, monkeypatch, text):
+    from core.handlers import device_session
+
+    h = receipt_owner
+    original = await h.reserve()
+    before = h.counts()
+    entered, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def blocked_read(peer, conversation, rid):
+        assert rid == original
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    # Simulate arrival 3.5s past admission after the real reservation. Leave
+    # the event loop's monotonic clock alone so cancellation runs normally.
+    monkeypatch.setattr(device_session, "time", SimpleNamespace(time=lambda: 103.5))
+    monkeypatch.setattr(h.owner, "read", blocked_read)
+    async with asyncio.timeout(2):
+        with pytest.raises(asyncio.TimeoutError):
+            await h.owner.answer(h.peer, h.conversation.id, str(uuid4()), text, h.emit, deadline=100)
+    assert entered.is_set() and cancelled.is_set()
+    assert not h.speech and h.conversation.envelope is None and h.counts() == before
+    assert not h.owner.pending[h.conversation.binding][original].settled_outputs
 
 
 async def test_recovery_drains_in_order_without_writing_another_input(receipt_owner):
@@ -423,12 +454,12 @@ async def test_fallback_handoff_reads_current_localized_name_at_admission(receip
     h = receipt_owner
     h.controller.config.language = "zh"
     await h.answer("检查构建。")
-    assert h.speech == ["我让歪比去办，好了告诉你。"]
+    assert h.speech == ["我让歪比去办。"]
     await h.drain()
     with BotService() as bots:
         bots.update_bot("main", display_name="小歪")
     await h.answer("检查另一份构建。")
-    assert h.speech == ["我让小歪去办，好了告诉你。"]
+    assert h.speech == ["我让小歪去办。"]
     await h.drain()
 
 
@@ -476,7 +507,7 @@ async def test_fallback_handoff_waits_for_durable_admission_only(receipt_owner, 
         assert not h.speech and h.conversation.envelope is None and h.counts() == before
         release.set()
         await asyncio.wait_for(task, 3)
-        assert h.speech == ["I'll ask Vibey to handle it and let you know when it's done."]
+        assert h.speech == ["I'll ask Vibey to handle it."]
         assert h.counts() == (before[0] + 1, before[1] + 1, before[2])
     finally:
         task.cancel()
@@ -565,7 +596,7 @@ async def test_fresh_input_takes_precedence_without_settling_earlier_result(rece
     old = await h.reserve("Old question")
     h.complete(old, "Old answer.")
     await h.answer("New question")
-    assert h.speech == ["I'll ask Vibey to handle it and let you know when it's done."]
+    assert h.speech == ["I'll ask Vibey to handle it."]
     assert h.conversation.envelope.source_request_id is None
     await h.drain()
     assert not h.owner.pending[h.conversation.binding][old].settled_outputs

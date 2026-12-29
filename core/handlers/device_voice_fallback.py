@@ -7,7 +7,7 @@ from vibe.i18n import t
 INTENTS = {
     "en": {
         "fallbackTime": ("what time is it", "what's the time", "what is the time"),
-        "fallbackDate": ("what's the date", "what is the date", "what's today's date", "what is today's date"),
+        "fallbackDate": ("what's today's date", "what is today's date"),
         "fallbackGreeting": ("hello", "hi", "hey"),
         "fallbackThanks": ("thank you", "thanks", "thanks a lot"),
     },

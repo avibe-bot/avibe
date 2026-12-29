@@ -30,6 +30,8 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(os.name == "nt", reason="R
     ("battery", "还有多少电", "电量还剩67%。"),
     ("timeout", "还有多少电", "设备响应超时，暂时无法确认结果。"),
     ("unsupported", "还有多少电", "这台设备不支持查询状态。"),
+    ("ambiguous_date", "What’s the date?", None),
+    ("ambiguous_date_full", "What is the date?", None),
     ("miss", "请检查测试文件，然后告诉我结果。", None),
     ("old_firmware", "声音大一点", None),
 ])
@@ -109,7 +111,7 @@ async def test_managed_controls_keep_local_results_out_of_partner_delivery(
             assert [args.get("phase", "drained") for args, _ in receipts] == ["started", "drained"]
             assert all(args["request_id"] == rid and args["segment_ids"] == ["s1"] and result["ok"]
                        for args, result in receipts)
-            assert spoken == [reply or "I'll ask Vibey to handle it and let you know when it's done."]
+            assert spoken == [reply or "I'll ask Vibey to handle it."]
             rows, deliveries = _durable_rows(runtime)
             if reply is not None:
                 assert not rows and not deliveries and not runtime.tool.calls

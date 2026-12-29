@@ -332,7 +332,7 @@ async def test_managed_reply_plays_and_matching_wire_drain_settles_it(device_run
             [conversation] = sessions.conversations.values()
             assert conversation.envelope is None
             assert rid in sessions.pending[conversation.binding]
-            assert spoken == ["I'll ask Vibey to handle it and let you know when it's done."]
+            assert spoken == ["I'll ask Vibey to handle it."]
             await _until(lambda: runtime.finished.is_set() and runtime.session_id not in runtime.controller.session_turns.in_flight,
                          "Session result committed")
             recovery = await _capture(ws, start=following)

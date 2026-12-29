@@ -172,7 +172,7 @@
     },
     "consultVibey": "I'll ask Vibey.",
     "sessionHandoffGeneric": "I've passed that along.",
-    "sessionHandoff": "I'll ask {name} to handle it and let you know when it's done.",
+    "sessionHandoff": "I'll ask {name} to handle it.",
     "fallbackTime": "It's {time} here.",
     "fallbackDate": "Here, today's date is {month} {day}, {year}.",
     "fallbackMonths": "January|February|March|April|May|June|July|August|September|October|November|December",

@@ -303,7 +303,7 @@ async def test_disconnect_during_tool_keeps_the_bound_session_reply(device_runti
                 assert speech["request_id"] == start["request_id"]
                 assert not runtime.effect.exists() and not runtime.release.is_set()
                 assert runtime.calls == ["transcribe", "speech"]
-                assert runtime.speech_texts == ["I'll ask Vibey to handle it and let you know when it's done."]
+                assert runtime.speech_texts == ["I'll ask Vibey to handle it."]
                 assert runtime.session_id in runtime.controller.session_turns.in_flight
                 [conversation] = runtime.controller.device_sessions.conversations.values()
                 assert conversation.binding.launch == launch
