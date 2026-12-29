@@ -98,7 +98,8 @@ def also(conn, scope, friend, name: str, now, *, nickname=None, remark=None, by=
     _put(conn, scope, ALSO, who, dict(nickname=nickname, remark=remark, **(dict(by=by) if by else {})), now, uid=uid)
     _proposed(conn, scope, friend, name, now)
     _asked(conn, scope, _peer(friend), name, now)
-    mail_quiet.befriended(conn, scope, _peer(friend), now, name=name)
+    if not friend.blocked_at:  # Else with the end of that block.
+        mail_quiet.befriended(conn, scope, _peer(friend), now, name=name)
     mail_key_notices.welcomed(conn, scope, now)
     changed(conn)
 
