@@ -11133,7 +11133,9 @@
         "answersTo": "回的是{{name}} {{day}}的信",
         "wholeText_one": "展开全文（还有 {{count}} 行）",
         "wholeText_other": "展开全文（还有 {{count}} 行）",
-        "changed": "这封信刚才改过了，没有发出。再看一遍。"
+        "changed": "这封信刚才改过了，没有发出。再看一遍。",
+        "from": "从 {{address}} 发出",
+        "fromLabel": "从哪个地址发"
       }
     },
     "mailFriends": {
