@@ -75,6 +75,7 @@ def shown_names(conn, addresses) -> dict[str, str | None]:
 
     avibe_labels: list[str] = []
     seen_labels: set[str] = set()
+    avibe_names_by_label: dict[str, set[str]] = {}
     outside_slots: list[str] = []
     seen_outside: set[str] = set()
     for addr in requested:
@@ -88,6 +89,7 @@ def shown_names(conn, addresses) -> dict[str, str | None]:
                 seen_outside.add(low)
                 outside_slots.append(low)
         else:
+            avibe_names_by_label.setdefault(stripped, set()).add(local_part)
             if stripped not in seen_labels:
                 seen_labels.add(stripped)
                 avibe_labels.append(stripped)
@@ -144,18 +146,40 @@ def shown_names(conn, addresses) -> dict[str, str | None]:
                         names_list = payload.get("names")
                         if isinstance(names_list, list):
                             own_names_by_id[wrow.slot] = names_list
+            called_slots = [
+                f"{inst_id} {partner_name}"
+                for inst_id, avibe in own_label_by_id.items()
+                if inst_id not in away_ids
+                for partner_name in sorted(avibe_names_by_label.get(avibe.lower(), ()))
+            ]
+            own_called_by_slot: dict[str, str] = {}
+            for offset in range(0, len(called_slots), _SHOWN_NAMES_CHUNK):
+                chunk = called_slots[offset : offset + _SHOWN_NAMES_CHUNK]
+                for wrow in conn.execute(
+                    select(work.c.slot, work.c.payload_json)
+                    .filter_by(**scope, kind=mail_own.CALLED)
+                    .where(work.c.slot.in_(chunk))
+                ):
+                    try:
+                        payload = json.loads(wrow.payload_json)
+                    except (TypeError, ValueError):
+                        continue
+                    called_str = payload.get("name")
+                    if isinstance(called_str, str) and called_str.strip():
+                        own_called_by_slot[wrow.slot] = called_str.strip()
             for inst_id, avibe in own_label_by_id.items():
                 if inst_id in away_ids:
                     continue
                 for each in own_names_by_id.get(inst_id, ()):
                     if not isinstance(each, dict) or not each.get("name"):
                         continue
-                    addr_key = f"{each['name']}@{avibe}".lower()
-                    called_name = each.get("called")
+                    partner_name = each["name"]
+                    addr_key = f"{partner_name}@{avibe}".lower()
+                    called_name = own_called_by_slot.get(f"{inst_id} {partner_name.lower()}")
                     display = each.get("display")
                     label = (
-                        called_name.strip()
-                        if isinstance(called_name, str) and called_name.strip()
+                        called_name
+                        if called_name
                         else f"{display.strip()} · {avibe}"
                         if isinstance(display, str) and display.strip()
                         else None
@@ -219,26 +243,29 @@ def describe(conn, out, bot, *, own=False, group=None):
     if group is not None:
         origin, local = config.remote_access.vibe_cloud.runtime_credentials()[:2]
         rows = conn.exec_driver_sql("""
-            SELECT 'writer', name FROM mail_names WHERE bot=? AND closed_at IS NULL AND writes_from=1
+            SELECT 'writer', name, NULL FROM mail_names WHERE bot=? AND closed_at IS NULL AND writes_from=1
             UNION ALL
-            SELECT CASE WHEN blocked_at IS NOT NULL THEN 'blocked' ELSE state END, name || '@' || label
+            SELECT CASE WHEN blocked_at IS NOT NULL THEN 'blocked' ELSE state END, name || '@' || label, nickname
               FROM mail_friends WHERE backend_origin=? AND local_instance_id=? AND state<>'ended' AND name IS NOT NULL
                 AND added_by IS NOT '@own'
             UNION ALL
-            SELECT 'waiting_for_user', json_extract(payload_json, '$.address') FROM mail_friend_work
+            SELECT 'waiting_for_user', json_extract(payload_json, '$.address'), NULL FROM mail_friend_work
               WHERE backend_origin=? AND local_instance_id=? AND kind='proposal' AND due_at>?
         """, (bot, origin, local, origin, local, mail._now().isoformat())).all()
-        items = [dict(address=address, state=state) for state, address in rows if state != "writer"]
-        items += [dict(address=f"{each['name']}@{entry['avibe']}", state="own", **({"display": each["display"]} if each["display"] else {}))
+        # `called` is his own name for them, `display` what they call themselves.
+        items = [dict(address=address, state=state, **({"called": his} if his else {})) for state, address, his in rows if state != "writer"]
+        items += [dict(address=f"{each['name']}@{entry['avibe']}", state="own", **{key: each[key] for key in ("called", "display") if each[key]})
                   for entry in mail_own.listed(conn, dict(backend_origin=origin, local_instance_id=local), {})[0] if entry["state"] == "friend"
                   for each in entry["names"]]
-        group["friends"] = dict(can_write=any(state == "writer" for state, _ in rows), items=sorted(items, key=lambda item: item["address"]))
+        group["friends"] = dict(can_write=any(state == "writer" for state, *_ in rows), items=sorted(items, key=lambda item: item["address"]))
+    from core.mail_exchange_work import registered
+
     label = mail.instance_label(config) + mail_names.address_suffix(conn)
     c = names.c
     query = select(c.name, c.writes_from).where(c.bot == bot, c.closed_at.is_(None), ~c.removed)
     query = query.add_columns(c.note) if own else query.where(c.writes_from)
     addresses = []
-    for row in conn.execute(query.order_by(c.writes_from.desc(), c.name)):
+    for row in conn.execute(query.order_by(c.writes_from.desc(), c.name)).all() if registered(conn, config) and not mail_names.opening(conn, bot) else ():  # Else nobody reaches it yet.
         item = dict(address=f"{row.name}@{label}", writes_from=row.writes_from)
         if own and row.note:
             item["note"] = row.note

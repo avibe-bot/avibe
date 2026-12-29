@@ -691,3 +691,39 @@ def test_find_without_own_mailbox_reports_setup_not_an_outage(homes):
     before = homes.relay.calls.copy()
     assert _api(homes, "One", "find", 409, address="bob@two") == {"error": "no_own_mailbox"}
     assert homes.relay.calls == before
+
+
+def test_he_chooses_who_asks_and_the_second_try_asks_as_the_same(homes):
+    """The other side adds exactly the address that asks (Product, 12-29)."""
+    _, two = _two(homes)
+    first, *others = _api(homes, "Two")["senders"]
+    assert others and first["address"] == f"{first['bot']}@two"
+    other = others[-1]
+    assert _api(homes, "Two", "add", 409, **{"address": "alice@one", "from": "nobody"}) == {"error": "no_own_mailbox"}
+    sent = _api(homes, "Two", "add", **{"address": "alice@one", "from": other["bot"]})
+    asks = lambda: json.loads(_rows(two, "request")[0].payload_json)["sender"] + "@two"  # noqa: E731
+    assert asks() == other["address"] and sent["by"]["kind"] == "owner"  # He asks; it only goes out under that address.
+    with two.store.engine.begin() as conn:
+        conn.execute(models.mail_friends.update().values(state="no_answer"))
+        conn.execute(models.mail_friend_work.delete().filter_by(kind="request"))
+    _api(homes, "Two", "again", id=sent["id"])
+    assert asks() == other["address"]
+    with two.store.engine.begin() as conn:  # That partner's mailbox is closed: nobody else asks in its place.
+        conn.execute(models.mail_friends.update().values(state="no_answer"))
+        conn.execute(models.mail_friend_work.delete().filter_by(kind="request"))
+        conn.execute(models.mail_names.update().filter_by(bot=other["bot"]).values(closed_at="now"))
+    assert _api(homes, "Two", "again", 409, id=sent["id"]) == {"error": "no_own_mailbox"} and not _rows(two, "request")
+    _api(homes, "Two", "withdraw", id=sent["id"])
+    assert _rows(two, "asks_as") == []
+    _api(homes, "Two", "add", address="alice@one")
+    assert asks() == first["address"]
+
+
+def test_nobody_asks_from_an_address_that_does_not_work_yet(homes):
+    _, two = _two(homes)
+    with two.store.engine.begin() as conn:
+        mail_names.begin_opening(conn, "bob", [], "two")
+    assert "bob" not in {each["bot"] for each in _api(homes, "Two")["senders"]}
+    with two.store.engine.begin() as conn:
+        conn.execute(models.state_meta.delete().filter_by(key="mail.exchange"))  # avibe.bot has no key of it.
+    assert "senders" not in _api(homes, "Two")

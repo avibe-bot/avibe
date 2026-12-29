@@ -481,3 +481,15 @@ async def test_a_turn_of_a_member_strikes_and_words_anew_as_it_puts_in(talk, tur
     else:
         why = "this Turn runs for somebody who is neither the owner nor a Member of this Avibe."
         assert (changed, struck, todo(engine, row)["state"]) == (f"Not changed: {why}", f"Not struck: {why}", "waits")
+
+
+def test_a_fault_of_the_waits_costs_no_strike(talk, monkeypatch):  # noqa: F811
+    from storage import matters, message_reactions, message_todos
+
+    def broken(*_, **__):
+        raise RuntimeError('a fault of ours')
+
+    monkeypatch.setattr(matters, 'let_go', broken)
+    with talk[0].begin() as conn:
+        message_todos.put(conn, PERSON, 'msg', 0, by=message_reactions.AGENT, line='choose')
+        assert message_todos.strike(conn, 'msg', 0, by=message_reactions.AGENT)

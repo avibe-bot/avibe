@@ -89,7 +89,7 @@ from storage.agent_session_rows import (
     require_runnable_session, reserve_write_lock,
 )
 from storage.agent_session_rows import try_reserve_write_lock as _try_reserve_write_lock
-from storage.db import _is_sqlite_busy, get_cached_sqlite_engine, retry_sqlite_write
+from storage.db import SQLITE_BUSY_TIMEOUT_MS, _is_sqlite_busy, get_cached_sqlite_engine, retry_sqlite_write
 from storage.background import (
     OWED_FAILURE_NOTICE_KEY,
     SQLiteBackgroundTaskStore,
@@ -986,6 +986,9 @@ class SessionTurnManager:
     """
 
     POINT_WRITER_WAIT_SECONDS = 3.0
+    # One database lookup budget for the whole overlap, including any slow
+    # steer receipt. Never cancel another writer or infer a refusal on expiry.
+    INPUT_ORDER_SECONDS = SQLITE_BUSY_TIMEOUT_MS / 1000
     END_ANSWER_SECONDS = 25.0  # Inside the 30 s End and Send now IPC deadlines.
     END_QUEUE_LIMIT_SECONDS = 75.0  # Allow Claude's 60 s interrupt; Codex may still be waiting.
 
@@ -1032,6 +1035,8 @@ class SessionTurnManager:
         self._inflight_terminals: dict[str, _InFlightTerminalize] = {}
         self._inflight_admissions: dict[str, _InFlightAdmission] = {}
         self._dispatching_steers: set[str] = set()
+        self._draining_pending: set[str] = set()
+        self._input_waiters: weakref.WeakValueDictionary[str, asyncio.Event] = weakref.WeakValueDictionary()
         self._dispatching_interrupts: dict[str, object] = {}
         # Proof of a signal awaiting its receipt, not proof of who sent it.
         self._unwritten_acceptances: set[str] = set()
@@ -4121,16 +4126,18 @@ class SessionTurnManager:
 
     @staticmethod
     def _plan_lines(conn, session_id, deliveries) -> tuple[str, ...]:
-        """What stands before an input: once what of the last slip was not kept, and a plan it answers. Only a look."""
-        from core import closing_slip, session_plans
+        """What stands before an input: once what of the last slip was not kept, who waits for what the Session has in hand, and
+        what it waited for itself with this answer. Only a look."""
+        from core import closing_slip
+        from storage import matters
 
         ids = [str(row["id"]) for row in deliveries]
-        message, turn = (deliveries[0]["message_id"], deliveries[0]["turn_id"]) if deliveries[0]["state"] == "accepted" else (None, None)
+        message = deliveries[0]["message_id"] if deliveries[0]["state"] == "accepted" else None
         try:
             told = closing_slip.untold(conn, session_id, message)
-            return tuple([f"[{line}]" for line in told] + session_plans.before(conn, session_id, ids, message_id=message, accepted_by=turn))
+            return tuple([f"[{line}]" for line in told] + matters.waiting_lines(conn, session_id, message_id=message) + matters.before(conn, session_id, ids, message_id=message))
         except Exception:
-            logger.warning("Could not read the plans of Session=%s", session_id, exc_info=True)
+            logger.warning("Could not read what Session=%s waits for", session_id, exc_info=True)
             return ()
 
     @staticmethod
@@ -4504,6 +4511,8 @@ class SessionTurnManager:
             )
         finally:
             self._dispatching_steers.discard(attempt_id)
+            for row in deliveries:
+                self._wake_next_input(row["id"])
 
     async def _send_steer_batch(
         self,
@@ -5209,12 +5218,52 @@ class SessionTurnManager:
             reason=retry_denial,
         )
 
+    def _wake_next_input(self, delivery_id: str) -> None:
+        if event := self._input_waiters.pop(delivery_id, None):
+            event.set()
+
+    async def _wait_for_input(self, previous: str, deadline: float) -> None:
+        # A withdrawal, another process or a failed wake may give us no signal.
+        # Poll the one predecessor, not the Session queue, outside both locks.
+        def still_waiting() -> bool:
+            with self._sqlite_engine().connect() as conn:
+                row = delivery_store.get_delivery(conn, previous)
+                return bool(row and delivery_store.holds_partner_input(row))
+
+        event = self._input_waiters.setdefault(previous, asyncio.Event())
+        while not event.is_set() and time.monotonic() < deadline:
+            if not await self._run_off_loop(still_waiting):
+                break
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(event.wait(), min(0.1, deadline - time.monotonic()))
+
     async def _admit_p1(
         self,
         request: DeliveryRequest,
         backend: str,
         context: "MessageContext",
     ) -> DeliveryResult:
+        deadline = time.monotonic() + self.INPUT_ORDER_SECONDS
+        try:
+            while True:
+                result = await self._claim_p1(request, backend, context, deadline)
+                if isinstance(result, DeliveryResult):
+                    return result
+                await self._wait_for_input(result, deadline)
+                # The previous native Turn may have ended or reset while we waited.
+                await self._join_session_native_start(request.session_id)
+                await self._join_session_terminal(request.session_id)
+                backend, context = self._delivery_backend(request.session_id, context)
+                if request.session_id in self._resetting_conversations:
+                    return await self._admit_p3(replace(request, priority="p3"), backend, context)
+        finally:
+            if request.delivery_id:
+                self._wake_next_input(request.delivery_id)
+
+    async def _claim_p1(
+        self, request: DeliveryRequest, backend: str, context: "MessageContext", deadline: float,
+    ) -> DeliveryResult | str:
+        """Claim this input or return the earlier Delivery id to wait for."""
         if request.content is None:
             if request.delivery_id is not None:
                 # Acceptance drops dispatch_text. Redelivering a named input is
@@ -5274,7 +5323,7 @@ class SessionTurnManager:
                     start_owner = replace(start_owner, admitted=False)
 
                 @track_read_op("delivery_tx")
-                def _admit_p1_tx() -> tuple[
+                def _admit_p1_tx() -> str | tuple[
                     DeliveryResult | None,
                     dict[str, Any] | None,
                     str | None,
@@ -5369,6 +5418,10 @@ class SessionTurnManager:
                             if waits is None:
                                 raise RuntimeError("Topic input lost after writer reservation")
                             tx_delivery = waits
+                        elif time.monotonic() < deadline and (previous := delivery_store.earlier_partner_input(
+                            conn, tx_delivery, observed_id if same_active else None,
+                        )):
+                            return previous
                         elif same_active:
                             tx_attempt_id = delivery_store.new_attempt_id()
                             inflight.steer_attempt_id = tx_attempt_id
@@ -5501,6 +5554,10 @@ class SessionTurnManager:
                 step, cancelled = await land_step(self._run_off_loop(_admit_p1_tx))
                 if cancelled and (step.cancelled() or step.exception() is not None):
                     answer_caught_cancellation(step)
+                if isinstance(step.result(), str):
+                    if cancelled:
+                        answer_caught_cancellation(step)
+                    return step.result()
                 (
                     early_result,
                     committed_delivery,
@@ -11266,6 +11323,18 @@ class SessionTurnManager:
                 logger.debug("Failed to report admission receipt: %s", err)
 
     async def _run_pending_steers(
+        self, session_id: str, logical_turn_id: str, context: "MessageContext",
+    ) -> bool | None:
+        # Native start and recovery can both reach the same pending batch.
+        if logical_turn_id in self._draining_pending:
+            return False
+        self._draining_pending.add(logical_turn_id)
+        try:
+            return await self._drain_pending_steers(session_id, logical_turn_id, context)
+        finally:
+            self._draining_pending.discard(logical_turn_id)
+
+    async def _drain_pending_steers(
         self,
         session_id: str,
         logical_turn_id: str,
@@ -12101,6 +12170,17 @@ class SessionTurnManager:
             fence_rows = [
                 dict(row) for row in conn.execute(fence_candidates).mappings()
             ]
+            # The indexed page can end in the middle of a Session. Its one
+            # worker must not wait on an older input beyond that page.
+            for i, row in enumerate(fence_rows):
+                if i and row["session_id"] == fence_rows[i - 1]["session_id"]:
+                    continue
+                if row["delivery_state"] in ("reserved", "pending_steer", "steering"):
+                    candidates = fence_candidates.limit(None).add_columns(delivery_rows.c.delivery_history_json).where(
+                        delivery_rows.c.session_id == row["session_id"],
+                        delivery_rows.c.state.in_(("reserved", "pending_steer", "steering")),
+                    )
+                    fence_rows[i] = delivery_store.first_partner_slot(conn, candidates, row)
 
         by_session: dict[str, dict[str, Any]] = {}
         for row in turn_rows + fence_rows + open_rows:

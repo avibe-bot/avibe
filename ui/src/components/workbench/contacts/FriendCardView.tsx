@@ -58,8 +58,7 @@ export interface FriendCardViewProps {
   }) => Promise<FriendsActionResult<FriendsEditOutcome>>;
   onRemoveFriend?: (id: string) => Promise<FriendsActionResult<void>>;
   onBlockFriend?: (id: string) => Promise<FriendsActionResult<void>>;
-  /** A partner on another Avibe of his own, from 「我的实例」: it has no 「不再是好友」 and no 「拉黑」, and no name
-   *  or remark of his (its name is its own Avibe's). Its one way out is about the whole Avibe: 「不是我的」.
+  /** A partner on another Avibe of his own, from 「我的实例」: it has no 「不再是好友」 and no 「拉黑」. Its one way out is about the whole Avibe: 「不是我的」.
    *  Where that Avibe's key changed (`state: "stopped"`), the card asks again: 「是我的」 goes by `onMine`. */
   own?: {
     avibe: string;
@@ -413,7 +412,7 @@ export function FriendCardView({
               {t('contacts.mail.title')}
             </Button>
           ) : null}
-          {onEditFriend && !own ? (
+          {onEditFriend ? (
             <Button
               type="button"
               variant="secondary"
@@ -649,7 +648,7 @@ export function FriendCardView({
         </div>
       ) : null}
 
-      {onEditFriend && !own ? (
+      {onEditFriend ? (
         <EditFriendDialog
           open={editOpen}
           onOpenChange={(next) => setEditOpenForId(next ? friend.id : null)}

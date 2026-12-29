@@ -55,9 +55,19 @@ describe('MailMentionChip & Markdown rendering', () => {
 
 describe('friendsModel contact mention helpers', () => {
   it('formats ownPartnerLabel with called first, else display · avibe, and includes ordinary email contacts', () => {
-    expect(ownPartnerLabel({ avibe: 'test' }, { name: 'wai', display: '歪比', called: null })).toBe('歪比 · test');
-    expect(ownPartnerLabel({ avibe: 'test' }, { name: 'wai', display: '歪比', called: '老歪' })).toBe('老歪');
-    expect(ownPartnerLabel({ avibe: 'test' }, { name: 'wai', display: null, called: null })).toBe('');
+    const sampleOwn = {
+      id: 'own1',
+      avibe: 'test',
+      since: '2026-12-19T00:00:00Z',
+      last: '2026-12-29T09:00:00Z',
+      state: 'friend' as const,
+      key_changed: null,
+      friend: false,
+      names: [],
+    };
+    expect(ownPartnerLabel(sampleOwn, { name: 'wai', display: '歪比', called: null, last: null, with: [] })).toBe('歪比 · test');
+    expect(ownPartnerLabel(sampleOwn, { name: 'wai', display: '歪比', called: '老歪', last: null, with: [] })).toBe('老歪');
+    expect(ownPartnerLabel(sampleOwn, { name: 'wai', display: null, called: null, last: null, with: [] })).toBeNull();
 
     const entries = buildContactMentionEntries(
       [

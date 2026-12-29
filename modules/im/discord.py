@@ -1134,7 +1134,15 @@ class DiscordBot(BaseIMClient):
 
         mentioned_bot = bool(self.client.user and message.mentions and self.client.user in message.mentions)
 
-        auth_result = self.check_authorization(
+        normalized = content
+        if self.client.user:
+            bot_id = str(self.client.user.id)
+            normalized = content.replace(f"<@{bot_id}>", "").replace(f"<@!{bot_id}>", "").strip()
+        addressed = not bot_room or mentioned_bot or not self.settings_manager.get_require_mention(
+            channel_id, global_default=self.config.require_mention
+        )
+        auth_result = await self.authorize_message(
+            message_id=str(message.id), reply_thread=thread_id, stop_text=normalized if addressed else "",
             user_id=str(message.author.id),
             channel_id=channel_id,
             is_dm=is_dm,
@@ -1170,10 +1178,7 @@ class DiscordBot(BaseIMClient):
                 elif not message.mentions or (self.client.user and self.client.user not in message.mentions):
                     return
 
-        # Strip bot mention from content
-        if self.client.user:
-            bot_id = str(self.client.user.id)
-            content = content.replace(f"<@{bot_id}>", "").replace(f"<@!{bot_id}>", "").strip()
+        content = normalized
 
         allow_plain_bind = self.should_allow_plain_bind(
             user_id=str(message.author.id),

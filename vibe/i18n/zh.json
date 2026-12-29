@@ -220,6 +220,11 @@
     "notice": {
       "asksToSend": "{name}写了一封信给 {address}，等你点「发送」：{subject}",
       "keyChanged": "{address} 的钥匙换了，和它的信停了。可能是对方换了电脑，也可能是有人在冒充。先用别的办法问问它的主人；是他，就在通讯录里打开它，点「不再是好友」，再加一次。",
+      "friendAsks": "{address} 想加你为好友。",
+      "friendAsksNote": "{address} 想加你为好友：「{note}」",
+      "friendAsksMany": "{count} 位想加你为好友。",
+      "friendProposed": "{name}想加 {address} 为好友，等你点头。",
+      "friendProposedMany": "伙伴们想加 {count} 位好友，等你点头。",
       "ownJoined": "你账号里的 {address} 进了通讯录的「我的实例」，它的伙伴能和这里的伙伴互相写信了。不是你的？打开它的名片，点「不是我的」。",
       "ownAsk": "你账号里出现了一台新的 Avibe：{address}。是你的吗？到通讯录的「好友申请」里回答。回答之前它算陌生人。",
       "ownAskAgain": "你账号里的 {address} 是你的吗？到通讯录的「好友申请」里回答。回答之前它算陌生人。",
@@ -367,6 +372,8 @@
     "agentInitiatedContinuation": "Agent 主动发起的续接",
     "idleOwesAnswer": "它现在闲着，这边发给它的消息还没有回信。",
     "idleOwesWork": "它现在闲着，这边交给它的事还没有回信。",
+    "matterAsk": "它到哪一步了？已经结束的话，写 done 或 dropped。",
+    "matterNobodyWaits": "这件事是这边交给它的。接着往下交，或者就放着。",
     "promptEcho": {
       "scheduled": "⏰ 定时任务",
       "watch": "👀 监听",
@@ -1228,7 +1235,10 @@
     "stop": {
       "noActiveSession": "此频道没有要停止的活动会话。",
       "noActiveSessionSlackSlash": "此频道没有要停止的活动会话。Slack 不会告诉 Avibe /stop 是在哪个线程里输入的；要停止线程里的工作，请在那里 @Avibe 并写上「stop」。",
-      "waitCanceled": "已停止，额度恢复后不会自动继续。"
+      "waitCanceled": "已停止，额度恢复后不会自动继续。",
+      "partnerIdle": "我手上没有在做的事。",
+      "partnerAdminOnly": "只有这台 Avibe 的管理者能让我停下。",
+      "partnerStopped": "我停下了。"
     }
   },
   "button": {

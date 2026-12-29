@@ -925,11 +925,21 @@ def _inbox_payload(message: dict[str, Any], inbox_row: dict[str, Any]) -> dict[s
     return {
         "title": inbox_row.get("title") or inbox_row.get("project_name") or "avibe",
         "body": (message.get("text") or inbox_row.get("preview_text") or "").strip()[:240],
-        "url": _notification_url(session_id, message.get("id")),
+        "url": _contact_request_url(message) or _notification_url(session_id, message.get("id")),
         "tag": f"session:{session_id}" if session_id else "harness:failure",
         "message_id": message.get("id"),
         "session_id": session_id,
     }
+
+
+def _contact_request_url(message: dict[str, Any]) -> str | None:
+    """Somebody asks to be a friend: the tap opens that very question, and ``msg`` says which message has been read by it."""
+
+    metadata = message.get("metadata") if isinstance(message.get("metadata"), dict) else _parse_metadata(message.get("metadata_json"))
+    if message.get("type") != "notify" or metadata.get("event") != "contact_request":
+        return None
+    query = {"view": "requests", **({"request": metadata["contact_request"]} if metadata.get("contact_request") else {}), "msg": message.get("id")}
+    return "/contacts?" + urllib.parse.urlencode(query)
 
 
 def _notification_url(session_id: Any, message_id: Any) -> str:
@@ -1043,9 +1053,9 @@ def _workspace_principal(route: dict[str, Any]) -> tuple[Any, str]:
 
     config, _ = _load_notification_config()
     state = binding_state(config)
-    if state is BindingState.UNBOUND and (route.get('folder_alert') or route.get('failure') or route.get('auth_expired')):
+    if state is BindingState.UNBOUND and (route.get('folder_alert') or route.get('failure') or route.get('auth_expired') or route.get('asks')):
         return config, "local"
-    if not (route.get('folder_alert') or route.get('last_resort') or route.get('auth_expired')):
+    if not (route.get('folder_alert') or route.get('last_resort') or route.get('auth_expired') or route.get('asks')):
         raise _WorkspaceSkip("workspace_not_last_resort")
     if state is not BindingState.BOUND:
         raise _WorkspaceSkip("workspace_binding_unavailable")
@@ -1162,7 +1172,9 @@ def _web_push_owner_metadata_for_message(
         failure = agent_row[2] == "notify" and metadata.get("event") == "backend_failure"
         marked = metadata.get("replayed") is True and isinstance(metadata.get("workspace_creator_session_id"), str)
         auth_expired = agent_row[2] == "notify" and metadata.get("event") == "model_auth_expired"
-        return session_id, {"failure": failure, "last_resort": failure and marked, "auth_expired": auth_expired}
+        # Somebody asks to be a friend, and only the owner may answer.
+        asks = agent_row[2] == "notify" and metadata.get("event") == "contact_request"
+        return session_id, {"failure": failure, "last_resort": failure and marked, "auth_expired": auth_expired, **({"asks": True} if asks else {})}
 
     user_rows = conn.execute(
         select(messages.c.metadata_json)

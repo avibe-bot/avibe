@@ -776,6 +776,18 @@ def test_workspace_last_resort_push(workspace_push, monkeypatch):
     assert w.sent[0]["payload"]["body"] == "x" * 240
 
 
+def test_somebody_asks_to_be_a_friend_rings_for_the_owner_and_opens_that_question(workspace_push):
+    w = workspace_push
+    w.send(w.notice(event="contact_request", contact_request="req-7"))
+    w.send(w.notice(event="contact_request", contact_request=""))  # Several at once: the list.
+    w.send(w.notice(event="something_else"))
+    assert [each["subscription"]["user_key"] for each in w.sent] == ["remote:alice"] * 2
+    opens = lambda event, asks: web_push_notifications._inbox_payload(  # noqa: E731
+        dict(id="m 1", session_id=w.sid, type="notify", text="x", metadata=dict(event=event, contact_request=asks)), {})["url"]
+    assert opens("contact_request", "req-7") == "/contacts?view=requests&request=req-7&msg=m+1" and opens("contact_request", "") == "/contacts?view=requests&msg=m+1"
+    assert opens("something_else", "req-7").startswith("/chat/")
+
+
 @pytest.mark.parametrize("case", ["member", "viewer", "delegate", "revoked", "cache", "down", "email_only",
                                   "wrong_instance", "wrong_subject", "unlinked", "wrong_binding", "wrong_device",
                                   "no_subscription", "muted", "read", "disabled_cloud"])

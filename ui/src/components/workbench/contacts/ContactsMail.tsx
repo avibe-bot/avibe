@@ -14,7 +14,7 @@ import type { UseQuietMailState } from '../letters/useQuietMail';
 import { useSendDecision } from '../letters/useSendDecision';
 import { useThread, useThreads } from '../letters/useThreads';
 import { PartnerCardBodySkeleton } from './contactsPrimitives';
-import { formatFriendsRefusal, isJudgedJunk, ownPartnerAsFriend, resolvePartnerDisplayName, sanitizeStrangerName } from './friendsModel';
+import { formatFriendsRefusal, isJudgedJunk, ownPartnerAsFriend, ownPartnerLabel, resolvePartnerDisplayName, sanitizeStrangerName } from './friendsModel';
 import type { MailSelection } from './mailRoute';
 import { ThreadsPageView } from './threads/ThreadsPageView';
 import { ThreadView } from './threads/ThreadView';
@@ -70,8 +70,9 @@ export function ContactsMail(props: ContactsMailProps) {
 
   const own = card ? friends.own.find((item) => item.id === card) : undefined;
   const friend = own ? ownPartnerAsFriend(own, name) : card ? friends.friends.find((item) => item.id === card) : undefined;
+  const ownLabel = own ? ownPartnerLabel(own, own.names.find((item) => item.name === name) ?? own.names[0]) : null;
   const other = friend ?? (card ? friends.blocked.find((item) => item.id === card) : undefined);
-  const otherName = other ? (other.name && sanitizeStrangerName(other.name).trim()) || other.address : null;
+  const otherName = other ? (own ? ownLabel : other.name && sanitizeStrangerName(other.name).trim()) || other.address : null;
   const partnerName = bot ? resolvePartnerDisplayName(bot, null, resolveBotName) : null;
   const narrowedName = like ? list.of ?? '…' : [otherName, partnerName].filter(Boolean).join(' · ');
 

@@ -466,7 +466,10 @@ async def test_disabled_restore_behind_full_pool_cannot_delay_close_or_launch(de
 @pytest.mark.parametrize("stall", ["lifecycle", "full_pool", "checked_out"])
 def test_process_exits_with_permanently_stalled_optional_worker(device_home, stall):
     """asyncio.run and interpreter shutdown must both finish with a stuck worker."""
+    import select
     import textwrap
+
+    from tests.fixtures.device_test_helpers import CHILD_READY_TIMEOUT_SECONDS, CHILD_STOP_GRACE_SECONDS
 
     code = textwrap.dedent('''
         import asyncio, threading, json, sys, time
@@ -503,9 +506,12 @@ def test_process_exits_with_permanently_stalled_optional_worker(device_home, sta
             async with httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=str(path)),
                                          base_url="http://localhost", timeout=1) as client:
                 assert (await client.get("/internal/health")).status_code == 200
+            print("stalled", flush=True)
+            if sys.stdin.read(1) != "x":
+                raise RuntimeError("missing shutdown signal")
+            assert controller.device_listeners._slot is not None
             started = time.monotonic()
             request.cancel()
-            print("stalled", flush=True)
             await asyncio.gather(request, return_exceptions=True)
             assert not path.exists()
             assert json.loads(get_internal_server_status_path().read_text())["state"] == "stopped"
@@ -514,11 +520,15 @@ def test_process_exits_with_permanently_stalled_optional_worker(device_home, sta
         asyncio.run(main())
         print("exited", flush=True)
     ''')
-    child = subprocess.Popen([sys.executable, "-c", code, stall], stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True)
+    child = subprocess.Popen([sys.executable, "-c", code, stall], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
+        # Cold imports and the health probe are startup. The first stdout marker
+        # gates cancellation; communicate then waits for real process exit, not just "exited".
+        if not select.select([child.stdout], [], [], CHILD_READY_TIMEOUT_SECONDS)[0]:
+            pytest.fail("child did not reach the stalled-worker shutdown boundary")
         try:
-            output, errors = child.communicate(timeout=5)
+            output, errors = child.communicate(input="x", timeout=CHILD_STOP_GRACE_SECONDS)
         except subprocess.TimeoutExpired:
             pytest.fail("optional worker blocked process exit (including default-executor shutdown)")
         assert child.returncode == 0, errors

@@ -1689,7 +1689,8 @@ class FeishuBot(BaseIMClient):
                         logger.debug("Ignoring non-mention message in thread %s", root_id)
                         return
 
-            auth_result = self.check_authorization(
+            auth_result = await self.authorize_message(
+                message_id=message_id, reply_thread=root_id or message_id,
                 user_id=user_id,
                 channel_id=chat_id,
                 is_dm=is_p2p,

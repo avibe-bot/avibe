@@ -32,7 +32,7 @@ from modules.agents.catalog import AGENT_BACKENDS, display_name_for_backend
 from config.v2_config import V2Config
 from config.v2_sessions import ActivePollInfo, SessionState
 from config.v2_settings import _split_scoped_key
-from storage import assistant_history, loop_writers, message_revisions, opencode_owner
+from storage import assistant_history, loop_writers, matters, message_revisions, opencode_owner
 from storage import message_deliveries as delivery_store
 from storage.agent_session_rows import (
     SUPERSEDED_ANCHOR_INFIX,
@@ -3084,6 +3084,8 @@ def _delete_agent_session_rows(
 
         agent_transcript.discard_checkpoint_work(conn, session_id)
         message_revisions.clear_head(conn, session_id)
+        with matters.aside(conn, session_id):
+            matters.session_ended(conn, session_id)
         if has_retained_history:
             row = conn.execute(
                 select(agent_sessions.c.session_anchor).where(

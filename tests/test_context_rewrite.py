@@ -25,7 +25,7 @@ from storage.agent_transcript import SQLiteTranscriptStore
 from storage.context_versions import PointError
 from storage.models import agent_sessions
 from tests.agent_core.fakes import assistant
-from tests.test_restore_points import _capture, _input, _save
+from tests.test_restore_points import _assert_remote_list_off_loop, _capture, _input, _save
 from tests.test_session_request_preview import commit_input, preview_host, deny_effects  # noqa: F401
 from tests.test_source_filter_log import _client
 from tests.test_vibey_agent import _owner_settled, engine, session  # noqa: F401
@@ -398,65 +398,7 @@ async def test_target_and_snapshot_race(editor, engine, session, monkeypatch):
 
 
 async def test_remote_manager_context_rewrite_guard_stays_off_controller_event_loop(editor, session, monkeypatch):
-    import asyncio
-    import threading
-    import time
-
-    import storage.resource_access_service as ras
-    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
+    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance
 
     _pair_instance()
-    real_state = ras._configured_resource_state
-    lookup_lock = threading.Lock()
-    held = threading.Event()
-    entered = threading.Event()
-
-    def hold_credential_lookup():
-        with lookup_lock:
-            held.set()
-            time.sleep(2.0)
-
-    def slow_state(*args, **kwargs):
-        entered.set()
-        with lookup_lock:
-            return real_state(*args, **kwargs)
-
-    monkeypatch.setattr(ras, "_configured_resource_state", slow_state)
-
-    holder = threading.Thread(target=hold_credential_lookup, daemon=True)
-    holder.start()
-    assert held.wait(timeout=2.0)
-
-    max_gap = 0.0
-    ticks = 0
-    started = asyncio.Event()
-    stop = asyncio.Event()
-
-    async def measure_loop_standstill():
-        nonlocal max_gap, ticks
-        last = time.monotonic()
-        started.set()
-        while not stop.is_set():
-            await asyncio.sleep(0.02)
-            now = time.monotonic()
-            max_gap = max(max_gap, now - last)
-            ticks += 1
-            last = now
-
-    caller = {"kind": "remote", "resource_user_context": _snapshot("member")}
-    ticker = asyncio.create_task(measure_loop_standstill())
-    await started.wait()
-    try:
-        result = await api.handle(
-            editor.controller.session_turns,
-            {"caller": caller, "session_id": session, "action": "list", "payload": {}, "language": "en"},
-        )
-    finally:
-        stop.set()
-        await ticker
-        holder.join(timeout=5.0)
-
-    assert entered.is_set()
-    assert result["ok"] is True, result
-    assert max_gap < 0.25, f"controller event loop stalled for {max_gap:.3f}s during credential lookup (ticks={ticks})"
-    assert ticks >= 20, f"expected event loop to keep ticking during 2s lookup, saw {ticks} ticks"
+    await _assert_remote_list_off_loop(monkeypatch, api.handle, editor.controller.session_turns, session)

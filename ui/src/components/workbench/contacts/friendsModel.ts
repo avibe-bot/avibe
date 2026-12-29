@@ -389,6 +389,22 @@ export function buildFriendAndSentRows(
   ];
 }
 
+/** One partner of 「我的实例」: its Avibe's number and the name it writes from. */
+export const ownKey = (id: string, name: string): string => `${id}:${name}`;
+export function readOwnKey(key: string): { id: string; name: string | null } {
+  const at = key.indexOf(':');
+  return at < 0 ? { id: key, name: null } : { id: key.slice(0, at), name: key.slice(at + 1) || null };
+}
+
+/**
+ * A partner on another Avibe of his, as the friends' card and rows take one. Without `name`, or with one that Avibe no
+ * longer tells of: its first. An Avibe that has told no names yet stands under its own.
+ */
+/** Where one line has to tell it from everybody: his name for it, else its own with its Avibe's, for many a main partner has the same one. As the
+ *  server says it in 「邮件」 (`mail_own.called`). Null: it has none, and its address stands. */
+export const ownPartnerLabel = (own: OwnAvibe, partner: OwnPartner | null | undefined): string | null =>
+  partner?.called || (partner?.display && sanitizeStrangerName(partner.display).trim() ? `${sanitizeStrangerName(partner.display).trim()} · ${own.avibe}` : null);
+
 export type ContactMentionEntry = {
   kind: 'mail';
   address: string;
@@ -397,17 +413,6 @@ export type ContactMentionEntry = {
   /** False when unnamed (`display_name === address`), so the picker does not print the address twice. */
   has_name: boolean;
 };
-
-/** Single UI formatter for a partner of one of his own other Avibes: his name first, else `display · avibe`. */
-export function ownPartnerLabel(
-  own: Pick<OwnAvibe, 'avibe'>,
-  partner: Pick<OwnPartner, 'name' | 'display' | 'called'>,
-): string {
-  const called = partner.called ? normalizeSingleLine(partner.called) : '';
-  if (called) return called;
-  const display = partner.display ? normalizeSingleLine(sanitizeDisplayText(partner.display)) : '';
-  return display ? `${display} · ${own.avibe}` : '';
-}
 
 /**
  * Contacts offered in the `@` picker of partner chats: active Avibe friends,
@@ -470,24 +475,15 @@ export function buildContactMentionEntries(
   return out;
 }
 
-/** One partner of 「我的实例」: its Avibe's number and the name it writes from. */
-export const ownKey = (id: string, name: string): string => `${id}:${name}`;
-export function readOwnKey(key: string): { id: string; name: string | null } {
-  const at = key.indexOf(':');
-  return at < 0 ? { id: key, name: null } : { id: key.slice(0, at), name: key.slice(at + 1) || null };
-}
-
-/**
- * A partner on another Avibe of his, as the friends' card and rows take one. Without `name`, or with one that Avibe no
- * longer tells of: its first. An Avibe that has told no names yet stands under its own.
- */
 export function ownPartnerAsFriend(own: OwnAvibe, name: string | null): LetterFriend {
   const partner = own.names.find((item) => item.name === name) ?? own.names[0];
   return {
     id: own.id,
     avibe: own.avibe,
     address: partner ? `${partner.name}@${own.avibe}` : own.avibe,
-    name: partner?.display ?? null,
+    name: partner?.called ?? partner?.display ?? null,
+    named: Boolean(partner?.called),
+    remark: partner?.remark ?? null,
     since: own.since,
     added_by: { kind: 'owner', bot: null },
     state: own.state,

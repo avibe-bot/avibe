@@ -1489,31 +1489,6 @@ class VibeyAgent(BaseAgent):
         )
         turn.cwd = cwd
 
-    def _keep_plans(self, run: _Run, plans: Mapping[str, Any]) -> list[str]:
-        """Through the commands ``vibe task add`` and ``remove``, as this Session could run them itself in this Turn."""
-        from argparse import Namespace
-
-        from core import session_plans
-        from core.handlers.cli_requests import _command_schema, _warm_stores
-        from vibe import cli
-        from vibe.authorization import invocation_authority
-
-        env = self._turn_environment(run.request, run.cwd or None)
-        invocation = cli._ServiceInvocation(caller_env=env, cwd=run.cwd or "", stores=_warm_stores(self.controller))
-        zone = cli._default_timezone_name()
-
-        def command(path: tuple[str, str], **values: Any) -> Any:
-            words, _, defaults = _command_schema(path)
-            cli._require_command_path_admission(path)
-            return cli._SERVICE_COMMANDS[".".join(path)](Namespace(**{**defaults, **words, **values}), invocation)
-
-        with invocation_authority(cli._cli_invocation_authority(env)):
-            return session_plans.keep(
-                self._engine, run.session_id, run.turn_id, plans, read_time=lambda value: cli._normalize_run_at(value, zone),
-                add=lambda **plan: command(("task", "add"), timezone=zone, **plan),
-                change=lambda **plan: command(("task", "update"), timezone=zone, **plan),
-                remove=lambda task_id: command(("task", "remove"), task_id=task_id))
-
     def _reads_slips(self, turn_id: str, system: Any) -> bool:
         from core.speaking_texts import asks_for_a_slip
 
@@ -1529,18 +1504,50 @@ class VibeyAgent(BaseAgent):
                 facts, broken = closing_slip.of_turn(conn, run.session_id, run.turn_id)
                 if not (facts or broken) or closing_slip.taken(conn, run.final_row):
                     return
-            told = ["Your last slip was not read: it is not valid JSON."] if broken else []
-            if plans := facts.get("next"):
-                try:
-                    told += self._keep_plans(run, plans)
-                except Exception:
-                    logger.warning("The plans of Turn=%s were not kept", run.turn_id, exc_info=True)
-                    told.append("Your plans were not kept: Avibe could not write them.")
+            told = [closing_slip.UNREAD] if broken else []
             with self._engine.begin() as conn:
                 reserve_write_lock(conn)
-                closing_slip.take(conn, run.session_id, run.final_row, facts, told, datetime.now(timezone.utc))
+                closing_slip.take(conn, run.session_id, run.turn_id, run.final_row, facts, told, datetime.now(timezone.utc), authority=self._whose_turn(run))
+            self._wake_whoever_waits()
         except Exception:
             logger.warning("The closing slip of Turn=%s was left out", run.turn_id, exc_info=True)
+            with suppress(Exception), self._engine.begin() as conn:
+                reserve_write_lock(conn)
+                closing_slip.left_out(conn, run.session_id, run.final_row)
+
+    def _whose_turn(self, run: _Run) -> Mapping[str, Any] | None:
+        """The rights its commands have, for what it writes to be read later. None is the owner's. From the record alone: their
+        whole environment (``_turn_environment``) looks at the disk, which can stall, and the end of a Turn waits for this."""
+        from core.caller_context import caller_context_from_platform_payload, caller_resource_user_context
+
+        context = run.request.context
+        return caller_resource_user_context(caller_context_from_platform_payload(
+            getattr(context, "platform_specific", None), message=context, fallback_platform=getattr(self.config, "platform", None)))
+
+    def _wake_whoever_waits(self) -> None:
+        """At once, and not at the next round of the supervisor."""
+        from core.runtime_work import RuntimeWorkLane
+
+        if callable(notify := getattr(getattr(self.controller, "runtime_work_supervisor", None), "notify", None)):
+            notify(RuntimeWorkLane.MATTER_NEWS)
+
+    async def _take_beside(self, run: _Run, message: AssistantMessage) -> None:
+        """What the slip in a text that does not end the Turn says of the matters in hand counts at once."""
+        from core.closing_slip import read
+
+        if (facts := read(self._display_with_citations(message, final=False)[0]).facts).get("matters"):
+            await asyncio.to_thread(self._hold_beside, run, facts)
+
+    def _hold_beside(self, run: _Run, facts: Mapping[str, Any]) -> None:
+        from core import closing_slip
+
+        try:
+            with self._engine.begin() as conn:
+                reserve_write_lock(conn)
+                closing_slip.beside(conn, run.session_id, run.turn_id, facts, datetime.now(timezone.utc), authority=self._whose_turn(run))
+            self._wake_whoever_waits()
+        except Exception:
+            logger.warning("What Turn=%s has in hand was left for its end", run.turn_id, exc_info=True)
 
     async def _for_people(self, session_id: str, body: str, message: AssistantMessage, *, final: bool) -> str:
         """``core.closing_slip``: what is shown never ends with a slip. The row was written by the same rule."""
@@ -1548,22 +1555,25 @@ class VibeyAgent(BaseAgent):
 
         return await asyncio.to_thread(for_people, self._engine, session_id, body, message, final=final) if "{" in body else body
 
-    def _bring_back(self, session_id: str, turn_id: str, message: AssistantMessage, *, slip: bool) -> tuple[str, str] | None:
-        """``core.closing_slip``: the line for words that reached nobody. A fault here never costs the Turn its end."""
+    def _bring_back(self, run: _Run, message: AssistantMessage) -> tuple[str, str] | None:
+        """``core.closing_slip``: the line for words that reached nobody, and for what it would wait for in vain. A fault here never costs the Turn its end."""
         from core import closing_slip
         from storage.agent_transcript import render_text
 
         try:
-            if not (words := closing_slip.last_words(render_text(message), slip=slip)):
-                return None
+            said = render_text(message)
+            session_id, turn_id, words = run.session_id, run.turn_id, closing_slip.last_words(said, slip=run.slip)
             with self._engine.connect() as conn:  # Nearly always it was told: no Turn takes the writer's lock for that.
-                if not closing_slip.lost(conn, turn_id, len(words))[0]:
-                    return None
+                gone = bool(words) and closing_slip.lost(conn, turn_id, len(words))[0]
+                plans, unread = closing_slip.waits_of(conn, session_id, turn_id, said) if run.slip else ({}, False)
+            if not (gone or plans or unread):
+                return None
             with self._engine.begin() as conn:
                 reserve_write_lock(conn)
-                return closing_slip.bring_back(conn, session_id, turn_id, len(words))
+                refused = closing_slip.refused(conn, session_id, turn_id, plans, unread, datetime.now(timezone.utc), authority=self._whose_turn(run)) if plans or unread else None
+                return closing_slip.bring_back(conn, session_id, turn_id, len(words) if gone else 0, refused=refused)
         except Exception:
-            logger.warning("The closing net of Turn=%s was left out", turn_id, exc_info=True)
+            logger.warning("The closing net of Turn=%s was left out", run.turn_id, exc_info=True)
             return None
 
     def _build_agent(
@@ -1591,7 +1601,7 @@ class VibeyAgent(BaseAgent):
             run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
             if run is None or run.stop_requested or message.stop_reason not in {"stop", "tool_use"}:
                 return None
-            line = await asyncio.to_thread(self._bring_back, session_id, run.turn_id, message, slip=run.slip)
+            line = await asyncio.to_thread(self._bring_back, run, message)
             if line is None:
                 return None
             return AgentInput(line[0], UserMessage(content=(TextBlock(line[1]),)))
@@ -1808,6 +1818,8 @@ class VibeyAgent(BaseAgent):
                 run.half = event.message_id if half else run.half
             else:
                 await self._emit_narration(run, event.message_id)
+            if run.slip and message is not None and not event.final and not broke_off:
+                await self._take_beside(run, message)  # Once it is shown: what he reads does not wait for a busy database.
         elif isinstance(event, InputsSent):
             if event.message_ids != run.sent_inputs:
                 run.sent_inputs = event.message_ids
@@ -2858,19 +2870,20 @@ class VibeyAgent(BaseAgent):
         if runtime is not None and runtime.run is not None and runtime.run.instructions_notice is not None:
             fields["instructions"] = runtime.run.instructions_notice
         if runtime is not None and runtime.run is not None and runtime.run.slip:
-            fields["plans"] = tuple(self._plan_lines(session_id))
+            fields["matters"], fields["waits"] = self._matters(session_id)
         return fields
 
-    def _plan_lines(self, session_id: str) -> list[str]:
-        """Names and times only, as for the Watches: after a checkpoint it must still know what it can change or drop."""
-        from core import session_plans
+    def _matters(self, session_id: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Names only, as for the Watches: after a checkpoint it must still know what it can change or end."""
+        from storage import matters
 
         try:
             with self._engine.connect() as conn:
-                return [session_plans.shown(plan) for plan in session_plans.standing(conn, session_id).values()]
+                return (tuple(f'"{row["name"]}"' for row in matters.in_hand(conn, session_id)),
+                        tuple(f'"{row["name"]}" after {row["address"]}' for row in matters.waits(conn, session_id)))
         except Exception:
-            logger.warning("Vibey could not list the plans of Session=%s", session_id, exc_info=True)
-            return []
+            logger.warning("Vibey could not list what Session=%s has in hand", session_id, exc_info=True)
+            return (), ()
 
     def _watch_lines(self, session_id: str) -> list[str]:
         service = getattr(self.controller, "watch_service", None)

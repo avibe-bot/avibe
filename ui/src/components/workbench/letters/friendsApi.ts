@@ -128,8 +128,9 @@ export interface LetterSentRequest {
 /** A partner on another Avibe of his, by the name it writes from. */
 export interface OwnPartner {
   name: string;
+  /** What it is called there. */
   display: string | null;
-  /** The owner's own name for this partner, if given. */
+  /** His own name and remark for it. Of this Avibe alone: that other one never hears of them. */
   called?: string | null;
   remark?: string | null;
   last: string | null;
@@ -195,6 +196,13 @@ export interface FriendsSnapshot {
   /** Both absent where there are none. */
   own?: OwnAvibe[];
   own_asks?: OwnAvibeAsk[];
+  /** The partners here with a mailbox and the address each writes from; whoever asks where he does not choose comes first. */
+  senders?: FriendSender[];
+}
+
+export interface FriendSender {
+  bot: string;
+  address: string;
 }
 
 export interface FriendsCountSnapshot {
@@ -303,17 +311,16 @@ const parseKeyChanged = (raw: unknown): FriendKeyChanged | null => {
   return isRecord(raw) && on ? { on, ask_at: nullableStr(raw.ask_at) } : null;
 };
 
+const parseFriendSender = (raw: unknown): FriendSender | null => {
+  const bot = isRecord(raw) ? nonEmptyStr(raw.bot) : null;
+  const address = isRecord(raw) ? nonEmptyStr(raw.address) : null;
+  return bot && address ? { bot, address } : null;
+};
+
 const parseOwnPartner = (raw: unknown): OwnPartner | null => {
   const name = isRecord(raw) ? nonEmptyStr(raw.name) : null;
   if (!isRecord(raw) || !name) return null;
-  return {
-    name,
-    display: nonEmptyStr(raw.display),
-    ...(raw.called !== undefined ? { called: nonEmptyStr(raw.called) } : {}),
-    ...(raw.remark !== undefined ? { remark: nonEmptyStr(raw.remark) } : {}),
-    last: nullableStr(raw.last),
-    with: parseItems(raw.with, parseFriendDealing),
-  };
+  return { name, display: nonEmptyStr(raw.display), called: nonEmptyStr(raw.called), remark: nonEmptyStr(raw.remark), last: nullableStr(raw.last), with: parseItems(raw.with, parseFriendDealing) };
 };
 
 export function parseOwnAvibe(raw: unknown): OwnAvibe | null {
@@ -521,11 +528,13 @@ export function parseFriendsSnapshot(raw: unknown): FriendsSnapshot | null {
   }
   const own = parseItems(raw.own, parseOwnAvibe);
   const ownAsks = parseItems(raw.own_asks, parseOwnAvibeAsk);
+  const senders = parseItems(raw.senders, parseFriendSender);
   return {
     available: true,
     ...(raw.ordinary === true ? { ordinary: true as const } : {}),
     ...(own.length > 0 ? { own } : {}),
     ...(ownAsks.length > 0 ? { own_asks: ownAsks } : {}),
+    ...(senders.length > 0 ? { senders } : {}),
     cannot_check: raw.cannot_check,
     friends: parseItems(raw.friends, parseLetterFriend),
     requests: parseItems(raw.requests, parseLetterIncomingRequest),
@@ -654,13 +663,15 @@ export function createFriendsClient() {
     getFriends: (signal?: AbortSignal) => getParsed('/api/mail/friends', parseFriendsSnapshot, signal),
     findFriend: ({ address }: { address: string }, signal?: AbortSignal) =>
       postParsed('/api/mail/friends/find', { address }, parseFriendFindResult, signal),
-    addFriend: ({ address, name, note, confirmed }: { address: string; name?: string; note?: string; confirmed?: boolean }) =>
+    /** `from`: the partner that asks. It is its address that the other side adds. */
+    addFriend: ({ address, name, note, from, confirmed }: { address: string; name?: string; note?: string; from?: string; confirmed?: boolean }) =>
       postParsed(
         '/api/mail/friends/add',
         {
           address,
           ...(name ? { name } : {}),
           ...(note ? { note } : {}),
+          ...(from ? { from } : {}),
           ...(confirmed ? { confirmed: true } : {}),
         },
         parseLetterSentRequest,
@@ -671,13 +682,15 @@ export function createFriendsClient() {
         const entry = parseLetterFriend(raw);
         return entry?.outside ? entry : null;
       }),
-    editFriend: ({ id, name, remark }: { id: string; name?: string; remark?: string }) =>
+    /** `partner`: of an Avibe of his own the one that he means, by the name it writes from. */
+    editFriend: ({ id, name, remark, partner }: { id: string; name?: string; remark?: string; partner?: string }) =>
       postParsed(
         '/api/mail/friends/edit',
         {
           id,
           ...(name !== undefined ? { name } : {}),
           ...(remark !== undefined ? { remark } : {}),
+          ...(partner !== undefined ? { partner } : {}),
         },
         parseFriendsEditOutcome,
       ),

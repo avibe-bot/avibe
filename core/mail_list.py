@@ -12,6 +12,7 @@ from sqlalchemy import case, func, or_, select, tuple_
 from config.v2_config import V2Config
 from core import mail, mail_fetch, mail_files, mail_friend_settings as settings, mail_names, mail_own, mail_people, mail_quiet
 from core.mail import MailError
+from storage import messages_service, topic_summary
 from storage.models import (
     mail_friend_work as work, mail_friends as friends, mail_known as known, mail_letters as letters, mail_outbox as outbox, mail_peer_refs as refs,
     mail_sending as sending,
@@ -323,6 +324,11 @@ def page_state(sent, state, reason) -> str:
     return reason if reason in _TOLD else "uncertain" if reason in mail.UNCERTAIN else "not_sent"
 
 
+def _spoken(body: str) -> str:
+    """The words of a letter between Avibes, without their Markdown, as in the Inbox. Ordinary mail has none: its marks go out, and came in, as they stand."""
+    return " ".join(topic_summary.strip_markdown_line(line) for line in body.splitlines() if not messages_service._FIND_MD_FENCE_RE.match(line))
+
+
 def _row(row, names, his, first=_FIRST) -> dict:
     mine, facts = row.route == "outgoing", json.loads(row.outside) if row.outside else None
     place = "letters" if mine or not row.quiet and not row.stranger else "junk" if row.quiet else "strangers"
@@ -354,6 +360,6 @@ def _row(row, names, his, first=_FIRST) -> dict:
             # His own name for somebody is never lent to a mail that only uses the address. The warning says it, as `known`.
             who["known"], who["name"] = who["name"] or who["address"], None
     return dict(id=row.id, at=row.date, mine=mine, box=place, who=who, partner=partner, title=row.subject,
-                ordinary=ordinary, first=" ".join(row.body.split())[:first], files=len(facts["files"]) + len(facts.get("later", {}).get("files", ())) if facts else 0, read=bool(row.read_at),
+                ordinary=ordinary, first=" ".join((row.body if ordinary else _spoken(row.body)).split())[:first], files=len(facts["files"]) + len(facts.get("later", {}).get("files", ())) if facts else 0, read=bool(row.read_at),
                 **(dict(state=page_state(row.sent, row.state, row.reason), reason=None, uncertain=False) if row.sent else
                    settings.sent_state(row, stranger=abroad) if mine else dict(state=None, reason=row.quiet or row.stranger, uncertain=False)))

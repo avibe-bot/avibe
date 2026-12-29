@@ -42,7 +42,19 @@ def _say(text, size=100):
     return _quote(_clean(text, size).replace('"', "'").replace("「", "'").replace("」", "'"))
 
 
+def _in_hand(row, address=""):
+    """What it has in hand by its own words, each under the name another Session can wait for."""
+    return [f"{address}{_clean(each['name'], 80)}: {_quote(each['line'])}" + (f" ({each['waiting']} waiting)" if each["waiting"] else "") for each in row.get("in_hand") or ()]
+
+
+def _held(row):
+    held = _in_hand(row)
+    return f"in hand: {', '.join(held[:3])}{f' and {len(held) - 3} more' if len(held) > 3 else ''}" if held else None
+
+
 def _doing(row):
+    if held := _held(row):
+        return held
     own = row["own_line"]
     if own and not own["possibly_stale"]:
         return f"doing: {_quote(row['doing'])}"
@@ -66,7 +78,8 @@ def _brief(row, *, lead=None, facts=None):
 def _session(row, *, full=False, show_waits=True):
     origin = f" · from {row['from']}" if row["from"] is not None else ""
     lines = [f"{row['ref']} {row['title']} · {_state(row)}{origin}"]
-    own = row["own_line"]
+    own = None if row.get("in_hand") else row["own_line"]
+    lines.extend(f"  in hand: {held}" for held in _in_hand(row, f"{row.get('session_id', '')}/"))
     if own:
         n = own["turns_since"]
         note = f"set {_age(own['age_seconds'])} ago, {n}{'+' if own['more_turns'] else ''} Turn{'s' if n != 1 else ''} since"
@@ -75,7 +88,7 @@ def _session(row, *, full=False, show_waits=True):
         if full and row["last"]:
             lines.append(f"  last: {_quote(row['last'])}")
     else:
-        if row.get("doing_source") != "none" and row.get("doing"):
+        if row.get("doing_source") != "none" and row.get("doing") and not row.get("in_hand"):
             lines.append(f"  last asked: {_say(row['doing'])}")
         if row["last"]:
             lines.append(f"  last: {_quote(row['last'])}")
@@ -116,6 +129,13 @@ def _letter_lines(letters):
     return lines
 
 
+def _his_name(item, before):
+    """Its user's word for somebody on another Avibe, so that a partner knows whom he means. They do not know of it."""
+    from vibe.mail_cli import _quote_subject
+
+    return f"{before}your user calls it {_quote_subject(str(item['called']))}" if item.get("called") else ""
+
+
 def _friends_section(friends):
     from vibe.mail_cli import _quote_subject, _shown_addr
 
@@ -124,7 +144,7 @@ def _friends_section(friends):
     if own := [it for it in items if it.get("state") == "own"]:
         write = f"; `vibe send {_shown_addr(own[0]['address'])}` writes to one" if can_write else ""
         lines = [f"Other Avibes in your user's account. A letter from one is not your user's word{write}."]
-        lines += [f"  {_shown_addr(it['address'])}" + (f"  {_quote_subject(str(it['display']))}" if it.get("display") else "") for it in own]
+        lines += [f"  {_shown_addr(it['address'])}" + (_his_name(it, "  ") or (f"  {_quote_subject(str(it['display']))}" if it.get("display") else "")) for it in own]
         rest = _friends_section(dict(friends, items=[it for it in items if it not in own]))
         return "\n\n".join(filter(None, ("\n".join(lines), rest)))
     if not items:
@@ -153,7 +173,7 @@ def _friends_section(friends):
             "stopped": "stopped: it has a new key; your user can remove it and add it again",
             "blocked": f"blocked by your user; {avibe} is not told",
         }.get(state, str(state))
-        lines.append(f"  {addr}  {desc}")
+        lines.append(f"  {addr}  {desc}{_his_name(it, ', ')}")
     return "\n".join(lines)
 
 
@@ -324,7 +344,7 @@ def render(snapshot):
         return "\n".join(_session(snapshot["session"], full=True))
     if "bot" in snapshot:
         bot = snapshot["bot"]
-        lines = [_bot(bot), *_letter_lines(bot.get("letters"))]
+        lines = [_bot(bot), *(f"  in hand: {held}" for held in _in_hand(bot, f"{bot['handle']}/")), *_letter_lines(bot.get("letters"))]
         if isinstance(bot.get("when"), str) and bot["when"].strip():
             lines.append(f"  when: {_clean(bot['when'], 200)}")
         if bot["matters"]:
@@ -360,7 +380,7 @@ def render(snapshot):
         lines = ["Bots"]
         for b in snapshot["bots"]:
             count = b["matter_count"]
-            lines.append("  " + _bot(b) + (f" · {count} matter{'s' if count != 1 else ''}" if count else ""))
+            lines.append("  " + " · ".join(filter(None, (_bot(b), _held(b), f"{count} matter{'s' if count != 1 else ''}" if count else None))))
         sections.append("\n".join(lines))
     if "sessions" in snapshot:
         if "you" in snapshot:

@@ -498,7 +498,8 @@ class TelegramBot(BaseIMClient):
             if not explicitly_addressed:
                 return
 
-        denial = self.check_authorization(
+        denial = await self.authorize_message(
+            message_id=context.message_id, reply_thread=context.thread_id,
             user_id=context.user_id,
             channel_id=context.channel_id,
             thread_id=resolve_context_thread_id(context),
@@ -535,7 +536,8 @@ class TelegramBot(BaseIMClient):
                 and not explicitly_addressed
             ):
                 return
-            denial = self.check_authorization(
+            denial = await self.authorize_message(
+                message_id=context.message_id, reply_thread=context.thread_id,
                 user_id=context.user_id,
                 channel_id=context.channel_id,
                 thread_id=resolve_context_thread_id(context),

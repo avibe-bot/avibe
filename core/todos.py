@@ -11,7 +11,7 @@ import re
 
 from sqlalchemy.engine import Connection
 
-from storage import message_reactions, message_todos, todo_telling
+from storage import matters, message_reactions, message_todos, todo_telling
 from storage.room_numbers import number_for
 from storage.rooms import Place, address_of
 
@@ -104,7 +104,11 @@ def put_with(conn: Connection, room: str, row: dict, parent: str | None, todo: d
         return None
     message_todos.strike(conn, parent, 0, by="moved")
     reactions.forget(conn, room, parent, todo_telling.key(0))
-    return number_for(conn, room, parent)
+    number = number_for(conn, room, parent)
+    if number and (now := number_for(conn, room, message_id)):
+        with matters.aside(conn, room):
+            matters.moved(conn, number, now)
+    return number
 
 
 def _refused(code: str, **fields) -> dict:

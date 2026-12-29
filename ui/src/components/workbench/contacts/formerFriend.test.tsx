@@ -33,7 +33,7 @@ describe('a name that went to somebody else', () => {
     );
     fireEvent.change(screen.getByLabelText('对方给你的地址'), { target: { value: 'qa@harbor' } });
     await waitFor(() => expect(screen.getByRole('status').textContent).toBe(FORMER), { timeout: 3000 });
-    fireEvent.click(screen.getByRole('button', { name: '加为好友' }));
+    fireEvent.click(screen.getByRole('button', { name: '发送申请' }));
     expect((await screen.findByRole('alert')).textContent).toContain(FORMER);
     fireEvent.click(screen.getByRole('button', { name: '仍然发送' }));
     await waitFor(() => expect(onAddFriend).toHaveBeenLastCalledWith({ address: 'qa@harbor', confirmed: true }));

@@ -21,6 +21,8 @@ export type MailboxActionResult =
   | { ok: false; refusal: MailboxRefusal; timedOut?: boolean };
 
 const COPY_FEEDBACK_MS = 2000;
+/** While it is being registered: how soon the page looks again. Whatever ends it is told; that it does not end is told by nobody. */
+const REGISTERING_MS = 15_000;
 const REFETCH_REFUSALS: ReadonlySet<string> = new Set([
   'name_taken', 'name_kept', 'last_name', 'writes_from', 'changed',
   'not_paired', 'pair_again', 'not_offered', 'forbidden', 'unknown',
@@ -216,6 +218,14 @@ export function usePartnerMailbox(bot: string) {
       : entry === null && uncertainMark.snapshot === snapshot);
   const writesFromUncertain = uncertainPending && uncertainMark.hidesSwitch;
 
+  const registering = snapshot?.registering === true || entry?.registering === true;
+  const { refresh } = resource;
+  useEffect(() => {
+    if (!enabled || !registering) return undefined;
+    const timer = window.setInterval(() => void refresh(), REGISTERING_MS);
+    return () => window.clearInterval(timer);
+  }, [enabled, registering, refresh]);
+
   const isFirstMailbox = useMemo(() => !hasAnyOpenMailbox(snapshot), [snapshot]);
   const isLastMailbox = useMemo(() => isLastOpenMailbox(snapshot, bot), [snapshot, bot]);
 
@@ -229,8 +239,8 @@ export function usePartnerMailbox(bot: string) {
     writesFromUncertain,
     isFirstMailbox,
     isLastMailbox,
-    registering: snapshot?.registering === true || entry?.registering === true,
-    refresh: resource.refresh,
+    registering,
+    refresh,
     suggestName,
     openMailbox,
     reopenMailbox,

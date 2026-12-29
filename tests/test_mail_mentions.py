@@ -131,10 +131,20 @@ def _seed_contacts(conn, origin: str, local: str):
             id="work_own_names",
             created_at=now,
             payload_json=json.dumps(
-                {"names": [{"name": "wai", "display": "歪比"}, {"name": "unnamed", "display": None}]}
+                {
+                    "names": [
+                        {"name": "wai", "display": "歪比"},
+                        {"name": "nick", "display": "小助手"},
+                        {"name": "unnamed", "display": None},
+                    ]
+                }
             ),
         )
     )
+    own_row = conn.execute(
+        mail_friends.select().filter_by(**scope, instance_id="inst_test")
+    ).one()
+    mail_own.call(conn, scope, own_row, "nick", {"name": "老歪", "remark": None})
     # 6. Ordinary email friend ("alice@example.com") with nickname "max" (same name as pm@littlemax!)
     conn.execute(
         insert(mail_friend_work).values(
@@ -206,6 +216,7 @@ def test_shown_names_resolves_all_contact_kinds_by_address_and_fails_closed(monk
                 "pm@littlemax",
                 "ops@harbor",
                 "wai@test",
+                "nick@test",
                 "unnamed@test",
                 "Alice@Example.com",
                 "spam@noisy",
@@ -218,6 +229,7 @@ def test_shown_names_resolves_all_contact_kinds_by_address_and_fails_closed(monk
             "pm@littlemax": "max",
             "ops@harbor": "Harbor Ops",
             "wai@test": "歪比 · test",
+            "nick@test": "老歪",
             "unnamed@test": None,
             "Alice@Example.com": "max",
             "spam@noisy": None,
@@ -269,9 +281,12 @@ def test_shown_names_queries_stay_indexed_and_bounded_to_requested_addresses(mon
 
         event.listen(engine, "before_cursor_execute", _explain)
         try:
-            assert mail_box.shown_names(conn, ["pm@littlemax", "wai@test", "alice@example.com"]) == {
+            assert mail_box.shown_names(
+                conn, ["pm@littlemax", "wai@test", "nick@test", "alice@example.com"]
+            ) == {
                 "pm@littlemax": "max",
                 "wai@test": "歪比 · test",
+                "nick@test": "老歪",
                 "alice@example.com": "max",
             }
         finally:

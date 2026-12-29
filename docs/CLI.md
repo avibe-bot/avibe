@@ -142,7 +142,7 @@ shows the Bots and every live Session, as before.
 
 ```bash
 vibe who                      # your tree: what waits on you, open dispatches, active in the last 6 hours, what you wait on
-vibe who product              # one Bot: its matters, open dispatches, and peers active in the last 6 hours
+vibe who product              # one Bot: what it has in hand, its matters, open dispatches, and peers active in the last 6 hours
 vibe who product --all        # same Bot card with up to 100 matters and 24 hours of recent peers
 vibe who ses3eqbd6mtfe        # one Session with every field
 vibe who --q quota            # search visible Bots and Sessions active in the last 24 hours matching any word

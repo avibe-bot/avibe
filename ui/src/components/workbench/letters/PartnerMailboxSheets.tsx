@@ -21,7 +21,9 @@ import { isComposingKey } from '@/lib/imeComposition';
 import { useLatestRef } from '@/lib/useLatestRef';
 import { cn } from '@/lib/utils';
 
+import { notOpenedText } from './mailboxWaits';
 import { AddressText } from './AddressText';
+import { ShortAddressLine } from './ShortAddressLine';
 import {
   activeMailboxNames,
   addressHost,
@@ -93,7 +95,7 @@ function SheetLink({ href, onNavigate, className, children }: {
 
 /** Shared name input + live validation/refusal line + optional middle fields + full address preview. */
 function MailboxNameField({
-  label, placeholder, value, onChange, disabled, nameRefusal, resolveBotName, previewAvibe, previewDimmed, middle,
+  label, placeholder, value, onChange, disabled, nameRefusal, resolveBotName, previewAvibe, previewLabel, previewDimmed, middle,
 }: {
   label: string;
   placeholder: string;
@@ -103,6 +105,7 @@ function MailboxNameField({
   nameRefusal: NameRefusal | null;
   resolveBotName: (handle: string) => string;
   previewAvibe: string | null;
+  previewLabel: string;
   previewDimmed: boolean;
   middle?: ReactNode;
 }) {
@@ -136,8 +139,9 @@ function MailboxNameField({
       </div>
       {middle}
       <div className="flex flex-col gap-1 rounded-xl border border-edge bg-field px-3.5 py-3">
-        <span className="text-xs text-muted">{t('letters.mailbox.open.wholeAddress')}</span>
-        <span className={cn('font-mono text-lg font-semibold [overflow-wrap:anywhere]', previewDimmed ? 'text-muted/60' : 'text-foreground')}>
+        <span className="text-xs text-muted">{previewLabel}</span>
+        {/* Nobody reaches it yet, so it is neither to be taken for one that works nor to be handed on. */}
+        <span className={cn('select-none font-mono text-lg font-semibold [overflow-wrap:anywhere]', previewDimmed ? 'text-muted/60' : 'text-muted')}>
           <AddressText value={formatFullAddress(value || '…', previewAvibe)} />
         </span>
       </div>
@@ -234,8 +238,8 @@ function OpenMailboxSheetBody({
       ? (uncertainPending ? t('contacts.mailFriends.refusal.timedOut') : t('letters.mailbox.open.failed'))
       : selfChanged
         ? t('contacts.mailFriends.refusal.changed')
-        : effective?.error === 'allow'
-          ? t('letters.mailbox.open.allowKeychain')
+        : effective?.error === 'not_registered'
+          ? notOpenedText(effective.why, t)
           : effective && !isNameRefusal(effective) && !isAvailRefusal(effective)
             ? t('letters.mailbox.open.failed')
             : null;
@@ -272,7 +276,7 @@ function OpenMailboxSheetBody({
           : t('letters.mailbox.open.footer')
       }
       errorText={errorText}
-      submitLabel={submitting ? t('letters.mailbox.open.submitting') : t('letters.mailbox.open.submit')}
+      submitLabel={t(submitting ? 'letters.mailbox.open.submitting' : effective?.error === 'not_registered' ? 'letters.mailbox.open.tryAgain' : 'letters.mailbox.open.submit')}
       canSubmit={canSubmit}
       onSubmit={handleSubmit}
     >
@@ -332,6 +336,7 @@ function OpenMailboxSheetBody({
         nameRefusal={activeNameRefusal}
         resolveBotName={resolveBotName}
         previewAvibe={avibeBlock ? null : addressHost(snapshot)}
+        previewLabel={t('letters.mailbox.open.addressOnceOpen')}
         previewDimmed={blocked || name.length === 0 || activeNameRefusal !== null}
       />
 
@@ -533,6 +538,7 @@ function AddNameSheetBody({
         nameRefusal={activeNameRefusal}
         resolveBotName={resolveBotName}
         previewAvibe={addressHost(snapshot)}
+        previewLabel={t('letters.mailbox.open.wholeAddress')}
         previewDimmed={name.length === 0 || activeNameRefusal !== null}
         middle={(
           <div className="flex flex-col gap-1.5">
@@ -750,6 +756,7 @@ function NameDetailSheetBody({
       className="max-w-md"
     >
       <DialogHeader><DialogTitle className="font-mono [overflow-wrap:anywhere]"><span ref={titleNodeRef}><AddressText value={fullAddress} /></span></DialogTitle></DialogHeader>
+        <ShortAddressLine address={fullAddress} feedback={copyFeedback} className="-mt-2" />
       <div className="divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
         <div className="flex flex-col gap-2 px-3.5 py-2.5">
           {editingNote ? (

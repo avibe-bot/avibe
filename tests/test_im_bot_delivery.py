@@ -92,8 +92,7 @@ async def test_denied_at_adapter_before_delivery(app, store, gate):
 
 @pytest.mark.asyncio
 async def test_commands_empty_unavailable_and_revocation_never_fall_through(app, store, caplog):
-    for text in ("stop", ""):
-        await send(app, text=text)
+    await send(app, text="")
     app.im_client.get_user_info.assert_not_called()
     with caplog.at_level("INFO"):
         app.im_client.get_user_info.side_effect = lambda _: patch(CHANNEL, enabled=False)

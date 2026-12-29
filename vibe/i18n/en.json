@@ -220,6 +220,11 @@
     "notice": {
       "asksToSend": "{name} has written a letter to {address}. It waits for your \"Send\": {subject}",
       "keyChanged": "The key of {address} changed, so letters with it have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, open it in Contacts, choose \"No longer friends\" and add it again.",
+      "friendAsks": "{address} wants to add you as a friend.",
+      "friendAsksNote": "{address} wants to add you as a friend: “{note}”",
+      "friendAsksMany": "{count} people want to add you as a friend.",
+      "friendProposed": "{name} wants to add {address} as a friend. It waits for your yes.",
+      "friendProposedMany": "Your partners want to add {count} friends. They wait for your yes.",
       "ownJoined": "{address}, an Avibe in your account, now stands in Contacts under “My other Avibes”. Its Bots and the ones here can write to each other. Not yours? Open its card and choose “Not mine”.",
       "ownAsk": "A new Avibe appeared in your account: {address}. Is it yours? Answer in Contacts, under friend requests. Until then it counts as a stranger.",
       "ownAskAgain": "Is {address}, an Avibe in your account, yours? Answer in Contacts, under friend requests. Until then it counts as a stranger.",
@@ -367,6 +372,8 @@
     "agentInitiatedContinuation": "Agent-initiated continuation",
     "idleOwesAnswer": "It is idle now and has not answered the message from here.",
     "idleOwesWork": "It is idle now and has not answered the work given to it here.",
+    "matterAsk": "Where does it stand? If it is over, end it with done or dropped.",
+    "matterNobodyWaits": "It began with a message from here. Pass it on, or let it rest.",
     "promptEcho": {
       "scheduled": "⏰ Scheduled task",
       "watch": "👀 Watch",
@@ -1228,7 +1235,10 @@
     "stop": {
       "noActiveSession": "No active session to stop for this channel.",
       "noActiveSessionSlackSlash": "No active session to stop for this channel. Slack doesn't say which thread /stop was typed in; to stop work in a thread, mention Avibe there with \"stop\".",
-      "waitCanceled": "Stopped. It will not continue when the quota returns."
+      "waitCanceled": "Stopped. It will not continue when the quota returns.",
+      "partnerIdle": "I'm not working on anything right now.",
+      "partnerAdminOnly": "Only an administrator of this Avibe can stop me.",
+      "partnerStopped": "I've stopped."
     }
   },
   "button": {

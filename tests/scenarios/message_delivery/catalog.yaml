@@ -740,5 +740,11 @@ scenarios:
     kind: recovery
     layer: contract
     test: tests/test_stop_after_restart.py::test_stop_ends_a_turn_that_outlived_its_avibe_and_the_next_message_goes
+  - id: MESSAGE-DELIVERY-358
+    name: A partner hears a person's Web, Surface and chat-app inputs in reservation order even when a later lookup finishes first
+    status: covered
+    kind: behavior
+    layer: contract
+    test: tests/test_person_input_order.py::test_lookup_finishes_out_of_order
 next_priority:
   - MESSAGE-DELIVERY-342
