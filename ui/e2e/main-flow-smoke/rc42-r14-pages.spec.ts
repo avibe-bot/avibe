@@ -20,6 +20,7 @@ import {
   DESKTOP,
   gotoWithRetry,
   PHONE,
+  reloadWithRetry,
   saveShot,
   signInPage,
   writePointReport,
@@ -127,7 +128,7 @@ test('rc42 Row 14 (#6942, #6944, #6949, #6952, #6938): Page changes + Stranger A
     const measure6952 = async (theme: 'dark' | 'light') => {
       await desk.evaluate((t) => window.localStorage.setItem('vibe-remote-theme', t), theme);
       await desk.emulateMedia({ colorScheme: theme });
-      await desk.reload({ waitUntil: 'domcontentloaded' });
+      await reloadWithRetry(desk, 25_000, issues);
       await expect(scroller).toBeVisible({ timeout: 15_000 });
       await expect(desk.locator('aside [data-bot-handle]')).toHaveCount(8, { timeout: 12_000 });
       await desk.waitForTimeout(250);
@@ -184,7 +185,7 @@ test('rc42 Row 14 (#6942, #6944, #6949, #6952, #6938): Page changes + Stranger A
     await gotoWithRetry(desk, `${origin}/chat/ses_main`, 25_000, issues);
     const selRow = desk.locator(`[data-message-id="${seed.sel_msg_id}"]`).first();
     await expect(selRow).toBeVisible({ timeout: 15_000 });
-    await selRow.scrollIntoViewIfNeeded();
+    await selRow.evaluate((el) => el.scrollIntoView({ block: 'center' }));
     await desk.waitForTimeout(350);
 
     const toolbar = desk.getByRole('toolbar');
