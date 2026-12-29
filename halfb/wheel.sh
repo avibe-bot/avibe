@@ -1,0 +1,15 @@
+#!/bin/bash
+# wheel.sh new|old: the wheel into $RUNNER_TEMP/$1, checked by its sum.
+# new: avibe-bot/avibe#6972 at fd5ba882ef11, the test merge of its own CI (run 52588396199): f4cfb9509084 = master d2816e678d59 + head fd5ba882ef11
+# old: 3.2.15rc44 (a541a6220752), which has nothing of #6972
+set -euo pipefail
+case $1 in
+  new) RUN=52588396199 NAME=vibe-wheel-linux SUM=e5f45d750d4269870e392ccb792a20dde2fee73025d22b6599380bb4e8d88ac4 LIKE='avibe_os-*.whl' ;;
+  old) RUN=52597668648 NAME=dry-run-release-dist-1 SUM=6e3a00716c6dd497ec58ff74ecbfbeca31fb6cb1769125ed2c80e6801b1c1eda LIKE='avibe_os-3.2.15rc44-*.whl' ;;
+esac
+gh run download $RUN --repo "$GITHUB_REPOSITORY" --name $NAME --dir "$1-all"
+mkdir "$1-wheel" && find "$1-all" -name "$LIKE" -exec cp {} "$1-wheel/" \;
+echo "$SUM  $(ls "$1"-wheel/*.whl)" | sha256sum -c -
+uv venv -q --python 3.12 "$RUNNER_TEMP/$1"
+uv pip install -q --python "$RUNNER_TEMP/$1/bin/python" "$1"-wheel/*.whl
+echo "$1: $("$RUNNER_TEMP/$1/bin/vibe" --version)"

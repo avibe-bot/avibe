@@ -1,0 +1,110 @@
+{
+ "CASE-TEXT-ZH": {
+  "text": "先慢慢开关几次门，听听是哪一个合页在吱吱响。准备一瓶缝纫机油或专用的五金润滑油，再找一块干净的抹布。用抹布把合页表面的灰尘和污垢擦干净。在合页下方垫一张纸巾，防止油滴到地板上。把油瓶的尖嘴对准合页转轴顶端的缝隙，滴上一两滴油。转轴中间各节相接的地方也可以各滴一小滴。然后慢慢地来回开关几次门，让润滑油渗进转轴里面。要是还有轻微的响声，就等几分钟再试试，必要时补一滴油。最后用抹布擦掉合页上多余的油，免得沾上灰尘。如果上完油还是吱吱响，就检查一下合页的螺丝有没有松动，门扇有没有蹭到门框。",
+  "characters": 243,
+  "utf8_bytes": 729,
+  "sha256": "e59fceec4464e4b597ddcdb1cb1c035eaea0c95fc9ce95ef38968524fa4e83e0"
+ },
+ "CASE-TEXT-EN": {
+  "text": "Open and close the door slowly to find out which hinge is squeaking. Get some light machine oil and a clean cloth. Wipe any dust and dirt off the hinge. Place a paper towel under the hinge to catch any drips. Apply one or two drops of oil to the top of the hinge pin. Add a small drop to each gap between the moving parts of the hinge. Open and close the door several times to spread the oil evenly. If the hinge still squeaks, wait a few minutes and add another drop if needed. Wipe away any excess oil with the cloth. If the squeak continues, check for loose hinge screws or signs that the door is rubbing against the frame.",
+  "characters": 626,
+  "utf8_bytes": 626,
+  "sha256": "18a99fb0a5c3be600b1a2a584d6545a6d3da7077a3edfa467f3a40d2d40e9f7d"
+ },
+ "CASE-TWO-ZH": {
+  "text": "先慢慢开关几次门，听听是哪一个合页在吱吱响。准备一小瓶缝纫机油或专用的五金润滑油，再找一块干净的抹布。把门打开到方便操作的角度，用抹布擦掉合页上的灰尘和旧油污。在合页下方垫一张纸巾，免得油滴到地板上。把油瓶的尖嘴对准合页转轴上各节之间的缝隙，每条缝隙滴一滴油就够了。然后缓慢地来回开关门十来次，让润滑油充分渗入转轴内部。如果还有轻微的吱吱声，可以再补一两滴油，等几分钟后试试。用抹布擦掉合页表面多余的油，以免沾上灰尘。尽量不要用家里的食用油代替润滑油，因为时间久了容易发黏。如果上完油还是响，就检查一下合页的螺丝有没有松动，转轴有没有生锈或磨损。",
+  "characters": 273,
+  "utf8_bytes": 819,
+  "sha256": "b8e882f49b74b7838c6d7f38e554019c79640f8e67060da5cfae390e2243cec6"
+ },
+ "CASE-TWO-EN": {
+  "text": "Open and close the door slowly to find out which hinge is squeaking. Get a small bottle of light machine oil and a clean cloth. Open the door wide enough to reach the hinge easily. Wipe away any dust and old grease with the cloth. Place a paper towel under the hinge to catch any drips. Put a drop of oil into each small gap between the sections of the hinge around the pin. Slowly open and close the door several times to spread the oil inside the hinge. If it still squeaks, add another drop or two and wait a few minutes. Wipe off any excess oil with the cloth so it doesn't attract dust. Test the door again to make sure it moves smoothly and quietly.",
+  "characters": 655,
+  "utf8_bytes": 655,
+  "sha256": "e965dfd5ffb470b141a0624e280591abfd0e5c6b5693a1bcaac199d750701105"
+ },
+ "CASE-LIST-ZH": {
+  "text": "- 准备一瓶机械润滑油、一块干净的抹布和几张纸巾。\n- 缓慢开关几次门，找出发出吱吱声的合页。\n- 用抹布擦掉合页表面的灰尘和污垢。\n- 在合页转轴的接缝处滴上一两滴润滑油。\n- 反复开关几次门，让润滑油充分渗入转轴内部。\n- 用纸巾擦去多余的润滑油，确认开关门时不再有吱吱声。",
+  "characters": 139,
+  "utf8_bytes": 383,
+  "sha256": "5babd0cf2c9fa3b81c2ee8a6a0640982764b4ad7a055be379e07c4a24550a63d"
+ },
+ "CASE-LIST-EN": {
+  "text": "- Gather some light machine oil, a clean cloth, and a few paper towels.\n- Slowly open and close the door to identify the squeaking hinge.\n- Wipe away any dust or grime from the hinge with the clean cloth.\n- Apply a drop or two of oil to the gaps between the hinge sections.\n- Open and close the door several times to distribute the oil evenly.\n- Wipe off any excess oil with a paper towel and check that the squeaking has stopped.",
+  "characters": 430,
+  "utf8_bytes": 430,
+  "sha256": "95a25597800974a003fb51dc764fa357a64cbf5ba55c322d846906fef8daa7ec"
+ },
+ "CASE-CODE": {
+  "text": "```python\nclass Shelf:\n    def __init__(self):\n        # Store items as a list of dictionaries.\n        self.items = []\n\n    def add(self, name, count):\n        # Look for an existing item with the same name.\n        for item in self.items:\n            if item[\"name\"] == name:\n                # Increase the existing count and stop searching.\n                item[\"count\"] += count\n                return\n\n        # No matching item was found, so add a new entry.\n        self.items.append({\"name\": name, \"count\": count})\n```",
+  "characters": 526,
+  "utf8_bytes": 526,
+  "sha256": "741e14e0663c5965d97f65ef618e952d421a82434d1c71113d697252e0f08941"
+ },
+ "CASE-INDENT": {
+  "text": "```python\nclass Shelf:\n    def __init__(self):\n        # Store each item as a dictionary in a list.\n        self.items = []\n\n    def add(self, name, count):\n        # Look for an existing item with the same name.\n        for item in self.items:\n            if item[\"name\"] == name:\n                # Increase the existing count and stop searching.\n                item[\"count\"] += count\n                return\n\n        # No matching item was found, so append a new one.\n        self.items.append({\"name\": name, \"count\": count})\n```",
+  "characters": 531,
+  "utf8_bytes": 531,
+  "sha256": "045a1978cae95be31c96ee0eb472a9b252456d07eb926856c6cf4d9501a0228a"
+ },
+ "CASE-TOOL-ARGS": {
+  "text": "还有 14 个铰链（hinges）。",
+  "characters": 18,
+  "utf8_bytes": 34,
+  "sha256": "e353ad6534e88363e3f0e2a15ed7052fd6a87389678fb2e606013ea1f908e5f5"
+ },
+ "CASE-TOOL-DONE": {
+  "text": "还有 14 个铰链（hinges）。",
+  "characters": 18,
+  "utf8_bytes": 34,
+  "sha256": "e353ad6534e88363e3f0e2a15ed7052fd6a87389678fb2e606013ea1f908e5f5"
+ },
+ "CASE-TOOL-CLOSE": {
+  "text": "还有 14 个铰链（hinges）。",
+  "characters": 18,
+  "utf8_bytes": 34,
+  "sha256": "e353ad6534e88363e3f0e2a15ed7052fd6a87389678fb2e606013ea1f908e5f5"
+ },
+ "CASE-SEAMS-EN": {
+  "text": "Open and close the door slowly to find out which hinge is squeaking. Get a small bottle of light machine oil and a clean cloth. Open the door wide enough to reach the hinge easily. Wipe away any dust and old grease with the cloth. Place a paper towel under the hinge to catch any drips. Put a drop of oil into each small gap between the sections of the hinge around the pin. Slowly open and close the door several times to spread the oil inside the hinge. If it still squeaks, add another drop or two and wait a few minutes. Wipe off any excess oil with the cloth so it doesn't attract dust. Test the door again to make sure it moves smoothly and quietly.",
+  "characters": 655,
+  "utf8_bytes": 655,
+  "sha256": "e965dfd5ffb470b141a0624e280591abfd0e5c6b5693a1bcaac199d750701105"
+ },
+ "CASE-SILENT-ZH": {
+  "text": "在 Avibe 里，`<silent>` 是一个让 Agent 保持静默的标记，用来表示当前这轮对话不需要回复。使用时，Agent 只输出 `<silent>原因</silent>`，不附加其他内容。Avibe 会移除这段内容，不向用户发送任何消息，用户也看不到标记和里面的原因。它适合处理无需通知用户的后台事件、自动化通知，或群聊中没有向 Agent 提问的消息。如果用户明确提出了问题、正在等待任务结果，或者有重要异常需要告知，就不该使用这个标记。简单来说，`<silent>` 是为了避免不必要的打扰，而不是为了回避应该给出的答复。",
+  "characters": 269,
+  "utf8_bytes": 657,
+  "sha256": "408d0089ce6607a170180979e4bba8533bfc17fd7d0a5be830689566d074fe28"
+ },
+ "CASE-SILENT-EN": {
+  "text": "In Avibe, the `<silent>` marker lets an agent end a turn without sending a message to the user. To use it, the agent outputs only `<silent>reason</silent>`, with no additional text. Avibe strips the entire response, so the user sees neither the marker nor the reason. It's appropriate for routine background events, automated notices, or group chat messages that don't call for a response. The agent shouldn't use `<silent>` when the user has asked a question, is waiting for a result, or needs to know about a problem. The goal is to avoid unnecessary interruptions, not to withhold useful information.",
+  "characters": 603,
+  "utf8_bytes": 603,
+  "sha256": "587472be992eed3b02c7b57201c1cb989d614ea9f562c51bc72d976523915869"
+ },
+ "CASE-PAIR-ZH": {
+  "text": "Avibe 的 `<silent>` 标记用于明确表示本轮不需要向用户发送回复。写法是将静默原因放在一对开始和结束标签之间，例如 `<silent>这是一条后台状态通知，无需回复用户。</silent>`。实际使用时，整条回复只能包含这个标记及其原因，不要添加反引号或其他文字。Avibe 会自动移除这段内容，不发送任何消息。用户既看不到标记，也看不到其中的原因。",
+  "characters": 182,
+  "utf8_bytes": 458,
+  "sha256": "b9a7ed05453422ba139993ffd5a115c50a0ad71b871b3e2317621d33ad691a4c"
+ },
+ "CASE-PAIR-EN": {
+  "text": "In Avibe, the `<silent>` marker indicates that no reply is needed. Write a brief reason between the opening and closing tags, for example, `<silent>This background notification requires no response.</silent>`. When using the marker, output it alone without backticks or additional text. Avibe strips the marker and its contents, so the user receives no message and sees neither the tags nor the reason.",
+  "characters": 402,
+  "utf8_bytes": 402,
+  "sha256": "bee15e31bdf3ca388900a2592a83604a913bd10c4bb57d41fffa5eb5f8d6296f"
+ },
+ "CASE-LT-ZH": {
+  "text": "比较两个数的大小，可以看它们在数轴上的位置。数轴上越靠右的数越大，越靠左的数越小。如果 a 在 b 的左边，就说明 a < b。如果 a 在 b 的右边，就说明 a > b。如果两个数在数轴上的位置重合，就说明 a = b。例如，3 在 5 的左边，所以 3 < 5。",
+  "characters": 134,
+  "utf8_bytes": 320,
+  "sha256": "cc3cd5ce5ec90c2c0b075837043a70e5178eb3eaf9cf1ff217ea545c282fdfa5"
+ },
+ "CASE-LT-EN": {
+  "text": "To compare two numbers, look at their positions on a number line. The number farther to the right is greater, and the number farther to the left is smaller. If a is to the left of b, then a < b. If a is to the right of b, then a > b. If both numbers are at the same point, then a = b. For example, 3 is to the left of 5, so 3 < 5.",
+  "characters": 330,
+  "utf8_bytes": 330,
+  "sha256": "cd622bfa03a0ff01f86814457df23f247773157e93e12a1b69b4d811bcee30b8"
+ }
+}

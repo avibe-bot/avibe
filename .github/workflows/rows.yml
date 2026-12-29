@@ -1,0 +1,47 @@
+name: Half B of 6972, rows
+
+# Runs only on this branch. No key, no sign-in: the provider and Slack are played on the runner.
+on:
+  push:
+    branches: [check/half-b-6972]
+    paths: ["halfb/*", ".github/workflows/rows.yml"]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  rows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { lane: page, wheel: new }
+          - { lane: every, wheel: new }
+          - { lane: concise, wheel: new }
+          - { lane: "off", wheel: new }
+          - { lane: tools, wheel: new }
+          - { lane: tools, wheel: old }
+    name: ${{ matrix.lane }}, ${{ matrix.wheel }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - run: halfb/wheel.sh ${{ matrix.wheel }}
+      - run: PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/${{ matrix.wheel }}/bin/python" halfb/rows.py ${{ matrix.lane }} "$RUNNER_TEMP/work" "$RUNNER_TEMP/${{ matrix.wheel }}"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rows-${{ matrix.lane }}-${{ matrix.wheel }}
+          path: |
+            ${{ runner.temp }}/work/out.json
+            ${{ runner.temp }}/work/replay.jsonl
