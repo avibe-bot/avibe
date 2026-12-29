@@ -119,9 +119,19 @@ class OutgoingMail(Beside):
         from core.mail_relay import Failure, RelayError, Unsent
 
         letters = mail.MailStore(self.exchange.service.engine)
+        with self.engine.connect() as conn:
+            seen = conn.scalar(select(sending.c.approved_at).filter_by(row_id=uid))
+        unheard = None
+        if not seen:
+            # His user has not pressed Send for this very mail. So avibe.bot is asked first, each time, whether somebody has reported one
+            # meanwhile: then he sees this one before it goes. Without an answer it does not go, but everything else that ends it holds.
+            try:
+                self._ask(binding)
+            except RelayError as exc:
+                unheard = 3600.0 if exc.code == Failure.ABSENT else float(exc.retry_after or 0)
         relay, turn = self._relay()
         mine = (binding, turn.scope.pairing_epoch, label, uid)
-        leaves = turn.commit(store.leaving, letters, *mine)
+        leaves = turn.commit(store.leaving, letters, *mine, unheard=unheard)
         if not leaves:
             return
         call, tries, earlier = leaves
@@ -144,6 +154,7 @@ class OutgoingMail(Beside):
                 store.after_no(letters, uid, never=not earlier, reason="failed")
             elif exc.code.uncertain_after_write:
                 store.later(letters, uid, wait)
+                self.asked_at = 0.0  # avibe.bot may know already what became of it.
             else:
                 store.after_no(letters, uid, never=not earlier, wait=3600 if exc.code == Failure.ABSENT else max(wait, exc.retry_after))
         else:

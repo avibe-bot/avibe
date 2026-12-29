@@ -6589,7 +6589,7 @@
         "notFound": "This conversation couldn't be found.",
         "unsupported": "This conversation can't be reset.",
         "pointBusy": "A restore point is being saved or restored. Try again in a moment.",
-        "failed": "Couldn't reset the conversation. Try again."
+        "failed": "The conversation couldn't be reset. You can try again. If it still doesn't work, please send us feedback."
       },
       "emptyTitle": "Hi, I'm {{name}}",
       "emptyBody": "Just tell me what you'd like to get done, or anything you'd like me to keep in mind. I'm always here, and I'll remember what we talk about."

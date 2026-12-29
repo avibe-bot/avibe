@@ -24,6 +24,7 @@ class LaneProxyProbe : Activity() {
     private val dials = AtomicInteger()
     private var step = 0
     private var initialDials = 0
+    private val proxyOwner = Any()
     private val explicitProxy by lazy { intent.getBooleanExtra("explicit_proxy", false) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -62,7 +63,7 @@ class LaneProxyProbe : Activity() {
                     Log.i("LaneProxyProbe", "PASS bypass url=${view.url} dials=$dials")
                     step++
                     lease?.close()
-                    lease = webViewProxyRoute.open(null, DirectCandidateDialer { _, _ -> null }, { SystemProxyStatus.UNKNOWN }) {
+                    lease = webViewProxyRoute.open(null, DirectCandidateDialer { _, _ -> null }, { SystemProxyStatus.UNKNOWN }, proxyOwner) {
                         view.loadUrl("https://instance.example/retired")
                     }
                 }
@@ -74,7 +75,7 @@ class LaneProxyProbe : Activity() {
             SocketConnection(Socket("127.0.0.1", 48793))
         }, {
             if (explicitProxy) SystemProxyStatus.CONFIGURED else SystemProxyStatus.ABSENT
-        }) {
+        }, proxyOwner) {
             Log.i("LaneProxyProbe", "route completion; starting first WebView load")
             browser.loadUrl("https://instance.example/boot")
         }
@@ -83,6 +84,7 @@ class LaneProxyProbe : Activity() {
 
     override fun onDestroy() {
         lease?.close()
+        webViewProxyRoute.retireOwner(proxyOwner)
         super.onDestroy()
     }
 }

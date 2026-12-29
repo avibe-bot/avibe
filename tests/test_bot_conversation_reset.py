@@ -5,6 +5,7 @@ import hashlib
 import json
 from dataclasses import replace
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -207,10 +208,25 @@ async def test_partner_reset_survives_cold_reopen_without_rewriting_history(engi
         assert b'old input' not in body and b'reply one' not in body and b'x' * 1000 not in body
 
 
-@pytest.mark.parametrize('risk', [
-    'busy', 'lineage', 'unsettled', 'open', 'slot', 'race', 'replace', 'read_fault', 'accepted', 'lock', 'unknown_call',
+MARKER = 'words-of-the-damaged-row'
+
+
+def _refused_as(caplog, why, row):
+    """One line for whoever reads the log: the condition and the row, nothing the row holds."""
+    lines = [record.getMessage() for record in caplog.records if record.name == 'storage.unreadable_reset']
+    assert lines == ([] if why is None else [
+        f'Reset over an unreadable history refused: {why}, Session=ses_main, row={row}'])
+    assert MARKER not in caplog.text
+
+
+@pytest.mark.parametrize(('risk', 'why'), [
+    ('busy', 'open_work'), ('lineage', 'fork_or_return'), ('returned', 'fork_or_return'),
+    ('unsettled', 'missing_completion_facts'), ('several', 'several_damaged_rows'),
+    ('open', 'missing_completion_facts'), ('slot', 'missing_completion_facts'), ('race', 'lost_race'), ('replace', 'lost_race'),
+    ('read_fault', None), ('accepted', 'open_work'), ('lock', 'database_busy'),
+    ('unknown_call', 'missing_completion_facts'),
 ])
-async def test_reset_never_treats_uncertainty_as_empty_history(engine, session, tmp_path, monkeypatch, risk):
+async def test_reset_never_treats_uncertainty_as_empty_history(engine, session, tmp_path, monkeypatch, caplog, risk, why):
     from storage.agent_transcript import TranscriptError
 
     sid = 'ses_main'
@@ -226,7 +242,7 @@ async def test_reset_never_treats_uncertainty_as_empty_history(engine, session, 
     with engine.begin() as conn:
         if risk != 'busy':
             message_deliveries.terminalize_turn(
-                conn, _turn(first.context), outcome='failed' if risk == 'unsettled' else 'completed',
+                conn, _turn(first.context), outcome='failed' if risk in ('unsettled', 'several') else 'completed',
                 settled_by='adapter', evidence_kind='test',
             )
         if risk == 'unknown_call':
@@ -235,7 +251,9 @@ async def test_reset_never_treats_uncertainty_as_empty_history(engine, session, 
                 "'$.model.message.content[0].type', 'tool_call') WHERE session_id=? AND context_seq=2", (sid,),
             )
         else:
-            conn.exec_driver_sql("UPDATE messages SET content_json='{' WHERE session_id=? AND context_seq=2", (sid,))
+            conn.exec_driver_sql('UPDATE messages SET content_json=? WHERE session_id=? AND context_seq=2', ('{' + MARKER, sid))
+        if risk == 'several':
+            conn.exec_driver_sql('UPDATE messages SET content_json=? WHERE session_id=? AND context_seq=1', ('{' + MARKER, sid))
         if risk == 'slot':
             conn.exec_driver_sql(
                 "UPDATE messages SET metadata_json=json_set(metadata_json, '$.call_job_slot_v1', 1) "
@@ -252,6 +270,10 @@ async def test_reset_never_treats_uncertainty_as_empty_history(engine, session, 
         await store.append_response(sid, assistant('', calls=(call,)), final=False)
     if risk == 'read_fault':
         monkeypatch.setattr(store, 'load_for_run', AsyncMock(side_effect=TranscriptError('not a decoder fault')))
+    if risk == 'returned':
+        from storage import unreadable_reset
+
+        monkeypatch.setattr(unreadable_reset, 'read_projection', lambda *_: SimpleNamespace(boundary=object()))
     if risk in ('race', 'replace'):
         reset = store.reset_conversation
 
@@ -269,6 +291,9 @@ async def test_reset_never_treats_uncertainty_as_empty_history(engine, session, 
             blocker.exec_driver_sql('BEGIN IMMEDIATE')
         assert await bot.agent.reset_conversation(sid, notice='blocked') == {'ok': False, 'code': 'session_reset_busy'}
     assert not bot.rows('notify')
+    with engine.connect() as conn:
+        row = conn.exec_driver_sql('SELECT id FROM messages WHERE session_id=? AND context_seq=2', (sid,)).scalar_one()
+    _refused_as(caplog, why, row)
     with engine.connect() as conn:
         assert not conn.exec_driver_sql(
             "SELECT id FROM agent_events WHERE session_id=? AND event_type='context_compaction'", (sid,),
@@ -342,7 +367,7 @@ async def test_reset_crosses_a_settled_tool_batch_without_replaying_it(engine, s
 @pytest.mark.parametrize('risk', [
     'failed', 'no_successor', 'wrong_turn', 'unrecorded', 'other_open', 'changed_answer', 'wrong_id', 'extra_call',
 ])
-async def test_tool_damage_requires_independent_settlement(engine, session, tmp_path, monkeypatch, risk):
+async def test_tool_damage_requires_independent_settlement(engine, session, tmp_path, monkeypatch, caplog, risk):
     from storage import unreadable_reset
 
     sid = 'ses_main'
@@ -400,6 +425,10 @@ async def test_tool_damage_requires_independent_settlement(engine, session, tmp_
     assert not bot.rows('notify')
     if risk == 'changed_answer':
         assert raced == [True]
+    with engine.connect() as conn:
+        table, seq = ('messages', 2) if risk == 'extra_call' else ('agent_events', 3)
+        row = conn.exec_driver_sql(f'SELECT id FROM {table} WHERE session_id=? AND context_seq=?', (sid, seq)).scalar_one()
+    _refused_as(caplog, 'lost_race' if risk == 'changed_answer' else 'missing_completion_facts', row)
 
 
 @pytest.mark.parametrize('change', ['elsewhere', 'same_row', 'turn'])
