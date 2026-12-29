@@ -346,15 +346,17 @@ REPORT = 200
 _BACK = 50
 
 
-def _made_in(conn: Connection, turn_id: str) -> list[str]:
-    """The Turns in which the Session made what came into this one: a Watch, a Task, a job, or the letter that is answered here.
-    One that names no letter goes on from the last the Session wrote to its sender; who was never written to began by himself.
+def _made_in(conn: Connection, turn_id: str) -> list[tuple[str | None, bool]]:
+    """The Turns in which the Session made what came into this one: a Watch, a Task, a job, or the letter that is answered here;
+    and whether it was a Task that comes again and again. One that names no letter goes on from the last the Session wrote to
+    its sender; who was never written to began by himself.
 
     Nothing records the Turn itself. But a Session has one at a time, so it is the one that ran at that moment. A Watch that
     another Session made is not looked for: whoever asked there hears of it there.
     """
     made = conn.execute(sql(
-        "SELECT t.session_id, coalesce(made.created_at, mine.created_at), mine.sender_turn_id FROM session_turns t "
+        "SELECT t.session_id, coalesce(made.created_at, mine.created_at), mine.sender_turn_id, "
+        " made.definition_type = 'scheduled' AND made.cron IS NOT NULL FROM session_turns t "
         "JOIN message_deliveries d ON d.turn_id = t.id AND d.state = 'accepted' JOIN agent_runs r ON r.delivery_id = d.id "
         "LEFT JOIN run_definitions made ON made.id = r.definition_id AND made.session_id = t.session_id "
         " AND coalesce(json_extract(made.metadata_json, '$.created_by.caller.session_id'), t.session_id) = t.session_id "
@@ -365,17 +367,20 @@ def _made_in(conn: Connection, turn_id: str) -> list[str]:
         "  AND created_at < came.created_at ORDER BY created_at DESC LIMIT 1)) END "
         "WHERE t.id = :turn ORDER BY d.turn_position"), {"turn": turn_id}).all()
     # Without the zone at the end: the two do not write it alike.
-    return [turn for session_id, moment, known in made if moment and (turn := known or conn.execute(sql(
+    return [(known or conn.execute(sql(
         "SELECT id FROM session_turns WHERE session_id = :sid AND created_at < :until ORDER BY created_at DESC, id DESC LIMIT 1"),
-        {"sid": session_id, "until": f"{moment[:26]}~"}).scalar())]
+        {"sid": session_id, "until": f"{moment[:26]}~"}).scalar(), bool(again)) for session_id, moment, known, again in made if moment]
 
 
 def _asked_for(conn: Connection, turn_id: str) -> tuple[str | None, Mapping[str, Any] | None]:
     """The Turn in which a person asked for what this one is about, that no words of his began, and what he said last there: he
-    wants something that takes long, the Session says it has begun, and a Watch or an answer wakes it when it is done."""
+    wants something that takes long, the Session says it has begun, and a Watch or an answer wakes it when it is done.
+
+    A Task that comes again and again is his too, in a chat he has in front of him, where nobody can tell any more who asked for
+    it: this very Turn then (Product, 2026-12-29)."""
     from storage.message_revisions import work_of
 
-    waiting, seen = [turn_id], set()
+    waiting, seen, his_task = [turn_id], set(), False
     while waiting and len(seen) < _BACK:
         turn = waiting.pop(0)
         turns, heard = _open_question(conn, turn)
@@ -384,8 +389,19 @@ def _asked_for(conn: Connection, turn_id: str) -> tuple[str | None, Mapping[str,
         for each in work_of(conn, turn):
             if each not in seen:
                 seen.add(each)
-                waiting += _made_in(conn, each)
-    return None, None
+                for origin, again in _made_in(conn, each):
+                    his_task = his_task or again
+                    waiting += [origin] if origin else []
+    in_front = his_task and conn.execute(sql(
+        "SELECT s.visibility = 'foreground' FROM session_turns t JOIN agent_sessions s ON s.id = t.session_id WHERE t.id = :turn"), {"turn": turn_id}).scalar()
+    return (turn_id if in_front else None), None
+
+
+def _is_ordinary(conn: Connection, turn_id: str) -> bool:
+    """Partners were told to speak from the first day, and leave notes in a final message that nobody has missed (Product, 2026-12-29)."""
+    from storage.agent_session_rows import is_bot_session
+
+    return not is_bot_session(conn, conn.execute(sql("SELECT session_id FROM session_turns WHERE id = :turn"), {"turn": turn_id}).scalar())
 
 
 def lost(conn: Connection, turn_id: str, length: int | bool) -> tuple[bool, Mapping[str, Any] | None]:
@@ -395,9 +411,9 @@ def lost(conn: Connection, turn_id: str, length: int | bool) -> tuple[bool, Mapp
     from storage.message_revisions import work_of
 
     turns, heard = _open_question(conn, turn_id)
-    if not turns and length >= REPORT and reached_nobody(conn, *work_of(conn, turn_id)):
+    if not turns and length >= REPORT and _is_ordinary(conn, turn_id) and reached_nobody(conn, *work_of(conn, turn_id)):
         asked, heard = _asked_for(conn, turn_id)
-        return bool(asked) and (not (heard and heard["im_room"]) or reached_nobody(conn, turn_id, app_room=heard["im_room"])), heard
+        return bool(asked), heard
     if not turns or not reached_nobody(conn, *turns, app_room=heard and heard["im_room"], since=heard and heard["heard_at"]):
         return False, heard
     return not (heard and _an_emoji_says_it(conn, turns[-1], heard["message_id"], length)), heard

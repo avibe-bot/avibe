@@ -21,7 +21,7 @@ from storage.rooms import address_of
 from core.agent_core.messages import ToolCallBlock
 from tests.agent_core.fakes import assistant
 from tests.test_vibey_agent import (  # noqa: F401
-    _Harness, _turn, engine, published, session, speech_partner,
+    SESSION, _Harness, _turn, engine, published, session, speech_partner,
 )
 
 SID = 'ses_main'
@@ -104,17 +104,17 @@ def slip(engine, speech_partner, monkeypatch):  # noqa: F811
         turn_speech.set_slip(conn, True)
 
 
-def _sent(engine, turn_id, *, room):  # noqa: F811
+def _sent(engine, turn_id, *, room, sid=SID):  # noqa: F811
     """What the Turn has said: a word in the chat, or a letter to another Session."""
     with engine.begin() as conn:
         conn.exec_driver_sql(
             "INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, sender_turn_id)"
-            " VALUES (?, ?, ?, 'room', 'room', 0, ?, ?)", (f'msg_said_{turn_id}' if room else None, SID, SID if room else 'sesk8m4q2p7x', '9999-12-27T00:00:00Z', turn_id))
+            " VALUES (?, ?, ?, 'room', 'room', 0, ?, ?)", (f'msg_said_{turn_id}' if room else None, sid, sid if room else 'sesk8m4q2p7x', '9999-12-27T00:00:00Z', turn_id))
 
 
-def _is_the_line(text):
+def _is_the_line(text, sid=SID):
     """To the chat of this Session; where his message has a number, to that one."""
-    return re.fullmatch(re.escape(unheard_line(address_of(SID))[:-1]) + r'(/\d+)?\]', text) is not None
+    return re.fullmatch(re.escape(unheard_line(address_of(sid))[:-1]) + r'(/\d+)?\]', text) is not None
 
 
 def _inputs(harness):
@@ -561,54 +561,80 @@ async def test_the_line_names_where_he_spoke_last(engine, slip, tmp_path, monkey
 REPORT = 'The build is green, and this is what it says. '.ljust(closing_slip.REPORT, '.')
 
 
-def _woken_by(engine, request, what, asked_in, *, session=SID):  # noqa: F811
-    """What came in with this request is the word of a Watch, or an answer to a letter, made while that Turn ran."""
+@pytest.fixture
+def ordinary(engine, slip):  # noqa: F811
+    """A Session that is no partner speaks too."""
     with engine.begin() as conn:
-        moment = conn.exec_driver_sql('SELECT created_at FROM session_turns WHERE id=?', (asked_in,)).scalar()
-        did = conn.exec_driver_sql('SELECT initial_delivery_id FROM session_turns WHERE id=?', (_turn(request.context),)).scalar()
-        run, made = f'run_{did}', f'watch_{did}' if what.startswith('watch') else None
+        turn_speech.set_every_session(conn, True)
+    return SESSION
+
+
+def _woken_by(engine, request, what, asked_in, sid):  # noqa: F811
+    """What came in with this request is the word of a Watch or a Task, or an answer to a letter, made while that Turn ran."""
+    with engine.begin() as conn:
+        def of_turn(column, turn):
+            return conn.exec_driver_sql(f'SELECT {column} FROM session_turns WHERE id=?', (turn,)).scalar()
+
+        moment, now, did = of_turn('created_at', asked_in), of_turn('created_at', _turn(request.context)), of_turn('initial_delivery_id', _turn(request.context))
+        run, made = f'run_{did}', f'made_{did}' if what.startswith(('watch', 'task')) else None
         if made:
-            by = {'watch of a job': {'watch_target': {'kind': 'job'}}}.get(what) or {
-                'created_by': {'kind': 'caller_context', 'caller': {'session_id': 'sesk8m4q2p7x' if 'another' in what else session}}}
-            conn.exec_driver_sql("INSERT INTO run_definitions (id, definition_type, session_id, enabled, created_at, updated_at, metadata_json) "
-                                 "VALUES (?, 'watch', ?, 0, ?, ?, ?)", (made, session, moment, moment, json.dumps(by)))
+            by = {'watch_target': {'kind': 'job'}} if what == 'watch of a job' else {
+                'created_by': {'kind': 'caller_context', 'caller': {'session_id': 'sesk8m4q2p7x' if 'another' in what else sid}}}
+            conn.exec_driver_sql("INSERT INTO run_definitions (id, definition_type, cron, session_id, enabled, created_at, updated_at, metadata_json) VALUES (?, ?, ?, ?, 0, ?, ?, ?)",
+                                 (made, 'watch' if what.startswith('watch') else 'scheduled', '7 9 * * *' if 'every day' in what else None, sid, moment, moment, json.dumps(by)))
         conn.exec_driver_sql("INSERT INTO agent_runs (id, definition_id, run_type, status, source_kind, session_id, delivery_id, created_at, updated_at, metadata_json) "
-                             "VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, '{}')",
-                             (run, made, *(('watch', 'watch') if made else ('agent_run', 'agent')), session, did, moment, moment))
+                             "VALUES (?, ?, 'agent_run', 'running', ?, ?, ?, ?, ?, '{}')", (run, made, 'scheduler' if made else 'agent', sid, did, moment, moment))
         if not made:
             letter = "INSERT INTO agent_messages (run_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, answers) VALUES (?, ?, ?, 'now', 'taken', 1, ?, ?)"
-            wrote = 'sesanybody01' if 'somebody' in what else session
+            wrote = 'sesanybody01' if 'somebody' in what else sid
             first = None if what == 'first letter' else conn.exec_driver_sql(letter, (None, wrote, 'sesk8m4q2p7x', moment, None)).lastrowid
-            now = conn.exec_driver_sql('SELECT created_at FROM session_turns WHERE id=?', (_turn(request.context),)).scalar()
-            conn.exec_driver_sql(letter, (run, *((session, session, moment) if what == 'letter to itself' else ('sesk8m4q2p7x', session, now)),
+            conn.exec_driver_sql(letter, (run, *((sid, sid, moment) if what == 'letter to itself' else ('sesk8m4q2p7x', sid, now)),
                                           first if what.startswith('answer') else None))
 
 
 @pytest.mark.parametrize('how,what,said,final,comes_back', [
     # He asks for something that takes long, hears that it has begun, and what comes of it wakes the Session.
-    (ASKED, 'watch', None, REPORT, True), (ASKED, 'watch of a job', None, REPORT, True), (ASKED, 'answer', None, REPORT, True),
+    (ASKED, 'watch', None, REPORT, True), (ASKED, 'watch of a job', None, REPORT, True), (ASKED, 'task', None, REPORT, True), (ASKED, 'answer', None, REPORT, True),
     (ASKED, 'letter', None, REPORT, True), (ASKED, 'letter to itself', None, REPORT, True),  # It names nothing, and goes on from what was written before.
     (ASKED, 'watch', 'letter', REPORT, True), (ASKED, 'watch', 'room', REPORT, False),
     (ASKED, 'watch', None, REPORT[:-1], False), (ASKED, 'watch', None, f'<silent>{REPORT}</silent>', False),
     # Nobody asked for it, or he asked somebody else.
     (FROM_A_TASK, 'watch', None, REPORT, False), (FROM_A_TASK, 'answer', None, REPORT, False), (ASKED, 'first letter', None, REPORT, False),
     (ASKED, 'watch of another', None, REPORT, False), (ASKED, 'answer to somebody', None, REPORT, False),
+    # Only a Task that comes every day is his where nobody can tell any more who asked for it.
+    (FROM_A_TASK, 'task', None, REPORT, False), (FROM_A_TASK, 'task of every day', None, REPORT, True), (FROM_A_TASK, 'task of every day', 'room', REPORT, False),
 ])
-async def test_what_he_asked_for_and_was_never_told_comes_back_once(engine, slip, tmp_path, how, what, said, final, comes_back):  # noqa: F811
-    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('<silent></silent>'))], [Done(assistant(final))], [Done(assistant(''))]], session_id=SID)
+async def test_what_he_asked_for_and_was_never_told_comes_back_once(engine, ordinary, tmp_path, how, what, said, final, comes_back):  # noqa: F811
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('<silent></silent>'))], [Done(assistant(final))], [Done(assistant(''))]], session_id=ordinary)
     first = harness.request('Build it', **how)
-    _sent(engine, _turn(first.context), room=True)  # "It has begun."
+    _sent(engine, _turn(first.context), room=True, sid=ordinary)  # "It has begun."
     await harness.agent.handle_message(first)
     assert len(harness.provider.requests) == 1
     request = harness.request('exit code 0', **FROM_A_TASK)
-    _woken_by(engine, request, what, _turn(first.context))
+    _woken_by(engine, request, what, _turn(first.context), ordinary)
     if said:
-        _sent(engine, _turn(request.context), room=said == 'room')
+        _sent(engine, _turn(request.context), room=said == 'room', sid=ordinary)
     await harness.agent.handle_message(request)
     assert len(harness.provider.requests) == (3 if comes_back else 2)
     if comes_back:
-        assert _is_the_line(_inputs(harness)[-1])
+        assert _is_the_line(_inputs(harness)[-1], ordinary)
     assert not harness.controller.terminals[-1]['is_error'] and not harness.rows('result')
+
+
+@pytest.mark.parametrize('who', ['a partner', 'a chat in the background'])
+async def test_whose_reports_are_not_asked_for(engine, ordinary, tmp_path, who):  # noqa: F811
+    """Product, 2026-12-29: partners were told to speak from the first day. And a daily Task of a Session nobody looks at is nobody's."""
+    sid = SID if who == 'a partner' else ordinary
+    if who != 'a partner':
+        with engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE agent_sessions SET visibility='background' WHERE id=?", (sid,))
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('<silent></silent>'))], [Done(assistant(REPORT))]], session_id=sid)
+    first = harness.request('Build it', **(ASKED if who == 'a partner' else FROM_A_TASK))
+    await harness.agent.handle_message(first)
+    request = harness.request('exit code 0', **FROM_A_TASK)
+    _woken_by(engine, request, 'task of every day', _turn(first.context), sid)
+    await harness.agent.handle_message(request)
+    assert len(harness.provider.requests) == 2
 
 
 def _in_a_room(role, room='telegram::channel::-100123', number=50433):
@@ -642,22 +668,6 @@ async def test_an_administrator_who_asked_in_a_room_is_answered_there(engine, sl
     if not replied:
         assert _inputs(harness)[-1] == ('[Nobody reads the final message. To say this where you were asked, for everyone there to read: '
                                         'vibe send telegram::channel::-100123/50433]')
-
-
-@pytest.mark.parametrize('role, where, comes_back', [
-    ('admin', None, True), ('admin', 'telegram::channel::-100123', False), ('admin', 'telegram::channel::-1009', True), ('member', None, False)])
-async def test_a_report_for_an_administrator_belongs_in_the_room_he_asked_in(engine, slip, tmp_path, role, where, comes_back):  # noqa: F811
-    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('<silent></silent>'))], [Done(assistant(REPORT))], [Done(assistant(''))]], session_id=SID)
-    first = harness.request('Build it', **_in_a_room(role))
-    await harness.agent.handle_message(first)
-    request = harness.request('exit code 0', **FROM_A_TASK)
-    _woken_by(engine, request, 'watch', _turn(first.context))
-    if where:
-        _said_there(engine, request, where, {'ok': True})
-    await harness.agent.handle_message(request)
-    assert len(harness.provider.requests) == (3 if comes_back else 2)
-    if comes_back:
-        assert _inputs(harness)[-1].endswith('vibe send telegram::channel::-100123/50433]')
 
 
 @pytest.mark.parametrize('role', ['member', 'unbound'])
