@@ -200,12 +200,12 @@ def list_mailboxes(conn: Connection, origin: str, instance_id: str) -> list[dict
 
 
 def suggest(conn: Connection, bot: str) -> str:
+    """The name everybody here calls it by. Only where a mailbox may not bear that one, as `main`, the sounds of its display name."""
     display = _bots(conn).get(bot)
     if display is None:
         raise Refused("changed")
-    base = fallback_handle_base(display)[:32].rstrip("-")
-    if len(base) < 2 or reserved(base) or base == "main":
-        base = "mail"
+    sounds = fallback_handle_base(display)[:32].rstrip("-")
+    base = next((name for name in (bot, sounds) if len(name) >= 2 and name != "main" and not reserved(name)), "mail")
     taken = set(conn.scalars(select(names.c.name)))
     candidate = base
     number = 1

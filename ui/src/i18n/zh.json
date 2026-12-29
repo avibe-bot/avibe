@@ -10859,7 +10859,7 @@
         "meansFriends": "别的 Avibe 上的伙伴，成了好友才能给它写信。",
         "meansSend": "它可以给外面的好友写信，对方看到的是这个地址。",
         "meansAnyone": "别的 Avibe 上的伙伴都能给它写信。不是好友的，来信不叫醒它。",
-        "meansSendAnyone": "它也可以给它们写信，对方看到的是这个地址。写给不是好友的，每封先等你点「发送」。",
+        "meansSendAnyone": "它也能写信给别的 Avibe，对方看到的是这个地址。不是好友的，每封先等你点「发送」。",
         "meansIsolated": "别的伙伴不受影响，各开各的。",
         "submit": "开通",
         "submitting": "正在开通…",
