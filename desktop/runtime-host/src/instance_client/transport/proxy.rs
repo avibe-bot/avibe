@@ -16,6 +16,12 @@ fn eligible(url: &Url) -> Option<&str> {
     .then_some(host)
 }
 
+async fn bounded_policy(lookup: impl std::future::Future<Output = Policy>) -> Policy {
+    timeout(Duration::from_secs(1), lookup)
+        .await
+        .unwrap_or(Policy::Unsupported)
+}
+
 impl HttpTransport {
     // Only fixed reason codes reach the shell's bounded diagnostics log.
     fn route(&self, route: &'static str, reason: &'static str) {
@@ -41,9 +47,10 @@ impl HttpTransport {
             return Ok(None);
         };
         #[cfg(test)]
-        let policy = self.policy.clone();
+        let lookup = std::future::ready(self.policy.clone());
         #[cfg(not(test))]
-        let policy = system_proxy::inspect(Some(host)).await;
+        let lookup = system_proxy::inspect(Some(host));
+        let policy = bounded_policy(lookup).await;
         let (proxy, port) = match policy {
             Policy::Http(proxy, port) => (proxy, port),
             // Without an explicit HTTPS endpoint, preserve the original route.
@@ -56,7 +63,8 @@ impl HttpTransport {
         self.attempted.store(true, Ordering::Relaxed);
         // Only a failed TCP dial is eligible for direct fallback. From this
         // point on, even a partial CONNECT write makes the attempt terminal.
-        let Ok(Ok(stream)) = timeout(Duration::from_secs(3), TcpStream::connect((proxy.as_str(), port))).await else {
+        let dial = system_proxy::dial(&proxy, port, |addr| !addr.ip().to_canonical().is_unspecified());
+        let Ok(Some(stream)) = timeout(Duration::from_secs(3), dial).await else {
             return self.direct("proxy_connect_fallback");
         };
         self.route("proxy", "explicit_http_proxy");
@@ -137,4 +145,12 @@ fn only_https_avibe_domains_are_eligible() {
     ] {
         assert!(eligible(&url.parse().unwrap()).is_none());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_settings_lookup_becomes_unsupported_before_connect_deadline() {
+    let start = tokio::time::Instant::now();
+    let policy = bounded_policy(std::future::pending()).await;
+    assert!(matches!(policy, Policy::Unsupported));
+    assert!(start.elapsed() < CONNECT_TIMEOUT);
 }

@@ -106,6 +106,10 @@ async fn check_login(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) {
     let lower = request.to_ascii_lowercase();
     assert!(lower.contains("host: unit-app.avibe.bot\r\n"));
     assert!(lower.contains("user-agent: avibedesktop/test\r\n"));
+    check_login_body(stream).await;
+}
+
+async fn check_login_body(stream: &mut (impl AsyncReadExt + Unpin)) {
     let mut body = [0; 15];
     stream.read_exact(&mut body).await.unwrap();
     assert_eq!(&body, br#"{"code":"once"}"#);
@@ -121,8 +125,11 @@ async fn loopback_never_contacts_proxy() {
     let server = async {
         let (mut stream, _) = origin.accept().await.unwrap();
         assert!(head(&mut stream).await.starts_with("POST /auth/callback "));
+        // Closing with unread POST bytes can reset the connection before Windows
+        // delivers the response. Consume the same body as the TLS fixture.
+        check_login_body(&mut stream).await;
         stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
     };

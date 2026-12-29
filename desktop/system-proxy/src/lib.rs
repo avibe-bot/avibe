@@ -1,9 +1,11 @@
 //! System HTTPS proxy selection and credential-free HTTP CONNECT for Desktop.
 #[cfg(any(windows, target_os = "macos", test))]
 use std::net::IpAddr;
+use std::net::SocketAddr;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
+    net::{lookup_host, TcpStream},
+    task::JoinSet,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -275,6 +277,25 @@ fn windows_policy(host: Option<&str>, auto: bool, pac: &str, proxy: &str, bypass
     endpoint(name, port)
 }
 
+/// Race only TCP establishment. The caller writes to the winning socket alone.
+pub async fn dial(host: &str, port: u16, allowed: impl Fn(SocketAddr) -> bool) -> Option<TcpStream> {
+    let answers = lookup_host((host, port)).await.ok()?;
+    let mut dials = JoinSet::new();
+    for addr in answers.filter(|addr| allowed(*addr)).take(16) {
+        dials.spawn(TcpStream::connect(addr));
+    }
+    first_connected(dials).await
+}
+
+async fn first_connected(mut dials: JoinSet<std::io::Result<TcpStream>>) -> Option<TcpStream> {
+    while let Some(result) = dials.join_next().await {
+        if let Ok(Ok(stream)) = result {
+            return Some(stream);
+        }
+    }
+    None
+}
+
 #[derive(Debug)]
 pub enum ConnectError {
     Io,
@@ -309,6 +330,40 @@ pub async fn connect(mut s: TcpStream, head_bytes: &[u8]) -> Result<TcpStream, C
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn a_silent_first_address_does_not_block_or_duplicate_connect() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut dials = JoinSet::new();
+        dials.spawn(std::future::pending());
+        let (one, two) = tokio::join!(TcpStream::connect(addr), TcpStream::connect(addr));
+        dials.spawn(std::future::ready(one));
+        dials.spawn(std::future::ready(two));
+        let head = b"CONNECT unit-app.avibe.bot:443 HTTP/1.1\r\n\r\n";
+        let client = async {
+            let stream = first_connected(dials).await.unwrap();
+            connect(stream, head).await.unwrap();
+        };
+        let server = async {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let (mut second, _) = listener.accept().await.unwrap();
+            let mut a = vec![0; head.len()];
+            let mut b = vec![0; head.len()];
+            let (winner, loser, received) = tokio::select! {
+                Ok(_) = first.read_exact(&mut a) => (&mut first, &mut second, a),
+                Ok(_) = second.read_exact(&mut b) => (&mut second, &mut first, b),
+            };
+            assert_eq!(received, head);
+            winner.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            assert_eq!(loser.read(&mut [0; 1]).await.unwrap(), 0);
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(client, server)
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn windows_auto_detect_wins_with_or_without_explicit_https_proxy() {
         for proxy in ["", "https=127.0.0.1:8080"] {

@@ -2,7 +2,7 @@
 //! Never pass WebView headers or credentials to the machine's proxy.
 use super::connect::Authority;
 use std::net::SocketAddr;
-use tokio::net::{lookup_host, TcpStream};
+use tokio::net::TcpStream;
 
 use avibe_system_proxy::{self as system_proxy, ConnectError, Policy};
 
@@ -35,17 +35,7 @@ fn allowed(addr: SocketAddr, proxy: bool, port: u16) -> bool {
     !ip.is_unspecified() && (!ip.is_loopback() || proxy && addr.port() != port)
 }
 async fn dial(host: &str, port: u16, proxy: bool, listener: u16) -> Option<TcpStream> {
-    let answers = lookup_host((host, port)).await.ok()?;
-    let mut dials = tokio::task::JoinSet::new();
-    for addr in answers.filter(|a| allowed(*a, proxy, listener)).take(16) {
-        dials.spawn(TcpStream::connect(addr));
-    }
-    while let Some(result) = dials.join_next().await {
-        if let Ok(Ok(s)) = result {
-            return Some(s);
-        }
-    }
-    None
+    system_proxy::dial(host, port, |addr| allowed(addr, proxy, listener)).await
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum OpenError {
