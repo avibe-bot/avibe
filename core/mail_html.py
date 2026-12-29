@@ -22,8 +22,10 @@ TEXT, SIZE, DEPTH, CELLS, RUNS, MARKS = 32 * 1024, 128 * 1024, 10, 5000, 2000, 1
 #: What Markdown takes for itself, and what we put round an address. Everything else that was written has to be seen.
 _SIGNS = frozenset("*_~`#>|[]()!\\-+<")
 _UNSEEN = re.compile("[\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff\x00-\x08\x0b-\x1f\x7f-\x9f]")  # Not the joiners: 👨‍👩‍👧 is one.
-_DEEP = re.compile(r"^(?:[ \t]*(?:>|[*+-](?=[ \t])|\d{1,9}[.)](?=[ \t]))){%d}" % (DEPTH + 1), re.M)
+#: More marks at the beginning of a line than we draw. A rule, `- - - - -`, is none of them.
+_DEEP = re.compile(r"^(?![ \t]*(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,})$)(?:[ \t]*(?:>|[*+-](?=[ \t])|\d{1,9}[.)](?=[ \t]))){%d}" % (DEPTH + 1), re.M)
 _HREF = re.compile(r"(?:https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#](?:(?![\\\"<>])[!-~])*)?|mailto:(?:(?![\\\"<>?@])[!-~])+@[A-Za-z0-9.-]+)\Z")
+_BEHIND = re.compile(r" \(((?:[^<>()]|\([^<>()]*\))*)\)")
 _PLAIN = {"paragraph": "p", "blockquote": "blockquote", "bullet_list": "ul", "ordered_list": "ol", "table": "table", "thead": "thead", "tbody": "tbody", "tr": "tr", "th": "th", "td": "td"}
 _INLINE = {"strong": "strong", "em": "em", "s": "del"}
 
@@ -52,8 +54,13 @@ def _address(url: str) -> str | None:
     return href if _HREF.match(href) else None
 
 
+def _written(words: str) -> str:
+    """In the one spelling that all three readers know: an apostrophe is itself."""
+    return html.escape(words, quote=False).replace('"', "&quot;")
+
+
 class _No(Exception):
-    """It cannot be shown whole. The line from which on, counted from 1, where that is known."""
+    """It cannot be shown whole. The line from which on, counted from 1. None: it is too much."""
 
 
 def reads(text: str) -> tuple[list[str], str] | None:
@@ -89,34 +96,53 @@ class Shown:
     picture: bool = False
 
 
-def render(text: str, files: Sequence[Shown] = ()) -> tuple[str, None] | tuple[None, int | None]:
-    """The page. Or None, and the line from which on it cannot be shown, if one is to blame. ``text`` as `clean` gives it."""
+def render(text: str, files: Sequence[Shown] = ()) -> tuple[str | None, int | None]:
+    """The page. Or None, and the line from which on it cannot be shown; without a line it is too much for one mail. ``text`` as `clean` gives it."""
     if not _bounded(text):
         return None, None
     try:
-        page, said, gone = _draw(text, _MD.parse(text), files)
+        tokens = _MD.parse(text)
+        page, said, gone = _draw(text, tokens, files)
+        if len(page.encode()) > SIZE:
+            return None, None
+        if _whole(text, said, gone) and check(page, files):
+            return page, None
     except _No as no:
         return None, no.args[0]
     except (RecursionError, IndexError, ValueError):
         return None, None
-    kept = "\n".join(line for n, line in enumerate(text.split("\n")) if n not in gone)
-    return page if _seen(said) == _seen(kept) and check(page, files) else None, None
+    # It is refused anyway. Which block is to blame? Each of them by itself.
+    for begins, ends in [token.map for token in tokens if token.level == 0 and token.map and token.nesting >= 0]:
+        part = "\n".join(text.split("\n")[begins:ends])
+        try:
+            page, said, gone = _draw(part, _MD.parse(part), files)
+            if _whole(part, said, gone) and check(page, files):
+                continue
+        except (_No, RecursionError, IndexError, ValueError):
+            pass
+        return None, begins + 1
+    return None, None
+
+
+def _whole(text: str, said: str, gone: set[int]) -> bool:
+    return _seen(said) == _seen("\n".join(line for n, line in enumerate(text.split("\n")) if n not in gone))
 
 
 def _seen(text: str) -> str:
-    return "".join(c for c in unicodedata.normalize("NFC", text) if not c.isspace() and c not in _SIGNS)
+    """`&amp;` in an address, as it is copied out of a page, is read as the sign that it means."""
+    return "".join(c for c in unicodedata.normalize("NFC", text.replace("&amp;", "&")) if not c.isspace() and c not in _SIGNS)
 
 
 def _draw(text: str, tokens, files: Sequence[Shown] = ()) -> tuple[str, str, set[int]]:
     """The HTML; in their order the words that it shows; and the lines that are nothing but a mark: under a heading, under the head of a table."""
     out, said, gone, cells, depth, columns, line, stand = [], [], set(), 0, 0, 0, 1, {file.name: n for n, file in enumerate(files, 1) if file.picture}
     lines = text.split("\n")
-    write = lambda words: (out.append(html.escape(words, quote=False).replace('"', "&quot;")), said.append(words))
+    write = lambda words: (out.append(_written(words)), said.append(words))
     for token in tokens:
         depth += token.nesting
         line = token.map[0] + 1 if token.map else line
         if depth > DEPTH * 2:
-            raise _No(line)
+            raise _No(None)
         kind = token.type.rpartition("_")[0]
         if token.type == "inline":
             _words(token.children, out, said, write, stand, line)
@@ -143,7 +169,7 @@ def _draw(text: str, tokens, files: Sequence[Shown] = ()) -> tuple[str, str, set
             elif kind == "tr" and token.nesting == 1:
                 cells += columns
                 if cells > CELLS or len(_cells(lines[token.map[0]])) > columns:
-                    raise _No(line)  # A cell too many is shown nowhere.
+                    raise _No(line if cells <= CELLS else None)  # A cell too many is shown nowhere.
             if not token.hidden:
                 out.append(f"<{'/' * (token.nesting < 0)}{_PLAIN[kind]}>")
         else:
@@ -179,10 +205,10 @@ def _words(children, out, said, write, stand: dict[str, int], line: int) -> None
                 elif token.content:
                     said.append(token.content)
                 said.append(name)
-                out.append(f'<img src="cid:{number}" alt="{html.escape(name)}">')
+                out.append(f'<img src="cid:{number}" alt="{_written(name)}">')
                 continue
             said.append(token.content)
-            _link(token.attrs["src"], token.content, html.escape(token.content, quote=False).replace('"', "&quot;"), out, said)
+            _link(token.attrs["src"], token.content, _written(token.content), out, said, inside=bool(link))
         elif token.type == "link_open":
             if token.attrs.get("title") or link:
                 raise _No(line)
@@ -196,15 +222,18 @@ def _words(children, out, said, write, stand: dict[str, int], line: int) -> None
             raise _No(line)
 
 
-def _link(url: str, plain: str, words: str, out, said, *, itself=False) -> None:
-    """The words, and behind them the address as it was written, unless they are that address. One that is no address of the web is no link."""
+def _link(url: str, plain: str, words: str, out, said, *, itself=False, inside=False) -> None:
+    """The words, and behind them the address as it was written, unless they are that address. No link is one that is no address of the web, one whose
+    brackets the reader behind it could not follow, and one that stands inside another."""
     bare, href = url.removeprefix("mailto:"), _address(url)
     if not itself:
         said.append(url)
-    shown = html.escape(bare, quote=False).replace('"', "&quot;")
+    shown = _written(bare)
+    if inside or not _BEHIND.match(f" ({shown})"):
+        href = None
     if not plain.strip():
         plain, words = bare, shown
-    open_, close = (f'<a href="{html.escape(href)}">', "</a>") if href else ("", "")
+    open_, close = (f'<a href="{_written(href)}">', "</a>") if href else ("", "")
     out.append(f"{open_}{words}{close}" + ("" if plain.strip() in (url, bare) else f" ({shown})"))
 
 
@@ -250,7 +279,7 @@ def check(page: str, files: Sequence[Shown] = ()) -> bool:
             if tag == "a":
                 href, words = link[0], html.unescape(re.sub(r"<[^>]*>", "", page[link[1]:found.start()]))
                 same = lambda shown: unquote(shown) in (unquote(href), unquote(href).removeprefix("mailto:"))
-                behind = re.match(r" \(((?:[^<>()]|\([^<>()]*\))*)\)", page[at:at + 4200])
+                behind = _BEHIND.match(page[at:at + 4200])
                 if not words.strip() or not same(words.strip()) and not (behind and same(html.unescape(behind[1]))):
                     return False
                 link = None

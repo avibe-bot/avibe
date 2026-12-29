@@ -69,3 +69,8 @@ def test_one_text_too_long_is_not_shown():
 @pytest.mark.parametrize("text, line", [("a\n\n01. x", 3), ("a\n\n\n![a](b.png 'c')", 4), ("| a |\n|---|\n| 1 |\n| 1 | 2 |", 4), ("> a\n>\n> [b](https://a.example 'c')", 3), ("a" * 40000, None)], ids=range(5))
 def test_what_cannot_be_shown_says_from_which_line_on(text, line):
     assert mail_html.render(text) == (None, line)
+
+
+@pytest.mark.parametrize("text, line", [("a\n\n[b](https://a.example/?x=1&lt;y=2)\n\nc", 3), ("[1] " * 1100, None), ("a_b " * 2100, None), ("```\n" + "[INFO]\n" * 1100 + "```", None), ("> " * 12 + "x", None), ("- - - - - - - - - - - - x", None), ("|a|b|c|d|e|f|g|h|i|j|\n|-|-|-|-|-|-|-|-|-|-|\n" + "|1|\n" * 600, None)], ids=range(7))
+def test_too_much_is_told_from_a_line_that_cannot_be_shown(text, line):
+    assert mail_html.render(text) == (None, line)

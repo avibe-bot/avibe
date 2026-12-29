@@ -521,8 +521,10 @@ def _mentions(places) -> str:
     for place in places if isinstance(places, list) else ():
         if isinstance(place, dict) and place.get("why") in (*_MENTIONS, "bare"):
             found.setdefault(place["why"], []).append(_safe(str(place.get("what") or ""))[:200])
+    if "bare" in found and not (line := found["bare"][0]).isdecimal():
+        return "Not sent, and nothing is kept: this is too much for the text of one mail: over 32 KB, or thousands of brackets, stars or underscores, or lists over ten levels deep. Send it as a file, with --file."
     if "bare" in found:
-        return (f"Not sent, and nothing is kept: this text cannot be shown formatted{f', from line {line} on' if (line := found['bare'][0]).isdecimal() else ''}. "
+        return (f"Not sent, and nothing is kept: this text cannot be shown formatted, from line {line} on. "
                 "The usual causes: a title on a picture or link, bold or code in the words of a picture, a table row with a cell too many, a list number like 01. What has to stand as it is goes into a block of code.")
     return "Not sent, and nothing is kept. " + " ".join(_MENTIONS[why].format(what=" | ".join(what)) for why, what in found.items())
 

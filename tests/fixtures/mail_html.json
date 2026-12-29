@@ -1,5 +1,12 @@
 {
 "shown": [
+{"name": "an apostrophe in an address", "text": "[cat](https://a.example/Li's?q='x')", "html": "<p><a href=\"https://a.example/Li's?q='x'\">cat</a> (https://a.example/Li's?q='x')</p>"},
+{"name": "brackets in brackets in an address", "text": "[w](https://a.example/a_(b_(c)))", "html": "<p>w (https://a.example/a_(b_(c)))</p>"},
+{"name": "a picture of the web in a link", "text": "[![p](https://a.example/p.png)](https://b.example/)", "html": "<p><a href=\"https://b.example/\">p (https://a.example/p.png)</a> (https://b.example/)</p>"},
+{"name": "&amp; in an address", "text": "[a](https://a.example/?x=1&amp;y=2)", "html": "<p><a href=\"https://a.example/?x=1&amp;y=2\">a</a> (https://a.example/?x=1&amp;y=2)</p>"},
+{"name": "a rule of many dashes", "text": "a\n\n- - - - - - - - - - - - - -\n\n* * * * * * * * * * * *\n\nb", "html": "<p>a</p><hr><hr><p>b</p>"},
+{"name": "&lt; in an address", "text": "[a](https://a.example/?x=1&lt;y=2)", "html": null},
+{"name": "picture, an apostrophe in its name", "text": "![x](<Li's photo.png>)", "html": "<p>x <img src=\"cid:1\" alt=\"Li's photo.png\"></p>", "files": [["Li's photo.png", true]]},
 {"name": "struck", "text": "Total ~~100~~ 200 EUR", "html": "<p>Total <del>100</del> 200 EUR</p>"},
 {"name": "cn ranges", "text": "每天10~20元，周末30~40元。", "html": "<p>每天10~20元，周末30~40元。</p>"},
 {"name": "list 3", "text": "3. third\n4. fourth", "html": "<ol><li value=\"3\">third</li><li value=\"4\">fourth</li></ol>"},
@@ -58,8 +65,8 @@
 {"name": "rule", "text": "a\n\n***\n\nb", "html": "<p>a</p><hr><p>b</p>"},
 {"name": "table in the middle", "text": "x\n| a | b |\n|---|---|\n| 1 |\ny", "html": "<p>x</p><table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td></td></tr><tr><td>y</td><td></td></tr></tbody></table>"},
 {"name": "a zero in front", "text": "007. James", "html": null},
-{"name": "a picture in a link", "text": "[![p](https://a.example/p.png)](https://b.example/)", "html": null},
-{"name": "one bracket in an address", "text": "[a](<https://a.example/(>)", "html": null},
+{"name": "a picture in a link", "text": "[![p](https://a.example/p.png)](https://b.example/)", "html": "<p><a href=\"https://b.example/\">p (https://a.example/p.png)</a> (https://b.example/)</p>"},
+{"name": "one bracket in an address", "text": "[a](<https://a.example/(>)", "html": "<p>a (https://a.example/()</p>"},
 {"name": "picture", "files": [["photo.png", true], ["plan.pdf", false], ["p (2).png", true], ["a&b.png", true]], "text": "Look:\n\n![](photo.png)", "html": "<p>Look:</p><p><img src=\"cid:1\" alt=\"photo.png\"></p>"},
 {"name": "picture, words", "files": [["photo.png", true], ["plan.pdf", false], ["p (2).png", true], ["a&b.png", true]], "text": "![Sunset](photo.png)", "html": "<p>Sunset <img src=\"cid:1\" alt=\"photo.png\"></p>"},
 {"name": "picture, its name", "files": [["photo.png", true], ["plan.pdf", false], ["p (2).png", true], ["a&b.png", true]], "text": "![photo.png](photo.png)", "html": "<p><img src=\"cid:1\" alt=\"photo.png\"></p>"},

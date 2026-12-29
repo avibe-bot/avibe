@@ -227,6 +227,11 @@ def test_what_cannot_be_shown_does_not_go(out, desk, text, line):
     assert not mail_files.root().exists() or not list(mail_files.root().iterdir())
 
 
+def test_too_much_for_one_mail_says_that_and_no_other_cause(out):
+    code, said = out.send("```\n" + "[12:00] [INFO] x\n" * 600 + "```")
+    assert code == 1 and "this is too much for the text of one mail" in said and "usual causes" not in said and not out.relay.amazon
+
+
 def test_a_script_hears_what_goes_otherwise_than_written(out, desk):
     (desk / "photo.heic").write_bytes(b"\0\0\0\x18ftypheic" + b"\0" * 20)
     assert json.loads(out.send("![Me](photo.heic)", "--file", "photo.heic", "--json")[1])["note"].startswith("photo.heic goes along as a file")
