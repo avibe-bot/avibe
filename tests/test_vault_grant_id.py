@@ -238,7 +238,7 @@ def test_vault_run_grant_id_standard_always_ask_one_shot(vault_engine, monkeypat
     _seed_secret(vault_engine, "STD_ASK", protection="standard", always_ask=True)
     grant = _seed_grant(vault_engine, ["STD_ASK"], purpose="run", one_shot=True)
     other = _seed_grant(vault_engine, ["STD_ASK"], purpose="run", one_shot=True)
-    monkeypatch.setattr(api, "avault_deliver_run", lambda _secrets, _argv: 0)
+    monkeypatch.setattr(api, "avault_deliver_run", lambda _secrets, _argv, *, spawn: 0)
 
     assert cli.cmd_vault_run(_ns(env=["STD_ASK"], grant_id=grant["id"])) == 0
     assert _grant_status(vault_engine, grant["id"]) == "expired"
