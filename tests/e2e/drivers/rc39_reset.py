@@ -173,8 +173,14 @@ def completed(db):
 
 
 def run(args, home, model):
-    # Load the repository's process/egress guards, but never put the checkout on the wheel services' module path.
-    sys.path.append(str(ROOT))
+    # Select this checkout's test package, not an unrelated dependency's top-level tests.
+    # Leave product imports in wheel mode to site-packages. Child processes have their own path below.
+    sys.path.insert(0, str(ROOT))
+    import tests
+    assert Path(tests.__file__).resolve() == ROOT / 'tests' / '__init__.py'
+    if args.mode == 'wheel':
+        sys.path.pop(0)
+        sys.path.append(str(ROOT))
     from tests.e2e.drivers import browser_main_flow_harness as smoke
     sandbox = smoke.BrowserMainFlowHarness(root_dir=home)
     inst = sandbox.instances['a']
@@ -320,7 +326,8 @@ def report_errors(raw):
     frames = re.findall(r'File "[^"\n]*/([A-Za-z0-9_.-]+\.py)", line (\d+)', raw)
     kinds = re.findall(r'^([A-Za-z0-9_.]+(?:Error|Exception|Timeout)):', raw, re.MULTILINE)
     tags = re.findall(r'^rc39-reset-ui: stage=([A-Za-z_]+) state=([A-Za-z0-9_:-]+)', raw, re.MULTILINE)
-    mark('frames', trace=frames[-8:], types=kinds[-4:], steps=tags[-1:])
+    missing = re.findall(r"No module named '([a-zA-Z0-9_.]+)'", raw)
+    mark('frames', trace=frames[-8:], types=kinds[-4:], steps=tags[-1:], missing=missing[-1:])
 
 
 if __name__ == '__main__':
