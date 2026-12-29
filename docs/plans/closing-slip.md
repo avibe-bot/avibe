@@ -42,8 +42,8 @@ asked for with all the usual tries, its failure is told, and its answer can come
 
 ## Who waits for whom
 
-Owner, 2026-12-29. `storage/matters.py` acts on written facts alone. It never guesses from words that somebody waits, and
-there is no clock in it.
+Owner, 2026-12-29. `storage/matters.py` acts on written facts alone. It never guesses from words that somebody waits. The one
+time in it is the half hour a maker rests before he is asked.
 
 - **A name** is found without regard to capitals and spaces. `after` is `SESSION/NAME`, as `vibe who` shows it, or the
   address of a message the Session sent the user. What is not there comes back in the same Turn, once, with the list of
@@ -54,7 +54,7 @@ there is no clock in it.
 - **`done` and nobody waits** is told to the Session whose letter began the Turn in which the name first stood, unless the
   maker has written to it since.
 - **The maker** reads `[8 are waiting for your rc36]` above an input when the number has grown. He is asked once for each
-  matter that somebody waits for: when he does nothing any more and waits for nothing himself, or after ten of his Turns
+  matter that somebody waits for: when he has done nothing for half an hour and waits for nothing himself, or after ten Turns
   in which the words stayed the same. A lead always has a Watch, so he is never idle.
 - **The user's answer** to a message is a quote of it, a button on it, or a strike on his list. The Session's own words
   then stand before that very input. Preparing an input only reads; the transaction in which a Turn accepts it binds them

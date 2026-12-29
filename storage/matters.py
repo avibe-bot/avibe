@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 from typing import Any, Iterable, Iterator, Mapping
@@ -26,6 +26,8 @@ LONGEST_NAME, LONGEST_LINE, LONGEST_MESSAGE, MOST = 80, 280, 4000, 20
 #: Whoever is waited for most is never idle: a Watch of his always stands (counted, 2026-12-29). So he is asked after so many
 #: of his own Turns too, in which the words about the matter stayed the same.
 SAME_WORDS = 10
+#: So long a maker who does nothing is left alone. He is asked once, and what he wrote a moment ago is no news to anybody.
+REST = timedelta(minutes=30)
 HOWS = ("done", "dropped")
 
 
@@ -378,7 +380,8 @@ def session_ended(conn: Connection, session_id: str) -> None:
 #: words. Whoever waits is looked up first: that is a handful, however much is in hand.
 SOMEBODY_WAITS = (
     "SELECT m.session_id, m.key, m.set_at, (SELECT count(*) FROM (SELECT 1 FROM session_turns t WHERE t.session_id = m.session_id "
-    f" AND t.created_at > coalesce((SELECT created_at FROM session_turns WHERE id = m.set_turn), m.set_at) AND t.state = 'terminal' LIMIT {SAME_WORDS})) AS turns "
+    f" AND t.created_at > coalesce((SELECT created_at FROM session_turns WHERE id = m.set_turn), m.set_at) AND t.state = 'terminal' LIMIT {SAME_WORDS})) AS turns, "
+    "coalesce((SELECT t.terminal_at FROM session_turns t WHERE t.session_id = m.session_id AND t.state = 'terminal' ORDER BY t.created_at DESC LIMIT 1), m.set_at) AS rests_since "
     "FROM (SELECT DISTINCT on_session, on_key FROM session_waits WHERE on_session IS NOT NULL) w "
     "CROSS JOIN session_matters m ON m.session_id = w.on_session AND m.key = w.on_key WHERE m.ended IS NULL AND m.asked_at IS NULL")
 

@@ -39,11 +39,12 @@ class MatterNews:
                 "SELECT min(id) AS id, session_id FROM matter_news GROUP BY session_id ORDER BY id LIMIT :limit"), {"limit": limit + len(occupied) + 1}).all()
             items = [RuntimeWorkItem(f"news:{row.session_id}", {"id": row.id, "session_id": row.session_id}) for row in rows if f"news:{row.session_id}" not in occupied]
             if len(items) <= limit:
+                rested = (datetime.now(timezone.utc) - matters.REST).isoformat()[:19]
                 for row in conn.execute(sql(matters.SOMEBODY_WAITS)).mappings():
                     key = f"ask:{row['session_id']}"
                     # One who waits for something himself will be woken: he rests, and nothing is forgotten.
                     if key not in occupied and (row["turns"] >= matters.SAME_WORDS or (
-                            not matters.waits(conn, row["session_id"]) and does_nothing(conn, row["session_id"], row["set_at"]))):
+                            row["rests_since"][:19] <= rested and not matters.waits(conn, row["session_id"]) and does_nothing(conn, row["session_id"], row["set_at"]))):
                         items.append(RuntimeWorkItem(key, dict(row)))
         return items[:limit], len(items) > limit
 

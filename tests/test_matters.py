@@ -170,6 +170,20 @@ async def test_the_maker_is_asked_once_where_somebody_waits(h, ended, watches, a
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('minutes,asks', [(0, False), (29, False), (31, True)])
+async def test_a_maker_is_left_alone_for_half_an_hour(h, minutes, asks):
+    """He has just written where it stands, and the one question would be spent on that."""
+    ended = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+    with h.engine.begin() as conn:
+        turn(conn, LEAD, 'long ago')
+        turn(conn, LEAD, 'last', at=ended)
+    busy(h, LEAD, False)
+    hold(h, LEAD, {'rc36': 'signing'}, tid='last', at=ended)
+    wait(h, DESIGN, 'cards', 'sesA/rc36')
+    assert [sid for sid, _, _ in await told(h)] == [LEAD] * asks
+
+
+@pytest.mark.asyncio
 async def test_new_words_are_an_answer_to_the_question_before_it_is_asked(h):
     with h.engine.begin() as conn:
         for n in range(12):
