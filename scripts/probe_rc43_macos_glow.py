@@ -592,13 +592,11 @@ def main() -> int:
         tmp_dir = root / "tmp"
         for p in (home, state, tmp_dir, state / "config"):
             p.mkdir(parents=True, exist_ok=True)
-        (state / "config/config.json").write_text(
-            json.dumps({
-                "setup_completed": True,
-                "language": "en",
-            }, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        from config.v2_config import V2Config
+        cfg = V2Config.default()
+        cfg.setup_completed = True
+        cfg.language = "en"
+        cfg.save(state / "config/config.json")
 
         env = {k: os.environ[k] for k in ("PATH", "LANG", "LOGNAME", "USER") if k in os.environ}
         env["HOME"] = str(home)
@@ -654,6 +652,9 @@ def main() -> int:
             time.sleep(0.8)
             evidence["window_resize"] = resize_out
             evidence["initial_window"] = get_window_info(win_bin, app_proc.pid)
+            init_nodes = walk_nodes_rich(app_proc.pid)
+            if find_node(init_nodes, label_substr=("Configuration repair required",), in_web_area=True, require_frame=False) is not None:
+                raise RuntimeError("Unexpected Configuration repair required banner on fresh V2Config.default()")
 
             # ---- SHOT 1: Settings -> Dark (while scrolling) ----
             click_node_by_match(app_proc.pid, label_exact=("Settings",), label_substr=("Settings",), roles=frozenset({"AXLink", "AXButton"}), desc="open Settings (for Dark)")
