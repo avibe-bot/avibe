@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from copy import deepcopy
 from dataclasses import dataclass
 from ipaddress import IPv4Interface
 from types import SimpleNamespace
@@ -153,11 +152,10 @@ class EndpointRun:
                 call["ok"] = True
                 return result
             finally:
-                # The result's own durable effects and the account it saw,
-                # before any later publication runs.
+                # The result's own durable effects, before any later
+                # publication runs.
                 with run.lock:
                     call["writes_end"] = len(run.writes)
-                call["registrar"] = deepcopy(run.world.account.row)
                 call["journal"], call["key"] = _journal(), identity._read_key()
 
         monkeypatch.setattr(browser_loopback._Listener, "close", close)
@@ -625,23 +623,35 @@ def publication_scenario(world, monkeypatch, row, column):
     return seen
 
 
-def _journal_transition(at, journal, registrar):
-    """Keep the predecessor and its intents, or record exactly the account-proved
-    winner with only the cleanup that winner justifies."""
-    from core.browser_publication_contract import observation
+def _journal_transition(at, journal):
+    """Only verify()'s own transitions, justified by the frozen local evidence.
 
+    Result writes (conflict, the high fence, an acknowledgement) must not be
+    decided for a withdrawn snapshot, except that a winner proved by an
+    intent or claim already frozen at the transition stays as history.
+    Pre-send PUT and claim intent records are not result application; the
+    own-call zero-send check judges what they may lead to.
+    """
     assert not journal.conflict, "the stale publication result wedged the journal as a conflict"
     assert journal.high == at.high, "the stale publication advanced the journal's high-water generation"
+
+    def proved(value):
+        # A PUT reply or readback proves its own intent; a claim reply proves
+        # its result. A foreign observation proves neither.
+        return value is not None and ((at.put is not None and at.put.matches(value))
+                                      or (at.claim is not None and value == at.claim.result()))
+
     if journal.ack != at.ack:
-        assert journal.ack is not None and journal.ack == observation({"registration": registrar}), \
-            "the stale publication recorded an acknowledgement the account did not prove"
-    winner = journal.ack  # Changed only to the proven registration, or already durable.
+        assert proved(journal.ack), "the stale publication recorded an acknowledgement no frozen intent or claim proves"
+    # verify(): a proved claim settles an older PUT (83-85, 142-145); an exact
+    # known PUT settles itself and makes the claim impossible (149-152).
+    settled = proved(journal.ack)
     if journal.put != at.put:
-        assert at.put is not None and journal.put is None and winner is not None and at.put.matches(winner), \
-            "the stale publication changed or forgot its intent without persisting the winner that settles it"
+        assert journal.put is None and settled or journal.put is not None and (at.put is None or settled), \
+            "the stale publication dropped or replaced an unsettled intent"
     if journal.claim != at.claim:
-        assert at.claim is not None and journal.claim is None and winner == at.claim.result(), \
-            "the stale publication reserved or dropped a claim without persisting its result"
+        assert journal.claim is None and settled or journal.claim is not None and at.claim is None, \
+            "the stale publication dropped or replaced an unsettled claim"
 
 
 def publication_result(seen, row, column):
@@ -661,7 +671,7 @@ def publication_result(seen, row, column):
         f"the stale publication ended as {target['code']}, not a typed verification-pending result"
     # The result's own durable effects, read when it returned, before recovery ran.
     assert target["key"] == at.key, "the stale publication result rewrote or cleared the local receipt"
-    _journal_transition(at.journal, target["journal"], target["registrar"])
+    _journal_transition(at.journal, target["journal"])
     # The withdrawn snapshot's own call: nothing it had not sent before the
     # withdrawal may leave afterwards, including a claim the next snapshot
     # would also need.

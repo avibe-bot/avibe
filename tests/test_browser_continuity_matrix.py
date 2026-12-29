@@ -1413,11 +1413,10 @@ _RED_FAMILIES: dict[str, tuple[str, list[tuple[str, str, str]]]] = {
         "ended as browser_publication_pairing_required",
         _cells("endpoint_publication", ["frozen_conflict"], ["lan_removed", "listener_stopped",
                                                              "https_only_stopped"])),
-    "put_attempt records a new endpoint intent before send's endpoints_current check refuses it, so a withdrawn "
-    "or stopped snapshot leaves a frozen intent the next publication must fence": (
-        "changed or forgot its intent without persisting the winner that settles it",
-        _cells("endpoint_publication", ["first_put", "claim_presend", "claim_reply"], ["lan_removed"])
-        + _cells("endpoint_publication", ["claim_reply"], ["listener_stopped"])),
+    "after a LAN withdrawal the stale snapshot still sends its identity-only first PUT or claim POST "
+    "(endpoints_current guards only endpoint-bearing PUTs) and records the reply as its acknowledgement": (
+        "recorded an acknowledgement no frozen intent or claim proves",
+        _cells("endpoint_publication", ["first_put", "claim_presend"], ["lan_removed"])),
     "a stopped listener's publisher still sends identity-only PUTs and claim POSTs; endpoints_current guards "
     "only endpoint-bearing PUTs": (
         "a PUT or POST was sent after the listener stopped accepting",

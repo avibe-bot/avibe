@@ -3,7 +3,7 @@
 Generated from `tests/test_browser_continuity_matrix.py` by
 `python -m tests.test_browser_continuity_matrix`. Do not edit by hand.
 
-Target: `origin/master 4f555291fa`. Executable cells: **486**. Red on the target: **96**.
+Target: `origin/master 4f555291fa`. Executable cells: **486**. Red on the target: **94**.
 
 Every executable cell builds the same hermetic world (temporary `AVIBE_HOME`, real config writer,
 real SQLite registry, a real owner decision and Controller lifetime, a receipt published through
@@ -126,8 +126,8 @@ Oracle notes:
 
 | invalidator | `ack_reply` | `ack_writer` | `first_put` | `claim_presend` | `claim_reply` | `readback_landed` | `readback_unsent` | `frozen_high` | `frozen_conflict` | `refusal_409` |
 | --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
-| `lan_removed` | **P!** | **P!** | **P!** | **P!** | **P!** | **P!** | P | **P!** | **P!** | **P!** |
-| `listener_stopped` | **P!** | **P!** | **P!** | **P!** | **P!** | **P!** | P | **P!** | **P!** | **P!** |
+| `lan_removed` | **P!** | **P!** | **P!** | **P!** | P | **P!** | P | **P!** | **P!** | **P!** |
+| `listener_stopped` | **P!** | **P!** | **P!** | **P!** | P | **P!** | P | **P!** | **P!** | **P!** |
 | `https_only_stopped` | . | . | **P!** | **P!** | **P!** | . | . | **P!** | **P!** | . |
 
 ## Endpoint transitions x listener consumers
@@ -169,7 +169,7 @@ Oracle notes:
 - the journal commit and the final receipt write never compare the endpoint snapshot; endpoints_current is checked only before a send, and an identity-only result has no snapshot at all (symptom: "a publication that consumed a withdrawn endpoint snapshot was reported as current"): `endpoint_publication: lan_removed x ack_reply`, `endpoint_publication: listener_stopped x ack_reply`, `endpoint_publication: lan_removed x ack_writer`, `endpoint_publication: listener_stopped x ack_writer`, `endpoint_publication: lan_removed x readback_landed`, `endpoint_publication: listener_stopped x readback_landed`, `endpoint_publication: https_only_stopped x claim_reply`
 - the verifier commits a high-water bump decided from an observation read for a withdrawn snapshot; the journal commit re-checks scope, not the endpoint snapshot (symptom: "advanced the journal's high-water generation"): `endpoint_publication: lan_removed x frozen_high`
 - the verifier commits a conflict decided from an observation read for a withdrawn or stopped snapshot (symptom: "ended as browser_publication_pairing_required"): `endpoint_publication: lan_removed x frozen_conflict`, `endpoint_publication: listener_stopped x frozen_conflict`, `endpoint_publication: https_only_stopped x frozen_conflict`
-- put_attempt records a new endpoint intent before send's endpoints_current check refuses it, so a withdrawn or stopped snapshot leaves a frozen intent the next publication must fence (symptom: "changed or forgot its intent without persisting the winner that settles it"): `endpoint_publication: lan_removed x first_put`, `endpoint_publication: lan_removed x claim_presend`, `endpoint_publication: lan_removed x claim_reply`, `endpoint_publication: listener_stopped x claim_reply`
+- after a LAN withdrawal the stale snapshot still sends its identity-only first PUT or claim POST (endpoints_current guards only endpoint-bearing PUTs) and records the reply as its acknowledgement (symptom: "recorded an acknowledgement no frozen intent or claim proves"): `endpoint_publication: lan_removed x first_put`, `endpoint_publication: lan_removed x claim_presend`
 - a stopped listener's publisher still sends identity-only PUTs and claim POSTs; endpoints_current guards only endpoint-bearing PUTs (symptom: "a PUT or POST was sent after the listener stopped accepting"): `endpoint_publication: listener_stopped x first_put`, `endpoint_publication: https_only_stopped x first_put`, `endpoint_publication: listener_stopped x claim_presend`, `endpoint_publication: https_only_stopped x claim_presend`, `endpoint_publication: listener_stopped x frozen_high`, `endpoint_publication: https_only_stopped x frozen_high`
 - a definitive 409 clears the receipt even after its endpoint snapshot was withdrawn (symptom: "the stale publication result rewrote or cleared the local receipt"): `endpoint_publication: lan_removed x refusal_409`, `endpoint_publication: listener_stopped x refusal_409`
 - an exceptional _serve exit leaves accepting() true: the publisher keeps advertising the closed port (symptom: "started after the listener stopped accepting"): `listener: listener_crashed x endpoint_presend`
