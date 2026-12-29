@@ -244,7 +244,7 @@ export function validateMailboxName(
     for (const entry of botEntry.names) {
       if (entry.name !== rawName) continue;
       if (botEntry.open && entry.closed_at === null) {
-        if (botEntry.bot === currentBot && snapshot?.registering) continue; // It is this very opening, and not through yet.
+        if (botEntry.bot === currentBot && (snapshot?.registering || botEntry.registering)) continue; // It is this very opening, and not through yet.
         return { error: 'name_taken', bot: botEntry.bot };
       }
       if (botEntry.bot !== currentBot) {

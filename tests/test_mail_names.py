@@ -537,18 +537,30 @@ def test_a_second_partners_address_stands_nowhere_before_it_works_and_the_first_
     assert {json.dumps(each) for each in seen} == {json.dumps(("later", False, ["product"], [1, 0]))} and [name[0] for name in _names()] == ["desk"]
 
 
-def test_a_press_on_one_of_two_half_open_ones_is_seen_by_the_service(management_http, asked):
+@pytest.mark.parametrize("left", ["main", "product"])
+@pytest.mark.parametrize("half_open", [True, False], ids=["both left half open", "the first press of the other"])
+def test_whichever_is_pressed_the_service_sees_it(management_http, asked, monkeypatch, left, half_open):
     client, headers = _personal()
+    pressed = {"main": "product", "product": "main"}[left]
     with BotService() as bots:
         bots.create_bot(display_name="Product", handle="product")
-    with get_cached_sqlite_engine().begin() as conn:
-        for bot, name in (("main", "desk"), ("product", "sales")):
-            mail_names.edit(conn, "open", {"bot": bot, "name": name}, label="home")
-    for bot in ("main", "product"):
-        with get_cached_sqlite_engine().connect() as conn:
-            before = mail_names.open_generation(conn)
-        with get_cached_sqlite_engine().begin() as conn:
-            assert mail_names.open_anew(conn, bot) and mail_names.open_generation(conn) != before
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        for bot in (left, pressed) if half_open else (left,):
+            mail_names.edit(conn, "open", {"bot": bot, "name": bot + "-desk"}, label="home")
+        # The one left before is the one that the service looks at, whatever the other gets.
+        conn.execute(mail_names.names.update().filter_by(bot=left).values(generation="0"))
+        assert mail_names.open_generation(conn) == "0"
+    seen = []
+
+    def looks(engine, context, bot, token):
+        with engine.connect() as conn:
+            seen.append(mail_names.open_generation(conn))
+
+    monkeypatch.setattr(mailboxes, "_wait", looks)
+    body = {"bot": pressed} if half_open else {"bot": pressed, "name": pressed + "-desk"}
+    assert client.request("POST", ROOT + "/open", json=body, headers=headers).status_code == 409
+    assert len(seen) == 1 and seen[0] != "0"
 
 
 def test_registered_at_the_last_moment_stays_open(management_http, asked, monkeypatch):

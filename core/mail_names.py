@@ -302,13 +302,9 @@ def _claim(conn: Connection, bot: str, name: str, note: str | None, writes_from:
 
 
 def open_anew(conn: Connection, bot: str) -> dict | None:
-    """It is open here and avibe.bot does not know it. A new generation, and the exchange tries at once. None: this partner has none open."""
+    """It is open here and avibe.bot does not know it: `begin_opening` goes on with it. None: this partner has none open."""
     reserve_write_lock(conn)
-    if not isinstance(bot, str) or not writer(conn, bot):
-        return None
-    # Of every open name: the exchange looks at one, and the key is the same for all of them.
-    conn.execute(names.update().filter_by(closed_at=None).values(generation=uuid4().hex))
-    return mailbox(conn, bot)
+    return mailbox(conn, bot) if isinstance(bot, str) and writer(conn, bot) else None
 
 
 OPENING = "letters.opening."  # And after it a partner: its mailbox is open here, and avibe.bot does not know that yet.
@@ -332,6 +328,8 @@ def begin_opening(conn: Connection, bot: str, was: list[dict] | None, address: s
     token = uuid4().hex
     values = dict(value_json=json.dumps(dict(token=token, was=was, address=address, taken=taken)), updated_at=_now().isoformat())
     conn.execute(insert(state_meta).values(key=OPENING + bot, **values).on_conflict_do_update(index_elements=["key"], set_=values))
+    # The exchange tries at once where it sees another generation, and it looks at one name of all that are open.
+    conn.execute(names.update().filter_by(closed_at=None).values(generation=uuid4().hex))
     # What stood in the way before is asked anew. Since when stays, for others may have a mailbox that worked, and their cards say it.
     if said := _json(conn.scalar(select(state_meta.c.value_json).filter_by(key=WAITS))):
         conn.execute(state_meta.update().filter_by(key=WAITS).values(value_json=json.dumps(dict(said, before=token))))

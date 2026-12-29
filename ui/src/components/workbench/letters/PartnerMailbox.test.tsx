@@ -655,6 +655,9 @@ describe('PartnerMailbox (Cut 1)', () => {
     expect(validateMailboxName('helper', snapshot, 'main')).toBeNull();
     expect(validateMailboxName('helper', snapshot, 'product')).toEqual({ error: 'name_taken', bot: 'main' });
     expect(validateMailboxName('helper', { ...snapshot, registering: false }, 'main')).toEqual({ error: 'name_taken', bot: 'main' });
+    const second = snapshot.bots.map((bot) => ({ ...bot, registering: true })); // The Avibe is known, this partner is being opened on it.
+    expect(validateMailboxName('helper', { ...snapshot, registering: false, bots: second }, 'main')).toBeNull();
+    expect(validateMailboxName('helper', { ...snapshot, registering: false, bots: second }, 'product')).toEqual({ error: 'name_taken', bot: 'main' });
   });
 
   it('shows the address before it is open as one that is not there yet', async () => {
