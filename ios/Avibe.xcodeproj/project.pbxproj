@@ -165,6 +165,7 @@
 		3D0000000000000000000006 /* DirectPathSeams.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 3D0000000000000000000005 /* DirectPathSeams.swift */; };
 		91000000000000000000016C /* AwaitingUserDiagnostics.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000016C /* AwaitingUserDiagnostics.swift */; };
 		A11300000000000000000001 /* ShowHomeScreenUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11300000000000000000002 /* ShowHomeScreenUITests.swift */; };
+		A11400000000000000000001 /* FingerSwipeUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11400000000000000000002 /* FingerSwipeUITests.swift */; };
 		91000000000000000000000C /* RealBundleCaptureUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 930000000000000000000003 /* RealBundleCaptureUITests.swift */; };
 		910000000000000000000009 /* InstanceSheetGestureUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 930000000000000000000001 /* InstanceSheetGestureUITests.swift */; };
 		100000000000000000000141 /* DirectIrohInteropWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000141 /* DirectIrohInteropWire.swift */; };
@@ -411,6 +412,7 @@
 		920000000000000000000004 /* AvibeSheetFixture.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AvibeSheetFixture.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		920000000000000000000005 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A11300000000000000000002 /* ShowHomeScreenUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShowHomeScreenUITests.swift; sourceTree = "<group>"; };
+		A11400000000000000000002 /* FingerSwipeUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FingerSwipeUITests.swift; sourceTree = "<group>"; };
 		930000000000000000000003 /* RealBundleCaptureUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RealBundleCaptureUITests.swift; sourceTree = "<group>"; };
 		930000000000000000000001 /* InstanceSheetGestureUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstanceSheetGestureUITests.swift; sourceTree = "<group>"; };
 		930000000000000000000002 /* AvibeSheetFixtureTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AvibeSheetFixtureTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -796,6 +798,7 @@
 				930000000000000000000001 /* InstanceSheetGestureUITests.swift */,
 				930000000000000000000003 /* RealBundleCaptureUITests.swift */,
 				A11300000000000000000002 /* ShowHomeScreenUITests.swift */,
+				A11400000000000000000002 /* FingerSwipeUITests.swift */,
 				930000000000000000000005 /* TurnLiveActivityLayoutUITests.swift */,
 			);
 			path = AvibeSheetFixtureTests;
@@ -1490,6 +1493,7 @@
 				910000000000000000000009 /* InstanceSheetGestureUITests.swift in Sources */,
 				91000000000000000000000C /* RealBundleCaptureUITests.swift in Sources */,
 				A11300000000000000000001 /* ShowHomeScreenUITests.swift in Sources */,
+				A11400000000000000000001 /* FingerSwipeUITests.swift in Sources */,
 				910000000000000000000157 /* TurnLiveActivityLayoutUITests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -1846,7 +1850,7 @@
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SWIFT_OBJC_BRIDGING_HEADER = "Avibe/Avibe-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
 		};
@@ -1865,7 +1869,7 @@
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SWIFT_OBJC_BRIDGING_HEADER = "Avibe/Avibe-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
 		};
@@ -1880,7 +1884,7 @@
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_TARGET_NAME = AvibeSheetFixture;
 			};
 			name = Debug;
@@ -1896,7 +1900,7 @@
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_TARGET_NAME = AvibeSheetFixture;
 			};
 			name = Release;

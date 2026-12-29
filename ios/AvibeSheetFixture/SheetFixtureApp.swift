@@ -43,6 +43,74 @@ final class SheetFixtureSceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 }
 
+private final class FixtureEdgeObserver: NSObject, WKNavigationDelegate {
+    private let controlBaseURL: URL?
+    weak var webView: WKWebView?
+
+    init(controlBaseURL: URL?) {
+        self.controlBaseURL = controlBaseURL
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        let edgesDesc = (webView.gestureRecognizers ?? []).compactMap { rec -> String? in
+            guard let ep = rec as? UIScreenEdgePanGestureRecognizer else { return nil }
+            return "edges=\(ep.edges.rawValue),en=\(ep.isEnabled)"
+        }.joined(separator: ";")
+        print("[fixture] didFinish url=\(webView.url?.absoluteString ?? "nil") canGoBack=\(webView.canGoBack) backCount=\(webView.backForwardList.backList.count) backItem=\(webView.backForwardList.backItem?.url.path ?? "nil") edgeRecs=[\(edgesDesc)]")
+        postControl(path: "/__probe/nav_state", body: [
+            "url": webView.url?.absoluteString ?? "",
+            "canGoBack": webView.canGoBack,
+            "backCount": webView.backForwardList.backList.count,
+            "backItem": webView.backForwardList.backItem?.url.absoluteString ?? "",
+            "edgeRecs": edgesDesc,
+        ])
+    }
+
+    @objc
+    func handleObservedLeftEdgePan(_ recognizer: UIScreenEdgePanGestureRecognizer) {
+        let stateName: String
+        switch recognizer.state {
+        case .began: stateName = "began"
+        case .ended: stateName = "ended"
+        case .cancelled: stateName = "cancelled"
+        case .failed: stateName = "failed"
+        default: return
+        }
+        let targetView = webView ?? recognizer.view
+        let loc = recognizer.location(in: targetView)
+        let tr = recognizer.translation(in: targetView)
+        let canGoBack = webView?.canGoBack ?? false
+        print("[fixture] leftEdgePan state=\(stateName) loc=(\(Int(loc.x)),\(Int(loc.y))) tr=(\(Int(tr.x)),\(Int(tr.y))) canGoBack=\(canGoBack)")
+        postControl(path: "/__probe/edge_pan", body: [
+            "state": stateName,
+            "locX": Double(loc.x),
+            "locY": Double(loc.y),
+            "trX": Double(tr.x),
+            "trY": Double(tr.y),
+            "canGoBack": canGoBack,
+        ])
+    }
+
+    func postNativeTouch(_ payload: [String: Any]) {
+        postControl(path: "/__probe/native_touch", body: payload)
+    }
+
+    private func postControl(path: String, body: [String: Any]) {
+        guard let base = controlBaseURL,
+              let url = URL(string: path, relativeTo: base),
+              let data = try? JSONSerialization.data(withJSONObject: body) else {
+            return
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = data
+        URLSession.shared.dataTask(with: req).resume()
+    }
+}
+
+private var fixtureEdgeObserverRetained: FixtureEdgeObserver?
+
 @MainActor
 private final class SheetFixtureRootViewController: UIViewController,
     UIAdaptivePresentationControllerDelegate
@@ -144,6 +212,46 @@ private final class SheetFixtureRootViewController: UIViewController,
         super.viewDidAppear(animated)
         guard !hasStarted else { return }
         hasStarted = true
+        if let raw = ProcessInfo.processInfo.environment["AVIBE_FIXTURE_WEB_URL"],
+           let url = URL(string: raw),
+           let host = url.host, host == "127.0.0.1" {
+            let configuration = WKWebViewConfiguration()
+            configuration.websiteDataStore = .nonPersistent()
+            let webView = WKWebView(frame: view.bounds, configuration: configuration)
+            webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            let allowBack = ProcessInfo.processInfo.environment["AVIBE_FIXTURE_ALLOW_BACK_FORWARD"] != "0"
+            let controlBase = ProcessInfo.processInfo.environment["AVIBE_FIXTURE_CONTROL_URL"].flatMap(URL.init(string:))
+            let observer = FixtureEdgeObserver(controlBaseURL: controlBase)
+            observer.webView = webView
+            fixtureEdgeObserverRetained = observer
+            webView.navigationDelegate = observer
+            let touchObs = FixtureTouchObserver { [weak observer] payload in
+                observer?.postNativeTouch(payload)
+            }
+            webView.addGestureRecognizer(touchObs)
+            dismissalTouchObserver = touchObs
+            // Match WebViewController.setBackNavigationGestureEnabled (#6719):
+            // enable left-edge Back and disable every right-edge forward recognizer.
+            webView.allowsBackForwardNavigationGestures = allowBack
+            for recognizer in webView.gestureRecognizers ?? [] {
+                guard let edgePan = recognizer as? UIScreenEdgePanGestureRecognizer else {
+                    continue
+                }
+                if edgePan.edges == .right {
+                    edgePan.isEnabled = false
+                } else if edgePan.edges == .left {
+                    edgePan.addTarget(observer, action: #selector(FixtureEdgeObserver.handleObservedLeftEdgePan(_:)))
+                }
+            }
+            #if DEBUG
+            webView.isInspectable = true
+            #endif
+            webView.accessibilityIdentifier = "fixture-webview"
+            view.addSubview(webView)
+            runtimeWebView = webView
+            webView.load(URLRequest(url: url))
+            return
+        }
         if let raw = ProcessInfo.processInfo.environment["AVIBE_FIXTURE_SHOW_HOME_URL"],
            let url = URL(string: raw), url.scheme == "https", url.host == "127.0.0.1",
            let origin = WebOrigin(url: url) {
@@ -715,6 +823,7 @@ private final class FixtureSelectionReceiptObserver: NSObject, WKScriptMessageHa
 @MainActor
 private final class FixtureTouchObserver: UIGestureRecognizer {
     private let publish: ([String: Any]) -> Void
+    private var lastMoveWallMs: Double = 0
 
     init(publish: @escaping ([String: Any]) -> Void) {
         self.publish = publish
@@ -733,22 +842,36 @@ private final class FixtureTouchObserver: UIGestureRecognizer {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let touch = touches.first else { return }
         let point = touch.location(in: nil)
-        publish(["kind": "native-touch-began", "timestamp": touch.timestamp,
+        let wallMs = Date().timeIntervalSince1970 * 1000.0
+        lastMoveWallMs = wallMs
+        publish(["kind": "native-touch-began", "timestamp": touch.timestamp, "wallMs": wallMs,
+                 "windowX": Double(point.x), "windowY": Double(point.y)])
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let touch = touches.first else { return }
+        let wallMs = Date().timeIntervalSince1970 * 1000.0
+        if wallMs - lastMoveWallMs < 40.0 { return }
+        lastMoveWallMs = wallMs
+        let point = touch.location(in: nil)
+        publish(["kind": "native-touch-moved", "timestamp": touch.timestamp, "wallMs": wallMs,
                  "windowX": Double(point.x), "windowY": Double(point.y)])
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        let wallMs = Date().timeIntervalSince1970 * 1000.0
         if let touch = touches.first {
             let point = touch.location(in: nil)
-            publish(["kind": "native-touch-ended", "timestamp": touch.timestamp,
+            publish(["kind": "native-touch-ended", "timestamp": touch.timestamp, "wallMs": wallMs,
                      "windowX": Double(point.x), "windowY": Double(point.y)])
         }
         state = .failed
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        let wallMs = Date().timeIntervalSince1970 * 1000.0
         if let touch = touches.first {
-            publish(["kind": "native-touch-cancelled", "timestamp": touch.timestamp])
+            publish(["kind": "native-touch-cancelled", "timestamp": touch.timestamp, "wallMs": wallMs])
         }
         state = .failed
     }

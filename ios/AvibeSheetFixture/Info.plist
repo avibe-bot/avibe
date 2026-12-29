@@ -27,6 +27,11 @@
     </dict>
     <key>NSMicrophoneUsageDescription</key>
     <string>The fixture's hold-to-talk page opens the microphone as the App does.</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
     <key>UILaunchScreen</key>
     <dict/>
 </dict>
