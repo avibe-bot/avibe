@@ -92,7 +92,7 @@ def _json(raw: str | None):
 OUTSIDE_WORD = "letters.outside_word"
 SEEN = "letters.seen."  # And after it a thread: up to when its user has seen it.
 SENDING_WORD = "letters.sending_word"  # What avibe.bot said last about sending from here.
-WAITS = "letters.waits"  # Why a mailbox of here is not registered yet, and since when.
+WAITS = "letters.waits"  # Why avibe.bot cannot be reached for letters, or does not take them, and since when.
 
 
 def outside_word(conn: Connection) -> str | None:
@@ -101,13 +101,12 @@ def outside_word(conn: Connection) -> str | None:
     return json.loads(word) if word else None
 
 
-def waits(conn: Connection) -> str | None:
-    """Why a mailbox that says that it is being registered still does after a minute: `allow` this computer the key, `pair_again`, or `later`,
-    for whatever ends by itself."""
+def waits(conn: Connection, *, at_once: bool = False) -> str | None:
+    """Why no letter goes or comes for longer than a minute: `allow` this computer the key, `pair_again`, or `later`, for whatever ends by itself."""
     from core.mail import _now
 
     said = _json(conn.scalar(select(state_meta.c.value_json).filter_by(key=WAITS))) or {}
-    return said.get("why") if said.get("since", "~") <= (_now() - timedelta(minutes=1)).isoformat() else None
+    return said.get("why") if at_once or said.get("since", "~") <= (_now() - timedelta(minutes=1)).isoformat() else None
 
 
 def waiting(engine) -> bool:
@@ -295,8 +294,25 @@ def _claim(conn: Connection, bot: str, name: str, note: str | None, writes_from:
     return values["note"]
 
 
-def edit(conn: Connection, action: str, data: dict, *, label: str = "local") -> dict:
-    """Caller owns the transaction. A refused rename rolls back both halves."""
+def opened(conn: Connection, bot: str, label: str) -> None:
+    mail_lines.mailbox(conn, bot, mail_lines.OPENED, f"{writer(conn, bot)}@{label}")
+
+
+def as_it_was(conn: Connection, bot: str) -> list[dict]:
+    """The names of a partner before its mailbox opens, for `take_back`."""
+    return [dict(row) for row in conn.execute(select(names).filter_by(bot=bot)).mappings()]
+
+
+def take_back(conn: Connection, bot: str, was: list[dict]) -> None:
+    """The opening never was: nobody reached that address, and nobody has been told of it."""
+    conn.execute(names.delete().filter_by(bot=bot))
+    if was:
+        conn.execute(names.insert(), was)
+
+
+def edit(conn: Connection, action: str, data: dict, *, label: str = "local", told: bool = True) -> dict:
+    """Caller owns the transaction. A refused rename rolls back both halves. ``told``: whether the partner hears of an opening; else whoever
+    waits for it to be registered says `opened`."""
     fields = {"open": {"bot", "name", "note"}, "add": {"bot", "name", "note", "writes_from"},
               "change": {"bot", "name", "new_name", "note", "writes_from"}, "close": {"bot", "name"}}
     if action not in fields or not isinstance(data, dict) or data.keys() - fields[action]:
@@ -330,7 +346,8 @@ def edit(conn: Connection, action: str, data: dict, *, label: str = "local") -> 
             raise Refused("changed")
         else:
             _claim(conn, bot, name, note, True, now)
-        mail_lines.mailbox(conn, bot, mail_lines.OPENED, f"{prior or name}@{label}")
+        if told:
+            opened(conn, bot, label)
     elif not current:
         raise Refused("changed")
     elif action == "add":

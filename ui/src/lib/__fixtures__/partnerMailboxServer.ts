@@ -26,7 +26,7 @@ export interface FakePartnerMailboxServerOptions {
   outside?: 'open' | 'taken';
   sending?: boolean;
   registering?: boolean;
-  waits?: 'allow' | 'pair_again' | 'later';
+  waits?: PartnerMailboxesSnapshot['waits'];
   bots?: PartnerMailboxBot[];
   suggestions?: Record<string, string>;
   now?: () => number;

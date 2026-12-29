@@ -260,7 +260,9 @@ def test_service_names_and_avibe_cannot_be_claimed_but_a_name_somebody_has_keeps
 
 @pytest.fixture
 def asked(monkeypatch):
-    """avibe.bot, asked by the page before a mailbox opens. ``says``: None, or what comes instead of an answer."""
+    """avibe.bot, asked by the page before a mailbox opens. ``says``: None, or what comes instead of an answer. No service runs here, so what
+    it would register is said to be registered."""
+    monkeypatch.setattr(mailboxes, "_registered", lambda engine, context: True)
     seen = SimpleNamespace(times=0, says=None)
 
     def get(relay):
@@ -323,17 +325,96 @@ def test_everybody_may_open_a_mailbox_and_one_row_stops_letters_at_once(manageme
     assert released() == [True, True, False, False]
 
 
-def test_the_page_says_why_it_is_still_being_registered_and_only_then(management_http, asked):
+WAITS_FOR = mailboxes._registered
+
+
+def _names():
+    with get_cached_sqlite_engine().connect() as conn:
+        return [tuple(row) for row in conn.execute(select(models.mail_names).order_by(models.mail_names.c.name))]
+
+
+def _lines():
+    with get_cached_sqlite_engine().connect() as conn:
+        return [json.loads(line) for line in conn.scalars(select(models.mail_friend_work.c.payload_json).where(models.mail_friend_work.c.slot.startswith("mailbox:")))]
+
+
+def _registers(conn):
+    """What the running service writes when avibe.bot has the key."""
+    from core.mail_exchange_work import binding_tag
+
+    cloud = V2Config.load().remote_access.vibe_cloud
+    made = dict(binding=binding_tag(cloud.backend_url.rstrip("/"), cloud.instance_id), withdraw=True, registered_label=mailboxes.instance_label(V2Config.load()))
+    conn.execute(models.state_meta.insert().values(key="mail.exchange", value_json=json.dumps(made), updated_at="now"))
+
+
+@pytest.mark.parametrize("why, waited", [("allow", True), ("later", True), ("pair_again", False), (None, True)])
+def test_an_opening_that_is_not_registered_never_was(management_http, asked, monkeypatch, why, waited):
+    """The owner, 12-29: an address that is shown and does not work contradicts itself."""
+    client, headers = _personal()
+    naps = []
+    monkeypatch.setattr(mailboxes, "_registered", WAITS_FOR), monkeypatch.setattr(mailboxes, "sleep", naps.append)
+    monkeypatch.setattr(mailboxes, "monotonic", lambda: sum(naps))
+    if why:
+        with get_cached_sqlite_engine().begin() as conn:
+            mail_names.remember_waits(conn, why)
+    press = lambda **more: client.request("POST", ROOT + "/open", json={"bot": "main", **more}, headers=headers)
+    answer = press(name="desk")
+    assert answer.status_code == 409 and answer.get_json() == {"error": "not_registered", "why": why or "later"}
+    assert (sum(naps) >= mailboxes._WAIT) == waited and sum(naps) < 21
+    assert _names() == [] and _lines() == [] and not client.get(ROOT).get_json()["bots"][0]["open"]
+    monkeypatch.setattr(mailboxes, "_registered", lambda engine, context: True)
+    assert press(name="desk").status_code == 200 and _lines() == [f"You have a mailbox now: desk@{mailboxes.instance_label(V2Config.load())}.avibe.email."]
+    assert client.request("POST", ROOT + "/close", json={"bot": "main"}, headers=headers).status_code == 200
+    was, told = _names(), _lines()
+    monkeypatch.setattr(mailboxes, "_registered", WAITS_FOR)
+    naps.clear()
+    assert press().status_code == 409 and _names() == was and _lines() == told and was[0][5]  # Closed as it was, to the day it can come back.
+
+
+def test_the_press_waits_until_it_is_registered_and_then_the_partner_is_told(management_http, asked, monkeypatch):
+    client, headers = _personal()
+
+    def nap(_):
+        assert _lines() == [] and client.get(ROOT).get_json()["registering"]
+        with get_cached_sqlite_engine().begin() as conn:
+            _registers(conn)
+
+    monkeypatch.setattr(mailboxes, "_registered", WAITS_FOR), monkeypatch.setattr(mailboxes, "sleep", nap)
+    answer = client.request("POST", ROOT + "/open", json={"bot": "main", "name": "desk"}, headers=headers)
+    assert answer.status_code == 200 and answer.get_json()["open"] and len(_lines()) == 1
+    page = client.get(ROOT).get_json()
+    assert not page["registering"] and "waits" not in page
+
+
+def test_registered_at_the_last_moment_stays_open(management_http, asked, monkeypatch):
+    client, headers = _personal()
+
+    def late(engine, context):
+        with engine.begin() as conn:
+            _registers(conn)
+        return False
+
+    monkeypatch.setattr(mailboxes, "_registered", late)
+    assert client.request("POST", ROOT + "/open", json={"bot": "main", "name": "desk"}, headers=headers).status_code == 200 and len(_names()) == len(_lines()) == 1
+
+
+def test_what_cannot_be_looked_up_while_he_waits_is_no_yes(management_http, asked, monkeypatch):
+    client, headers = _personal()
+    monkeypatch.setattr(mailboxes, "_registered", lambda engine, context: 1 / 0)
+    answer = client.request("POST", ROOT + "/open", json={"bot": "main", "name": "desk"}, headers=headers)
+    assert answer.status_code == 503 and answer.get_json() == {"error": "later"} and _lines() == []
+    assert client.get(ROOT).get_json()["registering"]  # So its card shows no address, and the service goes on.
+
+
+def test_the_page_says_what_is_in_the_way_after_a_minute(management_http, asked):
     client, headers = _personal()
     assert client.request("POST", ROOT + "/open", json={"bot": "main", "name": "desk"}, headers=headers).status_code == 200
-    page = client.get(ROOT).get_json()
-    assert page["registering"] and "waits" not in page
     with get_cached_sqlite_engine().begin() as conn:
         assert mail_names.remember_waits(conn, "allow") and not mail_names.remember_waits(conn, "allow")
+    assert "waits" not in client.get(ROOT).get_json()
+    with get_cached_sqlite_engine().begin() as conn:
         conn.execute(models.state_meta.update().filter_by(key=mail_names.WAITS).values(value_json='{"why": "allow", "since": "2026-01-01"}'))
     assert client.get(ROOT).get_json()["waits"] == "allow"
-    assert client.request("POST", ROOT + "/close", json={"bot": "main"}, headers=headers).status_code == 200
-    assert "waits" not in client.get(ROOT).get_json()
 
 
 def test_nothing_opens_where_avibe_bot_carries_no_letters_for_this_avibe(management_http, asked):

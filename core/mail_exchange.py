@@ -1100,10 +1100,9 @@ class MailExchange:
                 _unexpected("expiry", secondary)
         return round_.submission or (round_.unqueued(Outcome.UNAVAILABLE) if submit else None)
 
-    def _tell_why(self, round_: _Round | None) -> None:
-        """For the page, where a mailbox says that it is being registered: why it still does. Once it is, a pause is nobody's concern."""
-        known = round_ is not None and round_.marker.withdraw and round_.marker.registered_label == round_.label
-        why = None if known or self.state in (State.READY, State.OFF, State.UNPAIRED) else _WAITS.get(self.state, "later")
+    def _tell_why(self) -> None:
+        """For the page: why a mailbox cannot be registered, or why nothing arrives in one that is."""
+        why = None if self.state in (State.READY, State.OFF, State.UNPAIRED) else _WAITS.get(self.state, "later")
         if why == self.waits:
             return
         try:
@@ -1119,15 +1118,14 @@ class MailExchange:
 
     def tick(self, *, wake: bool = False, links_back: bool = False) -> float:
         """Run on the supervisor's worker; never let data-bearing exceptions reach its logger."""
-        self.lane_busy, round_ = False, None
+        self.lane_busy = False
         try:
             with self.engine.connect() as conn:
                 if not letters_released(conn):
                     self.state = State.OFF
                     return 0
             with MigrationFileLock(get_state_dir() / "mail-exchange.lock", timeout_seconds=0):
-                round_ = _Round(self)
-                self._cycle(round_, wake=wake, links_back=links_back)
+                self._cycle(_Round(self), wake=wake, links_back=links_back)
         except MigrationLockTimeout:
             self.lane_busy = True
             return 2
@@ -1136,7 +1134,7 @@ class MailExchange:
         except Exception as exc:
             _unexpected("tick", exc)
             self._pause(State.RETRY)
-        self._tell_why(round_)
+        self._tell_why()
         if _future(self.retry_at):
             return max(1, self.retry_at - _now())
         due = self.delays.get(("pull", ""), _Delay(self.next_pull)).until

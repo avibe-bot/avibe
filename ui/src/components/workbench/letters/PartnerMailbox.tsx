@@ -23,6 +23,7 @@ import {
 } from './partnerMailboxApi';
 import { AddressText } from './AddressText';
 import { AddNameSheet, CloseMailboxSheet, NameDetailSheet, OpenMailboxSheet } from './PartnerMailboxSheets';
+import { notOpenedText, openingText, unreachedText } from './mailboxWaits';
 import { useMountedRef } from './useLettersResource';
 import { useCopyAddressFeedback, usePartnerMailbox } from './usePartnerMailbox';
 
@@ -59,7 +60,9 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
   const avibe = addressHost(mailbox.snapshot);
   const activeNames = useMemo(() => activeMailboxNames(mailbox.entry), [mailbox.entry]);
   const recoverableNames = useMemo(() => recoverableMailboxNames(mailbox.entry), [mailbox.entry]);
-  const isOpen = mailbox.entry?.open === true && activeNames.length > 0;
+  // An address is shown only when it works: until avibe.bot knows it, it is no open mailbox.
+  const opening = mailbox.registering && mailbox.entry?.open === true;
+  const isOpen = !opening && mailbox.entry?.open === true && activeNames.length > 0;
 
   // Clear transient card errors only when this partner's entry genuinely differs in content.
   const entrySignature = useMemo(() => JSON.stringify(mailbox.entry), [mailbox.entry]);
@@ -156,8 +159,8 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
       (result.refusal.error === 'name_taken' && result.refusal.bot === bot)
     ) {
       setReopenError({ message: t('contacts.mailFriends.refusal.changed') });
-    } else if (result.refusal.error === 'allow') {
-      setReopenError({ message: t('letters.mailbox.open.allowKeychain') });
+    } else if (result.refusal.error === 'not_registered') {
+      setReopenError({ message: notOpenedText(result.refusal.why, t) });
     } else if (result.refusal.error === 'not_paired') {
       setReopenError({ message: t('letters.mailbox.open.unpaired') });
     } else if (result.refusal.error === 'pair_again') {
@@ -241,9 +244,12 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
       <section aria-labelledby={sectionHeadingId} className="flex flex-col gap-1.5">
         {heading}
         <div className="flex flex-col gap-3 rounded-xl border border-dashed border-border-strong px-4 py-4 text-sm leading-relaxed text-muted">
-          <p>{isPreviouslyClosed ? t('letters.mailbox.closed.body') : t('letters.mailbox.empty.body')}</p>
+          <p>{opening ? t('letters.mailbox.card.opening') : isPreviouslyClosed ? t('letters.mailbox.closed.body') : t('letters.mailbox.empty.body')}</p>
+          {opening && mailbox.snapshot?.waits ? (
+            <p data-mailbox-waits={mailbox.snapshot.waits} className="text-foreground">{openingText(mailbox.snapshot.waits, t)}</p>
+          ) : null}
           {visibleReopenError ? <p role="alert" className="text-xs text-destructive-ink">{visibleReopenError}</p> : null}
-          <Button
+          {opening ? null : <Button
             type="button"
             variant="secondary"
             size="sm"
@@ -251,8 +257,8 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
             disabled={canDirectReopen && reopening}
             onClick={() => (canDirectReopen ? void handleReopen() : setActiveSheet({ kind: 'open' }))}
           >
-            {isPreviouslyClosed ? t('letters.mailbox.closed.reopenAction') : t('letters.mailbox.empty.openAction')}
-          </Button>
+            {isPreviouslyClosed ? t(reopening ? 'letters.mailbox.open.submitting' : 'letters.mailbox.closed.reopenAction') : t('letters.mailbox.empty.openAction')}
+          </Button>}
         </div>
         <OpenMailboxSheet
           open={activeSheet?.kind === 'open'}
@@ -305,7 +311,6 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
                       <AddressText value={fullAddress} />
                     </span>
                     {item.writes_from ? <span className="shrink-0 text-xs text-muted">{t('letters.mailbox.card.writesFrom')}</span> : null}
-                    {mailbox.registering ? <span className="shrink-0 text-xs text-muted">{t('letters.mailbox.card.registering')}</span> : null}
                   </span>
                   {item.note ? <span className="break-words text-xs text-muted">{item.note}</span> : null}
                 </span>
@@ -349,10 +354,9 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
         </button>
       </div>
 
-      {mailbox.registering && mailbox.snapshot?.waits ? (
+      {mailbox.snapshot?.waits ? (
         <p data-mailbox-waits={mailbox.snapshot.waits} className="px-1 text-xs leading-relaxed text-foreground">
-          {t(mailbox.snapshot.waits === 'allow' ? 'letters.mailbox.card.waitsAllow'
-            : mailbox.snapshot.waits === 'pair_again' ? 'letters.mailbox.card.waitsPairAgain' : 'letters.mailbox.card.waitsLater')}
+          {unreachedText(mailbox.snapshot.waits, t)}
         </p>
       ) : null}
       {visibleRestoreError ? <p role="alert" className="px-1 text-xs text-destructive-ink">{visibleRestoreError}</p> : null}

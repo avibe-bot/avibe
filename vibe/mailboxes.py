@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import contextmanager
 from threading import BoundedSemaphore
-from time import monotonic
+from time import monotonic, sleep
 
 from config.v2_config import V2Config
 from core import mail, mail_handover, mail_names, mail_sending
@@ -84,7 +85,9 @@ def owner_access(engine, context, *, write=False, history=False):
             yield conn, owner_config(context)
 
 
+logger = logging.getLogger(__name__)
 _dials = BoundedSemaphore(2)
+_WAIT = 20.0  # Most are registered within ten seconds. With what was asked before it stays below what the page waits for an answer.
 
 
 def _offered(engine, context) -> None:
@@ -111,8 +114,10 @@ def _offered(engine, context) -> None:
 def request_mailbox(get_engine, context: AuthorizationContext, action: str, data: dict, *, ring=None) -> tuple[dict, int]:
     """Off-loop. Retry admission and the complete transaction, never its notification."""
     require_room_owner(context)
+    was, address = [], ""
 
     def attempt():
+        nonlocal was, address
         reading = action in ("list", "suggest")
         with owner_access(get_engine(), context, write=not reading, history=reading) as (conn, config):
             if action == "suggest":
@@ -135,10 +140,13 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
                     if sends is not None:  # Not said yet is no "no": the page then says neither.
                         strangers["sending"] = sends
                 registering = any(bot["open"] for bot in bots) and not registration_known(conn, config, label)
-                if registering and (why := mail_names.waits(conn)):
+                if why := mail_names.waits(conn):
                     strangers["waits"] = why
                 return dict(available=True, avibe=label, bots=bots, **strangers, registering=registering)
-            result = mail_names.edit(conn, action, data, label=instance_label(config) + mail_names.address_suffix(conn))
+            address = instance_label(config) + mail_names.address_suffix(conn)
+            if action == "open":
+                was = mail_names.as_it_was(conn, data["bot"]) if isinstance(data, dict) and isinstance(data.get("bot"), str) else []
+            result = mail_names.edit(conn, action, data, label=address, told=False)
             if action == "open":
                 mail_handover.opened(conn, config)
             return result
@@ -165,5 +173,44 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
             ring.nudge(wake=True)
         except Exception:
             pass  # The edit is committed; neither wake is part of its result.
+    status = 200
+    if action == "open":
+        try:
+            registered = _registered(get_engine(), context)
+            if why := retry_sqlite_write(lambda: _settle(get_engine(), context, data["bot"], was, address, registered)):
+                result, status = {"error": "not_registered", "why": why}, 409
+                if ring is not None:
+                    ring.nudge(wake=True)  # Should it be registered at this very moment, avibe.bot is told to forget it.
+        except mail_names.Refused as exc:  # Unpaired or switched off while he waited. Its card says that it still opens, and shows no address.
+            result, status = exc.body, exc.status
+        except Exception as exc:
+            logger.warning("Mailbox: whether it is registered could not be settled: %s", type(exc).__name__)
+            result, status = {"error": "later"}, 503
     publish_mailboxes_updated()
-    return result, 200
+    return result, status
+
+
+def _registered(engine, context) -> bool:
+    """An address is shown only when it works. So the one who opens it waits here, with no lock and no connection held in between."""
+    until = monotonic() + _WAIT
+    while True:
+        with owner_access(engine, context, history=True) as (conn, config):
+            if registration_known(conn, config, instance_label(config)):
+                return True
+            why = mail_names.waits(conn, at_once=True)
+        if why == "pair_again" or monotonic() >= until:  # That does not end by waiting.
+            return False
+        sleep(.3)
+
+
+def _settle(engine, context, bot: str, was: list[dict], address: str, registered: bool) -> str | None:
+    """Its partner is told, or the opening is taken back whole and nothing goes on behind it. Then: why. Looked at once more under the lock."""
+    with owner_access(engine, context, write=True) as (conn, config):
+        now = mail_names.as_it_was(conn, bot)
+        if not mail_names.writer(conn, bot) or now == was:
+            return None  # Closed again meanwhile, by himself.
+        if registered or registration_known(conn, config, instance_label(config)):
+            mail_names.opened(conn, bot, address)
+            return None
+        mail_names.take_back(conn, bot, was)
+        return mail_names.waits(conn, at_once=True) or "later"

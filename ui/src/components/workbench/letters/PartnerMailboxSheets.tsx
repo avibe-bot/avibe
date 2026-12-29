@@ -21,6 +21,7 @@ import { isComposingKey } from '@/lib/imeComposition';
 import { useLatestRef } from '@/lib/useLatestRef';
 import { cn } from '@/lib/utils';
 
+import { notOpenedText } from './mailboxWaits';
 import { AddressText } from './AddressText';
 import {
   activeMailboxNames,
@@ -236,8 +237,8 @@ function OpenMailboxSheetBody({
       ? (uncertainPending ? t('contacts.mailFriends.refusal.timedOut') : t('letters.mailbox.open.failed'))
       : selfChanged
         ? t('contacts.mailFriends.refusal.changed')
-        : effective?.error === 'allow'
-          ? t('letters.mailbox.open.allowKeychain')
+        : effective?.error === 'not_registered'
+          ? notOpenedText(effective.why, t)
           : effective && !isNameRefusal(effective) && !isAvailRefusal(effective)
             ? t('letters.mailbox.open.failed')
             : null;
@@ -274,7 +275,7 @@ function OpenMailboxSheetBody({
           : t('letters.mailbox.open.footer')
       }
       errorText={errorText}
-      submitLabel={submitting ? t('letters.mailbox.open.submitting') : t('letters.mailbox.open.submit')}
+      submitLabel={t(submitting ? 'letters.mailbox.open.submitting' : effective?.error === 'not_registered' ? 'letters.mailbox.open.tryAgain' : 'letters.mailbox.open.submit')}
       canSubmit={canSubmit}
       onSubmit={handleSubmit}
     >

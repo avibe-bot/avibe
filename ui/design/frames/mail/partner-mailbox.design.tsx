@@ -156,7 +156,7 @@ const specs: FrameSpec[] = [
   },
   {
     name: 'registering',
-    title: '名片：正在登记',
+    title: '名片：正在开通，还没有地址',
     width: 390,
     height: 320,
     status: 'shipped',
