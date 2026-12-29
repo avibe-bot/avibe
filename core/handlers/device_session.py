@@ -436,12 +436,11 @@ class DeviceSessions:
                                                      envelope.request_id, tuple(envelope.segments))
                     receipt = device_pending.Envelope(envelope.result, cid, "", rid, rid, tuple(segments))
                     name = self._display_name(conn, binding)
-                    settled = device_pending.settle(conn, Store(binding.launch.root), binding, active, receipt,
+                    # The deadline bounds writer admission, not the commit of
+                    # an acquired and fully verified drain receipt.
+                    return device_pending.settle(conn, Store(binding.launch.root), binding, active, receipt,
                         phase=phase, playable=lambda outputs: self._project(outputs, name, binding.bot,
                                                                             conversation.unavailable_outputs))
-                    if time.monotonic() >= until:
-                        raise ValueError("deadline_expired")
-                    return settled
             try:
                 step, cancelled = await land_step(asyncio.to_thread(_retry_writer, settle, deadline))
                 step.result()

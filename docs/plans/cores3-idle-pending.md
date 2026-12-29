@@ -101,7 +101,10 @@ between admission and drain. Only actual SQLite BUSY at BEGIN IMMEDIATE is
 retried; the connection and Store flock are released between attempts. Each
 attempt checks its current owner and scope again. Drain uses the earlier of
 the remaining playback/IPC deadline and a two-second local retry ceiling.
-Failure ends only the attempted envelope and never claims a heard result.
+The deadline bounds writer admission; an acquired writer that validates the
+complete drain commits its receipt even if the deadline passes during that
+short operation. A real write or commit failure still fails. Failure ends
+only the attempted envelope and never claims a heard result.
 Open finishes its read transaction before publishing under the Store flock.
 A cancellation before publication retains the previous owner; cancellation
 after publication removes only its own candidate, even if a newer owner has
@@ -143,3 +146,16 @@ real managed legacy/retarget/playback consumers. Their assertions now read
 actual durable scope and settled output revisions. The previously observed
 premature greeting disconnect did not recur. Ruff and whitespace checks
 pass. No idle negotiation is enabled by this checkpoint.
+
+The follow-up review of `9dbdf7d35278945161de0b3b1be0bf8b8d0f9935` closed the
+writer contention and open cancellation findings, but identified a related
+receipt deadline defect: the host could roll back a verified matching drain
+after its SQLite mutation solely because the admission budget had elapsed.
+The orchestrator diagnosed the full receipt-admission chain. The narrow fix
+removes that post-write clock check. The deterministic consumer on the
+reviewed head reproduces one failure and one pre-expired control success.
+It invokes the real receipt writer, observes its exact revision in the open
+transaction, advances the clock beyond the deadline and verifies the committed
+revision after transaction exit. The pre-expired control refuses to enter the
+receipt write. The write retry, playback/ACK budgets, admission of new work,
+lock ownership and real SQL failure behavior are unchanged.

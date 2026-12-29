@@ -1137,3 +1137,51 @@ async def test_optional_write_that_rolls_back_real_outer_transaction_cannot_ackn
     finally:
         with h.engine.begin() as conn:
             conn.exec_driver_sql("DROP TRIGGER fail_pending_fixture")
+
+
+@pytest.mark.parametrize("already_expired", [False, True])
+async def test_matching_drain_deadline_limits_admission_not_an_acquired_receipt_write(receipt_owner, monkeypatch, already_expired):
+    import hashlib
+    import time
+    from core.handlers import device_session
+    from storage import device_pending
+
+    h = receipt_owner
+    rid = await h.reserve()
+    body = "A completed result."
+    row = h.complete(rid, body)
+    await h.answer()
+    conversation = h.conversation
+    envelope = conversation.envelope
+    await h.owner.playback(h.peer, conversation.id, envelope.request_id, envelope.segments, phase="started")
+    assert not h.pending_entries[rid]["settled"]
+    wall, monotonic = time.time(), time.monotonic()
+    deadline = wall + 1.5
+    offset = 3 if already_expired else 0
+    written = []
+    actual_settle = device_pending.settle
+
+    def finish_after_deadline(conn, *args, **kwargs):
+        nonlocal offset
+        assert wall + offset < deadline
+        assert actual_settle(conn, *args, **kwargs)
+        # This observes the real SQLite mutation inside the still-open writer.
+        raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == voice_hardware_setting.PENDING_KEY))
+        written.append(json.loads(raw)["requests"][rid]["settled"])
+        offset = 3
+        assert wall + offset > deadline
+        return True
+
+    monkeypatch.setattr(device_session, "time", SimpleNamespace(
+        time=lambda: wall + offset, monotonic=lambda: monotonic + offset,
+        monotonic_ns=time.monotonic_ns, sleep=time.sleep))
+    monkeypatch.setattr(device_pending, "settle", finish_after_deadline)
+    if already_expired:
+        with pytest.raises(ValueError, match="deadline_expired"):
+            await h.owner.playback(h.peer, conversation.id, envelope.request_id, envelope.segments, deadline=deadline)
+        assert not written and not h.pending_entries[rid]["settled"]
+    else:
+        await h.owner.playback(h.peer, conversation.id, envelope.request_id, envelope.segments, deadline=deadline)
+        expected = {row["id"]: hashlib.sha256(body.encode()).hexdigest()}
+        assert written == [expected] and h.pending_entries[rid]["settled"] == expected
+    assert conversation.envelope is None
