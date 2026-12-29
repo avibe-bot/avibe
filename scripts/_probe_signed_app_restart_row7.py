@@ -1326,7 +1326,10 @@ def run_signed_release(
             )
             evidence["opencode_cli_version"] = oc_version
             evidence["opencode_runs"] = sorted(oc_runs)
-            _log(f"[{label}] Configured OpenCode hub session {oc_sid} for runs {sorted(oc_runs)}")
+            _log(f"[{label}] Configured OpenCode hub session {oc_sid} for runs {sorted(oc_runs)}; warming up...")
+            oc_warm_s = oc_helper.warmup_opencode_session(api=api, upstream=upstream, oc_sid=oc_sid)
+            evidence["opencode_warmup_seconds"] = oc_warm_s
+            _log(f"[{label}] OpenCode session {oc_sid} warmed up in {oc_warm_s}s")
 
         # Scenario 1: N consecutive busy restarts
         ready_vals: list[float] = []
