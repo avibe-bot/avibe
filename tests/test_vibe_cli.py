@@ -1963,6 +1963,9 @@ def test_desktop_handover_with_survivors(monkeypatch, capsys, roles, presence, u
 
     assert cli._handover_superseded_desktop_runtime(allowed=True) == status
     assert result.outcome is runtime.DesktopRuntimeStopOutcome.FAILED  # A scoped stop is still strict.
+    # The desktop host throws stderr away, so what was left has to stand in a file as well.
+    kept = json.loads((paths.get_runtime_dir() / "desktop-handover.json").read_text(encoding="utf-8"))
+    assert kept["went_on"] is (status == 0) and [item["role"] for item in kept["survivors"]] == list(roles)
     if status == 0:
         diagnostic = capsys.readouterr().err
         assert "4242" in diagnostic and "python" in diagnostic and roles[0] in diagnostic

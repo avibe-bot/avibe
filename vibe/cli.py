@@ -13455,11 +13455,18 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
         # on the service lock and UI record rather than guessing its role.
         for item in result.remaining:
             print(f"Desktop handover survivor: pid={item.pid} role={item.role} name={item.name!r}", file=sys.stderr)
-        if (
+        blocked = (
             any(item.role not in ("installer", "opencode", "unknown") for item in result.remaining)
             or runtime.desktop_service_lock_presence() is not runtime.DesktopRuntimePresence.ABSENT
             or not runtime.recorded_ui_is_gone(require_readable=True)
-        ):
+        )
+        # The desktop host starts this with stderr on the null device. The last handover beside a survivor stays here.
+        with contextlib.suppress(OSError):
+            runtime.write_json(paths.get_runtime_dir() / "desktop-handover.json", {
+                "at": time.time(), "went_on": not blocked,
+                "survivors": [{"pid": item.pid, "role": item.role, "name": item.name} for item in result.remaining[:20]],
+            })
+        if blocked:
             print(f"Failed to stop the {superseded}: {result.failure}", file=sys.stderr)
             return 2
     # Normal startup still claims the service and UI before reusing either.
