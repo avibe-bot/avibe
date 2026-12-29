@@ -54,6 +54,7 @@ from modules.agents.opencode.utils import (
     resolve_opencode_reasoning_effort,
 )
 from modules.im import InlineButton, InlineKeyboard, MessageContext
+from vibe.cli_paths import desktop_backend_for_cli
 from vibe.codex_launch_failure import CLI_NOT_FOUND, CodexLaunchError
 from vibe.i18n import t as i18n_t
 from vibe.logging_config import login_error_summary
@@ -2062,9 +2063,7 @@ class AgentAuthService:
         doesn't lie about a partial sign-out. ``prepare_start`` persists
         pre-command state and may return a spawn-failure restoration.
         """
-        program = os.path.basename(cmd[0]) if cmd else ""
-        if program not in {"claude", "codex", "claude.exe", "codex.exe"}:
-            program = "custom CLI"
+        program = desktop_backend_for_cli(os.path.basename(cmd[0]) if cmd else "") or "custom CLI"
         restore_on_spawn_failure = (
             prepare_start()
             if prepare_start is not None
