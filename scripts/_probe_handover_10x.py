@@ -41,6 +41,96 @@ import _opencode_cut_helper as oc_helper  # noqa: E402
 import _probe_rc37_row3_signed as row3  # noqa: E402
 
 HOPS = int(os.environ.get("HANDOVER_HOPS", "10"))
+FORCED_FAULT = os.environ.get("HANDOVER_FORCED_FAULT", "0") == "1"
+
+
+def _read_handover_json(avibe_home: Path) -> tuple[dict[str, Any] | None, str | None]:
+    path = avibe_home / "runtime" / "desktop-handover.json"
+    if not path.is_file():
+        return None, None
+    try:
+        return json.loads(path.read_text(encoding="utf-8")), None
+    except Exception as exc:
+        return None, repr(exc)
+
+
+def _start_service_lock_fault_blocker(avibe_home: Path) -> subprocess.Popen[str]:
+    """External process (NO AVIBE_DESKTOP_RUNTIME_ID) that blocks on flock(service.lock)
+    so the instant V1 exits, it grabs LOCK_EX and forces V2 handover exit 2."""
+    lock_path = avibe_home / "runtime" / "service.lock"
+    code = (
+        "import fcntl, os, signal, sys, time\n"
+        "p = sys.argv[1]\n"
+        "fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o600)\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+        "print('LOCKED', flush=True)\n"
+        "stop = False\n"
+        "def _h(*_): global stop; stop = True\n"
+        "signal.signal(signal.SIGTERM, _h)\n"
+        "while not stop: time.sleep(0.1)\n"
+        "fcntl.flock(fd, fcntl.LOCK_UN)\n"
+        "os.close(fd)\n"
+    )
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("AVIBE_DESKTOP_RUNTIME")}
+    return subprocess.Popen(
+        [sys.executable, "-c", code, str(lock_path)],
+        env=clean_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+
+
+def _try_click_ax_retry() -> dict[str, Any]:
+    """Inspect deep AX elements (including AXWebArea) and click Try again / 重试 if found."""
+    script = (
+        'tell application "System Events"\n'
+        '  if not (exists process "Avibe") then return "NO_AVIBE_PROCESS"\n'
+        '  tell process "Avibe"\n'
+        '    set frontmost to true\n'
+        '    set foundText to ""\n'
+        '    set clicked to "NONE"\n'
+        '    repeat with w in windows\n'
+        '      set foundText to foundText & "WIN:" & (name of w as text) & "\\n"\n'
+        '      try\n'
+        '        repeat with elem in entire contents of w\n'
+        '          try\n'
+        '            set r to role of elem as text\n'
+        '            if r is "AXButton" then\n'
+        '              set t to ""\n'
+        '              try\n'
+        '                set t to (title of elem as text)\n'
+        '              end try\n'
+        '              if t is "" then\n'
+        '                try\n'
+        '                  set t to (name of elem as text)\n'
+        '                end try\n'
+        '              end if\n'
+        '              set foundText to foundText & "BTN:" & t & "\\n"\n'
+        '              if clicked is "NONE" and (t contains "Try again" or t contains "Retry" or t contains "重试") then\n'
+        '                click elem\n'
+        '                set clicked to t\n'
+        '              end if\n'
+        '            else if r is "AXStaticText" then\n'
+        '              set v to ""\n'
+        '              try\n'
+        '                set v to (value of elem as text)\n'
+        '              end try\n'
+        '              if v is not "" then set foundText to foundText & "TXT:" & v & "\\n"\n'
+        '            end if\n'
+        '          end try\n'
+        '        end repeat\n'
+        '      end try\n'
+        '    end repeat\n'
+        '    return "CLICKED:" & clicked & "\\n" & foundText\n'
+        '  end tell\n'
+        'end tell'
+    )
+    cp = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=15, check=False)
+    out = cp.stdout.strip()
+    clicked = out.splitlines()[0].split("CLICKED:", 1)[1] if out.startswith("CLICKED:") else "NONE"
+    return {"rc": cp.returncode, "clicked": clicked, "out": out[:2000], "err": cp.stderr.strip()[:400]}
 
 
 def _snapshot_runtime_carriers(runtime_id: str) -> list[dict[str, Any]]:
@@ -421,7 +511,7 @@ def main() -> int:
         }
         log_file = cache_dir / "back.log"
 
-        if not row3._mirror_has_desktop_update(row3.V2_TAG, wait_s=30.0):
+        if not row3._mirror_has_desktop_update(row3.V2_TAG, wait_s=480.0):
             raise RuntimeError(f"mirror_missing:{row3.V2_TAG}")
 
         s_v1 = row3.verify_station_processes(
@@ -457,6 +547,8 @@ def main() -> int:
 
             old_rt = s_v1["desktop_runtime_id"]
             old_svc_pid = int(s_v1["service_pid"])
+            prev_ho, _ = _read_handover_json(avibe_home)
+            prev_ho_at = (prev_ho or {}).get("at")
             boot_off = bootstrap_path.stat().st_size if bootstrap_path.is_file() else 0
             watcher = HandoverWatcher(old_rt, old_svc_pid).start()
 
@@ -590,15 +682,16 @@ def main() -> int:
                 report["hops"].append(hop_rec)
                 raise RuntimeError(f"hop{hop}_timeout_neither_ready_nor_handover_failed")
 
-            # Read desktop-handover.json after every hop (both good and failed, per #6982)
-            handover_json_path = avibe_home / "runtime" / "desktop-handover.json"
-            if handover_json_path.is_file():
-                try:
-                    hop_rec["desktop_handover_json"] = json.loads(handover_json_path.read_text(encoding="utf-8"))
-                except Exception as exc:
-                    hop_rec["desktop_handover_json_error"] = repr(exc)
-            else:
-                hop_rec["desktop_handover_json"] = None
+            # Read desktop-handover.json after every hop and compare `at` timestamp (per #6982)
+            ho_doc, ho_err = _read_handover_json(avibe_home)
+            hop_rec["desktop_handover_json"] = ho_doc
+            hop_rec["desktop_handover_json_fresh"] = bool(
+                ho_doc is not None and ho_doc.get("at") != prev_ho_at
+            )
+            if ho_err:
+                hop_rec["desktop_handover_json_error"] = ho_err
+            if hop_rec["desktop_handover_json_fresh"]:
+                row3._log(f"[h10x] HOP {hop} fresh desktop-handover.json: {json.dumps(ho_doc)}")
 
             # Verify staged workload & OpenCode finished once after V2 is up!
             row3.verify_partner_workload_completed_once(
@@ -612,6 +705,11 @@ def main() -> int:
             )
             hop_rec["workload_and_opencode_ok"] = True
             hop_rec["opencode_cut_outcome"] = oc_res.get("cut_terminal_outcome")
+            hop_rec["db_revision"] = s_v2.get("db_revision")
+            if row3.EXPECT_DB_SUBSTR and row3.EXPECT_DB_SUBSTR not in str(s_v2.get("db_revision") or ""):
+                raise RuntimeError(
+                    f"hop{hop}_expected_db_{row3.EXPECT_DB_SUBSTR}_got_{s_v2.get('db_revision')!r}"
+                )
             report["hops"].append(hop_rec)
 
             # Reset back to V1 via back.sh for next hop (if more hops remain)
@@ -634,16 +732,145 @@ def main() -> int:
                     driver_children=driver_children,
                 )
 
+        # Explicit clean App quit + reopen check on V2 (covers List A.8 inside A.1)
+        t_reopen0 = time.monotonic()
+        reopen_quit_s = _quit_and_reopen_app(
+            app_dest=app_dest,
+            case_root=case_root,
+            desktop_env=desktop_env,
+            owned_pids=owned_pids,
+            tracker=tracker,
+            driver_children=driver_children,
+        )
+        s_v2_reopened = row3.verify_station_processes(
+            stage="final_v2_quit_and_reopen",
+            case_root=case_root,
+            avibe_home=avibe_home,
+            api=api,
+            expected_pkg_ver=v2_spec.package_version,
+            tracker=tracker,
+            check_clean_env=False,
+            driver_children=driver_children,
+        )
+        report["final_app_quit_reopen"] = {
+            "ok": True,
+            "quit_relaunch_s": reopen_quit_s,
+            "total_ready_s": round(time.monotonic() - t_reopen0, 2),
+            "version": s_v2_reopened["version"],
+        }
+        row3._log(f"[h10x] Final clean App quit+reopen PASS: {report['final_app_quit_reopen']}")
+
+        # Optional post-install forced-fault test (HANDOVER_FORCED_FAULT=1):
+        # Forces real HandoverFailed via external service.lock holder, releases lock,
+        # inspects user-visible UI, tests Try again button AND Quit+Reopen recovery.
+        if FORCED_FAULT:
+            row3._log("[h10x] ===== FORCED FAULT TEST (Try again + Quit/Reopen) =====")
+            off = log_file.stat().st_size if log_file.is_file() else 0
+            row3._invoke_back_from_agent_shell(
+                script_path, [row3.V2_LABEL, row3.V1_LABEL], base_invoke_env, s_v2_reopened["desktop_runtime_id"]
+            )
+            rb = row3._wait_terminal(log_file, off, f"BACK ON {row3.V1_LABEL} ")
+            if not rb["ok"]:
+                raise RuntimeError(f"forced_fault_reset_to_v1_failed:{rb['last']}")
+            s_ff = row3.verify_station_processes(
+                stage="forced_fault_v1",
+                case_root=case_root,
+                avibe_home=avibe_home,
+                api=api,
+                expected_pkg_ver=v1_spec.package_version,
+                tracker=tracker,
+                check_clean_env=False,
+                driver_children=driver_children,
+            )
+            blocker = _start_service_lock_fault_blocker(avibe_home)
+            try:
+                boot_off = bootstrap_path.stat().st_size if bootstrap_path.is_file() else 0
+                row3.gate._trigger_self_update_install(
+                    v1_spec, v2_spec, plan["check_action"], s_ff["app_pid"], status_path, channel_path
+                )
+                hit_fault = False
+                dl = time.monotonic() + 120.0
+                while time.monotonic() < dl:
+                    if bootstrap_path.is_file():
+                        bnew = bootstrap_path.read_bytes()[boot_off:].decode("utf-8", errors="replace")
+                        if "HandoverFailed" in bnew or 'outcome="Failed"' in bnew:
+                            hit_fault = True
+                            break
+                    time.sleep(0.2)
+            finally:
+                try:
+                    blocker.terminate()
+                    blocker.wait(timeout=5.0)
+                except Exception:
+                    blocker.kill()
+            time.sleep(1.5)
+            ff_view = _inspect_user_visible_state(
+                home=home, avibe_home=avibe_home, api=api,
+                status_path=status_path, bootstrap_path=bootstrap_path, boot_off=boot_off,
+            )
+            ff_ho, _ = _read_handover_json(avibe_home)
+            ax_retry = _try_click_ax_retry()
+            try_again_ok = False
+            try_again_s = None
+            t_ta0 = time.monotonic()
+            if ax_retry["clicked"] != "NONE":
+                dl = time.monotonic() + 60.0
+                while time.monotonic() < dl:
+                    try:
+                        st_r, r_body = api.get_raw("/ready", timeout=1.5)
+                        if st_r == 200 and r_body.get("ready") is True:
+                            try_again_ok = True
+                            try_again_s = round(time.monotonic() - t_ta0, 2)
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.5)
+            # Also verify Quit+Reopen recovery (always run Quit+Reopen after inspecting Try again)
+            t_qr0 = time.monotonic()
+            _quit_and_reopen_app(
+                app_dest=app_dest,
+                case_root=case_root,
+                desktop_env=desktop_env,
+                owned_pids=owned_pids,
+                tracker=tracker,
+                driver_children=driver_children,
+            )
+            s_after_qr = row3.verify_station_processes(
+                stage="forced_fault_after_quit_reopen",
+                case_root=case_root,
+                avibe_home=avibe_home,
+                api=api,
+                expected_pkg_ver=v2_spec.package_version,
+                tracker=tracker,
+                check_clean_env=False,
+                driver_children=driver_children,
+            )
+            report["forced_fault"] = {
+                "hit_handover_failed": hit_fault,
+                "user_visible_state": ff_view,
+                "desktop_handover_json": ff_ho,
+                "try_again_ax": ax_retry,
+                "try_again_recovered": try_again_ok,
+                "try_again_seconds": try_again_s,
+                "quit_reopen_recovered": True,
+                "quit_reopen_seconds": round(time.monotonic() - t_qr0, 2),
+                "quit_reopen_version": s_after_qr["version"],
+            }
+            row3._log(f"[h10x] FORCED FAULT RESULT: {json.dumps(report['forced_fault'], indent=2)}")
+
         passed = sum(1 for h in report["hops"] if h["outcome"] == "ready")
         failed = sum(1 for h in report["hops"] if h["outcome"] == "handover_failed")
         recovered = sum(1 for h in report["hops"] if h.get("reopen_recovered") is True)
         unknown_hops = sum(1 for h in report["hops"] if (h.get("watcher") or {}).get("unknown_sightings_count", 0) > 0)
+        fresh_ho_hops = sum(1 for h in report["hops"] if h.get("desktop_handover_json_fresh") is True)
         report["summary"] = {
             "total_hops": len(report["hops"]),
             "passed_first_try": passed,
             "handover_failed_count": failed,
             "reopen_recovered_count": recovered,
             "hops_seeing_unknown_role_in_watcher": unknown_hops,
+            "hops_with_fresh_desktop_handover_json": fresh_ho_hops,
+            "final_app_quit_reopen_ok": report["final_app_quit_reopen"]["ok"],
         }
         report["ok"] = True
         row3._log(f"[h10x] DONE: {json.dumps(report['summary'])}")
