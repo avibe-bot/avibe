@@ -644,6 +644,22 @@ async def test_an_administrator_who_asked_in_a_room_is_answered_there(engine, sl
                                         'vibe send telegram::channel::-100123/50433]')
 
 
+@pytest.mark.parametrize('role, where, comes_back', [
+    ('admin', None, True), ('admin', 'telegram::channel::-100123', False), ('admin', 'telegram::channel::-1009', True), ('member', None, False)])
+async def test_a_report_for_an_administrator_belongs_in_the_room_he_asked_in(engine, slip, tmp_path, role, where, comes_back):  # noqa: F811
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('<silent></silent>'))], [Done(assistant(REPORT))], [Done(assistant(''))]], session_id=SID)
+    first = harness.request('Build it', **_in_a_room(role))
+    await harness.agent.handle_message(first)
+    request = harness.request('exit code 0', **FROM_A_TASK)
+    _woken_by(engine, request, 'watch', _turn(first.context))
+    if where:
+        _said_there(engine, request, where, {'ok': True})
+    await harness.agent.handle_message(request)
+    assert len(harness.provider.requests) == (3 if comes_back else 2)
+    if comes_back:
+        assert _inputs(harness)[-1].endswith('vibe send telegram::channel::-100123/50433]')
+
+
 @pytest.mark.parametrize('role', ['member', 'unbound'])
 async def test_who_is_not_the_user_is_owed_no_answer(engine, slip, tmp_path, role):  # noqa: F811
     """A partner may leave him without one, and what it wrote to nobody then is no call to answer."""
