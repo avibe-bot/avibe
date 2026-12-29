@@ -421,4 +421,88 @@ describe('a page that stayed open while the key was changed elsewhere', () => {
       result.current.refresh({ force: true, throwOnError: true }),
     ).rejects.toThrow('offline');
   });
+
+  it('recovers cleanly when an already-open stale card reverts the tab to an old root and the next save hits 409 vault_already_initialized', async () => {
+    const { getProtectedVaultWrapMeta, useProtectedVault } = await import('./useProtectedVault');
+    api.getVaultVmk.mockResolvedValue({ ok: true, exists: true, wrap_meta: NEW_WRAP_META });
+    api.getVaultSettings.mockResolvedValue(settingsResponse(false));
+    api.recordVaultPasskeyVerified.mockResolvedValue({ ok: true });
+
+    const { result } = renderHook(() => useProtectedVault());
+    // 1. Tab starts on the current durable root (NEW_WRAP_META).
+    await act(async () => {
+      await result.current.refresh();
+    });
+    expect(getProtectedVaultWrapMeta()).toBe(NEW_WRAP_META);
+
+    // 2. A stale card that was already open before rotation still carries WRAP_META (old root) and runs.
+    sandbox.reveal.mockResolvedValueOnce({
+      completed: true,
+      copyIndex: 0,
+      rootUnlockProof: 'f'.repeat(64),
+      rootSha256: 'e'.repeat(64),
+    });
+    await act(async () => {
+      await result.current.revealProtectedSecret(revealItem(WRAP_META), 'Secret');
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    // Server live VMK is still NEW_WRAP_META, so stale verification proof is NOT sent.
+    expect(api.recordVaultPasskeyVerified).not.toHaveBeenCalled();
+    expect(getProtectedVaultWrapMeta()).toBe(WRAP_META);
+
+    // 3. Next Protected save seals under WRAP_META; server refuses once with 409 vault_already_initialized.
+    const saveProtectedSecret = vi.fn(async (sealedWrapMeta: string) => {
+      if (sealedWrapMeta !== NEW_WRAP_META) {
+        return { ok: false as const, status: 409, code: 'vault_already_initialized' as const };
+      }
+      return { ok: true as const, status: 200 };
+    });
+    sandbox.seal.mockImplementation(async (req: { wrapMeta: string }) => ({
+      ciphertext: 'ct',
+      nonce: 'n',
+      wrap_meta: req.wrapMeta,
+    }));
+
+    let firstSealed!: { wrap_meta: string };
+    await act(async () => {
+      firstSealed = await result.current.sealValue('RECOVERED_KEY', 'static', {
+        valueRef: { current: 'secret-1' },
+        clear: () => {},
+      });
+    });
+    expect(firstSealed.wrap_meta).toBe(WRAP_META);
+    const firstAttempt = await saveProtectedSecret(firstSealed.wrap_meta);
+    expect(firstAttempt).toEqual({ ok: false, status: 409, code: 'vault_already_initialized' });
+
+    // 4. Caller handles 409 via discardAndRefresh(rejectedRoot), which fetches live NEW_WRAP_META and adopts it.
+    sandbox.status.mockResolvedValueOnce({ ok: true, state: 'locked' });
+    await act(async () => {
+      await result.current.discardAndRefresh(firstSealed.wrap_meta);
+    });
+    expect(getProtectedVaultWrapMeta()).toBe(NEW_WRAP_META);
+    expect(result.current.status).toBe('locked');
+
+    // 5. User unlocks under NEW_WRAP_META and retries the save -> seals under NEW_WRAP_META and succeeds.
+    sandbox.unlock.mockResolvedValueOnce({
+      state: 'unlocked',
+      wrapMeta: NEW_WRAP_META,
+      expiresAt: Date.now() + 60_000,
+      copyIndex: 0,
+    });
+    await act(async () => {
+      await result.current.unlockPasskey();
+    });
+    expect(sandbox.unlock).toHaveBeenCalledWith(expect.objectContaining({ wrapMeta: NEW_WRAP_META }));
+
+    let retrySealed!: { wrap_meta: string };
+    await act(async () => {
+      retrySealed = await result.current.sealValue('RECOVERED_KEY', 'static', {
+        valueRef: { current: 'secret-1' },
+        clear: () => {},
+      });
+    });
+    expect(retrySealed.wrap_meta).toBe(NEW_WRAP_META);
+    const retryAttempt = await saveProtectedSecret(retrySealed.wrap_meta);
+    expect(retryAttempt).toEqual({ ok: true, status: 200 });
+  });
 });
