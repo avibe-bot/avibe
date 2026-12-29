@@ -871,7 +871,7 @@ pub(crate) async fn handle_launch_failure(
     }
     impl RollbackOps for DesktopRollbackOps {
         fn is_exiting(&self) -> bool {
-            super::is_exiting(&self.app)
+            super::is_exiting(&self.app) || super::is_lifecycle_stopping(&self.app)
         }
         fn has_uncollected_launch(&self) -> bool {
             (0..10).all(|_| {
@@ -895,7 +895,15 @@ pub(crate) async fn handle_launch_failure(
                     avibe_runtime_host::bootstrap::ROLLBACK_ABSENCE_WAIT,
                     || guard.is_interrupted(&self.app),
                 ));
-            absent && !guard.is_interrupted(&self.app)
+            let reclaimed = guard.finish(&self.app);
+            absent && reclaimed
+        }
+        fn fence_absent_home_for_swap(&self) -> HomeFenceOutcome {
+            let home = current_avibe_home();
+            tokio::runtime::Handle::current().block_on(
+                self.host
+                    .fence_absent_home_for_rollback(self.origin.as_ref(), home.as_deref()),
+            )
         }
         fn check_old_bundle_and_db(
             &self,

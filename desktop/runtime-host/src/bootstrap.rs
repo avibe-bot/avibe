@@ -278,6 +278,19 @@ pub enum RollbackStopOutcome {
     StopFailed,
 }
 
+/// Result of re-checking endpoint and home occupancy after the 30 s rollback
+/// retry pause before starting a second automatic handover attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostPauseRetryState {
+    /// Endpoint is `Absent` and `service.lock` is `Free`; safe to run the retry.
+    Proceed,
+    /// An adoptable Avibe service (`Mine { ready: true }` or `Unmanaged`) is
+    /// already serving; adopt it via `Recovery` without launching or handing over.
+    AdoptReady,
+    /// Occupied, migrating, unknown, unresolvable, or stopping; abstain.
+    Abstain,
+}
+
 /// What the last successful bootstrap run adopted: the monitor's baseline.
 #[derive(Clone)]
 struct Adoption {
@@ -548,6 +561,36 @@ impl RuntimeHost {
             s.attempt = None;
         }
         s.attempt.is_some()
+    }
+
+    /// Whether a retained launch attempt has already presented a terminal
+    /// startup receipt failure and is only waiting for its helper process to
+    /// exit.
+    pub fn has_presented_receipt_failure(&self) -> bool {
+        self.launched_runtime()
+            .attempt
+            .as_ref()
+            .is_some_and(|a| a.watch.receipt_failure_presented())
+    }
+
+    /// Waits (bounded by `max_wait`, interruptible by `cancelled` or `stopping`)
+    /// for an already-presented failed launch helper to exit and release its
+    /// launch slot without starting another bootstrap run.
+    pub async fn wait_for_presented_failure_exit(&self, max_wait: Duration, cancelled: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            if !self.has_uncollected_launch() {
+                return true;
+            }
+            if cancelled() || self.launched_runtime().stopping {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return !self.has_uncollected_launch();
+            }
+            sleep(Duration::from_millis(50).min(remaining)).await;
+        }
     }
 
     /// Whether the served Controller last carried this shell's Runtime identity.
@@ -1218,11 +1261,26 @@ impl RuntimeHost {
             }
         };
         let deadline = Instant::now() + max_wait;
+        let bounded = !max_wait.is_zero();
+        let mut first_attempt = true;
         loop {
             if cancelled() || self.launched_runtime().stopping {
                 return false;
             }
-            let presence = tokio::time::timeout(self.settings.probe_timeout, self.probe.presence(origin, None))
+            let remaining_before_probe = deadline.saturating_duration_since(Instant::now());
+            if !first_attempt && remaining_before_probe.is_zero() {
+                return false;
+            }
+            first_attempt = false;
+            let probe_budget = if bounded {
+                self.settings.probe_timeout.min(remaining_before_probe)
+            } else {
+                self.settings.probe_timeout
+            };
+            if probe_budget.is_zero() {
+                return false;
+            }
+            let presence = tokio::time::timeout(probe_budget, self.probe.presence(origin, None))
                 .await
                 .ok();
             match presence {
@@ -1230,19 +1288,34 @@ impl RuntimeHost {
                     if cancelled() || self.launched_runtime().stopping {
                         return false;
                     }
-                    let check_home = home.clone();
-                    let lock_state = tokio::task::spawn_blocking(move || {
-                        if !std::fs::metadata(&check_home).is_ok_and(|meta| meta.is_dir()) {
-                            return crate::migration::LockState::Unknown;
+                    let lock_budget = if bounded {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return false;
                         }
-                        let lock_path = check_home.join("runtime").join("service.lock");
-                        crate::migration::probe_service_lock_state(&lock_path)
-                    })
+                        rem
+                    } else {
+                        self.settings.probe_timeout
+                    };
+                    let check_home = home.clone();
+                    let lock_state = tokio::time::timeout(
+                        lock_budget,
+                        tokio::task::spawn_blocking(move || {
+                            if !std::fs::metadata(&check_home).is_ok_and(|meta| meta.is_dir()) {
+                                return crate::migration::LockState::Unknown;
+                            }
+                            let lock_path = check_home.join("runtime").join("service.lock");
+                            crate::migration::probe_service_lock_state(&lock_path)
+                        }),
+                    )
                     .await
+                    .ok()
+                    .and_then(Result::ok)
                     .unwrap_or(crate::migration::LockState::Unknown);
                     match lock_state {
                         crate::migration::LockState::Free => {
-                            return !cancelled() && !self.launched_runtime().stopping;
+                            let within_deadline = !bounded || Instant::now() <= deadline;
+                            return within_deadline && !cancelled() && !self.launched_runtime().stopping;
                         }
                         crate::migration::LockState::Held => {}
                         crate::migration::LockState::Unknown => return false,
@@ -1256,6 +1329,117 @@ impl RuntimeHost {
                 return false;
             }
             sleep(ROLLBACK_ABSENCE_POLL_INTERVAL.min(remaining)).await;
+        }
+    }
+
+    /// Acquires an exclusive nonblocking home fence on `<avibe_home>/runtime/service.lock`
+    /// and verifies `/ready` is `Absent` while the lock is held.
+    ///
+    /// Used by the proven-absent handover rollback path so no build-wide
+    /// `vibe stop --expect-runtime-id` is dispatched (preserving other homes
+    /// running the same build) and no external `vibe start` or database
+    /// migration can interleave between the final DB preflight and the swap.
+    pub async fn fence_absent_home_for_rollback(
+        &self,
+        origin: Option<&LoopbackOrigin>,
+        avibe_home: Option<&Path>,
+    ) -> crate::update_rollback::HomeFenceOutcome {
+        use crate::update_rollback::{HomeFenceOutcome, LockFenceError, ServiceLockFence};
+        if self.launched_runtime().stopping {
+            return HomeFenceOutcome::Unavailable;
+        }
+        let Some(origin) = origin else {
+            return HomeFenceOutcome::Unavailable;
+        };
+        let launcher = self.launcher.clone();
+        let explicit_home = avibe_home.map(Path::to_path_buf);
+        let (expected_id, home) = tokio::task::spawn_blocking(move || {
+            let resolved = launcher.resolve().ok();
+            let expected_id = resolved
+                .as_ref()
+                .and_then(|r| r.expected_runtime_id().map(str::to_owned));
+            let home = explicit_home.or_else(|| resolved.as_ref().and_then(|r| r.runtime_home()));
+            (expected_id, home)
+        })
+        .await
+        .unwrap_or((None, None));
+        let Some(home) = home else {
+            return HomeFenceOutcome::Unavailable;
+        };
+        let fence = match tokio::task::spawn_blocking(move || ServiceLockFence::try_acquire(&home)).await {
+            Ok(Ok(fence)) => fence,
+            Ok(Err(LockFenceError::Held)) => return HomeFenceOutcome::Occupied,
+            Ok(Err(LockFenceError::Unavailable)) | Err(_) => return HomeFenceOutcome::Unavailable,
+        };
+        // With `service.lock` exclusively held by us, no new service can start on
+        // this home; confirm nothing is already answering the endpoint.
+        let presence = tokio::time::timeout(
+            self.settings.probe_timeout,
+            self.probe.presence(origin, expected_id.as_deref()),
+        )
+        .await
+        .ok();
+        match presence {
+            Some(Presence::Absent) if !self.launched_runtime().stopping => HomeFenceOutcome::Fenced(fence),
+            Some(Presence::Absent) => HomeFenceOutcome::Unavailable,
+            Some(Presence::Mine { ready: true }) => HomeFenceOutcome::NewRuntimeReady,
+            _ => HomeFenceOutcome::Occupied,
+        }
+    }
+
+    /// Re-checks endpoint and home occupancy after the 30 s rollback retry
+    /// pause before issuing a second automatic handover launch.
+    pub async fn post_pause_retry_state(
+        &self,
+        origin: Option<&LoopbackOrigin>,
+        avibe_home: Option<&Path>,
+    ) -> PostPauseRetryState {
+        if self.launched_runtime().stopping {
+            return PostPauseRetryState::Abstain;
+        }
+        let Some(origin) = origin else {
+            return PostPauseRetryState::Abstain;
+        };
+        let launcher = self.launcher.clone();
+        let explicit_home = avibe_home.map(Path::to_path_buf);
+        let (expected_id, home) = tokio::task::spawn_blocking(move || {
+            let resolved = launcher.resolve().ok();
+            let expected_id = resolved
+                .as_ref()
+                .and_then(|r| r.expected_runtime_id().map(str::to_owned));
+            let home = explicit_home.or_else(|| resolved.as_ref().and_then(|r| r.runtime_home()));
+            (expected_id, home)
+        })
+        .await
+        .unwrap_or((None, None));
+        let Some(home) = home else {
+            return PostPauseRetryState::Abstain;
+        };
+        let presence = tokio::time::timeout(
+            self.settings.probe_timeout,
+            self.probe.presence(origin, expected_id.as_deref()),
+        )
+        .await
+        .ok();
+        match presence {
+            Some(Presence::Mine { ready: true } | Presence::Unmanaged) => PostPauseRetryState::AdoptReady,
+            Some(Presence::Absent) => {
+                let lock_state = tokio::task::spawn_blocking(move || {
+                    if !std::fs::metadata(&home).is_ok_and(|meta| meta.is_dir()) {
+                        return crate::migration::LockState::Unknown;
+                    }
+                    let lock_path = home.join("runtime").join("service.lock");
+                    crate::migration::probe_service_lock_state(&lock_path)
+                })
+                .await
+                .unwrap_or(crate::migration::LockState::Unknown);
+                if lock_state == crate::migration::LockState::Free && !self.launched_runtime().stopping {
+                    PostPauseRetryState::Proceed
+                } else {
+                    PostPauseRetryState::Abstain
+                }
+            }
+            _ => PostPauseRetryState::Abstain,
         }
     }
 
@@ -4236,8 +4420,8 @@ mod tests {
             ReceiptEvent, StartupReceipt, StartupReceiptOutcome, StartupReceiptReason, StartupReceiptStream,
         };
         use crate::update_rollback::{
-            run_rollback_if_eligible, RollbackDecision, RollbackOps, SwapOutcome, UpdateRollbackRecord,
-            UpdateRollbackStore, UPDATE_ROLLBACK_FILE,
+            run_rollback_if_eligible, HomeFenceOutcome, RollbackDecision, RollbackOps, ServiceLockFence, SwapOutcome,
+            UpdateRollbackRecord, UpdateRollbackStore, UPDATE_ROLLBACK_FILE,
         };
         use std::sync::atomic::AtomicUsize;
 
@@ -4285,7 +4469,7 @@ mod tests {
             }
         }
 
-        struct Ops<'a>(&'a RuntimeHost, bool);
+        struct Ops<'a>(&'a RuntimeHost, bool, &'a Path);
         impl RollbackOps for Ops<'_> {
             fn is_exiting(&self) -> bool {
                 false
@@ -4296,6 +4480,12 @@ mod tests {
             fn confirm_service_absent(&self) -> bool {
                 self.1
             }
+            fn fence_absent_home_for_swap(&self) -> HomeFenceOutcome {
+                match ServiceLockFence::try_acquire(self.2) {
+                    Ok(fence) => HomeFenceOutcome::Fenced(fence),
+                    Err(_) => HomeFenceOutcome::Occupied,
+                }
+            }
             fn check_old_bundle_and_db(
                 &self,
                 _: &Path,
@@ -4305,7 +4495,7 @@ mod tests {
                 Some(crate::migration::DatabaseRevisionCheck::Compatible)
             }
             fn stop_new_runtime(&self, _: Option<&str>, _: &Path) -> RollbackStopOutcome {
-                RollbackStopOutcome::Clear
+                panic!("proven-absent handover must not dispatch build-wide stop_new_runtime")
             }
             fn persist_skipped_version(&self, _: &str) -> std::io::Result<()> {
                 Ok(())
@@ -4339,56 +4529,13 @@ mod tests {
             .write(&UpdateRollbackRecord::pending("3.2.15", "3.2.16", None))
             .unwrap();
 
-        // Case A: helper emits HandoverFailed receipt while still alive -> WaitPendingLaunch.
-        let pending_launcher = ReceiptHandoverLauncher {
-            watches: Arc::new(Mutex::new(vec![LaunchWatch::with_receipt(
-                StartupReceiptStream::from_events([failed_receipt()]),
-            )])),
-            launches: Arc::new(AtomicUsize::new(0)),
-            home: home.clone(),
-        };
-        let pending_host = RuntimeHost::new(
-            Arc::new(AbsentProbe),
-            Arc::new(pending_launcher),
-            RuntimeHostSettings {
-                poll_interval: Duration::from_millis(10),
-                ready_timeout: Duration::from_secs(1),
-                probe_timeout: Duration::from_millis(50),
-                ..RuntimeHostSettings::default()
-            },
-        );
-        let s_pending = pending_host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
-        assert_eq!(s_pending.notice.code, BootstrapNoticeCode::RuntimeStopFailed);
-        assert!(
-            pending_host
-                .confirm_service_absent_for_rollback(Some(&origin), None)
-                .await
-        );
-        assert_eq!(
-            run_rollback_if_eligible(
-                &store,
-                "3.2.16",
-                BootstrapTrigger::Launch,
-                &s_pending,
-                Some(&app_parent),
-                &Ops(&pending_host, true)
-            ),
-            RollbackDecision::WaitPendingLaunch
-        );
-        assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
-
-        // Case B: helper emits HandoverFailed receipt and exits -> RetryBeforeRollback, then 2nd failure -> RolledBack.
+        // Single host & watch crossing pending -> exited via wait_for_presented_failure_exit:
+        // settles the original failure (failed_starts = 1 -> RetryBeforeRollback) without
+        // re-entering bootstrap() or spawning helper #2 early.
+        let w1 = LaunchWatch::with_receipt(StartupReceiptStream::from_events([failed_receipt()]));
+        let w2 = LaunchWatch::with_receipt(StartupReceiptStream::from_events([failed_receipt()]));
         let launcher = ReceiptHandoverLauncher {
-            watches: Arc::new(Mutex::new(vec![
-                LaunchWatch::with_receipt_and_exit(
-                    StartupReceiptStream::from_events([failed_receipt()]),
-                    LaunchExit::HandoverFailed,
-                ),
-                LaunchWatch::with_receipt_and_exit(
-                    StartupReceiptStream::from_events([failed_receipt()]),
-                    LaunchExit::HandoverFailed,
-                ),
-            ])),
+            watches: Arc::new(Mutex::new(vec![w1.clone(), w2.clone()])),
             launches: Arc::new(AtomicUsize::new(0)),
             home: home.clone(),
         };
@@ -4405,6 +4552,7 @@ mod tests {
 
         let s1 = host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
         assert_eq!(s1.notice.code, BootstrapNoticeCode::RuntimeStopFailed);
+        assert!(host.has_presented_receipt_failure());
         assert!(host.confirm_service_absent_for_rollback(Some(&origin), None).await);
         assert_eq!(
             run_rollback_if_eligible(
@@ -4413,15 +4561,46 @@ mod tests {
                 BootstrapTrigger::Launch,
                 &s1,
                 Some(&app_parent),
-                &Ops(&host, true)
+                &Ops(&host, true, &home)
+            ),
+            RollbackDecision::WaitPendingLaunch
+        );
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
+
+        let w1_exit = w1.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            w1_exit.record_exit_for_test(LaunchExit::HandoverFailed);
+        });
+        assert!(
+            host.wait_for_presented_failure_exit(Duration::from_secs(5), || false)
+                .await
+        );
+        assert!(!host.has_uncollected_launch());
+        assert_eq!(launcher.launches.load(Ordering::SeqCst), 1);
+
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &s1,
+                Some(&app_parent),
+                &Ops(&host, true, &home)
             ),
             RollbackDecision::RetryBeforeRollback
         );
         assert_eq!(store.read().unwrap().unwrap().failed_starts, 1);
 
+        // Launch 2 emits HandoverFailed receipt and exits -> fenced rollback (no stop_new_runtime) -> RolledBack.
         let s2 = host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
         assert_eq!(s2.notice.code, BootstrapNoticeCode::RuntimeStopFailed);
         assert_eq!(launcher.launches.load(Ordering::SeqCst), 2);
+        w2.record_exit_for_test(LaunchExit::HandoverFailed);
+        assert!(
+            host.wait_for_presented_failure_exit(Duration::from_secs(1), || false)
+                .await
+        );
         assert_eq!(
             run_rollback_if_eligible(
                 &store,
@@ -4429,7 +4608,7 @@ mod tests {
                 BootstrapTrigger::Launch,
                 &s2,
                 Some(&app_parent),
-                &Ops(&host, true)
+                &Ops(&host, true, &home)
             ),
             RollbackDecision::RolledBack
         );

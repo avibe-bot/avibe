@@ -4463,6 +4463,9 @@ async fn finding_a_timeout_with_uncollected_helper_requires_two_real_launches_be
         fn confirm_service_absent(&self) -> bool {
             false
         }
+        fn fence_absent_home_for_swap(&self) -> avibe_runtime_host::update_rollback::HomeFenceOutcome {
+            avibe_runtime_host::update_rollback::HomeFenceOutcome::Unavailable
+        }
         fn check_old_bundle_and_db(&self, _: &Path, _: &str, _: Option<&str>) -> Option<DatabaseRevisionCheck> {
             Some(DatabaseRevisionCheck::Compatible)
         }
@@ -4565,10 +4568,13 @@ async fn handover_failed_with_confirmed_absence_collects_retries_then_succeeds_o
 
     struct ProbedRollbackOps<'a> {
         host: &'a RuntimeHost,
+        home: &'a Path,
         service_absent: bool,
         exiting: bool,
         db_check: Option<DatabaseRevisionCheck>,
         stop_outcome: RollbackStopOutcome,
+        verify_fence_held_in_db_check: bool,
+        db_checks: std::cell::Cell<usize>,
     }
 
     impl RollbackOps for ProbedRollbackOps<'_> {
@@ -4581,10 +4587,35 @@ async fn handover_failed_with_confirmed_absence_collects_retries_then_succeeds_o
         fn confirm_service_absent(&self) -> bool {
             self.service_absent
         }
+        fn fence_absent_home_for_swap(&self) -> avibe_runtime_host::update_rollback::HomeFenceOutcome {
+            match avibe_runtime_host::update_rollback::ServiceLockFence::try_acquire(self.home) {
+                Ok(fence) => avibe_runtime_host::update_rollback::HomeFenceOutcome::Fenced(fence),
+                Err(avibe_runtime_host::update_rollback::LockFenceError::Held) => {
+                    avibe_runtime_host::update_rollback::HomeFenceOutcome::Occupied
+                }
+                Err(avibe_runtime_host::update_rollback::LockFenceError::Unavailable) => {
+                    avibe_runtime_host::update_rollback::HomeFenceOutcome::Unavailable
+                }
+            }
+        }
         fn check_old_bundle_and_db(&self, _: &Path, _: &str, _: Option<&str>) -> Option<DatabaseRevisionCheck> {
+            let n = self.db_checks.get() + 1;
+            self.db_checks.set(n);
+            if self.verify_fence_held_in_db_check && n >= 2 {
+                assert!(
+                    matches!(
+                        avibe_runtime_host::update_rollback::ServiceLockFence::try_acquire(self.home),
+                        Err(avibe_runtime_host::update_rollback::LockFenceError::Held)
+                    ),
+                    "home service.lock fence must remain held across final DB preflight"
+                );
+            }
             self.db_check
         }
         fn stop_new_runtime(&self, _: Option<&str>, _: &Path) -> RollbackStopOutcome {
+            if self.verify_fence_held_in_db_check {
+                panic!("proven-absent handover must not dispatch build-wide stop_new_runtime");
+            }
             self.stop_outcome
         }
         fn persist_skipped_version(&self, _: &str) -> std::io::Result<()> {
@@ -4632,10 +4663,13 @@ async fn handover_failed_with_confirmed_absence_collects_retries_then_succeeds_o
         assert!(absent, "free service.lock + Absent /ready must confirm absence");
         let ops = ProbedRollbackOps {
             host: &host,
+            home: &home,
             service_absent: absent,
             exiting: false,
             db_check: Some(DatabaseRevisionCheck::Compatible),
             stop_outcome: RollbackStopOutcome::Clear,
+            verify_fence_held_in_db_check: false,
+            db_checks: std::cell::Cell::new(0),
         };
         assert_eq!(
             run_rollback_if_eligible(&store, "3.2.16", Launch, &r1, Some(&backup), &ops),
@@ -4678,10 +4712,13 @@ async fn handover_failed_with_confirmed_absence_collects_retries_then_succeeds_o
         assert_eq!(launcher.calls(), 1);
         let ops_wait = ProbedRollbackOps {
             host: &host,
+            home: &home,
             service_absent: true,
             exiting: false,
             db_check: Some(DatabaseRevisionCheck::Compatible),
             stop_outcome: RollbackStopOutcome::Clear,
+            verify_fence_held_in_db_check: false,
+            db_checks: std::cell::Cell::new(0),
         };
         assert_eq!(
             run_rollback_if_eligible(&store, "3.2.16", Launch, &r1, Some(&backup), &ops_wait),
@@ -4699,10 +4736,13 @@ async fn handover_failed_with_confirmed_absence_collects_retries_then_succeeds_o
         assert!(absent2);
         let ops2 = ProbedRollbackOps {
             host: &host,
+            home: &home,
             service_absent: absent2,
             exiting: false,
             db_check: Some(DatabaseRevisionCheck::Compatible),
             stop_outcome: RollbackStopOutcome::Clear,
+            verify_fence_held_in_db_check: false,
+            db_checks: std::cell::Cell::new(0),
         };
         assert_eq!(
             run_rollback_if_eligible(&store, "3.2.16", Launch, &r2, Some(&backup), &ops2),
@@ -4735,14 +4775,21 @@ async fn handover_failed_with_confirmed_absence_collects_retries_then_succeeds_o
         assert_eq!(stop_outcome, RollbackStopOutcome::Clear);
         let ops4 = ProbedRollbackOps {
             host: &host,
+            home: &home,
             service_absent: absent4,
             exiting: false,
             db_check: Some(DatabaseRevisionCheck::Compatible),
             stop_outcome,
+            verify_fence_held_in_db_check: true,
+            db_checks: std::cell::Cell::new(0),
         };
         assert_eq!(
             run_rollback_if_eligible(&store, "3.2.16", Launch, &r4, Some(&backup), &ops4),
             RollbackDecision::RolledBack
+        );
+        assert!(
+            avibe_runtime_host::update_rollback::ServiceLockFence::try_acquire(&home).is_ok(),
+            "Swapped rollback must release service.lock before launching the restored app"
         );
 
         // Person ending the App in between aborts before mutating state or rolling back.
@@ -4751,10 +4798,13 @@ async fn handover_failed_with_confirmed_absence_collects_retries_then_succeeds_o
             .unwrap();
         let ops_exiting = ProbedRollbackOps {
             host: &host,
+            home: &home,
             service_absent: true,
             exiting: true,
             db_check: Some(DatabaseRevisionCheck::Compatible),
             stop_outcome: RollbackStopOutcome::Clear,
+            verify_fence_held_in_db_check: false,
+            db_checks: std::cell::Cell::new(0),
         };
         assert_eq!(
             run_rollback_if_eligible(&store, "3.2.16", Launch, &r4, Some(&backup), &ops_exiting),
@@ -4854,8 +4904,9 @@ async fn confirm_service_absent_for_rollback_fails_closed_on_every_unconfirmed_o
             );
         } else {
             assert!(
-                elapsed >= avibe_runtime_host::bootstrap::ROLLBACK_ABSENCE_WAIT,
-                "{label} must wait the bounded drain window before giving up (elapsed {elapsed:?})"
+                elapsed >= avibe_runtime_host::bootstrap::ROLLBACK_ABSENCE_WAIT
+                    && elapsed <= avibe_runtime_host::bootstrap::ROLLBACK_ABSENCE_WAIT + Duration::from_secs(1),
+                "{label} must stay bounded at ROLLBACK_ABSENCE_WAIT (elapsed {elapsed:?})"
             );
         }
     }
@@ -4875,8 +4926,9 @@ async fn confirm_service_absent_for_rollback_fails_closed_on_every_unconfirmed_o
         "held service.lock must block absence confirmation even when /ready is Absent"
     );
     assert!(
-        lock_start.elapsed() >= avibe_runtime_host::bootstrap::ROLLBACK_ABSENCE_WAIT,
-        "held service.lock must drain up to ROLLBACK_ABSENCE_WAIT before returning false (elapsed {:?})",
+        lock_start.elapsed() >= avibe_runtime_host::bootstrap::ROLLBACK_ABSENCE_WAIT
+            && lock_start.elapsed() <= avibe_runtime_host::bootstrap::ROLLBACK_ABSENCE_WAIT + Duration::from_secs(1),
+        "held service.lock must stay bounded at ROLLBACK_ABSENCE_WAIT (elapsed {:?})",
         lock_start.elapsed()
     );
     drop(held_file);
@@ -4908,6 +4960,9 @@ async fn confirm_service_absent_for_rollback_fails_closed_on_every_unconfirmed_o
         }
         fn confirm_service_absent(&self) -> bool {
             self.1
+        }
+        fn fence_absent_home_for_swap(&self) -> avibe_runtime_host::update_rollback::HomeFenceOutcome {
+            avibe_runtime_host::update_rollback::HomeFenceOutcome::Unavailable
         }
         fn check_old_bundle_and_db(&self, _: &Path, _: &str, _: Option<&str>) -> Option<DatabaseRevisionCheck> {
             Some(DatabaseRevisionCheck::Compatible)
@@ -4986,6 +5041,9 @@ async fn confirm_service_absent_drains_five_second_shutdown_and_aborts_promptly_
         }
         fn confirm_service_absent(&self) -> bool {
             self.1
+        }
+        fn fence_absent_home_for_swap(&self) -> avibe_runtime_host::update_rollback::HomeFenceOutcome {
+            avibe_runtime_host::update_rollback::HomeFenceOutcome::Unavailable
         }
         fn check_old_bundle_and_db(&self, _: &Path, _: &str, _: Option<&str>) -> Option<DatabaseRevisionCheck> {
             Some(DatabaseRevisionCheck::Compatible)
@@ -5161,4 +5219,141 @@ async fn confirm_service_absent_drains_five_second_shutdown_and_aborts_promptly_
             "quit must interrupt the 15 s lock wait promptly (elapsed {elapsed:?})"
         );
     }
+
+    // Case 3: a probe hanging right at the deadline cannot stretch the 15 s bound to 20 s.
+    {
+        let held_at_end = HeldProbe::holding(1, [Served::Ready(Some(predecessor())), Served::Nothing]);
+        let host = RuntimeHost::new(held_at_end, FakeLauncher::bundled(), fast_settings());
+        let started = tokio::time::Instant::now();
+        let absent = host
+            .confirm_service_absent_for_rollback_with_wait(Some(&orig), Some(&home), Duration::from_secs(1), || false)
+            .await;
+        let elapsed = started.elapsed();
+        assert!(!absent, "probe hanging past deadline must fail closed");
+        assert!(
+            elapsed <= Duration::from_secs(1) + Duration::from_millis(50),
+            "deadline must cap probe work, not just sleeps (elapsed {elapsed:?})"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fence_absent_home_and_post_pause_retry_state_block_concurrent_writers_and_occupancy() {
+    use avibe_runtime_host::bootstrap::PostPauseRetryState;
+    use avibe_runtime_host::update_rollback::{HomeFenceOutcome, ServiceLockFence};
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("avibe-home");
+    let runtime_dir = home.join("runtime");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let lock_path = runtime_dir.join("service.lock");
+    let orig = origin();
+
+    // 1. fence_absent_home_for_rollback holds an exclusive OS lock on service.lock while Fenced,
+    //    blocking any concurrent external start/migration until dropped.
+    let absent_host = runtime_host(
+        FakeProbe::serving([Served::Nothing]),
+        FakeLauncher::bundled(),
+        fast_settings(),
+    );
+    let fenced = absent_host
+        .fence_absent_home_for_rollback(Some(&orig), Some(&home))
+        .await;
+    let HomeFenceOutcome::Fenced(fence) = fenced else {
+        panic!("expected Fenced on absent home");
+    };
+    assert!(
+        matches!(
+            ServiceLockFence::try_acquire(&home),
+            Err(avibe_runtime_host::update_rollback::LockFenceError::Held)
+        ),
+        "active home fence must exclude external service.lock writers"
+    );
+    drop(fence);
+    assert!(
+        ServiceLockFence::try_acquire(&home).is_ok(),
+        "dropping fence must release service.lock"
+    );
+
+    // 2. If another service holds service.lock when fencing begins -> Occupied.
+    let external = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    external.lock().expect("external service holds lock");
+    assert!(matches!(
+        absent_host
+            .fence_absent_home_for_rollback(Some(&orig), Some(&home))
+            .await,
+        HomeFenceOutcome::Occupied
+    ));
+    drop(external);
+
+    // 3. If new runtime became ready before swap -> NewRuntimeReady; other listeners -> Occupied.
+    let ready_host = runtime_host(
+        FakeProbe::serving([Served::Ready(Some(bundle_id()))]),
+        FakeLauncher::bundled(),
+        fast_settings(),
+    );
+    assert!(matches!(
+        ready_host
+            .fence_absent_home_for_rollback(Some(&orig), Some(&home))
+            .await,
+        HomeFenceOutcome::NewRuntimeReady
+    ));
+    for served in [
+        Served::Starting,
+        Served::Migrating,
+        Served::Ready(None),
+        Served::Ready(Some(predecessor())),
+    ] {
+        let busy_host = runtime_host(FakeProbe::serving([served]), FakeLauncher::bundled(), fast_settings());
+        assert!(matches!(
+            busy_host.fence_absent_home_for_rollback(Some(&orig), Some(&home)).await,
+            HomeFenceOutcome::Occupied
+        ));
+    }
+
+    // 4. post_pause_retry_state revalidates after the 30 s pause:
+    //    Absent + free lock -> Proceed; Mine/Unmanaged ready -> AdoptReady;
+    //    Unknown / Foreign / Migrating / held lock -> Abstain.
+    assert_eq!(
+        absent_host.post_pause_retry_state(Some(&orig), Some(&home)).await,
+        PostPauseRetryState::Proceed
+    );
+    for served in [Served::Ready(Some(bundle_id())), Served::Ready(None)] {
+        let adopt_host = runtime_host(FakeProbe::serving([served]), FakeLauncher::bundled(), fast_settings());
+        assert_eq!(
+            adopt_host.post_pause_retry_state(Some(&orig), Some(&home)).await,
+            PostPauseRetryState::AdoptReady
+        );
+    }
+    for served in [
+        Served::Starting,
+        Served::Migrating,
+        Served::Ready(Some(predecessor())),
+        Served::UiMismatch(bundle_id()),
+    ] {
+        let abstain_host = runtime_host(FakeProbe::serving([served]), FakeLauncher::bundled(), fast_settings());
+        assert_eq!(
+            abstain_host.post_pause_retry_state(Some(&orig), Some(&home)).await,
+            PostPauseRetryState::Abstain
+        );
+    }
+    let held_after_pause = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    held_after_pause.lock().expect("lock acquired during 30 s pause");
+    assert_eq!(
+        absent_host.post_pause_retry_state(Some(&orig), Some(&home)).await,
+        PostPauseRetryState::Abstain
+    );
+    drop(held_after_pause);
 }

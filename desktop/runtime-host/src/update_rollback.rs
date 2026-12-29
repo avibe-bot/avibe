@@ -1,8 +1,9 @@
 //! Post-update rollback engine for Avibe Desktop.
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
@@ -171,6 +172,81 @@ pub enum SwapOutcome {
     HandedOff,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockFenceError {
+    Held,
+    Unavailable,
+}
+
+/// Exclusive nonblocking OS lock on `<avibe_home>/runtime/service.lock` held
+/// across the final database compatibility check and bundle swap so no external
+/// `vibe start` or database migration can interleave.
+#[derive(Debug)]
+pub struct ServiceLockFence(Option<File>);
+
+impl ServiceLockFence {
+    pub fn try_acquire(avibe_home: &Path) -> Result<Self, LockFenceError> {
+        if !fs::metadata(avibe_home).is_ok_and(|meta| meta.is_dir()) {
+            return Err(LockFenceError::Unavailable);
+        }
+        let runtime_dir = avibe_home.join("runtime");
+        if fs::create_dir_all(&runtime_dir).is_err() {
+            return Err(LockFenceError::Unavailable);
+        }
+        let lock_path = runtime_dir.join("service.lock");
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+        {
+            Ok(file) => file,
+            #[cfg(windows)]
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(32) => {
+                return Err(LockFenceError::Held);
+            }
+            Err(_) => return Err(LockFenceError::Unavailable),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(Self(Some(file))),
+            Err(fs::TryLockError::WouldBlock) => Err(LockFenceError::Held),
+            Err(_) => Err(LockFenceError::Unavailable),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn dummy_for_test() -> Self {
+        Self(None)
+    }
+
+    /// Retains the OS lock handle until process exit (used after Windows
+    /// `SwapOutcome::HandedOff`, where the detached helper waits for this PID
+    /// to exit before swapping and launching the restored app).
+    pub fn retain_until_exit(mut self) {
+        if let Some(file) = self.0.take() {
+            static RETAINED: OnceLock<Mutex<Vec<File>>> = OnceLock::new();
+            RETAINED
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(file);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum HomeFenceOutcome {
+    /// Target home is exclusively fenced on `service.lock` and `/ready` is `Absent`.
+    Fenced(ServiceLockFence),
+    /// This app's new Runtime became ready before the swap.
+    NewRuntimeReady,
+    /// Another service holds `service.lock` or answers the endpoint.
+    Occupied,
+    /// Home/origin could not be resolved or lock state could not be verified.
+    Unavailable,
+}
+
 pub trait RollbackOps {
     fn is_exiting(&self) -> bool;
     fn has_uncollected_launch(&self) -> bool;
@@ -179,6 +255,9 @@ pub trait RollbackOps {
     /// address or home cannot be resolved, a probe times out or returns
     /// anything other than `Absent`, or `service.lock` is held or unreadable.
     fn confirm_service_absent(&self) -> bool;
+    /// Acquires an exclusive nonblocking home fence on `service.lock` and
+    /// verifies `/ready` is `Absent` without dispatching a build-wide stop.
+    fn fence_absent_home_for_swap(&self) -> HomeFenceOutcome;
     fn check_old_bundle_and_db(
         &self,
         backup_path: &Path,
@@ -282,11 +361,13 @@ pub fn run_rollback_if_eligible(
     if let Some(refused) = verify_old_bundle_and_db() {
         return refused;
     }
-    match ops.stop_new_runtime(rec.from_runtime_id.as_deref(), backup) {
-        Stop::Clear => {}
-        Stop::NewRuntimeReady => return D::NewRuntimeReady,
-        Stop::Occupied => return D::RefusedOccupied,
-        Stop::StopFailed => return D::RefusedStopFailed,
+    if !handover_stop_failed_with_absent_service {
+        match ops.stop_new_runtime(rec.from_runtime_id.as_deref(), backup) {
+            Stop::Clear => {}
+            Stop::NewRuntimeReady => return D::NewRuntimeReady,
+            Stop::Occupied => return D::RefusedOccupied,
+            Stop::StopFailed => return D::RefusedStopFailed,
+        }
     }
     ops.with_swap_lock(&mut || {
         if ops.is_exiting() {
@@ -298,6 +379,16 @@ pub fn run_rollback_if_eligible(
         if !still_current {
             return D::NotPending;
         }
+        let home_fence = if handover_stop_failed_with_absent_service {
+            match ops.fence_absent_home_for_swap() {
+                HomeFenceOutcome::Fenced(fence) => Some(fence),
+                HomeFenceOutcome::NewRuntimeReady => return D::NewRuntimeReady,
+                HomeFenceOutcome::Occupied => return D::RefusedOccupied,
+                HomeFenceOutcome::Unavailable => return D::RefusedStopFailed,
+            }
+        } else {
+            None
+        };
         if let Some(refused) = verify_old_bundle_and_db() {
             return refused;
         }
@@ -314,11 +405,18 @@ pub fn run_rollback_if_eligible(
         match ops.swap_and_launch_old(backup, &rec.from_version, rec.from_bundle_runtime_id.as_deref()) {
             Ok(SwapOutcome::Swapped) => {
                 let _ = store.write(&swapping.transition(S::RolledBack));
+                drop(home_fence);
                 D::RolledBack
             }
-            Ok(SwapOutcome::HandedOff) => D::RolledBack,
+            Ok(SwapOutcome::HandedOff) => {
+                if let Some(fence) = home_fence {
+                    fence.retain_until_exit();
+                }
+                D::RolledBack
+            }
             Err(_) => {
                 let _ = store.write(&swapping.transition(S::RollbackFailed));
+                drop(home_fence);
                 D::FailedSwap
             }
         }
@@ -428,12 +526,21 @@ mod tests {
         store.write(&rec).unwrap();
     }
 
+    #[derive(Clone, Copy)]
+    enum FakeFenceOutcome {
+        Fenced,
+        NewRuntimeReady,
+        Occupied,
+        Unavailable,
+    }
+
     struct FakeRollbackOps {
         exiting: bool,
         exiting_during_absent_check: bool,
         exiting_after_recheck: bool,
         uncollected_launch: bool,
         service_absent: bool,
+        fence_outcome: FakeFenceOutcome,
         stop_outcome: RollbackStopOutcome,
         bundle_check: Option<DatabaseRevisionCheck>,
         bundle_check_after_stop: Option<Option<DatabaseRevisionCheck>>,
@@ -451,6 +558,7 @@ mod tests {
                 exiting_after_recheck: false,
                 uncollected_launch: false,
                 service_absent: false,
+                fence_outcome: FakeFenceOutcome::Fenced,
                 stop_outcome: RollbackStopOutcome::Clear,
                 bundle_check: Some(DatabaseRevisionCheck::Compatible),
                 bundle_check_after_stop: None,
@@ -477,6 +585,16 @@ mod tests {
         fn confirm_service_absent(&self) -> bool {
             self.events.borrow_mut().push("absent_check".to_owned());
             self.service_absent
+        }
+
+        fn fence_absent_home_for_swap(&self) -> HomeFenceOutcome {
+            self.events.borrow_mut().push("fence_home".to_owned());
+            match self.fence_outcome {
+                FakeFenceOutcome::Fenced => HomeFenceOutcome::Fenced(ServiceLockFence::dummy_for_test()),
+                FakeFenceOutcome::NewRuntimeReady => HomeFenceOutcome::NewRuntimeReady,
+                FakeFenceOutcome::Occupied => HomeFenceOutcome::Occupied,
+                FakeFenceOutcome::Unavailable => HomeFenceOutcome::Unavailable,
+            }
         }
 
         fn check_old_bundle_and_db(
@@ -752,7 +870,7 @@ mod tests {
         assert_eq!(store.read().unwrap().unwrap().failed_starts, 1);
         assert_eq!(*ops.events.borrow(), vec!["absent_check"]);
 
-        // Second failed start runs the full guarded rollback path.
+        // Second failed start fences the home directly (no build-wide stop!) and runs guarded rollback.
         assert_eq!(
             run_rollback_if_eligible(
                 &store,
@@ -770,7 +888,7 @@ mod tests {
                 "absent_check",
                 "absent_check",
                 "check:3.2.15",
-                "stop:rt-old",
+                "fence_home",
                 "check:3.2.15",
                 "skip:3.2.16",
                 "swap:3.2.15",
@@ -926,6 +1044,35 @@ mod tests {
         assert_eq!(*exiting_during_wait.events.borrow(), vec!["absent_check"]);
         assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
 
+        // Home fence outcomes on second handover failure abort before DB recheck / skip / swap.
+        for (fence_outcome, expected) in [
+            (FakeFenceOutcome::Occupied, RollbackDecision::RefusedOccupied),
+            (FakeFenceOutcome::NewRuntimeReady, RollbackDecision::NewRuntimeReady),
+            (FakeFenceOutcome::Unavailable, RollbackDecision::RefusedStopFailed),
+        ] {
+            seed_pending(&store, 1);
+            let fenced_ops = FakeRollbackOps {
+                service_absent: true,
+                fence_outcome,
+                ..Default::default()
+            };
+            assert_eq!(
+                run_rollback_if_eligible(
+                    &store,
+                    "3.2.16",
+                    BootstrapTrigger::Launch,
+                    &failed_status(BootstrapNoticeCode::RuntimeStopFailed),
+                    Some(&app_parent),
+                    &fenced_ops,
+                ),
+                expected
+            );
+            assert_eq!(
+                *fenced_ops.events.borrow(),
+                vec!["absent_check", "check:3.2.15", "fence_home"]
+            );
+        }
+
         // Late exit during DB recheck still aborts before skip or swap.
         seed_pending(&store, 1);
         let exiting_late = FakeRollbackOps {
@@ -946,7 +1093,7 @@ mod tests {
         );
         assert_eq!(
             *exiting_late.events.borrow(),
-            vec!["absent_check", "check:3.2.15", "stop:rt-old", "check:3.2.15"]
+            vec!["absent_check", "check:3.2.15", "fence_home", "check:3.2.15"]
         );
         assert_eq!(
             store.read().unwrap().unwrap().state,

@@ -2024,6 +2024,50 @@ impl RollbackWaitGuard {
     pub(crate) fn is_interrupted(&self, app: &AppHandle) -> bool {
         is_exiting(app) || !self.yielded || self.activity.load(Ordering::SeqCst) != ACTIVITY_ROLLBACK_WAIT
     }
+
+    /// Atomically reclaims `ACTIVITY_ROLLBACK_WAIT -> ACTIVITY_BOOTSTRAP` while
+    /// respecting any pending Quit confirmation dialog (`dialog_pending`) and
+    /// verifying that Quit/Stop did not claim `ACTIVITY_STOP` in the meantime.
+    pub(crate) fn finish(mut self, app: &AppHandle) -> bool {
+        if !self.yielded {
+            return false;
+        }
+        let dialog_pending = &app.state::<Shell>().dialog_pending;
+        loop {
+            if is_exiting(app) || self.activity.load(Ordering::SeqCst) != ACTIVITY_ROLLBACK_WAIT {
+                self.yielded = false;
+                return false;
+            }
+            if !dialog_pending.load(Ordering::SeqCst) {
+                if self
+                    .activity
+                    .compare_exchange(
+                        ACTIVITY_ROLLBACK_WAIT,
+                        ACTIVITY_BOOTSTRAP,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_err()
+                {
+                    self.yielded = false;
+                    return false;
+                }
+                if dialog_pending.load(Ordering::SeqCst) {
+                    let _ = self.activity.compare_exchange(
+                        ACTIVITY_BOOTSTRAP,
+                        ACTIVITY_ROLLBACK_WAIT,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                self.yielded = false;
+                return !is_exiting(app);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -2038,6 +2082,12 @@ impl Drop for RollbackWaitGuard {
             );
         }
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) fn is_lifecycle_stopping(app: &AppHandle) -> bool {
+    app.try_state::<Shell>()
+        .is_some_and(|shell| shell.activity.load(Ordering::SeqCst) == ACTIVITY_STOP)
 }
 
 /// Yields bootstrap ownership to `ACTIVITY_ROLLBACK_WAIT` between rollback
@@ -2127,6 +2177,7 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
         };
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let status = {
+            use avibe_runtime_host::bootstrap::PostPauseRetryState;
             use avibe_runtime_host::update_rollback::RollbackDecision as D;
             let (mut collected_pending, mut retried) = (false, false);
             loop {
@@ -2134,7 +2185,31 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
                 if status.phase == BootstrapPhase::Ready {
                     break status;
                 }
-                match updater::handle_launch_failure(&app, &host, trigger, &status).await {
+                let mut decision = updater::handle_launch_failure(&app, &host, trigger, &status).await;
+                // When a helper already presented a terminal startup receipt failure
+                // and is only draining its process exit, wait for it to clear and
+                // re-evaluate the original failure without re-entering `bootstrap()`
+                // (which would silently clear the receipt and spawn helper #2 early).
+                if decision == D::WaitPendingLaunch && !collected_pending && host.has_presented_receipt_failure() {
+                    collected_pending = true;
+                    let guard = RollbackWaitGuard::enter(&app);
+                    let cleared = !guard.is_interrupted(&app)
+                        && host
+                            .wait_for_presented_failure_exit(Duration::from_secs(5), || guard.is_interrupted(&app))
+                            .await;
+                    let finish_app = app.clone();
+                    let reclaimed = tokio::task::spawn_blocking(move || guard.finish(&finish_app))
+                        .await
+                        .unwrap_or(false);
+                    if !reclaimed {
+                        return;
+                    }
+                    if !cleared {
+                        break status;
+                    }
+                    decision = updater::handle_launch_failure(&app, &host, trigger, &status).await;
+                }
+                match decision {
                     D::RolledBack => return,
                     D::NewRuntimeReady => break host.bootstrap(&sink, BootstrapTrigger::Recovery).await,
                     D::WaitPendingLaunch if !collected_pending => {
@@ -2152,6 +2227,23 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
                         ));
                         if !pause_between_rollback_rounds(&app, &activity, Duration::from_secs(30)).await {
                             return;
+                        }
+                        if status.notice.code == BootstrapNoticeCode::RuntimeStopFailed {
+                            let parsed_origin = LoopbackOrigin::parse(&status.origin).ok();
+                            let home = avibe_runtime_host::current_avibe_home();
+                            match host
+                                .post_pause_retry_state(parsed_origin.as_ref(), home.as_deref())
+                                .await
+                            {
+                                PostPauseRetryState::Proceed => {}
+                                PostPauseRetryState::AdoptReady => {
+                                    break host.bootstrap(&sink, BootstrapTrigger::Recovery).await;
+                                }
+                                PostPauseRetryState::Abstain => {
+                                    sink.publish(status.clone());
+                                    break status;
+                                }
+                            }
                         }
                     }
                     _ => break status,
