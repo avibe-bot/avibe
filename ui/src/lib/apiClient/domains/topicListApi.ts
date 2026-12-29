@@ -32,7 +32,10 @@ export function createTopicListApi(transport: ApiTransport) {
     readTopicList: (open: readonly { place: TopicPlace; length: number }[]): Promise<TopicListAnswer> => {
       const search = new URLSearchParams();
       for (const { place, length } of open) search.append('open', `${placeParam(place)}:${length}`);
-      return getJson<TopicListAnswer>(`/api/topic-list?${search}`, { expectedCodes: [TOPIC_LIST_DISABLED] });
+      return getJson<TopicListAnswer>(`/api/topic-list?${search}`, {
+        expectedCodes: [TOPIC_LIST_DISABLED],
+        quiet: true,
+      });
     },
     readTopicPage: ({ place, cursor, limit }: {
       place: TopicPlace;
@@ -42,7 +45,11 @@ export function createTopicListApi(transport: ApiTransport) {
       const search = new URLSearchParams({ place: placeParam(place) });
       if (cursor) search.set('cursor', cursor);
       search.set('limit', String(limit));
-      return getJson<TopicPageAnswer>(`/api/topic-list/page?${search}`, { expectedCodes: [TOPIC_LIST_DISABLED] });
+      return getJson<TopicPageAnswer>(`/api/topic-list/page?${search}`, {
+        expectedCodes: [TOPIC_LIST_DISABLED],
+        // Initial page reads show an inline error/retry; cursor pagination has none yet.
+        quiet: !cursor,
+      });
     },
     readPartnerTopicsPage: ({ partner, cursor, limit = 3 }: {
       partner: string;
@@ -52,7 +59,11 @@ export function createTopicListApi(transport: ApiTransport) {
       const search = new URLSearchParams({ partner });
       if (cursor) search.set('cursor', cursor);
       search.set('limit', String(limit));
-      return getJson<PartnerTopicsPageAnswer>(`/api/topic-list/page?${search}`, { expectedCodes: [TOPIC_LIST_DISABLED] });
+      return getJson<PartnerTopicsPageAnswer>(`/api/topic-list/page?${search}`, {
+        expectedCodes: [TOPIC_LIST_DISABLED],
+        // Initial page reads show an inline error/retry; cursor pagination has none yet.
+        quiet: !cursor,
+      });
     },
     searchTopicList: ({ q, limit, exclude }: TopicSearchParams = {}): Promise<TopicSearchAnswer> => {
       const search = new URLSearchParams();
