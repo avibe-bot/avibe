@@ -18,7 +18,7 @@ import httpx
 
 from config import paths
 from config.v2_config import V2Config
-from vibe import internal_client, remote_access, runtime
+from vibe import internal_client, remote_access, runtime, ui_liveness
 from vibe.remote_access import origin_service_for_pairing
 
 CHALLENGE = 'X-Avibe-Device-Challenge'
@@ -159,7 +159,7 @@ def _origin_service_sync() -> str:
 
 
 async def _origin_service() -> str:
-    return await asyncio.to_thread(_origin_service_sync)
+    return await ui_liveness.offload(_origin_service_sync)
 
 
 def _remove_loop_entry(

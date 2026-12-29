@@ -765,6 +765,11 @@ def service_instance_running(pid: int) -> bool:
 
 def database_migration_in_progress(db_path: Path | None = None) -> bool:
     """Nonblocking UI admission, including migrations without a service owner."""
+    return database_migration_observation(db_path) is not False
+
+
+def database_migration_observation(db_path: Path | None = None) -> bool | None:
+    """Unknown blocks SQLite admission but is not evidence of a phase change."""
     from storage.lock import migration_lock_busy, migration_lock_state
 
     try:
@@ -780,13 +785,13 @@ def database_migration_in_progress(db_path: Path | None = None) -> bool:
                 return True
         state = migration_lock_state(target)
         if state != 'held':
-            return state == 'unknown'
+            return None if state == 'unknown' else False
         # A running service excludes upgrades and offline restores, but its
         # backup pruning and expiry also take this lock.
         holder = resolve_service_owner_pid(include_starting=False)
         return holder is None or not service_instance_running(holder)
     except OSError:
-        return True  # An unreadable lock is not permission to enter SQLite.
+        return None  # An unreadable lock is not permission to enter SQLite.
 
 
 def mark_service_instance_started() -> None:
