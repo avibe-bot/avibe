@@ -1,8 +1,12 @@
 # CoreS3 switch invalidation and downgrade options
 
-**Decision needed before idle negotiation.** Keep the current database epoch
-and withhold cross-launch speech wherever switch continuity is unprovable.
-There is no independent durable off signal in the inspected writers.
+**Draft 3.2 decision.** Keep the current database epoch. PM accepted the
+v3.2.14 fixed-clock counterexample within the 24-hour retention period.
+Observable switch, binding and version changes invalidate recovery. The
+identical-row case can replay speech without resubmission or re-execution.
+There is no independent durable off signal in the inspected legacy writers.
+The trigger experiment below is historical evidence only. No migration,
+trigger or release-policy change is planned.
 
 **Evidence.** At `9ce8543af1`, `vibe/ui_server.py` stops the listener and
 writes the experimental flag and desired intent. The released `v3.2.14`
@@ -16,11 +20,11 @@ On a disposable migrated database, the released `run_migrations` returned
 read the flag and wrote false then true. Calling the released helper with a
 fixed clock equal to the initial stamp restored the entire row byte-for-byte.
 The pairing bytes stayed identical and the pending result returned. This is a
-counterexample, not acceptance. Released `Store.set_bot` A→B→A also restored
+counterexample, not proof of invalidation. Released `Store.set_bot` A→B→A also restored
 identical JSON, but replaced the inode. Both that operation and a released
 signed `admit` invalidated the witness, including after a new admission.
 
-**Smallest database mechanism.** A reviewed additive migration could install
+**Rejected database option.** A reviewed additive migration could install
 bounded `AFTER UPDATE` and `AFTER DELETE` triggers on `state_meta`, scoped to
 `experimental.voice_hardware.enabled`. Leaving true or deleting the row
 would delete only `experimental.voice_hardware.cores3.pending.v1` by primary

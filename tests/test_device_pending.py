@@ -7,22 +7,23 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-from uuid import uuid4
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import event, select
 from sqlalchemy.exc import OperationalError
 
 from core.handlers.device_session import Pending
-from storage import device_pending as pending, voice_hardware_setting as setting
+from storage import device_pending as pending, message_deliveries as deliveries, voice_hardware_setting as setting
 from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
-from storage.models import messages, state_meta
+from storage.models import messages, session_turns, state_meta
 from tests.test_device_session_receipts import receipt_owner  # noqa: F401
 
 pytestmark = pytest.mark.skipif(os.name == 'nt', reason='POSIX pairing Store')
@@ -97,6 +98,8 @@ def crash(h, program, *args):
 
 
 def test_lost_tick_after_terminal_commit_survives_offline_and_morning(receipt_owner, monkeypatch):
+    from avibe_device.v2 import Identity
+
     h = receipt_owner
     rid, _ = reserve(h)
     assert not recover(h)
@@ -105,6 +108,8 @@ import json, os, sys
 from types import SimpleNamespace
 from storage.db import get_cached_sqlite_engine
 from tests.test_device_session_receipts import ReceiptHarness
+from storage import message_deliveries
+message_deliveries.turn_now_iso = lambda: '2026-12-29T22:30:00.000000Z'
 rid, state = sys.argv[2:]
 h = SimpleNamespace(engine=get_cached_sqlite_engine(synchronous_full=True), states={rid: json.loads(state)})
 ReceiptHarness.complete(h, rid, 'The count is 42.')
@@ -112,13 +117,11 @@ os._exit(73)
 ''', rid, json.dumps(h.states[rid]))
     h.states.clear()
     before = h.counts()
-    for hour in (23, 8, 12):
+    for day, hour in ((29, 23), (30, 8), (30, 12)):
         # Recovery has no live completion event. Even a fresh daytime launch
         # must derive only the wake set, with no time-based promotion.
-        from datetime import datetime, timezone
-        now = datetime(2026, 12, 29, hour, tzinfo=timezone.utc)
-        monkeypatch.setattr('time.time', lambda: now.timestamp())
-        from avibe_device.v2 import Identity
+        now = datetime(2026, 12, day, hour, tzinfo=timezone.utc)
+        monkeypatch.setattr(pending, 'utc_now', lambda: now)
         assert h.store.initialize(Identity(h.store.root)) == h.board.fingerprint
         h.store.reset_requests()
         h.board.claim(h.store, {})
@@ -129,6 +132,57 @@ os._exit(73)
     with h.engine.connect() as conn:
         data = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == setting.PENDING_KEY))
         assert '42.' not in data and 'Original question' not in data
+
+
+def test_expiry_uses_terminal_time_across_reopen_and_reconnect(receipt_owner, monkeypatch):
+    h = receipt_owner
+    rid, _ = reserve(h)
+    completed = datetime(2026, 12, 29, 21, 59, tzinfo=timezone.utc)
+    monkeypatch.setattr(deliveries, 'turn_now_iso', lambda: '2026-12-29T21:59:00.000000Z')
+    h.complete(rid, 'Still in Web.')
+    original = h.counts()
+    for elapsed in (timedelta(0), timedelta(hours=10, minutes=1), timedelta(days=1, microseconds=-1)):
+        monkeypatch.setattr(pending, 'utc_now', lambda: completed + elapsed)
+        admit(h)
+        reopen(h)
+        result, = recover(h)
+        assert result.request_id == rid
+    active = pending.Envelope(result, 'epoch', 'notify', 'play', 'capture', ('s1',))
+    monkeypatch.setattr(pending, 'utc_now', lambda: completed + timedelta(days=1))
+    assert not recover(h)
+    with transaction(h) as conn:
+        assert not pending.settle(conn, h.store, h.conversation.binding, active, active,
+                                  phase='drained', playable=projector(h))
+    reopen(h)
+    assert not recover(h)
+    assert h.counts() == original
+    with transaction(h) as conn:
+        assert conn.scalar(select(messages.c.content_text).where(messages.c.content_text == 'Still in Web.'))
+        assert conn.scalar(select(session_turns.c.terminal_at)) == '2026-12-29T21:59:00.000000Z'
+
+
+@pytest.mark.parametrize('stamp', [None, 'invalid', '2026-12-29T21:59:00', '2026-12-30T08:00:00.000001Z'])
+def test_unproven_age_is_web_only_after_reopen(receipt_owner, monkeypatch, stamp):
+    h = receipt_owner
+    rid, _ = reserve(h)
+    h.complete(rid, 'In Web.')
+    result, = recover(h)
+    active = pending.Envelope(result, 'epoch', 'notify', 'play', 'capture', ('s1',))
+    monkeypatch.setattr(pending, 'utc_now', lambda: datetime(2026, 12, 30, 8, tzinfo=timezone.utc))
+    if stamp is None:
+        # The current schema forbids NULL on terminal rows. Exercise missing
+        # evidence without bypassing that constraint or changing the Turn.
+        assert not pending._within_retention(None)
+        return
+    with transaction(h) as conn:
+        conn.execute(session_turns.update().where(session_turns.c.state == 'terminal').values(terminal_at=stamp))
+    reopen(h)
+    assert not recover(h)
+    with transaction(h) as conn:
+        assert not pending.settle(conn, h.store, h.conversation.binding, active, active,
+                                  phase='drained', playable=projector(h))
+        assert conn.scalar(select(session_turns.c.terminal_at)) == stamp
+    assert h.counts() == (1, 1, 2)
 
 
 def test_only_matching_full_drain_settles_exact_committed_revision(receipt_owner):
@@ -171,6 +225,7 @@ def test_retired_target_never_reappears_after_new_write(receipt_owner, monkeypat
     rid, _ = reserve(h)
     h.complete(rid, 'Private result.')
     initial, = recover(h)
+    active = pending.Envelope(initial, 'epoch', 'notify', 'play', 'capture', ('s1',))
     if change == 'retarget':
         from avibe_device.continuity import verified_revision
 
@@ -186,6 +241,7 @@ def test_retired_target_never_reappears_after_new_write(receipt_owner, monkeypat
         assert middle and returned and len({initial.scope[2], middle, returned}) == 3
     elif change == 'unpair':
         h.store.unpair(h.bound['binding_id'])
+        assert not recover(h)
         h.pair()
         h.conversation.binding = replace(h.conversation.binding, binding_id=h.bound['binding_id'],
                                          generation=h.bound['generation'])
@@ -207,11 +263,22 @@ def test_retired_target_never_reappears_after_new_write(receipt_owner, monkeypat
 
             patch.setattr(os, 'link', fail_link)
             assert admit(h) == h.bound
+    # No notification tick or SQLite cleanup may be needed to fence the
+    # previous target. The original window can still be physically present.
+    with transaction(h) as conn:
+        assert not pending.settle(conn, h.store, h.conversation.binding, active, active,
+                                  phase='drained', playable=projector(h))
+        raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == setting.PENDING_KEY))
+        if change in ('unpair', 'retarget'):
+            assert rid in json.loads(raw)['requests']
     reopen(h)
     assert not recover(h)
     admit(h)
     assert not recover(h)
     fresh, _ = reserve(h)
+    with transaction(h) as conn:
+        raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == setting.PENDING_KEY))
+        assert list(json.loads(raw)['requests']) == [fresh]
     h.complete(fresh, 'New result.')
     assert [item.request_id for item in recover(h)] == [fresh]
 

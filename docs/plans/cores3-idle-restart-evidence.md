@@ -11,9 +11,17 @@ peer identity and commits output through actual Delivery writers.
 - `test_lost_tick_after_terminal_commit_survives_offline_and_morning` exits a
   child with status 73 immediately after terminal commit. No notification ran.
   Fresh Store instances, pooled engine disposal and changed launch IDs retained
-  one result through 23:00, 08:00 and noon. The clock advances in the test.
-  Recovery grants only wake eligibility, independent of time. This does not
-  test the future scheduler or any audio link.
+  one result through 23:00, 08:00 and noon.
+  The child commits at 22:30 UTC and the clock advances into the next day.
+  Recovery grants only wake eligibility. This does not test the future
+  scheduler or any audio link.
+- `test_expiry_uses_terminal_time_across_reopen_and_reconnect` uses the
+  committed 21:59 UTC Turn. A result remains eligible at 08:00 the next day
+  and one microsecond before expiry. At exactly 24 hours both recovery and
+  settlement refuse it. The Web row and original terminal timestamp survive.
+  `test_unproven_age_is_web_only_after_reopen` checks malformed, timezone-free
+  and future timestamps. The schema disallows terminal NULL, so the missing
+  value is exercised directly at the age check.
 - `test_actual_exit_on_either_side_of_atomic_replace` exits before and after
   replacement on a signed counter write and on retarget. The old slot survives
   before replacement, the new one after. The next admission prunes the other
@@ -57,9 +65,10 @@ python -B -m pytest -q -s "$probe" --tb=short
 ```
 
 Seven release cases passed. The fixed-clock switch case intentionally asserts
-that an old result returns. This is the unresolved counterexample. The two
-trigger cases proved compatibility at 0159 and at a real temporary successor,
-separately from the failed release policy classification. Both versions
+that an old result returns. This is the accepted draft 3.2 counterexample,
+not an invalidation pass. The two trigger cases proved compatibility at 0159
+and at a real temporary successor, separately from the failed release policy
+classification. Both versions
 refused the pending-bearing post-cut candidate. See the [decision note](cores3-switch-invalidation.md).
 
 ## Disposable fixture

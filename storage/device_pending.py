@@ -8,7 +8,7 @@ notification must independently prove a fresh completion on a live connection.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 
@@ -16,11 +16,13 @@ from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
 
+from config.json_time import utc_now
 from core.surface_v1 import SurfaceError
 from storage import compatibility, message_deliveries, surface_text, voice_hardware_setting as setting
-from storage.models import state_meta
+from storage.models import session_turns, state_meta
 
 MAX_PENDING = 128
+RETENTION = timedelta(hours=24)
 OutputKey = tuple[str, str]
 
 
@@ -114,11 +116,30 @@ def reserve(conn, store, binding, request_id, text, *, protected=None):
     return state, created
 
 
+def _within_retention(terminal_at: str | None) -> bool:
+    """Use the original completion instant on every read, including at drain."""
+    if not isinstance(terminal_at, str):
+        return False
+    try:
+        completed = datetime.fromisoformat(terminal_at.replace('Z', '+00:00'))
+        if completed.tzinfo is None:
+            return False
+        age = utc_now() - completed
+    except (ValueError, OverflowError):
+        return False
+    return timedelta(0) <= age < RETENTION
+
+
 def _result(conn, binding, scope, rid, entry, playable):
     state = surface_text._status(conn, binding, rid)
     delivery_id = entry['delivery']
     if (state['original_delivery_id'] != delivery_id or not state['completed']
             or state['outcome'] != 'completed' or state['state'] != 'accepted'):
+        return None
+    # Surface status intentionally exposes no terminal timestamp on the wire.
+    # Read just the accepted Turn's timestamp in the caller's same snapshot.
+    terminal_at = conn.scalar(select(session_turns.c.terminal_at).where(session_turns.c.id == state['turn_id']))
+    if not _within_retention(terminal_at):
         return None
     original = message_deliveries.get_delivery(conn, delivery_id)
     event = message_deliveries.initial_delivery_event(original)

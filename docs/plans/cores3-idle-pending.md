@@ -1,7 +1,7 @@
 # CoreS3 pending results, storage contract
 
 Base `9ce8543af1` includes #6887 (`fd64ae30e7`). Local storage proof for
-idle draft 3.1. Integration follows the fallback PR, before route-v2.
+idle draft 3.2 (PM decision, December 29, 2026). Integration follows the fallback PR, before route-v2.
 
 - `packaging/avibe-device/avibe_device/v2.py` and `continuity.py` own the
   optional `target_revision` in `v2.json`. Under the existing flock, a
@@ -25,15 +25,37 @@ idle draft 3.1. Integration follows the fallback PR, before route-v2.
   binding. Only successful terminal, complete, attributable and playable
   output contributes to the count. A missed notification needs no repair.
   Every durable entry defaults to awaiting wake. A recovered result stays in
-  that set across morning. Only a future, positively established live completion
+  that set across morning while eligible. Read `session_turns.terminal_at`
+  for the accepted Turn in the same snapshot. The age must be in [0, 24h).
+  Missing, malformed, timezone-free or future instants withhold both speech
+  and badge. Recheck at drain. No restart, reconnect, edit or 08:00 boundary
+  restarts the clock. The original Delivery and Web result remain intact.
+  Only a future, positively established live completion
   can grant a daytime attempt. A notification tick cannot reconstruct it.
 - Settle only a full drain matching the active connection, notification,
   playback, segments, source request and exact committed output revisions.
   Recheck under the same binding and SQLite writer. A notice, partial receipt,
-  stale envelope or lost drain settles nothing. A new revision remains eligible.
-- `storage/voice_hardware_setting.py` owns switch invalidation. A legacy
-  switch round trip restoring the same wall-clock stamp cannot be proved by
-  the stamp. This case blocks idle negotiation until independently fenced.
+  stale envelope or lost drain settles nothing. A new revision remains eligible
+  only inside the original Turn's retention period.
+- `storage/voice_hardware_setting.py` deletes the window in the same SQLite
+  transaction as switch-off. `vibe/ui_server.py` calls the plugin for target,
+  bind and unpair under the instance change lock. `v2_service.py` delegates
+  these operations to Store without a SQLite writer. Publication of the new
+  binding or revision invalidates the old scope immediately. The next eligible
+  reservation replaces the stale window. No cross-store transaction is needed.
+
+## Required text for the integration PR
+
+Observable switch, binding and version changes conservatively invalidate
+pending speech. Accepted limitation in draft 3.2. If v3.2.14 turns voice off
+and back on, restores the exact original stored timestamp and leaves no other
+observable change, a previously completed result may still be eligible for
+speech within 24 hours of its durable completion. Speech may repeat. The
+request cannot be resubmitted and the work cannot run again. The fixed-clock
+fixture demonstrates this counterexample. This change adds no migration,
+trigger, compatibility policy change or downgrade detector.
+
+## Integration
 
 Next slice: use the existing verified `DeviceSessions._bound` transaction
 (Store flock before SQLite, checkout outside the flock). Replace the memory
