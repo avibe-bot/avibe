@@ -638,8 +638,7 @@ class BrowserChannel:
                     if _released(connection, hold_id) and not _released_readable(connection, hold_id, row):
                         # The peer is still waiting or has a different owner.
                         # Keep the same operation until the stream releases its update.
-                        pending.parked = True
-                        self._defer_custody(connection, hold_id)
+                        self._park_snapshot(connection, pending)
                     else:
                         if not _released(connection, hold_id):
                             self._queue_custody(connection, row)
@@ -714,6 +713,12 @@ class BrowserChannel:
         if require_fresh and _account_expired(connection.admission):
             raise MobileError("authorization_unavailable", 503)
 
+    def _park_snapshot(self, connection: Connection, pending: PendingSnapshot) -> None:
+        # A withdrawal can overtake a newer read without another proof behind it.
+        # Every parked read needs a fresh projection within its original deadline.
+        pending.parked = True
+        self._defer_custody(connection, pending.hold_id)
+
     async def snapshot_frame(self, connection: Connection, frame: dict) -> dict | None:
         pending = connection.snapshot
         if (pending is None or pending.operation_id != frame["operation_id"]
@@ -721,7 +726,7 @@ class BrowserChannel:
             return None
         if not _released_readable(connection, pending.hold_id):
             # A queued attachment or resume is not evidence that the browser saw it.
-            pending.parked = True
+            self._park_snapshot(connection, pending)
             return None
         try:
             row = await asyncio.to_thread(_snapshot_grant, connection.admission, pending,
@@ -734,8 +739,7 @@ class BrowserChannel:
             return None
         if row["wait_started_at"] is None and not _released_readable(connection, pending.hold_id, row):
             # Custody changed between admission and stream delivery.
-            pending.parked = True
-            self._defer_custody(connection, pending.hold_id)
+            self._park_snapshot(connection, pending)
             return None
         try:
             self._authorize_snapshot(connection, pending, row)

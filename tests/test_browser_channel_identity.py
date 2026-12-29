@@ -4453,6 +4453,62 @@ def test_queued_withdrawal_spares_later_snapshot(account_socket, monkeypatch):
         _assert_attached_then_snapshot(peer, hold_id, call)
 
 
+def test_queued_withdrawal_reprojects_without_another_proof(account_socket, monkeypatch):
+    """Probe H2: the new read outlives withdrawal without a second proof."""
+    state = account_socket
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+        _accept_reply(caller, caller.turn_id)
+        portal = state.client.portal
+        owner = (caller.session_id, caller.turn_id)
+        connection, = state.service._by_device.values()
+        blocked = threading.Event()
+        withdrawn = threading.Event()
+        admitted = threading.Event()
+        operations = []
+        release = portal.call(asyncio.Event)
+        send = state.service._send
+        get = connection.frames.get
+
+        async def delayed_get():
+            blocked.set()
+            await release.wait()
+            return await get()
+
+        def track_send(conn, frame):
+            send(conn, frame)
+            if frame.get("code") == "pending":
+                withdrawn.set()
+            if frame["type"] == "browser.read":
+                operations.append(frame["operation_id"])
+                admitted.set()
+
+        monkeypatch.setattr(connection.frames, "get", delayed_get)
+        # Drain the already outstanding get before holding the next dequeue.
+        warmup = portal.start_task_soon(_snapshot_call, state, caller, hold_id)
+        first = peer.receive(timeout=3)
+        assert first["type"] == "browser.read"
+        peer.send(_snapshot_reply(first, "ok", snapshot="Before withdrawal"))
+        assert warmup.result(timeout=5)["snapshot"] == "Before withdrawal"
+        assert blocked.wait(3)
+        monkeypatch.setattr(state.service, "_send", track_send)
+        portal.call(state.live_turns.discard, owner)
+        try:
+            peer.send({"type": "hold.recover", "state": "present", "hold_id": hold_id, "consent_nonce": _RECOVERY_NONCE})
+            assert withdrawn.wait(3)
+            portal.call(state.live_turns.add, owner)
+            call = portal.start_task_soon(_snapshot_call, state, caller, hold_id)
+            assert admitted.wait(3)
+        finally:
+            portal.call(release.set)
+        assert peer.receive(timeout=3) == {"type": "hold.recovery", "code": "pending", "hold_id": hold_id}
+        _assert_attached_then_snapshot(peer, hold_id, call)
+        assert len(operations) == 2 and operations[0] == operations[1]
+        with pytest.raises(asyncio.TimeoutError):
+            peer.receive(timeout=0.2)
+
+
 def test_offer_survives_sqlite_writer_timeout_before_stream_delivery(account_socket, monkeypatch):
     state = account_socket
     start_delivery = threading.Event()
