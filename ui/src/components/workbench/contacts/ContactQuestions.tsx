@@ -106,17 +106,24 @@ export function ProposedContact({ proposal, partnerName, avatar, pending, focuse
   const { t } = useTranslation();
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<string | null>(null);
+  const busyRef = useRef(false);
   const answer = async (given: FriendProposalAnswer, confirmed = false) => {
+    if (busyRef.current || pending) return;
+    busyRef.current = true;
     setError(null);
-    const res = await onAnswer({ id: proposal.id, answer: given, ...(confirmed ? { confirmed: true } : {}) });
-    if (res.ok) return;
-    const said = formatFriendsRefusal(res.refusal, t, { context: given === 'agree' ? 'add' : 'decline', timedOut: res.timedOut });
-    if (res.refusal.error === 'confirm' && given === 'agree') {
-      setConfirm(said);
-      return;
+    try {
+      const res = await onAnswer({ id: proposal.id, answer: given, ...(confirmed ? { confirmed: true } : {}) });
+      if (res.ok) return;
+      const said = formatFriendsRefusal(res.refusal, t, { context: given === 'agree' ? 'add' : 'decline', timedOut: res.timedOut });
+      if (res.refusal.error === 'confirm' && given === 'agree') {
+        setConfirm(said);
+        return;
+      }
+      setConfirm(null);
+      setError(said);
+    } finally {
+      busyRef.current = false;
     }
-    setConfirm(null);
-    setError(said);
   };
   const reason = sanitizeDisplayText(proposal.reason).trim();
   const words = { partner: partnerName, address: proposal.address };

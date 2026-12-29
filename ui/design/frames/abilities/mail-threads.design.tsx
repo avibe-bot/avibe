@@ -7,7 +7,7 @@ import { teamFixtures } from '../../shell/teamFixtures';
 import { settingsConfig } from '../settings/fixtures';
 import { phoneShell, workbenchFixtures } from '../workbench/fixtures';
 import photoUrl from '../../assets/blog-header-night.jpg';
-import { PICTURE_ID, SendCardsScene, ThreadsDeskScene, ThreadsPhoneScene, type ThreadsScene } from './mailThreadsScenes';
+import { PICTURE_ID, ProposalCardsScene, SendCardsScene, ThreadsDeskScene, ThreadsPhoneScene, type ThreadsScene } from './mailThreadsScenes';
 
 const shellBots = [
   bot('main', '', '你的第一联系人：和你商量，替你分派和跟进', { kind: 'mascot' }),
@@ -102,6 +102,16 @@ const designFrames = frames([
     route: ROUTE,
     fixtures,
     render: () => <SendCardsScene />,
+  },
+  {
+    name: 'phone-proposal-cards',
+    title: '邮件 · 手机 · 伙伴聊天里想加联系人：带理由的卡片，和回答后的两行',
+    width: 390,
+    height: 520,
+    status: 'shipped',
+    route: ROUTE,
+    fixtures,
+    render: () => <ProposalCardsScene />,
   },
 ]);
 

@@ -933,16 +933,13 @@ def _inbox_payload(message: dict[str, Any], inbox_row: dict[str, Any]) -> dict[s
 
 
 def _contact_request_url(message: dict[str, Any]) -> str | None:
-    """What is for the owner alone: the tap opens that very question, or the first letter of somebody nobody here knows. ``msg`` says which message
-    has been read by it. Where the notice counts several it opens where they all stand."""
+    """What is for the owner alone: the tap opens that very question. ``msg`` says which message has been read by it. Where the notice counts several
+    it opens where they all stand."""
 
     metadata = message.get("metadata") if isinstance(message.get("metadata"), dict) else _parse_metadata(message.get("metadata_json"))
-    if message.get("type") != "notify" or metadata.get("event") not in ("contact_request", "first_letter"):
+    if message.get("type") != "notify" or metadata.get("event") != "contact_request":
         return None
-    if metadata["event"] == "first_letter":
-        query = {"view": "mail", "tab": "strangers", **({"open": metadata["letter"]} if metadata.get("letter") else {})}
-    else:
-        query = {"ask": metadata["contact_request"]} if metadata.get("contact_request") else {}
+    query = {"ask": metadata["contact_request"]} if metadata.get("contact_request") else {}
     return "/contacts?" + urllib.parse.urlencode({**query, "msg": message.get("id")})
 
 
@@ -1176,8 +1173,8 @@ def _web_push_owner_metadata_for_message(
         failure = agent_row[2] == "notify" and metadata.get("event") == "backend_failure"
         marked = metadata.get("replayed") is True and isinstance(metadata.get("workspace_creator_session_id"), str)
         auth_expired = agent_row[2] == "notify" and metadata.get("event") == "model_auth_expired"
-        # A question about his Contacts, or a stranger's first letter: the owner's alone.
-        asks = agent_row[2] == "notify" and metadata.get("event") in ("contact_request", "first_letter")
+        # A question about his Contacts: the owner's alone.
+        asks = agent_row[2] == "notify" and metadata.get("event") == "contact_request"
         return session_id, {"failure": failure, "last_resort": failure and marked, "auth_expired": auth_expired, **({"asks": True} if asks else {})}
 
     user_rows = conn.execute(
@@ -1361,7 +1358,14 @@ def _badge_count_for_user_key(
     )
     if preferences is None:
         preferences = get_notification_preferences(user_key)
-    return badge_total(category_counts, preferences)
+    return badge_total(category_counts, preferences, first_letters(conn, None if user_key == "local" else contexts[user_key]))
+
+
+def first_letters(conn, context: AuthorizationContext | None) -> int:
+    """How many of them stand in his Inbox. They are the owner's alone; no context is this computer."""
+    from core import mail_key_notices
+
+    return len(mail_key_notices.rows(conn)) if context is None or context.is_instance_owner else 0
 
 
 def _owner_delivery_lock(user_key: str):
@@ -1771,6 +1775,14 @@ def _on_screen(conn, session_id, message_id, owners, cutoff):
     except Exception:
         logger.warning('web push: screen hints unavailable')
         return set()
+
+
+def push_first_letter(text, letter, pending) -> None:
+    """The first letter of somebody nobody here knows, to the owner alone. It is no message in any chat. ``letter``: a tap opens it; None: the page
+    where they all lie. ``pending``: he has not seen it meanwhile."""
+    url = "/contacts?" + urllib.parse.urlencode({"view": "mail", "tab": "strangers", **({"open": letter, "from": "inbox"} if letter else {})})  # Back leads to the row's place.
+    payload = dict(title="Avibe", body=text, tag=f"letter:{letter or 'first'}", url=url, session_id=WORKSPACE_NOTICE_SESSION_ID)
+    threading.Thread(target=_send_to_enabled_subscriptions, args=(payload, pending), daemon=True).start()
 
 
 def push_folder_alert(text, pending):

@@ -1,6 +1,7 @@
 import type { AskTurnOffState } from '@/lib/useAskTurnOff';
 import type { TranslationKey } from '@/i18n/types';
 import type {
+  InboxFirstLetter,
   InboxSession,
   InstanceCapabilities,
   KeepItem,
@@ -107,6 +108,8 @@ export interface WorkbenchFixtures {
   /** Projects whose next page of Sessions is being read (Load more pressed). */
   sessionsLoadingMore?: string[];
   inboxSessions?: InboxSession[];
+  /** Stranger first letters standing in the Inbox (owner only). */
+  firstLetters?: InboxFirstLetter[];
   /** The Inbox's first page has not arrived yet. */
   inboxLoading?: boolean;
   /** The Inbox's first read failed and nothing is cached. */

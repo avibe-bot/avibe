@@ -124,7 +124,9 @@ import {
 import { useLatestRef } from '../../lib/useLatestRef';
 import { readVoiceTakesOrNull } from '../../lib/voiceTakeStore';
 import type { MentionSearchResult } from './MentionEditor';
-import { useContactMentionEntries } from './letters/useFriends';
+import { buildContactMentionEntries, type ContactMentionEntry } from './contacts/friendsModel';
+import { ChatMailFriendsContext } from './letters/chatMailFriendsContext';
+import { useFriends } from './letters/useFriends';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
 import { ChatFindBar, ChatFindLoadingPill } from './ChatFindBar';
 import { loadRestoredLatestWindow, useChatFind, type ReloadLatestWindowOptions, type WindowSliceSnapshot } from './useChatFind';
@@ -622,8 +624,14 @@ export const ChatPage: React.FC = () => {
   const archivedPartnerTopicRef = useLatestRef(partnerTopic && readOnlyReason === 'archived');
   const topicPartner = partnerTopic ? session.partner ?? null : null;
   const botConversation = mainChat || partnerTopic;
-  // Contacts in the `@` picker belong solely to a partner's rooms (only partners can write letters).
-  const contactMentionEntries = useContactMentionEntries(botConversation && !closed);
+  // Contacts in the `@` picker and in-chat contact proposal cards belong solely to a partner's
+  // rooms and share one `useFriends` read for the whole page.
+  const mailFriendsEnabled = botConversation && !closed;
+  const mailFriends = useFriends({ enabled: mailFriendsEnabled });
+  const contactMentionEntries = useMemo<readonly ContactMentionEntry[]>(
+    () => (mailFriendsEnabled ? buildContactMentionEntries(mailFriends.friends, mailFriends.own) : []),
+    [mailFriendsEnabled, mailFriends.friends, mailFriends.own],
+  );
   const answers = useConversationBot(botsState, { sessionId, mainChat, topic: partnerTopic, partner: topicPartner });
   const { detailsHidden, served: servedHidden, lastDetailAt, noteServed, noteDetail } = answers;
   const metadataWritable = sessionCanChat && !readOnly;
@@ -6586,12 +6594,13 @@ export const ChatPage: React.FC = () => {
             <ChatOfflineNotice migrating={serviceMigrating} />
           </div>
         )}
-        <ToolRewriteProvider
-          bootstrapConfig={cachedBootstrapConfig}
-          isOwner={Boolean(capabilities.can_manage_instance && !readerProvisional)}
-          sessionId={sessionId ?? null}
-        >
-          <Transcript
+        <ChatMailFriendsContext.Provider value={mailFriendsEnabled ? mailFriends : null}>
+          <ToolRewriteProvider
+            bootstrapConfig={cachedBootstrapConfig}
+            isOwner={Boolean(capabilities.can_manage_instance && !readerProvisional)}
+            sessionId={sessionId ?? null}
+          >
+            <Transcript
             externalScrollRef={transcriptScrollRef}
           find={transcriptFind}
           findOverlay={transcriptFindOverlay}
@@ -6650,7 +6659,8 @@ export const ChatPage: React.FC = () => {
             onRevisionShown={handleRevisionShown}
             surfaceVisible={!reviseLatestEnabled || chatSurfaceVisible}
           />
-        </ToolRewriteProvider>
+          </ToolRewriteProvider>
+        </ChatMailFriendsContext.Provider>
         <ActivityStrip
           state={runtimeState}
           sessionId={sessionId ?? ''}

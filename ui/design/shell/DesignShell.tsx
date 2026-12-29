@@ -21,6 +21,7 @@ import { WorkbenchInboxContext, type InboxState } from '@/context/WorkbenchInbox
 import { TodosContext, type TodosContextValue } from '@/components/workbench/todo/TodosContext';
 import { TodoStore } from '@/components/workbench/todo/todoStore';
 import {
+  projectDisplayedFirstLetters,
   projectDisplayedUnread,
   startOrJoinMarkAllHold,
   type HeldMarkAll,
@@ -91,6 +92,8 @@ function inboxValue(
   const baseUnread = fixtures.unreadBySession ?? {};
   const unreadBySession = held ? projectDisplayedUnread(baseUnread, held) : baseUnread;
   const baseSessions = fixtures.inboxSessions ?? [];
+  const baseFirstLetters = fixtures.firstLetters ?? [];
+  const firstLetters = held ? projectDisplayedFirstLetters(baseFirstLetters, held) : baseFirstLetters;
   const inboxSessions = held
     ? baseSessions.map((session) => {
         const count = unreadBySession[session.session_id] ?? 0;
@@ -98,18 +101,19 @@ function inboxValue(
       })
     : baseSessions;
   const counts = Object.values(unreadBySession);
-  const totalUnread = counts.reduce((sum, n) => sum + n, 0);
+  const totalUnread = counts.reduce((sum, n) => sum + n, 0) + firstLetters.length;
   const botSessionIds = new Set((fixtures.bots ?? []).map((b) => b.session_id));
-  const badgeTotal = loudUnread(unreadByCategory(unreadBySession, botSessionIds), preferences);
+  const badgeTotal = loudUnread(unreadByCategory(unreadBySession, botSessionIds), preferences) + firstLetters.length;
   return inert<InboxState>({
     inboxSessions,
+    firstLetters,
     unreadBySession,
     categoryBySession: {},
     markedUnread: new Set(),
     unreadLoaded: !fixtures.inboxLoading,
     totalUnread,
     badgeTotal,
-    unreadSessions: counts.filter((n) => n > 0).length,
+    unreadSessions: counts.filter((n) => n > 0).length + firstLetters.length,
     nextCursor: null,
     feedStatus: fixtures.inboxLoading ? 'pending' : fixtures.inboxFailed ? 'failed' : 'loaded',
     loading: fixtures.inboxLoading ?? false,
@@ -144,8 +148,17 @@ function DesignInboxShell({
   const markAllRead = useCallback(() => {
     const baseSessions = fixtures.inboxSessions ?? [];
     const baseUnread = fixtures.unreadBySession ?? {};
+    const baseFirstLetters = fixtures.firstLetters ?? [];
     const previewIds = new Map(baseSessions.map((s) => [s.session_id, s.preview_message_id || undefined]));
-    const next = startOrJoinMarkAllHold(held, (held?.token ?? 0) + 1, baseUnread, previewIds);
+    const next = startOrJoinMarkAllHold(
+      held,
+      (held?.token ?? 0) + 1,
+      baseUnread,
+      previewIds,
+      undefined,
+      undefined,
+      baseFirstLetters.map((item) => item.letter),
+    );
     if (!next) return;
     setHeld(next);
     showToast(
@@ -157,7 +170,7 @@ function DesignInboxShell({
       },
       { durationMs: 6000 },
     );
-  }, [fixtures.inboxSessions, fixtures.unreadBySession, held, showToast, t]);
+  }, [fixtures.firstLetters, fixtures.inboxSessions, fixtures.unreadBySession, held, showToast, t]);
 
   const inbox = useMemo(
     () => inboxValue(fixtures, prefs, held, markAllRead),
