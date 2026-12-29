@@ -18,6 +18,12 @@ jobs:
     name: Half B 6972 Pages (${{ matrix.browser }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -36,13 +42,13 @@ jobs:
       - name: Install counted PR 6972 wheel (halfb/wheel.sh new) and verify provenance
         run: |
           set -euo pipefail
+          chmod +x halfb/pages/bin/gh
+          export PATH="$PWD/halfb/pages/bin:$PATH"
           halfb/wheel.sh new
           (cd /tmp && "$RUNNER_TEMP/new/bin/python" -c "import vibe, importlib.metadata; from vibe.ui_server import get_ui_dist_path; print('WHEEL_VIBE:', vibe.__file__, 'VER:', importlib.metadata.version('avibe-os'), 'UI_DIST:', get_ui_dist_path().resolve())")
-      - name: Install Playwright (${{ matrix.browser }})
+      - name: Install Playwright test runner deps (browsers pre-baked in container)
         working-directory: halfb/pages
-        run: |
-          npm install --no-audit --no-fund
-          npx playwright install --with-deps "${{ matrix.browser }}"
+        run: npm install --no-audit --no-fund
       - name: Run installed service bridge + Playwright (${{ matrix.browser }})
         run: |
           set -euo pipefail
