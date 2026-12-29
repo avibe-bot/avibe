@@ -19,7 +19,6 @@ import {
   ContactsValueRow,
 } from './contactsPrimitives';
 import {
-  monogramInitial,
   type BlockedListRowModel,
   type FriendListRowModel,
   type OwnListRowModel,
@@ -281,14 +280,7 @@ export function ContactsPageView({
                     <ContactsRow
                       key={row.key}
                       dataHandle={row.key}
-                      lead={
-                        <span
-                          aria-hidden="true"
-                          className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted"
-                        >
-                          {monogramInitial(row.title)}
-                        </span>
-                      }
+                      lead={<BotAvatar avatar={null} name={row.title} size={40} inList />}
                       title={row.title}
                       aside={row.avibe}
                       line={row.line}
@@ -313,14 +305,7 @@ export function ContactsPageView({
                       <ContactsRow
                         key={key}
                         dataHandle={key}
-                        lead={
-                          <span
-                            aria-hidden="true"
-                            className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted"
-                          >
-                            {monogramInitial(row.title)}
-                          </span>
-                        }
+                        lead={<BotAvatar avatar={null} name={row.title} size={40} inList />}
                         title={row.title}
                         aside={row.aside}
                         mono={row.mono}

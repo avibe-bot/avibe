@@ -1117,6 +1117,14 @@ export function ContactsPage({
           onLeave={leaveMail}
           onAskAgain={openAddDialog}
           onTalk={talkAboutLetter}
+          onOpenCard={(target) => {
+            if (target.kind === 'blocked') {
+              openFriendsDetail({ kind: 'blocked', id: target.id });
+            } else {
+              openFriendsDetail({ kind: 'friend', id: target.id, name: target.name ?? null });
+            }
+          }}
+          onOpenPartner={handleSelectPartner}
         />
       ) : (
       <ContactsPageView

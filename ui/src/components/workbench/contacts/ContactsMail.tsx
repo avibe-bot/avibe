@@ -45,6 +45,10 @@ export interface ContactsMailProps {
   onAskAgain: (address: string, letter?: string) => void;
   /** Hangs this letter above the box of that partner's chat, and goes there. */
   onTalk: (bot: string, letterId: string, row?: ListedLetter) => void;
+  /** Opens a contact's card when tapping their face in a letter head. */
+  onOpenCard?: (target: { kind: 'friend' | 'blocked'; id: string; name?: string | null }) => void;
+  /** Opens our partner's card when tapping their face in a letter head. */
+  onOpenPartner?: (handle: string) => void;
 }
 
 /** No letters here at all: why, as everywhere in 通讯录. */
@@ -124,14 +128,14 @@ export function ContactsMail(props: ContactsMailProps) {
   );
 }
 
-function OpenThread({ letterId, selection, fromInbox = false, now, isDesktop, botForHandle, botsListed, resolveBotName, friends, junk, onGo, onCloseLetter, onAskAgain, onTalk }:
+function OpenThread({ letterId, selection, fromInbox = false, now, isDesktop, botForHandle, botsListed, resolveBotName, friends, junk, onGo, onCloseLetter, onAskAgain, onTalk, onOpenCard, onOpenPartner }:
   ContactsMailProps & { letterId: string }) {
   const { t } = useTranslation();
   const finePointer = useFinePointer();
   const { thread: read, gone, loadError, refreshError, reason, loadingEarlier, earlier, look, refresh } = useThread(letterId);
   const send = useSendDecision(refresh);
   const partner = usePartner(botForHandle, resolveBotName);
-  const [open, setOpen] = useState<ReadonlySet<string>>(new Set([letterId]));
+  const [toggled, setToggled] = useState<ReadonlySet<string>>(new Set());
   const [unfolded, setUnfolded] = useState(false);
   const [failed, setFailed] = useState<{ message: string; box: MailThread['box'] } | null>(null);
   const busy = useRef(false);
@@ -197,6 +201,20 @@ function OpenThread({ letterId, selection, fromInbox = false, now, isDesktop, bo
       onGo({ ...selection, card: null, name: null, bot: null, like: his.id, tab: thread.box, open: stays, from: null });
     }
   };
+  const openCard = onOpenCard
+    ? (who: MailParty) => {
+        if (!who.id || who.kind === 'stranger') return;
+        const blocked = friends.blocked.some((entry) => entry.id === who.id);
+        onOpenCard(blocked ? { kind: 'blocked', id: who.id } : { kind: 'friend', id: who.id, name: who.own ? who.address.split('@')[0] : null });
+      }
+    : undefined;
+  const openPartner = onOpenPartner && bot && !partnerGone ? () => onOpenPartner(bot) : undefined;
+  const newestId = thread.letters[thread.letters.length - 1]?.id;
+  const open = new Set(
+    thread.letters
+      .filter((item) => (item.id === letterId || item.id === newestId) !== toggled.has(item.id))
+      .map((item) => item.id),
+  );
   const talk = (id: string) => {
     const letter = thread.letters.find((item) => item.id === id);
     if (!letter) return;
@@ -217,7 +235,7 @@ function OpenThread({ letterId, selection, fromInbox = false, now, isDesktop, bo
         now={now}
         finePointer={finePointer}
         open={open}
-        onToggle={(id) => setOpen((was) => {
+        onToggle={(id) => setToggled((was) => {
           const next = new Set(was);
           if (!next.delete(id)) next.add(id);
           return next;
@@ -229,6 +247,8 @@ function OpenThread({ letterId, selection, fromInbox = false, now, isDesktop, bo
         onEarlier={earlier}
         loadingEarlier={loadingEarlier}
         onFilesChanged={look}
+        onOpenCard={openCard}
+        onOpenPartner={openPartner}
         onOpenPerson={openPerson}
         // Only with a partner who is here. Of junk nobody is told: first it has to be 「不是垃圾」.
         onTalk={bot && botForHandle(bot) ? talk : undefined}

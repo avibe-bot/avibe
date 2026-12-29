@@ -29,7 +29,7 @@ import {
   ContactsValueRow,
   PartnerCardBodySkeleton,
 } from './contactsPrimitives';
-import { monogramInitial, type PartnerDealingRowModel } from './friendsModel';
+import type { PartnerDealingRowModel } from './friendsModel';
 
 export interface PartnerCardViewProps {
   /** Resolved partner card model; `null` while the partner itself is still loading or not found. */
@@ -346,14 +346,7 @@ export function PartnerCardView({
               <ContactsRow
                 key={item.friendId}
                 dataHandle={`partner-dealing:${item.friendId}`}
-                lead={
-                  <span
-                    aria-hidden="true"
-                    className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted"
-                  >
-                    {monogramInitial(item.name)}
-                  </span>
-                }
+                lead={<BotAvatar avatar={null} name={item.name} size={40} inList />}
                 title={item.name}
                 mono={item.mono}
                 line={item.line}

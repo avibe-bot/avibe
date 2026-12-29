@@ -11118,7 +11118,14 @@
         "leftWhy": "There were too many files, or they were too large.",
         "moreLeft_one": "{{count}} more left behind",
         "moreLeft_other": "{{count}} more left behind",
-        "stranger": "Not in your contacts: its letters wake no Bot and do not notify you."
+        "stranger": "Not in your contacts: its letters wake no Bot and do not notify you.",
+        "fold": "Fold {{name}}’s letter",
+        "unfold": "Unfold {{name}}’s letter",
+        "openCard": "Open {{name}}’s card",
+        "senderDetails": "Address for {{name}}",
+        "imageTapToLoad": "Image. Tap to load it",
+        "imageLoadFailed": "Could not load image",
+        "linkAddress": "({{url}})"
       },
       "send": {
         "send": "Send",
@@ -11136,6 +11143,7 @@
         "answersTo": "Answers {{name}}’s letter of {{day}}",
         "wholeText_one": "Show all ({{count}} more line)",
         "wholeText_other": "Show all ({{count}} more lines)",
+        "showAll": "Show all",
         "changed": "This letter was changed just now, and nothing was sent. Read it again.",
         "from": "Sent from {{address}}",
         "fromLabel": "Send from",

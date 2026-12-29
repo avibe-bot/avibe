@@ -12,10 +12,8 @@ import type { Bot } from '@/lib/bots';
 
 import { formatRelativeTimestamp } from './contactsModel';
 import { CARD_BUTTON } from './contactsPrimitives';
-import { formatFriendsRefusal, monogramInitial, sanitizeDisplayText } from './friendsModel';
+import { formatFriendsRefusal, sanitizeDisplayText } from './friendsModel';
 import { OwnAccountWarning } from './OwnAccountWarning';
-
-const FACE = 'grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted';
 
 /** One row of a group. `focused`: a notice has led to it, so it is brought into view, once. */
 function Question({ id, lead, focused = false, error, children }: { id: string; lead: ReactNode; focused?: boolean; error: string | null; children: ReactNode }) {
@@ -56,7 +54,7 @@ export function OwnQuestion({ ask, now, pending, focused, onAnswer }: {
     if (!res.ok) setError(formatFriendsRefusal(res.refusal, t, { context: 'decline', timedOut: res.timedOut }));
   };
   return (
-    <Question id={ask.id} focused={focused} error={error} lead={<span aria-hidden="true" className={FACE}>{monogramInitial(ask.avibe)}</span>}>
+    <Question id={ask.id} focused={focused} error={error} lead={<BotAvatar avatar={null} name={ask.avibe} size={40} inList />}>
       <span className="flex min-w-0 flex-col gap-0.5">
         <span className="min-w-0 break-all font-mono text-sm font-semibold text-foreground">{ask.avibe}</span>
         <span className="text-xs text-muted">{rel ? t('contacts.own.ask.metaJoin', { first: appeared, second: rel }) : appeared}</span>
@@ -84,7 +82,7 @@ export function OwnQuestion({ ask, now, pending, focused, onAnswer }: {
 export function KeptInContacts({ id, avibe, accountHref }: { id: string; avibe: string; accountHref?: string | null }) {
   const { t } = useTranslation();
   return (
-    <Question id={id} error={null} lead={<span aria-hidden="true" className={FACE}>{monogramInitial(avibe)}</span>}>
+    <Question id={id} error={null} lead={<BotAvatar avatar={null} name={avibe} size={40} inList />}>
       <span className="flex min-w-0 flex-col gap-0.5">
         <span className="min-w-0 break-all font-mono text-sm font-semibold text-foreground">{avibe}</span>
         <span role="status" className="text-sm text-foreground">{t('contacts.own.kept')}</span>

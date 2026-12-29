@@ -25,7 +25,6 @@ import {
   blockQuestion,
   formatFriendsRefusal,
   formatShortLocalDate,
-  monogramInitial,
   resolveActorPartnerName,
   resolvePartnerDisplayName,
   sanitizeDisplayText,
@@ -283,12 +282,7 @@ export function FriendCardView({
       {onBack ? <BackButton onBack={onBack} /> : null}
 
       <div className="flex items-center gap-3.5 md:gap-3">
-        <span
-          aria-hidden="true"
-          className="grid size-14 shrink-0 place-items-center rounded-full bg-field text-2xl font-semibold text-muted md:size-10 md:text-base"
-        >
-          {monogramInitial(displayName)}
-        </span>
+        <BotAvatar avatar={null} name={displayName} size={56} className="md:!size-10 md:!text-[17px]" />
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <h2
             className={cn(
@@ -520,18 +514,7 @@ export function FriendCardView({
                 <ContactsRow
                   key={dealing.bot}
                   dataHandle={`dealing:${dealing.bot}`}
-                  lead={
-                    localBot ? (
-                      <BotAvatar avatar={localBot.avatar} name={partnerLabel} size={40} inList />
-                    ) : (
-                      <span
-                        aria-hidden="true"
-                        className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted"
-                      >
-                        {monogramInitial(partnerLabel)}
-                      </span>
-                    )
-                  }
+                  lead={<BotAvatar avatar={localBot?.avatar ?? null} name={partnerLabel} size={40} inList />}
                   title={partnerLabel}
                   line={line}
                   onSelect={onOpenLetters ? () => onOpenLetters(dealing.bot) : undefined}

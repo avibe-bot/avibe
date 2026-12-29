@@ -99,6 +99,23 @@ const TO_EDITOR = [
   '谢谢，等你的回信。',
 ].join('\n');
 
+const ISLAND_MARKDOWN = [
+  '周五的演示我这边准备好了，清单如下：',
+  '',
+  '- 本地运行与手机端同步',
+  '- **邮件**里的列表、表格和代码',
+  '- 外链校验与图片手动加载',
+  '',
+  '| 项目 | 负责人 | 预计耗时 | 状态 |',
+  '| --- | --- | --- | --- |',
+  '| 环境检查 | 小岛 | 5 分钟 | 已就绪 |',
+  '| 联合演示 | 歪比与小岛 | 15 分钟 | 待周五下午两点联调 |',
+  '',
+  '文档入口见 [avibe.bot](https://docs.mia-studio.example/friday-demo)，官网还是 [avibe.bot](https://avibe.bot)。',
+  '',
+  '![演示页面预览](https://cdn.mia-studio.example/friday-preview.png)',
+].join('\n');
+
 const THREADS: MailThread[] = [
   thread('t_radio', '想约一期播客', COO, [
     ours(RADIO, 10 * MIN, '你好，\n\n我们是 Lumen 工作室。听了你们上一期聊独立开发的节目，想问问能不能约一期，聊一个人和几个 Agent 一起做产品的日常。\n\n时间和形式都听你们的。', {
@@ -159,8 +176,8 @@ const THREADS: MailThread[] = [
     came(NOBODY, 3 * DAY + 5 * HOUR, '请查收。'),
   ], { box: 'strangers', reason: 'outside', addable: false, deleteOn: ahead(27 * DAY) }),
   thread('t_island', '', WAIBI, [
-    came(ISLAND, 8 * HOUR, '周五的演示我这边准备好了。你们那台要不要提前连一下？我下午三点以后都在。'),
-    ours(ISLAND, 7 * HOUR + 20 * MIN, '好，周五两点先连一次。我把议程发你，一共三项。', { delivery: 'taken' }),
+    ours(ISLAND, 9 * HOUR, '周五两点先连一次。议程我列了三项，你看一下有没有漏。', { delivery: 'taken' }),
+    came(ISLAND, 8 * HOUR, ISLAND_MARKDOWN),
   ]),
   thread('t_lin', '下季度合作范围', COO, [
     came(LIN, 9 * DAY, '先说结论：范围不变，排期顺延两周。细节我分几封说。'),
@@ -232,6 +249,8 @@ export interface ThreadsScene {
   open?: string | null;
   /** Its letters that stand open besides the newest: by their place, oldest first. */
   letters?: readonly number[];
+  /** Fold the newest letter too. */
+  closedNewest?: boolean;
   /** The folded middle of a long thread is shown. */
   unfolded?: boolean;
   /** The letter to the editor, as it would stand: how far it got, why it asks, a lookalike, changed meanwhile. */
@@ -282,9 +301,13 @@ function weekOf({ state, why, lookalike, froms, longAddress }: ThreadsScene): Ma
 }
 
 function propsOf(scene: ThreadsScene, phone: boolean, title: string): ThreadsPageViewProps {
-  const { which = 'all', open = null, letters = [], unfolded = false, changed = false, partnerGone = false } = scene;
+  const { which = 'all', open = null, letters = [], closedNewest = false, unfolded = false, changed = false, partnerGone = false } = scene;
   const week = weekOf(scene);
   const opened = week.find((each) => each.id === open) ?? null;
+  const openIds = new Set(opened ? letters.map((place) => opened.letters[place]?.id ?? '') : []);
+  if (opened && !closedNewest && opened.letters.length > 0) {
+    openIds.add(opened.letters[opened.letters.length - 1].id);
+  }
   return {
     tab: which === 'strangers' || which === 'junk' ? which : 'all',
     tabs: { strangers: true },
@@ -307,7 +330,7 @@ function propsOf(scene: ThreadsScene, phone: boolean, title: string): ThreadsPag
         thread={opened}
         now={DESIGN_NOW}
         finePointer={!phone}
-        open={new Set(letters.map((place) => opened.letters[place]?.id ?? ''))}
+        open={openIds}
         onToggle={noop}
         unfolded={unfolded}
         onUnfold={noop}
@@ -320,6 +343,8 @@ function propsOf(scene: ThreadsScene, phone: boolean, title: string): ThreadsPag
         // The whole address only where a judgment put it there, as the page passes it.
         onNotJunkAll={opened.reason === 'spam' || opened.reason === 'advertising' || opened.reason === 'scam' ? noop : undefined}
         partnerGone={partnerGone}
+        onOpenCard={noop}
+        onOpenPartner={noop}
         onOpenPerson={noop}
         inContacts={(address) => CONTACTS.includes(address)}
         onDecide={noop}

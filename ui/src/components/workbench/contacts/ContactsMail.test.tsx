@@ -426,7 +426,8 @@ describe('「邮件」 in 通讯录', () => {
     // Back names the list, whichever box the letter lies in.
     expect((await screen.findByRole('button', { name: '邮件' })).textContent).toBe('邮件');
     expect(screen.queryByText('陌生人的来信')).toBeNull();
-    fireEvent.click(document.querySelector('[data-letter-name]')!);
+    fireEvent.click(document.querySelector('[data-letter-face="popover"]')!);
+    fireEvent.click(await element('[data-popover-all]'));
     expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s');
     await threadRow('older');
     expect(document.querySelectorAll('[data-thread]')).toHaveLength(2);
@@ -468,7 +469,8 @@ describe('「邮件」 in 通讯录', () => {
     await screen.findByText('whole text of older');
     fireEvent.click(await threadRow('s'));
     await screen.findByText('whole text of s');
-    fireEvent.click(document.querySelector('[data-letter-name]')!);
+    fireEvent.click(document.querySelector('[data-letter-face="popover"]')!);
+    fireEvent.click(await element('[data-popover-all]'));
     await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s&open=s'));
     fireEvent.click(await threadRow('older'));
     fireEvent.click(await threadRow('s'));
@@ -510,18 +512,42 @@ describe('「邮件」 in 通讯录', () => {
     expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s');
   });
 
-  it('leads from a junk letter to all of the one who wrote it, and those lie in junk too', async () => {
+  it('opens a blocked sender card from their face, and leads from a junk stranger popover to all of their junk letters', async () => {
     state.blocked = [{ ...friend, id: 'b1', address: 'wang@acme', name: '老李', state: 'blocked', blocked_at: '2026-12-20T00:00:00Z' }];
     const his = row('j', { box: 'junk', reason: 'blocked', who: { kind: 'friend', id: 'b1', name: null, address: 'li@acme' } });
-    state.pages['box=junk'] = { threads: [his], more: false };
-    state.pages['box=junk&card=b1'] = { threads: [his, row('older', { box: 'junk', reason: 'blocked', who: { kind: 'friend', id: 'b1', name: null, address: 'wang@acme' } })], more: false };
+    const bulkRow = row('jb', { box: 'junk', reason: 'scam', who: BULK });
+    state.pages['box=junk'] = { threads: [his, bulkRow], more: false };
+    state.pages['box=junk&like=jb'] = { threads: [bulkRow, row('older', { box: 'junk', reason: 'scam', who: BULK })], more: false, of: BULK.address };
     open('/contacts?view=mail&tab=junk');
     fireEvent.click(await threadRow('j'));
     await screen.findByText('whole text of j');
-    fireEvent.click(document.querySelector('[data-letter-name]')!);
+    fireEvent.click(document.querySelector('[data-letter-face="card"]')!);
+    await waitFor(() => expect(where()).toBe('/contacts?blocked=b1'));
+    systemBack();
+    await screen.findByText('whole text of j');
+    fireEvent.click(screen.getByRole('button', { name: '邮件' }));
+    fireEvent.click(await threadRow('jb'));
+    await screen.findByText('whole text of jb');
+    fireEvent.click(document.querySelector('[data-letter-face="popover"]')!);
+    fireEvent.click(await element('[data-popover-all]'));
     await threadRow('older');
-    expect(where()).toBe('/contacts?view=mail&tab=junk&friend=b1');
-    expect(screen.getByText('仅看：老李')).toBeTruthy();
+    expect(where()).toBe('/contacts?view=mail&tab=junk&like=jb');
+    expect(screen.getByText(`仅看：${BULK.address}`)).toBeTruthy();
+  });
+
+  it('opens a contact card from their face and lets the newest letter fold and unfold', async () => {
+    state.pages['box=all'] = { threads: [row('a')], more: false };
+    open('/contacts?view=mail');
+    fireEvent.click(await threadRow('a'));
+    await screen.findByText('whole text of a');
+    const toggle = document.querySelector<HTMLButtonElement>('[data-letter-toggle="a"]')!;
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    fireEvent.click(document.querySelector('[data-letter-face="card"]')!);
+    await waitFor(() => expect(where()).toBe('/contacts?friend=f1'));
   });
 
   it('moves between the tabs by the arrow keys, and never loses the focus when a letter is closed', async () => {

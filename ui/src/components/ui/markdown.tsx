@@ -5,7 +5,7 @@ import remarkBreaks from 'remark-breaks';
 import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { Check, Copy, Quote, WrapText } from 'lucide-react';
+import { Check, Copy, Image as ImageIcon, ImageOff, Quote, WrapText } from 'lucide-react';
 
 import { ChatImage, LinkedImageContent, LinkedImageProvider } from '@/components/ui/chat-image';
 import { FileCard } from '@/components/ui/file-card';
@@ -55,6 +55,11 @@ import { AgentMentionChip } from './agent-mention-chip';
 import { BotMentionChip } from './bot-mention-chip';
 import { MailMentionChip } from './mail-mention-chip';
 import { SessionMentionChip } from './session-mention-chip';
+import {
+  readLetter,
+  remarkRevealLetterContent,
+  stripInvisibleSigns,
+} from '@/lib/letterReading';
 import { cn, copyTextToClipboard } from '@/lib/utils';
 
 // Shared markdown renderer. react-markdown + remark-gfm (tables, strikethrough,
@@ -353,10 +358,14 @@ function mentionUrlTransform(
   return defaultUrlTransform(literalAuthority ? repairIpv6Authority(url) : url);
 }
 
+// Single tildes (`10~20`) must stay plain text in both chat and letters; two
+// tildes (`~~100~~`) still strike out.
+const REMARK_GFM: [typeof remarkGfm, { singleTilde: false }] = [remarkGfm, { singleTilde: false }];
+
 // Pre-allocated plugin tuples for all 4 `(softBreaks, annotateCitations)` combinations
 // so 300 mounted Markdown bubbles never allocate per-instance plugin arrays.
 const REMARK_PLUGINS_BASE = [
-  remarkGfm,
+  REMARK_GFM,
   remarkCjkFriendly,
   remarkCjkAutolinkBoundary,
   // Unconditional: which destinations were written with a bracketed host is
@@ -373,6 +382,282 @@ const URL_TRANSFORM_DEFAULT = (url: string, _key: string, node: { properties?: R
   mentionUrlTransform(url, false, node);
 const URL_TRANSFORM_LOCAL_FILES = (url: string, _key: string, node: { properties?: Record<string, unknown> }) =>
   mentionUrlTransform(url, true, node);
+
+// Untrusted Markdown (letters between Avibes): a single allowlist-only pipeline
+// isolated from every chat power (mentions, `$<NAME>` secret cards, citations,
+// local file links, proxy file cards, in-app paths, quoted sentences/passages,
+// raw HTML, or any future chat feature added to `Markdown`).
+// Bidi/zero-width signs are stripped after parsing by `remarkRevealLetterContent`
+// (and again here for defense in depth on URLs).
+const BIDI_OR_ZW_RE = /[\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
+
+function hasBidiOrZeroWidth(value: string): boolean {
+  BIDI_OR_ZW_RE.lastIndex = 0;
+  return BIDI_OR_ZW_RE.test(value);
+}
+
+type ParsedUntrustedUrl = {
+  href: string;
+  displayHref: string;
+  host: string;
+  protocol: 'http:' | 'https:' | 'mailto:';
+  hasUserinfo: boolean;
+  hasSearchOrHash: boolean;
+};
+
+function parseUntrustedUrl(
+  raw: string,
+  options: { allowMailto: boolean; literalAuthority?: boolean },
+): ParsedUntrustedUrl | null {
+  const trimmed = stripInvisibleSigns(raw).trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  const isHttp = lower.startsWith('http://') || lower.startsWith('https://');
+  const isMailto = options.allowMailto && lower.startsWith('mailto:');
+  if (!isHttp && !isMailto) return null;
+  const candidate = isHttp && options.literalAuthority ? repairIpv6Authority(trimmed) : trimmed;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'mailto:') {
+    return null;
+  }
+  if (parsed.protocol === 'mailto:') {
+    if (!options.allowMailto) return null;
+    const addressPart = parsed.pathname.trim();
+    if (!addressPart || addressPart.startsWith('//')) return null;
+    const safeHref = stripInvisibleSigns(parsed.href);
+    return {
+      href: safeHref,
+      displayHref: safeHref,
+      host: '',
+      protocol: 'mailto:',
+      hasUserinfo: false,
+      hasSearchOrHash: parsed.search !== '' || parsed.hash !== '',
+    };
+  }
+  if (!parsed.hostname) return null;
+  const safeHref = stripInvisibleSigns(parsed.href);
+  return {
+    href: safeHref,
+    displayHref: safeHref,
+    host: parsed.host,
+    protocol: parsed.protocol,
+    hasUserinfo: parsed.username !== '' || parsed.password !== '',
+    hasSearchOrHash: parsed.search !== '' || parsed.hash !== '',
+  };
+}
+
+function stripTrailingSlash(value: string): string {
+  return value.endsWith('/') ? value.slice(0, -1) : value;
+}
+
+function isSameVisibleAddress(visibleText: string, parsed: ParsedUntrustedUrl): boolean {
+  if (parsed.hasUserinfo || hasBidiOrZeroWidth(visibleText)) return false;
+  const trimmed = visibleText.trim();
+  if (!trimmed) return false;
+  if (parsed.protocol === 'mailto:') {
+    return trimmed === parsed.href || trimmed === parsed.href.slice('mailto:'.length);
+  }
+  const canIgnoreTrailingSlash = !parsed.hasSearchOrHash;
+  const normHref = canIgnoreTrailingSlash ? stripTrailingSlash(parsed.href) : parsed.href;
+  const normVisible = canIgnoreTrailingSlash ? stripTrailingSlash(trimmed) : trimmed;
+  if (normVisible === normHref) return true;
+  if (parsed.protocol === 'https:') {
+    const withoutHttps = normHref.slice('https://'.length);
+    if (normVisible === withoutHttps) return true;
+  }
+  return false;
+}
+
+type HastLikeNode = {
+  tagName?: unknown;
+  properties?: Record<string, unknown>;
+  children?: unknown;
+};
+
+function hastHasTag(node: unknown, tagName: string): boolean {
+  const el = node as HastLikeNode | undefined;
+  if (!el || typeof el !== 'object') return false;
+  if (el.tagName === tagName) return true;
+  if (!Array.isArray(el.children)) return false;
+  return el.children.some((child) => hastHasTag(child, tagName));
+}
+
+function extractUntrustedCodeInfo(node: unknown): string {
+  const pre = node as HastLikeNode | undefined;
+  const code = Array.isArray(pre?.children)
+    ? pre.children.find(
+        (child): child is HastLikeNode =>
+          typeof child === 'object' && child !== null && (child as HastLikeNode).tagName === 'code',
+      )
+    : undefined;
+  const raw = code?.properties?.dataCodeInfo ?? code?.properties?.['data-code-info'];
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+const REMARK_PLUGINS_UNTRUSTED = [
+  REMARK_GFM,
+  remarkCjkFriendly,
+  remarkCjkAutolinkBoundary,
+  remarkBreaks,
+  remarkLiteralAuthority,
+  remarkRevealLetterContent,
+];
+
+const REHYPE_PLUGINS_UNTRUSTED: NonNullable<React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']> = [];
+
+const UNTRUSTED_ALLOWED_ELEMENTS: string[] = [
+  'p', 'br', 'hr',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+  'strong', 'em', 'del', 'code', 'pre',
+  'blockquote',
+  'ul', 'ol', 'li',
+  'table', 'thead', 'tbody', 'tr', 'th', 'td',
+  'a', 'img', 'input',
+];
+
+const URL_TRANSFORM_UNTRUSTED = (url: string, key: string, node: { properties?: Record<string, unknown> }) => {
+  const literalAuthority = node?.properties?.[LITERAL_AUTHORITY] === true;
+  const parsed = parseUntrustedUrl(url, { allowMailto: key === 'href', literalAuthority });
+  return parsed ? parsed.href : '';
+};
+
+const UntrustedImage = React.memo<{ src: string; host: string; alt?: string; title?: string }>(function UntrustedImage({ src, host, alt, title }) {
+  const { t } = useTranslation();
+  const [loaded, setLoaded] = React.useState(false);
+  const [failed, setFailed] = React.useState(false);
+  const altText = alt?.trim() || null;
+  const titleText = title?.trim() || null;
+
+  if (failed) {
+    return (
+      <span
+        data-untrusted-image-failed=""
+        data-image-host={host}
+        className="my-1.5 inline-flex max-w-full flex-col gap-0.5 rounded-lg border border-border bg-field/60 px-3 py-2 text-xs text-muted"
+      >
+        <span className="inline-flex items-center gap-1.5">
+          <ImageOff aria-hidden="true" className="size-4 shrink-0" />
+          <span>{t('contacts.mail.thread.imageLoadFailed')}</span>
+          <bdi className="truncate font-mono text-[11px]">{host}</bdi>
+        </span>
+        {altText ? <bdi className="break-words text-foreground">{altText}</bdi> : null}
+        {titleText ? <bdi className="break-words text-muted">{titleText}</bdi> : null}
+      </span>
+    );
+  }
+  if (loaded) {
+    return (
+      <span className="my-1.5 inline-flex max-w-full flex-col gap-1">
+        <img
+          src={src}
+          alt={alt ?? ''}
+          referrerPolicy="no-referrer"
+          onError={() => setFailed(true)}
+          className="block max-w-full rounded-lg"
+        />
+        {altText ? <bdi className="break-words text-xs text-muted">{altText}</bdi> : null}
+        {titleText ? <bdi className="break-words text-xs text-muted">{titleText}</bdi> : null}
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      data-untrusted-image=""
+      data-image-host={host}
+      onClick={() => setLoaded(true)}
+      className="my-1.5 inline-flex max-w-full items-center gap-2 rounded-lg border border-border bg-field/60 px-3 py-2 text-left text-xs text-foreground transition-colors hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      <ImageIcon aria-hidden="true" className="size-4 shrink-0 text-muted" />
+      <span className="flex min-w-0 flex-col gap-0.5">
+        <span className="font-medium">{t('contacts.mail.thread.imageTapToLoad')}</span>
+        {altText ? <bdi className="break-words text-foreground">{altText}</bdi> : null}
+        {titleText ? <bdi className="break-words text-muted">{titleText}</bdi> : null}
+        <bdi className="truncate font-mono text-[11px] text-muted">{host}</bdi>
+      </span>
+    </button>
+  );
+});
+
+const UntrustedImgNode: NonNullable<Components['img']> = ({ src, alt, title, node }) => {
+  const hastProps = (node as HastLikeNode | undefined)?.properties;
+  const rawTitle = typeof title === 'string' && title
+    ? title
+    : typeof hastProps?.dataImageTitle === 'string'
+      ? hastProps.dataImageTitle
+      : typeof hastProps?.['data-image-title'] === 'string'
+        ? hastProps['data-image-title']
+        : undefined;
+  const parsed = src ? parseUntrustedUrl(String(src), { allowMailto: false }) : null;
+  if (!parsed) {
+    const altText = alt?.trim() || null;
+    const titleText = rawTitle?.trim() || null;
+    if (!altText && !titleText) return null;
+    return (
+      <span className="inline-flex flex-wrap gap-1">
+        {altText ? <bdi>{altText}</bdi> : null}
+        {titleText ? <bdi>{titleText}</bdi> : null}
+      </span>
+    );
+  }
+  return <UntrustedImage src={parsed.href} host={parsed.host} alt={alt || undefined} title={rawTitle || undefined} />;
+};
+
+const UntrustedAnchorNode: NonNullable<Components['a']> = function UntrustedAnchorNodeInner({ href, children, node }) {
+  const { t } = useTranslation();
+  const parsed = href ? parseUntrustedUrl(String(href), { allowMailto: true }) : null;
+  if (!parsed) return <>{children}</>;
+  // Never nest an image's tap-to-load <button> inside an <a>: keep them siblings
+  // so tapping to load the image stays valid HTML and never navigates away.
+  if (hastHasTag(node, 'img')) {
+    return (
+      <span className="inline-flex max-w-full flex-wrap items-center gap-1.5">
+        {children}
+        <a href={parsed.href} target="_blank" rel="noopener noreferrer" data-untrusted-link="">
+          <bdi className="break-all font-mono text-xs">{parsed.displayHref}</bdi>
+        </a>
+      </span>
+    );
+  }
+  const showReal = !isSameVisibleAddress(linkText(children), parsed);
+  return (
+    <>
+      <a href={parsed.href} target="_blank" rel="noopener noreferrer" data-untrusted-link="">
+        <bdi>{children}</bdi>
+      </a>
+      {showReal ? (
+        <bdi data-untrusted-href="" className="ml-1 break-all font-mono text-xs text-muted">
+          {t('contacts.mail.thread.linkAddress', { url: parsed.displayHref, interpolation: { escapeValue: false } })}
+        </bdi>
+      ) : null}
+    </>
+  );
+};
+
+const UntrustedTableNode: NonNullable<Components['table']> = ({ children }) => (
+  <div className="vr-table-scroll">
+    <table>{children}</table>
+  </div>
+);
+
+const UntrustedPreNode: NonNullable<Components['pre']> = ({ children, node }) => {
+  const codeInfo = extractUntrustedCodeInfo(node);
+  return (
+    <pre className="is-wrapped" data-code-wrap="true">
+      {codeInfo ? (
+        <div data-code-info="" className="mb-1.5 break-all font-mono text-[11px] text-muted">
+          {codeInfo}
+        </div>
+      ) : null}
+      {children}
+    </pre>
+  );
+};
 
 // Every element is marked with the source range it came from, so a selection
 // can be copied back as the Markdown that was written (lib/markdownSource).
@@ -864,6 +1149,14 @@ const STATIC_COMPONENTS: Components = {
   input: MarkdownStaticInputNode,
 };
 
+const UNTRUSTED_COMPONENTS: Components = {
+  a: UntrustedAnchorNode,
+  img: UntrustedImgNode,
+  table: UntrustedTableNode,
+  pre: UntrustedPreNode,
+  input: MarkdownStaticInputNode,
+};
+
 // Memoized so stepping `findActiveOccurrence` updates `<mark>` classes in-place
 // via `useLayoutEffect` without triggering a full ReactMarkdown AST re-parse.
 const MemoReactMarkdown = React.memo(ReactMarkdown);
@@ -1129,11 +1422,19 @@ export type MarkdownProps = {
   /** Which `> ` lines are words of a message in this chat (`MessageQuote.sentences`), and what a tap on one does. */
   sentences?: readonly QuotedSentence[];
   onOpenSentence?: (sentence: QuotedSentence) => void;
+  /** Render text written outside this chat (letters): ONE allowlist-only switch
+   *  that turns off every chat power (mentions, secret cards, citations, local
+   *  file links, proxy file cards, in-app paths, quoted sentences/passages, raw
+   *  HTML, and any future chat feature), restricts links to absolute
+   *  http/https/mailto with real-address disclosure, and never auto-fetches
+   *  images (tap to load, no referrer). */
+  untrusted?: boolean;
   /** Which marked words of his own text come from a message (`markedPassages`), and what a tap on them does. */
   passages?: MarkedPassages;
   onOpenPassage?: (passage: MarkedPassage) => void;
 };
 
+<<<<<<< HEAD
 const EMPTY_PASSES: readonly (readonly TextEdit[])[] = [];
 const PLAIN_BLOCK_KEYS: readonly string[] = ['plain'];
 
@@ -1166,10 +1467,43 @@ const PlainMarkdown = React.memo(function PlainMarkdown({
   return (
     <div className="vr-markdown-plain" data-md-start={0} data-md-end={content.length}>
       {body}
+=======
+const UntrustedMarkdown = React.memo(function UntrustedMarkdown({
+  content,
+  className,
+}: {
+  content: string;
+  className?: string;
+}) {
+  const reading = React.useMemo(() => readLetter(content), [content]);
+  if (reading.mode === 'plain') {
+    return (
+      <div
+        data-untrusted-markdown=""
+        data-untrusted-plain={reading.reason}
+        className={cn('vr-markdown min-w-0 max-w-full whitespace-pre-wrap break-words', className)}
+      >
+        <bdi>{reading.text}</bdi>
+      </div>
+    );
+  }
+  return (
+    <div data-untrusted-markdown="" className={cn('vr-markdown min-w-0 max-w-full', className)}>
+      <MemoReactMarkdown
+        remarkPlugins={REMARK_PLUGINS_UNTRUSTED}
+        rehypePlugins={REHYPE_PLUGINS_UNTRUSTED}
+        allowedElements={UNTRUSTED_ALLOWED_ELEMENTS}
+        components={UNTRUSTED_COMPONENTS}
+        urlTransform={URL_TRANSFORM_UNTRUSTED}
+      >
+        {content}
+      </MemoReactMarkdown>
+>>>>>>> c14f0c37f4 (feat(mail): edge-to-edge letter folding, safe Avibe Markdown, and coloured contact faces)
     </div>
   );
 });
 
+<<<<<<< HEAD
 class MarkdownRenderBoundary extends React.Component<
   { resetKey: string; content: string; findQuery: string; children: React.ReactNode },
   { failed: boolean; key: string }
@@ -1199,6 +1533,9 @@ class MarkdownRenderBoundary extends React.Component<
 }
 
 export const Markdown = React.memo(function Markdown({
+=======
+const TrustedMarkdown = React.memo(function TrustedMarkdown({
+>>>>>>> c14f0c37f4 (feat(mail): edge-to-edge letter folding, safe Avibe Markdown, and coloured contact faces)
   content,
   className,
   interactive = true,
@@ -1217,7 +1554,7 @@ export const Markdown = React.memo(function Markdown({
   onOpenSentence,
   passages,
   onOpenPassage,
-}: MarkdownProps) {
+}: Omit<MarkdownProps, 'untrusted'>) {
   const sessionRefMap = React.useMemo(() => {
     if (!references?.length) return EMPTY_SESSION_REF_MAP;
     const map = new Map<string, SessionReference>();
@@ -1426,4 +1763,12 @@ export const Markdown = React.memo(function Markdown({
       )}
     </div>
   );
+});
+
+export const Markdown = React.memo(function Markdown(props: MarkdownProps) {
+  if (props.untrusted) {
+    return <UntrustedMarkdown content={props.content} className={props.className} />;
+  }
+  const { untrusted: _ignored, ...rest } = props;
+  return <TrustedMarkdown {...rest} />;
 });

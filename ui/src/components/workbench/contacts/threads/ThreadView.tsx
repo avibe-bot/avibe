@@ -1,16 +1,18 @@
 // One thread, open (props only; ui/design: abilities/mail-threads): the subject on top, what can be done in ONE row under
-// it, then the letters one below the other on hairlines, the older folded to a line and the newest open. A letter of
-// ours that waits for his Send is the last of them and stands where it belongs; `SendLetterCard` is the same letter
-// in the partner's chat. Every letter shows its own name and address. What a letter says is plain text, never Markdown, never a link.
-import { useEffect, useRef, useState, type ReactElement, type ReactNode } from 'react';
+// it, then the letters one below the other on hairlines, the older folded to a line and the newest open (and foldable too).
+// A letter of ours that waits for his Send is the last of them and stands where it belongs; `SendLetterCard` is the same letter
+// in the partner's chat. Every letter shows its own name and address. Letters between Avibes (theirs and ours) render safe
+// Markdown (`Markdown` with `untrusted`); ordinary mail stays plain text both ways (`LetterText`).
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactElement, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Ban, Check, ChevronLeft, ChevronRight, Copy, Ellipsis, FileX, Forward, MailCheck, TriangleAlert, UserPlus } from 'lucide-react';
+import { Ban, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Ellipsis, FileX, Forward, MailCheck, TriangleAlert, UserPlus } from 'lucide-react';
 import clsx from 'clsx';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
 import { InfoHint } from '@/components/ui/info-hint';
-import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover';
+import { Markdown } from '@/components/ui/markdown';
+import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { copyTextToClipboard } from '@/lib/utils';
 
 import { CARD_BUTTON } from '../contactsPrimitives';
@@ -45,7 +47,7 @@ export interface ThreadViewProps {
   now: number;
   /** A mouse: what a button does is said when the pointer rests on it. A finger gets one ⓘ at the row's end. */
   finePointer: boolean;
-  /** The letters that stand open, besides the newest. */
+  /** The letters that stand open (including the newest, which can be folded too). */
   open: ReadonlySet<string>;
   onToggle: (letterId: string) => void;
   /** The folded middle of a long thread is shown. */
@@ -61,7 +63,11 @@ export interface ThreadViewProps {
   onNotJunk?: () => void;
   /** Everything of this sender that lies there for the same reason. */
   onNotJunkAll?: () => void;
-  /** A tap on a name: all letters of that one. */
+  /** A tap on the face of somebody with a card: open their contact card. */
+  onOpenCard?: (who: MailParty) => void;
+  /** A tap on our partner's face: open our partner's card. */
+  onOpenPartner?: () => void;
+  /** From the stranger popover among strangers and junk: all letters of that writer. */
   onOpenPerson?: (who: MailParty) => void;
   /** Older letters than the ones here exist: read them. */
   onEarlier?: () => void;
@@ -130,25 +136,109 @@ function Explained({ hint, on, children }: { hint: string; on: boolean; children
   );
 }
 
-/** The address, whole, never cut; a tap copies it. */
-function Address({ address }: { address: string }) {
+/** Small window opened from the face of somebody without a card (stranger, ordinary address, posing sender):
+ *  whole address + copy button, the unproven explanation when nobody proved the sender, and (among strangers/junk)
+ *  a pressable line to see all letters of that writer. */
+function SenderFacePopover({
+  who,
+  name,
+  posing,
+  box,
+  face,
+  onOpenPerson,
+}: {
+  who: MailParty;
+  name: string;
+  posing: boolean;
+  box?: MailBox;
+  face: ReactNode;
+  onOpenPerson?: (who: MailParty) => void;
+}) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+  }, []);
+  const domain = who.address.split('@').pop() ?? '';
+  const showName = !posing && name !== who.address;
+  const showAll = !posing && box !== 'all' && Boolean(onOpenPerson);
+
   return (
-    <button
-      type="button"
-      data-letter-address=""
-      onClick={() => {
-        void copyTextToClipboard(address).then((done) => {
-          if (!done) return;
-          setCopied(true);
-          window.setTimeout(() => setCopied(false), 1600);
-        });
-      }}
-      className="inline-flex max-w-full items-center gap-1.5 text-left text-xs text-muted transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-    >
-      <bdi className="min-w-0 break-all font-mono">{address}</bdi>
-      {copied ? <Check aria-hidden="true" className="size-3 shrink-0 text-mint-ink" /> : <Copy aria-hidden="true" className="size-3 shrink-0" />}
-    </button>
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          data-letter-face="popover"
+          aria-label={t('contacts.mail.thread.senderDetails', { name: posing ? who.address : name })}
+          className="relative z-10 -m-1.5 grid size-11 shrink-0 place-items-center rounded-full transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {face}
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        data-sender-popover=""
+        side="bottom"
+        align="start"
+        sideOffset={6}
+        collisionPadding={12}
+        className="flex w-72 flex-col gap-2.5 p-3 text-xs"
+      >
+        {showName ? (
+          <bdi className="truncate text-sm font-semibold text-foreground">{name}</bdi>
+        ) : null}
+        <div className="flex items-start gap-2">
+          <bdi data-popover-address="" className="min-w-0 flex-1 break-all font-mono text-xs leading-relaxed text-foreground">
+            {who.address}
+          </bdi>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            data-popover-copy=""
+            aria-label={
+              copied
+                ? t('letters.mailbox.card.copiedAddressAria', { address: who.address })
+                : t('letters.mailbox.card.copyAddressAria', { address: who.address })
+            }
+            onClick={() => {
+              void copyTextToClipboard(who.address).then((done) => {
+                if (!done) return;
+                setCopied(true);
+                if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+                copyTimer.current = window.setTimeout(() => {
+                  copyTimer.current = null;
+                  setCopied(false);
+                }, 1600);
+              });
+            }}
+            className={clsx('size-7 shrink-0 text-muted hover:text-foreground', copied && 'text-mint-ink')}
+          >
+            {copied ? <Check aria-hidden="true" className="size-3.5" /> : <Copy aria-hidden="true" className="size-3.5" />}
+          </Button>
+        </div>
+        {!who.proven ? (
+          <p data-popover-unproven="" className="text-xs leading-relaxed text-gold-ink">
+            {t('contacts.mail.thread.unprovenWhole', { domain })}
+          </p>
+        ) : null}
+        {showAll ? (
+          <button
+            type="button"
+            data-popover-all=""
+            onClick={() => {
+              setOpen(false);
+              onOpenPerson?.(who);
+            }}
+            className="flex w-full items-center justify-between gap-2 border-t border-border pt-2.5 text-left text-xs font-medium text-foreground transition-colors hover:text-mint-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span className="min-w-0 truncate">{t('contacts.mail.thread.allOf', { name })}</span>
+            <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-muted" />
+          </button>
+        ) : null}
+      </PopoverContent>
+    </Popover>
   );
 }
 
@@ -159,100 +249,182 @@ const stateTone = (letter: MailLetter) => {
   return NOT_GONE.has(state) || CAME_BACK.has(state) ? 'text-destructive-ink' : 'text-muted';
 };
 
-/** Who wrote it, to whom, when: the head of one letter. */
-function LetterHead({
+/** One head component for both folded and open letters (and `SendLetterCard` without folding):
+ *  edge-to-edge fold/unfold `<button>` underneath (`absolute inset-0`) with `aria-expanded` & `aria-controls`,
+ *  and one 44×44 face `<button>` laid above it (`relative z-10`) so there is never a button inside a button. */
+function LetterHeadRow({
   letter,
   partner,
   box,
   now,
+  expanded,
+  bodyId,
+  onToggle,
+  onOpenCard,
+  onOpenPartner,
   onOpenPerson,
-  onFold,
+  headRef,
+  inCard = false,
 }: {
   letter: MailLetter;
   partner: Partner;
   /** The box its thread lies in. */
   box?: MailBox;
   now: number;
+  /** `undefined` on `SendLetterCard` (always open, not foldable). */
+  expanded?: boolean;
+  bodyId?: string;
+  onToggle?: () => void;
+  onOpenCard?: (who: MailParty) => void;
+  onOpenPartner?: () => void;
   onOpenPerson?: (who: MailParty) => void;
-  onFold?: () => void;
+  headRef?: (el: HTMLDivElement | null) => void;
+  inCard?: boolean;
 }) {
   const { t } = useTranslation();
   // A mail without a usable sender: there is no name and no address to show, the thread's head says why.
   const nobody = !letter.mine && letter.who.nobody === true;
   const name = letter.mine ? letter.fromName ?? partner.name : nobody ? t('contacts.mail.thread.noSender') : partyName(letter.who);
   const posing = !letter.mine && Boolean(letter.who.known) && !letter.who.proven;
-  const domain = letter.who.address.split('@').pop() ?? '';
-  // A name is a way to that one's letters only where it leads somewhere: among all letters, to somebody with a card;
-  // among strangers and junk, to the others of the same writer in that box.
-  const leads = !letter.mine && !posing && !nobody && Boolean(onOpenPerson) && (box !== 'all' || hasCard(letter.who));
+  const face = letter.mine ? <BotAvatar avatar={partner.avatar ?? null} name={partner.name} size={32} /> : <PartyFace who={letter.who} size={32} />;
+  const open = expanded !== false;
+  const opensCard = !letter.mine && !nobody && !posing && hasCard(letter.who) && Boolean(onOpenCard);
+  const opensPopover = !letter.mine && !nobody && !opensCard;
+
+  let faceControl: ReactNode;
+  if (opensCard) {
+    faceControl = (
+      <button
+        type="button"
+        data-letter-face="card"
+        aria-label={t('contacts.mail.thread.openCard', { name })}
+        onClick={() => onOpenCard?.(letter.who)}
+        className="relative z-10 -m-1.5 grid size-11 shrink-0 place-items-center rounded-full transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        {face}
+      </button>
+    );
+  } else if (letter.mine && onOpenPartner) {
+    faceControl = (
+      <button
+        type="button"
+        data-letter-face="card"
+        aria-label={t('contacts.mail.thread.openCard', { name })}
+        onClick={onOpenPartner}
+        className="relative z-10 -m-1.5 grid size-11 shrink-0 place-items-center rounded-full transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        {face}
+      </button>
+    );
+  } else if (opensPopover) {
+    faceControl = (
+      <SenderFacePopover who={letter.who} name={name} posing={posing} box={box} face={face} onOpenPerson={onOpenPerson} />
+    );
+  } else {
+    faceControl = <span className={clsx('shrink-0', onToggle && 'pointer-events-none')}>{face}</span>;
+  }
+
   return (
-    <div className="flex items-start gap-3">
-      {letter.mine ? <BotAvatar avatar={partner.avatar ?? null} name={partner.name} size={32} /> : <PartyFace who={letter.who} size={32} />}
-      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <div className="flex items-baseline gap-2">
-          {leads ? (
-            <button
-              type="button"
-              data-letter-name=""
-              title={t('contacts.mail.thread.allOf', { name })}
-              onClick={() => onOpenPerson?.(letter.who)}
-              className="min-w-0 truncate text-left text-sm font-semibold text-foreground underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <bdi>{name}</bdi>
-            </button>
-          ) : (
-            // An address that stands in the name's place is what he checks: whole, never cut.
-            <bdi className={clsx('min-w-0 text-sm font-semibold text-foreground', posing ? 'break-all font-mono' : 'truncate')}>{posing ? letter.who.address : name}</bdi>
-          )}
+    <div
+      ref={headRef}
+      data-letter-head={letter.id}
+      className={clsx(
+        'relative flex w-full min-w-0 items-start gap-3',
+        !inCard && 'min-h-[52px] px-4 py-2.5 md:px-5',
+        onToggle && 'transition-colors hover:bg-wash',
+      )}
+    >
+      {onToggle ? (
+        <button
+          type="button"
+          data-letter-toggle={letter.id}
+          data-letter-folded={open ? undefined : ''}
+          aria-expanded={open}
+          aria-controls={bodyId}
+          aria-label={t(open ? 'contacts.mail.thread.fold' : 'contacts.mail.thread.unfold', { name: posing ? letter.who.address : name })}
+          onClick={onToggle}
+          className="press-surface absolute inset-0 z-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        />
+      ) : null}
+      {faceControl}
+      <div className={clsx('flex min-w-0 flex-1 flex-col gap-0.5', onToggle && 'pointer-events-none')}>
+        <div className="flex min-w-0 items-center gap-2">
+          {/* Name and address in the head are text; an address that stands in the name's place is whole, never cut. */}
+          <bdi className={clsx('min-w-0 text-sm font-semibold leading-5 text-foreground', posing ? 'break-all font-mono' : 'truncate')}>
+            {posing ? letter.who.address : name}
+          </bdi>
           {!letter.mine && !letter.who.proven && !nobody ? (
-            // The one thing that stays in sight: nobody proved who sent this. Whole on a tap.
-            <InfoHint
-              hover
-              label={t('contacts.mail.thread.unproven')}
-              content={t('contacts.mail.thread.unprovenWhole', { domain })}
-              trigger={<span data-unproven="" className="text-xs font-medium text-gold-ink underline decoration-dotted underline-offset-2">{t('contacts.mail.thread.unproven')}</span>}
-            />
+            <span data-unproven="" className="shrink-0 text-xs font-medium text-gold-ink">
+              {t('contacts.mail.thread.unproven')}
+            </span>
           ) : null}
-          <span className="ml-auto shrink-0 text-xs tabular-nums text-muted">{letterTime(letter.at, now, t)}</span>
-          {onFold ? (
-            <button type="button" data-letter-fold="" onClick={onFold} aria-label={name} className="sr-only focus-visible:not-sr-only">
-              {name}
-            </button>
-          ) : null}
+          <span className="ml-auto flex shrink-0 items-center gap-1.5">
+            <span className="text-xs tabular-nums text-muted">{letterTime(letter.at, now, t)}</span>
+            {onToggle ? (
+              <ChevronDown
+                aria-hidden="true"
+                data-letter-chevron=""
+                className={clsx('size-4 shrink-0 text-muted transition-transform duration-150', !open && '-rotate-90')}
+              />
+            ) : null}
+          </span>
         </div>
-        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
-          {letter.mine ? (
-            <>
-              <bdi className="break-all font-mono">{letter.from ?? partner.address}</bdi>
-              {/* To whom, whole and never a name alone: while it waits, that is what he checks, so it is ink. */}
-              <span className={clsx('inline-flex min-w-0 max-w-full items-center gap-1.5', letter.state === 'asks' && '[&_bdi]:text-foreground')}>
-                <span className="shrink-0">{t('contacts.mail.to')}</span>
-                <Address address={letter.who.address} />
-              </span>
-            </>
-          ) : (
-            <>
-              {posing || nobody ? null : <Address address={letter.who.address} />}
-              <span>{t('contacts.mail.thread.toPartner', { partner: partner.name })}</span>
-            </>
-          )}
-        </div>
-        {!letter.mine && letter.replyTo ? (
-          <bdi data-letter-reply-to="" className="break-all text-xs text-muted">{t('contacts.mail.thread.replyTo', { address: letter.replyTo })}</bdi>
-        ) : null}
+        {!open ? (
+          <p className="min-w-0 truncate text-xs leading-4 text-muted">
+            {letter.mine && letter.state === 'asks' ? (
+              <span className="mr-1.5 font-medium text-mint-ink">{t(SEND_STATE_KEYS.asks)}</span>
+            ) : null}
+            <bdi>{firstWords(letter)}</bdi>
+          </p>
+        ) : (
+          <>
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs leading-4 text-muted">
+              {letter.mine ? (
+                <>
+                  <bdi className="break-all font-mono">{letter.from ?? partner.address}</bdi>
+                  {/* To whom, whole and never cut, as text: while it waits, that is what he checks, so it is ink. */}
+                  <span
+                    data-letter-recipient=""
+                    className={clsx('inline-flex min-w-0 max-w-full flex-wrap items-baseline gap-x-1.5', letter.state === 'asks' && '[&_bdi]:text-foreground')}
+                  >
+                    <span className="shrink-0">{t('contacts.mail.to')}</span>
+                    <bdi className="min-w-0 break-all font-mono">{letter.who.address}</bdi>
+                  </span>
+                </>
+              ) : (
+                <>
+                  {posing || nobody ? null : <bdi data-letter-address-text="" className="min-w-0 break-all font-mono">{letter.who.address}</bdi>}
+                  <span>{t('contacts.mail.thread.toPartner', { partner: partner.name })}</span>
+                </>
+              )}
+            </div>
+            {!letter.mine && letter.replyTo ? (
+              <bdi data-letter-reply-to="" className="break-all text-xs leading-4 text-muted">{t('contacts.mail.thread.replyTo', { address: letter.replyTo })}</bdi>
+            ) : null}
+          </>
+        )}
       </div>
     </div>
   );
 }
 
-/** The words and the files of one letter. `clamp`: in a card, a long one says how much follows. */
+/** Letters between Avibes (`friend`, `stranger`, `own` — theirs and ours) render safe Markdown;
+ *  ordinary mail stays plain text both ways (`LetterText`, incoming with link-mismatch marks). */
+function usesMarkdownBody(letter: MailLetter): boolean {
+  return letter.who.kind === 'friend' || letter.who.kind === 'stranger' || letter.who.own === true;
+}
+
+/** The words and the files of one letter. `clamp`: in a card, a long one says how much follows without breaking Markdown blocks. */
 function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: { letter: MailLetter; clamp?: boolean; veiled?: boolean; onFilesChanged?: () => void }) {
   const { t } = useTranslation();
   const [whole, setWhole] = useState(!clamp);
   const text = sanitizeDisplayText(letter.text);
+  const markdown = usesMarkdownBody(letter);
   const lines = text.split('\n');
   const SHOWN = 10;
-  const cut = !whole && lines.length > SHOWN + 2;
+  const cutByLines = !whole && lines.length > SHOWN + 2;
+  const cutByChars = !whole && markdown && !cutByLines && text.length > 800;
+  const cut = cutByLines || cutByChars;
   const left = letter.left ?? [];
   const moreLeft = letter.moreLeft ?? 0;
   const filesShown = letter.files.length > 0 || (letter.later?.length ?? 0) > 0;
@@ -260,9 +432,25 @@ function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: {
   const unreadable = letter.cut === true && !text.trim() && !filesShown && left.length === 0;
   return (
     <>
-      <div data-letter-body="" className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
-        <LetterText text={cut ? firstLines(text, SHOWN) : text} marked={!letter.mine && (letter.who.kind === 'address' || letter.who.kind === 'person')} />
-      </div>
+      {markdown ? (
+        <div
+          data-letter-body=""
+          data-letter-markdown=""
+          className={clsx('min-w-0 max-w-full text-sm leading-relaxed text-foreground', cut && 'relative max-h-[15rem] overflow-hidden')}
+        >
+          <Markdown content={text} untrusted className="vr-markdown--inherit-size" />
+          {cut ? (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-surface to-transparent"
+            />
+          ) : null}
+        </div>
+      ) : (
+        <div data-letter-body="" className="min-w-0 whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
+          <LetterText text={cutByLines ? firstLines(text, SHOWN) : text} marked={!letter.mine && (letter.who.kind === 'address' || letter.who.kind === 'person')} />
+        </div>
+      )}
       {letter.cut ? (
         <p data-letter-cut="" className="text-xs leading-relaxed text-muted">
           {t(unreadable ? 'contacts.mailFriends.paper.unreadable' : 'contacts.mailFriends.paper.cut')}
@@ -275,7 +463,7 @@ function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: {
           onClick={() => setWhole(true)}
           className="self-start text-xs font-medium text-mint-ink underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          {t('contacts.mail.send.wholeText', { count: lines.length - SHOWN })}
+          {cutByLines ? t('contacts.mail.send.wholeText', { count: lines.length - SHOWN }) : t('contacts.mail.send.showAll')}
         </button>
       ) : null}
       <LetterFiles files={letter.files} veiled={veiled} later={letter.later} until={letter.laterUntil} letterId={letter.id} onChanged={onFilesChanged} />
@@ -437,38 +625,62 @@ function SendDecision({
   );
 }
 
-function OpenLetter({
+/** Nearest vertical scroll container holding `el` (an overflow pane in AppShell or the document itself). */
+function findScrollContainer(el: HTMLElement): HTMLElement | null {
+  let node = el.parentElement;
+  while (node && node !== document.documentElement) {
+    const overflowY = window.getComputedStyle(node).overflowY;
+    if ((overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') && node.scrollHeight > node.clientHeight) {
+      return node;
+    }
+    node = node.parentElement;
+  }
+  return (document.scrollingElement as HTMLElement | null) ?? document.documentElement;
+}
+
+/** One letter in a thread, open or folded, keeping one mounted `<li>` and one `LetterHeadRow` across toggles
+ *  so keyboard focus never drops and the chevron rotates cleanly. */
+function ThreadLetter({
   letter,
   thread,
   now,
+  expanded,
   finePointer,
   inContacts,
   addsHere,
   deciding,
   changed,
+  onToggle,
   onTalk,
+  onOpenCard,
+  onOpenPartner,
   onOpenPerson,
-  onFold,
   onFilesChanged,
   onAddPerson,
   onDecide,
+  headRef,
 }: {
   letter: MailLetter;
   thread: MailThread;
   now: number;
+  expanded: boolean;
   finePointer: boolean;
   inContacts: boolean;
   addsHere: boolean;
   deciding: 'send' | 'decline' | null;
   changed: boolean;
+  onToggle: () => void;
   onTalk?: (letterId: string) => void;
+  onOpenCard?: (who: MailParty) => void;
+  onOpenPartner?: () => void;
   onOpenPerson?: (who: MailParty) => void;
-  onFold?: () => void;
   onFilesChanged?: () => void;
   onAddPerson?: (address: string) => void;
   onDecide?: SendAnswer;
+  headRef?: (el: HTMLDivElement | null) => void;
 }) {
   const { t } = useTranslation();
+  const bodyId = useId();
   // Once it is decided the letter says itself how it went, whoever decided it and wherever.
   const state = letter.mine ? letter.state ?? null : null;
   // Only a letter that asks waits for him. One that is being sent is a letter like the others, with its line.
@@ -477,78 +689,65 @@ function OpenLetter({
   return (
     <li
       data-letter={letter.id}
-      data-letter-open=""
+      data-letter-open={expanded ? '' : undefined}
       data-letter-waits={waits ? '' : undefined}
       // What has not gone out yet stands on a soft tint, so nobody takes it for a letter that was sent.
-      className={clsx('flex flex-col gap-3 px-4 py-4 md:px-5', waits && 'bg-mint-soft/40')}
+      className={clsx('flex min-w-0 flex-col', waits && 'bg-mint-soft/40')}
     >
-      {waits ? <p data-letter-asks="" className="text-xs font-semibold text-mint-ink">{t(SEND_STATE_KEYS.asks)}</p> : null}
-      {/* A tap on an open letter's head folds it again; a tap on something in the head does that thing. */}
-      <div
-        onClick={(event) => {
-          if (!onFold || (event.target as HTMLElement).closest('button, a')) return;
-          onFold();
-        }}
-        className={onFold ? 'cursor-pointer' : undefined}
-      >
-        <LetterHead letter={letter} partner={thread.partner} box={thread.box} now={now} onOpenPerson={onOpenPerson} onFold={onFold} />
-      </div>
-      {state === 'asks' ? <AsksWhy letter={letter} partner={thread.partner.name} inContacts={inContacts} /> : null}
-      {letter.mine && letter.otherSubject && letter.subject ? (
-        // The thread's subject stands on top. This one goes out under another, and that is part of what he says yes to.
-        <h3 data-letter-subject="" className="break-words text-sm font-semibold leading-snug text-foreground">
-          <bdi>{sanitizeDisplayText(letter.subject).trim()}</bdi>
-        </h3>
-      ) : null}
-      {state && !waits && state !== 'sent' ? (
-        <p data-letter-state={state} role="status" className={clsx('text-xs font-medium', tone ?? 'text-muted')}>
-          {t(SEND_STATE_KEYS[state], { partner: thread.partner.name })}
-        </p>
-      ) : null}
-      {letter.mine && letter.delivery ? <Delivery of={letter.delivery} /> : null}
-      <LetterBody letter={letter} veiled={thread.box === 'junk' || (Boolean(letter.who.known) && !letter.who.proven)} onFilesChanged={onFilesChanged} />
-      {waits ? (
-        <SendDecision
-          letter={letter}
-          partner={thread.partner.name}
-          now={now}
-          inContacts={inContacts}
-          addsHere={addsHere}
-          deciding={deciding}
-          changed={changed}
-          onAddPerson={onAddPerson}
-          onDecide={onDecide}
-        />
-      ) : null}
-      {/* What one does after reading a letter stands under it, and is about this one: also one of ours, once it
-          does not wait for his answer any more. */}
-      {!waits && onTalk ? (
-        <div data-letter-talk="" className="flex">
-          <Explained on={finePointer} hint={t('contacts.mail.thread.talkHint', { partner: thread.partner.name })}>
-            <TalkButton partner={thread.partner.name} onTalk={() => onTalk(letter.id)} />
-          </Explained>
+      <LetterHeadRow
+        letter={letter}
+        partner={thread.partner}
+        box={thread.box}
+        now={now}
+        expanded={expanded}
+        bodyId={bodyId}
+        onToggle={onToggle}
+        onOpenCard={onOpenCard}
+        onOpenPartner={onOpenPartner}
+        onOpenPerson={onOpenPerson}
+        headRef={headRef}
+      />
+      {expanded ? (
+        <div id={bodyId} className="flex min-w-0 flex-col gap-3 px-4 pb-4 pt-1 md:px-5">
+          {waits ? <p data-letter-asks="" className="text-xs font-semibold text-mint-ink">{t(SEND_STATE_KEYS.asks)}</p> : null}
+          {state === 'asks' ? <AsksWhy letter={letter} partner={thread.partner.name} inContacts={inContacts} /> : null}
+          {letter.mine && letter.otherSubject && letter.subject ? (
+            // The thread's subject stands on top. This one goes out under another, and that is part of what he says yes to.
+            <h3 data-letter-subject="" className="break-words text-sm font-semibold leading-snug text-foreground">
+              <bdi>{sanitizeDisplayText(letter.subject).trim()}</bdi>
+            </h3>
+          ) : null}
+          {state && !waits && state !== 'sent' ? (
+            <p data-letter-state={state} role="status" className={clsx('text-xs font-medium', tone ?? 'text-muted')}>
+              {t(SEND_STATE_KEYS[state], { partner: thread.partner.name })}
+            </p>
+          ) : null}
+          {letter.mine && letter.delivery ? <Delivery of={letter.delivery} /> : null}
+          <LetterBody letter={letter} veiled={thread.box === 'junk' || (Boolean(letter.who.known) && !letter.who.proven)} onFilesChanged={onFilesChanged} />
+          {waits ? (
+            <SendDecision
+              letter={letter}
+              partner={thread.partner.name}
+              now={now}
+              inContacts={inContacts}
+              addsHere={addsHere}
+              deciding={deciding}
+              changed={changed}
+              onAddPerson={onAddPerson}
+              onDecide={onDecide}
+            />
+          ) : null}
+          {/* What one does after reading a letter stands under it, and is about this one: also one of ours, once it
+              does not wait for his answer any more. */}
+          {!waits && onTalk ? (
+            <div data-letter-talk="" className="flex">
+              <Explained on={finePointer} hint={t('contacts.mail.thread.talkHint', { partner: thread.partner.name })}>
+                <TalkButton partner={thread.partner.name} onTalk={() => onTalk(letter.id)} />
+              </Explained>
+            </div>
+          ) : null}
         </div>
       ) : null}
-    </li>
-  );
-}
-
-function FoldedLetter({ letter, thread, now, onOpen }: { letter: MailLetter; thread: MailThread; now: number; onOpen: () => void }) {
-  const { t } = useTranslation();
-  const name = letter.mine ? letter.fromName ?? thread.partner.name : letter.who.nobody ? t('contacts.mail.thread.noSender') : partyName(letter.who);
-  return (
-    <li data-letter={letter.id}>
-      <button
-        type="button"
-        data-letter-folded=""
-        onClick={onOpen}
-        className="press-surface flex h-11 w-full items-center gap-2.5 px-4 text-left transition-colors hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:px-5"
-      >
-        {letter.mine ? <BotAvatar avatar={thread.partner.avatar ?? null} name={thread.partner.name} size={20} inList /> : <PartyFace who={letter.who} size={20} inList />}
-        <bdi className="shrink-0 text-scope-body font-medium text-foreground">{name}</bdi>
-        <bdi className="min-w-0 flex-1 truncate text-scope-body text-muted">{firstWords(letter)}</bdi>
-        <span className="shrink-0 text-scope-meta tabular-nums text-muted">{letterTime(letter.at, now, t)}</span>
-      </button>
     </li>
   );
 }
@@ -568,6 +767,8 @@ export function ThreadView({
   onBlock,
   onNotJunk,
   onNotJunkAll,
+  onOpenCard,
+  onOpenPartner,
   onOpenPerson,
   onEarlier,
   loadingEarlier = false,
@@ -580,6 +781,64 @@ export function ThreadView({
 }: ThreadViewProps) {
   const { t, i18n } = useTranslation();
   const language = i18n.resolvedLanguage ?? i18n.language;
+  const headElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const pendingPinRef = useRef<{ id: string; top: number; scrollEl: HTMLElement | null; padded: boolean } | null>(null);
+  const cushionScrollElRef = useRef<HTMLElement | null>(null);
+  const [bottomCushion, setBottomCushion] = useState(0);
+
+  const toggleWithPin = (letterId: string) => {
+    const headEl = headElsRef.current.get(letterId);
+    if (headEl) {
+      const scrollEl = findScrollContainer(headEl);
+      pendingPinRef.current = { id: letterId, top: headEl.getBoundingClientRect().top, scrollEl, padded: false };
+      if (scrollEl) cushionScrollElRef.current = scrollEl;
+    }
+    onToggle(letterId);
+  };
+
+  // Keep the toggled head under the user's finger: adjust `scrollTop` by any vertical shift, and if folding a long
+  // letter near the end of the page shrinks the container below `scrollTop + clientHeight`, add an outer bottom
+  // cushion for the shortfall so the row still stays put (then shrink that cushion back to 0 as the user scrolls up).
+  useLayoutEffect(() => {
+    const pin = pendingPinRef.current;
+    if (!pin) return;
+    const headEl = headElsRef.current.get(pin.id);
+    const scrollEl = pin.scrollEl;
+    if (!headEl || !scrollEl) {
+      pendingPinRef.current = null;
+      return;
+    }
+    const delta = headEl.getBoundingClientRect().top - pin.top;
+    if (Math.abs(delta) > 0.5) {
+      scrollEl.scrollTop += delta;
+      const remaining = headEl.getBoundingClientRect().top - pin.top;
+      if (remaining > 0.5 && !pin.padded) {
+        pin.padded = true;
+        setBottomCushion((prev) => prev + Math.ceil(remaining));
+        return;
+      }
+    }
+    pendingPinRef.current = null;
+  }, [open, bottomCushion]);
+
+  // Release any temporary bottom cushion cleanly as the user scrolls back up or unfolds content.
+  useEffect(() => {
+    if (bottomCushion <= 0) return;
+    const scrollEl = cushionScrollElRef.current;
+    if (!scrollEl) return;
+    const isDoc = scrollEl === document.scrollingElement || scrollEl === document.documentElement;
+    const target: EventTarget = isDoc ? window : scrollEl;
+    const reclaim = () => {
+      const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+      const slack = Math.max(0, maxScroll - scrollEl.scrollTop);
+      if (slack > 0.5) {
+        setBottomCushion((prev) => Math.max(0, prev - Math.floor(slack)));
+      }
+    };
+    target.addEventListener('scroll', reclaim, { passive: true });
+    return () => target.removeEventListener('scroll', reclaim);
+  }, [bottomCushion]);
+
   const people = threadPeople(thread);
   // Why the thread lies where it lies, and every warning, is about the one who wrote the newest letter that came.
   const about = thread.about ?? [...thread.letters].reverse().find((letter) => !letter.mine)?.who ?? people[0];
@@ -596,7 +855,6 @@ export function ThreadView({
   const warned = posing || thread.reason === 'new_key';
   // He knows the address, but its domain offers no proof: it lies with the strangers and is in Contacts all the same.
   const waits = thread.reason === 'outside_waits';
-  const last = thread.letters.length - 1;
   // Of a long thread the middle is one line: the first, that line, the two before the newest, the newest.
   const KEEP = 4;
   const folded = !unfolded && thread.letters.length > KEEP + 2 ? thread.letters.length - 1 - 3 : 0;
@@ -723,7 +981,7 @@ export function ThreadView({
   }
 
   return (
-    <div className="flex w-full flex-col gap-3">
+    <div className="flex w-full min-w-0 flex-col gap-3" style={bottomCushion > 0 ? { paddingBottom: bottomCushion } : undefined}>
       {onBack ? (
         <button
           type="button"
@@ -736,7 +994,7 @@ export function ThreadView({
         </button>
       ) : null}
     {/* One sheet at every width: the head and the letters on hairlines, nothing boxed inside it. */}
-    <div data-thread-open={thread.id} className="flex w-full flex-col overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
+    <div data-thread-open={thread.id} className="flex w-full min-w-0 flex-col overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
       <header className="flex flex-col gap-3 px-4 pb-4 pt-4 md:px-5 md:pt-5">
         <div className="flex flex-col gap-1">
           <h2 data-thread-subject="" className="break-words text-xl font-semibold leading-snug text-foreground">
@@ -796,7 +1054,7 @@ export function ThreadView({
           </div>
         ) : null}
       </header>
-      <ol className="flex flex-col divide-y divide-border border-t border-border">
+      <ol className="flex flex-col divide-y divide-border border-t border-border [overflow-anchor:none]">
         {thread.earlier && onEarlier ? (
           <li key="before">
             <button
@@ -828,27 +1086,31 @@ export function ThreadView({
               </li>
             ) : null;
           }
-          const stands = index === last || open.has(letter.id);
-          return stands ? (
-            <OpenLetter
+          return (
+            <ThreadLetter
               key={letter.id}
               letter={letter}
               thread={thread}
               now={now}
+              expanded={open.has(letter.id)}
               finePointer={finePointer}
               inContacts={inContacts?.(letter.who.address) ?? false}
               addsHere={!headAdds && !headAdded}
               deciding={deciding?.letterId === letter.id ? deciding.answer : null}
               changed={changedLetterId === letter.id}
+              onToggle={() => toggleWithPin(letter.id)}
               onTalk={talk}
+              onOpenCard={onOpenCard}
+              onOpenPartner={onOpenPartner}
               onOpenPerson={onOpenPerson}
-              onFold={index === last ? undefined : () => onToggle(letter.id)}
               onFilesChanged={onFilesChanged}
               onAddPerson={onAddPerson}
               onDecide={onDecide}
+              headRef={(el) => {
+                if (el) headElsRef.current.set(letter.id, el);
+                else headElsRef.current.delete(letter.id);
+              }}
             />
-          ) : (
-            <FoldedLetter key={letter.id} letter={letter} thread={thread} now={now} onOpen={() => onToggle(letter.id)} />
           );
         })}
       </ol>
@@ -881,9 +1143,9 @@ export function SendLetterCard({ letter, partner, subject: rawSubject, answers =
   const state = letter.delivery ? null : letter.state ?? 'asks';
   const subject = sanitizeDisplayText(rawSubject).trim();
   return (
-    <div data-send-card={letter.id} className="flex w-full max-w-xl flex-col gap-3 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0">
+    <div data-send-card={letter.id} className="flex w-full min-w-0 max-w-xl flex-col gap-3 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0">
       {state === 'asks' ? <p data-letter-asks="" className="text-xs font-semibold text-mint-ink">{t(SEND_STATE_KEYS.asks)}</p> : null}
-      <LetterHead letter={letter} partner={partner} now={now} />
+      <LetterHeadRow letter={letter} partner={partner} now={now} inCard />
       {state === 'asks' ? <AsksWhy letter={letter} partner={partner.name} inContacts={inContacts} /> : null}
       {subject ? (
         <h3 className="break-words text-base font-semibold leading-snug text-foreground">
