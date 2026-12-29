@@ -132,4 +132,17 @@ describe('letterReading bounds against pathological 32 KiB inputs (gate deputy b
     }
     expect(elapsed).toBeLessThan(1000);
   });
+
+  it('bounds repeated reference-title expansion before rendering to prevent multi-megabyte amplification', () => {
+    // ~31.5 KB input: 1,900 [x] references to one 22,000-char definition title would expand to >41 MB.
+    const amplified = `${'[x]\n\n'.repeat(1900)}[x]: https://example.com "${'a'.repeat(22_000)}"`;
+    const start = performance.now();
+    const result = readLetter(amplified);
+    const elapsed = performance.now() - start;
+    expect(result.mode).toBe('plain');
+    if (result.mode === 'plain') {
+      expect(result.reason).toBe('chars');
+    }
+    expect(elapsed).toBeLessThan(1000);
+  });
 });

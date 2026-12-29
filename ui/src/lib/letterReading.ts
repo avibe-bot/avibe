@@ -18,7 +18,14 @@ import { exceededMarkdownBound, MARKDOWN_BOUNDS, type MarkdownBoundReason } from
 
 export type LetterBoundReason = MarkdownBoundReason | 'parse';
 
-class ExpandedTableBoundError extends Error {}
+class ExpandedContentBoundError extends Error {
+  readonly reason: 'table-cells' | 'chars';
+
+  constructor(reason: 'table-cells' | 'chars') {
+    super(reason);
+    this.reason = reason;
+  }
+}
 
 // Bidi overrides/isolates/marks and zero-width characters that can visually disguise text or URLs.
 export const INVISIBLE_SIGN_RE = /[\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
@@ -137,7 +144,16 @@ export function remarkRevealLetterContent() {
     }
 
     let expandedTableCells = 0;
+    let expandedChars = source.length;
     const keptUsedDefs = new Set<string>();
+
+    const addExpandedChars = (count: number): void => {
+      if (count <= 0) return;
+      expandedChars += count;
+      if (expandedChars > MARKDOWN_BOUNDS.maxChars) {
+        throw new ExpandedContentBoundError('chars');
+      }
+    };
 
     // Pass 2: clean definition nodes themselves so `mdast-util-to-hast` gets sanitized URLs/titles
     // when resolving `linkReference` / `imageReference`.
@@ -219,7 +235,7 @@ export function remarkRevealLetterContent() {
           }
           expandedTableCells += rows.length * Math.max(maxCols, 1);
           if (expandedTableCells > MARKDOWN_BOUNDS.maxTableCells) {
-            throw new ExpandedTableBoundError();
+            throw new ExpandedContentBoundError('table-cells');
           }
           if (maxCols > (node.align?.length ?? 0)) {
             const nextAlign = [...(node.align ?? [])];
@@ -268,6 +284,11 @@ export function remarkRevealLetterContent() {
           const cleanTitle = stripInvisibleSigns(
             node.type === 'link' ? (node.title ?? '') : (def?.title ?? ''),
           ).trim();
+          if (node.type === 'linkReference' && def) {
+            addExpandedChars(cleanUrl.length + cleanTitle.length);
+          } else if (cleanTitle) {
+            addExpandedChars(cleanTitle.length + 3);
+          }
           if (node.type === 'link') {
             node.url = cleanUrl;
             node.title = null;
@@ -302,6 +323,9 @@ export function remarkRevealLetterContent() {
           const cleanTitle = stripInvisibleSigns(
             node.type === 'image' ? (node.title ?? '') : (def?.title ?? ''),
           ).trim();
+          if (node.type === 'imageReference' && def) {
+            addExpandedChars(cleanUrl.length + cleanTitle.length);
+          }
           if (node.type === 'image') {
             node.url = cleanUrl;
             node.title = cleanTitle || null;
@@ -348,7 +372,7 @@ export function readLetter(rawText: string): LetterReadResult {
   } catch (err) {
     return {
       mode: 'plain',
-      reason: err instanceof ExpandedTableBoundError ? 'table-cells' : 'parse',
+      reason: err instanceof ExpandedContentBoundError ? err.reason : 'parse',
       text: stripInvisibleSigns(rawText),
     };
   }

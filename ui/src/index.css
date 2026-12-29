@@ -1861,9 +1861,6 @@ pre,
   white-space: inherit;
   overflow-wrap: inherit;
 }
-.vr-markdown[data-untrusted-markdown] .vr-table-scroll {
-  overflow-x: visible;
-}
 .vr-markdown[data-untrusted-markdown] table {
   width: 100%;
   table-layout: fixed;
