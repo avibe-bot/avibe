@@ -11135,7 +11135,10 @@
         "answersTo": "回的是{{name}} {{day}}的信",
         "wholeText_one": "展开全文（还有 {{count}} 行）",
         "wholeText_other": "展开全文（还有 {{count}} 行）",
-        "changed": "这封信刚才改过了，没有发出。再看一遍。"
+        "changed": "这封信刚才改过了，没有发出。再看一遍。",
+        "from": "从 {{address}} 发出",
+        "fromLabel": "从哪个地址发",
+        "fromGone": "信没有发出：{{address}} 已经不能用了。看一眼现在从哪个地址发，再点一次。"
       }
     },
     "mailFriends": {
@@ -11201,8 +11204,10 @@
         "subtitle": "已拉黑 · {{date}}，你拉黑的",
         "subtitlePlain": "已拉黑 · 你拉黑的",
         "unblock": "取消拉黑",
+        "unblockBoth": "都取消拉黑",
         "unblocking": "正在取消…",
         "notFound": "已拉黑里没有这位。",
+        "wholeToo": "{{avibe}} 整台也拉黑着，会一起取消。",
         "quietRow": "它的信，在垃圾箱里",
         "repliesQuiet": "你的伙伴给它写信，它的回信也不提醒。"
       },
@@ -11216,7 +11221,7 @@
         "submitting": "正在加…",
         "openExisting": "打开它",
         "findChecking": "正在查…",
-        "findFound": "有 {{avibe}} 这台 Avibe。{{local}} 在不在，要它回信才知道。",
+        "findFound": "有 {{avibe}} 这台 Avibe。",
         "findOwn": "这是你的另一台 Avibe。",
         "findSelf": "这是这台 Avibe 自己。",
         "findNotFound": "没有找到 {{avibe}} 的邮箱。对方要先给一位伙伴开通邮箱，才能加。",
@@ -11225,8 +11230,9 @@
         "findKnownBlocked": "你拉黑了它。",
         "findLater": "现在查不了，过一会儿再试。",
         "confirmKeyChanged": "对方的钥匙和你以前认识的不一样了。先用别的办法问问它的主人；是他，再加。",
-        "confirmOthers": "同一台 Avibe 上的 {{addresses}} 也跟着用新钥匙。",
+        "confirmOthers": "同一台 Avibe 上的 {{names}} 也跟着用新钥匙。",
         "othersJoin": "、",
+        "othersMore": "{{names}} 等 {{count}} 位",
         "confirmSubmit": "仍然加进来",
         "findEmailUnsupported": "今天只能加 Avibe 上的伙伴。",
         "findInvalidFormat": "地址格式不对：名字@那台 Avibe。",

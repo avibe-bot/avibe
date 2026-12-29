@@ -722,7 +722,7 @@ def test_who_own_card_and_other_bot_addresses_and_escaping():
     }
     rendered = render_who(snap)
     assert (
-        "  address: nailaobao@alex  new letters go out from this one\n"
+        "  address: nailaobao@alex  new letters go out from this one; from another one: `vibe send --from NAME`\n"
         '  address: jobs@alex  note, not seen outside: "careers\\n\\u001b[31m\\u202e\\"page\\""'
     ) in rendered
     assert "\x1b" not in rendered and "\u202e" not in rendered
@@ -1319,7 +1319,7 @@ def test_real_server_join_who(homes):  # noqa: F811
         own_text = render_who(Roster(conn, "ses_alice", NOW).snapshot())
         other_text = render_who(Roster(conn, "ses_alice", NOW).snapshot(handle="bob"))
     assert (
-        '  address: alice@one  new letters go out from this one  note, not seen outside: "team inbox"\n'
+        '  address: alice@one  new letters go out from this one; from another one: `vibe send --from NAME`  note, not seen outside: "team inbox"\n'
         '  address: jobs@one  note, not seen outside: "careers"'
     ) in own_text
     assert "\n  address: bob@one" in other_text
@@ -1581,8 +1581,10 @@ def test_every_pre_storage_letter_send_code_from_server_modules_never_prints_not
         "core/mail_peer.py": {"preflight", "_require_friend", "_draft", "queue"},
         "core/mail.py": {"require_writer", "caller", "_sender", "_check_rates", "_connection"},
         "core/mail_pins.py": {"validate_peer", "ensure_current"},
+        "core/mail_names.py": {"sends_as"},
     })
     assert {
+        "not_your_address",
         "mailbox_disabled",
         "not_this_instance",
         "not_found",
@@ -1605,7 +1607,7 @@ def test_every_pre_storage_letter_send_code_from_server_modules_never_prints_not
         def __init__(self, exc: Exception):
             self.exc = exc
 
-        def send(self, session_id, address, subject, body, *, reply_to=None, topic=None):
+        def send(self, session_id, address, subject, body, *, reply_to=None, topic=None, sends_as=None):
             raise self.exc
 
     target = Address("qa", "harbor")
@@ -1614,6 +1616,7 @@ def test_every_pre_storage_letter_send_code_from_server_modules_never_prints_not
         "rate_limited": {"retry_after": 60},
         "reply_name_closed": {"name": "jobs@alex"},
         "not_a_friend": {"avibe": "harbor"},
+        "not_your_address": {"names": ["jobs", "nailaobao"]},
     }
     no_exchange_line = (
         "Not sent: this Avibe cannot exchange letters with other Avibes at the moment. "
@@ -1653,7 +1656,7 @@ def test_every_pre_storage_letter_send_code_from_server_modules_never_prints_not
             elif label in {
                 "blocked", "hop_limit", "key_changed", "no_own_mailbox",
                 "no_text", "not_a_bot", "not_a_friend", "rate_limited", "reply_name_closed",
-                "too_large", "unread_answer",
+                "too_large", "unread_answer", "not_your_address",
             }:
                 assert service_reply["code"] == label and text != no_exchange_line
 

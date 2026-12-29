@@ -97,6 +97,7 @@ function parseLetter(raw: unknown): MailLetter | null {
   const why = ASKS_WHY.find((word) => word === raw.asksWhy);
   const like = isRecord(raw.lookalike) ? nonEmptyStr(raw.lookalike.address) : null;
   return {
+    ...(Array.isArray(raw.froms) ? { froms: raw.froms.filter((from): from is string => typeof from === 'string') } : {}),
     ...(why ? { asksWhy: why, first: raw.first === true, digest: nullableStr(raw.digest) } : {}),
     ...(isRecord(raw.lookalike) && like ? { lookalike: { address: like, name: nonEmptyStr(raw.lookalike.name) ?? like } } : {}),
     ...(raw.mine ? { from: nonEmptyStr(raw.from), fromName: nonEmptyStr(raw.fromName), subject: nonEmptyStr(raw.subject), otherSubject: raw.otherSubject === true } : {}),
@@ -154,6 +155,7 @@ export async function seenThread(letterId: string): Promise<void> {
 }
 
 /** His answer to a letter of ours that waits, for exactly the words he saw (`digest`). `changed`: they are not these any more. */
-export async function decideLetter(id: string, answer: 'send' | 'decline', digest: string): Promise<void> {
-  await postLettersJson('/api/mail/sending/decide', { id, answer, digest }, makeError, parseFriendsRefusal);
+/** `from`: another address of the partner than the one that stands on the letter. */
+export async function decideLetter(id: string, answer: 'send' | 'decline', digest: string, from?: string): Promise<void> {
+  await postLettersJson('/api/mail/sending/decide', { id, answer, digest, ...(from ? { from } : {}) }, makeError, parseFriendsRefusal);
 }

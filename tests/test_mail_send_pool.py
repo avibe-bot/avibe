@@ -67,7 +67,7 @@ async def test_waiting_remote_sends_use_dedicated_four_thread_pool_and_stop_clea
     entered = 0
 
     class BlockingExchange:
-        def send(self, session_id, address, subject, body, *, reply_to=None, topic=None):
+        def send(self, session_id, address, subject, body, *, reply_to=None, topic=None, sends_as=None):
             nonlocal active, peak, entered
             with lock:
                 active += 1
@@ -230,7 +230,7 @@ async def test_remote_send_queue_budget_rejects_expired_waiters_and_admits_brief
     entered = []
 
     class ControlledExchange:
-        def send(self, session_id, address, subject, body, *, reply_to=None, topic=None):
+        def send(self, session_id, address, subject, body, *, reply_to=None, topic=None, sends_as=None):
             with lock:
                 entered.append(body)
                 if len(entered) == 4:

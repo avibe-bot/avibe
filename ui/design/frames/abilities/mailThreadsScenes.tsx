@@ -237,6 +237,8 @@ export interface ThreadsScene {
   state?: SendState;
   why?: 'complained';
   lookalike?: boolean;
+  /** The partner has a second address, so he can choose from which one it goes. */
+  froms?: boolean;
   changed?: boolean;
   /** The partner the thread belongs to is no partner any more. */
   partnerGone?: boolean;
@@ -256,12 +258,12 @@ function listOf(which: ThreadsCase, week: MailThread[]): MailThreadRow[] {
 }
 
 /** The week, with the letter to the editor as a scene wants it. */
-function weekOf({ state, why, lookalike, longAddress }: ThreadsScene): MailThread[] {
+function weekOf({ state, why, lookalike, froms, longAddress }: ThreadsScene): MailThread[] {
   if (longAddress) {
     const long = (who: MailParty): MailParty => ({ ...who, address: 'li.gong.accounts-receivable@acme-pay-settlement.example' });
     return THREADS.map((each) => (each.id !== 't_posing' ? each : { ...each, letters: each.letters.map((one) => ({ ...one, who: long(one.who) })) }));
   }
-  if (!state && !why && !lookalike) return THREADS;
+  if (!state && !why && !lookalike && !froms) return THREADS;
   return THREADS.map((each) =>
     each.id !== 't_editor'
       ? each
@@ -270,6 +272,7 @@ function weekOf({ state, why, lookalike, longAddress }: ThreadsScene): MailThrea
           letters: each.letters.map((one) => ({
             ...one,
             ...(state ? { state, stateAt: ago(3 * MIN) } : {}),
+            ...(froms ? { froms: [COO.address, 'press@lumen.avibe.example'] } : {}),
             ...(why ? { asksWhy: why, first: false, who: LIN } : {}),
             ...(lookalike ? { who: { ...one.who, address: 'chenmin@harbor-studi0.example' }, lookalike: { name: '陈敏', address: CHEN.address } } : {}),
           })),

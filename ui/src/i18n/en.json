@@ -11135,7 +11135,10 @@
         "answersTo": "Answers {{name}}’s letter of {{day}}",
         "wholeText_one": "Show all ({{count}} more line)",
         "wholeText_other": "Show all ({{count}} more lines)",
-        "changed": "This letter was changed just now, and nothing was sent. Read it again."
+        "changed": "This letter was changed just now, and nothing was sent. Read it again.",
+        "from": "Sent from {{address}}",
+        "fromLabel": "Send from",
+        "fromGone": "Nothing was sent: {{address}} can no longer be used. See which address it goes out from now, then press again."
       }
     },
     "mailFriends": {
@@ -11201,8 +11204,10 @@
         "subtitle": "Blocked · {{date}}, by you",
         "subtitlePlain": "Blocked · Blocked by you",
         "unblock": "Unblock",
+        "unblockBoth": "Unblock both",
         "unblocking": "Unblocking…",
         "notFound": "This entry is no longer blocked.",
+        "wholeToo": "The whole Avibe {{avibe}} is blocked too. Unblocking this one ends that block as well.",
         "quietRow": "Its letters in Junk",
         "repliesQuiet": "If your Bots write to it, its replies will not notify anyone either."
       },
@@ -11216,7 +11221,7 @@
         "submitting": "Adding…",
         "openExisting": "Open",
         "findChecking": "Checking…",
-        "findFound": "There is an Avibe named {{avibe}}. Whether {{local}} is on it, only its answer will tell.",
+        "findFound": "There is an Avibe named {{avibe}}.",
         "findOwn": "This is another Avibe of yours.",
         "findSelf": "This is this Avibe itself.",
         "findNotFound": "No mailbox was found at {{avibe}}. They have to open one for a Bot first.",
@@ -11225,8 +11230,9 @@
         "findKnownBlocked": "You blocked it.",
         "findLater": "Cannot check right now. Try again in a moment.",
         "confirmKeyChanged": "Its key is not the one you knew before. Ask its owner some other way first; if it was them, add it.",
-        "confirmOthers": "The new key then counts for {{addresses}} on the same Avibe too.",
+        "confirmOthers": "The new key then counts for {{names}} on the same Avibe too.",
         "othersJoin": ", ",
+        "othersMore": "{{names}} and {{more}} more",
         "confirmSubmit": "Add anyway",
         "findEmailUnsupported": "Today you can only add Bots on Avibe.",
         "findInvalidFormat": "Invalid address format: name@their-avibe.",

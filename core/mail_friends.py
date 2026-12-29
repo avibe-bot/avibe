@@ -88,14 +88,14 @@ def stands(conn, scope, friend, name: str) -> bool:
     return friend.added_by == "@own" or friend.name in (None, name) or _entry(conn, scope, ALSO, f"{name}@{friend.instance_id}") is not None
 
 
-def also(conn, scope, friend, name: str, now, *, nickname=None, remark=None, by=None) -> None:
+def also(conn, scope, friend, name: str, now, *, nickname=None, remark=None, by=None, uid=None) -> None:
     """One more address of an Avibe that is a friend. Nobody is asked: the two know each other. What it wrote as a stranger is a friend's now."""
     who, words = f"{name}@{friend.instance_id}", _words(conn, scope, f"{name}@{friend.instance_id}", now)
     if conn.scalar(select(func.count()).select_from(work).filter_by(**scope, kind=ALSO)) >= 5000:
         raise MailError("limit", retry_after=60)
     nickname, remark = nickname if nickname is not None else words.get("nickname"), remark if remark is not None else words.get("remark")
     conn.execute(work.delete().filter_by(**scope, kind="blocked", slot=who))
-    _put(conn, scope, ALSO, who, dict(nickname=nickname, remark=remark, **(dict(by=by) if by else {})), now)
+    _put(conn, scope, ALSO, who, dict(nickname=nickname, remark=remark, **(dict(by=by) if by else {})), now, uid=uid)
     _proposed(conn, scope, friend, name, now)
     _asked(conn, scope, _peer(friend), name, now)
     mail_quiet.befriended(conn, scope, _peer(friend), now, name=name)
@@ -152,6 +152,14 @@ def annotate(conn, scope, each: Contact, *, nickname, remark) -> None:
     changed(conn)
 
 
+def not_of(wrote: str | None, peer, now) -> dict:
+    """He adds whoever wrote a letter, and that is not who has the address now: another Avibe took the name, or it has another key since."""
+    instance, _, key = (wrote or "").partition("#")
+    if instance and instance != peer.instance_id:
+        return dict(other_avibe=peer.label)
+    return dict(key_changed_on=now.date().isoformat()) if key and key != peer.key_id else {}
+
+
 def take_out(conn, scope, each: Contact, *, reason="withdrawn") -> None:
     """One address out of Contacts, while another one of that Avibe stands there. The friendship goes on under the next. What waits for that address
     ends, whichever way it goes: it was to go at once because he stood there."""
@@ -167,8 +175,9 @@ def take_out(conn, scope, each: Contact, *, reason="withdrawn") -> None:
     changed(conn)
 
 
-def _put(conn, scope, kind, slot, payload, now, *, due=None):
-    values = dict(id=str(uuid4()), created_at=now.isoformat(), due_at=due.isoformat() if due else None,
+def _put(conn, scope, kind, slot, payload, now, *, due=None, uid=None):
+    """``uid``: it is the same entry for the page as before, only of another kind now."""
+    values = dict(id=uid or str(uuid4()), created_at=now.isoformat(), due_at=due.isoformat() if due else None,
                   payload_json=json.dumps(payload, separators=(",", ":")))
     conn.execute(insert(work).values(**scope, kind=kind, slot=slot, **values).on_conflict_do_update(
         index_elements=list(work.primary_key), set_=values))
@@ -372,7 +381,8 @@ class Friends:
 
     def take_in(self, conn, peer: Peer, name: str, now, *, confirmed=False, nickname=None, same_owner=None, by=None, wrote=None) -> None:
         """The first address of an Avibe, or of one whose key changed the first that he adds again, with the pair of keys that avibe.bot has for it now.
-        It counts at once. ``by``: the partner that proposed it. ``wrote``: the Avibe whose letter he adds it from."""
+        It counts at once. ``by``: the partner that proposed it. ``wrote``: the Avibe whose letter he adds it from,
+        and with a stranger's its key (`stranger_scope`)."""
         if peer.instance_id == self.binding.local_instance_id or _owner(conn, self.scope, peer.label) == self.binding.local_instance_id:
             raise MailError("self")
         mail_pins.validate_peer(peer, self.binding, self.label)
@@ -385,13 +395,13 @@ class Friends:
             raise MailError("limit", retry_after=60)
         pin = mail_pins._pin(conn, self.binding, peer.instance_id)
         if not confirmed:
-            warnings = {}
-            if another(conn, self.scope, peer.label, peer.instance_id) or wrote not in (None, peer.instance_id):
+            warnings = not_of(wrote, peer, now)
+            if another(conn, self.scope, peer.label, peer.instance_id):
                 warnings["other_avibe"] = peer.label
             if pin and pin.keys() != peer.keys():
                 warnings["key_changed_on"] = now.date().isoformat()
                 if again:  # For whom else the new pair will count.
-                    warnings["others"] = sorted(f"{each.name}@{peer.label}" for each in contacts(conn, self.scope, peer.instance_id).values() if each.name)
+                    warnings["others"] = sorted(each.nickname or f"{each.name}@{peer.label}" for each in contacts(conn, self.scope, peer.instance_id).values() if each.name)
             if warnings:
                 raise MailError("confirm", **warnings)
         if again:
@@ -454,7 +464,7 @@ class Friends:
         name, _, instance = row.slot.rpartition("@")
         friend, was = _friend(conn, self.scope, instance), json.loads(row.payload_json).get("was")
         if was is not None and friend and friend.state in ("friend", "stopped") and not stands(conn, self.scope, friend, name):
-            also(conn, self.scope, friend, name, mail._now(), **was)  # It stood in Contacts beside somebody else of its Avibe, and does again.
+            also(conn, self.scope, friend, name, mail._now(), uid=entry_id, **was)  # It stood in Contacts beside somebody else of its Avibe, and does again.
         changed(conn)
 
     def candidate(self, facts, value: Content, *, named=True) -> bool:

@@ -67,6 +67,7 @@ const designFrames = frames([
   phoneFrame('friend-card-stopped', '通讯录 · 钥匙换了的名片', <FriendCardScene variant="stopped" />),
   phoneFrame('blocked-card', '通讯录 · 已拉黑的联系人', <BlockedCardScene variant="friend" />),
   phoneFrame('blocked-stranger-card', '通讯录 · 已拉黑的陌生人', <BlockedCardScene variant="request" />),
+  phoneFrame('blocked-whole-card', '通讯录 · 单独拉黑的一位，它整台也拉黑着：一起取消', <BlockedCardScene variant="whole" />),
   phoneFrame('outside-person', '通讯录 · 外面的人', <OutsidePersonScene />),
   phoneFrame('outside-person-no-proof', '通讯录 · 外面的人，域名不提供证明', <OutsidePersonScene proof="no_rule" />),
   // The dialog looks an address up half a second after the last key.

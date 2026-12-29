@@ -135,6 +135,8 @@ export interface LetterBlockedEntry {
   was?: BlockedOriginKind;
   /** Count of silent letters currently kept for this blocked friend (0 for blocked requests). */
   quiet?: number;
+  /** Blocked by its one address, and its whole Avibe is blocked too: letting this one go lets go both. */
+  whole?: boolean;
 }
 
 export type FriendFindResult =
@@ -181,6 +183,7 @@ const FRIENDS_SIMPLE_REFUSAL_CODES = [
   'self',
   'already_friend',
   'no_own_mailbox',
+  'not_your_address',
 ] as const;
 
 type FriendsSimpleRefusalCode = (typeof FRIENDS_SIMPLE_REFUSAL_CODES)[number] | CommonLettersRefusalCode;
@@ -359,6 +362,7 @@ export function parseLetterBlockedEntry(raw: unknown): LetterBlockedEntry | null
     at: strOrEmpty(raw.at),
     ...(was !== undefined ? { was } : {}),
     ...(quiet !== null ? { quiet } : {}),
+    ...(raw.whole === true ? { whole: true } : {}),
   };
 }
 

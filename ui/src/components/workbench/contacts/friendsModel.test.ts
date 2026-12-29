@@ -206,6 +206,13 @@ describe('friendsModel', () => {
     );
   });
 
+  it('names for whom else on that Avibe a new key will count, and no long list of them', () => {
+    const said = (...others: string[]) => formatFriendsRefusal({ error: 'confirm', key_changed_on: '2026-12-30', others }, t).split('\n')[1];
+    expect(said()).toBeUndefined();
+    expect(said('Carol', 'dave@rk')).toBe('同一台 Avibe 上的 Carol、dave@rk 也跟着用新钥匙。');
+    expect(said('a@rk', 'b@rk', 'c@rk', 'd@rk', 'e@rk')).toBe('同一台 Avibe 上的 a@rk、b@rk 等 5 位 也跟着用新钥匙。');
+  });
+
   it('parses bare YYYY-MM-DD as a local calendar day and shows the year when different from now (#13)', () => {
     // Bare date must always stay day 20 (never UTC midnight shifted back to 19 in negative UTC offsets).
     const sameYear = formatShortLocalDate('2026-12-20', 'en', NOW);

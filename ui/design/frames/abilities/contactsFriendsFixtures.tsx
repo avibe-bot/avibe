@@ -228,11 +228,12 @@ export function FriendCardScene({ variant }: { variant: 'outside' | 'own' | 'sto
   );
 }
 
-export function BlockedCardScene({ variant = 'friend' }: { variant?: 'friend' | 'request' }) {
+/** `whole`: blocked by its one address, and its whole Avibe is blocked too. */
+export function BlockedCardScene({ variant = 'friend' }: { variant?: 'friend' | 'request' | 'whole' }) {
   const { i18n } = useTranslation();
   const en = i18n.language.startsWith('en');
   const entries = buildBlockedEntries(en);
-  const entry = variant === 'friend' ? entries[1] : entries[0];
+  const entry = variant === 'friend' ? entries[1] : variant === 'whole' ? { ...entries[0], whole: true } : entries[0];
   return (
     <div className="px-4 py-3">
       <BlockedCardView

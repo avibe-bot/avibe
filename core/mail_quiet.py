@@ -299,6 +299,8 @@ def _unblock_stranger(conn, book, uid, candidates, now):
     from core.mail_threads import keep_ours
 
     peer = conn.scalar(select(work.c.slot).filter_by(**book.scope, kind="blocked", id=uid))
+    if whole := conn.scalar(select(friends.c.entry_id).filter_by(**book.scope, instance_id=(peer or "").rpartition("@")[2]).where(friends.c.blocked_at.is_not(None))):
+        change(conn, book, "unblock", whole)  # That covers this address too. As its card says, he lets go both.
     rows = conn.execute(candidates.where((letters.c.peer_instance_id == peer) | (letters.c.from_bot == peer))).all()
     _release(conn, rows, now)
     book.unblock_in(conn, uid)  # Last: where the address goes back into Contacts, what it wrote meanwhile is a contact's.
@@ -326,7 +328,7 @@ def _block_address(conn, book, one, now):
 
     who = f"{one.name}@{one.row.instance_id}"
     take_out(conn, book.scope, one, reason="contact_blocked")
-    _put(conn, book.scope, "blocked", who, dict(label=one.row.label, address=one.name, name=one.shown, was=dict(nickname=one.nickname, remark=one.remark)), now)
+    _put(conn, book.scope, "blocked", who, dict(label=one.row.label, address=one.name, name=one.shown, was=dict(nickname=one.nickname, remark=one.remark)), now, uid=one.id)
     _hush(conn, book.scope, one.row.instance_id, who)
 
 

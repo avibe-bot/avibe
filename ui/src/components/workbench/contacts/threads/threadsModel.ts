@@ -131,6 +131,8 @@ export interface MailLetter {
   first?: boolean;
   /** Its address or name looks like somebody's who stands in Contacts, and is another: that one. */
   lookalike?: { name: string; address: string } | null;
+  /** Only while it asks, where the partner has more than one address: from which he can let it go. The one on the letter first. */
+  froms?: string[];
   /** Only while it asks: handed back with his answer, so that his yes is for exactly the words he saw. */
   digest?: string | null;
   /** A letter that came and wants its answers elsewhere. Ours goes to the sender all the same. */

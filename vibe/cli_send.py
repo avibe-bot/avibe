@@ -45,7 +45,11 @@ _HELP_MAILBOX = _HELP.replace(
 ).replace(
     "bound to you), or product/50414",
     "bound to you), qa@harbor (on another Avibe), or product/50414",
-).replace("the other has not read yet", "the other has not read yet, a letter only until it leaves this Avibe")
+).replace("the other has not read yet", "the other has not read yet, a letter only until it leaves this Avibe").replace(
+    "  --no-reply        no answer wanted\n",
+    "  --from NAME       a letter goes out from this one of your own addresses, not from your default\n"
+    "  --no-reply        no answer wanted\n",
+)
 
 _HELP_ORDINARY = _HELP_MAILBOX.replace(
     "or a letter to another one.", "a letter to another one, or an ordinary mail.",
@@ -188,6 +192,7 @@ def add_send_parser(subparsers: Any) -> None:
     parser.add_argument("--text-file", metavar="FILE")
     parser.add_argument("--subject", metavar="TEXT")
     parser.add_argument("--file", dest="files", action="append", metavar="PATH")
+    parser.add_argument("--from", dest="sends_as", metavar="NAME")
     parser.add_argument("--no-reply", action="store_true")
     parser.add_argument("--when", choices=("now", "next", "later"), default="now")
     parser.add_argument("--reopen", action="store_true")
@@ -562,6 +567,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
         "files_too_large": "the files are larger than 3 MB together.",
         "no_such_file": f"the file {_quote_subject(str(payload.get('name')))} cannot be read.",
         "not_a_bot": "only a Bot can have a mailbox.",
+        "not_your_address": f"--from takes one of your own open addresses: {', '.join(_shown_addr(name) for name in payload.get('names') or ())}.",
         "no_own_mailbox": "you have no mailbox. Your user can open one on your card.",
         "office_name": f"no mail goes out under the name {_quote_subject(str(payload.get('name')))}. Your user can add another name on your page in Contacts and switch on “Default sending address” (默认发件地址) for it.",
         "not_a_friend": f'{shown} is not among your user\'s contacts. `vibe who add {shown} --say "why"` proposes it to them.',
@@ -618,8 +624,9 @@ def _send_letter(args: argparse.Namespace) -> int:
                 if exc.code != "unknown_address":
                     return _refusal(exc.code, exc.name, exc.suffix, "")
         return _error(f"Not sent: {reason}")
-    # Read by the service, so the whole path. Only what is there: an older service knows neither of the two.
-    more = {**({"subject": args.subject} if args.subject else {}), **({"files": [os.path.abspath(name) for name in args.files]} if args.files else {})}
+    # Read by the service, so the whole path. Only what is there: an older service knows none of them.
+    more = {**({"subject": args.subject} if args.subject else {}), **({"files": [os.path.abspath(name) for name in args.files]} if args.files else {}),
+            **({"sends_as": args.sends_as} if args.sends_as is not None else {})}
     request = new_request("letter.send", {"address": args.address, "message": message, **more})
     wait = OPERATION_WAIT_SECONDS.get("letter.send") or 90.0
     try:
@@ -730,6 +737,8 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
         return todo
     if args.subject or args.files:
         return _error("Not sent: --subject and --file are for ordinary mail. To a Bot or a Session, name the file by its path in the text.")
+    if args.sends_as is not None:
+        return _error("Not sent: --from is for letters and ordinary mail, which go out from an address.")
     if message is None and isinstance(message := _read_text(args.text_file), int):
         return message
     later = args.when == "later"
@@ -906,7 +915,7 @@ def _react(args: argparse.Namespace) -> int:
 
     ref, refused = args.address.strip(), "No emoji put there"
     name, _, number = ref.partition("/")
-    if args.extra or args.no_reply or args.when != "now" or args.text_file or args.reopen or args.subject or args.files:
+    if args.extra or args.no_reply or args.when != "now" or args.text_file or args.reopen or args.subject or args.files or args.sends_as is not None:
         return _error(f"{refused}: give the emoji and the message alone, as in vibe send --react 👍 product/50433.")
     own_room = _is_own_room(name)
     if not number:
@@ -958,7 +967,7 @@ def _change(args: argparse.Namespace) -> int:
             return _error(f"{refused}: a letter or a mail cannot be changed. Until it leaves, vibe send --withdraw {_safe(ref)} takes it back; then write it anew.")
         return _error(f"{refused}: a message to a Bot or a Session cannot be changed. "
                       f"While it is unread, vibe send --withdraw {_safe(ref)} takes it back.")
-    if args.extra or args.no_reply or args.when != "now" or args.subject or args.files or (args.withdraw and args.text_file):
+    if args.extra or args.no_reply or args.when != "now" or args.subject or args.files or args.sends_as is not None or (args.withdraw and args.text_file):
         return _error(f"{refused}: give the message alone, as ADDRESS/NUMBER.")
     if not number:  # ``vibe outbox`` took a bare number, so that is what an older memory gives.
         example = f"ADDRESS/{name}" if name.isdecimal() else f"{name or 'product'}/50434"
@@ -1068,7 +1077,7 @@ def _change_todo(args: argparse.Namespace) -> int:
 
     ref, strikes = args.address.strip(), args.done
     refused = "Not struck" if strikes else "Not changed"
-    if args.extra or args.no_reply or args.when != "now" or args.reopen or args.urgent or args.no_rush or args.subject or args.files or (
+    if args.extra or args.no_reply or args.when != "now" or args.reopen or args.urgent or args.no_rush or args.subject or args.files or args.sends_as is not None or (
             args.todo is not None) == strikes:
         return _error(f"{refused}: give the to-do alone, as in vibe send {'--done' if strikes else '--edit'} product/50414.")
     request = {"command": "room", "room_command": "strike" if strikes else "line", "ref": ref}

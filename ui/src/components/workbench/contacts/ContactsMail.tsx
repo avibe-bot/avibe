@@ -39,7 +39,8 @@ export interface ContactsMailProps {
   /** Leaves the whole page, to where it was opened from. */
   onLeave: () => void;
   /** Its key is another one than he knew: that needs his word, and the window for adding has the question. */
-  onAskAgain: (address: string) => void;
+  /** `letter`: the one he adds the writer of. The question is about that letter, so it goes along. */
+  onAskAgain: (address: string, letter?: string) => void;
   /** Hangs this letter above the box of that partner's chat, and goes there. */
   onTalk: (bot: string, letterId: string, row?: ListedLetter) => void;
 }
@@ -208,7 +209,7 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
   return (
     <>
       {failed && failed.box === thread.box ? <p role="alert" data-thread-failed="" className="mb-3 text-xs leading-relaxed text-destructive-ink">{failed.message}</p> : null}
-      {thread.letters.some((letter) => letter.id === send.failedLetterId && letter.state === 'asks') ? <p role="alert" className="mb-3 text-xs leading-relaxed text-destructive-ink">{t(refreshError ? 'contacts.mailFriends.refusal.timedOut' : 'contacts.mail.send.failed')}</p> : null}
+      {thread.letters.some((letter) => letter.id === send.failedLetterId && letter.state === 'asks') ? <p role="alert" className="mb-3 text-xs leading-relaxed text-destructive-ink">{send.failedFrom ? t('contacts.mail.send.fromGone', { address: send.failedFrom }) : t(refreshError ? 'contacts.mailFriends.refusal.timedOut' : 'contacts.mail.send.failed')}</p> : null}
       <ThreadView
         thread={thread}
         now={now}
@@ -231,16 +232,17 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
         onTalk={bot && botForHandle(bot) ? talk : undefined}
         onAddPerson={async (address) => {
           let asks = false;
+          const wrote = thread.letters.filter((letter) => !letter.mine && letter.who.kind === 'stranger' && letter.who.address === address).pop()?.id; // By now somebody else may have that name.
           const done = await act(async () => {
-            const res = await friends.addFriend({ address });
+            const res = await friends.addFriend({ address, ...(wrote ? { letter: wrote } : {}) });
             asks = !res.ok && res.refusal.error === 'confirm';
             return res.ok || asks ? { ok: true } : { ok: false, message: formatFriendsRefusal(res.refusal, t, { context: 'add', timedOut: res.timedOut }) };
           });
-          if (asks) onAskAgain(address);
+          if (asks) onAskAgain(address, wrote);
           return done && !asks;
         }}
         inContacts={(address) => friends.friends.some((item) => item.address.toLowerCase() === address.toLowerCase())}
-        onDecide={(id, answer) => void send.decide(thread.letters.find((letter) => letter.id === id), answer)}
+        onDecide={(id, answer, from) => void send.decide(thread.letters.find((letter) => letter.id === id), answer, from)}
         deciding={send.deciding}
         changedLetterId={send.changedLetterId}
         onBlock={last && thread.blockable ? () => void act(async () => {

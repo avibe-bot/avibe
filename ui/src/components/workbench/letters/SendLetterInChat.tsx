@@ -22,7 +22,7 @@ export default function SendLetterInChat({ letterId, line, readOnly = false }: {
   const now = useMinute() * 60_000;
   const { botForHandle, displayName } = useBots();
   const { thread, gone, refresh, refreshError } = useThread(letterId, { card: true });
-  const { deciding, changedLetterId, failedLetterId, decide } = useSendDecision(refresh);
+  const { deciding, changedLetterId, failedLetterId, failedFrom, decide } = useSendDecision(refresh);
   const [refused, setRefused] = useState<string | null>(null);
   const adding = useRef(false);
   const askedOnce = useRef<string | null>(null); // Its key is another one than he knew: he has read the question, and a second press is his yes.
@@ -65,10 +65,10 @@ export default function SendLetterInChat({ letterId, line, readOnly = false }: {
         deciding={deciding?.answer ?? (readOnly ? 'send' : null)}
         changed={changedLetterId === letterId}
         onAddPerson={readOnly ? undefined : (address) => void add(address)}
-        onDecide={readOnly ? nothing : (_, answer) => void decide(letter, answer)}
+        onDecide={readOnly ? nothing : (_, answer, from) => void decide(letter, answer, from)}
         onOpenThread={() => navigate(mailPath({ tab: 'all', card: null, bot: null, like: null, open: letterId }))}
       />
-      {refused || (failedLetterId === letterId && letter.state === 'asks') ? <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">{refused ?? t(refreshError ? 'contacts.mailFriends.refusal.timedOut' : 'contacts.mail.send.failed')}</p> : null}
+      {refused || (failedLetterId === letterId && letter.state === 'asks') ? <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">{refused ?? (failedFrom ? t('contacts.mail.send.fromGone', { address: failedFrom }) : t(refreshError ? 'contacts.mailFriends.refusal.timedOut' : 'contacts.mail.send.failed'))}</p> : null}
     </div>
   );
 }

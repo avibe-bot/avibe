@@ -306,6 +306,7 @@ def read(conn, book: Friends, *, count: bool) -> dict:
         if mail_names.outside_word(conn) == "open":
             result["ordinary"] = True
     result["friends"].sort(key=lambda r: (r["last"] or "", r["since"] or ""), reverse=True)
+    blocked = {row.instance_id for row in rows if row.blocked_at}
     for row in pending:
         if row.due_at and row.due_at <= now:
             continue
@@ -313,7 +314,9 @@ def read(conn, book: Friends, *, count: bool) -> dict:
         if row.kind == "proposal":
             result["proposals"].append(dict(id=row.id, at=row.created_at, name=names.get(data["bot"]) or data["bot"], **data))
         else:
-            result["blocked"].append(dict(_put_out(row, "own" if row.slot in refused else "request"), quiet=quiet.get(row.slot, 0)))
+            # Its whole Avibe is blocked too, and goes with it when he lets this one go: the card says so.
+            whole = dict(whole=True) if row.slot.rpartition("@")[2] in blocked else {}
+            result["blocked"].append(dict(_put_out(row, "own" if row.slot in refused else "request"), quiet=quiet.get(row.slot, 0), **whole))
     return result
 
 
@@ -327,7 +330,7 @@ def validate(action, data):
     keys = {"add": {"address", "name", "confirmed", "letter"}, "answer": {"id", "answer", "confirmed"},
             "edit": {"id", "name", "remark", "partner"}, "find": {"address"},
             "read": {"id", "bot", "at"}, "hand_over": {"id", "all", "thread"}, "fetch": {"id", "n"}, "own": {"id", "answer"}, "letters": {"box", "card", "bot", "before", "like", "name", "q"},
-            "threads": {"box", "card", "bot", "pages", "like", "name", "q"}, "thread": {"id", "before", "alone"}, "decide": {"id", "answer", "digest"}}.get(action, {"id"})
+            "threads": {"box", "card", "bot", "pages", "like", "name", "q"}, "thread": {"id", "before", "alone"}, "decide": {"id", "answer", "digest", "from"}}.get(action, {"id"})
     listing = action in ("letters", "threads")
     if (not isinstance(data, dict) or data.keys() - keys or type(data.get("confirmed", False)) is not bool
             or type(data.get("all", False)) is not bool or type(data.get("thread", False)) is not bool
@@ -427,8 +430,8 @@ def _add_beside(conn, book, name, label, now, *, wrote=None, confirmed=False, **
     friend = grants.beside(conn, book.binding, label, name)
     if not friend:  # Nobody of it stands there any more since he looked.
         raise MailError("changed")
-    if wrote not in (None, friend.instance_id) and not confirmed:
-        raise MailError("confirm", other_avibe=label)
+    if not confirmed and (warnings := grants.not_of(wrote, friend, now)):
+        raise MailError("confirm", **warnings)
     grants.also(conn, book.scope, friend, name, now, **said)
     return _one(conn, book, friend.instance_id, name)
 
@@ -438,8 +441,9 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
     if address := _ordinary(conn, action, data):
         return mail_people.add(conn, book.scope, address, now, nickname=data.get("name") or None,
                                name=mail_people.given_name(conn, book.scope, address))
-    # He adds whoever wrote this letter. By now somebody else may have that name.
-    wrote = conn.scalar(select(mail_letters.c.peer_instance_id).filter_by(id=data["letter"], route="incoming")) if data.get("letter") else None
+    # He adds whoever wrote this letter. By now somebody else may have that name, or it another key: with a stranger's letter that stands beside it.
+    wrote = conn.scalar(select(func.coalesce(mail_peer_refs.c.peer_instance_id, mail_letters.c.peer_instance_id)).select_from(mail_letters.outerjoin(
+        mail_peer_refs, mail_peer_refs.c.row_id == mail_letters.c.id)).where(mail_letters.c.id == data["letter"], mail_letters.c.route == "incoming")) if data.get("letter") else None
     if expected:
         if not peer or target(conn, book, action, data) != expected:
             raise MailError("changed")

@@ -162,9 +162,13 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
             return mail_pages.look(conn, book, data["id"], strangers=mail_names.strangers_released(conn))
 
     def decide():
+        wanted, renamed = data.get("from"), None
+        if wanted is not None:
+            with admitted() as (conn, book, _, _):
+                renamed = mail_sending.as_from(conn, data["id"], wanted, book.label)
         with admitted(write=True) as (conn, book, _, epoch):
             asked = book.scope, epoch, data["id"], data["digest"], data["answer"] == "send"
-            state = mail_asks.decide(conn, *asked, label=book.label) or mail_sending.decide(conn, *asked)
+            state = mail_asks.decide(conn, *asked, label=book.label, sends_as=wanted) or mail_sending.decide(conn, *asked, sends_as=renamed)
             return dict(state=state)
 
     def run():

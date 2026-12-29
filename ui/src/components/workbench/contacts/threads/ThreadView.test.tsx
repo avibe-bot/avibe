@@ -195,7 +195,17 @@ describe('a mail thread, open', () => {
     render(view(strange([letter(false, zhou), waiting]), { onDecide }));
     expect([...document.querySelectorAll('[data-letter-body]')].pop()?.textContent).toBe('照片收到了。');
     fireEvent.click(document.querySelector<HTMLElement>('[data-send="send"]')!);
-    expect(onDecide).toHaveBeenCalledWith(waiting.id, 'send');
+    expect(onDecide).toHaveBeenCalledWith(waiting.id, 'send', undefined);
+    expect(document.querySelector('select')).toBeNull();  // One address: the letter's head says it.
+  });
+
+  it('lets him send it from another address of the partner', () => {
+    const onDecide = vi.fn();
+    const waiting = letter(true, zhou, { state: 'asks', froms: ['pm@alex', 'jobs@alex'] });
+    render(view(strange([letter(false, zhou), waiting]), { onDecide }));
+    fireEvent.change(document.querySelector('select')!, { target: { value: 'jobs@alex' } });
+    fireEvent.click(document.querySelector<HTMLElement>('[data-send="send"]')!);
+    expect(onDecide).toHaveBeenCalledWith(waiting.id, 'send', 'jobs@alex');
   });
 
   it('offers talking to the partner about a letter of ours too, but not about one that still waits for his answer', () => {

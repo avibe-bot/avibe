@@ -122,7 +122,7 @@ def _letter_lines(letters):
     for a in ordered:
         line = f"  address: {_safe_addr(a['address'])}"
         if a.get("writes_from"):
-            line += "  new letters go out from this one"
+            line += "  new letters go out from this one" + ("; from another one: `vibe send --from NAME`" if len(ordered) > 1 else "")
         if a.get("note"):
             line += f"  note, not seen outside: {_quote_subject(str(a['note']))}"
         lines.append(line)
