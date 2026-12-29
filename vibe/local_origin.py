@@ -16,9 +16,15 @@ import psutil
 
 from config import paths
 from config.v2_config import V2Config
+from core.daemon_pool import DaemonPool
+from core.folder_health import read_folder_sync
 
 logger = logging.getLogger(__name__)
 _KEY = 'avibe_local_origin'
+_WORKER_COUNT = 2
+_WORKERS = DaemonPool(_WORKER_COUNT, thread_name_prefix='local-origin')
+_LOOKUP_TIMEOUT = 0.25
+_PATH_TIMEOUT = 0.04
 
 
 def _endpoint(pair):
@@ -47,6 +53,22 @@ def _connected(sock) -> bool:
         if result == 0 and size.value >= 4:
             return int.from_bytes(data[:4], 'little') == 4
     raise OSError('TCP state unavailable')
+
+
+def _unread(sock) -> int:
+    if sys.platform == 'win32':
+        import ctypes
+
+        count = ctypes.c_ulong()
+        # winsock2.h: FIONREAD returns an unsigned long.
+        if ctypes.windll.ws2_32.ioctlsocket(ctypes.c_size_t(sock.fileno()), ctypes.c_long(0x4004667F),
+                                           ctypes.byref(count)):
+            raise OSError('unread byte count unavailable')
+        return count.value
+    import fcntl
+    import termios
+
+    return int.from_bytes(fcntl.ioctl(sock.fileno(), termios.FIONREAD, bytes(4)), sys.byteorder)
 
 
 def _generation(unavailable):
@@ -96,19 +118,25 @@ class _Binaries:
     def __init__(self, files, unavailable):
         from vibe import remote_access
 
-        self.runtime = _canonical(paths.get_runtime_dir() / 'cloudflared') + os.sep
-        self.files = {_canonical(remote_access._legacy_cloudflared_path())}
-        for path in files:
-            if path:
-                try:
-                    self.files.add(_canonical(path))
-                except Exception as exc:
-                    unavailable(type(exc).__name__)
+        self.runtime = ''
+        self.files = set()
+        runtime = paths.get_runtime_dir() / 'cloudflared'
+        for path in (runtime, remote_access._legacy_cloudflared_path(), *files):
+            if not path:
+                continue
+            try:
+                resolved = read_folder_sync(path, lambda p=path: _canonical(p), timeout=_PATH_TIMEOUT)
+                if path == runtime:
+                    self.runtime = resolved + os.sep
+                else:
+                    self.files.add(resolved)
+            except Exception as exc:
+                unavailable(type(exc).__name__)
 
     def matches(self, process) -> bool:
         # Only the OS path. Process.exe() also guesses from the command line.
         path = os.path.normcase(process._proc.exe())
-        return path in self.files or path.startswith(self.runtime)
+        return path in self.files or bool(self.runtime and path.startswith(self.runtime))
 
 
 class _Connectors:
@@ -122,7 +150,9 @@ class _Connectors:
         self._generation = None
         self._known = set()
         self._scanning = False
+        self.scan_finished = threading.Event()
         self._ready = False
+        self.slots = asyncio.Semaphore(_WORKER_COUNT)
 
     def unavailable(self, reason):
         now = time.monotonic()
@@ -151,6 +181,9 @@ class _Connectors:
                             found.add((pid, process.create_time()))
                     except psutil.NoSuchProcess:
                         continue
+                    except psutil.AccessDenied as exc:
+                        if pid in generation[0]:
+                            self.unavailable(type(exc).__name__)
                     except Exception as exc:
                         complete = False
                         self.unavailable(type(exc).__name__)
@@ -162,6 +195,7 @@ class _Connectors:
                 if generation is self._generation:
                     self._ready = complete
                     self._scanning = False
+                    self.scan_finished.set()
                     return
 
     def _publish(self, generation):
@@ -187,6 +221,8 @@ class _Connectors:
         self._binaries = binaries
         self._generation = generation
         if not self._scanning:
+            if self.scan_finished.is_set():
+                self.scan_finished = threading.Event()
             threading.Thread(target=self._scan, daemon=True).start()
             self._scanning = True
 
@@ -198,7 +234,7 @@ class _Connectors:
                     self._publish(generation)
             except Exception as exc:
                 self.unavailable(type(exc).__name__)
-            return tuple(self._known), self._ready
+            return tuple(self._known), self._ready, self.scan_finished if self._scanning else None
 
     def start(self):
         try:
@@ -206,8 +242,15 @@ class _Connectors:
         except Exception as exc:
             self.unavailable(type(exc).__name__)
 
-    def local(self, sock, client, server) -> bool:
-        candidates, ready = self._refresh()
+    def local(self, sock, client, server):
+        candidates, ready, pending = self._refresh()
+        local = self._local(sock, client, server, candidates)
+        if local and not ready:
+            self.unavailable('incomplete_scan')
+        return local, pending if local else None
+
+    def _local(self, sock, client, server, candidates) -> bool:
+        raw_client, raw_server = client, server
         try:
             client, server = _endpoint(client), _endpoint(server)
         except Exception as exc:
@@ -229,10 +272,22 @@ class _Connectors:
                 continue
             with self._lock:
                 self._known.discard((pid, created))
-        if not ready:
-            self.unavailable('incomplete_scan')
         try:
-            return _connected(sock)
+            if not _connected(sock):
+                return False
+            # Established alone identifies a live peer only with an empty receive queue.
+            if not _unread(sock):
+                return True
+            from vibe.local_caller import CallerGone, _at_the_other_end
+
+            try:
+                pid = _at_the_other_end(raw_client, raw_server)
+                if pid is None:
+                    self.unavailable('unidentified_peer')
+                    return True
+                return (pid, psutil.Process(pid).create_time()) not in candidates
+            except (CallerGone, psutil.NoSuchProcess):
+                return False
         except Exception as exc:
             if sock is not None and sock.fileno() < 0:
                 return False
@@ -245,11 +300,33 @@ class _Connection:
         self.table = table
         self.sock = sock
         self.lookup = None
+        self.pending = None
         self.local = True
 
-    async def inspect(self, client, server):
+    async def _run(self, client, server):
+        # Hold the slot until the worker actually finishes, even on timeout.
+        await self.table.slots.acquire()
         try:
-            self.local = await asyncio.to_thread(self.table.local, self.sock, client, server)
+            job = asyncio.wrap_future(_WORKERS.submit(lambda: self.table.local(self.sock, client, server)))
+        except BaseException:
+            self.table.slots.release()
+            raise
+
+        def finished(future):
+            self.table.slots.release()
+            if not future.cancelled():
+                future.exception()
+
+        job.add_done_callback(finished)
+        return await asyncio.shield(job)
+
+    async def inspect(self, client, server):
+        scan = self.table.scan_finished
+        self.pending = None if scan.is_set() else scan
+        try:
+            self.local, self.pending = await asyncio.wait_for(self._run(client, server), _LOOKUP_TIMEOUT)
+        except asyncio.TimeoutError:
+            self.table.unavailable('lookup_timeout')
         except Exception as exc:
             self.table.unavailable(type(exc).__name__)
         return self.local
@@ -272,11 +349,15 @@ async def check(scope) -> bool:
     connection = scope.get('state', {}).get(_KEY)
     if connection is None:
         return True
-    if connection.lookup is None:
+    if connection.lookup is None or (connection.lookup.done() and connection.pending and connection.pending.is_set()):
         connection.lookup = asyncio.create_task(connection.inspect(scope.get('client'), scope.get('server')))
     return await asyncio.shield(connection.lookup)
 
 
 def allowed(scope) -> bool:
     connection = scope.get('state', {}).get(_KEY)
-    return connection is None or connection.local
+    if connection is None:
+        return True
+    if connection.lookup is None or not connection.lookup.done():
+        connection.table.unavailable('unprepared')
+    return connection.local

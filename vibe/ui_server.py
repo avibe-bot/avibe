@@ -943,7 +943,7 @@ def _trusted_public_origin_matches(
     )
 
 
-def _declared_proxy_admits(config, headers, peer, *, scope, direct_ingress, websocket=False):
+def _declared_proxy_admits(config, headers, peer, *, direct_ingress, websocket=False):
     if direct_ingress or peer is None or not headers.get('x-forwarded-host'):
         return False
     origin = declared_proxy.forwarded_origin(headers, websocket=websocket)
@@ -953,13 +953,13 @@ def _declared_proxy_admits(config, headers, peer, *, scope, direct_ingress, webs
     if not config or _remote_access_host_allowed(config, host):
         return False
     policy = declared_proxy.listener_policy(config)
-    return (policy is not None and policy.admits(peer, origin)
-            and (not peer.is_loopback or local_origin.allowed(scope)))
+    return policy is not None and policy.admits(peer, origin)
 
 
 def _trusted_public_origin_local_request(config: V2Config | None) -> bool:
-    return _declared_proxy_admits(config, request.headers, _request_peer_address(),
-                                  scope=request._request.scope, direct_ingress=_is_direct_ingress_request())
+    peer = _request_peer_address()
+    return (_declared_proxy_admits(config, request.headers, peer, direct_ingress=_is_direct_ingress_request())
+            and (not peer.is_loopback or local_origin.allowed(request._request.scope)))
 
 
 def _is_mutation_guard_exempt() -> bool:
@@ -4299,7 +4299,8 @@ class _SetupNetworkMiddleware:
         if state is not BindingState.UNAVAILABLE and _websocket_is_trusted_docker_loopback_request(conn):
             await self.app(scope, receive, send)
             return
-        if (await asyncio.to_thread(_websocket_trusted_public_origin_local_request, conn, config)
+        if (await asyncio.to_thread(_declared_proxy_admits, config, conn.headers, peer, direct_ingress=False,
+                                    websocket=scope['type'] == 'websocket')
                 and (not peer.is_loopback or await local_origin.check(scope))):
             # The lease belongs to this pair even across binding publication. A
             # subsequent withdrawal must not fall through to another old grant.
@@ -5874,9 +5875,11 @@ def _websocket_is_private_peer_address(address: ipaddress._BaseAddress | None) -
 
 def _websocket_trusted_public_origin_local_request(websocket: Any, config: V2Config | None) -> bool:
     scope = getattr(websocket, 'scope', {}) or {}
-    return _declared_proxy_admits(config, websocket.headers, _websocket_peer_address(websocket),
-                                  scope=scope, direct_ingress=scope.get(DIRECT_INGRESS_SCOPE_KEY) is not None,
-                                  websocket=scope.get('type') == 'websocket')
+    peer = _websocket_peer_address(websocket)
+    return (_declared_proxy_admits(config, websocket.headers, peer,
+                                   direct_ingress=scope.get(DIRECT_INGRESS_SCOPE_KEY) is not None,
+                                   websocket=scope.get('type') == 'websocket')
+            and (not peer.is_loopback or local_origin.allowed(scope)))
 
 
 def _websocket_peer_shares_setup_host_network(

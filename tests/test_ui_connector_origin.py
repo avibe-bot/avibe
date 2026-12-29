@@ -1,5 +1,6 @@
 """Local origin at the UI listener, including reuse and WebSocket upgrades."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import json
 import os
@@ -20,15 +21,21 @@ from config import paths
 from config.v2_config import V2Config
 from core import surface_v1
 from tests.ui_server_test_helpers import _save_config, remote_session_cookie
-from vibe import remote_access, ui_server as ui
+from vibe import local_caller, local_origin, remote_access, ui_server as ui
 
 
 @pytest.fixture
-def bound(tmp_path, monkeypatch):
+def listed_pids(monkeypatch):
+    original = psutil.pids
+    monkeypatch.setattr(psutil, 'pids', lambda: [os.getpid()])
+    return original
+
+
+@pytest.fixture
+def bound(tmp_path, monkeypatch, listed_pids):
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
     monkeypatch.delenv(ui.TRUSTED_PROXY_IPS_ENV, raising=False)
     monkeypatch.delenv(ui.TRUSTED_PUBLIC_ORIGINS_ENV, raising=False)
-    monkeypatch.setattr(psutil, 'pids', lambda: [os.getpid()])
     paths.get_runtime_dir().mkdir(parents=True, exist_ok=True)
     return _save_config(tmp_path, paired=True)
 
@@ -176,7 +183,7 @@ async def test_signed_public_origin_has_identical_session_without_lookup(bound, 
         _nonlocal(await connector(client))
 
 
-async def test_declared_loopback_proxy_on_and_off(bound, connector, lookups, monkeypatch):
+async def test_declared_loopback_proxy_on_and_off(bound, connector, lookups, monkeypatch, caplog):
     monkeypatch.setenv(ui.TRUSTED_PROXY_IPS_ENV, '127.0.0.1')
     monkeypatch.setenv(ui.TRUSTED_PUBLIC_ORIGINS_ENV, 'https://desk.example.test')
     headers = {'X-Forwarded-Host': 'desk.example.test', 'X-Forwarded-Proto': 'https', 'Connection': 'close'}
@@ -188,6 +195,7 @@ async def test_declared_loopback_proxy_on_and_off(bound, connector, lookups, mon
         bound.save()
         assert (await client.get('/api/session', headers=headers)).status_code == 200
         _nonlocal(await connector(client, headers))
+    assert 'reason=unprepared' not in caplog.text
 
 
 @pytest.mark.parametrize('source', ['previous', 'legacy', 'record', 'config'])
@@ -250,6 +258,196 @@ async def test_client_finished_before_local_action(bound, half):
                 sock.close()
             await asyncio.wait_for(done.wait(), 3)
             assert not actions
+
+
+@pytest.mark.parametrize(('size', 'closed', 'recorded'), [
+    (0, False, True), (0, True, True),
+    (30_000, False, True), (30_000, True, True),
+    (5_000_000, False, True), (5_000_000, True, True), (5_000_000, False, False),
+])
+async def test_upload_local_origin(bound, monkeypatch, listed_pids, size, closed, recorded):
+    monkeypatch.setattr(psutil, 'pids', listed_pids)
+    peer = Mock(wraps=local_caller._at_the_other_end)
+    monkeypatch.setattr(local_caller, '_at_the_other_end', peer)
+    sent = asyncio.Event()
+    done = asyncio.Event()
+    actions = []
+
+    async def local_action(scope, receive, send):
+        actions.append(scope['path'])
+        await Response()(scope, receive, send)
+
+    async def observe(scope, receive, send):
+        await sent.wait()
+        await ui._SetupNetworkMiddleware(local_action)(scope, receive, send)
+        done.set()
+
+    program = '''
+import socket, sys
+port, size, closed = map(int, sys.argv[1:])
+sys.stdin.readline()
+with socket.create_connection(('127.0.0.1', port), timeout=3) as sock:
+    sock.sendall(f'POST /upload HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Length: {size}\\r\\n\\r\\n'.encode())
+    sock.settimeout(.2)
+    try:
+        sock.sendall(b'x' * size)
+    except socket.timeout:
+        pass
+    if closed:
+        sock.close()
+    print('ready', flush=True)
+    sys.stdin.readline()
+'''
+    async with _listener(observe) as client:
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, '-I', '-c', program, str(client.base_url.port), str(size), str(int(closed)),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        )
+        try:
+            if recorded:
+                _record(child.pid)
+            child.stdin.write(b'start\n')
+            assert await asyncio.wait_for(child.stdout.readline(), 5) == b'ready\n'
+            sent.set()
+            await asyncio.wait_for(done.wait(), 5)
+            assert actions == ([] if recorded else ['/upload'])
+            if not recorded:
+                peer.assert_called_once()
+        finally:
+            sent.set()
+            child.stdin.close()
+            await asyncio.wait_for(child.wait(), 5)
+
+
+async def test_local_page_uses_independent_worker(connector, lookups, monkeypatch):
+    loop = asyncio.get_running_loop()
+    release = threading.Event()
+    with ThreadPoolExecutor(1) as pool:
+        run = loop.run_in_executor
+        monkeypatch.setattr(loop, 'run_in_executor', lambda executor, *args: run(executor or pool, *args))
+        waiting = run(pool, release.wait, 5)
+        async with _listener() as client:
+            try:
+                result = await asyncio.wait_for(client.get('/api/session'), 1.5)
+            finally:
+                release.set()
+                await waiting
+            assert result.status_code == 200 and result.json()['author_id'] == 'local'
+            assert len(lookups) == 1
+
+
+async def test_busy_origin_workers_have_one_deadline(bound, monkeypatch, caplog):
+    _record()
+    release = threading.Event()
+    calls = []
+
+    def busy(process, kind):
+        calls.append(threading.get_ident())
+        release.wait(5)
+        return []
+
+    monkeypatch.setattr(psutil.Process, 'net_connections', busy)
+    async with _listener() as client:
+        try:
+            requests = [client.get('/api/session') for _ in range(3)]
+            results = await asyncio.wait_for(asyncio.gather(*requests), 1.5)
+            assert len(calls) == 2
+            assert all(r.json()['author_id'] == 'local' for r in results)
+            assert 'reason=lookup_timeout' in caplog.text
+        finally:
+            release.set()
+
+
+async def test_unlisted_executable_permission_does_not_mark_scan_incomplete(bound, monkeypatch, caplog):
+    attempted = threading.Event()
+
+    def denied(process):
+        attempted.set()
+        raise psutil.AccessDenied(process.pid)
+
+    monkeypatch.setattr(type(psutil.Process()._proc), 'exe', denied)
+    async with _listener() as client:
+        assert await asyncio.to_thread(attempted.wait, 2)
+        assert (await client.get('/api/session')).json()['author_id'] == 'local'
+    assert 'reason=AccessDenied' not in caplog.text and 'reason=incomplete_scan' not in caplog.text
+
+
+async def test_keep_alive_rechecks_provisional_local_after_scan(bound, monkeypatch, lookups):
+    release = threading.Event()
+    binary = remote_access._legacy_cloudflared_path()
+    table = []
+
+    def executable(process):
+        release.wait(5)
+        return str(binary)
+
+    async def observe(scope, receive, send):
+        table.append(scope['state'][local_origin._KEY].table)
+        await ui.app(scope, receive, send)
+
+    monkeypatch.setattr(type(psutil.Process()._proc), 'exe', executable)
+    async with _listener(observe) as client:
+        try:
+            first = await client.get('/api/session')
+            assert first.json()['author_id'] == 'local'
+        finally:
+            release.set()
+
+        async def wait_for_scan():
+            while table[0]._scanning:
+                await asyncio.sleep(.005)
+
+        await asyncio.wait_for(wait_for_scan(), 2)
+        second = await client.get('/api/session')
+        assert first.extensions['network_stream'] is second.extensions['network_stream']
+        _nonlocal(second)
+        _nonlocal(await client.get('/api/session'))
+        assert len(lookups) == 1
+
+
+async def test_slow_configured_path_preserves_recorded_identity(bound, monkeypatch, caplog, tmp_path):
+    path = str(tmp_path / 'bin' / 'custom')
+    bound.remote_access.vibe_cloud.cloudflared_path = path
+    bound.save()
+    _record()
+    release = threading.Event()
+    canonical = local_origin._canonical
+
+    def resolve(value):
+        if str(value) == path:
+            release.wait(5)
+        return canonical(value)
+
+    monkeypatch.setattr(local_origin, '_canonical', resolve)
+    async with _listener() as client:
+        try:
+            _nonlocal(await asyncio.wait_for(client.get('/api/session'), 1.5))
+            assert 'reason=FolderTimeout' in caplog.text
+        finally:
+            release.set()
+
+
+async def test_unprepared_local_origin_is_counted_once(bound, caplog):
+    async def observe(scope, receive, send):
+        assert local_origin.allowed(scope) and local_origin.allowed(scope)
+        await Response()(scope, receive, send)
+
+    async with _listener(observe) as client:
+        assert (await client.get('/')).status_code == 200
+    assert sum('reason=unprepared' in message for message in caplog.messages) == 1
+
+
+async def test_queued_peer_without_identity_keeps_local_decision(bound, monkeypatch, caplog):
+    monkeypatch.setattr(local_caller, '_at_the_other_end', lambda *ends: None)
+    with socket.create_server(('127.0.0.1', 0)) as server, socket.create_connection(server.getsockname()) as client:
+        with server.accept()[0] as sock:
+            client.sendall(b'queued')
+            assert sock.recv(1, socket.MSG_PEEK)
+            scope = {'client': sock.getpeername(), 'server': sock.getsockname(), 'state': {
+                local_origin._KEY: local_origin._Connection(local_origin._Connectors(), sock),
+            }}
+            assert await local_origin.check(scope)
+            assert 'reason=unidentified_peer' in caplog.text
 
 
 async def test_keep_alive_shares_one_lookup_and_direct_policy(bound, lookups):
