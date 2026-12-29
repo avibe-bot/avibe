@@ -156,7 +156,7 @@ def _bots(conn: Connection) -> dict[str, str]:
 
 def called(conn: Connection, bot: str, main: str) -> str:
     """How a partner is called wherever its user sees it. The main one may have no name of its own: then it is the page's word for it, `main`."""
-    return _bots(conn).get(bot) or (main if bot == "main" else bot)
+    return (_bots(conn).get(bot) or "").strip() or (main if bot == "main" else bot)
 
 
 def mailbox(conn: Connection, bot: str) -> dict:

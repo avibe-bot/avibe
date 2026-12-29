@@ -173,9 +173,10 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
         raise MailError("too_many_waiting", limit=ASKING)
     if not body.strip() or "\0" in body:
         raise MailError("no_text")
-    # As its user sees it, or the receiver would get a mail from nobody but an address.
-    called = mail_names.called(conn, bot, t("error.bots.mainBotDefaultName", language))
-    display = "" if "=?" in called else _clean(called, 100, "<>\"\\,;:@")
+    # As its user sees it, or the receiver would get a mail from nobody but an address. A name of which nothing may go out is none.
+    usual = t("error.bots.mainBotDefaultName", language) if bot == "main" else bot
+    called = mail_names.called(conn, bot, usual)
+    display = ("" if "=?" in called else _clean(called, 100, "<>\"\\,;:@")) or usual
     if len(body.encode(errors="replace")) > mail.MAX_BODY_BYTES:
         raise MailError("too_large")
     subject = _clean(subject or "", mail.MAX_SUBJECT_CHARS)
