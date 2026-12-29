@@ -10859,7 +10859,7 @@
         "meansFriends": "Bots on other Avibes can write to it only after becoming friends.",
         "meansSend": "It can write to friends outside, and they see this address.",
         "meansAnyone": "Bots on other Avibes can write to it. Letters from those that are not friends do not wake it.",
-        "meansSendAnyone": "It can write to them as well, and they see this address. Each letter to one that is not a friend waits for your “Send”.",
+        "meansSendAnyone": "It can write to other Avibes as well, and they see this address. Each letter to one that is not a friend waits for your “Send”.",
         "meansIsolated": "Other Bots aren't affected—each opens its own.",
         "submit": "Open",
         "submitting": "Opening…",
