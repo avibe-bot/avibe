@@ -1,0 +1,60 @@
+# Redistribution notices
+
+Standard-text entries are canonical license references, not upstream copyright notices.
+Authors and declared expressions are preserved as metadata; no copyright holder is inferred.
+This notice collection is not a legal review.
+
+## MPL-2.0 covered source
+
+The following MPL-2.0 crates are distributed unmodified. Recipients may obtain their covered source
+from the checksum-pinned registry archives or exact upstream commits listed below.
+
+- attohttpc 0.30.1 (unmodified)
+  Registry source: https://static.crates.io/crates/attohttpc/attohttpc-0.30.1.crate
+  SHA-256: 16e2cdb6d5ed835199484bb92bb8b3edd526effe995c61732580439c1a67e2e9
+  Upstream source: https://github.com/sbstp/attohttpc/tree/3235a87496005390f9c64e9d2633f4e952c92b9d
+
+- uniffi 0.31.2 (unmodified)
+  Registry source: https://static.crates.io/crates/uniffi/uniffi-0.31.2.crate
+  SHA-256: 46eefd5468602930da46b1f49d3448c6dfc2e81295f93120f23f8174fd70267f
+  Upstream source: https://github.com/mozilla/uniffi-rs/tree/05b45b110f652d58d94c653992aeb3adc3a094f4
+
+- uniffi_bindgen 0.31.2 (unmodified)
+  Registry source: https://static.crates.io/crates/uniffi_bindgen/uniffi_bindgen-0.31.2.crate
+  SHA-256: c4a0c9b375d32e1365cdb2bdd7cb495eecf6fac851ddbad077412b4ee1888514
+  Upstream source: https://github.com/mozilla/uniffi-rs/tree/05b45b110f652d58d94c653992aeb3adc3a094f4
+
+- uniffi_build 0.31.2 (unmodified)
+  Registry source: https://static.crates.io/crates/uniffi_build/uniffi_build-0.31.2.crate
+  SHA-256: 744fe15bcd3e2b1712a4573a45ce749af19cf28d69027ca5789619014955668c
+  Upstream source: https://github.com/mozilla/uniffi-rs/tree/05b45b110f652d58d94c653992aeb3adc3a094f4
+
+- uniffi_core 0.31.2 (unmodified)
+  Registry source: https://static.crates.io/crates/uniffi_core/uniffi_core-0.31.2.crate
+  SHA-256: eec017b112701681f6fbbe5d92014b5c468eb0b177a94389de03ceec40665095
+  Upstream source: https://github.com/mozilla/uniffi-rs/tree/05b45b110f652d58d94c653992aeb3adc3a094f4
+
+- uniffi_internal_macros 0.31.2 (unmodified)
+  Registry source: https://static.crates.io/crates/uniffi_internal_macros/uniffi_internal_macros-0.31.2.crate
+  SHA-256: 4641669b48fefbc5e80ff08c5004d9c7617fb91232131a6734ab6712779cb04c
+  Upstream source: https://github.com/mozilla/uniffi-rs/tree/05b45b110f652d58d94c653992aeb3adc3a094f4
+
+- uniffi_macros 0.31.2 (unmodified)
+  Registry source: https://static.crates.io/crates/uniffi_macros/uniffi_macros-0.31.2.crate
+  SHA-256: eeb8617ee814de22caf7417bf514715ba0b3f46bd9d5a5d794413fd8282cb737
+  Upstream source: https://github.com/mozilla/uniffi-rs/tree/05b45b110f652d58d94c653992aeb3adc3a094f4
+
+- uniffi_meta 0.31.2 (unmodified)
+  Registry source: https://static.crates.io/crates/uniffi_meta/uniffi_meta-0.31.2.crate
+  SHA-256: 58d5b94fc92803d21b2928bd15c6f06e57609b95caf98ea561c99cda1b6d2a25
+  Upstream source: https://github.com/mozilla/uniffi-rs/tree/05b45b110f652d58d94c653992aeb3adc3a094f4
+
+- uniffi_pipeline 0.31.2 (unmodified)
+  Registry source: https://static.crates.io/crates/uniffi_pipeline/uniffi_pipeline-0.31.2.crate
+  SHA-256: 032739b3ec725576914c15899dedaf080163ced86b6934566c20ec2b20ce90ca
+  Upstream source: https://github.com/mozilla/uniffi-rs/tree/05b45b110f652d58d94c653992aeb3adc3a094f4
+
+- uniffi_udl 0.31.2 (unmodified)
+  Registry source: https://static.crates.io/crates/uniffi_udl/uniffi_udl-0.31.2.crate
+  SHA-256: fc0a1d0a0252ce1af9e8ce78ba67ac0d8937fb2bedaf10cbddd43d3614d06ec6
+  Upstream source: https://github.com/mozilla/uniffi-rs/tree/05b45b110f652d58d94c653992aeb3adc3a094f4

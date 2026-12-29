@@ -1,46 +1,71 @@
-# Android Iroh qualification (#6793, PR 1)
+# Android Iroh packaging and runtime evidence (#6793)
 
-The same-Wi-Fi path needs an Android binding. First establish the cost and
-loadability of the official `computer.iroh:iroh-android:1.2.0` artifact.
+The same-Wi-Fi path ships the official
+`computer.iroh:iroh-android:1.2.0` binding in every Android application
+variant. Cloudflare remains the authenticated rendezvous and automatic
+per-stream fallback; Iroh carries only validated LAN traffic.
 
-- [x] Keep the dependency, desktop resource exclusions and probe in an
-  opt-in debug build. Ordinary APKs retain their existing dependencies and
-  notices. This slice adds no routing, account, network or UI behavior.
-- [x] Compare the qualification APK with the same app built without Iroh.
-  Check the actual archives for all four Android ABIs, native sizes and
-  desktop payloads. A missing ABI or a bundled desktop library can pass
-  compilation, so inspect the ZIP entries after packaging.
-- [x] Run the probe on a disposable emulator. Install the application context
-  and round-trip a public endpoint ID through the native binding. This catches
-  loader and JNI failures that archive inspection cannot detect.
+- [x] Package only the four supported Android ABIs: `armeabi-v7a`,
+  `arm64-v8a`, `x86`, and `x86_64`. Exclude desktop Iroh resources from every
+  variant.
+- [x] Build debug, unsigned release, and `irohProbe` normally, under strict
+  Gradle dependency verification. No qualification property or opt-in build
+  is required.
+- [x] Generate the in-app Android notice inventory from the exact resolved
+  runtime graph. The shipping graph has exactly 17 Maven coordinates, plus the
+  libffi 3.4.4 native code bundled by JNA 5.15.0. The Iroh native inventory
+  contains 340 Android-target Cargo crates, the Rust 1.99.1 standard library,
+  260 unique notice texts, and 10 MPL-2.0 source offers. Canonical license
+  texts retain the seven standard-class crates' declared author lists.
+- [x] Prove verification fails closed by corrupting the checked-in SHA-256 for
+  `iroh-android-1.2.0.aar` in an isolated project and requiring offline
+  `releaseRuntimeClasspath` resolution to reject that artifact.
+- [x] Run the probe on a disposable API 35 arm64 emulator. It installs the
+  Android context, binds two endpoints, validates the exact peer ID, opens the
+  production CONNECT transport, preserves prefetched TLS bytes after the HTTP
+  200 response, and proves that closing a stream cancels a blocked native read.
 
-Before shipping Iroh, cover the binding (MIT or Apache-2.0), JNA (LGPL-2.1
-or later or Apache-2.0), and bundled native and JVM dependencies in the
-product notice review. The qualification APK is for local testing only.
+The universal unsigned release APK is 55,193,447 bytes. The debug APK is
+57,779,196 bytes and the probe APK is 57,779,260 bytes. The native payloads
+inside each APK are:
+
+| ABI | `libiroh_ffi.so` | `libjnidispatch.so` |
+| --- | ---: | ---: |
+| `armeabi-v7a` | 8,936,756 bytes | 122,372 bytes |
+| `arm64-v8a` | 12,831,624 bytes | 168,280 bytes |
+| `x86` | 14,261,880 bytes | 120,256 bytes |
+| `x86_64` | 14,389,448 bytes | 118,688 bytes |
+
+The earlier packaging qualification measured a 51,857,508-byte universal APK
+increase from adding Iroh to the same mobile assets. The release remains a
+single universal APK for the four confirmed ABIs; ABI splits are outside this
+change.
 
 ## Reproduce
 
 Use the Android build prerequisites in `android/README.md`. From `android/`,
-build the three APKs together so the debug baseline and probe share the same
-mobile bundle. `-PqualifyIroh=true` adds a separate debug build type for this
-invocation. The release APK stays unsigned.
+build and inspect all three APKs under strict dependency verification. The
+release APK stays unsigned.
 
 ```sh
-./gradlew -PqualifyIroh=true :app:assembleDebug :app:assembleRelease :app:assembleIrohProbe
+./gradlew --dependency-verification strict \
+  :app:assembleDebug :app:assembleRelease :app:assembleIrohProbe
 python3 tests/iroh_apks.py
+python3 tests/dependency_verification.py
 ```
 
 On a fresh emulator, set `ANDROID_SERIAL` to its exact `emulator-NNNN` serial
-and use the same isolated ADB server as the emulator. The probe runs without
-opening an activity or connecting to an instance.
+and use the same isolated ADB server as the emulator. The probe is fully local:
+it does not open an activity or connect to a user instance.
 
 ```sh
 adb -s "${ANDROID_SERIAL:?Set the emulator serial}" install app/build/outputs/apk/irohProbe/app-irohProbe.apk
 adb -s "$ANDROID_SERIAL" shell am instrument -w bot.avibe.android.irohprobe/bot.avibe.android.IrohProbe
 ```
 
-Require both `INSTRUMENTATION_RESULT: iroh=context and endpoint ID OK` and
-`INSTRUMENTATION_CODE: -1` (Android `RESULT_OK`). The API 35 arm64 emulator
-passed. The debug APK was 3,381,281 bytes and the probe was 55,238,789 bytes
-(+51,857,508 bytes). These are universal APK sizes. The Honor 50 and the
-other three ABIs still need runtime checks before claiming device coverage.
+Require
+`INSTRUMENTATION_RESULT: iroh=context, endpoint bind, CONNECT stream and blocked-read cancellation OK`
+and `INSTRUMENTATION_CODE: -1` (Android `RESULT_OK`).
+
+The API 35 arm64 emulator passed. Runtime validation on the Honor 50 and on
+the other three ABIs remains pending before claiming that device coverage.

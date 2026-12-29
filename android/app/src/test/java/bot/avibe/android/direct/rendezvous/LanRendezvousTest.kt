@@ -31,6 +31,16 @@ class LanRendezvousTest {
         InstanceCookies { cookieUrl = it; credentials }, { now },
     )
 
+    @Test fun onlyCanonicalManagedHostsAreEligibleBeforeNativeSetup() {
+        assertTrue(isManagedInstanceHost(host))
+        for (bad in listOf(
+            "avibe.bot", "app.avibe.bot", "alex-app.avibe.bot.evil", "alex-app.avibe.bot:443",
+            "Alex-app.avibe.bot", "-app.avibe.bot",
+        )) {
+            assertFalse(bad, isManagedInstanceHost(bad))
+        }
+    }
+
     @Test fun postUsesOnlyTheSelectedOriginAndItsSession() {
         credentials = "other=ignored; $cookie"
         val offer = rendezvous().fetch()!!
