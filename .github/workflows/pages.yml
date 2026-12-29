@@ -1,0 +1,83 @@
+name: Half B of 6972, pages (Chromium + WebKit)
+
+on:
+  push:
+    branches: [check/half-b-6972]
+    paths: ["halfb/pages/**", ".github/workflows/pages.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  pages:
+    name: Half B 6972 Pages (${{ matrix.browser }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "22.23.4"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - name: Install counted PR 6972 wheel (halfb/wheel.sh new) and verify provenance
+        run: |
+          set -euo pipefail
+          halfb/wheel.sh new
+          (cd /tmp && "$RUNNER_TEMP/new/bin/python" -c "import vibe, importlib.metadata; from vibe.ui_server import get_ui_dist_path; print('WHEEL_VIBE:', vibe.__file__, 'VER:', importlib.metadata.version('avibe-os'), 'UI_DIST:', get_ui_dist_path().resolve())")
+      - name: Install Playwright (${{ matrix.browser }})
+        working-directory: halfb/pages
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps "${{ matrix.browser }}"
+      - name: Run installed service bridge + Playwright (${{ matrix.browser }})
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/work-pages"
+          mkdir -p "$WORK"
+          PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/new/bin/python" halfb/pages/bridge.py "$RUNNER_TEMP/new" "$WORK" > "$WORK/bridge.log" 2>&1 &
+          BRIDGE_PID=$!
+          trap 'kill $BRIDGE_PID 2>/dev/null || true; wait $BRIDGE_PID 2>/dev/null || true' EXIT
+          for i in $(seq 1 240); do
+            if [ -f "$WORK/bridge-ready.json" ]; then
+              cat "$WORK/bridge-ready.json"
+              break
+            fi
+            if ! kill -0 "$BRIDGE_PID" 2>/dev/null; then
+              echo "Bridge exited early:" >&2
+              cat "$WORK/bridge.log" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          test -f "$WORK/bridge-ready.json"
+          export HALFB_CTRL_URL="http://127.0.0.1:18973"
+          export HALFB_BASE_URL="http://127.0.0.1:5123"
+          export HALFB_PAGES_ARTIFACTS="$PWD/halfb/pages/artifacts"
+          cd halfb/pages
+          RC=0
+          npx playwright test --config=playwright.config.ts --project="${{ matrix.browser }}" pages.spec.ts || RC=$?
+          curl -fsS -X POST http://127.0.0.1:18973/shutdown >/dev/null 2>&1 || true
+          wait "$BRIDGE_PID" || true
+          cp "$WORK/replay.jsonl" "$WORK/bridge.log" "$HALFB_PAGES_ARTIFACTS/${{ matrix.browser }}/" 2>/dev/null || true
+          exit $RC
+      - name: Upload Pages artifacts (${{ matrix.browser }})
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: halfb-6972-pages-${{ matrix.browser }}
+          path: halfb/pages/artifacts
+          retention-days: 7

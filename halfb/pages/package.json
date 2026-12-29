@@ -1,0 +1,9 @@
+{
+  "name": "halfb-6972-pages",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@playwright/test": "1.56.1",
+    "@types/node": "^22.0.0"
+  }
+}
