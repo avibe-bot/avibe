@@ -163,6 +163,9 @@ const leftBehind = (place: string) => `${place.trimStart()}里会多出今天建
 /** Which passkey stays, in the words of the flow: 「第一把」 when adding, 「另一把」 when changing. */
 type Kept = '第一把' | '另一把';
 
+/** Why a passkey just made is not taken: the reason, what it left behind, how to find out, and the way on. */
+type Refusal = { error?: string; aside?: string; look?: string; goOn?: string };
+
 /** Beside a passkey whose place was never recorded, a new one in Apple Passwords may or may not be a second
  *  place, and only its owner knows. So it stops here and says why, and `goOn` takes his word for it: it goes on
  *  to step 3 with the passkey just made, and creates no other. `look` is how he finds out: the one just made is
@@ -171,15 +174,32 @@ type Kept = '第一把' | '另一把';
 const unrecorded = (kept: Kept) => ({
   error: `${kept}存在哪里没有记录，它可能也在${APPLE_PASSWORDS}里，所以这把没有加到保险库里。请把这把存到别的地方。`,
   aside: leftBehind(APPLE_PASSWORDS),
-  look: `拿不准就打开「密码」搜 avibe：不止一把，${kept}多半就在里面。`,
+  look: `拿不准就打开「密码」搜 avibe-vault：不止一把，${kept}多半就在里面。`,
   goOn: `${kept}不在${APPLE_PASSWORDS}里，就存这里`,
 });
 
-/** The new one went where the passkey that stays is known to be. */
-const samePlace = (kept: Kept, place: string) => ({
-  error: `这把也存在${place}里，和${kept}是同一个位置，没有加到保险库里。请选别的位置再试一次。`,
-  aside: leftBehind(place),
+/** The other way round: the new one's store did not say who it is, or named itself in a way Avibe does not know
+ *  (Apple Passwords does on some devices). A doubt is never taken for a second place, so it stops here too; `goOn`
+ *  goes on with the passkey just made. Looking into Apple's list helps only while the one that stays may be there. */
+const unrecognised = (kept: Kept, stays: VaultKey) => ({
+  error: `认不出这把存在哪里，它可能和${kept}在同一个位置，所以没有加到保险库里。请把这把存到别的地方。`,
+  aside: leftBehind('那个位置'),
+  look: stays.place && stays.place !== APPLE_PASSWORDS
+    ? undefined
+    : `拿不准就打开「密码」搜 avibe-vault：不止一把，这把和${kept}多半都在里面。`,
+  goOn: `它和${kept}不在同一个位置，就存这里`,
 });
+
+/** The new one went where the passkey that stays is. Avibe can know that much without knowing the store's name. */
+const samePlace = (kept: Kept, place: string | null) => (place
+  ? {
+      error: `这把也存在${place}里，和${kept}是同一个位置，没有加到保险库里。请选别的位置再试一次。`,
+      aside: leftBehind(place),
+    }
+  : {
+      error: `这把和${kept}存在同一个位置，没有加到保险库里。请选别的位置再试一次。`,
+      aside: leftBehind('那个位置'),
+    });
 
 /** The store itself refused, before making anything: it holds the passkey that stays or, on a second try, the
  *  one just refused. Avibe is not told which, nor which store it was, so the sentence claims neither. */
@@ -195,26 +215,29 @@ export function AddCreateWindow({
   first: VaultKey;
   phone?: boolean;
   placesOpen?: boolean;
-  refused?: 'same-place' | 'unsupported' | 'unrecorded' | 'held';
+  refused?: 'same-place' | 'unsupported' | 'unrecorded' | 'unrecognised' | 'held';
 }) {
   const taken = vaultKeyTakes(first);
-  const refusal = {
-    'same-place': taken ? samePlace('第一把', taken) : {},
+  const refusal: Record<NonNullable<typeof refused>, Refusal> = {
+    'same-place': samePlace('第一把', first.place ? taken : null),
     unsupported: {
       error: '存在这个位置的通行密钥打不开保护档，没有加到保险库里。请选别的位置再试一次。',
       aside: leftBehind('那个位置'),
     },
     unrecorded: unrecorded('第一把'),
+    unrecognised: unrecognised('第一把', first),
     held: HELD,
   };
+  const { error, aside, look, goOn }: Refusal = refused ? refusal[refused] : {};
   return (
     <KeyWindow
       step={2}
       title="在另一个位置创建第二把"
-      {...(refused ? refusal[refused] : {})}
+      error={error}
+      aside={aside}
       action={{ label: '创建第二把通行密钥' }}
-      links={refused === 'unrecorded' ? [refusal.unrecorded.goOn] : undefined}
-      hint={refused === 'unrecorded' ? refusal.unrecorded.look : undefined}
+      links={goOn ? [goOn] : undefined}
+      hint={look}
     >
       <p>{putElsewhere(first, phone)}</p>
       {taken === APPLE_PASSWORDS ? <OtherPlaces open={placesOpen} /> : null}
@@ -283,25 +306,28 @@ export function ReplaceConfirmWindow({ old, other }: { old: VaultKey; other: Vau
 /** 更换, step 2: a new one, or, with another passkey still in hand, the old one ended now without it. */
 export function ReplaceCreateWindow({ other, refused, phone }: {
   other: VaultKey | null;
-  refused?: 'same-place' | 'unrecorded' | 'held';
+  refused?: 'same-place' | 'unrecorded' | 'unrecognised' | 'held';
   phone?: boolean;
 }) {
   const taken = other ? vaultKeyTakes(other) : null;
-  const refusal = {
-    'same-place': taken ? samePlace('另一把', taken) : {},
+  const refusal: Record<NonNullable<typeof refused>, Refusal> = {
+    'same-place': samePlace('另一把', other?.place ? taken : null),
     unrecorded: unrecorded('另一把'),
+    unrecognised: other ? unrecognised('另一把', other) : {},
     held: HELD,
   };
+  const { error, aside, look, goOn }: Refusal = refused ? refusal[refused] : {};
   let where = '可以和旧的存在同一个位置，也可以换个地方。';
   if (other) where = taken && taken !== APPLE_PASSWORDS ? `请保存到与${taken}分开的地方。` : putElsewhere(other, phone);
   return (
     <KeyWindow
       step={2}
       title="创建新的通行密钥"
-      {...(refused ? refusal[refused] : {})}
+      error={error}
+      aside={aside}
       action={{ label: '创建新的通行密钥' }}
-      hint={refused === 'unrecorded' ? refusal.unrecorded.look : undefined}
-      links={[...(refused === 'unrecorded' ? [refusal.unrecorded.goOn] : []), ...(other ? ['手边没有新的，先让旧的作废'] : [])]}
+      hint={look}
+      links={[...(goOn ? [goOn] : []), ...(other ? ['手边没有新的，先让旧的作废'] : [])]}
     >
       <p>{where}</p>
     </KeyWindow>
