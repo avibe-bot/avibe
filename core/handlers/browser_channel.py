@@ -78,7 +78,7 @@ class Admission:
         return self.owner.instance, self.owner.binding, self.owner.pairing_epoch
 
 
-@dataclass(frozen=True)
+@dataclass(eq=False)
 class PendingSnapshot:
     hold_id: str
     operation_id: str
@@ -86,6 +86,18 @@ class PendingSnapshot:
     chain: str
     deadline: float
     result: asyncio.Future[SnapshotResult | str] = field(repr=False)
+    parked: bool = False  # The read waits for this stream to release its attachment.
+
+    def frame(self):
+        return {"type": "browser.read", "hold_id": self.hold_id, "operation_id": self.operation_id, "kind": "snapshot"}
+
+
+class CustodyProjection(dict):
+    """A stream marker whose revision stays local."""
+
+    def __init__(self, frame, revision):
+        super().__init__(frame)
+        self.revision = revision
 
 
 @dataclass
@@ -102,6 +114,7 @@ class Connection:
     closed: asyncio.Event = field(default_factory=asyncio.Event)
     terminal_code: str | None = None
     pending_offers: dict[str, int] = field(default_factory=dict, repr=False)
+    deferred_offers: set[str] = field(default_factory=set, repr=False)
     account_changed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     account_refresh: asyncio.Task[None] | None = field(default=None, repr=False)
     predecessor_hold_id: str | None = None
@@ -109,7 +122,9 @@ class Connection:
     verified_hold_id: str | None = None
     authority_paused: bool = False
     retained_hold_id: str | None = None
-    custody_projection: tuple[str, int] | None = None
+    custody_projection: tuple[str, int] | None = None  # Last revision released by this stream.
+    deferred_hold_id: str | None = None
+    pending_proof_reply: str | None = None
 
 
 _ACCOUNT_HOLD_FIELDS = ("predecessor_hold_id", "retained_hold_id", "verified_hold_id", "recovered_hold_id")
@@ -163,8 +178,11 @@ class BrowserChannel:
                 if not self._account_connection_live(connection) or (grant := connection.admission.account) is None:
                     return
             due = grant.checked_at + _account_recheck_interval(connection)
+            retry = time.monotonic() + ACCOUNT_RETRY_DELAY
             if connection.authority_paused:
-                due = time.monotonic() + ACCOUNT_RETRY_DELAY
+                due = retry
+            elif connection.deferred_hold_id or connection.deferred_offers:
+                due = min(due, retry)
             delay = due - time.monotonic()
             if delay > 0:
                 try:
@@ -233,11 +251,14 @@ class BrowserChannel:
         async with self._lock:
             if not self._account_connection_live(connection) or connection.admission is not admission:
                 return
+            recovering = connection.authority_paused
+            hold_id = connection.verified_hold_id
+            deferred = hold_id is not None and connection.deferred_hold_id == hold_id
             try:
                 row = await _write(
                     _apply_account_refresh, admission, generation=self.generation, checked_at=checked_at,
-                    denied=result_received and authority is None, recovery_hold_id=connection.verified_hold_id
-                    if connection.authority_paused and authority is not None else None,
+                    denied=result_received and authority is None,
+                    recovery_hold_id=hold_id if (recovering or deferred) and authority is not None else None,
                 )
             except BrowserRegistrationChanged:
                 await self._detach_locked(connection)
@@ -265,15 +286,22 @@ class BrowserChannel:
                     logger.warning("Browser request cleanup failed after authorization check")
                 return
             connection.admission = replace(admission, account=replace(grant, authority=authority, checked_at=checked_at))
-            if connection.authority_paused:
-                connection.authority_paused = False
-                if row is not None and row["ended_reason"]:
+            connection.authority_paused = False
+            connection.deferred_hold_id = None
+            if row is not None:
+                if row["ended_reason"]:
                     self._clear_ended_grant(connection, row)
-                elif row is not None and _match_grant(row, connection.admission) and (
-                    row["wait_started_at"] is not None or self._receiving_turn_live(row["session_id"], row["owner_turn_id"])
-                ):
-                    self._send_recovery(connection, "attached", row["id"], row)
-                    connection.recovered_hold_id = row["id"]
+                elif _match_grant(row, connection.admission):
+                    receivable = row["wait_started_at"] is not None or self._receiving_turn_live(
+                        row["session_id"], row["owner_turn_id"],
+                    )
+                    if receivable:
+                        self._queue_custody(connection, row, recovering=recovering)
+                    elif deferred and not recovering and connection.custody_projection != (hold_id, row["revision"]):
+                        self._send_recovery(connection, "pending", hold_id)
+                        connection.recovered_hold_id = None
+            self._retry_offers(connection)
+            if recovering or deferred:
                 self._notify_grants_changed()
             connection.account_changed.set()
 
@@ -353,6 +381,10 @@ class BrowserChannel:
         connection.closed.set()
         connection.account_changed.set()
         connection.pending_offers.clear()
+        connection.deferred_offers.clear()
+        connection.deferred_hold_id = None
+        connection.custody_projection = None
+        connection.pending_proof_reply = None
         if connection.admission.account is not None:
             _cancel_snapshot(connection, "connection_interrupted")
             self._notify_grants_changed()
@@ -374,6 +406,7 @@ class BrowserChannel:
             payload["hold_id"] = hold_id
         if code == "attached":
             payload["waiting_for_user"] = row["wait_started_at"] is not None
+            payload = CustodyProjection(payload, row["revision"])
         elif code == "ended" and row is not None and row["ended_reason"]:
             payload["reason"] = row["ended_reason"]
         self._send(connection, payload)
@@ -391,8 +424,11 @@ class BrowserChannel:
             if row is not None and not connection.closed.is_set():
                 if code in {"attached", "pending"}:
                     connection.verified_hold_id = row["id"]
+                if code == "pending" and connection.recovered_hold_id == row["id"]:
+                    connection.recovered_hold_id = None
                 if code == "attached":
                     connection.recovered_hold_id = row["id"]
+                    connection.pending_proof_reply = row["id"]
             if proof is None:
                 if connection.retained_hold_id == connection.predecessor_hold_id and connection.verified_hold_id is None:
                     connection.retained_hold_id = None
@@ -504,15 +540,39 @@ class BrowserChannel:
         from core.handlers.browser_account_channel import BrowserRegistrationChanged
 
         async with self._lock:
-            if connection.authority_paused or connection.closed.is_set():
+            if connection.closed.is_set():
                 return None
-            try:
-                return await asyncio.to_thread(_offer_frame, connection, request_id, generation=self.generation)
-            except BrowserRegistrationChanged:
-                await self._detach_locked(connection)
-            except MobileError:
-                pass  # The offer can be retried once the connection is current.
+            if not connection.authority_paused:
+                try:
+                    frame = await asyncio.to_thread(_offer_frame, connection, request_id, generation=self.generation)
+                except BrowserRegistrationChanged:
+                    await self._detach_locked(connection)
+                    return None
+                except MobileError as error:
+                    if error.status != 503:
+                        self._forget_offer(connection, request_id)
+                        return None
+                except (OSError, SQLAlchemyError, SQLiteError):
+                    if connection.admission.account is None:
+                        raise
+                else:
+                    if frame is None:
+                        self._forget_offer(connection, request_id)
+                    return frame
+            if connection.pending_offers.get(request_id, 0) > time.time():
+                connection.deferred_offers.add(request_id)
+                connection.account_changed.set()
             return None
+
+    def _retry_offers(self, connection):
+        if not connection.deferred_offers:
+            return
+        now = time.time()
+        for request_id, expires_at in connection.pending_offers.items():
+            if request_id in connection.deferred_offers and expires_at > now:
+                # The stream revalidates the pending ID before reading its target/title.
+                self._send(connection, {"type": "handover.offer", "request_id": request_id})
+        connection.deferred_offers.clear()
 
     async def snapshot(self, caller: CallerContext, hold_id: str) -> dict:
         chain = _chain(caller)
@@ -529,7 +589,7 @@ class BrowserChannel:
                 connection = self._by_device.get(row["device_id"])
                 eligible = (connection is not None and self._account_connection_live(connection)
                             and not connection.authority_paused and _match_grant(row, connection.admission)
-                            and hold_id in (connection.recovered_hold_id, connection.verified_hold_id))
+                            and connection.verified_hold_id == hold_id)
                 if eligible and not _account_expired(connection.admission):
                     row = await asyncio.to_thread(
                         _snapshot_admission, caller, hold_id, connection.admission, generation=self.generation,
@@ -540,20 +600,18 @@ class BrowserChannel:
                         raise MobileError("user_turn", 409)
                     if not self._account_connection_live(connection):
                         raise MobileError("browser_offline", 409)
-                    if connection.recovered_hold_id != hold_id:
+                    if connection.snapshot is not None:
+                        raise MobileError("busy", 409)
+                    if not _released(connection, hold_id):
                         # The browser proved consent before the owner Turn was live.
                         self._send_recovery(connection, "attached", hold_id, row)
                         connection.recovered_hold_id = hold_id
-                    if connection.snapshot is not None:
-                        raise MobileError("busy", 409)
                     pending = PendingSnapshot(
                         hold_id, secrets.token_hex(16), caller.session_id, chain,
                         loop.time() + SNAPSHOT_TIMEOUT, loop.create_future(),
                     )
                     connection.snapshot = pending
-                    self._send(connection, {
-                        "type": "browser.read", "hold_id": hold_id, "operation_id": pending.operation_id, "kind": "snapshot",
-                    })
+                    self._send(connection, pending.frame())
                     break
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -610,7 +668,7 @@ class BrowserChannel:
             pending.result.cancel()
 
     def _authorize_snapshot(self, connection: Connection, pending: PendingSnapshot, row, *, require_fresh=True) -> None:
-        if (connection.closed.is_set() or connection.recovered_hold_id != pending.hold_id
+        if (connection.closed.is_set() or not _released(connection, pending.hold_id)
                 or connection.authority_paused):
             raise MobileError("connection_interrupted", 409)
         _require_snapshot_grant(row, connection.admission, pending)
@@ -627,6 +685,10 @@ class BrowserChannel:
         pending = connection.snapshot
         if (pending is None or pending.operation_id != frame["operation_id"]
                 or pending.result.done() or asyncio.get_running_loop().time() >= pending.deadline):
+            return None
+        if not _released(connection, pending.hold_id):
+            # Never ahead of the attachment it depends on; custody_frame requeues it.
+            pending.parked = True
             return None
         try:
             row = await asyncio.to_thread(_snapshot_grant, connection.admission, pending,
@@ -742,6 +804,7 @@ class BrowserChannel:
 
     @staticmethod
     def _forget_offer(connection: Connection, request_id: str) -> None:
+        connection.deferred_offers.discard(request_id)
         if connection.pending_offers.pop(request_id, None) is not None:
             connection.account_changed.set()
 
@@ -786,15 +849,18 @@ class BrowserChannel:
         async with self._lock:
             chain = _chain(caller)
             if self.generation:
-                connection, notify, reconnect = await self._write_operation(
+                connection, parked, reconnect = await self._write_operation(
                     _park_grant, caller, hold_id, connections=self._by_device.copy(),
                 )
                 if connection is not None and connection.verified_hold_id == hold_id:
                     _cancel_snapshot(connection, "user_turn")
                     if reconnect:
                         await self._detach_locked(connection)
-                    elif notify and self._account_connection_live(connection) and not connection.authority_paused:
-                        self._send(connection, {"type": "hold.waiting_for_user", "hold_id": hold_id})
+                    elif self._account_connection_live(connection):
+                        if parked is not None and not connection.authority_paused:
+                            self._queue_custody(connection, parked)
+                        else:
+                            self._defer_custody(connection, hold_id)
                 self._notify_grants_changed()
                 return
             connection = next((c for c in self._by_device.values() if c.hold and c.hold.id == hold_id), None)
@@ -822,9 +888,15 @@ class BrowserChannel:
                 if self._receiving_turn_live(session_id, turn_id):
                     try:
                         resumed = await self._write_operation(_resume_grants, session_id, turn_id, role, delivery_ids)
-                    except MobileError as error:
-                        if error.code != "authorization_unavailable":
+                    except (MobileError, OSError, SQLAlchemyError, SQLiteError) as error:
+                        if isinstance(error, MobileError) and error.status != 503:
                             raise
+                        # Delivery acceptance can have already transferred
+                        # custody. Re-read verified holds after refresh; never
+                        # infer that a failed projection undid the receipt.
+                        for connection in self._connections.values():
+                            if connection.verified_hold_id and self._account_connection_live(connection):
+                                self._defer_custody(connection, connection.verified_hold_id)
                         resumed = []
                     for connection in tuple(self._connections.values()):
                         await self._project_ended(connection)
@@ -832,18 +904,11 @@ class BrowserChannel:
                         connection = self._by_device.get(row["device_id"])
                         if connection is None or not _match_grant(row, connection.admission):
                             continue
-                        if not await self._can_notify_grant(connection, row):
-                            continue
-                        if connection.verified_hold_id == row["id"] and row["wait_started_at"] is None:
-                            projection = (row["id"], row["revision"])
-                            if connection.custody_projection == projection:
-                                continue
-                            if connection.recovered_hold_id == row["id"]:
-                                self._send(connection, {"type": "hold.resumed", "hold_id": row["id"]})
-                            else:
-                                self._send_recovery(connection, "attached", row["id"], row)
-                                connection.recovered_hold_id = row["id"]
-                            connection.custody_projection = projection
+                        # Check rollover even if end projection already
+                        # cleared the verified hold on this connection.
+                        if (await self._can_notify_grant(connection, row)
+                                and connection.verified_hold_id == row["id"] and row["wait_started_at"] is None):
+                            self._queue_custody(connection, row)
                     if resumed:
                         self._notify_grants_changed()
         async with self._lock:
@@ -927,8 +992,94 @@ class BrowserChannel:
             await self._detach_locked(connection)
             return False
         except (MobileError, OSError, SQLAlchemyError, SQLiteError):
+            if self._account_connection_live(connection) and connection.verified_hold_id == row["id"]:
+                self._defer_custody(connection, row["id"])
             return False
-        return current and self._account_connection_live(connection) and not connection.authority_paused
+        if not self._account_connection_live(connection):
+            return False
+        if not current or connection.authority_paused:
+            if connection.verified_hold_id == row["id"]:
+                self._defer_custody(connection, row["id"])
+            return False
+        return True
+
+    @staticmethod
+    def _defer_custody(connection, hold_id):
+        # Remember the hold, not the frame or row. Custody can change again
+        # before fresh authority is installed by the final writer.
+        connection.deferred_hold_id = hold_id
+        connection.account_changed.set()
+
+    def _queue_custody(self, connection, row, *, recovering=False):
+        hold_id = row["id"]
+        if recovering or connection.recovered_hold_id != hold_id:
+            self._send_recovery(connection, "attached", hold_id, row)
+            connection.recovered_hold_id = hold_id
+        else:
+            kind = "hold.waiting_for_user" if row["wait_started_at"] is not None else "hold.resumed"
+            self._send(connection, CustodyProjection({"type": kind, "hold_id": hold_id}, row["revision"]))
+
+    async def custody_frame(self, connection, marker, *, stream_available):
+        """Re-read the exact hold and release its revision at the stream boundary."""
+        from core.handlers.browser_account_channel import BrowserRegistrationChanged
+
+        hold_id = marker["hold_id"]
+        async with self._lock:
+            if not self._account_connection_live(connection) or connection.verified_hold_id != hold_id:
+                return None
+            if not stream_available or connection.authority_paused:
+                self._defer_custody(connection, hold_id)
+                return None
+            try:
+                row = await asyncio.to_thread(_read_custody_projection, connection.admission, hold_id,
+                                              generation=self.generation)
+            except BrowserRegistrationChanged:
+                await self._detach_locked(connection)
+                return None
+            except (MobileError, OSError, SQLAlchemyError, SQLiteError):
+                self._defer_custody(connection, hold_id)
+                return None
+            if row is None or not _match_grant(row, connection.admission):
+                return None
+            if row["ended_reason"]:
+                self._clear_ended_grant(connection, row)
+                return None
+            projection = (hold_id, row["revision"])
+            emitted = connection.custody_projection
+            # An explicit consent proof still needs a receipt even if this
+            # stream already announced the same revision unsolicited.
+            proof_reply = connection.pending_proof_reply == hold_id
+            if not proof_reply and emitted == projection:
+                connection.deferred_hold_id = None
+                return None
+            if not proof_reply and marker.revision != row["revision"]:
+                self._defer_custody(connection, hold_id)
+                return None
+            waiting = row["wait_started_at"] is not None
+            connection.pending_proof_reply = None
+            connection.deferred_hold_id = None
+            if not waiting and not self._receiving_turn_live(row["session_id"], row["owner_turn_id"]):
+                connection.recovered_hold_id = None
+                return {"type": "hold.recovery", "code": "pending", "hold_id": hold_id}
+            connection.custody_projection = projection
+            connection.recovered_hold_id = hold_id
+            pending = connection.snapshot
+            if pending is not None and pending.parked and pending.hold_id == hold_id and not pending.result.done():
+                pending.parked = False
+                self._send(connection, pending.frame())
+            if proof_reply or emitted is None or emitted[0] != hold_id:
+                return {"type": "hold.recovery", "code": "attached", "hold_id": hold_id, "waiting_for_user": waiting}
+            return {"type": "hold.waiting_for_user" if waiting else "hold.resumed", "hold_id": hold_id}
+
+    @staticmethod
+    def released_frame(connection, frame):
+        """Record what the stream is about to write. The only place a withdrawal is released."""
+        hold_id = frame.get("hold_id")
+        if frame["type"] == "hold.recovery" and frame["code"] == "pending":
+            if _released(connection, hold_id):
+                connection.custody_projection = None
+            if connection.snapshot is not None and connection.snapshot.hold_id == hold_id:
+                _cancel_snapshot(connection, "connection_interrupted")
 
     async def _read_attached_grants(self, connection, ids):
         if not ids or not self._account_connection_live(connection):
@@ -950,6 +1101,12 @@ class BrowserChannel:
 
     def _clear_ended_grant(self, connection, row, *, as_reply=False):
         hold_id = row["id"]
+        if connection.deferred_hold_id == hold_id:
+            connection.deferred_hold_id = None
+        if connection.pending_proof_reply == hold_id:
+            connection.pending_proof_reply = None
+        if connection.custody_projection is not None and connection.custody_projection[0] == hold_id:
+            connection.custody_projection = None
         matched = False
         for field in _ACCOUNT_HOLD_FIELDS:
             if getattr(connection, field) == hold_id:
@@ -1097,14 +1254,18 @@ def _snapshot_grant(admission, pending, *, generation, allow_expired_account=Fal
         return row
 
 
-def _grant_notification_current(admission, row, *, generation):
+def _read_custody_projection(admission, hold_id, *, generation):
     from core.handlers.browser_account_channel import admission_writer
 
     with admission_writer(scope=admission.scope, admission=admission, generation=generation,
                           max_age=ACCOUNT_ACTIVE_MAX_AGE) as (db, _):
-        current = grants.find(db, hold_id=row["id"])
-        return (current is not None and not current["ended_reason"] and _match_grant(current, admission)
-                and current["revision"] == row["revision"])
+        return grants.find(db, hold_id=hold_id)
+
+
+def _grant_notification_current(admission, row, *, generation):
+    current = _read_custody_projection(admission, row["id"], generation=generation)
+    return (current is not None and not current["ended_reason"] and _match_grant(current, admission)
+            and current["revision"] == row["revision"])
 
 
 def _park_grant(caller, hold_id, *, decision, scope, connections=None):
@@ -1115,19 +1276,20 @@ def _park_grant(caller, hold_id, *, decision, scope, connections=None):
         row = _authorize_grant_row(db, caller, grants.find(db, hold_id=hold_id), _decision_generation(decision))
         if row["wait_started_at"] is None:
             grants.change(db, row, wait_started_at=datetime.now(timezone.utc).isoformat())
+            row = grants.find(db, hold_id=hold_id)
         connection = connections.get(row["device_id"]) if connections is not None else None
         if connection is None or connection.verified_hold_id != hold_id or not _match_grant(row, connection.admission):
-            return connection, False, False
+            return None, None, False
         # The caller can park the grant while offline. Only its notification
         # depends on the connection's account authority.
         try:
             require_admission_current(db, scope=connection.admission.scope, decision=decision,
                                       admission=connection.admission, max_age=ACCOUNT_ACTIVE_MAX_AGE)
         except BrowserRegistrationChanged:
-            return connection, False, True
+            return connection, None, True
         except MobileError:
-            return connection, False, False
-        return connection, True, False
+            return connection, None, False
+        return connection, row, False
 
 
 def _register_continuation(caller, hold_id, occurrence_id, *, decision, scope):
@@ -1288,6 +1450,10 @@ def _chain(caller: CallerContext) -> str:
     return chain
 
 
+def _released(connection: Connection, hold_id) -> bool:
+    return connection.custody_projection is not None and connection.custody_projection[0] == hold_id
+
+
 def _owns_wait(connection: Connection, wait: ReplyWait) -> bool:
     return connection.wait is wait and connection.hold is not None and connection.hold.id == wait.hold_id
 
@@ -1362,6 +1528,7 @@ def _account_recheck_interval(connection: Connection) -> float:
     for request_id, expires_at in list(connection.pending_offers.items()):
         if expires_at <= now:
             del connection.pending_offers[request_id]
+            connection.deferred_offers.discard(request_id)
     if connection.hold is not None or connection.pending_offers or any(getattr(connection, field) for field in _ACCOUNT_HOLD_FIELDS):
         return ACCOUNT_ACTIVE_MAX_AGE - ACCOUNT_RECHECK_LEAD
     return ACCOUNT_IDLE_MAX_AGE - ACCOUNT_IDLE_RECHECK_LEAD
