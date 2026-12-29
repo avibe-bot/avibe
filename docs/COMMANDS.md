@@ -525,7 +525,7 @@ Interrupt the active backend execution for the current scope.
 
 - In threaded platforms, a plain `stop` or `/stop` in-thread may also be recognized by the message path.
 - This command does not change routing or clear historical state by itself.
-- In a chat bound to a partner, `/stop` stops the partner itself, as Stop on the page does, whichever room its work came from. What waits then goes on. Only an administrator of this Avibe can do this, in a direct chat and in a group; everyone else gets a short answer that says so.
+- In a chat bound to a partner, `/stop` stops the partner itself, as Stop on the page does, whichever room its work came from. What waits then goes on. Only people marked as Admin in this Avibe (the owner sets this in Settings, under Direct Messages) can do this, in a direct chat and in a group; everyone else gets a short answer that says so.
 
 ### `/bind <code>`
 

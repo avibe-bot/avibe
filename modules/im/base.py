@@ -336,7 +336,8 @@ class BaseIMClient(ABC):
 
     async def authorize_message(self, *, message_id, reply_thread=None, stop_text=None, **kwargs):
         """Bind denials stay final. Answer just the one control in a partner room."""
-        from core.auth import AuthResult, log_partner_stop
+        from core.auth import AuthResult
+        from core.partner_stop import log_partner_stop
 
         text = kwargs.get("text", "") if stop_text is None else stop_text
         thread = kwargs.get("thread_id") or reply_thread
