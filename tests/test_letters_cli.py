@@ -1251,6 +1251,7 @@ def _wire_real_box(homes, which: str, sid: str):
 
 def test_real_server_join_send(homes, monkeypatch, capsys):  # noqa: F811
     homes.start()
+    _ensure_full_schema(homes, "One")
     parser = cli.build_parser()
     monkeypatch.setattr(internal_client, "control_request_sync", _wire_real_send(homes, "One", "ses_alice"))
     monkeypatch.setattr(sys, "stdin", io.StringIO("Hello from Alice\n"))
@@ -1274,6 +1275,7 @@ def test_real_server_join_send(homes, monkeypatch, capsys):  # noqa: F811
 
 def test_real_server_join_inbox(homes, monkeypatch, capsys):  # noqa: F811
     homes.start()
+    _ensure_full_schema(homes, "One")
     parser = cli.build_parser()
     monkeypatch.setattr(internal_client, "control_request_sync", _wire_real_send(homes, "One", "ses_alice"))
     monkeypatch.setattr(sys, "stdin", io.StringIO("Hello from Alice\n"))
@@ -1299,6 +1301,7 @@ def test_real_server_join_inbox(homes, monkeypatch, capsys):  # noqa: F811
 
 def test_real_server_join_outbox(homes, monkeypatch, capsys):  # noqa: F811
     homes.start()
+    _ensure_full_schema(homes, "One")
     parser = cli.build_parser()
     monkeypatch.setattr(internal_client, "control_request_sync", _wire_real_send(homes, "One", "ses_alice"))
     monkeypatch.setattr(sys, "stdin", io.StringIO("Hello from Alice\n"))
@@ -1619,7 +1622,7 @@ def test_every_pre_storage_letter_send_code_from_server_modules_never_prints_not
         def __init__(self, exc: Exception):
             self.exc = exc
 
-        def send(self, session_id, address, subject, body, *, reply_to=None):
+        def send(self, session_id, address, subject, body, *, reply_to=None, topic=None):
             raise self.exc
 
     target = Address("qa", "harbor")

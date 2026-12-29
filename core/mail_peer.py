@@ -789,6 +789,9 @@ class PeerMailStore:
             if not row.receipt or not row.request:
                 mail.outbox_end(conn, target, "failed")
                 return None
+            if mail_friends._entry(conn, scope, "blocked", row.target_id):  # His no is newer than his yes.
+                mail.outbox_end(conn, target, "contact_blocked")
+                return None
             letter = conn.execute(select(letters.c.from_addr, letters.c.from_bot).filter_by(id=row.row_id)).first()
             peer = peer or Peer(**json.loads(row.peer_json))
             if not letter or row.target_id != peer.instance_id:

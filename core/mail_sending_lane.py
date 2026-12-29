@@ -50,7 +50,7 @@ class OutgoingMail(Beside):
             return [], False
         with self.engine.connect() as conn:
             now, scope = mail._now(), asdict(here[0])
-            asks = mail_asks.lost(conn, scope, self._epoch()) or time.monotonic() >= self.cards_rest_until and mail_asks.carding(conn, scope, now)
+            asks = time.monotonic() >= self.cards_rest_until and (mail_asks.lost(conn, scope, self._epoch()) or mail_asks.carding(conn, scope, now))
             if not asks and not mail_names.sending_released(conn):
                 return [], False
             if not (asks or store.due(conn, scope, now) or time.monotonic() >= self.cards_rest_until and store.carding(conn, scope, now) or self._outcomes_due(conn, scope, now) or store.unsettled(conn, scope, now)):

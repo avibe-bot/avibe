@@ -160,7 +160,7 @@ def _shut(homes, what):
         homes.switch_off("One")
     with engine.begin() as conn:
         if what == "blocked":
-            conn.execute(models.mail_changes.insert().values(**asdict(homes.store("One").binding), instance_id="Two", state="blocked", key_id="k", change_json="{}", overflow=0, created_at="t"))
+            conn.execute(models.mail_changes.insert().values(**asdict(homes.store("One").binding), instance_id="Two", state="blocked", key_id="k", change_json="{}", overflow=0))
         elif what == "blocked by him":
             mail_friends._put(conn, asdict(homes.store("One").binding), "blocked", "Two", dict(label="two", address="bob", name=None), mail._now())
         elif what == "the partner is off":
@@ -194,6 +194,7 @@ def test_who_becomes_a_friend_meanwhile_gets_it_all_the_same(homes, by_now):
         _api(homes, "One", "add", address="bob@two", confirmed=True)
     else:
         homes.make_friends()
+    assert _card(homes, uid)["who"]["kind"] == ("friend" if by_now == "friend" else "stranger")
     assert _yes(homes, "One", uid) == "sending"
     homes.tick("One")
     _pull(homes)
@@ -212,6 +213,26 @@ def test_whom_he_blocks_is_not_written_to_and_what_waits_ends(homes, shell):
         mail_asks.orphans(conn, scope, epoch)
     assert _states(homes) == [("failed", "contact_blocked")] and _questions(homes) == []
     assert shell("One", "send", "bob@two", text="x") == (1, "Not sent: your user has blocked two.\n")
+
+
+@pytest.mark.parametrize("blocks", [False, True])
+def test_whom_he_blocks_after_his_yes_gets_nothing_either(homes, blocks):
+    """It could not leave when he pressed. His no is newer."""
+    _open(homes)
+    uid = _send(homes, asked=False).row_id
+    homes.relay.override["strangers/send"] = 503, {"error": "unavailable"}
+    assert _yes(homes, "One", uid) == "sending"
+    homes.tick("One")
+    if blocks:
+        _block(homes)
+    homes.relay.override.clear()
+    _rounds(homes)
+    assert len(homes.relay.strangers) == (not blocks) and _states(homes)[0][0] == ("failed" if blocks else "accepted")
+
+
+def _block(homes):
+    with homes.services["One"].engine.begin() as conn:
+        mail_friends._put(conn, asdict(homes.store("One").binding), "blocked", "Two", dict(label="two", address="bob", name=None), mail._now())
 
 
 def test_the_sixth_is_refused_with_the_reason(homes, shell):
@@ -299,7 +320,7 @@ def test_whatever_ends_what_waits_ends_what_asks_too(homes, how):
             mail_names.edit(conn, "add", dict(bot="alice", name="desk", writes_from=True))
             mail_names.edit(conn, "close", dict(bot="alice", name="alice"))
         elif how == "a new key that he blocks":
-            conn.execute(models.mail_changes.insert().values(**asdict(store.binding), instance_id="Two", state="pending", key_id="k", change_json="{}", overflow=0, created_at="t"))
+            conn.execute(models.mail_changes.insert().values(**asdict(store.binding), instance_id="Two", state="pending", key_id="k", change_json="{}", overflow=0))
     if how == "another pairing":
         PeerMailStore(store.store, replace(store.binding, local_instance_id="Other"), "one").remember_address("its epoch")
     elif how == "a new key that he blocks":
@@ -351,6 +372,14 @@ def test_an_opponent_who_does_whatever_he_likes(homes, monkeypatch, seed):
                 number = conn.scalar(select(models.mail_numbers.c.number).filter_by(row_id=row.id))
                 mail_box.withdraw(conn, "alice", number)
 
+    def block_and_let_go():
+        """What waited or was on its way ends with it, whatever he had said."""
+        _block(homes)
+        homes.tick("One")
+        with homes.services["One"].engine.begin() as conn:
+            mail_asks.orphans(conn, asdict(homes.store("One").binding), homes.services["One"]._scope[0].pairing_epoch)
+            conn.execute(work.delete().filter_by(kind="blocked"))
+
     def close_and_open():
         with homes.services["One"].engine.begin() as conn:
             mail_names.close_mailbox(conn, "alice", mail._now())
@@ -371,7 +400,7 @@ def test_an_opponent_who_does_whatever_he_likes(homes, monkeypatch, seed):
             mail_asks.orphans(conn, asdict(homes.store("One").binding), "of another owner")
         assert standing() == [] or "asks" not in mail.NOT_GONE  # The version before does not know them, and leaves them lying.
 
-    acts = [write, write, write, lambda: press("send"), lambda: press("send"), lambda: press("decline"), take_back, close_and_open, start, reset, another_owner,
+    acts = [write, write, write, lambda: press("send"), lambda: press("send"), lambda: press("decline"), take_back, close_and_open, block_and_let_go, start, reset, another_owner,
             lambda: homes.relay.advance(dice.choice((60, 4000, 90_000, 400_000))), lambda: homes.tick("One"), lambda: homes.tick("Two")]
     for _ in range(60):
         act = dice.choice(acts)

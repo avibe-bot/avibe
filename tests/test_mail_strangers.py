@@ -48,7 +48,9 @@ def _send(homes, body="hello", name="One", to="bob", *, asked=True, **kwargs):
 
 def _press(homes, name="One"):
     """The same for the newest letter that his partner wrote by the command; then it is tried."""
-    assert _yes(homes, name, _rows(homes, name, "outgoing")[-1].id) == "sending"
+    with homes.services[name].engine.connect() as conn:
+        uid = conn.scalar(select(models.mail_outbox.c.row_id).filter_by(state="asks").order_by(models.mail_outbox.c.queued_at.desc()))
+    assert _yes(homes, name, uid) == "sending"
     homes.tick(name)
 
 

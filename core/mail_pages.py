@@ -296,6 +296,8 @@ def thread(conn, book, names, uid, *, before=None, alone=False, strangers=True) 
             # Of ours, under which name, address and subject it goes: none need be that of the thread, nor what its partner is called by now.
             **({"from": row.from_addr.removesuffix(mail._SUFFIX), "fromName": row.display or None, "subject": row.subject,
                 "otherSubject": mail_threads.matter(row.subject) != mail_threads.matter(summary[0]["subject"])} if head["mine"] else dict(reason=head["reason"], replyTo=json.loads(row.outside).get("reply_to") if row.outside else None))))
+        if head["state"] == "asks" and (entry := conn.execute(select(friends.c.entry_id).filter_by(**scope, instance_id=row.peer_instance_id).where(friends.c.state.in_(("friend", "stopped")))).first()):
+            result[-1]["who"].update(kind="friend", id=entry.entry_id)  # He has become one while it waited: nobody is told that he is not in Contacts.
     last = next((row for row in reversed(rows) if row.route == "incoming"), None)
     ordinary = bool(last) and "@" in (last.peer_instance_id or "")
     blockable = bool(last) and summary[0]["box"] == "strangers" and not (
