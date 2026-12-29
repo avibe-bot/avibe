@@ -2136,30 +2136,272 @@ async def test_the_stop_check_budgets_exactly_the_request_the_drop_leaves(monkey
     assert seen and seen[0] == model.conversation_requests[-1]
 
 
-async def test_an_overflow_after_streamed_output_is_never_retried():
-    # The adapter streamed text, then reported overflow without a partial: the user saw output, so no retry.
-    model = Model([*history(), [TextDelta(0, "partial answer"), OVERFLOW]], [[Done(assistant(CHECKPOINT))]])
-    agent = make_agent(model, tools=[reader(tokens(3_000))])
-    await run(agent)
-    events = await run(agent, row="second")
-    assert events[-1].reason == "context_exhausted"
-    assert not model.checkpoint_requests and len(model.conversation_requests) == 4
+@pytest.mark.parametrize("refusal", ["delta", "partial", "replacement", "closing"])
+async def test_an_overflow_after_streamed_output_is_never_retried(refusal):
+    # The same true limit applies after reopening. Sending a full request again would interrupt it too.
+    store = InMemoryTranscriptStore()
+    await _history_on_a_large_window(store, [3_000] * 8)
+    before = await store.load("session")
+    partial = assistant("partial answer", stop_reason="error")
+    silent = [Done(assistant("", stop_reason="refusal"))]
+    prefix = [silent, silent] if refusal == "replacement" else []
+    if refusal == "closing":
+        prefix = [[Done(assistant("work finished"))]]
+
+    async def closing(message):
+        return input_row("closing", "last request")
+
+    def provider(request):
+        if len(_calls(request)) <= 5:
+            return [Done(assistant("answered"))]
+        if refusal == "delta":
+            return [TextDelta(0, "partial answer"), OVERFLOW]
+        return [replace(OVERFLOW, partial=partial)] if refusal == "partial" else [OVERFLOW]
+
+    model = Model([*prefix, provider, provider])
+    agent = make_agent(model, store=store, selection=LARGE, closing=closing if refusal == "closing" else None)
+    events = await run(agent, "please continue", row="second")
+    assert events[-1].reason == "context_exhausted" and events[-1].cause.kind == "overflow"
+    assert not model.checkpoint_requests and len(model.requests) == len(prefix) + 1
+    rows = await store.load("session")
+    assert rows[:len(before)] == before
+    assert sum(row.message == partial for row in rows) == (refusal == "partial")
+    fresh = make_agent(model, store=store, selection=LARGE)
+    resumed = await run(fresh, "next", row="third")
+    assert resumed[-1].reason == "completed" and len(model.requests) == len(prefix) + 2
+    assert events[-1].overflow_relieved and not resumed[-1].overflow_relieved
+    assert _calls(model.requests[-1]) == _calls(model.requests[-2])[-4:]
+    assert model.requests[-1].messages[-1].content == (text("next"),)
+
+
+@pytest.mark.parametrize("answer_tokens", [1, 800])
+async def test_interrupted_overflow_only_commits_a_drop_that_frees_room(answer_tokens):
+    # A short old question still costs its whole size in the memo, plus framing. A cut at half can grow the
+    # request. Moving the old answer out too only helps if that answer is large enough to pay for the framing.
+    model = Model([[Done(assistant(tokens(answer_tokens)))], [TextDelta(0, "half"), OVERFLOW]])
+    agent = make_agent(model, selection=LARGE, context=ContextConfig(host=Host(typed={"old": tokens(200)})))
+    await run(agent, tokens(200), row="old")
+    events = await run(agent, "next", row="new")
+    assert len(model.requests) == 2 and events[-1].cause.kind == "overflow"
+    rows = await agent.store.load("session")
+    drops = [r for r in rows if r.kind == "compaction"]
+    assert bool(drops) == events[-1].overflow_relieved == (answer_tokens == 800)
+    if drops:
+        assert len(drops) == 1 and drops[0].payload["tokens_after_estimate"] < 1_000
+        assert tokens(200) in drops[0].payload["summary"]
+
+
+@pytest.mark.parametrize("partial_tokens", [30, 3_000])
+async def test_interrupting_the_first_tool_batch_counts_the_partial_before_promising_room(partial_tokens):
+    # No history can move, but the result can shrink. Editing it isn't relief if the partial costs more.
+    partial = assistant(tokens(partial_tokens), stop_reason="error")
+    model = Model([call("read", "first", path="f"), [replace(OVERFLOW, partial=partial)]])
+    agent = make_agent(model, tools=[reader(tokens(2_000))])
+    events = await run(agent)
+    assert len(model.requests) == 2 and events[-1].cause.kind == "overflow"
+    rows = await agent.store.load("session")
+    assert [r.message for r in rows if r.kind == "response"][-1] == partial
+    assert any(r.kind == "context_edit" for r in rows) == events[-1].overflow_relieved == (partial_tokens == 30)
+
+
+async def test_a_provider_with_a_smaller_window_can_answer_after_more_than_four_refusals():
+    store = InMemoryTranscriptStore()
+    await _history_on_a_large_window(store, [4_000] * 24)
+    before = await store.load("session")
+
+    def provider(request):
+        # The reported maximum in OVERFLOW is deliberately unrelated to this provider's cutoff.
+        return [OVERFLOW] if len(_calls(request)) > 1 else [Done(assistant("accepted"))]
+
+    model = Model([provider] * 10, [[OVERFLOW]] * 2)
+    events = await run(make_agent(model, store=store, selection=LARGE), "keep this", row="live")
+    assert events[-1].reason == "completed"
+    attempts = model.conversation_requests
+    assert len(attempts) >= 5 and len(model.checkpoint_requests) == 2
+    assert all(request.messages[-1].content == (text("keep this"),) for request in attempts)
+    assert all(len(_calls(a)) > len(_calls(b)) for a, b in zip(attempts, attempts[1:]))
+    assert (await store.load("session"))[:len(before)] == before
 
 
 async def test_a_provider_that_always_overflows_stops_after_two_checkpoint_calls():
     def overflow(request):
         return [OVERFLOW]
 
-    model = Model([*_long_context(8), *[overflow] * 10], [overflow] * 10)
+    model = Model([*_long_context(8), *[overflow] * 16], [overflow] * 10)
     agent = make_agent(model, tools=[reader(tokens(1_500))])
     events = await run(agent)
     assert len(model.checkpoint_requests) == 2
-    # The reads, then the refused request: its normal and rolling checkpoints are refused too, which uses the run's
-    # bound up, so each later refusal is answered by a drop; the fourth refusal of the request ends the run.
-    assert len(model.conversation_requests) == 8 + 4
-    assert events[-1].reason == "context_exhausted"
+    # Use only mechanical cuts from here. Do not spend the newest batch's three halvings on old history.
+    attempts = model.conversation_requests[8:]
+    assert [len(_calls(request)) for request in attempts] == [8, 4, 2, 1, 1, 1, 1]
+    assert events[-1].reason == "context_exhausted" and events[-1].cause.kind == "tool_output_too_large"
     drops = [row.payload for row in await agent.store.load("session") if row.kind == "compaction"]
-    assert [(drop["mode"], drop["reason"]) for drop in drops] == [("dropped", "overflow")] * 3
+    assert not drops  # no request accepted the shorter history, not even the last tool-only trial
+    assert not [row for row in await agent.store.load("session") if row.kind == "context_edit"]
+
+
+async def test_a_large_kept_input_does_not_turn_halving_into_one_send_per_step():
+    # A 60k input dominates every cut; counting it used to cost one upload per 300-token step.
+    def respond(request):
+        return [OVERFLOW] if len(_calls(request)) > 10 else [Done(assistant("ok"))]
+
+    model = Model([*_long_context(60), *[respond] * 64], [[OVERFLOW]] * 2)
+    agent = make_agent(model, tools=[reader(tokens(300))], selection=LARGE)
+    events = await run(agent, tokens(60_000))
+    assert events[-1].reason == "completed"
+    attempts = model.conversation_requests[60:]
+    assert [len(_calls(request)) for request in attempts] == [60, 30, 15, 7]
+    assert all(any(m.content == (text(tokens(60_000)),) for m in r.messages) for r in attempts)
+    assert len([r for r in await agent.store.load("session") if r.kind == "compaction"]) == 1
+
+
+@pytest.mark.parametrize("end", ["refuse", "accept", "write_failure", "disconnect", "stop"])
+async def test_only_the_accepted_overflow_view_is_published_before_its_output(end):
+    # An always-refusing route used to leave even a healthy successor without the recent thread.
+    # Check the store at dispatch, at first visible output and again after cold reopen, not just the retry sizes.
+    store = InMemoryTranscriptStore()
+    await _history_on_a_large_window(store, [4_000] * 24)
+    before = await store.load("session")
+    route = ModelSelection(ENDPOINT, replace(LARGE.capabilities, context_window=1_000_000))
+    accepted = []
+    during = []
+
+    class Provider(Model):
+        async def stream(self, request, cancel):
+            self.requests.append(deepcopy(request))
+            during.append([r.kind for r in (await store.load("session"))[len(before):]])
+            if is_checkpoint(request) or request_tokens(request.system, request.tools, request.messages) > 12_000:
+                yield OVERFLOW
+            elif end == "stop":
+                agent.abort("stop during trial")
+                yield OVERFLOW
+            elif end == "disconnect":
+                yield ProviderError("network", "gone", False)
+            elif end == "refuse":
+                yield OVERFLOW
+            else:
+                accepted.append(request)
+                yield TextDelta(0, "answer")
+                yield Done(assistant("answer"))
+
+    if end == "write_failure":
+        async def fail(*args, **kwargs):
+            raise OSError("cannot publish cut")
+        store.append_payloads = fail
+    model = Provider()
+    agent = make_agent(model, store=store, selection=route)
+    events = []
+    at_delta = []
+    async for event in agent.run(input_row("live", "now"), turn_id="live"):
+        events.append(event)
+        if isinstance(event, AssistantTextDelta):
+            at_delta.append([r.kind for r in (await store.load("session"))[len(before):]])
+    assert all(kinds == ["input"] for kinds in during)
+    assert len(model.checkpoint_requests) == 2 and len(model.conversation_requests) >= 5
+    rows = await store.load("session")
+    if end == "accept":
+        assert events[-1].reason == "completed" and at_delta == [["input", "compaction"]]
+        assert [r.kind for r in rows[len(before):]] == ["input", "compaction", "response"]
+        assert project(rows[:-1]).messages == accepted[0].messages
+    else:
+        assert not at_delta and [r.kind for r in rows[len(before):]] == ["input"]
+        assert not any(isinstance(e, CompactionFinished) for e in events)
+        if end == "write_failure":
+            assert accepted and events[-1].cause.kind == "overflow"
+    good = Model([[Done(assistant("ok"))]])
+    assert (await run(make_agent(good, store=store, selection=route), "next", row="next"))[-1].reason == "completed"
+    expected = (*accepted[0].messages, assistant("answer")) if end == "accept" else model.conversation_requests[0].messages
+    assert good.requests[0].messages[:-1] == expected
+
+
+async def test_a_cut_made_in_several_tries_links_to_a_row_that_exists():
+    store = InMemoryTranscriptStore()
+    await _history_on_a_large_window(store, [3_000] * 40)
+
+    class Smaller(Model):
+        async def stream(self, request, cancel):
+            self.requests.append(deepcopy(request))
+            yield OVERFLOW if is_checkpoint(request) or len(_calls(request)) > self.limit else Done(assistant("noted"))
+
+    for turn, limit in enumerate((12, 2)):
+        model = Smaller(); model.limit = limit
+        events = await run(make_agent(model, store=store, selection=LARGE), "go on", row=f"t{turn}")
+        assert events[-1].reason == "completed"
+        assert sum(len(_calls(r)) > limit for r in model.conversation_requests) > 1  # more than one try
+    cuts = [row for row in await store.load("session") if row.kind == "compaction"]
+    assert [cut.payload["previous_compaction_id"] for cut in cuts] == [None, *(cut.row_id for cut in cuts[:-1])]
+
+
+@pytest.mark.parametrize("stop", ["stop", "refusal"])
+async def test_an_empty_done_accepts_the_smaller_overflow_view(stop):
+    # No delta precedes a quiet tick or silent refusal. Losing the accepted cut makes every tick pay again
+    # and sends the one refusal replacement at the original, rejected size.
+    store = InMemoryTranscriptStore()
+    await _history_on_a_large_window(store, [3_000] * 8)
+
+    def provider(request):
+        if len(_calls(request)) > 5:
+            return [OVERFLOW]
+        return [Done(assistant("", stop_reason=stop))]
+
+    model = Model([provider] * 4, [[OVERFLOW]] * 2)
+    agent = make_agent(model, store=store, selection=LARGE, speaks_by_send=True)
+    events = await run(agent, "tick", row="tick")
+    requests = model.conversation_requests
+    assert len(_calls(requests[0])) == 8 and len(_calls(requests[1])) == 4
+    if stop == "refusal":
+        assert [e.kind for e in events if isinstance(e, AgentError)] == ["refusal"]
+        assert len(requests) == 4 and requests[1].messages == requests[2].messages
+        assert _calls(requests[3]) == _calls(requests[1])
+    else:
+        assert events[-1].reason == "completed" and len(requests) == 2
+    again = Model([[Done(assistant("ok"))]])
+    await run(make_agent(again, store=store, selection=LARGE), "next", row="next")
+    assert _calls(again.requests[0]) == _calls(requests[1])
+
+
+@pytest.mark.parametrize("partial", [False, True])
+async def test_a_second_interruption_before_an_answer_cannot_take_another_cut(partial):
+    # A false overflow after every first word must not consume the entire thread in successive Turns.
+    store = InMemoryTranscriptStore()
+    await _history_on_a_large_window(store, [3_000] * 8)
+    for index in range(2):
+        error = replace(OVERFLOW, partial=assistant("half")) if partial else OVERFLOW
+        model = Model([[TextDelta(0, "half"), error]])
+        events = await run(make_agent(model, store=store, selection=LARGE), row=f"question-{index}")
+        assert [e.kind for e in events if isinstance(e, AgentError)] == ["overflow"]
+        assert events[-1].overflow_relieved is (index == 0)
+    assert len([r for r in await store.load("session") if r.kind == "compaction"]) == 1
+
+
+@pytest.mark.parametrize("accept", [True, False])
+async def test_steer_during_a_provisional_drop_stays_on_acceptance_or_failure(accept):
+    # A steer is a real input even when the row used to project the next trial is not.
+    store = InMemoryTranscriptStore()
+    await _history_on_a_large_window(store, [2_000] * 12)
+    steered = []
+
+    class Provider(Model):
+        async def stream(self, request, cancel):
+            self.requests.append(deepcopy(request))
+            if not is_checkpoint(request) and len(self.conversation_requests) == 2:
+                steered.append(await agent.steer(input_row("steer", "additional request")))
+            if accept and len(self.conversation_requests) == 3:
+                yield Done(assistant("answered"))
+            else:
+                yield OVERFLOW
+
+    model = Provider()
+    agent = make_agent(model, store=store, selection=LARGE)
+    events = await run(agent, row="live")
+    assert steered == [True] and (events[-1].reason == "completed") == accept
+    assert all(req.messages[-1].content == (text("additional request"),) for req in model.conversation_requests[2:])
+    rows = await store.load("session")
+    assert sum(r.row_id == "steer" for r in rows) == 1
+    if accept:
+        assert project(rows[:-1]).messages == model.requests[-1].messages
+    else:
+        assert project(rows).messages[:-1] == model.requests[0].messages
 
 
 async def test_one_compaction_is_in_flight_per_session():

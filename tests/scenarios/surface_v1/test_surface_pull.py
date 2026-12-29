@@ -798,10 +798,13 @@ async def test_socket_unicode_steer_preserves_active_request(launch_turns, surfa
             await socket.send(json.dumps({"type": "input.text", "request_id": "unicode", "text": "你" * 700}, ensure_ascii=False))
             assert (await _recv(socket))["type"] == "input.accepted"
             async with asyncio.timeout(5):
-                while manager._steer.await_count < 1:
+                # The row is written once the steer has been accepted, a moment after it was sent.
+                while True:
+                    with engine.connect() as conn:
+                        if conn.scalar(select(messages.c.id).where(messages.c.content_text == "你" * 700)):
+                            break
                     await asyncio.sleep(.01)
-            with engine.connect() as conn:
-                assert conn.scalar(select(messages.c.id).where(messages.c.content_text == "你" * 700))
+            manager._steer.assert_awaited_once()
             finish.set()
             receipts = [await _poll(socket, rid, terminal=True) for rid in ("first", "unicode")]
             assert all(receipt["completed"] for receipt in receipts)
