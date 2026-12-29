@@ -1157,6 +1157,60 @@ impl RuntimeHost {
         }
     }
 
+    /// Confirms that no Avibe service is serving `origin` and that the target
+    /// home's `runtime/service.lock` is free.
+    ///
+    /// Probes `/ready` first and `service.lock` second so neither a starting
+    /// service (which acquires `service.lock` before binding `/ready`) nor a
+    /// stopping service (which closes `/ready` before releasing `service.lock`)
+    /// can slip through as absent. Fails closed (`false`) whenever the shell is
+    /// stopping, `origin` or `avibe_home` cannot be resolved, `/ready` does not
+    /// return `Presence::Absent` within `probe_timeout`, or `service.lock` is
+    /// held or unreadable.
+    pub async fn confirm_service_absent_for_rollback(
+        &self,
+        origin: Option<&LoopbackOrigin>,
+        avibe_home: Option<&Path>,
+    ) -> bool {
+        if self.launched_runtime().stopping {
+            return false;
+        }
+        let Some(origin) = origin else {
+            return false;
+        };
+        let home = match avibe_home {
+            Some(home) => home.to_path_buf(),
+            None => {
+                let launcher = self.launcher.clone();
+                let Some(home) =
+                    tokio::task::spawn_blocking(move || launcher.resolve().ok().and_then(|r| r.runtime_home()))
+                        .await
+                        .ok()
+                        .flatten()
+                else {
+                    return false;
+                };
+                home
+            }
+        };
+        let presence = tokio::time::timeout(self.settings.probe_timeout, self.probe.presence(origin, None))
+            .await
+            .ok();
+        if presence != Some(Presence::Absent) {
+            return false;
+        }
+        let lock_state = tokio::task::spawn_blocking(move || {
+            if !std::fs::metadata(&home).is_ok_and(|meta| meta.is_dir()) {
+                return crate::migration::LockState::Unknown;
+            }
+            let lock_path = home.join("runtime").join("service.lock");
+            crate::migration::probe_service_lock_state(&lock_path)
+        })
+        .await
+        .unwrap_or(crate::migration::LockState::Unknown);
+        lock_state == crate::migration::LockState::Free && !self.launched_runtime().stopping
+    }
+
     /// Stops this shell's Runtime, scoped to its identity, for Stop and Quit.
     ///
     /// `Refused` with `not_owned` means the shell has no Runtime to stop, and
@@ -4125,6 +4179,221 @@ mod tests {
                 "{trigger:?} must never spawn on absent same-home port rebind"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn receipt_handover_failed_with_confirmed_absence_collects_retries_then_rolls_back() {
+        use crate::launcher::{LaunchExit, LaunchWatch, LaunchedRuntime};
+        use crate::receipt::{
+            ReceiptEvent, StartupReceipt, StartupReceiptOutcome, StartupReceiptReason, StartupReceiptStream,
+        };
+        use crate::update_rollback::{
+            run_rollback_if_eligible, RollbackDecision, RollbackOps, SwapOutcome, UpdateRollbackRecord,
+            UpdateRollbackStore, UPDATE_ROLLBACK_FILE,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        const ORIGIN: &str = "http://127.0.0.1:5123";
+        let origin = LoopbackOrigin::parse(ORIGIN).expect("origin");
+
+        #[derive(Clone)]
+        struct ReceiptHandoverLauncher {
+            watches: Arc<Mutex<Vec<LaunchWatch>>>,
+            launches: Arc<AtomicUsize>,
+            home: PathBuf,
+        }
+
+        impl RuntimeLauncher for ReceiptHandoverLauncher {
+            fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
+                Ok(Arc::new(self.clone()))
+            }
+            fn owns_private_files(&self) -> bool {
+                true
+            }
+        }
+
+        impl ResolvedRuntimeLauncher for ReceiptHandoverLauncher {
+            fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError> {
+                Ok(LoopbackOrigin::parse(ORIGIN).expect("origin"))
+            }
+            fn runtime_home(&self) -> Option<PathBuf> {
+                Some(self.home.clone())
+            }
+            fn expected_runtime_id(&self) -> Option<&str> {
+                Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            }
+            fn launch(&self, _hand_over: bool) -> Result<LaunchedRuntime, LaunchError> {
+                let idx = self.launches.fetch_add(1, Ordering::SeqCst);
+                let watch = self.watches.lock().expect("watches")[idx].clone();
+                Ok(LaunchedRuntime { pid: 1, watch })
+            }
+        }
+
+        struct AbsentProbe;
+        #[async_trait::async_trait]
+        impl HealthProbe for AbsentProbe {
+            async fn presence(&self, _origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+                Presence::Absent
+            }
+        }
+
+        struct Ops<'a>(&'a RuntimeHost, bool);
+        impl RollbackOps for Ops<'_> {
+            fn is_exiting(&self) -> bool {
+                false
+            }
+            fn has_uncollected_launch(&self) -> bool {
+                self.0.has_uncollected_launch()
+            }
+            fn confirm_service_absent(&self) -> bool {
+                self.1
+            }
+            fn check_old_bundle_and_db(
+                &self,
+                _: &Path,
+                _: &str,
+                _: Option<&str>,
+            ) -> Option<crate::migration::DatabaseRevisionCheck> {
+                Some(crate::migration::DatabaseRevisionCheck::Compatible)
+            }
+            fn stop_new_runtime(&self, _: Option<&str>, _: &Path) -> RollbackStopOutcome {
+                RollbackStopOutcome::Clear
+            }
+            fn persist_skipped_version(&self, _: &str) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn swap_and_launch_old(&self, _: &Path, _: &str, _: Option<&str>) -> Result<SwapOutcome, String> {
+                Ok(SwapOutcome::Swapped)
+            }
+        }
+
+        let failed_receipt = || {
+            ReceiptEvent::Receipt(StartupReceipt {
+                schema_version: 1,
+                outcome: StartupReceiptOutcome::Failed,
+                origin: ORIGIN.to_owned(),
+                reason: Some(StartupReceiptReason::HandoverFailed),
+                pid: None,
+                label: None,
+                path: None,
+                need_bytes: None,
+                nothing_changed: None,
+            })
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("avibe-home");
+        std::fs::create_dir_all(home.join("runtime")).unwrap();
+        let app_parent = root.path().join("Applications");
+        std::fs::create_dir_all(&app_parent).unwrap();
+        let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
+        store
+            .write(&UpdateRollbackRecord::pending("3.2.15", "3.2.16", None))
+            .unwrap();
+
+        // Case A: helper emits HandoverFailed receipt while still alive -> WaitPendingLaunch.
+        let pending_launcher = ReceiptHandoverLauncher {
+            watches: Arc::new(Mutex::new(vec![LaunchWatch::with_receipt(
+                StartupReceiptStream::from_events([failed_receipt()]),
+            )])),
+            launches: Arc::new(AtomicUsize::new(0)),
+            home: home.clone(),
+        };
+        let pending_host = RuntimeHost::new(
+            Arc::new(AbsentProbe),
+            Arc::new(pending_launcher),
+            RuntimeHostSettings {
+                poll_interval: Duration::from_millis(10),
+                ready_timeout: Duration::from_secs(1),
+                probe_timeout: Duration::from_millis(50),
+                ..RuntimeHostSettings::default()
+            },
+        );
+        let s_pending = pending_host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
+        assert_eq!(s_pending.notice.code, BootstrapNoticeCode::RuntimeStopFailed);
+        assert!(
+            pending_host
+                .confirm_service_absent_for_rollback(Some(&origin), None)
+                .await
+        );
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &s_pending,
+                Some(&app_parent),
+                &Ops(&pending_host, true)
+            ),
+            RollbackDecision::WaitPendingLaunch
+        );
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
+
+        // Case B: helper emits HandoverFailed receipt and exits -> RetryBeforeRollback, then 2nd failure -> RolledBack.
+        let launcher = ReceiptHandoverLauncher {
+            watches: Arc::new(Mutex::new(vec![
+                LaunchWatch::with_receipt_and_exit(
+                    StartupReceiptStream::from_events([failed_receipt()]),
+                    LaunchExit::HandoverFailed,
+                ),
+                LaunchWatch::with_receipt_and_exit(
+                    StartupReceiptStream::from_events([failed_receipt()]),
+                    LaunchExit::HandoverFailed,
+                ),
+            ])),
+            launches: Arc::new(AtomicUsize::new(0)),
+            home: home.clone(),
+        };
+        let host = RuntimeHost::new(
+            Arc::new(AbsentProbe),
+            Arc::new(launcher.clone()),
+            RuntimeHostSettings {
+                poll_interval: Duration::from_millis(10),
+                ready_timeout: Duration::from_secs(1),
+                probe_timeout: Duration::from_millis(50),
+                ..RuntimeHostSettings::default()
+            },
+        );
+
+        let s1 = host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
+        assert_eq!(s1.notice.code, BootstrapNoticeCode::RuntimeStopFailed);
+        assert!(host.confirm_service_absent_for_rollback(Some(&origin), None).await);
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &s1,
+                Some(&app_parent),
+                &Ops(&host, true)
+            ),
+            RollbackDecision::RetryBeforeRollback
+        );
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 1);
+
+        let s2 = host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
+        assert_eq!(s2.notice.code, BootstrapNoticeCode::RuntimeStopFailed);
+        assert_eq!(launcher.launches.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &s2,
+                Some(&app_parent),
+                &Ops(&host, true)
+            ),
+            RollbackDecision::RolledBack
+        );
+
+        // While the shell is stopping (user-requested stop/quit), absence is never confirmed.
+        host.launched_runtime().stopping = true;
+        assert!(
+            !host
+                .confirm_service_absent_for_rollback(Some(&origin), Some(&home))
+                .await,
+            "stopping host must fail closed"
+        );
     }
 }
 

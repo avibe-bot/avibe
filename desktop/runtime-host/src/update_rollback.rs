@@ -174,6 +174,11 @@ pub enum SwapOutcome {
 pub trait RollbackOps {
     fn is_exiting(&self) -> bool;
     fn has_uncollected_launch(&self) -> bool;
+    /// Confirms that no Avibe service is listening on the endpoint and that the
+    /// home's `service.lock` is free. Must fail closed (`false`) whenever the
+    /// address or home cannot be resolved, a probe times out or returns
+    /// anything other than `Absent`, or `service.lock` is held or unreadable.
+    fn confirm_service_absent(&self) -> bool;
     fn check_old_bundle_and_db(
         &self,
         backup_path: &Path,
@@ -236,7 +241,10 @@ pub fn run_rollback_if_eligible(
     else {
         return D::NotPending;
     };
-    if !is_version_failure_eligible_for_rollback(status) {
+    let handover_stop_failed_with_absent_service = status.notice.code == BootstrapNoticeCode::RuntimeStopFailed
+        && status.attempt > 0
+        && ops.confirm_service_absent();
+    if !is_version_failure_eligible_for_rollback(status) && !handover_stop_failed_with_absent_service {
         return D::NotEligible;
     }
     if ops.has_uncollected_launch() {
@@ -417,6 +425,7 @@ mod tests {
         exiting: bool,
         exiting_after_recheck: bool,
         uncollected_launch: bool,
+        service_absent: bool,
         stop_outcome: RollbackStopOutcome,
         bundle_check: Option<DatabaseRevisionCheck>,
         bundle_check_after_stop: Option<Option<DatabaseRevisionCheck>>,
@@ -432,6 +441,7 @@ mod tests {
                 exiting: false,
                 exiting_after_recheck: false,
                 uncollected_launch: false,
+                service_absent: false,
                 stop_outcome: RollbackStopOutcome::Clear,
                 bundle_check: Some(DatabaseRevisionCheck::Compatible),
                 bundle_check_after_stop: None,
@@ -452,6 +462,11 @@ mod tests {
 
         fn has_uncollected_launch(&self) -> bool {
             self.uncollected_launch
+        }
+
+        fn confirm_service_absent(&self) -> bool {
+            self.events.borrow_mut().push("absent_check".to_owned());
+            self.service_absent
         }
 
         fn check_old_bundle_and_db(
@@ -678,7 +693,234 @@ mod tests {
             ),
             RollbackDecision::NotEligible
         );
-        assert!(ops.events.borrow().is_empty());
+        assert_eq!(*ops.events.borrow(), vec!["absent_check"]);
+    }
+
+    #[test]
+    fn handover_stop_failed_with_confirmed_absence_collects_retries_then_rolls_back() {
+        let root = tempfile::tempdir().unwrap();
+        let app_parent = root.path().join("Applications");
+        fs::create_dir_all(&app_parent).unwrap();
+        let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
+        seed_pending(&store, 0);
+
+        // Uncollected launch must still be collected before counting failed_starts.
+        let pending_ops = FakeRollbackOps {
+            service_absent: true,
+            uncollected_launch: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::RuntimeStopFailed),
+                Some(&app_parent),
+                &pending_ops,
+            ),
+            RollbackDecision::WaitPendingLaunch
+        );
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
+
+        // Once collected, first failed start records failed_starts = 1 and asks for one retry.
+        let ops = FakeRollbackOps {
+            service_absent: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::RuntimeStopFailed),
+                Some(&app_parent),
+                &ops,
+            ),
+            RollbackDecision::RetryBeforeRollback
+        );
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 1);
+        assert_eq!(*ops.events.borrow(), vec!["absent_check"]);
+
+        // Second failed start runs the full guarded rollback path.
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::RuntimeStopFailed),
+                Some(&app_parent),
+                &ops,
+            ),
+            RollbackDecision::RolledBack
+        );
+        assert_eq!(
+            *ops.events.borrow(),
+            vec![
+                "absent_check",
+                "absent_check",
+                "check:3.2.15",
+                "stop:rt-old",
+                "check:3.2.15",
+                "skip:3.2.16",
+                "swap:3.2.15",
+            ]
+        );
+        assert_eq!(store.read().unwrap().unwrap().state, UpdateRollbackState::RolledBack);
+
+        // Neither version can loop into a second rollback.
+        let after = FakeRollbackOps {
+            service_absent: true,
+            ..Default::default()
+        };
+        for ver in ["3.2.15", "3.2.16"] {
+            assert_eq!(
+                run_rollback_if_eligible(
+                    &store,
+                    ver,
+                    BootstrapTrigger::Launch,
+                    &failed_status(BootstrapNoticeCode::RuntimeStopFailed),
+                    Some(&app_parent),
+                    &after,
+                ),
+                RollbackDecision::NotPending
+            );
+        }
+        assert!(after.events.borrow().is_empty());
+    }
+
+    #[test]
+    fn handover_stop_failed_preserves_guards_and_excludes_non_handover_cases() {
+        let root = tempfile::tempdir().unwrap();
+        let app_parent = root.path().join("Applications");
+        fs::create_dir_all(&app_parent).unwrap();
+        let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
+        seed_pending(&store, 1);
+
+        // User-requested stop (`BootstrapStatus::rejected`, attempt == 0) and `RuntimeStopped`
+        // stay out even when no service is running, without even probing.
+        let mut rejected_stop = BootstrapStatus::rejected(BootstrapNoticeCode::RuntimeStopFailed, true);
+        rejected_stop.origin = sample_origin().as_str().to_owned();
+        for status in [
+            BootstrapStatus::rejected(BootstrapNoticeCode::RuntimeStopFailed, true),
+            rejected_stop,
+            failed_status(BootstrapNoticeCode::RuntimeStopped),
+            BootstrapStatus::rejected(BootstrapNoticeCode::RuntimeStopped, true),
+        ] {
+            let ops = FakeRollbackOps {
+                service_absent: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                run_rollback_if_eligible(
+                    &store,
+                    "3.2.16",
+                    BootstrapTrigger::Launch,
+                    &status,
+                    Some(&app_parent),
+                    &ops,
+                ),
+                RollbackDecision::NotEligible
+            );
+            assert!(ops.events.borrow().is_empty());
+        }
+
+        // Refused start, migration, and external-service failures stay out even if absent.
+        for code in [
+            BootstrapNoticeCode::RuntimeOwnershipLost,
+            BootstrapNoticeCode::DatabaseMigrating,
+            BootstrapNoticeCode::DatabaseMigrationTimeout,
+            BootstrapNoticeCode::ExternalServiceUnavailable,
+        ] {
+            let ops = FakeRollbackOps {
+                service_absent: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                run_rollback_if_eligible(
+                    &store,
+                    "3.2.16",
+                    BootstrapTrigger::Launch,
+                    &failed_status(code),
+                    Some(&app_parent),
+                    &ops,
+                ),
+                RollbackDecision::NotEligible,
+                "must stay out for {code:?}"
+            );
+            assert!(ops.events.borrow().is_empty());
+        }
+
+        // Guarded rollback still refuses incompatible DB without stopping or swapping.
+        let ahead_ops = FakeRollbackOps {
+            service_absent: true,
+            bundle_check: Some(DatabaseRevisionCheck::Ahead),
+            ..Default::default()
+        };
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::RuntimeStopFailed),
+                Some(&app_parent),
+                &ahead_ops,
+            ),
+            RollbackDecision::RefusedDatabaseIncompatible
+        );
+        assert_eq!(*ahead_ops.events.borrow(), vec!["absent_check", "check:3.2.15"]);
+        assert_eq!(
+            store.read().unwrap().unwrap().state,
+            UpdateRollbackState::RefusedDatabaseIncompatible
+        );
+
+        // App exiting in between aborts before checking absence or mutating state.
+        seed_pending(&store, 0);
+        let exiting_ops = FakeRollbackOps {
+            exiting: true,
+            service_absent: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::RuntimeStopFailed),
+                Some(&app_parent),
+                &exiting_ops,
+            ),
+            RollbackDecision::Exiting
+        );
+        assert!(exiting_ops.events.borrow().is_empty());
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
+
+        // Late exit during DB recheck still aborts before skip or swap.
+        seed_pending(&store, 1);
+        let exiting_late = FakeRollbackOps {
+            exiting_after_recheck: true,
+            service_absent: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::RuntimeStopFailed),
+                Some(&app_parent),
+                &exiting_late,
+            ),
+            RollbackDecision::Exiting
+        );
+        assert_eq!(
+            *exiting_late.events.borrow(),
+            vec!["absent_check", "check:3.2.15", "stop:rt-old", "check:3.2.15"]
+        );
+        assert_eq!(
+            store.read().unwrap().unwrap().state,
+            UpdateRollbackState::PendingVerification
+        );
     }
 
     #[test]

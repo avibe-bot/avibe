@@ -882,6 +882,13 @@ pub(crate) async fn handle_launch_failure(
                 pending
             })
         }
+        fn confirm_service_absent(&self) -> bool {
+            let home = current_avibe_home();
+            tokio::runtime::Handle::current().block_on(
+                self.host
+                    .confirm_service_absent_for_rollback(self.origin.as_ref(), home.as_deref()),
+            )
+        }
         fn check_old_bundle_and_db(
             &self,
             backup: &Path,

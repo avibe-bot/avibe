@@ -4460,6 +4460,9 @@ async fn finding_a_timeout_with_uncollected_helper_requires_two_real_launches_be
         fn has_uncollected_launch(&self) -> bool {
             self.0.has_uncollected_launch()
         }
+        fn confirm_service_absent(&self) -> bool {
+            false
+        }
         fn check_old_bundle_and_db(&self, _: &Path, _: &str, _: Option<&str>) -> Option<DatabaseRevisionCheck> {
             Some(DatabaseRevisionCheck::Compatible)
         }
@@ -4549,4 +4552,361 @@ async fn finding_a_timeout_with_uncollected_helper_requires_two_real_launches_be
         run_rollback_if_eligible(&store, "3.2.16", Launch, &r4, Some(&app_parent), &ops),
         RollbackDecision::RolledBack
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn handover_failed_with_confirmed_absence_collects_retries_then_succeeds_or_rolls_back() {
+    use avibe_runtime_host::update_rollback::{
+        cleanup_on_ready, run_rollback_if_eligible, RollbackDecision, RollbackOps, SwapOutcome, UpdateRollbackRecord,
+        UpdateRollbackStore, MACOS_ROLLBACK_BACKUP_NAME, UPDATE_ROLLBACK_FILE,
+    };
+    use avibe_runtime_host::{DatabaseRevisionCheck, RollbackStopOutcome};
+    use std::path::Path;
+
+    struct ProbedRollbackOps<'a> {
+        host: &'a RuntimeHost,
+        service_absent: bool,
+        exiting: bool,
+        db_check: Option<DatabaseRevisionCheck>,
+        stop_outcome: RollbackStopOutcome,
+    }
+
+    impl RollbackOps for ProbedRollbackOps<'_> {
+        fn is_exiting(&self) -> bool {
+            self.exiting
+        }
+        fn has_uncollected_launch(&self) -> bool {
+            self.host.has_uncollected_launch()
+        }
+        fn confirm_service_absent(&self) -> bool {
+            self.service_absent
+        }
+        fn check_old_bundle_and_db(&self, _: &Path, _: &str, _: Option<&str>) -> Option<DatabaseRevisionCheck> {
+            self.db_check
+        }
+        fn stop_new_runtime(&self, _: Option<&str>, _: &Path) -> RollbackStopOutcome {
+            self.stop_outcome
+        }
+        fn persist_skipped_version(&self, _: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn swap_and_launch_old(&self, _: &Path, _: &str, _: Option<&str>) -> Result<SwapOutcome, String> {
+            Ok(SwapOutcome::Swapped)
+        }
+    }
+
+    // 1. Handover exit 2 with confirmed absence -> collects pending launch, retries once, and 2nd try succeeds.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("avibe-home");
+        std::fs::create_dir_all(home.join("runtime")).unwrap();
+        let app_parent = root.path().join("Applications");
+        let backup = app_parent.join(MACOS_ROLLBACK_BACKUP_NAME);
+        std::fs::create_dir_all(&backup).unwrap();
+        let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
+        store
+            .write(&UpdateRollbackRecord::pending("3.2.15", "3.2.16", Some(predecessor())))
+            .unwrap();
+
+        // First launch fails with HandoverFailed (exit 2) while nothing serves; second launch reaches Ready.
+        let launcher = FakeLauncher::bundled_exiting(LaunchExit::HandoverFailed);
+        let probe = FakeProbe::serving([
+            Served::Nothing,                  // initial presence before launch 1
+            Served::Nothing,                  // poll after launch 1 -> clears HandoverFailed
+            Served::Nothing,                  // confirm_service_absent_for_rollback
+            Served::Nothing,                  // initial presence before launch 2
+            Served::Ready(Some(bundle_id())), // launch 2 becomes ready
+        ]);
+        let host = runtime_host(probe, launcher.clone(), fast_settings());
+
+        let r1 = boot(&host, Launch).await;
+        assert_eq!(r1.phase, BootstrapPhase::Failed);
+        assert_eq!(r1.notice.code, BootstrapNoticeCode::RuntimeStopFailed);
+        assert_eq!(launcher.calls(), 1);
+        assert_eq!(launcher.handover_requests(), vec![true]);
+
+        let parsed_origin = LoopbackOrigin::parse(&r1.origin).ok();
+        let absent = host
+            .confirm_service_absent_for_rollback(parsed_origin.as_ref(), Some(&home))
+            .await;
+        assert!(absent, "free service.lock + Absent /ready must confirm absence");
+        let ops = ProbedRollbackOps {
+            host: &host,
+            service_absent: absent,
+            exiting: false,
+            db_check: Some(DatabaseRevisionCheck::Compatible),
+            stop_outcome: RollbackStopOutcome::Clear,
+        };
+        assert_eq!(
+            run_rollback_if_eligible(&store, "3.2.16", Launch, &r1, Some(&backup), &ops),
+            RollbackDecision::RetryBeforeRollback
+        );
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 1);
+
+        // Second try succeeds -> cleanup_on_ready clears rollback record and removes backup.
+        let r2 = boot(&host, Launch).await;
+        assert_eq!(r2.phase, BootstrapPhase::Ready);
+        assert_eq!(launcher.calls(), 2);
+        cleanup_on_ready(&store, "3.2.16", Some(&app_parent));
+        assert_eq!(store.read().unwrap(), None);
+        assert!(!backup.exists());
+    }
+
+    // 2. Uncollected launch timed out before exiting with HandoverFailed, then 2nd try ALSO fails -> rolls back.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("avibe-home");
+        std::fs::create_dir_all(home.join("runtime")).unwrap();
+        let app_parent = root.path().join("Applications");
+        let backup = app_parent.join(MACOS_ROLLBACK_BACKUP_NAME);
+        std::fs::create_dir_all(&backup).unwrap();
+        let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
+        store
+            .write(&UpdateRollbackRecord::pending("3.2.15", "3.2.16", Some(predecessor())))
+            .unwrap();
+
+        let launcher = FakeLauncher::bundled_exiting(LaunchExit::HandoverFailed);
+        let host = runtime_host(
+            FakeProbe::serving([Served::Nothing]),
+            launcher.clone(),
+            immediate_timeout_settings(),
+        );
+
+        // Launch 1 times out with helper still uncollected -> WaitPendingLaunch.
+        let r1 = boot(&host, Launch).await;
+        assert_eq!(r1.notice.code, BootstrapNoticeCode::ReadyTimeout);
+        assert_eq!(launcher.calls(), 1);
+        let ops_wait = ProbedRollbackOps {
+            host: &host,
+            service_absent: true,
+            exiting: false,
+            db_check: Some(DatabaseRevisionCheck::Compatible),
+            stop_outcome: RollbackStopOutcome::Clear,
+        };
+        assert_eq!(
+            run_rollback_if_eligible(&store, "3.2.16", Launch, &r1, Some(&backup), &ops_wait),
+            RollbackDecision::WaitPendingLaunch
+        );
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
+
+        // Run 2 collects the retained HandoverFailed exit without launching a 2nd helper -> RetryBeforeRollback.
+        let r2 = boot(&host, Launch).await;
+        assert_eq!(r2.notice.code, BootstrapNoticeCode::RuntimeStopFailed);
+        assert_eq!(launcher.calls(), 1);
+        let absent2 = host
+            .confirm_service_absent_for_rollback(LoopbackOrigin::parse(&r2.origin).ok().as_ref(), Some(&home))
+            .await;
+        assert!(absent2);
+        let ops2 = ProbedRollbackOps {
+            host: &host,
+            service_absent: absent2,
+            exiting: false,
+            db_check: Some(DatabaseRevisionCheck::Compatible),
+            stop_outcome: RollbackStopOutcome::Clear,
+        };
+        assert_eq!(
+            run_rollback_if_eligible(&store, "3.2.16", Launch, &r2, Some(&backup), &ops2),
+            RollbackDecision::RetryBeforeRollback
+        );
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 1);
+
+        // Run 3 makes a real 2nd launch (times out -> WaitPendingLaunch), Run 4 collects HandoverFailed -> RolledBack.
+        let r3 = boot(&host, Launch).await;
+        assert_eq!(launcher.calls(), 2);
+        assert_eq!(
+            run_rollback_if_eligible(&store, "3.2.16", Launch, &r3, Some(&backup), &ops_wait),
+            RollbackDecision::WaitPendingLaunch
+        );
+
+        let r4 = boot(&host, Launch).await;
+        assert_eq!(r4.notice.code, BootstrapNoticeCode::RuntimeStopFailed);
+        assert_eq!(launcher.calls(), 2);
+        let absent4 = host
+            .confirm_service_absent_for_rollback(LoopbackOrigin::parse(&r4.origin).ok().as_ref(), Some(&home))
+            .await;
+        assert!(absent4);
+        let stop_outcome = host
+            .stop_new_runtime_for_rollback(
+                LoopbackOrigin::parse(&r4.origin).ok().as_ref(),
+                Some(&predecessor()),
+                |_| CliOutcome::Completed,
+            )
+            .await;
+        assert_eq!(stop_outcome, RollbackStopOutcome::Clear);
+        let ops4 = ProbedRollbackOps {
+            host: &host,
+            service_absent: absent4,
+            exiting: false,
+            db_check: Some(DatabaseRevisionCheck::Compatible),
+            stop_outcome,
+        };
+        assert_eq!(
+            run_rollback_if_eligible(&store, "3.2.16", Launch, &r4, Some(&backup), &ops4),
+            RollbackDecision::RolledBack
+        );
+
+        // Person ending the App in between aborts before mutating state or rolling back.
+        store
+            .write(&UpdateRollbackRecord::pending("3.2.15", "3.2.16", Some(predecessor())))
+            .unwrap();
+        let ops_exiting = ProbedRollbackOps {
+            host: &host,
+            service_absent: true,
+            exiting: true,
+            db_check: Some(DatabaseRevisionCheck::Compatible),
+            stop_outcome: RollbackStopOutcome::Clear,
+        };
+        assert_eq!(
+            run_rollback_if_eligible(&store, "3.2.16", Launch, &r4, Some(&backup), &ops_exiting),
+            RollbackDecision::Exiting
+        );
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirm_service_absent_for_rollback_fails_closed_on_every_unconfirmed_or_occupied_case() {
+    use avibe_runtime_host::update_rollback::{
+        run_rollback_if_eligible, RollbackDecision, RollbackOps, SwapOutcome, UpdateRollbackRecord,
+        UpdateRollbackStore, UPDATE_ROLLBACK_FILE,
+    };
+    use avibe_runtime_host::{DatabaseRevisionCheck, RollbackStopOutcome};
+    use std::path::Path;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("avibe-home");
+    let runtime_dir = home.join("runtime");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let orig = origin();
+
+    // 1. Confirmed absent: valid origin, /ready returns Absent, home dir exists, service.lock free (missing or unlocked).
+    let launcher = FakeLauncher::bundled();
+    let host = runtime_host(FakeProbe::serving([Served::Nothing]), launcher.clone(), fast_settings());
+    assert!(
+        host.confirm_service_absent_for_rollback(Some(&orig), Some(&home)).await,
+        "missing service.lock + Absent /ready is confirmed absent"
+    );
+    let lock_path = runtime_dir.join("service.lock");
+    std::fs::write(&lock_path, b"99999\n").unwrap();
+    assert!(
+        host.confirm_service_absent_for_rollback(Some(&orig), Some(&home)).await,
+        "stale unlocked service.lock + Absent /ready is confirmed absent"
+    );
+
+    // 2. Address that does not resolve (origin == None) is NO proof of absence.
+    assert!(
+        !host.confirm_service_absent_for_rollback(None, Some(&home)).await,
+        "missing origin must never count as absent"
+    );
+
+    // 3. Unresolved home or non-existent home directory is NO proof of absence.
+    assert!(
+        !host.confirm_service_absent_for_rollback(Some(&orig), None).await,
+        "unresolved home must never count as absent"
+    );
+    assert!(
+        !host
+            .confirm_service_absent_for_rollback(Some(&orig), Some(&root.path().join("missing-home")))
+            .await,
+        "missing home dir must never count as absent"
+    );
+
+    // 4. Question without an answer (probe times out past probe_timeout) is NO proof of absence.
+    let held_probe = HeldProbe::holding(0, [Served::Nothing]);
+    let timed_out_host = RuntimeHost::new(held_probe, FakeLauncher::bundled(), fast_settings());
+    assert!(
+        !timed_out_host
+            .confirm_service_absent_for_rollback(Some(&orig), Some(&home))
+            .await,
+        "timed-out probe must never count as absent"
+    );
+
+    // 5. Any non-Absent presence (unknown/port taken, unmanaged CLI, foreign predecessor, own runtime, migration)
+    //    must stay out.
+    for (label, served) in [
+        ("unknown/other-port-listener", Served::Starting),
+        ("migrating", Served::Migrating),
+        ("unmanaged-cli", Served::Ready(None)),
+        ("foreign-predecessor", Served::Ready(Some(predecessor()))),
+        ("own-ready", Served::Ready(Some(bundle_id()))),
+        ("own-ui-mismatch", Served::UiMismatch(bundle_id())),
+    ] {
+        let busy_host = runtime_host(FakeProbe::serving([served]), FakeLauncher::bundled(), fast_settings());
+        assert!(
+            !busy_host
+                .confirm_service_absent_for_rollback(Some(&orig), Some(&home))
+                .await,
+            "{label} must never count as absent"
+        );
+    }
+
+    // 6. Home taken by another (real OS exclusive lock on service.lock) while port is Absent -> NOT absent!
+    let held_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    held_file.lock().expect("acquire exclusive service.lock");
+    assert!(
+        !host.confirm_service_absent_for_rollback(Some(&orig), Some(&home)).await,
+        "held service.lock must block absence confirmation even when /ready is Absent"
+    );
+    drop(held_file);
+    assert!(
+        host.confirm_service_absent_for_rollback(Some(&orig), Some(&home)).await,
+        "once lock is released, absence is confirmed again"
+    );
+
+    // 7. Refused start (HandoverRefused -> RuntimeOwnershipLost) stays NotEligible even when confirmed absent.
+    let app_parent = root.path().join("Applications");
+    std::fs::create_dir_all(&app_parent).unwrap();
+    let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
+    store
+        .write(&UpdateRollbackRecord::pending("3.2.15", "3.2.16", Some(predecessor())))
+        .unwrap();
+
+    let refused_launcher = FakeLauncher::bundled_exiting(LaunchExit::HandoverRefused);
+    let refused_host = runtime_host(FakeProbe::serving([Served::Nothing]), refused_launcher, fast_settings());
+    let refused_status = boot(&refused_host, Launch).await;
+    assert_eq!(refused_status.notice.code, BootstrapNoticeCode::RuntimeOwnershipLost);
+
+    struct StaticAbsentOps<'a>(&'a RuntimeHost, bool);
+    impl RollbackOps for StaticAbsentOps<'_> {
+        fn is_exiting(&self) -> bool {
+            false
+        }
+        fn has_uncollected_launch(&self) -> bool {
+            self.0.has_uncollected_launch()
+        }
+        fn confirm_service_absent(&self) -> bool {
+            self.1
+        }
+        fn check_old_bundle_and_db(&self, _: &Path, _: &str, _: Option<&str>) -> Option<DatabaseRevisionCheck> {
+            Some(DatabaseRevisionCheck::Compatible)
+        }
+        fn stop_new_runtime(&self, _: Option<&str>, _: &Path) -> RollbackStopOutcome {
+            RollbackStopOutcome::Clear
+        }
+        fn persist_skipped_version(&self, _: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn swap_and_launch_old(&self, _: &Path, _: &str, _: Option<&str>) -> Result<SwapOutcome, String> {
+            Ok(SwapOutcome::Swapped)
+        }
+    }
+
+    assert_eq!(
+        run_rollback_if_eligible(
+            &store,
+            "3.2.16",
+            Launch,
+            &refused_status,
+            Some(&app_parent),
+            &StaticAbsentOps(&refused_host, true),
+        ),
+        RollbackDecision::NotEligible
+    );
+    assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
 }
