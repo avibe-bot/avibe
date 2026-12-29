@@ -221,7 +221,7 @@ def whose_note(conn: Connection, run_ids: list[str], receiver: str) -> dict[str,
     A small model took "delete the old drafts", which it had written itself, for the yes the user had not given yet
     (Product, 2026-12-27). The Session that set it is on record with it; one set at a terminal names nobody. The Run took a
     copy along with the words, so a change made since says nothing about these. What a Session waits for says so itself
-    (``storage.matters.own_words``). Not a Watch: it brings what its command printed too, which can be the user's own yes.
+    (``storage.matters.whose``). Not a Watch: it brings what its command printed too, which can be the user's own yes.
     """
     from storage.rooms import address_of
 

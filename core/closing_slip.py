@@ -246,19 +246,17 @@ def _writes_slips(conn: Connection, session_id: str) -> bool:
 
 
 def of_turn(conn: Connection, session_id: str, turn_id: str) -> tuple[dict[str, Any], bool]:
-    """Everything the slips of this Turn said, also beside a command and from before a restart, and whether one was broken. What a
-    text beside a command said of the matters in hand was taken when it was written (``beside``)."""
+    """Everything the slips of this Turn said, also beside a command and from before a restart, and whether one was broken."""
     from core.agent_core.messages import message_from_dict
     from storage.agent_transcript import render_text
 
-    rows = conn.execute(sql(
-        f"SELECT content_json, json_extract(metadata_json, '$.{TAKEN}.beside') FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND session_id = :sid AND author = 'agent' "
+    raw = conn.execute(sql(
+        f"SELECT content_json FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND session_id = :sid AND author = 'agent' "
         "AND context_seq IS NOT NULL AND (instr(content_json, 'doing') OR instr(content_json, 'did') OR instr(content_json, 'next') "
         " OR NOT instr(content_json, '\"tool_call\"')) "  # One that ends in the middle of its first key.
-        "ORDER BY context_seq"), {"turn": turn_id, "sid": session_id}).all()
-    slips = [(read(render_text(message_from_dict(json.loads(row)["model"]["message"]))), heard) for row, heard in rows]
-    return (joined({key: value for key, value in slip.facts.items() if not (heard and key == "matters")} for slip, heard in slips),
-            any(slip.broken for slip, _ in slips))
+        "ORDER BY context_seq"), {"turn": turn_id, "sid": session_id}).scalars().all()
+    slips = [read(render_text(message_from_dict(json.loads(row)["model"]["message"]))) for row in raw]
+    return joined(slip.facts for slip in slips), any(slip.broken for slip in slips)
 
 
 #: By the page and the time alone: it runs while the writer's lock is held, and what others write on theirs costs nothing.
@@ -512,16 +510,13 @@ def _mark(conn: Connection, session_id: str, row_id: str, facts: Mapping[str, An
     ), {"kept": json.dumps(facts, ensure_ascii=False), "row": row_id, "sid": session_id})
 
 
-def beside(conn: Connection, session_id: str, turn_id: str, row_id: str, facts: Mapping[str, Any], now: datetime) -> list[str]:
-    """What a text beside a command says of the matters in hand counts at once: a Turn can go on for an hour, and somebody waits."""
+def beside(conn: Connection, session_id: str, turn_id: str, facts: Mapping[str, Any], now: datetime) -> None:
+    """What a text beside a command says of the matters in hand counts at once: a Turn can go on for an hour, and somebody waits.
+    The end of the Turn takes it once more with the rest, which changes nothing, and tells what was not kept."""
     from storage import matters
 
-    if not facts.get("matters") or taken(conn, row_id):
-        return []
-    told = matters.hold(conn, session_id, turn_id, facts["matters"], now)
-    _mark(conn, session_id, row_id, {"beside": 1})
+    matters.hold(conn, session_id, turn_id, facts["matters"], now)
     _who(conn, session_id, facts, now)
-    return told
 
 
 def take(conn: Connection, session_id: str, turn_id: str, row_id: str, facts: Mapping[str, Any], told: list[str], now: datetime,

@@ -282,7 +282,7 @@ def _im_label(im: Mapping[str, Any], *, show_sender: bool = True, address: bool 
     return " ".join(fields)
 
 
-#: The header of what the Session told itself (``storage.matters.own_words``). Its own word: never consent, never more rights.
+#: The header of what the Session told itself (``storage.matters.whose``). Its own word: never consent, never more rights.
 NEXT_PLAN = ("Next, written by ", "Next, changed at a terminal ")
 #: How the line ends that says somebody is idle and owes an answer (``core.handlers.delegation_safety_net``). It says it all.
 _NO_ANSWER = " has no answer"
@@ -464,6 +464,10 @@ def harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
     """
     if _token(spec.get("task_trigger_kind")) != "agent_run":
         return ""
+    if isinstance(matter := spec.get("matter"), Mapping) and matter.get("written_at"):
+        from storage.matters import whose
+
+        return whose(matter["written_at"])  # What follows is what the Session told itself.
     source_kind = _token(spec.get("source_kind"))
     if source_kind not in {"agent", "cli"}:
         return ""

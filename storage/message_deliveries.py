@@ -1169,6 +1169,8 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
         _canonical_json(content.get(message_quotes.KEY)),
         # Passages stand at a place in their own text, so a message with some is taken by itself.
         value.get("id") if content.get(message_quotes.PASSAGES) else None,
+        # So does the news of a matter: what the Session told itself belongs to that one (``storage.matters``).
+        value.get("id") if ((metadata.get("scheduled_provenance") or {}).get("platform_specific") or {}).get("matter") else None,
         # What he ticked before these words stands above them, and not above what he wrote before he ticked it.
         _canonical_json(metadata.get(TICKED)),
         # A single frozen reference cannot describe unrelated queued inputs.

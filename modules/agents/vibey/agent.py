@@ -300,8 +300,6 @@ class _Run:
     stop_requested: bool = False
     #: The texts of this Turn are read for a slip (``turn_speech.keep_slip``).
     slip: bool = False
-    #: What of a slip beside a command was not kept: told with the rest at the end.
-    not_kept: list[str] = field(default_factory=list)
     #: Whether its prompt says who writes in a room of a chat app.
     app_rooms: bool = False
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -1505,23 +1503,32 @@ class VibeyAgent(BaseAgent):
         try:
             with self._engine.connect() as conn:
                 facts, broken = closing_slip.of_turn(conn, run.session_id, run.turn_id)
-                if not (facts or broken or run.not_kept) or closing_slip.taken(conn, run.final_row):
+                if not (facts or broken) or closing_slip.taken(conn, run.final_row):
                     return
-            told = [*run.not_kept, *(["Your last slip was not read: it is not valid JSON."] if broken else [])]
+            told = ["Your last slip was not read: it is not valid JSON."] if broken else []
             authority = caller_resource_user_context_from_env(self._turn_environment(run.request, run.cwd or None))
             with self._engine.begin() as conn:
                 reserve_write_lock(conn)
                 closing_slip.take(conn, run.session_id, run.turn_id, run.final_row, facts, told, datetime.now(timezone.utc), authority=authority)
+            self._wake_whoever_waits()
         except Exception:
             logger.warning("The closing slip of Turn=%s was left out", run.turn_id, exc_info=True)
 
-    def _take_beside(self, run: _Run, row_id: str, facts: Mapping[str, Any]) -> None:
+    def _wake_whoever_waits(self) -> None:
+        """At once, and not at the next round of the supervisor."""
+        from core.runtime_work import RuntimeWorkLane
+
+        if callable(notify := getattr(getattr(self.controller, "runtime_work_supervisor", None), "notify", None)):
+            notify(RuntimeWorkLane.MATTER_NEWS)
+
+    def _take_beside(self, run: _Run, facts: Mapping[str, Any]) -> None:
         from core import closing_slip
 
         try:
             with self._engine.begin() as conn:
                 reserve_write_lock(conn)
-                run.not_kept += closing_slip.beside(conn, run.session_id, run.turn_id, row_id, facts, datetime.now(timezone.utc))
+                closing_slip.beside(conn, run.session_id, run.turn_id, facts, datetime.now(timezone.utc))
+            self._wake_whoever_waits()
         except Exception:
             logger.warning("What Turn=%s has in hand was left for its end", run.turn_id, exc_info=True)
 
@@ -2982,7 +2989,7 @@ class VibeyAgent(BaseAgent):
 
             slip = read(body)
             if slip.facts.get("matters"):
-                await asyncio.to_thread(self._take_beside, run, row_id, slip.facts)
+                await asyncio.to_thread(self._take_beside, run, slip.facts)
             body = slip.prose
         elif body:
             body = await self._for_people(run.session_id, body, message, final=reply)

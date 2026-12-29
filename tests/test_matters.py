@@ -6,10 +6,11 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+from types import SimpleNamespace
 
 import pytest
 
-from core.agent_input import harness_source
+from core.agent_input import AgentInputMetadata, harness_hint, harness_source
 from core.handlers.matter_news import MatterNews
 from core.runtime_work import RuntimeWorkItem
 from storage import matters
@@ -64,7 +65,7 @@ def wait(h, sid, name, after, message='push it', *, at=NOW, **more):
 
 
 async def told(h):
-    """Every input the lane makes now: to whom, the line above it, its words."""
+    """Every input the lane makes now: to whom, the line above it, and what follows, as an Agent reads it."""
     known = {row.id for row in h.engine.connect().execute(agent_runs.select()).all()}
     for _ in range(9):
         items, _ = h.lane.scan(limit=8, occupied=frozenset(), cursor=None)
@@ -74,8 +75,15 @@ async def told(h):
             assert isinstance(item, RuntimeWorkItem) and await h.lane.process(item)
     with h.engine.connect() as conn:
         rows = [row for row in conn.execute(agent_runs.select().order_by(agent_runs.c.created_at)).mappings() if row['id'] not in known]
-    return [(row['session_id'], harness_source({'task_trigger_kind': 'agent_run', 'source_kind': row['source_kind'], 'source_actor': row['source_actor'],
-                                                **json.loads(row['metadata_json'])}), row['prompt']) for row in rows]
+    news = []
+    for row in rows:
+        spec = {'task_trigger_kind': 'agent_run', 'source_kind': row['source_kind'], 'source_actor': row['source_actor'], **json.loads(row['metadata_json'])}
+        label, hint = harness_source(spec), harness_hint(spec)
+        first, rest = AgentInputMetadata(harness_source=label, harness_hints=(hint,) if hint else (), speaks_by_send=True).render(
+            row['prompt'], SimpleNamespace(include_time_info=False, include_user_info=True)).split('\n', 1)
+        assert first == f'[Harness: {label}]'
+        news.append((row['session_id'], label, rest))
+    return news
 
 
 @pytest.mark.asyncio
@@ -88,7 +96,7 @@ async def test_everybody_who_waits_is_woken_once_with_both_facts(h, how, line):
     hold(h, LEAD, {'rc36': {how: 'signed,  the test machine is free'}})
     news = await told(h)
     assert [(sid, above) for sid, above, _ in news] == [(DESIGN, line), (WRITER, line)]
-    assert news[0][2].startswith('[Next, written by you 12-29 ') and news[0][2].endswith(', not by the user]\npush it, then onto test-app')
+    assert news[0][2].startswith('[Next, written by you 12-29 ') and news[0][2].endswith(', not by the user]\npush it, then onto test-app')  # No quotation.
     hold(h, LEAD, {'rc36': {how: 'signed'}})  # Said again by habit.
     assert await told(h) == []
     with h.engine.connect() as conn:
@@ -135,6 +143,8 @@ async def test_done_and_nobody_waits_is_told_to_whoever_asked(h, wrote):
             conn.exec_driver_sql("UPDATE agent_runs SET status = 'succeeded'")
     hold(h, LEAD, {'fix': {'done': 'merged'}}, at=NOW + timedelta(minutes=2))
     assert [(sid, above) for sid, above, _ in await told(h)] == ([] if wrote else [(WRITER, 'fix of sesA is done: "merged"; nobody waits for it')])
+    hold(h, LEAD, {'fix': {'done': 'merged'}}, tid='asked', at=NOW + timedelta(minutes=3))  # Said again by habit.
+    assert await told(h) == []
 
 
 @pytest.mark.asyncio
@@ -155,6 +165,7 @@ async def test_the_maker_is_asked_once_where_somebody_waits(h, ended, watches, a
         for n in range(20, 40):
             turn(conn, LEAD, f'later_{n}', at=NOW + timedelta(minutes=n + 1))
     assert len(await told(h)) == (0 if asks else 1)  # Once for each matter.
+    assert h.lane.scan(limit=8, occupied=frozenset(), cursor=None) == ([], False)  # And then it is not looked at again.
 
 
 @pytest.mark.asyncio

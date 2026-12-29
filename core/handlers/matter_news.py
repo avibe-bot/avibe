@@ -72,7 +72,9 @@ class MatterNews:
             target = None
         with run_update_event_transaction(store.engine) as conn:
             reserve_write_lock(conn)
-            raw = conn.execute(sql("DELETE FROM matter_news WHERE id = :id RETURNING facts_json"), {"id": observation["id"]}).scalar()
+            # An id comes again once its row is gone, so it counts only together with its Session.
+            raw = conn.execute(sql("DELETE FROM matter_news WHERE id = :id AND session_id = :sid RETURNING facts_json"),
+                               {"id": observation["id"], "sid": observation["session_id"]}).scalar()
             if raw is None or target is None:
                 return False  # Told by now, or there is nobody any more to tell.
             facts = json.loads(raw)
@@ -80,6 +82,8 @@ class MatterNews:
             who = {sid: sender_address(conn, sid) for sid in {facts.get("of"), *(each.partition("/")[0] for each in facts.get("ring", ()))} if sid}
             news = {**facts, **({"of": who[facts["of"]]} if facts.get("of") else {}),
                     **({"ring": [f'{who[each.partition("/")[0]]}/{each.partition("/")[2]}' for each in facts["ring"]]} if facts.get("ring") else {})}
+            if own:
+                news["written_at"] = own["written_at"]
             metadata: dict[str, Any] = {"matter": news, "delivery_intent": delivery_intent_for_trigger("callback")}
             if own and own.get("authority_json"):
                 metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = json.loads(own["authority_json"])
@@ -89,7 +93,7 @@ class MatterNews:
                 "session_policy": "existing", "session_id": target.session_id, "legacy_session_key": target.session_key.to_key(),
                 "agent_id": target.agent_id, "agent_name": target.agent_name, "agent_backend": target.agent_backend,
                 "model": target.model, "reasoning_effort": target.reasoning_effort,
-                "prompt": matters.own_words(own) if own else self.service._t("harness.matterAsk" if facts["kind"] == "ask" else "harness.matterNobodyWaits"),
+                "prompt": own["message"] if own else self.service._t("harness.matterAsk" if facts["kind"] == "ask" else "harness.matterNobodyWaits"),
                 "metadata_json": json.dumps(metadata, ensure_ascii=False), "created_at": now, "updated_at": now,
             })
         return True

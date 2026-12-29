@@ -327,17 +327,16 @@ session_waits = Table(
     Column("written_at", String, nullable=False),
     Column("authority_json", Text),
     Column("came_with", String),
-    Index("ix_waits_matter", "on_session", "on_key", sqlite_where=text("on_session IS NOT NULL")),
-    Index("ix_waits_number", "on_number", sqlite_where=text("on_number IS NOT NULL")),
+    Index("ix_waits_matter", "on_session", "on_key"),
+    Index("ix_waits_number", "on_number"),
 )
 
 matter_news = Table(
     "matter_news", metadata,
-    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("id", Integer, primary_key=True),
     Column("session_id", String, nullable=False),
     Column("facts_json", Text, nullable=False),
     Column("created_at", String, nullable=False),
-    sqlite_autoincrement=True,
 )
 
 topics = Table(

@@ -31,14 +31,14 @@ def upgrade() -> None:
         sa.Column("came_with", sa.String()),
         if_not_exists=True,
     )
-    op.create_index("ix_waits_matter", "session_waits", ["on_session", "on_key"], sqlite_where=sa.text("on_session IS NOT NULL"), if_not_exists=True)
-    op.create_index("ix_waits_number", "session_waits", ["on_number"], sqlite_where=sa.text("on_number IS NOT NULL"), if_not_exists=True)
+    op.create_index("ix_waits_matter", "session_waits", ["on_session", "on_key"], if_not_exists=True)
+    op.create_index("ix_waits_number", "session_waits", ["on_number"], if_not_exists=True)
     op.create_table(
         "matter_news",
-        sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
+        sa.Column("id", sa.Integer(), primary_key=True),
         sa.Column("session_id", sa.String(), nullable=False), sa.Column("facts_json", sa.Text(), nullable=False),
         sa.Column("created_at", sa.String(), nullable=False),
-        sqlite_autoincrement=True, if_not_exists=True,
+        if_not_exists=True,
     )
 
 

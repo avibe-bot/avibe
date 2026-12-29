@@ -201,9 +201,6 @@ PRE_CUT_HEAD_TABLES = INITIAL_TABLES | {
     "session_delegations",
     "agent_events",
     "session_who_lines",
-    "session_matters",
-    "session_waits",
-    "matter_news",
     "configured_assistants",
     "session_digests",
     "session_cache_state",
@@ -283,6 +280,7 @@ HEAD_TABLES = (
         "message_revision_heads", "message_revisions", "message_revision_splits",
         "message_search_words", "message_search_words_state",
         "message_todos", "message_keeps",
+        "session_matters", "session_waits", "matter_news",
         "task_clock",
     }
 )

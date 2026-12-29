@@ -21,7 +21,7 @@ shown nor taken, and the next input says so. Behind a bracket that stays open it
 the words, and is not taken either. Words behind it are kept, where its end can be found. The time to read a text grows
 with its length and with nothing else. All slips of a Turn count in their order, a later key over an earlier one, and
 are taken when the Turn ends, with the mark that it was done, in one transaction. What a text beside a command says of
-`doing` is taken at once, with a mark of its own: a Turn can go on for an hour, and somebody waits. `did` is asked for no
+`doing` is taken at once as well: a Turn can go on for an hour, and somebody waits. Taken again at the end it changes nothing. `did` is asked for no
 more; a slip from an older memory that has it is still a slip.
 
 ## Words that reached nobody

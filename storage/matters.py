@@ -304,7 +304,7 @@ def before(conn: Connection, session_id: str, delivery_ids: Iterable[str], *, me
     What an accepted message has taken over it has also when it is read again after a restart."""
     rows = [row for row in _answered(conn, session_id, delivery_ids) if _for_any_turn(row)] if message_id is None else conn.execute(sql(
         "SELECT * FROM session_waits WHERE session_id = :sid AND came_with = :message ORDER BY key"), {"sid": session_id, "message": message_id}).mappings().all()
-    return [f"{own_words(_own(row))}\n" for row in rows]
+    return [f"[{whose(row['written_at'])}]\n{row['message']}\n" for row in rows]
 
 
 def take_over(conn: Connection, session_id: str, delivery_ids: Iterable[str], message_id: str) -> None:
@@ -336,10 +336,9 @@ def moved(conn: Connection, old: int, new: int) -> None:
     conn.execute(sql("UPDATE session_waits SET on_number = :new WHERE on_number = :old"), {"old": old, "new": new})
 
 
-def own_words(own: Mapping[str, Any]) -> str:
-    """What a Session told itself, as it comes back: its own word is nobody's consent, and brings no more rights."""
-    written = datetime.fromisoformat(own["written_at"]).astimezone()
-    return f"[Next, written by you {written:%m-%d %H:%M}, not by the user]\n{own['message']}"
+def whose(written_at: str) -> str:
+    """Above what a Session told itself, as it comes back: its own word is nobody's consent, and brings no more rights."""
+    return f"Next, written by you {datetime.fromisoformat(written_at).astimezone():%m-%d %H:%M}, not by the user"
 
 
 def circles(conn: Connection, session_id: str, now: datetime) -> int:
