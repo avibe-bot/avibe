@@ -40,8 +40,8 @@ def busy(h, sid, on=True):
                                  "VALUES ('w', 'watch', ?, 1, '2026-12-29T09:00:00Z', '2026-12-29T09:00:00Z', '{}')", (sid,))
 
 
-def turn(conn, sid, tid, *, at=NOW, state='terminal', began=None):
-    """A Turn of this Session; ``began``: the Session whose letter it began with."""
+def turn(conn, sid, tid, *, at=NOW, state='terminal', began=None, letter='{}'):
+    """A Turn of this Session; ``began``: the Session whose letter it began with, ``letter``: what is recorded of that one."""
     stamp = at.strftime('%Y-%m-%dT%H:%M:%SZ')
     conn.exec_driver_sql(
         "INSERT INTO message_deliveries (id, session_id, priority, state, dispatch_text, snapshot_json, snapshot_sha256, dispatch_sha256, delivery_history_json, version, submitted_at, updated_at) "
@@ -53,7 +53,7 @@ def turn(conn, sid, tid, *, at=NOW, state='terminal', began=None):
         (tid, sid, f'd_{tid}', state, f'att_{tid}', stamp, stamp, stamp, *((stamp, 'completed') if state == 'terminal' else (None, None))))
     if began:
         conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, source_kind, source_actor, session_id, delivery_id, created_at, updated_at, metadata_json) "
-                             "VALUES (?, 'agent_run', 'succeeded', 'agent', ?, ?, ?, ?, ?, '{}')", (f'r_{tid}', began, sid, f'd_{tid}', stamp, stamp))
+                             "VALUES (?, 'agent_run', 'succeeded', 'agent', ?, ?, ?, ?, ?, ?)", (f'r_{tid}', began, sid, f'd_{tid}', stamp, stamp, letter))
     return tid
 
 
@@ -148,6 +148,30 @@ async def test_done_and_nobody_waits_is_told_to_whoever_asked(h, wrote):
     assert [(sid, above) for sid, above, _ in await told(h)] == ([] if wrote else [(WRITER, '"fix" of sesA is done: "merged"; nobody waits for it')])
     hold(h, LEAD, {'fix': {'done': 'merged'}}, tid='asked', at=NOW + timedelta(minutes=3))  # Said again by habit.
     assert await told(h) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('at_once', [False, True])
+@pytest.mark.parametrize('letter,asked', [('{"no_reply": false}', True), ('{"no_reply": true}', False), ('{"answers": 7}', False)])
+async def test_who_wrote_news_or_an_answer_never_asked_for_what_was_named_then(h, letter, asked, at_once):
+    """The first slip of a Session names all it has had in hand for days, whatever letter that Turn began with (2026-12-30)."""
+    with h.engine.begin() as conn:
+        turn(conn, LEAD, 'first', began=WRITER, letter=letter)
+    if not at_once:
+        hold(h, LEAD, {'rc44': 'signing'}, tid='first')
+    hold(h, LEAD, {'rc44': {'done': 'out'}}, tid='first', at=NOW + timedelta(minutes=2))
+    assert [sid for sid, _, _ in await told(h)] == [WRITER] * asked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('letter', ['{}', '{"no_reply": true}', '{"answers": 7}'])
+async def test_who_waits_by_name_is_told_whatever_he_had_written(h, letter):
+    with h.engine.begin() as conn:
+        turn(conn, LEAD, 'first', began=WRITER, letter=letter)
+    hold(h, LEAD, {'rc44': 'signing'}, tid='first')
+    wait(h, WRITER, 'cards', 'sesA/rc44')
+    hold(h, LEAD, {'rc44': {'done': 'out'}}, tid='first', at=NOW + timedelta(minutes=2))
+    assert [(sid, above) for sid, above, _ in await told(h)] == [(WRITER, '"rc44" of sesA is done: "out"')]
 
 
 @pytest.mark.asyncio
