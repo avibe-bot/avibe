@@ -584,7 +584,7 @@ def test_what_is_looked_up_in_a_long_session_is_a_short_look(h):
     with h.engine.begin() as conn:
         conn.exec_driver_sql("INSERT INTO agent_messages (number, sender_session_id, receiver_session_id, wished, reply_wanted, created_at) VALUES (332, ?, ?, 'p3', 1, 'n')", (DESIGN, LEAD))
     _, plan = _plan(h, lambda conn: pytest.raises(matters.Heard, matters._target, conn, DESIGN, 'sesA/332'))
-    assert 'SEARCH a USING INTEGER PRIMARY KEY' in plan and 'ix_agent_messages_answer (answers=?)' in plan and 'SCAN' not in plan.replace('SCALAR', ''), plan
+    assert 'SEARCH m USING INTEGER PRIMARY KEY' in plan and 'ix_agent_messages_answer (answers=?)' in plan and 'SCAN' not in plan.replace('SCALAR', ''), plan
     _, plan = _plan(h, lambda conn: matters.user_is_awaited(conn, [{'on_number': 77}]))
     assert 'ix_messages_session_type_created_id (session_id=? AND type=? AND created_at>?)' in plan and 'SCAN his' not in plan and 'SCAN said' not in plan, plan
 
@@ -615,15 +615,24 @@ async def test_new_words_between_the_look_and_the_question_keep_it(h):
 @pytest.mark.parametrize('how,why,sleeps', [
     ('open', 'an answer to your 332 wakes you by itself; it needs no wait', False),
     ('answered', 'your 332 has been answered already; write again if something is still open', True),
+    ('on its way', 'an answer to your 332 wakes you by itself; it needs no wait', False),
+    ('failed', 'an answer to your 332 wakes you by itself; it needs no wait', False),
+    ('unread', 'the answer to your 332 lies in your inbox, where it wakes nobody; vibe inbox read shows it', True),
+    ('read', 'your 332 has been answered already; write again if something is still open', True),
     ('no reply', 'your 332 asked for no answer, so none may come; write again and ask for one', True),
     ("another's", 'sesA has only these in hand: sesA/rc36', True)])
 def test_a_wait_for_the_answer_to_its_own_letter_hears_what_is_true(h, how, why, sleeps):
     """Opus, in the trials: told what that Session has in hand, it hung its wait on a matter that had nothing to do with its letter."""
     hold(h, LEAD, {'rc36': 'signing'})
     with h.engine.begin() as conn:
-        for number, sender, receiver, answers in ((332, WRITER if how == "another's" else DESIGN, LEAD, None), *(((333, LEAD, DESIGN, 332),) if how == 'answered' else ())):
-            conn.exec_driver_sql("INSERT INTO agent_messages (number, sender_session_id, receiver_session_id, wished, reply_wanted, answers, created_at) VALUES (?, ?, ?, 'p3', ?, ?, 'n')",
-                                 (number, sender, receiver, int(how != 'no reply'), answers))
+        answer = {'answered': 'succeeded', 'on its way': 'queued', 'failed': 'failed'}.get(how)
+        if answer:
+            conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, source_kind, source_actor, session_id, created_at, updated_at, metadata_json) "
+                                 "VALUES ('r_back', 'agent_run', ?, 'agent', ?, ?, 'n', 'n', '{}')", (answer, LEAD, DESIGN))
+        held = {'unread': 'waiting', 'read': 'read'}.get(how)
+        for number, sender, receiver, answers in ((332, WRITER if how == "another's" else DESIGN, LEAD, None), *(((333, LEAD, DESIGN, 332),) if answer or held else ())):
+            conn.exec_driver_sql("INSERT INTO agent_messages (number, run_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, answers, created_at) VALUES (?, ?, ?, ?, 'p3', ?, ?, ?, 'n')",
+                                 (number, 'r_back' if answers and answer else None, sender, receiver, held if answers else None, int(how != 'no reply'), answers))
         with pytest.raises(matters.NotKept) as refused:
             matters.wait(conn, DESIGN, 'cards', {'after': 'sesA/332', 'message': 'go'}, NOW)
         # Only where nothing would wake it does it cost a step in the same Turn.

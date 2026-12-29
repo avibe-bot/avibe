@@ -19,6 +19,8 @@ import unicodedata
 from sqlalchemy import text as sql
 from sqlalchemy.engine import Connection
 
+from storage.agent_mailbox import HAS_COME
+
 logger = logging.getLogger(__name__)
 
 #: Characters of a name, of a line, and of what a Session tells itself; and so many of each at once.
@@ -293,6 +295,14 @@ def by_a_stranger(conn: Connection, turn_id: str) -> bool:
         {"turns": json.dumps(list(work_of(conn, turn_id)))}).first() is not None
 
 
+#: A letter of its own to another Session, and how far an answer to it has come. One on its way still wakes it.
+_LETTER = (
+    f"SELECT m.reply_wanted, (SELECT max(CASE WHEN {HAS_COME} THEN 'here' WHEN a.held_state = 'waiting' THEN 'unread' END) FROM agent_messages a "
+    " LEFT JOIN agent_runs ar ON ar.id = a.run_id LEFT JOIN message_deliveries ad ON ad.id = ar.delivery_id "
+    " WHERE a.answers = m.number AND a.sender_session_id <> :sid) AS answer "
+    "FROM agent_messages m WHERE m.number = :n AND m.sender_session_id = :sid AND m.receiver_session_id <> :sid")
+
+
 def _target(conn: Connection, session_id: str, after: Any) -> dict[str, Any]:
     """What ``after`` names: a matter another Session has in hand, or a message of its own to the user."""
     if not isinstance(after, str) or not after.strip():
@@ -311,12 +321,11 @@ def _target(conn: Connection, session_id: str, after: Any) -> dict[str, Any]:
             "SELECT 1 FROM agent_messages WHERE number = :n AND sender_session_id = :sid AND held_state = 'room'"),
             {"n": int(rest[:18]), "sid": session_id}).first():
         return {**target, "address": f"{plain(address)}/{int(rest[:18])}", "on_number": int(rest[:18])}
-    if rest.isdecimal() and (letter := conn.execute(sql(  # A letter of its own. The names its receiver has in hand would only mislead here.
-            "SELECT reply_wanted, EXISTS (SELECT 1 FROM agent_messages b WHERE b.answers = a.number AND b.sender_session_id <> :sid) AS answered "
-            "FROM agent_messages a WHERE a.number = :n AND a.sender_session_id = :sid AND a.receiver_session_id <> :sid"),
-            {"n": int(rest[:18]), "sid": session_id}).first()):
-        number = int(rest[:18])
-        if letter.answered:
+    if rest.isdecimal() and (letter := conn.execute(sql(_LETTER), {"n": int(rest[:18]), "sid": session_id}).first()):
+        number = int(rest[:18])  # The names its receiver has in hand would only mislead here.
+        if letter.answer == "unread":
+            raise NotKept(f"the answer to your {number} lies in your inbox, where it wakes nobody; vibe inbox read shows it")
+        if letter.answer == "here":
             raise NotKept(f"your {number} has been answered already; write again if something is still open")
         if not letter.reply_wanted:
             raise NotKept(f"your {number} asked for no answer, so none may come; write again and ask for one")
