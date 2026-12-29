@@ -54,7 +54,7 @@ _HELP_MAILBOX = _HELP.replace(
 _HELP_ORDINARY = _HELP_MAILBOX.replace(
     "or a letter to another one.", "a letter to another one, or an ordinary mail.",
 ).replace(
-    "qa@harbor (on another Avibe), or product/50414", "qa@harbor (on another Avibe), li@acme.example (ordinary mail, in plain text without Markdown), or product/50414",
+    "qa@harbor (on another Avibe), or product/50414", "qa@harbor (on another Avibe), li@acme.example (ordinary mail), or product/50414",
 ).replace(
     "  --no-reply        no answer wanted\n",
     "  --subject TEXT    what an ordinary mail is about; an answer has one already\n"
