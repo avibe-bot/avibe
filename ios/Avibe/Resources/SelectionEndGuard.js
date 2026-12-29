@@ -21,10 +21,17 @@
     typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
       ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
       : null;
-  const wordSeg =
-    typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
-      ? new Intl.Segmenter(undefined, { granularity: "word" })
-      : null;
+
+  // Measured on iOS 27.2 WebKit across 5 axes (start top/mid/bot, 14/17/20 px,
+  // straight vs right-then-down, downward vs upward, top vs bottom of screen;
+  // n=33 sweeps, Guard OFF):
+  // - Downward/forward coarse drag probes ~38 pt above fingerY (flips lines at
+  //   seam + 36.2..38.6 pt; reaches end-of-message at lastLine.bottom + 39.8..40.9 pt).
+  // - Upward/backward coarse drag is NOT shifted 38 pt above; it flips lines at
+  //   seam - 3.2..5.4 pt (~4.5 pt below fingerY) and reaches offset 0 at
+  //   firstLine.top - 4.4..5.1 pt.
+  const DOWNWARD_PROBE_OFFSET_PT = 38;
+  const UPWARD_PROBE_OFFSET_PT = 4.5;
 
   const isSpace = (ch) => Boolean(ch) && SPACE_RE.test(ch);
   const isPunct = (ch) => Boolean(ch) && PUNCT_RE.test(ch);
@@ -58,17 +65,6 @@
     return tokens;
   }
 
-  function isSingleWord(text) {
-    if (!text) return false;
-    if (!wordSeg) return graphemeTokens(text).length === 1;
-    let count = 0;
-    for (const _seg of wordSeg.segment(text)) {
-      count += 1;
-      if (count > 1) return false;
-    }
-    return count === 1;
-  }
-
   function classifyTouchGesture({ hadSelectionOnTouchDown, nearHandleOnTouchDown, selectionAppearedDuringTouch }) {
     if (hadSelectionOnTouchDown && nearHandleOnTouchDown) return "handle_drag";
     if (selectionAppearedDuringTouch) return "coarse_long_press";
@@ -81,50 +77,56 @@
   }
 
   /**
-   * "Finger is at the mark" geometric rule (forwards; backwards mirrored):
+   * "Finger is at the mark" geometric rule (using WebKit's measured vertical
+   * probe offsets: DOWNWARD_PROBE_OFFSET_PT above fingerY when extending
+   * forwards/downwards, UPWARD_PROBE_OFFSET_PT below fingerY when extending
+   * backwards/upwards):
    * 1. wordRect and edgeRect share a visual line; same-line RTL is skipped.
    * 2. x: within 1 mark width on the mark's outer side, and not past wordRect's
    *    midpoint when mark and word share a line (no outer-edge limit on the
    *    mark's own line at a wrap).
-   * 3. AND either (a) y is on the mark's own line (±0.5 line height, strictly on
-   *    the mark's side of wordRect's midpoint when wrapped), OR (b) the text
-   *    between mark and system edge is a single word (`isOneWord`) on the SAME
-   *    line as the mark and y is from 0.5 line height above the mark to 20 pt
-   *    below its bottom.
+   * 3. y (unified for single-word and multi-word):
+   *    - side === "end":
+   *      - same line: fingerY in [markRect.top - tol, markRect.bottom + (DOWNWARD_PROBE_OFFSET_PT - 2)]
+   *      - wrapped (mark at line end, word on next line): fingerY >= markRect.top - tol and
+   *        probeY = fingerY - DOWNWARD_PROBE_OFFSET_PT <= markRect.bottom + tol and probeY < wordMidY.
+   *    - side === "start":
+   *      - probeY = fingerY + UPWARD_PROBE_OFFSET_PT >= markRect.top and fingerY <= markRect.bottom + tol
+   *      - wrapped: also probeY > wordMidY.
    */
-  function shouldTakeCandidateByRects({ side, markRect, wordRect, edgeRect, isOneWord, fingerX, fingerY }) {
+  function shouldTakeCandidateByRects({ side, markRect, wordRect, edgeRect, fingerX, fingerY }) {
     if (!markRect || !wordRect || !edgeRect) return false;
     if (typeof fingerX !== "number" || !Number.isFinite(fingerX)) return false;
+    if (typeof fingerY !== "number" || !Number.isFinite(fingerY)) return false;
     if (!sameVisualLine(wordRect, edgeRect)) return false;
 
     const sameLine = sameVisualLine(markRect, wordRect);
     const markW = Math.max(markRect.width, 8);
     const wordMidX = (wordRect.left + wordRect.right) * 0.5;
+    const tol = Math.max(markRect.height, 14) * 0.5;
 
     if (side === "end") {
       if (sameLine && markRect.left >= wordRect.right) return false; // RTL
       if (fingerX < markRect.left - markW) return false;
       if (sameLine && fingerX > wordMidX) return false;
-    } else if (side === "start") {
+      if (fingerY < markRect.top - tol) return false;
+      if (sameLine) {
+        return fingerY <= markRect.bottom + (DOWNWARD_PROBE_OFFSET_PT - 2);
+      }
+      const probeY = fingerY - DOWNWARD_PROBE_OFFSET_PT;
+      const wordMidY = (wordRect.top + wordRect.bottom) * 0.5;
+      return probeY <= markRect.bottom + tol && probeY < wordMidY;
+    }
+
+    if (side === "start") {
       if (sameLine && markRect.right <= wordRect.left) return false; // RTL
       if (fingerX > markRect.right + markW) return false;
       if (sameLine && fingerX < wordMidX) return false;
-    } else {
-      return false;
+      const probeY = fingerY + UPWARD_PROBE_OFFSET_PT;
+      return probeY >= markRect.top && fingerY <= markRect.bottom + tol;
     }
 
-    if (typeof fingerY !== "number" || !Number.isFinite(fingerY)) return false;
-    const tol = Math.max(markRect.height, 14) * 0.5;
-    if (isOneWord && sameLine && fingerY >= markRect.top - tol && fingerY <= markRect.bottom + 20) {
-      return true;
-    }
-    if (fingerY < markRect.top - tol || fingerY > markRect.bottom + tol) return false;
-    if (!sameLine) {
-      const wordMidY = (wordRect.top + wordRect.bottom) * 0.5;
-      if (side === "end" && fingerY >= wordMidY) return false;
-      if (side === "start" && fingerY <= wordMidY) return false;
-    }
-    return true;
+    return false;
   }
 
   function isPointNearSelectionHandle(sel, x, y, pad = 44) {
@@ -366,7 +368,7 @@
       const wordRect = freshCharRect(cand.wordToken.node, cand.wordToken.start, cand.wordToken.end);
       const edgeRect = freshCharRect(cand.edgeToken.node, cand.edgeToken.start, cand.edgeToken.end);
       if (!shouldTakeCandidateByRects({
-        side, markRect, wordRect, edgeRect, isOneWord: isSingleWord(cand.wordText), fingerX, fingerY,
+        side, markRect, wordRect, edgeRect, fingerX, fingerY,
       })) {
         return null;
       }
@@ -646,9 +648,10 @@
 
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
+      DOWNWARD_PROBE_OFFSET_PT,
+      UPWARD_PROBE_OFFSET_PT,
       isProtectedPunctuationBoundary,
       graphemeTokens,
-      isSingleWord,
       classifyTouchGesture,
       shouldTakeCandidateByRects,
       isPointNearSelectionHandle,
