@@ -1942,7 +1942,8 @@ class Controller:
 
         fallback_started_at = time.monotonic()
         try:
-            self.scheduled_task_service.recover_processing_requests()
+            # Recovery may wait for fresh worker proof or for a verified tree to exit.
+            await asyncio.to_thread(self.scheduled_task_service.recover_processing_requests)
         except Exception:
             logger.exception("Failed to recover fallback request owners")
             raise

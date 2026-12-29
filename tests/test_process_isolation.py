@@ -314,7 +314,10 @@ def test_reaping_an_orphan_keeps_a_group_it_cannot_identify() -> None:
         return True
 
     with pytest.MonkeyPatch.context() as patched:
-        patched.setattr("core.process_isolation.probe_process_liveness", lambda _pid, **kw: "gone")
+        def no_leader(pid):
+            raise psutil.NoSuchProcess(pid)
+
+        patched.setattr(process_isolation, "_open_process_identity", no_leader)
         patched.setattr("core.process_isolation.process_group_exists", lambda *_a, **_k: True)
         patched.setattr(
             "core.process_isolation.process_group_identity_status",
@@ -581,6 +584,92 @@ def test_terminate_process_tree_by_pid_revalidates_before_group_signal(
     )
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX group signal revalidation")
+@pytest.mark.parametrize("leaderless", [False, True])
+@pytest.mark.parametrize("reason", ["unreadable", "another marker", "another home", "missing marker"])
+def test_unreadable_signal_check_never_borrows_earlier_proof(monkeypatch, caplog, leaderless, reason):
+    expected = _persisted_identity()
+    member = 54321 if leaderless else expected.pid
+    reads = []
+    waits = []
+
+    def open_identity(pid):
+        if pid != member:
+            raise psutil.NoSuchProcess(pid)
+        reads.append(pid)
+        if len(reads) == 1:
+            return None, _live_identity(pid=pid)
+        if len(reads) == 2 or reason == "unreadable":
+            return None, ProcessIdentity(pid, 456.0, None, marker_readable=False)
+        marker = {"another home": TEST_FINGERPRINT, "another marker": fingerprint_process_marker("other")}.get(reason)
+        return None, ProcessIdentity(pid, 123.0, marker, other_home=reason == "another home")
+
+    monkeypatch.setattr(process_isolation, "_open_process_identity", open_identity)
+    monkeypatch.setattr(psutil, "process_iter", lambda _: [SimpleNamespace(info={"pid": member})])
+    monkeypatch.setattr(os, "getpgid", lambda _: expected.pid)
+    monkeypatch.setattr(os, "getpgrp", lambda: 99999)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: pytest.fail("signal without proof") if sig else None)
+    monkeypatch.setattr(process_isolation, "time", SimpleNamespace(sleep=waits.append, monotonic=lambda: sum(waits)))
+    logger = logging.getLogger(__name__)
+    if leaderless:
+        assert process_group_identity_status(expected.pid, expected, logger, "test") == "match"
+        terminate = terminate_process_group_by_pgid
+    else:
+        terminate = terminate_process_tree_by_pid
+    assert not terminate(expected.pid, logger, "test", expected_identity=expected)
+    assert reason in caplog.text
+    assert 0 < sum(waits) <= 1
+    assert len(reads) == (5 if reason == "unreadable" else 3)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX group signal revalidation")
+def test_member_that_left_during_a_retry_no_longer_vouches_for_the_group(monkeypatch):
+    member = SimpleNamespace(info={"pid": 54321})
+    monkeypatch.setattr(psutil, "process_iter", lambda _: [member])
+    monkeypatch.setattr(os, "getpgrp", lambda: 99999)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: pytest.fail("lost the member") if sig else None)
+    reads = []
+
+    def open_identity(pid):
+        reads.append(pid)
+        if len(reads) == 1:
+            raise psutil.AccessDenied(pid)
+        return None, _live_identity(pid=pid)
+
+    monkeypatch.setattr(process_isolation, "_open_process_identity", open_identity)
+    monkeypatch.setattr(os, "getpgid", lambda pid: 12345 if len(reads) < 2 else 23456)
+    assert not terminate_process_group_by_pgid(
+        12345, logging.getLogger(__name__), "stale group", expected_identity=_persisted_identity(),
+    )
+    assert reads == [54321, 54321]
+
+
+def test_denied_home_check_is_not_a_move(tmp_path, monkeypatch):
+    original = tmp_path / "original"
+    original.mkdir()
+    here = tmp_path / "copy"
+    here.mkdir()
+    monkeypatch.setenv("AVIBE_HOME", str(here))
+    env = {PROCESS_IDENTITY_ENV: TEST_MARKER, process_isolation.PROCESS_HOME_ENV: str(original)}
+    opened = []
+    stat = os.stat
+
+    def denied_once(path, *args, **kwargs):
+        if path == str(original) and len(opened) == 1:
+            raise PermissionError
+        return stat(path, *args, **kwargs)
+
+    def open_process(pid):
+        opened.append(pid)
+        return SimpleNamespace(create_time=lambda: 123.0, environ=lambda: env)
+
+    monkeypatch.setattr(psutil, "Process", open_process)
+    monkeypatch.setattr(os, "stat", denied_once)
+    monkeypatch.setattr(process_isolation, "terminate_process_tree_by_pid", lambda *a, **kw: pytest.fail("copy"))
+    assert reap_orphaned_process_tree(logging.getLogger(__name__), "copy", expected_identity=_persisted_identity()) == "foreign"
+    assert opened == [12345, 12345]
+
+
 @pytest.mark.parametrize(("birth", "outcome"), [(456.0, "reaped"), (123.0, "unconfirmed")])
 def test_a_different_worker_in_another_home_does_not_silence_a_local_loss(monkeypatch, birth, outcome):
     expected = _persisted_identity()
@@ -803,8 +892,8 @@ def test_terminate_process_group_by_pgid_recovers_after_leader_exit(
     monkeypatch.setattr(os, "getpgrp", lambda: 99999)
     monkeypatch.setattr("core.process_isolation._process_group_exists", lambda *_args: True)
     monkeypatch.setattr(
-        "core.process_isolation.process_group_matches_identity",
-        lambda *_args: True,
+        "core.process_isolation.process_group_identity_status",
+        lambda *_args, **_kwargs: "match",
     )
     monkeypatch.setattr(os, "killpg", lambda _pgid, sig: signals.append(sig))
     monkeypatch.setattr(
@@ -833,8 +922,8 @@ def test_terminate_process_group_by_pgid_refuses_unverified_group(
     monkeypatch.setattr(os, "getpgrp", lambda: 99999)
     monkeypatch.setattr("core.process_isolation._process_group_exists", lambda *_args: True)
     monkeypatch.setattr(
-        "core.process_isolation.process_group_matches_identity",
-        lambda *_args: False,
+        "core.process_isolation.process_group_identity_status",
+        lambda *_args, **_kwargs: "unknown",
     )
     monkeypatch.setattr(
         os,

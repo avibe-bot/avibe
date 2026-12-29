@@ -17,7 +17,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config import paths
-from core import command_runner, watch_worker, watches as watches_module
+from core import command_runner, process_isolation, watch_worker, watches as watches_module
 from core.process_isolation import (
     PersistedProcessIdentity,
     ProcessIdentity,
@@ -2862,6 +2862,18 @@ def test_managed_watch_service_idle_tick_does_not_write_runtime_state(tmp_path: 
     assert runtime_store.writes == 0
 
 
+def _mock_recorded_worker(monkeypatch, inspect):
+    def open_identity(pid):
+        assert pid == _WORKER_PID
+        live = inspect(pid)
+        if live is None:
+            raise ProcessLookupError
+        return None, live
+
+    monkeypatch.setattr(process_isolation, "_open_process_identity", open_identity)
+    monkeypatch.setattr(process_isolation, "process_group_exists", lambda *_args: False)
+
+
 def test_managed_watch_service_start_reaps_stale_worker_for_deleted_watch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2877,10 +2889,9 @@ def test_managed_watch_service_start_reaps_stale_worker_for_deleted_watch(
         runtime_store=runtime_store,
     )
     terminated: list[int] = []
-    monkeypatch.setattr("core.watches.runtime.pid_alive", lambda pid: pid == _WORKER_PID)
-    monkeypatch.setattr("core.watches.inspect_process_identity", lambda pid: _live_identity(pid=pid))
+    _mock_recorded_worker(monkeypatch, lambda pid: _live_identity(pid=pid))
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda pid, *_args, **_kwargs: terminated.append(pid) or True,
     )
 
@@ -2923,13 +2934,12 @@ def test_managed_watch_service_start_reaps_matching_stale_worker_before_reconcil
     )
     events: list[tuple[str, int | None]] = []
 
-    monkeypatch.setattr("core.watches.runtime.pid_alive", lambda pid: pid == _WORKER_PID)
-    monkeypatch.setattr(
-        "core.watches.inspect_process_identity",
+    _mock_recorded_worker(
+        monkeypatch,
         lambda pid: _live_identity(pid=pid),
     )
 
-    def fake_terminate(pid, _logger, _label, *, expected_identity):
+    def fake_terminate(pid, _logger, _label, *, expected_identity, **kwargs):
         assert expected_identity == identity
         events.append(("terminate", pid))
         return True
@@ -2938,7 +2948,7 @@ def test_managed_watch_service_start_reaps_matching_stale_worker_before_reconcil
         events.append(("reconcile", None))
         return False
 
-    monkeypatch.setattr("core.watches.terminate_process_tree_by_pid", fake_terminate)
+    monkeypatch.setattr("core.process_isolation.terminate_process_tree_by_pid", fake_terminate)
     monkeypatch.setattr(service, "reconcile_watches", fake_reconcile)
 
     async def _run() -> None:
@@ -2969,13 +2979,12 @@ def test_managed_watch_service_start_does_not_reap_reused_pid(
     )
     reconciles = 0
 
-    monkeypatch.setattr("core.watches.runtime.pid_alive", lambda pid: pid == _WORKER_PID)
-    monkeypatch.setattr(
-        "core.watches.inspect_process_identity",
+    _mock_recorded_worker(
+        monkeypatch,
         lambda pid: _live_identity(pid=pid, create_time=456.0, worker_fingerprint=None),
     )
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda *_args, **_kwargs: pytest.fail("a reused pid must not be terminated"),
     )
 
@@ -3023,13 +3032,15 @@ def test_blocked_watch_recheck_decides_by_marker_not_a_shifted_birth_time(
             "worker_fingerprint": identity.worker_fingerprint,
         },
     }
-    monkeypatch.setattr("core.watches.runtime.pid_alive", lambda pid: True)
-    monkeypatch.setattr(
-        "core.watches.inspect_process_identity",
+    _mock_recorded_worker(
+        monkeypatch,
         lambda pid: _live_identity(pid=pid, create_time=456.0, worker_fingerprint=live_fingerprint),
     )
 
+    attempts = []
+    monkeypatch.setattr(process_isolation, "terminate_process_tree_by_pid", lambda pid, *a, **kw: attempts.append(pid) or False)
     assert service._inspect_recovery_blocked_watches({"watch-a": entry}) == unblocked
+    assert attempts == ([_WORKER_PID] if live_fingerprint else [])
 
 
 def test_managed_watch_service_start_blocks_respawn_when_worker_marker_changed(
@@ -3049,16 +3060,15 @@ def test_managed_watch_service_start_blocks_respawn_when_worker_marker_changed(
         runtime_store=runtime_store,
     )
 
-    monkeypatch.setattr("core.watches.runtime.pid_alive", lambda pid: pid == _WORKER_PID)
-    monkeypatch.setattr(
-        "core.watches.inspect_process_identity",
+    _mock_recorded_worker(
+        monkeypatch,
         lambda pid: _live_identity(
             pid=pid,
             worker_fingerprint=fingerprint_process_marker("other-watch-worker"),
         ),
     )
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda *_args, **_kwargs: pytest.fail("a changed worker marker must not be terminated"),
     )
 
@@ -3095,7 +3105,7 @@ def test_managed_watch_service_start_blocks_legacy_live_worker_without_identity(
         lambda _pid: _live_identity(),
     )
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda *_args, **_kwargs: pytest.fail("a legacy entry must not cause termination"),
     )
 
@@ -3147,7 +3157,7 @@ def test_managed_watch_service_start_rejects_overflowing_process_identity(
         lambda pid: _live_identity(pid=pid),
     )
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda *_args, **_kwargs: pytest.fail("a malformed identity must not cause termination"),
     )
 
@@ -3184,7 +3194,7 @@ def test_managed_watch_service_start_ignores_dead_recorded_pid(
         lambda _pid: pytest.fail("a dead pid must not have its identity inspected"),
     )
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda *_args, **_kwargs: pytest.fail("a dead pid must not be terminated"),
     )
 
@@ -3221,17 +3231,13 @@ def test_managed_watch_service_start_reaps_group_after_leader_exit(
     )
     events: list[str] = []
 
-    monkeypatch.setattr("core.watches.runtime.pid_alive", lambda _pid: False)
-    monkeypatch.setattr("core.watches.process_group_exists", lambda *_args: True)
+    _mock_recorded_worker(monkeypatch, lambda pid: None)
+    monkeypatch.setattr(process_isolation, "process_group_exists", lambda *_args: True)
+    monkeypatch.setattr(process_isolation, "process_group_identity_status", lambda *a, **kw: "match")
     monkeypatch.setattr(
-        "core.watches.terminate_process_group_by_pgid",
+        "core.process_isolation.terminate_process_group_by_pgid",
         lambda *_args, **_kwargs: events.append("terminate-group") or True,
     )
-    monkeypatch.setattr(
-        "core.watches.inspect_process_identity",
-        lambda _pid: pytest.fail("an exited leader must not have its identity inspected"),
-    )
-
     def fake_reconcile() -> bool:
         events.append("reconcile")
         return False
@@ -3266,7 +3272,7 @@ def test_managed_watch_service_does_not_reap_unverified_group_after_leader_exit(
     monkeypatch.setattr("core.watches.runtime.pid_alive", lambda _pid: False)
     monkeypatch.setattr("core.watches.process_group_exists", lambda *_args: True)
     monkeypatch.setattr(
-        "core.watches.terminate_process_group_by_pgid",
+        "core.process_isolation.terminate_process_group_by_pgid",
         lambda *_args, **_kwargs: pytest.fail("an unverified process group must not be terminated"),
     )
 
@@ -3893,7 +3899,7 @@ def test_managed_watch_service_start_retries_unreadable_runtime_before_reconcile
     reconciles = 0
 
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda *_args, **_kwargs: pytest.fail("unreadable state must not cause termination"),
     )
 
@@ -3943,7 +3949,7 @@ def test_managed_watch_service_start_retries_malformed_runtime_before_reconcile(
     reconciles = 0
 
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda *_args, **_kwargs: pytest.fail("malformed state must not cause termination"),
     )
 
@@ -4000,7 +4006,7 @@ def test_managed_watch_service_start_retries_unavailable_watch_list_before_recon
 
     monkeypatch.setattr(store, "list_watches_for_recovery", failing_list)
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda *_args, **_kwargs: pytest.fail("an unavailable watch list must not cause termination"),
     )
 
@@ -4055,7 +4061,7 @@ def test_managed_watch_service_start_does_not_reap_with_malformed_watch_store(
             lambda _pid: pytest.fail("a malformed watch store must not cause pid inspection"),
         )
         monkeypatch.setattr(
-            "core.watches.terminate_process_tree_by_pid",
+            "core.process_isolation.terminate_process_tree_by_pid",
             lambda *_args, **_kwargs: pytest.fail("a malformed watch store must not cause termination"),
         )
 
@@ -4085,9 +4091,8 @@ def test_managed_watch_service_start_preserves_worker_state_when_reap_fails(
         request_store=TaskExecutionStore(tmp_path / "task_requests"),
         runtime_store=runtime_store,
     )
-    monkeypatch.setattr("core.watches.runtime.pid_alive", lambda pid: pid == _WORKER_PID)
-    monkeypatch.setattr("core.watches.inspect_process_identity", lambda pid: _live_identity(pid=pid))
-    monkeypatch.setattr("core.watches.terminate_process_tree_by_pid", lambda *_args, **_kwargs: False)
+    _mock_recorded_worker(monkeypatch, lambda pid: _live_identity(pid=pid))
+    monkeypatch.setattr("core.process_isolation.terminate_process_tree_by_pid", lambda *_args, **_kwargs: False)
 
     async def _run() -> None:
         await _start_watch_service(service)
@@ -4120,10 +4125,8 @@ def test_managed_watch_service_periodically_unblocks_after_stale_worker_exits(
     worker = {"alive": True}
 
     monkeypatch.setattr("core.watches.WATCH_RECONCILE_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr("core.watches.runtime.pid_alive", lambda _pid: worker["alive"])
-    monkeypatch.setattr("core.watches.process_group_exists", lambda *_args: False)
-    monkeypatch.setattr("core.watches.inspect_process_identity", lambda pid: _live_identity(pid=pid))
-    monkeypatch.setattr("core.watches.terminate_process_tree_by_pid", lambda *_args, **_kwargs: False)
+    _mock_recorded_worker(monkeypatch, lambda pid: _live_identity(pid=pid) if worker["alive"] else None)
+    monkeypatch.setattr("core.process_isolation.terminate_process_tree_by_pid", lambda *_args, **_kwargs: False)
 
     async def fake_run_watch(_watch_id: str) -> None:
         await asyncio.Future()
@@ -4177,7 +4180,7 @@ def test_managed_watch_service_start_without_prior_runtime_state_reconciles_norm
         lambda _pid: pytest.fail("empty runtime state must not inspect any processes"),
     )
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda *_args, **_kwargs: pytest.fail("empty runtime state must not cause termination"),
     )
 

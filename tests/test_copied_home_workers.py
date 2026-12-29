@@ -65,7 +65,7 @@ async def test_copy_after_owner_crash(tmp_path, monkeypatch, lane, leaderless):
             await asyncio.to_thread(leader.wait, timeout=10)
         survivors = tree[1:] if leaderless else tree
         assert not any(map(process_exited, survivors))
-        async with _copied_recovery(tmp_path, monkeypatch, lane, identity):
+        async with _copied_recovery(tmp_path, monkeypatch, lane, identity, survivors=survivors):
             assert not any(map(process_exited, survivors))
         for _ in range(200):
             if all(map(process_exited, tree)):
@@ -113,7 +113,7 @@ async def test_copied_start_forgets_the_worker_only_its_original_home_can_reap(t
 
 
 @asynccontextmanager
-async def _copied_recovery(tmp_path, monkeypatch, lane, identity):
+async def _copied_recovery(tmp_path, monkeypatch, lane, identity, *, survivors=()):
     home = tmp_path / "original"
     if lane == "watch":
         WatchRuntimeStateStore().write({"watches": {"old": {
@@ -128,9 +128,13 @@ async def _copied_recovery(tmp_path, monkeypatch, lane, identity):
         assert runs.mark_execution_started(request.id)
         original._require_command_worker_record(request.id, identity)
 
-    async def restart():
+    async def restart(*, denied=False):
         if lane == "watch":
             service = ManagedWatchService(SimpleNamespace())
+            if denied:
+                assert await asyncio.to_thread(service._reap_stale_workers)
+                assert service._recovery_blocked_watch_ids == {"old"}
+                return service
             service.start()
             try:
                 await service._startup_task
@@ -141,6 +145,10 @@ async def _copied_recovery(tmp_path, monkeypatch, lane, identity):
         else:
             service = ScheduledTaskService(SimpleNamespace())
             await asyncio.to_thread(service.recover_processing_requests)
+            if denied:
+                worker, = service.request_store.list_running_command_workers()
+                assert worker["identity"]["reap_attempts"] == 1  # SCT-029: one start, not one per read
+                return service
             assert not service.request_store.list_running_command_workers()
             return service.request_store.get_run(request.id)
 
@@ -153,7 +161,42 @@ async def _copied_recovery(tmp_path, monkeypatch, lane, identity):
             assert "owed_failure_notice" not in result["metadata"]
             assert runs.list_running_command_workers()
         yield
-    result = await restart()
+    # Deny the actual worker lookup, not the process table or signal. With a
+    # dead leader the anchor is the proof; the command can be unmarked.
+    environ = psutil.Process.environ
+    denied_pids = {p.pid for p in survivors}
+    if survivors:
+        with monkeypatch.context() as m:
+            def deny(process):
+                if process.pid in denied_pids:
+                    raise psutil.AccessDenied(process.pid)
+                return environ(process)
+
+            m.setattr(psutil.Process, "environ", deny)
+            blocked = await restart(denied=True)
+            assert not any(map(process_exited, survivors))
+        if lane == "watch":
+            assert await asyncio.to_thread(blocked._recheck_recovery_blocked_watches)
+            assert not blocked._recovery_blocked_watch_ids and not blocked._unreaped_runtime_entries
+            return
+    # Count only the worker or anchor, never an unmarked command. Member
+    # enumeration order is platform dependent.
+    denied_pids.add(identity.pid)
+    reads = 0
+
+    def fail_once(process):
+        nonlocal reads
+        env = environ(process)
+        if process.pid in denied_pids and isolation.PROCESS_IDENTITY_ENV in env:
+            reads += 1
+            if reads == 2:
+                raise psutil.AccessDenied(process.pid)
+        return env
+
+    with monkeypatch.context() as m:
+        m.setattr(psutil.Process, "environ", fail_once)
+        result = await restart()
+        assert reads >= 3
     if lane == "task":
         assert result["metadata"].get("owed_failure_notice")
 
