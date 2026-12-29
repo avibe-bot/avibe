@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import event
 
 from storage import message_deliveries as store, projects_service, room_numbers, rooms, topic_list_setting, turn_speech
 from tests.test_partner_topic_talk import create, end, send, start, talk  # noqa: F401
@@ -509,9 +510,10 @@ async def test_who_has_learnt_to_speak_is_told_when_its_final_message_is_shown_a
     if before == 'spoke':
         await step(engine, tid, 'a', address=sid, words='Two things.', person=sid)
     elif before == 'wrote a letter':
-        letter = _send(engine, 'out', sender=sid, receiver='ses_main')
+        for receiver in ('ses_main', sid):
+            _send(engine, f'out {receiver}', sender=sid, receiver=receiver)
         with engine.begin() as conn:
-            assert conn.exec_driver_sql('UPDATE agent_messages SET sender_turn_id=? WHERE sender_session_id=?', (tid, sid)).rowcount == 1, letter
+            assert conn.exec_driver_sql('UPDATE agent_messages SET sender_turn_id=? WHERE sender_session_id=?', (tid, sid)).rowcount == 2
     assert end(engine, tid, text='Answered.')
     with engine.begin() as conn:
         turn_speech.set_every_session(conn, False)
@@ -525,6 +527,18 @@ async def test_who_has_learnt_to_speak_is_told_when_its_final_message_is_shown_a
     assert send_room(None, _request(sid, queue=True)) is send_room(None, _request(sid, later=True)) is None
     monkeypatch.setenv('AVIBE_CALLER_SOURCE', 'watch')
     assert send_room(None, _request(sid)) is None
+
+
+def test_whether_it_has_spoken_is_looked_up_by_the_pair(chat):
+    """In every letter a Session writes to itself while the switch is off, and some have written thousands to others."""
+    engine, _, _, sid = chat
+    seen = []
+    with engine.connect() as conn:
+        event.listen(conn, 'before_cursor_execute', lambda _c, _cur, statement, values, *_: seen.append((statement, values)))
+        assert turn_speech._has_spoken(conn, sid) is False
+        (statement, values), = seen
+        plan = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, values)]
+    assert plan == ['SEARCH agent_messages USING INDEX ix_agent_messages_pair (sender_session_id=? AND receiver_session_id=?)']
 
 
 @pytest.mark.asyncio

@@ -220,10 +220,11 @@ def shows_its_final_message(conn: Connection, session_id: str, turn_id: str) -> 
 
 
 def _has_spoken(conn: Connection, session_id: str) -> bool:
-    """Whether this Session ever said something to a person with ``vibe send``. A letter it sent is not that."""
+    """Whether this Session ever said something in its own chat with ``vibe send``. By the pair of who wrote to whom, so its
+    letters to others, thousands of them, are not looked at; one to itself is not that."""
     a = agent_messages.c
     return conn.scalar(select(a.number).where(
-        a.sender_session_id == session_id, a.sender_turn_id.is_not(None), a.room_message_id.is_not(None)).limit(1)) is not None
+        a.sender_session_id == session_id, a.receiver_session_id == session_id, a.room_message_id.is_not(None)).limit(1)) is not None
 
 
 def _said_in_a_topic(conn: Connection, delivery_ids: list[str]) -> bool:
