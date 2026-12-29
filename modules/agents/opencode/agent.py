@@ -108,6 +108,7 @@ from .poll_loop import (
     restored_platform_from_poll_info,
     restored_session_key_from_poll_info,
 )
+from .restart_resume import persist as persist_resume_checkpoint
 from .server import (
     OpenCodeDirectoryBootstrapTimeoutError,
     OpenCodeGeneration,
@@ -2246,6 +2247,17 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             )
             active_poll_persisted = True
             getattr(self, "_pending_poll_deletes", {}).pop(session_id, None)  # new poll owns this native id
+            try:
+                await persist_resume_checkpoint(self.controller, registered_poll)
+            except Exception:
+                # The active poll still proves the surviving-generation owner.
+                # This checkpoint is required before lost-generation resume is
+                # enabled, but its optional write cannot kill a live request.
+                logger.warning(
+                    "Failed to persist OpenCode resume checkpoint for %s",
+                    session_id,
+                    exc_info=True,
+                )
             prompt_text = self.render_input(prompt_text, getattr(request, "input_metadata", None))
             async with dispatch_fence.lock if dispatch_fence is not None else nullcontext():
                 if dispatch_fence is not None and dispatch_fence.stopped:
@@ -2363,6 +2375,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 model_dict=model_dict,
                 reasoning_effort=reasoning_effort,
                 baseline_message_ids=baseline_message_ids,
+                poll_info=registered_poll,
             )
 
             # Stop must not cancel a result that is already being delivered.
