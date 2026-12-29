@@ -292,6 +292,7 @@ export function exceededMarkdownBound(text: string): MarkdownBoundReason | null 
   let fenceChar = 0;
   let fenceLen = 0;
   let fenceBq = 0;
+  let fenceBaseCol = 0;
 
   let prevLineBq = 0;
   // Parallel arrays avoid per-entry object allocation on the hot path.
@@ -350,12 +351,13 @@ export function exceededMarkdownBound(text: string): MarkdownBoundReason | null 
     const hasLineBreak = lineEnd < len;
 
     // 1. Inside a fenced code block: skip contents until a matching closing fence
-    // or until an enclosing blockquote ends.
+    // within the container's indentation limit, or until an enclosing container ends.
     if (fenceChar !== 0) {
       let i = pos;
       let matchedBq = 0;
+      let afterBqCol = 0;
       while (matchedBq < fenceBq) {
-        let col = 0;
+        let col = afterBqCol;
         while (i < lineEnd) {
           const c = text.charCodeAt(i);
           if (c === CH_SPACE) col += 1;
@@ -363,28 +365,59 @@ export function exceededMarkdownBound(text: string): MarkdownBoundReason | null 
           else break;
           i += 1;
         }
-        if (i < lineEnd && col < 4 && text.charCodeAt(i) === CH_GT) {
+        if (i < lineEnd && col - afterBqCol < 4 && text.charCodeAt(i) === CH_GT) {
           matchedBq += 1;
           i += 1;
-          if (i < lineEnd && isSpaceOrTab(text.charCodeAt(i))) i += 1;
+          afterBqCol = 0;
+          if (i < lineEnd) {
+            const afterGt = text.charCodeAt(i);
+            if (afterGt === CH_SPACE) {
+              i += 1;
+            } else if (afterGt === CH_TAB) {
+              afterBqCol = 3;
+              i += 1;
+            }
+          }
         } else {
           break;
         }
       }
       if (matchedBq === fenceBq) {
-        while (i < lineEnd && isSpaceOrTab(text.charCodeAt(i))) i += 1;
-        if (isClosingFence(text, i, lineEnd, fenceChar, fenceLen) && hasLineBreak) {
+        let closeCol = afterBqCol;
+        while (i < lineEnd) {
+          const c = text.charCodeAt(i);
+          if (c === CH_SPACE) closeCol += 1;
+          else if (c === CH_TAB) closeCol += 4 - (closeCol % 4);
+          else break;
+          i += 1;
+        }
+        if (i < lineEnd && fenceBaseCol > 0 && closeCol < fenceBaseCol) {
+          // Non-blank line dedented past enclosing list item: closes fence and re-scans line.
           fenceChar = 0;
           fenceLen = 0;
           fenceBq = 0;
-          canStartIndentedCode = true;
+          fenceBaseCol = 0;
+        } else {
+          if (
+            closeCol - fenceBaseCol < 4 &&
+            isClosingFence(text, i, lineEnd, fenceChar, fenceLen) &&
+            hasLineBreak
+          ) {
+            fenceChar = 0;
+            fenceLen = 0;
+            fenceBq = 0;
+            fenceBaseCol = 0;
+            canStartIndentedCode = true;
+          }
+          pos = nextPos;
+          continue;
         }
-        pos = nextPos;
-        continue;
+      } else {
+        fenceChar = 0;
+        fenceLen = 0;
+        fenceBq = 0;
+        fenceBaseCol = 0;
       }
-      fenceChar = 0;
-      fenceLen = 0;
-      fenceBq = 0;
     }
 
     // 2. Count leading blockquote markers (`>`).
@@ -568,6 +601,7 @@ export function exceededMarkdownBound(text: string): MarkdownBoundReason | null 
         fenceChar = text.charCodeAt(i);
         fenceLen = fLen;
         fenceBq = lineBq + inlineBq;
+        fenceBaseCol = baseForMarker;
         resetBlock(false);
         pos = nextPos;
         continue;
@@ -627,10 +661,46 @@ export function exceededMarkdownBound(text: string): MarkdownBoundReason | null 
     }
 
     // 8. Inline scan for emphasis/strikethrough delimiters, brackets, links, and footnotes.
+    // Matched inline backtick code spans are skipped so literal code does not count as
+    // Markdown nesting; failed backtick lengths are memoized per line to keep scanning linear.
+    let noCloseTickMask = 0;
+    let noCloseTickLong: Set<number> | null = null;
     for (let k = i; k < lineEnd; k += 1) {
       const ch = text.charCodeAt(k);
       if (ch === CH_BACKSLASH) {
         if (k + 1 < lineEnd) k += 1;
+        continue;
+      }
+      if (ch === CH_BACKTICK) {
+        const tickStart = k;
+        while (k + 1 < lineEnd && text.charCodeAt(k + 1) === CH_BACKTICK) k += 1;
+        const tickLen = k - tickStart + 1;
+        const alreadyMissing =
+          tickLen < 32
+            ? (noCloseTickMask & (1 << tickLen)) !== 0
+            : noCloseTickLong?.has(tickLen) === true;
+        if (!alreadyMissing) {
+          let scan = k + 1;
+          let closeEnd = -1;
+          while (scan < lineEnd) {
+            if (text.charCodeAt(scan) === CH_BACKTICK) {
+              const runStart = scan;
+              while (scan + 1 < lineEnd && text.charCodeAt(scan + 1) === CH_BACKTICK) scan += 1;
+              if (scan - runStart + 1 === tickLen) {
+                closeEnd = scan;
+                break;
+              }
+            }
+            scan += 1;
+          }
+          if (closeEnd !== -1) {
+            k = closeEnd;
+          } else if (tickLen < 32) {
+            noCloseTickMask |= 1 << tickLen;
+          } else {
+            (noCloseTickLong ??= new Set()).add(tickLen);
+          }
+        }
         continue;
       }
       if (ch === CH_STAR || ch === CH_UNDERSCORE || ch === CH_TILDE) {

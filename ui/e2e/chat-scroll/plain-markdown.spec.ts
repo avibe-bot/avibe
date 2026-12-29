@@ -74,19 +74,19 @@ test('very large or deeply nested Markdown is shown as plain text and keeps the 
   expect(plainCheck.table).toEqual({
     hasPlain: true,
     length: largeTable.length,
-    tail: '|\ntable-tail',
+    tail: largeTable.slice(-12),
     hasMarkdownBlock: false,
   });
   expect(plainCheck.quotes).toEqual({
     hasPlain: true,
     length: deepQuotes.length,
-    tail: '> quote-tail',
+    tail: deepQuotes.slice(-12),
     hasMarkdownBlock: false,
   });
   expect(plainCheck.lists).toEqual({
     hasPlain: true,
     length: deepLists.length,
-    tail: '- list-tail',
+    tail: deepLists.slice(-12),
     hasMarkdownBlock: false,
   });
   expect(plainCheck.normalHasList).toBe(true);

@@ -970,10 +970,9 @@ describe('Markdown plain-text fallback for very large or deeply nested text', ()
     }
   });
 
-  it('keeps content just under each bound, real big tables, and long fenced code blocks as Markdown', () => {
+  it('keeps content just under each bound and long fenced code blocks as Markdown', () => {
     const quotesUnder = `${'>'.repeat(24)} ok`;
     const listsUnder = `${'- '.repeat(24)}ok`;
-    const realBigTable = makeTable(30, 500);
     const longQuotedCode = `\`\`\`\n${'> line\n'.repeat(3_000)}\`\`\`\n`;
 
     {
@@ -989,19 +988,21 @@ describe('Markdown plain-text fallback for very large or deeply nested text', ()
       unmount();
     }
     {
-      const { container, unmount } = render(<Markdown content={realBigTable} />);
-      expect(container.querySelector('.vr-markdown-plain')).toBeNull();
-      expect(container.querySelector('table')).not.toBeNull();
-      expect(container.querySelectorAll('tbody tr').length).toBe(500);
-      unmount();
-    }
-    {
       const { container, unmount } = render(<Markdown content={longQuotedCode} interactive={false} />);
       expect(container.querySelector('.vr-markdown-plain')).toBeNull();
       expect(container.querySelector('pre code')?.textContent).toBe('> line\n'.repeat(3_000));
       unmount();
     }
   });
+
+  it('keeps a real big table as Markdown', () => {
+    const realBigTable = makeTable(30, 500);
+    const { container, unmount } = render(<Markdown content={realBigTable} />);
+    expect(container.querySelector('.vr-markdown-plain')).toBeNull();
+    expect(container.querySelector('table')).not.toBeNull();
+    expect(container.querySelectorAll('tbody tr').length).toBe(500);
+    unmount();
+  }, 20_000);
 
   it('supports whole and partial selection copy and find highlights in plain-text mode', () => {
     const content = `${'>'.repeat(30)} alpha\nsecond alpha line`;

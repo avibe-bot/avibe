@@ -58,6 +58,26 @@ describe('exceededMarkdownBound', () => {
     expect(shouldShowPlainMarkdown(indentedCode)).toBe(false);
   });
 
+  it('respects closing code fence indentation limits and skips matched inline code spans', () => {
+    const indentedFakeClose = `\`\`\`\n    \`\`\`\n${'>'.repeat(30)} still inside code\n\`\`\`\n`;
+    const validIndentedClose = `\`\`\`\n   \`\`\`\n${'>'.repeat(30)} outside code\n`;
+    const listIndentedFakeClose = `- item\n  \`\`\`\n      \`\`\`\n  ${'>'.repeat(30)} still inside list code\n  \`\`\`\n`;
+    const listDedentedAfterCode = `- item\n  \`\`\`\n  code\n${'>'.repeat(30)} outside list\n`;
+
+    expect(exceededMarkdownBound(indentedFakeClose)).toBeNull();
+    expect(exceededMarkdownBound(validIndentedClose)).toBe('block-depth');
+    expect(exceededMarkdownBound(listIndentedFakeClose)).toBeNull();
+    expect(exceededMarkdownBound(listDedentedAfterCode)).toBe('block-depth');
+
+    const inlineBracketCode = `**Example**: \`${'['.repeat(25)}0${']'.repeat(25)}\``;
+    const inlineDoubleTickCode = `\`\`${'*a **b '.repeat(300)}${' c** d*'.repeat(300)}\`\``;
+    const unclosedTickOver = `\`${'['.repeat(30)}0${']'.repeat(30)}`;
+
+    expect(exceededMarkdownBound(inlineBracketCode)).toBeNull();
+    expect(exceededMarkdownBound(inlineDoubleTickCode)).toBeNull();
+    expect(exceededMarkdownBound(unclosedTickOver)).toBe('bracket-depth');
+  });
+
   it('keeps ordinary long answers within bounds', () => {
     const deepSaneList = Array.from({ length: 12 }, (_, i) => `${'  '.repeat(i)}- level ${i}`).join('\n');
     const diff = (
