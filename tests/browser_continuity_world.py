@@ -48,6 +48,24 @@ _JWK = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(_SIGNER.public_key())) | {
 }
 
 
+APPLIED, RECONNECT, UNKNOWN, DROPPED, PENDING = "applied", "reconnect", "unknown", "dropped", "pending"
+FRESH, CURRENT = "fresh", "current"
+
+
+@dataclass(frozen=True)
+class NA:
+    reason: str
+
+
+class SetupError(RuntimeError):
+    """The world never reached a consumer's starting state: a harness failure, never a red cell."""
+
+
+def require(condition, message):
+    if not condition:
+        raise SetupError(message)
+
+
 def encoded(value: bytes) -> str:
     return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
 
@@ -87,6 +105,7 @@ class World:
     service: browser_channel.BrowserChannel | None = None
     live_turns: set = field(default_factory=set)
     caller: CallerContext | None = None
+    hold_id: str | None = None
     sent: list = field(default_factory=list)
 
     @property
@@ -127,6 +146,30 @@ class World:
     def receipt(self):
         return identity._read_key()["active"].get("receipt_id")
 
+    def state(self) -> dict:
+        """Every durable fact a consumer could apply a stale result to."""
+        from storage import browser_handover
+        from storage import browser_publication
+        from storage.models import browser_handover_grants, browser_handover_successors
+
+        with devices._preflight_read() as db:
+            def rows(table, key):
+                return sorted((dict(row) for row in db.execute(table.select()).mappings()), key=lambda r: r[key])
+
+            state = {
+                "links": rows(registry.links, "epoch"),
+                "grants": rows(browser_handover_grants, "id"),
+                "successors": sorted(map(tuple, db.execute(browser_handover_successors.select()).all())),
+                "requests": rows(browser_handover.requests, "id"),
+            }
+        state["key"] = identity._read_key()
+        state["journal"] = browser_publication._read(pending=True)
+        return state
+
+    def operation_decision(self):
+        decision = device_channel_release.capture_browser_decision(generation=self.lifetime)
+        return {"decision": decision, "scope": decision.scope}
+
 
 @dataclass(frozen=True)
 class Template:
@@ -162,7 +205,7 @@ def prepare(home) -> Template:
         device_channel_release.configure_browser_channel_at_startup()
         decision_id = device_channel_release._browser_account_generation
         lifetime = device_channel_release.start_browser_controller()
-        assert device_channel_release.controller_number(lifetime) is not None
+        require(device_channel_release.controller_number(lifetime) is not None, "no Controller lifetime")
         account = Account()
         patch.setattr(publication_recovery, "request", account.request)
         identity.register_browser_identity(generation=lifetime, publish_sequence=1)
@@ -209,7 +252,7 @@ def build(monkeypatch, tmp_path, template: Template) -> World:
     world.digest = identity.credential_digest(world.credential)
 
     def authorization(config, method, suffix, body, *, timeout):
-        assert (method, suffix) == ("POST", "browser-link/authorization"), (method, suffix)
+        require((method, suffix) == ("POST", "browser-link/authorization"), f"unexpected request {method} {suffix}")
         authority.calls.append(dict(body))
         authority.take()
         if authority.deny:
@@ -245,7 +288,7 @@ def _synthetic_custody(monkeypatch):
 
     def respond(_, epoch, key, packet):
         stored_epoch, public, private = stored[key.sealed_key]
-        assert (epoch, key.public_key) == (stored_epoch, public)
+        require((epoch, key.public_key) == (stored_epoch, public), "custody key mismatch")
         return custody.BrowserHandshake(*respond_in_fixture(private, packet))
 
     monkeypatch.setattr(custody, "provision", provision)
@@ -326,11 +369,12 @@ async def hold(world: World, connection) -> str:
     """Accept a handover and attach it to the live owner Turn."""
     request_id, target = await offer(world, connection)
     result = await world.service.click(connection.id, Click(request_id, target, "accept", CONSENT_NONCE))
-    assert result["code"] == "accepted", result
+    require(result["code"] == "accepted", f"handover not accepted: {result}")
     hold_id = result["hold_id"]
     proof = HoldProof(hold_id, None, _consent_digest())
     await world.service.recover_hold(connection.id, proof)
-    assert connection.recovered_hold_id == hold_id, world.sent
+    require(connection.recovered_hold_id == hold_id, f"hold not recovered: {world.sent}")
+    world.hold_id = hold_id
     return hold_id
 
 
@@ -369,7 +413,7 @@ def accept_reply(caller_context: CallerContext, turn_id: str) -> str:
             db, delivery_id=reply["id"], expected_attempt_id=attempt_id, turn_id=turn_id,
             evidence={"kind": "fixture"},
         )
-        assert accepted["state"] == "accepted"
+        require(accepted["state"] == "accepted", f"reply not accepted: {accepted}")
         return accepted["id"]
 
 

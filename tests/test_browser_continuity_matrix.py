@@ -2,30 +2,30 @@
 
 Every applicable cell builds the same hermetic world, drives one real consumer
 to its decisive window, commits one real invalidation inside that window, and
-then asserts the consumer's final local effect. The decisive window is where a
-result or a cached authority has already been obtained and only its final
-application remains: a held account-service reply, the return of the last
-preflight check, or the decision capture that precedes the final writer.
+then asserts the consumer's final local effect against the durable state
+captured at the moment the invalidation committed.
 
-Expected outcomes follow the single-commit-point rule in
-docs/plans/browser-continuity-matrix/MATRIX-STATUS.md:
+The decisive window lies after the consumer obtained the result or authority
+it will apply and before its final check: a held account-service reply, the
+return of a preflight that a later writer must repeat, the decision capture
+that precedes the final writer, or the start of an in-memory delivery. Two
+lock phases repeat representative cells with the invalidation committed by
+another thread while the consumer is about to take the real config lock or
+open its SQLite writer.
 
-* ``applied``: the effect lands (only for the ``none`` control row).
-* ``reconnect``: a proven receipt rollover wins; nothing stale is applied,
-  nothing is revoked, and the live connection is released for reconnect.
-* ``unknown``: nothing stale is applied or revoked; the caller may retry, and a
-  live supervisor pauses rather than failing the link.
-* ``dropped``: a caller-authorized grant action still commits, but its stale
-  connection notification is not delivered.
-* ``pending``: the publication result is not recorded or reported as current.
+Expected outcomes follow the single-commit-point rule; see
+docs/plans/browser-continuity-matrix/MATRIX-STATUS.md for the legend.
 
-Cells that fail on the target commit are ``xfail(strict=True)`` with the
-observed reason, so an implementation must turn each one green explicitly.
+A cell that fails on the target commit is red. It is reported as xfail only
+when the invalidation committed and the oracle failed with that cell's named
+symptom; a missed seam, a failed invalidator, a setup error, an unexpected
+exception, or a red cell that passes all fail the suite.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from dataclasses import dataclass
@@ -33,6 +33,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from config import v2_config
 from config.v2_config import V2Config
 from core import device_channel_release
 from core.browser_channel_contract import Click, SnapshotResult
@@ -40,21 +41,21 @@ from core.handlers import browser_account_channel, browser_channel, devices
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as registry
 from storage.device_channel_registry import settings_writer
+from tests import browser_continuity_endpoint as endpoint
 from tests import browser_continuity_world as world_kit
+from tests.browser_continuity_world import (
+    APPLIED, CURRENT, DROPPED, FRESH, NA, PENDING, RECONNECT, UNKNOWN, SetupError, require,
+)
 from vibe import browser_channel_identity as identity
 from vibe import remote_access
 
-APPLIED, RECONNECT, UNKNOWN, DROPPED, PENDING = "applied", "reconnect", "unknown", "dropped", "pending"
 # Refusals that would tell the browser its link is permanently gone.
 _DEFINITIVE = {"invalid_link", "credential_retired", "link_revoked", "credential_reused"}
+# Protocol verdicts that settle a handover request.
+_SETTLED = {"accepted", "declined", "request_settled", "request_cancelled", "request_expired", "request_unknown"}
 # Invalidators whose own writer revokes the link. A definitive answer that a
 # consumer derives from that current local row is the truth, not a stale result.
 _REVOKING = {"link_revoked", "owner_changed", "pairing_retired"}
-
-
-@dataclass(frozen=True)
-class NA:
-    reason: str
 
 
 @pytest.fixture(scope="module")
@@ -74,19 +75,29 @@ def world(monkeypatch, tmp_path, template):
 # ---------------------------------------------------------------------------
 
 class Clock:
-    """Offsets applied by the clock invalidators to one module's ``time``."""
+    """Offsets applied by the clock invalidators.
+
+    Monotonic time moves for every module, so an implementation's freshness
+    bound sees it wherever it lives. Event loops keep real time so asyncio
+    timeouts still measure the test. Wall time moves only where link and
+    observation expiry read it.
+    """
 
     def __init__(self):
         self.wall = 0.0
         self.monotonic = 0.0
+        self.suspended = 0
 
-    def install(self, monkeypatch, *modules):
-        shim = SimpleNamespace(
-            time=lambda: time.time() + self.wall,
-            monotonic=lambda: time.monotonic() + self.monotonic,
-            sleep=time.sleep,
-        )
-        for module in modules:
+    def install(self, monkeypatch):
+        real_time, real_monotonic = time.time, time.monotonic
+
+        def monotonic():
+            return real_monotonic() + self.monotonic
+
+        monkeypatch.setattr(time, "monotonic", monotonic)
+        monkeypatch.setattr(asyncio.base_events.BaseEventLoop, "time", lambda loop: real_monotonic())
+        shim = SimpleNamespace(time=lambda: real_time() + self.wall, monotonic=monotonic, sleep=time.sleep)
+        for module in (browser_channel, devices):
             monkeypatch.setattr(module, "time", shim)
 
 
@@ -101,8 +112,8 @@ def _receipt_rollover(world):
     config.remote_access.vibe_cloud.public_url = "https://renamed.test"
     config.save()
     world.replacement = world.publish()
-    assert world.replacement.binding_id == world.registration.binding_id
-    assert world.replacement.receipt_id != world.registration.receipt_id
+    require(world.replacement.binding_id == world.registration.binding_id, "rollover changed the binding")
+    require(world.replacement.receipt_id != world.registration.receipt_id, "rollover kept the receipt")
 
 
 def _config_credentials_replaced(world):
@@ -113,7 +124,6 @@ def _config_credentials_replaced(world):
 
 def _config_damaged(world):
     # An outside edit leaves the pairing intact but makes the file need repair.
-    import json
     from config import paths
     from config.atomic_io import write_atomic
     from vibe.system_secrets import remote_config_lock
@@ -123,7 +133,7 @@ def _config_damaged(world):
         document = json.loads(path.read_text())
         document["slack"] = "damaged"
         write_atomic(path, json.dumps(document).encode())
-    assert V2Config.load().load_warnings
+    require(V2Config.load().load_warnings, "the outside edit left no load warning")
 
 
 def _channel_closed(world):
@@ -134,6 +144,12 @@ def _channel_closed(world):
 
 def _controller_stopped(world):
     device_channel_release.stop_browser_controller(world.lifetime)
+
+
+def _controller_handover(world):
+    device_channel_release.stop_browser_controller(world.lifetime)
+    world.successor = device_channel_release.start_browser_controller()
+    require(world.successor is not None and world.successor != world.lifetime, "no successor Controller started")
 
 
 def _pairing_retired(world):
@@ -153,6 +169,7 @@ def _reset_marker(world):
 
 def _link_revoked(world):
     link = world.usable_link()
+    require(link is not None, "no usable link to revoke")
     with settings_writer() as db:
         registry.end_signed_scope(db, link["binding"], world_kit.LINKED_SUBJECT, owner=False, caller=None,
                                   device_id=link["device_id"], keeper_device=None, now=int(time.time()))
@@ -166,7 +183,7 @@ def _owner_changed(world):
         devices._live_observation()
     except MobileError:
         pass
-    assert world.usable_link() is None
+    require(world.usable_link() is None, "the contrary observation revoked nothing")
 
 
 def _observation_expired(world):
@@ -186,6 +203,38 @@ def _rollover_with_channel_closed(world):
     _channel_closed(world)
 
 
+def _rollover_with_config_damaged(world):
+    _receipt_rollover(world)
+    _config_damaged(world)
+
+
+def _hold_ended(world):
+    require(world.hold_id and world.caller, "no hold to end")
+    browser_channel._end_chat_grant(world.caller, world.hold_id, **world.operation_decision())
+
+
+def _hold_transferred(world):
+    # The reply writer moves custody of a parked hold to the Turn that received
+    # the user's reply. That Turn is not live in this process.
+    caller, hold_id = world.caller, world.hold_id
+    require(hold_id and caller, "no hold to transfer")
+    writer = world.operation_decision()
+    if browser_channel._read_grant(hold_id=hold_id)["wait_started_at"] is None:
+        browser_channel._park_grant(caller, hold_id, **writer)
+    delivery = world_kit.accept_reply(caller, "turn-transferred")
+    browser_channel._resume_grants(caller.session_id, "turn-transferred", _turn_role(delivery), (delivery,), **writer)
+    require(browser_channel._read_grant(hold_id=hold_id)["owner_turn_id"] == "turn-transferred",
+            "the hold was not transferred")
+
+
+def _turn_role(delivery):
+    from storage.models import message_deliveries
+
+    with devices._preflight_read() as db:
+        return db.execute(message_deliveries.select().where(
+            message_deliveries.c.id == delivery)).mappings().one()["turn_role"]
+
+
 DURABLE = {
     "none": (_none, "control: no invalidation"),
     "receipt_rollover": (_receipt_rollover, "vibe/browser_channel_identity.py:433-438 (scope reissue, same binding)"),
@@ -193,6 +242,7 @@ DURABLE = {
     "config_damaged": (_config_damaged, "config/v2_config.py:4774-4800 (load_warnings on an outside edit)"),
     "channel_closed": (_channel_closed, "vibe/browser_channel_setting.py:153-159,172-174"),
     "controller_stopped": (_controller_stopped, "core/device_channel_release.py:186-191"),
+    "controller_handover": (_controller_handover, "core/device_channel_release.py:168-191 (stop, then a successor)"),
     "pairing_retired": (_pairing_retired, "storage/device_registry.py:42-91"),
     "reset_marker": (_reset_marker, "vibe/binding_reset.py:43-49"),
     "link_revoked": (_link_revoked, "storage/device_channel_registry.py:599-641 (sign-out)"),
@@ -200,8 +250,136 @@ DURABLE = {
     "observation_expired": (_observation_expired, "core/handlers/devices.py:104 (180 s observation bound)"),
     "assertion_expired": (_assertion_expired, "storage/browser_account_links.py:46 (exp + leeway)"),
     "authority_aged": (_authority_aged, "core/handlers/browser_channel.py:50-53,1278-1279"),
+    "hold_ended": (_hold_ended, "core/handlers/browser_channel.py:1023-1030 (grant writer)"),
+    "hold_transferred": (_hold_transferred, "storage/browser_handover_grants.py:68-72 via "
+                         "core/handlers/browser_channel.py:1075-1081"),
     "rollover_with_channel_closed": (_rollover_with_channel_closed, "both writers above, rollover first"),
+    "rollover_with_config_damaged": (_rollover_with_config_damaged, "both writers above, rollover first"),
 }
+
+
+# ---------------------------------------------------------------------------
+# One invalidation and the schedules that commit it.
+# ---------------------------------------------------------------------------
+
+class Invalidation:
+    """Commit ``row`` once at the consumer's seam and remember the state it left."""
+
+    phase = "await"
+
+    def __init__(self, row, world):
+        self.row, self.world = row, world
+        self.reached = self.committed = self.serialized = False
+        self.error = None
+        self.boundary = None
+        self.authority_calls = None
+
+    def __call__(self, *args, **kwargs):
+        if self.reached:
+            return
+        self.reached = True
+        self.commit()
+
+    def commit(self):
+        try:
+            DURABLE[self.row][0](self.world)
+            self.boundary = self.world.state()
+        except BaseException as error:
+            self.error = error
+            raise
+        self.authority_calls = len(self.world.authority.calls)
+        self.committed = True
+
+
+class LockedInvalidation(Invalidation):
+    """Arm at the seam; another thread commits as the consumer reaches its writer.
+
+    ``config``: the consumer is about to take the real config lock. The other
+    thread commits under its own locks first, so a consumer that re-reads its
+    facts only before the writer observes the change only inside it.
+
+    ``sqlite``: the consumer is about to open its SQLite writer. The other
+    thread commits only if it can take the config lock without waiting, which
+    is possible exactly when the consumer pinned its config and released the
+    lock before SQLite. Otherwise the two are serialized with the consumer
+    first, and its effect is expected to apply.
+    """
+
+    def __init__(self, row, world, phase):
+        super().__init__(row, world)
+        self.phase = phase
+        self.armed = False
+        self.helper = None
+
+    def __call__(self, *args, **kwargs):
+        if self.reached:
+            return
+        self.reached = self.armed = True
+
+    def opening(self, kind):
+        if not self.armed or kind != self.phase or threading.get_ident() == self.helper:
+            return
+        self.armed = False
+
+        def run():
+            self.helper = threading.get_ident()
+            try:
+                if self.phase == "sqlite":
+                    try:
+                        with v2_config.try_config_file_lock():
+                            pass
+                    except TimeoutError:
+                        self.serialized = True
+                        return
+                self.commit()
+            except BaseException:  # noqa: BLE001 -- recorded in self.error and re-raised by the test
+                pass
+
+        helper = threading.Thread(target=run, name="continuity-invalidator", daemon=True)
+        helper.start()
+        helper.join(30)
+        require(not helper.is_alive(), "the invalidator never finished")
+
+
+class _ConfigLockProbe:
+    """The real config RLock, reporting each fresh blocking acquisition first."""
+
+    def __init__(self, real, opening):
+        self._real, self._opening = real, opening
+
+    def acquire(self, blocking=True, timeout=-1):
+        if blocking and not self._real._is_owned():
+            self._opening("config")
+        return self._real.acquire(blocking, timeout)
+
+    def release(self):
+        self._real.release()
+
+    def _is_owned(self):
+        return self._real._is_owned()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self._real.release()
+
+
+class Outcome:
+    """The expected outcome, resolved after the schedule ran."""
+
+    def __init__(self, expected, invalidation):
+        self.expected, self.invalidation = expected, invalidation
+
+    def value(self):
+        return APPLIED if self.invalidation.serialized else self.expected
+
+    def __eq__(self, other):
+        return self.value() == other
+
+    def __hash__(self):
+        return hash(self.expected)
 
 
 # ---------------------------------------------------------------------------
@@ -210,10 +388,8 @@ DURABLE = {
 
 def _prepare(world, monkeypatch):
     world.clock = Clock()
-    world.clock.suspended = 0
     world.owner_subject = world_kit.OWNER_SUBJECT
-    world.clock.install(monkeypatch, browser_channel)
-    world.clock.install(monkeypatch, devices)
+    world.clock.install(monkeypatch)
     real_elapsed = devices.suspend_elapsed
     monkeypatch.setattr(devices, "suspend_elapsed", lambda: real_elapsed() + world.clock.suspended)
 
@@ -223,18 +399,6 @@ def _prepare(world, monkeypatch):
         return {"id": config.remote_access.vibe_cloud.instance_id, "owner_subject": world.owner_subject}
 
     monkeypatch.setattr(devices, "live_owner", live_owner)
-
-
-def _once(invalidate, world):
-    fired = []
-
-    def run():
-        if not fired:
-            fired.append(True)
-            invalidate(world)
-
-    run.fired = fired
-    return run
 
 
 def _after(monkeypatch, owner, name, hook, *, when=lambda *args, **kwargs: True):
@@ -277,16 +441,28 @@ def _decision_hook(monkeypatch, service, hook):
 
 def _refusal(error: BaseException, name: str):
     """A typed refusal that does not claim a stale definitive verdict."""
-    assert isinstance(error, MobileError), repr(error)
+    assert isinstance(error, MobileError), f"the refusal is not a typed MobileError: {error!r}"
     if name not in _REVOKING:
         assert error.code not in _DEFINITIVE, f"stale definitive refusal: {error.code}"
 
 
-def _link_preserved(world, before):
-    """The consumer did not revoke or retire the link it was handed."""
-    rows = {row["epoch"]: row for row in world.link_rows()}
-    row = rows[before["epoch"]]
-    return row
+def _unchanged(world, invalidation, *keys):
+    """Nothing durable changed after the invalidation committed: no stale effect, no stale revocation."""
+    if invalidation.serialized:
+        return
+    require(invalidation.boundary is not None, "the consumer never reached its decisive window")
+    current = world.state()
+    for key in keys or ("links", "grants", "successors", "key", "journal"):
+        assert current[key] == invalidation.boundary[key], f"a stale result changed durable {key}"
+
+
+def _boundary_grant(invalidation, hold_id):
+    return next((row for row in invalidation.boundary["grants"] if row["id"] == hold_id), None)
+
+
+def _fresh_after(world, invalidation):
+    require(invalidation.authority_calls is not None, "the consumer never reached its decisive window")
+    return len(world.authority.calls) > invalidation.authority_calls
 
 
 async def _live_connection(world):
@@ -309,25 +485,26 @@ async def _attempt(coroutine):
         return None, error
 
 
-def _revoked_by_invalidator(name):
-    return name in _REVOKING
+def _reconnect_required(world, name, connection):
+    if name in _ROLLOVER:
+        assert connection.closed.is_set() and connection.terminal_code is None, \
+            "a proven receipt rollover did not release the connection for reconnect"
 
 
 # ---------------------------------------------------------------------------
 # Account consumers.
 # ---------------------------------------------------------------------------
 
-async def consumer_install(world, monkeypatch, name, invalidate, outcome):
+async def consumer_install(world, monkeypatch, name, inv, outcome):
     """Install: the authority reply is held after assertion and owner checks."""
-    world.authority.hold = invalidate
+    world.authority.hold = inv
     _, error = await _attempt(asyncio.to_thread(world_kit.install, world))
-    rows = world.link_rows()
     if outcome == APPLIED:
-        assert error is None and len(rows) == 1
+        assert error is None and len(world.link_rows()) == 1, f"the install did not apply: {error!r}"
         return
-    assert error is not None, "a stale install persisted a browser link"
-    assert not rows, "a stale install persisted a browser link"
+    assert error is not None, "a stale install reported success"
     _refusal(error, name)
+    _unchanged(world, inv)
 
 
 async def _authenticated_link(world):
@@ -336,49 +513,47 @@ async def _authenticated_link(world):
     return world.usable_link()
 
 
-async def consumer_authenticate_200(world, monkeypatch, name, invalidate, outcome):
+async def consumer_authenticate_200(world, monkeypatch, name, inv, outcome):
     """Authenticate success: the authority reply is held before the final touch."""
-    before = await _authenticated_link(world)
-    world.authority.hold = invalidate
+    await _authenticated_link(world)
+    world.authority.hold = inv
     result, error = await _attempt(asyncio.to_thread(
         browser_account_channel.authenticate_browser_link, world.registration, world.digest, decision=world.decision,
     ))
-    row = _link_preserved(world, before)
     if outcome == APPLIED:
-        assert error is None and result.authority.subject == world_kit.LINKED_SUBJECT
-        assert row["last_seen"] > world.seen
+        assert error is None and result.authority.subject == world_kit.LINKED_SUBJECT, f"not applied: {error!r}"
+        assert world.usable_link()["last_seen"] > world.seen, "the link was not touched"
         return
     assert error is not None, "stale authority was returned to the caller"
     _refusal(error, name)
-    assert row["last_seen"] == world.seen, "a stale authentication touched the link"
+    _unchanged(world, inv)
 
 
-async def consumer_authenticate_403(world, monkeypatch, name, invalidate, outcome):
+async def consumer_authenticate_403(world, monkeypatch, name, inv, outcome):
     """Authenticate denial: a late access_denied must not revoke after a change."""
     before = await _authenticated_link(world)
     world.authority.deny = True
-    world.authority.hold = invalidate
+    world.authority.hold = inv
     _, error = await _attempt(asyncio.to_thread(
         browser_account_channel.authenticate_browser_link, world.registration, world.digest, decision=world.decision,
     ))
-    row = _link_preserved(world, before)
-    assert error is not None
+    require(error is not None, "a denied authentication succeeded")
     if outcome == APPLIED:
-        assert error.code == "invalid_link" and row["revoked_at"] is not None
+        revoked = {row["epoch"]: row for row in world.link_rows()}[before["epoch"]]["revoked_at"]
+        assert error.code == "invalid_link" and revoked is not None, "the denial did not revoke the link"
         return
-    if not _revoked_by_invalidator(name):
-        assert row["revoked_at"] is None, "a stale denial revoked the link"
     _refusal(error, name)
+    _unchanged(world, inv)
 
 
-async def consumer_ticket(world, monkeypatch, name, invalidate, outcome):
+async def consumer_ticket(world, monkeypatch, name, inv, outcome):
     """Post-authenticate ticket: the change lands after authentication returns."""
     from core.browser_channel_ipc import _account_admission
     from core.browser_credential_ipc import CredentialEnvelopes, seal_credential
 
     await asyncio.to_thread(world_kit.install, world)
     service = world_kit.channel(world)
-    _after(monkeypatch, browser_account_channel, "authenticate_browser_link", invalidate)
+    _after(monkeypatch, browser_account_channel, "authenticate_browser_link", inv)
     envelopes = CredentialEnvelopes()
     recipient = envelopes.issue()
     registration = world.registration
@@ -388,67 +563,58 @@ async def consumer_ticket(world, monkeypatch, name, invalidate, outcome):
         "sealed_credential": seal_credential(recipient, world.credential),
     }))
     if outcome == APPLIED:
-        assert error is None and result["ticket"] and service._tickets
+        assert error is None and result["ticket"] and service._tickets, f"no ticket: {error!r}"
         return
     assert error is not None and not service._tickets, "a ticket was issued for a stale admission"
     _refusal(error, name)
+    _unchanged(world, inv)
 
 
-async def consumer_attach(world, monkeypatch, name, invalidate, outcome):
-    """Attach: the change lands after attach's preflight, before ownership moves."""
+async def consumer_attach(world, monkeypatch, name, inv, outcome):
+    """Attach: the change lands after attach's preflight, before its predecessor writer."""
     previous = await _live_connection(world)
     hold_id = await world_kit.hold(world, previous)
     service = world.service
     granted = await asyncio.to_thread(world_kit.admission, world)
     ticket = await service.issue_admission_ticket(granted)
-    committed = {}
-
-    def hook():
-        invalidate()
-        committed["grant"] = _grant(hold_id)["ended_reason"]
-
-    _after(monkeypatch, browser_channel, "_require_connection", hook)
+    _after(monkeypatch, browser_channel, "_require_connection", inv)
     connection, error = await _attempt(service.attach(ticket))
     if outcome == APPLIED:
-        assert error is None and service._by_device[connection.admission.link.device_id] is connection
-        assert previous.closed.is_set() and connection.predecessor_hold_id == hold_id
+        assert error is None and service._by_device[connection.admission.link.device_id] is connection, \
+            f"not attached: {error!r}"
+        assert previous.closed.is_set() and connection.predecessor_hold_id == hold_id, "no handover to the successor"
         return
     assert error is not None, "a stale admission was attached"
     _refusal(error, name)
     assert not previous.closed.is_set(), "a stale attach tore down the previous connection"
-    assert _grant(hold_id)["ended_reason"] == committed["grant"], "a stale attach ended the predecessor grant"
+    _unchanged(world, inv)
 
 
-async def _refresh(world, monkeypatch, invalidate, *, deny=False):
+async def _refresh(world, monkeypatch, inv, *, deny=False):
     connection = await _live_connection(world)
     hold_id = await world_kit.hold(world, connection)
     original = connection.admission
     world.authority.deny = deny
-    world.authority.hold = invalidate
+    world.authority.hold = inv
     await world.service._run_account_refresh(connection, original.account)
     return connection, original, hold_id
 
 
-def _check_supervisor(world, name, outcome, connection, original, hold_id, *, deny):
-    grant = _grant(hold_id)
+def _check_supervisor(world, name, inv, outcome, connection, original, *, deny):
     if outcome == APPLIED:
         if deny:
-            assert connection.terminal_code == "invalid_link" and connection.closed.is_set()
-            assert world.usable_link() is None
+            assert connection.terminal_code == "invalid_link" and connection.closed.is_set(), "the denial was lost"
+            assert world.usable_link() is None, "the denial did not revoke the link"
         else:
-            assert connection.admission is not original and not connection.authority_paused
-            assert not connection.closed.is_set()
+            assert connection.admission is not original and not connection.authority_paused, "not applied"
+            assert not connection.closed.is_set(), "a current refresh closed the connection"
         return
     assert connection.admission is original, "stale authority was installed"
-    if _revoked_by_invalidator(name):
+    _unchanged(world, inv)
+    if name in _REVOKING:
         # The current row already says the link is gone; ending on it is truth.
-        assert connection.authority_paused or connection.terminal_code == "invalid_link"
         return
     assert connection.terminal_code is None, "a stale result failed the link"
-    if True:
-        assert world.usable_link() is not None, "a stale result revoked the link"
-        if name not in ("channel_closed", "rollover_with_channel_closed"):
-            assert grant["ended_reason"] is None, "a stale result ended the grant"
     if outcome == RECONNECT:
         assert connection.closed.is_set(), "a receipt rollover did not release the connection"
     else:
@@ -456,156 +622,181 @@ def _check_supervisor(world, name, outcome, connection, original, hold_id, *, de
             "an unknown result did not pause the connection"
 
 
-async def consumer_refresh_200(world, monkeypatch, name, invalidate, outcome):
+async def consumer_refresh_200(world, monkeypatch, name, inv, outcome):
     """Supervisor success: the reply is held while the change commits."""
-    connection, original, hold_id = await _refresh(world, monkeypatch, invalidate)
-    _check_supervisor(world, name, outcome, connection, original, hold_id, deny=False)
+    connection, original, _ = await _refresh(world, monkeypatch, inv)
+    _check_supervisor(world, name, inv, outcome, connection, original, deny=False)
 
 
-async def consumer_refresh_403(world, monkeypatch, name, invalidate, outcome):
+async def consumer_refresh_403(world, monkeypatch, name, inv, outcome):
     """Supervisor denial: a late access_denied after the change."""
-    connection, original, hold_id = await _refresh(world, monkeypatch, invalidate, deny=True)
-    _check_supervisor(world, name, outcome, connection, original, hold_id, deny=True)
+    connection, original, _ = await _refresh(world, monkeypatch, inv, deny=True)
+    _check_supervisor(world, name, inv, outcome, connection, original, deny=True)
 
 
-async def consumer_refresh_recovery(world, monkeypatch, name, invalidate, outcome):
-    """Unpause: a paused hold recovers only with current authority."""
+async def consumer_refresh_recovery(world, monkeypatch, name, inv, outcome):
+    """Unpause: a paused, parked hold recovers only with current authority and its current row."""
     connection = await _live_connection(world)
     hold_id = await world_kit.hold(world, connection)
+    await world.service.wait_for_user(world.caller, hold_id)
 
     def unavailable():
         raise remote_access.BackendRequestError(503, {"error": "authorization_unavailable"})
 
     world.authority.hold = unavailable
     await world.service._run_account_refresh(connection, connection.admission.account)
-    assert connection.authority_paused and connection.verified_hold_id == hold_id
+    require(connection.authority_paused and connection.verified_hold_id == hold_id, "the hold did not pause")
     world.sent.clear()
     paused = connection.admission
-    world.authority.hold = invalidate
+    world.authority.hold = inv
     await world.service._run_account_refresh(connection, paused.account)
-    attached = [f for f in _frames(world, "hold.recovery") if f.get("code") == "attached"]
+    attached = [frame for frame in _frames(world, "hold.recovery") if frame.get("code") == "attached"]
     if outcome == APPLIED:
-        assert attached and not connection.authority_paused
+        assert attached and not connection.authority_paused, "the paused hold did not recover"
+        return
+    if outcome == CURRENT:
+        assert connection.admission is not paused and not connection.authority_paused, "current authority was lost"
+        assert not attached, "the recovery attached a hold whose current row no longer allows it"
         return
     assert not attached, "a stale refresh re-attached the hold"
     assert connection.admission is paused, "stale authority was installed"
-    if _revoked_by_invalidator(name):
+    _unchanged(world, inv)
+    if name in _REVOKING:
         return
     if outcome == RECONNECT:
-        assert connection.closed.is_set() and connection.terminal_code is None
+        assert connection.closed.is_set() and connection.terminal_code is None, \
+            "a receipt rollover did not release the connection"
     else:
-        assert connection.authority_paused and not connection.closed.is_set()
+        assert connection.authority_paused and not connection.closed.is_set(), \
+            "an unknown result did not pause the connection"
 
 
-async def consumer_revoke(world, monkeypatch, name, invalidate, outcome):
-    """Active revoke: the change lands after the revoke preflight."""
+async def consumer_revoke(world, monkeypatch, name, inv, outcome):
+    """Active revoke: the change lands after the revoke preflight, before its writer."""
     connection = await _live_connection(world)
     before = world.usable_link()
-    _after(monkeypatch, browser_channel, "_require_connection", invalidate)
+    _after(monkeypatch, browser_channel, "_require_connection", inv)
     _, error = await _attempt(world.service.revoke_account(connection.id))
-    row = _link_preserved(world, before)
     if outcome == APPLIED:
-        assert error is None and row["revoked_at"] is not None and connection.terminal_code == "invalid_link"
+        revoked = {row["epoch"]: row for row in world.link_rows()}[before["epoch"]]["revoked_at"]
+        assert error is None and revoked is not None and connection.terminal_code == "invalid_link", "not revoked"
         return
-    if _revoked_by_invalidator(name):
+    _unchanged(world, inv)
+    if name in _REVOKING:
         # Revoking an already revoked link has nothing stale left to apply.
-        assert error is None or isinstance(error, MobileError)
+        if error is not None:
+            _refusal(error, name)
         return
     assert error is not None, "a stale revoke reported success"
     _refusal(error, name)
     assert connection.terminal_code is None, "a stale revoke failed the connection"
-    if not _revoked_by_invalidator(name):
-        assert row["revoked_at"] is None, "a stale revoke removed the link"
 
 
 # ---------------------------------------------------------------------------
 # Connection actions that consume the cached account authority.
 # ---------------------------------------------------------------------------
 
-async def consumer_create(world, monkeypatch, name, invalidate, outcome):
+async def consumer_create(world, monkeypatch, name, inv, outcome):
     """Create: after the operation captures its decision, before the offer writer."""
     connection = await _live_connection(world)
     caller = world_kit.caller(world)
-    _decision_hook(monkeypatch, world.service, invalidate)
-    result, error = await _attempt(world.service.create(caller, connection.admission.link.device_id))
+    _decision_hook(monkeypatch, world.service, inv)
+    _, error = await _attempt(world.service.create(caller, connection.admission.link.device_id))
     offers = _frames(world, "handover.offer")
     if outcome == APPLIED:
-        assert error is None and offers
+        assert error is None and offers and world.state()["requests"], f"no offer: {error!r}"
         return
     assert error is not None and not offers, "a stale offer was created"
     _refusal(error, name)
+    _unchanged(world, inv, "links", "grants", "requests")
 
 
-async def consumer_click(world, monkeypatch, name, invalidate, outcome):
+async def consumer_click(world, monkeypatch, name, inv, outcome):
     """Click: after the click captures its decision, before the settle writer."""
     connection = await _live_connection(world)
     world_kit.caller(world)
     request_id, target = await world_kit.offer(world, connection)
-    _decision_hook(monkeypatch, world.service, invalidate)
+    _decision_hook(monkeypatch, world.service, inv)
     result, error = await _attempt(world.service.click(
         connection.id, Click(request_id, target, "accept", world_kit.CONSENT_NONCE)))
-    accepted = error is None and result.get("code") == "accepted"
+    code = None if error is not None else result.get("code")
     if outcome == APPLIED:
-        assert accepted
+        assert code == "accepted", f"the click was not accepted: {code or error!r}"
         return
-    assert not accepted, "a stale click accepted a handover"
-    assert browser_channel._read_grant(request_id=request_id) is None
+    assert code != "accepted", "a stale click accepted a handover"
+    if error is not None:
+        _refusal(error, name)
+    else:
+        boundary = next(row for row in inv.boundary["requests"] if row["id"] == request_id)
+        if boundary["state"] == "pending":
+            assert code not in _SETTLED, f"a stale click returned a settlement verdict: {code}"
+        if name not in _REVOKING:
+            assert code not in _DEFINITIVE, f"stale definitive refusal: {code}"
+    _unchanged(world, inv, "links", "grants", "requests")
 
 
-async def consumer_recover(world, monkeypatch, name, invalidate, outcome):
+async def consumer_recover(world, monkeypatch, name, inv, outcome):
     """Recover on a new connection: after its decision capture, before the recovery writer."""
     first = await _live_connection(world)
     hold_id = await world_kit.hold(world, first)
     await world.service.detach(first)
     connection = await world_kit.connect(world)
     world.sent.clear()
-    _decision_hook(monkeypatch, world.service, invalidate)
+    _decision_hook(monkeypatch, world.service, inv)
     _, error = await _attempt(world.service.recover_hold(connection.id, world_kit.proof(hold_id)))
-    attached = [f for f in _frames(world, "hold.recovery") if f.get("code") == "attached"]
+    codes = [frame.get("code") for frame in _frames(world, "hold.recovery")]
     if outcome == APPLIED:
-        assert error is None and attached and connection.recovered_hold_id == hold_id
+        assert error is None and "attached" in codes and connection.recovered_hold_id == hold_id, "not recovered"
         return
-    assert not attached and connection.recovered_hold_id is None, "a stale recovery attached the hold"
+    assert "attached" not in codes and connection.recovered_hold_id is None, "a stale recovery attached the hold"
+    if error is not None:
+        _refusal(error, name)
+    if "ended" in codes:
+        assert _boundary_grant(inv, hold_id)["ended_reason"], "a stale recovery told the browser a live hold ended"
+    _unchanged(world, inv)
 
 
-async def consumer_take_back(world, monkeypatch, name, invalidate, outcome):
+async def consumer_take_back(world, monkeypatch, name, inv, outcome):
     """Take-back: after its decision capture, before the end writer."""
     connection = await _live_connection(world)
     hold_id = await world_kit.hold(world, connection)
-    _decision_hook(monkeypatch, world.service, invalidate)
-    _, error = await _attempt(world.service.take_back_account_hold(
+    _decision_hook(monkeypatch, world.service, inv)
+    result, error = await _attempt(world.service.take_back_account_hold(
         connection.id, world_kit.proof(hold_id), "taken_back"))
-    reason = _grant(hold_id)["ended_reason"]
     if outcome == APPLIED:
-        assert error is None and reason == "taken_back"
+        assert error is None and _grant(hold_id)["ended_reason"] == "taken_back", f"not taken back: {error!r}"
         return
-    assert reason != "taken_back", "a stale take-back ended the grant"
+    assert _grant(hold_id)["ended_reason"] != "taken_back", "a stale take-back ended the grant"
+    if error is not None:
+        _refusal(error, name)
+    elif result.get("type") == "hold.ended":
+        assert _boundary_grant(inv, hold_id)["ended_reason"], "a stale take-back reported a live hold ended"
+    _unchanged(world, inv)
 
 
-async def consumer_offer_frame(world, monkeypatch, name, invalidate, outcome):
+async def consumer_offer_frame(world, monkeypatch, name, inv, outcome):
     """Offer delivery: immediately before the frame's read gate."""
     connection = await _live_connection(world)
     world_kit.caller(world)
     request_id, _ = await world_kit.offer(world, connection)
-    _before(monkeypatch, browser_channel, "_offer_frame", invalidate)
+    _before(monkeypatch, browser_channel, "_offer_frame", inv)
     frame, error = await _attempt(world.service.offer_frame(connection, request_id))
     if outcome == APPLIED:
-        assert error is None and frame is not None and frame["request_id"] == request_id
+        assert error is None and frame is not None and frame["request_id"] == request_id, "no offer frame"
         return
     assert frame is None, "a stale connection received an offer with its target"
     if error is not None:
         _refusal(error, name)
 
 
-async def _pending_snapshot(world, monkeypatch, invalidate=None):
+async def _pending_snapshot(world, monkeypatch, inv=None):
     connection = await _live_connection(world)
     hold_id = await world_kit.hold(world, connection)
-    caller = world.caller
-    if invalidate is not None:
+    if inv is not None:
         calls = []
-        _after(monkeypatch, browser_channel, "_authorized_grant", invalidate,
+        _after(monkeypatch, browser_channel, "_authorized_grant", inv,
                when=lambda *args, **kwargs: not calls.append(1) and len(calls) == 1)
-    task = asyncio.create_task(world.service.snapshot(caller, hold_id))
+    task = asyncio.create_task(world.service.snapshot(world.caller, hold_id))
     for _ in range(200):
         if connection.snapshot is not None or task.done():
             break
@@ -621,68 +812,119 @@ async def _finish(task):
         pass
 
 
-async def consumer_snapshot_request(world, monkeypatch, name, invalidate, outcome):
+async def consumer_snapshot_request(world, monkeypatch, name, inv, outcome):
     """Snapshot: the change lands after the grant read, before the read is queued."""
-    connection, hold_id, task = await _pending_snapshot(world, monkeypatch, invalidate)
+    _, _, task = await _pending_snapshot(world, monkeypatch, inv)
     reads = _frames(world, "browser.read")
     await _finish(task)
     if outcome == APPLIED:
-        assert reads
-        return
-    assert not reads, "a stale connection was asked to read the page"
+        assert reads, "no read was queued"
+    elif outcome == FRESH:
+        assert not reads or _fresh_after(world, inv), "an aged grant queued a read without a fresh authority check"
+    else:
+        assert not reads, "a stale connection was asked to read the page"
 
 
-async def consumer_snapshot_frame(world, monkeypatch, name, invalidate, outcome):
-    """Delivery of a queued read: the change lands after its connection check."""
+async def _queued_read(world, monkeypatch):
     connection, hold_id, task = await _pending_snapshot(world, monkeypatch)
-    read = _frames(world, "browser.read")[-1]
-    _after(monkeypatch, browser_channel, "_require_connection", invalidate)
+    reads = _frames(world, "browser.read")
+    require(reads and connection.snapshot is not None, "no read was queued")
+    return connection, hold_id, task, reads[-1]
+
+
+async def consumer_snapshot_frame(world, monkeypatch, name, inv, outcome):
+    """Delivery of a queued read: the change lands as delivery starts, before its gate."""
+    connection, _, task, read = await _queued_read(world, monkeypatch)
+    await asyncio.to_thread(inv)
     frame = await world.service.snapshot_frame(connection, read)
     await _finish(task)
     if outcome == APPLIED:
-        assert frame is not None
+        assert frame is not None, "the queued read was not delivered"
         return
     assert frame is None, "a queued read reached a stale connection"
 
 
-async def consumer_snapshot_result(world, monkeypatch, name, invalidate, outcome):
-    """Upload: the change lands after the result's connection check."""
-    connection, hold_id, task = await _pending_snapshot(world, monkeypatch)
-    read = _frames(world, "browser.read")[-1]
-    _after(monkeypatch, browser_channel, "_require_connection", invalidate)
+async def consumer_snapshot_upload(world, monkeypatch, name, inv, outcome):
+    """Upload acceptance: the change lands as the upload arrives, before its gate."""
+    connection, hold_id, task, read = await _queued_read(world, monkeypatch)
+    pending = connection.snapshot
+    await asyncio.to_thread(inv)
     await world.service.snapshot_result(connection.id, SnapshotResult(hold_id, read["operation_id"], "ok", "page"))
-    result, error = await _attempt(asyncio.wait_for(task, 5))
+    accepted = (pending.result.done() and not pending.result.cancelled()
+                and isinstance(pending.result.result(), SnapshotResult))
+    await _finish(task)
     if outcome == APPLIED:
-        assert error is None and result["snapshot"] == "page"
+        assert accepted, "the upload was not accepted"
         return
-    assert error is not None, "a stale upload was returned to the agent"
+    assert not accepted, "a stale connection's upload was accepted"
+
+
+async def consumer_snapshot_return(world, monkeypatch, name, inv, outcome):
+    """Return to the agent: the change lands after the upload, before the return's gates."""
+    connection, hold_id, task, read = await _queued_read(world, monkeypatch)
+    await world.service.snapshot_result(connection.id, SnapshotResult(hold_id, read["operation_id"], "ok", "page"))
+    require(connection.snapshot is not None and connection.snapshot.result.done(), "the upload was not accepted")
+    # The task has not resumed yet: the next connection check is the return's.
+    _before(monkeypatch, browser_channel, "_require_connection", inv)
+    result, error = await _attempt(asyncio.wait_for(task, 5))
+    returned = error is None and result.get("snapshot") == "page"
+    if outcome == APPLIED:
+        assert returned, f"the snapshot was not returned: {error!r}"
+    elif outcome == FRESH:
+        assert not returned or _fresh_after(world, inv), \
+            "an aged grant returned the page without a fresh authority check"
+    else:
+        assert not returned, "a stale upload was returned to the agent"
 
 
 # ---------------------------------------------------------------------------
-# Grant actions: durable authority is the grant row; the notification is not.
+# Grant actions: the grant row authorizes the durable action; the connection
+# that receives its notification is a separate, cached authority.
 # ---------------------------------------------------------------------------
 
-async def consumer_wait_for_user(world, monkeypatch, name, invalidate, outcome):
-    """Wait for user: after its decision capture, before the park writer and notification."""
+def _check_grant_action(world, name, inv, outcome, connection, error, changed, notified, *, refuses=True):
+    if outcome == APPLIED:
+        assert error is None and changed and notified, f"the grant action did not apply: {error!r}"
+        return
+    if outcome == DROPPED:
+        assert error is None and changed, f"the caller's durable action was vetoed: {error!r}"
+        assert not notified, "a stale connection was notified"
+        _reconnect_required(world, name, connection)
+        return
+    assert not notified, "a stale connection was notified"
+    if refuses:
+        assert error is not None, "a grant action reported success after its grant predicate failed"
+    if error is not None:
+        _refusal(error, name)
+    _unchanged(world, inv)
+
+
+async def _waiting_setup(world, monkeypatch):
     connection = await _live_connection(world)
     hold_id = await world_kit.hold(world, connection)
     world.sent.clear()
-    _decision_hook(monkeypatch, world.service, invalidate)
+    return connection, hold_id
+
+
+async def consumer_wait_for_user(world, monkeypatch, name, inv, outcome):
+    """Wait for user: after its decision capture, before the park writer and notification."""
+    connection, hold_id = await _waiting_setup(world, monkeypatch)
+    _decision_hook(monkeypatch, world.service, inv)
     _, error = await _attempt(world.service.wait_for_user(world.caller, hold_id))
-    parked = _grant(hold_id)["wait_started_at"] is not None
-    notified = _frames(world, "hold.waiting_for_user")
-    if outcome == APPLIED:
-        assert error is None and parked and notified
-        return
-    if outcome == DROPPED:
-        assert error is None and parked, "the caller's park was vetoed by a connection change"
-        assert not notified, "a stale connection was notified"
-        return
-    assert not notified, "a stale connection was notified"
+    _check_grant_action(world, name, inv, outcome, connection, error,
+                        _grant(hold_id)["wait_started_at"] is not None, _frames(world, "hold.waiting_for_user"))
 
 
-async def consumer_resume_reply(world, monkeypatch, name, invalidate, outcome):
-    """Resume: after its decision capture, before the resume writer and notification."""
+async def consumer_wait_for_user_send(world, monkeypatch, name, inv, outcome):
+    """Wait for user: after the park writer committed, before its notification."""
+    connection, hold_id = await _waiting_setup(world, monkeypatch)
+    _after(monkeypatch, browser_channel, "_park_grant", inv)
+    _, error = await _attempt(world.service.wait_for_user(world.caller, hold_id))
+    _check_grant_action(world, name, inv, outcome, connection, error,
+                        _grant(hold_id)["wait_started_at"] is not None, _frames(world, "hold.waiting_for_user"))
+
+
+async def _resume_setup(world):
     connection = await _live_connection(world)
     hold_id = await world_kit.hold(world, connection)
     caller = world.caller
@@ -692,23 +934,61 @@ async def consumer_resume_reply(world, monkeypatch, name, invalidate, outcome):
     world.live_turns.add((caller.session_id, next_turn))
     world.sent.clear()
     connection.custody_projection = None
-    _decision_hook(monkeypatch, world.service, invalidate)
-    with devices._preflight_read() as db:
-        from storage.models import message_deliveries
+    return connection, hold_id, next_turn, delivery
 
-        role = db.execute(message_deliveries.select().where(
-            message_deliveries.c.id == delivery)).mappings().one()["turn_role"]
+
+def _resumed(world):
+    return [frame for frame in world.sent if frame.get("type") == "hold.resumed"
+            or (frame.get("type") == "hold.recovery" and frame.get("code") == "attached")]
+
+
+async def consumer_resume_reply(world, monkeypatch, name, inv, outcome):
+    """Resume: after its decision capture, before the resume writer and notification."""
+    connection, hold_id, next_turn, delivery = await _resume_setup(world)
+    _decision_hook(monkeypatch, world.service, inv)
     _, error = await _attempt(world.service.resume_reply(
-        caller.session_id, next_turn, role=role, delivery_ids=(delivery,)))
-    notified = [f for f in world.sent if f.get("type") == "hold.resumed"
-                or (f.get("type") == "hold.recovery" and f.get("code") == "attached")]
+        world.caller.session_id, next_turn, role=_turn_role(delivery), delivery_ids=(delivery,)))
+    # The reply pipeline cannot act on a refusal, so resume may absorb one.
+    _check_grant_action(world, name, inv, outcome, connection, error,
+                        _grant(hold_id)["owner_turn_id"] == next_turn, _resumed(world), refuses=False)
+
+
+async def consumer_resume_reply_send(world, monkeypatch, name, inv, outcome):
+    """Resume: after the resume writer returned its payload, before the notification."""
+    connection, hold_id, next_turn, delivery = await _resume_setup(world)
+    _after(monkeypatch, browser_channel, "_resume_grants", inv)
+    _, error = await _attempt(world.service.resume_reply(
+        world.caller.session_id, next_turn, role=_turn_role(delivery), delivery_ids=(delivery,)))
+    # The reply pipeline cannot act on a refusal, so resume may absorb one.
+    _check_grant_action(world, name, inv, outcome, connection, error,
+                        _grant(hold_id)["owner_turn_id"] == next_turn, _resumed(world), refuses=False)
+
+
+async def consumer_register_continuation(world, monkeypatch, name, inv, outcome):
+    """Continuation: after its decision capture, before the successor writer."""
+    from storage.models import run_definitions
+
+    connection = await _live_connection(world)
+    hold_id = await world_kit.hold(world, connection)
+    caller = world.caller
+    await asyncio.to_thread(world_kit.accept_reply, caller, caller.turn_id)
+    armed = "2026-12-17T00:00:00+00:00"
+    with settings_writer() as db:
+        db.execute(run_definitions.insert().values(
+            id="continuity-watch", definition_type="watch", enabled=True, session_policy="existing",
+            session_id=caller.session_id, created_at=armed, updated_at=armed, last_started_at=armed,
+            metadata_json=json.dumps({"resource_user_context": caller.resource_user_context}),
+        ))
+    _decision_hook(monkeypatch, world.service, inv)
+    _, error = await _attempt(world.service.register_continuation(caller, hold_id, "continuity-watch"))
+    registered = bool(world.state()["successors"])
     if outcome == APPLIED:
-        assert error is None and notified
+        assert error is None and registered, f"the continuation was not registered: {error!r}"
         return
-    if outcome == DROPPED:
-        assert error is None
-        assert _grant(hold_id)["owner_turn_id"] == next_turn, "the caller's resume was vetoed"
-    assert not notified, "a stale connection was notified"
+    assert not registered, "a continuation was registered after its grant predicate failed"
+    assert error is not None, "a continuation reported success after its grant predicate failed"
+    _refusal(error, name)
+    _unchanged(world, inv)
 
 
 ACCOUNT = {
@@ -728,22 +1008,19 @@ ACCOUNT = {
     "offer_frame": (consumer_offer_frame, "core/handlers/browser_channel.py:507-511,1379-1396"),
     "snapshot_request": (consumer_snapshot_request, "core/handlers/browser_channel.py:513-552"),
     "snapshot_frame": (consumer_snapshot_frame, "core/handlers/browser_channel.py:625-644"),
-    "snapshot_result": (consumer_snapshot_result, "core/handlers/browser_channel.py:646-659,568-600"),
+    "snapshot_upload": (consumer_snapshot_upload, "core/handlers/browser_channel.py:646-659"),
+    "snapshot_return": (consumer_snapshot_return, "core/handlers/browser_channel.py:568-600"),
     "wait_for_user": (consumer_wait_for_user, "core/handlers/browser_channel.py:783-801,1044-1049"),
+    "wait_for_user_send": (consumer_wait_for_user_send, "core/handlers/browser_channel.py:787-792"),
     "resume_reply": (consumer_resume_reply, "core/handlers/browser_channel.py:809-848,1075-1081"),
+    "resume_reply_send": (consumer_resume_reply_send, "core/handlers/browser_channel.py:822-844"),
+    "register_continuation": (consumer_register_continuation, "core/handlers/browser_channel.py:803-807,1052-1060"),
 }
 
 
 # ---------------------------------------------------------------------------
 # Publication consumers: the ordered journal and the local receipt.
 # ---------------------------------------------------------------------------
-
-def _publication_state(world):
-    from storage import browser_publication
-
-    journal = browser_publication._read(pending=True)
-    return identity._read_key(), getattr(journal, "conflict", None)
-
 
 def _published(world, **endpoints):
     try:
@@ -752,98 +1029,122 @@ def _published(world, **endpoints):
         return None, error
 
 
-def _check_publication(world, name, outcome, before, result, error):
-    key, conflict = _publication_state(world)
+def _check_publication(world, name, inv, outcome, result, error):
     if outcome == APPLIED:
-        assert error is None and result is not None
+        assert error is None and result is not None, f"the publication did not apply: {error!r}"
         return
     assert result is None, "a stale publication was reported as current"
     _refusal(error, name)
-    assert key == before, "a stale publication result changed the local receipt"
-    assert not conflict, "a stale publication result wedged the journal as a conflict"
+    # Neither the receipt nor any part of the journal (acknowledgement,
+    # intents, high-water mark, conflict) moves on a stale result.
+    _unchanged(world, inv, "key", "journal")
 
 
-def _arm(world, method, invalidate, *, fail=None):
+def _arm(world, method, inv, *, fail=None):
     world.publication.on = method
-    world.publication.hold = invalidate
+    world.publication.hold = inv
     world.publication.fail = fail
 
 
-async def consumer_publication_put(world, monkeypatch, name, invalidate, outcome):
+async def consumer_publication_put(world, monkeypatch, name, inv, outcome):
     """Endpoint PUT acknowledgement and its journal commit and receipt write."""
-    before = identity._read_key()
-    _arm(world, "PUT", invalidate)
+    _arm(world, "PUT", inv)
     result, error = await asyncio.to_thread(_published, world, loopback_port=19111)
-    _check_publication(world, name, outcome, before, result, error)
+    _check_publication(world, name, inv, outcome, result, error)
 
 
-async def consumer_publication_claim(world, monkeypatch, name, invalidate, outcome):
+async def consumer_publication_claim(world, monkeypatch, name, inv, outcome):
     """Claim acknowledgement by a newly started Controller."""
     world.lifetime = await asyncio.to_thread(device_channel_release.start_browser_controller)
-    before = identity._read_key()
-    _arm(world, "POST", invalidate)
+    _arm(world, "POST", inv)
     result, error = await asyncio.to_thread(_published, world, loopback_port=19111)
-    _check_publication(world, name, outcome, before, result, error)
+    _check_publication(world, name, inv, outcome, result, error)
 
 
-async def _unknown_put(world):
-    _arm(world, "PUT", None, fail=TimeoutError())
+async def _unknown_put(world, *, landed):
+    if landed:
+        # The PUT reaches the account; only its reply is lost.
+        original = world.account.request
+
+        def lost(config, method, payload=None):
+            reply = original(config, method, payload)
+            if method == "PUT":
+                world.account.request = original
+                raise TimeoutError("fixture: account reply lost")
+            return reply
+
+        world.account.request = lost
+        _arm(world, "PUT", None)
+    else:
+        _arm(world, "PUT", None, fail=TimeoutError())
     _, error = await asyncio.to_thread(_published, world, loopback_port=19111)
-    assert isinstance(error, MobileError) and error.code == "browser_publication_verification_pending"
+    require(isinstance(error, MobileError) and error.code == "browser_publication_verification_pending",
+            f"the unknown PUT was not pending: {error!r}")
     world.publication.calls.clear()
 
 
-async def consumer_publication_get(world, monkeypatch, name, invalidate, outcome):
-    """GET readback that settles an unknown PUT."""
-    await _unknown_put(world)
-    before = identity._read_key()
-    _arm(world, "GET", invalidate)
+async def consumer_publication_get(world, monkeypatch, name, inv, outcome):
+    """GET readback that settles a PUT lost before it landed."""
+    await _unknown_put(world, landed=False)
+    _arm(world, "GET", inv)
     result, error = await asyncio.to_thread(_published, world, loopback_port=19111)
-    _check_publication(world, name, outcome, before, result, error)
+    _check_publication(world, name, inv, outcome, result, error)
 
 
-async def consumer_publication_presend(world, monkeypatch, name, invalidate, outcome):
+async def consumer_publication_get_landed(world, monkeypatch, name, inv, outcome):
+    """GET readback that settles a PUT which landed but whose reply was lost."""
+    await _unknown_put(world, landed=True)
+    _arm(world, "GET", inv)
+    result, error = await asyncio.to_thread(_published, world, loopback_port=19111)
+    _check_publication(world, name, inv, outcome, result, error)
+
+
+async def consumer_publication_presend(world, monkeypatch, name, inv, outcome):
     """Best-effort pre-send check: a change committed before the PUT is consumed."""
-    await _unknown_put(world)
-    _arm(world, "GET", invalidate)
+    await _unknown_put(world, landed=False)
+    _arm(world, "GET", inv)
     await asyncio.to_thread(_published, world, loopback_port=19111)
     after = world.publication.calls[world.publication.calls.index("GET") + 1:]
     if outcome == APPLIED:
-        assert "PUT" in after
+        assert "PUT" in after, "no PUT followed the readback"
         return
     assert "PUT" not in after, "a side-effecting PUT was sent after the change committed"
 
 
-async def consumer_publication_refusal(world, monkeypatch, name, invalidate, outcome):
+async def consumer_publication_refusal(world, monkeypatch, name, inv, outcome):
     """Definitive registrar refusal (late 409) and its compare-and-clear."""
-    before = identity._read_key()
-    _arm(world, "PUT", invalidate, fail=remote_access.BackendRequestError(409, {"error": "pairing_changed"}))
+    _arm(world, "PUT", inv, fail=remote_access.BackendRequestError(409, {"error": "pairing_changed"}))
     _, error = await asyncio.to_thread(_published, world, loopback_port=19111)
-    key = identity._read_key()
-    assert error is not None
+    require(error is not None, "a refused publication succeeded")
     if outcome == APPLIED:
-        assert "receipt_id" not in key["active"], "the exact refused receipt was not cleared"
+        assert "receipt_id" not in identity._read_key()["active"], "the exact refused receipt was not cleared"
         return
-    assert key == before, "a stale refusal cleared the local receipt"
+    _unchanged(world, inv, "key", "journal")
 
 
 PUBLICATION = {
     "publication_put": (consumer_publication_put, "vibe/browser_publication_recovery.py:58-73; "
                         "vibe/browser_channel_identity.py:400-405,424-438"),
     "publication_claim": (consumer_publication_claim, "vibe/browser_publication_recovery.py:75-85"),
-    "publication_get": (consumer_publication_get, "vibe/browser_publication_recovery.py:121-160"),
+    "publication_get": (consumer_publication_get, "vibe/browser_publication_recovery.py:121-170"),
+    "publication_get_landed": (consumer_publication_get_landed, "vibe/browser_publication_recovery.py:121-160"),
     "publication_presend": (consumer_publication_presend, "vibe/browser_channel_identity.py:382-386"),
     "publication_refusal": (consumer_publication_refusal, "vibe/browser_channel_identity.py:318-333,389-396"),
 }
+_SERIALIZED_WRITERS = ("registration_lock (vibe/browser_channel_identity.py:265-271) serializes every receipt "
+                       "writer and Controller start, so none can commit inside a publication")
 _PUBLICATION_NA = {
-    "receipt_rollover": "registration_lock (vibe/browser_channel_identity.py:265-271) serializes every "
-                        "receipt writer, so no rollover can commit inside a publication",
-    "rollover_with_channel_closed": "registration_lock serializes every receipt writer",
+    "receipt_rollover": _SERIALIZED_WRITERS,
+    "rollover_with_channel_closed": _SERIALIZED_WRITERS,
+    "rollover_with_config_damaged": _SERIALIZED_WRITERS,
+    "controller_handover": _SERIALIZED_WRITERS,
     "link_revoked": "publication consumes no browser link or account-session facts",
     "owner_changed": "publication consumes no owner observation",
     "observation_expired": "publication holds no owner-observation ticket",
     "assertion_expired": "publication consumes no link assertion",
     "authority_aged": "publication consumes no account authority",
+    "hold_ended": "publication consumes no hold",
+    "hold_transferred": "publication consumes no hold",
 }
 
 
@@ -857,20 +1158,35 @@ def publication_expected(row: str, column: str):
 # Oracle for the account half of the matrix.
 # ---------------------------------------------------------------------------
 
+_ROLLOVER = {"receipt_rollover", "rollover_with_channel_closed", "rollover_with_config_damaged"}
+# Grant actions are authorized by the grant row and the caller. These rows
+# leave the grant predicate intact; every other row fails it (the writer's
+# decision or scope check, or a revocation that ended the grant).
+_GRANT_INTACT = {"receipt_rollover", "authority_aged"}
 _GRANT_ACTIONS = {"wait_for_user", "resume_reply"}
-_ROLLOVER = {"receipt_rollover", "rollover_with_channel_closed"}
+_GRANT_SENDS = {"wait_for_user_send", "resume_reply_send"}
+_HOLD_ROWS = {"hold_ended", "hold_transferred"}
+_HOLD_SCOPE = {
+    "hold_ended": {"refresh_recovery", "wait_for_user", "register_continuation"},
+    "hold_transferred": {"refresh_recovery", "wait_for_user"},
+}
+_HOLD_NA = NA("a grant change is judged where a consumer applies a result to a grant revision it read earlier "
+              "(paused recovery, park, continuation); every other consumer reads and writes its grant in one "
+              "writer, or checks it immediately before a synchronous delivery")
 _CLOCK_SCOPE = {
     "observation_expired": ({"install", "authenticate_200", "authenticate_403"},
                             "only install and authenticate hold an owner-observation ticket"),
     "assertion_expired": ({"install"}, "only install consumes a link assertion"),
     "authority_aged": (
-        {"refresh_200", "refresh_recovery", "ticket", "attach", "create", "click", "recover", "offer_frame",
-         "snapshot_frame"},
-        "denial, revoke, take-back and upload only reduce privilege or belong to an authorized upload; "
-        "install and authenticate produce the authority; snapshot requests refresh an aged grant first; "
-        "grant actions are authorized by the grant row",
+        {"authenticate_200", "authenticate_403", "refresh_200", "refresh_403", "refresh_recovery", "ticket",
+         "attach", "create", "click", "recover", "offer_frame", "snapshot_request", "snapshot_frame",
+         "snapshot_return", "wait_for_user", "wait_for_user_send", "resume_reply", "resume_reply_send",
+         "register_continuation"},
+        "install produces the authority; revoke and take-back only reduce privilege; an upload keeps its age "
+        "exemption until its return",
     ),
 }
+_FRESH_ALLOWED = {"snapshot_request", "snapshot_return"}
 _NO_PRIOR_LINK = NA("install creates the link, so there is no installed link to revoke")
 
 
@@ -879,399 +1195,255 @@ def account_expected(row: str, column: str):
         columns, reason = _CLOCK_SCOPE[row]
         if column not in columns:
             return NA(reason)
+    if row in _HOLD_ROWS and column not in _HOLD_SCOPE[row]:
+        return _HOLD_NA
     if row == "link_revoked" and column == "install":
         return _NO_PRIOR_LINK
     if row == "none":
         return APPLIED
+    if column in _GRANT_SENDS:
+        return DROPPED  # The durable action committed before the change.
     if column in _GRANT_ACTIONS:
-        # The grant row authorizes the durable action; closing the channel
-        # ends that authority, so only a bare rollover keeps the action.
-        return DROPPED if row == "receipt_rollover" else UNKNOWN
+        return DROPPED if row in _GRANT_INTACT else UNKNOWN
+    if column == "register_continuation":
+        # The successor writer produces no connection payload to drop.
+        return APPLIED if row in _GRANT_INTACT else UNKNOWN
+    if row in _HOLD_ROWS:
+        return CURRENT  # The authority is current; its projection follows the current row.
+    if row == "authority_aged" and column in _FRESH_ALLOWED:
+        return FRESH
     return RECONNECT if row in _ROLLOVER else UNKNOWN
 
 
-# Cells observed red on origin/master 51abb7c8df, with the reason the oracle
-# fails there. An implementation removes an entry when it turns the cell green.
-_STALE_ADMISSION = ("receipt_rollover", "config_credentials_replaced", "config_damaged", "channel_closed",
-                    "controller_stopped", "pairing_retired", "reset_marker", "link_revoked", "owner_changed",
-                    "rollover_with_channel_closed")
-_RED_FAMILIES = {
-    "attach installs the connection after its preflight; its predecessor writer re-checks no receipt, "
-    "link or authority age": [("attach", row) for row in (
-        "receipt_rollover", "link_revoked", "owner_changed", "authority_aged")],
-    "attach tears down the previous connection before any writer re-checks the new admission": [
-        ("attach", row) for row in ("config_credentials_replaced", "config_damaged", "channel_closed",
-                                    "controller_stopped",
-                                    "pairing_retired", "reset_marker", "rollover_with_channel_closed")],
-    "post-authenticate ticket creation re-checks only the registration, not lifecycle, link or authority age": [
-        ("ticket", row) for row in ("config_damaged", "channel_closed", "controller_stopped", "link_revoked",
-                                    "owner_changed",
-                                    "authority_aged")],
-    "a rollover during refresh is classified as unavailable (pause) instead of registration_changed": [
-        ("refresh_200", "receipt_rollover"), ("refresh_recovery", "receipt_rollover")],
+# ---------------------------------------------------------------------------
+# Lock phases: representative cells repeated with the invalidation committed
+# by another thread at the consumer's real writer lock.
+# ---------------------------------------------------------------------------
+
+LOCKED_COLUMNS = {
+    "config": ("install", "authenticate_200", "authenticate_403", "revoke", "create", "click", "take_back",
+               "wait_for_user", "resume_reply", "register_continuation", "publication_put"),
+    "sqlite": ("install", "authenticate_200", "create", "click", "wait_for_user", "resume_reply",
+               "publication_put"),
+}
+LOCKED_ROWS = {
+    "config": ("none", "receipt_rollover", "config_credentials_replaced", "channel_closed", "link_revoked"),
+    "sqlite": ("none", "config_credentials_replaced", "config_damaged"),
+}
+
+
+def locked_expected(phase, row, column):
+    expected = publication_expected(row, column) if column in PUBLICATION else account_expected(row, column)
+    if not isinstance(expected, NA) and row not in LOCKED_ROWS[phase]:
+        return NA("not repeated in this phase")
+    return expected
+
+
+# ---------------------------------------------------------------------------
+# Red cells on the target, by cause. Each names the oracle symptom that must
+# appear; an implementation removes an entry when it turns the cell green.
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Red:
+    reason: str
+    symptom: str
+
+
+def _cells(section, columns, rows):
+    return [(section, row, column) for column in columns for row in rows]
+
+
+_LIFECYCLE = ("config_credentials_replaced", "config_damaged", "channel_closed", "controller_stopped",
+              "controller_handover", "pairing_retired", "reset_marker")
+_STALE_ADMISSION = ("receipt_rollover", *_LIFECYCLE, "link_revoked", "owner_changed",
+                    "rollover_with_channel_closed", "rollover_with_config_damaged")
+_NOTIFIED = "a stale connection was notified"
+_RED_FAMILIES: dict[str, tuple[str, list[tuple[str, str, str]]]] = {
+    "attach installs the connection after its preflight; its predecessor writer re-checks no receipt, link or "
+    "authority age": ("a stale admission was attached", _cells(
+        "account", ["attach"], ["receipt_rollover", "link_revoked", "owner_changed", "authority_aged"])),
+    "attach tears down the previous connection before any writer re-checks the new admission": (
+        "a stale attach tore down the previous connection", _cells(
+            "account", ["attach"], [*_LIFECYCLE, "rollover_with_channel_closed", "rollover_with_config_damaged"])),
+    "post-authenticate ticket creation re-checks only the registration, not lifecycle, link or authority age": (
+        "a ticket was issued for a stale admission", _cells(
+            "account", ["ticket"], ["config_damaged", "channel_closed", "controller_stopped", "controller_handover",
+                                    "link_revoked", "owner_changed", "authority_aged"])),
+    "a rollover during refresh is classified as unavailable (pause) instead of registration_changed": (
+        "a receipt rollover did not release the connection",
+        _cells("account", ["refresh_200", "refresh_recovery"], ["receipt_rollover"])),
     "a late access_denied is classified before the receipt; the revoke guard compares no receipt and revokes "
-    "the replacement link": [("refresh_403", "receipt_rollover")],
-    "generic unavailability preempts the proven rollover, so the connection pauses instead of reconnecting": [
-        (column, "rollover_with_channel_closed") for column in ("refresh_200", "refresh_403", "refresh_recovery")],
-    "refresh applies its authority without bounding the request's age at apply time": [
-        ("refresh_200", "authority_aged"), ("refresh_recovery", "authority_aged")],
-    "a late denial revokes after the owner observation that admitted it expired": [
-        ("authenticate_403", "observation_expired")],
-    "active revoke compares no receipt and revokes after a rollover": [("revoke", "receipt_rollover")],
-    "the take-back writer compares no receipt": [("take_back", "receipt_rollover")],
-    "snapshot queues browser.read for an already recovered hold without re-checking the admission": [
-        ("snapshot_request", row) for row in _STALE_ADMISSION],
-    "the queued read is delivered after a preflight read; the final gate checks only in-memory state": [
-        ("snapshot_frame", row) for row in _STALE_ADMISSION],
-    "the waiting notification is derived from the cached admission and sent after a rollover": [
-        ("wait_for_user", "receipt_rollover")],
-    "the resumed notification is sent to a connection whose receipt rolled over": [
-        ("resume_reply", "receipt_rollover")],
-    "compare-and-clear ignores the reset marker and clears the receipt during a reset": [
-        ("publication_refusal", "reset_marker")],
+    "the replacement link": ("a stale result changed durable links",
+                             _cells("account", ["refresh_403"], ["receipt_rollover"])),
+    "generic unavailability preempts a proven rollover, so the connection pauses instead of reconnecting": (
+        "a receipt rollover did not release the connection",
+        _cells("account", ["refresh_200", "refresh_403", "refresh_recovery"],
+               ["rollover_with_channel_closed", "rollover_with_config_damaged"])),
+    "refresh applies its authority without bounding the request's age at apply time": (
+        "stale authority was installed", _cells("account", ["refresh_200"], ["authority_aged"])),
+    "a paused hold re-attaches on a refresh result whose age is not bounded at apply time": (
+        "a stale refresh re-attached the hold", _cells("account", ["refresh_recovery"], ["authority_aged"])),
+    "a late denial revokes without bounding the request's age at the revoke writer": (
+        "a stale result changed durable links", _cells("account", ["refresh_403"], ["authority_aged"])),
+    "authenticate maps a late denial to invalid_link and revokes after the request aged or its owner "
+    "observation expired": ("stale definitive refusal: invalid_link", _cells(
+        "account", ["authenticate_403"], ["authority_aged", "observation_expired"])),
+    "authenticate returns its authority without bounding the request's age": (
+        "stale authority was returned to the caller", _cells("account", ["authenticate_200"], ["authority_aged"])),
+    "active revoke compares no receipt and revokes after a rollover": (
+        "a stale result changed durable links",
+        _cells("account", ["revoke"], ["receipt_rollover"]) + _cells("config", ["revoke"], ["receipt_rollover"])),
+    "the take-back writer compares no receipt": (
+        "a stale take-back ended the grant",
+        _cells("account", ["take_back"], ["receipt_rollover"]) + _cells("config", ["take_back"], ["receipt_rollover"])),
+    "snapshot queues browser.read for an already recovered hold without re-checking the admission": (
+        "a stale connection was asked to read the page", _cells("account", ["snapshot_request"], _STALE_ADMISSION)),
+    "the park and resume notifications are sent from the cached connection without re-checking its admission": (
+        _NOTIFIED,
+        _cells("account", ["wait_for_user", "resume_reply"], ["receipt_rollover", "authority_aged"])
+        + _cells("config", ["wait_for_user", "resume_reply"], ["receipt_rollover"])
+        + _cells("account", ["wait_for_user_send"], [*_STALE_ADMISSION, "authority_aged"])
+        + _cells("account", ["resume_reply_send"], [
+            "receipt_rollover", "config_credentials_replaced", "config_damaged", "controller_stopped",
+            "controller_handover", "reset_marker", "authority_aged", "rollover_with_config_damaged"])),
+    "a resumed hold whose receipt rolled over keeps its connection instead of releasing it for reconnect": (
+        "a proven receipt rollover did not release the connection for reconnect",
+        _cells("account", ["resume_reply_send"], ["rollover_with_channel_closed"])),
+    "compare-and-clear ignores the reset marker and clears the receipt during a reset": (
+        "a stale result changed durable key", _cells("publication", ["publication_refusal"], ["reset_marker"])),
+    "the journal commit and the final receipt write never compare the endpoint snapshot; endpoints_current is "
+    "checked only before a send, and an identity-only result has no snapshot at all": (
+        "a publication that consumed a withdrawn endpoint snapshot was reported as current",
+        _cells("endpoint_publication", ["ack_reply", "ack_writer"], ["lan_removed", "listener_stopped"])
+        + _cells("endpoint_publication", ["claim_reply"], ["https_only_stopped"])),
+    "a definitive 409 clears the receipt even after its endpoint snapshot was withdrawn": (
+        "the stale publication result rewrote or cleared the local receipt",
+        _cells("endpoint_publication", ["refusal_409"], ["lan_removed", "listener_stopped"])),
+    "an exceptional _serve exit leaves accepting() true: the publisher keeps advertising the closed port": (
+        "started after the listener stopped accepting", _cells("listener", ["endpoint_presend"], ["listener_crashed"])),
+    "an exceptional _serve exit never lets the listener thread return": (
+        "the listener thread did not finish",
+        _cells("listener", ["endpoint_liveness", "listener_close"], ["listener_crashed"])),
+    "a raising close aborts the final gather, so sibling closes never complete": (
+        "close never completed", _cells("listener", ["listener_close"], ["close_fault"])),
 }
-RED: dict[tuple[str, str], str] = {
-    (row, column): reason for reason, cells in _RED_FAMILIES.items() for column, row in cells
-}
+RED: dict[tuple[str, str, str], Red] = {}
+
+
+def _register_red():
+    for reason, (symptom, cells) in _RED_FAMILIES.items():
+        for cell in cells:
+            RED[cell] = Red(reason, symptom)
+
+
+_register_red()
+
+
+# ---------------------------------------------------------------------------
+# Cell runners.
+# ---------------------------------------------------------------------------
+
+def _require_reached(invalidation):
+    if invalidation.error is not None:
+        raise SetupError(f"the invalidator failed: {invalidation.error!r}") from invalidation.error
+    if not (invalidation.committed or invalidation.serialized):
+        raise SetupError("the consumer never reached its decisive window")
+
+
+def _judge(red, failure):
+    if red is not None and red.symptom in str(failure):
+        pytest.xfail(red.reason)
+
+
+def _green(red):
+    if red is not None:
+        pytest.fail(f"red cell turned green: remove it from RED and regenerate the status ({red.reason})")
+
+
+async def _run_durable(world, monkeypatch, section, row, column, expected, invalidation):
+    _prepare(world, monkeypatch)
+    consumer = {**ACCOUNT, **PUBLICATION}[column][0]
+    red = RED.get((section, row, column))
+    try:
+        await consumer(world, monkeypatch, row, invalidation, Outcome(expected, invalidation))
+    except AssertionError as failure:
+        _require_reached(invalidation)
+        _judge(red, failure)
+        raise
+    _require_reached(invalidation)
+    _green(red)
 
 
 def _durable_cells():
-    for row in DURABLE:
-        for column in (*ACCOUNT, *PUBLICATION):
-            expected = account_expected(row, column) if column in ACCOUNT else publication_expected(row, column)
-            if isinstance(expected, NA):
-                continue
-            marks = []
-            if (row, column) in RED:
-                marks.append(pytest.mark.xfail(strict=True, reason=RED[row, column]))
-            yield pytest.param(row, column, expected, id=f"{row}-x-{column}", marks=marks)
+    for section, columns, expect in (("account", ACCOUNT, account_expected),
+                                     ("publication", PUBLICATION, publication_expected)):
+        for row in DURABLE:
+            for column in columns:
+                expected = expect(row, column)
+                if not isinstance(expected, NA):
+                    yield pytest.param(section, row, column, expected, id=f"{row}-x-{column}")
 
 
-@pytest.mark.parametrize(("row", "column", "expected"), list(_durable_cells()))
-async def test_durable_cell(world, monkeypatch, row, column, expected):
-    _prepare(world, monkeypatch)
-    invalidate = _once(DURABLE[row][0], world)
-    consumer = {**ACCOUNT, **PUBLICATION}[column][0]
-    await consumer(world, monkeypatch, row, invalidate, expected)
-    if row != "none":
-        assert invalidate.fired, "the consumer never reached its decisive window"
+@pytest.mark.parametrize(("section", "row", "column", "expected"), list(_durable_cells()))
+async def test_durable_cell(world, monkeypatch, section, row, column, expected):
+    await _run_durable(world, monkeypatch, section, row, column, expected, Invalidation(row, world))
 
 
-# ---------------------------------------------------------------------------
-# Endpoint half: the real dedicated listener, real sockets and real uvicorn.
-# ---------------------------------------------------------------------------
-
-_LAN = "127.0.0.1"
-
-
-class EndpointRun:
-    """One real ``serving_browser_loopback`` run with observable boundaries."""
-
-    def __init__(self, world, monkeypatch, *, lan=True):
-        from ipaddress import IPv4Interface
-        from vibe import browser_loopback, browser_publication_recovery
-        from vibe.ui_browser_account_channel import EXTENSION_ORIGINS_ENV
-
-        self.world = world
-        self.loopback = browser_loopback
-        self.interfaces = [IPv4Interface(f"{_LAN}/8")] if lan else []
-        self.puts: list[dict] = []
-        self.commit: int | None = None
-        self.crash = False
-        self.hook = None
-        self.bound: list = []
-        self.closes: dict[int, list] = {}
-        self.close_fault = None
-        self.close_gate = None
-        self.close_started = threading.Event()
-        self.lan_close_called = threading.Event()
-        self.loopback_close_called = threading.Event()
-        self.lock = threading.Lock()
-        self.stop = None
-        monkeypatch.setenv(EXTENSION_ORIGINS_ENV, "chrome-extension://" + "a" * 32)
-        monkeypatch.setattr(browser_loopback, "_SCAN_SECONDS", 0.02)
-        monkeypatch.setattr(browser_loopback, "_REFRESH_SECONDS", 0.2)
-        monkeypatch.setattr(browser_loopback, "_configured_interfaces", self._interfaces)
-        monkeypatch.setattr(identity, "private_ipv4", lambda host: host)
-        original_close = browser_loopback._Listener.close
-        original_bind = browser_loopback._bind
-        run = self
-
-        async def close(listener):
-            entry = run.closes.setdefault(id(listener), [listener, 0, False])
-            entry[1] += 1
-            (run.lan_close_called if listener.network is not None else run.loopback_close_called).set()
-            run.close_started.set()
-            if run.close_gate is not None and listener.network is not None:
-                await asyncio.to_thread(run.close_gate.wait, 5)
-            if run.close_fault is not None:
-                if listener.network is not None:
-                    raise run.close_fault  # This listener's shutdown fails outright.
-                await asyncio.sleep(0.3)  # Another listener is still draining.
-            await original_close(listener)
-            entry[2] = True
-
-        async def bind(host, network, config):
-            listener = await original_bind(host, network, config)
-            if listener is not None:
-                run.bound.append(listener)
-                if run.on_bind is not None and network is not None:
-                    hook, run.on_bind = run.on_bind, None
-                    hook(listener)
-            return listener
-
-        self.on_bind = None
-        monkeypatch.setattr(browser_loopback._Listener, "close", close)
-        monkeypatch.setattr(browser_loopback, "_bind", bind)
-
-        def request(config, method, payload=None):
-            if method == "PUT":
-                with run.lock:
-                    run.puts.append(dict(payload))
-                if run.hook is not None and run.hook_when(payload):
-                    hook, run.hook = run.hook, None
-                    hook(payload)
-            return world.account.request(config, method, payload)
-
-        monkeypatch.setattr(browser_publication_recovery, "request", request)
-
-    def _interfaces(self):
-        if self.crash:
-            raise LookupError("fixture: unexpected interface inventory failure")
-        return list(self.interfaces)
-
-    def on_put(self, when, hook):
-        self.hook_when, self.hook = when, hook
-
-    def mark(self):
-        with self.lock:
-            self.commit = len(self.puts)
-
-    def after_commit(self):
-        with self.lock:
-            return [] if self.commit is None else list(self.puts[self.commit:])
-
-    def wait_put(self, predicate, timeout=5.0):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if any(predicate(item) for item in self.after_commit()):
-                return True
-            time.sleep(0.01)
-        return False
-
-    def adopt_thread(self, before):
-        """Remember the listener thread this run started, not a predecessor's."""
-        started = [t for t in threading.enumerate() if t.name == "browser-local-channel" and t not in before]
-        assert len(started) == 1, started
-        self.serving = started[0]
-
-    def joined(self, timeout=4.0):
-        self.serving.join(timeout)
-        return not self.serving.is_alive()
+def _locked_cells():
+    for phase, columns in LOCKED_COLUMNS.items():
+        for row in LOCKED_ROWS[phase]:
+            for column in columns:
+                expected = locked_expected(phase, row, column)
+                if not isinstance(expected, NA):
+                    yield pytest.param(phase, row, column, expected, id=f"{phase}-{row}-x-{column}")
 
 
-def _has_lan(payload):
-    return bool(payload.get("lan_candidates"))
-
-
-def _candidates(payload):
-    return {(item["host"], item["port"]) for item in payload.get("lan_candidates") or ()}
-
-
-def _open_stream(port):
-    import socket
-
-    stream = socket.create_connection((_LAN, port), timeout=3)
-    stream.sendall(b"GET /partial HTTP/1.1\r\nHost: 127.0.0.1\r\n")
-    return stream
-
-
-def _stream_aborted(stream):
-    stream.settimeout(3)
-    try:
-        return stream.recv(1) == b""
-    except OSError:
-        return True
-    finally:
-        stream.close()
-
-
-def _endpoint_scenario(world, monkeypatch, row):
-    """Drive one real listener through ``row``; return what every column observes."""
-    run = EndpointRun(world, monkeypatch, lan=row != "loopback_only_stopped")
-    seen = SimpleNamespace(run=run, withdrawn=set(), stream=None, aborted=None, joined=None,
-                           republished=None, live_after=None)
-    before = set(threading.enumerate())
-    with run.loopback.serving_browser_loopback(controller=world.lifetime) as stop:
-        run.stop = stop
-        run.adopt_thread(before)
-
-        def withdraw(payload, interfaces):
-            seen.withdrawn = _candidates(payload)
-            host, port = next(iter(seen.withdrawn))
-            seen.stream = _open_stream(port)
-            run.interfaces = interfaces
-            assert run.lan_close_called.wait(5), "the LAN listener was never retired"
-            run.mark()
-
-        if row == "none":
-            run.on_put(_has_lan, lambda payload: run.mark())
-        elif row == "lan_removed":
-            run.on_put(_has_lan, lambda payload: withdraw(payload, []))
-        elif row == "lan_replaced":
-            from ipaddress import IPv4Interface
-
-            run.on_put(_has_lan, lambda payload: withdraw(payload, [IPv4Interface(f"{_LAN}/16")]))
-        elif row in ("listener_stopped", "lan_removed_during_stop"):
-            if row == "lan_removed_during_stop":
-                run.close_gate = threading.Event()
-
-                def retire_then_stop(payload):
-                    run.interfaces = []
-                    assert run.lan_close_called.wait(5)
-                    stop()
-                    run.mark()
-                    run.close_gate.set()
-
-                run.on_put(_has_lan, retire_then_stop)
-            else:
-                run.on_put(_has_lan, lambda payload: (stop(), run.mark()))
-        elif row == "loopback_only_stopped":
-            run.on_put(lambda payload: "loopback_port" in payload, lambda payload: (stop(), run.mark()))
-        elif row == "listener_crashed":
-            def crash(payload):
-                run.crash = True
-                assert run.loopback_close_called.wait(5), "the listener never ran its final exit"
-                run.mark()
-
-            run.on_put(_has_lan, crash)
-        elif row == "late_bind_after_stop":
-            def late(listener):
-                seen.withdrawn = {(listener.address[0], listener.address[1])}
-                stop()
-                run.mark()
-
-            run.on_bind = late
-        elif row == "close_fault":
-            run.close_fault = OSError("fixture: LAN listener close failed")
-            run.on_put(_has_lan, lambda payload: run.mark())
-        else:
-            raise AssertionError(row)
-
-        deadline = time.monotonic() + 5
-        while run.commit is None and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert run.commit is not None, "the listener never reached the decisive window"
-        if row in ("lan_removed", "lan_replaced", "none"):
-            gone = seen.withdrawn
-            seen.republished = run.wait_put(
-                lambda payload: _has_lan(payload) is (row != "lan_removed") and not (_candidates(payload) & gone)
-                if row != "none" else True)
-        if seen.stream is not None:
-            seen.aborted = _stream_aborted(seen.stream)
-        seen.joined = run.joined(4.0) if row not in ("none", "lan_removed", "lan_replaced", "close_fault") else None
-        if row == "close_fault":
-            stop()
-            seen.joined = run.joined(4.0)
-        time.sleep(0.3)  # One refresh interval: a live publisher would publish again.
-        seen.late_puts = run.after_commit()
-    if seen.joined is None:
-        seen.joined = run.joined(4.0)
-    return seen
-
-
-def endpoint_presend(seen, row):
-    """No side-effecting PUT starts with a snapshot withdrawn before it was consumed."""
-    late = seen.late_puts
-    if row in ("listener_stopped", "loopback_only_stopped", "listener_crashed", "lan_removed_during_stop"):
-        assert not late, f"{len(late)} PUT(s) started after the listener stopped accepting"
-    else:
-        stale = [payload for payload in late if _candidates(payload) & seen.withdrawn]
-        assert not stale, "a PUT advertised an endpoint after it was withdrawn"
-
-
-def endpoint_liveness(seen, row):
-    """Withdrawal republishes the current snapshot; every exit lets _serve return."""
-    if row in ("lan_removed", "lan_replaced", "none"):
-        assert seen.republished, "the current endpoint snapshot was never republished"
-    assert seen.joined, "the listener thread did not finish after the listener stopped"
-
-
-def endpoint_listener_close(seen, row):
-    """Every adopted listener closes exactly once and _serve returns after all closes."""
-    run = seen.run
-    assert seen.joined, "the listener thread did not finish"
-    for listener in run.bound:
-        if run.close_fault is not None and listener.network is not None:
-            continue  # The failing listener cannot close; every other one must.
-        calls = run.closes.get(id(listener), [listener, 0, False])
-        assert calls[1] == 1, f"listener {listener.address} closed {calls[1]} times"
-        assert calls[2], f"listener {listener.address} close never completed"
-    if seen.aborted is not None:
-        assert seen.aborted, "an existing stream on a retired listener was not aborted"
-
-
-ENDPOINT_ROWS = {
-    "none": "control: no transition",
-    "lan_removed": "vibe/browser_loopback.py:131-142",
-    "lan_replaced": "vibe/browser_loopback.py:131-156",
-    "listener_stopped": "vibe/browser_loopback.py:193-199,98,116",
-    "loopback_only_stopped": "vibe/browser_loopback.py:125-127,193-199",
-    "listener_crashed": "vibe/browser_loopback.py:127-128,161-167",
-    "late_bind_after_stop": "vibe/browser_loopback.py:145-150",
-    "lan_removed_during_stop": "vibe/browser_loopback.py:137-142,161-164",
-    "close_fault": "vibe/browser_loopback.py:32-39,164",
-}
-ENDPOINT = {
-    "endpoint_presend": (endpoint_presend,
-                         "vibe/browser_loopback.py:103-110; vibe/browser_channel_identity.py:382-386"),
-    "endpoint_liveness": (endpoint_liveness, "vibe/browser_loopback.py:96-121,161-167"),
-    "listener_close": (endpoint_listener_close, "vibe/browser_loopback.py:32-39,132-142,161-167"),
-}
-_CLOSE_ONLY = NA("a close fault or a retirement racing stop occurs after publication has stopped")
-
-
-def endpoint_expected(row: str, column: str):
-    if row in ("close_fault", "lan_removed_during_stop") and column != "listener_close":
-        return _CLOSE_ONLY
-    return "holds"
-
-
-_CRASH = ("an exceptional _serve exit leaves accepting() true: the publisher keeps advertising the closed "
-          "port and _serve never returns")
-ENDPOINT_RED: dict[tuple[str, str], str] = {
-    ("listener_crashed", "endpoint_presend"): _CRASH,
-    ("listener_crashed", "endpoint_liveness"): _CRASH,
-    ("listener_crashed", "listener_close"): _CRASH,
-    ("close_fault", "listener_close"): "a raising close aborts the final gather, so sibling closes never complete",
-}
+@pytest.mark.parametrize(("phase", "row", "column", "expected"), list(_locked_cells()))
+async def test_locked_cell(world, monkeypatch, phase, row, column, expected):
+    invalidation = LockedInvalidation(row, world, phase)
+    with endpoint._writer_hook(lambda: invalidation.opening("sqlite")):
+        if phase == "config":
+            monkeypatch.setattr(v2_config, "CONFIG_LOCK", _ConfigLockProbe(v2_config.CONFIG_LOCK, invalidation.opening))
+        await _run_durable(world, monkeypatch, phase, row, column, expected, invalidation)
 
 
 def _endpoint_cells():
-    for row in ENDPOINT_ROWS:
-        for column in ENDPOINT:
-            expected = endpoint_expected(row, column)
-            if isinstance(expected, NA):
-                continue
-            marks = []
-            if (row, column) in ENDPOINT_RED:
-                marks.append(pytest.mark.xfail(strict=True, reason=ENDPOINT_RED[row, column]))
-            yield pytest.param(row, column, id=f"{row}-x-{column}", marks=marks)
+    for section, rows, columns, expect in (
+        ("listener", endpoint.LISTENER_ROWS, endpoint.LISTENER, endpoint.listener_expected),
+        ("endpoint_publication", endpoint.PUBLICATION_ROWS, endpoint.PUBLICATION, endpoint.publication_expected),
+    ):
+        for row in rows:
+            for column in columns:
+                if not isinstance(expect(row, column), NA):
+                    yield pytest.param(section, row, column, id=f"{section}-{row}-x-{column}")
 
 
-@pytest.mark.parametrize(("row", "column"), list(_endpoint_cells()))
-def test_endpoint_cell(world, monkeypatch, row, column):
-    seen = _endpoint_scenario(world, monkeypatch, row)
-    ENDPOINT[column][0](seen, row)
+@pytest.mark.parametrize(("section", "row", "column"), list(_endpoint_cells()))
+def test_endpoint_cell(world, monkeypatch, section, row, column):
+    red = RED.get((section, row, column))
+    if section == "listener":
+        seen = endpoint.listener_scenario(world, monkeypatch, row)
+        oracle = endpoint.LISTENER[column][0]
+    else:
+        seen = endpoint.publication_scenario(world, monkeypatch, row, column)
+        oracle = endpoint.PUBLICATION[column][0]
+    try:
+        oracle(seen, row) if section == "listener" else oracle(seen, row, column)
+    except AssertionError as failure:
+        _judge(red, failure)
+        raise
+    _green(red)
 
 
 # ---------------------------------------------------------------------------
 # Completeness and the status document.
 # ---------------------------------------------------------------------------
 
-_LETTER = {APPLIED: "A", RECONNECT: "R", UNKNOWN: "U", DROPPED: "D", PENDING: "P", "holds": "H"}
+_LETTER = {APPLIED: "A", RECONNECT: "R", UNKNOWN: "U", DROPPED: "D", PENDING: "P", FRESH: "F", CURRENT: "C",
+           "holds": "H"}
 STATUS_PATH = "docs/plans/browser-continuity-matrix/MATRIX-STATUS.md"
-TARGET = "origin/master 51abb7c8df"
+TARGET = "origin/master 4f555291fa"
 EXCLUDED_CONSUMERS = {
     "stream require_live, _watch_retirement and the handshake _respond": "local transport gates that abort a "
     "transport and install no authority or durable result (vibe/ui_browser_account_channel.py)",
@@ -1281,15 +1453,7 @@ EXCLUDED_CONSUMERS = {
     "a connection's cached account authority (core/handlers/browser_channel.py:418-438,661-671,874-910)",
     "take_back(connection_id)": "ends an already owned in-memory hold; no durable or account-service result "
     "(core/handlers/browser_channel.py:316-322)",
-    "register_continuation": "authorized by the grant row and the caller's live Turn; it produces no connection "
-    "payload (core/handlers/browser_channel.py:803-807,1052-1060)",
     "status": "read-only projection for the caller (core/handlers/browser_channel.py:687-704)",
-    "journal commit of a withdrawn endpoint snapshot (publication_put/claim/get/refusal x endpoint "
-    "transitions)": "the design keeps a stale acknowledgement as winner history, and no local reader treats an "
-    "endpoint snapshot as published-current: the publisher republishes on every change "
-    "(vibe/browser_loopback.py:141,156) and verify always sends a fresh PUT "
-    "(vibe/browser_publication_recovery.py:118-119); the observable contract is endpoint_presend plus "
-    "endpoint_liveness",
 }
 EXCLUDED_INVALIDATORS = {
     "purely remote cloud sign-out with no local fact change": "out of the immediate local guarantee by design; the "
@@ -1298,59 +1462,77 @@ EXCLUDED_INVALIDATORS = {
     "new key needs a new pairing, covered by config_credentials_replaced and pairing_retired",
     "binding rollover without re-pairing": "a different registrar binding is refused as PAIRING_REQUIRED "
     "(vibe/browser_channel_identity.py:207,407-408); it can only arrive through re-pairing",
-    "late 409 and stale GET": "modelled as the publication_refusal and publication_get consumers, invalidated by "
-    "every applicable durable row",
+    "in-place replacement of a link's credential or account-session evidence": "no production writer does it for "
+    "an account link: install always creates a new device and epoch (storage/browser_account_links.py:54-58) and "
+    "nothing updates browser_account_links; the old link stays usable until a revocation, which link_revoked and "
+    "owner_changed cover; the consumers' own same-epoch session comparisons "
+    "(core/handlers/browser_account_channel.py:110-112) therefore guard a state no writer produces",
 }
 
 
-def _expected(row, column):
-    if column in ACCOUNT:
+def _expected(section, row, column):
+    if section == "account":
         return account_expected(row, column)
-    if column in PUBLICATION:
+    if section == "publication":
         return publication_expected(row, column)
-    return endpoint_expected(row, column)
+    if section in LOCKED_COLUMNS:
+        return locked_expected(section, row, column)
+    if section == "listener":
+        return endpoint.listener_expected(row, column)
+    return endpoint.publication_expected(row, column)
 
 
 def _sections():
     return (
-        ("Durable invalidators x account consumers", DURABLE, ACCOUNT, RED),
-        ("Durable invalidators x publication consumers", DURABLE, PUBLICATION, RED),
-        ("Endpoint transitions x endpoint consumers", ENDPOINT_ROWS, ENDPOINT, ENDPOINT_RED),
+        ("account", "Durable invalidators x account consumers", DURABLE, ACCOUNT),
+        ("publication", "Durable invalidators x publication consumers", DURABLE, PUBLICATION),
+        ("config", "Config-lock phase (representative)", LOCKED_ROWS["config"], LOCKED_COLUMNS["config"]),
+        ("sqlite", "SQLite-writer phase (representative)", LOCKED_ROWS["sqlite"], LOCKED_COLUMNS["sqlite"]),
+        ("endpoint_publication", "Endpoint transitions x publication results", endpoint.PUBLICATION_ROWS,
+         endpoint.PUBLICATION),
+        ("listener", "Endpoint transitions x listener consumers", endpoint.LISTENER_ROWS, endpoint.LISTENER),
     )
 
 
 def test_matrix_is_closed():
-    """Every cell is executable or carries a reason; red entries name real cells."""
+    """Every cell is executable or carries a reason; red entries name executable cells."""
     executable = set()
-    for _, rows, columns, _ in _sections():
+    for section, _, rows, columns in _sections():
         for row in rows:
             for column in columns:
-                expected = _expected(row, column)
+                expected = _expected(section, row, column)
                 if isinstance(expected, NA):
-                    assert expected.reason.strip(), (row, column)
+                    assert expected.reason.strip(), (section, row, column)
                 else:
-                    assert expected in _LETTER, (row, column, expected)
-                    executable.add((row, column))
-    assert set(RED) | set(ENDPOINT_RED) <= executable
-    assert all(reason.strip() for reason in (*RED.values(), *ENDPOINT_RED.values()))
+                    assert expected in _LETTER, (section, row, column, expected)
+                    executable.add((section, row, column))
+    assert set(RED) <= executable, sorted(set(RED) - executable)
+    assert all(red.reason.strip() and red.symptom.strip() for red in RED.values())
+
+
+def _window(section, column):
+    if section == "endpoint_publication":
+        return endpoint.publication_doc(column)
+    driver = {**ACCOUNT, **PUBLICATION, **endpoint.LISTENER}[column][0]
+    return driver.__doc__.strip().splitlines()[0]
 
 
 def render_status() -> str:
-    grids, total, red = [], 0, 0
-    for title, rows, columns, reds in _sections():
+    grids, total, red_total = [], 0, 0
+    for section, title, rows, columns in _sections():
         names = list(columns)
         grid = [f"## {title}", "", "| invalidator | " + " | ".join(f"`{name}`" for name in names) + " |",
                 "| --- |" + " :-: |" * len(names)]
         for row in rows:
             cells = []
             for column in names:
-                expected = _expected(row, column)
+                expected = _expected(section, row, column)
                 if isinstance(expected, NA):
                     cells.append(".")
                     continue
                 total += 1
-                if (row, column) in reds:
-                    red += 1
+                if (section, row, column) in RED:
+                    red_total += 1
                     cells.append(f"**{_LETTER[expected]}!**")
                 else:
                     cells.append(_LETTER[expected])
@@ -1362,21 +1544,38 @@ def render_status() -> str:
         "Generated from `tests/test_browser_continuity_matrix.py` by",
         "`python -m tests.test_browser_continuity_matrix`. Do not edit by hand.",
         "",
-        f"Target: `{TARGET}`. Executable cells: **{total}**. Red on the target: **{red}**.",
+        f"Target: `{TARGET}`. Executable cells: **{total}**. Red on the target: **{red_total}**.",
         "",
         "Every executable cell builds the same hermetic world (temporary `AVIBE_HOME`, real config writer,",
         "real SQLite registry, a real owner decision and Controller lifetime, a receipt published through",
         "the real journal, an RS256-verified link, the real `BrowserChannel` or the real dedicated",
         "listener), drives one consumer to its decisive window, commits one real invalidation there, and",
-        "asserts the consumer's final local effect. Red cells are `xfail(strict=True)`, so this table is",
-        "exactly what a passing run observes: a red cell that turns green, or a green cell that turns red,",
-        "fails the suite until the red list and this file are updated together.",
+        "asserts the consumer's final local effect against the durable state captured when the",
+        "invalidation committed.",
         "",
-        "Legend: `A` applied, `R` reconnect (a proven receipt rollover wins; nothing stale applied or",
-        "revoked; a live connection is released), `U` unknown (nothing stale applied or revoked; a",
-        "supervisor pauses), `D` a caller-authorized grant action commits but its stale notification is",
-        "dropped, `P` publication pending (not reported or recorded as current, receipt untouched, journal",
-        "not wedged), `H` the endpoint invariant holds. `**X!**` marks a red cell; `.` not applicable.",
+        "A red cell is reported as xfail only when its invalidation committed and the oracle failed with",
+        "the cell's named symptom. A missed seam, a failed invalidator, a setup error, an unexpected",
+        "exception, a different symptom, or a red cell that passes all fail the suite, so this table is",
+        "exactly what a passing run observes.",
+        "",
+        "Legend:",
+        "",
+        "- `A` applied.",
+        "- `R` reconnect: a proven receipt rollover wins; nothing stale is applied or revoked, nothing",
+        "  durable changes after the invalidation, and a live connection is released.",
+        "- `U` unknown: nothing stale is applied or revoked and nothing durable changes after the",
+        "  invalidation; the caller may retry and a supervisor pauses.",
+        "- `D` dropped: the caller-authorized durable grant action commits, its notification to the stale",
+        "  connection is not delivered, and a proven rollover also releases the connection.",
+        "- `F` fresh: the effect may apply only after a fresh account check that follows the aging.",
+        "- `C` current: the account result is current and applies; its hold projection follows the grant",
+        "  row as it stands after the change.",
+        "- `P` pending: the publication result is not reported or recorded as current; the receipt and",
+        "  the journal (acknowledgement, intents, high-water mark, conflict) do not move on a stale result.",
+        "  For endpoint withdrawals, winner history may be kept, recovery reconciles the account's real",
+        "  winner without replaying the removed endpoint, and the journal is not wedged.",
+        "- `H` the endpoint invariant holds.",
+        "- `**X!**` marks a red cell; `.` not applicable.",
         "",
         "Oracle notes:",
         "",
@@ -1384,46 +1583,46 @@ def render_status() -> str:
         "  (`invalid_link`, `credential_retired`, `link_revoked`, `credential_reused`) derived from a stale",
         "  result.",
         "- When the invalidator's own writer revokes the link (`link_revoked`, `owner_changed`,",
-        "  `pairing_retired`), a definitive answer or a terminal close that the consumer derives from that",
-        "  current row is accepted; the cell still requires that no stale authority is installed and that",
-        "  the consumer revokes nothing itself.",
-        "- `R` and `U` differ observably only where the consumer owns a live connection (refresh, recovery)",
-        "  or a revocation (denials, revoke); elsewhere both require no stale effect and a refusal.",
-        "- Each cell exercises one phase: the last window before final application. Read-only requests",
-        "  may still reach the account service after a later invalidation; only their application is",
-        "  judged. Side-effecting publication sends are judged only for snapshots consumed after the",
-        "  change committed.",
-        "- The decisive window is an await boundary (held reply, return of the last preflight, decision",
-        "  capture). A separate phase that blocks the consumer on the real config lock or SQLite writer",
-        "  while the invalidation commits is not executed; a consumer that re-reads its facts inside the",
-        "  writer passes both, and one that re-reads them just before the writer passes only this one.",
+        "  `pairing_retired`), a definitive answer derived from that current row is accepted, but only",
+        "  with provenance: the durable state after the consumer must equal the state captured when the",
+        "  invalidation committed, so a late success and a late denial end in the same state.",
+        "- The decisive window closes at the consumer's final check. Where an in-memory delivery is",
+        "  gated by a check followed only by synchronous application, a change after that check is a",
+        "  later event, so the change is committed as the delivery starts instead.",
+        "- Lock phases: in the config phase another thread commits while the consumer is about to take",
+        "  the real config lock, so only a check inside the writer observes the change. In the SQLite",
+        "  phase another thread commits only if it can take the config lock without waiting, which is",
+        "  possible exactly when the consumer pinned its config and released the lock before SQLite;",
+        "  otherwise the consumer is serialized first and its effect is expected to apply.",
+        "- Read-only requests may still reach the account service after a later invalidation; only",
+        "  their application is judged. Side-effecting publication sends are judged only for snapshots",
+        "  consumed after the change committed.",
         "",
         *grids,
     ]
     lines += ["## Red cells by cause", ""]
-    for reason, cells in _RED_FAMILIES.items():
-        lines.append(f"- {reason}: " + ", ".join(f"`{row} x {column}`" for column, row in cells))
-    endpoint_reasons: dict[str, list[str]] = {}
-    for (row, column), reason in ENDPOINT_RED.items():
-        endpoint_reasons.setdefault(reason, []).append(f"`{row} x {column}`")
-    for reason, cells in endpoint_reasons.items():
-        lines.append(f"- {reason}: " + ", ".join(cells))
+    for reason, (symptom, cells) in _RED_FAMILIES.items():
+        lines.append(f"- {reason} (symptom: \"{symptom}\"): "
+                     + ", ".join(f"`{section}: {row} x {column}`" for section, row, column in cells))
     lines += ["", "## Invalidators", "", "| family | invalidator | production writer or transition |",
               "| --- | --- | --- |"]
     for name, (_, source) in DURABLE.items():
         lines.append(f"| durable | `{name}` | {source} |")
-    for name, source in ENDPOINT_ROWS.items():
-        lines.append(f"| endpoint | `{name}` | {source} |")
+    for name, source in endpoint.PUBLICATION_ROWS.items():
+        lines.append(f"| endpoint (publication) | `{name}` | {source} |")
+    for name, source in endpoint.LISTENER_ROWS.items():
+        lines.append(f"| endpoint (listener) | `{name}` | {source} |")
     lines += ["", "## Consumers and their decisive window", "", "| consumer | code | decisive window |",
               "| --- | --- | --- |"]
-    for name, (driver, source) in {**ACCOUNT, **PUBLICATION, **ENDPOINT}.items():
-        window = driver.__doc__.strip().splitlines()[0]
-        lines.append(f"| `{name}` | {source} | {window} |")
+    for section, columns in (("account", ACCOUNT), ("publication", PUBLICATION),
+                             ("endpoint_publication", endpoint.PUBLICATION), ("listener", endpoint.LISTENER)):
+        for name, (_, source) in columns.items():
+            lines.append(f"| `{name}` | {source} | {_window(section, name)} |")
     reasons: dict[str, list[str]] = {}
-    for _, rows, columns, _ in _sections():
+    for section, _, rows, columns in _sections():
         for row in rows:
             for column in columns:
-                expected = _expected(row, column)
+                expected = _expected(section, row, column)
                 if isinstance(expected, NA):
                     reasons.setdefault(expected.reason, []).append(f"`{row} x {column}`")
     lines += ["", "## Not applicable", ""]

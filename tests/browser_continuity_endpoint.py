@@ -1,0 +1,624 @@
+"""Endpoint half of the browser continuity matrix.
+
+Every scenario runs the real ``serving_browser_loopback``: its own event loop,
+real uvicorn listeners on real sockets, the real publisher and the real
+publication journal. Only the interface inventory and the account service are
+fakes, and both are scripted so a transition commits at an exact point:
+while an account reply is held, or as the publication's final writer opens.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+from dataclasses import dataclass
+from ipaddress import IPv4Interface
+from types import SimpleNamespace
+
+from tests.browser_continuity_world import NA, PENDING, SetupError, require
+from vibe import browser_channel_identity as identity
+from vibe import remote_access
+
+LAN = "127.0.0.1"
+ORIGIN = "chrome-extension://" + "a" * 32
+
+
+@dataclass
+class Step:
+    """One scripted account request: the first request matching ``method`` and ``when``."""
+
+    method: str
+    when: object = None
+    land: bool = True  # Deliver the request to the account before acting.
+    act: object = None  # Called after landing (or instead of it), before the reply.
+    reply: str = "ok"  # "ok", "lost" (TimeoutError) or "refused" (409 pairing_changed).
+    writer: object = None  # Called as this thread opens its next SQLite writer.
+
+
+class EndpointRun:
+    """One real ``serving_browser_loopback`` run with observable boundaries."""
+
+    def __init__(self, world, monkeypatch, *, lan=True, https_only=False):
+        from vibe import browser_loopback, browser_publication_recovery, internal_client
+        from vibe import ui_browser_account_channel as transport
+
+        self.world = world
+        self.loopback = browser_loopback
+        self.interfaces = [IPv4Interface(f"{LAN}/8")] if lan else []
+        self.puts: list[dict] = []
+        self.calls: list[dict] = []
+        self.inflight: dict | None = None
+        self.commit: int | None = None
+        self.crash = False
+        self.hook = None
+        self.hook_when = None
+        self.script: list[Step] = []
+        self.bound: list = []
+        self.closes: dict[int, list] = {}
+        self.close_fault = None
+        self.shutdown_gate: threading.Event | None = None
+        self.shutdown_started = threading.Event()
+        self.lan_close_called = threading.Event()
+        self.loopback_close_called = threading.Event()
+        self.on_bind = None
+        self.on_gather = None
+        self.lock = threading.Lock()
+        self.stop = None
+        self.serving = None
+        self.writer_hooks: dict[int, object] = {}
+        self.hook_error = None
+        self.on_register = None
+        monkeypatch.setenv(transport.EXTENSION_ORIGINS_ENV, "" if https_only else ORIGIN)
+        monkeypatch.setattr(browser_loopback, "_SCAN_SECONDS", 0.02)
+        monkeypatch.setattr(browser_loopback, "_REFRESH_SECONDS", 0.2)
+        monkeypatch.setattr(browser_loopback, "_configured_interfaces", self._interfaces)
+        monkeypatch.setattr(identity, "private_ipv4", lambda host: host)
+        monkeypatch.setattr(transport, "direct_peer", lambda host, network: host == LAN)
+        monkeypatch.setattr(internal_client, "health_identity", self._controller_identity)
+        original_close = browser_loopback._Listener.close
+        original_bind = browser_loopback._bind
+        original_register = browser_loopback.register_browser_identity
+        run = self
+
+        async def close(listener):
+            entry = run.closes.setdefault(id(listener), [listener, 0, False])
+            entry[1] += 1
+            (run.lan_close_called if listener.network is not None else run.loopback_close_called).set()
+            if run.close_fault is not None:
+                if listener.network is not None:
+                    raise run.close_fault  # This listener's shutdown fails outright.
+                await asyncio.sleep(0.3)  # Another listener is still draining.
+            await original_close(listener)
+            entry[2] = True
+
+        async def bind(host, network, config):
+            listener = await original_bind(host, network, config)
+            if listener is not None:
+                run.bound.append(listener)
+                if network is not None and run.shutdown_gate is not None:
+                    shutdown = listener.server.shutdown
+
+                    async def gated(*args, **kwargs):
+                        run.shutdown_started.set()
+                        await asyncio.to_thread(run.shutdown_gate.wait, 5)
+                        return await shutdown(*args, **kwargs)
+
+                    listener.server.shutdown = gated
+                if run.on_bind is not None and run.on_bind[0](network):
+                    hook, run.on_bind = run.on_bind[1], None
+                    hook(listener)
+            return listener
+
+        def register(**fields):
+            if run.on_register is not None:
+                hook, run.on_register = run.on_register, None
+                run._guard(hook)
+            call = {"lan": _candidates(fields), "port": fields.get("loopback_port"), "ok": None, "code": None}
+            with run.lock:
+                run.calls.append(call)
+                run.inflight = call
+            try:
+                result = original_register(**fields)
+            except Exception as error:
+                call["ok"], call["code"] = False, getattr(error, "code", type(error).__name__)
+                raise
+            call["ok"] = True
+            return result
+
+        class Asyncio:
+            def __getattr__(self, name):
+                return getattr(asyncio, name)
+
+            @staticmethod
+            def gather(*awaitables, **kwargs):
+                if run.on_gather is not None:
+                    hook, run.on_gather = run.on_gather, None
+                    hook()
+                return asyncio.gather(*awaitables, **kwargs)
+
+        monkeypatch.setattr(browser_loopback._Listener, "close", close)
+        monkeypatch.setattr(browser_loopback, "_bind", bind)
+        monkeypatch.setattr(browser_loopback, "register_browser_identity", register)
+        monkeypatch.setattr(browser_loopback, "asyncio", Asyncio())
+        monkeypatch.setattr(browser_publication_recovery, "request", self._request)
+
+    async def _controller_identity(self):
+        """The Controller's IPC answer for the lifetime this listener serves."""
+        from core import device_channel_release as release
+
+        lifetime = self.world.lifetime
+        return {
+            "browser_account_loaded_generation": release.decision_id(lifetime),
+            "browser_account_controller_generation": release.controller_number(lifetime),
+            "browser_account_controller_id": release.controller_incarnation(lifetime),
+            "browser_account_channel_active": True,
+        }
+
+    # --- The scripted account service -------------------------------------------
+
+    def _request(self, config, method, payload=None):
+        if method == "PUT":
+            with self.lock:
+                self.puts.append(dict(payload))
+            if self.hook is not None and self.hook_when(payload):
+                hook, self.hook = self.hook, None
+                self._guard(hook, payload)
+        step = next((item for item in self.script if item.method == method
+                     and (item.when is None or item.when(payload))), None)
+        if step is None:
+            return self.world.account.request(config, method, payload)
+        self.script.remove(step)
+        reply = self.world.account.request(config, method, payload) if step.land else None
+        if step.act is not None:
+            self._guard(step.act)
+        if step.writer is not None:
+            self.writer_hooks[threading.get_ident()] = step.writer
+        if step.reply == "lost":
+            raise TimeoutError("fixture: account reply lost")
+        if step.reply == "refused":
+            raise remote_access.BackendRequestError(409, {"error": "pairing_changed"})
+        return reply
+
+    def opening_writer(self):
+        """Called by the SQLite hook as any thread opens a writer."""
+        hook = self.writer_hooks.pop(threading.get_ident(), None)
+        if hook is not None:
+            self._guard(hook)
+
+    def _guard(self, hook, *args):
+        # A hook runs inside product code that may swallow its failure; keep it.
+        try:
+            hook(*args)
+        except BaseException as error:
+            self.hook_error = error
+            raise
+
+    # --- Observation ---------------------------------------------------------------
+
+    def _interfaces(self):
+        if self.crash:
+            raise LookupError("fixture: unexpected interface inventory failure")
+        return list(self.interfaces)
+
+    def on_put(self, when, hook):
+        self.hook_when, self.hook = when, hook
+
+    def mark(self):
+        with self.lock:
+            self.commit = len(self.puts)
+
+    def after_commit(self):
+        with self.lock:
+            return [] if self.commit is None else list(self.puts[self.commit:])
+
+    def wait_put(self, predicate, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if any(predicate(item) for item in self.after_commit()):
+                return True
+            time.sleep(0.01)
+        return False
+
+    def adopt_thread(self, before):
+        """Remember the listener thread this run started, not a predecessor's."""
+        started = [t for t in threading.enumerate() if t.name == "browser-local-channel" and t not in before]
+        require(len(started) == 1, f"expected one listener thread, found {started}")
+        self.serving = started[0]
+
+    def joined(self, timeout=4.0):
+        self.serving.join(timeout)
+        return not self.serving.is_alive()
+
+    def wait_commit(self, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while self.commit is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.check_hooks()
+        require(self.commit is not None, "the listener never reached the decisive window")
+
+    def check_hooks(self):
+        if self.hook_error is not None:
+            raise SetupError(f"a scenario hook failed: {self.hook_error!r}") from self.hook_error
+
+
+def _has_lan(payload):
+    return bool(payload and payload.get("lan_candidates"))
+
+
+def _candidates(payload):
+    return {(item["host"], item["port"]) for item in (payload or {}).get("lan_candidates") or ()}
+
+
+def _withdrawn_refuses(port):
+    """A new request to a withdrawn address is not admitted."""
+    import socket
+
+    try:
+        probe = socket.create_connection((LAN, port), timeout=2)
+    except OSError:
+        return True
+    with probe:
+        probe.settimeout(2)
+        try:
+            probe.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            head = probe.recv(64)
+        except (ConnectionError, OSError):
+            return True
+    # Admission means an HTTP answer; a closed socket without one is a refusal.
+    return not head.startswith(b"HTTP/1.1 2")
+
+
+class Stream:
+    """An established account stream: the server already sent its preamble."""
+
+    def __init__(self, port):
+        import httpx
+        from vibe.ui_browser_account_channel import CONNECTION_PATH
+
+        self.client = httpx.Client(timeout=3, trust_env=False)
+        self.context = self.client.stream("GET", f"http://{LAN}:{port}{CONNECTION_PATH}", headers={"Origin": ORIGIN})
+        response = self.context.__enter__()
+        require(response.status_code == 200, f"account stream refused: {response.status_code}")
+        self.raw = response.iter_raw()
+        require(next(self.raw).startswith(b"AVB2"), "account stream sent no preamble")
+
+    def aborted(self):
+        """Only end-of-stream or a reset proves the stream was cut; a timeout does not."""
+        import httpx
+
+        try:
+            next(self.raw)
+        except (StopIteration, httpx.RemoteProtocolError, httpx.ReadError):
+            return True
+        except httpx.TimeoutException:
+            return False
+        return False  # More bytes arrived: the stream is still being served.
+
+    def close(self):
+        try:
+            self.context.__exit__(None, None, None)
+        except Exception:  # noqa: BLE001 -- the stream may already be cut
+            pass
+        self.client.close()
+
+
+# ---------------------------------------------------------------------------
+# Listener transitions x listener consumers.
+# ---------------------------------------------------------------------------
+
+def listener_scenario(world, monkeypatch, row):
+    """Drive one real listener through ``row``; return what every column observes."""
+    https = row == "https_only_stopped"
+    lan = row not in ("loopback_only_stopped", "loopback_bind_after_stop", "https_only_stopped")
+    run = EndpointRun(world, monkeypatch, lan=lan, https_only=https)
+    seen = SimpleNamespace(run=run, withdrawn=set(), aborted=None, refused=None, joined=None, republished=None)
+    if row in ("lan_removed", "lan_replaced"):
+        run.shutdown_gate = threading.Event()
+    before = set(threading.enumerate())
+    with run.loopback.serving_browser_loopback(controller=world.lifetime) as stop:
+        run.stop = stop
+        run.adopt_thread(before)
+
+        def withdraw(payload, interfaces):
+            seen.withdrawn = _candidates(payload)
+            (host, port), = seen.withdrawn
+            stream = Stream(port)
+            try:
+                run.interfaces = interfaces
+                require(run.lan_close_called.wait(5), "the LAN listener was never retired")
+                require(run.shutdown_started.wait(5), "the retired listener never began its shutdown")
+                # Shutdown is still blocked: the stream must already be cut and
+                # the withdrawn address must already refuse a new request.
+                seen.aborted = stream.aborted()
+                seen.refused = _withdrawn_refuses(port)
+            finally:
+                stream.close()
+                run.mark()
+                run.shutdown_gate.set()
+
+        if row == "none":
+            run.on_put(_has_lan, lambda payload: run.mark())
+        elif row == "lan_removed":
+            run.on_put(_has_lan, lambda payload: withdraw(payload, []))
+        elif row == "lan_replaced":
+            run.on_put(_has_lan, lambda payload: withdraw(payload, [IPv4Interface(f"{LAN}/16")]))
+        elif row == "listener_stopped":
+            run.on_put(_has_lan, lambda payload: (stop(), run.mark()))
+        elif row == "loopback_only_stopped":
+            run.on_put(lambda payload: True, lambda payload: (stop(), run.mark()))
+        elif row == "https_only_stopped":
+            # An acknowledged identity-only registration sends nothing, so stop
+            # lands as the publisher starts its next registration.
+            run.on_register = lambda: (stop(), run.mark())
+        elif row == "lan_removed_during_stop":
+            def retire(payload):
+                # Stop lands after the scan removed the listener from the
+                # active map and before its shutdown is scheduled.
+                seen.withdrawn = _candidates(payload)
+                run.on_gather = lambda: (stop(), run.mark())
+                run.interfaces = []
+
+            run.on_put(_has_lan, retire)
+        elif row == "listener_crashed":
+            def crash(payload):
+                run.crash = True
+                require(run.loopback_close_called.wait(5), "the listener never ran its final exit")
+                run.mark()
+
+            run.on_put(_has_lan, crash)
+        elif row in ("late_bind_after_stop", "loopback_bind_after_stop"):
+            def late(listener):
+                seen.withdrawn = {(listener.address[0], listener.address[1])}
+                stop()
+                run.mark()
+
+            run.on_bind = ((lambda network: network is not None) if row == "late_bind_after_stop"
+                           else (lambda network: network is None), late)
+        elif row == "close_fault":
+            run.close_fault = OSError("fixture: LAN listener close failed")
+            run.on_put(_has_lan, lambda payload: run.mark())
+        else:
+            raise SetupError(row)
+
+        run.wait_commit()
+        if row in ("lan_removed", "lan_replaced", "none"):
+            gone = seen.withdrawn
+            seen.republished = run.wait_put(
+                lambda payload: _has_lan(payload) is (row != "lan_removed") and not (_candidates(payload) & gone)
+                if row != "none" else True)
+        seen.joined = run.joined(4.0) if row not in ("none", "lan_removed", "lan_replaced", "close_fault") else None
+        if row == "close_fault":
+            stop()
+            seen.joined = run.joined(4.0)
+        time.sleep(0.3)  # One refresh interval: a live publisher would publish again.
+        seen.late_puts = run.after_commit()
+    if seen.joined is None:
+        seen.joined = run.joined(4.0)
+    return seen
+
+
+_STOPPED = ("listener_stopped", "loopback_only_stopped", "https_only_stopped", "listener_crashed",
+            "lan_removed_during_stop", "loopback_bind_after_stop")
+
+
+def endpoint_presend(seen, row):
+    """No side-effecting PUT starts with a snapshot withdrawn before it was consumed."""
+    late = seen.late_puts
+    if row in _STOPPED:
+        assert not late, f"{len(late)} PUT(s) started after the listener stopped accepting"
+    else:
+        stale = [payload for payload in late if _candidates(payload) & seen.withdrawn]
+        assert not stale, "a PUT advertised an endpoint after it was withdrawn"
+
+
+def endpoint_liveness(seen, row):
+    """Withdrawal republishes the current snapshot; every exit lets _serve return."""
+    if row in ("lan_removed", "lan_replaced", "none"):
+        assert seen.republished, "the current endpoint snapshot was never republished"
+    assert seen.joined, "the listener thread did not finish after the listener stopped"
+
+
+def endpoint_listener_close(seen, row):
+    """Every adopted listener closes exactly once; a retired one cuts its streams and admits nothing."""
+    run = seen.run
+    assert seen.joined, "the listener thread did not finish"
+    for listener in run.bound:
+        if run.close_fault is not None and listener.network is not None:
+            continue  # The failing listener cannot close; every other one must.
+        calls = run.closes.get(id(listener), [listener, 0, False])
+        assert calls[1] == 1, f"listener {listener.address} closed {calls[1]} times"
+        assert calls[2], f"listener {listener.address} close never completed"
+    if row in ("lan_removed", "lan_replaced"):
+        assert seen.aborted, "an established stream on a retired listener was not cut while shutdown waited"
+        assert seen.refused, "a withdrawn address admitted a new request while shutdown waited"
+
+
+LISTENER_ROWS = {
+    "none": "control: no transition",
+    "lan_removed": "vibe/browser_loopback.py:131-142",
+    "lan_replaced": "vibe/browser_loopback.py:131-156",
+    "listener_stopped": "vibe/browser_loopback.py:193-199,98,116",
+    "loopback_only_stopped": "vibe/browser_loopback.py:125-127,193-199",
+    "https_only_stopped": "vibe/browser_loopback.py:79,125-126,193-199 (no local listener)",
+    "listener_crashed": "vibe/browser_loopback.py:127-128,161-167",
+    "late_bind_after_stop": "vibe/browser_loopback.py:145-150",
+    "loopback_bind_after_stop": "vibe/browser_loopback.py:89-92 (initial loopback bind)",
+    "lan_removed_during_stop": "vibe/browser_loopback.py:133-142 (removed, shutdown not yet scheduled)",
+    "close_fault": "vibe/browser_loopback.py:32-39,164",
+}
+LISTENER = {
+    "endpoint_presend": (endpoint_presend,
+                         "vibe/browser_loopback.py:103-110; vibe/browser_channel_identity.py:382-386"),
+    "endpoint_liveness": (endpoint_liveness, "vibe/browser_loopback.py:96-121,161-167"),
+    "listener_close": (endpoint_listener_close, "vibe/browser_loopback.py:32-39,132-142,161-167"),
+}
+
+
+def listener_expected(row, column):
+    if row in ("close_fault", "lan_removed_during_stop") and column != "listener_close":
+        return NA("a close fault or a retirement racing stop occurs after publication has stopped")
+    if row == "https_only_stopped" and column == "listener_close":
+        return NA("an HTTPS-only Controller binds no local listener")
+    return "holds"
+
+
+# ---------------------------------------------------------------------------
+# Endpoint transitions x publication results.
+# ---------------------------------------------------------------------------
+
+def _journal():
+    from storage import browser_publication
+
+    return browser_publication._read(pending=True)
+
+
+def publication_scenario(world, monkeypatch, row, column):
+    """One real publisher whose result is consumed after ``row`` withdrew its snapshot."""
+    from core import device_channel_release
+
+    https = row == "https_only_stopped"
+    if column == "claim_reply":
+        world.lifetime = device_channel_release.start_browser_controller()
+    run = EndpointRun(world, monkeypatch, lan=not https, https_only=https)
+    seen = SimpleNamespace(run=run, row=row, withdrawn=set(), target=None, transitioned=False,
+                           receipt=identity._read_key(), reconciled=None, joined=None)
+
+    def transition():
+        seen.target = run.inflight
+        run.script.clear()
+        if row == "lan_removed":
+            seen.withdrawn = set(run.inflight["lan"])
+            run.interfaces = []
+            require(run.lan_close_called.wait(5), "the LAN listener was never retired")
+        else:
+            run.stop()
+        run.mark()
+        seen.transitioned = True
+
+    def target(payload):
+        return run.inflight is not None and (https or bool(run.inflight["lan"]))
+
+    script = {
+        "ack_reply": [Step("PUT", target, act=transition)],
+        "ack_writer": [Step("PUT", target, writer=transition)],
+        "claim_reply": ([] if https else [Step("GET", lambda payload: not run.inflight["lan"], land=False,
+                                               reply="lost")]) + [Step("POST", target, act=transition)],
+        "readback_landed": [Step("PUT", target, reply="lost"), Step("GET", target, act=transition)],
+        "readback_unsent": [Step("PUT", target, land=False, reply="lost"), Step("GET", target, act=transition)],
+        "readback_high": [Step("PUT", target, land=False, act=transition, reply="lost")],
+        "refusal_409": [Step("PUT", target, land=False, act=transition, reply="refused")],
+    }[column]
+    run.script = list(script)
+    before = set(threading.enumerate())
+    with _writer_hook(run.opening_writer), \
+            run.loopback.serving_browser_loopback(controller=world.lifetime) as stop:
+        run.stop = stop
+        run.adopt_thread(before)
+        deadline = time.monotonic() + 8
+        while not (seen.transitioned and seen.target["ok"] is not None) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        run.check_hooks()
+        require(seen.transitioned, "the publication never reached its decisive window")
+        require(seen.target["ok"] is not None, "the publication that consumed the window never finished")
+        if row == "lan_removed":
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not seen.reconciled:
+                later = [call for call in run.calls[run.calls.index(seen.target) + 1:] if call["ok"]]
+                seen.reconciled = bool(later) and not (later[-1]["lan"] & seen.withdrawn)
+                time.sleep(0.02)
+        time.sleep(0.3)  # One refresh interval: a live publisher would publish again.
+        seen.late_puts = run.after_commit()
+    seen.joined = run.joined(4.0)
+    seen.journal = _journal()
+    seen.key = identity._read_key()
+    seen.registrar = world.account.row
+    seen.leases = list(world.account.lease_writes)
+    return seen
+
+
+def publication_result(seen, row, column):
+    """The result is pending, the receipt is exact, and recovery reconciles without the removed endpoint."""
+    from core.browser_publication_contract import observation
+
+    target = seen.target
+    assert not target["ok"], "a publication that consumed a withdrawn endpoint snapshot was reported as current"
+    assert seen.key == seen.receipt, "the stale publication result rewrote or cleared the local receipt"
+    assert not seen.journal.conflict, "the stale publication result wedged the journal as a conflict"
+    if row == "lan_removed":
+        stale = [payload for payload in seen.late_puts if _candidates(payload) & seen.withdrawn]
+        assert not stale, "recovery replayed the withdrawn endpoint"
+        assert seen.reconciled, "the current endpoint snapshot was never published after the withdrawal"
+        journal = seen.journal
+        assert journal.put is None and journal.claim is None, "recovery left an unsettled publication intent"
+        assert journal.ack == observation({"registration": seen.registrar}), \
+            "the local acknowledgement is not the account's current registration"
+        assert not (_candidates(seen.leases[-1]) & seen.withdrawn), "the account still advertises the removed endpoint"
+    else:
+        assert not seen.late_puts, "a PUT was sent after the listener stopped accepting"
+    assert seen.joined, "the listener thread did not finish"
+
+
+PUBLICATION_ROWS = {
+    "lan_removed": "vibe/browser_loopback.py:131-142 (withdraws a published LAN endpoint)",
+    "listener_stopped": "vibe/browser_loopback.py:193-199 (stop with a LAN endpoint published)",
+    "https_only_stopped": "vibe/browser_loopback.py:79,193-199 (identity-only publication)",
+}
+PUBLICATION = {
+    "ack_reply": (publication_result, "vibe/browser_publication_recovery.py:58-73 (PUT reply)"),
+    "ack_writer": (publication_result, "vibe/browser_channel_identity.py:400-405 (journal commit writer)"),
+    "claim_reply": (publication_result, "vibe/browser_publication_recovery.py:75-85 (claim POST reply)"),
+    "readback_landed": (publication_result, "vibe/browser_publication_recovery.py:121-160 (GET after a landed, "
+                        "lost reply)"),
+    "readback_unsent": (publication_result, "vibe/browser_publication_recovery.py:121-170 (GET after a PUT that "
+                        "never landed)"),
+    "readback_high": (publication_result, "vibe/browser_publication_recovery.py:162-170 (frozen intent fenced "
+                      "by a high-water claim)"),
+    "refusal_409": (publication_result, "vibe/browser_channel_identity.py:318-333,389-396 (late 409 CLEAR)"),
+}
+_DOCS = {
+    "ack_reply": "Endpoint PUT: the account reply is held while the snapshot is withdrawn.",
+    "ack_writer": "Endpoint PUT: the snapshot is withdrawn as the journal commit opens its SQLite writer.",
+    "claim_reply": "Claim by a new Controller: the POST reply is held while the snapshot is withdrawn.",
+    "readback_landed": "A landed PUT whose reply was lost: the settling GET reply is held.",
+    "readback_unsent": "A PUT lost before landing: the settling GET reply is held.",
+    "readback_high": "A PUT lost before landing, withdrawn meanwhile: the next publication fences its intent.",
+    "refusal_409": "A definitive 409 for the PUT arrives after the snapshot was withdrawn.",
+}
+
+
+def publication_expected(row, column):
+    if row == "https_only_stopped" and column != "claim_reply":
+        return NA("an acknowledged identity-only registration sends nothing; only a new Controller's claim "
+                  "reaches the account")
+    if column == "readback_high" and row != "lan_removed":
+        return NA("only a withdrawal leaves a later publication in this process to fence the frozen intent")
+    return PENDING
+
+
+def publication_doc(column):
+    return _DOCS[column]
+
+
+class _writer_hook:
+    """Call ``hook`` whenever a thread is about to open a SQLite writer."""
+
+    def __init__(self, hook):
+        self.hook = hook
+
+    def _before(self, conn, cursor, statement, *args):
+        if statement.strip().upper() == "BEGIN IMMEDIATE":
+            self.hook()
+
+    def __enter__(self):
+        from sqlalchemy import event
+        from sqlalchemy.engine import Engine
+
+        event.listen(Engine, "before_cursor_execute", self._before)
+        return self
+
+    def __exit__(self, *exc):
+        from sqlalchemy import event
+        from sqlalchemy.engine import Engine
+
+        event.remove(Engine, "before_cursor_execute", self._before)
