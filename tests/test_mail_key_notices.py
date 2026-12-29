@@ -155,12 +155,12 @@ def _writes(engine, *who):
     return made[-1]
 
 
-def _proposes(engine, *who, **more):
+def _proposes(engine, *who, bot="desk", topic=None):
     now = mail._now()
     with engine.begin() as conn:
         for each in who:
-            uid = mail_friends._put(conn, asdict(BINDING), "proposal", each, {}, now, due=now + mail_friends.LIFETIME)
-            mail_key_notices.ask(conn, asdict(BINDING), "propose:", each, uid, f"vibey@{each}", now, again=mail_friends.LIFETIME, **more)
+            uid = mail_friends._put(conn, asdict(BINDING), "proposal", each, dict(bot=bot, address=f"vibey@{each}"), now, due=now + mail_friends.LIFETIME)
+            mail_key_notices.proposed(conn, asdict(BINDING), each, uid, bot, f"vibey@{each}", topic, now)
     return uid
 
 
@@ -168,9 +168,15 @@ def _proposes(engine, *who, **more):
 def notices(monkeypatch, tmp_path):
     """What stands in his Inbox, in his words, and a clock."""
     ensure_sqlite_state()
-    engine, at = get_cached_sqlite_engine(), SimpleNamespace(now=NOW, pushed=[])
+    engine, at = get_cached_sqlite_engine(), SimpleNamespace(now=NOW, pushed=[], cards=[], taken=True)
     monkeypatch.setattr(mail, "_now", lambda: at.now)
     monkeypatch.setattr(mail_pages, "SINCE", "")
+
+    async def card(engine, uid, bot, address, topic, translate):
+        at.cards.append((uid, bot, address, topic))
+        return at.taken
+
+    monkeypatch.setattr("core.mail_send_cards.propose", card)
     monkeypatch.setattr("core.web_push_notifications.push_first_letter", lambda text, letter, pending: at.pushed.append((text, letter, pending())))
 
     def told():
@@ -216,17 +222,14 @@ def test_twenty_strangers_in_an_hour_are_one_ring_and_one_line(notices):
         conn.execute(models.mail_letters.update().where(c.peer_instance_id == "a3").values(stranger=None))
         conn.execute(models.mail_letters.update().where(c.peer_instance_id == "a4").values(quiet="blocked"))
         conn.execute(models.mail_letters.delete().where(c.peer_instance_id == "a5"))
-    _proposes(notices.engine, "harbor", name="Desk")  # What a partner of his proposes does not wait behind strangers.
-    assert notices.told() == ["Desk想把 vibey@harbor 加进通讯录，等你点头。"]
+    _proposes(notices.engine, "harbor", "bay")  # What a partner of his proposes does not wait behind strangers, and each is asked for itself.
+    assert notices.told() == [] and [address for _, _, address, _ in notices.at.cards] == ["vibey@harbor", "vibey@bay"]
     notices.later(minutes=25)
     assert notices.told() == ["16 位第一次写信给你。"] and notices.at.last[-1][1] is None
     notices.later(hours=2)
     assert notices.told() == []
     _writes(notices.engine, "late")
     assert notices.told() == ["vibey@late 第一次写信给歪比。"]
-    _proposes(notices.engine, "x1", "x2", name=None)
-    notices.at.language = "en"
-    assert notices.told() == ["Your partners want to add 2 addresses to Contacts. They wait for your yes."]
 
 
 def test_three_rings_a_day_are_enough_while_he_takes_nobody_in(notices):
@@ -238,8 +241,8 @@ def test_three_rings_a_day_are_enough_while_he_takes_nobody_in(notices):
         said += notices.told()
         notices.later(hours=1, minutes=1)
     assert said == [f"vibey@b{n} 第一次写信给歪比。" for n in range(3)]
-    _proposes(notices.engine, "harbor", name="Desk")  # His own partners are not meant.
-    assert len(notices.told()) == 1
+    _proposes(notices.engine, "harbor")  # His own partners are not meant.
+    assert notices.told() == [] and len(notices.at.cards) == 1
     notices.at.now = (notices.at.now.astimezone() + timedelta(days=1)).replace(hour=0, minute=1).astimezone(NOW.tzinfo)
     assert notices.told() == ["9 位第一次写信给你。"]
 
@@ -299,7 +302,7 @@ def test_nothing_rings_for_what_is_over_and_its_trace_goes(notices):
     with notices.engine.begin() as conn:
         conn.execute(models.mail_friend_work.delete().filter_by(kind="proposal"))
         conn.execute(models.mail_letters.delete())
-    assert notices.told() == []
+    assert notices.told() == [] == notices.at.cards
     with notices.engine.begin() as conn:
         mail_friends.expire_local(conn, asdict(BINDING), mail._now())
         assert set(conn.scalars(select(models.mail_friend_work.c.kind))) == {mail_key_notices.RUNG}
@@ -325,7 +328,7 @@ def test_a_real_letter_and_a_real_proposal_ring(homes, monkeypatch):  # noqa: F8
     assert stands() == [letter.id] and _api(homes, "Two", "seen", id=letter.id) and stands() == []
     assert _propose(homes, address="desk@harbor")["ok"]
     row = mail_key_notices.owed(one.store.engine, one.binding)
-    assert (row.said["address"], row.said["text"], row.asks) == ("desk@harbor", "mail.notice.friendProposed", _api(homes, "One")["proposals"][0]["id"]) and "name" in row.said
+    assert (row.said["address"], row.said["text"], row.asks) == ("desk@harbor", "mail.notice.friendProposed", _api(homes, "One")["proposals"][0]["id"]) and row.said["bot"] == "alice"
     _api(homes, "Two", "add", address="alice@one")  # Taken in before its turn.
     assert mail_key_notices.owed(two.store.engine, two.binding) is None
 
@@ -337,26 +340,27 @@ def test_an_older_version_passes_these_notices_over(notices):
         assert not conn.scalars(select(models.mail_friend_work.c.id).filter_by(kind=mail_key_notices.KIND)).all()
 
 
-def test_what_an_older_version_has_written_of_its_hour_is_kept(notices):
+def test_a_proposal_is_a_card_of_that_partner_as_often_as_it_proposes(notices):
+    """The owner, 12-30: a notice of the workspace is about a fault. This is something his partner asks him."""
+    first = _proposes(notices.engine, "harbor", topic="top1")
+    notices.at.taken = False  # It could not be written: still owed.
+    assert mail_key_notices.owed(notices.engine, BINDING).asks == first
+    asyncio.run(mail_key_notices.deliver(notices.engine, mail_key_notices.owed(notices.engine, BINDING), str))
+    notices.at.taken = True
+    assert notices.told() == [] and notices.at.cards == [(first, "desk", "vibey@harbor", "top1")] * 2
+    with notices.engine.begin() as conn:  # Taken back, and proposed once more: that is another question, with a card of its own.
+        conn.execute(models.mail_friend_work.delete().filter_by(id=first))
+    second = _proposes(notices.engine, "harbor")
+    assert notices.told() == [] and notices.at.cards[2:] == [(second, "desk", "vibey@harbor", None)]
+
+
+def test_a_proposal_that_an_earlier_version_left_untold_finds_its_partner(notices):
+    now = mail._now()
     with notices.engine.begin() as conn:
-        mail_friends._put(conn, asdict(BINDING), mail_key_notices.RUNG, "propose:", {}, mail._now(), due=mail._now() + mail_key_notices.QUIET)
-    _proposes(notices.engine, "harbor", name="Desk")
-    assert notices.told() == []
-    notices.later(hours=1, minutes=1)
-    assert len(notices.told()) == 1
-
-
-def test_who_comes_between_a_message_and_its_receipt_is_told_of_too(notices, monkeypatch):
-    """The message stands in his Inbox and the service ends before it is written off."""
-    _proposes(notices.engine, "a0", name="Desk")
-    with monkeypatch.context() as patch:
-        patch.setattr(mail_key_notices, "_paid", lambda *args: (_ for _ in ()).throw(OSError("made up")))
-        row = mail_key_notices.owed(notices.engine, BINDING)
-        asyncio.run(mail_key_notices.deliver(notices.engine, row, lambda key, **values: t(key, "zh", **values)))
-    _proposes(notices.engine, "a1", name="Desk")
-    assert notices.told() == ["Desk想把 vibey@a0 加进通讯录，等你点头。", "伙伴们想把 2 位加进通讯录，等你点头。"]
-    notices.later(hours=2)
-    assert notices.told() == []
+        uid = mail_friends._put(conn, asdict(BINDING), "proposal", "harbor", dict(bot="desk", address="vibey@harbor"), now, due=now + mail_friends.LIFETIME)
+        mail_friends._put(conn, asdict(BINDING), mail_key_notices.QUESTION, "propose:harbor", dict(address="vibey@harbor", text="mail.notice.friendProposed", uid=uid, name="Desk"), now, due=now)
+        mail_friends._put(conn, asdict(BINDING), mail_key_notices.RUNG, "propose:", {}, now, due=now + mail_key_notices.QUIET)
+    assert notices.told() == [] and notices.at.cards == [(uid, "desk", "vibey@harbor", None)]
 
 
 def _stand(notices):

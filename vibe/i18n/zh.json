@@ -224,7 +224,6 @@
       "firstLetterTo": "{address} 第一次写信给{name}。",
       "firstLetterMany": "{count} 位第一次写信给你。",
       "friendProposed": "{name}想把 {address} 加进通讯录，等你点头。",
-      "friendProposedMany": "伙伴们想把 {count} 位加进通讯录，等你点头。",
       "ownJoined": "你账号里的 {address} 进了通讯录的「我的实例」，它的伙伴能和这里的伙伴互相写信了。不是你的？打开它的名片，点「不是我的」。",
       "ownAsk": "你账号里出现了一台新的 Avibe：{address}。是你的吗？到通讯录的「我的实例」里回答。回答之前它算陌生人。",
       "ownAskAgain": "你账号里的 {address} 是你的吗？到通讯录的「我的实例」里回答。回答之前它算陌生人。",

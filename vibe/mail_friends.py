@@ -91,7 +91,7 @@ def _book(conn, store, config):
     return Friends(PeerMailStore(store, Binding(*credentials[:2]), mail.instance_label(config)))
 
 
-def propose(store: MailStore, session_id: str, args) -> dict:
+def propose(store: MailStore, session_id: str, args, *, topic: str | None = None) -> dict:
     authority = current_invocation_authority() or instance_owner_context()
     require_room_owner(authority)
     retract = args.mail_command == "retract"
@@ -115,7 +115,7 @@ def propose(store: MailStore, session_id: str, args) -> dict:
         book = _book(conn, store, config)
         if retract:
             return settings.retract(conn, book, session_id, args.address)
-        return settings.propose(conn, book, session_id, args.address, args.note)
+        return settings.propose(conn, book, session_id, args.address, args.note, topic=topic)
 
 
 def quotable(get_engine, context: AuthorizationContext, uid: str, bot: str | None) -> dict | None:

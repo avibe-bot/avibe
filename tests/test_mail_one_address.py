@@ -15,6 +15,12 @@ from tests.test_mail_strangers import _boxes, _open, _rows, _wakes
 SCOPE = {name: dict(backend_origin="https://backend.test", local_instance_id=name) for name in ("One", "Two")}
 
 
+@pytest.fixture(autouse=True)
+def since_ever(monkeypatch):
+    """The clock of these homes stands before the day from which on a letter can be new to him."""
+    monkeypatch.setattr("core.mail_pages.SINCE", "")
+
+
 def _friends(homes, one="bob", two="alice"):
     """Alice on One and Bob on Two know each other, and nobody else there does."""
     _open(homes)

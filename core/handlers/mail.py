@@ -216,7 +216,7 @@ def _execute(
     verb = args.mail_command
     if verb in ("propose", "retract"):
         from vibe.mail_friends import propose
-        return propose(store, session_id, args)
+        return propose(store, session_id, args, topic=_topic(store, session_id, begun)[0] if verb == "propose" else None)
     if verb == "letter":
         try:
             config, bot = _admitted(store, session_id)

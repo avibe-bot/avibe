@@ -224,7 +224,6 @@
       "firstLetterTo": "{address} wrote to {name} for the first time.",
       "firstLetterMany": "{count} strangers wrote to you for the first time.",
       "friendProposed": "{name} wants to add {address} to Contacts. It waits for your yes.",
-      "friendProposedMany": "Your partners want to add {count} addresses to Contacts. They wait for your yes.",
       "ownJoined": "{address}, an Avibe in your account, now stands in Contacts under “My other Avibes”. Its Bots and the ones here can write to each other. Not yours? Open its card and choose “Not mine”.",
       "ownAsk": "A new Avibe appeared in your account: {address}. Is it yours? Answer in Contacts, under “My other Avibes”. Until then it counts as a stranger.",
       "ownAskAgain": "Is {address}, an Avibe in your account, yours? Answer in Contacts, under “My other Avibes”. Until then it counts as a stranger.",
