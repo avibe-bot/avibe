@@ -87,18 +87,32 @@ def _wait_for_service_ready(
     *,
     avibe_home: Path,
     ui_port: int,
+    start_proc: subprocess.Popen[str] | None = None,
     timeout: float = 60.0,
 ) -> tuple[int, list[int]]:
     sock_path = avibe_home / "state" / "dispatch.sock"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if start_proc is not None and start_proc.poll() is not None and start_proc.returncode != 0:
+            out = (start_proc.stdout.read() if start_proc.stdout else "")[-400:]
+            err = (start_proc.stderr.read() if start_proc.stderr else "")[-400:]
+            raise BenchError(f"vibe_start_failed:rc={start_proc.returncode}:out={out}:err={err}")
         lock_state = gate.inspect_service_lock(avibe_home)
         if lock_state.get("locked") and lock_state.get("pid") and _http_health_ok(ui_port) and _uds_health_ok(sock_path):
             svc_pid = int(lock_state["pid"])
             snap = gate.inspect_home_processes(avibe_home)
             return svc_pid, list(snap.ui_pids)
         time.sleep(0.05)
-    raise BenchError(f"service_ready_timeout:port={ui_port}:sock={sock_path.exists()}")
+    lock_state = gate.inspect_service_lock(avibe_home)
+    out = err = ""
+    if start_proc is not None and start_proc.poll() is not None:
+        out = (start_proc.stdout.read() if start_proc.stdout else "")[-300:]
+        err = (start_proc.stderr.read() if start_proc.stderr else "")[-300:]
+    raise BenchError(
+        f"service_ready_timeout:port={ui_port}:http={_http_health_ok(ui_port)}:"
+        f"sock={sock_path.exists()}:uds={_uds_health_ok(sock_path)}:lock={lock_state}:"
+        f"rc={start_proc.poll() if start_proc else None}:out={out}:err={err}"
+    )
 
 
 def _send_sigterm_and_time_exit(
@@ -182,7 +196,7 @@ def _start_vibe(
     if extra_env:
         env.update(extra_env)
     return subprocess.Popen(
-        [str(python_exe), "-m", "vibe.cli", "start"],
+        [str(python_exe), "-m", "vibe", "start"],
         cwd=str(repo_root),
         env=env,
         stdout=subprocess.PIPE,
@@ -262,8 +276,9 @@ def _setup_case(
     base = Path(tempfile.mkdtemp(prefix=f"b6887-{case_name}-", dir=str(work_root)))
     avibe_home = base / "ah"
     runner_home = base / "rh"
+    avault_store = runner_home / "avault-store"
     tmp_dir = base / "t"
-    for d in (avibe_home, runner_home, tmp_dir):
+    for d in (avibe_home, runner_home, avault_store, tmp_dir):
         d.mkdir(mode=0o700, parents=True, exist_ok=True)
     staged_avault = gate.stage_avault_binary(avault_bin=avault_bin, runner_home=runner_home)
     gate.seed_engine_archive_cache(avibe_home=avibe_home, manifest_path=Path(manifest_path))
@@ -344,7 +359,7 @@ def run_voice_off_suite(args: argparse.Namespace) -> dict[str, Any]:
             python_exe=python_exe, repo_root=repo_root, avibe_home=avibe_home,
             runner_home=runner_home, tmp_dir=tmp_dir, manifest_path=manifest_path,
         )
-        svc_pid, _ = _wait_for_service_ready(avibe_home=avibe_home, ui_port=ui_port, timeout=90.0)
+        svc_pid, _ = _wait_for_service_ready(avibe_home=avibe_home, ui_port=ui_port, start_proc=p_warm, timeout=90.0)
         p_warm.wait(timeout=30.0)
         warm_stop = _send_sigterm_and_time_exit(avibe_home=avibe_home, service_pid=svc_pid, timeout=35.0)
         if not warm_stop["ok"]:

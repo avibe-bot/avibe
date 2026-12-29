@@ -1,4 +1,4 @@
-name: Bench PR #6887 (Voice listener lifecycle)
+name: Bench PR 6887
 
 # Hosted Linux + macOS side-by-side measurement for avibe-bot/avibe#6887 (Max)
 # per Release lead /27078:
@@ -21,7 +21,7 @@ env:
 
 jobs:
   bench-pr-6887:
-    name: PR #6887 bench (${{ matrix.label }})
+    name: "PR 6887 bench (${{ matrix.label }})"
     if: github.repository == 'avibe-bot/avibe'
     strategy:
       fail-fast: false
@@ -132,29 +132,43 @@ jobs:
       - name: Prepare runner wrapper (hide user systemd socket on Linux; passthrough on macOS)
         run: |
           if [[ "${{ matrix.label }}" == "linux" ]]; then
-            cat > "$RUNNER_TEMP/run_isolated.sh" <<'WRAP'
+            cat <<'WRAP' > "$RUNNER_TEMP/run_isolated.sh"
           #!/usr/bin/env bash
           set -euo pipefail
-          uid="$(id -u)"
-          gid="$(id -g)"
-          if [[ -d "/run/user/${uid}/systemd" ]]; then
-            exec unshare --user --map-root-user --mount -- bash -c '
-              mount -t tmpfs -o "mode=0700,uid=${1},gid=${2}" tmpfs "/run/user/${1}/systemd"
-              shift 2
-              exec "$@"
-            ' -- "$uid" "$gid" "$@"
+          if [ "${1:-}" = "--inside" ]; then
+            uid="$2"
+            gid="$3"
+            shift 3
+            if [ "$HOME" != "${CI_LOOPBACK_ONLY_HOME:-}" ]; then
+              echo "sudo did not keep the caller's environment (HOME is $HOME)." >&2
+              exit 1
+            fi
+            unset CI_LOOPBACK_ONLY_HOME
+            mount --make-rprivate /
+            if [ -d "/run/user/$uid/systemd" ]; then
+              mount -t tmpfs -o "size=1m,mode=0700,uid=$uid,gid=$gid" tmpfs "/run/user/$uid/systemd"
+            fi
+            ip link set lo up
+            exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$@"
           fi
-          exec "$@"
+          export CI_LOOPBACK_ONLY_HOME="$HOME"
+          exec sudo --preserve-env="$(compgen -e | paste -sd, -)" env "PATH=$PATH" \
+            unshare --net --mount -- bash "$0" --inside "$(id -u)" "$(id -g)" "$@"
           WRAP
           else
-            cat > "$RUNNER_TEMP/run_isolated.sh" <<'WRAP'
+            cat <<'WRAP' > "$RUNNER_TEMP/run_isolated.sh"
           #!/usr/bin/env bash
           set -euo pipefail
           exec "$@"
           WRAP
           fi
-          chmod +x "$RUNNER_TEMP/run_isolated.sh"
+          chmod 0755 "$RUNNER_TEMP/run_isolated.sh"
           mkdir -p "$RUNNER_TEMP/bench-evidence"
+          if [[ "${{ matrix.label }}" == "linux" ]]; then
+            bash "$RUNNER_TEMP/run_isolated.sh" \
+              env PYTHONPATH="$PWD/candidate" candidate/.venv/bin/python -c \
+              'from vibe import runtime; val = runtime.systemd_scope_possible(); print("systemd_scope_possible=", val); assert val is False, val'
+          fi
 
       - name: Test 1 (Voice OFF) — baseline (cfcb000d)
         env:
