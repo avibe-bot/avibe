@@ -44,7 +44,7 @@ def _retire(conn: Connection, row: dict[str, Any], run_ids: list[str], reason: s
     if run_ids:
         settle_agent_runs_for_turn_in_connection(
             conn, run_ids, ok=False, error=reason,
-            delivery_failure={"reason": reason, "sent_time": row["current_attempt_opened_at"] or row["submitted_at"]},
+            delivery_failure={"reason": reason, "sent_time": (row["current_attempt_opened_at"] or row["submitted_at"])[:19] + "Z"},
         )
     _defer_queue_updated_from_connection(conn, row["session_id"])
 

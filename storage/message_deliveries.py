@@ -1861,7 +1861,7 @@ def open_steer_attempt(
             "current_expected_native_turn_id": expected_native_turn_id,
             "current_receipt_outcome": None,
             "current_receipt_json": "{}",
-            "current_attempt_opened_at": utc_now_iso(),
+            "current_attempt_opened_at": turn_now_iso(),  # Its Message is placed by it.
         },
         history_event={
             "kind": "steer",
@@ -2619,7 +2619,8 @@ def materialize_steer_acceptance(
     target_turn = get_turn(conn, turn_id)
     if target_turn is None or any(row["session_id"] != target_turn["session_id"] for row in rows):
         return []
-    now = turn_now_iso()
+    # When it was handed to the program. The receipt can be recorded later than the answer, which must stand below it.
+    now = leader["current_attempt_opened_at"] or turn_now_iso()
     message_id = str(rows[0]["id"])
     snapshot = _merged_initial_snapshot(rows)
     first_position = int(
