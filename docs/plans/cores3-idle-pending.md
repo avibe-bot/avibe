@@ -64,7 +64,12 @@ projection and current envelope owner. Never infer a live opportunity from a
 notification tick alone. No session, IPC, transport or UI edits in this slice.
 
 The caller supplies the existing speech projection over the eligible outputs.
-The result carries transient parts and exact covered keys. The active envelope
+It must classify each unreceived revision in page order as covered or skipped.
+Only empty `spoken_text` may be skipped. Missing, duplicate or mismatched
+keys, incomplete pages, budget failures and temporary unavailability withhold
+the whole result. Only covered keys settle. A skipped link edited into prose
+can become audible. A vanished request or broken carry refuses settlement.
+The active envelope
 must come from the current connection owner, never from the receipt itself.
 The projection and entire receipt are rechecked at settlement. A lost receipt
 allows a full retry. A change of presentation name does not change a revision.

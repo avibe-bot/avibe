@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,9 +22,11 @@ from sqlalchemy import event, select
 from sqlalchemy.exc import OperationalError
 
 from core.handlers.device_session import Pending
+from core.handlers.surface_text import spoken_text
 from storage import device_pending as pending, message_deliveries as deliveries, voice_hardware_setting as setting
+from storage import messages_service, surface_text
 from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
-from storage.models import messages, session_turns, state_meta
+from storage.models import device_surface_requests, messages, session_turns, state_meta
 from tests.test_device_session_receipts import receipt_owner  # noqa: F401
 
 pytestmark = pytest.mark.skipif(os.name == 'nt', reason='POSIX pairing Store')
@@ -59,7 +62,13 @@ def projector(h):
         binding = h.conversation.binding
         h.owner.pending[binding] = {rid: Pending(rid, 'projection-only')}
         try:
-            return h.owner._project(h.conversation, rid, {'outputs_complete': True, 'outputs': outputs}, 'Vibey')
+            projection = h.owner._project(h.conversation, rid, {'outputs_complete': True, 'outputs': outputs}, 'Vibey')
+            if not projection:
+                return None
+            parts, covered = projection
+            skipped = tuple((item['output_id'], hashlib.sha256(item['text'].encode()).hexdigest())
+                            for item in outputs if not spoken_text(item['text'], 'Vibey', binding.bot))
+            return pending.Projection(parts, covered, skipped)
         finally:
             h.owner.pending.clear()
 
@@ -183,6 +192,95 @@ def test_unproven_age_is_web_only_after_reopen(receipt_owner, monkeypatch, stamp
                                   phase='drained', playable=projector(h))
         assert conn.scalar(select(session_turns.c.terminal_at)) == stamp
     assert h.counts() == (1, 1, 2)
+
+
+def append_output(h, rid, text):
+    with transaction(h) as conn:
+        state = surface_text._status(conn, h.conversation.binding, rid)
+        return messages_service.append(conn, scope_id=None, session_id='ses_main', platform='avibe',
+            author='agent', source='agent', message_type='result', text=text, content={'kind': 'result'},
+            metadata={'turn_id': state['turn_id']})
+
+
+def test_only_prose_drains_and_an_edited_link_can_be_spoken(receipt_owner):
+    h = receipt_owner
+    rid, _ = reserve(h)
+    prose = h.complete(rid, 'The count is 42.')
+    link = append_output(h, rid, 'https://example.org/report')
+    reopen(h)
+    result, = recover(h)
+    assert result.parts == ('The count is 42.',)
+    assert [key[0] for key in result.outputs] == [prose['id']]
+    assert [key[0] for key in result.skipped] == [link['id']]
+    envelope = pending.Envelope(result, 'epoch', 'notify', 'play', 'capture', ('s1',))
+    with transaction(h) as conn:
+        assert pending.settle(conn, h.store, h.conversation.binding, envelope, envelope,
+                              phase='drained', playable=projector(h))
+        raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == setting.PENDING_KEY))
+        assert list(json.loads(raw)['requests'][rid]['settled']) == [prose['id']]
+    reopen(h)
+    assert not recover(h)
+    with transaction(h) as conn:
+        conn.execute(messages.update().where(messages.c.id == link['id']).values(content_text='A new detail.'))
+    reopen(h)
+    revised, = recover(h)
+    assert revised.parts == ('A new detail.',)
+    assert [key[0] for key in revised.outputs] == [link['id']]
+
+
+def test_incomplete_or_inconsistent_projection_is_withheld_whole(receipt_owner):
+    h = receipt_owner
+    rid, _ = reserve(h)
+    h.complete(rid, 'First.')
+    append_output(h, rid, 'Second.')
+    append_output(h, rid, 'https://example.org/report')
+    project = projector(h)
+    with transaction(h) as conn:
+        def invalid(outputs):
+            good = project(outputs)
+            first, second = good.covered
+            for change in ({'covered': (first,)}, {'covered': (second, first)},
+                           {'covered': (first, first)}, {'covered': (first, (second[0], 'stale'))},
+                           {'skipped': ()}, {'skipped': good.skipped * 2},
+                           {'skipped': (*good.skipped, first)}):
+                yield replace(good, **change)
+
+        state = surface_text._status(conn, h.conversation.binding, rid)
+        outputs = surface_text._output_page(conn, h.conversation.binding, state, 0)['outputs']
+        for projection in invalid(outputs):
+            assert not pending.awaiting_wake(conn, h.store, h.conversation.binding, lambda _: projection)
+    append_output(h, rid, 'Third.')
+    assert not recover(h)
+
+
+def test_incomplete_page_withholds_even_a_playable_prefix(receipt_owner):
+    h = receipt_owner
+    rid, _ = reserve(h)
+    h.complete(rid, 'First.')
+    for i in range(surface_text.OUTPUT_PAGE_ROWS - 1):
+        append_output(h, rid, f'https://example.org/{i}')
+    assert recover(h)[0].parts == ('First.',)
+    append_output(h, rid, 'https://example.org/last')
+    reopen(h)
+    assert not recover(h)
+
+
+def test_request_lost_before_drain_refuses_without_writing(receipt_owner):
+    h = receipt_owner
+    rid, _ = reserve(h)
+    h.complete(rid, 'Ready.')
+    result, = recover(h)
+    envelope = pending.Envelope(result, 'epoch', 'notify', 'play', 'capture', ('s1',))
+    with transaction(h) as conn:
+        # A missing durable link must fail at the real Surface status boundary.
+        conn.execute(device_surface_requests.delete().where(device_surface_requests.c.request_id == rid))
+        window = select(state_meta.c.value_json).where(state_meta.c.key == setting.PENDING_KEY)
+        before = conn.scalar(window)
+        assert not pending.settle(conn, h.store, h.conversation.binding, envelope, envelope,
+                                  phase='drained', playable=projector(h))
+        assert conn.scalar(window) == before
+    reopen(h)
+    assert not recover(h)
 
 
 def test_only_matching_full_drain_settles_exact_committed_revision(receipt_owner):

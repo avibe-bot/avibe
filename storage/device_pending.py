@@ -27,11 +27,24 @@ OutputKey = tuple[str, str]
 
 
 @dataclass(frozen=True)
+class Projection:
+    """The speech owner must classify every unreceived revision in page order.
+
+    Only empty spoken_text may be skipped. A budget failure, incomplete page
+    or temporarily unavailable output withholds the whole projection.
+    """
+    parts: tuple[str, ...]
+    covered: tuple[OutputKey, ...]
+    skipped: tuple[OutputKey, ...]
+
+
+@dataclass(frozen=True)
 class Result:
     scope: tuple
     request_id: str
     delivery_id: str
     outputs: tuple[OutputKey, ...]
+    skipped: tuple[OutputKey, ...]
     # Transient projection, never saved or compared for receipt identity.
     parts: tuple[str, ...] = field(compare=False, repr=False)
 
@@ -156,23 +169,25 @@ def _result(conn, binding, scope, rid, entry, playable):
     for output in page['outputs']:
         oid, text = output['output_id'], output['text']
         revision = hashlib.sha256(text.encode()).hexdigest()
-        if text.strip() and entry['settled'].get(oid) != revision:
+        if entry['settled'].get(oid) != revision:
             keys.append((oid, revision))
             outputs.append(output)
     if not outputs:
         return None
-    # The same projection must supply both the audible parts and their exact
-    # coverage. A skipped or truncated output must never become a receipt.
     projection = playable(outputs)
-    if projection:
-        parts, covered = projection
-        if parts and tuple(covered) == tuple(keys):
-            return Result(scope, rid, delivery_id, tuple(keys), tuple(parts))
-    return None
+    if not projection or not projection.parts or not projection.covered:
+        return None
+    # Check an exact ordered partition of the current page. A duplicate, stale
+    # revision, omission or extra key cannot become a partial receipt.
+    skipped = set(projection.skipped)
+    if (projection.skipped != tuple(key for key in keys if key in skipped)
+            or projection.covered != tuple(key for key in keys if key not in skipped)):
+        return None
+    return Result(scope, rid, delivery_id, projection.covered, projection.skipped, projection.parts)
 
 
 def awaiting_wake(conn, store, binding, playable):
-    """Count and recover the same set. The projector returns parts and output keys.
+    """Count and recover the same set. The projector returns a complete Projection.
 
     Every durable entry defaults to awaiting wake. A live opportunity is never
     reconstructed from a timestamp, badge ack, restart or notification tick.
@@ -208,7 +223,14 @@ def settle(conn, store, binding, active, receipt, *, phase, playable):
     except (ValueError, TypeError, KeyError, RecursionError, OSError, SQLAlchemyError):
         return False
     entry = entries.get(result.request_id)
-    if not entry or _result(conn, binding, scope, result.request_id, entry, playable) != result:
+    if not entry:
+        return False
+    try:
+        current = _result(conn, binding, scope, result.request_id, entry, playable)
+    except SurfaceError:
+        # The original request or its attested carry can disappear mid-playback.
+        return False
+    if current != result:
         return False
     entry['settled'].update(result.outputs)
     _save(conn, scope, entries)

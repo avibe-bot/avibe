@@ -32,6 +32,12 @@ peer identity and commits output through actual Delivery writers.
   wrong connection, notify, playback, capture, source and segments. Only the
   matching drain survives reopen. Duplicate and superseded receipts cannot
   settle a correction. The current owner must supply the active envelope.
+- `test_only_prose_drains_and_an_edited_link_can_be_spoken` reopens a Turn
+  containing prose and a bare link. Only the prose revision settles. Editing
+  the link into prose makes just that revision playable. Two further tests
+  reject inconsistent coverage, over-budget output and incomplete pages.
+  `test_request_lost_before_drain_refuses_without_writing` removes the real
+  request link between selection and receipt and checks the unchanged window.
 - `test_mixed_failed_and_unplayable_outputs_do_not_count` uses the current
   projection with real committed output. The bounded window protects an active
   envelope and never restores evicted requests on exact retry. Malformed data,
