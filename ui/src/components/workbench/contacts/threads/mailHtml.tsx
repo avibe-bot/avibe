@@ -1,12 +1,17 @@
-// Single-pass reader for formatted outgoing ordinary mail HTML (mail contract, E10 & E13).
+// Single-pass reader for formatted outgoing ordinary mail HTML (mail contract, E10, E13, E17–E19).
 // Matches `core/mail_html.py` `check` and `avibe-bot-backend/lib/mail/outgoing/html.ts` `takes`
 // character-for-character: never uses dangerouslySetInnerHTML or DOMParser, and returns `null`
 // at the first deviation so the caller shows the whole string verbatim as plain text.
 import { createElement, Fragment, type ReactNode } from 'react';
 
+import { ChatImage } from '@/components/ui/chat-image';
+import type { LetterFile } from '@/components/workbench/letters/lettersWire';
+
+import { sanitizeDisplayText } from '../friendsModel';
+
 const SIZE = 128 * 1024;
 const DEPTH = 26;
-const TOKEN = /<(\/?)(p|strong|em|del|h1|h2|h3|h4|ul|ol|li|blockquote|pre|code|table|thead|tbody|tr|th|td|a)(?: (value|href)="((?:[^"<>&]|&(?:amp|lt|gt|quot);)*)")?>|<(br|hr)>|([^<>&"]+)|(&(?:amp|lt|gt|quot);)/y;
+const TOKEN = /<(\/?)(p|strong|em|del|h1|h2|h3|h4|ul|ol|li|blockquote|pre|code|table|thead|tbody|tr|th|td|a)(?: (value|href)="((?:[^"<>&]|&(?:amp|lt|gt|quot);)*)")?>|<(br|hr)>|([^<>&"]+)|(&(?:amp|lt|gt|quot);)|<(img) src="cid:([1-9][0-9]{0,2})" alt="((?:[^"<>&]|&(?:amp|lt|gt|quot);)*)">/y;
 const HREF = /^(?:https?:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#](?:(?![\\"<>])[!-~])*)?|mailto:(?:(?![\\"<>?@])[!-~])+@[A-Za-z0-9.-]+)$/;
 const BEHIND = /^ \(((?:[^<>()]|\([^<>()]*\))*)\)/;
 
@@ -91,6 +96,7 @@ function decodePercent(url: string): string {
 type MailHtmlNode =
   | string
   | { kind: 'void'; tag: VoidTag }
+  | { kind: 'img'; file: LetterFile; alt: string }
   | { kind: 'el'; tag: PairedTag; href?: string; value?: number; children: MailHtmlNode[] };
 
 interface OpenFrame {
@@ -100,19 +106,26 @@ interface OpenFrame {
   children: MailHtmlNode[];
 }
 
-function parseMailHtml(page: string): MailHtmlNode[] | null {
+interface ParsedMailHtml {
+  nodes: MailHtmlNode[];
+  /** 1-based positions in `files` referenced by `<img src="cid:N">`. */
+  inlineFiles: ReadonlySet<number>;
+}
+
+function parseMailHtml(page: string, files: readonly LetterFile[] = []): ParsedMailHtml | null {
   if (utf8Encoder.encode(page).byteLength > SIZE || !isWellFormedUtf16(page) || hasUnseenChar(page)) {
     return null;
   }
   const root: MailHtmlNode[] = [];
   const open: OpenFrame[] = [];
+  const inlineFiles = new Set<number>();
   let link: { href: string; from: number } | null = null;
 
   for (let at = 0; at < page.length;) {
     TOKEN.lastIndex = at;
     const found = TOKEN.exec(page);
     if (!found) return null;
-    const [whole, close, rawTag, name, value, rawVoid, text, entity] = found;
+    const [whole, close, rawTag, name, value, rawVoid, text, entity, image, imageNum, imageAlt] = found;
     const tag = rawTag as PairedTag | undefined;
     const voidTag = rawVoid as VoidTag | undefined;
     const start = at;
@@ -120,6 +133,27 @@ function parseMailHtml(page: string): MailHtmlNode[] | null {
 
     const parent = open.at(-1)?.tag ?? '';
     const allowed = WITHIN[parent] ?? INLINES;
+
+    if (image) {
+      const n = Number(imageNum);
+      const file = files[n - 1];
+      if (
+        link
+        || inlineFiles.has(n)
+        || !file
+        || !file.picture
+        || file.name !== unescapeEntities(imageAlt)
+        || !allowed.has('')
+        || parent === 'code'
+      ) {
+        return null;
+      }
+      inlineFiles.add(n);
+      const target = open.at(-1)?.children ?? root;
+      target.push({ kind: 'img', file, alt: file.name });
+      continue;
+    }
+
     if (!close && !allowed.has(tag ?? voidTag ?? '')) return null;
 
     if (tag && !close) {
@@ -175,7 +209,7 @@ function parseMailHtml(page: string): MailHtmlNode[] | null {
       target.push(text ?? ENTITIES[entity]);
     }
   }
-  return open.length === 0 ? root : null;
+  return open.length === 0 ? { nodes: root, inlineFiles } : null;
 }
 
 function renderNodes(nodes: readonly MailHtmlNode[], prefix = ''): ReactNode[] {
@@ -183,6 +217,21 @@ function renderNodes(nodes: readonly MailHtmlNode[], prefix = ''): ReactNode[] {
     const key = `${prefix}${index}`;
     if (typeof node === 'string') return node;
     if (node.kind === 'void') return createElement(node.tag, { key });
+    if (node.kind === 'img') {
+      const cleanAlt = sanitizeDisplayText(node.alt);
+      if (!node.file.id || !node.file.picture) {
+        return <span key={key} className="text-muted">{cleanAlt}</span>;
+      }
+      return (
+        <ChatImage
+          key={key}
+          src={`/api/media/${node.file.id}`}
+          alt={cleanAlt}
+          width={node.file.picture.width}
+          height={node.file.picture.height}
+        />
+      );
+    }
     const children = renderNodes(node.children, `${key}.`);
     if (node.tag === 'a') {
       return (
@@ -217,6 +266,8 @@ function flattenPlain(nodes: readonly MailHtmlNode[], out: string[]): void {
       out.push(node);
     } else if (node.kind === 'void') {
       out.push(' ');
+    } else if (node.kind === 'img') {
+      out.push(' ', node.alt, ' ');
     } else {
       const spaced = PLAIN_SPACED.has(node.tag);
       if (spaced) out.push(' ');
@@ -226,18 +277,32 @@ function flattenPlain(nodes: readonly MailHtmlNode[], out: string[]): void {
   }
 }
 
-/** Validate `page` against E13 and build React elements directly; returns `null` at the first violation. */
-export function readMailHtml(page: string): ReactNode | null {
-  const tree = parseMailHtml(page);
-  if (tree === null) return null;
-  return createElement(Fragment, null, ...renderNodes(tree));
+export interface ReadMailHtmlResult {
+  content: ReactNode;
+  /** 1-based file positions drawn inline via `<img src="cid:N">`. */
+  inlineFiles: ReadonlySet<number>;
 }
 
-/** Plain words of a valid E13 HTML page for folded rows (no Markdown marks); `null` if refused. */
-export function plainMailHtml(page: string): string | null {
-  const tree = parseMailHtml(page);
-  if (tree === null) return null;
+/** Validate `page` against E13/E17 and build React elements + inline picture indices; `null` on violation. */
+export function readMailHtmlWithFiles(page: string, files: readonly LetterFile[] = []): ReadMailHtmlResult | null {
+  const parsed = parseMailHtml(page, files);
+  if (parsed === null) return null;
+  return {
+    content: createElement(Fragment, null, ...renderNodes(parsed.nodes)),
+    inlineFiles: parsed.inlineFiles,
+  };
+}
+
+/** Validate `page` against E13/E17 and build React elements directly; returns `null` at the first violation. */
+export function readMailHtml(page: string, files: readonly LetterFile[] = []): ReactNode | null {
+  return readMailHtmlWithFiles(page, files)?.content ?? null;
+}
+
+/** Plain words of a valid E13/E17 HTML page for folded rows (no Markdown marks); `null` if refused. */
+export function plainMailHtml(page: string, files: readonly LetterFile[] = []): string | null {
+  const parsed = parseMailHtml(page, files);
+  if (parsed === null) return null;
   const parts: string[] = [];
-  flattenPlain(tree, parts);
+  flattenPlain(parsed.nodes, parts);
   return parts.join('').replace(/\s+/g, ' ').trim();
 }

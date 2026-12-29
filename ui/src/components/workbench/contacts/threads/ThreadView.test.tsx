@@ -293,4 +293,39 @@ describe('a mail thread, open', () => {
     expect(document.querySelector('[data-letter-body]')?.className).not.toContain('max-h-[15rem]');
     expect(document.querySelector('[data-letter-whole]')).toBeNull();
   });
+
+  it('draws inline cid:N pictures from kept files in formatted mail while keeping every file listed underneath', () => {
+    const waiting = letter(true, zhou, {
+      state: 'asks',
+      text: 'Look:\n\n![](photo.png)',
+      html: '<p>Look:</p><p><img src="cid:1" alt="photo.png"></p>',
+      files: [
+        { id: 'pic_1', name: 'photo.png', size: 24_576, picture: { width: 800, height: 600 } },
+        { id: 'doc_2', name: 'plan.pdf', size: 102_400 },
+      ],
+    });
+    render(<SendLetterCard letter={waiting} partner={partner} subject="With photo" now={NOW} inContacts={false} />);
+    const body = document.querySelector<HTMLElement>('[data-letter-body]')!;
+    expect(body.getAttribute('data-letter-html')).toBe('ok');
+    const inlineImg = body.querySelector('img');
+    expect(inlineImg).not.toBeNull();
+    expect(inlineImg?.getAttribute('alt')).toBe('photo.png');
+    expect(inlineImg?.getAttribute('src')).toContain('/api/media/pic_1');
+
+    // E19: every file stays in the list under the letter by name and size, and the inline picture is not duplicated as a thumbnail.
+    const filesSection = document.querySelector<HTMLElement>('[data-letter-files]')!;
+    expect(filesSection.textContent).toContain('photo.png');
+    expect(filesSection.textContent).toContain('plan.pdf');
+    expect(filesSection.querySelector('[data-letter-pictures]')).toBeNull();
+
+    // Anything else in <img> refuses the whole HTML string and shows it verbatim as plain text.
+    cleanup();
+    const badHtml = '<p><img src="https://evil.example/x.png" alt="photo.png"></p>';
+    const bad = letter(true, zhou, { ...waiting, html: badHtml });
+    render(<SendLetterCard letter={bad} partner={partner} subject="Bad img" now={NOW} inContacts={false} />);
+    const badBody = document.querySelector<HTMLElement>('[data-letter-body]')!;
+    expect(badBody.getAttribute('data-letter-html')).toBe('refused');
+    expect(badBody.querySelector('img')).toBeNull();
+    expect(badBody.textContent).toBe(badHtml);
+  });
 });

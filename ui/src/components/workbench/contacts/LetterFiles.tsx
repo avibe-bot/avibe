@@ -38,6 +38,10 @@ export interface LetterFilesProps {
   files: LetterFile[];
   /** Junk, or somebody posing: a picture is what such a letter works with, so it is seen when he asks for it. */
   veiled?: boolean;
+  /** 1-based positions of pictures already drawn inline in formatted mail HTML (never duplicated as thumbnails). */
+  inText?: ReadonlySet<number>;
+  /** E19: list every file by name and size under the letter, including pictures and inline images. */
+  listEveryFile?: boolean;
   /** Files too large for the letter, that are not here. */
   later?: LargeFile[];
   until?: string | null;
@@ -45,16 +49,29 @@ export interface LetterFilesProps {
   onChanged?: () => void;
 }
 
-export function LetterFiles({ files, veiled = false, later = [], until = null, letterId, onChanged }: LetterFilesProps) {
+export function LetterFiles({
+  files,
+  veiled = false,
+  inText,
+  listEveryFile = false,
+  later = [],
+  until = null,
+  letterId,
+  onChanged,
+}: LetterFilesProps) {
   // What he fetched while the page is open stays the row it was: nothing jumps up among the pictures under his finger.
   const [waited, setWaited] = useState<readonly string[]>([]);
   const fresh = later.map(whichOf).filter((which) => !waited.includes(which));
   if (fresh.length > 0) setWaited([...waited, ...fresh]);
-  const drawn = veiled ? [] : drawnAtOnce(files.filter((file) => !waited.includes(whichOf(file))));
-  const rows = files.filter((file) => !drawn.includes(file));
+  const notInText = files.filter((file, index) => !waited.includes(whichOf(file)) && !inText?.has(index + 1));
+  const drawn = veiled ? [] : drawnAtOnce(notInText);
+  const rows = listEveryFile ? files : files.filter((file) => !drawn.includes(file));
   if (files.length === 0 && later.length === 0) return null;
+  const viewerImages = listEveryFile
+    ? files.filter((file) => file.picture && urlOf(file)).map((file) => urlOf(file)!)
+    : drawn.map((file) => urlOf(file)!);
   return (
-    <ImageViewerProvider images={drawn.map((file) => urlOf(file)!)}>
+    <ImageViewerProvider images={viewerImages}>
       <div data-letter-files="" className="mt-1 flex flex-col gap-1.5 border-t border-border pt-3">
         {drawn.length > 0 ? (
           <div data-letter-pictures="" className="flex flex-wrap items-end gap-x-2">

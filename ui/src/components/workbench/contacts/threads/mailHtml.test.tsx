@@ -12,29 +12,42 @@ vi.mock('@/lib/apiFetch', async (importOriginal) => ({
   apiFetch: (path: string, init?: RequestInit) => apiFetchMock(path, init),
 }));
 
+import type { LetterFile } from '../../letters/lettersWire';
 import { decideLetter, parseThread } from '../../letters/threadsApi';
-import { plainMailHtml, readMailHtml } from './mailHtml';
+import { plainMailHtml, readMailHtml, readMailHtmlWithFiles } from './mailHtml';
 
 interface MailHtmlFixtures {
-  shown: { name: string; text: string; html: string | null }[];
+  shown: { name: string; text: string; html: string | null; files?: [string, boolean][] }[];
   refused: string[];
+  refused_with_files?: { files: [string, boolean][]; pages: string[] };
 }
 
 const FIXTURE_PATH = resolve(__dirname, '../../../../../../tests/fixtures/mail_html.json');
 const fixtures = JSON.parse(readFileSync(FIXTURE_PATH, 'utf-8')) as MailHtmlFixtures;
 
+const toLetterFiles = (specs?: [string, boolean][]): LetterFile[] =>
+  (specs ?? []).map(([name, isPic], index) => ({
+    id: `media_${index + 1}`,
+    name,
+    size: 1024 * (index + 1),
+    ...(isPic ? { picture: { width: 640, height: 480 } } : {}),
+  }));
+
 afterEach(cleanup);
 
 describe('mailHtml E13 reader against shared tests/fixtures/mail_html.json', () => {
-  const shownHtml = fixtures.shown.filter((entry): entry is { name: string; text: string; html: string } => entry.html !== null);
+  const shownHtml = fixtures.shown.filter(
+    (entry): entry is { name: string; text: string; html: string; files?: [string, boolean][] } => entry.html !== null,
+  );
 
   it('loads the shared fixture table with both shown and refused cases', () => {
     expect(shownHtml.length).toBeGreaterThan(30);
     expect(fixtures.refused.length).toBeGreaterThan(40);
   });
 
-  it.each(shownHtml)('accepts shown case "$name" and builds React elements', ({ html }) => {
-    const elements = readMailHtml(html);
+  it.each(shownHtml)('accepts shown case "$name" and builds React elements', ({ html, files }) => {
+    const letterFiles = toLetterFiles(files);
+    const elements = readMailHtml(html, letterFiles);
     expect(elements).not.toBeNull();
     const { container } = render(<div>{elements}</div>);
     // Every link opens in a new tab with noopener noreferrer.
@@ -51,6 +64,15 @@ describe('mailHtml E13 reader against shared tests/fixtures/mail_html.json', () 
   it.each(fixtures.refused.map((page, idx) => [idx, page] as const))('refuses invalid case #%i: %s', (_idx, page) => {
     expect(readMailHtml(page)).toBeNull();
     expect(plainMailHtml(page)).toBeNull();
+  });
+
+  it('refuses every entry in refused_with_files when present in the shared fixture table', () => {
+    if (!fixtures.refused_with_files) return;
+    const letterFiles = toLetterFiles(fixtures.refused_with_files.files);
+    for (const page of fixtures.refused_with_files.pages) {
+      expect(readMailHtml(page, letterFiles)).toBeNull();
+      expect(plainMailHtml(page, letterFiles)).toBeNull();
+    }
   });
 
   it('refuses oversized (>128 KiB), lone-surrogate, and depth>26 inputs', () => {
@@ -115,5 +137,65 @@ describe('mailHtml E13 reader against shared tests/fixtures/mail_html.json', () 
     await decideLetter('l1', 'send', parsed!.letters[0].digest!);
     const body = JSON.parse(String(apiFetchMock.mock.calls[0][1]?.body)) as { digest: string };
     expect(body.digest).toBe(rawDigest);
+  });
+
+  it('accepts valid E17 <img src="cid:N" alt="name"> pictures from kept files and refuses every E17 violation', () => {
+    const files = toLetterFiles([
+      ['photo.png', true],
+      ['plan.pdf', false],
+      ['p (2).png', true],
+      ['a&b.png', true],
+    ]);
+
+    const accepted = [
+      '<p>Look:</p><p><img src="cid:1" alt="photo.png"></p>',
+      '<p>Sunset <img src="cid:1" alt="photo.png"></p>',
+      '<p>x <img src="cid:3" alt="p (2).png"></p>',
+      '<p><img src="cid:4" alt="a&amp;b.png"></p>',
+      '<ul><li><img src="cid:1" alt="photo.png"></li><li>b</li></ul>',
+      '<table><thead><tr><th>a</th></tr></thead><tbody><tr><td><img src="cid:1" alt="photo.png"></td></tr></tbody></table>',
+      '<blockquote><p><img src="cid:1" alt="photo.png"></p></blockquote>',
+      '<h1><img src="cid:1" alt="photo.png"></h1>',
+      '<p><strong><img src="cid:1" alt="photo.png"></strong></p>',
+    ];
+    for (const html of accepted) {
+      const res = readMailHtmlWithFiles(html, files);
+      expect(res).not.toBeNull();
+      expect(res!.inlineFiles.size).toBe(1);
+      const { container, unmount } = render(<div>{res!.content}</div>);
+      const img = container.querySelector('img');
+      expect(img).not.toBeNull();
+      expect(img!.getAttribute('src')).toMatch(/^\/api\/media\/media_\d/);
+      unmount();
+    }
+
+    const refused = [
+      '<p><img src="cid:2" alt="plan.pdf"></p>',
+      '<p><img src="cid:5" alt="x"></p>',
+      '<p><img src="cid:0" alt="photo.png"></p>',
+      '<p><img src="cid:01" alt="photo.png"></p>',
+      '<p><img src="cid:1" alt="another.png"></p>',
+      '<p><img src="cid:1"></p>',
+      '<p><img alt="photo.png" src="cid:1"></p>',
+      '<p><img src="cid:1" alt="photo.png" width="1"></p>',
+      '<p><img src="cid:1" alt="photo.png" /></p>',
+      "<p><img src='cid:1' alt='photo.png'></p>",
+      '<p><IMG src="cid:1" alt="photo.png"></p>',
+      '<p><img src="https://a.example/1.png" alt="photo.png"></p>',
+      '<p><img src="data:image/png;base64,AA" alt="photo.png"></p>',
+      '<p><img src="cid:1" alt="photo.png"><img src="cid:1" alt="photo.png"></p>',
+      '<img src="cid:1" alt="photo.png">',
+      '<table><img src="cid:1" alt="photo.png"></table>',
+      '<ul><img src="cid:1" alt="photo.png"></ul>',
+      '<pre><code><img src="cid:1" alt="photo.png"></code></pre>',
+      '<p><code><img src="cid:1" alt="photo.png"></code></p>',
+      '<p><a href="https://a.example/"><img src="cid:1" alt="photo.png"> x</a> (https://a.example/)</p>',
+      '<p><img src="cid:1" alt="photo.png"></img></p>',
+      '<p><img src="cid:4" alt="a&b.png"></p>',
+      '<p><img src="cid:1@avibe.email" alt="photo.png"></p>',
+    ];
+    for (const page of refused) {
+      expect(readMailHtml(page, files)).toBeNull();
+    }
   });
 });
