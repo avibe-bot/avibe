@@ -498,7 +498,7 @@ async def test_person_origin_survives_control_entry(managers, monkeypatch, entry
     elif entry == "inline":
         handler = MessageHandler.__new__(MessageHandler)
         handler.controller = controller
-        handler.session_handler = SimpleNamespace(get_session_info=lambda _: ("base", "/", "composite"))
+        handler.session_handler = SimpleNamespace(get_base_session_id=lambda _: "base")
         handler._get_session_key = lambda _ctx: "slack::C1"
         handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=AsyncMock())
         handler._t = lambda key, **_kw: key

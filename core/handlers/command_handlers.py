@@ -43,6 +43,10 @@ class CommandHandlers(BaseHandler):
         self._wechat_resume_page_size = 5
         self._bind_attempt_limiter = BindAttemptLimiter()
 
+    def _command_error_reason(self) -> str:
+        """Keep unexpected exception details in the log, not the room."""
+        return self._t("doctor.value.unknownError")
+
     def _get_channel_context(self, context: MessageContext) -> MessageContext:
         """Get context for channel messages (no thread)"""
         # Send command responses directly to channel, not in thread/topic
@@ -644,7 +648,7 @@ class CommandHandlers(BaseHandler):
             logger.error(f"Error starting new session: {e}", exc_info=True)
             try:
                 channel_context = self._get_channel_context(context)
-                error_message = self._t("error.clearSession", error=str(e))
+                error_message = self._t("error.clearSession", error=self._command_error_reason())
                 await im_client.send_message(channel_context, f"❌ {error_message}")
             except Exception as send_error:
                 logger.error(f"Failed to send error message: {send_error}", exc_info=True)
@@ -683,9 +687,9 @@ class CommandHandlers(BaseHandler):
             channel_context = self._get_channel_context(context)
             await im_client.send_message(channel_context, response_text)
         except Exception as e:
-            logger.error(f"Error getting cwd: {e}")
+            logger.error(f"Error getting cwd: {e}", exc_info=True)
             channel_context = self._get_channel_context(context)
-            await im_client.send_message(channel_context, f"❌ {self._t('error.cwdGetFailed', error=str(e))}")
+            await im_client.send_message(channel_context, f"❌ {self._t('error.cwdGetFailed', error=self._command_error_reason())}")
 
     @agent_room_command
     async def handle_set_cwd(self, context: MessageContext, args: str):
@@ -710,10 +714,11 @@ class CommandHandlers(BaseHandler):
                 try:
                     os.makedirs(absolute_path, exist_ok=True)
                     logger.info(f"Created directory: {absolute_path}")
-                except Exception as e:
+                except Exception:
+                    logger.error("Error creating working directory", exc_info=True)
                     channel_context = self._get_channel_context(context)
                     await im_client.send_message(
-                        channel_context, f"❌ {self._t('error.cwdCreateFailed', error=str(e))}"
+                        channel_context, f"❌ {self._t('error.cwdCreateFailed', error=self._command_error_reason())}"
                     )
                     return
 
@@ -738,9 +743,10 @@ class CommandHandlers(BaseHandler):
             await im_client.send_message(channel_context, response_text)
 
         except Exception as e:
-            logger.error(f"Error setting cwd: {e}")
+            logger.error(f"Error setting cwd: {e}", exc_info=True)
             channel_context = self._get_channel_context(context)
-            await im_client.send_message(channel_context, f"❌ {self._t('error.cwdSetFailed', error=self._settings_error_text(e))}")
+            reason = self._settings_error_text(e, fallback=self._command_error_reason())
+            await im_client.send_message(channel_context, f"❌ {self._t('error.cwdSetFailed', error=reason)}")
 
     async def handle_change_cwd_submission(
         self,
@@ -760,7 +766,7 @@ class CommandHandlers(BaseHandler):
             )
             await self.handle_set_cwd(context, new_cwd.strip())
         except Exception as e:
-            logger.error(f"Error changing working directory: {e}")
+            logger.error(f"Error changing working directory: {e}", exc_info=True)
             context = MessageContext(
                 user_id=user_id,
                 channel_id=channel_id if channel_id else user_id,
@@ -769,7 +775,7 @@ class CommandHandlers(BaseHandler):
             )
             await self._get_im_client(context).send_message(
                 context,
-                f"❌ {self._t('error.cwdSetFailed', error=str(e))}",
+                f"❌ {self._t('error.cwdSetFailed', error=self._command_error_reason())}",
             )
 
     @agent_room_command
@@ -1097,7 +1103,7 @@ class CommandHandlers(BaseHandler):
             logger.error(f"Error handling bind command: {e}", exc_info=True)
             try:
                 channel_context = self._get_channel_context(context)
-                await im_client.send_message(channel_context, self._t("bind.error", error=str(e)))
+                await im_client.send_message(channel_context, self._t("bind.error", error=self._command_error_reason()))
             except Exception as send_error:
                 logger.error(f"Failed to send bind error message: {send_error}", exc_info=True)
 
@@ -1260,30 +1266,13 @@ class CommandHandlers(BaseHandler):
         in_room_stop = _ROOM_STOP_STATE.get() is not None
         suppress_notice = bool((context.platform_specific or {}).get("suppress_stop_no_active_notice"))
         try:
-            im_client = self._get_im_client(context)
-            session_handler = self.controller.session_handler
-            base_getter = getattr(session_handler, "get_base_session_id", None)
-            resolve_target = getattr(self.controller, "resolve_agent_run_target", None)
-            working_path_getter = getattr(session_handler, "get_working_path", None)
-            if callable(base_getter) and callable(resolve_target):
-                base_session_id = base_getter(context)
-                working_path = resolve_target(
-                    context,
-                    base_session_id=base_session_id,
-                    create_session=False,
-                ).workdir
-                composite_key = f"{base_session_id}:{working_path}"
-            elif callable(base_getter) and callable(working_path_getter):
-                # Unlike the controller's deferred workdir resolution, the
-                # legacy path getter may touch a silent volume. Bound only the
-                # read, never a native interrupt or its terminal cleanup.
-                from core.folder_health import read_folder
-
-                base_session_id = base_getter(context)
-                working_path = await read_folder(None, lambda: working_path_getter(context))
-                composite_key = f"{base_session_id}:{working_path}"
-            else:
-                base_session_id, working_path, composite_key = session_handler.get_session_info(context)
+            base_session_id = self.controller.session_handler.get_base_session_id(context)
+            working_path = self.controller.resolve_agent_run_target(
+                context,
+                base_session_id=base_session_id,
+                create_session=False,
+            ).workdir
+            composite_key = f"{base_session_id}:{working_path}"
             payload = context.platform_specific or {}
             backend_base_session_id = str(payload.get("backend_base_session_id") or "").strip()
             backend_composite_session_id = str(payload.get("backend_composite_session_id") or "").strip()
