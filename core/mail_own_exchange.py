@@ -1,6 +1,7 @@
 """His other Avibes within one fenced exchange round. Asked for every five minutes, on the budgets of friends."""
 from __future__ import annotations
 
+from datetime import timedelta
 from uuid import uuid4
 
 from core import mail
@@ -10,7 +11,7 @@ from core.mail_relay import Failure, RelayError
 from vibe import mail_identity as identity
 from vibe.remote_access import connector_requested
 
-_EVERY, _ABSENT, _NOT_YET = 300, 3600, 600
+_EVERY, _ABSENT, _NOT_YET, _SOON = 300, 3600, 600, 30
 
 
 class OwnExchange:
@@ -84,8 +85,10 @@ class OwnExchange:
         except RelayError as exc:
             if exc.code not in (Failure.NO_MAILBOX, Failure.FULL, Failure.KEY):
                 raise
-            # It has not taken us in yet, or it is being paired again. Said again later, with the names as they are then.
-            turn.exchange.own_rests[item] = _now() + _NOT_YET, mail._now().isoformat()
+            # It has not taken us in yet, or it is being paired again. Said again later, with the names as they are then. Where its own names
+            # have just come it has, and publishes its list with its next round.
+            just_now = self.store.heard_at().get(peer.instance_id, "") > (mail._now() - timedelta(seconds=_EVERY)).isoformat()
+            turn.exchange.own_rests[item] = _now() + (_SOON if just_now else _NOT_YET), mail._now().isoformat()
             return
         turn.exchange.own_rests.pop(item, None)
         turn.commit(self.store.told, peer, kind, settles)

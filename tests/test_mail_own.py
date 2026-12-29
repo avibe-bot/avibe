@@ -112,6 +112,21 @@ def test_with_remote_access_on_they_join_by_themselves_and_know_each_others_part
     assert his.relay.calls["send"] == calls  # The names are told once, not with every round.
 
 
+def test_both_know_the_names_within_two_minutes(his):
+    """On his Mac it took ten. Whoever takes the other in tells its names at once and publishes its list a round later, so the answer to them
+    finds the door still shut."""
+    his.relay.owned = {}
+    his.rounds(1)
+    his.relay.owned = {"One": "he", "Two": "he"}
+    his.rounds(1, "One")
+    his.rounds(1, "One", seconds=31)
+    his.rounds(1, "Two", seconds=31)
+    his.rounds(1, "One", seconds=31)
+    assert {each["name"] for each in _group(his, "One")[0][0]["names"]} >= {"bob"} and not _group(his, "Two")[0][0]["names"]
+    his.rounds(2, seconds=31)
+    assert {each["name"] for each in _group(his, "Two")[0][0]["names"]} >= {"alice"}
+
+
 def test_a_change_of_the_mailboxes_is_told(his):
     his.rounds(5)
     with his.use("Two").engine.begin() as conn:
