@@ -26,7 +26,8 @@ from vibe import device_cutover_handoff as handoff, runtime, ui_server
 
 @contextmanager
 def _listening(app, sock):
-    server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False, lifespan='off', proxy_headers=False))
+    config = uvicorn.Config(app, log_config=None, access_log=False, lifespan='off', proxy_headers=False)
+    server = ui_server._create_ui_server(config) if app is ui_server.app else uvicorn.Server(config)
     thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
     thread.start()
     try:

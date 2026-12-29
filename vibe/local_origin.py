@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+from enum import Enum, auto
+import errno
 import ipaddress
 import json
 import logging
@@ -21,10 +23,38 @@ from core.folder_health import read_folder_sync
 
 logger = logging.getLogger(__name__)
 _KEY = 'avibe_local_origin'
+_RESULT = 'avibe_request_origin'
 _WORKER_COUNT = 2
 _WORKERS = DaemonPool(_WORKER_COUNT, thread_name_prefix='local-origin')
-_LOOKUP_TIMEOUT = 0.25
+_LOOKUP_TIMEOUT = 2.0
 _PATH_TIMEOUT = 0.04
+
+
+class _Origin(Enum):
+    CONNECTOR = auto()
+    LOCAL = auto()
+    UNAVAILABLE = auto()
+    RETRY = auto()
+
+    @property
+    def local(self) -> bool:
+        return self in (_Origin.LOCAL, _Origin.UNAVAILABLE)
+
+    @property
+    def settled(self) -> bool:
+        return self in (_Origin.LOCAL, _Origin.CONNECTOR)
+
+
+def _failure(exc: Exception) -> _Origin:
+    """Permission and unsupported facilities retain the existing local decision."""
+    if isinstance(exc, (psutil.AccessDenied, PermissionError, NotImplementedError)):
+        return _Origin.UNAVAILABLE
+    if isinstance(exc, OSError) and (
+        exc.errno in {errno.EACCES, errno.EPERM, errno.ENOSYS, errno.ENOPROTOOPT, errno.EOPNOTSUPP, errno.ENOTTY}
+        or getattr(exc, 'winerror', None) in {5, 50, 10013, 10042, 10045}
+    ):
+        return _Origin.UNAVAILABLE
+    return _Origin.RETRY
 
 
 def _endpoint(pair):
@@ -38,7 +68,7 @@ def _connected(sock) -> bool:
     if sys.platform == 'darwin':
         option = getattr(socket, 'TCP_CONNECTION_INFO', 262)
         return sock.getsockopt(socket.IPPROTO_TCP, option, 256)[0] == 4
-    if sys.platform == 'linux':
+    if sys.platform == 'linux' and hasattr(socket, 'TCP_INFO'):
         return sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 256)[0] == 1
     if sys.platform == 'win32':
         import ctypes
@@ -50,9 +80,12 @@ def _connected(sock) -> bool:
             ctypes.c_size_t(sock.fileno()), ctypes.c_ulong(0xD8000027), ctypes.byref(version), 4,
             data, len(data), ctypes.byref(size), None, None,
         )
-        if result == 0 and size.value >= 4:
-            return int.from_bytes(data[:4], 'little') == 4
-    raise OSError('TCP state unavailable')
+        if result:
+            raise ctypes.WinError(ctypes.windll.ws2_32.WSAGetLastError())
+        if size.value < 4:
+            raise OSError('short TCP state')
+        return int.from_bytes(data[:4], 'little') == 4
+    raise NotImplementedError('TCP state unavailable')
 
 
 def _unread(sock) -> int:
@@ -63,15 +96,17 @@ def _unread(sock) -> int:
         # winsock2.h: FIONREAD returns an unsigned long.
         if ctypes.windll.ws2_32.ioctlsocket(ctypes.c_size_t(sock.fileno()), ctypes.c_long(0x4004667F),
                                            ctypes.byref(count)):
-            raise OSError('unread byte count unavailable')
+            raise ctypes.WinError(ctypes.windll.ws2_32.WSAGetLastError())
         return count.value
     import fcntl
     import termios
 
+    if not hasattr(termios, 'FIONREAD'):
+        raise NotImplementedError('unread byte count unavailable')
     return int.from_bytes(fcntl.ioctl(sock.fileno(), termios.FIONREAD, bytes(4)), sys.byteorder)
 
 
-def _generation(unavailable):
+def _generation():
     from vibe import remote_access
 
     try:
@@ -79,9 +114,6 @@ def _generation(unavailable):
         if not isinstance(state, dict):
             raise ValueError
     except FileNotFoundError:
-        state = {}
-    except Exception as exc:
-        unavailable(type(exc).__name__)
         state = {}
 
     # PID files can be published separately from the three timestamped slots.
@@ -93,8 +125,6 @@ def _generation(unavailable):
                 hints[pid] = (None, os.fstat(stream.fileno()).st_mtime_ns)
         except FileNotFoundError:
             pass
-        except Exception as exc:
-            unavailable(type(exc).__name__)
     for record in (state, state.get('active'), state.get('candidate'), state.get('draining')):
         if not isinstance(record, dict):
             continue
@@ -104,8 +134,7 @@ def _generation(unavailable):
             hints[pid] = (record.get('started_at'), stamp)
     try:
         configured = V2Config.read_network(recover=False).remote_access.vibe_cloud.cloudflared_path
-    except Exception as exc:
-        unavailable(type(exc).__name__)
+    except FileNotFoundError:
         configured = None
     return hints, (state.get('binary_path'), configured)
 
@@ -115,7 +144,7 @@ def _canonical(path) -> str:
 
 
 class _Binaries:
-    def __init__(self, files, unavailable):
+    def __init__(self, files, failed):
         from vibe import remote_access
 
         self.runtime = ''
@@ -131,7 +160,7 @@ class _Binaries:
                 else:
                     self.files.add(resolved)
             except Exception as exc:
-                unavailable(type(exc).__name__)
+                failed(exc)
 
     def matches(self, process) -> bool:
         # Only the OS path. Process.exe() also guesses from the command line.
@@ -150,8 +179,7 @@ class _Connectors:
         self._generation = None
         self._known = set()
         self._scanning = False
-        self.scan_finished = threading.Event()
-        self._ready = False
+        self._scan_result = None
         self.slots = asyncio.Semaphore(_WORKER_COUNT)
 
     def unavailable(self, reason):
@@ -164,13 +192,20 @@ class _Connectors:
             count = self._counts[reason]
         logger.warning('Local origin inspection unavailable reason=%s count=%d', reason, count)
 
+    def failed(self, exc: Exception) -> _Origin:
+        reason = type(exc).__name__
+        if isinstance(exc, OSError) and exc.errno is not None:
+            reason = errno.errorcode.get(exc.errno, reason)
+        self.unavailable(reason)
+        return _failure(exc)
+
     def _scan(self):
         while True:
             with self._lock:
                 generation = self._generation
                 binaries = self._binaries
             found = set()
-            complete = True
+            result = _Origin.LOCAL
             try:
                 for pid in psutil.pids():
                     if pid <= 0:
@@ -181,27 +216,23 @@ class _Connectors:
                             found.add((pid, process.create_time()))
                     except psutil.NoSuchProcess:
                         continue
-                    except psutil.AccessDenied as exc:
+                    except (psutil.AccessDenied, PermissionError) as exc:
                         if pid in generation[0]:
-                            self.unavailable(type(exc).__name__)
-                    except Exception as exc:
-                        complete = False
-                        self.unavailable(type(exc).__name__)
+                            result = self.failed(exc)
             except Exception as exc:
-                complete = False
-                self.unavailable(type(exc).__name__)
+                result = self.failed(exc)
             with self._lock:
                 self._known.update(found)
                 if generation is self._generation:
-                    self._ready = complete
+                    self._scan_result = result
                     self._scanning = False
-                    self.scan_finished.set()
                     return
 
     def _publish(self, generation):
         hints, files = generation
         previous, old_files = self._generation or ({}, ())
-        binaries = _Binaries(files, self.unavailable)
+        errors = []
+        binaries = _Binaries(files, errors.append)
         for pid, hint in hints.items():
             if previous.get(pid) == hint and old_files == files:
                 continue
@@ -216,46 +247,42 @@ class _Connectors:
             except psutil.NoSuchProcess:
                 continue
             except Exception as exc:
-                self.unavailable(type(exc).__name__)
-        self._ready = False
+                errors.append(exc)
+        if errors:
+            outcomes = [self.failed(exc) for exc in errors]
+            return _Origin.RETRY if _Origin.RETRY in outcomes else _Origin.UNAVAILABLE
+        self._scan_result = None
         self._binaries = binaries
         self._generation = generation
-        if not self._scanning:
-            if self.scan_finished.is_set():
-                self.scan_finished = threading.Event()
-            threading.Thread(target=self._scan, daemon=True).start()
-            self._scanning = True
+        return None
 
     def _refresh(self):
         with self._lock:
-            try:
-                generation = _generation(self.unavailable)
-                if generation != self._generation:
-                    self._publish(generation)
-            except Exception as exc:
-                self.unavailable(type(exc).__name__)
-            return tuple(self._known), self._ready, self.scan_finished if self._scanning else None
+            generation = _generation()
+            if generation != self._generation:
+                if failure := self._publish(generation):
+                    return tuple(self._known), failure
+            if not self._scanning and self._scan_result in (None, _Origin.RETRY):
+                threading.Thread(target=self._scan, daemon=True).start()
+                self._scanning = True
+            return tuple(self._known), self._scan_result
 
     def start(self):
+        def initial():
+            try:
+                self._refresh()
+            except Exception as exc:
+                self.failed(exc)
+
         try:
-            threading.Thread(target=self._refresh, daemon=True).start()
+            threading.Thread(target=initial, daemon=True).start()
         except Exception as exc:
-            self.unavailable(type(exc).__name__)
+            self.failed(exc)
 
-    def local(self, sock, client, server):
-        candidates, ready, pending = self._refresh()
-        local = self._local(sock, client, server, candidates)
-        if local and not ready:
-            self.unavailable('incomplete_scan')
-        return local, pending if local else None
-
-    def _local(self, sock, client, server, candidates) -> bool:
+    def local(self, sock, client, server) -> _Origin:
+        candidates, result = self._refresh()
         raw_client, raw_server = client, server
-        try:
-            client, server = _endpoint(client), _endpoint(server)
-        except Exception as exc:
-            self.unavailable(type(exc).__name__)
-            return True
+        client, server = _endpoint(client), _endpoint(server)
         for pid, created in candidates:
             try:
                 process = psutil.Process(pid)
@@ -263,36 +290,43 @@ class _Connectors:
                     rows = process.net_connections(kind='tcp')
                     if any(row.raddr and _endpoint(row.laddr) == client and _endpoint(row.raddr) == server
                            for row in rows) and process.is_running():
-                        return False
+                        return _Origin.CONNECTOR
                     continue
             except psutil.NoSuchProcess:
                 pass
             except Exception as exc:
-                self.unavailable(type(exc).__name__)
+                problem = self.failed(exc)
+                if result is not _Origin.RETRY:
+                    result = problem
                 continue
             with self._lock:
                 self._known.discard((pid, created))
+        if result is None:
+            self.unavailable('incomplete_scan')
+            result = _Origin.UNAVAILABLE
         try:
             if not _connected(sock):
-                return False
+                return _Origin.RETRY
             # Established alone identifies a live peer only with an empty receive queue.
             if not _unread(sock):
-                return True
+                return result
             from vibe.local_caller import CallerGone, _at_the_other_end
 
             try:
                 pid = _at_the_other_end(raw_client, raw_server)
                 if pid is None:
                     self.unavailable('unidentified_peer')
-                    return True
-                return (pid, psutil.Process(pid).create_time()) not in candidates
+                    return _Origin.RETRY if result is _Origin.RETRY else _Origin.UNAVAILABLE
+                if (pid, psutil.Process(pid).create_time()) in candidates:
+                    return _Origin.CONNECTOR
+                return result
             except (CallerGone, psutil.NoSuchProcess):
-                return False
+                return _Origin.RETRY
         except Exception as exc:
-            if sock is not None and sock.fileno() < 0:
-                return False
-            self.unavailable('socket_' + type(exc).__name__)
-            return True
+            problem = self.failed(exc)
+            if result is _Origin.RETRY or (sock is not None and sock.fileno() < 0):
+                return _Origin.RETRY
+            return problem
 
 
 class _Connection:
@@ -300,36 +334,56 @@ class _Connection:
         self.table = table
         self.sock = sock
         self.lookup = None
-        self.pending = None
-        self.local = True
 
     async def _run(self, client, server):
-        # Hold the slot until the worker actually finishes, even on timeout.
-        await self.table.slots.acquire()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _LOOKUP_TIMEOUT
+        slot = asyncio.create_task(self.table.slots.acquire())
         try:
-            job = asyncio.wrap_future(_WORKERS.submit(lambda: self.table.local(self.sock, client, server)))
+            await asyncio.wait({slot}, timeout=_LOOKUP_TIMEOUT)
+            if not slot.done():
+                raise asyncio.TimeoutError
+            slot.result()
+        except BaseException:
+            if not slot.cancel() and not slot.cancelled() and slot.exception() is None:
+                self.table.slots.release()
+            raise
+        try:
+            if loop.time() >= deadline:
+                raise asyncio.TimeoutError
+            job = _WORKERS.submit(lambda: self.table.local(self.sock, client, server))
         except BaseException:
             self.table.slots.release()
             raise
 
-        def finished(future):
+        # Hold the slot until actual completion. Check the worker's own result
+        # even if its notification is still waiting on the loop.
+        def release(future):
             self.table.slots.release()
             if not future.cancelled():
                 future.exception()
 
-        job.add_done_callback(finished)
-        return await asyncio.shield(job)
+        notification = asyncio.wrap_future(job)
+        notification.add_done_callback(release)
+        try:
+            await asyncio.wait({notification}, timeout=max(0, deadline - loop.time()))
+            if job.done():
+                return job.result()
+            raise asyncio.TimeoutError
+        finally:
+            job.cancel()
 
     async def inspect(self, client, server):
-        scan = self.table.scan_finished
-        self.pending = None if scan.is_set() else scan
         try:
-            self.local, self.pending = await asyncio.wait_for(self._run(client, server), _LOOKUP_TIMEOUT)
+            result = await self._run(client, server)
         except asyncio.TimeoutError:
             self.table.unavailable('lookup_timeout')
+            result = _Origin.RETRY
         except Exception as exc:
-            self.table.unavailable(type(exc).__name__)
-        return self.local
+            result = self.table.failed(exc)
+        if not result.settled:
+            self.lookup = None
+        return result
 
 
 def install(config) -> None:
@@ -345,19 +399,38 @@ def install(config) -> None:
     table.start()
 
 
-async def check(scope) -> bool:
-    connection = scope.get('state', {}).get(_KEY)
+def _probe(scope) -> bool:
+    path = scope.get('path')
+    return (scope.get('type') == 'http' and scope.get('method') == 'GET' and path in ('/health', '/ready')
+            and scope.get('raw_path', path.encode()) == path.encode())
+
+
+async def _inspect(scope) -> _Origin:
+    state = scope.get('state', {})
+    connection = state.get(_KEY)
     if connection is None:
-        return True
-    if connection.lookup is None or (connection.lookup.done() and connection.pending and connection.pending.is_set()):
-        connection.lookup = asyncio.create_task(connection.inspect(scope.get('client'), scope.get('server')))
-    return await asyncio.shield(connection.lookup)
+        return _Origin.UNAVAILABLE
+    if _RESULT not in state:
+        if connection.lookup is None:
+            connection.lookup = asyncio.create_task(connection.inspect(scope.get('client'), scope.get('server')))
+        state[_RESULT] = await asyncio.shield(connection.lookup)
+    return state[_RESULT]
+
+
+async def check(scope) -> bool:
+    return _probe(scope) or (await _inspect(scope)).local
+
+
+async def confirmed(scope) -> bool:
+    return (await _inspect(scope)) is _Origin.LOCAL
 
 
 def allowed(scope) -> bool:
-    connection = scope.get('state', {}).get(_KEY)
-    if connection is None:
+    state = scope.get('state', {})
+    connection = state.get(_KEY)
+    if connection is None or _probe(scope):
         return True
-    if connection.lookup is None or not connection.lookup.done():
+    if _RESULT not in state:
         connection.table.unavailable('unprepared')
-    return connection.local
+        return True
+    return state[_RESULT].local

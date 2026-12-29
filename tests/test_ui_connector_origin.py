@@ -1,13 +1,16 @@
 """Local origin at the UI listener, including reuse and WebSocket upgrades."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
+import errno
 import json
 import os
+from pathlib import Path
 import socket
 import sys
 import threading
-from unittest.mock import Mock
+import time
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import psutil
@@ -21,7 +24,7 @@ from config import paths
 from config.v2_config import V2Config
 from core import surface_v1
 from tests.ui_server_test_helpers import _save_config, remote_session_cookie
-from vibe import local_caller, local_origin, remote_access, ui_server as ui
+from vibe import device_listener_readiness as proof, local_caller, local_origin, remote_access, runtime, ui_server as ui
 
 
 @pytest.fixture
@@ -336,26 +339,189 @@ async def test_local_page_uses_independent_worker(connector, lookups, monkeypatc
             assert len(lookups) == 1
 
 
+def _accepted(stack, server, table, *, finished=False):
+    peer = stack.enter_context(socket.create_connection(server.getsockname(), timeout=2))
+    sock = stack.enter_context(server.accept()[0])
+    scope = {'type': 'http', 'method': 'GET', 'path': '/api/session', 'client': sock.getpeername(),
+             'server': sock.getsockname(), 'state': {local_origin._KEY: local_origin._Connection(table, sock)}}
+    if finished:
+        peer.sendall(b'queued')
+        peer.close()
+    return scope
+
+
+async def _settled(table):
+    await asyncio.to_thread(table._refresh)
+
+    async def wait():
+        while table._scanning:
+            await asyncio.sleep(.005)
+
+    await asyncio.wait_for(wait(), 2)
+
+
 async def test_busy_origin_workers_have_one_deadline(bound, monkeypatch, caplog):
     _record()
+    table = local_origin._Connectors()
+    await _settled(table)
     release = threading.Event()
     calls = []
 
     def busy(process, kind):
         calls.append(threading.get_ident())
-        release.wait(5)
+        release.wait(6)
         return []
 
     monkeypatch.setattr(psutil.Process, 'net_connections', busy)
-    async with _listener() as client:
+    with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+        closed = [_accepted(stack, server, table, finished=True) for _ in range(36)]
+        live = _accepted(stack, server, table)
+        next_request = {**live, 'state': live['state'].copy()}
         try:
-            requests = [client.get('/api/session') for _ in range(3)]
-            results = await asyncio.wait_for(asyncio.gather(*requests), 1.5)
-            assert len(calls) == 2
-            assert all(r.json()['author_id'] == 'local' for r in results)
+            start = time.monotonic()
+            batch = [*closed[:18], live, *closed[18:]]
+            results = await asyncio.wait_for(asyncio.gather(*(local_origin.check(s) for s in batch)), 4)
+            assert not any(results[:18] + results[19:])
+            assert 1.9 <= time.monotonic() - start and len(calls) == 2
             assert 'reason=lookup_timeout' in caplog.text
         finally:
             release.set()
+        assert await local_origin.check(next_request)
+        assert len(calls) == 3
+
+
+@pytest.mark.parametrize(('case', 'status', 'checks'), [
+    ('connector', 503, 1), ('local', 200, 1), ('permission', 200, 2), ('unsupported', 200, 2),
+    ('unexpected', 503, 2), ('process', 503, 2), ('record', 503, 1), ('pid', 503, 1), ('candidate_pid', 503, 1),
+])
+async def test_origin_outcomes_and_lifetime(bound, monkeypatch, case, status, checks):
+    _record()
+    failure = OSError(errno.EMFILE, 'test')
+    files = {'record': remote_access._state_path(), 'pid': remote_access._pid_path(),
+             'candidate_pid': remote_access._candidate_pid_path()}
+    paths_open = Path.open
+    original = psutil.Process.net_connections
+    calls = []
+    fail = False
+
+    def open_file(path, *args, **kwargs):
+        if fail and path == files.get(case):
+            raise failure
+        return paths_open(path, *args, **kwargs)
+
+    def sockets(process, kind):
+        calls.append(process.pid)
+        if case == 'connector':
+            return original(process, kind=kind)
+        if fail and case not in files and case != 'local':
+            raise {'permission': psutil.AccessDenied(), 'unsupported': OSError(errno.ENOPROTOOPT, 'test'),
+                   'unexpected': RuntimeError(), 'process': failure}[case]
+        return []
+
+    monkeypatch.setattr(Path, 'open', open_file)
+    monkeypatch.setattr(psutil.Process, 'net_connections', sockets)
+    async with _listener() as client:
+        # Finish the first scan on a separate connection before the two requests.
+        await client.get('/api/session', headers={'Connection': 'close'})
+        calls.clear()
+        fail = True
+        first = await client.get('/api/session')
+        fail = False
+        second = await client.get('/api/session')
+        assert first.extensions['network_stream'] is second.extensions['network_stream']
+        assert first.status_code == status
+        assert second.status_code == (503 if case == 'connector' else 200)
+        assert len(calls) == checks
+
+
+async def test_completed_worker_after_loop_pause(bound, monkeypatch, caplog):
+    _record()
+    table = local_origin._Connectors()
+    await _settled(table)
+    loop = asyncio.get_running_loop()
+    finished = threading.Event()
+
+    def pause():
+        assert finished.wait(1)
+        time.sleep(3)
+
+    def sockets(process, kind):
+        loop.call_soon_threadsafe(pause)
+        time.sleep(.001)
+        finished.set()
+        return []
+
+    monkeypatch.setattr(psutil.Process, 'net_connections', sockets)
+    with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+        assert await local_origin.check(_accepted(stack, server, table))
+        assert finished.is_set() and 'reason=lookup_timeout' not in caplog.text
+
+
+@pytest.fixture
+def ready_listener(bound, monkeypatch):
+    monkeypatch.setenv('AVIBE_DESKTOP_RUNTIME_ID', 'a' * 64)
+    monkeypatch.setattr(runtime, 'resolve_service_owner_pid', lambda **kwargs: os.getpid())
+    monkeypatch.setattr(runtime, 'service_instance_migrating', lambda pid: False)
+    monkeypatch.setattr(runtime, 'database_migration_in_progress', lambda: False)
+    monkeypatch.setattr('storage.lock.migration_lock_state', lambda path: 'free')
+    monkeypatch.setattr('vibe.internal_client.health_identity', AsyncMock(return_value={
+        'desktop_runtime_id': 'a' * 64, 'device_staged_generation': 'b' * 32,
+    }))
+    _record()
+    return {'schema_version': 1, 'product': 'avibe', 'ready': True, 'desktop_runtime_id': 'a' * 64}
+
+
+@pytest.mark.parametrize('adoption', [False, True], ids=['after-receipt', 'adoption'])
+async def test_startup_probes_with_both_workers_busy(ready_listener, adoption, lookups, caplog):
+    release = threading.Event()
+    jobs = [local_origin._WORKERS.submit(lambda: release.wait(6)) for _ in range(2)]
+    try:
+        async with _listener() as client:
+            if adoption:
+                assert await asyncio.wait_for(asyncio.to_thread(runtime.ui_server_compatible, '127.0.0.1',
+                                                                client.base_url.port), 1.5)
+            else:
+                reply = await asyncio.wait_for(client.get('/ready'), 1.5)
+                assert reply.status_code == 200 and reply.json() == ready_listener
+            assert not lookups and 'reason=lookup_timeout' not in caplog.text and 'reason=unprepared' not in caplog.text
+    finally:
+        release.set()
+        await asyncio.gather(*(asyncio.wrap_future(job) for job in jobs))
+
+
+async def test_exact_get_probes_do_not_set_connection_origin(ready_listener, lookups, caplog):
+    async with _listener() as client:
+        first = await client.get('/ready')
+        assert first.json() == ready_listener
+        assert (await client.get('/health')).json() == {'status': 'ok'}
+        assert not lookups and 'reason=unprepared' not in caplog.text
+        next_reply = await client.get('/api/session')
+        assert first.extensions['network_stream'] is next_reply.extensions['network_stream']
+        _nonlocal(next_reply)
+        for method, path in [('POST', '/ready'), ('HEAD', '/health'), ('GET', '/ready/'), ('GET', '/%68ealth')]:
+            assert (await client.request(method, path, headers={'Connection': 'close'})).status_code == 503
+
+
+async def test_health_challenge_requires_completed_local_lookup(ready_listener, monkeypatch):
+    monkeypatch.setattr(ui, '_DEVICE_LISTENER', 'c' * 32)
+    attempts = Mock(side_effect=[psutil.AccessDenied(), OSError(errno.EMFILE, 'test'), []])
+    monkeypatch.setattr(psutil.Process, 'net_connections', attempts)
+    async with _listener() as client:
+        for expected in (False, False, True):
+            r = await client.get('/health', headers={proof.CHALLENGE: 'd' * 32})
+            assert r.status_code == 200 and r.json() == {'status': 'ok'}
+            assert (proof.ACK in r.headers) is expected and (proof.LISTENER in r.headers) is expected
+        assert attempts.call_count == 3
+
+
+async def test_signed_origin_probe_policy(ready_listener, lookups):
+    headers = {'Host': 'alex.avibe.bot', 'CF-Ray': 'test', 'Accept': 'application/json'}
+    async with _listener() as client:
+        assert (await client.get('/health', headers=headers)).json() == {'status': 'ok'}
+        ready = await client.get('/ready', headers=headers)
+        assert ready.status_code == 401 and ready.json()['error'] == 'remote_access_login_required'
+        assert not lookups
+        assert (await client.get('/ready')).json() == ready_listener
 
 
 async def test_unlisted_executable_permission_does_not_mark_scan_incomplete(bound, monkeypatch, caplog):

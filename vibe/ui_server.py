@@ -4843,8 +4843,10 @@ async def health():
     result = jsonify(await asyncio.to_thread(_health_payload))
     result.headers["Cache-Control"] = "no-store"
     if _DEVICE_LISTENER is not None and _is_direct_loopback_connection():
-        from vibe.device_listener_readiness import CHALLENGE, acknowledgement
-        result.headers.update(await acknowledgement(_DEVICE_LISTENER, request.headers.get(CHALLENGE)))
+        from vibe.device_listener_readiness import CHALLENGE, _valid, acknowledgement
+        challenge = request.headers.get(CHALLENGE)
+        if _valid(challenge) and await local_origin.confirmed(request._request.scope):
+            result.headers.update(await acknowledgement(_DEVICE_LISTENER, challenge))
     return result
 
 
