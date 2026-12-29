@@ -128,11 +128,13 @@ def card_topic_unnamed(conn: Connection, reader, person: str | None, begun: str 
     another one may be running, which then has nothing to do with it. None is the main chat, also when he did not
     speak in the Turn at all, or it began in a chat app, whose message ids are not ours. A mark on a Show Page is
     speaking too; an emoji on a message only where he said nothing else. What somebody else says in the main chat
-    meanwhile does not move his card.
+    meanwhile does not move his card. A Turn that carries on another one, after a wait for the quota or a Retry, has no
+    words of his: they stand in that one.
     """
     from core.show_session_events import SHOW_TRIGGER_KIND
     from storage import project_access_service
     from storage.message_deliveries import active_turn
+    from storage.message_revisions import work_of
     from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY, resource_user_context_from_metadata
     from vibe.authorization import instance_owner_context, same_person
 
@@ -145,12 +147,12 @@ def card_topic_unnamed(conn: Connection, reader, person: str | None, begun: str 
         turn = (active_turn(conn, person) or {}).get("id")
     if not turn:
         return None
-    said = conn.execute(
+    said = next((rows for one in work_of(conn, turn) if (rows := conn.execute(
         select(d.id, d.room_id, d.dedupe_key, m.metadata_json).join(messages, m.id == d.message_id)
-        .where(d.turn_id == turn, d.state == "accepted",
+        .where(d.turn_id == one, d.state == "accepted",
                (m.author == "user") | ((m.author == "harness") & m.author_name.in_(SHOW_TRIGGER_KIND.values())))
         .order_by(d.turn_position.desc())
-    ).mappings().all()
+    ).mappings().all())), [])
     for row, said_by in sorted(((row, json.loads(row["metadata_json"] or "{}")) for row in said),
                                key=lambda each: each[1].get("reaction") is True):
         # Without a snapshot it was said at this machine. One that no longer holds is somebody unknown.

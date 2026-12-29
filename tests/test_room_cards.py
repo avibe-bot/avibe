@@ -93,6 +93,42 @@ async def test_a_card_says_whether_its_turn_began_in_the_room_it_stands_in(talk,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('again', ['quota', 'retry'])
+async def test_after_a_cut_a_card_stands_where_he_had_asked(talk, ask, again):  # noqa: F811
+    """The Turn that goes on has no words of his. The card went to the main chat, and in his topic he waited beside nothing."""
+    from storage import message_deliveries as store, messages_service
+    from storage.background_turn_runs import run_update_event_transaction
+    from storage.models import agent_sessions
+    from tests.test_partner_topic_talk import _start_topic, local_owner
+    from tests.test_quota_episode import _accept, _fail, _manager
+    from tests.two_rooms import begin
+
+    engine, owner, wakes = talk
+    if again == 'quota':
+        with engine.begin() as conn:
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == PERSON).values(agent_backend='vibey', model='fixture-model'))
+        owner, gate = local_owner(), _manager(engine)
+        here = create(owner, 'main')
+        send(owner, here, 'Do this')
+        context, _ = await _start_topic(gate, engine, PERSON, wakes[0])
+        await _fail(gate, context, 0)
+        await _accept(gate, PERSON)
+    else:
+        here = create(owner, 'main')
+        send(owner, here, 'Do this')
+        turn = await begin(engine, wakes[-1], 'turn_cut')
+        with run_update_event_transaction(engine) as conn:
+            store.terminalize_turn(conn, turn, outcome='failed', settled_by='terminal_result', evidence_kind='terminal_result', evidence={})
+            notice = messages_service.append(
+                conn, session_id=PERSON, scope_id=None, platform='avibe', author='agent', source='agent', message_type='notify', text='Failed',
+                metadata={'backend': 'vibey', 'event': 'backend_failure', 'turn_id': turn, 'failure_id': 'turn:' + turn})
+        assert owner('POST', f'/api/sessions/{PERSON}/messages', payload={'retry_for': notice['id']}).status_code in (200, 202)
+        await begin(engine, wakes[-1], 'turn_again')
+    assert ask('LATER_KEY') == 0
+    assert set(cards(owner, here)) == {'LATER_KEY'} and not cards(owner, PERSON)
+
+
+@pytest.mark.asyncio
 async def test_a_card_nobody_placed_stands_where_he_spoke_last_in_this_turn(talk, ask, management_http, capsys):  # noqa: F811
     """He waits where he spoke. The command says where that is, and ``--topic`` always wins (owner's rule 6, 2026-12-26)."""
     from tests.two_rooms import begin, hear

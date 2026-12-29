@@ -327,21 +327,15 @@ def _open_question(conn: Connection, turn_id: str) -> tuple[list[str], Mapping[s
     A Turn that goes on after a wait for the quota, a Retry or a failure has no words of his: they stand in the Turn it
     carries on, and so may the answer.
     """
-    from storage.message_revisions import goes_on_from
+    from storage.message_revisions import work_of
     from storage.session_delegations import turn_took_person_input
 
-    turns, waiting = [], {turn_id}
-    while waiting and len(turns) < 50:
-        # Where more than one was cut, what he said last counts.
-        turn = conn.execute(sql("SELECT id FROM session_turns WHERE id IN (SELECT value FROM json_each(:ids)) ORDER BY created_at DESC, id DESC LIMIT 1"),
-                            {"ids": json.dumps(sorted(waiting))}).scalar()
-        if turn is None:
-            break
+    turns = []
+    for turn in work_of(conn, turn_id):
         turns.append(turn)
         heard = _heard_last(conn, turn)
         if heard or turn_took_person_input(conn, turn, own=True):
             return turns, heard
-        waiting = (waiting | goes_on_from(conn, turn)) - set(turns)
     return [], None
 
 

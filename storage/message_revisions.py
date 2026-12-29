@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import json
 import logging
 from types import SimpleNamespace
+from typing import Iterator
 
 from sqlalchemy.engine import Connection
 
@@ -240,6 +241,20 @@ def goes_on_from(conn: Connection, turn: str) -> set[str]:
         found |= _input_parents(row['id'], row['delivery_history_json'], _input_route(facts)[0], facts,
                                 carried=store.continues_context(row))
     return found
+
+
+def work_of(conn: Connection, turn: str) -> Iterator[str]:
+    """This Turn and those whose work it carries on, the newest first: where more than one was cut, what he said last counts."""
+    seen, waiting = [], {turn}
+    while waiting and len(seen) < 50:
+        turn = conn.exec_driver_sql(
+            'SELECT id FROM session_turns WHERE id IN (SELECT value FROM json_each(?)) ORDER BY created_at DESC, id DESC LIMIT 1',
+            (json.dumps(sorted(waiting)),)).scalar()
+        if turn is None:
+            return
+        yield turn
+        seen.append(turn)
+        waiting = (waiting | goes_on_from(conn, turn)) - set(seen)
 
 
 def _input_parents(did, history, spec, facts, *, carried=True):
