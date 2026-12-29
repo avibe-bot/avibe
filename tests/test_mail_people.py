@@ -133,7 +133,7 @@ def test_what_a_partner_reads_goes_by_contacts_as_they_are_now(homes, shell, pos
     entry = _two(homes, "add", address="li@acme.example")
     plans = _plans(homes, lambda: shell("Two", "inbox", "read", number))
     assert "SCAN" not in str([plan for plan in plans if "mail_" in plan]), plans
-    assert "and the address is in your user's Contacts" in shell("Two", "inbox", "read", number)[1]
+    assert "from an address in your user's Contacts" in shell("Two", "inbox", "read", number)[1]
     _two(homes, "remove", id=entry["id"])
     assert "Ordinary mail from a stranger" in shell("Two", "inbox", "read", number)[1]
 
