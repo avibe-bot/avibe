@@ -42,6 +42,7 @@ from storage import (
 )
 from storage.agent_transcript import (
     SQLiteTranscriptStore,
+    TranscriptError,
     _settled_result,
     call_instance_result,
     recovered_watch_ids,
@@ -1001,10 +1002,14 @@ async def test_corrupt_or_missing_blobs_fail_closed_everywhere(tmp_path: Path, d
                 agent_events_service.list_session_events(conn, session_id="ses_pb")
             with pytest.raises(PayloadBlobError):
                 tool_activity_service.response_steps(conn, session_id="ses_pb", response_ids=(resp.row_id,))
-            with pytest.raises(PayloadBlobError):
+            with pytest.raises(TranscriptError) as runtime_err:
                 agent_runtime_transcript.read_runtime(conn, "ses_pb")
+            assert runtime_err.value.model_row is not None
         with pytest.raises(PayloadBlobError):
             await store.load("ses_pb")
+        with pytest.raises(TranscriptError) as run_err:
+            await store.load_for_run("ses_pb")
+        assert run_err.value.model_row is not None
         fake_agent = types.SimpleNamespace(_engine=engine)
         with pytest.raises(PayloadBlobError):
             VibeyAgent._committed_tool_result(fake_agent, ev.row_id)

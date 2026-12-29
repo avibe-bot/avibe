@@ -73,7 +73,8 @@ def _range(
                 conditions.append(table.c.context_seq <= bound)
             rows = list(conn.execute(select(table).where(*conditions)).mappings())
             if table is agent_events:
-                rows = hydrate_event_rows(conn, rows)
+                # One lost blob is one unreadable row, not a history that no reset can leave behind.
+                rows = hydrate_event_rows(conn, rows, keep_damaged=True)
             for row in rows:
                 try:
                     entries.append(decode(member, row))

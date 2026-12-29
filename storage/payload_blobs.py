@@ -381,8 +381,11 @@ def hydrate_event_rows(
     rows: Sequence[Mapping[str, Any]],
     *,
     tool_result_only: bool = True,
+    keep_damaged: bool = False,
 ) -> list[Mapping[str, Any]]:
-    """Batch-hydrate ``content_json`` for ``tool_result`` rows with zero overhead when inline."""
+    """Batch-hydrate ``content_json`` for ``tool_result`` rows with zero overhead when inline.
+
+    ``keep_damaged``: a row whose blob is lost stays as it is stored, for a caller that judges each row by itself."""
     candidate_indices: list[int] = []
     candidate_jsons: list[str] = []
     for index, row in enumerate(rows):
@@ -395,7 +398,17 @@ def hydrate_event_rows(
     if not candidate_indices:
         return list(rows)
 
-    hydrated_jsons = hydrate_tool_result_batch(conn, candidate_jsons)
+    try:
+        hydrated_jsons = hydrate_tool_result_batch(conn, candidate_jsons)
+    except PayloadBlobError:
+        if not keep_damaged:
+            raise
+        hydrated_jsons = []
+        for raw in candidate_jsons:
+            try:
+                hydrated_jsons.append(hydrate_tool_result(conn, raw))
+            except PayloadBlobError:
+                hydrated_jsons.append(raw)
     output = list(rows)
     for index, orig, hydrated in zip(candidate_indices, candidate_jsons, hydrated_jsons):
         if hydrated is not orig:

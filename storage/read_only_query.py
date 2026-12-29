@@ -281,6 +281,9 @@ def _where_words_stand(conn: sqlite3.Connection, statement: str) -> tuple[str | 
     The second line is for a query without rows: it compared a ``session_id`` with a topic's, and not in a way that
     ``transcript`` answers for certain."""
     tables = {match.group(1).lower() for match in _TABLE_REFERENCE.finditer(statement)}
+    if "agent_events" in tables and "tool_result" in statement and "tool_results" not in tables:
+        return ("agent_events keeps only a few fields of an older tool result. tool_results has the same columns, and each "
+                "result in full."), None
     by_id, asked = set(_TOPIC_ID.findall(statement)), set(_asked_ids(statement))
     # Asked beside its partner, a topic's words come under the partner's id alone. Turns are always the partner's.
     found = "turns" not in tables and by_id & asked and not any(sid.startswith(BOT_SESSION_ID_PREFIX) for sid in asked)
