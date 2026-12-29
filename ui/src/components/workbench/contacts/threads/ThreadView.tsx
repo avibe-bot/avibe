@@ -502,13 +502,14 @@ function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: {
     <div
       data-letter-body=""
       data-letter-html="ok"
-      data-untrusted-markdown=""
       className={clsx(
-        'vr-markdown vr-markdown--inherit-size min-w-0 max-w-full text-sm leading-relaxed text-foreground',
+        'min-w-0 max-w-full text-sm leading-relaxed text-foreground',
         cut ? 'relative max-h-[15rem] overflow-hidden' : 'overflow-x-auto',
       )}
     >
-      {htmlResult.content}
+      <div data-untrusted-markdown="" className="vr-markdown vr-markdown--inherit-size min-w-0 max-w-full">
+        {htmlResult.content}
+      </div>
       {cut ? (
         <div
           aria-hidden="true"

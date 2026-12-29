@@ -535,8 +535,13 @@ describe('a mail thread, open', () => {
     });
     render(<SendLetterCard letter={formatted} partner={partner} subject="Plan" now={NOW} inContacts={false} />);
     const body = document.querySelector<HTMLElement>('[data-letter-body]')!;
+    const inner = body.querySelector<HTMLElement>('[data-untrusted-markdown]');
     expect(body.getAttribute('data-letter-html')).toBe('ok');
-    expect(body.hasAttribute('data-untrusted-markdown')).toBe(true);
+    expect(inner).not.toBeNull();
+    // text-sm stays on the outer wrapper while vr-markdown--inherit-size sits inside so formatted mail renders at 14px, not 16px.
+    expect(body.className).toContain('text-sm');
+    expect(body.className).not.toContain('vr-markdown--inherit-size');
+    expect(inner?.className).toContain('vr-markdown--inherit-size');
     expect(body.querySelector('strong')?.textContent).toBe('Friday');
     expect(body.querySelector('ol > li')?.getAttribute('value')).toBe('3');
     expect(body.querySelector('table th')?.textContent).toBe('Item');
