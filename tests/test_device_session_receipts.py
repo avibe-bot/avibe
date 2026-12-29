@@ -314,7 +314,7 @@ async def test_terminal_copy_depends_on_attributed_output_and_actual_outcome(rec
 
 
 async def test_absolute_quick_reply_deadline_bounds_slow_reads_after_admission(receipt_owner, monkeypatch):
-    """A simulated slow commit leaves <300ms; a blocked read must yield a transition."""
+    """After real admission, a simulated 200ms reply window cancels a blocked read."""
     import time
     from core.handlers import device_session
 
@@ -322,22 +322,29 @@ async def test_absolute_quick_reply_deadline_bounds_slow_reads_after_admission(r
     original_submit = h.owner.submit
     clock = SimpleNamespace(time=time.time, monotonic=time.monotonic, monotonic_ns=time.monotonic_ns)
     monkeypatch.setattr(device_session, "time", clock)
+    admission_deadline = time.time() + 2
     async def submit(*args, **kwargs):
         state = await original_submit(*args, **kwargs)
-        clock.time = lambda: time.time() + 3.7
+        # Real admission gets its own allowance. Only afterward simulate the
+        # end of capture's absolute reply budget: +4 - 3.6 - 0.2 margin = 0.2s.
+        clock.time = lambda: admission_deadline + 3.6
         return state
+    entered = asyncio.Event()
     cancelled = asyncio.Event()
     async def blocked_read(*args):
+        entered.set()
         try:
             await asyncio.Event().wait()
         finally:
             cancelled.set()
     monkeypatch.setattr(h.owner, "submit", submit)
     monkeypatch.setattr(h.owner, "read", blocked_read)
+    # This covers admission plus the short window, but cannot pass if answer()
+    # incorrectly waits its full four seconds after submission.
     await asyncio.wait_for(h.owner.answer(h.peer, h.conversation.id, str(uuid4()), "Question", h.emit,
-                                         deadline=time.time() + .1), .8)
-    assert cancelled.is_set()
-    assert len(h.speech) == 1 and "take care" in h.speech[0]
+                                         deadline=admission_deadline), 3)
+    assert entered.is_set() and cancelled.is_set()
+    assert h.speech == [h.owner._copy("sessionTransition", name=h.conversation.display_name)]
 
 
 async def test_sqlite_writer_contention_releases_pairing_lock_and_rechecks_unpair(receipt_owner):

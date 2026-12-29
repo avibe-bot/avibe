@@ -387,3 +387,27 @@ Chinese catalogs, `vibe/runtime.py` and `vibe/ui_server.py`; upstream changes
 concern mail/memory copy and routes, and a service PID reservation from another
 home. They do not modify the UI PID-token helper or voicebox consumers.
 This inventory does not claim that a rebased or merged head was tested.
+
+### Third-review test timing closure
+
+Independent review of `91627416e2` closed N1 and found one new test-only P3,
+T1: the short-answer test's 100 ms allowance covered real admission I/O before
+the simulated clock offset took effect. Its earlier `deadline_expired`
+failure therefore did not reach the slow-read behavior under test. The
+reviewer's integrated run passed 631 cases with no skips, but that did not
+resolve the observed timing sensitivity.
+
+Decision 1699 limits the fix to that test and this evidence. Admission now
+has a two-second real budget. Only after successful admission, the module's
+wall clock is fixed at `admission_deadline + 3.6`; the four-second extension
+minus the 200 ms reply margin leaves a 200 ms read window independently of
+admission duration. Monotonic time and the event loop are unchanged. A
+three-second outer watchdog accommodates admission and the short read while
+still failing an incorrect full four-second wait. The test asserts that the
+blocked read entered and was cancelled, and that exactly the transition
+sentence was emitted. No production budget or implementation changes.
+
+Validation: the focused test passed five consecutive runs in fresh processes;
+the complete 48-case receipts file passed twice in fresh processes. Ruff and
+diff whitespace checks passed. Earlier failure evidence remains recorded
+above; these bounded repetitions are not a claim about all machine loads.
