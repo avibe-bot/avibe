@@ -204,7 +204,7 @@ def test_what_he_put_into_the_chat_goes_out_under_its_own_name(out, tmp_path):
     assert [file["name"] for file in call["files"]] == ["时间安排.txt", "时间安排.txt", "0ff1ce00-aaaa_.txt", "0badcafe_.txt"]
     with out.homes.use("Two").engine.connect() as conn:
         assert mail_sending._called(conn, ["/no/\ud800"]) == mail_sending._called(conn, []) == {}
-    assert "gpj.setup.exe" in out.send("Here.", "--file", str(gone))[1] and len(out.relay.amazon) == 1  # And what it was is what counts for its kind.
+    assert "files of this kind" in out.send("Here.", "--file", str(gone))[1] and len(out.relay.amazon) == 1  # And what it was is what counts for its kind.
 
 
 def test_a_file_that_becomes_a_pipe_holds_nobody_up(out, tmp_path):
