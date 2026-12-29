@@ -183,14 +183,13 @@ def _configure_opencode(ui: LocalUiClient, opencode_bin: Path, *, enabled: bool)
     oc = agents.setdefault("opencode", {})
     oc["enabled"] = enabled
     oc["cli_path"] = str(opencode_bin)
-    # Put OpenCode in direct (native) credential custody so native provider auth endpoints are authorized.
-    hub = cfg.setdefault("model_hub", {})
-    hub_agents = hub.setdefault("agents", {})
-    hub_oc = hub_agents.setdefault("opencode", {})
-    hub_oc["mode"] = "direct"
     st2, res = ui.request("POST", "/api/config", cfg)
     if st2 != 200 or res.get("ok") is False:
         raise RuntimeError(f"post_config_failed:{st2}:err={_scrub(res.get('error') or '')}:msg={_scrub(res.get('message') or '')}")
+    # Switch OpenCode to direct (native) credential custody via the supported Model Hub API.
+    st3, res3 = ui.request("PATCH", "/api/models/agents/opencode/mode", {"mode": "direct"})
+    if st3 != 200 or res3.get("ok") is False:
+        raise RuntimeError(f"patch_mode_failed:{st3}:err={_scrub(res3.get('error') or '')}:msg={_scrub(res3.get('message') or '')}")
 
 
 def _inspect_env_state(venv: Path, env: dict[str, str]) -> dict[str, Any]:
