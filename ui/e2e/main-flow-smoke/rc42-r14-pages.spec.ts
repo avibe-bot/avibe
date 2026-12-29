@@ -132,15 +132,18 @@ test('rc42 Row 14 (#6942, #6944, #6949, #6952, #6938): Page changes + Stranger A
       await expect(scroller).toBeVisible({ timeout: 15_000 });
       await expect(desk.locator('aside [data-bot-handle]')).toHaveCount(8, { timeout: 12_000 });
       await desk.waitForTimeout(250);
-      const box = (await scroller.boundingBox())!;
-      await desk.mouse.move(box.x + box.width / 2, box.y + 50);
+      await expect
+        .poll(async () => scroller.evaluate((n) => n.scrollHeight > n.clientHeight + 1), { timeout: 10_000 })
+        .toBe(true);
       await expect
         .poll(
           async () => {
+            const box = (await scroller.boundingBox())!;
+            await desk.mouse.move(box.x + box.width / 2, box.y + Math.min(80, box.height / 2));
             await desk.mouse.wheel(0, 220);
             return scroller.evaluate((n) => n.scrollTop);
           },
-          { timeout: 8_000 },
+          { timeout: 10_000 },
         )
         .toBeGreaterThan(20);
       await expect(scroller).toHaveClass(/bot-strip-more-above/, { timeout: 5_000 });
@@ -235,7 +238,7 @@ test('rc42 Row 14 (#6942, #6944, #6949, #6952, #6938): Page changes + Stranger A
     await desk.mouse.move(fromPt.x, fromPt.y);
     await desk.mouse.down();
     await desk.mouse.move(toPt.x, toPt.y, { steps: 6 });
-    await desk.mouse.move(-20, toPt.y, { steps: 3 });
+    await desk.mouse.move(1460, toPt.y, { steps: 3 });
     await desk.mouse.up();
     await desk.mouse.move(toPt.x, toPt.y + 120);
     await expect(toolbar).toBeVisible({ timeout: 5_000 });
