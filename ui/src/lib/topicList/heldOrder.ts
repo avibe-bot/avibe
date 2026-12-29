@@ -434,7 +434,7 @@ export interface LiveTopicGroupSlice {
   total: number;
   hasMore: boolean;
   loadingMore?: boolean;
-  /** Optional preview cap (e.g. 5 for root, 8 for an open Project). Freezing captures
+  /** Optional preview cap (e.g. 8 for root and open Projects). Freezing captures
    *  up to `limit` IDs while keeping the full `rows` available to refresh displaced rows. */
   limit?: number;
   /** Whether 「加载更多」 stands at the end of this slice. */
