@@ -349,6 +349,12 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
         </button>
       </div>
 
+      {mailbox.registering && mailbox.snapshot?.waits ? (
+        <p data-mailbox-waits={mailbox.snapshot.waits} className="px-1 text-xs leading-relaxed text-foreground">
+          {t(mailbox.snapshot.waits === 'allow' ? 'letters.mailbox.card.waitsAllow'
+            : mailbox.snapshot.waits === 'pair_again' ? 'letters.mailbox.card.waitsPairAgain' : 'letters.mailbox.card.waitsLater')}
+        </p>
+      ) : null}
       {visibleRestoreError ? <p role="alert" className="px-1 text-xs text-destructive-ink">{visibleRestoreError}</p> : null}
       <p className="px-1 pt-0.5 text-xs leading-relaxed text-muted">
         {t(

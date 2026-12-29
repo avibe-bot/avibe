@@ -92,12 +92,42 @@ def _json(raw: str | None):
 OUTSIDE_WORD = "letters.outside_word"
 SEEN = "letters.seen."  # And after it a thread: up to when its user has seen it.
 SENDING_WORD = "letters.sending_word"  # What avibe.bot said last about sending from here.
+WAITS = "letters.waits"  # Why a mailbox of here is not registered yet, and since when.
 
 
 def outside_word(conn: Connection) -> str | None:
     """What avibe.bot said last about ordinary mail under this name: open, closed or taken."""
     word = conn.scalar(select(state_meta.c.value_json).filter_by(key=OUTSIDE_WORD))
     return json.loads(word) if word else None
+
+
+def waits(conn: Connection) -> str | None:
+    """Why a mailbox that says that it is being registered still does after a minute: `allow` this computer the key, `pair_again`, or `later`,
+    for whatever ends by itself."""
+    from core.mail import _now
+
+    said = _json(conn.scalar(select(state_meta.c.value_json).filter_by(key=WAITS))) or {}
+    return said.get("why") if said.get("since", "~") <= (_now() - timedelta(minutes=1)).isoformat() else None
+
+
+def waiting(engine) -> bool:
+    with engine.connect() as conn:
+        return conn.scalar(select(state_meta.c.key).filter_by(key=WAITS)) is not None
+
+
+def remember_waits(conn: Connection, why: str | None) -> bool:
+    """Since when it does not work stays, whatever the reason is by now. Whether anything has changed."""
+    from core.mail import _now
+
+    row = conn.execute(select(state_meta.c.value_json).filter_by(key=WAITS)).first()
+    if not why:
+        return bool(conn.execute(state_meta.delete().filter_by(key=WAITS)).rowcount)
+    said, now = _json(row.value_json) if row else None, _now().isoformat()
+    if said and said.get("why") == why:
+        return False
+    values = dict(value_json=json.dumps(dict(why=why, since=(said or {}).get("since", now))), updated_at=now)
+    conn.execute(insert(state_meta).values(key=WAITS, **values).on_conflict_do_update(index_elements=["key"], set_=values))
+    return True
 
 
 def address_suffix(conn: Connection) -> str:

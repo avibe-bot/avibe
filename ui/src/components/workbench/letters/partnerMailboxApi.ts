@@ -74,6 +74,8 @@ export interface PartnerMailboxesSnapshot {
   /** Whether ordinary mail goes out too, as avibe.bot has said for this Avibe; absent while it has not said it, so before the first mailbox. */
   sending?: boolean;
   registering?: boolean;
+  /** Why it is still being registered after a minute. */
+  waits?: 'allow' | 'pair_again' | 'later';
   bots: PartnerMailboxBot[];
 }
 
@@ -154,6 +156,7 @@ export function parsePartnerMailboxesSnapshot(raw: unknown): PartnerMailboxesSna
     ...(raw.outside === 'open' || raw.outside === 'taken' ? { outside: raw.outside } : {}),
     ...(typeof raw.sending === 'boolean' ? { sending: raw.sending } : {}),
     ...(raw.registering === true ? { registering: true } : {}),
+    ...(raw.waits === 'allow' || raw.waits === 'pair_again' || raw.waits === 'later' ? { waits: raw.waits } : {}),
     bots: parseItems(raw.bots, parsePartnerMailboxBot),
   };
 }

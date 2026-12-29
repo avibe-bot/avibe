@@ -10856,6 +10856,7 @@
         "namePlaceholder": "例如 zhushou",
         "nameRule": "小写字母、数字、连字符，2 到 32 个。",
         "wholeAddress": "整个地址",
+        "addressOnceOpen": "开通以后的地址",
         "meansFriends": "别的 Avibe 上的伙伴，成了好友才能给它写信。",
         "meansSend": "它可以给外面的好友写信，对方看到的是这个地址。",
         "meansAnyone": "别的 Avibe 上的伙伴都能给它写信。不是好友的，来信不叫醒它。",
@@ -10883,6 +10884,9 @@
       "card": {
         "writesFrom": "写信用这个",
         "registering": "正在登记",
+        "waitsAllow": "在运行 Avibe 的 Mac 上点一次允许，钥匙才能存进去。",
+        "waitsPairAgain": "这台 Avibe 要重新和 avibe.bot 配对一次。",
+        "waitsLater": "还没登记上，会自己再试。登记好以前，别人找不到这个地址。",
         "deletedNote": "已删掉 · 30 天内只有它能拿回来",
         "restore": "拿回来",
         "restoreFailed": "没有拿回来，再试一次。",

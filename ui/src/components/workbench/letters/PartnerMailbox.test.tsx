@@ -577,6 +577,44 @@ describe('PartnerMailbox (Cut 1)', () => {
     expect(screen.queryByText('它还没有邮箱。别的 Avibe 上的伙伴找不到它，它也不能给外面写信。')).toBeNull();
   });
 
+  it.each([
+    ['allow', '在运行 Avibe 的 Mac 上点一次允许，钥匙才能存进去。'],
+    ['pair_again', '这台 Avibe 要重新和 avibe.bot 配对一次。'],
+    ['later', '还没登记上，会自己再试。登记好以前，别人找不到这个地址。'],
+  ] as const)('says why it is still being registered (%s), once it is told so, and looks again by itself until it is', async (waits, line) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const made = (more: object) => createFakePartnerMailboxServer({ avibe: 'studio', bots: MAILBOX_SCENE_FIXTURES.registering.bots, ...more });
+    let server = made({ registering: true });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    renderMailbox({ bot: 'main' });
+    expect(await screen.findByText('正在登记')).toBeTruthy();
+    expect(document.querySelector('[data-mailbox-waits]')).toBeNull();
+    server = made({ registering: true, waits });
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    expect(await screen.findByText(line)).toBeTruthy();
+    server = made({ waits });
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    await waitFor(() => expect(screen.queryByText('正在登记')).toBeNull());
+    expect(screen.queryByText(line)).toBeNull();
+    const calls = apiFetchMock.mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(apiFetchMock.mock.calls.length).toBe(calls); // Registered: nobody asks any more.
+  });
+
+  it('shows the address before it is open as one that is not there yet', async () => {
+    const server = createFakePartnerMailboxServer({ avibe: 'studio', strangers: true, bots: [], suggestions: { main: 'helper' } });
+    apiFetchMock.mockImplementation((path, init) => server.handleRequest(path, init).then((r) => r!));
+    renderMailbox({ bot: 'main' });
+    fireEvent.click(await screen.findByRole('button', { name: '开通邮箱' }));
+    const dialog = await screen.findByRole('dialog');
+    const shown = (await within(dialog).findByText('helper@studio')).closest('.select-none')!;
+    expect(shown.className).toContain('text-muted');
+    expect(within(dialog).getByText('开通以后的地址')).toBeTruthy();
+    expect(within(dialog).queryByText('整个地址')).toBeNull();
+    fireEvent.click(within(dialog).getByRole('button', { name: '开通' }));
+    expect((await screen.findByText('helper@studio')).closest('.select-none')).toBeNull();
+  });
+
   it('copies address with 2s checkmark feedback (sr-only status without jump), selects text when clipboard fails, and shares on mobile', async () => {
     const server = createFakePartnerMailboxServer({
       avibe: 'studio',

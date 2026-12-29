@@ -323,6 +323,19 @@ def test_everybody_may_open_a_mailbox_and_one_row_stops_letters_at_once(manageme
     assert released() == [True, True, False, False]
 
 
+def test_the_page_says_why_it_is_still_being_registered_and_only_then(management_http, asked):
+    client, headers = _personal()
+    assert client.request("POST", ROOT + "/open", json={"bot": "main", "name": "desk"}, headers=headers).status_code == 200
+    page = client.get(ROOT).get_json()
+    assert page["registering"] and "waits" not in page
+    with get_cached_sqlite_engine().begin() as conn:
+        assert mail_names.remember_waits(conn, "allow") and not mail_names.remember_waits(conn, "allow")
+        conn.execute(models.state_meta.update().filter_by(key=mail_names.WAITS).values(value_json='{"why": "allow", "since": "2026-01-01"}'))
+    assert client.get(ROOT).get_json()["waits"] == "allow"
+    assert client.request("POST", ROOT + "/close", json={"bot": "main"}, headers=headers).status_code == 200
+    assert "waits" not in client.get(ROOT).get_json()
+
+
 def test_nothing_opens_where_avibe_bot_carries_no_letters_for_this_avibe(management_http, asked):
     """Its address would lead nowhere, and its card would say for ever that it is being registered."""
     client, headers = _personal()

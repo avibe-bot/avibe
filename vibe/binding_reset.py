@@ -335,7 +335,7 @@ def _advance(record, *, open_source=None):
             # After the first write: an optional step needs the transaction it must not lose.
             from storage import device_proofs
             device_proofs.end(conn, int(time.time()))
-            conn.execute(state_meta.delete().where(state_meta.c.key.in_(("mail.exchange", mail_names.OUTSIDE_WORD, mail_names.SENDING_WORD))
+            conn.execute(state_meta.delete().where(state_meta.c.key.in_(("mail.exchange", mail_names.OUTSIDE_WORD, mail_names.SENDING_WORD, mail_names.WAITS))
                                                    | state_meta.c.key.startswith(mail_names.SEEN, autoescape=True)))
             # A new pairing must not inherit correspondents, wire references
             # or delivery work. Replay decisions follow the key in artifacts.

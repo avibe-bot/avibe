@@ -21,7 +21,7 @@ from sqlalchemy.engine import Engine
 from config.paths import get_state_dir
 from config.v2_config import V2Config
 from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
-from core import mail, mail_asks, mail_files, mail_handover, mail_key_notices, mail_notice, mail_own, mail_pins
+from core import mail, mail_asks, mail_files, mail_handover, mail_key_notices, mail_names, mail_notice, mail_own, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
 from core.mail_friend_exchange import FriendExchange
@@ -121,6 +121,10 @@ def _now() -> float:
 def _unexpected(place: str, exc: Exception) -> None:
     # Never attach the exception, message, request or traceback to the record.
     logging.getLogger(__name__).warning("Mail exchange %s: %s", place, type(exc).__name__)
+
+
+#: What a user can do about it. Everything else ends by itself.
+_WAITS = {State.KEYCHAIN: "allow", State.REBIND: "pair_again", State.AUTH: "pair_again"}
 
 
 def _future(stamp: float) -> bool:
@@ -972,6 +976,7 @@ class MailExchange:
         self.strangers: Hand | None = None
         self.polled_at: float | None = None
         self.paused: tuple[State, str] | None = None  # What the log has been told last.
+        self.waits: str | None = ""  # What the page has been told last. At the start nobody knows what an earlier run has left.
         self.lane_busy = False
         self._scope = None
 
@@ -1095,16 +1100,34 @@ class MailExchange:
                 _unexpected("expiry", secondary)
         return round_.submission or (round_.unqueued(Outcome.UNAVAILABLE) if submit else None)
 
+    def _tell_why(self, round_: _Round | None) -> None:
+        """For the page, where a mailbox says that it is being registered: why it still does. Once it is, a pause is nobody's concern."""
+        known = round_ is not None and round_.marker.withdraw and round_.marker.registered_label == round_.label
+        why = None if known or self.state in (State.READY, State.OFF, State.UNPAIRED) else _WAITS.get(self.state, "later")
+        if why == self.waits:
+            return
+        try:
+            if why or mail_names.waiting(self.engine):  # Without a word to take back nothing is written: so it is at every start of nearly everybody.
+                with mail.transaction(self.engine) as conn:
+                    reserve_write_lock(conn)
+                    changed = mail_names.remember_waits(conn, why)
+                if changed:
+                    publish_mailboxes_updated()
+        except Exception as exc:
+            return _unexpected("reason", exc)  # A round never fails over it. The next one tells it.
+        self.waits = why
+
     def tick(self, *, wake: bool = False, links_back: bool = False) -> float:
         """Run on the supervisor's worker; never let data-bearing exceptions reach its logger."""
-        self.lane_busy = False
+        self.lane_busy, round_ = False, None
         try:
             with self.engine.connect() as conn:
                 if not letters_released(conn):
                     self.state = State.OFF
                     return 0
             with MigrationFileLock(get_state_dir() / "mail-exchange.lock", timeout_seconds=0):
-                self._cycle(_Round(self), wake=wake, links_back=links_back)
+                round_ = _Round(self)
+                self._cycle(round_, wake=wake, links_back=links_back)
         except MigrationLockTimeout:
             self.lane_busy = True
             return 2
@@ -1113,6 +1136,7 @@ class MailExchange:
         except Exception as exc:
             _unexpected("tick", exc)
             self._pause(State.RETRY)
+        self._tell_why(round_)
         if _future(self.retry_at):
             return max(1, self.retry_at - _now())
         due = self.delays.get(("pull", ""), _Delay(self.next_pull)).until

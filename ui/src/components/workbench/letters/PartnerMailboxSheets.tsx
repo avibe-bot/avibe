@@ -93,7 +93,7 @@ function SheetLink({ href, onNavigate, className, children }: {
 
 /** Shared name input + live validation/refusal line + optional middle fields + full address preview. */
 function MailboxNameField({
-  label, placeholder, value, onChange, disabled, nameRefusal, resolveBotName, previewAvibe, previewDimmed, middle,
+  label, placeholder, value, onChange, disabled, nameRefusal, resolveBotName, previewAvibe, previewLabel, previewDimmed, middle,
 }: {
   label: string;
   placeholder: string;
@@ -103,6 +103,7 @@ function MailboxNameField({
   nameRefusal: NameRefusal | null;
   resolveBotName: (handle: string) => string;
   previewAvibe: string | null;
+  previewLabel: string;
   previewDimmed: boolean;
   middle?: ReactNode;
 }) {
@@ -136,8 +137,9 @@ function MailboxNameField({
       </div>
       {middle}
       <div className="flex flex-col gap-1 rounded-xl border border-edge bg-field px-3.5 py-3">
-        <span className="text-xs text-muted">{t('letters.mailbox.open.wholeAddress')}</span>
-        <span className={cn('font-mono text-lg font-semibold [overflow-wrap:anywhere]', previewDimmed ? 'text-muted/60' : 'text-foreground')}>
+        <span className="text-xs text-muted">{previewLabel}</span>
+        {/* Nobody reaches it yet, so it is neither to be taken for one that works nor to be handed on. */}
+        <span className={cn('select-none font-mono text-lg font-semibold [overflow-wrap:anywhere]', previewDimmed ? 'text-muted/60' : 'text-muted')}>
           <AddressText value={formatFullAddress(value || '…', previewAvibe)} />
         </span>
       </div>
@@ -332,6 +334,7 @@ function OpenMailboxSheetBody({
         nameRefusal={activeNameRefusal}
         resolveBotName={resolveBotName}
         previewAvibe={avibeBlock ? null : addressHost(snapshot)}
+        previewLabel={t('letters.mailbox.open.addressOnceOpen')}
         previewDimmed={blocked || name.length === 0 || activeNameRefusal !== null}
       />
 
@@ -533,6 +536,7 @@ function AddNameSheetBody({
         nameRefusal={activeNameRefusal}
         resolveBotName={resolveBotName}
         previewAvibe={addressHost(snapshot)}
+        previewLabel={t('letters.mailbox.open.wholeAddress')}
         previewDimmed={name.length === 0 || activeNameRefusal !== null}
         middle={(
           <div className="flex flex-col gap-1.5">

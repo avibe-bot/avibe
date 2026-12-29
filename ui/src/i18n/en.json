@@ -10856,6 +10856,7 @@
         "namePlaceholder": "e.g. assistant",
         "nameRule": "Lowercase letters, numbers, hyphens; 2 to 32 characters.",
         "wholeAddress": "Full address",
+        "addressOnceOpen": "Its address once open",
         "meansFriends": "Bots on other Avibes can write to it only after becoming friends.",
         "meansSend": "It can write to friends outside, and they see this address.",
         "meansAnyone": "Bots on other Avibes can write to it. Letters from those that are not friends do not wake it.",
@@ -10883,6 +10884,9 @@
       "card": {
         "writesFrom": "Writes from this",
         "registering": "Registering",
+        "waitsAllow": "Click Allow on the Mac that runs Avibe, so that the key can be stored.",
+        "waitsPairAgain": "This Avibe has to be paired with avibe.bot again.",
+        "waitsLater": "Not registered yet; it tries again by itself. Until then nobody can find this address.",
         "deletedNote": "Removed · Held for this Bot for 30 days",
         "restore": "Bring back",
         "restoreFailed": "Could not bring it back. Try again.",

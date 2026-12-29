@@ -134,8 +134,10 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
                     sends = mail_names.sending_released(conn) and mail_sending.told(conn, pairing_epoch_for_identity(*credentials))
                     if sends is not None:  # Not said yet is no "no": the page then says neither.
                         strangers["sending"] = sends
-                return dict(available=True, avibe=label, bots=bots, **strangers,
-                            registering=any(bot["open"] for bot in bots) and not registration_known(conn, config, label))
+                registering = any(bot["open"] for bot in bots) and not registration_known(conn, config, label)
+                if registering and (why := mail_names.waits(conn)):
+                    strangers["waits"] = why
+                return dict(available=True, avibe=label, bots=bots, **strangers, registering=registering)
             result = mail_names.edit(conn, action, data, label=instance_label(config) + mail_names.address_suffix(conn))
             if action == "open":
                 mail_handover.opened(conn, config)
