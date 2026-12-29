@@ -125,6 +125,10 @@ _STREAM_IDLE_BOUNDED_SOURCES = frozenset({("anthropic", "anthropic"), ("openai",
 # One provisional pre-body deadline across Vibey routes. Only a previously
 # cut Source/model gets the full caller bound on ordinary re-entry.
 _VIBEY_FIRST_BYTE_SECONDS = 300.0
+# A Google subscription hop with another runnable Source of the same model
+# behind it may be cut sooner; the last Source, retries, relays and everything
+# after the first byte keep the existing bounds.
+_VIBEY_FALLBACK_FIRST_BYTE_SECONDS = 150.0
 # Across 1,737 successful Vibey Gemini streams (2026-12-15 19:53 to 12-16 10:20 UTC+8),
 # even the longest whole request was ~240 s, an upper bound on silence. Leave
 # headroom: transcoding can drop heartbeats during healthy long thinking.
@@ -761,7 +765,10 @@ class EngineClient:
             if silence_bound_s is not None:
                 first_response_bound = silence_bound_s
                 if short_wait:
-                    first_response_bound = min(silence_bound_s, _VIBEY_FIRST_BYTE_SECONDS)
+                    first_byte_bound = _VIBEY_FIRST_BYTE_SECONDS
+                    if getattr(request, "short_first_byte", False):
+                        first_byte_bound = min(first_byte_bound, _VIBEY_FALLBACK_FIRST_BYTE_SECONDS)
+                    first_response_bound = min(silence_bound_s, first_byte_bound)
             if measured:
                 manual_read_bound = idle_bound
         timeout = aiohttp.ClientTimeout(

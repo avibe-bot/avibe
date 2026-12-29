@@ -487,3 +487,18 @@ If any patient attempt produced a byte, size the patience limit from those
 first-byte times, not the POST total; otherwise remove the patient retry
 once the observation window has been verified. With all Sources silent, the
 first-byte budgets sum to 900 s per Source now, 300 s without that retry.
+
+### Google subscription with a ready fallback (2026-12-29)
+
+A Vibey Google subscription hop (`kind=subscription`, `vendor=gemini`,
+`protocol=google`) whose route still has another runnable Source of the same
+model behind it gets **150 s** to the first byte instead of 300 s. The last
+runnable Source, patient and exact retries, relays (API-key Sources), and every
+bound after the first byte stay as they are. The rule is keyed to the Source's
+kind, vendor and protocol, never a Source id or a model name.
+
+Healthy Gemini first-byte tails support this: 5,927 good streams on the primary
+Google subscription in one day had p99 60 s and max 118.8 s; over seven days
+2 of 21,461 exceeded 150 s (max 269.6 s). Claude and OpenAI relays showed long
+healthy first-byte tails (hundreds over 120 s, up to 599 s), so only the
+Google-subscription-with-fallback case is shortened.
