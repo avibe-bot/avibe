@@ -1120,8 +1120,49 @@ def _build_probe_js(probe_base_url: str) -> str:
   }
 
   async function mainLoop() {
-    // Wait for React root to mount.
-    await waitFor(() => document.getElementById('app-shell-scroll'), 30000, 100);
+    try {
+      await postJson('/boot', {
+        href: location.href,
+        readyState: document.readyState,
+        ua: navigator.userAgent,
+      });
+    } catch (_) {}
+
+    window.addEventListener('error', (e) => {
+      void postJson('/log', { kind: 'error', msg: String(e.message || e), filename: e.filename, lineno: e.lineno }).catch(() => {});
+    });
+    window.addEventListener('unhandledrejection', (e) => {
+      void postJson('/log', { kind: 'rejection', msg: String(e.reason || e) }).catch(() => {});
+    });
+
+    // Wait for React root to mount; emit DOM snapshot if delayed >8s.
+    const mountDeadline = performance.now() + 30000;
+    let loggedDiag = false;
+    while (performance.now() < mountDeadline) {
+      if (document.getElementById('app-shell-scroll')) break;
+      if (!loggedDiag && performance.now() > mountDeadline - 22000) {
+        loggedDiag = true;
+        void postJson('/log', {
+          kind: 'waiting_for_shell',
+          href: location.href,
+          title: document.title,
+          visibility: document.visibilityState,
+          root_html: (document.getElementById('root')?.innerHTML || '').slice(0, 600),
+          body_text: (document.body?.innerText || '').slice(0, 400),
+        }).catch(() => {});
+      }
+      await sleep(100);
+    }
+    if (!document.getElementById('app-shell-scroll')) {
+      await postJson('/log', {
+        kind: 'shell_missing',
+        href: location.href,
+        title: document.title,
+        root_html: (document.getElementById('root')?.innerHTML || '').slice(0, 800),
+        body_text: (document.body?.innerText || '').slice(0, 500),
+      }).catch(() => {});
+      return;
+    }
     await sleep(600);
     await postJson('/ready', { ua: navigator.userAgent, page: pageMetrics() });
 
@@ -1423,6 +1464,16 @@ class ProbeControllerServer:
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 body = json.loads(raw.decode("utf-8")) if raw else {}
 
+                if self.path == "/boot":
+                    _log(f"WKWebView /boot received: {body}")
+                    self._send({"ok": True})
+                    return
+
+                if self.path == "/log":
+                    _log(f"WKWebView /log: {body}")
+                    self._send({"ok": True})
+                    return
+
                 if self.path == "/ready":
                     ctrl.ready_payload = body
                     ctrl.ready_event.set()
@@ -1582,11 +1633,58 @@ class ProbeControllerServer:
             self._thread = None
 
 
+def _install_same_origin_probe_proxy(*, python_bin: Path, probe_port: int) -> str:
+    """Append an outermost Starlette middleware to the isolated runtime's vibe/ui_server.py
+    proxying same-origin `/__perf_probe_api/*` to the local ProbeControllerServer so WKWebView
+    never hits cross-port CORS/CSP/CSRF blocks."""
+    cp = subprocess.run(
+        [str(python_bin), "-I", "-B", "-c", "import vibe.ui_server as u; print(u.__file__)"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    ui_server_path = Path(cp.stdout.strip())
+    src = ui_server_path.read_text(encoding="utf-8")
+    marker = "# __AVIBE_PERF_PROBE_PROXY__"
+    if marker in src:
+        src = src[: src.index(marker)]
+    snippet = f"""
+{marker}
+@app.middleware("http")
+async def _avibe_perf_probe_proxy_mw(starlette_request, call_next):
+    path = starlette_request.url.path
+    if path.startswith("/__perf_probe_api/"):
+        import urllib.request as _ur
+        from starlette.responses import Response as _StarletteResp
+        sub = path[len("/__perf_probe_api"):]
+        if starlette_request.url.query:
+            sub += "?" + starlette_request.url.query
+        target = "http://127.0.0.1:{probe_port}" + sub
+        body_bytes = await starlette_request.body() if starlette_request.method == "POST" else None
+        def _fwd():
+            req = _ur.Request(
+                target,
+                data=body_bytes,
+                method=starlette_request.method,
+                headers={{"Content-Type": "application/json"}} if body_bytes is not None else {{}},
+            )
+            opener = _ur.build_opener(_ur.ProxyHandler({{}}))
+            with opener.open(req, timeout=30) as resp:
+                return resp.status, resp.read(), resp.headers.get("Content-Type", "application/json")
+        st, data, ct = await asyncio.to_thread(_fwd)
+        return _StarletteResp(content=data, status_code=st, media_type=ct, headers={{"Cache-Control": "no-store"}})
+    return await call_next(starlette_request)
+"""
+    ui_server_path.write_text(src + snippet, encoding="utf-8")
+    return str(ui_server_path)
+
+
 def _swap_ui_dist_and_inject_probe(
     *,
     home: Path,
     ui_dist_src: Path,
-    probe_base_url: str,
+    probe_port: int,
     ui_ref: str = UI_REF,
 ) -> dict[str, Any]:
     pointer_path = (
@@ -1596,6 +1694,7 @@ def _swap_ui_dist_and_inject_probe(
         raise TraceError(f"missing_current_runtime_pointer:{pointer_path}")
     pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
     python_bin = Path(str(pointer["python"]))
+    proxy_file = _install_same_origin_probe_proxy(python_bin=python_bin, probe_port=probe_port)
     cp = subprocess.run(
         [str(python_bin), "-I", "-B", "-c", "from vibe.runtime import get_ui_dist_path; print(get_ui_dist_path())"],
         capture_output=True,
@@ -1622,7 +1721,7 @@ def _swap_ui_dist_and_inject_probe(
             br.unlink()
 
     probe_js_path = target_dist / "__perf_probe.js"
-    probe_js_path.write_text(_build_probe_js(probe_base_url), encoding="utf-8")
+    probe_js_path.write_text(_build_probe_js("/__perf_probe_api"), encoding="utf-8")
 
     index_path = target_dist / "index.html"
     html = index_path.read_text(encoding="utf-8")
@@ -1637,6 +1736,7 @@ def _swap_ui_dist_and_inject_probe(
 
     return {
         "runtime_python": str(python_bin),
+        "proxy_ui_server": proxy_file,
         "target_ui_dist": str(target_dist),
         "source_ui_dist": str(ui_dist_src),
         "ui_ref": ui_ref,
@@ -1839,7 +1939,7 @@ def main() -> int:
         swap_info = _swap_ui_dist_and_inject_probe(
             home=home,
             ui_dist_src=UI_DIST_DIR,
-            probe_base_url=f"http://127.0.0.1:{probe_port}",
+            probe_port=probe_port,
         )
         report["ui_swap"] = swap_info
         _log(f"Phase 3 done: swapped ui/dist at {swap_info['target_ui_dist']} (probe port={probe_port})")
@@ -1886,6 +1986,17 @@ def main() -> int:
         _log(f"Backend API check: {report['api_check']}")
         if int(arch_check.get("total") or 0) < ARCHIVED_COUNT:
             raise TraceError(f"archived_total_too_low:{report['api_check']}")
+
+        # Sanity-check served index.html carries our probe script + webkit PIDs exist
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
+                root_html = r.read().decode("utf-8", errors="replace")
+            _log(
+                f"GET / check: len={len(root_html)} has_probe={'__perf_probe.js' in root_html} "
+                f"webkit_pids={_list_webkit_pids()}"
+            )
+        except Exception as exc:
+            _log(f"GET / check failed: {exc!r}")
 
         # Activate Avibe.app window (best-effort) so WKWebView is foregrounded on hosted macOS.
         subprocess.run(
@@ -2057,7 +2168,7 @@ def main() -> int:
             cand_swap = _swap_ui_dist_and_inject_probe(
                 home=home,
                 ui_dist_src=CANDIDATE_UI_DIST_DIR,
-                probe_base_url=f"http://127.0.0.1:{probe_port}",
+                probe_port=probe_port,
                 ui_ref=CANDIDATE_UI_REF or "candidate",
             )
             _log(
@@ -2181,6 +2292,17 @@ def main() -> int:
     finally:
         if ctrl is not None:
             ctrl.close()
+        # Capture desktop bootstrap + ui logs for diagnostics before stopping/cleaning.
+        for log_name, src_p in (
+            ("tail-bootstrap.log", home / "Library" / "Logs" / "bot.avibe.desktop" / "bootstrap.log"),
+            ("tail-vibe_remote.log", avibe_home / "logs" / "vibe_remote.log"),
+        ):
+            if src_p.is_file():
+                try:
+                    data = src_p.read_bytes()[-40000:]
+                    (EVIDENCE_DIR / log_name).write_bytes(data)
+                except OSError:
+                    pass
         _stop_app_and_runtime(
             case_root,
             relaunch_proc.pid if relaunch_proc is not None else None,
