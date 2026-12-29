@@ -6983,7 +6983,9 @@ async def test_responses_transport_cut_delivers_the_complete_im_reply_once(
 
 
 @pytest.mark.parametrize("surface", ["avibe", "telegram"])
-@pytest.mark.parametrize("end", ["stop", "exhausted", "suppressed", "private-exhausted", "envelope-exhausted"])
+@pytest.mark.parametrize("end", [
+    "stop", "exhausted", "suppressed", "private-exhausted", "envelope-exhausted", "repeated-private-exhausted",
+])
 async def test_an_incomplete_reply_keeps_only_the_available_answer_text(
     engine, session, tmp_path, published, continuation_policy, end, surface,
 ):
@@ -6999,6 +7001,9 @@ async def test_an_incomplete_reply_keeps_only_the_available_answer_text(
     if end == "private-exhausted":
         prefixes = ["Hello <si"]
         raw_tail = "lent>private"
+    if end == "repeated-private-exhausted":
+        prefixes = ["Hello <si", "lent>private"]
+        raw_tail = " more private"
     if end == "envelope-exhausted":
         prefixes = ['Hello\n<envelope subject="hid']
         raw_tail = "den"
@@ -7122,6 +7127,14 @@ async def test_an_incomplete_reply_keeps_only_the_available_answer_text(
     pytest.param(
         ("Use `<si", "le"), "nt>literal</silent>` here.", ("Use `<si", "le"), "nt>literal</silent>` here.",
         "Use `<silent>literal</silent>` here.", id="silent-name-twice-inline",
+    ),
+    pytest.param(
+        ("Hello <si", "lent>private", " more private"), "</silent> world", "Hello", " world", "Hello world",
+        id="repeated-private-close",
+    ),
+    pytest.param(
+        ("Hello <si", "lent>private", " more private"), " world", "Hello", " world", "Hello world",
+        id="repeated-private-fresh",
     ),
     pytest.param(
         ("Hello <si", "lent>private"), "</silent> world", "Hello", " world", "Hello world", id="silent-cut-close",

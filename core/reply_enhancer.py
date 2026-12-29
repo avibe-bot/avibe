@@ -849,8 +849,11 @@ def resumed_control_cut(previous: str, resumed: str, *, interrupted: bool) -> tu
         end = _SILENT_CLOSE_RE.search(resumed)
         # The request contains only visible prose. A fresh answer need not finish the
         # hidden block. A new opener owns its own closer, never the previous cut's.
-        if not end or _SILENT_OPEN_PREFIX_RE.search(resumed, 0, end.start()):
+        if _SILENT_OPEN_PREFIX_RE.search(resumed, 0, end.start() if end else len(resumed)):
             return 0, ""
+        if not end:
+            # Only a completed answer can safely restart with unmarked prose.
+            return (len(resumed), "<silent>") if interrupted else (0, "")
         return end.end(), ""
     cut = _cut_reply_control(mask)
     if cut and cut.group().lower().startswith(("<si", "<en")):
