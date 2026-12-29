@@ -11267,6 +11267,7 @@
         "submit": "发送申请",
         "sentFrom": "从 {{address}} 发出",
         "sentFromLabel": "谁来发",
+        "sentFromOption": "{{name}} · {{address}}",
         "submitting": "正在发送…",
         "openExisting": "打开它",
         "findChecking": "正在查…",

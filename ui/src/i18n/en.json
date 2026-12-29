@@ -11267,6 +11267,7 @@
         "submit": "Send request",
         "sentFrom": "Sent from {{address}}",
         "sentFromLabel": "Who asks",
+        "sentFromOption": "{{name}} · {{address}}",
         "submitting": "Sending…",
         "openExisting": "Open",
         "findChecking": "Checking…",

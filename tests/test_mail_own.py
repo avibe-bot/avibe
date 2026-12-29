@@ -814,10 +814,8 @@ def test_he_gives_the_partners_of_his_other_avibes_names_of_his_own(his):
     assert names() == dict(alice=("Office", "Vibey II", "the big screen"), bob=("Shop", "Vibey", None))
     # The partners here know whom he means by it, and nothing of it leaves this Avibe.
     with his.use("Two").engine.connect() as conn:
-        group, scope = {}, mail_own.OwnAvibes(grants.Friends(his.store("Two"))).scope
+        group = {}
         mail_box.describe(conn, {}, "bob", group=group)
-        assert mail_box.shown_names(conn, scope, ["alice@one", "alice@one.avibe.email", "dave@one", "nobody@one", "alice@three", "li@acme.example"]) == {
-            "alice@one": "Office", "alice@one.avibe.email": "Office", "dave@one": None, "nobody@one": None, "alice@three": None, "li@acme.example": None}
         assert "Office" not in str(mail_own.OwnAvibes(grants.Friends(his.store("Two"))).due())
     assert _friends_section(group["friends"]).splitlines()[1:3] == ['  alice@one  your user calls it "Office"', '  bob@one  your user calls it "Shop"']
     assert _friends_section(dict(items=[dict(address="qa@harbor", state="friend", called="Li")])).splitlines()[1] == '  qa@harbor  friend, your user calls it "Li"'

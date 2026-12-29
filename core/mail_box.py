@@ -5,7 +5,7 @@ import json
 from sqlalchemy import case, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from core import mail, mail_failures, mail_fetch, mail_files, mail_names, mail_own, mail_people
+from core import mail, mail_failures, mail_fetch, mail_files, mail_names, mail_own
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.models import (
     mail_friend_work as work, mail_friends as friends, mail_known as known_to, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs,
@@ -87,21 +87,6 @@ def describe(conn, out, bot, *, own=False, group=None):
         addresses.append(item)
     if own or addresses:
         out["letters"] = dict(open=bool(addresses), addresses=addresses) if own else dict(addresses=addresses)
-
-
-def shown_names(conn, scope: dict, addresses) -> dict[str, str | None]:
-    """What his pages call whoever has this address, as everybody says it who names one: partners on his other Avibes, friends, people in Contacts.
-    None: nobody of them. Only the address says who it is, for two may bear one name."""
-    found = {}
-    entries = {row.label: row for row in conn.execute(select(friends).filter_by(**scope).where(friends.c.state.in_(("friend", "stopped")), friends.c.blocked_at.is_(None)))}
-    his = mail_own.called(conn, scope)
-    people = {row.slot: json.loads(row.payload_json) for row in conn.execute(select(work).filter_by(**scope, kind=mail_people.KIND))}
-    for address in addresses:
-        name, _, label = address.removesuffix(mail._SUFFIX).partition("@")
-        row, person = entries.get(label), people.get(address.lower(), {})
-        found[address] = (his[row.entry_id].get(name) if row and row.added_by == mail_own.OWN else (row.nickname or row.display_name) if row and row.name == name
-                          else person.get("nickname") or person.get("name")) or None
-    return found
 
 
 def parse(text: str, *, pattern=False):

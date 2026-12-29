@@ -491,7 +491,7 @@ export function AddFriendDialog({
                 onChange={(event) => setChosen(event.target.value)}
               >
                 {senders.map((item) => (
-                  <option key={item.bot} value={item.bot}>{`${item.name} · ${item.address}`}</option>
+                  <option key={item.bot} value={item.bot}>{t('contacts.mailFriends.add.sentFromOption', { name: item.name, address: item.address })}</option>
                 ))}
               </select>
             </div>
