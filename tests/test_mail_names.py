@@ -157,7 +157,8 @@ def test_closed_name_reservation_is_per_bot_and_does_not_transfer_the_note(manag
 def test_the_name_it_goes_by_here_is_proposed_and_its_sounds_only_where_that_may_not_be(management_http):
     """On his Mac 运营官, whom everybody calls `coo`, was proposed as `yunyingguan`."""
     with BotService() as bots:
-        bots.set_bot(bots.ensure_main_bot().agent.name, display_name="歪比")
+        bots.ensure_main_bot()
+        bots.update_bot("main", display_name="歪比")
         for handle, display in (("coo", "运营官"), ("admin", "Ann"), ("webmaster", "Root")):
             bots.create_bot(display_name=display, handle=handle)
         with bots.engine.begin() as conn:
