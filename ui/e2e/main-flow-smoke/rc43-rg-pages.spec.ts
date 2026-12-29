@@ -287,7 +287,7 @@ test('rc43 Row g (#6980 glow, #6977 long press, #6942, #6944, #6949, #6952): Des
     const firstSidebarRow = desk.locator(`aside [data-topic="${seed.inbox_ids[0]}"]`).first();
     await expect(firstSidebarRow).toBeVisible({ timeout: 10_000 });
     await firstSidebarRow.click({ button: 'right' });
-    const sidebarMenu = desk.locator('[role="menu"]').first();
+    const sidebarMenu = desk.locator('[data-topic-action]').first();
     await expect(sidebarMenu).toBeVisible({ timeout: 5_000 });
     observations['pr6977_desk_sidebar_contextmenu'] = true;
     await desk.keyboard.press('Escape');
