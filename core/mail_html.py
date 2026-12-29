@@ -57,7 +57,7 @@ def render(text: str) -> str | None:
     except (_No, RecursionError, IndexError, ValueError):
         return None
     kept = "\n".join(line for n, line in enumerate(text.split("\n")) if n not in gone)
-    return page if len(page.encode()) <= SIZE and _seen(said) == _seen(kept) else None
+    return page if _seen(said) == _seen(kept) and check(page) else None
 
 
 def _seen(text: str) -> str:
@@ -88,6 +88,8 @@ def _draw(text: str, tokens) -> tuple[str, str, set[int]]:
             out.append(f"<{'/' * (token.nesting < 0)}h{min(int(token.tag[1]), 4)}>")
         elif kind == "list_item":
             number = token.nesting == 1 and token.info
+            if number and str(int(number)) != number:
+                raise _No  # 007 would be shown as 7.
             out.append(f'<li value="{int(number)}">' if number else f"<{'/' * (token.nesting < 0)}li>")
             said.append(f"{number}{token.markup}" if number else "")
         elif kind in _PLAIN:
@@ -155,6 +157,9 @@ def _link(url: str, plain: str, words: str, out, said, *, itself=False) -> None:
 # ---- what avibe.bot takes, said once more here: the same list, for the tests and before the page draws it
 
 _TAGS = ("p", "strong", "em", "del", "h1", "h2", "h3", "h4", "ul", "ol", "li", "blockquote", "pre", "code", "table", "thead", "tbody", "tr", "th", "td", "a")
+#: What may stand directly in what. A browser moves everything else to another place, out of a table for one, and then an address stands no more behind its link.
+_BLOCKS, _INLINES = frozenset("p h1 h2 h3 h4 ul ol blockquote pre table hr".split()), frozenset(["strong", "em", "del", "code", "a", "br", ""])  # "": words
+_IN = {"": _BLOCKS, "blockquote": _BLOCKS, "li": _BLOCKS | _INLINES, "ul": {"li"}, "ol": {"li"}, "table": {"thead", "tbody"}, "thead": {"tr"}, "tbody": {"tr"}, "tr": {"th", "td"}, "pre": {"code"}, "code": {""}}
 _TOKEN = re.compile(r'<(/?)(' + "|".join(_TAGS) + r')(?: (value|href)="([^"<>]*)")?>|<(br|hr)>|([^<>&"]+)|(&(?:amp|lt|gt|quot);)')
 
 
@@ -167,8 +172,10 @@ def check(page: str) -> bool:
         found = _TOKEN.match(page, at)
         if not found:
             return False
-        close, tag, name, value, *_ = found.groups()
+        close, tag, name, value, void, *_ = found.groups()
         at = found.end()
+        if not close and (tag or void or "") not in _IN.get(stack[-1] if stack else "", _INLINES):
+            return False
         if tag and not close:
             if (name == "href") != (tag == "a") or name == "value" and (tag != "li" or not re.fullmatch(r"\d{1,9}", value)) or len(stack) >= DEPTH * 2 + 6:
                 return False
