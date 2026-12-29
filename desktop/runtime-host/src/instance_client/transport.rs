@@ -76,6 +76,7 @@ pub struct HttpTransport {
     client: reqwest::Client,
     user_agent: String,
     diagnostics: crate::BootstrapLog,
+    last_route: std::sync::Mutex<Option<&'static str>>,
     #[cfg(test)]
     policy: avibe_system_proxy::Policy,
     #[cfg(test)]
@@ -106,6 +107,7 @@ impl HttpTransport {
             client: Self::builder(&user_agent).build()?,
             user_agent,
             diagnostics: crate::BootstrapLog::disabled(),
+            last_route: Default::default(),
             #[cfg(test)]
             policy: avibe_system_proxy::Policy::Direct,
             #[cfg(test)]

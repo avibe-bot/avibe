@@ -19,6 +19,12 @@ fn eligible(url: &Url) -> Option<&str> {
 impl HttpTransport {
     // Only fixed reason codes reach the shell's bounded diagnostics log.
     fn route(&self, route: &'static str, reason: &'static str) {
+        // Repeated status polls must not evict the previous startup's diagnostics.
+        let mut last = self.last_route.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *last == Some(reason) {
+            return;
+        }
+        *last = Some(reason);
         self.diagnostics.record(
             "native_http.route",
             &[("route", route.into()), ("reason", reason.into())],

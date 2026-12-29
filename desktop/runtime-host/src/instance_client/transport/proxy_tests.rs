@@ -99,7 +99,10 @@ async fn serve_login(tls: TlsAcceptor, stream: TcpStream) {
 
 async fn check_login(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) {
     let request = head(stream).await;
-    assert!(request.starts_with("POST /auth/callback HTTP/1.1\r\n"));
+    assert!(
+        request.starts_with("POST /auth/callback HTTP/1.1\r\n")
+            || request.starts_with("POST /auth/callback?code=secret HTTP/1.1\r\n")
+    );
     let lower = request.to_ascii_lowercase();
     assert!(lower.contains("host: unit-app.avibe.bot\r\n"));
     assert!(lower.contains("user-agent: avibedesktop/test\r\n"));
@@ -295,18 +298,28 @@ async fn proxy_rejection_is_terminal() {
 async fn route_diagnostics_contain_only_fixed_codes() {
     let proxy = listener().await;
     let origin = listener().await;
-    let (mut client, _) = transport(&proxy, &origin);
+    let (mut client, tls) = transport(&proxy, &origin);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("diagnostics.log");
     client.diagnostics = crate::BootstrapLog::at(path.clone());
-    let server = async { drop(connect(&proxy).await) };
+    for _ in 0..2 {
+        let server = async { drop(connect(&proxy).await) };
+        let (result, ()) = tokio::join!(
+            client.send(login("https://unit-app.avibe.bot/auth/callback?code=secret")),
+            bounded(server)
+        );
+        assert!(result.is_err());
+    }
+    drop(proxy);
+    let server = async { serve_login(tls, origin.accept().await.unwrap().0).await };
     let (result, ()) = tokio::join!(
         client.send(login("https://unit-app.avibe.bot/auth/callback?code=secret")),
         bounded(server)
     );
-    assert!(result.is_err());
+    assert!(result.unwrap().success());
     let log = std::fs::read_to_string(path).unwrap();
-    assert_eq!(log.lines().count(), 1);
+    assert_eq!(log.lines().count(), 2);
+    assert!(log.contains("route=\"direct\" reason=\"proxy_connect_fallback\""));
     assert!(log.contains("route=\"proxy\" reason=\"explicit_http_proxy\""));
     assert!(!log.contains("secret") && !log.contains(HOSTNAME) && !log.contains("127.0.0.1"));
 }
