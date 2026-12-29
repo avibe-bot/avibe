@@ -1226,7 +1226,7 @@ def test_waiter_sigterm_during_controller_shutdown_preserves_watch(
             assert len(pending) == 1
             assert pending[0].metadata[WATCH_HOOK_OUTCOME_METADATA_KEY] == WATCH_HOOK_OUTCOME_WAITER_FAILURE
             assert pending[0].prompt.splitlines()[0] == (
-                "Watch 'Interrupted waiter' ended without its event: "
+                "Watch 'Interrupted waiter' ended without reporting its event: "
                 f"the waiter was stopped by signal {int(signal.SIGTERM)} (SIGTERM)."
             )
             assert pending[0].prompt.endswith(
@@ -6932,35 +6932,35 @@ async def test_stateless_poll_wait_eight_second_look_issues_zero_sqlite_commits_
             "sigterm",
             _CycleResult(exit_code=-15, stdout="partial", stderr="", timed_out=False),
             259200.0,
-            "Watch '#493 anomaly' ended without its event: the waiter was stopped by signal 15 (SIGTERM).",
+            "Watch '#493 anomaly' ended without reporting its event: the waiter was stopped by signal 15 (SIGTERM).",
             None,
         ),
         (
             "sigkill_with_stderr",
             _CycleResult(exit_code=-9, stdout="", stderr="oom", timed_out=False),
             259200.0,
-            "Watch '#493 anomaly' ended without its event: the waiter was stopped by signal 9 (SIGKILL).",
+            "Watch '#493 anomaly' ended without reporting its event: the waiter was stopped by signal 9 (SIGKILL).",
             "Error: oom",
         ),
         (
             "unknown_signal",
             _CycleResult(exit_code=-99, stdout="", stderr="", timed_out=False),
             259200.0,
-            "Watch '#493 anomaly' ended without its event: the waiter was stopped by signal 99.",
+            "Watch '#493 anomaly' ended without reporting its event: the waiter was stopped by signal 99.",
             None,
         ),
         (
             "crash_sigsegv",
             _CycleResult(exit_code=-int(signal.SIGSEGV), stdout="", stderr="", timed_out=False),
             259200.0,
-            f"Watch '#493 anomaly' failed: the waiter died on signal {int(signal.SIGSEGV)} (SIGSEGV).",
+            f"Watch '#493 anomaly' ended without reporting its event: the waiter was stopped by signal {int(signal.SIGSEGV)} (SIGSEGV).",
             None,
         ),
         (
             "crash_sigabrt",
             _CycleResult(exit_code=-int(signal.SIGABRT), stdout="", stderr="assertion failed", timed_out=False),
             259200.0,
-            f"Watch '#493 anomaly' failed: the waiter died on signal {int(signal.SIGABRT)} (SIGABRT).",
+            f"Watch '#493 anomaly' ended without reporting its event: the waiter was stopped by signal {int(signal.SIGABRT)} (SIGABRT).",
             "Error: assertion failed",
         ),
         (

@@ -4103,14 +4103,6 @@ def stop_all_jobs(store: Optional[ManagedWatchStore] = None, *, jobs_dir: Option
     asyncio.run(_stop_all())
 
 
-# Signals raised by faults inside the waiter itself rather than an external stop.
-_CRASH_SIGNALS: frozenset[int] = frozenset(
-    int(getattr(signal, name))
-    for name in ("SIGABRT", "SIGBUS", "SIGFPE", "SIGILL", "SIGPIPE", "SIGSEGV", "SIGSYS", "SIGTRAP")
-    if hasattr(signal, name)
-)
-
-
 def _signal_label(signal_number: int) -> str:
     try:
         return f"signal {signal_number} ({signal.Signals(signal_number).name})"
@@ -4174,20 +4166,13 @@ def _failure_hook_body(
         return _append_watch_message("\n".join(lines), watch)
 
     if os.name != "nt" and exit_code < 0:
-        signal_number = -exit_code
-        sig_label = _signal_label(signal_number)
-        if signal_number in _CRASH_SIGNALS:
-            lines = [f"Watch '{watch_label}' failed: the waiter died on {sig_label}."]
-            if detail:
-                lines.append(f"Error: {detail}")
-            lines.append("To go on watching, fix the waiter and create it again.")
-        else:
-            lines = [
-                f"Watch '{watch_label}' ended without its event: the waiter was stopped by {sig_label}."
-            ]
-            if detail:
-                lines.append(f"Error: {detail}")
-            lines.append("To go on watching, create it again once you know why it was stopped.")
+        sig_label = _signal_label(-exit_code)
+        lines = [
+            f"Watch '{watch_label}' ended without reporting its event: the waiter was stopped by {sig_label}."
+        ]
+        if detail:
+            lines.append(f"Error: {detail}")
+        lines.append("To go on watching, create it again once you know why it was stopped.")
         return _append_watch_message("\n".join(lines), watch)
 
     lines = [f"Watch '{watch_label}' failed: the waiter exited with code {exit_code}."]
