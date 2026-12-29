@@ -2418,7 +2418,9 @@ def materialize_start_acceptance(
     *,
     turn_id: str,
     evidence: dict[str, Any],
+    handed_at: str | None = None,
 ) -> list[dict[str, Any]]:
+    """``handed_at``: when the program had the input. This record can be later than its answer, which must stand below it."""
     turn = get_turn(conn, turn_id)
     if turn is None or turn["state"] not in {"starting", "active", "terminal"}:
         return []
@@ -2441,7 +2443,7 @@ def materialize_start_acceptance(
     if any(row["state"] != "claimed" for row in rows):
         raise RuntimeError("initial Delivery batch is only partially materialized")
     message_id = str(turn["initial_delivery_id"])
-    accepted_at = turn_now_iso()
+    accepted_at = handed_at or turn_now_iso()
     snapshot = _merged_initial_snapshot(rows)
     successors = _insert_message(
         conn,

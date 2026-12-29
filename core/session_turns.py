@@ -1047,6 +1047,8 @@ class SessionTurnManager:
         self._shutting_down: bool = False
         self._native_terminal_tasks: set[asyncio.Task[None]] = set()
         self._pending_native_starts: dict[str, _PendingNativeStart] = {}
+        # When a program had the input of a Turn whose start could not be recorded. The recovery or its end records it.
+        self._handed_unrecorded: dict[str, str] = {}
         self._delivery_admission_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
@@ -9273,6 +9275,7 @@ class SessionTurnManager:
         if result.get("changed"):
             self._unknown_interrupts.discard(turn_id)
             self._unwritten_acceptances.discard(turn_id)
+            self._handed_unrecorded.pop(turn_id, None)
             if (note := self._early_stops.get(turn_id)) and note.task and note.task.done():
                 self._forget_early_stop(turn_id)
             if result.get("retired_quota_owner"):
@@ -9720,6 +9723,7 @@ class SessionTurnManager:
                             conn,
                             turn_id=turn_id,
                             evidence={"kind": "terminal_proof", "outcome": outcome},
+                            handed_at=self._handed_unrecorded.get(turn_id),
                         )
                         if not accepted:
                             raise RuntimeError(
@@ -11508,6 +11512,7 @@ class SessionTurnManager:
         native_turn_id: str | None,
         execution: dict[str, Any] | None,
         handoff_id: str,
+        handed_at: str | None = None,
     ) -> tuple[list[dict[str, Any]], bool, bool] | None:
         if not self._durable_schema_available():
             return None
@@ -11542,6 +11547,7 @@ class SessionTurnManager:
                         "runtime_turn_id": runtime_turn_id,
                         "native_turn_id": native_turn_id,
                     },
+                    handed_at=handed_at,
                 )
                 if not materialized:
                     raise RuntimeError("native start could not materialize initial Delivery batch")
@@ -11594,6 +11600,7 @@ class SessionTurnManager:
         existing = pending_map.get(logical_turn_id)
         if existing is not None and not existing.task.done():
             return existing.task
+        handed_at = delivery_store.turn_now_iso()
         execution_raw = payload.get("vibey_execution" if backend == "vibey" else "run_route")
         execution = dict(execution_raw) if isinstance(execution_raw, dict) else None
         handoff_id = str(payload.get(BACKEND_HANDOFF_TURN_KEY) or "").strip()
@@ -11625,6 +11632,7 @@ class SessionTurnManager:
                                 native_turn_id=native_turn_id,
                                 execution=execution,
                                 handoff_id=handoff_id,
+                                handed_at=handed_at,
                             )
                         )
                     )
@@ -11643,6 +11651,7 @@ class SessionTurnManager:
                     except asyncio.TimeoutError:
                         pass
             except Exception:
+                self._handed_unrecorded[logical_turn_id] = handed_at
                 logger.exception(
                     "durable native start binding deferred to reconciliation for Turn=%s",
                     logical_turn_id,
@@ -13998,6 +14007,7 @@ class SessionTurnManager:
                                 conn,
                                 turn_id=turn_id,
                                 evidence={"kind": "restored_native_identity", "native_turn_id": identity[1]},
+                                handed_at=self._handed_unrecorded.get(turn_id),
                             )
                             if materialized:
                                 mid = str(materialized[0].get('message_id') or materialized[0]['id'])
