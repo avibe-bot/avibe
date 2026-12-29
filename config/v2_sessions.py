@@ -821,6 +821,9 @@ class SessionsStore:
             removed = True
         return removed
 
+    def is_abandoned_opencode_session(self, native: str) -> bool:
+        return self._service.is_abandoned_opencode_session(native)
+
     def get_active_poll(self, opencode_session_id: str) -> Optional[ActivePollInfo]:
         """Get active poll info by session ID."""
         self._ensure_service()

@@ -687,6 +687,39 @@ scenarios:
     test:
       - tests/test_turn_resume_checkpoints.py::test_checkpoint_bounds_a_long_tool_history_before_its_sqlite_write
       - tests/test_turn_resume_checkpoints.py::test_restart_budget_has_one_authoritative_record_after_upgrade
+  - id: MESSAGE-DELIVERY-353
+    name: An unrecognised OpenCode owner waits read-only across restarts and releases the queue when the run and inbox are clear
+    status: covered
+    kind: recovery
+    layer: integration
+    test:
+      - tests/test_opencode_owner_wait.py::test_wait_observes_only_and_resumes_on_empty_inbox_after_restart
+      - tests/test_opencode_owner_wait.py::test_stop_wins_over_read_only_observation_without_waiting_for_it
+      - tests/test_opencode_owner_wait.py::test_lost_generation_does_not_prove_a_shared_v2_inbox_empty
+      - tests/test_opencode_owner_wait.py::test_stop_joins_observer_already_committing_and_preserves_successor
+      - tests/test_opencode_owner_wait.py::test_slow_notice_does_not_block_restore_or_stop
+      - tests/test_opencode_owner_wait.py::test_shutdown_proof_is_generation_specific_and_crash_waits_for_stop
+      - tests/test_opencode_owner_wait.py::test_cold_controller_observes_recorded_server_without_adoption
+      - tests/test_opencode_owner_wait.py::test_inbox_drains_into_busy_session_before_proof
+      - tests/test_opencode_owner_wait.py::test_matching_restore_needs_no_writer_or_wait_for_legacy_task_identity
+      - tests/test_opencode_owner_wait.py::test_restart_retries_wait_notice_interrupted_before_delivery
+      - tests/test_opencode_owner_wait.py::test_proven_exit_reads_shared_v2_inbox_without_starting_a_server
+      - tests/test_opencode_owner_wait.py::test_proven_end_without_replay_fails_old_turn_and_releases_successor
+      - tests/test_opencode_owner_wait.py::test_observer_wait_check_is_off_controller_loop
+      - tests/test_opencode_owner_wait.py::test_owner_notices_follow_original_room_on_send_and_retry
+      - tests/test_opencode_owner_wait.py::test_confirmed_owner_drains_before_successor_can_reuse_session
+  - id: MESSAGE-DELIVERY-354
+    name: One Stop isolates unconfirmed OpenCode work, including a legacy poll, so the next prompt runs alone
+    status: covered
+    kind: recovery
+    layer: integration
+    test:
+      - tests/test_opencode_owner_wait.py::test_stop_isolates_pending_work_and_next_prompt_runs_alone
+      - tests/test_opencode_owner_wait.py::test_refused_start_cannot_replay_before_stop
+      - tests/test_opencode_owner_wait.py::test_disable_is_explicit_release_while_refresh_keeps_waiting
+      - tests/test_opencode_owner_wait.py::test_explicit_archive_and_owned_run_cancel_release_wait
+      - tests/test_opencode_owner_wait.py::test_persisted_person_stop_precedes_passive_observation
+      - tests/test_opencode_owner_wait.py::test_isolation_notice_explains_lost_native_context
   - id: MESSAGE-DELIVERY-355
     name: After a Runtime restart during model output, a surviving OpenCode generation continues the same Turn by polling its original native work; the prompt is not submitted again and recovery sends no chat notice
     status: covered

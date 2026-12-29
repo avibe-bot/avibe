@@ -7,6 +7,8 @@ import json
 import re
 from typing import Any, Iterable
 
+from storage.opencode_owner import native_id
+
 
 _HIGH_RISK_SHELL = re.compile(
     r"\b(?:git\s+(?:push|merge)|gh\s+(?:pr\s+merge|release)|"
@@ -43,7 +45,7 @@ def agent_session_id(poll_info: Any) -> str:
 def native_turn_id(poll_info: Any) -> str:
     native_session = str(getattr(poll_info, "opencode_session_id", "") or "").strip()
     generation = str(_snapshot(poll_info).get("opencode_generation_id") or "").strip()
-    return f"opencode:{native_session}:{generation}" if native_session and generation else ""
+    return native_id(native_session, generation)
 
 
 def _risk(tool: str, state: dict[str, Any]) -> str:
