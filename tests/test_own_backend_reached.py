@@ -5,6 +5,7 @@ whoever cannot show the certificate of this very name gets not a single byte of 
 import datetime
 import ipaddress
 import logging
+import re
 import socket
 import ssl
 import threading
@@ -75,6 +76,10 @@ class Server:
             with self.context.wrap_socket(raw, server_side=True) as tls:
                 head = b""
                 while b"\r\n\r\n" not in head and (more := tls.recv(4096)):
+                    head += more
+                # To the end: whoever closes on words he has not read breaks the connection, and the first pairing tries its next address.
+                asked = re.search(rb"content-length: (\d+)", head, re.I)
+                while asked and len(head.partition(b"\r\n\r\n")[2]) < int(asked[1]) and (more := tls.recv(4096)):
                     head += more
                 self.heard.append(head)
                 tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
