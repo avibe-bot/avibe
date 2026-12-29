@@ -7064,6 +7064,35 @@ async def test_an_incomplete_reply_keeps_only_the_available_answer_text(
 @pytest.mark.parametrize("platform", ["avibe", "telegram"])
 @pytest.mark.parametrize("prefix,suffix,kept,continued,shown", [
     pytest.param(
+        "Hello <silent>priv", "world.", "Hello ", "world.", "Hello world.", id="fresh-prose",
+    ),
+    pytest.param(
+        "Hello <silent>priv", "world. <silent>note</silent> end", "Hello ", "world. <silent>note</silent> end",
+        "Hello world.  end", id="new-control",
+    ),
+    pytest.param(
+        "Use `<envel", 'ope subject="example" />` here.', "Use `<envel", 'ope subject="example" />` here.',
+        'Use `<envelope subject="example" />` here.', id="inline-code",
+    ),
+    pytest.param(
+        "Hello <silent>priv", "ate</silent> world", "Hello ", " world", "Hello world", id="private-tail",
+    ),
+    pytest.param(
+        ("```xml\n<root>\n", "<silent>example</silent>\n"), "</root>\n```",
+        ("```xml\n<root>\n", "<silent>example</silent>\n"), "</root>\n```",
+        "```xml\n<root>\n<silent>example</silent>\n</root>\n```", id="fence-two-cuts",
+    ),
+    pytest.param(
+        "```xml\n<root>\n", "<silent>example</silent>\n</root>\n```",
+        "```xml\n<root>\n", "<silent>example</silent>\n</root>\n```",
+        "```xml\n<root>\n<silent>example</silent>\n</root>\n```", id="literal-in-fence",
+    ),
+    pytest.param(
+        "```xml\n<root>\n", "</root>\n```\n<silent>private</silent>Done.",
+        "```xml\n<root>\n", "</root>\n```\n<silent>private</silent>Done.",
+        "```xml\n<root>\n</root>\n```\nDone.", id="control-after-fence",
+    ),
+    pytest.param(
         "```python\nclass Box:\n   ", "    def get(self):\n        return 1\n```",
         "```python\nclass Box:\n", "    def get(self):\n        return 1\n```",
         "```python\nclass Box:\n    def get(self):\n        return 1\n```", id="indentation",
@@ -7093,7 +7122,10 @@ async def test_responses_transport_cut_rejoins_only_visible_text(
     stream = _TEXT_STREAMS["openai_responses"][1]
     cut = stream[:stream.index('data: {"type":"response.completed"')]
     cut += _sse_lines({"type": "error", "code": "upstream_stream_read_error", "message": "stream cut"})
-    bodies = [cut.replace('"hi"', json.dumps(prefix)), stream.replace('"hi"', json.dumps(suffix)), stream]
+    prefixes = prefix if isinstance(prefix, tuple) else (prefix,)
+    fragments = kept if isinstance(kept, tuple) else (kept,)
+    bodies = [cut.replace('"hi"', json.dumps(part)) for part in prefixes]
+    bodies.extend([stream.replace('"hi"', json.dumps(suffix)), stream])
     sent = []
 
     def gateway(request):
@@ -7104,7 +7136,18 @@ async def test_responses_transport_cut_rejoins_only_visible_text(
         harness = _Harness(engine, tmp_path, platform, [], providers=registry_providers(media_loader=None, client=client))
         harness.controller.hub_protocol = "openai_responses"
         request = harness.request("Write the answer.")
+        committed = []
+        settle = harness.agent._settle
+
+        async def record_before_dispatch(run):
+            if run.final_row:
+                committed.extend(row["content_text"] for row in harness.rows("result"))
+            await settle(run)
+
+        harness.agent._settle = record_before_dispatch
         await harness.agent.handle_message(request)
+        harness.agent._settle = settle
+        assert committed == [shown]
         if platform == "avibe":
             with engine.connect() as conn:
                 page = messages_service.list_session_messages(conn, session_id=session, types=["result", "interim"])
@@ -7123,10 +7166,11 @@ async def test_responses_transport_cut_rejoins_only_visible_text(
             for part in item["content"] if part["type"] == "output_text"
         ]
 
-    assert len(sent) == 3
+    assert len(sent) == len(prefixes) + 2
     assert displayed == [shown]
-    assert assistant_texts(sent[1]) == [kept]
-    assert assistant_texts(sent[2]) == [kept, continued]
+    for index in range(1, len(fragments) + 1):
+        assert assistant_texts(sent[index]) == list(fragments[:index])
+    assert assistant_texts(sent[-1]) == [*fragments, continued]
 
 
 @pytest.mark.parametrize("drop", sorted(_THINKING_DROPS))

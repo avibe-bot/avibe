@@ -830,7 +830,33 @@ def strip_cut_controls(text: str) -> str:
 
 def _cut_reply_control(markdown_mask: str) -> re.Match[str] | None:
     cut = next((control for control in _CONTROL_RE.finditer(markdown_mask) if not control["whole"]), None)
-    return cut or _CUT_CONTROL_NAME_RE.search(markdown_mask)
+    if cut:
+        return cut
+    # Only an interrupted name directly against a backtick can be an open
+    # inline example. A stray backtick never exempts attributes or private prose.
+    cut = _CUT_CONTROL_NAME_RE.search(markdown_mask)
+    if cut and cut.start() and markdown_mask[cut.start() - 1] == "`":
+        return None
+    return cut
+
+
+def resumed_silent_length(previous: str, resumed: str) -> int:
+    """Only a proven private opener outside Markdown can hide a resumed tail."""
+    if "<silent" not in previous.lower():
+        return 0
+    ranges, _ = _reply_markdown_source(previous)
+    if not ranges or ranges[-1][1] != len(previous):
+        return 0
+    start = ranges[-1][0]
+    opener_end = previous.find(">", start) + 1
+    if not opener_end or _SILENT_CLOSE_RE.search(previous, opener_end):
+        return 0
+    end = _SILENT_CLOSE_RE.search(resumed)
+    # The request contains only visible prose. A fresh answer need not finish the
+    # hidden block. A new opener owns its own closer, never the previous cut's.
+    if not end or _SILENT_OPEN_PREFIX_RE.search(resumed, 0, end.start()):
+        return 0
+    return end.end()
 
 
 def split_cut_envelope(text: str) -> tuple[str, str] | None:

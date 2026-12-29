@@ -220,6 +220,24 @@ def join_continuation(prefix: str, rest: str) -> str:
     return prefix + rest
 
 
+def continued_display(message: AssistantMessage, prefix: str) -> AssistantMessage:
+    """Restore Markdown context before filtering controls. Never send this display copy to the model."""
+    if not prefix:
+        return message
+    for index, block in enumerate(message.content):
+        if not isinstance(block, TextBlock) or not block.text:
+            continue
+        combined = join_continuation(prefix, block.text)
+        offset = len(combined) - len(block.text)
+        citations = tuple(
+            replace(item, start=item.start + offset, end=item.end + offset)
+            if item.start is not None and item.end is not None else item for item in block.citations or ()
+        )
+        first = replace(block, text=combined, citations=citations or None)
+        return replace(message, content=(*message.content[:index], first, *message.content[index + 1:]))
+    return message
+
+
 def continuation_prefix(conn: Connection, session_id: str, turn_id: str, *, before: int | None = None) -> str:
     """The kept prose since the last reply. Read only this Turn and its exact context-copy IDs."""
     return _pending_prose(conn, session_id, turn_id, before)[1]
@@ -680,9 +698,9 @@ class SQLiteTranscriptStore:
         if not isinstance(message, AssistantMessage):
             raise TypeError("append_response takes an AssistantMessage")
         if turn_id is not None and any(
-            isinstance(block, TextBlock) and block.text is not None and ">" in block.text for block in message.content
+            isinstance(block, TextBlock) and block.text for block in message.content
         ):
-            message = await asyncio.to_thread(self._clean_resumed_envelope, session_id, turn_id, message)
+            message = await asyncio.to_thread(self._clean_resumed_controls, session_id, turn_id, message)
         row_metadata = dict(metadata or {})
         if message.error_kind == "overflow":
             row_metadata["overflow_partial"] = True
@@ -708,7 +726,16 @@ class SQLiteTranscriptStore:
         model = _canonical(response, "response")
         if replied is None:
             replied = has_reply(stored_message)
-        display_text = self._render(stored_message, final=final, replied=replied)
+        # Only the display owns the whole document. The canonical response stays suffix-only.
+        # This Session's transcript writer serializes appends; render before taking the write lock.
+        display = stored_message
+        if turn_id and message.stop_reason not in _UNFINISHED_STOP_REASONS and render_text(message).strip():
+            def read_prefix() -> str:
+                with self._engine.connect() as conn:
+                    return continuation_prefix(conn, session_id, turn_id)
+
+            display = continued_display(stored_message, await asyncio.to_thread(read_prefix))
+        display_text = self._render(display, final=final, replied=replied)
         resolved_type = _response_type(
             message, final=final, display_text=display_text, replied=replied, superseded=superseded
         )
@@ -716,7 +743,7 @@ class SQLiteTranscriptStore:
         from core.closing_slip import for_people, read
 
         for_a_person = await asyncio.to_thread(
-            for_people, self._engine, session_id, display_text, stored_message, final=final or superseded) if "{" in display_text else display_text
+            for_people, self._engine, session_id, display_text, display, final=final or superseded) if "{" in display_text else display_text
         prepared = {}
 
         def work(conn: Connection) -> ContextEntry:
@@ -740,13 +767,6 @@ class SQLiteTranscriptStore:
             if shown and not hidden:
                 # A slip beside a command is for the system too, not a step.
                 shown = read(shown).prose if spoken.get("slip") is True else for_a_person
-            if (
-                origin.turn_id and not hidden and not private and shown.strip()
-                and message.stop_reason not in _UNFINISHED_STOP_REASONS
-            ):
-                # Commit the whole display before publication or crash recovery. The model already
-                # has the earlier words in its private copies, so its payload stays suffix-only.
-                shown = join_continuation(continuation_prefix(conn, session_id, origin.turn_id, before=seq), shown)
             kind = 'assistant' if private or hidden or resolved_type == 'result' and not shown.strip() else resolved_type
             row = messages_service.append(
                 conn,
@@ -786,11 +806,11 @@ class SQLiteTranscriptStore:
 
         return await self._write(session_id, work, images=(stored_message, prepared))
 
-    def _clean_resumed_envelope(
+    def _clean_resumed_controls(
         self, session_id: str, turn_id: str, message: AssistantMessage,
     ) -> AssistantMessage:
-        """Remove a continued private envelope before the response enters the transcript."""
-        from core.reply_enhancer import resumed_envelope_length, split_cut_envelope
+        """Remove resumed private controls before the response enters the transcript."""
+        from core.reply_enhancer import resumed_envelope_length, resumed_silent_length, split_cut_envelope
 
         inline = []
         for block in message.content:
@@ -799,7 +819,7 @@ class SQLiteTranscriptStore:
             elif inline:
                 break
         body = "".join(inline)
-        if ">" not in body.partition("\n")[0]:
+        if not body:
             return message
 
         with self._engine.connect() as conn:
@@ -815,9 +835,9 @@ class SQLiteTranscriptStore:
                 return message
             source_id = response.id.removeprefix("half:")
             turn = literal_column(f"({MESSAGE_TURN_ID_SQL})")
-            original = conn.scalar(select(messages.c.content_json).where(
+            original = conn.execute(select(messages.c.content_json, messages.c.context_seq).where(
                 messages.c.id == source_id, messages.c.session_id == session_id, turn == turn_id,
-            ))
+            )).first()
             if original is None or conn.scalar(select(messages.c.id).where(messages.c.id == f"continue:{source_id}")) is None:
                 return message
             if conn.scalar(select(messages.c.id).where(
@@ -826,9 +846,13 @@ class SQLiteTranscriptStore:
             ).limit(1)) is not None:
                 return message
 
-        previous = message_from_dict(json.loads(original)["model"]["message"])
-        cut = split_cut_envelope(render_text(previous))
-        if cut is None or not (length := resumed_envelope_length(cut[1], body)):
+            previous = message_from_dict(json.loads(original.content_json)["model"]["message"])
+            previous = continued_display(previous, continuation_prefix(conn, session_id, turn_id, before=original.context_seq))
+        prior = render_text(previous)
+        length = resumed_silent_length(prior, body)
+        if not length and (cut := split_cut_envelope(prior)):
+            length = resumed_envelope_length(cut[1], body)
+        if not length:
             return message
         content = []
         for block in message.content:

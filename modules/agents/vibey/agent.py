@@ -151,6 +151,7 @@ from storage.agent_transcript import (
     call_instance_result,
     committed_final,
     continuation_prefix,
+    continued_display,
     prefix_before_steer,
     join_continuation,
     final_outcome,
@@ -1793,7 +1794,10 @@ class VibeyAgent(BaseAgent):
             # ToolStarted/ToolFinished (or its compatibility trace).
             message = run.responses.get(event.message_id)
             broke_off = message is not None and message.stop_reason in ("error", "aborted") and not message.tool_calls
-            half = broke_off and bool(self._committed_display(message, final=False).strip())
+            half = False
+            if broke_off:
+                display = continued_display(message, await self._interrupted_prefix(run, event.message_id))
+                half = bool(self._committed_display(display, final=False).strip())
             if half or not broke_off:
                 await self._release_half(run)
             if message is not None:
@@ -1960,7 +1964,8 @@ class VibeyAgent(BaseAgent):
             if failed:
                 self._log_failure(run, reason, kind, origin, diagnostic)
             prefix = await self._interrupted_prefix(run, run.final_row) if not quiet_refusal else ""
-            body, citations = self._display_with_citations(final, final=True, replied=bool(replied))
+            display = continued_display(final, prefix)
+            body, citations = self._display_with_citations(display, final=True, replied=bool(replied))
             if not prefix and run.committed_display is not None and citations is None:
                 body = run.committed_display
             body = await self._for_people(run.session_id, body, final, final=True)
@@ -1974,7 +1979,7 @@ class VibeyAgent(BaseAgent):
                 await self.record_model_hub_native_failure(
                     context, diagnostic or (kind or "failed final"), error_kind=_hub_error_kind(kind)
                 )
-            if prefix:
+            if prefix and display is final:
                 body = join_continuation(prefix, body) if body.strip() else prefix
             if body.strip():
                 # The same result path as the other backends; the row is already the message.
@@ -2019,7 +2024,7 @@ class VibeyAgent(BaseAgent):
             partial = run.responses.get(half_id) if half_id else None
             tail = ""
             if partial is not None and not by_design and not run.stop_requested:
-                combined = join_continuation(prefix, self._interrupted_text(partial))
+                combined = self._interrupted_text(continued_display(partial, prefix))
                 tail = combined[len(prefix):]
                 prefix = combined
             output = MessageOutput(
@@ -3021,8 +3026,10 @@ class VibeyAgent(BaseAgent):
             return
         from core.reply_enhancer import split_cut_envelope
 
-        body = self._interrupted_text(message)
-        cut = split_cut_envelope(render_text(message))
+        prefix = await self._interrupted_prefix(run, row_id)
+        display = continued_display(message, prefix)
+        body = self._interrupted_text(display).removeprefix(prefix)
+        cut = split_cut_envelope(render_text(display))
         if cut is not None and cut[0].rstrip(" \t").endswith("\n") and not body.endswith("\n"):
             body += "\n"
         line_start = body.rfind("\n") + 1
@@ -3100,17 +3107,17 @@ class VibeyAgent(BaseAgent):
         self, run: _Run, row_id: str, *, reply: bool, process_only: bool = False, unfinished: bool = False
     ) -> None:
         message = run.responses.get(row_id)
-        body, citations = self._display_with_citations(message, final=False) if message is not None else ("", None)
+        if message is None:
+            return
+        if not process_only and not unfinished:
+            message = continued_display(message, await self._interrupted_prefix(run, row_id))
+        body, citations = self._display_with_citations(message, final=False)
         if run.slip and body:
             from core.closing_slip import read
 
             body = read(body).prose
         elif body:
             body = await self._for_people(run.session_id, body, message, final=reply)
-        if (reply or (not process_only and not unfinished and body.strip())) and (
-            prefix := await self._interrupted_prefix(run, row_id)
-        ):
-            body = join_continuation(prefix, body) if body.strip() else prefix
         if not body.strip():
             return
         event: Reply | Narration
