@@ -367,7 +367,7 @@ def test_a_strangers_subject_opens_nothing_on_this_computer(out, monkeypatch, su
 
     monkeypatch.setattr(message_mirror, "persist_agent_message_async", persist)
     row = SimpleNamespace(row_id="L1", from_bot="bob", to_addr=WU, subject=subject, topic=None)
-    asyncio.run(mail_send_cards.post(out.homes.use("Two").engine, row, lambda key, **facts: "{name}: {address}: {subject}".format(**facts)))
+    asyncio.run(mail_send_cards.post(out.homes.use("Two").engine, row, lambda key, **facts: "{name}: {address}: {subject}".format(**facts) if facts else key))
     (context, kind, text), = said
     assert message_mirror._media_sources(context, kind, text, None) is None and not set("[]<>`") & set(text) and WU in text
 
