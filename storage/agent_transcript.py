@@ -831,14 +831,14 @@ class SQLiteTranscriptStore:
                 )
                 .order_by(messages.c.context_seq.desc()).limit(1)
             ).first()
-            if response is None or not response.id.startswith("half:"):
+            if response is None:
                 return message
             source_id = response.id.removeprefix("half:")
             turn = literal_column(f"({MESSAGE_TURN_ID_SQL})")
             original = conn.execute(select(messages.c.content_json, messages.c.context_seq).where(
                 messages.c.id == source_id, messages.c.session_id == session_id, turn == turn_id,
             )).first()
-            if original is None or conn.scalar(select(messages.c.id).where(messages.c.id == f"continue:{source_id}")) is None:
+            if original is None:
                 return message
             if conn.scalar(select(messages.c.id).where(
                 messages.c.session_id == session_id, messages.c.context_seq > response.context_seq,
@@ -847,7 +847,17 @@ class SQLiteTranscriptStore:
                 return message
 
             previous = message_from_dict(json.loads(original.content_json)["model"]["message"])
-            previous = continued_display(previous, continuation_prefix(conn, session_id, turn_id, before=original.context_seq))
+            if not isinstance(previous, AssistantMessage) or previous.stop_reason != "error":
+                return message
+            prefix = continuation_prefix(conn, session_id, turn_id, before=original.context_seq)
+            if response.id.startswith("half:"):
+                if conn.scalar(select(messages.c.id).where(messages.c.id == f"continue:{source_id}")) is None:
+                    return message
+            elif not prefix:
+                # A control-only cut has no new context copy. It still belongs to
+                # the explicit continuation whose earlier text is already kept.
+                return message
+            previous = continued_display(previous, prefix)
         prior = render_text(previous)
         length = resumed_silent_length(prior, body)
         if not length and (cut := split_cut_envelope(prior)):

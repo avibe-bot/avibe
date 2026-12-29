@@ -3028,7 +3028,13 @@ class VibeyAgent(BaseAgent):
 
         prefix = await self._interrupted_prefix(run, row_id)
         display = continued_display(message, prefix)
-        body = self._interrupted_text(display).removeprefix(prefix)
+        visible = self._interrupted_text(display)
+        # Filtering a cut control can trim the previous fragment's trailing
+        # whitespace. The raw response still owns the control, but no new prose.
+        if prefix and prefix.startswith(visible):
+            run.half = None
+            return
+        body = visible.removeprefix(prefix)
         cut = split_cut_envelope(render_text(display))
         if cut is not None and cut[0].rstrip(" \t").endswith("\n") and not body.endswith("\n"):
             body += "\n"

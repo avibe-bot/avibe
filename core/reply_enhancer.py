@@ -842,9 +842,18 @@ def _cut_reply_control(markdown_mask: str) -> re.Match[str] | None:
 
 def resumed_silent_length(previous: str, resumed: str) -> int:
     """Only a proven private opener outside Markdown can hide a resumed tail."""
-    if "<silent" not in previous.lower():
+    if "<si" not in previous.lower():
         return 0
-    ranges, _ = _reply_markdown_source(previous)
+    ranges, mask = _reply_markdown_source(previous)
+    # Reuse the interruption filter's Markdown decision. A fresh answer must
+    # prove the rest of the name, the opener and its closer before we hide it.
+    cut = _cut_reply_control(mask)
+    if cut and cut.group().lower().startswith("<si") and cut.end() == len(previous):
+        name = cut.group()
+        joined = name + resumed
+        if _SILENT_OPEN_PREFIX_RE.match(joined) and (angle := joined.find(">")) >= 0:
+            if close := _SILENT_CLOSE_RE.search(joined, angle + 1):
+                return close.end() - len(name)
     if not ranges or ranges[-1][1] != len(previous):
         return 0
     start = ranges[-1][0]

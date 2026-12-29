@@ -7064,6 +7064,30 @@ async def test_an_incomplete_reply_keeps_only_the_available_answer_text(
 @pytest.mark.parametrize("platform", ["avibe", "telegram"])
 @pytest.mark.parametrize("prefix,suffix,kept,continued,shown", [
     pytest.param(
+        "Hello <si", "lent>private</silent> world", "Hello", " world", "Hello world", id="split-silent-name",
+    ),
+    pytest.param(
+        "Hello <sil", " world", "Hello", " world", "Hello world", id="split-name-fresh",
+    ),
+    pytest.param(
+        "Use `<sil", "ent>example</silent>` here.", "Use `<sil", "ent>example</silent>` here.",
+        "Use `<silent>example</silent>` here.", id="split-name-inline",
+    ),
+    pytest.param(
+        "```xml\n<si", "lent>example</silent>\n```", "```xml\n<si", "lent>example</silent>\n```",
+        "```xml\n<silent>example</silent>\n```", id="split-name-fenced",
+    ),
+    pytest.param(
+        ("Hello\n", "<silent>secret"), " World", "Hello\n", " World", "Hello\n World", id="control-only-fresh",
+    ),
+    pytest.param(
+        ("Hello\n", "<silent>secret"), "</silent> World", "Hello\n", " World", "Hello\n World", id="control-only-close",
+    ),
+    pytest.param(
+        ("Hello ", "<envel"), 'ope subject="hidden" />\nWorld', "Hello ", "World", "Hello World",
+        id="control-only-envelope",
+    ),
+    pytest.param(
         "Hello <silent>priv", "world.", "Hello ", "world.", "Hello world.", id="fresh-prose",
     ),
     pytest.param(
@@ -7168,7 +7192,7 @@ async def test_responses_transport_cut_rejoins_only_visible_text(
 
     assert len(sent) == len(prefixes) + 2
     assert displayed == [shown]
-    for index in range(1, len(fragments) + 1):
+    for index in range(1, len(prefixes) + 1):
         assert assistant_texts(sent[index]) == list(fragments[:index])
     assert assistant_texts(sent[-1]) == [*fragments, continued]
 
