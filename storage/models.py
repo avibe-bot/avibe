@@ -310,6 +310,7 @@ session_matters = Table(
     Column("begun_by", String),
     Column("asked_at", String),
     Column("told", Integer, nullable=False, server_default="0"),
+    Column("told_with", String),
     Column("ended", String),
 )
 

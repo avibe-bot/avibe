@@ -253,32 +253,38 @@ def waiting_for(conn: Connection, session_id: str) -> dict[str, int]:
         "SELECT on_key, count(*) FROM session_waits WHERE on_session = :sid AND came_with IS NULL GROUP BY on_key"), {"sid": session_id}).all())
 
 
-def waiting_lines(conn: Connection, session_id: str) -> list[str]:
-    """What the maker hears above his next input: how many wait for what he has in hand, once for each number that has grown."""
-    return [f'[{count} {"is" if count == 1 else "are"} waiting for your {row["name"]}]' for row in in_hand(conn, session_id)
-            if (count := waiting_for(conn, session_id).get(row["key"], 0)) > row["told"]]
+def waiting_lines(conn: Connection, session_id: str, *, message_id: str | None = None) -> list[str]:
+    """What the maker hears above his next input: how many wait for what he has in hand, once for each number that has grown.
+    The message that told him has it also when it is read again."""
+    held, waiting = in_hand(conn, session_id), waiting_for(conn, session_id)
+    counts = [(row, row["told"]) for row in held if row["told_with"] == message_id] if message_id else [
+        (row, waiting[row["key"]]) for row in held if waiting.get(row["key"], 0) > row["told"]]
+    return [f'[{count} {"is" if count == 1 else "are"} waiting for your {row["name"]}]' for row, count in counts]
 
 
 def _answered(conn: Connection, session_id: str, delivery_ids: Iterable[str]) -> list[dict[str, Any]]:
-    """The waits that these inputs of the user answer: he quoted the message, all of it or a passage, or pressed one of its
-    buttons. What else he says in that room the Session reads and judges itself."""
-    ids = json.dumps(sorted(delivery_ids))
+    """The waits that end with these inputs: the user quoted the message, all of it or a passage, or pressed one of its buttons;
+    or he has struck it off his list, which the teller of to-dos says above whatever comes in next (``core.todos``). What else he
+    says in that room the Session reads and judges itself."""
+    mine = [row for row in waits(conn, session_id) if row["on_number"]]
+    if not mine:
+        return []
     named = conn.execute(sql(
         "SELECT json_extract(d.snapshot_json, '$.content_json'), json_extract(d.snapshot_json, '$.metadata_json'), m.content_json, m.metadata_json "
         "FROM json_each(:ids) i CROSS JOIN message_deliveries d ON d.id = i.value LEFT JOIN messages m ON m.id = d.message_id "
-        "WHERE d.session_id = :sid AND coalesce(m.author, json_extract(d.snapshot_json, '$.author')) = 'user'"), {"ids": ids, "sid": session_id}).all()
+        "WHERE d.session_id = :sid AND coalesce(m.author, json_extract(d.snapshot_json, '$.author')) = 'user'"),
+        {"ids": json.dumps(sorted(delivery_ids)), "sid": session_id}).all()
     from storage.message_quotes import KEY, PASSAGES
 
     messages = set()
     for content, metadata, kept_content, kept_metadata in named:
         body, facts = _object(kept_content or content), _object(kept_metadata or metadata)
         messages |= {ref.get("message_id") for ref in (body.get(KEY), *(body.get(PASSAGES) or ())) if isinstance(ref, dict)} | {facts.get("answers_message")}
-    if not (messages := {each for each in messages if isinstance(each, str)}):
-        return []
-    return [dict(row) for row in conn.execute(sql(
-        "SELECT w.* FROM json_each(:messages) i CROSS JOIN agent_messages a ON a.room_message_id = i.value AND a.sender_session_id = :sid "
-        "CROSS JOIN session_waits w ON w.on_number = a.number AND w.session_id = :sid AND w.came_with IS NULL"),
-        {"messages": json.dumps(sorted(messages)), "sid": session_id}).mappings()]
+    over = {number for number, message, struck in conn.execute(sql(
+        "SELECT a.number, a.room_message_id, (SELECT 1 FROM message_todos t WHERE t.message_id = a.room_message_id AND t.n = 0 "
+        " AND t.struck_at IS NOT NULL AND t.struck_by <> 'moved') FROM json_each(:numbers) i CROSS JOIN agent_messages a ON a.number = i.value"),
+        {"numbers": json.dumps([row["on_number"] for row in mine])}) if struck or message in messages}
+    return [row for row in mine if row["on_number"] in over]
 
 
 def _object(raw: Any) -> dict[str, Any]:
@@ -302,16 +308,14 @@ def take_over(conn: Connection, session_id: str, delivery_ids: Iterable[str], me
     conn.execute(sql("UPDATE session_waits SET came_with = :message WHERE session_id = :sid AND key IN (SELECT value FROM json_each(:keys))"),
                  {"message": message_id, "sid": session_id, "keys": json.dumps(answered)})
     for key, count in waiting_for(conn, session_id).items():
-        conn.execute(sql("UPDATE session_matters SET told = max(told, :count) WHERE session_id = :sid AND key = :key"), {"count": count, "sid": session_id, "key": key})
+        conn.execute(sql("UPDATE session_matters SET told = :count, told_with = :message WHERE session_id = :sid AND key = :key AND told < :count"),
+                     {"count": count, "message": message_id, "sid": session_id, "key": key})
 
 
-def struck(conn: Connection, message_id: str, *, by_user: bool, why: str | None, stamp: str) -> None:
-    """A to-do is struck: the wait on that message has ended. The user strikes without a word to the Session, so it is told."""
-    for row in conn.execute(sql(
-            "DELETE FROM session_waits WHERE came_with IS NULL AND on_number = (SELECT number FROM agent_messages WHERE room_message_id = :mid AND sender_session_id IS NOT NULL) RETURNING *"),
-            {"mid": message_id}).mappings().all():
-        if by_user:
-            _tell(conn, row["session_id"], {"kind": "struck", "matter": row["address"], "words": _line(why or ""), "next": _own(row)}, stamp)
+def let_go(conn: Connection, message_id: str) -> None:
+    """The Session struck its own to-do: it has what it waited for."""
+    conn.execute(sql("DELETE FROM session_waits WHERE on_number = (SELECT number FROM agent_messages WHERE room_message_id = :mid AND sender_session_id IS NOT NULL)"),
+                 {"mid": message_id})
 
 
 def moved(conn: Connection, old: int, new: int) -> None:

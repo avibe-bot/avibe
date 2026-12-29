@@ -392,8 +392,6 @@ def _matter(news: Mapping[str, Any]) -> str:
         return f'{waiting} {"is" if waiting == 1 else "are"} waiting for your {name}, which still says "{line}"'
     if kind == "circle":
         return f"nobody goes on here, each waits for the next: {' -> '.join(str(each) for each in news.get('ring') or ())}"
-    if kind == "struck":
-        return f"the user struck {name} off the list, which you wait for{words}"
     if kind == "gone":
         return f"{who} is put away, and {name} with it"
     return f'{name} of {who} {"was dropped" if kind == "dropped" else "is done"}{words}{"; nobody waits for it" if kind == "nobody_waits" else ""}'

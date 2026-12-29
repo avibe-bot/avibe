@@ -18,7 +18,7 @@ def upgrade() -> None:
         sa.Column("set_at", sa.String(), nullable=False), sa.Column("set_turn", sa.String()),
         sa.Column("begun_at", sa.String(), nullable=False), sa.Column("begun_by", sa.String()),
         sa.Column("asked_at", sa.String()), sa.Column("told", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column("ended", sa.String()),
+        sa.Column("told_with", sa.String()), sa.Column("ended", sa.String()),
         if_not_exists=True,
     )
     op.create_table(

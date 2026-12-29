@@ -4130,7 +4130,7 @@ class SessionTurnManager:
         message = deliveries[0]["message_id"] if deliveries[0]["state"] == "accepted" else None
         try:
             told = closing_slip.untold(conn, session_id, message)
-            return tuple([f"[{line}]" for line in told] + matters.waiting_lines(conn, session_id) + matters.before(conn, session_id, ids, message_id=message))
+            return tuple([f"[{line}]" for line in told] + matters.waiting_lines(conn, session_id, message_id=message) + matters.before(conn, session_id, ids, message_id=message))
         except Exception:
             logger.warning("Could not read what Session=%s waits for", session_id, exc_info=True)
             return ()

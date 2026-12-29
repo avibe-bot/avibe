@@ -1,0 +1,106 @@
+"""A Session waits for the user's answer to a message of its own: his quote, his press, or his strike on the list brings its own
+words back, with that very input and once. The real routes, the one teller, and what is really read."""
+import asyncio
+from datetime import datetime, timezone
+
+import pytest
+
+from storage import matters, message_deliveries as store, turn_speech
+from storage.background_turn_runs import run_update_event_transaction
+from tests.test_partner_topic_talk import accept, end, start, talk  # noqa: F401
+from tests.test_partner_topics import management_http, partner  # noqa: F401
+from tests.test_quotes_both_ways import _read, _say
+from tests.test_reactions import clock, teller  # noqa: F401
+from tests.test_rooms import PERSON, here, page  # noqa: F401
+from tests.test_todos_partner import _one, change, turn  # noqa: F401
+from tests.test_topic_commands import vibe  # noqa: F401
+from tests.two_rooms import hear
+
+pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture(autouse=True)
+def slip(talk):  # noqa: F811
+    with talk[0].begin() as conn:
+        turn_speech.set_slip(conn, True)
+
+
+def waits(engine, ref, message='I let the designer merge it'):
+    with engine.begin() as conn:
+        matters.wait(conn, PERSON, 'cards', {'after': ref, 'message': message}, datetime.now(timezone.utc))
+
+
+async def takes(engine, wake, tid):
+    """A Turn begins with this input. Returns its own words in what it reads, and all it reads: the same before the program has
+    taken it as when it is read again after a restart."""
+    with engine.connect() as conn:
+        row = store.get_delivery(conn, wake['id'])
+    start(engine, [row], tid)
+    first = await asyncio.to_thread(_read, engine, [row], tid)
+    with run_update_event_transaction(engine) as conn:
+        assert accept(conn, tid)
+    again = await asyncio.to_thread(_read, engine, [row], tid)
+    assert [line for line in again if not line.startswith('[Topic')] == [line for line in first if not line.startswith('[Topic')]  # Its number it has now.
+    await hear(engine, tid, row)
+    assert end(engine, tid)
+    return [first[n + 1] for n, line in enumerate(first) if line.startswith('[Next, written by you ') and line.endswith(', not by the user]')], first
+
+
+async def test_his_quote_brings_them_and_other_words_do_not(talk, here, turn):  # noqa: F811
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    waits(engine, ref)
+    _say(owner, here, 'Something else', 'else')
+    assert (await takes(engine, wakes[-1], 'turn_else'))[0] == []
+    _say(owner, here, 'Yes, do it', 'yes', quote={'message_id': row['id']})
+    assert (await takes(engine, wakes[-1], 'turn_yes'))[0] == ['I let the designer merge it']
+    with engine.connect() as conn:
+        assert not matters.waits(conn, PERSON)
+    _say(owner, here, 'And this', 'more', quote={'message_id': row['id']})
+    assert (await takes(engine, wakes[-1], 'turn_more'))[0] == []
+
+
+async def test_a_strike_brings_them_with_the_line_that_tells_it_and_one_taken_back_does_not(talk, here, turn, clock, teller):  # noqa: F811
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    waits(engine, ref)
+    since = len(wakes)
+    change(owner, here, row, n=0, waits=False)
+    clock(3)
+    change(owner, here, row, n=0, waits=True)
+    clock(20)
+    assert await teller() is None and len(wakes) == since
+    with engine.connect() as conn:
+        assert matters.waits(conn, PERSON)
+    change(owner, here, row, n=0, waits=False)
+    clock(6)
+    await teller()
+    assert len(wakes) == since + 1
+    own, read = await takes(engine, wakes[-1], 'turn_struck')
+    assert own == ['I let the designer merge it'] and any('The user struck your to-do' in line for line in read)
+    with engine.connect() as conn:
+        assert not matters.waits(conn, PERSON) and conn.exec_driver_sql('SELECT count(*) FROM matter_news').scalar() == 0
+
+
+async def test_the_maker_reads_who_waits_above_his_next_input_and_once(talk, here):  # noqa: F811
+    engine, owner, wakes = talk
+    with engine.begin() as conn:
+        now = datetime.now(timezone.utc)
+        conn.exec_driver_sql("INSERT INTO agent_sessions (id, agent_backend, agent_variant, session_anchor, native_session_id, status, visibility, pinned, agent_status, metadata_json, created_at, updated_at) "
+                             "VALUES ('sesk8m4q2p7x', 'vibey', 'vibey', 'x', 'x', 'active', 'background', 0, 'idle', '{}', 'n', 'n')")
+        matters.hold(conn, PERSON, 'none', {'rc36': 'signing'}, now)
+        matters.wait(conn, 'sesk8m4q2p7x', 'cards', {'after': f'{PERSON}/rc36', 'message': 'push it'}, now)
+    _say(owner, here, 'How far are you?', 'ask')
+    assert '[1 is waiting for your rc36]' in (await takes(engine, wakes[-1], 'turn_first'))[1]
+    _say(owner, here, 'And now?', 'again')
+    assert not any('waiting for your' in line for line in (await takes(engine, wakes[-1], 'turn_second'))[1])
+
+
+async def test_what_it_strikes_itself_waits_no_more(talk, here, turn):  # noqa: F811
+    engine, *_ = talk
+    _, ref = await _one(talk, here, turn)
+    waits(engine, ref)
+    async with turn(here) as vibe:  # noqa: F811
+        await vibe('send', '--done', ref, words='He said it by voice')
+    with engine.connect() as conn:
+        assert not matters.waits(conn, PERSON)
