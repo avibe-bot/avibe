@@ -31,12 +31,14 @@ if style:
     c.platforms.enabled = ['slack']; c.platforms.primary = c.platform = 'slack'; c.agent_progress_style = style
     c.slack.team_id = 'T00006972'; c.slack.app_id = 'A00006972'; c.slack.bot_token = 'xoxb-inert-6972-fixture'; c.slack.app_token = 'xapp-inert-6972-fixture'
 c.save(paths.get_config_path())
-if style:
-    from config.v2_settings import RoutingSettings, SettingsStore
-    store = SettingsStore()
-    store.add_user('U00006972', 'Made up', is_admin=False, platform='slack')
-    assert store.update_user_fields('U00006972', platform='slack', dm_chat_id='D00006972', routing=RoutingSettings(agent_name='vibey', model='gpt-6.3-astra'))
-    store.close()
+"""
+# Whom Slack's direct messages belong to. Only once the service has made its Agents.
+BIND = """
+from config.v2_settings import RoutingSettings, SettingsStore
+store = SettingsStore()
+store.add_user('U00006972', 'Made up', is_admin=False, platform='slack')
+assert store.update_user_fields('U00006972', platform='slack', dm_chat_id='D00006972', routing=RoutingSettings(agent_name='vibey', model='gpt-6.3-astra'))
+store.close()
 """
 
 
@@ -56,6 +58,11 @@ class Service:
         if done.returncode:
             raise SystemExit(f"vibe {' '.join(words)}: {done.returncode}\n{done.stdout[-1500:]}\n{done.stderr[-1500:]}\n{self.tail()}")
         return done.stdout
+
+    def python(self, code):
+        done = subprocess.run([f"{self.venv}/bin/python", "-c", code], env=self.env(), cwd=self.work, capture_output=True, text=True, timeout=120)
+        if done.returncode:
+            raise SystemExit("python: " + done.stderr[-2500:])
 
     def tail(self, lines=25):
         return "\n".join(line for path in sorted((self.home / "logs").glob("vibe_*.log")) for line in path.read_text(errors="replace").splitlines()[-lines:])
@@ -117,9 +124,7 @@ def start(venv, work, slack=None):
     (PROBE / "tool-runs.txt").write_text("")
     s.log = s.work / "replay.jsonl"
     tape.serve(PORT, s.log)
-    done = subprocess.run([f"{s.venv}/bin/python", "-c", SEED], env=s.env(), cwd=s.work, capture_output=True, text=True, timeout=120)
-    if done.returncode:
-        raise SystemExit("seed: " + done.stderr[-2500:])
+    s.python(SEED)
     s.vibe("start")
     s.version = s.until(lambda: s.api("version")["current"], 120, "the service answers")
     s.until(lambda: "vibey" in {each["backend"] for each in s.api("agents")["agents"]}, 60, "the backend is there")
@@ -136,5 +141,10 @@ def start(venv, work, slack=None):
     if MODEL not in {each.get("id") for each in have}:
         s.api("models/agents/vibey/models", {"baseline": have, "models": [*have, {"id": MODEL, "origin": "manual"}]}, "PUT")
     s.api(f"models/agents/vibey/chain?model={MODEL}", {"hops": [{"source_id": source["id"], "model_id": MODEL}]}, "PUT")
+    if slack:
+        s.stop()
+        s.python(BIND)
+        s.vibe("start")
+        s.until(lambda: s.api("version")["current"] and s.api("models/runtime/status")["runtime"]["status"].get("health") == "ok", 120, "the service answers again")
     print(f"== {s.version}, {'Slack ' + slack if slack else 'the page'}: ready", flush=True)
     return s

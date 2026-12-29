@@ -32,6 +32,11 @@ rp.CASE = re.compile(rp.CASE.pattern[:-1] + "|TWEEN-ZH|TWEEN-EN|SEND-ARGS|SEND-D
 rp.time = types.SimpleNamespace(sleep=lambda _: time.sleep(PACE[0]), strftime=time.strftime)
 
 
+def second(lang):
+    """How that answer goes on: another recording of the same question, joined by hand."""
+    return {"ZH": "灰", "EN": " hinge. Place a paper towel"}[lang] + rp.PARTS["TEXT-" + lang][1]
+
+
 def plan(body):
     items, at = rp.case_at(body)
     if at is None:
@@ -43,11 +48,11 @@ def plan(body):
     key = hashlib.sha256(words.encode()).hexdigest()
     if case.startswith("TWEEN"):
         both = BETWEEN[case[-2:]]
-        first, second = both["first"], rp.PARTS["TEXT-" + case[-2:]][1]
+        first = both["first"]
         if any(both["his"] in each for each in his):
             step = case, "his message in between", ("text", both["answer"]), "whole"
         elif done:
-            step = case, "part 2 of 2, asked to go on", ("text", second), "whole"
+            step = case, "part 2 of 2, asked to go on", ("text", second(case[-2:])), "whole"
         else:
             step = case, "part 1 of 2", ("text", first), "reported"
     elif case.startswith("SEND"):

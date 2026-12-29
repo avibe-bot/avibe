@@ -58,7 +58,7 @@ def common(name, L, chat):
     must({d["state"] for d in L["deliveries"]} <= {"accepted"}, f"{name}: nothing is left waiting {L['deliveries'] if {d['state'] for d in L['deliveries']} - {'accepted'} else ''}")
     must(L["letters"][0]["n"] == 0, f"{name}: nothing in its outbox")
     kept = [r["id"] for r in L["rows"] if r["id"].startswith("continue:")]
-    print(f"      rows {short([r for r in L['rows'] if not r['id'].startswith('continue:')])}; kept for the model alone: {len(kept)}; turns {[(t['state'], t['terminal_outcome']) for t in L['turns']]}; Activity {[(g.get('status'), g.get('steps')) for g in L['activity']]}", flush=True)
+    print(f"      rows {short([r for r in L['rows'] if not r['id'].startswith('continue:')])}; kept for the model alone: {len(kept)}; turns {[(t['state'], t['terminal_outcome']) for t in L['turns']]}; Activity {[(g['status'], [(r['kind'], r['text'][:24]) for r in g['rows']]) for g in L['details']]}", flush=True)
     out.append(dict(name=name, **L))
 
 
@@ -92,24 +92,25 @@ def lines():
 
 def between(s):
     for lang in ("ZH", "EN"):
-        both, name = tape.BETWEEN[lang], f"TWEEN-{lang}, his message while the first part is written"
+        both, name = tape.BETWEEN[lang], f"TWEEN-{lang}, his message while the first part is written, sent with 'send now'"
         chat, since = s.new_chat(name[:8]), len(tape.SEEN)
-        tape.PACE[0] = 0.5
+        tape.PACE[0] = 0.8 if lang == "ZH" else 0.3
         s.say(chat, f"CASE-TWEEN-{lang}, go on.")
         s.until(lambda: len(tape.SEEN) > since, 60, "the first part begins")
         time.sleep(1.5)
         s.say(chat, both["his"])
-        time.sleep(0.5)
-        tape.PACE[0] = 0.03 if lang == "ZH" else 0.2
+        waits = s.until(lambda: s.api(f"sessions/{chat}/queue")["queued"], 20, "his message waits")
+        print("      send now:", json.dumps(s.api(f"sessions/{chat}/queue/{waits[0]['id']}/send-now", {}), ensure_ascii=False)[:200], flush=True)
         s.until(lambda: "his message in between" in steps(since), 60, f"{name}: his message is read {steps(since)}")
         tape.PACE[0] = 0.03
         s.idle(chat)
         L = looks(s, chat)
         texts = [r["text"] for r in shown(L)]
+        must([marks(r) for r in shown(L)][:1] == [{"unfinished": True}] or bool(marks(shown(L)[0])), f"{name}: the first part is marked unfinished")
         must(texts == [both["first"], both["answer"]], f"{name}: the first part stands once, then the answer to his message, once" + ("" if texts == [both["first"], both["answer"]] else f"\n      HAVE {[(r['type'], r['text']) for r in shown(L)]!r}"))
         print("      steps", steps(since), "| as", [(r["type"], marks(r)) for r in shown(L)], flush=True)
         common(name, L, chat)
-        name = f"TWEEN-{lang}, his message once the second part has begun"
+        name = f"TWEEN-{lang}, his message once the second part has begun, it waits its turn"
         chat, since = s.new_chat(name[:8]), len(tape.SEEN)
         tape.GO.clear(), tape.HELD.clear()
         s.say(chat, f"CASE-TWEEN-{lang}, go on. HOLD-SECOND")
@@ -120,7 +121,7 @@ def between(s):
         s.until(lambda: "his message in between" in steps(since), 60, f"{name}: his message is read {steps(since)}")
         s.idle(chat)
         L = looks(s, chat)
-        whole = both["first"] + tape.rp.PARTS["TEXT-" + lang][1]
+        whole = both["first"] + tape.second(lang)
         texts = [r["text"] for r in shown(L)]
         must(texts == [whole, both["answer"]], f"{name}: the whole answer stands once, then the answer to his message, once" + ("" if texts == [whole, both["answer"]] else f"\n      HAVE {[(r['type'], r['text']) for r in shown(L)]!r}"))
         print("      steps", steps(since), "| as", [(r["type"], marks(r)) for r in shown(L)], flush=True)
@@ -128,7 +129,7 @@ def between(s):
 
 
 def marks(r):
-    return {k: v for k, v in {**(r.get("metadata") or {}), **{k: r.get(k) for k in ("unfinished", "status")}}.items() if v and re.search("unfinish|interrupt|status|partial", k)}
+    return {k: v for k, v in (r.get("metadata") or {}).items() if v and re.search("unfinish|interrupt|partial", k)}
 
 
 def stopped(s):
@@ -177,7 +178,7 @@ def slack(s):
             time.sleep(0.4)
             tape.PACE[0] = 0.03 if case == "TWEEN-ZH" else 0.2
             s.until(lambda: "his message in between" in steps(since), 90, f"{case}: his message is read {steps(since)}")
-            want = [both["first"], both["answer"]]
+            want = [both["first"] + (tape.second(case[-2:]) if len(steps(since)) == 3 else ""), both["answer"]]  # joined the running Turn, or waited for the next
         else:
             s.until(lambda: len(tape.SEEN) >= since + len(planned(case)), 90, f"{case}: all its requests {steps(since)}")
             must(steps(since) == planned(case), f"{case}: asked to go on, never from the start {steps(since) if steps(since) != planned(case) else ''}")
