@@ -371,6 +371,20 @@ def _seed_sqlite_sessions(
                 ),
             )
 
+        # Look up each bot's authoritative agent_id from agent_sessions.
+        resolved_bots: list[dict[str, str]] = []
+        for b in bots:
+            row = conn.execute(
+                "SELECT agent_id FROM agent_sessions WHERE id = ?",
+                (b["session_id"],),
+            ).fetchone()
+            aid = str(row[0]) if row and row[0] else ""
+            if aid:
+                resolved_bots.append({**b, "agent_id": aid})
+        if not resolved_bots:
+            raise TraceError(f"no_bot_agent_ids_in_db:{bots}")
+        bots = resolved_bots
+
         # 1. Seed 400 archived sessions (120 partner topics + 280 project chats)
         for i in range(archived_count):
             is_topic = i < archived_topics
@@ -1706,12 +1720,12 @@ def main() -> int:
         bots: list[dict[str, str]] = []
         for b in bots_raw:
             handle = b.get("handle")
-            aid = b.get("agent_id")
-            if handle and aid:
+            sid = b.get("session_id")
+            if handle and sid:
                 bots.append(
                     {
                         "handle": str(handle),
-                        "agent_id": str(aid),
+                        "session_id": str(sid),
                         "display_name": str(b.get("display_name") or handle),
                     }
                 )

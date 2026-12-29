@@ -11,9 +11,9 @@ on:
         required: false
         default: "8bcfe90626ef4a0fc0c656b1f1e226c0a14c9846"
       candidate_ui_ref:
-        description: "Optional candidate git ref or SHA for same-VM A/B ui/dist (default: PR #6949 7d5415317c)"
+        description: "Optional candidate git ref or SHA for same-VM A/B ui/dist (default: PR #6949 21a58730ca)"
         required: false
-        default: "7d5415317cd14e91d5c3e750f9db772d0783e68d"
+        default: "21a58730cab378e3680e6cd5e086f00a9f78c0ea"
       app_tag:
         description: "Signed macOS Avibe.app release tag"
         required: false
@@ -51,7 +51,7 @@ jobs:
         id: build_ui
         env:
           INPUT_UI_REF: ${{ github.event.inputs.ui_ref || '8bcfe90626ef4a0fc0c656b1f1e226c0a14c9846' }}
-          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || '7d5415317cd14e91d5c3e750f9db772d0783e68d' }}
+          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || '21a58730cab378e3680e6cd5e086f00a9f78c0ea' }}
         run: |
           set -euo pipefail
           git fetch --depth=50 origin "$INPUT_UI_REF" || true
