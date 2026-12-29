@@ -57,7 +57,7 @@ REFUSED = {
     "not along": ("[r]({W}/secret.pdf)", "nowhere"), "a relative one": ("[r](docs/secret.pdf)", "nowhere"), "a name": ("[r](secret.pdf)", "nowhere"), "a space": ("[r]({W}/my files/my plan.pdf)", "no_link"), "a space in < >": ("[r](< {W}/secret.pdf>)", "nowhere"), "not closed": ("[r]({W}/secret.pdf", "no_link"),
     "a picture by a definition": ("![x][r]\n\n[r]: p.png", "no_link"), "a definition of ~": ("[x][r]\n\n[r]: ~/a.png", "nowhere"), "a reference": ("[x][r]\n\n[r]: {W}/secret.pdf", "nowhere"), "a shortcut": ("[r]\n\n[r]: {W}/secret.pdf", "nowhere"), "a footnote": ("x[^1]\n\n[^1]: {W}/secret.pdf", "nowhere"), "a link in a footnote": ("x[^1]\n\n[^1]: [y]({W}/secret.pdf)", "nowhere"), "< file:// >": ("<file://{W}/secret.pdf>", "nowhere"), "FILE://": ("[x](FILE://{W}/secret.pdf)", "nowhere"),
     "entity": ("[x](&#47;{V}/secret.pdf)", "nowhere"), "HTML": ('<a href="{W}/secret.pdf">x</a>', "folder"), "a picture of HTML": ('<img src="{W}/secret.pdf">', "folder"), "in HTML": ("<div>\n[x]({W}/secret.pdf)\n</div>", "nowhere"), "plain words": ("It lies in {W}/secret.pdf.", "folder"), "the folder alone": ("It lies in {W}.", "folder"),
-    "another ending": ("{W}/a.pdf and {W}/a.pdf.bak", "folder"), "the words of a link": ("[{W}/secret.pdf](https://a.example)", "folder"), "a title": ('[x](https://a.example "{W}/secret.pdf")', "folder"), "vscode": ("[x](vscode://file{W}/secret.pdf)", "nowhere"), "a page here": ("[x](http://127.0.0.1:5100/f?p={W}/secret.pdf)", "folder"),
+    "another ending": ("{W}/a.pdf and {W}/a.pdf.bak", "folder"), "the words of a link": ("[{W}/secret.pdf](https://a.example)", "folder"), "a title": ('[x](https://a.example "{W}/secret.pdf")', "title"), "vscode": ("[x](vscode://file{W}/secret.pdf)", "nowhere"), "a page here": ("[x](http://127.0.0.1:5100/f?p={W}/secret.pdf)", "folder"),
     "a page here, encoded": ("[x](http://127.0.0.1:5100/f?p={Q}secret.pdf)", "folder"), "a link in the words of a picture": ("![[x]({W}/secret.pdf)](https://a.example/i.png)", "tangled"), "his home": ("see {H}/notes.txt", "folder"), "his home, in capitals": ("see {HU}/notes.txt", "folder"), "his home, with marks in it": ("see {M}/notes.txt", "folder"), "his home, with backslashes": ("see {B}/notes.txt", "folder"), "javascript": ("[x](javascript:alert(1))", "nowhere"), "nothing": ("[x]()", "nowhere"),
     "with a space before": ("[x](\u00a0{W}/secret.pdf)", "nowhere"), "Windows": ("[x](C:\\\\Users\\\\me\\\\a.png)", "nowhere"), "$HOME": ("[x]($HOME/a.png)", "nowhere"), "~": ("[x](~/a.png)", "nowhere"), "two slashes": ("[x](/{W}/secret.pdf)", "nowhere"), "one slash": ("[x](https:{W}/secret.pdf)", "folder"),
 }
@@ -131,6 +131,21 @@ def test_the_longest_path_is_the_one_that_is_meant(desk):
     assert _settle(f"{desk}/my files/my plan.pdf and {desk}/my.", desk / "my", desk / "my files/my plan.pdf", folder=desk).text == "my plan.pdf and my."
 
 
+@pytest.mark.parametrize("text", ['![x]({W}/a.png "Our plan")', "[x]({W}/a.png 'Our plan')", "![x](<{W}/a.png>  (Our plan) )"])
+def test_a_title_is_named_together_with_what_else_is_wrong(desk, text):
+    """Three tries were needed when the first refusal named the missing file alone."""
+    with pytest.raises(MailError) as refused:
+        _settle(text.format(W=desk), folder=desk)
+    assert [place["why"] for place in refused.value.details["places"]][:2] == ["title", "nowhere"]
+    for fine in ('[x](https://a.example/b) "Our plan"', "[x](https://a.example/b) (Our plan)"):
+        assert _settle(fine, folder=desk).text == fine
+
+
+def test_a_title_and_a_missing_file_stand_in_one_refusal(out, desk):
+    code, said = out.send('![x](p.png "Our plan")')
+    assert code == 1 and '"Our plan": a title of a link or a picture is not shown.' in said and "p.png: no file of this mail. Add --file" in said and not out.relay.amazon
+
+
 def test_a_name_that_two_files_have_is_not_chosen_between(desk):
     both = [mail_paths.Enclosed(name, "p.png", str(desk / path)) for name, path in (("p.png", "p.png"), ("p (2).png", "other/p.png"))]
     settle = lambda text: mail_paths.settle(text, "", both, str(desk))  # noqa: E731
@@ -138,6 +153,12 @@ def test_a_name_that_two_files_have_is_not_chosen_between(desk):
         settle("![x](p.png)")
     assert [place["why"] for place in refused.value.details["places"]] == ["two"]
     assert settle(f"![x]({desk}/p.png) ![y]({desk}/other/p.png)").text == "![x](p.png) ![y](<p (2).png>)"
+    alike = [mail_paths.Enclosed(name, "p.png", str(desk / path)) for name, path in (("p.png", "p.png"), ("p (2).png", "p\u200b.png"))]
+    with pytest.raises(MailError) as refused:
+        mail_paths.settle(f"![x]({desk}/p.png)", "", alike, str(desk))
+    assert refused.value.details["places"][0]["why"] == "two"
+    twice = [mail_paths.Enclosed(name, "p.png", str(desk / "p.png")) for name in ("p.png", "p (2).png")]
+    assert mail_paths.settle(f"![x]({desk}/p.png)", "", twice, str(desk)).text == "![x](p.png)"
 
 
 @pytest.mark.parametrize("folder, home, says, stays", [("/", "/root", "https://gitlab.example/root/x", True), ("/", "/root", "see /root/x", False), ("/", "/root", "file:///root/x", False), ("/", "/home/al", "see /home/alex/x", True), ("/", "/home/al", "see /home/al/x", False), ("/tmp", "/home/al", "https://a.example/tmp/x", True), ("/tmp", "/home/al", "in /tmp/x", False)])
@@ -222,7 +243,7 @@ def test_a_picture_too_large_for_a_phone_is_a_file_for_both(out, cards, desk):
     assert "cid:1" not in letter["html"] and 'cid:2" alt="p.png"' in letter["html"] and ["width" in file for file in letter["files"]] == [False, True]
 
 
-@pytest.mark.parametrize("text, line", [('![a](p.png "words")', 1), ("![a *b* c](p.png)", 1), ("Dear Li,\n\n01. one\n\n![a](p.png)", 3), ("| a |\n|---|\n| ![a](p.png) | 2 |", 3), ("| a |\n|---|\n| 1 | and I cancel |", 3)], ids=range(5))
+@pytest.mark.parametrize("text, line", [("![a *b* c](p.png)", 1), ("Dear Li,\n\n01. one\n\n![a](p.png)", 3), ("| a |\n|---|\n| ![a](p.png) | 2 |", 3), ("| a |\n|---|\n| 1 | and I cancel |", 3)], ids=range(4))
 def test_what_cannot_be_shown_does_not_go(out, desk, text, line):
     """To somebody in Contacts it would be out, with all its marks, before the partner hears of it."""
     code, said = out.send(text, "--file", "p.png")

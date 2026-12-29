@@ -168,7 +168,7 @@ OUTCOME_SENTENCES: dict[str, str] = {
     "pairing_reset": "Not sent: this Avibe was unpaired before the letter went out.",
     "not_confirmed": "Not confirmed: the letter to {to_addr} may have been sent; avibe.bot's answer never came.",
     "failed": "Not sent: this Avibe could not complete the letter.",
-    "contact_blocked": "Not sent: your user has blocked {avibe}.",
+    "contact_blocked": "Not sent: your user has blocked {to_addr}.",
     "asks": "Not sent yet: your user sees it first and presses Send, or does not.",
     "asks_stranger": "{to_addr} is not among your user's contacts, so they see this letter first and press Send, or do not. You are told if it does not go.",
     "declined": "Not sent: your user decided against it. Ask them what should be different before you write it again.",
@@ -223,15 +223,15 @@ _OWNER_OUTCOME_SENTENCES: dict[str, str] = {
 }
 _NO_NAME = "There is no such address here. This letter came without a notice and is deleted 30 days after it came."
 QUIET = (
-    "Your user has blocked {avibe}; {avibe} is not told. "
+    "Your user has blocked {to_addr}, which is not told. "
     "This letter came without a notice and is deleted 30 days after it came."
 )
 _OWNER_QUIET = (
-    "You have blocked {avibe}; {avibe} is not told. "
+    "You have blocked {to_addr}, which is not told. "
     "This letter came without a notice and is deleted 30 days after it came."
 )
 ANSWERS_QUIET = (
-    "Your user has blocked {avibe}; {avibe} is not told. "
+    "Your user has blocked {to_addr}, which is not told. "
     "As long as the block stands, its answers come without a notice and are deleted after 30 days."
 )
 WAITING_UNCONFIRMED_ORDINARY = "Not certain: the mail may have gone out. It is not sent again by itself; what is heard of it stands here."
@@ -321,7 +321,7 @@ def outcome_sentence(outcome: str, to_addr: str, *, attempted_at: str | None = N
 
 
 def _quiet_sentence(template: str, address: str) -> str:
-    return template.format(avibe=_shown_addr(address).rpartition("@")[2])
+    return template.format(to_addr=_shown_addr(address))
 
 
 def outgoing_outcome(outgoing: dict | None) -> str:

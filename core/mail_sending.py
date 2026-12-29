@@ -28,7 +28,7 @@ from core import mail, mail_asks, mail_box, mail_files, mail_friends, mail_html,
 from core.folder_health import read_folder_sync
 from core.mail import Address, Envelope, MailError
 from core.mail_content import _CONTROL
-from core.mail_outside import _DIRECTION, _TYPE, REFERENCE, File, contact, person
+from core.mail_outside import _TYPE, REFERENCE, File, contact, person
 from core.mail_people import SOUND
 from core.mail_people import ordinary
 from core.mail_pins import Binding
@@ -174,7 +174,7 @@ def answer(conn, scope: dict, bot: str, address: str, name: str, facts: dict) ->
 
 
 def _clean(text: str, limit: int, without: str = "") -> str:
-    kept = "".join(" " if ch.isspace() else ch for ch in mail_html.clean(text) if ch not in _DIRECTION and ch not in without)
+    kept = "".join(" " if ch.isspace() else ch for ch in mail_html.clean(text) if ch not in without)
     # "=?" begins an encoded word, and then the reader would see other words than stand here.
     return " ".join(_CONTROL.sub(" ", kept).split()).replace("=?", "= ?")[:limit].strip()
 
@@ -257,7 +257,7 @@ def _called(conn, paths) -> dict[str, str]:
 
 
 def _own_name(path: str, called) -> str:
-    return mail_files.outgoing_name(mail_html.clean((called or {}).get(os.path.abspath(path)) or Path(path).name))
+    return mail_files.outgoing_name((called or {}).get(os.path.abspath(path)) or Path(path).name)
 
 
 def _apart(name: str, used: set[str]) -> str:

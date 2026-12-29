@@ -26,6 +26,7 @@ WEB = re.compile(r"(?:https?|mailto):", re.I)
 _FILE = re.compile(r"file:(?://(?:localhost)?(?=/))?", re.I)
 #: By its form a definition of a link. `[Note]: thanks!` is one too, and in the page all of them are words: one counts only where it leads to a path.
 _DEFINITION = re.compile(r"^[ \t>]*\[[^\]\n]+\]:[ \t]*<?([^\s>]+)", re.M)
+_TITLE = re.compile(r"""\s+("[^"\n]*"|'[^'\n]*'|\([^()\n]*\))\s*\)""")  # Behind a destination. Nobody would see it.
 _LOCAL = re.compile(r"(?:file:|/|~[^\s/\\]*[/\\]|\.\.?/|\\\\|[a-z]:[\\/])", re.I)
 _ENDS = r"(?![A-Za-z0-9_\-/]|\.[A-Za-z0-9])"  # So /a/b.png is not found in /a/b.png.bak.
 _BEGINS = r"(?<![A-Za-z0-9_.\-/%~])"
@@ -84,9 +85,9 @@ def _leads(written: str, files: list[Enclosed], folder: str) -> int | str | None
             return named[0] if len(named) == 1 else "two"
     at = [os.path.join(folder or os.sep, _path(each)) for each in said if "\0" not in each]
     for path in at:
-        for n, file in enumerate(files):
-            if _key(path) in (_key(file.path), _key(file.real)):
-                return n
+        same = [n for n, file in enumerate(files) if _key(path) in (_key(file.path), _key(file.real))]
+        if same:  # Of two whose names differ only by a sign that nobody sees the text does not say which.
+            return same[0] if len({files[n].real for n in same}) == 1 else "two"
     # Another way to it: by the same name, or from a folder that was opened for this mail anyway. Nothing else of this computer is touched.
     near = {_key(each) for each in (folder or os.sep, *(os.path.dirname(form) for file in files for form in (file.path, file.real)))}
     return next((n for path in at for n, file in enumerate(files) if (_key(os.path.dirname(path)) in near or _key(os.path.basename(path)) == _key(os.path.basename(file.path))) and _same(path, file.path)), None)
@@ -177,6 +178,8 @@ def settle(text: str, subject: str, files: list[Enclosed], folder: str) -> Settl
         raise MailError("mentions", places=[dict(why="tangled", what="")])
     parts, at, drawn = [], 0, set()
     for start, end, said, what in places:
+        if what != "whole" and (title := _TITLE.match(text, end)):
+            wrong.append(("title", title[1]))
         to = _leads(said, files, folder)
         if to in (None, "two"):
             wrong.append((to or "nowhere", said))
