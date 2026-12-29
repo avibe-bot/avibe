@@ -579,8 +579,8 @@ def _woken_by(engine, request, what, asked_in, *, session=SID):  # noqa: F811
             letter = "INSERT INTO agent_messages (run_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, answers) VALUES (?, ?, ?, 'now', 'taken', 1, ?, ?)"
             wrote = 'sesanybody01' if 'somebody' in what else session
             first = None if what == 'first letter' else conn.exec_driver_sql(letter, (None, wrote, 'sesk8m4q2p7x', moment, None)).lastrowid
-            conn.exec_driver_sql(letter, (run, session if what == 'letter to itself' else 'sesk8m4q2p7x', session,
-                                          conn.exec_driver_sql('SELECT created_at FROM session_turns WHERE id=?', (_turn(request.context),)).scalar(),
+            now = conn.exec_driver_sql('SELECT created_at FROM session_turns WHERE id=?', (_turn(request.context),)).scalar()
+            conn.exec_driver_sql(letter, (run, *((session, session, moment) if what == 'letter to itself' else ('sesk8m4q2p7x', session, now)),
                                           first if what.startswith('answer') else None))
 
 
