@@ -628,6 +628,25 @@ def interrupt_foreground_process(
     descendants by environment: they may be the recipients of a secret.
     The caller holds the Popen and does not wait concurrently.
     """
+    def _refresh_descendants(deadline: float) -> list[psutil.Process]:
+        # Keep PID/birth handles even after reparenting. Never resolve a
+        # reaped root by its bare PID again.
+        parents = list(descendants)
+        if process.poll() is None:
+            try:
+                parents.insert(0, psutil.Process(process.pid))
+            except (psutil.Error, OSError):
+                pass
+        targets = set(descendants)
+        for parent in parents:
+            if time.monotonic() >= deadline:
+                break
+            try:
+                targets.update(parent.children(recursive=True))
+            except (psutil.Error, OSError):
+                pass
+        return list(targets)
+
     if process.poll() is not None:
         return
     started = time.monotonic()
@@ -656,6 +675,8 @@ def interrupt_foreground_process(
                 return
         sig = signal.SIGTERM
         started = time.monotonic()
+        # Capture children born during the wait before TERM can orphan them.
+        descendants = _refresh_descendants(started + 0.5)
     if os.name != "nt":
         for child in descendants:
             try:
@@ -674,24 +695,7 @@ def interrupt_foreground_process(
     # command (or a grandchild ignoring termination) has exited.
     for force, end in ((False, grace_end), (True, started + 2.0)):
         if force:
-            # A survivor may have spawned more children during its grace.
-            # Keep the original PID/birth handles even after reparenting;
-            # never resolve a reaped root by its bare PID again.
-            parents = list(descendants)
-            if process.poll() is None:
-                try:
-                    parents.insert(0, psutil.Process(process.pid))
-                except (psutil.Error, OSError):
-                    pass
-            targets = set(descendants)
-            for parent in parents:
-                if time.monotonic() >= started + 1.5:
-                    break
-                try:
-                    targets.update(parent.children(recursive=True))
-                except (psutil.Error, OSError):
-                    pass
-            descendants = list(targets)
+            descendants = _refresh_descendants(started + 1.5)
             for child in descendants:
                 try:
                     child.kill()

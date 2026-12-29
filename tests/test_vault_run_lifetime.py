@@ -150,9 +150,17 @@ def test_foreground_interrupt(tmp_path, mode):
     helper, command, events = (tmp_path / name for name in ("helper.py", "command.py", "events"))
     helper.write_text(_STAND_IN.replace("signal.SIG_DFL", "lambda *_: None") if mode == 'slow' else _STAND_IN)
     command.write_text('''
-import signal, sys, threading, time
+import os, signal, subprocess, sys, threading, time
+from pathlib import Path
 requested = threading.Event()
-with open(sys.argv[1], 'w', buffering=1) as log:
+events = Path(sys.argv[1])
+if len(sys.argv) > 2:
+    if sys.argv[2] == 'resistant':
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    events.with_suffix('.' + sys.argv[2]).write_text(str(os.getpid()))
+    time.sleep(20)
+    raise SystemExit(0)
+with events.open('w', buffering=1) as log:
     def interrupted(*args):
         print('INT', file=log)
         requested.set()
@@ -163,7 +171,13 @@ with open(sys.argv[1], 'w', buffering=1) as log:
     signal.signal(signal.SIGINT, interrupted)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     print('ready', file=log)
-    assert requested.wait(timeout=12)
+    deadline = time.monotonic() + 20
+    while not requested.wait(timeout=0.02):
+        assert time.monotonic() < deadline
+        if events.with_suffix('.start').exists():
+            for kind in ('ordinary', 'resistant'):
+                subprocess.Popen([sys.executable, __file__, str(events), kind])
+            assert requested.wait(timeout=12)
     time.sleep(4)
     print('finished', file=log)
 ''')
@@ -184,9 +198,21 @@ with open(sys.argv[1], 'w', buffering=1) as log:
             outer.send_signal(signal.SIGINT)
             with pytest.raises(subprocess.TimeoutExpired):
                 outer.wait(timeout=0.3)
+            # Both children are born during the foreground wait. Their
+            # parent exits on TERM, so finding them only at KILL is too late.
+            events.with_suffix('.start').touch()
+            children = []
+            for kind in ('ordinary', 'resistant'):
+                marker = events.with_suffix('.' + kind)
+                while not marker.exists() or not marker.read_text():
+                    assert outer.poll() is None and time.monotonic() < deadline
+                    time.sleep(0.02)
+                children.append(psutil.Process(int(marker.read_text())))
             outer.terminate()
             assert outer.wait(timeout=3) == 130
             assert events.read_text().splitlines() == ['ready', 'TERM']
+            assert not _alive(children[0])
+            assert not _alive(children[1])
             _assert_settled(grant, 1)
             return
         os.write(master, b'\x03')
