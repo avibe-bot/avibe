@@ -809,6 +809,13 @@ test('the strip wraps: one row while it fits, two at most, then it scrolls with 
   await expect(scroller).not.toHaveClass(/bot-strip-more-below/);
   await expect(scroller).toHaveClass(/bot-strip-more-above/);
   await expect(strip.getByRole('button', { name: 'Add a Bot' })).toBeInViewport({ ratio: 1 });
+  // Nothing of the row above shows under the section's label.
+  const left = await scroller.evaluate((node) => {
+    const top = node.getBoundingClientRect().top;
+    const above = [...node.children].map((slot) => slot.getBoundingClientRect()).filter((slot) => slot.top < top);
+    return Math.max(...above.map((slot) => slot.bottom - top)) - (parseFloat(getComputedStyle(node).getPropertyValue('--bot-strip-above')) - 1);
+  });
+  expect(left).toBeLessThanOrEqual(0.5);
   await page.mouse.move(900, 600);
   await sidebarOf(page).screenshot({ animations: 'disabled', path: `${SHOTS}/bots-strip-scrolled-light.png` });
 

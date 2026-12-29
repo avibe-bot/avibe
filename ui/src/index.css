@@ -2393,8 +2393,9 @@ html[data-dragging] * {
   flex-shrink: 0;
 }
 .bot-strip-scroller.bot-strip-more-above {
-  /* Closes over the names of the row above, which would touch the section's label. */
-  --bot-strip-above: 16px;
+  /* Closes over the names of the row above, which would touch the section's label: at the end of the
+     scroll they reach 18px into the box. */
+  --bot-strip-above: 19px;
 }
 .bot-strip-scroller.bot-strip-more-below {
   /* Late, so the tops of the next row's avatars stand at full strength before they fade, also in Light. */
