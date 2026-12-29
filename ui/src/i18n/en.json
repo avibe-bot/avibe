@@ -4268,6 +4268,7 @@
         "title": "Voice hardware",
         "summary": "Talk to an AI partner using voice-enabled hardware.",
         "subtitle": "Pair a voice-capable hardware device with this computer and talk with an AI partner through it.",
+        "recordingNote": "Once it is on, what you say to it is recorded and goes through avibe.bot to a speech provider (Alibaba Cloud); what it reads aloud is made there too, and may include Health data you asked about.",
         "pair": {
           "title": "Pair a device",
           "descriptionOn": "Once the voice hardware is online it shows six digits on its screen. Type them here and it is bound.",
@@ -4278,7 +4279,7 @@
           "wrong": "That code is wrong or has expired. Whatever the voice hardware shows now is the one that counts.",
           "tooMany": "Too many wrong codes. Wait a minute, then type what the screen shows now.",
           "bind": "Bind",
-          "turnOnNote": "Once on, voice hardware can come and ask for a pairing code. Until you enter that code here, it still can’t be used to talk. Once it is on, what you say to it is recorded and goes through avibe.bot to a speech provider (Alibaba Cloud); what it reads aloud is made there too, and may include Health data you asked about.",
+          "turnOnNote": "Once on, voice hardware can come and ask for a pairing code. Until you enter that code here, it still can’t be used to talk.",
           "turnOn": "Turn on",
           "onNote": "The connection point is on; voice hardware can come for a pairing code.",
           "turnOff": "Turn off"
