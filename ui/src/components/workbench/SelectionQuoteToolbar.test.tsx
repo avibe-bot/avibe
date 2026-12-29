@@ -945,6 +945,19 @@ describe('the toolbar comes at the release', () => {
     expect(shown()).toBe(true);
   });
 
+  it('stays as it is when it came by standing still and the finger is then let go', () => {
+    const { words, select } = start(true);
+    fireEvent.touchStart(words, { touches: [{ identifier: 1 }] });
+    select(0, 4);
+    wait(1_500);
+    const toolbar = screen.getByRole('toolbar');
+    fireEvent.touchEnd(words, { touches: [] });
+    fireEvent(document, new Event('selectionchange'));
+    expect(screen.queryByRole('toolbar')).toBe(toolbar);
+    wait(200);
+    expect(screen.queryByRole('toolbar')).toBe(toolbar);
+  });
+
   it('hides at once under a handle, whose lift only stillness tells', () => {
     const { words, select } = start(true);
     select(0, 4);
