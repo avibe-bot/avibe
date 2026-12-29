@@ -514,6 +514,69 @@ while (-not (Test-Path -LiteralPath '$readyMarker')) {
         if ((Get-FileHash (Join-Path $t4.Inst 'app.exe')).Hash -ne (Get-FileHash $next).Hash) {
             throw 'Item 4: tampered backup was swapped into installation directory'
         }
+
+        # --- Real behavioral Windows serviceLock handoff tests ---
+        # (a) Pre-held serviceLock refuses rollback BEFORE writing ready and leaves install untouched.
+        $lkHeld = New-SignedRollbackCase 'service-lock-held'
+        $heldLockPath = Join-Path $lkHeld.Parent 'avibe-home\runtime\service.lock'
+        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($heldLockPath)) | Out-Null
+        $competing = [IO.File]::Open($heldLockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $lkHeldThrew = $false
+        try {
+            Invoke-AvibeRollback ([pscustomobject]@{
+                directory=$lkHeld.Inst; staging=$lkHeld.Stage; executable=(Join-Path $lkHeld.Inst 'app.exe');
+                backup=$lkHeld.Bak; version='3.1.1'; expectedRuntimeId=$lkHeld.RtId; serviceLock=$heldLockPath; pid=2147483647
+            })
+        } catch { $lkHeldThrew = $true } finally { $competing.Dispose() }
+        if (-not $lkHeldThrew -or (Test-Path -LiteralPath (Join-Path $lkHeld.Stage 'ready'))) {
+            throw 'serviceLock pre-held case must fail closed before writing ready'
+        }
+        if ((Get-FileHash (Join-Path $lkHeld.Inst 'app.exe')).Hash -ne (Get-FileHash $next).Hash) {
+            throw 'serviceLock pre-held case modified installation directory'
+        }
+
+        # (b) Helper acquires serviceLock BEFORE ready, excludes competing openers until swap completes,
+        #     and releases it BEFORE launching the restored app.
+        $lkOk = New-SignedRollbackCase 'service-lock-handoff'
+        $okLockPath = Join-Path $lkOk.Parent 'avibe-home\runtime\service.lock'
+        $okReady = Join-Path $lkOk.Stage 'ready'
+        $probeOut = Join-Path $lkOk.Parent 'lock-probe.txt'
+        $probeCmd = @"
+`$deadline = (Get-Date).AddSeconds(20)
+while (-not (Test-Path -LiteralPath '$okReady')) {
+    if ((Get-Date) -gt `$deadline) { [IO.File]::WriteAllText('$probeOut', 'timeout'); exit 1 }
+    Start-Sleep -Milliseconds 50
+}
+try {
+    `$s = [IO.File]::Open('$okLockPath', [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    `$s.Dispose()
+    [IO.File]::WriteAllText('$probeOut', 'not-locked')
+} catch {
+    [IO.File]::WriteAllText('$probeOut', 'excluded')
+}
+"@
+        $probeProc = Microsoft.PowerShell.Management\Start-Process `
+            -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
+            -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', $probeCmd) `
+            -PassThru
+        $fixtureProcesses.Add($probeProc)
+        Invoke-AvibeRollback ([pscustomobject]@{
+            directory=$lkOk.Inst; staging=$lkOk.Stage; executable=(Join-Path $lkOk.Inst 'app.exe');
+            backup=$lkOk.Bak; version='3.1.1'; expectedRuntimeId=$lkOk.RtId; serviceLock=$okLockPath; pid=$probeProc.Id
+        })
+        if (-not (Test-Path -LiteralPath $probeOut) -or [IO.File]::ReadAllText($probeOut) -ne 'excluded') {
+            throw "Competing opener was not excluded after ready (result=$(if (Test-Path -LiteralPath $probeOut) { [IO.File]::ReadAllText($probeOut) } else { 'missing' }))"
+        }
+        $afterLock = [IO.File]::Open($okLockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $afterLock.Dispose()
+        if ((Get-FileHash (Join-Path $lkOk.Inst 'app.exe')).Hash -ne (Get-FileHash $old).Hash) {
+            throw 'serviceLock handoff did not restore old executable'
+        }
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        while (-not (Test-Path -LiteralPath (Join-Path $lkOk.Inst 'ran-old'))) {
+            if ([DateTime]::UtcNow -gt $deadline) { throw 'serviceLock handoff did not launch restored old app' }
+            Start-Sleep -Milliseconds 100
+        }
     }
 
     # --- Item 3 real red tests: nested NTFS junction preserved by Remove-AvibePathNoFollow and refused by Copy-AvibeDirectoryContentsNoFollow ---
