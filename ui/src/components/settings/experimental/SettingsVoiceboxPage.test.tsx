@@ -191,6 +191,9 @@ describe('voice hardware settings', () => {
     await renderPage('owner');
     fireEvent.click(await screen.findByRole('button', { name: 'Turn on' }));
     const first = await screen.findByLabelText('Digit 1 of 6');
+    // Whose word the device carries is said before Bind is pressed, and stays said once it is paired.
+    const speaks = 'What is said to the device goes straight into this partner’s chat, and the partner acts on it. Whoever speaks near the device is taken for you.';
+    expect(screen.getByText(speaks).compareDocumentPosition(screen.getByRole('button', { name: 'Bind' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     fireEvent.click(screen.getByText('No digits on the screen?'));
     expect(screen.getByText(OTA)).toBeTruthy();  // The full address, copyable, never truncated.
     fireEvent.paste(first, { clipboardData: { getData: () => '000000' } });
@@ -207,6 +210,7 @@ describe('voice hardware settings', () => {
     fireEvent.change(screen.getByLabelText('Who answers'), { target: { value: 'helper' } });
     fireEvent.click(screen.getByRole('button', { name: 'Bind' }));
     expect(await screen.findByText('Paired device')).toBeTruthy();
+    expect(screen.getByText(speaks)).toBeTruthy();
     expect(screen.getByText('02:00:00:00:00:01')).toBeTruthy();
     expect(screen.queryByText('042137')).toBeNull();
   });

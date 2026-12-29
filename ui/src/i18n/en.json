@@ -4315,7 +4315,7 @@
           "unpairBody": "Unpairing disconnects this voice hardware immediately.",
           "cannotUnpair": "The installed voice hardware plugin cannot unpair safely yet; upgrade it and try again.",
           "restartHint": "Voice hardware not responding? Restart it — every time it boots and gets online it checks in with this computer.",
-          "separateHint": "Device conversations stay separate from your Avibe chats and can’t run tasks."
+          "separateHint": "What is said to the device goes straight into this partner’s chat, and the partner acts on it. Whoever speaks near the device is taken for you."
         },
         "install": {
           "title": "Install the voice hardware plugin",
