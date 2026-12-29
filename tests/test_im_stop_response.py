@@ -2439,7 +2439,7 @@ async def test_joined_room_stops_answer_once_per_press_on_hang_or_wait_fault_wit
 
 @pytest.mark.parametrize("platform", ["slack", "telegram"])
 @pytest.mark.parametrize("entry", ["slash", "inline_stop", "inline_slash_stop"])
-async def test_bot_bound_room_ignores_stop_without_failure_sentence(platform, entry, monkeypatch):
+async def test_bot_bound_room_denies_unverified_stop_without_agent_fallback(platform, entry, monkeypatch):
     import core.handlers.base as base_mod
     import core.handlers.message_handler as mh_mod
 
@@ -2460,14 +2460,15 @@ async def test_bot_bound_room_ignores_stop_without_failure_sentence(platform, en
         agent_auth_service=SimpleNamespace(),
     )
 
+    controller.message_handler = SimpleNamespace(_claim_native_human_event=Mock(return_value=True))
+    cmd = controller.command_handler = CommandHandlers.__new__(CommandHandlers)
+    cmd.controller = controller
+    cmd.config = controller.config
+    cmd.im_client = controller.im_client
+    cmd.settings_manager = controller.settings_manager
     if entry == "slash":
-        cmd = CommandHandlers.__new__(CommandHandlers)
-        cmd.controller = controller
-        cmd.config = controller.config
-        cmd.im_client = controller.im_client
-        cmd.settings_manager = controller.settings_manager
         ctx = _room_context(platform, session_id="ses_bot")
-        assert await cmd.handle_im_stop(ctx) is None
+        assert await cmd.handle_im_stop(ctx) is False
     else:
         mh = MessageHandler.__new__(MessageHandler)
         mh.controller = controller
@@ -2482,7 +2483,7 @@ async def test_bot_bound_room_ignores_stop_without_failure_sentence(platform, en
         text = "stop" if entry == "inline_stop" else "/stop"
         assert await mh._handle_turn(ctx, text, source=MessageHandler.TURN_SOURCE_HUMAN) is None
 
-    send.assert_not_awaited()
+    assert [c.args[1] for c in send.await_args_list] == ["只有这台 Avibe 的管理者能让我停下。"]
     cancel.assert_not_awaited()
     agent_stop.assert_not_awaited()
     deliver.assert_not_awaited()

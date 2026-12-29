@@ -1526,7 +1526,8 @@ class WeChatBot(BaseIMClient):
         context.message_kind = wechat_message_kind(msg, context.files)
 
         # Authorization check
-        auth_result = self.check_authorization(
+        auth_result = await self.authorize_message(
+            message_id=message_id,
             user_id=from_user,
             channel_id=from_user,
             is_dm=True,

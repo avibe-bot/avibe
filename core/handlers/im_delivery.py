@@ -169,6 +169,15 @@ def _claim_removal(conn: Connection, scope_id: str, handle: str) -> RemovedBotNo
     return RemovedBotNotice(name) if claimed.rowcount == 1 else None
 
 
+def partner_stop_target(context: MessageContext, handle: str) -> bool | RemovedBotNotice:
+    """Check the captured partner, not the room's possibly newer route."""
+    with get_cached_sqlite_engine().begin() as conn:
+        if visible_bot_session_agent_id(conn, bot_session_id(handle)):
+            return True
+        scope = _still_bound(conn, context, handle)
+        return (_claim_removal(conn, scope, handle) if scope else None) or False
+
+
 async def deliver_bot_input(manager, row: dict, *, has_attachments: bool = False):
     """Only the durable reservation supplies facts to the permanent Session."""
     request = manager._request_from_delivery(row, has_attachments=has_attachments)

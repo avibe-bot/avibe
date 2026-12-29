@@ -168,6 +168,7 @@ class SlackBot(BaseIMClient):
         self._bot_user_id: Optional[str] = None
         self._bot_id: Optional[str] = None
         self._bot_identity_lookup_attempted = False
+        self._bot_team_id: str | None = None
         self._stop_event: Optional[asyncio.Event] = None
         self._socket_connected = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -425,8 +426,9 @@ class SlackBot(BaseIMClient):
         if self._socket_connected != connected:
             self._socket_connected = connected
             logger.info("Slack Socket Mode: %s", "connected (new session)" if connected else "disconnected")
+        self._bot_team_id = None
         if connected:
-            self._account.refresh("slack", self._fetch_bot_identity)
+            self._account.refresh("slack", self._fetch_bot_identity, missing_identity=lambda: not self._bot_team_id)
         else:
             self._account.clear()
 
@@ -446,6 +448,7 @@ class SlackBot(BaseIMClient):
         if self._slack_response_get(response, "ok") is False:
             raise ValueError("Slack auth.test failed")
         self._bot_identity_lookup_attempted = True
+        self._bot_team_id = self._slack_response_get(response, "team_id")
         user_id = self._slack_response_get(response, "user_id")
         if isinstance(user_id, str) and user_id:
             self._bot_user_id = user_id
@@ -2254,7 +2257,8 @@ class SlackBot(BaseIMClient):
                         logger.debug("No settings_manager, ignoring thread message")
                         return
 
-            auth = self.check_authorization(
+            auth = await self.authorize_message(
+                message_id=event.get("ts"), reply_thread=event.get("thread_ts") or event.get("ts"),
                 user_id=user_id,
                 channel_id=channel_id,
                 is_dm=is_dm,
@@ -2294,6 +2298,7 @@ class SlackBot(BaseIMClient):
                 platform_specific={
                     "platform": "slack",
                     "team_id": payload.get("team_id"),
+                    "verified_sender_team": await self._sender_team_matches(payload, event, route_text),
                     "event": event,
                     "is_dm": is_dm,
                     "bot_user_id": bot_user_id,
@@ -2366,7 +2371,8 @@ class SlackBot(BaseIMClient):
             auth_action = parsed_command[0] if parsed_command else ""
 
             # Centralized auth gate (app_mention is always in a channel, not DM)
-            auth = self.check_authorization(
+            auth = await self.authorize_message(
+                message_id=event.get("ts"), reply_thread=event.get("thread_ts") or event.get("ts"), stop_text=route_text,
                 user_id=user_id_mention or "",
                 channel_id=channel_id,
                 is_dm=False,
@@ -2403,6 +2409,7 @@ class SlackBot(BaseIMClient):
                 platform_specific={
                     "platform": "slack",
                     "team_id": payload.get("team_id"),
+                    "verified_sender_team": await self._sender_team_matches(payload, event, route_text),
                     "event": event,
                     "is_dm": channel_id.startswith("D"),
                     "bot_user_id": bot_user_id,
@@ -2454,6 +2461,13 @@ class SlackBot(BaseIMClient):
             if self.on_message_callback:
                 await self.on_message_callback(context, agent_text)
 
+    async def _sender_team_matches(self, payload: dict, event: dict, text: str) -> bool:
+        if not self._bot_team_id and (self.extract_command_action(text) == "stop" or text.lower() in {"stop", "/stop"}):
+            await self._account.wait_for_identity()
+        team = self._bot_team_id
+        return bool(team and payload.get("team_id") == team
+                    and all(event.get(key, team) == team for key in ("user_team", "source_team", "team")))
+
     async def _handle_slash_command(self, payload: Dict[str, Any]):
         """Handle native Slack slash commands"""
         command = payload.get("command", "").lstrip("/")
@@ -2463,7 +2477,8 @@ class SlackBot(BaseIMClient):
 
         # Centralized auth gate
         is_dm = isinstance(channel_id, str) and channel_id.startswith("D")
-        auth = self.check_authorization(
+        auth = await self.authorize_message(
+            message_id=payload.get("trigger_id"),
             user_id=user_id,
             channel_id=channel_id,
             is_dm=is_dm,
@@ -2488,6 +2503,7 @@ class SlackBot(BaseIMClient):
             message_id=payload.get("trigger_id"),
             platform_specific={
                 "platform": "slack",
+                "verified_sender_team": await self._sender_team_matches(payload, {}, command),
                 "trigger_id": payload.get("trigger_id"),
                 "response_url": payload.get("response_url"),
                 "command": command,
