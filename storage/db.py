@@ -105,6 +105,16 @@ def bind_registry_engine(engine, binding, *, allow_create):
         return binding.open_writer(dialect.connect, allow_create=allow_create, **kwargs)
 
 
+def _bind_readonly_engine(engine: Engine, binding: RegistryBinding | None) -> None:
+    """Fence every physical read-only open to the admitted selection, failing closed if absent."""
+    @event.listens_for(engine, 'do_connect')
+    def open_bound_ro(dialect, _record, args, kwargs):
+        if binding is None or binding.identity is None:
+            raise IncompatibleDatabaseRevisionError('Registry was not present at selection')
+        binding.check()
+        return dialect.connect(*args, **kwargs)
+
+
 def create_sqlite_engine(
     db_path: Path | None = None,
     *,
@@ -303,6 +313,9 @@ def retry_sqlite_write(operation: Callable[[], _T]) -> _T:
 _cached_engine_lock = RLock()
 _cached_engines: dict[tuple[Path, bool, bool, bool, bool], Engine] = {}
 _cached_bindings: dict[tuple[Path, bool, bool, bool, bool], RegistryBinding] = {}
+# Admitted inode per cached read-only pool, tracked independently of preflight memos
+# so an inode replacement never hands back an idle handle to a previous file.
+_cached_readonly_identities: dict[tuple[Path, bool, bool, bool, bool], tuple[int, int]] = {}
 # Same process-lifetime contract as importer.ensure_sqlite_state. A replacement
 # inode is rechecked; concurrently breaking upgrades require all writers stopped.
 _checked_sqlite_paths: dict[Path, tuple[int, int]] = {}
@@ -360,11 +373,11 @@ def get_cached_sqlite_engine(
     if read_only and synchronous_full:
         raise ValueError('Read-only SQLite engines cannot set synchronous_full=True')
     synchronous_full = bool(synchronous_full)
-    key = (original if bound else resolve_sqlite_path(original), read_only, bound, binding_read, synchronous_full)
     disposed_engines: list[Engine] = []
     try:
         with _cached_engine_lock:
             if read_only:
+                writer_bindings: list[RegistryBinding] = []
                 if device_channel_release.SHIPS_V1:
                     for writer_full in (False, True):
                         writer_binding = _cached_bindings.get((original, False, True, False, writer_full))
@@ -379,19 +392,47 @@ def get_cached_sqlite_engine(
                                     raise IncompatibleDatabaseRevisionError(
                                         'Registry path or identity changed since selection'
                                     )
-                path = key[0]
+                        writer_bindings.append(writer_binding)
+                read_binding = RegistryBinding(original) if device_channel_release.SHIPS_V1 else None
+                path = read_binding.path if read_binding is not None else resolve_sqlite_path(original)
                 try:
                     observed = path.stat()
                 except FileNotFoundError:
                     observed = None
+                identity = (observed.st_dev, observed.st_ino) if observed is not None else None
+                if read_binding is not None:
+                    if read_binding.identity != identity:
+                        raise IncompatibleDatabaseRevisionError('Registry path or identity changed since selection')
+                    for writer_binding in writer_bindings:
+                        if path != writer_binding.path:
+                            raise IncompatibleDatabaseRevisionError(
+                                'Registry path or identity changed since selection'
+                            )
+                        if writer_binding.identity is not None and identity != writer_binding.identity:
+                            raise IncompatibleDatabaseRevisionError(
+                                'Registry path or identity changed since selection'
+                            )
+                key = (path, True, False, binding_read, False)
                 if observed is None or not observed.st_size:
-                    # Never cache an un-preflighted read-only engine for an absent or zero-byte file.
+                    # Never cache an un-preflighted read-only engine for an absent or zero-byte file,
+                    # and fence deferred opens on the returned handle so it fails closed if a file appears later.
                     stale = _cached_engines.pop(key, None)
+                    _cached_readonly_identities.pop(key, None)
                     if stale is not None:
                         disposed_engines.append(stale)
-                    return _create_sqlite_engine(path, read_only=True, binding_read=binding_read)
-                identity = (observed.st_dev, observed.st_ino)
+                    uncached = _create_sqlite_engine(path, read_only=True, binding_read=binding_read)
+                    if device_channel_release.SHIPS_V1:
+                        _bind_readonly_engine(uncached, None)
+                    return uncached
+                assert identity is not None
                 engine = _cached_engines.get(key)
+                if engine is not None and _cached_readonly_identities.get(key) != identity:
+                    # The pathname now points to a different inode: drop the old pool so checked-in
+                    # handles to the previous file are never handed back.
+                    _cached_engines.pop(key, None)
+                    _cached_readonly_identities.pop(key, None)
+                    disposed_engines.append(engine)
+                    engine = None
                 if engine is not None:
                     checked_map = _checked_binding_read_paths if binding_read else _checked_sqlite_paths
                     if checked_map.get(path) != identity:
@@ -419,10 +460,20 @@ def get_cached_sqlite_engine(
                             _checked_sqlite_paths[path] = identity
                     return engine
                 engine = _create_sqlite_engine(path, read_only=True, binding_read=binding_read)
+                if read_binding is not None:
+                    _bind_readonly_engine(engine, read_binding)
+                    try:
+                        read_binding.check()
+                    except BaseException:
+                        disposed_engines.append(engine)
+                        raise
                 if binding_read:
                     _checked_binding_read_paths[path] = identity
                 _cached_engines[key] = engine
+                _cached_readonly_identities[key] = identity
                 return engine
+
+            key = (original if bound else resolve_sqlite_path(original), False, bound, False, synchronous_full)
 
             if bound:
                 other_key = (original, False, True, False, not synchronous_full)
@@ -760,6 +811,7 @@ def dispose_cached_sqlite_engines(db_path: Path | None = None) -> None:
             engines = list(_cached_engines.values())
             _cached_engines.clear()
             _cached_bindings.clear()
+            _cached_readonly_identities.clear()
             _checked_sqlite_paths.clear()
             _checked_binding_read_paths.clear()
         else:
@@ -774,6 +826,7 @@ def dispose_cached_sqlite_engines(db_path: Path | None = None) -> None:
             engines = [_cached_engines.pop(key) for key in keys]
             for key in keys:
                 _cached_bindings.pop(key, None)
+                _cached_readonly_identities.pop(key, None)
             for target in targets:
                 _checked_sqlite_paths.pop(target, None)
                 _checked_binding_read_paths.pop(target, None)

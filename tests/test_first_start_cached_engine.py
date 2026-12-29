@@ -350,6 +350,61 @@ def test_identityless_binding_refuses_redirect_or_swap_during_reselection(
     with pytest.raises(IncompatibleDatabaseRevisionError, match="changed since selection"):
         db.get_cached_sqlite_engine()
 
+    # Also test same-path inode swap (ino1 -> ino2) between _inspect() and candidate selection.
+    db.dispose_cached_sqlite_engines()
+    monkeypatch.setattr(db, "RegistryBinding", real_binding)
+    same_path = tmp_path / "same_path_swap" / "vibe.sqlite"
+    staged_1 = tmp_path / "same_swap_1.sqlite"
+    staged_2 = tmp_path / "same_swap_2.sqlite"
+    migrations.run_migrations(staged_1)
+    migrations.run_migrations(staged_2)
+    monkeypatch.setattr(paths, "get_sqlite_state_path", lambda: same_path)
+
+    db.get_cached_sqlite_engine()
+    same_path.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(staged_1, same_path)
+    swapped_same = False
+
+    def swap_inode_on_candidate(orig: Path) -> RegistryBinding:
+        nonlocal swapped_same
+        if not swapped_same:
+            swapped_same = True
+            os.replace(staged_2, same_path)
+        return real_binding(orig)
+
+    monkeypatch.setattr(db, "RegistryBinding", swap_inode_on_candidate)
+    with pytest.raises(IncompatibleDatabaseRevisionError, match="changed since selection"):
+        db.get_cached_sqlite_engine()
+
+
+def test_retired_identityless_handle_refuses_to_recreate_after_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After an identity-less binding is retired on refresh, the retained old handle refuses rather than recreating."""
+    monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
+    target = paths.get_sqlite_state_path()
+    assert not target.exists()
+
+    old_engine = db.get_cached_sqlite_engine()
+    key = (target.expanduser().absolute(), False, True, False, False)
+    old_binding = db._cached_bindings[key]
+    assert old_binding.identity is None
+
+    migrations.run_migrations(target)
+    live_engine = db.get_cached_sqlite_engine()
+    assert live_engine is not old_engine
+    assert old_binding._retired is True
+
+    # Move the published DB aside: without _retired, old_engine.open_writer would see absence and recreate it!
+    aside = tmp_path / "aside.sqlite"
+    os.replace(target, aside)
+    assert not target.exists()
+
+    with pytest.raises(IncompatibleDatabaseRevisionError, match="changed since selection"):
+        with old_engine.connect() as conn:
+            conn.exec_driver_sql("SELECT 1").fetchone()
+    assert not target.exists()
+
 
 def test_concurrent_first_writer_creation_prevents_eviction_to_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -431,6 +486,11 @@ def test_prewarmed_missing_readonly_pool_still_runs_preflight_on_first_appearanc
     target.parent.mkdir(parents=True, exist_ok=True)
     os.replace(broken, target)
 
+    # Direct connect on the old prewarmed handle (WITHOUT another lookup) must fail closed.
+    with pytest.raises(IncompatibleDatabaseRevisionError, match="not present at selection"):
+        with ro_missing.connect() as conn:
+            conn.exec_driver_sql("SELECT 1").fetchone()
+
     # Direct read_only lookup must reject the broken schema via preflight_database.
     with pytest.raises(IncompatibleDatabaseRevisionError, match="missing required index"):
         db.get_cached_sqlite_engine(read_only=True)
@@ -439,6 +499,71 @@ def test_prewarmed_missing_readonly_pool_still_runs_preflight_on_first_appearanc
     resp = ui_server.app.test_client().get("/api/session")
     assert resp.status_code == 200
     assert "letters" not in resp.get_json()
+
+
+@pytest.mark.parametrize("binding_read", [False, True])
+def test_readonly_pool_rebuilds_on_inode_replacement_never_reusing_old_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, binding_read: bool
+) -> None:
+    """Warming a pooled read-only connection to A then replacing with B must never return A's data."""
+    monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
+    target = paths.get_sqlite_state_path()
+    db_a = tmp_path / "db_a.sqlite"
+    db_b = tmp_path / "db_b.sqlite"
+    migrations.run_migrations(db_a)
+    migrations.run_migrations(db_b)
+    # Use rollback-journal mode with distinct state_meta flags so an open handle to A stays readable as A.
+    for path, val in ((db_a, "false"), (db_b, "true")):
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("PRAGMA journal_mode=DELETE")
+            conn.execute(
+                "INSERT OR REPLACE INTO state_meta(key, value_json, updated_at) VALUES ('letters.preview', ?, 'now')",
+                (val,),
+            )
+            conn.commit()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(db_a, target)
+
+    # Warm a physical pooled connection to A (no writer cached yet).
+    ro_a = db.get_cached_sqlite_engine(read_only=True, binding_read=binding_read)
+    with ro_a.connect() as conn:
+        assert conn.exec_driver_sql(
+            "SELECT value_json FROM state_meta WHERE key='letters.preview'"
+        ).scalar_one() == "false"
+
+    # Replace A with B at the same pathname, and even populate _checked_sqlite_paths for B via a writer.
+    os.replace(db_b, target)
+    writer_b = db.get_cached_sqlite_engine()
+    with writer_b.connect() as conn:
+        assert conn.exec_driver_sql(
+            "SELECT value_json FROM state_meta WHERE key='letters.preview'"
+        ).scalar_one() == "true"
+
+    # Next read-only lookup must drop A's pool and rebuild for B, never handing back A's open handle.
+    ro_b = db.get_cached_sqlite_engine(read_only=True, binding_read=binding_read)
+    assert ro_b is not ro_a
+    with ro_b.connect() as conn:
+        assert conn.exec_driver_sql(
+            "SELECT value_json FROM state_meta WHERE key='letters.preview'"
+        ).scalar_one() == "true"
+
+
+def test_deferred_readonly_connect_refuses_file_replaced_before_first_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An un-warmed read-only handle selected on A must refuse physical connect if B replaces A."""
+    monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
+    target = paths.get_sqlite_state_path()
+    db_b = tmp_path / "db_b.sqlite"
+    migrations.run_migrations(target)
+    migrations.run_migrations(db_b)
+
+    ro_a = db.get_cached_sqlite_engine(read_only=True)
+    # Replace A with B BEFORE ro_a opens its first physical connection.
+    os.replace(db_b, target)
+    with pytest.raises(IncompatibleDatabaseRevisionError, match="changed since selection"):
+        with ro_a.connect() as conn:
+            conn.exec_driver_sql("SELECT 1").fetchone()
 
 
 def test_established_writer_binding_fences_readonly_session_reads_on_redirect(
