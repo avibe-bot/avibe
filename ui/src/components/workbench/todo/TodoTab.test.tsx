@@ -16,8 +16,10 @@ import { ToastProvider } from '../../../context/ToastProvider';
 import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES } from '../../../lib/sessionInfo';
 import { InboxPage } from '../InboxPage';
 import { SearchPage } from '../SearchPage';
-import { FINGER_HELD_ATTRIBUTE } from '../../../lib/fingerHold';
+import { FINGER_HELD_ATTRIBUTE, releaseFingerHold } from '../../../lib/fingerHold';
 import { keepInboxTab } from '../../../lib/inboxFilterMemory';
+import { LONG_PRESS_CLICK_GRACE_MS } from '../topics/longPressGuard';
+import { TOPIC_LONG_PRESS_MS } from '../topics/topicMenuTypes';
 import { TodoBarItems, TodoMarks, type TodoChatPlace } from './TodoMarks';
 import { KeptList, TodoTab } from './TodoTab';
 import { TodosContext, type TodosContextValue } from './TodosContext';
@@ -1439,5 +1441,119 @@ describe('TodosProvider live SSE and Undo toast', () => {
     await waitFor(() => {
       expect(document.activeElement).toBe(document.querySelector('[data-todo="w1:0"] a[href]'));
     });
+  });
+
+  it('touch long press on TodoRow guards selection, gives way to scroll, clears selection, and swallows the lift click', () => {
+    vi.useFakeTimers();
+    try {
+      const store = new TodoStore();
+      store.seed({
+        todos: [sampleTodo({ id: 'lp1:0', line: '长按测试事项', hurry: null })],
+        todosStatus: 'loaded',
+        todosLoadedOnce: true,
+      });
+      const setTodoHurry = vi.fn();
+      function LocationProbe() {
+        const loc = useLocation();
+        return <span data-loc="">{loc.pathname}</span>;
+      }
+
+      render(
+        <I18nextProvider i18n={makeI18n('zh')}>
+          <MemoryRouter initialEntries={['/inbox']}>
+            <LocationProbe />
+            <div data-testid="scroll-wrap">
+              <div data-testid="other-text">页面上的其他文字</div>
+              <BotsContext.Provider value={botsState}>
+                <TodosContext.Provider value={{ ...contextFor(store), setTodoHurry }}>
+                  <TodoTab finePointer={false} />
+                </TodosContext.Provider>
+              </BotsContext.Provider>
+            </div>
+          </MemoryRouter>
+        </I18nextProvider>,
+      );
+
+      const row = document.querySelector<HTMLElement>('[data-todo="lp1:0"]')!;
+      const scrollWrap = screen.getByTestId('scroll-wrap');
+
+      // 1. Scroll (capture phase on a nested scroll box) cancels a pending hold before 480ms.
+      fireEvent.pointerDown(row, { pointerType: 'touch', pointerId: 1, button: 0, clientX: 80, clientY: 120 });
+      expect(document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(true);
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      act(() => {
+        scrollWrap.dispatchEvent(new Event('scroll', { bubbles: false }));
+      });
+      act(() => {
+        vi.advanceTimersByTime(TOPIC_LONG_PRESS_MS);
+      });
+      expect(screen.queryByRole('dialog')).toBeNull();
+      fireEvent.pointerUp(window, { pointerType: 'touch', pointerId: 1 });
+      expect(document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(false);
+
+      // 2. Full touch hold sets finger-held guard (even standalone without InboxPage), clears any DOM
+      //    selection on fire, opens the sheet, and swallows a synthetic lift click on a sheet choice.
+      const textNode = screen.getByTestId('other-text').firstChild!;
+      const range = document.createRange();
+      range.selectNodeContents(textNode);
+      const selection = window.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(range);
+      expect(selection.toString()).toBe('页面上的其他文字');
+      const removeAllRanges = vi.spyOn(selection, 'removeAllRanges');
+
+      fireEvent.pointerDown(row, { pointerType: 'touch', pointerId: 2, button: 0, clientX: 80, clientY: 120 });
+      expect(document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(true);
+      act(() => {
+        vi.advanceTimersByTime(TOPIC_LONG_PRESS_MS);
+      });
+
+      expect(screen.getByRole('dialog')).toBeTruthy();
+      expect(removeAllRanges).toHaveBeenCalledTimes(1);
+      expect(window.getSelection()!.toString()).toBe('');
+
+      // Trailing contextmenu and synthetic lift click on a sheet button are suppressed.
+      fireEvent.contextMenu(row);
+      const urgentChoice = document.querySelector<HTMLButtonElement>('[data-hurry-choice="urgent"]')!;
+      fireEvent.click(urgentChoice);
+      expect(setTodoHurry).not.toHaveBeenCalled();
+
+      // Deliberate next tap activates the choice without navigating.
+      fireEvent.pointerDown(urgentChoice, { pointerType: 'touch', pointerId: 3, button: 0 });
+      fireEvent.click(urgentChoice);
+      expect(setTodoHurry).toHaveBeenCalledWith(expect.objectContaining({ id: 'lp1:0' }), 'urgent');
+      expect(document.querySelector('[data-loc]')?.textContent).toBe('/inbox');
+
+      // 3. After a hold + lift + closing the sheet, a keyboard context-menu request (no pointerdown)
+      //    reopens the sheet, and a click without a preceding pointerdown (Enter / screen reader) opens the chat.
+      fireEvent.pointerDown(row, { pointerType: 'touch', pointerId: 4, button: 0, clientX: 80, clientY: 120 });
+      act(() => {
+        vi.advanceTimersByTime(TOPIC_LONG_PRESS_MS);
+      });
+      expect(screen.getByRole('dialog')).toBeTruthy();
+      fireEvent.pointerUp(window, { pointerType: 'touch', pointerId: 4 });
+      act(() => {
+        vi.advanceTimersByTime(LONG_PRESS_CLICK_GRACE_MS);
+      });
+      fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+      expect(screen.queryByRole('dialog')).toBeNull();
+
+      // Keyboard context-menu request on the row link without any pointerdown reopens the sheet.
+      const rowLink = row.querySelector<HTMLAnchorElement>('a[href]')!;
+      fireEvent.contextMenu(rowLink);
+      expect(screen.getByRole('dialog')).toBeTruthy();
+      fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+      expect(screen.queryByRole('dialog')).toBeNull();
+
+      fireEvent.click(rowLink);
+      expect(document.querySelector('[data-loc]')?.textContent).toBe('/chat/top_1');
+    } finally {
+      releaseFingerHold();
+      document.documentElement.removeAttribute(FINGER_HELD_ATTRIBUTE);
+      window.getSelection?.()?.removeAllRanges?.();
+      vi.useRealTimers();
+    }
   });
 });
