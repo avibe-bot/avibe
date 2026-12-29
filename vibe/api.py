@@ -14074,6 +14074,9 @@ def avault_deliver_run(
         # which surfaces its exit code.
         pass
     exit_code = proc.wait()
+    if os.name != "nt" and exit_code < 0:
+        # The job signal can end avault itself, not just its command.
+        exit_code = 128 - exit_code
     if exit_code == _AVAULT_EXIT_AUTHORIZATION_REQUIRED and _deliver_run_needed_authorization(launch.exec_path):
         raise _avault_authorization_required(before_handoff=False)
     return {"exit_code": exit_code, "delivered": True}

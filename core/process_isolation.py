@@ -606,6 +606,19 @@ def _windows_process_tree(process: psutil.Process) -> list[psutil.Process]:
     return children + [process]
 
 
+def _in_foreground_job() -> bool:
+    # All three standard descriptors may be redirected. Only our controlling
+    # terminal knows whether its line discipline signalled this job.
+    try:
+        fd = os.open("/dev/tty", os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            return os.tcgetpgrp(fd) == os.getpgrp()
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
 def interrupt_foreground_process(process: subprocess.Popen, sig: int) -> None:
     """Stop only this child's tree, never the caller's (possibly shared) job.
 
@@ -620,6 +633,19 @@ def interrupt_foreground_process(process: subprocess.Popen, sig: int) -> None:
         descendants = psutil.Process(process.pid).children(recursive=True)
     except (psutil.Error, OSError):
         descendants = []
+    if os.name != "nt" and sig == signal.SIGINT and _in_foreground_job():
+        # Ctrl-C went to the whole job. Relaying it could turn one graceful
+        # interrupt into a forced abort. Leave escalation to the terminal.
+        if process.stdin is not None and not process.stdin.closed:
+            # Stop a pending write without flushing buffered input into an
+            # interrupted command. The other end must see EOF before wait.
+            try:
+                getattr(process.stdin, "raw", process.stdin).close()
+            except OSError:
+                pass
+        process.wait()
+        psutil.wait_procs(descendants)
+        return
     if os.name != "nt":
         for child in descendants:
             try:
@@ -628,15 +654,34 @@ def interrupt_foreground_process(process: subprocess.Popen, sig: int) -> None:
                 pass
     # On Windows the root was launched with CREATE_NEW_PROCESS_GROUP.
     # Windowless children have no console; still force them down below.
+    grace_end = started + 0.75
     try:
         process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else sig)
     except OSError:
-        pass
+        grace_end = started
 
     # Popen alone reaps the direct child. Its exit does not prove that the
     # command (or a grandchild ignoring termination) has exited.
-    for force, end in ((False, started + 0.75), (True, started + 2.0)):
+    for force, end in ((False, grace_end), (True, started + 2.0)):
         if force:
+            # A survivor may have spawned more children during its grace.
+            # Keep the original PID/birth handles even after reparenting;
+            # never resolve a reaped root by its bare PID again.
+            parents = list(descendants)
+            if process.poll() is None:
+                try:
+                    parents.insert(0, psutil.Process(process.pid))
+                except (psutil.Error, OSError):
+                    pass
+            targets = set(descendants)
+            for parent in parents:
+                if time.monotonic() >= started + 1.5:
+                    break
+                try:
+                    targets.update(parent.children(recursive=True))
+                except (psutil.Error, OSError):
+                    pass
+            descendants = list(targets)
             for child in descendants:
                 try:
                     child.kill()

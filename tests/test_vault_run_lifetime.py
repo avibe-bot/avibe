@@ -34,6 +34,10 @@ from vibe import api, cli
 api.macos_login_session_state = lambda: None
 api._prepare_verified_avault_launch = lambda **kw: SimpleNamespace(exec_path=sys.executable, resolved_source_path=sys.executable)
 api._avault_args = lambda args: [sys.argv[1]]
+if sys.argv[2] == 'late':
+    api._deliver_run_needed_authorization = lambda path: True
+    api._avault_authorization_required = lambda **kw: api.AvaultAuthorizationRequiredError('refused')
+    cli._print_task_error = lambda *args, **kw: signal.raise_signal(signal.SIGTERM)
 if sys.argv[2] == 'spawn':
     start = subprocess.Popen
     def interrupted(*args, **kwargs):
@@ -43,6 +47,15 @@ if sys.argv[2] == 'spawn':
         return proc
     subprocess.Popen = interrupted
 args = Namespace(env=['ASK_KEY'], session_id='ses_cli', command_argv=sys.argv[3:])
+if sys.argv[2] == 'term':
+    sibling = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+    try:
+        result = cli.cmd_vault_run(args)
+        assert sibling.poll() is None
+    finally:
+        sibling.kill()
+        sibling.wait()
+    raise SystemExit(result)
 raise SystemExit(cli.cmd_vault_run(args))
 """
 _COMMAND = """
@@ -54,6 +67,9 @@ if len(sys.argv) == 2:
     subprocess.Popen([sys.executable, __file__, str(ready), 'leaf'])
 else:
     def note(sig, frame):
+        if sig == signal.SIGTERM:
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+            ready.with_suffix('.late').write_text(str(child.pid))
         ready.with_suffix('.signal').write_text(str(sig))
     signal.signal(signal.SIGINT, note)
     signal.signal(signal.SIGTERM, note)
@@ -69,17 +85,22 @@ def _alive(process):
         return False
 
 
-@pytest.mark.parametrize('action', ['term', 'int', 'kill_group', 'spawn'])
+@pytest.mark.parametrize('action', ['term', 'int', 'kill_group', 'spawn', 'late', 'helper_signal'])
 def test_standalone_job_lifetime(tmp_path: Path, action: str):
     grant = _set_always_ask_standard_grant('ASK_KEY', session_id='ses_cli')
     helper, command, ready = (tmp_path / name for name in ('helper.py', 'command.py', 'ready'))
-    helper.write_text(_STAND_IN)
+    if action == 'late':
+        helper.write_text('import sys; sys.stdin.read(); raise SystemExit(77)')
+    elif action == 'helper_signal':
+        helper.write_text('import signal, sys; sys.stdin.read(); signal.raise_signal(signal.SIGTERM)')
+    else:
+        helper.write_text(_STAND_IN)
     command.write_text(_COMMAND)
     outer = subprocess.Popen(
         [sys.executable, '-c', _CLI, helper, action, sys.executable, command, ready], start_new_session=True,
     )
     workers = []
-    if action != 'spawn':
+    if action in ('term', 'int', 'kill_group'):
         deadline = time.monotonic() + 20
         while not ready.exists() or not ready.read_text():
             assert outer.poll() is None and time.monotonic() < deadline
@@ -92,18 +113,73 @@ def test_standalone_job_lifetime(tmp_path: Path, action: str):
         while any(map(_alive, workers)) and time.monotonic() < deadline:
             time.sleep(0.02)
     else:
-        if action == 'spawn':
-            assert outer.wait(timeout=20) == 130
+        if not workers:
+            assert outer.wait(timeout=20) == (130 if action == 'spawn' else 143)
             assert not ready.exists()
         else:
             sig = signal.SIGTERM if action == 'term' else signal.SIGINT
             outer.send_signal(sig)
             assert outer.wait(timeout=3) == 128 + sig
             assert ready.with_suffix('.signal').read_text() == str(int(sig))
-        assert _secret_meta('ASK_KEY')['use_count'] == 1
+        if action == 'term':
+            late_pid = int(ready.with_suffix('.late').read_text())
+            try:
+                late_child = psutil.Process(late_pid)
+            except psutil.NoSuchProcess:
+                pass
+            else:
+                assert not _alive(late_child)
+        expected = 0 if action == 'late' else 1
+        assert _secret_meta('ASK_KEY')['use_count'] == expected
         with cli._open_vault_engine().connect() as conn:
             status = conn.execute(vault_grants.select().where(vault_grants.c.id == grant['id'])).mappings().one()['status']
             assert status == 'expired'
             audit = vault_service.list_audit(conn, secret_name='ASK_KEY')
-            assert [row['event'] for row in audit].count('delivered') == 1
+            assert [row['event'] for row in audit].count('delivered') == expected
     assert not any(map(_alive, workers))
+
+
+@pytest.mark.parametrize("slow_helper", [False, True])
+def test_foreground_ctrl_c_allows_orderly_exit(tmp_path, slow_helper):
+    import pty
+
+    _set_always_ask_standard_grant("ASK_KEY", session_id="ses_cli")
+    helper, command, events = (tmp_path / name for name in ("helper.py", "command.py", "events"))
+    helper.write_text(_STAND_IN.replace("signal.SIG_DFL", "lambda *_: None") if slow_helper else _STAND_IN)
+    command.write_text('''
+import signal, sys, threading, time
+requested = threading.Event()
+with open(sys.argv[1], 'w', buffering=1) as log:
+    def interrupted(*args):
+        print('INT', file=log)
+        requested.set()
+    signal.signal(signal.SIGINT, interrupted)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    print('ready', file=log)
+    assert requested.wait(timeout=12)
+    time.sleep(4)
+    print('finished', file=log)
+''')
+    # Acquire the test PTY in a fresh session. A real terminal interrupt
+    # reaches the entire foreground job, unlike sending a signal to the CLI.
+    setup = 'import fcntl, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n'
+    master, slave = pty.openpty()
+    try:
+        outer = subprocess.Popen(
+            [sys.executable, '-c', setup + _CLI, helper, 'tty', sys.executable, command, events],
+            start_new_session=True, stdin=slave,
+        )
+        deadline = time.monotonic() + 20
+        while not events.exists() or not events.read_text():
+            assert outer.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
+        os.write(master, b'\x03')
+        assert outer.wait(timeout=10) == 130
+        if slow_helper:
+            assert 'finished' in events.read_text()
+        while 'finished' not in events.read_text() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert events.read_text().splitlines() == ['ready', 'INT', 'finished']
+    finally:
+        os.close(slave)
+        os.close(master)

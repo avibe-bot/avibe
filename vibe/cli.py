@@ -8834,6 +8834,22 @@ def cmd_vault_run(args):
             standalone = subprocess.Popen(*args, **kwargs)
         return standalone
 
+    def _stop_standalone(sig: int = signal.SIGTERM) -> bool:
+        """Retire the handle before reporting errors or settling a handoff."""
+        nonlocal standalone
+        proc, standalone = standalone, None
+        if proc is None:
+            return False
+        from core.process_isolation import interrupt_foreground_process
+
+        # Don't let a cleanup failure derail settlement or expose argv.
+        with contextlib.suppress(Exception):
+            interrupt_foreground_process(proc, sig)
+        if proc.returncode is not None and proc.stdin is not None:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+        return True
+
     def _record_delivery(code: int) -> None:
         # A nonzero standalone status can also be avault's own pre-spawn
         # error. Don't count an ambiguous use in temporary history.
@@ -9001,6 +9017,7 @@ def cmd_vault_run(args):
                 return 1
             except TaskCliError as exc:
                 with signal_guard.critical(raise_on_exit=False):
+                    _stop_standalone()
                     grants_to_finalize = _take_one_shot_grants()
                     if handoff_started:
                         _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
@@ -9010,6 +9027,7 @@ def cmd_vault_run(args):
                 return 1
             except api.AvaultError as exc:
                 with signal_guard.critical(raise_on_exit=False):
+                    _stop_standalone()
                     grants_to_finalize = _take_one_shot_grants()
                     if (
                         grant is not None
@@ -9073,6 +9091,7 @@ def cmd_vault_run(args):
                 return 1
             except Exception as exc:
                 with signal_guard.critical(raise_on_exit=False):
+                    _stop_standalone()
                     grants_to_finalize = _take_one_shot_grants()
                     if handoff_started:
                         _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
@@ -9092,23 +9111,14 @@ def cmd_vault_run(args):
         except (_VaultRunInterrupted, KeyboardInterrupt) as exc:
             exit_code = exc.exit_code if isinstance(exc, _VaultRunInterrupted) else 130
             with signal_guard.critical(raise_on_exit=False):
-                if standalone is not None:
-                    from core.process_isolation import interrupt_foreground_process
-
-                    # Cleanup failures must never release a possibly used grant
-                    # or expose the command in an exception diagnostic.
-                    with contextlib.suppress(Exception):
-                        interrupt_foreground_process(standalone, signal.SIGINT if exit_code == 130 else signal.SIGTERM)
-                    if standalone.returncode is not None and standalone.stdin is not None:
-                        with contextlib.suppress(OSError):
-                            standalone.stdin.close()
+                interrupted_handoff = _stop_standalone(signal.SIGINT if exit_code == 130 else signal.SIGTERM)
                 grants_to_finalize = _take_one_shot_grants()
                 if engine is not None and grants_to_finalize:
                     if handoff_started:
                         _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
                     else:
                         _release_one_shot_reservations(engine, grants_to_finalize)
-                if standalone is not None:
+                if interrupted_handoff:
                     _record_delivery(exit_code)
             return exit_code
 
