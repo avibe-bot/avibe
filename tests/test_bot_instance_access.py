@@ -1252,10 +1252,11 @@ def test_legacy_bot_sign_in_at_dispatch(installed_state, monkeypatch, room, path
     monkeypatch.setattr(remote_access, "_AUTHORIZATION_REFRESH_FAILURES", {})
     monkeypatch.setattr(remote_access, "_AUTHORIZATION_REFRESH_RESULTS", {})
     monkeypatch.setattr(remote_access, "_device_json_request", backend)
-    # Hold the optional repair until after dispatch, except for a real outage.
+    # Web admission can already schedule a repair of the stale owner row. Don't let
+    # that worker satisfy the dispatch check and leave the dispatch worker unjoined.
+    schedule = remote_access._schedule_authorization_refresh
     scheduled = Mock()
-    if change != "offline":
-        monkeypatch.setattr(remote_access, "_schedule_authorization_refresh", scheduled)
+    monkeypatch.setattr(remote_access, "_schedule_authorization_refresh", scheduled)
     client = signed_client(config, role)
     assert auth.load_instance_binding_state() is None
     if change not in {"bootstrap", "pair_at_bootstrap"} and not guest:
@@ -1320,6 +1321,8 @@ def test_legacy_bot_sign_in_at_dispatch(installed_state, monkeypatch, room, path
         return answer
 
     monkeypatch.setattr(remote_access, "resolve_current_authorization", resolve)
+    if change == "offline":
+        scheduled.side_effect = schedule
     native = _dispatch_bot_input(monkeypatch, SessionTurnManager(build_context=_bot_context), engine, path, queued,
                                  store.new_turn_id())
     expected = "unavailable" if change == "guest_offline" else "current"
