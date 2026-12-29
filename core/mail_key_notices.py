@@ -27,15 +27,17 @@ from storage.models import mail_friend_work as work
 
 KIND = "key_notice"
 QUESTION = "question_notice"  # A kind of its own: an older version, which has no words for them, passes them over.
-#: What waits for his answer, beside the questions about his other Avibes: somebody asks to be a friend, a partner proposes one.
+#: What rings beside the questions about his other Avibes: an Avibe has written for the first time, a partner proposes somebody for his Contacts.
 #: Each has a line for one and a line that counts several.
-ASKS = {"ask:": "mail.notice.friendAsks", "propose:": "mail.notice.friendProposed"}
+ASKS = {"first:": "mail.notice.firstLetter", "propose:": "mail.notice.friendProposed"}
+FIRST = "first:"
 RUNG = "rung"  # That one has rung, and until when it does not again; and of either group since when it is quiet for an hour.
 QUIET = timedelta(hours=1)
 #: What nobody sees, what turns the line round, and every quotation mark, as on the page (`friendsModel.ts`).
 _UNSEEN = re.compile("[\u061c\u115f\u1160\u180e\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\u2800\u3164\ufeff\uffa0\"“”„「」『』｢｣]")
 #: In the message, for its push and for the button under it.
 EVENT = "contact_request"
+LETTER = "first_letter"
 
 
 class Owed(NamedTuple):
@@ -62,6 +64,12 @@ def tell(conn, scope, slot, text, address, now, **more) -> None:
     from core.mail_friends import _put
 
     _put(conn, scope, KIND, slot, dict(address=address, text=text, **more), now, due=now)
+
+
+def first(conn, scope, instance: str, uid: str, address: str, now) -> None:
+    """The first letter of an Avibe that nobody here knows. By its number and once for good, under whatever name it writes. ``uid``: that letter. Taken
+    into Contacts, blocked or gone before its turn, there is nothing to ring for."""
+    ask(conn, scope, FIRST, instance, uid, address, now, again=timedelta(days=36500))
 
 
 def ask(conn, scope, group: str, who: str, uid: str, address: str, now, *, note: str = "", again: timedelta, **more) -> None:
@@ -156,7 +164,7 @@ async def deliver(engine, row, translate) -> None:
         context = MessageContext(user_id="avibe", channel_id=session, platform="avibe",
                                  platform_specific={"agent_session_id": session})
         failures: list = []
-        more = {} if row.asks is None else dict(metadata=dict(event=EVENT, contact_request=row.asks))
+        more = {} if row.asks is None else dict(metadata=dict(event=LETTER, letter=row.asks) if row.group == FIRST else dict(event=EVENT, contact_request=row.asks))
         name = row.id if len(row.ids) < 2 else hashlib.sha256(" ".join(sorted(row.ids)).encode()).hexdigest()[:32]
         await persist_agent_message_async(context, "notify", text, native_message_id=f"mail-key-changed:{name}", error_sink=failures, **more)
         if not failures:

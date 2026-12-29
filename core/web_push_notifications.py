@@ -933,13 +933,17 @@ def _inbox_payload(message: dict[str, Any], inbox_row: dict[str, Any]) -> dict[s
 
 
 def _contact_request_url(message: dict[str, Any]) -> str | None:
-    """Somebody asks to be a friend: the tap opens that very question, and ``msg`` says which message has been read by it."""
+    """What is for the owner alone: the tap opens that very question, or the first letter of somebody nobody here knows. ``msg`` says which message
+    has been read by it. Where the notice counts several it opens where they all stand."""
 
     metadata = message.get("metadata") if isinstance(message.get("metadata"), dict) else _parse_metadata(message.get("metadata_json"))
-    if message.get("type") != "notify" or metadata.get("event") != "contact_request":
+    if message.get("type") != "notify" or metadata.get("event") not in ("contact_request", "first_letter"):
         return None
-    query = {"view": "requests", **({"request": metadata["contact_request"]} if metadata.get("contact_request") else {}), "msg": message.get("id")}
-    return "/contacts?" + urllib.parse.urlencode(query)
+    if metadata["event"] == "first_letter":
+        query = {"view": "mail", "tab": "strangers", **({"open": metadata["letter"]} if metadata.get("letter") else {})}
+    else:
+        query = {"ask": metadata["contact_request"]} if metadata.get("contact_request") else {}
+    return "/contacts?" + urllib.parse.urlencode({**query, "msg": message.get("id")})
 
 
 def _notification_url(session_id: Any, message_id: Any) -> str:
@@ -1172,8 +1176,8 @@ def _web_push_owner_metadata_for_message(
         failure = agent_row[2] == "notify" and metadata.get("event") == "backend_failure"
         marked = metadata.get("replayed") is True and isinstance(metadata.get("workspace_creator_session_id"), str)
         auth_expired = agent_row[2] == "notify" and metadata.get("event") == "model_auth_expired"
-        # Somebody asks to be a friend, and only the owner may answer.
-        asks = agent_row[2] == "notify" and metadata.get("event") == "contact_request"
+        # A question about his Contacts, or a stranger's first letter: the owner's alone.
+        asks = agent_row[2] == "notify" and metadata.get("event") in ("contact_request", "first_letter")
         return session_id, {"failure": failure, "last_resort": failure and marked, "auth_expired": auth_expired, **({"asks": True} if asks else {})}
 
     user_rows = conn.execute(

@@ -803,6 +803,10 @@ class _Round:
                     # Asking again would only spend the budget of the letters to others.
                     self.commit(self.store.finish, letter_id, reason=Outcome.RATE_LIMITED.value)
                     return
+                if exc.code == Failure.NO_MAILBOX and not status.stranger and self.commit(self.store.other_road, letter_id):
+                    if self.relay.available("strangers/send"):
+                        self.attempt(letter_id, expected)  # At once, as a stranger's. It cannot come back here.
+                    return
                 if exc.code in (Failure.NO_MAILBOX, Failure.FULL):
                     # Only the *first* definitive answer describes this letter.
                     # A prior dispatch could have succeeded despite a lost reply.

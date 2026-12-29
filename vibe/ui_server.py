@@ -6834,7 +6834,7 @@ def _mail_owner(context) -> None:
 #: Who may write to whom without being asked, and which letter a partner gets in the user's name: only he himself decides that,
 #: at this computer too.
 _HIS_OWN_HAND = frozenset("/api/mail/" + act for act in (
-    "friends/add", "friends/answer", "friends/again", "friends/own", "friends/unblock", "mailboxes/open", "mailboxes/add", "mailboxes/change", "quiet/hand_over", "sending/decide"))
+    "friends/add", "friends/answer", "friends/own", "friends/unblock", "mailboxes/open", "mailboxes/add", "mailboxes/change", "quiet/hand_over", "sending/decide"))
 
 
 def _by_his_own_hand(context, path: str, client, server) -> str:
@@ -6891,8 +6891,6 @@ _MAILBOX_OPENINGS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mailbo
 @app.get("/api/mail/friends/read", include_in_schema=False)
 @app.post("/api/mail/friends/add", include_in_schema=False)
 @app.post("/api/mail/friends/answer", include_in_schema=False)
-@app.post("/api/mail/friends/withdraw", include_in_schema=False)
-@app.post("/api/mail/friends/again", include_in_schema=False)
 @app.post("/api/mail/friends/remove", include_in_schema=False)
 @app.post("/api/mail/friends/find", include_in_schema=False)
 @app.post("/api/mail/friends/edit", include_in_schema=False)

@@ -61,8 +61,6 @@ def _directory(engine, identity, action, target, credentials, fence):
         directory = Relay(credentials, fence, dial_slots=_dials)
         if action == "find":
             directory.deadline = monotonic() + 5
-        if target.instance:
-            return directory.lookup_entry(instance_id=target.instance)
         result = directory.lookup_entry(label=target.label)
     finally:
         _lookups.release()

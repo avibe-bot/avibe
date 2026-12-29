@@ -58,14 +58,14 @@ def missing(conn, scope, instance) -> bool:
 
 
 def standing(scope):
-    """Of the questions those that are one now, and his answers that are still to be carried out. Whom he has blocked, put out or
-    asked himself to be a friend is not asked about. That is said here alone, by what is so now: no way into such a state has to
+    """Of the questions those that are one now, and his answers that are still to be carried out. Whom he has blocked or
+    put out is not asked about. That is said here alone, by what is so now: no way into such a state has to
     remember the question."""
     other = work.alias("shut").c
     return ((work.c.kind == ASK)
             & ~select(other.id).where(*(other[k] == v for k, v in scope.items()), other.slot == work.c.slot, other.kind.in_((NO, "blocked"))).exists()
             & ~select(friends.c.instance_id).filter_by(**scope).where(
-                friends.c.instance_id == work.c.slot, (friends.c.state == "asked") | friends.c.blocked_at.is_not(None)).exists())
+                friends.c.instance_id == work.c.slot, friends.c.blocked_at.is_not(None)).exists())
 
 
 def _agreed(conn, scope) -> list[str]:

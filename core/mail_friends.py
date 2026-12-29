@@ -1,4 +1,8 @@
-"""Local authority and durable handoff to the mailbox exchange. No I/O outside the transaction."""
+"""Who stands in Contacts, and what of it has to leave this Avibe. No I/O outside the transaction.
+
+An entry is his own: nobody has to agree, and nobody is told (the owner, 12-29). Who stands there wakes a partner and rings, and is written to at once.
+Whether the other side has him too only decides the road: with both in each other's Contacts a letter goes as a friend's, else as a stranger's
+(`PeerMailStore.other_road`). Until 12-29 both had to agree, and an older Avibe still asks and waits for a yes: `receive`, `_yes`."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
@@ -22,9 +26,9 @@ from storage.models import (
 )
 
 LIFETIME = timedelta(days=30)
-_ACTIVE = ("friend", "asked", "stopped")
+_ACTIVE = ("friend", "stopped")
+_OLDER = ("asked", "no_answer")  # Until 12-29 the other side had to agree. See `turn_over`.
 ALSO = "also"  # One more address of a friend's Avibe that stands in Contacts: "name@number".
-ASKS_AS = "asks_as"  # Whom he has let ask, where he chose. It is that address that the other side adds, so a second try asks as the same one.
 
 
 def changed(conn: Connection) -> None:
@@ -90,13 +94,17 @@ def also(conn, scope, friend, name: str, now, *, nickname=None, remark=None) -> 
         raise MailError("limit", retry_after=60)
     conn.execute(work.delete().filter_by(**scope, kind="blocked", slot=who))
     _put(conn, scope, ALSO, who, dict(nickname=nickname, remark=remark), now)
-    # A partner had proposed this very address. Its user has said yes, whichever way.
-    proposed = conn.execute(select(work.c.id, work.c.payload_json).filter_by(**scope, kind="proposal", slot=friend.label)).first()
-    if proposed and (said := json.loads(proposed.payload_json))["address"] == f"{name}@{friend.label}":
-        conn.execute(work.delete().filter_by(**scope, id=proposed.id))
-        _tell_proposer(conn, said["bot"], mail_lines.FRIEND, said["address"], instance=friend.instance_id)
+    _proposed(conn, scope, friend, name, now)
     mail_quiet.befriended(conn, scope, _peer(friend), now, name=name)
     changed(conn)
+
+
+def _proposed(conn, scope, peer, name: str, now) -> None:
+    """A partner had proposed this very address. Its user has said yes, whichever way."""
+    row = _entry(conn, scope, "proposal", peer.label)
+    if row and row.due_at > now.isoformat() and (said := json.loads(row.payload_json))["address"] == f"{name}@{peer.label}":
+        conn.execute(work.delete().filter_by(**scope, id=row.id))
+        _tell_proposer(conn, said["bot"], mail_lines.FRIEND, said["address"], instance=peer.instance_id)
 
 
 def beside(conn, binding: Binding, label: str, name: str):
@@ -245,43 +253,21 @@ def _active(scope):
 
 def _withdraw(conn, scope, instance):
     mail_key_notices.settle(conn, scope, instance)
-    conn.execute(work.delete().filter_by(**scope, slot=instance).where(work.c.kind.in_(("request", "yes", ASKS_AS))))
+    conn.execute(work.delete().filter_by(**scope, slot=instance).where(work.c.kind.in_(("request", "yes"))))
     c = outbox.c
     mail.outbox_end(conn, (c.backend_origin == scope["backend_origin"]) & (c.local_instance_id == scope["local_instance_id"])
                     & (c.target_id == instance) & c.state.in_(mail.NOT_GONE), "withdrawn")
 
 
-def _sender(conn, proposer=None, addressed=None):
-    if addressed:
-        bot = mail_names.recipient(conn, addressed)
-        if bot:
-            return bot, addressed
-        raise MailError("no_own_mailbox")
-    for bot in (proposer, "main"):
-        if bot and (name := mail_names.writer(conn, bot)):
-            return bot, name
-    first = conn.execute(select(names.c.bot, names.c.name).filter_by(closed_at=None, writes_from=True)
-                         .order_by(names.c.since, names.c.name).limit(1)).first()
-    if not first:
-        raise MailError("no_own_mailbox")
-    return first
-
-
-def senders(conn, label: str) -> list[dict]:
-    """Who can ask, whoever asks where he does not choose first: as in `_sender`."""
-    rows = conn.execute(select(names.c.bot, names.c.name).filter_by(closed_at=None, writes_from=True).order_by(names.c.bot != "main", names.c.since, names.c.name)).all()
-    return [dict(bot=bot, address=f"{name}@{label}") for bot, name in rows]
-
-
-def _schedule(conn, scope, peer, request, to, now, *, proposer=None, note="", addressed=None):
-    bot, sender = _sender(conn, proposer, addressed)
-    kind = "yes" if addressed else "request"
+def _yes(conn, scope, peer, asked: dict, now) -> None:
+    """An older Avibe waits for it, to write to us as one that it knows. Only to the pair of keys that stands in Contacts."""
+    bot = mail_names.recipient(conn, asked["to"])
+    if not bot:
+        return
     subject = _CONTROL.sub("", mail_names._bots(conn).get(bot, ""))[:64]
-    payload = dict(bot=bot, sender=sender, request=request, to=to, subject=subject, body=note,
-                   letter_id=str(uuid4()) if addressed else request,
-                   receipt=secrets.token_urlsafe(32) if addressed else None)
-    _put(conn, scope, kind, peer.instance_id, payload, now, due=now)
-    return bot
+    payload = dict(bot=bot, sender=asked["to"], request=asked["request"], to=asked["from"], subject=subject, body="", letter_id=str(uuid4()),
+                   receipt=secrets.token_urlsafe(32))
+    _put(conn, scope, "yes", peer.instance_id, payload, now, due=now)
 
 
 def _tell_proposer(conn, bot, template, address, *, instance=None):
@@ -290,24 +276,11 @@ def _tell_proposer(conn, bot, template, address, *, instance=None):
         mail_lines.enqueue(conn, bot, template.format(to=address), slot=f"friend:{instance}" if instance else None)
 
 
-def promote(conn, binding, instance, now, *, sender=None, display_name=None):
-    scope = asdict(binding)
-    row = conn.execute(friends.update().filter_by(**scope, instance_id=instance, state="asked").values(
-        state="friend", since=now.isoformat(), display_name=display_name or None).returning(
-            friends.c.added_by, friends.c.proposal_bot, friends.c.name, *(friends.c[k] for k in Peer.__dataclass_fields__))).first()
-    if row:
-        changed(conn)
-        mail_quiet.befriended(conn, scope, _peer(row), now, name=row.name)
-        _tell_proposer(conn, row.proposal_bot or row.added_by, mail_lines.ACCEPTED,
-                       f"{sender or row.name}@{row.label}", instance=instance)
-    conn.execute(work.delete().filter_by(**scope, kind="request", slot=instance))
-
-
 class Friends:
     """Operations on a binding already admitted by the owning caller or exchange."""
 
     def __init__(self, peer_store):
-        self.store = peer_store.store
+        self.peers, self.store = peer_store, peer_store.store
         self.binding = peer_store.binding
         self.label = peer_store.local_label
         self.scope = asdict(self.binding)
@@ -329,112 +302,52 @@ class Friends:
             _put(conn, self.scope, "list", "", state, mail._now())
             return True
 
-    def _grant(self, conn, peer: Peer, name: str, now, *, incoming=None, note="", proposer=None, confirmed=False,
-               claim=False, nickname=None, same_owner=None, asks_as=None):
+    def take_in(self, conn, peer: Peer, name: str, now, *, confirmed=False, nickname=None, same_owner=None) -> None:
+        """The first address of an Avibe, with the pair of keys that avibe.bot has for it now. It counts at once."""
         if peer.instance_id == self.binding.local_instance_id or _owner(conn, self.scope, peer.label) == self.binding.local_instance_id:
             raise MailError("self")
         mail_pins.validate_peer(peer, self.binding, self.label)
         mail_names.check_name(name)
-        if not isinstance(note, str) or len(note) > 100 or _CONTROL.search(note):
-            raise MailError("invalid_request")
         existing = _friend(conn, self.scope, peer.instance_id)
         if existing and existing.state in _ACTIVE:
-            raise MailError("already_asked" if existing.state == "asked" else "already_friend")
+            raise MailError("already_friend")
         if conn.scalar(select(func.count()).select_from(_active(self.scope).subquery())) >= 5000:
             raise MailError("limit", retry_after=60)
         pin = mail_pins._pin(conn, self.binding, peer.instance_id)
-        if not incoming and not confirmed:
-            # An incoming request carries both warnings itself. One yes answers
-            # both here, so say both when both hold.
+        if not confirmed:
             warnings = {}
-            if claim and another(conn, self.scope, peer.label, peer.instance_id):
+            if another(conn, self.scope, peer.label, peer.instance_id):
                 warnings["other_avibe"] = peer.label
             if pin and pin.keys() != peer.keys():
                 warnings["key_changed_on"] = now.date().isoformat()
             if warnings:
                 raise MailError("confirm", **warnings)
-        request = incoming["request"] if incoming else str(uuid4())
-        peer = follow(conn, self.binding, self.label, peer, now, claim=claim)
-        conn.execute(work.delete().filter_by(**self.scope, slot=peer.instance_id).where(work.c.kind.in_(("blocked", "incoming"))))
-        # An independent owner add or agreement also settles the local proposal.
-        # Keep its recipient separate: it is not the author of the owner's add.
-        proposal_bot = None
-        if claim or incoming:
-            proposal = conn.scalar(work.delete().filter_by(**self.scope, kind="proposal", slot=peer.label)
-                                   .where(work.c.due_at > now.isoformat()).returning(work.c.payload_json))
-            if proposal:
-                proposal_bot = json.loads(proposal)["bot"]
-        elif existing and existing.state == "no_answer":
-            proposal_bot = existing.proposal_bot
-        keep = existing and (existing.state == "no_answer" or (existing.state == "ended" and not expired(existing, now)))
-        # The local ID belongs to this relationship, not a particular request
-        # or a revision of its annotations. State gates each owner action.
-        entry_id = existing.entry_id if existing and existing.state != "ended" else None
-        values = dict(**asdict(peer), entry_id=entry_id or str(uuid4()), request=request,
-                      state="friend" if incoming else "asked",
-                      since=now.isoformat(), added_by=proposer, name=name, note=note,
-                      proposal_bot=proposal_bot if not incoming else None,
-                      nickname=nickname if nickname is not None else existing.nickname if keep else None,
-                      remark=existing.remark if keep else None, asked_us=bool(incoming),
-                      display_name=(incoming["subject"] or None) if incoming else None,
-                      same_owner=incoming["same_owner"] if incoming else same_owner, key_changed=None)
+        peer = follow(conn, self.binding, self.label, peer, now, claim=True)
+        conn.execute(work.delete().filter_by(**self.scope, kind="blocked", slot=peer.instance_id))
+        asked = self._asked(conn, peer, name, now)
+        keep = existing and not expired(existing, now)  # His name and his remark for it, where he has taken it out by mistake.
+        values = dict(**asdict(peer), entry_id=str(uuid4()), request=asked["request"] if asked else str(uuid4()), state="friend", since=now.isoformat(), added_by=None, name=name,
+                      note=None, proposal_bot=None, nickname=nickname if nickname is not None else existing.nickname if keep else None,
+                      remark=existing.remark if keep else None, asked_us=bool(asked), display_name=(asked["subject"] or None) if asked else None,
+                      same_owner=asked["same_owner"] if asked else same_owner, key_changed=None)
         conn.execute(insert(friends).values(**self.scope, **values).on_conflict_do_update(set_=values))
-        if asks_as:
-            _put(conn, self.scope, ASKS_AS, peer.instance_id, dict(bot=asks_as), now)
-        elif claim or incoming:
-            conn.execute(work.delete().filter_by(**self.scope, kind=ASKS_AS, slot=peer.instance_id))
-        elif before := _entry(conn, self.scope, ASKS_AS, peer.instance_id):
-            asks_as = json.loads(before.payload_json)["bot"]
-            if not mail_names.writer(conn, asks_as):  # Never as somebody else than he has chosen.
-                raise MailError("no_own_mailbox")
-        bot = _schedule(conn, self.scope, peer, request, name, now, proposer=asks_as or proposer, note=note,
-                        addressed=incoming and incoming["to"])
-        if incoming:
-            mail_quiet.befriended(conn, self.scope, peer, now, name=name)
-            if bot != proposal_bot:
-                mail_lines.enqueue(conn, bot, mail_lines.FRIEND.format(to=f"{name}@{peer.label}"),
-                                   slot=f"friend:{peer.instance_id}")
-            _tell_proposer(conn, proposal_bot, mail_lines.ACCEPTED, f"{name}@{peer.label}", instance=peer.instance_id)
+        mail_quiet.befriended(conn, self.scope, peer, now, name=name)
+        _proposed(conn, self.scope, peer, name, now)
         _invalidate(conn, self.binding, now)
-        return request
 
-    def add(self, peer: Peer, name: str, *, note="", proposer=None, confirmed=False) -> str:
+    def _asked(self, conn, peer: Peer, name: str, now) -> dict | None:
+        """An older Avibe has asked under this name and waits. It hears yes."""
+        row = _entry(conn, self.scope, "incoming", peer.instance_id)
+        data = json.loads(row.payload_json) if row and row.due_at > now.isoformat() else None
+        if not data or data["from"] != name or Peer(**data["peer"]).keys() != peer.keys():
+            return None
+        conn.execute(work.delete().filter_by(**self.scope, id=row.id))
+        _yes(conn, self.scope, peer, data, now)
+        return data
+
+    def add(self, peer: Peer, name: str, *, confirmed=False) -> None:
         with self.store._connection(write=True) as conn:
-            return self._grant(conn, peer, name, mail._now(), note=note, proposer=proposer, confirmed=confirmed, claim=True)
-
-    def answer(self, entry_id: str, answer: str) -> str | None:
-        with self.store._connection(write=True, history=True) as conn:
-            return self.answer_in(conn, entry_id, answer)
-
-    def answer_in(self, conn, entry_id, answer):
-        row = conn.execute(select(work).filter_by(**self.scope, kind="incoming", id=entry_id)).first()
-        now = mail._now()
-        if not row or row.due_at <= now.isoformat():
-            raise MailError("changed")
-        data = json.loads(row.payload_json)
-        if answer == "agree":
-            peer = Peer(**data["peer"])
-            friend = _friend(conn, self.scope, peer.instance_id)
-            if friend and friend.state in ("friend", "stopped"):  # Another partner of a friend's Avibe, or it has asked anew after it had ended it.
-                if friend.state != "friend" or peer.keys() != _peer(friend).keys():
-                    raise MailError("changed")
-                if not stands(conn, self.scope, friend, data["from"]):
-                    also(conn, self.scope, friend, data["from"], now)
-                _schedule(conn, self.scope, peer, data["request"], data["from"], now, addressed=data["to"])
-                conn.execute(work.delete().filter_by(id=entry_id))
-                return changed(conn)
-            # The yes gives the name to this one, unless an active friend has it.
-            return self._grant(conn, peer, data["from"], now, incoming=data,
-                               claim=resolve(conn, self.binding, peer.label) is None)
-        if answer == "block":
-            friend = _friend(conn, self.scope, row.slot)  # Where somebody else of that Avibe stands in Contacts, it is this address alone.
-            beside_him = friend and friend.state in ("friend", "stopped") and not stands(conn, self.scope, friend, data["from"])
-            _put(conn, self.scope, "blocked", f"{data['from']}@{row.slot}" if beside_him else row.slot,
-                 dict(label=data["peer"]["label"], address=data["from"], name=data["subject"]), now)
-        elif answer != "dismiss":
-            raise MailError("invalid_request")
-        conn.execute(work.delete().filter_by(id=entry_id))
-        changed(conn)
+            self.take_in(conn, peer, name, mail._now(), confirmed=confirmed)
 
     def remove(self, instance: str, request: str) -> None:
         with self.store._connection(write=True, history=True) as conn:
@@ -488,61 +401,77 @@ class Friends:
         instance = peer.instance_id
         target = mail_names.recipient(conn, value.to_name)
         if (not target or not mail._recipient_enabled(conn, target) or peer.label != value.from_avibe
-                or _owner(conn, self.scope, peer.label) == self.binding.local_instance_id
-                or mail_pins.blocked(conn, self.binding, instance) or _entry(conn, self.scope, "blocked", instance)):
+                or _owner(conn, self.scope, peer.label) == self.binding.local_instance_id or mail_pins.blocked(conn, self.binding, instance)
+                or _entry(conn, self.scope, "blocked", instance) or _entry(conn, self.scope, "blocked", f"{value.from_name}@{instance}")):
             return False
         if conn.scalar(select(decisions.c.action).filter_by(**self.scope, kind=1, sender_id=instance,
                                                           letter_id=value.request).limit(1)):
             return False
         friend = _friend(conn, self.scope, instance)
-        if _current(friend, now):
-            return friend.state in ("asked", "friend") and peer.keys() == _peer(friend).keys()
-        if mail_names.reserved(value.from_name):
-            return False  # A changed client. No Avibe lets a partner claim such a name.
-        prior = _entry(conn, self.scope, "incoming", instance)
-        pending = select(func.count()).select_from(work).filter_by(**self.scope, kind="incoming")
-        return (not prior or prior.due_at <= now.isoformat()) and conn.scalar(pending.where(work.c.due_at > now.isoformat())) < 100
+        if friend and friend.state in _ACTIVE:
+            return friend.state == "friend" and not friend.blocked_at and peer.keys() == _peer(friend).keys()
+        return mail_names.strangers_released(conn) and not mail_names.reserved(value.from_name)  # A changed client: no Avibe lets a partner claim such a name.
 
     def receive(self, peer: Peer, value: Content, same_owner: bool, recipient_key: str) -> None:
-        """Repeat local admission under the writer after looking up the authenticated number."""
+        """An older Avibe asks to be a friend, and its user waits for a yes. Whoever stands in Contacts here gets it at once. Anybody else has written
+        for the first time: what it sent along is a stranger's letter like any other, and the yes goes out when he takes it in."""
+        from core.mail_strangers import StrangerStore
+
         with self.store._connection(write=True) as conn:
             now = mail._now()
             if not self._candidate(conn, peer, value, now):
                 return
-            instance = peer.instance_id
-            identity = dict(**self.scope, kind=1, sender_id=instance, letter_id=value.request)
+            instance, uid = peer.instance_id, None
             friend = _friend(conn, self.scope, instance)
-            if _current(friend, now) and (friend.state == "asked" or stands(conn, self.scope, friend, value.from_name)):
+            asked = {"peer": asdict(peer), "from": value.from_name, "to": value.to_name, "subject": value.subject, "note": value.body, "same_owner": same_owner,
+                     "request": value.request}
+            if friend and friend.state in _ACTIVE and stands(conn, self.scope, friend, value.from_name):
                 try:
                     follow(conn, self.binding, self.label, peer, now)
                 except MailError as exc:
                     if exc.code != "retired_key":
                         raise
                     return
-                promote(conn, self.binding, instance, now, sender=value.from_name, display_name=value.subject)
-                changed(conn)
-                # The name stays the one that he has agreed to. Where the two have asked each other, he had asked for another one there, perhaps:
-                # then this one is a stranger, whom he can add.
                 conn.execute(friends.update().filter_by(**self.scope, instance_id=instance).values(
-                    request=value.request, same_owner=same_owner))
-                _schedule(conn, self.scope, peer, value.request, value.from_name, now, addressed=value.to_name)
+                    request=value.request, same_owner=same_owner, display_name=friend.display_name or value.subject or None))
+                _yes(conn, self.scope, peer, asked, now)
+                changed(conn)
             else:
-                uid = _put(conn, self.scope, "incoming", instance, {
-                    "peer": asdict(peer), "from": value.from_name, "to": value.to_name, "subject": value.subject,
-                    "note": value.body, "same_owner": same_owner, "request": value.request, "bot": mail_names.recipient(conn, value.to_name),
-                }, now, due=now + LIFETIME)
-                mail_key_notices.ask(conn, self.scope, "ask:", instance, uid, f"{value.from_name}@{peer.label}", now, note=value.body, again=LIFETIME)
-            conn.execute(decisions.insert().values(**identity, recipient_key_id=recipient_key, sender_key_id=peer.key_id,
-                                                   action="discarded", charged_at=now.isoformat()))
+                _put(conn, self.scope, "incoming", instance, asked, now, due=now + LIFETIME)
+                uid = StrangerStore(self.peers).first_words(conn, peer, value, now)
+            conn.execute(decisions.insert().values(**self.scope, kind=1, sender_id=instance, letter_id=value.request, recipient_key_id=recipient_key, sender_key_id=peer.key_id,
+                                                   action="stored" if uid else "discarded", row_id=uid, charged_at=now.isoformat()))
+
+    def turn_over(self, conn, now) -> None:
+        """What an older version left: a request of his that nobody has answered counts as added, and one of somebody else becomes the letter that it is.
+        Once and whole, in one transaction: the mark of it is that nothing of either is left."""
+        from core.mail_strangers import StrangerStore
+
+        rows = conn.execute(select(friends).filter_by(**self.scope).where(friends.c.state.in_(_OLDER))).all()
+        for row in rows:
+            conn.execute(friends.update().filter_by(**self.scope, instance_id=row.instance_id).values(state="friend"))
+            mail_quiet.befriended(conn, self.scope, _peer(row), now, name=row.name)
+            if row.state == "asked":  # Its partner was to hear of a yes. This is it.
+                _tell_proposer(conn, row.proposal_bot or row.added_by, mail_lines.FRIEND, f"{row.name}@{row.label}", instance=row.instance_id)
+        if rows:
+            _invalidate(conn, self.binding, now)
+        conn.execute(work.delete().filter_by(**self.scope).where(
+            work.c.kind.in_(("request", "asks_as")) | work.c.kind.in_((mail_key_notices.QUESTION, mail_key_notices.RUNG)) & work.c.slot.startswith("ask:")))
+        for row in conn.execute(select(work).filter_by(**self.scope, kind="incoming").where(work.c.due_at > now.isoformat())).all():
+            data = json.loads(row.payload_json)
+            if "bot" not in data:  # Written by this version: its letter lies here already.
+                continue
+            peer = Peer(**data.pop("peer"))
+            del data["bot"]
+            value = Content(data["from"], data["to"], data["subject"], row.created_at, 0, data["request"], None, None, data["note"], peer.label, data["request"], None, type="request")
+            conn.execute(work.update().filter_by(**self.scope, id=row.id).values(payload_json=json.dumps(dict(data, peer=asdict(peer)), separators=(",", ":"))))
+            StrangerStore(self.peers).first_words(conn, peer, value, now)
 
     def due(self):
         with self.store._connection() as conn:
-            result = []
             now = mail._now().isoformat()
-            for kind in ("yes", "request"):
-                ready = select(work).filter_by(**self.scope, kind=kind).where(work.c.due_at <= now)
-                result.extend(conn.execute(ready.order_by(work.c.due_at).limit(8)).all())
-            return result
+            ready = select(work).filter_by(**self.scope, kind="yes").where(work.c.due_at <= now)
+            return conn.execute(ready.order_by(work.c.due_at).limit(8)).all()
 
     def delivery(self, row, expected: Revision, *, peer=None):
         """Check identity before sealing and again at dispatch. No work survives a removal."""
@@ -554,8 +483,7 @@ class Friends:
             if not current or current.id != row.id or current.payload_json != row.payload_json:
                 return None
             friend = _friend(conn, self.scope, row.slot)
-            state = "asked" if row.kind == "request" else "friend"
-            if (not friend or friend.state != state or friend.request != data["request"]
+            if (not friend or friend.state != "friend" or friend.request != data["request"]
                     or datetime.fromisoformat(row.created_at) + LIFETIME <= mail._now()
                     or mail_names.recipient(conn, data["sender"]) != data["bot"]
                     or (peer and _peer(friend).keys() != peer.keys())):
@@ -566,7 +494,7 @@ class Friends:
         data = json.loads(row.payload_json)
         return build_content(Content(data["sender"], data["to"], data["subject"], row.created_at, 0,
                                      data["letter_id"], None, None, data["body"], self.label,
-                                     data["request"], data["receipt"], type="letter" if row.kind == "yes" else "request"))
+                                     data["request"], data["receipt"]))
 
     def remember_seal(self, row, sealed: str, key_id: str):
         data = json.loads(row.payload_json)
@@ -590,13 +518,17 @@ class Friends:
         now = mail._now()
         waiting = select(work.c.id).filter_by(**self.scope).where(
             work.c.kind.in_(("incoming", "proposal", mail_key_notices.RUNG)), work.c.due_at <= now.isoformat())
-        due = select(friends.c.instance_id).filter_by(**self.scope).where(
-            friends.c.state.in_(("asked", "ended")), friends.c.since <= (now - LIFETIME).isoformat())
+        due = select(friends.c.instance_id).filter_by(**self.scope, state="ended").where(friends.c.since <= (now - LIFETIME).isoformat())
+        older = select(friends.c.instance_id).filter_by(**self.scope).where(friends.c.state.in_(_OLDER)).limit(1)
+        asked = select(work.c.id).filter_by(**self.scope).where(
+            (work.c.kind == "incoming") & func.json_extract(work.c.payload_json, "$.bot").is_not(None) | (work.c.kind == "request")).limit(1)
         with self.store._connection() as conn:
-            if not conn.scalar(waiting.limit(1)) and not conn.scalar(due.limit(1)) and not conn.scalar(mail_quiet.due(now)):
+            if not conn.scalar(waiting.limit(1)) and not conn.scalar(due.limit(1)) and not conn.scalar(mail_quiet.due(now)) \
+                    and not conn.scalar(older) and not conn.scalar(asked):
                 return
         with self.store._connection(write=True) as conn:
             expire_local(conn, self.scope, now)
+            self.turn_over(conn, now)
 
 
 def decline(conn, data):
@@ -615,21 +547,6 @@ def expire_local(conn, scope, now):
         changed(conn)
         if row.kind == "proposal":
             decline(conn, json.loads(row.payload_json))
-    due = select(friends).filter_by(**scope, state="asked").where(friends.c.since <= (now - LIFETIME).isoformat()).limit(100)
-    ids = []
-    for row in conn.execute(due).all():
-        ids.append(row.instance_id)
-        _tell_proposer(conn, row.proposal_bot or row.added_by, mail_lines.UNANSWERED, f"{row.name}@{row.label}")
-        conn.execute(friends.update().filter_by(**scope, instance_id=row.instance_id).values(
-            state="no_answer"))
-    if ids:
-        conn.execute(work.delete().filter_by(**scope, kind="request").where(work.c.slot.in_(ids)))
-        _invalidate(conn, Binding(**scope), now)
-
-
-def _current(friend, now):
-    return (friend and friend.state not in ("ended", "no_answer")
-            and not (friend.state == "asked" and expired(friend, now)))
 
 
 def expired(friend, now: datetime) -> bool:

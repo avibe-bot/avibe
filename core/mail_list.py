@@ -207,7 +207,7 @@ def _saying(c, word, shown):
 
     mine, facts = c.route == "outgoing", case((func.json_valid(c.outside), c.outside))
     other, ours = case((mine, c.to_addr), else_=c.from_addr), case((mine, c.from_bot), else_=c.to_bot)
-    abroad = c.outside.is_(None) & case((mine, select(outbox.c.row_id).where(outbox.c.row_id == c.id, outbox.c.stranger.is_(True)).correlate_except(outbox).exists()),
+    abroad = c.outside.is_(None) & case((mine, select(outbox.c.row_id).where(outbox.c.row_id == c.id, outbox.c.stranger.is_(True)).correlate_except(outbox).exists() & ~settings.in_his_threads(c.id)),
                                         else_=c.stranger.is_(None) & c.quiet.is_(None) & select(refs.c.row_id).where(
                                             refs.c.row_id == c.id, refs.c.peer_instance_id.contains("#")).correlate_except(refs).exists())
     called = [who for who, name in shown["friends"] if low in name.lower()]
@@ -283,7 +283,7 @@ def _rows(conn, scope, names, ids, first=_FIRST) -> list[dict]:
     c, o, f, p, b, s = letters.c, outbox.c, friends.c, work.alias("person").c, work.alias("blocked").c, sending.c
     query = select(c.id, c.date, c.route, c.from_addr, c.to_addr, c.from_bot, c.to_bot, c.peer_instance_id, c.subject, func.substr(c.body, 1, 600).label("body"),
                    c.read_at, c.quiet, c.stranger, c.outside, o.state, o.reason, o.attempted_at, o.accepted_at, f.nickname, f.display_name,
-                   select(refs.c.row_id).where(refs.c.row_id == c.id, refs.c.peer_instance_id.contains("#")).exists().label("abroad"), o.stranger.label("to_stranger"),
+                   select(refs.c.row_id).where(refs.c.row_id == c.id, refs.c.peer_instance_id.contains("#")).exists().label("abroad"), o.stranger.label("other_road"), settings.in_his_threads(c.id).label("in_his_threads"),
                    s.state.label("sent"), f.entry_id, f.blocked_at, p.id.label("person_id"), p.payload_json.label("contact"), b.id.label("block_id")).select_from(letters).outerjoin(
         outbox, o.row_id == c.id).outerjoin(sending, s.row_id == c.id).outerjoin(
         friends, (f.instance_id == c.peer_instance_id) & (f.backend_origin == scope["backend_origin"])
@@ -357,7 +357,7 @@ def _row(row, names, his, people, first=_FIRST) -> dict:
     if not facts and not row.sent and (mine or not own):
         who["name"] = one.shown if one else None
     ordinary = bool(facts or row.sent)
-    abroad = place == "letters" and not ordinary and (row.to_stranger if mine else row.abroad)
+    abroad = place == "letters" and not ordinary and (row.other_road and not row.in_his_threads if mine else row.abroad)
     if own and not row.stranger and not abroad:
         who["name"], who["own"] = his[row.entry_id].get(who["address"].split("@")[0]), True
     # Only a letter that counts as his is shown under his card. Whoever merely uses the address of somebody known is an address.
@@ -381,4 +381,4 @@ def _row(row, names, his, people, first=_FIRST) -> dict:
     return dict(id=row.id, at=row.date, mine=mine, box=place, who=who, partner=partner, title=row.subject,
                 ordinary=ordinary, first=" ".join((row.body if ordinary else _spoken(row.body)).split())[:first], files=len(facts["files"]) + len(facts.get("later", {}).get("files", ())) if facts else 0, read=bool(row.read_at),
                 **(dict(state=page_state(row.sent, row.state, row.reason), reason=None, uncertain=False) if row.sent else
-                   settings.sent_state(row, stranger=abroad) if mine else dict(state=None, reason=row.quiet or row.stranger, uncertain=False)))
+                   settings.sent_state(row, stranger=bool(row.other_road) and not ordinary) if mine else dict(state=None, reason=row.quiet or row.stranger, uncertain=False)))

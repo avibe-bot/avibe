@@ -306,16 +306,7 @@ def thread(conn, book, names, uid, *, before=None, alone=False, strangers=True) 
     blockable = bool(last) and summary[0]["box"] == "strangers" and not (
         ordinary and (last.peer_instance_id == NOBODY or mail_people.holds(conn, scope, last.peer_instance_id)))
     return dict(summary[0], letters=result, earlier=some[0] if some and rows[0].id != some[0] and not alone else None, last=last.id if last else None, blockable=blockable,
-                addable=not last or last.peer_instance_id != NOBODY, **(dict(beside=True) if _beside(conn, book, last) else {}))
-
-
-def _beside(conn, book, last) -> bool:
-    """It came from another partner of a friend's Avibe: he can take it into Contacts, and nobody has to be asked."""
-    if not last or not last.stranger or last.quiet or "@" in (last.peer_instance_id or ""):
-        return False
-    name, _, label = last.from_addr.removesuffix(mail._SUFFIX).partition("@")
-    friend = grants.beside(conn, book.binding, label, name)
-    return friend is not None and friend.instance_id == last.peer_instance_id
+                addable=not last or last.peer_instance_id != NOBODY)
 
 
 def look(conn, book, uid, *, strangers=True) -> dict:
