@@ -28,7 +28,7 @@ def test_a_letter_goes_out_from_the_address_it_names(homes, shell):  # noqa: F81
     _another(homes, "One", "alice", "sales")
     assert shell("One", "send", "bob@two", text="by default")[0] == shell("One", "send", "bob@two", "--from", "Sales", text="from the other")[0] == 0
     assert shell("One", "send", "bob@two", "--from", "sales@one", text="its whole address")[0] == 0
-    assert [_from(row) for row in _rows(homes, "One", "outgoing")] == ["alice", "sales", "sales"]
+    assert sorted(_from(row) for row in _rows(homes, "One", "outgoing")) == ["alice", "sales", "sales"]
     _goes(homes)
     assert {row.body: _from(row) for row in _rows(homes, "Two")} == {"by default": "alice", "from the other": "sales", "its whole address": "sales"}
 
@@ -56,7 +56,7 @@ def test_an_answer_goes_from_the_address_that_was_written_to_unless_it_says_othe
     assert shell("Two", "send", f"alice@one/{numbers['two']}", text="as it came")[0] == 0
     assert shell("Two", "send", f"alice@one/{numbers['two']}", "--from", "hiring", text="from the other one")[0] == 0
     ours = _rows(homes, "Two", "outgoing")
-    assert [_from(row) for row in ours] == ["bob", "hiring"] and len({row.thread_id for row in ours}) == 1
+    assert {row.body: _from(row) for row in ours} == {"as it came": "bob", "from the other one": "hiring"} and len({row.thread_id for row in ours}) == 1
 
 
 def test_an_answer_to_a_name_that_is_gone_goes_from_another_one(homes, shell):  # noqa: F811

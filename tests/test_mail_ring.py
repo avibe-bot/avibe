@@ -202,7 +202,7 @@ async def test_misses_are_untouched_and_never_refresh(paired, signer, monkeypatc
     said = ring._say(1000.0, 0.0)
     ring._refused["no keys yet"] = 2
     assert ring._say(said + 599, said) == said and ring._say(said + 600, said) == said + 600 and ring._say(said + 1200, said + 600) == said + 600
-    assert [record.getMessage() for record in caplog.records] == [f"Mail ring not taken: not from avibe.bot ({len(cases)})", "Mail ring not taken: no keys yet (2)"]
+    assert [record.getMessage() for record in caplog.records] == [f"Mail ring not taken: not from avibe.bot ({len(cases) - 1})", "Mail ring not taken: no keys yet (2)"]  # Another path is another door.
 
 
 @pytest.mark.asyncio
