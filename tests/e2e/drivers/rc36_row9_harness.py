@@ -542,7 +542,7 @@ with engine.connect() as conn:
 
 pstore = mail_peer.PeerMailStore(store, Binding(creds[0], creds[1]), mail.instance_label(cfg))
 stranger_specs = [
-    ("desk_send", "inst_stranger_two", "two", "bob", "报价咨询", "一箱多少钱？\n我们要十箱。"),
+    ("desk_send", "inst_stranger_two", "two", "bob", "报价咨询", "一箱多少钱？" + chr(10) + "我们要十箱。"),
     ("desk_decline", "inst_stranger_three", "three", "carol", "取消测试", "这封先不发，验证不发按钮。"),
     ("phone_send", "inst_stranger_four", "four", "dave", "手机卡片", "手机端验证非好友 Avibe 卡片发送。"),
 ]
