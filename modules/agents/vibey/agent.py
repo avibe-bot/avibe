@@ -1516,10 +1516,13 @@ class VibeyAgent(BaseAgent):
                 closing_slip.left_out(conn, run.session_id, run.final_row)
 
     def _whose_turn(self, run: _Run) -> Mapping[str, Any] | None:
-        """The rights its commands have, for what it writes to be read later. None is the owner's."""
-        from core.caller_context import caller_resource_user_context_from_env
+        """The rights its commands have, for what it writes to be read later. None is the owner's. From the record alone: their
+        whole environment (``_turn_environment``) looks at the disk, which can stall, and the end of a Turn waits for this."""
+        from core.caller_context import caller_context_from_platform_payload, caller_resource_user_context
 
-        return caller_resource_user_context_from_env(self._turn_environment(run.request, run.cwd or None))
+        context = run.request.context
+        return caller_resource_user_context(caller_context_from_platform_payload(
+            getattr(context, "platform_specific", None), message=context, fallback_platform=getattr(self.config, "platform", None)))
 
     def _wake_whoever_waits(self) -> None:
         """At once, and not at the next round of the supervisor."""

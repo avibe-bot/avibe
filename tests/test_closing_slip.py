@@ -564,6 +564,39 @@ async def test_lost_words_and_a_wrong_name_come_back_together(engine, slip, tmp_
     assert _is_the_line(lost) and wrong == f'[Nothing would wake you for this in your next. "a": {NOBODY} Write it again with what is there, or with null.]'
 
 
+@pytest.mark.parametrize('rights', [None, {'sub': 'u7', 'vibe_instance_role': 'member'}, 'damaged'])
+async def test_a_slip_is_taken_with_the_rights_of_its_turn_and_without_a_look_at_the_disk(engine, slip, tmp_path, monkeypatch, rights):  # noqa: F811
+    """The drive of a Project can stall. The end of a Turn does not wait for it, and nobody else waits for its lock."""
+    from storage import matters
+
+    with engine.begin() as conn:
+        _insert_session(conn, 'sesk8m4q2p7x', _SCOPES['avibe'])
+        matters.hold(conn, 'sesk8m4q2p7x', 'none', {'x': 'y'}, datetime.now(timezone.utc))
+    said = json.dumps({'doing': {'b': 'beside'}})
+    last = json.dumps({'doing': {'c': 'last'}, 'next': {'a': {'after': 'sesk8m4q2p7x/x', 'message': 'go'}}})
+    began = []
+
+    async def first(request, cancel):
+        began.append(True)
+        yield Done(assistant(said, calls=BESIDE_ONE))
+
+    harness = _Harness(engine, tmp_path, 'avibe', [first, [Done(assistant(last))]], session_id=SID)
+    request = harness.request('Go on', **FROM_A_TASK)
+    if rights:
+        request.context.platform_specific['message_metadata'] = {'resource_user_context': rights}
+
+    def stalled(*args, **kwargs):
+        raise AssertionError('a look at the disk')
+
+    real = harness.agent._turn_environment
+    monkeypatch.setattr(harness.agent, '_turn_environment', lambda *args: stalled() if began else real(*args))
+    await harness.agent.handle_message(request)
+    kept = json.dumps(rights if isinstance(rights, dict) else {}) if rights else None
+    with engine.connect() as conn:
+        assert {row['name']: row['authority_json'] for row in (*matters.in_hand(conn, SID), *matters.waits(conn, SID))} == {'a': kept, 'b': kept, 'c': kept}
+        assert closing_slip.untold(conn, SID, None) == []
+
+
 async def test_a_wait_written_again_by_habit_costs_no_step(engine, slip, tmp_path):  # noqa: F811
     from storage import matters
 

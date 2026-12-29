@@ -314,9 +314,13 @@ async def test_a_wait_written_again_for_the_same_end_wakes_nobody(h, heard_first
     hold(h, LEAD, {'rc36': {'done': 'signed'}})
     if heard_first:
         assert len(await told(h)) == 1
-    for name in ('cards', 'Cards', 'by another name'):
+    for name in ('cards', 'Cards'):
         with pytest.raises(matters.Heard):
             wait(h, DESIGN, name, 'sesA/rc36')
+    for name, words in (('second build', 'when the SECOND build is out, push that one'), ('cards', 'push the second one')):
+        with pytest.raises(matters.NotKept, match='sesA/rc36 has ended, as you were told; wait for it once it is in hand again, or write to sesA') as why:
+            wait(h, DESIGN, name, 'sesA/rc36', words)
+        assert not isinstance(why.value, matters.Heard)  # New words are no habit: it is told in the same Turn, or it would sleep.
     assert len(await told(h)) == (0 if heard_first else 1)
     hold(h, LEAD, {'rc36': 'a second build'})  # That one is new, and so is its end.
     wait(h, DESIGN, 'cards', 'sesA/rc36')
@@ -493,3 +497,16 @@ def test_who_waits_for_something_that_can_come_is_not_called_idle(h, waits_for, 
             conn.exec_driver_sql('DELETE FROM matter_news')  # He has had the question, and rests again.
         turn_speech.set_slip(conn, on)
         assert does_nothing(conn, DESIGN, NOW.isoformat()) is idle
+
+
+def test_a_lead_at_work_on_it_does_not_rest_after_he_was_asked(h):
+    """His Watch stands since the matter began, and others came to wait for it later."""
+    from storage.session_delegations import does_nothing
+
+    hold(h, LEAD, {'rc36': 'signing'})
+    busy(h, LEAD)  # From 09:00, an hour later.
+    wait(h, DESIGN, 'cards', 'sesA/rc36', at=NOW + timedelta(hours=2))
+    with h.engine.begin() as conn:
+        assert matters.ask(conn, LEAD, 'rc36', NOW + timedelta(hours=3))
+        conn.exec_driver_sql('DELETE FROM matter_news')
+        assert not does_nothing(conn, DESIGN, NOW.isoformat())

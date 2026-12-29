@@ -250,11 +250,14 @@ def wait(conn: Connection, session_id: str, name: Any, plan: Any, now: datetime,
         target = {column: old[column] for column in ("address", "on_session", "on_key", "on_number")}
     over = conn.execute(sql("SELECT * FROM session_matters WHERE session_id = :sid AND key = :key AND ended IS NOT NULL"),
                         {"sid": target["on_session"], "key": target["on_key"]}).mappings().first() if target["on_session"] else None
-    if conn.execute(sql(  # That very end, or the answer that has just come to this very message.
-            "SELECT 1 FROM session_waits WHERE session_id = :sid AND ((on_session = :on_session AND on_key = :on_key AND heard = :over) "
-            " OR (on_number = :on_number AND key = :key AND message = :message AND came_with IS NOT NULL)) LIMIT 1"),
-            {"sid": session_id, "key": key, "message": message, **target, "over": over and over["set_at"]}).first():
+    heard = conn.execute(sql(  # That very end, or the answer that has just come to this message.
+        "SELECT key = :key AND message = :message FROM session_waits WHERE session_id = :sid AND ((on_session = :on_session AND on_key = :on_key AND heard = :over) "
+        " OR (on_number = :on_number AND came_with IS NOT NULL))"),
+        {"sid": session_id, "key": key, "message": message, **target, "over": over and over["set_at"]}).scalars().all()
+    if any(heard):  # Word for word the same is a habit.
         raise Heard(f"you have been told of {target['address']}, and it wakes you no more")
+    if heard and over:  # Anything else means a new one of that name, which is not there yet.
+        raise NotKept(f"{target['address']} has ended, as you were told; wait for it once it is in hand again, or write to {target['address'].partition('/')[0]}")
     if conn.execute(sql("SELECT 1 FROM session_waits WHERE session_id = :sid AND on_session = :on_session AND on_key = :on_key AND heard = :circle LIMIT 1"),
                     {"sid": session_id, "circle": CIRCLE, **target}).first() and _ring(conn, {"session_id": session_id, "key": key, **target}):
         raise NotKept(f"{target['address']} waits for you, as you were told; go on yourself, or write to it")
@@ -269,12 +272,17 @@ def wait(conn: Connection, session_id: str, name: Any, plan: Any, now: datetime,
 
 
 def by_a_stranger(conn: Connection, turn_id: str) -> bool:
-    """Whether somebody who is not the user spoke in this Turn, in a room of a chat app. No snapshot of rights says so."""
-    of = "$.scheduled_provenance.platform_specific.im_origin"
+    """Whether somebody who is not the user spoke in this Turn, in a room of a chat app, or in one whose work it carries on after
+    a quota, a Retry or a failure. No snapshot of rights says so."""
+    from storage.message_revisions import work_of
+
     return conn.execute(sql(
-        "SELECT 1 FROM message_deliveries d JOIN messages m ON m.id = d.message_id WHERE d.turn_id = :turn AND d.state = 'accepted' "
-        f"AND json_extract(m.metadata_json, '{of}') IS NOT NULL AND coalesce(json_extract(m.metadata_json, '{of}.role'), '') <> 'admin' LIMIT 1"),
-        {"turn": turn_id}).first() is not None
+        "SELECT 1 FROM json_each(:turns) t CROSS JOIN message_deliveries d ON d.turn_id = t.value AND d.state = 'accepted' JOIN messages m ON m.id = d.message_id "
+        "JOIN json_each(json_insert(coalesce(json_extract(m.metadata_json, '$.merged_harness_sources'), '[]'), "
+        " '$[#]', json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific'))) said "
+        "WHERE said.type = 'object' AND json_extract(said.value, '$.im_origin') IS NOT NULL "
+        "AND coalesce(json_extract(said.value, '$.im_origin.role'), '') <> 'admin' LIMIT 1"),
+        {"turns": json.dumps(list(work_of(conn, turn_id)))}).first() is not None
 
 
 def _target(conn: Connection, session_id: str, after: Any) -> dict[str, Any]:
@@ -470,9 +478,16 @@ SOMEBODY_WAITS = (
     "CROSS JOIN session_matters m ON m.session_id = w.on_session AND m.key = w.on_key WHERE m.ended IS NULL AND m.asked_at IS NULL")
 
 
-def was_asked(conn: Connection, session_id: str, key: str) -> bool:
-    return conn.execute(sql("SELECT 1 FROM session_matters WHERE session_id = :sid AND key = :key AND asked_at IS NOT NULL"),
-                        {"sid": session_id, "key": key}).first() is not None
+def makers(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> list[tuple[str, str, bool]]:
+    """Whom these waits wait for: each with the time his matter began, for what he has made for it counts from then, and whether he
+    can still be asked where it stands."""
+    found = []
+    for wait in waits:
+        if wait["on_session"]:
+            begun, asked = conn.execute(sql("SELECT begun_at, asked_at FROM session_matters WHERE session_id = :sid AND key = :key"),
+                                        {"sid": wait["on_session"], "key": wait["on_key"]}).first() or (wait["written_at"], None)
+            found.append((wait["on_session"], begun, asked is None))
+    return found
 
 
 def ask(conn: Connection, session_id: str, key: str, now: datetime) -> bool:
