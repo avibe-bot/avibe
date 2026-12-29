@@ -1008,7 +1008,7 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
 
     // Toggling writes_from OFF when >1 active names shows the switch-another-first hint.
     fireEvent.click(writesSwitch);
-    expect(within(dialog).getByText('总要有一个是默认的：先把别的设成默认，这个就自动不是了。')).toBeTruthy();
+    expect(within(dialog).getByText('总要有一个默认发件地址：先把别的设成默认，这个就自动不是了。')).toBeTruthy();
 
     // Trying to delete while writes_from is ON asks to switch first.
     fireEvent.click(within(dialog).getByRole('button', { name: '删掉这个名字' }));
