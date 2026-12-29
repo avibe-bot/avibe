@@ -16,6 +16,10 @@ permissions:
   contents: write
   actions: read
 
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: '1'
+  GIT_HTTP_LOW_SPEED_TIME: '45'
+
 jobs:
   release-backstop:
     runs-on: ubuntu-latest
