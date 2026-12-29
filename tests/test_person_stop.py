@@ -366,8 +366,10 @@ async def test_room_does_not_wait_for_a_finished_ambiguous_interrupt(managers):
             control_state="reconciling", control_mode="stop_only", control_attempt_id="old",
             control_receipt_outcome="unknown"))
     manager._joined_interrupt_accepted = AsyncMock()
+    manager.controller.command_handler.handle_stop.return_value = False
     result = await manager.cancel("ses_fsm", person_stop=True, wait_for_interrupt=True)
-    assert result["joined_existing_interrupt"] and result["backend"] == "codex"
+    assert not result["ok"] and result["code"] == "stop_unknown" and result["backend"] == "codex"
+    manager.controller.command_handler.handle_stop.assert_awaited_once()
     manager._joined_interrupt_accepted.assert_not_awaited()
 
 

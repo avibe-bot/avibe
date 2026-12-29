@@ -368,7 +368,7 @@ async def test_stopping_exited_codex_launches_the_claimed_successor_now(managers
     assert signals == [tid] and starts == [(tid, "primary"), (owner["id"], text)]
 
 
-@pytest.mark.parametrize("retry", ["free", "free_slow_probe", "busy", "recovery"])
+@pytest.mark.parametrize("retry", ["free", "free_slow_probe", "busy", "recovery", "child_exit"])
 async def test_codex_retry_after_unclear_interrupt(managers, monkeypatch, retry):
     from modules.agents.codex.agent import CodexAgent
 
@@ -398,9 +398,18 @@ async def test_codex_retry_after_unclear_interrupt(managers, monkeypatch, retry)
             return {}
 
         transport.send_request = AsyncMock(side_effect=rpc)
+        transport._process = SimpleNamespace(returncode=None)
         lock.exec_driver_sql("BEGIN IMMEDIATE")
         result = await manager.cancel(SID, person_stop=True)
         assert result["code"] == "stop_unknown" and calls == [tid]
+        if retry == "child_exit":
+            # Unlike a missing registry entry, this proves the Turn cannot continue.
+            transport.is_alive, transport._process.returncode = False, 1
+            await manager.recover_durable_delivery_state(SID)
+            assert calls == [tid, tid] and transport.send_request.await_count == 1
+            with engine.connect() as conn:
+                assert store.get_turn(conn, tid)["settled_by"] == "adapter_not_active"
+            return
         if retry == "recovery":
             # The adapter lost its local handle, not proof that the native Turn ended.
             agent._turn_registry.get_active_turn = lambda _: None

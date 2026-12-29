@@ -1423,6 +1423,12 @@ class CodexAgent(BaseAgent):
             logger.error("Failed to interrupt Codex turn: %s", e)
             return False
         finally:
+            # A captured child exit, unlike a missing registry entry, proves
+            # the Turn is gone even after an unanswered interrupt.
+            if (getattr(request, "stop_failure_reason", None) == "not_active"
+                    and process is not None and process.returncode is not None
+                    and getattr(request.context, "platform_specific", None)):
+                request.context.platform_specific["stop_runtime_exited"] = True
             # A normal/failed completion does not consume stop intent, and the
             # caller itself may be cancelled while the RPC is in flight. Never
             # let either path leave a stale turn id in this long-lived agent.
