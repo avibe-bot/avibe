@@ -566,18 +566,25 @@ async def consumer_ticket(world, monkeypatch, name, inv, outcome):
 
     def change():
         inv()
-        if name == "receipt_rollover":
+        if name == "receipt_rollover" and inv.committed:
             # The current registration is admitted inside the window; the
             # stale admission's rejection must leave that ticket usable.
-            current = world.replacement
-            checked_at = time.monotonic()
-            result = authenticate(current, world.digest, decision=world.decision)
-            admission = replace(result.admission, account=browser_channel.AccountGrant(
-                current.binding_id, current.key_version, current.receipt_id, result.account_session_id,
-                result.authority, checked_at, current.key_fingerprint,
-            ))
-            seeded["ticket"] = asyncio.run_coroutine_threadsafe(
-                service.issue_admission_ticket(admission), loop).result(5)
+            try:
+                current = world.replacement
+                checked_at = time.monotonic()
+                result = authenticate(current, world.digest, decision=world.decision)
+                admission = replace(result.admission, account=browser_channel.AccountGrant(
+                    current.binding_id, current.key_version, current.receipt_id, result.account_session_id,
+                    result.authority, checked_at, current.key_fingerprint,
+                ))
+                seeded["ticket"] = asyncio.run_coroutine_threadsafe(
+                    service.issue_admission_ticket(admission), loop).result(5)
+            except Exception as error:  # noqa: BLE001 -- raised as a setup error below
+                seeded["error"] = error
+                return
+            # The seed's own authentication may touch the link; the stale
+            # consumer is judged from here.
+            inv.boundary = world.state()
 
     _after(monkeypatch, browser_account_channel, "authenticate_browser_link", change)
     envelopes = CredentialEnvelopes()
@@ -588,6 +595,10 @@ async def consumer_ticket(world, monkeypatch, name, inv, outcome):
         "receipt_id": registration.receipt_id, "recipient": recipient,
         "sealed_credential": seal_credential(recipient, world.credential),
     }))
+    if "error" in seeded:
+        raise SetupError(f"the current registration could not be seeded: {seeded['error']!r}")
+    if name == "receipt_rollover" and inv.committed:
+        require("ticket" in seeded, "the current registration's ticket was not seeded")
     if outcome == APPLIED:
         assert error is None and result["ticket"] and service._tickets, f"no ticket: {error!r}"
         return
@@ -1017,26 +1028,23 @@ async def consumer_resume_reply_send(world, monkeypatch, name, inv, outcome):
     """Resume: during the awaited end projection between the resume writer and its notification."""
     connection, hold_id, next_turn, delivery = await _resume_setup(world)
     service = world.service
-    write, project = service._write_operation, service._project_ended
-    wrote = []
-
-    async def write_operation(*args, **kwargs):
-        try:
-            return await write(*args, **kwargs)
-        finally:
-            wrote.append(True)
+    project = service._project_ended
+    resuming = None
 
     async def project_ended(connection):
-        # Resume holds the channel lock, so the first projection after its
-        # writer is resume's own.
-        if wrote and not inv.reached:
+        # Resume's own awaited projection after its durable transfer committed.
+        if (not inv.reached and asyncio.current_task() is resuming
+                and (await asyncio.to_thread(_grant, hold_id))["owner_turn_id"] == next_turn):
             await asyncio.to_thread(inv)
         return await project(connection)
 
-    monkeypatch.setattr(service, "_write_operation", write_operation)
     monkeypatch.setattr(service, "_project_ended", project_ended)
-    _, error = await _attempt(world.service.resume_reply(
+    resuming = asyncio.create_task(world.service.resume_reply(
         world.caller.session_id, next_turn, role=_turn_role(delivery), delivery_ids=(delivery,)))
+    _, error = await _attempt(resuming)
+    if not inv.reached:
+        # No await follows the durable result: the change is a later event.
+        inv.serialized = True
     # The reply pipeline cannot act on a refusal, so resume may absorb one.
     _check_grant_action(world, name, inv, outcome, connection, error,
                         _grant(hold_id)["owner_turn_id"] == next_turn, _resumed(world), refuses=False)
@@ -1090,8 +1098,8 @@ ACCOUNT = {
     "snapshot_return": (consumer_snapshot_return, "core/handlers/browser_channel.py:568-600"),
     "wait_for_user": (consumer_wait_for_user, "core/handlers/browser_channel.py:783-801,1044-1049"),
     "resume_reply": (consumer_resume_reply, "core/handlers/browser_channel.py:809-848,1075-1081"),
-    "resume_reply_send": (consumer_resume_reply_send, "core/handlers/browser_channel.py:822-844 (awaited "
-                          "_project_ended at 823-824)"),
+    "resume_reply_send": (consumer_resume_reply_send, "core/handlers/browser_channel.py:822-844 (an awaited "
+                          "projection after the committed transfer, 823-824; none means serialized)"),
     "register_continuation": (consumer_register_continuation, "core/handlers/browser_channel.py:803-807,1052-1060"),
 }
 
@@ -1405,6 +1413,11 @@ _RED_FAMILIES: dict[str, tuple[str, list[tuple[str, str, str]]]] = {
         "ended as browser_publication_pairing_required",
         _cells("endpoint_publication", ["frozen_conflict"], ["lan_removed", "listener_stopped",
                                                              "https_only_stopped"])),
+    "put_attempt records a new endpoint intent before send's endpoints_current check refuses it, so a withdrawn "
+    "or stopped snapshot leaves a frozen intent the next publication must fence": (
+        "changed or forgot its intent without persisting the winner that settles it",
+        _cells("endpoint_publication", ["first_put", "claim_presend", "claim_reply"], ["lan_removed"])
+        + _cells("endpoint_publication", ["claim_reply"], ["listener_stopped"])),
     "a stopped listener's publisher still sends identity-only PUTs and claim POSTs; endpoints_current guards "
     "only endpoint-bearing PUTs": (
         "a PUT or POST was sent after the listener stopped accepting",

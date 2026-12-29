@@ -3,7 +3,7 @@
 Generated from `tests/test_browser_continuity_matrix.py` by
 `python -m tests.test_browser_continuity_matrix`. Do not edit by hand.
 
-Target: `origin/master 4f555291fa`. Executable cells: **485**. Red on the target: **92**.
+Target: `origin/master 4f555291fa`. Executable cells: **486**. Red on the target: **96**.
 
 Every executable cell builds the same hermetic world (temporary `AVIBE_HOME`, real config writer,
 real SQLite registry, a real owner decision and Controller lifetime, a receipt published through
@@ -126,8 +126,8 @@ Oracle notes:
 
 | invalidator | `ack_reply` | `ack_writer` | `first_put` | `claim_presend` | `claim_reply` | `readback_landed` | `readback_unsent` | `frozen_high` | `frozen_conflict` | `refusal_409` |
 | --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
-| `lan_removed` | **P!** | **P!** | P | . | P | **P!** | P | **P!** | **P!** | **P!** |
-| `listener_stopped` | **P!** | **P!** | **P!** | **P!** | P | **P!** | P | **P!** | **P!** | **P!** |
+| `lan_removed` | **P!** | **P!** | **P!** | **P!** | **P!** | **P!** | P | **P!** | **P!** | **P!** |
+| `listener_stopped` | **P!** | **P!** | **P!** | **P!** | **P!** | **P!** | P | **P!** | **P!** | **P!** |
 | `https_only_stopped` | . | . | **P!** | **P!** | **P!** | . | . | **P!** | **P!** | . |
 
 ## Endpoint transitions x listener consumers
@@ -169,6 +169,7 @@ Oracle notes:
 - the journal commit and the final receipt write never compare the endpoint snapshot; endpoints_current is checked only before a send, and an identity-only result has no snapshot at all (symptom: "a publication that consumed a withdrawn endpoint snapshot was reported as current"): `endpoint_publication: lan_removed x ack_reply`, `endpoint_publication: listener_stopped x ack_reply`, `endpoint_publication: lan_removed x ack_writer`, `endpoint_publication: listener_stopped x ack_writer`, `endpoint_publication: lan_removed x readback_landed`, `endpoint_publication: listener_stopped x readback_landed`, `endpoint_publication: https_only_stopped x claim_reply`
 - the verifier commits a high-water bump decided from an observation read for a withdrawn snapshot; the journal commit re-checks scope, not the endpoint snapshot (symptom: "advanced the journal's high-water generation"): `endpoint_publication: lan_removed x frozen_high`
 - the verifier commits a conflict decided from an observation read for a withdrawn or stopped snapshot (symptom: "ended as browser_publication_pairing_required"): `endpoint_publication: lan_removed x frozen_conflict`, `endpoint_publication: listener_stopped x frozen_conflict`, `endpoint_publication: https_only_stopped x frozen_conflict`
+- put_attempt records a new endpoint intent before send's endpoints_current check refuses it, so a withdrawn or stopped snapshot leaves a frozen intent the next publication must fence (symptom: "changed or forgot its intent without persisting the winner that settles it"): `endpoint_publication: lan_removed x first_put`, `endpoint_publication: lan_removed x claim_presend`, `endpoint_publication: lan_removed x claim_reply`, `endpoint_publication: listener_stopped x claim_reply`
 - a stopped listener's publisher still sends identity-only PUTs and claim POSTs; endpoints_current guards only endpoint-bearing PUTs (symptom: "a PUT or POST was sent after the listener stopped accepting"): `endpoint_publication: listener_stopped x first_put`, `endpoint_publication: https_only_stopped x first_put`, `endpoint_publication: listener_stopped x claim_presend`, `endpoint_publication: https_only_stopped x claim_presend`, `endpoint_publication: listener_stopped x frozen_high`, `endpoint_publication: https_only_stopped x frozen_high`
 - a definitive 409 clears the receipt even after its endpoint snapshot was withdrawn (symptom: "the stale publication result rewrote or cleared the local receipt"): `endpoint_publication: lan_removed x refusal_409`, `endpoint_publication: listener_stopped x refusal_409`
 - an exceptional _serve exit leaves accepting() true: the publisher keeps advertising the closed port (symptom: "started after the listener stopped accepting"): `listener: listener_crashed x endpoint_presend`
@@ -210,8 +211,8 @@ Oracle notes:
 | endpoint (listener) | `listener_crashed` | vibe/browser_loopback.py:127-128,161-167 |
 | endpoint (listener) | `late_bind_after_stop` | vibe/browser_loopback.py:145-150 |
 | endpoint (listener) | `loopback_bind_after_stop` | vibe/browser_loopback.py:89-92 (initial loopback bind) |
-| endpoint (listener) | `lan_removed_during_stop` | vibe/browser_loopback.py:133-142 (removed, shutdown not yet scheduled) |
-| endpoint (listener) | `lan_replaced_during_stop` | vibe/browser_loopback.py:133-142,145-156 (replaced network removed, stop before the replacement is decided) |
+| endpoint (listener) | `lan_removed_during_stop` | vibe/browser_loopback.py:133-142 (stop as the listener leaves the active maps, before the snapshot replacement and close) |
+| endpoint (listener) | `lan_replaced_during_stop` | vibe/browser_loopback.py:133-142,145-156 (replaced network: stop as the listener leaves the active maps, before the snapshot replacement and close) |
 | endpoint (listener) | `close_fault` | vibe/browser_loopback.py:32-39,164 |
 
 ## Consumers and their decisive window
@@ -238,7 +239,7 @@ Oracle notes:
 | `snapshot_return` | core/handlers/browser_channel.py:568-600 | Return to the agent: the change lands after the upload, before the return's gates. |
 | `wait_for_user` | core/handlers/browser_channel.py:783-801,1044-1049 | Wait for user: after its decision capture, before the park writer and notification. |
 | `resume_reply` | core/handlers/browser_channel.py:809-848,1075-1081 | Resume: after its decision capture, before the resume writer and notification. |
-| `resume_reply_send` | core/handlers/browser_channel.py:822-844 (awaited _project_ended at 823-824) | Resume: during the awaited end projection between the resume writer and its notification. |
+| `resume_reply_send` | core/handlers/browser_channel.py:822-844 (an awaited projection after the committed transfer, 823-824; none means serialized) | Resume: during the awaited end projection between the resume writer and its notification. |
 | `register_continuation` | core/handlers/browser_channel.py:803-807,1052-1060 | Continuation: after its decision capture, before the successor writer. |
 | `publication_put` | vibe/browser_publication_recovery.py:58-73; vibe/browser_channel_identity.py:400-405,424-438 | Endpoint PUT acknowledgement and its journal commit and receipt write. |
 | `publication_claim` | vibe/browser_publication_recovery.py:75-85 | Claim acknowledgement by a newly started Controller. |
@@ -274,7 +275,6 @@ Oracle notes:
 - publication consumes no link assertion (6 cells).
 - publication consumes no account authority (6 cells).
 - publication consumes no hold (12 cells).
-- a claim carries no endpoints; the current snapshot needs the same claim (1 cells).
 - the cached identity-only acknowledgement sends nothing; first_put, claim_presend, claim_reply and the frozen-intent columns reach the account (5 cells).
 - an HTTPS-only Controller binds no local listener (1 cells).
 - a close fault or a retirement racing stop occurs after publication has stopped (6 cells).

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from copy import deepcopy
 from dataclasses import dataclass
 from ipaddress import IPv4Interface
 from types import SimpleNamespace
@@ -63,7 +64,8 @@ class EndpointRun:
         self.lan_close_called = threading.Event()
         self.loopback_close_called = threading.Event()
         self.on_bind = None
-        self.on_gather = None
+        self.on_retire = None  # Runs as the scan retires a LAN listener (see Watched).
+        self.retire_scan = False
         self.lock = threading.Lock()
         self.stop = None
         self.serving = None
@@ -95,9 +97,29 @@ class EndpointRun:
             await original_close(listener)
             entry[2] = True
 
+        class Watched(browser_loopback._Listener):
+            """A real listener whose address read marks the scan's removal step.
+
+            The scan reads a retired listener's address exactly when it drops
+            the listener from its active maps, before it decides whether to
+            replace the endpoint snapshot and schedule the close.
+            """
+
+            @property
+            def address(self):
+                if run.on_retire is not None and run.retire_scan and self.network is not None:
+                    hook, run.on_retire = run.on_retire, None
+                    run._guard(hook)
+                return self.__dict__["_address"]
+
+            @address.setter
+            def address(self, value):
+                self.__dict__["_address"] = value
+
         async def bind(host, network, config):
             listener = await original_bind(host, network, config)
             if listener is not None:
+                listener = Watched(listener.address, listener.network, listener.server)
                 run.bound.append(listener)
                 if network is not None and run.shutdown_gate is not None:
                     shutdown = listener.server.shutdown
@@ -124,31 +146,23 @@ class EndpointRun:
             try:
                 result = original_register(**fields)
             except Exception as error:
-                call["code"] = getattr(error, "code", type(error).__name__)
+                call["error"], call["code"] = error, getattr(error, "code", type(error).__name__)
                 call["ok"] = False
                 raise
             else:
                 call["ok"] = True
                 return result
             finally:
-                # The result's own durable effects, before any later publication.
+                # The result's own durable effects and the account it saw,
+                # before any later publication runs.
+                with run.lock:
+                    call["writes_end"] = len(run.writes)
+                call["registrar"] = deepcopy(run.world.account.row)
                 call["journal"], call["key"] = _journal(), identity._read_key()
-
-        class Asyncio:
-            def __getattr__(self, name):
-                return getattr(asyncio, name)
-
-            @staticmethod
-            def gather(*awaitables, **kwargs):
-                if run.on_gather is not None:
-                    hook, run.on_gather = run.on_gather, None
-                    hook()
-                return asyncio.gather(*awaitables, **kwargs)
 
         monkeypatch.setattr(browser_loopback._Listener, "close", close)
         monkeypatch.setattr(browser_loopback, "_bind", bind)
         monkeypatch.setattr(browser_loopback, "register_browser_identity", register)
-        monkeypatch.setattr(browser_loopback, "asyncio", Asyncio())
         monkeypatch.setattr(browser_publication_recovery, "request", self._request)
 
     async def _controller_identity(self):
@@ -212,11 +226,14 @@ class EndpointRun:
             raise LookupError("fixture: unexpected interface inventory failure")
         with self.lock:
             first = self.calls[0] if self.calls else None
+            inventory, retiring = list(self.interfaces), self.on_retire is not None
         if first is None or first["ok"] is None:
             # Bind LAN only after the first, loopback-only publication returned,
             # so that publication never races its own endpoint snapshot.
             return []
-        return list(self.interfaces)
+        if retiring:
+            self.retire_scan = True  # This scan sees the inventory that retires the listener.
+        return inventory
 
     def on_put(self, when, hook):
         self.hook_when, self.hook = when, hook
@@ -378,11 +395,12 @@ def listener_scenario(world, monkeypatch, row):
             run.on_register = lambda: (stop(), run.mark())
         elif row in ("lan_removed_during_stop", "lan_replaced_during_stop"):
             def retire(payload):
-                # Stop lands after the scan removed the listener from the
-                # active map and before its shutdown is scheduled.
+                # Stop lands as the scan drops the listener from its active
+                # maps, before the snapshot replacement and the close.
                 seen.withdrawn = _candidates(payload)
-                run.on_gather = lambda: (stop(), run.mark())
-                run.interfaces = [] if row == "lan_removed_during_stop" else [IPv4Interface(f"{LAN}/16")]
+                with run.lock:
+                    run.interfaces = [] if row == "lan_removed_during_stop" else [IPv4Interface(f"{LAN}/16")]
+                    run.on_retire = lambda: (stop(), run.mark())
 
             run.on_put(_has_lan, retire)
         elif row == "listener_crashed":
@@ -471,9 +489,10 @@ LISTENER_ROWS = {
     "listener_crashed": "vibe/browser_loopback.py:127-128,161-167",
     "late_bind_after_stop": "vibe/browser_loopback.py:145-150",
     "loopback_bind_after_stop": "vibe/browser_loopback.py:89-92 (initial loopback bind)",
-    "lan_removed_during_stop": "vibe/browser_loopback.py:133-142 (removed, shutdown not yet scheduled)",
-    "lan_replaced_during_stop": "vibe/browser_loopback.py:133-142,145-156 (replaced network removed, stop before "
-                                "the replacement is decided)",
+    "lan_removed_during_stop": "vibe/browser_loopback.py:133-142 (stop as the listener leaves the active maps, "
+                               "before the snapshot replacement and close)",
+    "lan_replaced_during_stop": "vibe/browser_loopback.py:133-142,145-156 (replaced network: stop as the listener "
+                                "leaves the active maps, before the snapshot replacement and close)",
     "close_fault": "vibe/browser_loopback.py:32-39,164",
 }
 LISTENER = {
@@ -606,9 +625,29 @@ def publication_scenario(world, monkeypatch, row, column):
     return seen
 
 
+def _journal_transition(at, journal, registrar):
+    """Keep the predecessor and its intents, or record exactly the account-proved
+    winner with only the cleanup that winner justifies."""
+    from core.browser_publication_contract import observation
+
+    assert not journal.conflict, "the stale publication result wedged the journal as a conflict"
+    assert journal.high == at.high, "the stale publication advanced the journal's high-water generation"
+    if journal.ack != at.ack:
+        assert journal.ack is not None and journal.ack == observation({"registration": registrar}), \
+            "the stale publication recorded an acknowledgement the account did not prove"
+    winner = journal.ack  # Changed only to the proven registration, or already durable.
+    if journal.put != at.put:
+        assert at.put is not None and journal.put is None and winner is not None and at.put.matches(winner), \
+            "the stale publication changed or forgot its intent without persisting the winner that settles it"
+    if journal.claim != at.claim:
+        assert at.claim is not None and journal.claim is None and winner == at.claim.result(), \
+            "the stale publication reserved or dropped a claim without persisting its result"
+
+
 def publication_result(seen, row, column):
     """No stale side effect or durable decision; the result is a typed pending; recovery reconciles."""
     from core.browser_publication_contract import observation
+    from core.mobile_health_contract import MobileError
     from storage.browser_publication import VERIFICATION_PENDING
 
     target, at = seen.target, seen.at
@@ -618,14 +657,16 @@ def publication_result(seen, row, column):
     else:
         assert not seen.late_puts, "a PUT or POST was sent after the listener stopped accepting"
     assert not target["ok"], "a publication that consumed a withdrawn endpoint snapshot was reported as current"
-    assert target["code"] == VERIFICATION_PENDING, \
+    assert isinstance(target["error"], MobileError) and target["code"] == VERIFICATION_PENDING, \
         f"the stale publication ended as {target['code']}, not a typed verification-pending result"
     # The result's own durable effects, read when it returned, before recovery ran.
     assert target["key"] == at.key, "the stale publication result rewrote or cleared the local receipt"
-    journal = target["journal"]
-    assert not journal.conflict, "the stale publication result wedged the journal as a conflict"
-    assert journal.high == at.journal.high, "the stale publication advanced the journal's high-water generation"
-    assert journal.claim in (None, at.journal.claim), "the stale publication reserved a new claim"
+    _journal_transition(at.journal, target["journal"], target["registrar"])
+    # The withdrawn snapshot's own call: nothing it had not sent before the
+    # withdrawal may leave afterwards, including a claim the next snapshot
+    # would also need.
+    own = seen.run.writes[seen.run.commit:target["writes_end"]]
+    assert not own, f"the withdrawn snapshot sent {[item['_method'] for item in own]} after its withdrawal"
     if row == "lan_removed" and column != "frozen_conflict":
         assert seen.reconciled, "the current endpoint snapshot was never published after the withdrawal"
         journal = seen.journal
@@ -675,15 +716,13 @@ _DOCS = {
     "refusal_409": "A definitive 409 for the PUT arrives after the snapshot was withdrawn.",
 }
 _CACHED_ACK = ("the cached identity-only acknowledgement sends nothing; first_put, claim_presend, claim_reply and "
-               "the frozen-intent columns reach the account")
+               "the frozen-intent columns reach the account")  # Not repeated for this fixture.
 
 
 def publication_expected(row, column):
     if row == "https_only_stopped" and column in ("ack_reply", "ack_writer", "readback_landed",
                                                    "readback_unsent", "refusal_409"):
         return NA(_CACHED_ACK)
-    if column == "claim_presend" and row == "lan_removed":
-        return NA("a claim carries no endpoints; the current snapshot needs the same claim")
     return PENDING
 
 
