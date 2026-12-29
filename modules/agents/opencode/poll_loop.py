@@ -25,7 +25,7 @@ from modules.im import MessageContext
 from vibe.i18n import t as i18n_t
 
 from .message_processor import is_empty_terminal_opencode_message
-from .restart_resume import checkpoint as project_resume_checkpoint, logical_turn_id
+from .restart_resume import agent_session_id, checkpoint as project_resume_checkpoint, logical_turn_id
 from .server import OpenCodeGeneration, list_session_messages
 
 logger = logging.getLogger(__name__)
@@ -342,6 +342,7 @@ def restored_request_from_poll_info(agent, poll_info) -> AgentRequest:
 class OpenCodePollLoop:
     def __init__(self, agent):
         self._agent = agent
+        self._resuming: set[asyncio.Task] = set()
 
     def _t(self, key: str, **kwargs) -> str:
         controller = getattr(self._agent, "controller", None)
@@ -453,9 +454,25 @@ class OpenCodePollLoop:
             await asyncio.wait_for(server.abort_session(session_id, working_path), timeout=_TIMEOUT_ABORT_GRACE_SECONDS)
         except Exception as err:
             logger.warning("Failed to abort OpenCode session %s: %s", session_id, err)
-        await self._agent.controller.session_turns.fail_restored_backend_turn_async(
+        turns = self._agent.controller.session_turns
+        ending = asyncio.ensure_future(turns.fail_restored_backend_turn_async(
             logical_turn_id(poll_info), backend="opencode", reason="gateway_left_behind", notify_interrupted=True,
-        )
+            resume_successors=False,
+        ))
+
+        async def resume() -> None:
+            if await ending and not turns._shutting_down:
+                await turns._resume_post_terminal(agent_session_id(poll_info))
+
+        def released(_poll: asyncio.Task) -> None:
+            waiting = asyncio.create_task(resume())
+            self._resuming.add(waiting)
+            waiting.add_done_callback(self._resuming.discard)
+
+        # The next message starts once the Turn has ended and this poll has let go of the session: earlier it would cancel
+        # this poll, and the line for the person with it. One that comes in just now cannot cancel that line either.
+        asyncio.current_task().add_done_callback(released)
+        await asyncio.shield(ending)
         await self.remove_restored_ack(poll_info)
 
     def _build_restored_handle(self, poll_info):

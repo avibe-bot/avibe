@@ -774,6 +774,13 @@ def _hub_survivor(monkeypatch, messages, *, asks=OLD_GATEWAY, now=NEW_GATEWAY):
     h = _build_restore_harness({"oc_hub": poll}, server, monkeypatch)
     h.agent.controller.model_hub_runtime = SimpleNamespace(turn_gateway=SimpleNamespace(base_url=now))
     h.agent.record_model_hub_native_failure = AsyncMock()
+    h.resumed = []  # What the old Turn still held when the waiting message was let go.
+
+    async def resume(session_id):
+        h.resumed.append((session_id, dict(h.agent._active_requests), dict(h.agent._session_generations), list(h.removed)))
+
+    h.agent.controller.session_turns._resume_post_terminal = resume
+    h.agent.controller.session_turns._shutting_down = False
     return poll, server, h
 
 
@@ -809,8 +816,10 @@ def test_a_survivor_that_asks_a_dead_gateway_ends_at_its_first_failed_attempt(mo
         if ended:
             await asyncio.wait_for(task, timeout=2)
             assert h.fail_turn_calls == [(("turn_hub",), {
-                "backend": "opencode", "reason": "gateway_left_behind", "notify_interrupted": True})]
+                "backend": "opencode", "reason": "gateway_left_behind", "notify_interrupted": True, "resume_successors": False})]
             assert (server.aborted, h.removed, h.failures_emitted, h.results_emitted) == (["oc_hub"], ["oc_hub"], [], [])
+            await asyncio.sleep(0.01)
+            assert h.resumed == [("ses_wb", {}, {}, ["oc_hub"])]  # Only now, with nothing left to wait for.
             return
         assert not (h.fail_turn_calls or server.aborted)
         if gave_up:  # Another fault: told in its own words, as before.
@@ -851,6 +860,36 @@ def test_a_survivor_whose_subagent_asks_a_dead_gateway_ends_once_nothing_else_ru
         assert (len(h.fail_turn_calls), server.aborted) == ((1, ["oc_hub"]) if ended else (0, []))
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("ended, shutting_down, resumed", [(True, False, 1), (False, False, 0), (True, True, 0)],
+                         ids=["ended-here", "ended-by-somebody-else", "avibe-stops"])
+def test_a_new_message_while_the_interruption_is_told_does_not_cut_it_off(monkeypatch, ended, shutting_down, resumed):
+    async def _run() -> None:
+        poll, server, h = _hub_survivor(monkeypatch, [_command("completed", finish="tool-calls")])
+        server.status = {"type": "retry", "attempt": 1}
+        telling, sent, told = asyncio.Event(), asyncio.Event(), []
+
+        async def end(*_args, **_kwargs):  # A chat app takes its time.
+            telling.set()
+            await sent.wait()
+            told.append("interrupted")
+            return ended
+
+        h.agent.controller.session_turns.fail_restored_backend_turn_async = end
+        assert await h.agent.restore_active_polls() == 1
+        (task,) = h.agent._active_requests.values()
+        await asyncio.wait_for(telling.wait(), timeout=2)
+        task.cancel()  # As a new message does with a request it finds.
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0.01)
+        assert not h.resumed  # The Turn is still open: let go now, the waiting message would stay lying.
+        h.agent.controller.session_turns._shutting_down = shutting_down
+        sent.set()
+        await asyncio.sleep(0.01)
+        assert told == ["interrupted"] and len(h.resumed) == resumed
 
     asyncio.run(_run())
 
