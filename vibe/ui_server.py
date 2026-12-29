@@ -6539,10 +6539,11 @@ def _voicebox_settings(model=None):
     return VoiceboxSettings(bots, model=model, enabled=enabled)
 
 
-# One voice hardware change at a time in this process: reading the switch, starting or stopping the
-# listener and recording the switch happen together, so a successful "off" can never be followed by a
-# listener that a concurrent start began against the old switch value. Reads (status) do not wait.
-_VOICEBOX_CHANGE_LOCK = threading.Lock()
+def _voicebox_change_lock():
+    # Controller ensure/restore and UI management share this instance lock.
+    from core.device_listener import voicebox_change_lock
+
+    return voicebox_change_lock()
 
 
 def _record_voicebox_desired_running(models, value: bool) -> None:
@@ -6553,11 +6554,49 @@ def _record_voicebox_desired_running(models, value: bool) -> None:
             voice_hardware_setting.set_desired_running(conn, model, value)
 
 
+def _ensure_voicebox_listener(model: str) -> None:
+    """Ask the Controller, once, to ensure the listener the Owner's recorded intent names.
+
+    Only typed outcomes leave. A connection that never reached the Controller is a
+    failed start; an exchange that may have reached it is unconfirmed, so the page
+    re-reads status and the recorded intent stays (no replay: ensure is not retried).
+    """
+    from core import control_ipc
+    from core.control_requests import new_request
+    from vibe import internal_client
+    from vibe.voicebox_settings import ENSURE_REFUSALS, VoiceboxError
+
+    try:
+        response = internal_client.control_request_sync(new_request(
+            "device.voice.listener", {"action": "ensure", "model": model}).to_payload(), timeout=12)
+    except internal_client.InternalServerTimeout:
+        raise VoiceboxError("listener_unconfirmed") from None
+    except (internal_client.InternalServerUnavailable, control_ipc.ControlIpcDescriptorError):
+        raise VoiceboxError("listener_failed") from None
+    payload = response.get("payload") if isinstance(response, dict) else None
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        code = payload.get("code") if isinstance(payload, dict) else None
+        raise VoiceboxError(code if code in ENSURE_REFUSALS else "listener_failed")
+
+
 def _voicebox_change(operation, *args, model=None):
-    """Read the switch and act on it as one step (see _VOICEBOX_CHANGE_LOCK)."""
+    """Owner writes intent under the shared lock; Controller alone ensures it."""
     if operation == "status":
         return _voicebox_settings(model).status()
-    with _VOICEBOX_CHANGE_LOCK:
+    if operation == "start":
+        from vibe.voicebox_settings import VoiceboxError
+
+        with _voicebox_change_lock():
+            settings = _voicebox_settings(model)
+            settings._ready()
+            _record_voicebox_desired_running((settings.model,), True)
+        # Never hold the management lock across an IPC wait for its other owner.
+        _ensure_voicebox_listener(settings.model)
+        status = settings.status()
+        if not status.get("running"):
+            raise VoiceboxError("listener_failed")
+        return status
+    with _voicebox_change_lock():
         if operation == "uninstall":
             from vibe import api
             from vibe.voicebox_settings import MODELS, VoiceboxError
@@ -6571,9 +6610,7 @@ def _voicebox_change(operation, *args, model=None):
                 _voicebox_settings(each).switch_off(source="uninstall")
         settings = _voicebox_settings(model)
         result = getattr(settings, operation)(*args)
-        if operation == "start":
-            _record_voicebox_desired_running((settings.model,), True)
-        elif operation == "stop":
+        if operation == "stop":
             _record_voicebox_desired_running((settings.model,), False)
         elif operation == "uninstall":
             from vibe.voicebox_settings import MODELS
@@ -6587,7 +6624,7 @@ def _voicebox_switch(enabled: bool) -> None:
     from storage import voice_hardware_setting
     from vibe.voicebox_settings import MODELS
 
-    with _VOICEBOX_CHANGE_LOCK:
+    with _voicebox_change_lock():
         if not enabled:
             for model in MODELS:
                 _voicebox_settings(model).switch_off()
@@ -6618,56 +6655,6 @@ async def _voicebox_run(run):
             raise
         # Voice hardware clients read a string error code, not a localized Bot error object.
         return jsonify({"ok": False, "error": code}), 409
-
-
-def _reconcile_voicebox_listeners_on_startup() -> dict[str, list[str]]:
-    """Restore durable listener intent without requiring an Owner request context.
-
-    Released installations have no desired-running row. A confirmed pairing is the only legacy
-    state strong enough to migrate to on: unpaired and not-yet-confirmed devices stay off. Each
-    model is isolated so a plugin, address, or state failure never aborts UI startup.
-    """
-    from storage import voice_hardware_setting
-    from vibe.voicebox_settings import MODELS, VoiceboxError, VoiceboxSettings
-
-    outcome: dict[str, list[str]] = {"restored": [], "skipped": [], "failed": []}
-    for model in MODELS:
-        try:
-            with _VOICEBOX_CHANGE_LOCK:
-                with _projects_engine().connect() as conn:
-                    enabled = voice_hardware_setting.enabled(conn)
-                if not enabled:
-                    outcome["skipped"].append(model)
-                    continue
-                settings = VoiceboxSettings([], model=model, enabled=True)
-                status = settings.status()
-                binding = status.get("binding") if isinstance(status.get("binding"), dict) else None
-                if not status.get("installed") or not status.get("paired") or not binding or not binding.get("confirmed"):
-                    outcome["skipped"].append(model)
-                    continue
-                with _projects_engine().begin() as conn:
-                    desired = voice_hardware_setting.desired_running(conn, model)
-                    if desired is None:
-                        # Legacy installs could retain a confirmed binding but had no durable
-                        # distinction between an Owner stop and a Runtime-owned process exit.
-                        voice_hardware_setting.set_desired_running(conn, model, True)
-                        desired = True
-                if not desired or status.get("running"):
-                    outcome["skipped"].append(model)
-                    continue
-                settings.start()
-                outcome["restored"].append(model)
-                logger.info("Restored voice hardware listener for model=%s", model)
-        except Exception as exc:
-            code = exc.code if isinstance(exc, VoiceboxError) else type(exc).__name__
-            outcome["failed"].append(model)
-            logger.warning(
-                "Voice hardware listener restore failed for model=%s: %s",
-                model,
-                code,
-                exc_info=not isinstance(exc, VoiceboxError),
-            )
-    return outcome
 
 
 def _voicebox_body(*keys):
@@ -6741,7 +6728,7 @@ async def voicebox_settings_plugin(starlette_request: FastAPIRequest):
 
             # Under the change lock: an uninstall or off either finished before this reads the
             # switch, or sees this job running (it only registers the job and returns).
-            with _VOICEBOX_CHANGE_LOCK:
+            with _voicebox_change_lock():
                 settings = _voicebox_settings(body.get("model"))
                 if not settings.enabled:
                     raise VoiceboxError("voice_hardware_off")
@@ -22430,7 +22417,6 @@ def _reconcile_remote_access_for_ui_start(config: V2Config | None) -> None:
 
 _inbox_bridge_task: "asyncio.Task | None" = None
 _startup_dependency_reconcile_task: "asyncio.Task | None" = None
-_voicebox_listener_reconcile_task: "asyncio.Task | None" = None
 _terminal_service: TerminalService | None = None
 _direct_lifecycle: Any | None = None
 
@@ -22564,38 +22550,6 @@ async def _wait_for_ui_host_ready() -> None:
         await asyncio.sleep(1)
 
 
-async def _reconcile_voicebox_listener_task() -> None:
-    await _wait_for_ui_host_ready()
-    try:
-        await asyncio.to_thread(_reconcile_voicebox_listeners_on_startup)
-    except Exception:
-        # The synchronous reconciler isolates model failures too; this guards infrastructure
-        # failures around the worker itself. UI availability never depends on optional hardware.
-        logger.warning("Voice hardware listener startup reconcile raised", exc_info=True)
-
-
-async def _start_voicebox_listener_reconcile() -> None:
-    global _voicebox_listener_reconcile_task
-    if _voicebox_listener_reconcile_task is None or _voicebox_listener_reconcile_task.done():
-        _voicebox_listener_reconcile_task = asyncio.create_task(
-            _reconcile_voicebox_listener_task(),
-            name="voicebox-listener-reconcile",
-        )
-
-
-async def _stop_voicebox_listener_reconcile() -> None:
-    global _voicebox_listener_reconcile_task
-    task, _voicebox_listener_reconcile_task = _voicebox_listener_reconcile_task, None
-    if task is not None and not task.done():
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            logger.debug("voice hardware listener reconcile shutdown raised", exc_info=True)
-
-
 async def _reconcile_startup_dependencies_task(*, warm_feeds: bool = False) -> None:
     start = time.monotonic()
     try:
@@ -22715,8 +22669,6 @@ async def _stop_startup_dependency_reconcile() -> None:
 
 app.add_event_handler("startup", sweep_orphan_show_runtime_servers_on_startup)
 app.add_event_handler("startup", _start_startup_dependency_reconcile)
-app.add_event_handler("startup", _start_voicebox_listener_reconcile)
-app.add_event_handler("shutdown", _stop_voicebox_listener_reconcile)
 app.add_event_handler("shutdown", _stop_startup_dependency_reconcile)
 app.add_event_handler("shutdown", stop_show_runtime_on_shutdown)
 

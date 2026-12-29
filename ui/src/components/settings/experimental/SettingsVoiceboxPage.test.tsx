@@ -232,6 +232,40 @@ describe('voice hardware settings', () => {
     expect(await screen.findByText('Pair a device')).toBeTruthy();
   });
 
+  it('an unconfirmed start says so and re-reads the status, which shows the listener running', async () => {
+    let state = installed();
+    routeApi({
+      [`GET ${BASE}`]: () => answer(state),
+      // The Controller may have started it before the answer was lost; only status can tell.
+      [`POST ${BASE}/listener`]: () => {
+        state = installed({ running: true, ota_address: OTA });
+        return answer({ ok: false, error: 'listener_unconfirmed' }, 504);
+      },
+    });
+    await renderPage('owner');
+    fireEvent.click(await screen.findByRole('button', { name: 'Turn on' }));
+    expect(await screen.findByText(en.settings.experimental.voicebox.errors.listenerUnconfirmed)).toBeTruthy();
+    expect(await screen.findByLabelText('Digit 1 of 6')).toBeTruthy();  // The re-read status is shown.
+    expect(calls().filter((call) => call.includes('voicebox'))).toEqual([`GET ${BASE}`, `POST ${BASE}/listener`, `GET ${BASE}`]);
+    expect(screen.getByText(en.settings.experimental.voicebox.errors.listenerUnconfirmed)).toBeTruthy();
+  });
+
+  it.each([
+    ['caller_unverified', 'callerUnverified'],
+    ['listener_not_desired', 'listenerNotDesired'],
+    ['listener_unverified', 'listenerUnverified'],
+    ['listener_already_running', 'listenerAlreadyRunning'],
+  ] as const)('names a %s start refusal and re-reads the status', async (code, key) => {
+    routeApi({
+      [`GET ${BASE}`]: () => answer(installed()),
+      [`POST ${BASE}/listener`]: () => answer({ ok: false, error: code }, 409),
+    });
+    await renderPage('owner');
+    fireEvent.click(await screen.findByRole('button', { name: 'Turn on' }));
+    expect(await screen.findByText(en.settings.experimental.voicebox.errors[key])).toBeTruthy();
+    await waitFor(() => expect(calls().filter((call) => call === `GET ${BASE}`)).toHaveLength(2));
+  });
+
   it('disables who-answers while running and shows the reason', async () => {
     routeApi({ [`GET ${BASE}`]: () => answer(installed({ running: true, paired: true, binding, ota_address: OTA })) });
     await renderPage('owner');

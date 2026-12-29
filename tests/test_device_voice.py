@@ -53,6 +53,16 @@ def short_device_dir():
 
 
 @pytest.fixture
+def legacy_host(monkeypatch):
+    """Model the released host for new-plugin compatibility, never new Session authority."""
+    from core.handlers import device_voice
+
+    async def legacy(controller, request, *, run_sync=asyncio.to_thread, emit=None, peer=None):
+        return await device_voice._handle_legacy_device_voice(controller, request, run_sync=run_sync, emit=emit)
+    monkeypatch.setattr(device_voice, "handle_device_voice", legacy)
+
+
+@pytest.fixture
 def controller():
     ensure_sqlite_state()
     agents = VibeAgentStore()
@@ -181,7 +191,7 @@ async def test_remote_caller_cannot_use_device_proxy(monkeypatch, action):
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name == "nt", reason="The optional v1 host transport is Unix-only")
 @pytest.mark.parametrize("target,capability", [("main", None), ("writer-1", None), ("main", "local"), ("main", "legacy"), ("main", "old_host")])
-async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeypatch, tmp_path, caplog, target, capability):
+async def test_real_two_turn_socket_codec_host_cloud(legacy_host, plugin, controller, monkeypatch, tmp_path, caplog, target, capability):
     """Only cloud providers and native model work are synthetic; wire/host/DB real."""
     from avibe_device.codec import Codec
     from avibe_device.host import Host
@@ -955,9 +965,21 @@ async def test_real_host_disconnect_cancels_cloud_audio(monkeypatch, action):
             cancelled.set()
 
     monkeypatch.setattr("core.handlers.device_voice.cloud_audio", pending_cloud)
-    app = create_app(SimpleNamespace(config=SimpleNamespace()))
+    from core.handlers.device_session import DeviceSessions
+    controller = SimpleNamespace(config=SimpleNamespace())
+    sessions = DeviceSessions(controller, SimpleNamespace(verify_peer=lambda _peer: None), None)
+    controller.device_sessions = sessions
+    # This test owns HTTP-disconnect cleanup, not peer authority (real UDS is
+    # covered by test_device_session_e2e). Keep the consuming cloud call real.
+    conversation = SimpleNamespace(closed=False)
+    monkeypatch.setattr(sessions, "_conversation", lambda _cid: conversation)
+    async def checked(*_):
+        return None
+    monkeypatch.setattr(sessions, "check", checked)
+    app = create_app(controller)
     payload = new_request("device.voice", {
         "action": action, "audio" if action == "transcribe" else "text": "synthetic",
+        **({"conversation_id": "test", "request_id": str(uuid4())} if action == "transcribe" else {}),
     }).to_payload()
     first = True
 

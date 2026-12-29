@@ -4365,7 +4365,12 @@
           "switchedOff": "语音硬件已关闭。先在实验性里打开。",
           "pluginNotInstalled": "先在这一页装好语音硬件插件。",
           "busy": "另一项语音硬件操作正在进行，请稍后再试。",
-          "listenerStillRunning": "连接点没能停下，所以什么都没改。请重试；如果一直这样，重启 Avibe。"
+          "listenerStillRunning": "连接点没能停下，所以什么都没改。请重试；如果一直这样，重启 Avibe。",
+          "listenerUnconfirmed": "Avibe 没能确认连接点是否已启动。请先查看下方状态，再决定是否重试。",
+          "callerUnverified": "Avibe 无法验证这个设置连接。请刷新页面并查看状态，再决定是否重试。",
+          "listenerNotDesired": "没有收到启动连接点的请求，所以什么都没启动。请先查看状态，再决定是否重试。",
+          "listenerUnverified": "已经有一个连接点在运行，但 Avibe 无法验证它属于这个 Avibe，所以没有使用它。请先查看状态，再决定是否重试。",
+          "listenerAlreadyRunning": "另一个连接点已经在运行。请先查看状态，再决定是否重试。"
         },
         "switch": {
           "label": "开启语音硬件",

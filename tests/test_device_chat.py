@@ -13,7 +13,10 @@ from core.handlers.device_chat import DeviceChat, POLICY
 from core.control_requests import new_request
 from core.handlers.cli_requests import handle_control_request
 from tests.fixtures.device_test_helpers import ASYNC_WAIT_TIMEOUT_SECONDS
-from tests.test_device_voice import controller  # noqa: F401
+from tests.test_device_voice import controller, legacy_host  # noqa: F401
+
+# Compatibility evidence for the released isolated host; new host coverage uses managed UDS.
+pytestmark = pytest.mark.usefixtures("legacy_host")
 
 
 class SyntheticHub:
