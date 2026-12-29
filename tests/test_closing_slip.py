@@ -104,17 +104,17 @@ def slip(engine, speech_partner, monkeypatch):  # noqa: F811
         turn_speech.set_slip(conn, True)
 
 
-def _sent(engine, turn_id, *, room, sid=SID):  # noqa: F811
+def _sent(engine, turn_id, *, room, sid=None):  # noqa: F811
     """What the Turn has said: a word in the chat, or a letter to another Session."""
     with engine.begin() as conn:
         conn.exec_driver_sql(
             "INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, sender_turn_id)"
-            " VALUES (?, ?, ?, 'room', 'room', 0, ?, ?)", (f'msg_said_{turn_id}' if room else None, sid, sid if room else 'sesk8m4q2p7x', '9999-12-27T00:00:00Z', turn_id))
+            " VALUES (?, ?, ?, 'room', 'room', 0, ?, ?)", (f'msg_said_{turn_id}' if room else None, sid or SID, (sid or SID) if room else 'sesk8m4q2p7x', '9999-12-27T00:00:00Z', turn_id))
 
 
-def _is_the_line(text, sid=SID):
+def _is_the_line(text, sid=None):
     """To the chat of this Session; where his message has a number, to that one."""
-    return re.fullmatch(re.escape(unheard_line(address_of(sid))[:-1]) + r'(/\d+)?\]', text) is not None
+    return re.fullmatch(re.escape(unheard_line(address_of(sid or SID))[:-1]) + r'(/\d+)?\]', text) is not None
 
 
 def _inputs(harness):
