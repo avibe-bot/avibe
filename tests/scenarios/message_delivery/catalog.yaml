@@ -703,9 +703,8 @@ scenarios:
       - tests/test_opencode_owner_wait.py::test_matching_restore_needs_no_writer_or_wait_for_legacy_task_identity
       - tests/test_opencode_owner_wait.py::test_restart_retries_wait_notice_interrupted_before_delivery
       - tests/test_opencode_owner_wait.py::test_proven_exit_reads_shared_v2_inbox_without_starting_a_server
-      - tests/test_opencode_owner_wait.py::test_completed_answer_requires_exact_request_before_releasing_queue
+      - tests/test_opencode_owner_wait.py::test_proven_end_without_replay_fails_old_turn_and_releases_successor
       - tests/test_opencode_owner_wait.py::test_observer_wait_check_is_off_controller_loop
-      - tests/test_opencode_owner_wait.py::test_recovered_result_settles_owning_run_and_wakes_callback_once
   - id: MESSAGE-DELIVERY-354
     name: One Stop isolates unconfirmed OpenCode work, including a legacy poll, so the next prompt runs alone
     status: covered

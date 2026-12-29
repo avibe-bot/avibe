@@ -1268,7 +1268,7 @@ def other_runtimes_live_records() -> list[Dict[str, Any]]:
     ]
 
 
-def offline_v2_history(session_id: str, directory: str) -> list[dict] | None:
+def offline_v2_inbox_clear(session_id: str, directory: str) -> bool:
     """Only a proven exit with no possible replacement can use offline evidence."""
     from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvider
 
@@ -1281,10 +1281,8 @@ def offline_v2_history(session_id: str, directory: str) -> list[dict] | None:
             if not path.name.endswith(".overlay.json")
         )
 
-    if not offline():
-        return None
-    rows = OpenCodeNativeSessionProvider().offline_v2_history(session_id, directory)
-    return rows if offline() else None
+    return (offline() and OpenCodeNativeSessionProvider().offline_v2_inbox_clear(session_id, directory)
+            and offline())
 
 
 def recorded_observation_target(generation_id: str | None) -> OpenCodeGeneration | None:

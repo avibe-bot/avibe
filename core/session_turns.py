@@ -915,9 +915,7 @@ class _InFlightAdmission:
 def _needs_run_settlement(settled_by: str | None, evidence: dict[str, Any] | None) -> bool:
     # Quota evidence deferred the early writer. Runs still bound after the
     # terminal CAS need its snapshot even if the reservation rolled back.
-    return settled_by in SETTLEMENTS_WITHOUT_RESULT or bool(
-        (evidence or {}).get("quota_cut") or (evidence or {}).get("settle_from_terminal")
-    )
+    return settled_by in SETTLEMENTS_WITHOUT_RESULT or bool((evidence or {}).get("quota_cut"))
 
 
 @dataclass
@@ -13548,21 +13546,12 @@ class SessionTurnManager:
             try:
                 if adapter is None:
                     adapter = self.controller.agent_service.get("opencode")
-                if end := await adapter.observe_restart_owner(owner):
-                    # Never hold the Stop lock across a transport call. A Stop can
-                    # cancel the observer until it enters the terminal transaction.
-                    evidence = {}
-                    if (end.text and turn["start_receipt_outcome"] == "accepted"
-                            and owner["attempt"] == turn["start_attempt_id"]):
-                        evidence = await self._deliver_owner_answer(turn, end)
-                        if evidence is None:
-                            await asyncio.sleep(5)
-                            continue
+                if await adapter.observe_restart_owner(owner):
                     # Stop may cancel a read, but must never cancel a committed release
                     # between its terminal transaction and dispatching the successor.
                     async with self._stop_locks.setdefault(turn["id"], asyncio.Lock()):
                         result = await self._release_opencode_owner(
-                            turn, stopped=False, confirmed=True, answer_evidence=evidence,
+                            turn, stopped=False, confirmed=True,
                         )
                     if result["ok"]:
                         return
@@ -13596,54 +13585,15 @@ class SessionTurnManager:
                 result = await self._release_opencode_owner(current, stopped=True, confirmed=False)
             return result
 
-    async def _deliver_owner_answer(self, turn: dict, end: opencode_owner.OwnerEnd) -> dict | None:
-        from core.agent_output import Reply, emit_output
-
-        def read():
-            with self._sqlite_engine().connect() as conn:
-                latest = delivery_store.get_turn(conn, turn["id"])
-                owner = opencode_owner.waiting(turn)
-                if (opencode_owner.waiting(latest) != owner or latest["start_attempt_id"] != owner["attempt"]
-                        or not opencode_owner.matches_poll(conn, owner)):
-                    return None
-                if delivery_store.turn_has_unresolved_steer(conn, turn["id"]):
-                    return None
-                return delivery_store.initial_deliveries_for_turn(conn, turn["id"])
-
-        initial = await asyncio.to_thread(read)
-        if not initial:
-            return {}
-        context = self._delivery_context(turn["session_id"])
-        if not self._transport_can_deliver(context.platform):
-            return None
-        self._prepare_turn_dispatch(context, turn, initial)
-        output = MessageOutput(
-            completes_turn=False, completes_run=False,
-            idempotency_key=f"opencode-restored-result:{opencode_owner.waiting(turn)['native']}:{end.message_id}",
-        )
-        receipt = await emit_output(self.controller, context, Reply(end.text, output=output))
-        if not receipt.delivered:
-            return None
-        # The Reply is display only. The terminal snapshot owns Run settlement,
-        # including callbacks and any late Run attachment after a restart.
-        return {
-            "settles_run": True, "settle_from_terminal": True, "result_text": end.text,
-            "message_id": str(receipt.message_id), "output_provenance": {"output_id": output.idempotency_key},
-        }
-
     async def _release_opencode_owner(
         self, turn: dict, *, stopped: bool, confirmed: bool, disabled: bool = False,
-        answer_evidence: dict | None = None,
     ) -> dict:
         tid, session_id = turn["id"], turn["session_id"]
         result = await self._terminalize_durable_turn_async(
-            tid, "completed" if answer_evidence else (
-                "canceled" if stopped and turn["start_receipt_outcome"] == "accepted" else "failed"
+            tid, "canceled" if stopped and turn["start_receipt_outcome"] == "accepted" else "failed",
+            settled_by=SETTLED_BY_BACKEND_DISABLED if disabled else (
+                SETTLED_BY_STOPPED if stopped else SETTLED_BY_NO_TERMINAL_RESULT
             ),
-            settled_by=SETTLED_BY_TERMINAL_RESULT if answer_evidence else (
-                SETTLED_BY_BACKEND_DISABLED if disabled else SETTLED_BY_STOPPED if stopped else SETTLED_BY_NO_TERMINAL_RESULT
-            ),
-            evidence=answer_evidence,
             evidence_kind="opencode_owner_ended" if confirmed else "opencode_owner_abandoned",
             expected_start_attempt_id=turn["start_attempt_id"], abandon_unaccepted_start=True,
         )

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 import os
 import sqlite3
@@ -66,8 +65,8 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
 
-    def offline_v2_history(self, native_session_id: str, directory: str) -> list[dict] | None:
-        """Read one snapshot. None means no proof; [] means clear with no usable answer."""
+    def offline_v2_inbox_clear(self, native_session_id: str, directory: str) -> bool:
+        """Require the exact session and an empty inbox in one read-only snapshot."""
         try:
             with closing(self._connect()) as conn:
                 conn.execute("PRAGMA query_only = ON")
@@ -76,18 +75,12 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
                     "SELECT directory FROM session_v2 WHERE id = ?", (native_session_id,),
                 ).fetchone()
                 if not session or session[0] not in self._directory_candidates(directory):
-                    return None
-                if conn.execute(
+                    return False
+                return conn.execute(
                     "SELECT 1 FROM session_inbox WHERE session_id = ? LIMIT 1", (native_session_id,),
-                ).fetchone():
-                    return None
-                rows = conn.execute(
-                    "SELECT id, type, data FROM session_message WHERE session_id = ? "
-                    "AND type IN ('user','assistant','idle') ORDER BY seq DESC LIMIT 64", (native_session_id,),
-                ).fetchall()
-                return [{**json.loads(data), "type": kind, "id": mid} for mid, kind, data in reversed(rows)]
-        except (sqlite3.Error, ValueError, TypeError):
-            return None
+                ).fetchone() is None
+        except sqlite3.Error:
+            return False
 
     @staticmethod
     def _table_names(conn: sqlite3.Connection) -> set[str]:

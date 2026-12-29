@@ -1,7 +1,6 @@
 """Durable OpenCode owner identity and the release boundary for refused restores."""
 
 import json
-from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import select
@@ -15,14 +14,6 @@ from storage.turn_resume_checkpoints import get_in_connection
 
 
 ABANDONED = "opencode_abandoned_session"
-
-
-@dataclass(frozen=True)
-class OwnerEnd:
-    """Positive evidence of inactivity, with a reply only when exactly attributable."""
-
-    message_id: str = ""
-    text: str = ""
 
 
 def native_id(session: str, generation: str | None) -> str:

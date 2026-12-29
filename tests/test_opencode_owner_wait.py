@@ -562,8 +562,6 @@ async def test_cold_controller_observes_recorded_server_without_adoption(chat, t
             assert confirmed is (case in {"stop", "replacement"})
         assert interrupts == ([f"/api/session/{OLD}/interrupt"] if case == "stop" else [])
         expected = [f"/api/session/{OLD}/inbox", "/api/session/active"]
-        if case == "observe":
-            expected.append(f"/api/session/{OLD}/message")
         assert reads == (expected if case in {"observe", "stop", "replacement"} else [])
         assert generation.record_path.read_bytes() == before
         agent._runtime.ensure_adopted.assert_not_called()
@@ -639,10 +637,8 @@ async def test_restart_retries_wait_notice_interrupted_before_delivery(chat, mon
 @pytest.mark.parametrize("inbox", ["empty", "pending", "missing"])
 async def test_proven_exit_reads_shared_v2_inbox_without_starting_a_server(chat, tmp_path, monkeypatch, inbox):
     """MESSAGE-DELIVERY-353."""
-    import json
     import sqlite3
     from modules.agents.opencode import agent as opencode
-    from modules.agents.opencode.server import native_message_id_for_attempt
     from storage.opencode_owner import poll_owner
 
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
@@ -651,11 +647,6 @@ async def test_proven_exit_reads_shared_v2_inbox_without_starting_a_server(chat,
     with sqlite3.connect(db) as conn:
         conn.execute("CREATE TABLE session_v2(id TEXT PRIMARY KEY, directory TEXT)")
         conn.execute("INSERT INTO session_v2 VALUES (?, ?)", (OLD, str(tmp_path)))
-        conn.execute("CREATE TABLE session_message(session_id TEXT, seq INTEGER, id TEXT, type TEXT, data TEXT)")
-        start = native_message_id_for_attempt(chat.poll.processing_indicator["delivery_start_attempt_id"])
-        conn.execute("INSERT INTO session_message VALUES (?, 1, ?, 'user', '{}')", (OLD, start))
-        data = {"time": {"completed": 1}, "finish": "stop", "content": [{"type": "text", "text": "offline reply"}]}
-        conn.execute("INSERT INTO session_message VALUES (?, 2, 'msg_final', 'assistant', ?)", (OLD, json.dumps(data)))
         if inbox != "missing":
             # OpenCode v2.0.32: 20260812181746_session_inbox, trimmed to the
             # columns used by this reader and its queued input fixture.
@@ -675,8 +666,6 @@ async def test_proven_exit_reads_shared_v2_inbox_without_starting_a_server(chat,
     agent._runtime.ensure_adopted = AsyncMock()
     end = await agent.observe_restart_owner(poll_owner(chat.poll.to_dict()))
     assert bool(end) is (inbox == "empty")
-    if end:
-        assert end.text == "offline reply"
     agent._runtime.ensure_adopted.assert_not_called()
 
 
@@ -719,49 +708,30 @@ async def test_explicit_archive_and_owned_run_cancel_release_wait(chat, control)
         await chat.turns.release_for_service_shutdown()
 
 
-@pytest.mark.parametrize("case", ["matched", "different", "later-user", "incomplete", "wrong-poll", "slow-send"])
-async def test_completed_answer_requires_exact_request_before_releasing_queue(chat, case, monkeypatch):
-    """MESSAGE-DELIVERY-353."""
+async def test_proven_end_without_replay_fails_old_turn_and_releases_successor(chat, monkeypatch):
+    """MESSAGE-DELIVERY-353. A completed native answer is history, not a new send."""
     from modules.agents.opencode.server import native_message_id_for_attempt
     from tests.test_opencode_v2_recovery_f3_f6 import _idle_routes, _reply
+    from tests.test_runtime_ownership import _run
 
-    attempt = chat.poll.processing_indicator["delivery_start_attempt_id"]
-    if case == "wrong-poll":
-        attempt = "atm_" + "f" * 32
-        chat.poll.processing_indicator["delivery_start_attempt_id"] = attempt
-        chat.sessions.update_active_poll_state(OLD, processing_indicator=chat.poll.processing_indicator)
-    start = {"type": "user", "id": native_message_id_for_attempt(attempt), "text": "old request"}
-    answer = _reply("msg_answer", "recovered answer", 100)
-    rows = [answer, start]
-    if case == "different":
-        start["id"] = "msg_other"
-    elif case == "later-user":
-        rows.insert(0, {"type": "user", "id": "msg_later", "text": "old request"})
-    elif case == "incomplete":
-        answer["finish"] = "tool-calls"
-    sent = []
-    started = asyncio.Event()
-
-    async def emit(context, kind, text, **options):
-        if case == "slow-send":
-            started.set()
-            await asyncio.Event().wait()
-        sent.append((kind, text, len(chat.starts)))
-        return "delivered"
-
+    with chat.engine.begin() as conn:
+        _run(conn, "run-old", status="running", backend="opencode", session_id=SID, delivery_id="initial")
+    prompt = native_message_id_for_attempt(chat.poll.processing_indicator["delivery_start_attempt_id"])
+    answer = _reply("msg_done", "answer in history", 100)
+    rows = [answer, {"id": prompt, "type": "user", "text": "old request"}]
+    emit = AsyncMock(return_value="delivered")
     monkeypatch.setattr(chat.turns.controller, "emit_agent_message", emit, raising=False)
     async with _loopback_v2_client(_idle_routes(OLD, rows), generation_id="observed") as server:
         await chat.attach(server).restore_active_polls()
-        if case == "slow-send":
-            await asyncio.wait_for(started.wait(), 1)
-            try:
-                assert (await asyncio.wait_for(chat.turns.cancel(SID, person_stop=True), 2))["ok"]
-            finally:
-                await chat.turns.release_for_service_shutdown()
-        else:
-            await asyncio.wait_for(chat.turns._owner_observers[TID], 2)
-    assert sent == ([('result', 'recovered answer', 0)] if case == "matched" else [])
+        await asyncio.wait_for(chat.turns._owner_observers[TID], 2)
+    with chat.engine.connect() as conn:
+        terminal = deliveries.get_turn(conn, TID)
+    assert terminal["terminal_outcome"] == "failed"
+    assert terminal["settled_by"] == "no_terminal_result"
+    assert "answer in history" not in terminal["terminal_evidence_json"]
+    emit.assert_not_awaited()
     assert [text for _, text in chat.starts] == ["new request"]
+    assert not chat.sessions.is_abandoned_opencode_session(OLD)
 
 
 async def test_observer_wait_check_is_off_controller_loop(chat, monkeypatch):
@@ -800,46 +770,3 @@ def test_isolation_notice_explains_lost_native_context():
     for lang, phrase in [("en", "no longer remembers"), ("zh", "不记得前面聊过什么")]:
         catalog = json.loads((Path(__file__).parents[1] / "vibe" / "i18n" / f"{lang}.json").read_text())
         assert phrase in catalog["turn"]["interrupted"]["ownerAbandoned"]
-
-
-async def test_recovered_result_settles_owning_run_and_wakes_callback_once(chat, tmp_path, monkeypatch):
-    """MESSAGE-DELIVERY-353."""
-    from pathlib import Path
-    from unittest.mock import Mock
-
-    from sqlalchemy import select
-
-    from core.scheduled_tasks import ScheduledTaskService, TaskExecutionStore
-    from modules.agents.opencode.server import native_message_id_for_attempt
-    from storage.background import SQLiteBackgroundTaskStore
-    from storage.models import agent_runs
-    from tests.test_opencode_v2_recovery_f3_f6 import _idle_routes, _reply
-    from tests.test_runtime_ownership import _run
-
-    with chat.engine.begin() as conn:
-        _run(conn, "run-old", status="running", backend="opencode", session_id=SID, delivery_id="initial")
-        conn.execute(update(agent_runs).where(agent_runs.c.id == "run-old").values(
-            callback_session_id="ses_callback", callback_status="pending",
-        ))
-    store = SQLiteBackgroundTaskStore(Path(chat.engine.url.database))
-    service = ScheduledTaskService.__new__(ScheduledTaskService)
-    service.controller = chat.turns.controller
-    service.request_store = TaskExecutionStore(root=tmp_path / "unused-file-store")
-    service.request_store._sqlite = store
-    service._wake_runtime_work = Mock()
-    chat.turns.controller.scheduled_task_service = service
-    monkeypatch.setattr(chat.turns.controller, "emit_agent_message", AsyncMock(return_value="delivered"), raising=False)
-    prompt = native_message_id_for_attempt(chat.poll.processing_indicator["delivery_start_attempt_id"])
-    rows = [_reply("msg_done", "recovered answer", 100), {"id": prompt, "type": "user", "text": "old request"}]
-    try:
-        async with _loopback_v2_client(_idle_routes(OLD, rows), generation_id="observed") as server:
-            await chat.attach(server).restore_active_polls()
-            await asyncio.wait_for(chat.turns._owner_observers[TID], 2)
-        with chat.engine.connect() as conn:
-            run = conn.execute(select(agent_runs).where(agent_runs.c.id == "run-old")).mappings().one()
-            terminal = deliveries.get_turn(conn, TID)
-        assert (run["status"], run["result_text"]) == ("succeeded", "recovered answer")
-        chat.turns._settle_agent_run_ids_from_terminal_turn(["run-old"], terminal)
-        service._wake_runtime_work.assert_called_once()
-    finally:
-        store.close()

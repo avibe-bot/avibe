@@ -19,16 +19,15 @@ preserved on `feat/runtime-restart-retirement-full` at `2ee7423309`.
   Ordinary adoption can stop processes and rewrite records; observation never
   adopts or binds a generation. Read the inbox first, then check status so a
   prompt moving out of the inbox cannot look finished. After a proven exit with
-  no possible replacement, read the session, inbox and history in one read-only
+  no possible replacement, read the session and inbox in one read-only
   SQLite snapshot. A missing or unreadable store is not proof. This checks the
   recorded Avibe generations, not unrelated clients that share the same store.
   The [V2.0.32 inbox migration](https://github.com/anomalyco/opencode/blob/843a6c514e606b436a7fe713422ace0a93ad3d61/packages/core/src/database/migration/20260812181746_session_inbox.ts)
   defines `session_inbox.session_id`. The [inbox implementation](https://github.com/anomalyco/opencode/blob/843a6c514e606b436a7fe713422ace0a93ad3d61/packages/core/src/session/inbox.ts)
-  reads that table by session and decodes messages from `data`, `id` and `type`.
-  Recover a completed answer only for an exact latest user request matching
-  both the poll and the Turn's start attempt. Use the existing reply dispatcher
-  and native result key before settlement, outside the Stop lock. The terminal
-  receipt drives Run settlement and callback wakeup, including late attachments.
+  removes delivered and cancelled rows, so any row for this session means pending work.
+  A proven end releases the queue with the existing no-terminal-result failure.
+  Leave any answer in native history. Replaying answers is a separate change:
+  it needs the full final-message route, including the send-only re-ask.
   A person's Stop may interrupt a verified original
   process before adoption. Once adoption has declined a live process, leave it
   alone and isolate the session instead. Never interrupt a replacement.
