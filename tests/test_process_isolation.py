@@ -768,13 +768,51 @@ def test_process_identity_is_decided_by_marker_not_a_shifted_birth_time(
     assert process_identity_recycled(expected, live) is recycled
 
 
-def test_unreadable_marker_with_a_shifted_birth_time_is_not_recycled() -> None:
-    expected = PersistedProcessIdentity(pid=4321, create_time=123.0, worker_fingerprint=fingerprint_process_marker("m"))
-    unreadable = ProcessIdentity(pid=4321, create_time=456.0, worker_fingerprint=None, marker_readable=False)
-    stranger = ProcessIdentity(pid=4321, create_time=456.0, worker_fingerprint=None)
+@pytest.mark.parametrize(
+    ("platform", "uid", "birth", "reused"),
+    [
+        ("posix", 0, 123.0, True),
+        ("posix", 501, 456.0, False),  # POSIX clock shift
+        ("posix", 501, 123.0, False),
+        ("posix", None, 456.0, False),  # owner denied as well
+        ("nt", None, 456.0, True),
+        ("nt", None, 123.0, False),
+        ("nt", None, 123.4, False),
+        ("nt", None, 124.0, False),
+        ("nt", None, 0.0, False),
+    ],
+)
+def test_denied_marker_only_releases_a_proven_stranger(monkeypatch, platform, uid, birth, reused):
+    """SCT-040: a system process reusing the number must not pin a schedule or Watch."""
+    expected = _persisted_identity()
+    logger = logging.getLogger(__name__)
+    waits = []
 
-    assert process_identity_recycled(expected, unreadable) is False
-    assert process_identity_recycled(expected, stranger) is True
+    class Occupant:
+        def __init__(self, pid):
+            assert pid == expected.pid
+
+        def create_time(self):
+            return birth
+
+        def environ(self):
+            raise psutil.AccessDenied(expected.pid)
+
+        def uids(self):
+            assert platform == "posix"
+            if uid is None:
+                raise psutil.AccessDenied(expected.pid)
+            return SimpleNamespace(real=uid)
+
+    monkeypatch.setattr(psutil, "Process", Occupant)
+    monkeypatch.setattr(process_isolation, "os", SimpleNamespace(name=platform, getuid=lambda: 501))
+    monkeypatch.setattr(process_isolation, "time", SimpleNamespace(sleep=waits.append, monotonic=time.monotonic))
+    monkeypatch.setattr(process_isolation, "process_group_exists", lambda *_: False)
+    monkeypatch.setattr(process_isolation, "terminate_process_tree_by_pid", lambda *a, **kw: pytest.fail("signal"))
+    presence = process_isolation.orphaned_process_tree_presence(logger, "task", expected_identity=expected)
+    outcome = reap_orphaned_process_tree(logger, "watch", expected_identity=expected)
+    assert (presence, outcome) == (("gone", "reaped") if reused else ("unknown", "unconfirmed"))
+    assert bool(waits) is not reused
 
 
 def test_open_process_identity_reports_an_unreadable_environment(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -58,6 +58,30 @@ def _wait_for_pid_file(path: Path, *, timeout: float = 5.0) -> int:
     raise AssertionError(f"timed out waiting for valid pid in {path}")
 
 
+@pytest.mark.skipif(os.name != "nt" or os.getenv("GITHUB_ACTIONS") != "true", reason="hosted Windows only")
+def test_windows_system_birth_is_available_when_its_environment_is_denied(capsys):
+    """SCT-040: exercise real Windows protection, not just a simulated AccessDenied."""
+    # Prefer an ordinary PID over the reserved System PID. Only observe;
+    # never give a live system process to the reaper.
+    system = next(
+        (p for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() == "csrss.exe"),
+        psutil.Process(4),
+    )
+    with pytest.raises(psutil.AccessDenied):
+        system.environ()
+    birth = system.create_time()
+    assert birth > 0
+    for offset, verdict in [(0, "unknown"), (60, "gone")]:
+        expected = PersistedProcessIdentity(
+            pid=system.pid, create_time=birth + offset, worker_fingerprint=fingerprint_process_marker("old-worker"),
+        )
+        assert orphaned_process_tree_presence(
+            logging.getLogger(__name__), "reused worker", expected_identity=expected,
+        ) == verdict
+    with capsys.disabled():
+        print(f"SCT-040 Windows {system.name()}: environment denied, creation time readable; same=unknown, reused=gone")
+
+
 def test_live_supervisor_with_unreadable_marker_is_not_gone(monkeypatch):
     """SCT-040: Windows has no surviving POSIX group to correct a false exit."""
     marker = new_process_identity_marker()

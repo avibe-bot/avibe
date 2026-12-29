@@ -6,6 +6,9 @@ marker was readable again.
 
 - Retry only unreadable evidence, using one small budget for the recorded tree.
   Reopen the process each time. Never retry a negative answer or a signal.
+  A denied environment need not pin a reused supervisor PID: a different real
+  UID on POSIX or a Windows creation stamp over a second apart proves reuse.
+  Neither can authorize a signal. A changed POSIX birth time alone proves nothing.
 - Use the same proof on a Watch recheck as at startup, including the surviving
   group when the supervisor exited. Keep unconfirmed records blocked. The next
   scan is itself the retry; never sleep between reads during a later scan.
