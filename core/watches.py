@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import signal
 import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
@@ -1416,6 +1417,7 @@ class _CycleResult:
     stdout: str
     stderr: str
     timed_out: bool
+    startup_failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -2673,16 +2675,7 @@ class ManagedWatchService:
             return await self._stop_job_at_lifetime_async(watch, blocking_run_id=blocking_run_id)
         kwargs: dict[str, Any] = {}
         if blocking_run_id is None:
-            kwargs = {
-                "prefix": watch.message
-                or watch.prefix
-                or self._t("harness.watch.lifetimeTimeoutPrefix"),
-                "body": self._t(
-                    "harness.watch.lifetimeTimeoutBody",
-                    name=watch.name or watch.id,
-                    seconds=int(watch.lifetime_timeout_seconds),
-                ),
-            }
+            kwargs["body"] = _lifetime_timeout_hook_body(watch)
         else:
             kwargs["error"] = self._t(
                 "harness.watch.lifetimeExpiredWithActiveFollowUp",
@@ -2824,7 +2817,15 @@ class ManagedWatchService:
             error=self._t(outcome.error_key, **outcome.error_args) if outcome.error_key else None,
             event_detected=outcome.event_detected,
             disable=True,
-            prompt=_build_prompt(watch.message or watch.prefix, outcome.report) if outcome.report else None,
+            prompt=(
+                (
+                    _build_prompt(watch.message or watch.prefix, outcome.report)
+                    if outcome.event_detected
+                    else _append_watch_message(outcome.report, watch)
+                )
+                if outcome.report
+                else None
+            ),
             metadata_updates={
                 WATCH_TARGET_METADATA_KEY: {
                     **target,
@@ -3000,6 +3001,7 @@ class ManagedWatchService:
                 )
                 return
 
+            lifetime_bounded_cycle = False
             if watch.lifetime_timeout_seconds > 0:
                 elapsed = asyncio.get_running_loop().time() - lifetime_started
                 remaining_lifetime = watch.lifetime_timeout_seconds - elapsed
@@ -3009,10 +3011,9 @@ class ManagedWatchService:
                     )
                     return
                 cycle_timeout = watch.timeout_seconds
-                if cycle_timeout <= 0:
+                if cycle_timeout <= 0 or remaining_lifetime <= cycle_timeout:
                     cycle_timeout = remaining_lifetime
-                else:
-                    cycle_timeout = min(cycle_timeout, remaining_lifetime)
+                    lifetime_bounded_cycle = True
             else:
                 cycle_timeout = watch.timeout_seconds
 
@@ -3093,6 +3094,7 @@ class ManagedWatchService:
                     stdout="",
                     stderr=str(exc),
                     timed_out=False,
+                    startup_failed=True,
                 )
 
             if not self._owns_service_instance():
@@ -3208,11 +3210,16 @@ class ManagedWatchService:
                     exit_code=124,
                     error=error_text,
                     disable=True,
-                    prefix=watch.message or watch.prefix,
-                    body=_failure_hook_body(
-                        watch,
-                        exit_code=124,
-                        error_text=f"Watch timed out after {int(cycle_timeout)} second(s).",
+                    body=(
+                        _lifetime_timeout_hook_body(watch)
+                        if result.timed_out and lifetime_bounded_cycle
+                        else _failure_hook_body(
+                            watch,
+                            exit_code=124,
+                            error_text="" if result.timed_out else _squash_error(result.stderr),
+                            timed_out=result.timed_out,
+                            timeout_seconds=cycle_timeout if result.timed_out else None,
+                        )
                     ),
                 )
                 return
@@ -3262,7 +3269,8 @@ class ManagedWatchService:
                 )
                 continue
 
-            error_text = _squash_error(result.stderr) or f"watch command exited with status {result.exit_code}"
+            stderr_detail = _squash_error(result.stderr)
+            error_text = stderr_detail or f"watch command exited with status {result.exit_code}"
             if watch.mode == "forever":
                 if not await self._record_waiter_error(
                     watch, cycle_activation, result.exit_code, error_text, stderr=result.stderr,
@@ -3274,8 +3282,12 @@ class ManagedWatchService:
                 exit_code=result.exit_code,
                 error=error_text,
                 disable=True,
-                prefix=watch.message or watch.prefix,
-                body=_failure_hook_body(watch, exit_code=result.exit_code, error_text=error_text),
+                body=_failure_hook_body(
+                    watch,
+                    exit_code=result.exit_code,
+                    error_text=stderr_detail,
+                    startup_failed=result.startup_failed,
+                ),
                 require_activation=cycle_activation if skip_start_write else None,
             )
             return
@@ -3385,13 +3397,15 @@ class ManagedWatchService:
                 raise InterruptedError(watch.cwd)
         # The worker's own status 1 is not an exit by the waiter, even when
         # that waiter uses 1 as an ordinary waiting code.
-        if watch.mode == "forever" and result.exit_code == 1 and watch_worker.decode_watch_worker_error(result.stderr):
+        worker_error = result.exit_code == 1 and bool(watch_worker.decode_watch_worker_error(result.stderr))
+        if watch.mode == "forever" and worker_error:
             raise RuntimeError(self._localize_watch_worker_error(result.stderr.strip()))
         return _CycleResult(
             exit_code=result.exit_code,
             stdout=result.stdout.strip(),
             stderr=self._localize_watch_worker_error(result.stderr.strip()),
             timed_out=False,
+            startup_failed=worker_error,
         )
 
     def _retrying_notice(
@@ -3524,8 +3538,8 @@ class ManagedWatchService:
 
                 request.metadata[WATCH_CYCLE_KEY] = watch.last_started_at
             if is_watch_failure_report(request.request_type, request.metadata) and error:
-                # Preserve the waiter's actual diagnostic, not the success instructions
-                # prepended to its Agent prompt, if no owner can receive the report.
+                # Preserve the waiter's diagnostic, not the full Agent hook prompt,
+                # if no owner can receive the report.
                 request.metadata["watch_failure_detail"] = error
             if event_detected and acknowledge_event:
                 request.metadata[DELIVERY_ACK_METADATA_KEY] = _delivered_reports(watch) + 1
@@ -3675,10 +3689,13 @@ class ManagedWatchService:
             exit_code=1,
             error=error_text,
             disable=True,
-            body=(
-                f"Watch '{watch_label}' stopped because its working directory is no longer available.\n"
-                f"Working directory: {watch.cwd}\n"
-                "Update or recreate the watch with a valid cwd before monitoring continues."
+            body=_append_watch_message(
+                (
+                    f"Watch '{watch_label}' stopped because its working directory is no longer available.\n"
+                    f"Working directory: {watch.cwd}\n"
+                    "Update or recreate the watch with a valid cwd before monitoring continues."
+                ),
+                watch,
             ),
         )
 
@@ -4090,21 +4107,81 @@ def stop_all_jobs(store: Optional[ManagedWatchStore] = None, *, jobs_dir: Option
     asyncio.run(_stop_all())
 
 
-def _failure_hook_body(watch: ManagedWatch, *, exit_code: int, error_text: str) -> str:
-    """The body of the hook that tells the user why a watch stopped failing."""
+def _signal_label(signal_number: int) -> str:
+    try:
+        return f"signal {signal_number} ({signal.Signals(signal_number).name})"
+    except ValueError:
+        return f"signal {signal_number}"
+
+
+def _format_timeout_seconds(seconds: float) -> int:
+    return int(round(seconds)) if seconds >= 1 else int(seconds)
+
+
+def _append_watch_message(body: str, watch: ManagedWatch) -> str:
+    saved = (watch.message or "").strip() or (watch.prefix or "").strip()
+    if not saved:
+        return body
+    return f"{body}\n\nIts message, written for when it fires:\n{saved}"
+
+
+def _lifetime_timeout_hook_body(watch: ManagedWatch) -> str:
+    watch_label = watch.name or watch.id
+    seconds = _format_timeout_seconds(watch.lifetime_timeout_seconds)
+    phrase = "without reporting a new event" if watch.mode == "forever" else "without reporting its event"
+    body = (
+        f"Watch '{watch_label}' ended {phrase}: it reached its lifetime of {seconds} s.\n"
+        "To go on watching, create it again, with more time if needed."
+    )
+    return _append_watch_message(body, watch)
+
+
+def _failure_hook_body(
+    watch: ManagedWatch,
+    *,
+    exit_code: int,
+    error_text: str = "",
+    timed_out: bool = False,
+    timeout_seconds: Optional[float] = None,
+    startup_failed: bool = False,
+) -> str:
+    """The hook text telling the Agent why a Watch stopped, with its message marked below."""
 
     watch_label = watch.name or watch.id
-    if exit_code == 124:
-        return (
-            f"Watch '{watch_label}' stopped because the waiter timed out.\n"
-            f"Check whether the timeout is too short or the waiter is blocked, then recreate the watch if monitoring should continue.\n"
-            f"Details: {error_text}"
-        )
-    return (
-        f"Watch '{watch_label}' stopped because the waiter exited with code {exit_code}.\n"
-        f"Review the error below, fix the waiter or its dependencies, then recreate the watch if monitoring should continue.\n"
-        f"Error: {error_text}"
-    )
+    detail = error_text.strip()
+    if timed_out or exit_code == 124:
+        if timed_out and timeout_seconds is not None:
+            reason = f"the waiter ran out of time after {_format_timeout_seconds(timeout_seconds)} s."
+        else:
+            reason = "the waiter exited with timeout code 124."
+        lines = [f"Watch '{watch_label}' ended without reporting its event: {reason}"]
+        if not timed_out and detail:
+            lines.append(f"Error: {detail}")
+        lines.append("To go on watching, create it again, with more time if needed.")
+        return _append_watch_message("\n".join(lines), watch)
+
+    if startup_failed:
+        lines = [f"Watch '{watch_label}' failed: the waiter could not start."]
+        if detail:
+            lines.append(f"Error: {detail}")
+        lines.append("Nothing is known of the event. Fix the waiter and create it again.")
+        return _append_watch_message("\n".join(lines), watch)
+
+    if os.name != "nt" and exit_code < 0:
+        sig_label = _signal_label(-exit_code)
+        lines = [
+            f"Watch '{watch_label}' ended without reporting its event: the waiter was stopped by {sig_label}."
+        ]
+        if detail:
+            lines.append(f"Error: {detail}")
+        lines.append("Nothing is known of the event. To go on watching, create it again.")
+        return _append_watch_message("\n".join(lines), watch)
+
+    lines = [f"Watch '{watch_label}' failed: the waiter exited with code {exit_code}."]
+    if detail:
+        lines.append(f"Error: {detail}")
+    lines.append("Nothing is known of the event. Fix the waiter and create it again.")
+    return _append_watch_message("\n".join(lines), watch)
 
 
 #: How long a Watch may keep retrying before it says so, once per activation.

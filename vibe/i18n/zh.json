@@ -389,8 +389,6 @@
       "unknownSupervisorFailure": "未知的监控进程错误。",
       "emptyOutput": "（空）",
       "circuitPausedError": "{window} 秒内 waiter 成功退出 {count} 次，Watch 已自动暂停，并已创建修复 Run {run_id}。",
-      "lifetimeTimeoutPrefix": "Watch 达到生命周期上限后已停止。",
-      "lifetimeTimeoutBody": "Watch「{name}」已达到 {seconds} 秒的生命周期上限。",
       "lifetimeExpiredWithActiveFollowUp": "Watch 生命周期已到期，但后续 Run {run_id} 仍在执行；Watch 已停止，且没有再创建另一个 Run。",
       "jobExitedWithCode": "命令以退出码 {code} 结束。",
       "jobTimedOut": "命令到达超时时间，已被停止。",
