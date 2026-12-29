@@ -183,9 +183,14 @@ def _configure_opencode(ui: LocalUiClient, opencode_bin: Path, *, enabled: bool)
     oc = agents.setdefault("opencode", {})
     oc["enabled"] = enabled
     oc["cli_path"] = str(opencode_bin)
+    # Put OpenCode in direct (native) credential custody so native provider auth endpoints are authorized.
+    hub = cfg.setdefault("model_hub", {})
+    hub_agents = hub.setdefault("agents", {})
+    hub_oc = hub_agents.setdefault("opencode", {})
+    hub_oc["mode"] = "direct"
     st2, res = ui.request("POST", "/api/config", cfg)
     if st2 != 200 or res.get("ok") is False:
-        raise RuntimeError(f"post_config_failed:{st2}:{_scrub(json.dumps(res)[:200])}")
+        raise RuntimeError(f"post_config_failed:{st2}:err={_scrub(res.get('error') or '')}:msg={_scrub(res.get('message') or '')}")
 
 
 def _inspect_env_state(venv: Path, env: dict[str, str]) -> dict[str, Any]:
@@ -375,9 +380,9 @@ def main() -> int:
 
         # --- CHECK 1: Two providers A & B -> delete A -> fresh read + Avibe & OpenCode restart ---
         st_a, res_a = ui.request("POST", f"/api/backend/opencode/provider/{PROVIDER_A}/auth", {"api_key": _mint_key(), "base_url": BASE_URL_A})
-        assert st_a == 200 and res_a.get("ok") is True, f"save_A_failed:http={st_a}:msg={_scrub(res_a.get('message') or '')}"
+        assert st_a == 200 and res_a.get("ok") is True, f"save_A_failed:http={st_a}:err={_scrub(res_a.get('error') or '')}:msg={_scrub(res_a.get('message') or '')}"
         st_b, res_b = ui.request("POST", f"/api/backend/opencode/provider/{PROVIDER_B}/auth", {"api_key": _mint_key(), "base_url": BASE_URL_B})
-        assert st_b == 200 and res_b.get("ok") is True, f"save_B_failed:http={st_b}:msg={_scrub(res_b.get('message') or '')}"
+        assert st_b == 200 and res_b.get("ok") is True, f"save_B_failed:http={st_b}:err={_scrub(res_b.get('error') or '')}:msg={_scrub(res_b.get('message') or '')}"
 
         c1_pre_flags = _provider_flags(ui)
         c1_pre_disk = _inspect_env_state(venv, env1)
@@ -385,7 +390,7 @@ def main() -> int:
         assert c1_pre_disk["config_key_names"] == sorted([PROVIDER_A, PROVIDER_B])
 
         st_d1, res_d1 = ui.request("DELETE", f"/api/backend/opencode/provider/{PROVIDER_A}/auth")
-        assert st_d1 == 200 and res_d1.get("ok") is True, f"delete_A_c1_failed:http={st_d1}:msg={_scrub(res_d1.get('message') or '')}"
+        assert st_d1 == 200 and res_d1.get("ok") is True, f"delete_A_c1_failed:http={st_d1}:err={_scrub(res_d1.get('error') or '')}:msg={_scrub(res_d1.get('message') or '')}"
 
         c1_post_flags = _provider_flags(ui)
         c1_post_disk = _inspect_env_state(venv, env1)
