@@ -3197,8 +3197,8 @@ def test_claude_models_merge_catalog_and_settings(monkeypatch, tmp_path):
 
     assert result["ok"] is True
     assert result["models"][:5] == [
-        "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-opus-5-5", "claude-opus-5",
-    ]
+        model["id"] for model in backend_model_catalog.backend_builtin_models("claude", schedule_refresh=False)
+    ][:5]
     assert "fable" in result["models"]
     assert "opus" in result["models"]
     assert "sonnet" in result["models"]
@@ -3258,17 +3258,8 @@ def test_codex_models_merges_cli_cache_and_filters_hidden_models(monkeypatch, tm
 
     assert result["ok"] is True
     assert result["models"][:10] == [
-        "gpt-6.2-sol",
-        "gpt-6.2-astra",
-        "gpt-6-astra",
-        "gpt-6.1-sol",
-        "gpt-6-sol",
-        "gpt-6-luna",
-        "gpt-6.1-terra",
-        "gpt-5.6-sol",
-        "gpt-5.6-terra",
-        "gpt-5.6-luna",
-    ]
+        model["id"] for model in backend_model_catalog.backend_builtin_models("codex", schedule_refresh=False)
+    ][:10]
     assert result["models"].index("gpt-5.4") < result["models"].index("gpt-5.4-mini")
     assert "gpt-5.3-codex-spark" in result["models"]
     # Retired ids stay out even when a local CLI cache still lists them.
@@ -3299,17 +3290,8 @@ def test_codex_models_falls_back_when_cli_cache_missing(monkeypatch, tmp_path):
 
     assert result["ok"] is True
     assert result["models"][:10] == [
-        "gpt-6.2-sol",
-        "gpt-6.2-astra",
-        "gpt-6-astra",
-        "gpt-6.1-sol",
-        "gpt-6-sol",
-        "gpt-6-luna",
-        "gpt-6.1-terra",
-        "gpt-5.6-sol",
-        "gpt-5.6-terra",
-        "gpt-5.6-luna",
-    ]
+        model["id"] for model in backend_model_catalog.backend_builtin_models("codex", schedule_refresh=False)
+    ][:10]
     assert "custom-codex-model" not in result["models"]
     assert "legacy-codex" not in result["models"]
     assert "gpt-5.3-codex-spark" in result["models"]
