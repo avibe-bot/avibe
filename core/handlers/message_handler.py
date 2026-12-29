@@ -225,13 +225,24 @@ class MessageHandler(BaseHandler):
             ):
                 return None
 
+            active_thread_id = resolve_context_thread_id(context) or context.thread_id
+            inline_stop = is_human and not durable_delivery_owned and active_thread_id and control_message.strip().lower() in {"stop", "/stop"}
             if (not durable_delivery_owned and (is_human or implicit_scheduled_agent(context))
                     and resolve_context_platform(context) not in {"", "avibe"}):
-                handle = await asyncio.to_thread(bound_bot_handle, context, self._get_settings_manager(context))
+                try:
+                    handle = await asyncio.to_thread(bound_bot_handle, context, self._get_settings_manager(context))
+                except Exception:
+                    if not inline_stop:
+                        raise
+                    await self.controller.command_handler._deny_partner_stop(context)
+                    return None
                 if handle:
+                    if inline_stop:
+                        await self.controller.command_handler.handle_partner_stop(context, handle)
+                        return None
                     if not durable_ingress_enabled or not context.message_id:
                         raise BotRoute("bot_route")
-                    if control_message.strip().lower() in {"stop", "/stop"} or (not message.strip() and not context.files):
+                    if not message.strip() and not context.files:
                         return None
                     try:
                         await self._deliver_bot_input(context, handle, message)
@@ -278,14 +289,7 @@ class MessageHandler(BaseHandler):
 
             # Skip automatic cleanup; receiver tasks are retained until shutdown
 
-            # Allow "stop" shortcut inside Slack threads
-            active_thread_id = resolve_context_thread_id(context) or context.thread_id
-            if (
-                is_human
-                and not durable_delivery_owned
-                and active_thread_id
-                and control_message.strip().lower() in ["stop", "/stop"]
-            ):
+            if inline_stop:
                 if durable_ingress_enabled and not self._claim_native_human_event(
                     context
                 ):

@@ -65,11 +65,12 @@ class BaseHandler:
         )
         self.formatter = getattr(controller.im_client, "formatter", None)
 
-    async def _skip_bot_room(self, context: MessageContext) -> bool:
-        if await asyncio.to_thread(bound_bot_handle, context, self._get_settings_manager(context)):
+    async def _skip_bot_room(self, context: MessageContext) -> str | None:
+        """Return the captured partner for commands that replace the Agent action."""
+        handle = await asyncio.to_thread(bound_bot_handle, context, self._get_settings_manager(context))
+        if handle:
             logger.info("Skipping Agent command for Bot-bound IM scope on %s", context.platform)
-            return True
-        return False
+        return handle
 
     def _room_stop_timeout(self) -> float:
         limit = getattr(getattr(self.controller, "session_turns", None), "END_ANSWER_SECONDS", None)
