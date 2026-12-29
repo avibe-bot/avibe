@@ -130,14 +130,28 @@ def title_from_first_words(conn: Connection, session: dict, text: str, files: li
     if session["title"] or (session.get("metadata") or {}).get("title_source"):
         return False
     from core.mention_resolution import (
-        extract_mention_candidates, omit_mention_markers, render_mentions_as_text, resolve_mentions_in_conn)
+        extract_mail_mention_addresses,
+        extract_mention_candidates,
+        omit_mention_markers,
+        render_mentions_as_text,
+        resolve_mentions_in_conn,
+    )
 
-    # ``@<bot:x>`` by its name. Never the title of another chat: this name is kept, and read by a whole Project, while
-    # that chat may be closed to it, now or later.
+    # ``@<bot:x>`` by its name; ``@<mail:x>`` by its address alone. Never a private friend
+    # nickname or the title of another chat: this name is kept, and read by a whole Project,
+    # while that chat or Contact may be closed to it, now or later.
     handles = extract_mention_candidates(text)[1]
+    mail_addrs = extract_mail_mention_addresses(text)
     anybody = AuthorizationContext(instance_role="viewer", is_remote=True)
     text = omit_mention_markers(render_mentions_as_text(
-        text, resolve_mentions_in_conn(conn, bot_handles=handles, authorization_context=anybody)))
+        text,
+        resolve_mentions_in_conn(
+            conn,
+            bot_handles=handles,
+            mail_addresses=mail_addrs,
+            authorization_context=anybody,
+        ),
+    ))
     lines = [text.strip(), *(stem for item in files if (stem := Path(str(item.get("name") or "")).stem.strip())
                              and not _UNTELLING_FILE.fullmatch(stem))]
     title = next((first_prompt_title(line.splitlines()[0].strip()) for line in lines if line), "")

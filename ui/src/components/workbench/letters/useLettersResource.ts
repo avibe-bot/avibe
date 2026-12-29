@@ -38,6 +38,8 @@ export interface UseLettersResourceOptions<
   read: (signal?: AbortSignal) => Promise<TSnapshot>;
   event: 'mailboxes' | 'friends';
   shouldRefetchOnRefusal?: (refusal: TRefusal) => boolean;
+  /** Caller-side opt-out (e.g. skip fetching outside partner chats). Defaults to true. */
+  enabled?: boolean;
 }
 
 interface ReadTicket {
@@ -125,11 +127,11 @@ export function useMountedRef(): React.RefObject<boolean> {
 export function useLettersResource<
   TSnapshot extends LettersAvailabilityShape,
   TRefusal extends { error: string },
->({ read, event, shouldRefetchOnRefusal }: UseLettersResourceOptions<TSnapshot, TRefusal>) {
+>({ read, event, shouldRefetchOnRefusal, enabled: callerEnabled = true }: UseLettersResourceOptions<TSnapshot, TRefusal>) {
   const api = useContext(ApiContext);
   const { letters, capabilities } = useInstanceAuthorization();
   const routeSurfaceActive = useRouteSurfaceActive();
-  const lettersEnabled = letters === true && capabilities.is_instance_owner === true;
+  const lettersEnabled = callerEnabled && letters === true && capabilities.is_instance_owner === true;
 
   const [rawSnapshot, setRawSnapshot] = useState<TSnapshot | null>(null);
   const [rawLoadError, setRawLoadError] = useState(false);

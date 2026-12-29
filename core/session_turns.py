@@ -4175,7 +4175,7 @@ class SessionTurnManager:
                 if payload.get("source") != "user" or payload.get("platform") != "avibe":
                     continue
                 text = str(payload.get("text") or row.get("dispatch_text") or "")
-                if "#<" not in text:
+                if "#<" not in text and "@<mail:" not in text:
                     continue
                 sender = cls._sender_authorization_context(payload)
                 if sender is None:

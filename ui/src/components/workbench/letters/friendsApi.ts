@@ -129,6 +129,9 @@ export interface LetterSentRequest {
 export interface OwnPartner {
   name: string;
   display: string | null;
+  /** The owner's own name for this partner, if given. */
+  called?: string | null;
+  remark?: string | null;
   last: string | null;
   with: FriendDealing[];
 }
@@ -303,7 +306,14 @@ const parseKeyChanged = (raw: unknown): FriendKeyChanged | null => {
 const parseOwnPartner = (raw: unknown): OwnPartner | null => {
   const name = isRecord(raw) ? nonEmptyStr(raw.name) : null;
   if (!isRecord(raw) || !name) return null;
-  return { name, display: nonEmptyStr(raw.display), last: nullableStr(raw.last), with: parseItems(raw.with, parseFriendDealing) };
+  return {
+    name,
+    display: nonEmptyStr(raw.display),
+    ...(raw.called !== undefined ? { called: nonEmptyStr(raw.called) } : {}),
+    ...(raw.remark !== undefined ? { remark: nonEmptyStr(raw.remark) } : {}),
+    last: nullableStr(raw.last),
+    with: parseItems(raw.with, parseFriendDealing),
+  };
 };
 
 export function parseOwnAvibe(raw: unknown): OwnAvibe | null {

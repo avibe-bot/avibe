@@ -370,7 +370,7 @@ def composer_delivery_key(
                 {"token": a["token"]} if isinstance(a, dict) and a.get("token") else a for a in attachments
             ]
     if isinstance(body.get("references"), list):
-        targets = {"session": "session_id", "bot": "handle", "agent": "name"}
+        targets = {"session": "session_id", "bot": "handle", "agent": "name", "mail": "address"}
         refs = body.pop("references")
         for ref in refs:
             kind = ref.get("kind") if isinstance(ref, dict) else None

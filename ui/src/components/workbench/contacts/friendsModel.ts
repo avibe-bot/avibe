@@ -14,6 +14,7 @@ import {
   type LetterFriend,
   type LetterSentRequest,
   type OwnAvibe,
+  type OwnPartner,
 } from '@/components/workbench/letters/friendsApi';
 import type { OutsideFacts, QuietSenderReason } from '@/components/workbench/letters/quietMailApi';
 
@@ -386,6 +387,87 @@ export function buildFriendAndSentRows(
     ...sortFriendsForList(friends).map((friend) => buildOutsideFriendRow(friend, t, now, resolveBotName)),
     ...sent.map((item) => buildSentRequestRow(item, t)),
   ];
+}
+
+export type ContactMentionEntry = {
+  kind: 'mail';
+  address: string;
+  /** The name he gave it, else its own (for own Avibes: `display · avibe`), else the address. */
+  display_name: string;
+  /** False when unnamed (`display_name === address`), so the picker does not print the address twice. */
+  has_name: boolean;
+};
+
+/** Single UI formatter for a partner of one of his own other Avibes: his name first, else `display · avibe`. */
+export function ownPartnerLabel(
+  own: Pick<OwnAvibe, 'avibe'>,
+  partner: Pick<OwnPartner, 'name' | 'display' | 'called'>,
+): string {
+  const called = partner.called ? normalizeSingleLine(partner.called) : '';
+  if (called) return called;
+  const display = partner.display ? normalizeSingleLine(sanitizeDisplayText(partner.display)) : '';
+  return display ? `${display} · ${own.avibe}` : '';
+}
+
+/**
+ * Contacts offered in the `@` picker of partner chats: active Avibe friends,
+ * partners of his own other Avibes, and ordinary email addresses in Contacts.
+ * Ordered newest `last` then newest `since`, deduplicated strictly by address.
+ */
+export function buildContactMentionEntries(
+  friends: readonly LetterFriend[],
+  own: readonly OwnAvibe[],
+): ContactMentionEntry[] {
+  type Ranked = { entry: ContactMentionEntry; last: string | null; since: string };
+  const ranked: Ranked[] = [];
+  for (const avibe of own) {
+    for (const partner of avibe.names) {
+      const address = `${partner.name}@${avibe.avibe}`;
+      if (!address.includes('@') || /[>\s]/.test(address)) continue;
+      const label = ownPartnerLabel(avibe, partner);
+      ranked.push({
+        entry: {
+          kind: 'mail',
+          address,
+          display_name: label || address,
+          has_name: Boolean(label),
+        },
+        last: partner.last ?? null,
+        since: avibe.since,
+      });
+    }
+  }
+  for (const friend of friends) {
+    const address = friend.address.trim();
+    if (!address || !address.includes('@') || /[>\s]/.test(address)) continue;
+    const rawName = friend.name
+      ? normalizeSingleLine(friend.named ? friend.name : sanitizeDisplayText(friend.name))
+      : '';
+    ranked.push({
+      entry: {
+        kind: 'mail',
+        address,
+        display_name: rawName || address,
+        has_name: Boolean(rawName),
+      },
+      last: friend.last ?? null,
+      since: friend.since,
+    });
+  }
+  ranked.sort((a, b) => {
+    const lastDiff = compareEpochDesc(a.last, b.last);
+    if (lastDiff !== 0) return lastDiff;
+    return compareEpochDesc(a.since, b.since);
+  });
+  const seen = new Set<string>();
+  const out: ContactMentionEntry[] = [];
+  for (const { entry } of ranked) {
+    const key = entry.address.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(entry);
+  }
+  return out;
 }
 
 /** One partner of 「我的实例」: its Avibe's number and the name it writes from. */

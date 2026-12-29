@@ -5,7 +5,7 @@ import json
 from sqlalchemy import case, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from core import mail, mail_failures, mail_fetch, mail_files, mail_names, mail_own
+from core import mail, mail_failures, mail_fetch, mail_files, mail_names, mail_outside, mail_own, mail_people
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.models import (
     mail_friend_work as work, mail_friends as friends, mail_known as known_to, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs,
@@ -42,6 +42,78 @@ def caller(conn, sid):
         except mail.MailError:
             pass
     return None
+
+
+def shown_names(conn, addresses) -> dict[str, str | None]:
+    """What each address is called in his Contacts, or None when absent or unnamed.
+
+    Covers partners of his own other Avibes (his name first, else ``display · avibe``),
+    active Avibe friends, and ordinary email addresses in Contacts. Fails closed when
+    letters are not offered or the instance is not bound.
+    """
+    requested = list(dict.fromkeys(str(addr) for addr in addresses if isinstance(addr, str) and addr))
+    if not requested:
+        return {}
+    empty = {addr: None for addr in requested}
+    if not offered(conn):
+        return empty
+    try:
+        config = V2Config.load(recover=False, persist_migrations=False)
+        origin, local = config.remote_access.vibe_cloud.runtime_credentials()[:2]
+    except (OSError, ValueError):
+        return empty
+    if not origin or not local:
+        return empty
+    scope = dict(backend_origin=origin, local_instance_id=local)
+    by_addr: dict[str, str | None] = {}
+    for entry in mail_own.listed(conn, scope, {})[0]:
+        avibe = entry["avibe"]
+        for each in entry["names"]:
+            addr = f"{each['name']}@{avibe}".lower()
+            called_name = each.get("called")
+            display = each.get("display")
+            label = (
+                called_name.strip()
+                if isinstance(called_name, str) and called_name.strip()
+                else f"{display.strip()} · {avibe}"
+                if isinstance(display, str) and display.strip()
+                else None
+            )
+            by_addr[addr] = label
+    for row in conn.execute(
+        select(friends.c.name, friends.c.label, friends.c.nickname, friends.c.display_name)
+        .filter_by(**scope)
+        .where(
+            friends.c.state.in_(("friend", "stopped")),
+            friends.c.blocked_at.is_(None),
+            friends.c.added_by.is_not(mail_own.OWN),
+            friends.c.name.is_not(None),
+        )
+    ):
+        addr = f"{row.name}@{row.label}".lower()
+        name = (row.nickname or row.display_name or "").strip() or None
+        by_addr.setdefault(addr, name)
+    if mail_names.outside_released(conn):
+        shut = set(conn.scalars(select(work.c.slot).filter_by(**scope, kind="blocked")))
+        for row in conn.execute(select(work).filter_by(**scope, kind=mail_people.KIND)):
+            if mail_outside.person(row.slot) in shut:
+                continue
+            try:
+                data = json.loads(row.payload_json)
+            except (TypeError, ValueError):
+                continue
+            name = (data.get("nickname") or data.get("name") or "").strip() or None
+            by_addr.setdefault(row.slot.lower(), name)
+
+    def _lookup(addr: str) -> str | None:
+        key = addr.lower()
+        if key in by_addr:
+            return by_addr[key]
+        if key.endswith(mail._SUFFIX):
+            return by_addr.get(key.removesuffix(mail._SUFFIX))
+        return None
+
+    return {addr: _lookup(addr) for addr in requested}
 
 
 def describe(conn, out, bot, *, own=False, group=None):

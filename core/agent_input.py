@@ -603,7 +603,7 @@ class MentionedEntry:
 
 
 _TOPIC_HEADER_PREFIX_RE = re.compile(r'^Topic (?P<addr>[^\s/\],"]+?)(?:/[1-9][0-9]*)?(?: "(?P<title>[^"]*)")?(?=, |$)')
-_MENTION_ITEM_RE = re.compile(r'(?P<addr>[A-Za-z0-9_-]+)(?: "(?P<title>[^"]*)")?(?: of [a-z0-9-]+)?')
+_MENTION_ITEM_RE = re.compile(r'(?P<addr>[^\s,\[\]"]+)(?: "(?P<title>[^"]*)")?(?: of [a-z0-9-]+)?')
 
 
 def _titles_in_fact_line(line: str) -> list[tuple[str, str]]:

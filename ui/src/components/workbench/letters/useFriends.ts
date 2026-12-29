@@ -67,11 +67,12 @@ function mergeEditedFriend(prevList: LetterFriend[], updated: LetterFriend): Let
   return upsertById(prevList, merged);
 }
 
-export function useFriends() {
+export function useFriends(options?: { enabled?: boolean }) {
   const resource = useLettersResource<FriendsSnapshot, FriendsRefusal>({
     read: defaultFriendsClient.getFriends,
     event: 'friends',
     shouldRefetchOnRefusal: (refusal) => REFETCH_REFUSALS.has(refusal.error),
+    enabled: options?.enabled,
   });
   const { act, enabled, pendingMarks, snapshot } = resource;
   // Remember the exact blocked-entry object (not its id) while restoring a blocked friend:
