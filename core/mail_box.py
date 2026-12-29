@@ -448,7 +448,7 @@ def withdraw(conn, bot, number, *, address=None):
         if changed.rowcount != 1:
             raise RuntimeError("mailbox_changed")
         conn.execute(letters.update().where(letters.c.id == row.id).values(body="", subject="", size_bytes=0))
-        carded = conn.scalar(select(sending.c.row_id).where(sending.c.row_id == row.id, sending.c.state == "asks"))
+        carded = conn.scalar(select(sending.c.row_id).where(sending.c.row_id == row.id, (sending.c.state == "asks") | sending.c.approved_at.is_not(None)))
         return dict(ok=True, already=False, **fields, **(dict(card=True) if carded else {}))
     code = {"taken": "already_read", "accepted": "left"}.get(row.state, "not_delivered")
     if row.reason in mail.UNCERTAIN or row.state == "waiting":

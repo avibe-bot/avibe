@@ -206,6 +206,9 @@ def test_who_reads_only_the_json_hears_the_same(out, cards):
     assert said["note"].startswith("Your user gets this mail on a card") and "do not repeat" in said["note"]
     back = json.loads(out.shell("Two", "send", "--json", "--withdraw", f"{WU}/1")[1])
     assert back["note"] == "Its card says so to your user."
+    out.send("At four.", to=WU)  # And one that he has let go, but that has not left yet: its card stands there too.
+    _api(out.homes, "Two", "decide", id=cards[1][1], answer="send", digest=_open(out.homes, cards[1][1])["letters"][0]["digest"])
+    assert "Its card says so" in out.shell("Two", "send", "--withdraw", f"{WU}/2")[1]
     out.send(go=False)  # To somebody in his Contacts there is no card, and no word of one.
     assert "note" not in json.loads(out.shell("Two", "send", "--json", "--withdraw", f"{LI}/1")[1])
 
