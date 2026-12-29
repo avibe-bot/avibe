@@ -89,10 +89,9 @@
    *    - side === "end":
    *      - same line: fingerY in [markRect.top - tol, markRect.bottom + (DOWNWARD_PROBE_OFFSET_PT - 2)]
    *      - wrapped (mark at line end, word on next line): fingerY >= markRect.top - tol and
-   *        probeY = fingerY - DOWNWARD_PROBE_OFFSET_PT <= markRect.bottom + tol and probeY < wordMidY.
+   *        fingerY <= seamY + (DOWNWARD_PROBE_OFFSET_PT - 2) where seamY = (markRect.bottom + wordRect.top) * 0.5.
    *    - side === "start":
-   *      - probeY = fingerY + UPWARD_PROBE_OFFSET_PT >= markRect.top and fingerY <= markRect.bottom + tol
-   *      - wrapped: also probeY > wordMidY.
+   *      - probeY = fingerY + UPWARD_PROBE_OFFSET_PT >= markRect.top and fingerY <= markRect.bottom + tol.
    */
   function shouldTakeCandidateByRects({ side, markRect, wordRect, edgeRect, fingerX, fingerY }) {
     if (!markRect || !wordRect || !edgeRect) return false;
@@ -113,9 +112,8 @@
       if (sameLine) {
         return fingerY <= markRect.bottom + (DOWNWARD_PROBE_OFFSET_PT - 2);
       }
-      const probeY = fingerY - DOWNWARD_PROBE_OFFSET_PT;
-      const wordMidY = (wordRect.top + wordRect.bottom) * 0.5;
-      return probeY <= markRect.bottom + tol && probeY < wordMidY;
+      const seamY = (markRect.bottom + wordRect.top) * 0.5;
+      return fingerY <= seamY + (DOWNWARD_PROBE_OFFSET_PT - 2);
     }
 
     if (side === "start") {
@@ -648,8 +646,6 @@
 
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
-      DOWNWARD_PROBE_OFFSET_PT,
-      UPWARD_PROBE_OFFSET_PT,
       isProtectedPunctuationBoundary,
       graphemeTokens,
       classifyTouchGesture,

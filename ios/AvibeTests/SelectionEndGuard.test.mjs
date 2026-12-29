@@ -4,8 +4,6 @@ import test from 'node:test';
 
 const require = createRequire(import.meta.url);
 const {
-  DOWNWARD_PROBE_OFFSET_PT,
-  UPWARD_PROBE_OFFSET_PT,
   isProtectedPunctuationBoundary,
   graphemeTokens,
   classifyTouchGesture,
@@ -255,7 +253,7 @@ test('isProtectedPunctuationBoundary table', () => {
   }
 });
 
-test('graphemeTokens & named probe offset constants', () => {
+test('graphemeTokens', () => {
   assert.deepEqual(
     graphemeTokens('回😀晚').map((t) => [t.text, t.start, t.end]),
     [['回', 0, 1], ['😀', 1, 3], ['晚', 3, 4]],
@@ -264,8 +262,6 @@ test('graphemeTokens & named probe offset constants', () => {
     graphemeTokens('好👍🏽？').map((t) => [t.text, t.start, t.end]),
     [['好', 0, 1], ['👍🏽', 1, 5], ['？', 5, 6]],
   );
-  assert.equal(DOWNWARD_PROBE_OFFSET_PT, 38);
-  assert.equal(UPWARD_PROBE_OFFSET_PT, 4.5);
 });
 
 test('classifyTouchGesture & isPointNearSelectionHandle (dx/dy box 44 pt)', () => {
@@ -1079,20 +1075,14 @@ test('Mutation & multi-line probe-offset guards (unified bottom+36, wrapped prob
     assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect, fingerX: 99, fingerY: 259 }), false, 'rejects y=bottom+37');
     assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect, fingerX: 99, fingerY: 188 }), false, 'rejects y < top-tol');
   }
-  // 2) Wrapped y limit at end side using probeY = fingerY - 38:
+  // 2) Wrapped y limit at end side using seamY = (markRect.bottom + wordRect.top) * 0.5:
   {
     const markRect = { left: 316, right: 330, top: 232, bottom: 250, width: 14, height: 18 };
-    const wordRect = { left: 30, right: 44, top: 255, bottom: 273, width: 14, height: 18 }; // wordMidY = 264
-    // fingerY = 280 -> probeY = 242 (on line 2, < 264) -> accepted!
-    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, fingerX: 330, fingerY: 280 }), true, 'wrapped line-2 end accepts probeY=242 on mark line');
-    // fingerY = 302 -> probeY = 264 (>= wordMidY 264) -> rejected!
-    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, fingerX: 330, fingerY: 302 }), false, 'wrapped end rejects probeY >= wordMidY');
-    // fingerY = 298 -> probeY = 260 (> markRect.bottom+tol=259) -> rejected!
-    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, fingerX: 330, fingerY: 298 }), false, 'wrapped end rejects probeY > markBottom+tol');
-    // Tight lines where probeY <= markBottom+tol (230) AND probeY >= wordMidY (228):
-    const tightMark = { left: 316, right: 330, top: 200, bottom: 220, width: 14, height: 20 };
-    const tightWord = { left: 30, right: 44, top: 221, bottom: 235, width: 14, height: 14 }; // wordMidY = 228
-    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect: tightMark, wordRect: tightWord, edgeRect: tightWord, fingerX: 330, fingerY: 267 }), false, 'wrapped end rejects probeY=229 >= wordMidY=228 even when <= markBottom+tol');
+    const wordRect = { left: 30, right: 44, top: 255, bottom: 273, width: 14, height: 18 }; // seamY = 252.5
+    // fingerY = seamY + 36 = 288.5 -> accepted!
+    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, fingerX: 330, fingerY: 288.5 }), true, 'wrapped end accepts fingerY <= seamY+36');
+    // fingerY = seamY + 37 = 289.5 -> rejected!
+    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, fingerX: 330, fingerY: 289.5 }), false, 'wrapped end rejects fingerY > seamY+36');
   }
   // 3) Wrapped & bottom y limit at start side using probeY = fingerY + 4.5:
   {
@@ -1208,6 +1198,53 @@ test('24835/24839 multi-line measured-offset end-to-end cases: line-2 mark (+30 
     env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', rects[cIdx].left + 2, 255);
     env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
     assert.deepEqual(env.getOffsets(), [0, text.length], 'dragging above line 1 keeps start 0');
+  }
+});
+
+test('25799 P1 wrapped seam limit: 「…计划，」/「谢谢」 (14px) and 20px at seam+37/+39 keep next line', () => {
+  // 1) 14 px (h=18, pitch=23 -> l1=[200..218], l2=[223..241], seamY=220.5):
+  //    at x=330: y=seam+35 (255.5) takes 「，」; y=seam+37 (257.5) & seam+39 (259.5) keep 「谢谢」!
+  {
+    const l1 = '我们明天上午出发去上海开会讨论新的产品计划，';
+    const l2 = '谢谢';
+    const text = l1 + l2;
+    const rects = [...lineRects(l1, 30, 200, 14, 18), ...lineRects(l2, 30, 223, 14, 18)];
+    const seamY = (218 + 223) * 0.5; // 220.5
+    for (const [dy, expected] of [[35, [0, l1.length]], [37, [0, text.length]], [39, [0, text.length]]]) {
+      const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects }] }] });
+      const n = env.bubbles[0].nodes[0];
+      env.touchStart(37, 209);
+      env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+      env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 209, 37, 209);
+      env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 330, seamY + dy);
+      env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
+      env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'ended', 330, seamY + dy);
+      env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
+      env.runTimers();
+      assert.deepEqual(env.getOffsets(), expected, `14px wrapped 谢谢 seam+${dy}`);
+    }
+  }
+  // 2) 20 px (h=25, pitch=32 -> l1=[200..225], l2=[232..257], seamY=228.5):
+  //    at x=460: y=seam+35 (263.5) takes 「，」; y=seam+37 (265.5) & seam+39 (267.5) keep 「好的我知道了」!
+  {
+    const l1 = '我们明天上午出发去上海开会讨论新的产品计划，';
+    const l2 = '好的我知道了';
+    const text = l1 + l2;
+    const rects = [...lineRects(l1, 30, 200, 20, 25), ...lineRects(l2, 30, 232, 20, 25)];
+    const seamY = (225 + 232) * 0.5; // 228.5
+    for (const [dy, expected] of [[35, [0, l1.length]], [37, [0, text.length]], [39, [0, text.length]]]) {
+      const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects }] }] });
+      const n = env.bubbles[0].nodes[0];
+      env.touchStart(40, 212);
+      env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+      env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 40, 212, 40, 212);
+      env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 460, seamY + dy);
+      env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
+      env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'ended', 460, seamY + dy);
+      env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
+      env.runTimers();
+      assert.deepEqual(env.getOffsets(), expected, `20px wrapped 好的我知道了 seam+${dy}`);
+    }
   }
 });
 
