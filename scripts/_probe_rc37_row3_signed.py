@@ -2819,18 +2819,32 @@ def main() -> int:
         if hasattr(exc, "detail"):
             verdict["error_detail"] = getattr(exc, "detail")
         _log(f"FATAL: {exc!r} detail={getattr(exc, 'detail', None)!r}")
-        # Dump tail of back.log and vibe_remote.log to evidence for fast diagnosis.
+        # Dump tail of all runtime logs and live process census to evidence for fast diagnosis.
         try:
-            for name, path in (
+            log_pairs = [
                 ("back.log", home / "Library" / "Caches" / "avibe-row6-back" / "back.log"),
                 ("vibe_remote.log", avibe_home / "logs" / "vibe_remote.log"),
+                ("vibe_ui.log", avibe_home / "logs" / "vibe_ui.log"),
+                ("service_stderr.log", avibe_home / "logs" / "service_stderr.log"),
                 ("bootstrap.log", home / "Library" / "Application Support" / "bot.avibe.desktop" / "bootstrap.log"),
-            ):
+            ]
+            for sp in sorted((avibe_home / "logs").glob("shutdown-*.log"))[-3:]:
+                log_pairs.append((sp.name, sp))
+            for name, path in log_pairs:
                 if path.is_file():
                     (EVIDENCE_DIR / f"tail-{name}").write_text(
                         "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-200:]),
                         encoding="utf-8",
                     )
+            ps_out = subprocess.run(
+                ["/bin/ps", "-axo", "pid=,ppid=,stat=,command="],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            ).stdout
+            case_lines = [ln for ln in ps_out.splitlines() if str(case_root) in ln or "Avibe" in ln or "opencode" in ln]
+            (EVIDENCE_DIR / "ps-on-failure.txt").write_text("\n".join(case_lines) + "\n", encoding="utf-8")
         except Exception:
             pass
         return 1
