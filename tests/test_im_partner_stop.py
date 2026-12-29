@@ -24,7 +24,7 @@ from tests.test_scope_bot_routing import patch, store  # noqa: F401
 from vibe.i18n import get_translator
 
 pytestmark = pytest.mark.asyncio
-DENIED = "Only an administrator of this Avibe can stop me."
+DENIED = "Only people marked as Admin in this Avibe can stop me. The owner can change that in Settings, under Direct Messages."
 STOPPED = "I've stopped."
 GROUPS = ('slack', 'telegram', 'discord', 'lark')
 DIRECT = (*GROUPS, 'wechat')
