@@ -8824,6 +8824,28 @@ def cmd_vault_run(args):
     one_shot_grants: list[dict] = []
     handoff_started = False
     requested_grant_id: str | None = None
+    standalone: subprocess.Popen | None = None
+
+    def _spawn_standalone(*args, **kwargs) -> subprocess.Popen:
+        # Latch signals until we own the handle, not through the blocking
+        # envelope write or wait. A second signal cannot interrupt cleanup.
+        nonlocal standalone
+        with signal_guard.critical():
+            standalone = subprocess.Popen(*args, **kwargs)
+        return standalone
+
+    def _record_delivery(code: int) -> None:
+        # A nonzero standalone status can also be avault's own pre-spawn
+        # error. Don't count an ambiguous use in temporary history.
+        confirmed = [identity for identity in audit_identities
+                     if identity.expires_at is None or grant is not None or code == 0]
+        try:
+            with engine.begin() as conn:
+                vault_service.record_deliveries(
+                    conn, confirmed, requester={"source": "cli", "pid": os.getpid()}, mode="run"
+                )
+        except Exception:
+            pass
 
     def _take_one_shot_grants() -> list[dict]:
         """Retire local reservation ownership exactly once inside a critical section."""
@@ -8964,7 +8986,9 @@ def cmd_vault_run(args):
                 else:
                     _check_vault_temporary_handoff(engine, audit_identities, mode="run")
                     handoff_started = True
-                    exit_code, delivered = _run_delivery_result(api.avault_deliver_run(secrets, command_argv))
+                    exit_code, delivered = _run_delivery_result(
+                        api.avault_deliver_run(secrets, command_argv, spawn=_spawn_standalone)
+                    )
             except vault_service.SecretExpiredError as exc:
                 with signal_guard.critical(raise_on_exit=False):
                     _release_one_shot_reservations(engine, _take_one_shot_grants())
@@ -9060,30 +9084,27 @@ def cmd_vault_run(args):
                 grants_to_finalize = _take_one_shot_grants()
                 if delivered:
                     _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
-                    # Standalone avault returns the same status channel for a child failure
-                    # and its own pre-spawn errors. Nonzero is not proof of a completed use
-                    # for temporary history; leave ordinary audit and reservation behavior intact.
-                    confirmed = [identity for identity in audit_identities
-                                 if identity.expires_at is None or grant is not None or exit_code == 0]
-                    try:
-                        with engine.begin() as conn:
-                            vault_service.record_deliveries(
-                                conn, confirmed, requester={"source": "cli", "pid": os.getpid()}, mode="run"
-                            )
-                    except Exception:
-                        pass
+                    _record_delivery(exit_code)
                 else:
                     _release_one_shot_reservations(engine, grants_to_finalize)
+                standalone = None
             return exit_code
         except (_VaultRunInterrupted, KeyboardInterrupt) as exc:
+            exit_code = exc.exit_code if isinstance(exc, _VaultRunInterrupted) else 130
             with signal_guard.critical(raise_on_exit=False):
+                if standalone is not None:
+                    from core.process_isolation import interrupt_foreground_process
+
+                    interrupt_foreground_process(standalone, signal.SIGINT if exit_code == 130 else signal.SIGTERM)
                 grants_to_finalize = _take_one_shot_grants()
                 if engine is not None and grants_to_finalize:
                     if handoff_started:
                         _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
                     else:
                         _release_one_shot_reservations(engine, grants_to_finalize)
-            return exc.exit_code if isinstance(exc, _VaultRunInterrupted) else 130
+                if standalone is not None:
+                    _record_delivery(exit_code)
+            return exit_code
 
 
 def _wait_for_provision(request_id: str, *, timeout: float, poll_interval: float = 2.0) -> dict | None:

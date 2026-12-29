@@ -606,6 +606,55 @@ def _windows_process_tree(process: psutil.Process) -> list[psutil.Process]:
     return children + [process]
 
 
+def interrupt_foreground_process(process: subprocess.Popen, sig: int) -> None:
+    """Stop only this child's tree, never the caller's (possibly shared) job.
+
+    Keep psutil's PID/birth handles across reparenting. Don't look up the
+    descendants by environment: they may be the recipients of a secret.
+    The caller holds the Popen and does not wait concurrently.
+    """
+    if process.poll() is not None:
+        return
+    deadline = time.monotonic() + 2.0
+    try:
+        descendants = psutil.Process(process.pid).children(recursive=True)
+    except (psutil.Error, OSError):
+        descendants = []
+    if os.name != "nt":
+        for child in descendants:
+            try:
+                child.send_signal(sig)
+            except (psutil.Error, OSError):
+                pass
+    # On Windows the root was launched with CREATE_NEW_PROCESS_GROUP.
+    # Windowless children have no console; still force them down below.
+    try:
+        process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else sig)
+    except OSError:
+        pass
+
+    # Popen alone reaps the direct child. Its exit does not prove that the
+    # command (or a grandchild ignoring termination) has exited.
+    for force, end in ((False, deadline - 1.25), (True, deadline)):
+        if force:
+            for child in descendants:
+                try:
+                    child.kill()
+                except (psutil.Error, OSError):
+                    pass
+            try:
+                process.kill()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=max(0.0, end - time.monotonic()))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        _, descendants = psutil.wait_procs(descendants, timeout=max(0.0, end - time.monotonic()))
+        if not descendants and process.returncode is not None:
+            return
+
+
 def _terminate_windows_process_tree(
     logger: logging.Logger,
     label: str,
