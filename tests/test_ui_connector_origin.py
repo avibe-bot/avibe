@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -358,7 +359,7 @@ with socket.create_connection(('127.0.0.1', port), timeout=3) as sock:
             if recorded:
                 _record(child.pid)
             child.stdin.write(b'start\n')
-            assert await asyncio.wait_for(child.stdout.readline(), 5) == b'ready\n'
+            assert await asyncio.wait_for(child.stdout.readline(), 5) in (b'ready\n', b'ready\r\n')
             sent.set()
             await asyncio.wait_for(done.wait(), 5)
             assert actions == ([] if recorded else ['/upload'])
@@ -595,12 +596,25 @@ async def test_clock_steps_keep_connector_and_local_opens_settled(connector, mon
     scans = Mock(wraps=psutil.pids)
     monkeypatch.setattr(psutil, 'pids', scans)
     original = psutil.Process.create_time
-    async with _listener() as client:
+    connections = []
+
+    async def observe(scope, receive, send):
+        connections.append(scope['state'][local_origin._KEY])
+        await ui.app(scope, receive, send)
+
+    async with _listener(observe) as client, httpx.AsyncClient(base_url=client.base_url, trust_env=False) as held:
         _nonlocal(await connector(client, keep=True))
+        await _settled(connections[0].table)
         assert scans.call_count == 1
+        before = await held.get('/api/session')
+        assert before.json()['author_id'] == 'local'
+        assert connections[-1].lookup.result() is local_origin._Origin.LOCAL
         for step in (15, -15, 7200, -7200):
             monkeypatch.setattr(psutil.Process, 'create_time', lambda process, delta=step: original(process) + delta)
             lookups.clear()
+            same = await held.get('/api/session')
+            assert same.extensions['network_stream'] is before.extensions['network_stream']
+            assert same.json()['author_id'] == 'local' and not lookups
             replies = await asyncio.gather(*(client.get('/api/session', headers={'Connection': 'close'})
                                              for _ in range(3)))
             assert all(r.status_code == 200 and r.json()['author_id'] == 'local' for r in replies)
@@ -628,10 +642,71 @@ async def test_replaced_identity_rechecks_record_and_scan(bound, monkeypatch):
     monkeypatch.setattr(psutil.Process, '_get_ident', lambda p: (p.pid, original(p)[1] + 1))
     with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
         scope = _accepted(stack, server, table)
-        await local_origin.check(scope)
+        assert not await local_origin.check(scope)
         await _settled(table)
         assert scans.call_count == 2
         assert not await local_origin.check({**scope, 'state': {local_origin._KEY: scope['state'][local_origin._KEY]}})
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX unreaped child')
+@pytest.mark.parametrize('initial', [True, False], ids=['already-exited', 'exit-after-publication'])
+async def test_unreaped_connector_does_not_repeat_discovery(bound, monkeypatch, initial):
+    table = local_origin._Connectors()
+    publish = Mock(wraps=table._publish)
+    scans = Mock(wraps=table._scan)
+    monkeypatch.setattr(table, '_publish', publish)
+    monkeypatch.setattr(table, '_scan', scans)
+    with subprocess.Popen([sys.executable, '-I', '-c', 'import sys; sys.stdin.read()'], stdin=subprocess.PIPE) as child:
+        process = psutil.Process(child.pid)
+        _record(child.pid)
+        monkeypatch.setattr(psutil, 'pids', lambda: [child.pid])
+        if not initial:
+            await _settled(table)
+            assert process in table._known
+        child.stdin.close()
+
+        async def exited():
+            while process.status() != psutil.STATUS_ZOMBIE:
+                await asyncio.sleep(.01)
+
+        await asyncio.wait_for(exited(), 5)
+        with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+            if not initial:
+                assert await local_origin.check(_accepted(stack, server, table))
+            await _settled(table)
+            assert not table._known
+            for _ in range(3):
+                scope = _accepted(stack, server, table)
+                assert await local_origin.check(scope)
+                assert scope['state'][local_origin._KEY].lookup.result() is local_origin._Origin.LOCAL
+            assert process.status() == psutil.STATUS_ZOMBIE
+            assert publish.call_count == scans.call_count == (1 if initial else 2)
+
+
+async def test_two_workers_reconsider_same_lifetime_once(bound, monkeypatch):
+    _record()
+    table = local_origin._Connectors()
+    await _settled(table)
+    publish = Mock(wraps=table._publish)
+    scans = Mock(wraps=table._scan)
+    monkeypatch.setattr(table, '_publish', publish)
+    monkeypatch.setattr(table, '_scan', scans)
+    both = threading.Barrier(2, timeout=3)
+
+    def disappeared(process, kind):
+        both.wait()
+        raise psutil.NoSuchProcess(process.pid)
+
+    monkeypatch.setattr(psutil.Process, 'net_connections', disappeared)
+    with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+        scopes = [_accepted(stack, server, table) for _ in range(2)]
+        assert all(await asyncio.gather(*(local_origin.check(scope) for scope in scopes)))
+        await _settled(table)
+        assert publish.call_count == scans.call_count == 1
+        assert not table._known
+        follow = _accepted(stack, server, table)
+        assert await local_origin.check(follow)
+        assert follow['state'][local_origin._KEY].lookup.result() is local_origin._Origin.LOCAL
 
 
 async def test_process_gone_after_socket_match_is_not_settled(bound, monkeypatch):
@@ -658,18 +733,88 @@ async def test_origin_dependencies_ready_before_lookup(bound, monkeypatch):
             raise ImportError(f'dlopen failed with errno={errno.EMFILE}')
         return original(name, globals, *args, **kwargs)
 
+    holder = Mock(wraps=local_caller._at_the_other_end)
+    monkeypatch.setattr(local_caller, '_at_the_other_end', holder)
     with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
         scope = _accepted(stack, server, table)
+        peer = stack.enter_context(socket.create_connection(server.getsockname(), timeout=2))
+        sock = stack.enter_context(server.accept()[0])
+        sock.settimeout(2)
+        peer.sendall(b'x')
+        assert sock.recv(1, socket.MSG_PEEK) == b'x'
         monkeypatch.setattr(builtins, '__import__', exhausted)
         assert not await local_origin.check(scope)
         assert scope['state'][local_origin._KEY].lookup is not None
+        # A miss with pending bytes goes through both socket reads and holder resolution.
+        monkeypatch.setattr(next(iter(table._known)), 'net_connections', lambda kind: [])
+        result = await asyncio.to_thread(table.local, sock, sock.getpeername(), sock.getsockname())
+        holder.assert_called_once()
+        assert result is local_origin._Origin.CONNECTOR
 
 
 async def test_missing_origin_dependency_at_install_keeps_serving(bound, monkeypatch, caplog):
-    monkeypatch.setattr(local_origin, '_prepare', Mock(side_effect=ImportError('unavailable')))
+    prepare = Mock(side_effect=ImportError('private-details'))
+    monkeypatch.setattr(local_origin, '_prepare', prepare)
+    tables = []
+
+    async def observe(scope, receive, send):
+        tables.append(scope['state'][local_origin._KEY].table)
+        await ui.app(scope, receive, send)
+
+    async with _listener(observe) as client:
+        for _ in range(3):
+            assert (await client.get('/api/session')).json()['author_id'] == 'local'
+    assert prepare.call_count == 1 and tables[0]._counts['prepare_failed'] == 3
+    assert 'reason=ImportError' in caplog.text and 'private-details' not in caplog.text
+    assert caplog.messages.count('Local origin inspection off until next start: ImportError') == 1
+
+
+@pytest.mark.parametrize('part', ['socket', 'caller', 'home', 'settings'])
+async def test_optional_origin_dependency_preserves_recorded_connector(bound, monkeypatch, caplog, part):
+    _record()
+    monkeypatch.setattr(local_origin, f'_prepare_{part}', Mock(side_effect=ImportError('unavailable')))
     async with _listener() as client:
-        assert (await client.get('/api/session')).json()['author_id'] == 'local'
-    assert 'reason=ImportError' in caplog.text
+        _nonlocal(await client.get('/api/session'))
+    assert 'reason=ImportError' in caplog.text and 'off until next start' not in caplog.text
+
+
+@pytest.mark.parametrize('failure', [OSError(errno.EMFILE, 'test'), MemoryError(),
+                                     ImportError(f'dlopen failed (errno={errno.EMFILE})'),
+                                     RuntimeError("can't start new thread")])
+async def test_preparation_retries_pressure_on_next_lookup(bound, monkeypatch, caplog, failure):
+    _record()
+    prepare = local_origin._prepare
+    attempts = []
+
+    def transient():
+        attempts.append(1)
+        if len(attempts) <= 2:
+            raise failure
+        prepare()
+
+    monkeypatch.setattr(local_origin, '_prepare', transient)
+    table = local_origin._Connectors()
+    table.start()
+    with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+        scope = _accepted(stack, server, table)
+        conn = scope['state'][local_origin._KEY]
+        assert not await local_origin.check(scope)
+        assert len(attempts) == 2 and conn.lookup is None
+        assert not await local_origin.check({**scope, 'state': {local_origin._KEY: conn}})
+        assert len(attempts) == 3 and conn.lookup.result() is local_origin._Origin.CONNECTOR
+    assert 'off until next start' not in caplog.text
+
+
+def test_origin_install_and_native_socket_reads(bound):
+    table = local_origin._Connectors()
+    assert table._ready and not table._missing
+    with socket.create_server(('127.0.0.1', 0)) as server, socket.create_connection(server.getsockname()) as peer:
+        with server.accept()[0] as sock:
+            sock.settimeout(2)
+            assert local_origin._connected(sock) and local_origin._unread(sock) == 0
+            peer.sendall(b'x')
+            assert sock.recv(1, socket.MSG_PEEK) == b'x'
+            assert local_origin._unread(sock) == 1
 
 
 @pytest.mark.parametrize(('read', 'error', 'retry'), [('_connected', 10054, True), ('_unread', 10057, True),
@@ -720,6 +865,44 @@ async def test_executable_file_identity_across_spellings(bound, monkeypatch, tmp
     await _settled(table)
     with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
         assert not await local_origin.check(_accepted(stack, server, table))
+
+
+async def test_slow_executable_only_holds_its_own_folder_read(bound, monkeypatch, tmp_path):
+    from core.folder_health import read_folder_sync
+
+    head = tmp_path / 'one' / 'cloudflared'
+    other = tmp_path / 'two' / 'other'
+    slow = tmp_path / 'three' / 'cloudflared'
+    for path in (head, other, slow):
+        path.parent.mkdir()
+        path.touch()
+    remote_access._state_path().write_text(json.dumps({'binary_path': str(head)}))
+    entered, release = threading.Event(), threading.Event()
+    original = local_origin._file_id
+    reads = []
+
+    def identity(path):
+        reads.append(path)
+        if path == os.path.normcase(slow):
+            entered.set()
+            release.wait(5)
+        return original(path)
+
+    monkeypatch.setattr(local_origin, '_file_id', identity)
+    async with _client_process() as (second, _), _client_process() as (third, _):
+        names = {os.getpid(): str(head), second: str(other), third: str(slow)}
+        monkeypatch.setattr(psutil, 'pids', lambda: list(names))
+        monkeypatch.setattr(type(psutil.Process()._proc), 'exe', lambda process: names[process.pid])
+        table = local_origin._Connectors()
+        try:
+            await _settled(table)
+            assert entered.is_set() and not release.is_set()
+            assert {p.pid for p in table._known} == {os.getpid()}
+            assert await asyncio.to_thread(read_folder_sync, os.path.normcase(head), head.is_file, timeout=.5)
+            assert os.path.normcase(other) not in reads
+            assert table._scan_result is local_origin._Origin.UNAVAILABLE
+        finally:
+            release.set()
 
 
 @pytest.mark.parametrize('candidate', [False, True])
