@@ -695,31 +695,41 @@ class LoopbackApiClient:
         payload: dict[str, Any] | None = None,
         timeout: float = 45.0,
     ) -> dict[str, Any]:
-        headers = {"Origin": self.base_url, "Host": f"127.0.0.1:{self.port}"}
-        data: bytes | None = None
-        if method != "GET":
-            headers["X-Vibe-CSRF-Token"] = self._ensure_csrf()
-            headers["Content-Type"] = "application/json"
-            data = json.dumps(payload if payload is not None else {}).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.base_url}{path}", data=data, headers=headers, method=method
-        )
-        try:
-            with self.opener.open(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-                return json.loads(raw) if raw.strip() else {}
-        except urllib.error.HTTPError as exc:
-            if exc.code == 403 and method != "GET":
-                self._csrf = None
+        engine_deadline = time.monotonic() + 30.0
+        while True:
+            headers = {"Origin": self.base_url, "Host": f"127.0.0.1:{self.port}"}
+            data: bytes | None = None
+            if method != "GET":
                 headers["X-Vibe-CSRF-Token"] = self._ensure_csrf()
-                req2 = urllib.request.Request(
-                    f"{self.base_url}{path}", data=data, headers=headers, method=method
-                )
-                with self.opener.open(req2, timeout=timeout) as resp:
+                headers["Content-Type"] = "application/json"
+                data = json.dumps(payload if payload is not None else {}).encode("utf-8")
+            req = urllib.request.Request(
+                f"{self.base_url}{path}", data=data, headers=headers, method=method
+            )
+            try:
+                with self.opener.open(req, timeout=timeout) as resp:
                     raw = resp.read().decode("utf-8", errors="replace")
                     return json.loads(raw) if raw.strip() else {}
-            raw = exc.read().decode("utf-8", errors="replace")
-            raise Row6Error(f"http_{method}_{path}_{exc.code}:{raw[:240]}") from exc
+            except urllib.error.HTTPError as exc:
+                if exc.code == 403 and method != "GET":
+                    self._csrf = None
+                    headers["X-Vibe-CSRF-Token"] = self._ensure_csrf()
+                    req2 = urllib.request.Request(
+                        f"{self.base_url}{path}", data=data, headers=headers, method=method
+                    )
+                    with self.opener.open(req2, timeout=timeout) as resp:
+                        raw = resp.read().decode("utf-8", errors="replace")
+                        return json.loads(raw) if raw.strip() else {}
+                raw = exc.read().decode("utf-8", errors="replace")
+                if (
+                    exc.code == 503
+                    and path.startswith("/api/models/")
+                    and "engine_down" in raw
+                    and time.monotonic() < engine_deadline
+                ):
+                    time.sleep(1.5)
+                    continue
+                raise Row6Error(f"http_{method}_{path}_{exc.code}:{raw[:240]}") from exc
 
 
 @dataclass(frozen=True)
