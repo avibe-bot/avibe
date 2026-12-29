@@ -10,7 +10,6 @@ import pytest
 
 from tests.test_device_host_compatibility import _capture, _drain, _durable_rows, _host_observer, _pair
 from tests.test_device_session_e2e import (  # noqa: F401 - fixture dependencies
-    ANSWER,
     _until,
     device_codec,
     device_home,
@@ -25,11 +24,14 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(os.name == "nt", reason="R
 
 
 @pytest.mark.parametrize("case,question,reply", [
+    ("greeting", "Hello!", "Hello!"),
     ("volume", "声音大一点", "音量调到55了。"),
     ("mute", "静音", "已静音。"),
     ("battery", "还有多少电", "电量还剩67%。"),
     ("timeout", "还有多少电", "设备响应超时，暂时无法确认结果。"),
     ("unsupported", "还有多少电", "这台设备不支持查询状态。"),
+    ("ambiguous_date", "What’s the date?", None),
+    ("ambiguous_date_full", "What is the date?", None),
     ("miss", "请检查测试文件，然后告诉我结果。", None),
     ("old_firmware", "声音大一点", None),
 ])
@@ -67,7 +69,7 @@ async def test_managed_controls_keep_local_results_out_of_partner_delivery(
                 "wakeword_id": "xiaowai-xiaowai", "session_id": hello["session_id"],
             })
             rid = await _capture(ws)
-            if reply is not None:
+            if reply is not None and case != "greeting":
                 expected = ["self.get_device_status"]
                 if case in {"volume", "mute"}:
                     expected.append("self.audio_speaker.set_volume")
@@ -90,6 +92,7 @@ async def test_managed_controls_keep_local_results_out_of_partner_delivery(
                             value = True
                         response["result"] = {"isError": False, "content": [{"type": "text", "text": json.dumps(value)}]}
                     await ws.send_json({"type": "mcp", "session_id": hello["session_id"], "payload": response})
+            if reply is not None:
                 await _until(lambda: bool(spoken), "local confirmation reached speech")
                 [conversation] = runtime.controller.device_sessions.conversations.values()
                 envelope = conversation.envelope
@@ -99,7 +102,7 @@ async def test_managed_controls_keep_local_results_out_of_partner_delivery(
             sessions = runtime.controller.device_sessions
             [conversation] = sessions.conversations.values()
             assert conversation.envelope is None
-            assert sessions.pending[conversation.binding] == {}
+            assert set(sessions.pending[conversation.binding]) == (set() if reply else {rid})
             calls = observed["calls"]
             _, transcribe, peer, result = next(call for call in calls if call[1]["action"] == "transcribe")
             assert result["ok"] and peer.pid == conversation.binding.launch.pid
@@ -108,14 +111,16 @@ async def test_managed_controls_keep_local_results_out_of_partner_delivery(
             assert [args.get("phase", "drained") for args, _ in receipts] == ["started", "drained"]
             assert all(args["request_id"] == rid and args["segment_ids"] == ["s1"] and result["ok"]
                        for args, result in receipts)
-            assert spoken == [reply or ANSWER]
+            assert spoken == [reply or "I'll ask Vibey to handle it."]
             rows, deliveries = _durable_rows(runtime)
             if reply is not None:
                 assert not rows and not deliveries and not runtime.tool.calls
                 assert not runtime.harness.provider.requests
-                assert not any(args["action"] == "chat_stream" for _, args, _, _ in calls)
+                assert sum(args["action"] == "chat_stream" for _, args, _, _ in calls) == int(case == "greeting")
                 assert runtime.controller.device_chat is None
             else:
+                await _until(lambda: runtime.finished.is_set(), "partner tool finished")
+                rows, deliveries = _durable_rows(runtime)
                 assert len(deliveries) == 1 and len(runtime.tool.calls) == 1
                 assert [row["content_text"] for row in rows if row["type"] == "user"] == [question]
                 assert not tool_calls
