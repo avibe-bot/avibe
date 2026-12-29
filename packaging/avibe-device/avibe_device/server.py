@@ -634,6 +634,9 @@ class Conversation:
                     if self._is_detect(message):
                         wake = self._defer_notify_wake(wake, message)
                         continue
+                    if message == {**control, "state": "abandoned"}:
+                        state = "abandoned"
+                        break
                     if not isinstance(message, dict) or any(message.get(k) != v for k, v in control.items()):
                         raise ValueError("control_mismatch")
                     state = message.get("state")
@@ -643,6 +646,12 @@ class Conversation:
             if state == "ready":
                 self._timing("notify_ready")
                 break
+            if state == "abandoned":
+                # The firmware can abandon during the chime and emit detect
+                # after returning to Idle. Retire the offer before handing off.
+                await release(retire=True)
+                queued = self._queued()
+                return self._defer_notify_wake(wake, queued) if queued is not None else wake
             wake = wake if wake is not None else self._queued()
             if wake is None and attempt == 0:
                 wake, _ = await self._wake_or(asyncio.sleep(NOTIFY_BUSY_BACKOFF))

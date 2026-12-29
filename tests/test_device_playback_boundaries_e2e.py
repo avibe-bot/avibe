@@ -15,7 +15,7 @@ from core.handlers import device_voice
 from storage.models import mail_friends, messages
 from tests.test_device_host_compatibility import _capture, _drain, _host_observer, _pair, _pending_window, _wake
 from tests.test_device_idle_link_e2e import (
-    LONG, SHORT, await_commit, begin_work, clocked, expect_badge, expect_notification, idle_hello, playback,
+    LONG, SHORT, await_commit, begin_work, clocked, expect_badge, expect_notification, idle_hello, no_wire, playback,
     ready, use_result, wake,
 )
 from tests.test_device_idle_scan_concurrency import seed_window
@@ -28,6 +28,51 @@ from vibe import voicebox_settings
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(os.name == "nt", reason="POSIX managed listener")]
 CLOSED = (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED)
+
+
+@pytest.mark.parametrize("response", ["wake", "no_detect", "wrong_id", "duplicate"])
+async def test_chime_abandonment_before_ready_returns_to_normal_idle(device_runtime, monkeypatch, response):
+    runtime = device_runtime
+    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T12:00:00", seconds=600)
+    use_result(runtime, LONG)  # The badge stays; the over-budget result will not speak on a silent wake.
+    observed = _host_observer(monkeypatch)
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, voicebox_settings.state_dir())
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin, autoping=False) as ws:
+            sid = await idle_hello(ws)
+            rid, end = await begin_work(ws, sid, runtime)
+            await await_commit(runtime, clock, completed)
+            await ws.send_json(end)
+            await expect_badge(ws, sid, 1)
+            offer = await expect_notification(ws, sid)
+            terminal = {"type": "notify", "state": "abandoned", "session_id": sid,
+                        "notify_id": "other" if response == "wrong_id" else offer["notify_id"]}
+            await ws.send_json(terminal)
+            if response == "duplicate":
+                await ws.send_json(terminal)
+            if response in {"wrong_id", "duplicate"}:
+                assert (await ws.receive(timeout=5)).type in CLOSED
+            else:
+                if response == "wake":
+                    await wake(ws, sid)
+                    await _capture(ws, silent=True)
+                    end = await ws.receive_json(timeout=5)
+                    assert end == {"type": "conversation", "state": "end", "session_id": sid}
+                    await ws.send_json(end)
+                await no_wire(ws, 1.25)
+                await ws.ping(b"idle")
+                pong = await ws.receive(timeout=2)
+                assert pong.type == aiohttp.WSMsgType.PONG and pong.data == b"idle"
+                releases = [args for _, args, _, reply in observed["calls"]
+                            if args["action"] == "idle_release" and reply["ok"]]
+                assert [(args["request_id"], args["retire"]) for args in releases] == [(offer["notify_id"], True)]
+                actions = [args for _, args, _, _ in observed["calls"]]
+                assert sum(args["action"] == "idle_begin" for args in actions) == (2 if response == "wake" else 1)
+                assert not any(args["action"] == "idle_retry" or
+                               args["action"] == "playback" and args["request_id"] == offer["notify_id"]
+                               for args in actions)
+            assert not _pending_window(runtime)["requests"][rid]["settled"]
+            assert len(runtime.tool.calls) == 1
 
 
 @pytest.mark.parametrize("order", [

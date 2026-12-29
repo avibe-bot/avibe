@@ -258,10 +258,14 @@ local gate. The original exact-head evidence remains attached to its own SHA.
   revisions. It does not re-render the audio: a changed display name cannot
   refuse a receipt for the unchanged raw revision that actually played.
 - A chime handoff can retain one validated wake while waiting for the matching
-  current notify terminal. The firmware can abandon and return to Idle without
-  acknowledging a crossed cancel. A matching abandoned or cancelled is valid
-  in the cancel wait; the ready timeout still requires abandoned. No change to
-  the earlier busy retry, negotiated frames or any existing deadline.
+  current notify terminal. During the initial five-second wait, an exact
+  `notify/abandoned` retires the offer. A queued detect resumes ordinary wake
+  handling on the same connection; otherwise the host returns to idle without
+  waiting for detect, sending cancel or retrying the offer. The firmware can
+  also abandon without acknowledging a crossed cancel. Matching abandoned or
+  cancelled is valid in the cancel wait; the ready timeout still requires
+  abandoned. Duplicate and stale controls are rejected. No change to the busy
+  retry, negotiated frames or any existing deadline.
 - A verified pre-start whole envelope that produces too many encoded frames
   records one fingerprint of its prepared output partition and rendering in
   that existing request entry. Identical retry can skip to the next result,
@@ -273,7 +277,7 @@ local gate. The original exact-head evidence remains attached to its own SHA.
   in its original transaction.
 
 The known old-writer and official restore boundaries above remain. The hour
-soak proved the previous exact head's idle timer, keepalive and silent wake on
-one epoch. The follow-up does not change those loop timings; the changed
-notification terminal and playback transitions instead need direct managed WSS
-checks. No physical board, service or provider test is implied.
+soak on `7c64183` proved that head's idle timer, keepalive and silent wake on
+one epoch. Because this follow-up changes notification and idle handoff, it
+needs its own isolated exact-head soak as well as direct managed WSS transition
+tests. Neither gate implies a physical board, service or provider run.
