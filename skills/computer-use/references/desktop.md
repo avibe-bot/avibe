@@ -29,8 +29,8 @@ await computer.desktop.input(frame.frame_id, { kind: "click", point: { display_i
   tab, backspace, up, a letter), `{ kind: "hotkey", key: "a", modifiers:
   ["cmd"] }` (`ctrl` on Windows; 1–4 of `cmd`, `shift`, `option`, `ctrl`, `fn`
   on macOS; `ctrl`, `shift`, `alt`, `win` on Windows; not window tools'
-  `keys`), and `{ kind: "type", text: "Quarterly notes" }` (1–64 chars; stops
-  if that window changes (on macOS, even its title)). Shortcuts may do
+  `keys`), and `{ kind: "type", text: "Quarterly notes" }` (1–2000 chars;
+  stops on window change with `characters_sent`). Shortcuts may do
   nothing; observe to check.
 - **Apps.** `app.launch()` (macOS; `.exe` path on Windows per `SKILL.md`)
   does not guarantee focus or a window. Click a window or call
