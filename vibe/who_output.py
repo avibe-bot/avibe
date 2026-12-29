@@ -74,7 +74,7 @@ def _session(row, *, full=False, show_waits=True):
     origin = f" · from {row['from']}" if row["from"] is not None else ""
     lines = [f"{row['ref']} {row['title']} · {_state(row)}{origin}"]
     own = None if row.get("in_hand") else row["own_line"]
-    lines.extend(f"  in hand: {held}" for held in _in_hand(row, f"{row['session_id']}/"))
+    lines.extend(f"  in hand: {held}" for held in _in_hand(row, f"{row.get('session_id', '')}/"))
     if own:
         n = own["turns_since"]
         note = f"set {_age(own['age_seconds'])} ago, {n}{'+' if own['more_turns'] else ''} Turn{'s' if n != 1 else ''} since"

@@ -224,6 +224,7 @@ class _DetailBatch:
         self.watches: dict[str, list[tuple[str, str]]] = {}
         self.tasks: dict[str, list[str]] = {}
         self.children: dict[str, tuple[list[str], bool]] = {}
+        self.in_hand: dict[str, list[dict]] = {}
 
 
 class Roster:
@@ -403,6 +404,7 @@ class Roster:
             batch.quota_waits[sid] = wait
             batch.live_states[sid] = ("waiting_for_quota", wait["since"])
         self._prefetch_live_states(sids, batch)
+        self._prefetch_in_hand(sids, batch)
         idle = [sid for sid in dict.fromkeys(sids) if sid and batch.live_states.get(sid) is None and sid not in batch.latest_turns]
         if not idle:
             return
@@ -1084,7 +1086,7 @@ class Roster:
             doing_source="own_line" if fresh else ("goal" if raw_goal else "none"),
             waits_detail=waits_detail,
             own_line=own,
-            in_hand=self.in_hand(sid),
+            in_hand=self.in_hand(sid, _batch),
             last=last or None,
             waits=waits,
             project=row["project"],
@@ -1094,11 +1096,21 @@ class Roster:
             digest=None,
         )
 
-    def in_hand(self, sid):
+    def in_hand(self, sid, _batch: _DetailBatch):
         """By name, so that somebody else can wait for it (``storage.matters``)."""
-        return [dict(name=name, line=line, waiting=waiting) for name, line, waiting in self.query(
-            "SELECT m.name, m.line, (SELECT count(*) FROM session_waits w WHERE w.on_session = m.session_id AND w.on_key = m.key AND w.came_with IS NULL) "
-            "FROM session_matters m WHERE m.session_id=? AND m.ended IS NULL ORDER BY m.begun_at, m.key", sid)]
+        self._prefetch_in_hand([sid], _batch)
+        return _batch.in_hand[sid]
+
+    def _prefetch_in_hand(self, sids, batch: _DetailBatch) -> None:
+        wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in batch.in_hand]
+        rows = []
+        for chunk in _chunks(wanted, _IN_BATCH_SIZE):
+            rows += self.query(
+                "SELECT m.session_id, m.name, m.line, m.begun_at, (SELECT count(*) FROM session_waits w WHERE w.on_session = m.session_id AND w.on_key = m.key "
+                f"AND w.came_with IS NULL) AS waiting FROM session_matters m WHERE m.session_id IN ({_placeholders(len(chunk))}) AND m.ended IS NULL", *chunk)
+        for sid in wanted:
+            batch.in_hand[sid] = [dict(name=row["name"], line=row["line"], waiting=row["waiting"])
+                                  for row in sorted((row for row in rows if row["session_id"] == sid), key=lambda row: (row["begun_at"], row["name"]))]
 
     def dispatch_peers(self, sender, *, active_since=None):
         # One accepted dispatch per distinct peer, not one row per historical Run.
