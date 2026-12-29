@@ -26,6 +26,7 @@ WEB = re.compile(r"(?:https?|mailto):", re.I)
 _FILE = re.compile(r"file:(?://(?:localhost)?(?=/))?", re.I)
 #: By its form a definition of a link. `[Note]: thanks!` is one too, and in the page all of them are words: one counts only where it leads to a path.
 _DEFINITION = re.compile(r"^[ \t>]*\[[^\]\n]+\]:[ \t]*<?([^\s>]+)", re.M)
+_TITLE = re.compile(r"""\s+("[^"\n]*"|'[^'\n]*'|\([^()\n]*\))\s*\)""")  # Behind a destination. Nobody would see it.
 _LOCAL = re.compile(r"(?:file:|/|~[^\s/\\]*[/\\]|\.\.?/|\\\\|[a-z]:[\\/])", re.I)
 _ENDS = r"(?![A-Za-z0-9_\-/]|\.[A-Za-z0-9])"  # So /a/b.png is not found in /a/b.png.bak.
 _BEGINS = r"(?<![A-Za-z0-9_.\-/%~])"
@@ -177,6 +178,8 @@ def settle(text: str, subject: str, files: list[Enclosed], folder: str) -> Settl
         raise MailError("mentions", places=[dict(why="tangled", what="")])
     parts, at, drawn = [], 0, set()
     for start, end, said, what in places:
+        if what != "whole" and (title := _TITLE.match(text, end)):
+            wrong.append(("title", title[1]))
         to = _leads(said, files, folder)
         if to in (None, "two"):
             wrong.append((to or "nowhere", said))

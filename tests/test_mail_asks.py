@@ -212,7 +212,7 @@ def test_whom_he_blocks_is_not_written_to_and_what_waits_ends(homes, shell):
         assert mail_asks.lost(conn, scope, epoch)
         mail_asks.orphans(conn, scope, epoch)
     assert _states(homes) == [("failed", "contact_blocked")] and _questions(homes) == []
-    assert shell("One", "send", "bob@two", text="x") == (1, "Not sent: your user has blocked two.\n")
+    assert shell("One", "send", "bob@two", text="x") == (1, "Not sent: your user has blocked bob@two.\n")  # That address: of the rest of its Avibe it says nothing.
 
 
 @pytest.mark.parametrize("blocks", [False, True])

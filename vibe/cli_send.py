@@ -507,7 +507,8 @@ def _is_letter_address(raw: str) -> bool:
 #: Why the text of a mail cannot go as it is: one sentence for each reason, with all the places it is about.
 _MENTIONS = {
     "nowhere": "{what}: no file of this mail. Add --file with its path and keep the same path in the text, write an address of the web with https://, or take the link out.",
-    "two": "{what}: two files have this name. Write the whole path in the text.",
+    "two": "{what}: two files have this name. Write the whole path in the text, or rename one of them.",
+    "title": "{what}: a title of a link or a picture is not shown. Put it into the words, or leave it out.",
     "no_link": "{what}: this is no link. Write [words](PATH), or ![words](PATH) for a picture, and a path with spaces in < >, as in [plan](</tmp/my plan.pdf>).",
     "folder": "{what}: a path of this computer. Leave it out, or write it as code.",
     "subject": "{what}: a path of this computer, in the subject. Leave it out.",
@@ -522,10 +523,10 @@ def _mentions(places) -> str:
         if isinstance(place, dict) and place.get("why") in (*_MENTIONS, "bare"):
             found.setdefault(place["why"], []).append(_safe(str(place.get("what") or ""))[:200])
     if "bare" in found and not (line := found["bare"][0]).isdecimal():
-        return "Not sent, and nothing is kept: this is too much for the text of one mail: over a thousand brackets, thousands of stars, underscores or table cells, or lists over ten levels deep. Send it as a file, with --file."
+        return "Not sent, and nothing is kept: this is too much for the text of one mail: over a thousand [ (those in code count too), thousands of stars, underscores or table cells, or lists over ten levels deep. Send it as a file, with --file."
     if "bare" in found:
         return (f"Not sent, and nothing is kept: this text cannot be shown formatted, from line {line} on. "
-                "The usual causes: a title on a picture or link, bold or code in the words of a picture, a table row with a cell too many, a list number like 01. What has to stand as it is goes into a block of code.")
+                "The usual causes: a title on a picture or link, bold or code in the words of a picture, a table row with a cell too many, a list number like 01. (write 01\\.). What has to stand as it is goes into a block of code.")
     return "Not sent, and nothing is kept. " + " ".join(_MENTIONS[why].format(what=" | ".join(what)) for why, what in found.items())
 
 
