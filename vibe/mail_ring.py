@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import threading
 import time
 from concurrent.futures import Future
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
 PATH = "/_avibe/mail/ring"
 _REFRESH = 6 * 3600
 _CHECK = 30
+_SAY = 600  # Whoever finds the door can ring it all day, and writes no log with that.
 
 
 class _NoMailbox(Exception):
@@ -135,6 +137,7 @@ class MailRing:
         self._retry = 30
         self._thread: threading.Thread | None = None
         self._nudged = self._edited = False
+        self._refused: dict[str, int] = {}  # Since the last line about it, by why.
 
     def start(self) -> None:
         self.nudge()
@@ -169,22 +172,43 @@ class MailRing:
         self._event.set()
 
     async def accept(self, scope) -> bool:
+        why = await self._why_not(scope)
+        if why:
+            with self._lock:
+                self._refused[why] = self._refused.get(why, 0) + 1
+        return not why
+
+    async def _why_not(self, scope) -> str | None:
+        """None: it was taken. Else in one word why a letter that lies at avibe.bot has to wait for the clock."""
         keys = self._keys
-        if keys is None or not keys.accepts(scope):
-            return False
+        if keys is None:
+            return "no keys yet"
+        if not keys.accepts(scope):
+            return "not from avibe.bot"
         with self._lock:
             if self._closed or not self._keys or self._keys.binding != keys.binding:
-                return False
+                return "pairing changes"
             if not self._pending:
                 self._pending = keys, Future(), time.monotonic() + 1
                 self._event.set()
             current, result, deadline = self._pending
         if current.binding != keys.binding:
-            return False
+            return "pairing changes"
         try:
-            return await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(result)), deadline - time.monotonic())
+            return None if await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(result)), deadline - time.monotonic()) else "pairing changes"
         except asyncio.TimeoutError:
-            return False
+            return "too busy"
+
+    def _say(self, now: float, said_at: float) -> float:
+        """One line for all that was refused, at most every ten minutes. When it was written last."""
+        if now < said_at + _SAY:
+            return said_at
+        with self._lock:
+            refused, self._refused = self._refused, {}
+        if not refused:
+            return said_at
+        logging.getLogger(__name__).info("Mail ring not taken: %s", ", ".join(f"{why} ({n})" for why, n in sorted(refused.items())))
+        return now
 
     def _current(self, keys: _Keys) -> bool:
         try:
@@ -290,6 +314,7 @@ class MailRing:
         from vibe.connection_settings import suspend_elapsed
 
         check_at = wake_at = 0
+        said_at = -_SAY
         trailing = None
         while True:
             with self._lock:
@@ -299,6 +324,7 @@ class MailRing:
                 nudged, self._nudged = self._nudged, False
                 edited, self._edited = self._edited, False
             now = suspend_elapsed()
+            said_at = self._say(now, said_at)
             if nudged or now >= check_at:
                 active = self._refresh(now)
                 if edited and not self._closed:
@@ -331,6 +357,7 @@ class MailRing:
                 from vibe.internal_client import wake_mail_exchange
 
                 if (admitted or self._current(trailing)) and not self._closed:
+                    logging.getLogger(__name__).info("Mail ring: a letter waits at avibe.bot")
                     wake_mail_exchange()
                     wake_at = suspend_elapsed() + 5
                 trailing = None

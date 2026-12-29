@@ -567,6 +567,7 @@ class _Round:
         self.attested = True
         answer = self.friends.pull(key)
         if answer.letters:
+            logging.getLogger(__name__).info("Mail exchange fetched %d", len(answer.letters))
             # Even a short page can be byte-limited. Drain until an empty
             # answer, observing the same quiet window as a fresh wake.
             service.next_pull = 0

@@ -1,6 +1,7 @@
 """The strangers' lane of one exchange round. After friends, a few letters at a time, on budgets of its own."""
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 
 from core import mail_names, mail_notice
@@ -73,6 +74,7 @@ class StrangerExchange:
             turn.commit(self._remember, word)
         self._rest(0 if rows else delay)
         if rows:
+            logging.getLogger("core.mail_exchange").info("Mail exchange fetched %d of strangers", len(rows))
             service.strangers = Hand(turn.snapshot.revision, list(rows))
         return bool(rows)
 
