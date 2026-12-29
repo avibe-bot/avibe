@@ -157,6 +157,11 @@ async def test_of_two_questions_behind_one_wait_the_last_one_counts(talk, ids, t
     ('Write to Li, please.', dict(elsewhere=True), 60, True),  # He asked in one room, and the card stands in another.
     ('Write to Li, please.', dict(taken_back=True), 60, True),  # Before the card came, or it says so now: not what he had asked for.
     ('Write to Li, please.', dict(approved=True, taken_back=True), 60, True),
+    ('Write to Li, please.', dict(to_avibe=True), 60, False),  # To an Avibe that is no friend: the same card.
+    ('Write to Li, please.', dict(to_avibe=True, elsewhere=True), 60, True),
+    ('Write to Li, please.', dict(to_avibe=True, ago=1), 60, True),
+    ('Write to Li, please.', dict(to_avibe=True, taken_back=True), 60, True),
+    ('Write to Li, please.', dict(to_avibe=True, approved=True), 60, True),  # Nothing says any more that it had one: once too often.
     ('Write to Li, please.', dict(), 201, True),  # More than such a card needs.
     ('Write to Li, please. How is the weather?', dict(), 60, True)])
 async def test_a_mail_on_its_card_is_told(talk, here, asked, mail, length, comes):  # noqa: F811
@@ -173,7 +178,8 @@ async def test_the_look_for_the_card_goes_by_the_partners_mails_since_then(talk)
     with talk[0].connect() as conn:
         plan = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + closing_slip.MAIL_ON_A_CARD, dict(bot='main', since='2026', room=None))]
     assert any('SEARCH l USING' in step and 'ix_mail_letters_sent (from_bot=? AND date>?)' in step for step in plan), plan
-    assert all('SEARCH' in step and '(row_id=?)' in step for step in plan if ' s ' in step or ' o ' in step) and not any('SCAN' in step for step in plan), plan
+    assert all('SEARCH' in step and '(row_id=?)' in step for step in plan if ' s ' in step or ' o ' in step)
+    assert any('SEARCH w' in step and '(backend_origin=? AND local_instance_id=? AND kind=? AND slot=?)' in step for step in plan) and not any('SCAN' in step for step in plan), plan
 
 
 @pytest.mark.parametrize('where', [{'im_room': 'slack::channel::C'}, {'heard_on': 'telegram'}])
@@ -187,10 +193,10 @@ async def test_who_asked_in_a_chat_app_does_not_see_the_card(talk, monkeypatch, 
         assert closing_slip.lost(conn, turn, 60)[0]
 
 
-def _writes_a_mail(engine, room, *, bot='main', asks='stranger', ago=0, approved=False, taken_back=False, elsewhere=False):
+def _writes_a_mail(engine, room, *, bot='main', asks='stranger', ago=0, approved=False, taken_back=False, elsewhere=False, to_avibe=False):
     from datetime import datetime, timedelta, timezone
 
-    from core import mail_box, mail_sending
+    from core import mail_asks, mail_box, mail_sending
     from core.mail_pins import Binding
 
     now = datetime.now(timezone.utc) - timedelta(hours=ago)
@@ -200,7 +206,15 @@ def _writes_a_mail(engine, room, *, bot='main', asks='stranger', ago=0, approved
     one = mail_sending.Draft(bot, 'pip', 'here', 'Pip', 'li@example.com', 'Thursday', 'At three on Thursday?', None, (), asks)
     with run_update_event_transaction(engine) as conn:
         mail_sending._keep(conn, Binding('https://avibe.test', 'here'), 'epoch', 'mail_1', 'letter_1', one, [], 'digest', now, topic)
-        if approved:
+        if to_avibe:  # Its question stands elsewhere: a letter between Avibes is no ordinary mail.
+            pairing = dict(backend_origin='https://avibe.test', local_instance_id='here')
+            conn.exec_driver_sql('DELETE FROM mail_sending')
+            conn.exec_driver_sql('UPDATE mail_outbox SET backend_origin=?, local_instance_id=?', tuple(pairing.values()))
+            mail_asks.hold(conn, pairing, 'mail_1', epoch='epoch', topic=topic, now=now)
+            if approved:
+                conn.exec_driver_sql("UPDATE mail_outbox SET state='waiting', reason=NULL")
+                conn.exec_driver_sql('DELETE FROM mail_friend_work')
+        elif approved:
             conn.exec_driver_sql("UPDATE mail_sending SET state='ready', approved_at=?", (now.isoformat(),))
         if taken_back:
             [number] = conn.exec_driver_sql("SELECT number FROM mail_numbers WHERE row_id='mail_1'").scalars()

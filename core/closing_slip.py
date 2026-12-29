@@ -417,11 +417,13 @@ def _asked(conn: Connection, turn: Mapping[str, Any]) -> tuple[Mapping[str, Any]
 
 #: A mail that waits for his [send], or has had it: receiver and whole text stand on its card in his chat, which a lane puts there a
 #: moment later. One that goes out at once has no card, and of one that was taken back he has to be told. In another topic he does
-#: not see it.
+#: not see it. A letter to an Avibe that is no friend has such a card too, for as long as it asks (``core.mail_asks``): once he has
+#: let it go, nothing says any more that it ever had one.
 MAIL_ON_A_CARD = (
-    "SELECT 1 FROM mail_letters l JOIN mail_sending s ON s.row_id = l.id JOIN mail_outbox o ON o.row_id = l.id WHERE l.from_bot = :bot AND l.date > :since "
-    "AND s.topic IS :room "
-    "AND (s.state = 'asks' AND o.state = 'waiting' OR s.approved_at IS NOT NULL AND o.reason IS NOT 'taken_back') LIMIT 1")
+    "SELECT 1 FROM mail_letters l JOIN mail_outbox o ON o.row_id = l.id LEFT JOIN mail_sending s ON s.row_id = l.id WHERE l.from_bot = :bot AND l.date > :since "
+    "AND (s.topic IS :room AND (s.state = 'asks' AND o.state = 'waiting' OR s.approved_at IS NOT NULL AND o.reason IS NOT 'taken_back') "
+    " OR o.state = 'asks' AND EXISTS (SELECT 1 FROM mail_friend_work w WHERE w.backend_origin = o.backend_origin AND w.local_instance_id = o.local_instance_id "
+    "  AND w.kind = 'send_ask' AND w.slot = l.id AND json_extract(w.payload_json, '$.topic') IS :room)) LIMIT 1")
 
 
 def _he_sees_it(conn: Connection, turn_id: str, heard: Mapping[str, Any], length: int | bool) -> bool:
