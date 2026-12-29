@@ -12,6 +12,7 @@ from sqlalchemy import select
 from core import surface_v1 as wire
 from core.bots import bot_from_agent, bot_session_id, voice_target_refusal
 from core.handlers.device_chat import identifier
+from core.handlers.device_voice_fallback import direct_reply, normalized_utterance
 from core.handlers.surface_text import sentences, spoken_text, transcript
 from core.runtime_work import land_step
 from storage import surface_text, voice_hardware_setting
@@ -55,7 +56,6 @@ class Envelope:
     source_request_id: str | None
     outputs: tuple[tuple[str, str], ...]
     parts: tuple[str, ...]
-    has_notice: bool = False
     phase: str = "prepared"
 
     @property
@@ -150,7 +150,7 @@ class DeviceSessions:
             raise ValueError("invalid_device_request")
         def resolve():
             with self._bound(peer, binding_id=args["binding_id"], generation=args["generation"]) as (conn, binding):
-                return binding, surface_text.registry.current_display_name(conn, binding)
+                return binding, self._display_name(conn, binding)
         binding, name = await asyncio.to_thread(resolve)
         # One active audio conversation per hardware binding. Reconnect preserves
         # same-epoch pending work but never revives a retired connection's receipt.
@@ -225,16 +225,17 @@ class DeviceSessions:
                         reserved = surface_text.reserve_in(conn, binding, rid, text,
                             origin={"origin": "voice_hardware", "policy": "can_act",
                                     "launch_id": binding.launch.launch_id})
+                        name = self._display_name(conn, binding)
                         if deadline is not None and time.time() >= deadline:
                             raise ValueError("deadline_expired")
-                    return reserved
+                    return reserved, name
                 except Exception as error:
                     if not _is_sqlite_busy(error):
                         raise
                 # No Store lock or SQLite connection survives this retry gap.
                 time.sleep(min(.02, max(0, until - time.monotonic())))
         step, cancelled = await land_step(asyncio.to_thread(reserve))
-        state, created = step.result()
+        (state, created), conversation.display_name = step.result()
         # Handoff is synchronous after the atomic reservation, including when
         # disconnect arrived during that reservation. It owns no audio waiter.
         if created:
@@ -261,40 +262,26 @@ class DeviceSessions:
             with self._bound(peer, conversation.binding) as (conn, binding):
                 status = surface_text._status(conn, binding, rid)
                 page = surface_text._output_page(conn, binding, status, 0)
-                name = surface_text.registry.current_display_name(conn, binding)
+                name = self._display_name(conn, binding)
                 return status, page, name
         result = await asyncio.to_thread(read)
         if conversation.closed:
             raise ValueError("device_session_unavailable")
         return result
 
+    def _language(self):
+        return getattr(self.controller.config, "language", "en")
+
+    def _display_name(self, conn, binding):
+        return surface_text.registry.current_display_name(conn, binding, language=self._language())
+
     def _copy(self, key, **values):
-        return t("device." + key, getattr(self.controller.config, "language", "en"), **values)
+        return t("device." + key, self._language(), **values)
 
-    def _reply(self, conversation, rid, state, page, name):
-        """One lifecycle decision for immediate speech, notices and recovery.
-
-        Output pages already enforce recipient attribution. A committed row does
-        not make an unfinished or failed Turn successful, including later input
-        steered into that Turn.
-        """
-        if state.get("state") == "retired":
-            return None, "sessionNotFinished"
-        if state["completed"]:
-            if state.get("outcome") == "canceled":
-                return None, "sessionCancelled"
-            if state.get("outcome") != "completed":
-                return None, "sessionNotFinished"
-            projection = self._project(conversation, rid, page, name)
-            if projection:
-                return projection, None
-            return None, ("sessionResultInWeb" if any(row["text"].strip() for row in page["outputs"])
-                          else "sessionNoSpokenResult")
-        if state.get("turn_id") and state.get("stream_request_id") != rid:
-            return None, "sessionSteer"
-        return None, "sessionTransition"
-
-    def _project(self, conversation, rid, page, name):
+    def _project(self, conversation, rid, state, page, name):
+        # An attributable row cannot make an active, failed or cancelled Turn successful.
+        if state.get("state") == "retired" or not state["completed"] or state.get("outcome") != "completed":
+            return None
         import hashlib
         from avibe_device.sentence import is_complete_sentence
 
@@ -329,71 +316,41 @@ class DeviceSessions:
             raise ValueError("device_playback_pending")
         if not isinstance(text, str):
             raise ValueError("invalid_device_request")
-        recovery_command = " ".join(text.split()).rstrip("。！？.!?").strip().casefold()
-        explicit_recovery = recovery_command in {"read the previous result", "读一下之前的结果"}
+        words = normalized_utterance(text)
+        explicit_recovery = words in {"read the previous result", "读一下之前的结果"}
         if not text.strip() or explicit_recovery:
             remaining = None if deadline is None else max(0, deadline + 4 - time.time() - REPLY_MARGIN_SECONDS)
             async with asyncio.timeout(remaining):
                 return await self.recover(peer, conversation, rid, emit, explicit=explicit_recovery)
-        state, eligible = await self.submit(peer, conversation, rid, text, deadline=deadline)
-        started = time.monotonic()
-        until = started + 4
-        if deadline is not None:
-            until = min(until, started + max(0, deadline + 4 - time.time() - REPLY_MARGIN_SECONDS))
-        selection = None
-        name = conversation.display_name or conversation.binding.bot
-        parts = (self._copy("sessionTransition", name=name),)
-        while eligible:
-            if time.monotonic() >= until:
-                break
-            try:
-                async with asyncio.timeout_at(until):
-                    state, page, current_name = await self.read(peer, conversation, rid)
-            except TimeoutError:
-                break
-            name = current_name or name
-            conversation.display_name = name
-            selection, key = self._reply(conversation, rid, state, page, name)
-            parts = selection[0] if selection else (self._copy(key, name=name),)
-            if selection or state["completed"] or key == "sessionSteer":
-                break
-            await asyncio.sleep(min(.05, max(0, until - time.monotonic())))
-        else:
-            # A duplicate originating in an older launch cannot regain speech.
-            return {"request_id": rid, "outcome": "silent"}
-        notice = self._copy("sessionEarlierReady")
-        has_notice = False
-        remaining = until - time.monotonic()
-        if (sum(1 for part in parts for _ in sentences(part)) < 2
-                and sum(map(len, parts)) + len(notice) <= 120 and remaining > 0):
-            try:
-                # Optional old-result lookup cannot consume a fresh reply's
-                # processing budget. Omit the notice on a slow read.
-                async with asyncio.timeout(min(.1, remaining)):
-                    for original in tuple(self.pending[conversation.binding]):
-                        if original == rid:
-                            continue
-                        older_state, older_page, older_name = await self.read(peer, conversation, original)
-                        if self._reply(conversation, original, older_state, older_page, older_name)[0]:
-                            # This receipt names only the new answer.
-                            parts = (*parts, notice)
-                            has_notice = True
-                            break
-            except TimeoutError:
-                pass
-        envelope = Envelope(rid, rid if selection else None, selection[1] if selection else (), tuple(parts),
-                            has_notice=has_notice)
+        reply = direct_reply(words)
+        if reply is None:
+            state, eligible = await self.submit(peer, conversation, rid, text, deadline=deadline)
+            if not eligible:
+                # A duplicate from another launch cannot regain speech.
+                return {"request_id": rid, "outcome": "silent"}
+            if state["completed"] and state.get("outcome") == "completed":
+                return {"request_id": rid, "outcome": "silent"}
+            if state["state"] == "retired" or state["completed"]:
+                reply = self._copy("sessionNotFinished")
+            else:
+                name = " ".join(conversation.display_name.split())
+                reply = self._copy("sessionHandoff", name=name)
+                if not name or len(reply) > 120 or len(list(sentences(reply))) != 1:
+                    reply = self._copy("sessionHandoffGeneric")
+        await self._speak(peer, conversation, Envelope(rid, None, (), (reply,)), emit)
+        return {"request_id": rid}
+
+    async def _speak(self, peer, conversation, envelope, emit):
         conversation.envelope = envelope
         for segment, part in zip(envelope.segments, envelope.parts):
             await self.check(peer, conversation)
             await emit({"event": "sentence", "at_ns": time.monotonic_ns(), "segment_id": segment, "text": part})
-        return {"request_id": rid}
 
     async def recover(self, peer, conversation, rid, emit, *, explicit=False):
         outcome = None
         for original in tuple(self.pending[conversation.binding]):
             state, page, name = await self.read(peer, conversation, original)
-            projection, _ = self._reply(conversation, original, state, page, name)
+            projection = self._project(conversation, original, state, page, name)
             if projection:
                 parts, outputs = projection
                 envelope = Envelope(rid, original, outputs, parts)
@@ -407,10 +364,7 @@ class DeviceSessions:
                 conversation.retry_cued = True
                 envelope = Envelope(rid, None, (), (self._copy("sessionNotHeard"),))
                 outcome = "not_heard"
-        conversation.envelope = envelope
-        for segment, part in zip(envelope.segments, envelope.parts):
-            await self.check(peer, conversation)
-            await emit({"event": "sentence", "at_ns": time.monotonic_ns(), "segment_id": segment, "text": part})
+        await self._speak(peer, conversation, envelope, emit)
         return {"request_id": rid, **({"outcome": outcome} if outcome else {})}
 
     async def _envelope(self, peer, cid, rid, segments):
@@ -425,9 +379,7 @@ class DeviceSessions:
         conversation, envelope = await self._envelope(peer, cid, rid, segments)
         if envelope.phase != "prepared" or reason not in {"audio_too_long", "invalid_speech"}:
             raise ValueError("device_playback_mismatch")
-        # A combined package can exceed the audio budget while the answer alone
-        # fits. Ordinary recovery preserves that answer and never adds a notice.
-        if envelope.source_request_id and not envelope.has_notice:
+        if envelope.source_request_id:
             pending = self.pending[conversation.binding].get(envelope.source_request_id)
             if pending:
                 pending.unavailable_outputs.update(envelope.outputs)
@@ -450,5 +402,5 @@ class DeviceSessions:
             state, page, name = await self.read(peer, conversation, envelope.source_request_id)
             pending = self.pending[conversation.binding].get(envelope.source_request_id)
             if (state["completed"] and pending and not pending.unavailable_outputs
-                    and self._reply(conversation, envelope.source_request_id, state, page, name)[0] is None):
+                    and self._project(conversation, envelope.source_request_id, state, page, name) is None):
                 self.pending[conversation.binding].pop(envelope.source_request_id, None)

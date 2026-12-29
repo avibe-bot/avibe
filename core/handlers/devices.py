@@ -98,12 +98,17 @@ def _live_observation(*, exact: bool = False, guard=None):
 
 @contextmanager
 def _observed_transaction(observation, *, callback=False, guard=None):
-    owner, (ticket, anchor), started = observation
+    owner, _, started = observation
     expected = owner.instance, owner.binding, owner.pairing_epoch
     with _scope_write(expected, callback=callback, **({"guard": guard} if guard is not None else {})) as db:
-        if not registry.observation_current(db, owner, ticket, anchor=anchor) or not 0 <= suspend_elapsed() - started < 180:
-            raise MobileError('instance_eligibility_unavailable', 503)
+        _require_current_observation(db, observation)
         yield db, owner, int(time.time()), started
+
+
+def _require_current_observation(db, observation):
+    owner, (ticket, anchor), started = observation
+    if not registry.observation_current(db, owner, ticket, anchor=anchor) or not 0 <= suspend_elapsed() - started < 180:
+        raise MobileError('instance_eligibility_unavailable', 503)
 
 
 @contextmanager

@@ -505,8 +505,11 @@ async def _post(request: Request, stream: _HttpTransport) -> int:
         stream.posting = False
 
 
+_Bindings = dict[tuple[str, int], IPv4Network | None]
+
+
 def register_browser_account_channel(
-    app, *, local_bindings: dict[tuple[str, int], IPv4Network | None] | None = None,
+    app, *, local_bindings: _Bindings | Callable[[], _Bindings] | None = None,
     generation=None, accepting=lambda: True,
 ):
     streams: dict[str, _HttpTransport] = {}
@@ -524,12 +527,13 @@ def register_browser_account_channel(
         peer = None
         is_lan = False
         if local_bindings is not None:
+            bindings = local_bindings() if callable(local_bindings) else local_bindings
             local = request.scope.get("server")
-            if local not in local_bindings or request.client is None:
+            if local not in bindings or request.client is None:
                 return Response(status_code=403)
             host, port = endpoint = local
             peer = request.client.host
-            network = local_bindings[endpoint]
+            network = bindings[endpoint]
             is_lan = network is not None
             if (request.headers.getlist("host") != [f"{host}:{port}"]
                     or (network is None and peer != "127.0.0.1")
@@ -619,7 +623,7 @@ def create_loopback_browser_app(port: int) -> FastAPI:
 
 
 def create_local_browser_app(
-    bindings: dict[tuple[str, int], IPv4Network | None], *, generation=None, accepting=lambda: True,
+    bindings: _Bindings | Callable[[], _Bindings], *, generation=None, accepting=lambda: True,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     if generation is None and device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
