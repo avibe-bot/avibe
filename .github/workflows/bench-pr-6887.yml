@@ -1,0 +1,252 @@
+name: Bench PR #6887 (Voice listener lifecycle)
+
+# Hosted Linux + macOS side-by-side measurement for avibe-bot/avibe#6887 (Max)
+# per Release lead /27078:
+#   baseline:  cfcb000d07313492034ba2a946bfd41bd65e3cd0 (merge-base on master)
+#   candidate: 9fc36a0f72c4193bf16bb41387c9dd2906cc0466 (PR #6887 head)
+on:
+  push:
+    branches:
+      - scratch/bench-pr-6887
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-pr-6887-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  bench-pr-6887:
+    name: PR #6887 bench (${{ matrix.label }})
+    if: github.repository == 'avibe-bot/avibe'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux
+            os: ubuntu-latest
+            engine_platform: linux-amd64
+          - label: macos
+            os: macos-26
+            engine_platform: darwin-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout harness scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: harness
+          persist-credentials: false
+
+      - name: Checkout merge-base master SHA (cfcb000d)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: cfcb000d07313492034ba2a946bfd41bd65e3cd0
+          path: baseline
+          persist-credentials: false
+
+      - name: Checkout candidate PR #6887 SHA (9fc36a0f)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: 9fc36a0f72c4193bf16bb41387c9dd2906cc0466
+          path: candidate
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: candidate/uv.lock
+          prune-cache: true
+
+      - name: Sync isolated Python environments for baseline and candidate
+        run: |
+          (cd baseline && uv sync --python 3.12 --locked --no-install-project --no-dev)
+          (cd candidate && uv sync --python 3.12 --locked --no-install-project --no-dev)
+
+      - name: Prepare pinned Model Hub engine archives offline
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ENGINE_PLATFORM: ${{ matrix.engine_platform }}
+        run: |
+          candidate/.venv/bin/python - <<'EOF'
+          import hashlib, json, os, pathlib, sys
+
+          sys.path.insert(0, str(pathlib.Path("harness").resolve()))
+          from scripts.release_asset_download import download_to_path
+
+          plat = os.environ["ENGINE_PLATFORM"]
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "model-hub-engine"
+          root.mkdir(parents=True, exist_ok=True)
+          for label in ("baseline", "candidate"):
+              manifest = json.loads(
+                  pathlib.Path(f"{label}/vibe/model_hub_runtime/cliproxyapi_manifest.json").read_text()
+              )
+              (asset,) = [item for item in manifest["assets"] if item["platform"] == plat]
+              archive_dir = root / asset["sha256"]
+              archive_dir.mkdir(parents=True, exist_ok=True)
+              archive = archive_dir / asset["url"].rsplit("/", 1)[1]
+              if not archive.is_file():
+                  download_to_path(asset["url"], archive, max_bytes=asset["size_bytes"])
+              digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+              if digest != asset["sha256"] or archive.stat().st_size != asset["size_bytes"]:
+                  raise SystemExit(f"{label} engine archive digest mismatch: {digest}")
+              asset["url"] = archive.as_uri()
+              out = root / f"offline-manifest-{label}.json"
+              out.write_text(json.dumps(manifest))
+              print(f"{label}: {manifest['asset_release_tag']} {plat} verified ({asset['size_bytes']} B)")
+          EOF
+
+      - name: Provision verified avault binary offline
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          stage="$RUNNER_TEMP/avault-stage"
+          mkdir -p "$stage/home" "$stage/avibe-home" "$stage/avault-store"
+          HOME="$stage/home" AVIBE_HOME="$stage/avibe-home" \
+            AVAULT_STORE="file" AVAULT_HOME="$stage/avault-store" \
+            PYTHONPATH="$PWD/candidate" \
+            candidate/.venv/bin/python - <<'EOF'
+          import os, pathlib, sys
+          from vibe.api import install_avault
+
+          res = install_avault(force=True)
+          if not res.get("ok") or not res.get("path"):
+              sys.exit(f"install_avault failed: {res}")
+          avault_path = pathlib.Path(res["path"])
+          if not avault_path.is_file():
+              sys.exit(f"avault missing after install: {avault_path}")
+          print(f"verified avault {res.get('version')} staged at {avault_path}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"AVAULT_VERIFIED_BIN={avault_path}\n")
+          EOF
+
+      - name: Prepare runner wrapper (hide user systemd socket on Linux; passthrough on macOS)
+        run: |
+          if [[ "${{ matrix.label }}" == "linux" ]]; then
+            cat > "$RUNNER_TEMP/run_isolated.sh" <<'WRAP'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          uid="$(id -u)"
+          gid="$(id -g)"
+          if [[ -d "/run/user/${uid}/systemd" ]]; then
+            exec unshare --user --map-root-user --mount -- bash -c '
+              mount -t tmpfs -o "mode=0700,uid=${1},gid=${2}" tmpfs "/run/user/${1}/systemd"
+              shift 2
+              exec "$@"
+            ' -- "$uid" "$gid" "$@"
+          fi
+          exec "$@"
+          WRAP
+          else
+            cat > "$RUNNER_TEMP/run_isolated.sh" <<'WRAP'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          exec "$@"
+          WRAP
+          fi
+          chmod +x "$RUNNER_TEMP/run_isolated.sh"
+          mkdir -p "$RUNNER_TEMP/bench-evidence"
+
+      - name: Test 1 (Voice OFF) — baseline (cfcb000d)
+        env:
+          VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH: ${{ runner.temp }}/model-hub-engine/offline-manifest-baseline.json
+        run: |
+          bash "$RUNNER_TEMP/run_isolated.sh" \
+            baseline/.venv/bin/python harness/scripts/_bench_pr_6887.py \
+            --mode voice-off \
+            --repo-root "$PWD/baseline" \
+            --python "$PWD/baseline/.venv/bin/python" \
+            --avault-bin "$AVAULT_VERIFIED_BIN" \
+            --label baseline \
+            --cycles 10 \
+            --work-root /tmp \
+            --evidence-path "$RUNNER_TEMP/bench-evidence/test1_baseline.json"
+
+      - name: Test 1 (Voice OFF) — candidate (#6887 9fc36a0f)
+        env:
+          VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH: ${{ runner.temp }}/model-hub-engine/offline-manifest-candidate.json
+        run: |
+          bash "$RUNNER_TEMP/run_isolated.sh" \
+            candidate/.venv/bin/python harness/scripts/_bench_pr_6887.py \
+            --mode voice-off \
+            --repo-root "$PWD/candidate" \
+            --python "$PWD/candidate/.venv/bin/python" \
+            --avault-bin "$AVAULT_VERIFIED_BIN" \
+            --label candidate \
+            --cycles 10 \
+            --work-root /tmp \
+            --evidence-path "$RUNNER_TEMP/bench-evidence/test1_candidate.json"
+
+      - name: Test 2 (5 busy restarts under load) — baseline (cfcb000d)
+        env:
+          VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH: ${{ runner.temp }}/model-hub-engine/offline-manifest-baseline.json
+        run: |
+          bash "$RUNNER_TEMP/run_isolated.sh" \
+            baseline/.venv/bin/python harness/scripts/smoke_restart_prewarm_gate.py \
+            --repo-root "$PWD/baseline" \
+            --python "$PWD/baseline/.venv/bin/python" \
+            --avault-bin "$AVAULT_VERIFIED_BIN" \
+            --label baseline \
+            --expect-prewarm \
+            --skip-fault-scenarios \
+            --runs 5 \
+            --work-root /tmp \
+            --evidence-path "$RUNNER_TEMP/bench-evidence/test2_baseline.json"
+
+      - name: Test 2 (5 busy restarts under load) — candidate (#6887 9fc36a0f)
+        env:
+          VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH: ${{ runner.temp }}/model-hub-engine/offline-manifest-candidate.json
+        run: |
+          bash "$RUNNER_TEMP/run_isolated.sh" \
+            candidate/.venv/bin/python harness/scripts/smoke_restart_prewarm_gate.py \
+            --repo-root "$PWD/candidate" \
+            --python "$PWD/candidate/.venv/bin/python" \
+            --avault-bin "$AVAULT_VERIFIED_BIN" \
+            --label candidate \
+            --expect-prewarm \
+            --skip-fault-scenarios \
+            --runs 5 \
+            --work-root /tmp \
+            --compare-baseline "$RUNNER_TEMP/bench-evidence/test2_baseline.json" \
+            --evidence-path "$RUNNER_TEMP/bench-evidence/test2_candidate.json"
+
+      - name: Test 3 (Voice ON stubborn SIGTERM-ignoring child) — candidate (#6887 9fc36a0f)
+        id: test3
+        continue-on-error: true
+        env:
+          VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH: ${{ runner.temp }}/model-hub-engine/offline-manifest-candidate.json
+        run: |
+          bash "$RUNNER_TEMP/run_isolated.sh" \
+            candidate/.venv/bin/python harness/scripts/_bench_pr_6887.py \
+            --mode voice-on-stubborn \
+            --repo-root "$PWD/candidate" \
+            --python "$PWD/candidate/.venv/bin/python" \
+            --avault-bin "$AVAULT_VERIFIED_BIN" \
+            --label candidate \
+            --work-root /tmp \
+            --evidence-path "$RUNNER_TEMP/bench-evidence/test3_candidate.json"
+
+      - name: Upload PR #6887 bench evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: bench-pr-6887-${{ matrix.label }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bench-evidence
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Fail job if Test 3 flagged a stubborn-child defect
+        if: steps.test3.outcome != 'success'
+        run: |
+          echo "Test 3 (Voice ON stubborn child) failed — see uploaded test3_candidate.json"
+          cat "$RUNNER_TEMP/bench-evidence/test3_candidate.json" || true
+          exit 1

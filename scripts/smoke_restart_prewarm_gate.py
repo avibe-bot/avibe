@@ -394,6 +394,52 @@ class LoopbackApiClient:
             return json.loads(raw.decode("utf-8")) if raw else {}
 
 
+class PageAwayMonitor:
+    """Poll UI /health every 50ms in a background thread to measure page-away duration."""
+
+    def __init__(self, port: int) -> None:
+        self._url = f"http://127.0.0.1:{port}/health"
+        self._stop = threading.Event()
+        self._first_down: float | None = None
+        self._last_down: float | None = None
+        self._recovered_at: float | None = None
+        self._down_samples = 0
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _probe(self) -> bool:
+        try:
+            req = urllib.request.Request(self._url, method="GET")
+            with urllib.request.urlopen(req, timeout=0.5) as resp:
+                return 200 <= resp.status < 300
+        except Exception:
+            return False
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            now = time.monotonic()
+            ok = self._probe()
+            if not ok:
+                self._down_samples += 1
+                if self._first_down is None:
+                    self._first_down = now
+                self._last_down = now
+                self._recovered_at = None
+            elif self._first_down is not None and self._recovered_at is None:
+                self._recovered_at = now
+            self._stop.wait(0.05)
+
+    def finish(self) -> float:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+        if self._first_down is None:
+            return 0.0
+        end = self._recovered_at if self._recovered_at is not None else (self._last_down or time.monotonic())
+        return round(max(0.0, end - self._first_down), 3)
+
+
 def allocate_loopback_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -1563,6 +1609,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
         # ------------------------------------------------------------------
         restart_to_ready_values: list[float] = []
         supervisor_total_values: list[float] = []
+        page_away_values: list[float] = []
         prewarm_ms_values: list[int] = []
 
         for run_idx in range(1, args.runs + 1):
@@ -1582,24 +1629,29 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
             prewarm_before = count_prewarm_released(avibe_home)
             old_pid = int(current_state["service_pid"])
 
+            mon = PageAwayMonitor(ui_port)
+            mon.start()
             t0 = time.monotonic()
-            job_id = trigger_restart_and_get_job_id(
-                python_exe=python_exe,
-                repo_root=repo_root,
-                avibe_home=avibe_home,
-                runner_home=runner_home,
-                tmp_dir=tmp_dir,
-                manifest_path=manifest_path,
-            )
-            status = wait_restart_status(avibe_home, job_id=job_id, timeout=150.0)
-            current_state = verify_post_step_invariants(
-                avibe_home=avibe_home,
-                api=api,
-                expected_version=expected_version,
-                expected_repo_root=repo_root,
-                tracker=tracker,
-                old_service_pid=old_pid,
-            )
+            try:
+                job_id = trigger_restart_and_get_job_id(
+                    python_exe=python_exe,
+                    repo_root=repo_root,
+                    avibe_home=avibe_home,
+                    runner_home=runner_home,
+                    tmp_dir=tmp_dir,
+                    manifest_path=manifest_path,
+                )
+                status = wait_restart_status(avibe_home, job_id=job_id, timeout=150.0)
+                current_state = verify_post_step_invariants(
+                    avibe_home=avibe_home,
+                    api=api,
+                    expected_version=expected_version,
+                    expected_repo_root=repo_root,
+                    tracker=tracker,
+                    old_service_pid=old_pid,
+                )
+            finally:
+                page_away_s = mon.finish()
             restart_to_ready_s = round(time.monotonic() - t0, 3)
 
             prewarm_after = count_prewarm_released(avibe_home)
@@ -1624,6 +1676,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
             sup_total_s = round(float(durations.get("restart_total_seconds") or 0.0), 3)
             restart_to_ready_values.append(restart_to_ready_s)
             supervisor_total_values.append(sup_total_s)
+            page_away_values.append(page_away_s)
             p_ms = prewarm_after[-1][0] if prewarm_delta == 1 else 0
             w_ms = prewarm_after[-1][1] if prewarm_delta == 1 else 0
             if prewarm_delta == 1:
@@ -1633,6 +1686,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
                 {
                     "run": run_idx,
                     "restart_to_ready_s": restart_to_ready_s,
+                    "page_away_s": page_away_s,
                     "restart_total_seconds": sup_total_s,
                     "stop_service_seconds": round(float(durations.get("stop_service_seconds") or 0.0), 3),
                     "start_runtime_seconds": round(float(durations.get("start_runtime_seconds") or 0.0), 3),
@@ -1648,19 +1702,36 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
             )
             print(
                 f"[{args.label}] restart {run_idx}/{args.runs}: "
-                f"ready={restart_to_ready_s:.3f}s sup_total={sup_total_s:.3f}s "
+                f"ready={restart_to_ready_s:.3f}s page_away={page_away_s:.3f}s sup_total={sup_total_s:.3f}s "
                 f"prewarm={prewarm_delta == 1} ({p_ms}ms)",
                 flush=True,
             )
 
         evidence["timings_summary"] = {
             "restart_to_ready": summarize_timings(restart_to_ready_values),
+            "page_away_seconds": summarize_timings(page_away_values),
             "restart_total_seconds": summarize_timings(supervisor_total_values),
             "prewarm_released_count": sum(1 for c in evidence["restart_cycles"] if c["prewarm_released"]),
             "prewarm_ms_median": round(float(statistics.median(prewarm_ms_values)), 1)
             if prewarm_ms_values
             else 0.0,
         }
+
+        if getattr(args, "skip_fault_scenarios", False):
+            if args.compare_baseline:
+                base_doc = json.loads(Path(args.compare_baseline).read_text(encoding="utf-8"))
+                base_summary = base_doc.get("timings_summary", {})
+                comp: dict[str, Any] = {}
+                for metric in ("restart_to_ready", "page_away_seconds", "restart_total_seconds"):
+                    if metric in base_summary and metric in evidence["timings_summary"]:
+                        comp[metric] = compare_with_baseline(
+                            evidence["timings_summary"][metric],
+                            base_summary[metric],
+                        )
+                if comp:
+                    evidence["comparison"] = comp
+            evidence["ok"] = True
+            return evidence
 
         # ------------------------------------------------------------------
         # Scenario 2: Supervisor SIGKILL while the new process is parked
@@ -2012,17 +2083,15 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
         if args.compare_baseline:
             base_doc = json.loads(Path(args.compare_baseline).read_text(encoding="utf-8"))
             base_summary = base_doc.get("timings_summary", {})
-            if "restart_to_ready" in base_summary and "restart_to_ready" in evidence["timings_summary"]:
-                evidence["comparison"] = {
-                    "restart_to_ready": compare_with_baseline(
-                        evidence["timings_summary"]["restart_to_ready"],
-                        base_summary["restart_to_ready"],
-                    ),
-                    "restart_total_seconds": compare_with_baseline(
-                        evidence["timings_summary"]["restart_total_seconds"],
-                        base_summary["restart_total_seconds"],
-                    ),
-                }
+            comp = {}
+            for metric in ("restart_to_ready", "page_away_seconds", "restart_total_seconds"):
+                if metric in base_summary and metric in evidence["timings_summary"]:
+                    comp[metric] = compare_with_baseline(
+                        evidence["timings_summary"][metric],
+                        base_summary[metric],
+                    )
+            if comp:
+                evidence["comparison"] = comp
 
         evidence["ok"] = True
         return evidence
@@ -2114,6 +2183,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--expect-prewarm", action="store_true", default=False)
     parser.add_argument("--no-expect-prewarm", dest="expect_prewarm", action="store_false")
+    parser.add_argument("--skip-fault-scenarios", action="store_true", default=False)
     parser.add_argument("--upgrade-from-repo", default=None)
     parser.add_argument("--upgrade-from-python", default=None)
     parser.add_argument("--avault-bin", default=None, help="Path to pre-verified avault executable")
