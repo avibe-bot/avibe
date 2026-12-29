@@ -9095,7 +9095,13 @@ def cmd_vault_run(args):
                 if standalone is not None:
                     from core.process_isolation import interrupt_foreground_process
 
-                    interrupt_foreground_process(standalone, signal.SIGINT if exit_code == 130 else signal.SIGTERM)
+                    # Cleanup failures must never release a possibly used grant
+                    # or expose the command in an exception diagnostic.
+                    with contextlib.suppress(Exception):
+                        interrupt_foreground_process(standalone, signal.SIGINT if exit_code == 130 else signal.SIGTERM)
+                    if standalone.returncode is not None and standalone.stdin is not None:
+                        with contextlib.suppress(OSError):
+                            standalone.stdin.close()
                 grants_to_finalize = _take_one_shot_grants()
                 if engine is not None and grants_to_finalize:
                     if handoff_started:

@@ -615,7 +615,7 @@ def interrupt_foreground_process(process: subprocess.Popen, sig: int) -> None:
     """
     if process.poll() is not None:
         return
-    deadline = time.monotonic() + 2.0
+    started = time.monotonic()
     try:
         descendants = psutil.Process(process.pid).children(recursive=True)
     except (psutil.Error, OSError):
@@ -635,7 +635,7 @@ def interrupt_foreground_process(process: subprocess.Popen, sig: int) -> None:
 
     # Popen alone reaps the direct child. Its exit does not prove that the
     # command (or a grandchild ignoring termination) has exited.
-    for force, end in ((False, deadline - 1.25), (True, deadline)):
+    for force, end in ((False, started + 0.75), (True, started + 2.0)):
         if force:
             for child in descendants:
                 try:
@@ -650,7 +650,11 @@ def interrupt_foreground_process(process: subprocess.Popen, sig: int) -> None:
             process.wait(timeout=max(0.0, end - time.monotonic()))
         except (OSError, subprocess.TimeoutExpired):
             pass
-        _, descendants = psutil.wait_procs(descendants, timeout=max(0.0, end - time.monotonic()))
+        try:
+            _, descendants = psutil.wait_procs(descendants, timeout=max(0.0, end - time.monotonic()))
+        except (psutil.Error, OSError):
+            # An unconfirmed exit must not skip escalation or caller teardown.
+            pass
         if not descendants and process.returncode is not None:
             return
 
