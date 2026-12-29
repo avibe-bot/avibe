@@ -20,3 +20,10 @@ tests/fixtures/avault/mail_v1.json text eol=lf
 patches/model-hub-engine-candidates/**/*.json text eol=lf
 # Sidecar release provenance compares the exact lock bytes on every target.
 direct-transport/Cargo.lock text eol=lf
+
+# Android license generation verifies these upstream and policy inputs byte for
+# byte. Checkout EOL or whitespace conversion must not change their digests.
+android/licenses/*.txt -text -whitespace
+android/licenses/iroh-rust-policy-overlay.json -text -whitespace
+packaging/iroh-apple/license-sources.json -text -whitespace
+scripts/cargo_notices.py -text -whitespace
