@@ -622,6 +622,17 @@ describe('Two Independent Passkeys unlock failover & none-open screens', () => {
     const i18n = createInstance();
     await i18n.use(initReactI18next).init({ lng: 'zh', resources: { zh: { translation: zh } } });
 
+    // Default (unset): Stage-2 two-passkeys management is enabled.
+    vi.unstubAllEnvs();
+    const defaultView = render(
+      <I18nextProvider i18n={i18n}>
+        <VaultProtectedUnlock vault={lockedVault('needs-setup')} />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText(zh.vaults.protectedUnlock.passkeyUnrecoverableWarningTwoKeys)).toBeTruthy();
+    expect(screen.queryByText(zh.vaults.protectedUnlock.passkeyUnrecoverableWarning)).toBeNull();
+    defaultView.unmount();
+
     vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'false');
     const stage1 = render(
       <I18nextProvider i18n={i18n}>

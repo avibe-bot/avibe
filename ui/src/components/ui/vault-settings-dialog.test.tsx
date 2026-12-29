@@ -346,6 +346,14 @@ describe('VaultSettingsDialog passkey section states', () => {
 });
 
 describe('VaultSettingsDialog passkey change flow', () => {
+  beforeEach(() => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'false');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it('walks Settings -> ChangeIntro -> Step 1 -> ChangeVerify -> Step 2 -> Confirming -> Changed with verbatim ZH copy', async () => {
     api.getVaultSettings.mockResolvedValue(settingsResponse(PASSKEY_PROTECTED));
     runPasskeyChangeStep1.mockResolvedValue({ ok: true, staged: STAGED_PAYLOAD });
