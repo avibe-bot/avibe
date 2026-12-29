@@ -560,36 +560,6 @@ impl RuntimeHost {
         s.attempt.is_some()
     }
 
-    /// Whether a retained launch attempt has already presented a terminal
-    /// startup receipt failure and is only waiting for its helper process to
-    /// exit.
-    pub fn has_presented_receipt_failure(&self) -> bool {
-        self.launched_runtime()
-            .attempt
-            .as_ref()
-            .is_some_and(|a| a.watch.receipt_failure_presented())
-    }
-
-    /// Waits (bounded by `max_wait`, interruptible by `cancelled` or `stopping`)
-    /// for an already-presented failed launch helper to exit and release its
-    /// launch slot without starting another bootstrap run.
-    pub async fn wait_for_presented_failure_exit(&self, max_wait: Duration, cancelled: impl Fn() -> bool) -> bool {
-        let deadline = Instant::now() + max_wait;
-        loop {
-            if !self.has_uncollected_launch() {
-                return true;
-            }
-            if cancelled() || self.launched_runtime().stopping {
-                return false;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return !self.has_uncollected_launch();
-            }
-            sleep(Duration::from_millis(50).min(remaining)).await;
-        }
-    }
-
     /// Whether the served Controller last carried this shell's Runtime identity.
     pub fn has_owned_runtime(&self) -> bool {
         self.launched_runtime().owner.is_some()
@@ -1201,19 +1171,21 @@ impl RuntimeHost {
         }
     }
 
-    /// Single look at `/ready` and `<avibe_home>/runtime/service.lock` after
-    /// the 30 s handover-retry pause.
+    /// Single look at any retained helper, `/ready`, and
+    /// `<avibe_home>/runtime/service.lock` after the 30 s handover-retry pause.
     ///
-    /// Probes `/ready` first and `service.lock` second so neither a starting
-    /// service (locks before binding `/ready`) nor a stopping service (closes
-    /// `/ready` before releasing `service.lock`) can slip through as free.
-    /// Fails closed (`Abstain`) on any doubt or non-bundled listener.
+    /// Checks `has_uncollected_launch()` first (which also releases an already
+    /// exited presented-receipt helper; a helper still running after 30 s
+    /// abstains so launches never overlap). Then probes `/ready` first and
+    /// `service.lock` second so neither a starting nor a stopping service can
+    /// slip through as free. Fails closed (`Abstain`) on any doubt or
+    /// non-bundled listener.
     pub async fn post_pause_retry_state(
         &self,
         origin: Option<&LoopbackOrigin>,
         avibe_home: Option<&Path>,
     ) -> PostPauseRetryState {
-        if self.launched_runtime().stopping {
+        if self.launched_runtime().stopping || self.has_uncollected_launch() {
             return PostPauseRetryState::Abstain;
         }
         let Some(origin) = origin else {
@@ -4275,7 +4247,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn receipt_handover_failed_waits_for_exit_without_touching_failed_starts() {
+    async fn receipt_handover_failed_uses_pause_to_drain_helper_and_leaves_ordinary_road_unchanged() {
         use crate::launcher::{LaunchExit, LaunchWatch, LaunchedRuntime};
         use crate::receipt::{
             ReceiptEvent, StartupReceipt, StartupReceiptOutcome, StartupReceiptReason, StartupReceiptStream,
@@ -4284,17 +4256,18 @@ mod tests {
             run_rollback_if_eligible, RollbackDecision, RollbackOps, SwapOutcome, UpdateRollbackRecord,
             UpdateRollbackStore, UPDATE_ROLLBACK_FILE,
         };
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::atomic::AtomicUsize;
 
         const ORIGIN: &str = "http://127.0.0.1:5123";
+        let origin = LoopbackOrigin::parse(ORIGIN).expect("origin");
 
         #[derive(Clone)]
-        struct ReceiptHandoverLauncher {
+        struct ReceiptLauncher {
             watches: Arc<Mutex<Vec<LaunchWatch>>>,
             launches: Arc<AtomicUsize>,
             home: PathBuf,
         }
-        impl RuntimeLauncher for ReceiptHandoverLauncher {
+        impl RuntimeLauncher for ReceiptLauncher {
             fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
                 Ok(Arc::new(self.clone()))
             }
@@ -4302,7 +4275,7 @@ mod tests {
                 true
             }
         }
-        impl ResolvedRuntimeLauncher for ReceiptHandoverLauncher {
+        impl ResolvedRuntimeLauncher for ReceiptLauncher {
             fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError> {
                 Ok(LoopbackOrigin::parse(ORIGIN).expect("origin"))
             }
@@ -4341,143 +4314,165 @@ mod tests {
                 _: &str,
                 _: Option<&str>,
             ) -> Option<crate::migration::DatabaseRevisionCheck> {
-                panic!("handover code 2 must never enter rollback")
+                panic!("must not enter rollback exchange")
             }
             fn stop_new_runtime(&self, _: Option<&str>, _: &Path) -> RollbackStopOutcome {
-                panic!("handover code 2 must never enter rollback")
+                panic!("must not stop runtime")
             }
             fn persist_skipped_version(&self, _: &str) -> std::io::Result<()> {
-                panic!("handover code 2 must never enter rollback")
+                panic!("must not skip version")
             }
             fn swap_and_launch_old(&self, _: &Path, _: &str, _: Option<&str>) -> Result<SwapOutcome, String> {
-                panic!("handover code 2 must never enter rollback")
+                panic!("must not swap bundle")
             }
         }
 
-        let failed_receipt = ReceiptEvent::Receipt(StartupReceipt {
-            schema_version: 1,
-            outcome: StartupReceiptOutcome::Failed,
-            origin: ORIGIN.to_owned(),
-            reason: Some(StartupReceiptReason::HandoverFailed),
-            pid: None,
-            label: None,
-            path: None,
-            need_bytes: None,
-            nothing_changed: None,
-        });
+        let make_receipt = |reason: StartupReceiptReason| {
+            ReceiptEvent::Receipt(StartupReceipt {
+                schema_version: 1,
+                outcome: StartupReceiptOutcome::Failed,
+                origin: ORIGIN.to_owned(),
+                reason: Some(reason),
+                pid: None,
+                label: None,
+                path: None,
+                need_bytes: None,
+                nothing_changed: None,
+            })
+        };
 
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("avibe-home");
         std::fs::create_dir_all(home.join("runtime")).unwrap();
         let app_parent = root.path().join("Applications");
         std::fs::create_dir_all(&app_parent).unwrap();
-        let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
-        store
-            .write(&UpdateRollbackRecord::pending("3.2.15", "3.2.16", None))
-            .unwrap();
 
-        let w1 = LaunchWatch::with_receipt(StartupReceiptStream::from_events([failed_receipt]));
-        let launcher = ReceiptHandoverLauncher {
-            watches: Arc::new(Mutex::new(vec![w1.clone()])),
-            launches: Arc::new(AtomicUsize::new(0)),
-            home: home.clone(),
-        };
-        let host = RuntimeHost::new(
-            Arc::new(AbsentProbe),
-            Arc::new(launcher.clone()),
-            RuntimeHostSettings {
-                poll_interval: Duration::from_millis(10),
-                ready_timeout: Duration::from_secs(1),
-                probe_timeout: Duration::from_millis(50),
-                ..RuntimeHostSettings::default()
-            },
-        );
+        // 1. Handover receipt shown -> RetryBeforeRollback immediately (failed_starts stays 0);
+        //    helper exits during the 30 s pause -> post_pause_retry_state releases it and returns
+        //    Proceed -> exactly one second launch.
+        {
+            let store = UpdateRollbackStore::new(root.path().join("rb-drains.json"));
+            store
+                .write(&UpdateRollbackRecord::pending("3.2.15", "3.2.16", None))
+                .unwrap();
+            let w1 = LaunchWatch::with_receipt(StartupReceiptStream::from_events([make_receipt(
+                StartupReceiptReason::HandoverFailed,
+            )]));
+            let w2 = LaunchWatch::with_receipt(StartupReceiptStream::from_events([make_receipt(
+                StartupReceiptReason::HandoverFailed,
+            )]));
+            let launcher = ReceiptLauncher {
+                watches: Arc::new(Mutex::new(vec![w1.clone(), w2])),
+                launches: Arc::new(AtomicUsize::new(0)),
+                home: home.clone(),
+            };
+            let host = RuntimeHost::new(
+                Arc::new(AbsentProbe),
+                Arc::new(launcher.clone()),
+                RuntimeHostSettings {
+                    poll_interval: Duration::from_millis(10),
+                    ready_timeout: Duration::from_secs(1),
+                    probe_timeout: Duration::from_millis(50),
+                    ..RuntimeHostSettings::default()
+                },
+            );
 
-        let s1 = host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
-        assert_eq!(s1.notice.code, BootstrapNoticeCode::RuntimeStopFailed);
-        assert!(host.has_presented_receipt_failure());
-        assert_eq!(
-            run_rollback_if_eligible(
-                &store,
-                "3.2.16",
-                BootstrapTrigger::Launch,
-                &s1,
-                Some(&app_parent),
-                &Ops(&host)
-            ),
-            RollbackDecision::WaitPendingLaunch
-        );
+            let s1 = host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
+            assert_eq!(s1.notice.code, BootstrapNoticeCode::RuntimeStopFailed);
+            assert_eq!(
+                run_rollback_if_eligible(
+                    &store,
+                    "3.2.16",
+                    BootstrapTrigger::Launch,
+                    &s1,
+                    Some(&app_parent),
+                    &Ops(&host)
+                ),
+                RollbackDecision::RetryBeforeRollback
+            );
+            assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
 
-        // Helper exits 200 ms later; wait_for_presented_failure_exit collects it cleanly
-        // without re-entering bootstrap() or launching helper #2 early.
-        let w1_exit = w1.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            w1_exit.record_exit_for_test(LaunchExit::HandoverFailed);
-        });
-        assert!(
-            host.wait_for_presented_failure_exit(Duration::from_secs(5), || false)
-                .await
-        );
-        assert!(!host.has_uncollected_launch());
-        assert_eq!(launcher.launches.load(Ordering::SeqCst), 1);
+            w1.record_exit_for_test(LaunchExit::HandoverFailed);
+            assert_eq!(
+                host.post_pause_retry_state(Some(&origin), Some(&home)).await,
+                PostPauseRetryState::Proceed
+            );
+            let _s2 = host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
+            assert_eq!(launcher.launches.load(Ordering::SeqCst), 2);
+        }
 
-        assert_eq!(
-            run_rollback_if_eligible(
-                &store,
-                "3.2.16",
-                BootstrapTrigger::Launch,
-                &s1,
-                Some(&app_parent),
-                &Ops(&host)
-            ),
-            RollbackDecision::RetryBeforeRollback
-        );
-        assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
+        // 2. Sister case: code-2 receipt shown, helper STILL running after the 30 s pause ->
+        //    post_pause_retry_state returns Abstain -> zero second launch (today's card).
+        {
+            let w_stuck = LaunchWatch::with_receipt(StartupReceiptStream::from_events([make_receipt(
+                StartupReceiptReason::HandoverFailed,
+            )]));
+            let launcher = ReceiptLauncher {
+                watches: Arc::new(Mutex::new(vec![w_stuck])),
+                launches: Arc::new(AtomicUsize::new(0)),
+                home: home.clone(),
+            };
+            let host = RuntimeHost::new(
+                Arc::new(AbsentProbe),
+                Arc::new(launcher.clone()),
+                RuntimeHostSettings {
+                    poll_interval: Duration::from_millis(10),
+                    ready_timeout: Duration::from_secs(1),
+                    probe_timeout: Duration::from_millis(50),
+                    ..RuntimeHostSettings::default()
+                },
+            );
 
-        // Quitting during wait_for_presented_failure_exit aborts promptly.
-        let stuck_watch = LaunchWatch::with_receipt(StartupReceiptStream::from_events([ReceiptEvent::Receipt(
-            StartupReceipt {
-                schema_version: 1,
-                outcome: StartupReceiptOutcome::Failed,
-                origin: ORIGIN.to_owned(),
-                reason: Some(StartupReceiptReason::HandoverFailed),
-                pid: None,
-                label: None,
-                path: None,
-                need_bytes: None,
-                nothing_changed: None,
-            },
-        )]));
-        let stuck_launcher = ReceiptHandoverLauncher {
-            watches: Arc::new(Mutex::new(vec![stuck_watch])),
-            launches: Arc::new(AtomicUsize::new(0)),
-            home,
-        };
-        let stuck_host = RuntimeHost::new(
-            Arc::new(AbsentProbe),
-            Arc::new(stuck_launcher),
-            RuntimeHostSettings {
-                poll_interval: Duration::from_millis(10),
-                ready_timeout: Duration::from_secs(1),
-                probe_timeout: Duration::from_millis(50),
-                ..RuntimeHostSettings::default()
-            },
-        );
-        let _ = stuck_host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
-        let quit = Arc::new(AtomicBool::new(false));
-        let quit_trigger = quit.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            quit_trigger.store(true, Ordering::SeqCst);
-        });
-        let started = tokio::time::Instant::now();
-        assert!(
-            !stuck_host
-                .wait_for_presented_failure_exit(Duration::from_secs(5), || quit.load(Ordering::SeqCst))
-                .await
-        );
-        assert!(started.elapsed() < Duration::from_secs(1));
+            let s1 = host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
+            assert_eq!(s1.notice.code, BootstrapNoticeCode::RuntimeStopFailed);
+            assert_eq!(
+                host.post_pause_retry_state(Some(&origin), Some(&home)).await,
+                PostPauseRetryState::Abstain
+            );
+            assert_eq!(launcher.launches.load(Ordering::SeqCst), 1);
+        }
+
+        // 3. Ordinary failure (StartupFailed -> RuntimeSpawnFailed) with a shown receipt and a
+        //    slow helper keeps the unchanged master road (WaitPendingLaunch).
+        {
+            let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
+            store
+                .write(&UpdateRollbackRecord::pending("3.2.15", "3.2.16", None))
+                .unwrap();
+            let w_slow = LaunchWatch::with_receipt(StartupReceiptStream::from_events([make_receipt(
+                StartupReceiptReason::StartupFailed,
+            )]));
+            let launcher = ReceiptLauncher {
+                watches: Arc::new(Mutex::new(vec![w_slow])),
+                launches: Arc::new(AtomicUsize::new(0)),
+                home,
+            };
+            let host = RuntimeHost::new(
+                Arc::new(AbsentProbe),
+                Arc::new(launcher),
+                RuntimeHostSettings {
+                    poll_interval: Duration::from_millis(10),
+                    ready_timeout: Duration::from_secs(1),
+                    probe_timeout: Duration::from_millis(50),
+                    ..RuntimeHostSettings::default()
+                },
+            );
+
+            let s1 = host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
+            assert_eq!(s1.notice.code, BootstrapNoticeCode::RuntimeSpawnFailed);
+            assert_eq!(
+                run_rollback_if_eligible(
+                    &store,
+                    "3.2.16",
+                    BootstrapTrigger::Launch,
+                    &s1,
+                    Some(&app_parent),
+                    &Ops(&host)
+                ),
+                RollbackDecision::WaitPendingLaunch
+            );
+            assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
+        }
     }
 }
 

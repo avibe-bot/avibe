@@ -237,11 +237,7 @@ pub fn run_rollback_if_eligible(
         return D::NotPending;
     };
     if status.notice.code == BootstrapNoticeCode::RuntimeStopFailed && status.attempt > 0 {
-        return if ops.has_uncollected_launch() {
-            D::WaitPendingLaunch
-        } else {
-            D::RetryBeforeRollback
-        };
+        return D::RetryBeforeRollback;
     }
     if !is_version_failure_eligible_for_rollback(status) {
         return D::NotEligible;
@@ -700,7 +696,9 @@ mod tests {
         let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
         seed_pending(&store, 0);
 
-        // Uncollected launch must still be collected first.
+        // Handover code 2 returns RetryBeforeRollback immediately (the 30 s pause
+        // gives both the helper and any stopping predecessor time to exit) and leaves
+        // failed_starts == 0, while ordinary failures still take WaitPendingLaunch first.
         let pending_ops = FakeRollbackOps {
             uncollected_launch: true,
             ..Default::default()
@@ -710,7 +708,7 @@ mod tests {
                 &store,
                 "3.2.16",
                 BootstrapTrigger::Launch,
-                &failed_status(BootstrapNoticeCode::RuntimeStopFailed),
+                &failed_status(BootstrapNoticeCode::RuntimeSpawnFailed),
                 Some(&app_parent),
                 &pending_ops,
             ),
@@ -718,7 +716,6 @@ mod tests {
         );
         assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
 
-        // Once collected, code 2 asks for one in-memory retry and leaves failed_starts == 0.
         let ops = FakeRollbackOps::default();
         assert_eq!(
             run_rollback_if_eligible(
@@ -727,11 +724,11 @@ mod tests {
                 BootstrapTrigger::Launch,
                 &failed_status(BootstrapNoticeCode::RuntimeStopFailed),
                 Some(&app_parent),
-                &ops,
+                &pending_ops,
             ),
             RollbackDecision::RetryBeforeRollback
         );
-        assert!(ops.events.borrow().is_empty());
+        assert!(pending_ops.events.borrow().is_empty());
         assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
 
         // Code 2 -> pause -> ordinary failure: failed_starts becomes 1 (not 2) and nothing is exchanged.
