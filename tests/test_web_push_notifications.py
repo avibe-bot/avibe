@@ -699,8 +699,8 @@ def workspace_push(monkeypatch, tmp_path, request):
                   vibe_instance_id="inst-push", vibe_instance_kind=kind,
                   vibe_instance_authorization_revision=41, claims_issued_at=1700000000)
 
-    def grant(**changes):
-        grants.upsert_scoped(reference=None, instance_id="inst-push", subject="alice", email="alice@example.test",
+    def grant(subject="alice", **changes):
+        grants.upsert_scoped(reference=None, instance_id="inst-push", subject=subject, email=f"{subject}@example.test",
                              scope_kind="instance", scope_ref="inst-push", authorization_state="current",
                              claims={**claims, **changes}, last_checked_at=1700000000, updated_at=1700000000)
 
@@ -727,6 +727,140 @@ def workspace_push(monkeypatch, tmp_path, request):
     yield SimpleNamespace(config=config, issuer=issuer, engine=engine, sent=sent, grant=grant, notice=notice, claims=claims,
                           sub=sub, sid=sid, send=web_push_notifications._send_to_enabled_subscriptions)
     engine.dispose()
+
+
+@pytest.fixture
+def owner_badges(workspace_push, monkeypatch):
+    """Run real badge workers deterministically, with a current local receipt and fake relay."""
+    from types import SimpleNamespace
+
+    w = workspace_push
+    w.workers, w.badges = [], []
+    w.owner = context_from_session_payload({**w.claims, "sub": "alice", "email": "alice@example.test"})
+    with w.engine.begin() as conn:
+        for key, token in [("local", "L"), ("remote:alice", "A"), ("remote:bob", "B")]:
+            endpoint = f"https://avibe.bot/api/push/apns/{token * 43}"
+            web_push_service.upsert_subscription(conn, user_key=key, payload={
+                "endpoint": endpoint, "keys": {"auth": "test", "p256dh": "key"},
+            })
+            web_push_service.mark_send_success(conn, endpoint=endpoint, badge_count=2)
+
+    def defer(*, target, args, daemon):
+        return SimpleNamespace(start=lambda: w.workers.append((target, args)))
+
+    def drain():
+        keys = []
+        while w.workers:
+            target, (key,) = w.workers.pop(0)
+            assert key not in keys, "A badge follow-up must not fan out again"
+            keys.append(key)
+            web_push_notifications._BADGE_RECONCILIATIONS[key].delay_seconds = 0
+            target(key)
+        assert not w.sent and not web_push_notifications._BADGE_RECONCILIATIONS
+        return set(keys)
+
+    w.drain = drain
+    monkeypatch.setattr(web_push_notifications, "_BADGE_RECONCILIATIONS", {})
+    monkeypatch.setattr("storage.web_push_cutover.receipt_current", lambda *_: True)
+    monkeypatch.setattr(web_push_notifications, "threading", SimpleNamespace(Thread=defer))
+    monkeypatch.setattr("core.handlers.mobile_health.live_owner", lambda *_: pytest.fail("must not ask the issuer"))
+    monkeypatch.setattr("core.web_push.send_badge_update", lambda *, subscription, badge, **kw:
+                        w.badges.append((subscription["user_key"], badge)))
+    return w
+
+
+def test_owner_badges_local_read_uses_phone_switches(owner_badges):
+    from core.notification_preferences import set_notification_preferences
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe.ui_server import app
+
+    w = owner_badges
+    with w.engine.begin() as conn:
+        scope = _push_session_fixture(conn, scope_native_id="proj", session_id="chat", title="test",
+                                      now="2026-07-11T00:00:00Z")
+        first = _append_result(conn, scope_id=scope, session_id="chat")
+        _append_result(conn, scope_id=scope, session_id="chat")
+    set_notification_preferences("local", {"sessions": False})
+    client = app.test_client()
+    # During the six-second Undo hold the client only reads, never posting mark-read.
+    assert client.get("/api/inbox").get_json()["unread_by_session"] == {"chat": 2}
+    assert not w.workers
+    response = client.post("/api/sessions/chat/mark-read", headers=csrf_headers(client),
+                           json={"until_message_id": first["id"]})
+    assert response.get_json()["updated"] == 1 and response.get_json()["badge_total"] == 0
+    assert len(w.workers) == 1 and not w.badges
+    assert w.drain() == {"local", "remote:alice"}
+    assert sorted(w.badges) == [("local", 0), ("remote:alice", 1)]
+    for _ in range(30):
+        web_push_notifications.schedule_badge_reconciliation("local", None)
+    assert w.drain() == {"local", "remote:alice"}
+    assert len(w.badges) == 2
+
+
+def test_owner_badges_first_letter_seen_locally(owner_badges, monkeypatch):
+    from core import mail, mail_key_notices, mail_pages, mail_quiet
+    from storage.models import mail_peer_refs
+    from tests.test_mail_key_notices import BINDING, _writes
+    from vibe import ui_server
+    from vibe.authorization import instance_owner_context
+
+    w = owner_badges
+    w.config.remote_access.vibe_cloud.public_url = "https://alex-app.example.test"
+    w.config.save()
+    monkeypatch.setattr(mail_pages, "SINCE", "")
+    monkeypatch.setattr(web_push_notifications, "push_first_letter", lambda *_: None)
+    letter = _writes(w.engine, "rk")
+    with w.engine.begin() as conn:
+        mail_quiet.keep(conn, letter, mail._now())
+        conn.execute(mail_peer_refs.insert().values(row_id=letter, wire_id=letter, peer_instance_id="rk",
+                                                    backend_origin="https://backend.test", local_instance_id="inst-push"))
+    mail_key_notices._ring_first(w.engine, mail_key_notices.owed(w.engine, BINDING), lambda key, **kw: key)
+    with w.engine.connect() as conn:
+        assert web_push_notifications.first_letters(conn, w.owner) == 1
+    result, status = ui_server._mail_friends(instance_owner_context(), "seen", {"id": letter}, acts=True)
+    assert status == 200, result
+    w.drain()
+    assert ("remote:alice", 0) in w.badges
+
+
+def test_owner_badges_phone_read_reaches_other_owner_keys_only(owner_badges):
+    w = owner_badges
+    member = dict(vibe_instance_role="member", vibe_instance_access_source="email")
+    w.grant(**member)
+    w.grant(subject="bob")
+    reader = context_from_session_payload({**w.claims, **member, "sub": "alice", "email": "alice@example.test"})
+    web_push_notifications.schedule_badge_reconciliation("remote:alice", reader)
+    assert w.drain() == {"remote:alice"}
+    assert w.badges == [("remote:alice", 0)]
+    w.grant()
+    web_push_notifications.schedule_badge_reconciliation("remote:alice", w.owner)
+    assert w.drain() == {"local", "remote:alice", "remote:bob"}
+    assert sorted(w.badges) == [("local", 0), ("remote:alice", 0), ("remote:bob", 0)]
+
+
+@pytest.mark.parametrize("case", ["member", "viewer", "delegate", "retired", "unpaired", "failure"])
+def test_owner_badges_only_current_grants_at_worker_time(owner_badges, monkeypatch, case):
+    from storage import device_registry, remote_access_authorization_service as grants
+
+    w = owner_badges
+    web_push_notifications.schedule_badge_reconciliation("local", None)
+    with monkeypatch.context() as patch:
+        if case == "retired":
+            patch.setattr(device_registry, "binding_retired", lambda *_: True)
+        elif case == "unpaired":
+            patch.setattr(web_push_notifications, "_load_notification_config", lambda: (V2Config.default(), False))
+        elif case == "failure":
+            patch.setattr(grants, "load_scoped_in_transaction", Mock(side_effect=OSError("busy")))
+        else:
+            w.grant(vibe_instance_role="owner" if case == "delegate" else case, vibe_instance_access_source="email")
+        assert w.drain() == {"local"}
+        assert w.badges == [("local", 0)]
+        # Even an old owner request must not wake local devices after losing the grant.
+        web_push_notifications.schedule_badge_reconciliation("remote:alice", w.owner)
+        assert w.drain() == {"remote:alice"}
+    w.grant()
+    web_push_notifications.schedule_badge_reconciliation("local", None)
+    assert w.drain() == {"local", "remote:alice"}
 
 
 def test_folder_alert_all_stale_uses_backoff_not_sent(workspace_push):
