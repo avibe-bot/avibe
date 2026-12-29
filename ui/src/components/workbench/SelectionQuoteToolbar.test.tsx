@@ -121,9 +121,10 @@ function mountBubble() {
   return containerRef.current!;
 }
 
+// Nobody tells of a finger here: the selection has to stand still.
 function settle() {
   fireEvent(document, new Event('selectionchange'));
-  act(() => vi.advanceTimersByTime(150));
+  act(() => vi.advanceTimersByTime(1_500));
 }
 
 function selectContainer(container: HTMLDivElement) {
@@ -131,8 +132,7 @@ function selectContainer(container: HTMLDivElement) {
   range.selectNodeContents(container);
   window.getSelection()!.removeAllRanges();
   window.getSelection()!.addRange(range);
-  fireEvent(document, new Event('selectionchange'));
-  act(() => vi.advanceTimersByTime(150));
+  settle();
 }
 
 function clearSelection() {
@@ -836,5 +836,154 @@ describe('chat selection action gesture lifetime', () => {
     fireEvent.click(document.querySelector('[data-selection-todo]')!);
     expect(strikeTodo).toHaveBeenCalledExactlyOnceWith(existingTodo);
     expect(addTodo).not.toHaveBeenCalled();
+  });
+});
+
+// Owner, 2026-12-29: the toolbar comes when the finger or the mouse button is let go, never before.
+describe('the toolbar comes at the release', () => {
+  const start = (coarse: boolean) => {
+    coarsePointer = coarse;
+    const containerRef = createRef<HTMLDivElement>();
+    render(
+      <>
+        <div ref={containerRef}>{TEXT}</div>
+        <SelectionQuoteToolbar containerRef={containerRef} onQuote={quote} />
+      </>,
+    );
+    const words = containerRef.current!.firstChild!;
+    return {
+      words,
+      select: (from: number, to: number) => {
+        window.getSelection()!.setBaseAndExtent(words, from, words, to);
+        fireEvent(document, new Event('selectionchange'));
+      },
+    };
+  };
+  const wait = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+  const shown = () => screen.queryByRole('toolbar') !== null;
+  const mouse = (type: 'pointerDown' | 'pointerMove', on: Node, buttons: number) => (
+    fireEvent[type](on, { pointerType: 'mouse', button: 0, buttons })
+  );
+  it('waits for the mouse button through a pause, and a new drag hides it at once', () => {
+    const { words, select } = start(false);
+    mouse('pointerDown', words, 1);
+    select(0, 4);
+    wait(1_400);
+    expect(shown()).toBe(false);
+    fireEvent.mouseUp(words, { detail: 1 });
+    wait(0);
+    expect(shown()).toBe(true);
+
+    mouse('pointerDown', words, 1);
+    select(2, 5);
+    expect(shown()).toBe(false);
+    wait(1_400);
+    expect(shown()).toBe(false);
+    fireEvent.mouseUp(words, { detail: 1 });
+    wait(0);
+    expect(shown()).toBe(true);
+  });
+
+  it('is not lost when nobody reports the release of the mouse', () => {
+    const { words, select } = start(false);
+    mouse('pointerDown', words, 1);
+    select(0, 4);
+    mouse('pointerMove', words, 1);
+    wait(1_000);
+    expect(shown()).toBe(false);
+    mouse('pointerMove', words, 0);
+    wait(0);
+    expect(shown()).toBe(true);
+  });
+
+  it('comes when the selection stands still long enough with the button down, and goes with the next move', () => {
+    const { words, select } = start(false);
+    mouse('pointerDown', words, 1);
+    select(0, 4);
+    wait(1_500);
+    expect(shown()).toBe(true);
+    select(0, 5);
+    expect(shown()).toBe(false);
+    wait(1_400);
+    expect(shown()).toBe(false);
+  });
+
+  it('follows the keyboard as before, without going away in between', () => {
+    const { words, select } = start(false);
+    fireEvent.keyDown(words, { key: 'ArrowRight', shiftKey: true });
+    select(0, 4);
+    wait(150);
+    expect(shown()).toBe(true);
+    select(0, 5);
+    expect(shown()).toBe(true);
+  });
+
+  it("waits for a finger's lift through a pause, and shows it right after", () => {
+    const { words, select } = start(true);
+    fireEvent.touchStart(words, { touches: [{ identifier: 1 }] });
+    wait(500);
+    select(0, 2);
+    wait(1_400);
+    select(0, 5);
+    wait(1_400);
+    expect(shown()).toBe(false);
+    fireEvent.touchEnd(words, { touches: [] });
+    // iOS writes its last range just after the lift.
+    wait(5);
+    select(0, 6);
+    wait(60);
+    expect(shown()).toBe(true);
+  });
+
+  it('comes in the end when the lift of a finger was lost', () => {
+    const { words, select } = start(true);
+    fireEvent.touchStart(words, { touches: [{ identifier: 1 }] });
+    select(0, 4);
+    wait(1_400);
+    expect(shown()).toBe(false);
+    wait(100);
+    expect(shown()).toBe(true);
+  });
+
+  it('hides at once under a handle, whose lift only stillness tells', () => {
+    const { words, select } = start(true);
+    select(0, 4);
+    wait(1_500);
+    fireEvent.touchStart(words, { touches: [{ identifier: 1 }] });
+    select(0, 5);
+    expect(shown()).toBe(false);
+    wait(1_400);
+    select(0, 6);
+    wait(1_400);
+    expect(shown()).toBe(false);
+    wait(100);
+    expect(shown()).toBe(true);
+  });
+
+  it('shows it at once when the App tells the lift of a handle', () => {
+    const { words, select } = start(true);
+    select(0, 4);
+    wait(1_500);
+    fireEvent.touchStart(words, { touches: [{ identifier: 1 }] });
+    select(0, 5);
+    wait(1_000);
+    expect(shown()).toBe(false);
+    fireEvent(document, new Event('avibe:native:selection.lift'));
+    select(0, 6);
+    wait(60);
+    expect(shown()).toBe(true);
+  });
+
+  it('takes a press on other words for a new one, not for a handle', () => {
+    const { words, select } = start(true);
+    select(0, 2);
+    wait(1_500);
+    fireEvent.touchStart(words, { touches: [{ identifier: 1 }] });
+    select(4, 6);
+    wait(1_400);
+    expect(shown()).toBe(false);
+    fireEvent.touchEnd(words, { touches: [] });
+    wait(60);
+    expect(shown()).toBe(true);
   });
 });

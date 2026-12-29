@@ -198,3 +198,59 @@ test('selection wash follows the page theme even when OS color scheme differs', 
   expect(darkWash.b).toBeLessThanOrEqual(162);
   expect(darkWash.a).toBeCloseTo(0.24, 1);
 });
+
+// Owner, 2026-12-29: the toolbar comes when the mouse button is let go, never while it is down.
+test('the toolbar waits for the release through every pause, and a new drag hides it at once', async ({ page }) => {
+  const toolbar = page.getByRole('toolbar');
+  const from = await caret(page, 'Before', 0);
+  const middle = await caret(page, 'after', 2);
+  const to = await caret(page, 'paragraph', 5);
+  // Every moment it stood on the page while the words were being dragged over.
+  await page.evaluate(() => {
+    const seen = { down: false, whileDown: 0 };
+    Object.assign(window, { __seen: seen });
+    addEventListener('pointermove', (event) => { seen.down = event.buttons === 1; }, true);
+    addEventListener('pointerup', () => { seen.down = false; }, true);
+    const look = () => {
+      if (seen.down && document.querySelector('[role="toolbar"]') && !getSelection()?.isCollapsed) seen.whileDown += 1;
+      requestAnimationFrame(look);
+    };
+    look();
+  });
+  const whileDown = () => page.evaluate(() => (window as unknown as { __seen: { whileDown: number } }).__seen.whileDown);
+
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  await page.mouse.move(middle.x, middle.y, { steps: 6 });
+  await page.waitForTimeout(900);
+  await page.mouse.move(to.x, to.y, { steps: 6 });
+  await page.waitForTimeout(900);
+  await expect(toolbar).toHaveCount(0);
+  await page.mouse.up();
+  await expect(toolbar).toBeVisible();
+
+  // From words outside the selection: on it, the browser would drag the words themselves.
+  const other = await caret(page, '前面', 0);
+  await page.mouse.move(other.x, other.y);
+  await page.mouse.down();
+  await page.mouse.move(other.x + 60, other.y, { steps: 6 });
+  await expect(toolbar).toHaveCount(0);
+  await page.waitForTimeout(600);
+  await expect(toolbar).toHaveCount(0);
+  await page.mouse.up();
+  await expect(toolbar).toBeVisible();
+  // At most the frame in which the old selection goes.
+  expect(await whileDown()).toBeLessThanOrEqual(2);
+});
+
+test('a release outside the page still brings the toolbar', async ({ page }) => {
+  const from = await caret(page, 'Before', 0);
+  const to = await caret(page, 'paragraph', 5);
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  await page.mouse.move(to.x, to.y, { steps: 6 });
+  await page.mouse.move(-20, to.y, { steps: 3 });
+  await page.mouse.up();
+  await page.mouse.move(to.x, to.y + 200);
+  await expect(page.getByRole('toolbar')).toBeVisible();
+});
