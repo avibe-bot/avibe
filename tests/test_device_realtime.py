@@ -276,6 +276,7 @@ async def test_partial_realtime_receipt_survives_a_fallback_without_an_answer(
 
     async def transcribe(_):
         if recognition == "refusal":
+            await asyncio.sleep(0.06)
             return web.Response(status=503)
         return web.json_response({"text": "先不聊了" if recognition == "farewell" else ""})
 
@@ -306,6 +307,10 @@ async def test_partial_realtime_receipt_survives_a_fallback_without_an_answer(
                 else:
                     assert next_event.type == aiohttp.WSMsgType.TEXT
                     assert json.loads(next_event.data)["type"] == "listen"
+                if recognition == "refusal":
+                    # Playback owns the wire phase; STT still needs its own elapsed time.
+                    timing = next(fields for action, fields in runtime.records if action == "turn")
+                    assert timing.get("stt_ms", 0) >= 50 and timing["stt_failure"] == 503
                 record = controller.device_chat.history(conversation_id)["turns"][0]
                 assert record["playback_status"] == "drained"
                 assert record["route"] == "fallback" and record["fallback"]
@@ -321,7 +326,8 @@ async def test_partial_realtime_receipt_survives_a_fallback_without_an_answer(
 @pytest.mark.parametrize(("fault", "expected"), [
     (404, 404), ("model_service_not_configured", "not_configured"),
     (401, 401), (429, 429), (503, 503), ("upstream_unavailable", "upstream"),
-    ("unknown", "protocol"), ("wrong_turn", "protocol"), ("after_ready", "upstream"),
+    ("closed", "network"), ("bad_json", "protocol"), ("unknown", "protocol"),
+    ("wrong_turn", "protocol"), ("after_ready", "upstream"),
 ])
 async def test_only_definitive_start_failures_skip_the_next_connection(
         plugin, controller, monkeypatch, tmp_path, fault, expected):  # noqa: F811
@@ -350,7 +356,10 @@ async def test_only_definitive_start_failures_skip_the_next_connection(
         frame = {"type": "error", "code": fault}
         if fault == "wrong_turn":
             frame.update(code="model_service_not_configured", turn_id="stale")
-        await ws.send_json(frame)
+        if fault == "bad_json":
+            await ws.send_str("private error")
+        elif fault != "closed":
+            await ws.send_json(frame)
         await ws.close()
         return ws
 

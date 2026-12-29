@@ -140,7 +140,7 @@ class RealtimeSession:
                 self.cooldown.remember(destination)
             raise VoiceUpstreamFailure(error.status) from None
         await self.socket.send_json({"type": "start", "instructions": self.instructions})
-        event = await self.socket.receive_json()
+        event = await self._receive_event()
         if event == {"type": "error", "code": "model_service_not_configured"}:
             self.cooldown.remember(destination)
             raise VoiceUpstreamFailure("not_configured")
@@ -148,6 +148,15 @@ class RealtimeSession:
             raise VoiceUpstreamFailure("upstream")
         if event != {"type": "ready", "protocol": "avibe-device-voice-v1"}:
             raise VoiceUpstreamFailure("protocol")
+
+    async def _receive_event(self):
+        message = await self.socket.receive()
+        if message.type != aiohttp.WSMsgType.TEXT:
+            raise VoiceUpstreamFailure("protocol" if message.type == aiohttp.WSMsgType.BINARY else "network")
+        try:
+            return json.loads(message.data)
+        except ValueError:
+            raise VoiceUpstreamFailure("protocol") from None
 
     async def turn(self, request_id: str, wav: bytes, on_response, on_audio):
         try:
@@ -177,12 +186,9 @@ class RealtimeSession:
         response = None
         first_audio = None
         while True:
-            message = await self.socket.receive()
-            if message.type != aiohttp.WSMsgType.TEXT:
-                raise ValueError("voice_upstream_unavailable")
-            event = json.loads(message.data)
+            event = await self._receive_event()
             if not isinstance(event, dict) or event.get("turn_id") != request_id:
-                raise ValueError("voice_upstream_unavailable")
+                raise VoiceUpstreamFailure("protocol")
             kind = event.get("type")
             if kind == "error":
                 # After ready this is a turn failure, never evidence of a missing route.

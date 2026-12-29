@@ -525,7 +525,13 @@ class Conversation:
                         segment.audio.cancel()
                 producer_phase = "stt"
                 stage("stt")
-                text, outcome = await self._transcribe(utterance, deadline)
+                # Already playing a realtime prefix? The wire phase must stay
+                # playback, so measure the fallback independently of enter().
+                started = time.monotonic()
+                try:
+                    text, outcome = await self._transcribe(utterance, deadline)
+                finally:
+                    log.setdefault("stt_ms", int((time.monotonic() - started) * 1000))
                 if outcome == "played":
                     producer_phase = "answer"
                     stage("answer")
