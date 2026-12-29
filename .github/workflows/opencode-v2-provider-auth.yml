@@ -70,16 +70,31 @@ jobs:
           "$STAGE/venv/bin/pip" check
           "$STAGE/venv/bin/vibe" version
 
-      - name: Run isolated synthetic OpenCode 2 provider auth checks
+      - name: Run isolated synthetic OpenCode 2 checks in verified loopback-only netns
         run: |
           set -euo pipefail
           STAGE="$RUNNER_TEMP/oc2-stage"
+          WORK_ROOT="$RUNNER_TEMP/oc2-run"
           REPORT="$RUNNER_TEMP/opencode-v2-provider-auth-verdict.json"
-          "$STAGE/venv/bin/python" -IB .github/opencode-v2/verify_provider_auth.py \
-            --venv "$STAGE/venv" \
-            --opencode-bin "$STAGE/bin/opencode" \
-            --work-root "$RUNNER_TEMP/oc2-run" \
-            --report "$REPORT"
+          ORIG_UID="$(id -u)"
+          ORIG_GID="$(id -g)"
+          ORIG_USER="$(id -un)"
+          mkdir -m 0700 -p "$WORK_ROOT"
+
+          # Fence the entire synthetic lifecycle and all Avibe/OpenCode descendants inside a fresh
+          # loopback-only Linux network namespace, dropping privileges immediately back to the normal
+          # runner user. Fail closed if network namespace isolation or privilege drop is unavailable.
+          sudo -n unshare --net -- bash -euo pipefail -c '
+            ip link set lo up
+            exec setpriv --reuid="$1" --regid="$2" --init-groups -- \
+              env USER="$3" LOGNAME="$3" \
+              "$4/venv/bin/python" -IB .github/opencode-v2/verify_provider_auth.py \
+                --venv "$4/venv" \
+                --opencode-bin "$4/bin/opencode" \
+                --work-root "$5" \
+                --report "$6" \
+                --expected-uid "$1"
+          ' _ "$ORIG_UID" "$ORIG_GID" "$ORIG_USER" "$STAGE" "$WORK_ROOT" "$REPORT"
           cat "$REPORT"
 
       - name: Upload scrubbed verdict artifact
