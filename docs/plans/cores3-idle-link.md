@@ -107,9 +107,11 @@ matching `playback/started` before the first binary frame. If a daytime
 result ages out during preparation before its first notify/start, its
 unchanged daytime opportunity can prepare one fixed notice using the remaining
 preparation and notify budget. There is no extra deep scan. After notify/start,
-a result that ages out or a daytime chime that crosses into quiet hours
-cancels on the existing matching terminal; it cannot start a second chime.
-An initial chime in quiet hours is allowed while its request is still recent.
+a result that ages out or a result-content chime that crosses from daytime into
+quiet hours cancels on the existing matching terminal; it cannot start a second
+chime. A fixed notice can continue across the quiet boundary while its request
+is still recent. An older notice must remain in daytime at each check. An initial
+chime in quiet hours is allowed while its request is still recent.
 The existing receiver arbitrates wake
 against notification preparation, without waiting for TTS on a winning wake.
 A busy response without a wake gets one repeat after a one-second backoff,

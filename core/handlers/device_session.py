@@ -918,7 +918,9 @@ class DeviceSessions:
             notice = self._completion_notice(conversation, rid, selected)
             conversation.envelope = notice
             return {"valid": False, "notice": self._offer_payload(notice, live)}
-        envelope.daytime_chime = day is not None
+        # A still-recent fixed notice can cross into quiet hours; only
+        # result content has the additional daytime chime restriction.
+        envelope.daytime_chime = envelope.result is not None and day is not None
         return {"valid": True}
 
     async def idle_validate(self, peer, cid, rid):

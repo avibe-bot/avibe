@@ -11,7 +11,7 @@ import pytest
 from core.handlers import device_voice
 from tests.test_device_host_compatibility import _capture, _drain, _pair, _pending_window, _wake
 from tests.test_device_idle_link_e2e import (
-    NOTICE, SHORT, await_commit, begin_work, clocked, expect_badge, expect_notification, idle_hello,
+    MULTI, NOTICE, SHORT, await_commit, begin_work, clocked, expect_badge, expect_notification, idle_hello,
     no_wire, playback, ready, use_result, wake,
 )
 from tests.test_device_session_e2e import (  # noqa: F401 - managed fixture dependencies
@@ -143,6 +143,60 @@ async def test_late_ready_cannot_start_prepared_body(device_runtime, monkeypatch
             await ws.send_json({**cancel, 'state': 'cancelled'})
             await no_wire(ws, .35)  # The cancelled chime cannot start a second notice.
             assert not settled(runtime, rid)
+
+
+@pytest.mark.parametrize('completed_at,crossing', [
+    ('2026-12-29T21:59:15', 'still_recent'),
+    ('2026-12-29T21:56:15', 'already_old'),
+    ('2026-12-29T21:57:15', 'expires_before_ready'),
+    ('2026-12-29T21:57:15', 'expires_before_first_frame'),
+])
+async def test_fixed_notice_crossing_quiet_boundary(device_runtime, monkeypatch, completed_at, crossing):
+    runtime = device_runtime
+    clock, completed = clocked(runtime, monkeypatch, zone='UTC', completed_at=completed_at, seconds=15)
+    daytime = completed.replace(hour=21, minute=59, second=59)
+    quiet = daytime + timedelta(seconds=2)
+    use_result(runtime, MULTI)
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, voicebox_settings.state_dir())
+        async with client.ws_connect(base + '/ws', headers=board.ws_headers(), ssl=pin, autoping=False) as ws:
+            sid = await idle_hello(ws)
+            rid, end = await begin_work(ws, sid, runtime)
+            await await_commit(runtime, clock, completed)
+            clock[0] = daytime
+            await ws.send_json(end)
+            await expect_badge(ws, sid, 1)
+            offer = await expect_notification(ws, sid)
+            assert runtime.speech_texts == ["I'll ask Vibey to handle it.", NOTICE]
+
+            if crossing != 'expires_before_first_frame':
+                clock[0] = quiet
+            await ready(ws, offer)
+            if crossing == 'still_recent':
+                receipt = await playback(ws, notify_id=offer['notify_id'], drain=False)
+                assert receipt['session_id'] == sid and not settled(runtime, rid)
+                [conversation] = runtime.controller.device_sessions.conversations.values()
+                await ws.send_json(receipt)
+                await _until(lambda: conversation.envelope is None, 'notice drain consumed')
+                await no_wire(ws)
+            elif crossing == 'expires_before_first_frame':
+                tts = await ws.receive_json(timeout=8)
+                assert tts['type'] == 'tts' and tts['state'] == 'start'
+                assert tts['session_id'] == sid and tts['request_id'] == offer['notify_id']
+                clock[0] = quiet
+                await ws.send_json({**tts, 'type': 'playback', 'state': 'started'})
+                packet = await ws.receive(timeout=8)
+                assert packet.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+            else:
+                cancel = {'type': 'notify', 'state': 'cancel', 'session_id': sid, 'notify_id': offer['notify_id']}
+                assert await ws.receive_json(timeout=8) == cancel
+                await ws.send_json({**cancel, 'state': 'cancelled'})
+                await no_wire(ws)
+            assert not settled(runtime, rid)
+        async with client.ws_connect(base + '/ws', headers=board.ws_headers(), ssl=pin, autoping=False) as new:
+            assert await idle_hello(new, 1) != sid
+            await no_wire(new)
+            assert not settled(runtime, rid) and len(runtime.tool.calls) == 1
 
 
 @pytest.mark.parametrize('path', ['notify', 'wake'])
