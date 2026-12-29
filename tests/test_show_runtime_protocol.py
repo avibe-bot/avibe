@@ -28,6 +28,40 @@ def _manager(tmp_path) -> ShowRuntimeManager:
     )
 
 
+async def test_restart_keeps_only_the_previous_runtime_log_tails(tmp_path, monkeypatch):
+    manager = _manager(tmp_path)
+    logs = manager.runtime_dir
+    logs.mkdir(exist_ok=True)
+    manager.stdout_path.write_bytes(b"old start\n")
+    manager.stderr_path.write_bytes(b"discard" + b"x" * (1024 * 1024 - 6) + b"crash\n")
+
+    def spawn(command, *, stdout, stderr, **kwargs):
+        stdout.write(f"Vibe Show Runtime listening at http://127.0.0.1:{48720 + run}\n")
+        stderr.write(f"run {run}\n")
+        return SimpleNamespace(poll=lambda: None)
+
+    monkeypatch.setattr(show_runtime, "_resolve_command", lambda command: [command])
+    monkeypatch.setattr(manager, "_sweep_orphan_runtime_servers", lambda: None)
+    monkeypatch.setattr(show_runtime.subprocess, "Popen", spawn)
+    monkeypatch.setattr(manager, "_healthy", lambda url: asyncio.sleep(0, result=True))
+    for run in range(2):
+        try:
+            assert (await manager.ensure()).available
+            assert manager.stdout_path.read_text() == f"Vibe Show Runtime listening at http://127.0.0.1:{48720 + run}\n"
+            assert manager.stderr_path.read_text() == f"run {run}\n"
+            if run == 0:
+                assert (logs / "stdout.log.1").read_bytes() == b"old start\n"
+                tail = (logs / "stderr.log.1").read_bytes()
+                assert len(tail) == 1024 * 1024 and tail.endswith(b"crash\n")
+            else:
+                assert (logs / "stdout.log.1").read_text() == "Vibe Show Runtime listening at http://127.0.0.1:48720\n"
+                assert (logs / "stderr.log.1").read_text() == "run 0\n"
+                assert sorted(p.name for p in logs.glob("*.log.*")) == ["stderr.log.1", "stdout.log.1"]
+        finally:
+            manager._process = None
+            manager.stop()
+
+
 async def test_show_runtime_address_filter_per_start(tmp_path, monkeypatch):
     manager = _manager(tmp_path)
     header = "x-avibe-show-transport"

@@ -2705,14 +2705,7 @@ def test_opencode_restored_poll_keeps_empty_completion_successful():
     assert diagnostics == []
     assert terminal is True
     assert removed == []
-    assert emitted == [
-        (
-            "notify",
-            "Resuming interrupted OpenCode session after restart...",
-            False,
-            "normal",
-        ),
-    ]
+    assert emitted == []
     assert len(results) == 1
     assert results[0][0] == "(No response from OpenCode)"
     assert results[0][1]["subtype"] == "warning"
@@ -3359,8 +3352,8 @@ def test_mh_chan_001_opencode_restored_poll_records_source_failure():
     ]
     assert terminal is True
     assert removed == []
-    assert [item[0] for item in emitted] == ["notify", "notify", "result"]
-    assert emitted[1][1] == (
+    assert [item[0] for item in emitted] == ["notify", "result"]
+    assert emitted[0][1] == (
         "OpenCode 错误：NativeSessionEndedBeforeResult - "
         "OpenCode 已结束，但没有产出模型回复。"
     )

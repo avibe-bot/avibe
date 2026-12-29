@@ -586,7 +586,7 @@ class ClaudeAgent(BaseAgent):
         if isinstance(error, ClaudeSessionNotFoundError):
             if error.history_gone:
                 return f"❌ {self._translate_error('vibeyAgent.error.historyUnreadable', backend='Claude Code')}"
-            return "\n".join(filter(None, (f"❌ {self._translate_error('error.claudeSessionNotFound')}", error.words)))
+            return "\n".join(filter(None, (f"❌ {self._translate_error('error.chatNotOpened', backend='Claude Code')}", error.words)))
         if is_claude_sdk_buffer_error(error):
             return f"❌ {self._translate_error('error.sessionConnectionLost')}"
         if client is None:

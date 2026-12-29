@@ -876,8 +876,9 @@ class OpenCodeServerClient:
             directory=directory,
             error_prefix="Failed to get session status",
         )
-        status = statuses.get(session_id) if isinstance(statuses, dict) else None
-        return status if isinstance(status, dict) else None
+        if not isinstance(statuses, dict) or (session_id in statuses and not isinstance(statuses[session_id], dict)):
+            raise ValueError("Malformed OpenCode session status")
+        return statuses.get(session_id)
 
     async def get_message(self, session_id: str, message_id: str, directory: str) -> Dict[str, Any]:
         return await self._request_json(

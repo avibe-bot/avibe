@@ -31,11 +31,13 @@ import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedDispatcher
 import androidx.webkit.WebViewCompat
+import bot.avibe.android.direct.AndroidLanDirect
 
 open class MainActivity : Activity() {
     private lateinit var root: FrameLayout
     private lateinit var statusBarBackdrop: View
     private var runtime: InstanceWebView? = null
+    private var directRuntime: AndroidLanDirect? = null
     private var runtimeContainer: View? = null
     private var onboarding: MobileOnboardingView? = null
     private var account: MobileAccountSession? = null
@@ -165,12 +167,16 @@ open class MainActivity : Activity() {
         super.onResume()
         isForeground = true
         unreadNotifications.clear()
-        if (onboarding == null) runtime?.foreground()
+        if (onboarding == null) {
+            if (runtime?.directNavigationEligible == true) directRuntime?.foreground()
+            runtime?.foreground()
+        }
         maybeRequestNotificationPermission()
     }
 
     override fun onPause() {
         isForeground = false
+        directRuntime?.background()
         runtime?.background()
         super.onPause()
     }
@@ -416,6 +422,7 @@ open class MainActivity : Activity() {
         closeOnboarding()
         setStatusBarBackdrop(initialPageColor)
         if (coverRuntime) {
+            directRuntime?.background()
             runtime?.background()
             runtimeContainer?.visibility = View.INVISIBLE
         } else {
@@ -437,7 +444,10 @@ open class MainActivity : Activity() {
                     closeOnboarding()
                     runtimeContainer?.visibility = View.VISIBLE
                     setStatusBarBackdrop(runtime?.statusBarColor ?: initialPageColor)
-                    if (isForeground) runtime?.foreground()
+                    if (isForeground) {
+                        if (runtime?.directNavigationEligible == true) directRuntime?.foreground()
+                        runtime?.foreground()
+                    }
                     return@MobileOnboardingView
                 }
                 selected = selection
@@ -537,6 +547,10 @@ open class MainActivity : Activity() {
             instanceName = selected?.name,
             loading = loading,
             onBrandHeader = { visible -> avatar?.visibility = if (visible) View.VISIBLE else View.GONE },
+            onDirectNavigation = { eligible ->
+                if (!eligible) directRuntime?.authenticationEnded()
+                else if (isForeground && onboarding == null) directRuntime?.foreground()
+            },
             compatibility = compatibilityChrome,
             onStatusBarColor = { color -> if (onboarding == null) setStatusBarBackdrop(color) },
         )
@@ -576,7 +590,16 @@ open class MainActivity : Activity() {
         column.addView(page, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         runtimeContainer = column
         root.addView(column)
-        browser.load(route)
+        val direct = AndroidLanDirect.create(this, selected, browser)
+        directRuntime = direct
+        if (direct == null) {
+            browser.load(route)
+        } else {
+            direct.start {
+                if (runtime === browser) browser.load(route)
+            }
+            if (isForeground) direct.foreground()
+        }
     }
 
     private fun addWebViewSupportNotice(column: LinearLayout) {
@@ -644,6 +667,8 @@ open class MainActivity : Activity() {
 
     private fun closeRuntime() {
         resetUnreadCount()
+        directRuntime?.close()
+        directRuntime = null
         val browser = runtime
         runtime = null
         if (browser != null) (browser.view.parent as? ViewGroup)?.removeView(browser.view)

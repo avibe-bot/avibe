@@ -541,8 +541,18 @@ class OpenCodeSessionManager:
             self._agent_name,
         )
 
+        abandoned = getattr(sessions, "is_abandoned_opencode_session", None)
+        if session_id and callable(abandoned) and await asyncio.to_thread(abandoned, session_id):
+            # A delayed request may name the old session even after the new one was bound.
+            reserved = self._reserved_agent_session_id(request)
+            row = await asyncio.to_thread(sessions.get_agent_session_by_id, reserved) if reserved else None
+            session_id = row.get("native_session_id") if row and row.get("agent_backend") == self._agent_name else None
+            if session_id and await asyncio.to_thread(abandoned, session_id):
+                session_id = None
         if not session_id:
             fork = pending_native_fork(request.context, self._agent_name)
+            if fork and callable(abandoned) and await asyncio.to_thread(abandoned, fork.get("source_native_session_id")):
+                fork = None
             try:
                 if fork:
                     wait_mig = getattr(server, "wait_for_migration", None)

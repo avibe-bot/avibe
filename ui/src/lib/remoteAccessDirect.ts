@@ -114,16 +114,18 @@ export function deviceUsingText(t: TFunction, using: DeviceUsing): string {
 /**
  * The tag beside the instance name: `direct` only while this page (its stream
  * and its latest request) is on the direct ingress and the App's path is an
- * IPv4 or IPv6 address, `relay` while it is there through the relay, otherwise none (a
- * browser, the public origin, a path the App does not name, or an App that
- * does not keep its path current: `appReportsPath`, `direct` version 3).
+ * IPv4 or IPv6 address (or Android's LAN-only transport), `relay` while it is
+ * there through the relay, otherwise none.
  */
 export function directTagKind(
   pageVia: LiveStreamVia,
   appPath: NativeDirectPathKind | null,
   appReportsPath: boolean,
+  androidLanOnly: boolean,
 ): 'direct' | 'relay' | null {
-  if (!appReportsPath || pageVia !== 'direct') return null;
+  if (pageVia !== 'direct') return null;
+  // Android has no relay. If it adds one, it must report its path like iOS.
+  if (!appReportsPath) return androidLanOnly ? 'direct' : null;
   if (appPath === 'ipv4' || appPath === 'ipv6') return 'direct';
   return appPath === 'relay' ? 'relay' : null;
 }

@@ -9,6 +9,7 @@ import json
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
+from tests.fake_pid_helpers import fake_pid
 from unittest.mock import AsyncMock, Mock
 
 import aiohttp
@@ -1121,6 +1122,7 @@ def test_steering_and_reconcile_pass_turn_boundary_and_check_inbox():
 
     class _BoundedV2Server:
         protocol = PROTOCOL_V2
+        generation_id = "ocg_live"
 
         def __init__(self, *, inbox_hit: str | None = None):
             self.inbox_hit = inbox_hit
@@ -1178,16 +1180,21 @@ def test_steering_and_reconcile_pass_turn_boundary_and_check_inbox():
             agent.render_input = lambda text, _meta=None: text
 
             target = SimpleNamespace(
+                logical_turn_id="turn_1",
                 base_session_id="ses_1",
                 agent_request=SimpleNamespace(base_session_id="ses_1"),
             )
             req = SteerRequest(
                 target_session_id="ses_1",
                 expected_logical_turn_id="turn_1",
-                expected_native_turn_id=state.native_turn_id,
+                expected_native_turn_id="opencode:oc_1:ocg_live",
                 text="keep going",
                 attempt_id="atm_1234567890abcdef1234567890abcdef",
             )
+            target.logical_turn_id = "turn_previous"
+            stale = await agent.steer_active_turn(req, target)
+            assert stale.reason == "stale_logical_turn"
+            target.logical_turn_id = "turn_1"
             res = await agent.steer_active_turn(req, target)
             assert res.outcome is SteerOutcome.ACCEPTED
             assert observed_stop_ids == [{"msg_baseline"}]
@@ -2196,7 +2203,7 @@ def test_v2_start_generation_writes_artifacts_off_event_loop(tmp_path, monkeypat
     (ready_dir / "sys_sample.txt").write_text("prompt", encoding="utf-8")
     gen = oc_server.OpenCodeGeneration(
         generation_id=gen_id,
-        pid=999999,
+        pid=fake_pid(999999),
         port=4096,
         spec_digest="d" * 64,
         process_created_at=None,
@@ -2208,7 +2215,6 @@ def test_v2_start_generation_writes_artifacts_off_event_loop(tmp_path, monkeypat
         auth_secret="stop-secret",
         plugin_ready_dir=ready_dir,
     )
-    gen.process_alive = lambda: False  # type: ignore[method-assign]
 
     async def _run_stop():
         loop_thread_ids.append(threading.get_ident())
@@ -2472,7 +2478,7 @@ def test_generation_record_persistence_offloads_serializes_and_prevents_stale_re
         for proto in (PROTOCOL_V1, PROTOCOL_V2):
             gen = oc_server.OpenCodeGeneration(
                 generation_id=f"ocg_ser_{proto}",
-                pid=999998,
+                pid=fake_pid(999998),
                 port=4096,
                 spec_digest="d" * 64,
                 process_created_at=None,
@@ -2481,7 +2487,6 @@ def test_generation_record_persistence_offloads_serializes_and_prevents_stale_re
                 protocol=proto,
                 caller_context_path="",
             )
-            gen.process_alive = lambda: False  # type: ignore[method-assign]
             orig_write = oc_server.write_atomic
             write_threads: list[int] = []
             loop_tid = threading.get_ident()

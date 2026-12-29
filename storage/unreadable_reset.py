@@ -14,6 +14,7 @@ from sqlalchemy.exc import OperationalError
 from core.agent_core.harness.projection import ProjectionError, open_tool_calls
 from core.agent_core.harness.store import ContextEntry
 from core.agent_core.messages import AssistantMessage, ToolResultMessage, has_reply, message_from_dict
+from core.closing_slip import NET
 from core.tool_activity import PROJECTION_KEY, capability
 from storage import message_deliveries as deliveries
 from storage.agent_runtime_transcript import _range
@@ -91,10 +92,12 @@ def _completed(conn: Connection, sid: str, tid: str, seq: int, *, after: int = 0
     owner = _accepted_start(conn, sid, tid, completed=True)
     if owner is None or not after < owner < (before if before is not None else seq):
         return False
-    return conn.execute(text(
-        'SELECT 1 FROM messages INDEXED BY ix_messages_turn_id '
-        f'WHERE ({MESSAGE_TURN_ID_SQL})=:tid AND context_seq>:seq LIMIT 1'
-    ), {'tid': tid, 'seq': seq}).first() is None
+    after_it = conn.execute(text(
+        'SELECT author, author_name FROM messages INDEXED BY ix_messages_turn_id '
+        f'WHERE ({MESSAGE_TURN_ID_SQL})=:tid AND context_seq>:seq ORDER BY context_seq LIMIT 1'
+    ), {'tid': tid, 'seq': seq}).first()
+    # The line that nobody was told comes only behind a response that had ended the Turn, so it proves the same.
+    return after_it is None or tuple(after_it) == ('harness', NET)
 
 
 def _no_call_evidence(raw: str) -> bool:

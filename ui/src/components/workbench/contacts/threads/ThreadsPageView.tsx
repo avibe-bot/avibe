@@ -94,7 +94,7 @@ function ThreadRowItem({
   // To another Avibe: what a single letter says of it today, when it did not arrive or is not known yet.
   const delivery = state === null && last.mine ? last.delivery ?? null : null;
   const stateWords =
-    state && state !== 'sent' && state !== 'sending'
+    state && state !== 'sent'
       ? t(SEND_STATE_KEYS[state], { partner: thread.partner.name })
       : delivery !== null && (NOT_DELIVERED.has(delivery) || ON_ITS_WAY.has(delivery))
         ? t(EXCHANGED_STATE_KEYS[delivery]).replace(/[。.]\s*$/, '')

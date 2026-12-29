@@ -15,6 +15,8 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import AsyncIterator, Callable, Mapping, Optional, Sequence
 
+import pytest
+
 from core.agent_core.agent.hooks import AgentInput, Snapshot
 from core.agent_core.agent.models import ModelSelection
 from core.agent_core.ai.provider import ModelCapabilities, ModelEndpoint, ModelRequest, ProviderEvent
@@ -88,6 +90,21 @@ class ScriptedProvider:
                     yield deepcopy(event)
         finally:
             self.closed_streams += 1
+
+
+@pytest.fixture
+def quiet_ends(monkeypatch):
+    """For partners whose scripts say everything in final messages: each time they are told that nobody reads them, they end
+    quietly, beside the scripts and the requests that are counted."""
+    from scripts.restore_point_guest import ends_quietly_when_asked_again
+
+    begun = ScriptedProvider.__init__
+
+    def begin(self, scripts):
+        begun(self, scripts)
+        ends_quietly_when_asked_again(self)
+
+    monkeypatch.setattr(ScriptedProvider, "__init__", begin)
 
 
 class FakeModelRouter:

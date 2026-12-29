@@ -54,11 +54,11 @@ def _word(sid, mid, number, answers, app_room=None):
     return Spoken(kind, sid, mid, number, answers, f'{app_room or rooms.address_of(sid)}/{number}')
 
 
-def spoken(conn: Connection, turn_id: str) -> list[Spoken]:
-    """What it has said in this Turn. A word a chat app has refused was said to nobody."""
+def spoken(conn: Connection, turn_id: str, since: str | None = None) -> list[Spoken]:
+    """What it has said in this Turn, or only ``since`` then. A word a chat app has refused was said to nobody."""
     rows = conn.exec_driver_sql(f'''SELECT n.receiver_session_id, n.room_message_id, n.number, n.answers,
         json_extract(m.metadata_json, '$.{APP_ROOM}'), json_extract(m.metadata_json, '$.carried.code')
-        FROM agent_messages n LEFT JOIN messages m ON m.id=n.room_message_id WHERE n.sender_turn_id=? ORDER BY n.number''', (turn_id,)).all()
+        FROM agent_messages n LEFT JOIN messages m ON m.id=n.room_message_id WHERE n.sender_turn_id=? AND n.created_at > ? ORDER BY n.number''', (turn_id, since or '')).all()
     return [_word(*row[:5]) for row in rows if row[5] not in _NOT_THERE]
 
 

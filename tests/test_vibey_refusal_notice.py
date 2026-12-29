@@ -23,7 +23,7 @@ from storage import message_deliveries as store, messages_service
 from storage.models import messages
 from storage.refusal_notices import resolve_destination
 from storage.settings_service import make_scope_id, upsert_scope
-from tests.agent_core.fakes import ORIGIN, assistant
+from tests.agent_core.fakes import ORIGIN, assistant, quiet_ends  # noqa: F401
 from tests.test_partner_topic_talk import accept, create, end, history, send, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_vibey_agent import (
@@ -36,6 +36,8 @@ from tests.test_vibey_agent import (
     published,  # noqa: F401
     session,  # noqa: F401
 )
+
+pytestmark = pytest.mark.usefixtures("quiet_ends")
 
 ANTHROPIC = Origin("anthropic", "anthropic", "claude-test")
 OPENAI = Origin("openai", "openai_responses", "gpt-test")

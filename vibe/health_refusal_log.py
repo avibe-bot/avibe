@@ -11,6 +11,7 @@ from core.mobile_health_contract import METRICS, MobileError
 logger = logging.getLogger(__name__)
 _CAUSES = {
     'schedule_proof': frozenset('''no_witness refresh_no_witness witness_read_failed service_not_owner health_repaired
+        witness_read_busy reservation_busy stage_busy publish_busy
         reservation_not_owner reservation_scope_changed reservation_no_subject reservation_failed
         stage_no_generation stage_no_witness stage_bad_directory stage_failed publish_identity_invalid
         publish_scope_changed publish_rejected publish_subject_changed publish_superseded publish_expired publish_failed
@@ -52,7 +53,12 @@ def log_device_cause(site: str, cause: str = 'unknown', *, status=None, error=No
             return
         held = window[1]
         window[:] = now, 0
-        logger.warning('device_cause site=%s cause=%s suppressed=%d', site, cause, held)
+        extra = ''
+        if cause.endswith('_failed') and error is not None:
+            name = type(error).__name__
+            extra = ' error=' + (name if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,79}', name) else 'other')
+        emit = logger.info if cause.endswith('_busy') else logger.warning
+        emit('device_cause site=%s cause=%s suppressed=%d%s', site, cause, held, extra)
     except Exception:
         pass
 

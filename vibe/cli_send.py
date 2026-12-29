@@ -229,11 +229,12 @@ def print_put_away(payload: Mapping[str, Any]) -> None:
         print(f"{archived_fact(topic)}.{way_back(topic)}")
 
 
-def _success(address: str, number: int, *, run_id: str | None = None, human: str, outcome: str | None = None) -> None:
-    """``outcome``: how far a letter to another Avibe has come. A number alone does not say that it has left."""
+def _success(address: str, number: int, *, run_id: str | None = None, human: str, outcome: str | None = None, note: str | None = None) -> None:
+    """``outcome``: how far a letter to another Avibe has come. A number alone does not say that it has left.
+    ``note``: what a partner has to know before it speaks to its user, in the words of the plain output."""
     if _JSON_OUTPUT.get():
         print(json.dumps(
-            {"address": address, "number": number, "run_id": run_id, **({"outcome": outcome} if outcome else {})},
+            {"address": address, "number": number, "run_id": run_id, **({"outcome": outcome} if outcome else {}), **({"note": note} if note else {})},
             ensure_ascii=False,
             separators=(",", ":"),
         ))
@@ -650,14 +651,19 @@ def _send_letter(args: argparse.Namespace) -> int:
     answering = f", answering {answers}" if type(answers) is int and answers > 0 else ""
     if outcome not in {"accepted", "taken", "waiting", "not_confirmed", "unknown", "asks"}:
         return _uncertain()
-    if _JSON_OUTPUT.get():
-        uncertain = outcome in {"not_confirmed", "unknown"} or outcome == "waiting" and payload.get("attempted_at")
-        _success(shown, number, run_id=None, human="", outcome="not_certain" if uncertain else "waiting_for_your_user" if outcome == "asks" else outcome)
-        return 0
     if outcome == "asks":
         stands = payload.get("stands_in")
-        line = f"Kept as {shown}/{number}{answering}. {outcome_sentence(str(payload.get('why')), shown)}{f' The card stands in {_shown_addr(stands)}.' if stands else ''}"
-    elif payload.get("ordinary") and outcome in ("accepted", "waiting"):
+        # Before the reason: a partner that reads only the first line would tell its user the whole mail once more.
+        line = (f"Your user gets this mail on a card in Avibe{f', in {_shown_addr(stands)}' if stands else ''}: receiver, subject, the whole text and the files stand there, so do not repeat them. "
+                "Only if they asked in a chat app, say that it waits in Avibe. "
+                f"{outcome_sentence(str(payload.get('why')), shown)} For your commands only, not for your user, its number: {shown}/{number}{answering}.")
+        _success(shown, number, run_id=None, human=line, outcome="waiting_for_your_user", note=line)
+        return 0
+    if _JSON_OUTPUT.get():
+        uncertain = outcome in {"not_confirmed", "unknown"} or outcome == "waiting" and payload.get("attempted_at")
+        _success(shown, number, run_id=None, human="", outcome="not_certain" if uncertain else outcome)
+        return 0
+    if payload.get("ordinary") and outcome in ("accepted", "waiting"):
         kept = outcome == "waiting" and not payload.get("attempted_at")
         head = f"Kept as {shown}/{number}{answering}." if kept else format_sent_echo(shown, number, answers=answers)
         said = outcome_sentence(outcome, shown, attempted_at=payload.get("attempted_at"))
@@ -942,7 +948,14 @@ def _change(args: argparse.Namespace) -> int:
 
     refused = "Not withdrawn" if args.withdraw else "Not changed"
     ref = args.address.strip()
-    name, _, number = ref.partition("/")
+    house = max(ref.rfind("@", 0, ref.rfind("/") + 1), 0)  # In front of it a slash is part of the address, as in a/b@acme.example/7.
+    name, _, number = ref[house:].partition("/")
+    name = ref[:house] + name
+    if args.edit and number and "::" not in name and not _is_own_room(name):  # First: with a subject or a file it is no more possible.
+        if "@" in name:
+            return _error(f"{refused}: a letter or a mail cannot be changed. Until it leaves, vibe send --withdraw {_safe(ref)} takes it back; then write it anew.")
+        return _error(f"{refused}: a message to a Bot or a Session cannot be changed. "
+                      f"While it is unread, vibe send --withdraw {_safe(ref)} takes it back.")
     if args.extra or args.no_reply or args.when != "now" or args.subject or args.files or (args.withdraw and args.text_file):
         return _error(f"{refused}: give the message alone, as ADDRESS/NUMBER.")
     if not number:  # ``vibe outbox`` took a bare number, so that is what an older memory gives.
@@ -951,21 +964,18 @@ def _change(args: argparse.Namespace) -> int:
     if "::" in name:
         return _error(f"{refused}: {_UNCHANGED['in_chat_app']}" + (" Say it in a new message." if args.edit else ""))
     if not _is_own_room(name):
-        if args.withdraw:
-            from vibe.cli_box import cmd_box, parse_withdraw_target
+        from vibe.cli_box import cmd_box, parse_withdraw_target
 
-            try:
-                address, message = parse_withdraw_target(ref)
-            except argparse.ArgumentTypeError as exc:
-                return _error(f"{refused}: {exc}.")
-            return cmd_box(argparse.Namespace(
-                box_op="outbox.withdraw",
-                address=address,
-                number=message,
-                json=_JSON_OUTPUT.get(),
-            ))
-        return _error(f"{refused}: a message to a Bot or a Session cannot be changed. "
-                      f"While it is unread, vibe send --withdraw {_safe(ref)} takes it back.")
+        try:
+            address, message = parse_withdraw_target(ref)
+        except argparse.ArgumentTypeError as exc:
+            return _error(f"{refused}: {exc}.")
+        return cmd_box(argparse.Namespace(
+            box_op="outbox.withdraw",
+            address=address,
+            number=message,
+            json=_JSON_OUTPUT.get(),
+        ))
     operation = "room.withdraw" if args.withdraw else "room.rewrite"
     arguments = {"command": "room", "room_command": operation.partition(".")[2], "ref": ref}
     text: str | None = None

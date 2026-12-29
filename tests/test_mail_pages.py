@@ -261,8 +261,10 @@ STATES = {"day_full": "day_full", "stopped": "stopped", "no_such_address": "no_s
 def test_how_far_ours_is(out, reason):
     out.send(go=False)
     assert _threads(out.homes)[0]["newest"]["state"] == "sending"
+    uid = _threads(out.homes)[0]["id"]
     _write(out.homes, models.mail_outbox.update().values(state="failed", reason=reason))
-    assert _threads(out.homes)[0]["newest"]["state"] == STATES[reason]
+    assert _open(out.homes, uid)["newest"]["state"] == STATES[reason]
+    assert [row["newest"]["state"] for row in _threads(out.homes)] == ([] if reason == "taken_back" else [STATES[reason]])
 
 
 def test_what_he_wrote_to_somebody_he_has_blocked_goes_with_the_block(out):
@@ -477,8 +479,8 @@ def test_no_usable_address_says_so(homes, post):  # noqa: F811
 def test_a_declined_letter_is_none_of_ours(out):
     out.send(go=False)
     assert _threads(out.homes)[0]["ours"]
-    _write(out.homes, models.mail_outbox.update().values(state="failed", reason="taken_back"))
-    assert not _threads(out.homes)[0]["ours"]
+    _write(out.homes, models.mail_outbox.update().values(state="failed", reason="declined"))
+    assert not _threads(out.homes)[0]["ours"]  # It keeps its row: he may look for what he did not let go.
     _write(out.homes, models.mail_outbox.update().values(state="failed", reason="not_confirmed"))
     assert _threads(out.homes)[0]["ours"]  # It may have arrived.
 

@@ -55,7 +55,9 @@ def _antigravity(chat, tmp_path):
     agent = AntigravityAgent(chat.controller, antigravity_config("agy"), rules_base_dir=tmp_path / "rules")
     agent._build_launch = AsyncMock(return_value=(SimpleNamespace(auth_fingerprint=""), {}, None))
     agent._get_or_create_session = chat.open
-    chat.refusal = AntigravityResumeUnavailableError(NATIVE, AcpRpcError(-32603, f"session {NATIVE} is unknown").message)
+    chat.refusal = AntigravityResumeUnavailableError(
+        NATIVE, "Antigravity could not open the conversation of this chat", "vibeyAgent.error.historyUnreadable")
+    chat.refusal.__cause__ = AcpRpcError(-32603, f"Failed to read session {NATIVE}; retry, or load it with session/load")
     return agent
 
 
@@ -86,7 +88,7 @@ def _opencode(chat, _tmp_path):
 
 PROGRAMS = {
     "claude": (_claude, GONE.format("Claude Code")),
-    "antigravity": (_antigravity, "❌ Antigravity error: session … is unknown"),
+    "antigravity": (_antigravity, GONE.format("Antigravity")),
     "opencode": (_opencode, GONE.format("OpenCode")),
 }
 
@@ -208,7 +210,7 @@ def test_a_letter_that_meets_it_fails_once_for_its_sender(unopened, engine, tmp_
     with engine.connect() as conn:
         told = list(conn.execute(select(agent_runs.c.prompt).where(agent_runs.c.session_id == "ses_sender")).scalars())
     assert (chat.starts, chat.held(), requests.get_run(run.id)["status"], len(told)) == (["work"], [], "failed", 1)
-    assert NATIVE not in told[0]
+    assert NATIVE not in told[0] and "session/load" not in told[0]
 
 
 def test_a_claude_transcript_that_is_not_known_to_be_gone_advises_nobody_to_leave(unopened):

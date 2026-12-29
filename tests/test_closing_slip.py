@@ -12,6 +12,7 @@ import re
 import pytest
 
 from core import closing_slip, speaking_texts
+from core.show_session_events import SHOW_TRIGGER_KIND
 from core.agent_core.ai.provider import Done, ProviderError
 from core.speaking_texts import unheard_line
 from storage import message_deliveries, turn_speech
@@ -78,7 +79,8 @@ def test_a_slip_nobody_can_read_eats_no_answer_and_is_told(said, prose):
 @pytest.mark.parametrize('final', [
     '```json' + '\n' * 100_000 + 'x', '```json\n{"did":\n```\n' * 40_000, '{"a":\n' * 100_000, '[[' * 200_000, '{"a": {"did": 1}}\n' * 50_000, '{"did": 1}\n' * 50_000, '{"next": {"a": null}}' * 50_000, '{"did": "' + '\\"' * 300_000, '{"did": ' * 50_000 + '}' * 50_000,
     ('{"did":' + ' ' * 50) * 10_000, '{ ' * 100_000, '```\n' * 100_000, '{"did": x}' * 50_000, '\n'.join(f'{{"next": {{"p{n}": null}}}}' for n in range(30_000)),
-    '{"next": "/a"}\n' * 50_000, '{"next": 1}\nx\n' * 50_000, '{}\n' * 50_000, '\n'.join(f'{{"next": {{"p{n}": {{"at": "1"}}}}}}' for n in range(30_000)), '{"next": ' * 20_000 + '{}' + '}' * 20_000, '.{"did": "x"}' * 50_000, '{"did": "x"}\n---\n[Go] ' * 20_000, '{"a":' * 10_000, '[' * 100_000, '{' * 50_000, '{"doing": "' + 'x' * 1_000_000 + '"}', 'word ' * 200_000])
+    '{"next": "/a"}\n' * 50_000, '{"next": 1}\nx\n' * 50_000, '{}\n' * 50_000, '\n'.join(f'{{"next": {{"p{n}": {{"at": "1"}}}}}}' for n in range(30_000)), '{"next": ' * 20_000 + '{}' + '}' * 20_000, '.{"did": "x"}' * 50_000, '{"did": "x"}\n---\n[Go] ' * 20_000, '{"a":' * 10_000, '[' * 100_000, '{' * 50_000, '{"doing": "' + 'x' * 1_000_000 + '"}', 'word ' * 200_000,
+    '{"next": {' + ' '.join(f'"p{n}": null' for n in range(20_000)) + ' x}}', '{"next": {' + ' '.join(f'"p{n}": null' for n in range(26)) + ' x}}'])
 def test_no_final_message_can_harm_the_end_of_a_turn(final):
     """Its own processor time: a quarter of a second for the worst of these, however busy the machine is. A real slip takes 12 µs."""
     import time
@@ -87,6 +89,7 @@ def test_no_final_message_can_harm_the_end_of_a_turn(final):
     closing_slip.read(final)
     closing_slip.by_habit(final)
     closing_slip.by_habit(f'Words.\n{final}')
+    closing_slip.last_words(final, slip=False)
     assert time.thread_time() - begun < 2
 
 
@@ -106,7 +109,7 @@ def _sent(engine, turn_id, *, room):  # noqa: F811
     with engine.begin() as conn:
         conn.exec_driver_sql(
             "INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, sender_turn_id)"
-            " VALUES (?, ?, ?, 'room', 'room', 0, '2026-12-27T00:00:00Z', ?)", ('msg_said' if room else None, SID, SID if room else 'sesk8m4q2p7x', turn_id))
+            " VALUES (?, ?, ?, 'room', 'room', 0, ?, ?)", ('msg_said' if room else None, SID, SID if room else 'sesk8m4q2p7x', '9999-12-27T00:00:00Z', turn_id))
 
 
 def _is_the_line(text):
@@ -120,25 +123,34 @@ def _inputs(harness):
 
 
 ASKED = dict(message_kind='original')
+ON_HIS_PAGE = dict(author='harness', author_name=next(iter(SHOW_TRIGGER_KIND.values())))
 FROM_A_TASK = dict(author='harness', author_name='scheduled', metadata={'scheduled_provenance': {'platform_specific': {'task_trigger_kind': 'scheduled'}}})
 
 
+@pytest.mark.parametrize('switched_on', [True, False])
 @pytest.mark.parametrize('how,said,final,comes_back', [
     (ASKED, None, 'It is 42.', True),
     (ASKED, None, f'It is 42.\n{SLIP}', True),
     (ASKED, None, SLIP, False),
     (ASKED, None, '', False),
+    (ASKED, None, '<silent>He said thanks.</silent>', False),
     (ASKED, 'room', 'Answered.', False),
     # Product, 10:18: he asked, the work went to a Session, and he hears nothing of it.
     (ASKED, 'letter', 'I have asked X, back in an hour.', True),
     # A comment on a Show Page is answered on the page. An answer from before he asked is none, nor is a note beside the work.
     (ASKED, 'page', 'Answered on the page.', False),
     (ASKED, 'older page', 'It is 42.', True),
+    (ON_HIS_PAGE, None, 'It is 42.', True),
+    (ON_HIS_PAGE, 'page', 'Answered on the page.', False),
     (ASKED, 'note on a page', 'It is 42.', True),
+    # Nobody asked: there a silent end is the rule (Product, 2026-12-29).
     (FROM_A_TASK, 'letter', 'Handed on.', False),
-    (FROM_A_TASK, None, 'Nothing new.', True),
+    (FROM_A_TASK, None, 'Nothing new.', False),
 ])
-async def test_words_that_reached_nobody_come_back_once(engine, slip, tmp_path, published, how, said, final, comes_back):  # noqa: F811
+async def test_words_that_reached_nobody_come_back_once(engine, slip, tmp_path, published, how, said, final, comes_back, switched_on):  # noqa: F811
+    """With the switch of the slip and without it."""
+    with engine.begin() as conn:
+        turn_speech.set_slip(conn, switched_on)
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(final))], [Done(assistant('I said it is 42.'))]], session_id=SID)
     request = harness.request('What is it?', **how)
     tid = _turn(request.context)
@@ -147,7 +159,7 @@ async def test_words_that_reached_nobody_come_back_once(engine, slip, tmp_path, 
             conn.exec_driver_sql("INSERT INTO show_session_events (id, session_id, event_type, actor, scope, anchor_json, payload_json, created_at) "
                                  "VALUES ('evt', ?, 'assistant.mark.created', 'assistant', 'default', '{}', ?, ?)",
                                  (SID, json.dumps({'body': '42', **({} if said.startswith('note') else {'replyTo': 'show_evt_1'})}),
-                                  '2026-12-01T00:00:00Z' if said.startswith('older') else message_deliveries.turn_now_iso()))
+                                  '2026-12-01T00:00:00Z' if said.startswith('older') else '9999-12-27T00:00:00Z'))
     elif said:
         _sent(engine, tid, room=said == 'room')
     await harness.agent.handle_message(request)
@@ -319,10 +331,25 @@ async def test_with_the_switch_off_again_no_slip_stands_before_a_person(engine, 
         assert harness.controller.im_client.sent[-1].startswith(seen[:20])
 
 
-async def test_off_is_nothing(engine, speech_partner, tmp_path):  # noqa: F811
-    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('It is 42.'))]], session_id=SID)
+@pytest.mark.parametrize('final,comes_back', [('{"next": "/page/2"}', True), ('{"doing": "build", "status": "green"}', True), (SLIP, False),
+                                               ('{}', False), ('```json\n{}\n```', False), ('{"next": null}', False), ('{"next": {"a": null, "b": null}}', False)])
+async def test_without_the_switch_other_json_is_an_answer(engine, speech_partner, tmp_path, final, comes_back):  # noqa: F811
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(final))], [Done(assistant(''))]], session_id=SID)
     await harness.agent.handle_message(harness.request('What is it?', **ASKED))
-    assert len(harness.provider.requests) == 1
+    assert len(harness.provider.requests) == (2 if comes_back else 1)
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT count(*) FROM session_who_lines WHERE session_id=?', (SID,)).scalar() == 0
+
+
+async def test_who_was_told_costs_no_writers_lock(engine, speech_partner, tmp_path, monkeypatch):  # noqa: F811
+    """Most Turns end with words behind an answer that has gone out. All the others would wait for each of them."""
+    looked = []
+    monkeypatch.setattr(closing_slip, 'bring_back', lambda *_: looked.append(1))
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('Answered.'))]], session_id=SID)
+    request = harness.request('What is it?', **ASKED)
+    _sent(engine, _turn(request.context), room=True)
+    await harness.agent.handle_message(request)
+    assert not looked and len(harness.provider.requests) == 1
 
 
 @pytest.mark.parametrize('continuable', [False, True])
@@ -541,11 +568,11 @@ def _said_there(engine, request, where, became):  # noqa: F811
     """What the partner has said in this Turn in a room of a chat app, and what became of it."""
     with engine.begin() as conn:
         conn.exec_driver_sql(
-            "INSERT INTO messages (id, session_id, platform, author, type, source, content_text, content_json, metadata_json, created_at, updated_at) VALUES ('topic:r', ?, 'avibe', 'agent', 'assistant', 'agent', '', '{}', ?, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+            "INSERT INTO messages (id, session_id, platform, author, type, source, content_text, content_json, metadata_json, created_at, updated_at) VALUES ('topic:r', ?, 'avibe', 'agent', 'assistant', 'agent', '', '{}', ?, '9999-12-27T00:00:00Z', '9999-12-27T00:00:00Z')",
             (SID, json.dumps({'turn_id': _turn(request.context), 'app_room': where, 'carried': became})))
         conn.exec_driver_sql(
             "INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, sender_turn_id) "
-            "VALUES ('topic:r', ?, ?, 'room', 'room', 0, '2026-12-27T00:00:00Z', ?)", (SID, SID, _turn(request.context)))
+            "VALUES ('topic:r', ?, ?, 'room', 'room', 0, '9999-12-27T00:00:00Z', ?)", (SID, SID, _turn(request.context)))
 
 
 @pytest.mark.parametrize('became, where, replied', [

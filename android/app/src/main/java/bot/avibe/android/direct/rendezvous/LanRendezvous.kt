@@ -46,7 +46,7 @@ internal class LanRendezvous(
 
     init {
         require(instanceId.isNotBlank() && endpointId.matches(clientEndpointId))
-        require(managedHost.matches(hostname) && WebOrigin.configured(origin)?.url == origin)
+        require(isManagedInstanceHost(hostname))
     }
 
     /** Blocking. A later request supersedes any earlier response, even if it finishes first. */
@@ -131,6 +131,12 @@ internal class LanRendezvous(
     private companion object {
         const val ALPN = "avibe-direct/1"
         val endpointId = Regex("[0-9a-f]{64}")
-        val managedHost = Regex("[a-z0-9][a-z0-9-]{0,58}-app\\.avibe\\.bot")
     }
+}
+
+private val managedHost = Regex("[a-z0-9][a-z0-9-]{0,58}-app\\.avibe\\.bot")
+
+internal fun isManagedInstanceHost(hostname: String): Boolean {
+    val origin = "https://$hostname"
+    return managedHost.matches(hostname) && WebOrigin.configured(origin)?.url == origin
 }

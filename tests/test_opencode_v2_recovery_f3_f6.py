@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -24,7 +25,12 @@ from modules.agents.opencode.agent import (
 )
 from modules.agents.opencode.message_processor import OpenCodeMessageProcessorMixin
 from modules.agents.opencode.poll_loop import OpenCodePollLoop
-from modules.agents.opencode.server import PROTOCOL_V1
+from modules.agents.opencode.restart_resume import checkpoint as opencode_checkpoint
+from modules.agents.opencode.server import (
+    PROTOCOL_V1,
+    native_message_id_for_attempt,
+    native_part_id_for_attempt,
+)
 from modules.agents.opencode.session import (
     OPENCODE_CONTINUITY_MARKER,
     is_session_v2_touched,
@@ -37,6 +43,7 @@ from modules.agents.opencode.v2_client import (
 )
 from modules.im import MessageContext
 from storage import message_deliveries as delivery_store
+from storage.turn_resume_checkpoints import SQLiteTurnResumeCheckpointStore
 from tests.opencode_generation_fakes import FakeBinding, serve_opencode_agent
 from tests.test_session_delivery_fsm import _fsm_schema_template, managers  # noqa: F401 -- fixture dependencies
 
@@ -219,6 +226,16 @@ def _build_restore_harness(
         agent_service=SimpleNamespace(agents={"opencode": agent}, _turn_gates={}),
     )
     if session_turns is not None:
+        # The real restore gate checks the persisted poll in the Turn's own transaction.
+        from pathlib import Path
+        from storage.sessions_service import SQLiteSessionsService
+
+        sqlite = SQLiteSessionsService(Path(session_turns._sqlite_engine().url.database))
+        try:
+            for poll in polls.values():
+                sqlite.upsert_active_poll(poll)
+        finally:
+            sqlite.close()
         controller.session_turns = session_turns
         session_turns.controller._session_id_from_context = (
             lambda ctx: str((ctx.platform_specific or {}).get("agent_session_id") or "") or None
@@ -474,6 +491,257 @@ async def test_live_same_protocol_restore_reattaches_and_delivers(monkeypatch, p
         assert h.fail_turn_calls == []
         client.prompt_async.assert_not_awaited()
         assert is_session_v2_touched(h.sessions, "ses_wb", sid) is (protocol == PROTOCOL_V2)
+
+
+async def test_resume_checkpoint_projection_does_not_occupy_controller_loop(
+    monkeypatch,
+):
+    poll = _make_poll(
+        opencode_session_id="oc_projection_worker",
+        generation_id="ocg_projection_worker",
+        baseline_message_ids=["msg_prev"],
+    )
+    projected = threading.Event()
+
+    def project_in_worker(*_args, **kwargs):
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        assert kwargs["baseline_message_ids"] == {"msg_prev"}
+        projected.set()
+        raise ValueError("malformed checkpoint projection")
+
+    monkeypatch.setattr(
+        poll_loop_mod,
+        "project_resume_checkpoint",
+        project_in_worker,
+    )
+    async with _completed_session(
+        PROTOCOL_V1,
+        PROTOCOL_V1,
+        "ocg_projection_worker",
+        ATTEMPT_MSG_ID,
+    ) as server:
+        server.active_run_sessions.add("oc_projection_worker")
+        h = _build_restore_harness(
+            {"oc_projection_worker": poll},
+            server,
+            monkeypatch,
+        )
+        assert await h.agent.restore_active_polls() == 1
+        await asyncio.gather(*h.agent._active_requests.values())
+
+    assert projected.is_set()
+    assert [text for text, _ in h.results_emitted] == ["Offline completed reply"]
+    assert h.removed == ["oc_projection_worker"]
+    assert h.fail_turn_calls == []
+
+
+@pytest.mark.parametrize(
+    "cut_point,cut_messages,effect_count_at_cut",
+    [
+        pytest.param(
+            "model_output",
+            [
+                {
+                    "info": {
+                        "id": "msg_streaming",
+                        "role": "assistant",
+                        "time": {"created": 2001},
+                    },
+                    "parts": [{"id": "prt_text", "type": "text", "text": "working"}],
+                }
+            ],
+            0,
+            id="model-output",
+        ),
+        pytest.param(
+            "tool_running",
+            [
+                {
+                    "info": {
+                        "id": "msg_tool_running",
+                        "role": "assistant",
+                        "time": {"created": 2001},
+                    },
+                    "parts": [
+                        {
+                            "id": "prt_effect",
+                            "callID": "call_effect",
+                            "type": "tool",
+                            "tool": "write",
+                            "state": {
+                                "status": "running",
+                                "input": {"file_path": "/tmp/effect"},
+                            },
+                        }
+                    ],
+                }
+            ],
+            1,
+            id="tool-running",
+        ),
+        pytest.param(
+            "tool_result_committed",
+            [
+                {
+                    "info": {
+                        "id": "msg_tool_done",
+                        "role": "assistant",
+                        "time": {"created": 2001, "completed": 2002},
+                        "finish": "tool-calls",
+                    },
+                    "parts": [
+                        {
+                            "id": "prt_effect",
+                            "callID": "call_effect",
+                            "type": "tool",
+                            "tool": "write",
+                            "state": {
+                                "status": "completed",
+                                "input": {"file_path": "/tmp/effect"},
+                                "output": "written",
+                            },
+                        }
+                    ],
+                }
+            ],
+            1,
+            id="tool-result-committed",
+        ),
+    ],
+)
+async def test_surviving_generation_resumes_same_turn_at_all_cut_points(
+    managers,
+    monkeypatch,
+    cut_point,
+    cut_messages,
+    effect_count_at_cut,
+):
+    """MESSAGE-DELIVERY-355, MESSAGE-DELIVERY-349, and MESSAGE-DELIVERY-350:
+    a proved-live generation is polled in place.
+    """
+
+    turns, _other, engine, _engine_b, starts = managers
+    session_id = "ses_fsm"
+    turn_id = f"turn_resume_{cut_point}"
+    delivery_id = f"delivery_resume_{cut_point}"
+    oc_sid = f"oc_resume_{cut_point}"
+    generation_id = "ocg_surviving"
+    native_turn_id = f"opencode:{oc_sid}:{generation_id}"
+
+    with engine.begin() as conn:
+        _set_opencode_session(conn, session_id)
+        _claim_start(
+            conn,
+            turns,
+            session_id,
+            turn_id,
+            delivery_id,
+            "perform one effect and finish",
+        )
+        claimed = delivery_store.get_turn(conn, turn_id)
+        assert claimed is not None
+        bound = delivery_store.bind_native_start(
+            conn,
+            turn_id,
+            expected_version=int(claimed["version"]),
+            runtime_key=oc_sid,
+            runtime_turn_id=native_turn_id,
+            native_turn_id=native_turn_id,
+        )
+        assert bound is not None
+        assert delivery_store.materialize_start_acceptance(
+            conn,
+            turn_id=turn_id,
+            evidence={"kind": "native_start"},
+        )
+        start_attempt_id = str(bound["start_attempt_id"])
+
+    poll = _make_poll(
+        opencode_session_id=oc_sid,
+        base_session_id=session_id,
+        generation_id=generation_id,
+        attempt_id=start_attempt_id,
+        logical_turn_id=turn_id,
+    )
+    poll.processing_indicator["opencode_protocol"] = PROTOCOL_V1
+    projected = opencode_checkpoint(poll, cut_messages)
+    assert projected is not None
+    await turns.record_turn_resume_checkpoint(projected)
+    final_messages = [
+        {
+            "info": {
+                "id": native_message_id_for_attempt(start_attempt_id),
+                "role": "user",
+                "time": {"created": 2000},
+            },
+            "parts": [
+                {
+                    "id": native_part_id_for_attempt(start_attempt_id),
+                    "type": "text",
+                    "text": "perform one effect and finish",
+                }
+            ],
+        },
+        {
+            "info": {
+                "id": "msg_final",
+                "role": "assistant",
+                "finish": "stop",
+                "time": {"created": 2010, "completed": 2011},
+            },
+            "parts": [{"id": "prt_final", "type": "text", "text": "Finished once"}],
+        }
+    ]
+    server = _FakeV1Server(generation_id, final_messages, {"type": "idle"})
+    server.active_run_sessions.add(oc_sid)
+    server.effect_executions = effect_count_at_cut
+
+    async def replayed_prompt(**_kwargs):
+        server.effect_executions += 1
+
+    server.prompt_async = AsyncMock(side_effect=replayed_prompt)
+    monkeypatch.setattr(poll_loop_mod, "_speaks", lambda _turn_id: False)
+    h = _build_restore_harness({oc_sid: poll}, server, monkeypatch, session_turns=turns)
+    h.agent.controller._delivery_recovery_complete = asyncio.Event()
+    _complete_on_emit(h, turns, turn_id)
+
+    assert await asyncio.wait_for(h.agent.restore_active_polls(), timeout=3) == 1
+    assert h.agent._active_requests
+    turns._active_identity = lambda backend, session, logical: (
+        (logical, native_turn_id)
+        if backend == "opencode" and session == session_id and logical == turn_id
+        else None
+    )
+    assert await asyncio.wait_for(
+        turns.recover_durable_delivery_state(
+            session_id,
+            service_restart=True,
+        ),
+        timeout=3,
+    ) == [session_id]
+    with engine.connect() as conn:
+        recovered = delivery_store.get_turn(conn, turn_id)
+        assert recovered is not None
+        assert recovered["state"] == "active"
+        assert recovered["id"] == turn_id
+        assert recovered["native_turn_id"] == native_turn_id
+    assert starts == []
+
+    h.agent.controller._delivery_recovery_complete.set()
+    await asyncio.wait_for(
+        asyncio.gather(*h.agent._active_requests.values()),
+        timeout=3,
+    )
+
+    server.prompt_async.assert_not_awaited()
+    assert server.effect_executions == effect_count_at_cut
+    assert [text for text, _kwargs in h.results_emitted] == ["Finished once"]
+    assert h.outputs_emitted == []
+    with engine.connect() as conn:
+        terminal = delivery_store.get_turn(conn, turn_id)
+        assert terminal is not None and terminal["state"] == "terminal"
+    assert SQLiteTurnResumeCheckpointStore(engine).get(turn_id) is None
 
 
 def test_adopted_live_v2_idle_unfinished_reconciles_boundedly_without_hang(monkeypatch):
@@ -2261,7 +2529,16 @@ def test_v2_tool_name_flows_through_live_restored_poll_and_question_guard(
                     "id": "call_1",
                     "name": "shell",
                     "state": {"status": "complete", "input": {"command": "echo hi"}},
-                }
+                },
+                {
+                    "type": "tool",
+                    "id": "call_streaming",
+                    "name": "shell",
+                    "state": {
+                        "status": "running",
+                        "input": '{"command":"git push origin fea',
+                    },
+                },
             ],
         },
     ]
