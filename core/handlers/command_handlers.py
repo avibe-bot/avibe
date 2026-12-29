@@ -1274,8 +1274,13 @@ class CommandHandlers(BaseHandler):
                 ).workdir
                 composite_key = f"{base_session_id}:{working_path}"
             elif callable(base_getter) and callable(working_path_getter):
+                # Unlike the controller's deferred workdir resolution, the
+                # legacy path getter may touch a silent volume. Bound only the
+                # read, never a native interrupt or its terminal cleanup.
+                from core.folder_health import read_folder
+
                 base_session_id = base_getter(context)
-                working_path = working_path_getter(context)
+                working_path = await read_folder(None, lambda: working_path_getter(context))
                 composite_key = f"{base_session_id}:{working_path}"
             else:
                 base_session_id, working_path, composite_key = session_handler.get_session_info(context)

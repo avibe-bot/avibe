@@ -2221,11 +2221,9 @@ class ClaudeAgent(BaseAgent):
                             interrupting.result()
                     finally:
                         self._stop_interrupts.pop(composite_key, None)
-                except (Exception, asyncio.CancelledError) as exc:
+                except Exception:
                     self._steering_closing_keys().discard(composite_key)
                     self._ambiguous_interrupt_keys()[composite_key] = (client, turn_id)
-                    if isinstance(exc, asyncio.CancelledError):
-                        payload["stop_failure_reason"] = "interrupt_failed"
                     raise
                 stop_epoch = self._advance_steering_stop_epoch(composite_key)
                 # Claim the pending Result owner before releasing the lock. A

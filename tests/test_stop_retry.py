@@ -1,13 +1,17 @@
 """A fresh press stops the same Turn after a failure; overlapping presses share one attempt."""
 
 import asyncio
+import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from sqlalchemy.exc import IntegrityError
+
 from core.handlers.command_handlers import CommandHandlers
-from core.session_turns import Turn
+from core.session_turns import DeliveryRequest, Turn
 from modules.agents.acp.agent import ConfiguredAcpAgent
 from modules.agents.antigravity.agent import AntigravityAgent
 from modules.agents.claude_agent import ClaudeAgent
@@ -17,7 +21,7 @@ from modules.agents.vibey.agent import VibeyAgent
 from storage import db
 from storage.models import session_turns
 from tests.test_claude_agent_sessions import _StubController
-from tests.test_control_writer_contention import SID, _eventually, _turn, _writer
+from tests.test_control_writer_contention import SID, _eventually, _pending, _turn, _writer
 from tests.test_opencode_stop_receipt import _agent as opencode_agent
 from tests.test_session_delivery_fsm import _activate, _context, _fsm_schema_template, managers  # noqa: F401
 from tests.test_workbench_stop_wait import _active
@@ -184,7 +188,6 @@ async def test_restored_owner_after_restart(managers, state, outcome):
     signal = restarted.controller.command_handler.handle_stop
     result = await restarted.cancel(SID, person_stop=True)
     assert result["ok"] and not result.get("joined_existing_interrupt")
-    await restarted._run_pending_interrupt(SID, tid)
     assert signal.await_count == (0 if outcome == "accepted" else 1)
     assert _turn(engine, tid)["control_receipt_outcome"] == "accepted"
 
@@ -229,30 +232,92 @@ async def test_receipt_outlives_press_and_is_not_replayed(managers, monkeypatch)
         assert (await manager.cancel(SID, person_stop=True))["interrupt_accepted"]
         assert not released.is_set() and _turn(engine, tid)["control_state"] == "interrupting"
         assert not await manager._run_pending_interrupt(SID, tid)
+        assert (await manager.cancel(SID, person_stop=True))["ok"] and not released.is_set()
     await _eventually(lambda: _turn(engine, tid)["control_receipt_outcome"] == "accepted")
     await manager.cancel(SID, person_stop=True)
     signal.assert_awaited_once()
 
 
-async def test_silent_adapter_releases_the_signal_before_retry(managers, monkeypatch):
+async def test_silent_folder_cannot_hold_the_signal_or_cancel_accepted_cleanup(managers):
     manager, _, _, _, _ = managers
     await _activate(manager)
-    monkeypatch.setattr(manager, "INTERRUPT_TIMEOUT_SECONDS", 0.05, raising=False)
-    ended = asyncio.Event()
+    from tests.test_quota_continuation import _im_stop
+
+    release = threading.Event()
+    signal = AsyncMock(return_value=True)
+    _im_stop(manager, signal)
+    sh = manager.controller.session_handler
+    sh.get_base_session_id = lambda _: SID
+    sh.get_working_path = lambda _: release.wait(6) and "/tmp"
+    try:
+        failed = await asyncio.wait_for(manager.cancel(SID, person_stop=True), 5)
+        assert not failed["ok"] and failed["code"] == "stop_unknown"
+        signal.assert_not_awaited()
+    finally:
+        release.set()
+    assert (await manager.cancel(SID, person_stop=True))["ok"]
+    signal.assert_awaited_once()
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+async def test_recovery_can_still_settle_a_lost_terminal(managers, accepted):
+    manager, _, engine, _, _ = managers
+    tid, _ = await _activate(manager)
 
     async def stop(ctx):
         if signal.await_count == 1:
-            try:
-                await asyncio.Event().wait()
-            finally:
-                ended.set()
-        assert ended.is_set()
-        return True
+            if not accepted:
+                raise TimeoutError("lookup failed")
+            return True
+        ctx.platform_specific["stop_failure_reason"] = "not_active"
+        return False
 
     signal = manager.controller.command_handler.handle_stop = AsyncMock(side_effect=stop)
-    failed = await asyncio.wait_for(manager.cancel(SID, person_stop=True), 1)
-    assert not failed["ok"] and failed["code"] == "stop_unknown" and ended.is_set()
-    assert (await manager.cancel(SID, person_stop=True))["ok"] and signal.await_count == 2
+    await manager.cancel(SID, person_stop=True)
+    assert await manager._run_pending_interrupt(SID, tid)
+    assert _turn(engine, tid)["settled_by"] == "adapter_not_active"
+
+
+@pytest.mark.parametrize("first", ["replacement", "recovery"])
+async def test_press_does_not_repeat_an_accepted_interrupt_after_receipt_rollback(managers, first):
+    manager, _, engine, _, _ = managers
+    tid, _ = await _activate(manager)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TRIGGER nor AFTER UPDATE ON session_turns "
+                             "WHEN NEW.control_state='waiting_terminal' BEGIN SELECT RAISE(ABORT,'receipt'); END")
+    with pytest.raises(IntegrityError, match="receipt"):
+        if first == "replacement":
+            await manager.deliver(DeliveryRequest(SID, "p0", "next"), context=_context())
+        else:
+            _pending(engine, tid)
+            await manager._run_pending_interrupt(SID, tid)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP TRIGGER nor")
+    assert (await manager.cancel(SID, person_stop=True))["ok"]
+    manager.controller.command_handler.handle_stop.assert_awaited_once()
+    assert _turn(engine, tid)["control_receipt_outcome"] == "accepted"
+
+
+@pytest.mark.parametrize("first", ["replacement", "reset"])
+@pytest.mark.parametrize("busy", [False, True])
+async def test_fresh_signal_belongs_to_the_person_not_the_failed_control(managers, first, busy):
+    manager, _, engine, other, _ = managers
+    tid, _ = await _activate(manager)
+    manager.controller.command_handler.handle_stop.side_effect = [False, True]
+    if first == "replacement":
+        await manager.deliver(DeliveryRequest(SID, "p0", "next"), context=_context())
+    else:
+        await manager.cancel(SID, reset_turn_id=tid)
+    if busy:
+        with _writer(other) as (hold, released):
+            hold()
+            assert (await manager.cancel(SID, person_stop=True))["interrupt_accepted"]
+            assert not released.is_set()
+        await _eventually(lambda: _turn(engine, tid)["control_receipt_outcome"] == "accepted")
+    else:
+        assert (await manager.cancel(SID, person_stop=True))["ok"]
+    await manager._terminalize_durable_turn_async(tid, "canceled", settled_by="stopped")
+    assert json.loads(_turn(engine, tid)["terminal_evidence_json"])["ending"]["cause"] == "person_stop"
 
 
 async def test_failed_press_while_writer_stays_locked(managers, monkeypatch):
