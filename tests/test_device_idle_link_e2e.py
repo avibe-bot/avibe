@@ -456,3 +456,392 @@ async def test_wake_during_notification_tts_preparation_is_not_delayed_by_provid
             await playback(ws)
             await expect_badge(ws, sid, 0)
             assert _pending_window(runtime)["requests"][rid]["settled"]
+
+
+async def test_real_lost_open_and_close_responses_fence_only_failed_candidate(device_runtime, monkeypatch):
+    """The real managed peer closes its unfinished candidate, even if replies are lost."""
+    import threading
+    from contextlib import suppress
+    from avibe_device.server import AUDIO
+    from avibe_device.v2 import Store
+    from core.handlers import device_voice
+
+    runtime = device_runtime
+    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T12:00:00", seconds=15)
+    use_result(runtime, SHORT)
+    root = voicebox_settings.state_dir()
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, root)
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as old:
+            sid = await idle_hello(old)
+            rid, end = await begin_work(old, sid, runtime)
+            await await_commit(runtime, clock, completed)
+            await old.send_json(end)
+            await expect_badge(old, sid, 1)
+            offer = await expect_notification(old, sid)
+            await ready(old, offer)
+            stale_receipt = await playback(old, notify_id=offer["notify_id"], drain=False)
+            owner = runtime.controller.device_sessions
+            [current] = owner.conversations.values()
+            entered, closed, answered = (asyncio.Event() for _ in range(3))
+            unblock_read = threading.Event()
+            unblock_close_response = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            display_name = owner._display_name
+            handle = device_voice.handle_device_voice
+            pending = []
+            held = True
+
+            def blocked(*args):
+                nonlocal held
+                if held:
+                    held = False
+                    loop.call_soon_threadsafe(entered.set)
+                    assert unblock_read.wait(5)
+                return display_name(*args)
+
+            async def route(controller, request, **kwargs):
+                action = request.arguments.get("action")
+                if action == "open" and not pending:
+                    # A disconnected IPC waiter cannot be relied upon to cancel
+                    # the owner worker before the separate close is admitted.
+                    task = asyncio.create_task(handle(controller, request, **kwargs))
+                    pending.append(task)
+                    task.add_done_callback(lambda _: answered.set())
+                    return await asyncio.shield(task)
+                result = await handle(controller, request, **kwargs)
+                if action == "close_epoch":
+                    assert result["payload"]["ok"]
+                    closed.set()
+                    # The actual close mutation has happened; discard its reply
+                    # until the real listener's bounded cleanup has timed out.
+                    await unblock_close_response.wait()
+                return result
+
+            monkeypatch.setattr(owner, "_display_name", blocked)
+            monkeypatch.setattr(device_voice, "handle_device_voice", route)
+            failed = await client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin)
+            try:
+                await failed.send_json({"type": "hello", "version": 2,
+                                        "features": {"avibe_voice": 1, "avibe_voice_idle": 1}, "audio_params": AUDIO})
+                await asyncio.wait_for(entered.wait(), 3)
+                # Close while the authenticated worker still holds Store flock.
+                closing = asyncio.create_task(failed.close())
+                await asyncio.wait_for(closed.wait(), 3)
+                assert owner.conversations == {current.id: current} and not current.closed
+                unblock_read.set()
+                await asyncio.wait_for(answered.wait(), 3)
+                assert not (await pending[0])["payload"]["ok"]
+                await asyncio.wait_for(closing, 5)
+                assert Store(root).active(current.binding.binding_id, current.binding.generation, current.epoch)
+                assert not _pending_window(runtime)["requests"][rid]["settled"]
+                # A subsequent successful acquisition, unlike the failed one,
+                # revokes the old playback epoch at the actual Store commit.
+                async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as new:
+                    newer = await idle_hello(new, 1)
+                    with suppress(ConnectionError, RuntimeError):
+                        await old.send_json(stale_receipt)
+                    await no_wire(new)
+                    assert not _pending_window(runtime)["requests"][rid]["settled"]
+                    await wake(new, newer)
+                    await _capture(new, silent=True)
+                    await playback(new)
+                    await expect_badge(new, newer, 0)
+                    assert len(_pending_window(runtime)["requests"][rid]["settled"]) == 1
+            finally:
+                unblock_read.set()
+                unblock_close_response.set()
+                await failed.close()
+                await asyncio.gather(*pending, return_exceptions=True)
+
+
+@pytest.mark.parametrize("address_device", [False, True])
+async def test_real_partner_admission_order_and_shared_turn_attribution(device_runtime, monkeypatch, address_device):
+    """The later hardware wake joins the older Web input without borrowing its speech."""
+    from types import SimpleNamespace
+    from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
+    from storage import room_numbers
+    from storage.models import messages
+
+    runtime = device_runtime
+    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T23:00:00", seconds=15)
+    manager = runtime.controller.session_turns
+    service = runtime.controller.agent_service
+    # This fixture substitutes the AgentService shell. Expose its actual Vibey
+    # run to the production steering adapter, as a normal runtime gate does.
+    native_start = service.mark_runtime_turn_started
+    service._turn_gates = {}
+
+    def started(context, **kwargs):
+        token = context.platform_specific.setdefault("agent_runtime_turn_token", context.platform_specific["turn_token"])
+        service._turn_gates[runtime.session_id] = SimpleNamespace(
+            backend="vibey", token=token, runtime_started=True, context=context, agent=runtime.harness.agent)
+        return native_start(context, **kwargs)
+
+    service.mark_runtime_turn_started = started
+    with runtime.engine.begin() as conn:
+        older = admit_input(conn, InputEnvelope(session_id=runtime.session_id, scope_id=None,
+            sender=InputSender("user"), kind="user", provenance=InputProvenance(source="web_composer"),
+            dispatch_text="Earlier Web question", text="Earlier Web question", to_bot=True),
+            delivery_id=deliveries.new_delivery_id()).delivery
+
+    def device_delivery():
+        with runtime.engine.connect() as conn:
+            return conn.execute(select(message_deliveries).where(
+                message_deliveries.c.session_id == runtime.session_id,
+                message_deliveries.c.id != older["id"])).mappings().first()
+
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, voicebox_settings.state_dir())
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            sid = await idle_hello(ws)
+            await wake(ws, sid)
+            rid = await _capture(ws)
+            # The later hardware handoff is awakened first. The actual P1
+            # admission must wait for the previous durable partner reservation.
+            await _until(lambda: older["id"] in manager._input_waiters, "hardware waits for older Web admission")
+            assert not runtime.entered.is_set()
+            newer = device_delivery()
+            assert newer["state"] == "reserved"
+            assert runtime.controller.device_sessions.wakes.submit(runtime.session_id, older["id"])
+            await asyncio.wait_for(runtime.entered.wait(), 5)
+            await _until(lambda: device_delivery()["state"] == "accepted", "actual Vibey steer accepted")
+            with runtime.engine.connect() as conn:
+                first = deliveries.get_delivery(conn, older["id"])
+                second = deliveries.get_delivery(conn, newer["id"])
+                turn = deliveries.get_turn(conn, first["turn_id"])
+                assert first["state"] == second["state"] == "accepted"
+                assert turn["initial_delivery_id"] == first["id"] and first["turn_id"] == second["turn_id"]
+                first_number = room_numbers.number_for(conn, runtime.session_id, first["message_id"])
+                second_number = room_numbers.number_for(conn, runtime.session_id, second["message_id"])
+                assert first_number < second_number
+                original_at = deliveries.initial_delivery_event(second)["at"]
+            # The real foreground reply command writes the attribution. Shared
+            # speech (and speech explicitly addressed to the earlier input)
+            # cannot be counted or consumed by the CoreS3 steer.
+            replies = [ToolCallBlock(id="send_web", name="bash", arguments={"message": "Web answer.", "address": f"main/{first_number}"}),
+                       ToolCallBlock(id="send_shared", name="bash", arguments={"message": "Shared answer."})]
+            if address_device:
+                replies.append(ToolCallBlock(id="send_device", name="bash", arguments={"message": SHORT, "address": f"main/{second_number}"}))
+            assert len(runtime.harness.provider.scripts) == 2  # Held tool consumed the first script.
+            runtime.harness.provider.scripts[0] = [Done(assistant("", calls=tuple(replies)))]
+            following = await _drain(ws)
+            await _capture(ws, silent=True, start=following)
+            end = await ws.receive_json(timeout=8)
+            assert end == {"type": "conversation", "state": "end", "session_id": sid}
+            # submitted_at is not the original admission clock. Introduce a
+            # later changed presentation time; it may not alter the exception.
+            with runtime.engine.begin() as conn:
+                conn.execute(message_deliveries.update().where(message_deliveries.c.id == second["id"]).values(
+                    submitted_at=(completed + timedelta(hours=1)).isoformat()))
+            clock[0] = completed
+            runtime.release.set()
+            await asyncio.wait_for(runtime.finished.wait(), 3)
+            await _until(lambda: runtime.session_id not in manager.in_flight, "shared terminal committed", timeout=5)
+            with runtime.engine.connect() as conn:
+                terminal = deliveries.get_turn(conn, turn["id"])
+                assert terminal["terminal_outcome"] == "completed"
+                assert deliveries.initial_delivery_event(deliveries.get_delivery(conn, second["id"]))["at"] == original_at
+                rows = conn.execute(select(messages).where(messages.c.session_id == runtime.session_id,
+                    messages.c.type == "result")).mappings().all()
+                assert {row["content_text"] for row in rows} >= {"Web answer.", "Shared answer."}
+                addressed_ids = {row["id"] for row in rows if json.loads(row["metadata_json"]).get("answer_to") == second["message_id"]}
+            await ws.send_json(end)
+            if address_device:
+                await expect_badge(ws, sid, 1)
+                offer = await expect_notification(ws, sid)
+                await ready(ws, offer)
+                await playback(ws, notify_id=offer["notify_id"])
+                await expect_badge(ws, sid, 0)
+                assert runtime.speech_texts[-1] == SHORT
+                assert set(_pending_window(runtime)["requests"][rid]["settled"]) == addressed_ids and len(addressed_ids) == 1
+            else:
+                await no_wire(ws, .5)
+                assert not addressed_ids and not _pending_window(runtime)["requests"][rid]["settled"]
+                assert runtime.speech_texts == ["I'll ask Vibey to handle it."]
+
+
+@pytest.mark.skipif(not os.getenv("CORES3_IDLE_SOAK_SECONDS"), reason="Opt-in real-duration managed link soak")
+async def test_real_managed_idle_link_soak(device_runtime):
+    """Wall-clock acceptance; no shortened heartbeat, timer or mock connection."""
+    import time
+
+    runtime = device_runtime
+    seconds = int(os.environ["CORES3_IDLE_SOAK_SECONDS"])
+    assert seconds >= 60
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, voicebox_settings.state_dir())
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            sid = await idle_hello(ws)
+            started = last = time.monotonic()
+            arrivals = []
+            while time.monotonic() - started < seconds:
+                event = await ws.receive_json(timeout=30)
+                now = time.monotonic()
+                assert event == {"type": "link", "state": "alive", "session_id": sid}
+                arrivals.append(now - last)
+                last = now
+            assert max(arrivals) <= 30 and len(arrivals) >= seconds // 30
+            print(f"Managed idle soak: {last - started:.1f}s, {len(arrivals)} alive frames, max interval {max(arrivals):.3f}s")
+            await wake(ws, sid)
+            await _capture(ws, silent=True)
+            end = await ws.receive_json(timeout=8)
+            assert end == {"type": "conversation", "state": "end", "session_id": sid}
+            await ws.send_json(end)
+            [current] = runtime.controller.device_sessions.conversations.values()
+            await _until(lambda: current.idle, "same negotiated connection returns to idle")
+            assert current.epoch == sid and not current.closed and not runtime.tool.calls
+
+
+@pytest.mark.parametrize("change", ["expiry", "off", "unpair", "aba"])
+async def test_live_badge_expires_or_is_invalidated_without_replaying_work(device_runtime, monkeypatch, change):
+    from avibe_device import v2_service
+    from avibe_device.v2 import Store
+    from core.bots import BotService
+    from storage import voice_hardware_setting
+
+    runtime = device_runtime
+    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T23:00:00", seconds=1800)
+    use_result(runtime, LONG)  # Web-only news also obeys the 24-hour lifetime.
+    root = voicebox_settings.state_dir()
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, root)
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            sid = await idle_hello(ws)
+            rid, end = await begin_work(ws, sid, runtime)
+            await await_commit(runtime, clock, completed)
+            await ws.send_json(end)
+            await expect_badge(ws, sid, 1)
+            await no_wire(ws)
+            owner = runtime.controller.device_sessions
+            [conversation] = owner.conversations.values()
+            if change == "expiry":
+                clock[0] = completed + timedelta(hours=24) - timedelta(microseconds=1)
+                conversation.signal.set()
+                await no_wire(ws, .3)
+                clock[0] = completed + timedelta(hours=24)
+                conversation.signal.set()
+                await expect_badge(ws, sid, 0)
+                assert not _pending_window(runtime)["requests"][rid]["settled"]
+            elif change == "off":
+                with runtime.engine.begin() as conn:
+                    voice_hardware_setting.set_enabled(conn, False)
+                conversation.signal.set()
+                assert (await ws.receive(timeout=8)).type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+                assert not _pending_window(runtime)
+                with runtime.engine.begin() as conn:
+                    voice_hardware_setting.set_enabled(conn, True)
+            elif change == "unpair":
+                await asyncio.to_thread(Store(root).unpair, conversation.binding.binding_id)
+                assert (await ws.receive(timeout=8)).type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+                with pytest.raises(aiohttp.WSServerHandshakeError) as refusal:
+                    await client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin)
+                assert refusal.value.status == 401
+                board, base, pin = await _pair(client, root)
+            else:
+                # Exercise the real public target operation with the isolated
+                # listener stopped, including both target commits in the ABA.
+                listeners = runtime.controller.device_listeners
+                child = listeners._launches[voicebox_settings.DEFAULT_MODEL][1]
+                await asyncio.to_thread(v2_service.stop, root)
+                await asyncio.to_thread(child.wait, timeout=5)
+                with BotService() as bots:
+                    other = bots.create_bot(display_name="Other", handle="other")
+                    bots.store.update(other.agent.name, model="test-model")
+                await asyncio.to_thread(v2_service.target, root, bot="other")
+                await asyncio.to_thread(v2_service.target, root, bot="main")
+                await listeners.ensure_async(voicebox_settings.DEFAULT_MODEL)
+                address = v2_service.status(root)["listener"]
+                base = f'https://127.0.0.1:{address["port"]}/device/v2'
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as new:
+            newer = await idle_hello(new, 0)
+            await no_wire(new)
+            await wake(new, newer)
+            await _capture(new, silent=True)
+            end = await new.receive_json(timeout=8)
+            assert end == {"type": "conversation", "state": "end", "session_id": newer}
+            await new.send_json(end)
+            assert runtime.speech_texts == ["I'll ask Vibey to handle it."]
+        assert len(runtime.tool.calls) == 1
+
+
+async def test_localized_notice_stage_timing_and_nonsettling_drain(device_runtime, monkeypatch):
+    """The simulated chime ready is measured separately from actual host TTS and first frame."""
+    runtime = device_runtime
+    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T12:00:00", seconds=15)
+    use_result(runtime, MULTI)
+    root = voicebox_settings.state_dir()
+    log_path = root / "plugin.log"
+
+    def notification_log():
+        return next((row for line in log_path.read_text().splitlines() if (row := json.loads(line)).get("action") == "notify"), None)
+
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, root)
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            sid = await idle_hello(ws)
+            rid, end = await begin_work(ws, sid, runtime)
+            runtime.controller.config.language = "zh"
+            await ws.send_json(end)
+            await await_commit(runtime, clock, completed)
+            await expect_badge(ws, sid, 1)
+            offer = await expect_notification(ws, sid)
+            await asyncio.sleep(.2)  # Simulated board chime and drain, not acoustic evidence.
+            await ready(ws, offer)
+            await playback(ws, notify_id=offer["notify_id"])
+            await _until(lambda: notification_log() is not None, "actual child notification diagnostics")
+            row = notification_log()
+            stages = ["selection_ms", "first_audio_validated_ms", "notify_start_ms", "notify_ready_ms", "playback_started_ms", "first_frame_ms"]
+            assert row["kind"] == "notice" and row["outcome"] == "ok"
+            assert [row[key] for key in stages] == sorted(row[key] for key in stages)
+            print("Actual managed commit-to-notice stage milliseconds (fake TTS, simulated chime):", {key: row[key] for key in stages})
+            assert runtime.speech_texts[-1] == "Vibey办好了。"
+            assert not _pending_window(runtime)["requests"][rid]["settled"]
+            await no_wire(ws, .3)
+
+
+async def test_real_commit_callback_cannot_transfer_opportunity_to_new_epoch(device_runtime, monkeypatch):
+    import threading
+
+    runtime = device_runtime
+    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T12:00:00", seconds=15)
+    use_result(runtime, SHORT)
+    owner = runtime.controller.device_sessions
+    observed = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    after = owner.after_terminal
+
+    def delayed(token, turn_id):
+        # The real writer has already committed. Pause just the optional
+        # callback, not the authoritative write or a notification worker.
+        with runtime.engine.connect() as conn:
+            assert deliveries.get_turn(conn, turn_id)["terminal_outcome"] == "completed"
+        loop.call_soon_threadsafe(observed.set)
+        assert release.wait(6)
+        after(token, turn_id)
+
+    monkeypatch.setattr(owner, "after_terminal", delayed)
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, voicebox_settings.state_dir())
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as old:
+            sid = await idle_hello(old)
+            rid, _ = await begin_work(old, sid, runtime)
+            clock[0] = completed
+            runtime.release.set()
+            try:
+                await asyncio.wait_for(observed.wait(), 3)
+                async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as new:
+                    newer = await idle_hello(new, 1)
+                    release.set()
+                    await _until(lambda: runtime.session_id not in runtime.controller.session_turns.in_flight, "late commit callback finished")
+                    assert newer != sid
+                    await no_wire(new, .5)
+                    assert not _pending_window(runtime)["requests"][rid]["settled"]
+                    await wake(new, newer)
+                    await _capture(new, silent=True)
+                    await playback(new)
+                    await expect_badge(new, newer, 0)
+                    assert _pending_window(runtime)["requests"][rid]["settled"]
+            finally:
+                release.set()

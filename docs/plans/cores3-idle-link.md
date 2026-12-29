@@ -1,109 +1,179 @@
-# CoreS3 managed idle link — implementation and verification plan
+# CoreS3 managed idle link — implementation and acceptance
 
-Scope: host of the existing signed CoreS3 WSS, following the managed durable
-recovery checkpoint. Contract: CoreS3 idle draft 3.3 and host acceptance.
-No device installation, firmware change, migration, UI, route-v2 or second
-request/Delivery lifecycle. The local candidate waits for exact-head review
-and scope approval before push or PR. No negotiated release before gates pass.
+Contract: CoreS3 idle draft 3.4 and HOST-ACCEPTANCE-en.md. The durable storage
+and managed wake-recovery checkpoint is independently reviewed and pinned at
+`800f808fe13bd53a1b8c57326345d59a0d01621c`. The idle candidate is a separate
+local worktree. No firmware, installation, live service, route-v2, UI, database
+migration, or second request/Delivery lifecycle. Push and PR await scope
+approval; negotiation is exercised only in isolated managed fixtures.
 
 ## Connection authority
 
 Signed admission returns the verified counter. Admission alone never revokes
-an existing connection. The managed open must finish every fallible read before
-acquiring the epoch in the existing Store flock, which also orders current
-receipt writers. The listener serializes that acquisition against its wire
-sends. The Controller acquires the Store epoch and publishes the conversation;
-the listener adopts the committed epoch before sending useful controls. An
-older counter cannot regain ownership after a newer one has acquired it. Only
-that candidate can be cleaned up after a failed reply or cancelled open; never
-close an entire binding in response to a stale connection's cleanup. A legacy
-wake retains capture-first behavior and the current wire protocol. A real
-retarget retires the active epoch and the admission-counter fence, including
-A→B→A. Normal admissions and owner writes preserve proven target continuity.
-Failure to establish a continuity witness does not block ordinary pairing or
+an existing connection. The managed open finishes fallible reads before
+acquiring the epoch under the existing Store flock, which also orders current
+drain writers. The listener serializes acquisition against its wire sends.
+The Controller acquires the Store epoch and publishes the conversation; the
+listener adopts that epoch before sending useful controls. An older signed
+counter cannot regain authority after a newer one actually acquired it.
+
+A pending modern open registers its exact managed launch, binding, generation,
+counter and epoch before optional timezone resolution or database work. Both
+open and exact close carry the same five-second same-host monotonic admission
+limit; the existing IPC admission deadline is also enforced. A close can set
+that acquisition's cancellation fence without waiting for Store or SQLite,
+including during staged owner-file replacement. A close that arrives before
+open registration leaves an exact, bounded memory fence only until the
+original admission expires. The cap is 128 per registry; on overflow refuse
+new acquisitions for the short unmatched fence lifetime instead of evicting a
+still-valid fence. Existing acquisitions and owners stay unaffected. A higher
+failed candidate does not revoke an independent lower one. Before atomic
+replacement the prior owner remains; after replacement only the exact new
+candidate can be cleaned up, and the old epoch is never resurrected. Successful
+open publication and drain retain the first checkpoint's reviewed ordering and
+bounded writer admission semantics.
+
+Legacy firmware retains capture-first behavior and its existing wire protocol.
+A real retarget retires the active epoch and the admission-counter fence,
+including A→B→A. Normal admissions and owner writes preserve proven target
+continuity. Failure to establish a continuity witness does not block pairing or
 capture; it withholds durable news and result playback.
 
 ## Live opportunity and notification
 
-A Controller conversation is positively online only after its negotiated
-hello has been sent. At the actual terminal writer take a memory-only snapshot
-of the current online owner and resolved daytime interval. After successful
-commit, retain a transient opportunity only for that same epoch and interval.
-Neither a persisted terminal timestamp nor an eventual notification callback
-can establish this proof. The terminal path must not resolve zone files,
-perform a recovery scan, touch a second store or await network I/O. Signal the
-owning event loop after commit; this signal can be lost without losing the
-pending result. The authority for phase and playback remains the current
-connection. Use a per-request opportunity within a Turn, so notice drain
-cannot repeatedly notify the same request or consume another request's news.
+A Controller conversation becomes positively online only after its negotiated
+hello was sent. The actual terminal writer snapshots that current online owner
+and its cached daytime interval. After successful commit, retain a memory-only
+opportunity only for that same still-current epoch. Neither a persisted terminal
+timestamp nor a late notification callback proves this. The terminal path does
+not resolve zone files, scan recovery, touch a second store or await I/O. A lost
+signal leaves the durable result awaiting wake. An active conversation must
+finish and acknowledge its matching `conversation/end` before notification.
 
-The projector classifies the exact ordered covered/skipped output revisions.
-A complete one-sentence result within the existing speech budget can be
-spoken after the chime; a complete multi-sentence or over-budget result earns
-news and a localized fixed completion notice, with no output receipt keys.
-Incomplete pages, missing attribution, invalid content and failed results do
-not grant either. A notice receipt consumes only its live opportunity. Full
-result drain settles the result revision; wake recovery and badge revalidation
-continue to consume the existing durable window and original terminal age.
-At reconnect a badge may be reconstructed, never a live opportunity. A late
-or lost tick, host exit, old epoch, quiet window or unknown timezone does not
-promote an old result to daytime playback. Read-only selection is off-loop;
-revalidate a single offered request at notify/start and after ready rather
-than rescanning all 128 on every control. Use the existing protocol and
-single receiver to arbitrate wake vs notify preparation. A wake that wins
-must not wait for TTS synthesis or open the microphone outside a conversation.
+The single production projector partitions the ordered current output revisions
+into covered and skipped (empty `spoken_text`) only. A complete one-sentence
+result within the existing speech budget can be spoken after the local chime;
+a complete multi-sentence or over-budget attributable result earns news and a
+localized fixed completion notice with no output receipt keys. Missing or bad
+facts, incomplete pages, ambiguous attribution, invalid content and failed
+results earn neither. A notice drain consumes only its live opportunity; a full
+matching result drain settles only its covered revisions. Wake recovery and
+badge revalidation consume the same bounded durable window. No receipt, badge,
+chime or Web read is a substitute for full drain. A reconnect can reconstruct
+news, never a live opportunity. Web-only news has the same 24-hour expiry and
+scope invalidation as speakable results.
 
 `runtime.voice_hardware_timezone`, `runtime.voice_hardware_quiet_start` and
-`runtime.voice_hardware_quiet_end` are optional persisted preferences. The
-local zone must have a verifiable IANA name. Default quiet 22:00–08:00.
-Unknown zone, invalid clock preferences or a changed unresolved policy allow
-badge only. Resolve zone files outside the loop and terminal writer, then
-use the cached validated policy in both commit and send decisions. A policy
-change or DST interval boundary may conservatively retire a live opportunity.
+`runtime.voice_hardware_quiet_end` are optional persisted preferences. With no
+zone override use the verifiable host local IANA zone; default quiet 22:00–08:00.
+Invalid or changed unresolved settings are quiet. Zone resolution is off-loop;
+use the cached validated policy at the terminal boundary and before both wire
+controls. A DST/policy/daytime interval change cannot revive a day opportunity.
 
-## Hard acceptance gates
+During quiet hours (including unknown timezone), the same CoreS3 can speak only
+if the attested original durable voice admission event `at` and the actual
+successful Turn `terminal_at` establish a nonnegative elapsed time of at most
+180 seconds, inclusive. Use the immutable admission event, never mutable
+`submitted_at`, retries, carry, callback time or current time. Missing, naive,
+invalid or reversed times do not qualify. A result from another source or older
+admission is badge-only when otherwise eligible. This exception changes only
+quiet policy, not connection ownership, output attribution or playback budget.
+Check immediately before notify/start and again after ready before tts/start.
+No retroactive notification at 08:00, from a lost tick, on reconnect or restart.
 
-- Actual managed WSS and authenticated UDS: legacy compatibility; newer
-  signed counter wins after out-of-order handshake completion; invalid or
-  cancelled handshake preserves old authority before acquisition; old close
-  and receipt cannot affect newer owner. Unpair, off and A→B→A fence epochs.
-- Real terminal transaction and commit signal: online/daytime, active
-  conversation, offline/reconnect, old epoch, lost tick, restart and lost
-  callback. No receipt settles before matching full drain. Night and unknown
-  timezone are badge-only. Quiet boundary after ready cancels the offer.
-- Real owner projection: single sentence speech, multi-sentence and over-budget
-  localized notice; notice drain leaves the result and badge; wake recovers
-  within-budget prose. Web-only news expires or is invalidated. Mixed output,
-  bad facts, incomplete pages, duplicate/incorrect revision, partial receipt,
-  wrong envelope/epoch and lost drain are exercised through current owners.
-- Ordering: badge acknowledgment independent of other controls; alive does
-  not acknowledge anything; matching conversation/end establishes idle;
-  busy, abandoned, cancel and timeouts preserve awaiting wake. Legacy 40 s and
-  ACK budgets are preserved; the negotiated notification envelope has its
-  contract deadlines. No microphone start without detect.
-- Actual 128-entry scan cost, Store lock duration, heartbeat and capture
-  concurrency. The earlier 71.8 ms/903-statement hot-pool expired sample is
-  only a local baseline: status lookups plus terminal_at, no output page or
-  projection. No unmeasured cleanup mechanism. Report stage timing from the
-  actual terminal commit to selection/TTS/chime/first speech frame.
+Read-only selection runs off-loop under `_bound`; revalidate a single offered
+request at notify/start and after ready. The existing receiver arbitrates wake
+against notification preparation, without waiting for TTS on a winning wake.
+Idle heartbeat and five-second badge refresh do not dispatch work. Preserve
+control → direct rule → durable handoff (#6906/#6946), the legacy 40-second
+playback budget and all reviewed bounded receipt retries. The negotiated notify
+phases use the contract's five-second ready/response, two-second cancel and
+35-second playback limits.
 
-Retain the accepted downgrade counterexample in the eventual PR: if v3.2.14
-turns voice off then on at the exact original stored timestamp, with no other
-observable change, a previously completed result may still be eligible within
-24 hours. Speech can replay; work cannot. No migration, trigger, compatibility
-policy edit or downgrade detector. Official post-cut restore refusal protects
-the admitted scope; arbitrary offline substitution is outside that evidence.
+## Binding and release boundaries
 
-## Independent preparation (before managed checkpoint re-review)
+The current off writer deletes the durable window in its original SQLite
+transaction. Pairing is committed by the separate Store writer: the new proven
+revision makes old scope immediately ineligible at replacement, even if the
+host exits before physical cleanup. No cross-file/SQLite transaction is added.
 
-The first managed review follow-up is kept on its own exact committed worktree.
-The isolated idle worktree has verified only non-overlapping components at
-this point: actual signed Store counter ordering, retarget and re-pair fences,
-unsupported witness links, strict complete/over-budget news projection over
-real durable results, exact offered-revision revalidation and corrupt JSON
-refusal, and the persisted clock preferences including invalid values,
-fractional zone, cross-midnight and DST. Combined storage/Store/clock tests:
-49 passed. These are component tests and do not establish managed idle
-negotiation or production commit/notification correctness. Integrate the
-shared owner and transport only after the first checkpoint's independent
-review releases it.
+Retain the accepted downgrade counterexample in the eventual PR: if real
+v3.2.14 turns voice off then on at the exact original stored timestamp, with no
+other observable change, an otherwise eligible completed result may still be
+played during its retention window. Speech can replay; work cannot. This is an
+explicit limitation, retained as a real fixed-clock counterexample, not a
+closed guarantee. Observable switch, binding and version changes invalidate
+conservatively. No migration, trigger, compatibility policy change or downgrade
+detector. Verified official restores reject post-cut candidates before swap;
+pre-cut snapshots cannot establish the pending window. Offline replacement,
+bypassed candidate checks and unverified old tools remain outside that proof.
+
+## Integration baseline and evidence
+
+The pre-rebase checkpoint `bee1cab9e4082ac3a2491614effc46d5533d6b7c` preserves
+all edits and the original red close-before-open fixture. Rebased locally onto
+`78ef8c2fd1cc004bea06285432ccd8f32d0a2216` (includes #6946's verified merge and
+#6943's partner input order). All eight commits were `=` in `git range-diff`
+from `248fa038378d8f9c280d7c28e9cee0a01c6f4271..bee1cab9e4` to the rebased
+range `78ef8c2fd1..a791e898154`. The first checkpoint pin remains unchanged.
+No #6943 ordering rule or shared fixture was replaced.
+
+Before the fence fix, a real blocked display-name read held Store flock while
+`close_epoch` found no published conversation. Releasing the read published
+an owner whose listener had already closed. Exact registration/close now
+makes that execution, staged-write cancellation and close-before-registration
+fail without displacing the older owner. Tests also verify the independent
+lower counter after a higher failed handshake, late old close after newer
+publication, and real managed WSS/UDS response loss with the open worker kept
+alive after its waiter disconnects. The actual exact close is admitted while
+flock is held; its response is withheld, and the later successful connection
+can wake and settle the original result exactly once. The prior receipt cannot
+settle it. This was a second-stage self-check finding, not a first-checkpoint
+review regression.
+
+Real partner ordering test reserves earlier Web/partner input, awakens the
+later signed CoreS3 request first, observes the actual P1 predecessor waiter,
+then dispatches the earlier request. The production Vibey adapter accepts the
+hardware steer into the same Turn after the first input. Actual foreground
+message.send commits an earlier-addressed answer and shared unaddressed speech;
+only an additional explicitly device-addressed result can grant a badge, play
+at 23:00 and settle that exact output. The control without device attribution
+has no badge/notification even though the Turn completed. Moving submitted_at
+after acceptance does not change original admission age. The fixture supplies
+AgentService's runtime gate for the actual adapter, not a simulated steer
+receipt. The upstream order suite is a separate unchanged control.
+
+## Validation matrix
+
+- Managed WSS/UDS, legacy fallbacks, kernel-peer boundary, current Store and
+  SQLite writer, old-epoch receipt, cancellation before/after publication,
+  close-before-register and failed reply cleanup.
+- Terminal success before/after commit and rollback, same-owner active end
+  acknowledgement, offline/restart/lost tick/new epoch and delayed callback.
+- Day one sentence vs multiple/budget-overflow notice; quiet recent same-device
+  15/180 seconds, 180.001/1800 seconds, unknown timezone, invalid/naive/reversed
+  timing, boundary at 22:00 after ready, DST, non-integral IANA offset. Notice
+  drain never settles. Web-only news expires at 24 hours; off, unpair and ABA
+  leave no replay eligibility. Mixed revisions and strict attribution, exact
+  envelope IDs and complete drain, two-connection real writer contention and
+  deadline/cancellation behavior retain the reviewed wake checkpoint.
+- Current managed 128-entry hot read-only scan sample before the rebase:
+  130.8 / 135.9 / 134.2 ms; flock 132.0 / 137.5 / 135.9 ms (excluding deliberately
+  paused reader); 4230 SQL statements across three selections. WSS pong arrived
+  while the worker held flock; queued wake reached listen/start 136.5 ms after
+  release, one full drain left badge 127. No SQL mutations in scan. Earlier
+  expired-only sample 71.8 ms/903 statements comprises status and terminal_at
+  reads, not output pages/projector. A cancelled read worker or owner cleanup
+  may still wait for actual flock release; tests retain epoch and publication
+  correctness while the event loop stays responsive. No new cleanup scheme.
+- Isolated managed stage timing example: commit→selection 16 ms, validated
+  fake-TTS audio 21 ms, notify/start 27 ms, simulated board chime drain/ready
+  230 ms, playback/started and first frame 241 ms. Local child diagnostics;
+  chime is a 200-ms simulation and first frame is host send, not measured
+  physical sound. Chinese notice drain leaves original result unconsumed.
+- The opt-in real-duration link soak uses `CORES3_IDLE_SOAK_SECONDS=3600` with
+  normal 25-second alive controls and real TLS/UDS; checks the same negotiated
+  epoch can perform a silent wake and return to idle afterward. Do not claim
+  physical-device reconnect or sound timing from this test.
+
+Exact combined validation and independent review remain required for release.

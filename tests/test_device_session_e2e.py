@@ -111,7 +111,7 @@ async def device_runtime(device_codec, device_home, tmp_path, monkeypatch, publi
         from core.speech_route import ENV
 
         request = replace(new_request("message.send", {
-            "message": arguments["message"], "address": "main", "queue": False,
+            "message": arguments["message"], "address": arguments.get("address", "main"), "queue": False,
             "no_reply": False, "speech_call": context.env[ENV], "operation_key": uuid4().hex,
         }), caller_env={"AVIBE_SESSION_ID": context.session_id})
         response = await handle_control_request(controller, request.to_payload())

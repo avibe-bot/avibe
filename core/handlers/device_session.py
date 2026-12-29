@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import threading
@@ -26,6 +27,7 @@ from vibe.i18n import t
 POLICY = "device_voice_session_v1"
 REPLY_MARGIN_SECONDS = .2
 WRITE_RETRY_SECONDS = 2
+MAX_OPEN_FENCES = 128
 
 
 class _WriterBusy(Exception):
@@ -86,6 +88,17 @@ class LiveTurn:
 
 
 @dataclass
+class Acquisition:
+    until: float
+    cancelled: threading.Event = field(default_factory=threading.Event)
+
+    def is_set(self):
+        # Same-host monotonic deadline survives a wall-clock change. The Store
+        # checks this again immediately before replacing the owner file.
+        return self.cancelled.is_set() or time.monotonic() >= self.until
+
+
+@dataclass
 class Conversation:
     id: str
     binding: Binding
@@ -97,6 +110,7 @@ class Conversation:
     display_name: str | None = None
     unavailable_outputs: dict[tuple[str, str], str] = field(default_factory=dict)
     epoch: str | None = None
+    counter: int | None = None
     idle_link: bool = False
     idle: bool = False
     online: bool = False
@@ -111,6 +125,9 @@ class DeviceSessions:
         self.controller, self.listeners, self.wakes = controller, listeners, wakes
         self.conversations: dict[str, Conversation] = {}
         self._owners_lock = threading.RLock()
+        self._acquisitions: dict[tuple, Acquisition] = {}
+        self._revoked_opens: dict[tuple, float] = {}
+        self._open_fenced_until = 0.0
 
     def _agent(self, conn, bot):
         from core.vibe_agents import VibeAgentStore
@@ -192,30 +209,71 @@ class DeviceSessions:
                         # not enter the shared pool. Never undo a committed handoff.
                         conn.invalidate()
 
-    async def open(self, peer, args):
+    @staticmethod
+    def _acquisition_key(launch, device_id, generation, counter, epoch):
+        if (type(generation) is not int or type(counter) is not int or counter <= 0
+                or not isinstance(device_id, str) or not re.fullmatch(r"[0-9a-f]{32}", device_id)):
+            raise ValueError("invalid_device_request")
+        return launch, device_id, generation, counter, identifier(epoch)
+
+    @staticmethod
+    def _open_until(value):
+        from avibe_device.host import OPEN_SECONDS
+
+        if type(value) not in (int, float) or not 0 <= value <= time.monotonic() + OPEN_SECONDS:
+            raise ValueError("invalid_device_request")
+        return value
+
+    def _prune_open_fences(self, now):
+        for key, until in tuple(self._revoked_opens.items()):
+            if until <= now:
+                del self._revoked_opens[key]
+
+    def _register_open(self, key, acquisition):
+        with self._owners_lock:
+            now = time.monotonic()
+            self._prune_open_fences(now)
+            if (acquisition.is_set() or key in self._revoked_opens or key in self._acquisitions
+                    or now < self._open_fenced_until or len(self._acquisitions) >= MAX_OPEN_FENCES):
+                raise ValueError("device_session_unavailable")
+            self._acquisitions[key] = acquisition
+
+    async def open(self, peer, args, *, launch=None, deadline=None):
         from avibe_device.v2 import Store
 
         base = {"action", "device_id", "binding_id", "generation"}
-        modern = set(args) == base | {"epoch", "counter", "idle"}
+        modern = set(args) == base | {"epoch", "counter", "idle", "open_until"}
         if (set(args) != base and not modern or args["device_id"] != args["binding_id"]
                 or type(args["generation"]) is not int
                 or (modern and (type(args["counter"]) is not int or type(args["idle"]) is not bool))):
             raise ValueError("invalid_device_request")
         epoch = identifier(args["epoch"]) if modern else None
         idle = modern and args["idle"]
-        policy = await asyncio.to_thread(resolve_quiet_hours, self.controller.config) if idle else None
+        key = None
+        if modern:
+            launch = launch if launch is not None else await asyncio.to_thread(self.listeners.verify_peer, peer)
+            key = self._acquisition_key(launch, args["binding_id"], args["generation"], args["counter"], epoch)
+            until = self._open_until(args["open_until"])
+            if deadline is not None:
+                until = min(until, time.monotonic() + deadline - time.time())
+            acquisition = Acquisition(until)
+            self._register_open(key, acquisition)
+            cancelled = acquisition
+        else:
+            cancelled = threading.Event()
         loop = asyncio.get_running_loop()
-        cancelled = threading.Event()
         publishing = threading.Lock()
         candidate = None
         acquiring = False
         published = False
+        policy = None
 
         def publish():
             nonlocal acquiring, published
             if cancelled.is_set():
                 return
-            if self.listeners.verify_peer(peer) != candidate.binding.launch:
+            if (self.listeners.verify_peer(peer) != candidate.binding.launch
+                    or modern and candidate.binding.launch != launch):
                 raise ValueError("device_session_unavailable")
             with publishing:
                 if cancelled.is_set():
@@ -256,7 +314,7 @@ class DeviceSessions:
             with self._bound(peer, binding_id=args["binding_id"], generation=args["generation"],
                              after_read=publish, cancelled=cancelled) as (conn, binding):
                 candidate = Conversation(str(uuid4()), binding, display_name=self._display_name(conn, binding),
-                                         epoch=epoch, idle_link=idle, quiet_policy=policy, loop=loop)
+                                         epoch=epoch, counter=args.get("counter"), idle_link=idle, quiet_policy=policy, loop=loop)
             return candidate
 
         def revoke():
@@ -267,24 +325,38 @@ class DeviceSessions:
                         candidate.online = False
                         self.conversations.pop(candidate.id)
 
-        task = asyncio.create_task(asyncio.to_thread(resolve))
+        task = None
         try:
+            # Register before any timezone or database worker can stall. An
+            # exact close can revoke even an open whose response has no cid.
+            policy = await asyncio.to_thread(resolve_quiet_hours, self.controller.config) if idle else None
+            if cancelled.is_set():
+                raise ValueError("device_session_unavailable")
+            task = asyncio.create_task(asyncio.to_thread(resolve))
             conversation = await asyncio.shield(task)
+            if modern and (cancelled.is_set() or not published or conversation.closed):
+                raise ValueError("device_session_unavailable")
         except BaseException:
             with publishing:
-                cancelled.set()
+                (acquisition.cancelled if modern else cancelled).set()
                 committing = acquiring
-            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-            if committing:
-                # Only an owner-file acquisition already in progress must
-                # finish its cancellation/commit decision on the worker.
-                await land_step(task)
+            if task is not None:
+                task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+                if committing:
+                    # Only an owner-file acquisition already in progress must
+                    # finish its cancellation/commit decision on the worker.
+                    await land_step(task)
             with publishing:
                 acquired = published
             if acquired:
                 step, _ = await land_step(asyncio.to_thread(revoke))
                 step.result()
             raise
+        finally:
+            if key is not None:
+                with self._owners_lock:
+                    if self._acquisitions.get(key) is acquisition:
+                        del self._acquisitions[key]
         return {"conversation_id": conversation.id, "execution_policy": POLICY, "device_control": True}
 
     def _conversation(self, cid):
@@ -302,9 +374,12 @@ class DeviceSessions:
             raise ValueError("device_session_unavailable")
 
     async def close(self, peer, cid):
+        await self._close_owner(peer, self._conversation(cid))
+
+    async def _close_owner(self, peer, conversation):
         from avibe_device.v2 import Store
 
-        conversation = self._conversation(cid)
+        cid = conversation.id
 
         def close():
             # Cleanup can still remove its own memory after unpair or off.
@@ -320,13 +395,34 @@ class DeviceSessions:
                         self.conversations.pop(cid)
         await asyncio.to_thread(close)
 
-    async def close_epoch(self, peer, device_id, epoch):
-        identifier(epoch)
+    async def close_epoch(self, peer, device_id, generation, counter, epoch, open_until, *, launch=None):
+        launch = launch if launch is not None else await asyncio.to_thread(self.listeners.verify_peer, peer)
+        key = self._acquisition_key(launch, device_id, generation, counter, epoch)
+        until = self._open_until(open_until)
         with self._owners_lock:
+            now = time.monotonic()
+            self._prune_open_fences(now)
+            pending = self._acquisitions.get(key)
+            if pending is not None:
+                pending.cancelled.set()
+            # A close can reach the Controller before its open has passed IPC
+            # authentication. Remember precisely that candidate until its
+            # original admission expires, never a counter range.
+            if until > now:
+                if key in self._revoked_opens or len(self._revoked_opens) < MAX_OPEN_FENCES:
+                    self._revoked_opens[key] = max(until, self._revoked_opens.get(key, 0))
+                else:
+                    # Do not evict a still-live fence. Refuse new acquisitions
+                    # for this short overflow window; existing owners/acquires
+                    # are unaffected.
+                    self._open_fenced_until = max(self._open_fenced_until, until)
             candidates = [c for c in self.conversations.values()
-                          if c.binding.binding_id == device_id and c.epoch == epoch]
+                          if (c.binding.launch, c.binding.binding_id, c.binding.generation, c.counter, c.epoch) == key]
         for conversation in candidates:
-            await self.close(peer, conversation.id)
+            # A newer acquire may replace it before this cleanup gets flock.
+            # The cleanup removes only the object it found, never another owner.
+            if not conversation.closed:
+                await self._close_owner(peer, conversation)
 
     async def device_control(self, peer, cid, rid, text, output):
         """Own only this capture's confirmation; no partner work or durable history."""

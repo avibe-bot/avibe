@@ -15,7 +15,7 @@ from aiohttp import WSMsgType, web
 from .attempt import confirm
 from .codec import FRAME_MS, MAX_FRAMES, NO_SPEECH_FRAMES, SHORT_CLIP_FRAMES, Codec, Utterance
 from .controls import DeviceControls
-from .host import REASONS, Host, HostFailure, failure_detail
+from .host import OPEN_SECONDS, REASONS, Host, HostFailure, failure_detail
 from .pairing import Pairing
 
 WAKE_IDS = {"xiaowai-xiaowai", "hi-xiaowai", "xiaowai-tongxue"}
@@ -26,7 +26,6 @@ TRIGGER_SECONDS = 5
 NO_SPEECH_SECONDS = NO_SPEECH_FRAMES * FRAME_MS / 1000 + 0.5
 MAX_SPEECH_SECONDS = MAX_FRAMES * FRAME_MS / 1000 + 0.5
 # Nested limits. The board waits 60 s for a reply after listening and 45 s for playback to drain.
-OPEN_SECONDS = 5  # Opening the conversation with the bound Bot.
 PROCESS_SECONDS = 40  # STT + answer + TTS + encoding, from the listen/stop echo; past it, no playback.
 ACK_SECONDS = 5  # Each control echo.
 PLAYBACK_SECONDS = 40  # tts/start to playback/drained, both echoes included.
@@ -82,6 +81,7 @@ class ConnectionScope:
         self.acquired = False
         self.idle_owner = False
         self.open_epoch = None
+        self.open_until = None
 
     def spawn(self, coroutine):
         task = asyncio.create_task(coroutine)
@@ -178,7 +178,9 @@ class ConnectionScope:
             with contextlib.suppress(Exception):
                 if self.open_epoch is not None:
                     await asyncio.wait_for(self.host.call("close_epoch", device_id=self.device_id,
-                                                          epoch=self.open_epoch), 2)
+                                                          epoch=self.open_epoch, generation=self.generation,
+                                                          counter=self.pairing.admitted["counter"],
+                                                          open_until=self.open_until), 2)
                 else:
                     await asyncio.wait_for(self.host.call("close_device", device_id=self.device_id), 2)
         if self.ws.prepared:
@@ -415,6 +417,7 @@ class Conversation:
 
     async def _open_host(self, binding, hello, status):
         self.phase = "open"
+        open_until = time.monotonic() + OPEN_SECONDS
         async with asyncio.timeout(OPEN_SECONDS):
             if "binding_id" in binding:
                 status = status or await self.host.call("status")
@@ -425,10 +428,13 @@ class Conversation:
                 self.epoch_receipts = status.get("idle_link") is True and self.scope.activate is not None
                 if self.epoch_receipts:
                     self.scope.open_epoch = self.session_id
+                    self.scope.open_until = open_until
                     async def acquire():
                         return await self.host.call("open", device_id=self.device_id,
                             binding_id=binding["binding_id"], generation=binding["generation"],
-                            epoch=self.session_id, counter=self.scope.pairing.admitted["counter"], idle=self.idle_link)
+                            epoch=self.session_id, counter=self.scope.pairing.admitted["counter"], idle=self.idle_link,
+                            open_until=self.scope.open_until,
+                            _admission_deadline=time.time() + max(0, self.scope.open_until - time.monotonic()))
                     opened = await self.scope.activate(self.session_id, acquire, idle=self.idle_link)
                 else:
                     if self.scope.activate is not None:

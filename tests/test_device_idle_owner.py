@@ -1,6 +1,7 @@
 """Modern owner publication and receipts over the real pairing/SQLite writers."""
 import asyncio
 import threading
+import time
 from contextlib import contextmanager
 from uuid import uuid4
 
@@ -12,8 +13,13 @@ from tests.test_device_session_receipts import receipt_owner  # noqa: F401
 pytestmark = pytest.mark.asyncio
 
 
-async def modern_open(h, admitted, epoch=None):
-    return await h.open(epoch=epoch or str(uuid4()), counter=admitted["counter"], idle=True)
+async def modern_open(h, admitted, epoch=None, until=None):
+    return await h.open(epoch=epoch or str(uuid4()), counter=admitted["counter"], idle=True,
+                        open_until=time.monotonic() + 5 if until is None else until)
+
+
+async def close_candidate(h, admitted, epoch, until):
+    await h.owner.close_epoch(h.peer, admitted["binding_id"], admitted["generation"], admitted["counter"], epoch, until)
 
 
 async def test_cancel_during_staged_epoch_write_preserves_current_owner(receipt_owner, monkeypatch):
@@ -124,7 +130,6 @@ async def test_modern_wrong_playback_and_old_epoch_receipts_cannot_settle(receip
 
 async def test_cancelled_recovery_worker_cannot_publish_late_or_replace_current_owner(receipt_owner, monkeypatch):
     from storage import device_pending
-    import time
 
     h = receipt_owner
     old = await modern_open(h, signed(h.store, h.board))
@@ -243,12 +248,13 @@ async def test_close_of_unpublished_epoch_fences_late_open_reply(receipt_owner, 
         return original(*args)
 
     monkeypatch.setattr(h.owner, "_display_name", blocked)
-    opening = asyncio.create_task(modern_open(h, admitted, epoch))
+    until = time.monotonic() + 5
+    opening = asyncio.create_task(modern_open(h, admitted, epoch, until))
     try:
         await asyncio.wait_for(entered.wait(), 4)
         # The listener has lost this open response and closes its exact epoch
         # before the Controller's separate disconnect observer runs.
-        await h.owner.close_epoch(h.peer, admitted["binding_id"], epoch)
+        await close_candidate(h, admitted, epoch, until)
         release.set()
         try:
             await asyncio.wait_for(opening, 4)
@@ -256,6 +262,146 @@ async def test_close_of_unpublished_epoch_fences_late_open_reply(receipt_owner, 
             pass
         assert h.owner.conversations == {old.id: old} and not old.closed
         assert h.store.active(old.binding.binding_id, old.binding.generation, old.epoch)
+    finally:
+        release.set()
+        await asyncio.gather(opening, return_exceptions=True)
+
+
+async def test_exact_close_during_staged_write_preserves_old_owner(receipt_owner, monkeypatch):
+    from avibe_device import continuity
+
+    h = receipt_owner
+    old = await modern_open(h, signed(h.store, h.board))
+    admitted = signed(h.store, h.board)
+    epoch, until = str(uuid4()), time.monotonic() + 5
+    reached = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    stage = continuity.stage
+
+    def blocked(*args):
+        slot = stage(*args)
+        loop.call_soon_threadsafe(reached.set)
+        assert release.wait(4)
+        return slot
+
+    monkeypatch.setattr(continuity, "stage", blocked)
+    opening = asyncio.create_task(modern_open(h, admitted, epoch, until))
+    try:
+        await asyncio.wait_for(reached.wait(), 3)
+        # The worker holds real flock with a staged new inode. Close must set
+        # this candidate's fence without waiting on the writer.
+        await asyncio.wait_for(close_candidate(h, admitted, epoch, until), 1)
+        assert not opening.done()
+        release.set()
+        with pytest.raises(ValueError):
+            await opening
+        assert h.owner.conversations == {old.id: old}
+        assert h.store.active(old.binding.binding_id, old.binding.generation, old.epoch)
+    finally:
+        release.set()
+        await asyncio.gather(opening, return_exceptions=True)
+
+
+async def test_close_before_registration_fences_only_exact_admission(receipt_owner):
+    h = receipt_owner
+    old = await modern_open(h, signed(h.store, h.board))
+    lower, higher = signed(h.store, h.board), signed(h.store, h.board)
+    low_epoch, high_epoch, until = str(uuid4()), str(uuid4()), time.monotonic() + 5
+    # Higher failed handshake must not take the lower independently attested
+    # candidate's right to acquire, nor affect the existing owner.
+    await close_candidate(h, higher, high_epoch, until)
+    with pytest.raises(ValueError, match="device_session_unavailable"):
+        await modern_open(h, higher, high_epoch, until)
+    assert h.owner.conversations == {old.id: old}
+    new = await modern_open(h, lower, low_epoch, until)
+    assert old.closed and not new.closed
+    await close_candidate(h, higher, high_epoch, until)
+    assert h.owner.conversations == {new.id: new}
+    newest_admitted = signed(h.store, h.board)
+    newest = await modern_open(h, newest_admitted)
+    await close_candidate(h, lower, low_epoch, until)
+    assert h.owner.conversations == {newest.id: newest}
+    assert h.store.active(newest.binding.binding_id, newest.binding.generation, newest.epoch)
+    with pytest.raises(ValueError, match="device_session_unavailable"):
+        await modern_open(h, signed(h.store, h.board), until=time.monotonic() - 1)
+
+
+async def test_expired_open_cannot_publish_its_staged_file(receipt_owner, monkeypatch):
+    """A delayed worker may outlive the need to retain its exact early close."""
+    from types import SimpleNamespace
+    from core.handlers import device_session
+    from avibe_device import continuity
+
+    h = receipt_owner
+    old = await modern_open(h, signed(h.store, h.board))
+    admitted = signed(h.store, h.board)
+    epoch, now = str(uuid4()), time.monotonic()
+    reached, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    stage = continuity.stage
+
+    def pause(*args):
+        slot = stage(*args)
+        loop.call_soon_threadsafe(reached.set)
+        assert release.wait(4)
+        return slot
+
+    monkeypatch.setattr(device_session, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+    monkeypatch.setattr(continuity, "stage", pause)
+    candidate = asyncio.create_task(modern_open(h, admitted, epoch, now + 5))
+    try:
+        await asyncio.wait_for(reached.wait(), 3)
+        now += 5
+        # No close is necessary: a fully authenticated open whose transport
+        # already expired must fail the last Store fence independently.
+        release.set()
+        with pytest.raises(ValueError):
+            await asyncio.wait_for(candidate, 3)
+    finally:
+        release.set()
+        await asyncio.gather(candidate, return_exceptions=True)
+    assert h.owner.conversations == {old.id: old} and not old.closed
+    assert h.store.active(old.binding.binding_id, old.binding.generation, old.epoch)
+    assert not h.owner._acquisitions
+
+
+async def test_exact_candidate_close_after_commit_cannot_restore_old_store_owner(receipt_owner, monkeypatch):
+    h = receipt_owner
+    old = await modern_open(h, signed(h.store, h.board))
+    admitted = signed(h.store, h.board)
+    epoch, until = str(uuid4()), time.monotonic() + 5
+    published = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    actual = h.owner._bound
+
+    @contextmanager
+    def hold_response(*args, **kwargs):
+        with actual(*args, **kwargs) as value:
+            yield value
+        if kwargs.get("binding_id"):
+            loop.call_soon_threadsafe(published.set)
+            assert release.wait(5)
+
+    monkeypatch.setattr(h.owner, "_bound", hold_response)
+    opening = asyncio.create_task(modern_open(h, admitted, epoch, until))
+    try:
+        await asyncio.wait_for(published.wait(), 4)
+        [candidate] = h.owner.conversations.values()
+        assert candidate.epoch == epoch and old.closed
+        await close_candidate(h, admitted, epoch, until)
+        assert candidate.closed and not h.owner.conversations
+        release.set()
+        with pytest.raises(ValueError, match="device_session_unavailable"):
+            await asyncio.wait_for(opening, 4)
+        assert not h.store.active(old.binding.binding_id, old.binding.generation, old.epoch)
+        # A stale signed open may not recapture an already committed counter.
+        with pytest.raises(ValueError):
+            await modern_open(h, admitted)
+        assert not h.owner.conversations
+        latest = await modern_open(h, signed(h.store, h.board))
+        assert h.owner.conversations == {latest.id: latest}
     finally:
         release.set()
         await asyncio.gather(opening, return_exceptions=True)

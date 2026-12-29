@@ -469,7 +469,7 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
     if not isinstance(sessions, DeviceSessions):
         return _failure(controller, "device_voice_unavailable", "unavailable")
     try:
-        await run_sync(lambda: sessions.listeners.verify_peer(peer))
+        launch = await run_sync(lambda: sessions.listeners.verify_peer(peer))
         if action == "status" and set(args) == {"action"}:
             from core.audio_asr import AudioAsrService
 
@@ -477,7 +477,7 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
                        "asr_available": await run_sync(AudioAsrService(controller.config).is_available),
                        "tts_available": "requires_cloud_capability", "idle_link": True}
         elif action == "open":
-            payload = await sessions.open(peer, args)
+            payload = await sessions.open(peer, args, launch=launch, deadline=request.deadline)
         elif action == "idle_connected" and set(args) == {"action", "conversation_id"}:
             await sessions.idle_connected(peer, args["conversation_id"])
             payload = {}
@@ -501,8 +501,9 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
         elif action == "close" and set(args) == {"action", "conversation_id"}:
             await sessions.close(peer, args["conversation_id"])
             payload = {}
-        elif action == "close_epoch" and set(args) == {"action", "device_id", "epoch"}:
-            await sessions.close_epoch(peer, args["device_id"], args["epoch"])
+        elif action == "close_epoch" and set(args) == {"action", "device_id", "generation", "counter", "epoch", "open_until"}:
+            await sessions.close_epoch(peer, args["device_id"], args["generation"], args["counter"],
+                                       args["epoch"], args["open_until"], launch=launch)
             payload = {}
         elif action == "close_device" and set(args) == {"action", "device_id"}:
             for cid, conversation in list(sessions.conversations.items()):
