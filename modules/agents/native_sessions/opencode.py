@@ -65,6 +65,23 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
 
+    def offline_v2_inbox_clear(self, native_session_id: str, directory: str) -> bool:
+        """Require the exact session and an empty inbox in one read-only snapshot."""
+        try:
+            with closing(self._connect()) as conn:
+                conn.execute("PRAGMA query_only = ON")
+                conn.execute("BEGIN")
+                session = conn.execute(
+                    "SELECT directory FROM session_v2 WHERE id = ?", (native_session_id,),
+                ).fetchone()
+                if not session or session[0] not in self._directory_candidates(directory):
+                    return False
+                return conn.execute(
+                    "SELECT 1 FROM session_inbox WHERE session_id = ? LIMIT 1", (native_session_id,),
+                ).fetchone() is None
+        except sqlite3.Error:
+            return False
+
     @staticmethod
     def _table_names(conn: sqlite3.Connection) -> set[str]:
         return {

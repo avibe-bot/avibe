@@ -350,6 +350,13 @@ def _record_test_processes(request):
     yield
 
 
+def _reset_controller_process() -> None:
+    # internal_server.create_app() marks the whole process, not just the app.
+    inbox_events = sys.modules.get("core.inbox_events")
+    if inbox_events is not None:
+        inbox_events._CONTROLLER_PROCESS = False
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_setup(item):
     """Open the test's network window before any fixture it needs is set up (tests/network_guard.py)."""
@@ -374,6 +381,8 @@ def pytest_runtest_teardown(item):
     try:
         return (yield)
     finally:
+        # Run after fixture finalizers: monkeypatch.undo() can restore a controller role.
+        _reset_controller_process()
         _active_test_processes = None
         processes = item.stash.get(_TEST_PROCESSES, None)
         if processes is not None:
@@ -777,6 +786,11 @@ def sqlite_schema_db_factory(sqlite_db_factory, _sqlite_schema_template_factory)
         return sqlite_db_factory(db_path, template=_sqlite_schema_template_factory())
 
     return create
+
+
+@pytest.fixture(autouse=True)
+def _isolate_controller_process():
+    _reset_controller_process()
 
 
 @pytest.fixture(autouse=True)
