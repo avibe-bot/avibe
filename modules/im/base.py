@@ -342,12 +342,13 @@ class BaseIMClient(ABC):
         thread = kwargs.get("thread_id") or reply_thread
         stop = (kwargs.get("action") == "stop" or self.extract_command_action(text) == "stop"
                 or (thread and text.strip().lower() in {"stop", "/stop"}))
+        error = None
         try:
             result = self.check_authorization(**kwargs)
-        except Exception:
+        except Exception as exc:
             if not stop:
                 raise
-            result = AuthResult(False, "lookup_failed")
+            error, result = exc, AuthResult(False, "lookup_failed")
         if not stop or result.allowed or result.denial not in {"not_bound_channel", "unbound_dm", "lookup_failed"}:
             return result
 
@@ -358,12 +359,14 @@ class BaseIMClient(ABC):
         row = (store.get_user(user, platform=platform) if dm else
                store.find_effective_channel(channel, thread_id=kwargs.get("thread_id"), platform=platform))
         if not row or not row.routing.bot_handle or not (dm or row.enabled):
+            if error:
+                raise error
             return result
         from core.handlers.message_handler import MessageHandler
 
-        ctx = MessageContext(user, channel, platform, thread, message_id, platform_specific={"is_dm": dm})
+        ctx = MessageContext(user, channel, platform, reply_thread, message_id, platform_specific={"is_dm": dm})
         if not message_id or manager.sessions.try_record_processed_message(
-            *MessageHandler._processed_message_dedup_keys(ctx, str(thread or message_id), str(message_id))
+            *MessageHandler._processed_message_dedup_keys(ctx, str(reply_thread or message_id), str(message_id))
         ):
             log_partner_stop(platform, dm, "denied")
             await self.send_message(ctx, self.build_auth_denial_text("partner_stop", channel))

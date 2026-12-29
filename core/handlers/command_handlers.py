@@ -1117,10 +1117,7 @@ class CommandHandlers(BaseHandler):
 
     async def handle_im_stop(self, context: MessageContext, args: str = ""):
         """Only an incoming room command is subject to the current room route."""
-        try:
-            handle = await self._skip_bot_room(context)
-        except Exception:
-            return await self._deny_partner_stop(context)
+        handle = await self._skip_bot_room(context)
         if handle:
             return await self.handle_partner_stop(context, handle)
         return await self._run_bounded_room_stop(context, self._handle_im_stop_inner(context, args))

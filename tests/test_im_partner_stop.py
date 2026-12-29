@@ -81,9 +81,8 @@ def room(app, store, platform):
     async def send(text='/stop', *, user=admin, dm=False, mid=42, native=False, thread=None, team='T1', **extra):
         cid = ('D1' if platform == 'slack' else '456') if dm else channel['id']
         if platform == 'slack':
-            if not client.connected_account:
+            if not client._socket_connected:
                 client._connection_changed(True)
-                await client._account.wait_for_identity()
             payload = dict(team_id=team, api_app_id='A1')
             if native:
                 payload.update(command='/stop', user_id=user, channel_id=cid, trigger_id=f'1.{mid}.xyz', text='')
@@ -101,7 +100,8 @@ def room(app, store, platform):
             return [call.kwargs['text'] for call in client.web_client.chat_postMessage.await_args_list]
         if platform == 'telegram':
             await client._handle_update({'message': {
-                'chat': {'id': cid, 'type': 'private' if dm else 'supergroup'}, 'message_id': mid,
+                'chat': {'id': cid, 'type': 'private' if dm else 'supergroup', 'is_forum': extra.pop('forum', False)},
+                'message_id': mid,
                 'from': {'id': user}, 'text': f'@helper {text}', 'message_thread_id': thread,
                 'entities': [{'offset': 0, 'length': 7, 'type': 'mention'}], **extra,
             }})
@@ -187,6 +187,48 @@ async def test_foreign_or_nonhuman_slack_identity(room, options):
     await start(room.gate)
     assert await room.send(**options) == [DENIED]
     room.interrupt.assert_not_awaited()
+
+
+@pytest.mark.parametrize('platform', ['slack'])
+async def test_slack_recovers_identity_without_reconnect(room, monkeypatch):
+    monkeypatch.setattr('modules.im.connected_account._IDENTITY_RETRY_SECONDS', 0.01)
+    client = room.client
+    auth = client.web_client.auth_test
+    recovered = asyncio.Event()
+
+    async def lookup():
+        if auth.await_count == 1:
+            raise OSError
+        recovered.set()
+        return auth.return_value
+
+    auth.side_effect = lookup
+    await start(room.gate)
+    client._connection_changed(True)
+    await asyncio.wait_for(recovered.wait(), 2)
+    assert await room.send(native=True) == [STOPPED]
+    room.interrupt.assert_awaited_once()
+
+
+@pytest.mark.parametrize('platform', ['telegram'])
+async def test_general_topic_denial_uses_native_address_and_claim(room, store):
+    assert await room.send(user=room.unknown, forum=True) == [DENIED]
+    assert room.client.send_message.await_args.args[0].thread_id is None
+    store.add_user(room.unknown, 'New', is_admin=True, platform='telegram')
+    await start(room.gate)
+    assert await room.send(user=room.unknown, forum=True) == [DENIED]
+    room.interrupt.assert_not_called()
+
+
+@pytest.mark.parametrize('platform', ['wechat'])
+async def test_ordinary_chat_retains_retry_on_settings_failure(room, monkeypatch):
+    patch(dict(platform='wechat', scope='user', id=room.admin), bot='main', routing={'agent_name': 'pm'})
+    room.client.settings_manager.store.maybe_reload()
+    with monkeypatch.context() as m:
+        m.setattr(room.client, 'check_authorization', Mock(side_effect=OSError))
+        with pytest.raises(OSError):
+            await room.send(dm=True)
+    assert not room.client.sessions.has_processed_message(*room.client._disposition_key(room.admin, '42'))
 
 
 @pytest.mark.parametrize('platform', DIRECT)

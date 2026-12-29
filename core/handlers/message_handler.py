@@ -229,13 +229,7 @@ class MessageHandler(BaseHandler):
             inline_stop = is_human and not durable_delivery_owned and active_thread_id and control_message.strip().lower() in {"stop", "/stop"}
             if (not durable_delivery_owned and (is_human or implicit_scheduled_agent(context))
                     and resolve_context_platform(context) not in {"", "avibe"}):
-                try:
-                    handle = await asyncio.to_thread(bound_bot_handle, context, self._get_settings_manager(context))
-                except Exception:
-                    if not inline_stop:
-                        raise
-                    await self.controller.command_handler._deny_partner_stop(context)
-                    return None
+                handle = await asyncio.to_thread(bound_bot_handle, context, self._get_settings_manager(context))
                 if handle:
                     if inline_stop:
                         await self.controller.command_handler.handle_partner_stop(context, handle)
