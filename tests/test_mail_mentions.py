@@ -169,11 +169,24 @@ def _seed_contacts(conn, origin: str, local: str):
     )
 
 
-def _patch_mail_env(monkeypatch, *, letters_on: bool = True, outside_on: bool = True, origin="https://avibe.bot", local="inst_local"):
+def _patch_mail_env(
+    monkeypatch,
+    *,
+    letters_on: bool = True,
+    outside_on: bool = True,
+    paired: bool = True,
+    origin: str = "https://avibe.bot",
+    local: str = "inst_local",
+):
+    def _forbid_custody():
+        raise AssertionError("shown_names must not open sealed runtime_credentials on passive reads")
+
     cloud = SimpleNamespace(
         instance_kind="personal",
+        backend_url=origin,
         instance_id=local,
-        runtime_credentials=lambda: (origin, local, "tok"),
+        is_runtime_paired=lambda: paired,
+        runtime_credentials=_forbid_custody,
     )
     cfg = SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=cloud), language="zh")
     monkeypatch.setattr(mail_box.mail_names, "letters_released", lambda _conn: letters_on)
@@ -226,6 +239,13 @@ def test_shown_names_resolves_all_contact_kinds_by_address_and_fails_closed(monk
             "pm@littlemax": None,
             "wai@test": None,
             "alice@example.com": None,
+        }
+
+        # When unpaired, shown_names fails closed without touching sealed credentials.
+        _patch_mail_env(monkeypatch, letters_on=True, outside_on=True, paired=False)
+        assert mail_box.shown_names(conn, ["pm@littlemax", "wai@test"]) == {
+            "pm@littlemax": None,
+            "wai@test": None,
         }
 
 
@@ -554,7 +574,8 @@ def test_http_message_create_strips_mail_display_name_before_delivery_snapshot(
             main_agent_id = main_bot.agent.id
 
         db = get_cached_sqlite_engine()
-        origin, local = config.remote_access.vibe_cloud.runtime_credentials()[:2]
+        cloud = config.remote_access.vibe_cloud
+        origin, local = cloud.backend_url.strip().rstrip("/"), cloud.instance_id.strip()
         with db.begin() as conn:
             _seed_contacts(conn, origin, local)
             topic_list_setting.update_settings(conn, {"enabled": True})

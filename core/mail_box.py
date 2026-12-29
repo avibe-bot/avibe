@@ -62,8 +62,11 @@ def shown_names(conn, addresses) -> dict[str, str | None]:
     if not offered(conn):
         return empty
     try:
-        config = V2Config.load(recover=False, persist_migrations=False)
-        origin, local = config.remote_access.vibe_cloud.runtime_credentials()[:2]
+        cloud = V2Config.load(recover=False, persist_migrations=False).remote_access.vibe_cloud
+        if not cloud.is_runtime_paired():
+            return empty
+        origin = cloud.backend_url.strip().rstrip("/")
+        local = cloud.instance_id.strip()
     except (OSError, ValueError):
         return empty
     if not origin or not local:
