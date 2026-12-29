@@ -10,12 +10,14 @@ import { DirectTag } from './DirectTag';
 
 // The App's path as its status says; null stands for a browser, or a path not named.
 const app = vi.hoisted(() => ({
+  android: false,
   path: null as NativeDirectPathKind | null,
   reported: true,
   listeners: new Set<() => void>(),
 }));
 
 vi.mock('../lib/native', () => ({
+  isAndroidNativeShell: () => app.android,
   nativeDirectPathKind: () => app.path,
   // `direct` version 3: the App keeps its path current.
   nativeDirectPathReported: () => app.reported,
@@ -41,11 +43,44 @@ function appPath(next: NativeDirectPathKind | null) {
 afterEach(() => {
   cleanup();
   act(() => setLiveStreamVia(null));
+  app.android = false;
   app.path = null;
   app.reported = true;
 });
 
 describe('DirectTag', () => {
+  it('shows Android LAN direct only while the instance confirms both the stream and the request', async () => {
+    await i18n.changeLanguage('zh');
+    app.android = true;
+    app.reported = false;
+    requestVia('other');
+    const { container } = render(<DirectTag />);
+
+    act(() => setLiveStreamVia('direct'));
+    expect(container.innerHTML).toBe('');
+    requestVia('direct');
+    expect(container.textContent).toBe('直连');
+
+    act(() => setLiveStreamVia('other'));
+    expect(container.innerHTML).toBe('');
+    act(() => setLiveStreamVia('direct'));
+    expect(container.textContent).toBe('直连');
+    act(() => setLiveStreamVia(null));
+    expect(container.innerHTML).toBe('');
+  });
+
+  it('keeps the App path authoritative when Android reports a path', async () => {
+    await i18n.changeLanguage('zh');
+    app.android = true;
+    act(() => setLiveStreamVia('direct'));
+    requestVia('direct');
+    const { container } = render(<DirectTag />);
+    expect(container.innerHTML).toBe('');
+    appPath('relay');
+    expect(container.textContent).toBe('中继');
+    expect(screen.queryByText('直连')).toBeNull();
+  });
+
   it('says 直连 only for a direct address, 中继 through the relay, and nothing otherwise', async () => {
     await i18n.changeLanguage('zh');
     const { container } = render(<DirectTag />);
