@@ -654,7 +654,8 @@ def _send_letter(args: argparse.Namespace) -> int:
     if outcome == "asks":
         stands = payload.get("stands_in")
         # Before the reason: a partner that reads only the first line would tell its user the whole mail once more.
-        line = (f"Your user gets this mail on a card{f' in {_shown_addr(stands)}' if stands else ''}: receiver, subject, the whole text and the files stand there, so do not repeat them. "
+        line = (f"Your user gets this mail on a card in Avibe{f', in {_shown_addr(stands)}' if stands else ''}: receiver, subject, the whole text and the files stand there, so do not repeat them. "
+                "Only if they asked in a chat app, say that it waits in Avibe. "
                 f"{outcome_sentence(str(payload.get('why')), shown)} For your commands only, not for your user, its number: {shown}/{number}{answering}.")
         _success(shown, number, run_id=None, human=line, outcome="waiting_for_your_user", note=line)
         return 0
@@ -947,7 +948,9 @@ def _change(args: argparse.Namespace) -> int:
 
     refused = "Not withdrawn" if args.withdraw else "Not changed"
     ref = args.address.strip()
-    name, _, number = ref.partition("/")
+    house = ref.rfind("@") if "@" in ref else 0  # A slash may stand before it: that one is part of the address.
+    name, _, number = ref[house:].partition("/")
+    name = ref[:house] + name
     if args.edit and number and "::" not in name and not _is_own_room(name):  # First: with a subject or a file it is no more possible.
         if "@" in name:
             return _error(f"{refused}: a letter or a mail cannot be changed. Until it leaves, vibe send --withdraw {_safe(ref)} takes it back; then write it anew.")

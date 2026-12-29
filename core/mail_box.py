@@ -8,8 +8,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from core import mail, mail_failures, mail_fetch, mail_files, mail_names, mail_own
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.models import (
-    mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs, mail_sending as sending,
-    runtime_records,
+    mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs,
+    messages, runtime_records,
 )
 from config.v2_config import V2Config
 from vibe.authorization import InstanceAuthorizationError, current_invocation_authority, instance_owner_context, require_room_owner
@@ -448,7 +448,9 @@ def withdraw(conn, bot, number, *, address=None):
         if changed.rowcount != 1:
             raise RuntimeError("mailbox_changed")
         conn.execute(letters.update().where(letters.c.id == row.id).values(body="", subject="", size_bytes=0))
-        carded = conn.scalar(select(sending.c.row_id).where(sending.c.row_id == row.id, (sending.c.state == "asks") | sending.c.approved_at.is_not(None)))
+        # Only where a card stands in the chat: it is put there a moment after the mail is written, and not any more once this is done.
+        carded = conn.scalar(select(messages.c.id).where(
+            messages.c.platform == "avibe", messages.c.scope_id.is_(None), messages.c.native_message_id == f"mail-send:{row.id}").limit(1))
         return dict(ok=True, already=False, **fields, **(dict(card=True) if carded else {}))
     code = {"taken": "already_read", "accepted": "left"}.get(row.state, "not_delivered")
     if row.reason in mail.UNCERTAIN or row.state == "waiting":

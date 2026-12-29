@@ -27,6 +27,9 @@ def cards(out, monkeypatch):
 
     async def post(engine, row, translate):
         shown.append((row.from_bot, row.row_id, row.to_addr, row.subject))
+        with engine.begin() as conn:  # Under the name that the real one gives it, see below.
+            conn.execute(models.messages.insert().values(
+                id=f"card{row.row_id}", platform="avibe", author="agent", native_message_id=f"mail-send:{row.row_id}", content_json="{}", metadata_json="{}", created_at="now", updated_at="now"))
         return True
 
     monkeypatch.setattr(mail_send_cards, "post", post)
@@ -209,6 +212,8 @@ def test_who_reads_only_the_json_hears_the_same(out, cards):
     out.send("At four.", to=WU)  # And one that he has let go, but that has not left yet: its card stands there too.
     _api(out.homes, "Two", "decide", id=cards[1][1], answer="send", digest=_open(out.homes, cards[1][1])["letters"][0]["digest"])
     assert "Its card says so" in out.shell("Two", "send", "--withdraw", f"{WU}/2")[1]
+    out.send("At five.", to=WU, go=False)  # Taken back before the card came: there is none, nor will one come, so its partner has to say it.
+    assert "card" not in out.shell("Two", "send", "--withdraw", f"{WU}/3")[1] and out.run() == 0 and len(cards) == 2
     out.send(go=False)  # To somebody in his Contacts there is no card, and no word of one.
     assert "note" not in json.loads(out.shell("Two", "send", "--json", "--withdraw", f"{LI}/1")[1])
 
@@ -514,7 +519,7 @@ def test_the_topic_of_the_card_is_kept_with_the_mail_and_told(out, cards, monkey
     monkeypatch.setattr(rooms, "card_topic_unnamed", lambda conn, reader, person, begun=None: asked.append((person, begun)) or topic)
     monkeypatch.setattr(rooms, "card_stands_in", lambda conn, reader, person, at: at)
     said = out.send(to=WU, go=False)[1]
-    assert f"on a card in {topic}: " in said and asked == [("ses_bob", None)]
+    assert f"on a card in Avibe, in {topic}: " in said and asked == [("ses_bob", None)]
     with out.homes.use("Two").engine.connect() as conn:
         row, = mail_sending.carding(conn, SCOPE, mail._now())
     assert row.topic == topic
