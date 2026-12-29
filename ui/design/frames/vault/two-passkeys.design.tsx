@@ -220,7 +220,7 @@ const designFrames = frames([
   ...both('settings-same-day', '保护档设置 · 两把都只有日期、又是同一天建的：加上时间', quiet, page(null, settings(
     <VaultKeysSection keys={[firstSameDay, secondUnplaced]} protectedCount={N} />,
   ))),
-  ...both('settings-same-day-tags', '保护档设置 · 同一天建的两把：名称旁显示 4 位十六进制标签', quiet, page(null, dialog(
+  ...both('settings-same-day-tags', '保护档设置 · 两把都只有日期、又是同一天建的：显示 4 位十六进制标签', quiet, page(null, dialog(
     <VaultPasskeySettingsView
       loading={false}
       saving={false}

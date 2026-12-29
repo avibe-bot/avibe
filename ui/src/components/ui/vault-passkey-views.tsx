@@ -95,9 +95,24 @@ export function VaultPasskeyDialogFoot({ children }: { children: React.ReactNode
   );
 }
 
+function isLaterPasskey(
+  vaultKey: Pick<VaultPasskeyKeySummary, 'id' | 'created_at'>,
+  beside: Pick<VaultPasskeyKeySummary, 'id' | 'created_at'> | undefined,
+  isSecondRow: boolean,
+): boolean {
+  if (!beside || beside.id === vaultKey.id) return false;
+  const selfMs = new Date(vaultKey.created_at).getTime();
+  const besideMs = new Date(beside.created_at).getTime();
+  if (Number.isFinite(selfMs) && Number.isFinite(besideMs) && selfMs !== besideMs) {
+    return selfMs > besideMs;
+  }
+  return isSecondRow;
+}
+
 function PasskeyRowItem({
   vaultKey,
   beside,
+  isLaterKey,
   badge,
   canChange,
   busy,
@@ -106,6 +121,7 @@ function PasskeyRowItem({
 }: {
   vaultKey: VaultPasskeyKeySummary;
   beside?: VaultPasskeyKeySummary;
+  isLaterKey: boolean;
   badge?: string;
   canChange: boolean;
   busy: boolean;
@@ -123,7 +139,8 @@ function PasskeyRowItem({
       ? t('vaults.settings.passkey.faultDriftedBadge')
       : null;
   const factLine = formatVaultPasskeyFact(vaultKey, t, language);
-  const nameTag = formatVaultPasskeyNameTag(vaultKey, beside);
+  const nameTag = formatVaultPasskeyNameTag(vaultKey, t, beside);
+  const showUnplacedNote = isLaterKey && isPasskeyPlaceUnidentified(vaultKey);
 
   return (
     <li className="flex flex-col gap-1.5 py-3">
@@ -164,7 +181,7 @@ function PasskeyRowItem({
           </Button>
         ) : null}
       </div>
-      {isPasskeyPlaceUnidentified(vaultKey) ? (
+      {showUnplacedNote ? (
         <p className="text-xs leading-relaxed text-muted">
           {t('vaults.settings.passkey.noteUnplaced')}
         </p>
@@ -396,7 +413,7 @@ export function VaultPasskeySettingsView({
                 </div>
                 <div className="pl-12">
                   <ul className="mt-3 flex flex-col divide-y divide-border border-t border-border">
-                    {keys.map((key) => {
+                    {keys.map((key, index) => {
                       const beside = keys.find((other) => other.id !== key.id);
                       const badge = keyRowBadgeText && highlightedKeyId === key.id ? keyRowBadgeText : undefined;
                       return (
@@ -404,6 +421,7 @@ export function VaultPasskeySettingsView({
                           key={key.id}
                           vaultKey={key}
                           beside={beside}
+                          isLaterKey={isLaterPasskey(key, beside, index > 0)}
                           badge={badge}
                           canChange={passkey.can_change !== false && !blockedByEntry}
                           busy={actionBusy}

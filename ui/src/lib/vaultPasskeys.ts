@@ -95,8 +95,8 @@ export function hasUnverifiedPasskeyIndependence(keys: readonly Pick<VaultPasske
 }
 
 function sharesDateOnlyName(
-  key: VaultPasskeyKeySummary,
-  beside: VaultPasskeyKeySummary | null | undefined,
+  key: Pick<VaultPasskeyKeySummary, 'id' | 'provider_id' | 'created_at'>,
+  beside: Pick<VaultPasskeyKeySummary, 'id' | 'provider_id' | 'created_at'> | null | undefined,
   t: TFunction,
 ): boolean {
   if (!beside || beside.id === key.id) return false;
@@ -129,18 +129,18 @@ export function formatVaultPasskeyName(
 
 /**
  * Quiet 4-lowercase-hex tag from the passkey's password-manager name, shown in Settings ONLY
- * when two keys share the same local creation day so the user can tell them apart in Passwords.
+ * when both keys are named by date and share the same local creation day (`sharesDateOnlyName`),
+ * matching the exact condition that disambiguates them with `HH:MM`.
  */
 export function formatVaultPasskeyNameTag(
-  key: Pick<VaultPasskeyKeySummary, 'id' | 'created_at' | 'name_tag'>,
-  beside?: Pick<VaultPasskeyKeySummary, 'id' | 'created_at'> | null,
+  key: Pick<VaultPasskeyKeySummary, 'id' | 'provider_id' | 'created_at' | 'name_tag'>,
+  t: TFunction,
+  beside?: Pick<VaultPasskeyKeySummary, 'id' | 'provider_id' | 'created_at'> | null,
 ): string | null {
   if (typeof key.name_tag !== 'string') return null;
   const trimmed = key.name_tag.trim();
   if (!PASSKEY_NAME_TAG_RE.test(trimmed)) return null;
-  if (beside == null || beside.id === key.id || !isSameLocalDay(key.created_at, beside.created_at)) {
-    return null;
-  }
+  if (!sharesDateOnlyName(key, beside, t)) return null;
   return trimmed.toLowerCase();
 }
 
