@@ -24,6 +24,10 @@ are taken when the Turn ends, with the mark that it was done, in one transaction
 `doing` is taken at once as well: a Turn can go on for an hour, and somebody waits. Taken again at the end it changes nothing. `did` is asked for no
 more; a slip from an older memory that has it is still a slip.
 
+**Who ends a Turn as ever.** The habit of a long memory outweighs the prompt. The first time a Session that was asked for a
+slip ends with other words, `<silent>` ones too, its next input says so (`closing_slip.NEWS`), once in its life (`slip_news`
+of the Session). Nothing is counted, and it costs no step. The empty slip and an empty text are not told.
+
 ## Words that reached nobody
 
 If the last text still has words and they reached nobody, they come back to the Session once, as an input of the same
