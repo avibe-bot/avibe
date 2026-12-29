@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import time
+import traceback
 from dataclasses import asdict
 from datetime import datetime
 from functools import partial
@@ -81,7 +82,8 @@ class OutgoingMail(Beside):
                     self.cards_rest_until = time.monotonic() + _REST  # Still owed, and so are the others. A later round tries again.
                     return
         except Exception as exc:
-            logger.warning("A mail waits for its user, and its card could not be shown: %s", type(exc).__name__)
+            at = traceback.extract_tb(exc.__traceback__)[-1]  # Where, never what: the words of an exception may be those of a mail.
+            logger.warning("A mail waits for its user, and its card could not be shown: %s at %s:%s", type(exc).__name__, at.name, at.lineno)
             self.cards_rest_until = time.monotonic() + _REST
 
     def _owed(self) -> list:
@@ -169,7 +171,7 @@ class OutgoingMail(Beside):
                 store.after_no(letters, uid, never=never, wait=max(no.retry_after, 3600 if no.word == "not_offered" else 60))
         except RelayError as exc:
             if exc.code == Failure.INVALID:
-                logger.warning("avibe.bot does not take an ordinary mail as it is written")
+                logger.warning("avibe.bot does not take an ordinary mail as it is written: %s", uid)
                 store.after_no(letters, uid, never=not earlier, reason="failed")
             elif exc.code.uncertain_after_write:
                 store.later(letters, uid, wait)

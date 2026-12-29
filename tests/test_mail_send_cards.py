@@ -213,6 +213,17 @@ def test_a_card_is_put_into_the_chat_once_and_the_next_one_too(out, monkeypatch)
     assert out.lane.cards_rest_until == 0.0
 
 
+def test_a_card_that_cannot_be_shown_says_where_and_no_word_of_the_mail(out, monkeypatch, caplog):
+    async def breaks(engine, row, translate):
+        raise ValueError(row.subject)
+
+    monkeypatch.setattr(mail_send_cards, "post", breaks)
+    out.lane.exchange._translate = lambda key, **said: key
+    out.send("At three.", to=WU, subject="A private matter")
+    line, = [r.getMessage() for r in caplog.records if "could not be shown" in r.getMessage()]
+    assert line.partition(": ")[2].startswith("ValueError at breaks:") and "private" not in caplog.text
+
+
 def test_who_reads_only_the_json_hears_the_same(out, cards):
     """A small model writes its mails with --json. It said the whole mail once more, for nothing told it of the card."""
     said = json.loads(out.send("At three.", "--json", to=WU)[1])
