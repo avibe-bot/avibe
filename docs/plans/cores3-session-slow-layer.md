@@ -626,3 +626,44 @@ passed alone in a cold process (1/1); this is not native Windows evidence.
 Changed Python files pass Ruff and the diff whitespace check passes. Real codec
 cases use the existing test-only PyAV libopus source override and normal isolated
 installer. UI and provider/device behavior were not rerun or broadened.
+
+### Integration after the realtime diagnostic change
+
+The orchestrator confirmed that `#6903` landed as
+`c74a76a632abc51c5557f04a1b113438bd0e0267` and authorized rebasing this
+branch onto it. The pre-rebase closure remains available at
+`c6e15dcb183a3885a05a203ac707b1396ace0c3d`. The range comparison preserves
+the shared-engine and START/COMMIT/ACK patch unchanged. The sole textual
+conflict was `_transcribe`: it now retains both the upstream `stt_failure`
+diagnostic and the existing rule that only the non-Session path locally turns
+a refused short clip into `not_heard`.
+
+The managed handler forwards the existing typed `failure_detail` for failed
+transcription. No realtime fallback, managed permission or speech policy is
+added. A real paired WSS listener and kernel-verified UDS peer exercise the
+normal `cloud_audio` HTTP client against a local synthetic 502 provider. The
+long-clip case failed before these two forwarding lines because the detail
+was absent. The short-clip control passed before and after: the host owns its
+`not_heard` result, the matching playback receipt permits listening again, and
+neither case admits a Session tool request. The long-clip case checks the
+child's persisted diagnostic and elapsed STT time; neither response nor log
+contains the upstream body. This is real local transport and codec evidence,
+not a physical-device or live-provider test.
+
+The first three-file compatibility run had 64 passes and 34 failures, all in
+`test_device_realtime.py`. That module imports the legacy `serving` helper,
+but pytest does not inherit the defining module's fixture marker. Its requests
+therefore reached the new managed boundary and were refused before the tested
+realtime path. The orchestrator independently reproduced the fixture correction
+and approved decision 2103: import the existing `legacy_host` fixture and apply
+its marker to that module only. Managed tests continue to use the actual
+managed handler and peer verification.
+
+The corrected compatibility, realtime and slow-budget group passes all 98
+cases without skips. The isolated Opus fixture uses the same existing-library
+override as earlier runs. The integration's Python lint and whitespace checks
+pass. A UI build attempt passed import validation but could not compile because
+this worktree lacks its local Vite/TypeScript dependencies and resolved an old
+global `tsc`; no successful candidate UI build is claimed by that attempt.
+The complete candidate still requires independent exact-head review and fresh
+GitHub checks before delivery.

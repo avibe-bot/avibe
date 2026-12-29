@@ -13,13 +13,16 @@ import json
 import math
 import os
 import struct
+from types import SimpleNamespace
 
 import aiohttp
+from aiohttp import web
 import pytest
 from sqlalchemy import select
 
 from core.agent_core.ai.provider import Done
 from core.bots import BotService
+from core.handlers.device_voice import cloud_audio
 from storage.models import message_deliveries, messages
 from tests.agent_core.fakes import assistant
 from tests.test_device_chat import SyntheticHub
@@ -33,7 +36,7 @@ from tests.test_device_session_e2e import (  # noqa: F401 - shared fixture depen
     published,
     voice_codec,
 )
-from tests.test_device_voice import audio
+from tests.test_device_voice import audio, site
 from vibe import voicebox_settings
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(os.name == "nt", reason="Real POSIX device listeners")]
@@ -88,7 +91,7 @@ async def _wake(ws):
     })
 
 
-async def _capture(ws, *, silent=False):
+async def _capture(ws, *, silent=False, voiced_frames=4):
     from avibe_device.codec import Codec, NO_SPEECH_FRAMES
 
     start = await ws.receive_json(timeout=8)
@@ -96,7 +99,7 @@ async def _capture(ws, *, silent=False):
     await ws.send_json(start)
     codec = Codec()
     pcm = struct.pack("<960h", *[int(6000 * math.sin(2 * math.pi * 440 * i / 16000)) for i in range(960)])
-    frames = [bytes(1920)] * NO_SPEECH_FRAMES if silent else [pcm] * 4 + [bytes(1920)] * 14
+    frames = [bytes(1920)] * NO_SPEECH_FRAMES if silent else [pcm] * voiced_frames + [bytes(1920)] * 14
     for frame in frames:
         await ws.send_bytes(codec.encode(frame))
         await asyncio.sleep(.002)
@@ -333,3 +336,68 @@ async def test_managed_reply_plays_and_matching_wire_drain_settles_it(device_run
             await ws.close()
     await _until(lambda: not runtime.controller.device_sessions.conversations, "managed playback closed")
     assert len(runtime.tool.calls) == 1
+
+
+@pytest.mark.parametrize("short", [False, True])
+async def test_managed_stt_failure_reaches_plugin_without_changing_short_clip_policy(
+    device_runtime, monkeypatch, short,
+):
+    """A real managed peer carries safe STT diagnostics; only the host recovers short clips."""
+    runtime = device_runtime
+    requests, spoken = [], []
+
+    async def transcribe(request):
+        requests.append(await request.read())
+        await asyncio.sleep(.06)
+        return web.Response(status=502, text="private provider failure body")
+
+    async def speech(request):
+        spoken.append((await request.json())["text"])
+        return web.Response(body=audio(), content_type="audio/wav")
+
+    upstream = web.Application()
+    upstream.router.add_post("/v1/audio/transcriptions", transcribe)
+    upstream.router.add_post("/v1/audio/speech", speech)
+    runner, port = await site(upstream)
+    monkeypatch.setattr("core.handlers.device_voice.cloud_audio", cloud_audio)
+    monkeypatch.setattr("core.audio_asr.AudioAsrService._runtime_config", lambda _: SimpleNamespace(
+        base_url=f"http://127.0.0.1:{port}", instance_id="synthetic", device_secret="synthetic",
+    ))
+    runtime.controller.config.audio_asr.enabled = True
+    observed = _host_observer(monkeypatch)
+    root = voicebox_settings.state_dir()
+    try:
+        async with aiohttp.ClientSession(trust_env=False) as client:
+            board, base, pin = await _pair(client, root)
+            async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+                await _wake(ws)
+                await _capture(ws, voiced_frames=4 if short else 12)
+                if short:
+                    await _drain(ws)
+                else:
+                    assert (await ws.receive(timeout=8)).type in {
+                        aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED,
+                    }
+        await _until(lambda: not runtime.controller.device_sessions.conversations, "STT conversation closed")
+        calls = observed["calls"]
+        _, args, peer, payload = next(call for call in calls if call[1]["action"] == "transcribe")
+        assert peer is not None and args["short_clip"] is short
+        assert len(requests) == 1 and requests[0]
+        rows = [json.loads(line) for line in (root / "plugin.log").read_text().splitlines()]
+        turn = next(row for row in rows if row["action"] == "turn")
+        if short:
+            assert payload["ok"] and payload["outcome"] == "not_heard"
+            assert turn["outcome"] == "not_heard" and len(spoken) == 1
+        else:
+            assert not payload["ok"] and payload["reason"] == "voice_upstream_unavailable"
+            assert payload.get("failure_detail") == 502
+            assert (turn["phase"], turn["host_reason"], turn["stt_failure"]) == (
+                "stt", "voice_upstream_unavailable", 502,
+            )
+            assert turn["stt_ms"] >= 50 and spoken == []
+        assert "private provider failure body" not in json.dumps(rows)
+        assert "private provider failure body" not in json.dumps([call[3] for call in calls])
+        assert runtime.tool.calls == []
+        assert not any(args["action"] == "voice_turn" for _, args, _, _ in calls)
+    finally:
+        await runner.cleanup()

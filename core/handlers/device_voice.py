@@ -525,4 +525,6 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
         reason = VOICE_FAILURE_REASONS.get(str(error)) if isinstance(error, ValueError) else None
         if reason:
             response["payload"]["reason"] = reason
+        if isinstance(error, VoiceUpstreamFailure) and action == "transcribe":
+            response["payload"]["failure_detail"] = error.detail
         return response

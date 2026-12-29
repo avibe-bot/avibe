@@ -16,8 +16,10 @@ from aiohttp import web
 import pytest
 
 from tests.fixtures.voice_codec import voice_codec  # noqa: F401
-from tests.test_device_voice import audio, controller, plugin, site  # noqa: F401
+from tests.test_device_voice import audio, controller, legacy_host, plugin, site  # noqa: F401
 from tests.test_device_sentence_pipeline import FIRST, SECOND, Upstream, serving, start_turn
+
+pytestmark = pytest.mark.usefixtures("legacy_host")
 
 
 async def ignore_audio(*_):
