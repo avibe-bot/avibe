@@ -180,7 +180,7 @@ async def test_remote_caller_cannot_use_device_proxy(monkeypatch, action):
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name == "nt", reason="The optional v1 host transport is Unix-only")
-@pytest.mark.parametrize("target,capability", [("main", None), ("writer-1", None), ("main", "local"), ("main", "legacy")])
+@pytest.mark.parametrize("target,capability", [("main", None), ("writer-1", None), ("main", "local"), ("main", "legacy"), ("main", "old_host")])
 async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeypatch, tmp_path, caplog, target, capability):
     """Only cloud providers and native model work are synthetic; wire/host/DB real."""
     from avibe_device.codec import Codec
@@ -203,14 +203,25 @@ async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeyp
     features = {"avibe_voice": 1}
     if capability is not None:
         features["mcp"] = True
-    if capability == "local":
+    if capability in {"local", "old_host"}:
         features["avibe_voice_mcp"] = 1
+    if capability == "old_host":
+        original_call = Host.call
+
+        async def legacy_call(self, action, **kwargs):
+            response = await original_call(self, action, **kwargs)
+            if action == "open":
+                response.pop("device_control")
+            return response
+
+        monkeypatch.setattr(Host, "call", legacy_call)
+    if capability == "local":
         controls = [("还有多少电？", "电量还剩72%。", [("self.get_device_status", {})]),
                     ("声音大一点", "音量调到55了。", [("self.get_device_status", {}),
                                               ("self.audio_speaker.set_volume", {"volume": 55})]),
                     ("屏幕暗一点", "亮度调到35%了。", [("self.get_device_status", {}),
                                               ("self.screen.set_brightness", {"brightness": 35})]),
-                    ("深色模式", "这台设备不支持切换深浅色模式。", []),
+                    ("这台设备切换到深色模式", "这台设备不支持切换深浅色模式。", []),
                     ("静音", "已静音。", [("self.get_device_status", {}),
                                      ("self.audio_speaker.set_volume", {"volume": 0})]),
                     ("亮度调到9", "亮度最低只能调到10%。", [])]
@@ -1023,9 +1034,12 @@ async def test_an_empty_transcript_crosses_the_host_as_nothing_heard(monkeypatch
     ("音量调到 60", ("volume", 60)), ("音量调到六十", ("volume", 60)), ("静音", ("volume", 0)),
     ("屏幕暗一点", ("brightness", "-")), ("亮度调高一点", ("brightness", "+")),
     ("亮度调到百分之三十", ("brightness", 30)), ("亮度调到100%", ("brightness", 100)),
-    ("深色模式", ("theme", "dark")), ("切到浅色模式", ("theme", "light")),
-    ("设备状态", ("status", None)), ("还有多少电？", ("battery", None)),
-    ("音量调到101", None), ("亮度调到-1", None), ("如果声音大一点会怎样", None),
+    ("这台设备切换到深色模式", ("theme", "dark")), ("把这台设备切到浅色模式", ("theme", "light")),
+    ("深色模式", None), ("打开深色模式", None), ("浅色模式。", None), ("剩余电量", None), ("设备状态", None),
+    ("屏幕高一点", None), ("屏幕低一点", None), ("调大音量", ("volume", "+")), ("声音调大", ("volume", "+")),
+    ("音量调到最大", ("volume", 100)), ("音量调到150", ("volume", 150)), ("取消静音", None),
+    ("查看设备状态", ("status", None)), ("还有多少电？", ("battery", None)),
+    ("音量调到101", ("volume", 101)), ("亮度调到-1", None), ("如果声音大一点会怎样", None),
     ("请解释静音", None), ("音量调到60然后重启", None), ("self.reboot", None),
     ("self.assets.set_download_url", None), ("self.screen.snapshot", None), ("升级固件", None),
 ])
@@ -1037,13 +1051,13 @@ def test_control_matches_only_complete_commands(plugin, phrase, expected):
 
 @pytest.mark.asyncio
 async def test_control_correlation_limits_and_failures(plugin):
-    from avibe_device.controls import DeviceControls, UNKNOWN
+    from avibe_device.controls import DeviceControls
 
     frames = []
     responses = iter([{"audio_speaker": {"volume": 99}}, True, {"screen": {"brightness": 5}}, True,
-                      "unsupported", "error", "drop", True])
+                      "unsupported", "error", "drop", True, {"audio_speaker": {"volume": 9}}, True])
 
-    async def send(request):
+    async def send(request, *, deadline):
         frames.append(request["payload"]["params"])
         value = next(responses)
         identity = request["payload"]["id"]
@@ -1069,10 +1083,10 @@ async def test_control_correlation_limits_and_failures(plugin):
     assert frames[-1]["arguments"] == {"volume": 100}
     assert await device.run("屏幕暗一点") == "亮度调到10%了。"
     assert frames[-1]["arguments"] == {"brightness": 10}
-    assert "不支持" in await device.run("浅色模式")
+    assert "不支持" in await device.run("这台设备切换到浅色模式")
     assert "不支持" in await device.run("亮度调到40")
-    assert await device.run("亮度调到50") == UNKNOWN
-    assert "超时" in await device.run("设备状态")
+    assert await device.run("亮度调到50") == "没有收到设备的有效确认，请检查设备状态。"
+    assert "超时" in await device.run("查看设备状态")
     assert await device.run("亮度调到60") == "亮度调到60%了。"
     with pytest.raises(ValueError, match="unsupported_tool"):
         await device._call("self.reboot")
@@ -1084,17 +1098,19 @@ async def test_control_correlation_limits_and_failures(plugin):
     for invalid in (-1, 101, 30.9, True):
         with pytest.raises(ValueError):
             await device._call("self.audio_speaker.set_volume", volume=invalid)
-    assert len(frames) == 8
+    assert await device.run("音量小一点") == "已静音。"
+    assert frames[-1]["arguments"] == {"volume": 0}
+    assert len(frames) == 10
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command, expected", [("音量调到六十", 60), ("音量调到十", 10), ("静音", 0), ("音量调到9", 9)])
 async def test_absolute_volume_reads_once_and_requires_positive_ack(plugin, command, expected):
-    from avibe_device.controls import DeviceControls, UNKNOWN
+    from avibe_device.controls import DeviceControls
 
     calls = []
 
-    async def send(request):
+    async def send(request, *, deadline):
         rpc = request["payload"]
         calls.append(rpc["params"])
         text = json.dumps({"audio_speaker": {"volume": 25}}) if len(calls) == 1 else "false"
@@ -1103,10 +1119,11 @@ async def test_absolute_volume_reads_once_and_requires_positive_ack(plugin, comm
 
     device = DeviceControls("session", send)
     device.negotiate({"mcp": True, "avibe_voice_mcp": 1})
+    assert "最高" in await device.run("音量调到150")
     assert "最低" in await device.run("亮度调到九")
     assert not calls
     assert await device.run(command) == "设备未能调整音量。"
     assert calls == [{"name": "self.get_device_status", "arguments": {}},
                      {"name": "self.audio_speaker.set_volume", "arguments": {"volume": expected}}]
-    assert await device.run("设备状态") == UNKNOWN
+    assert await device.run("查看设备状态") == "没有收到设备的有效确认，请检查设备状态。"
     assert len(calls) == 3

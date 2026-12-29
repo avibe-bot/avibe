@@ -58,7 +58,7 @@ class AudioSegment:
     discarded: bool = False
 
 
-class ScopeEnded(ValueError):
+class ScopeEnded(RuntimeError):
     """A device connection no longer owns permission to initiate work."""
 
 
@@ -121,8 +121,13 @@ class ConnectionScope:
     async def prepare(self, request):
         return await self._effect(lambda: self.ws.prepare(request))
 
-    async def send_json(self, value):
-        await self._effect(lambda: self.ws.send_json(value))
+    async def send_json(self, value, *, deadline=None):
+        async def write():
+            # Pairing validation may block past the timer before asyncio can fire it.
+            if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+                raise asyncio.TimeoutError
+            await self.ws.send_json(value)
+        await self._effect(write)
 
     async def send_bytes(self, value):
         await self._effect(lambda: self.ws.send_bytes(value))
@@ -199,6 +204,7 @@ class Conversation:
         self.turns = 0
 
     def _reject(self, code: str):
+        self.scope.ended = True
         self.closed_by = code
         raise ValueError(code)
 
@@ -309,7 +315,6 @@ class Conversation:
             or hello["features"]["avibe_voice"] != 1
         ):
             raise ValueError("voice_capability_required")
-        self.controls.negotiate(hello["features"])
         self.phase = "trigger"  # Before the reply: the wake event may follow it at once.
         await self.scope.send_json({"type": "hello", "version": 2, "transport": "websocket",
                                  "session_id": self.session_id, "audio_params": AUDIO,
@@ -332,6 +337,10 @@ class Conversation:
             self.host.call("open", device_id=self.device_id, bot=self.scope.pairing.read().get("bot", "main")),
             OPEN_SECONDS)
         self.conversation_id = opened["conversation_id"]
+        # Older controllers cannot record the confirmation. Never send a tool
+        # before both ends have opted into the complete control turn.
+        if opened.get("device_control") is True:
+            self.controls.negotiate(hello["features"])
         return "wake"
 
     async def _turns(self):

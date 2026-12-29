@@ -3,10 +3,11 @@ import asyncio
 import json
 import re
 
+from vibe.i18n import t
+
 STATUS = "self.get_device_status"
 VOLUME = "self.audio_speaker.set_volume"
 BRIGHTNESS = "self.screen.set_brightness"
-UNKNOWN = "没有收到设备的有效确认，请检查设备状态。"
 DIGITS = "零一二三四五六七八九"
 NUMBERS = {str(n): n for n in range(101)}
 NUMBERS.update(dict(zip(DIGITS, range(10))))
@@ -21,25 +22,38 @@ def intent(text):
     if len(text) > 120:
         return None
     words = re.sub(r"\s+", "", text).rstrip("。！？.!?，,")
-    if words in {"还有多少电", "还剩多少电", "电量多少", "电量有多少", "电量是多少", "还剩多少电量", "电量还剩多少", "剩余电量", "还有多少电量", "现在还有多少电"}:
+    if words in {"还有多少电", "还剩多少电", "电量多少", "电量有多少", "电量是多少", "还剩多少电量", "电量还剩多少", "还有多少电量", "现在还有多少电"}:
         return "battery", None
-    if words in {"设备状态", "查看设备状态", "查询设备状态", "设备状态怎么样"}:
+    if words in {"查看设备状态", "查询设备状态", "设备状态怎么样"}:
         return "status", None
-    if words in {"静音", "打开静音", "把声音关掉"}:
+    if words in {"静音", "静音吧", "把声音关了", "把声音关掉"}:
         return "volume", 0
-    theme = re.fullmatch(r"(?:切到|切换到|切换成|打开|开启)?(深色|浅色|暗色|亮色)模式", words)
+    theme = re.fullmatch(r"(?:请)?(?:把)?(?:这台设备|这台机器|这台音箱|小歪)(?:切到|切换到|切换成|调成|打开|开启)(深色|浅色|暗色|亮色)模式", words)
     if theme:
         return "theme", "dark" if theme[1] in {"深色", "暗色"} else "light"
+    if re.fullmatch(r"(?:请)?(?:把)?屏幕(?:调)?(亮|暗)(?:一?点儿?)", words):
+        return "brightness", "+" if "亮" in words else "-"
     for field, noun, up, down in (("volume", "音量|声音", "大|高", "小|低"),
-                                  ("brightness", "屏幕亮度|亮度|屏幕", "亮|高", "暗|低")):
+                                  ("brightness", "屏幕亮度|亮度", "亮|高", "暗|低")):
         prefix = rf"(?:请)?(?:把)?(?:{noun})"
-        relative = re.fullmatch(prefix + rf"(?:调)?({up}|{down})(?:一?点儿?)", words)
+        relative = (re.fullmatch(prefix + rf"(?:调)?({up}|{down})(?:一?点儿?)", words)
+                    or re.fullmatch(prefix + rf"调({up}|{down})", words)
+                    or re.fullmatch(rf"(?:请)?调({up}|{down})(?:{noun})", words))
         if relative:
             return field, "+" if relative[1] in up.split("|") else "-"
+        if re.fullmatch(prefix + r"(?:调到|调成|设为)最大", words):
+            return field, 100
         absolute = re.fullmatch(prefix + r"(?:调到|调成|设置为|设为|设到)(?:百分之)?([0-9一二三四五六七八九十百零]{1,3})%?", words)
         if absolute and absolute[1] in NUMBERS:
             return field, NUMBERS[absolute[1]]
+        if absolute and absolute[1].isdigit():
+            return field, int(absolute[1])
     return None
+
+
+def confirmation(key, **values):
+    # The grammar currently accepts only Chinese speech, independent of the Web locale.
+    return t(f"device.control.{key}", lang="zh", **values)
 
 
 class UnsupportedTool(ValueError):
@@ -52,6 +66,7 @@ class DeviceControls:
         self.send = send
         self.enabled = False
         self.sequence = 0
+        self.deadline = 0.0
         self.pending = None
 
     def negotiate(self, features):
@@ -78,7 +93,7 @@ class DeviceControls:
         try:
             await self.send({"session_id": self.session_id, "type": "mcp", "payload": {
                 "jsonrpc": "2.0", "id": self.sequence, "method": "tools/call",
-                "params": {"name": name, "arguments": arguments}}})
+                "params": {"name": name, "arguments": arguments}}}, deadline=self.deadline)
             response = await self.pending
         finally:
             self.pending.cancel()
@@ -100,21 +115,24 @@ class DeviceControls:
         command = intent(text)
         if command is None or not self.enabled:
             return None
+        self.deadline = asyncio.get_running_loop().time() + 1.2
         try:
             return await asyncio.wait_for(self._execute(*command), 1.2)
         except UnsupportedTool as error:
-            label = {STATUS: "查询状态", BRIGHTNESS: "调亮度", VOLUME: "调音量"}[str(error)]
-            return f"这台设备不支持{label}。"
+            return confirmation({STATUS: "unsupportedStatus", BRIGHTNESS: "unsupportedBrightness",
+                                 VOLUME: "unsupportedVolume"}[str(error)])
         except asyncio.TimeoutError:
-            return "设备响应超时，暂时无法确认结果。"
+            return confirmation("timeout")
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
-            return UNKNOWN
+            return confirmation("unknown")
 
     async def _execute(self, field, target):
+        if type(target) is int and target > 100:
+            return confirmation("maximum")
         if field == "theme":
-            return "这台设备不支持切换深浅色模式。"
+            return confirmation("theme")
         if field == "brightness" and type(target) is int and target < 10:
-            return "亮度最低只能调到10%。"
+            return confirmation("minimum")
         # The speaker tool requires a fresh status even for an absolute volume.
         if field != "brightness" or target in ("+", "-"):
             status = await self._call(STATUS)
@@ -123,20 +141,20 @@ class DeviceControls:
             if field in {"battery", "status"}:
                 level = percentage(status["battery"]["level"])
                 if field == "battery":
-                    return f"电量还剩{level}%。"
-                return (f"电量{level}%，音量{percentage(status['audio_speaker']['volume'])}，"
-                        f"亮度{percentage(status['screen']['brightness'])}%。")
+                    return confirmation("battery", level=level)
+                return confirmation("status", level=level, volume=percentage(status["audio_speaker"]["volume"]),
+                                    brightness=percentage(status["screen"]["brightness"]))
             current = percentage(status["audio_speaker" if field == "volume" else "screen"][field])
             if target in ("+", "-"):
                 minimum = 0 if field == "volume" else 10
                 target = min(100, max(minimum, current + (15 if target == "+" else -15)))
         if field == "volume":
             if await self._call(VOLUME, volume=target) is not True:
-                return "设备未能调整音量。"
-            return f"音量调到{target}了。" if target else "已静音。"
+                return confirmation("volumeFailed")
+            return confirmation("volume", target=target) if target else confirmation("mute")
         if await self._call(BRIGHTNESS, brightness=target) is not True:
-            return "设备未能调整亮度。"
-        return f"亮度调到{target}%了。"
+            return confirmation("brightnessFailed")
+        return confirmation("brightness", target=target)
 
 
 def percentage(value):

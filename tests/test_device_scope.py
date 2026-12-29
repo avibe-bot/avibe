@@ -94,7 +94,7 @@ async def test_scope_cuts_off_host_and_device_effects_at_async_boundaries(tmp_pa
         action = args["action"]
         if action == "open":
             active = True
-            payload = {"conversation_id": own_id}
+            payload = {"conversation_id": own_id, "device_control": True}
         elif action in {"close", "close_device"}:
             active = False
             closed.set()
@@ -288,3 +288,57 @@ def test_production_host_writer_is_joined_before_lifecycle_publication():
     evidence = json.loads(result.stdout)
     assert evidence["writer_joined_before_return"]
     assert evidence["transcribe_requests_after_stop"] == 0
+
+
+@pytest.mark.asyncio
+async def test_control_abort_before_setter_ends_scope_without_recording_or_tts():
+    from types import SimpleNamespace
+    from avibe_device.server import ConnectionScope, Conversation, ScopeEnded
+
+    reads = []
+
+    async def incoming():
+        await status_sent.wait()
+        request, = reads
+        reply = {**request, "payload": {"jsonrpc": "2.0", "id": request["payload"]["id"], "result": {
+            "content": [{"type": "text", "text": json.dumps({"audio_speaker": {"volume": 25}})}], "isError": False}}}
+        for message in [reply, {"type": "abort"}]:
+            yield SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps(message))
+
+    async def send(request):
+        reads.append(request)
+        status_sent.set()
+
+    status_sent = asyncio.Event()
+    ws = SimpleNamespace(send_json=send)
+    pairing = SimpleNamespace(accepts=lambda *args, **kwargs: True)
+    scope = ConnectionScope(pairing, 1, "board", "test", ws, None)
+    conversation = Conversation(incoming(), scope)
+    conversation.controls.negotiate({"mcp": True, "avibe_voice_mcp": 1})
+    work = asyncio.create_task(conversation.controls.run("声音大一点"))
+    with pytest.raises(ValueError, match="device_aborted"):
+        await conversation.receive()
+    with pytest.raises(ScopeEnded):
+        await work
+    assert [frame["payload"]["params"]["name"] for frame in reads] == ["self.get_device_status"]
+
+
+@pytest.mark.asyncio
+async def test_pairing_check_cannot_send_a_setting_past_its_deadline():
+    from types import SimpleNamespace
+    from avibe_device.server import ConnectionScope
+
+    frames = []
+
+    def accepts(*args, **kwargs):
+        # Model a synchronous lock crossing the already running deadline.
+        time.sleep(0.025)
+        return True
+
+    async def send(frame):
+        frames.append(frame)
+
+    scope = ConnectionScope(SimpleNamespace(accepts=accepts), 1, "board", "test", SimpleNamespace(send_json=send), None)
+    with pytest.raises(asyncio.TimeoutError):
+        await scope.send_json({"type": "mcp"}, deadline=asyncio.get_running_loop().time() + 0.01)
+    assert not frames

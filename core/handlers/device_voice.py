@@ -356,7 +356,8 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
                 if not isinstance(device_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", device_id):
                     raise ValueError("invalid_device_id")
                 if action == "open":
-                    payload = {"conversation_id": await chat.open(device_id, args.get("bot", "main"))}
+                    payload = {"conversation_id": await chat.open(device_id, args.get("bot", "main")),
+                               "device_control": True}
                 else:
                     await chat.close_device(device_id)
                     payload = {}

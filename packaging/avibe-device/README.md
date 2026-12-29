@@ -43,8 +43,8 @@ overlap work: `answer_ms` ends when the first sentence is available,
 ## Spoken responses
 
 On paired boards with both `features.mcp: true` and integer `features.avibe_voice_mcp: 1`,
-Avibe transcribes first. Say “声音大一点”, “音量调到 60”, “屏幕暗一点”, “还有多少电”
-or “设备状态”. Relative changes use 15 points. Volume accepts 0–100 and brightness
+and a host advertising `device_control: true` at conversation open, Avibe transcribes first. Say “声音大一点”, “音量调到 60”, “屏幕暗一点”, “还有多少电”
+or “查看设备状态”. Relative changes use 15 points. Volume accepts 0–100 and brightness
 accepts 10–100. “静音” sets volume to zero, so the confirmation appears in history
 but is inaudible. The board restores zero volume to 10 on reboot. Brightness below
 10 and theme changes get a local explanation without a device write.
