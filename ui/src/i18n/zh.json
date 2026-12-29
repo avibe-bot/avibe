@@ -11094,6 +11094,8 @@
         "notSent": "没发出去",
         "noSuchAddress": "退回来了：没有这个地址",
         "notTaken": "退回来了：对方的服务器两天都没有收下",
+        "tooLargeThere": "退回来了：对方的邮箱嫌信太大",
+        "fileRefusedThere": "退回来了：对方的邮箱不收这种附件",
         "rejected": "退回来了：对方的服务器当成不想要的信拒收了",
         "complained": "对方把这封标成了垃圾邮件"
       },

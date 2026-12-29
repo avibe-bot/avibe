@@ -9,7 +9,7 @@ from tests.test_mail_exchange import homes as homes
 from tests.test_mail_friend_settings import _api
 from tests.test_mail_from import _another
 from tests.test_mail_outside import post as post
-from tests.test_mail_pages import _open
+from tests.test_mail_pages import _open, _threads
 from tests.test_mail_send_cards import _ask, cards as cards
 from tests.test_mail_sending import out as out
 from tests.test_mail_strangers import shell as shell
@@ -120,6 +120,27 @@ def test_one_that_would_not_fit_with_its_files_goes_bare(out, tmp_path, monkeypa
     monkeypatch.setattr(mail_sending, "CALL_BYTES", 3_890_000)
     out.send(TEXT, "--file", str(file))
     assert "html" not in out.relay.amazon[0]
+
+
+@pytest.mark.parametrize("why, state, told", [("MessageTooLarge", "too_large_there", "the mail is too large for the server of"), ("AttachmentRejected", "file_refused_there", "takes no file of this kind"), ("MailboxFull", "not_taken", "The mailbox may be full"), (None, "not_taken", "The mailbox may be full")])
+def test_what_came_back_for_its_size_or_its_file_says_so(out, why, state, told):
+    """E20: what is written down stays Amazon's own word beside `not_taken`, which an older version on the same data reads as before."""
+    out.send(TEXT)
+    out.relay.becomes(out.relay.amazon[0]["letter_id"], "not_taken", why)
+    out.later(400)
+    assert out.standing()[:2] == ("failed", "not_taken") and told in out.box()
+    with out.homes.use("Two").engine.connect() as conn:
+        uid = conn.scalar(models.mail_letters.select().with_only_columns(models.mail_letters.c.id).filter_by(route="outgoing"))
+    assert _open(out.homes, uid)["letters"][0]["state"] == state
+
+
+def test_the_list_shows_the_words_of_ours_without_their_marks_and_of_theirs_as_they_came(out):
+    out.send(TEXT)
+    out.post()
+    with out.homes.use("Two").engine.begin() as conn:
+        conn.execute(models.mail_letters.update().filter_by(route="incoming").values(body="**not ours**"))
+    first = {row["newest"]["mine"]: row["newest"]["text"] for row in _threads(out.homes)}
+    assert "**" not in first[True] and first[True].startswith("Friday, 3 pm:") and first[False].startswith("**not ours**")
 
 
 def test_the_html_goes_with_its_mail(out):

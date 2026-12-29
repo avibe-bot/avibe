@@ -124,6 +124,11 @@ RELAY_NOTES = frozenset({"refused", "no_such_bot", "unverified_sender", "unreada
 SENDING_NOTES = frozenset({"not_accepted", "no_such_address", "rejected", "not_taken", "virus", "known_dead", "complained"})
 
 
+def came_back(reason: str | None, why: str | None) -> str | None:
+    """Of what was not taken Amazon names two itself, and with these somebody can do something. Looked at where it is told: an older version on the same data knows only `not_taken`."""
+    return {"MessageTooLarge": "too_large_there", "AttachmentRejected": "file_refused_there"}.get(why or "", reason) if reason == "not_taken" else reason
+
+
 UNCERTAIN = frozenset({"not_confirmed", "expired", "unknown", "missing_receipt"})
 
 

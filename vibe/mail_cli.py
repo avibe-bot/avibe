@@ -205,6 +205,8 @@ _ORDINARY_OUTCOME_SENTENCES: dict[str, str] = {
     "no_such_address": "Not delivered: {to_addr} does not exist.",
     "rejected": "Not delivered: the server of {to_addr} refuses it for good.",
     "not_taken": "Not delivered: the server of {to_addr} did not take it. The mailbox may be full, or the mail too large for it.",
+    "too_large_there": "Not delivered: the mail is too large for the server of {to_addr}. A smaller one may go.",
+    "file_refused_there": "Not delivered: the server of {to_addr} takes no file of this kind.",
     "virus": "Not sent: a virus was found in one of its files.",
     "known_dead": "Not sent: earlier mail to {to_addr} came back for good.",
     "complained": "{to_addr} has reported this mail as spam. Do not write there again.",

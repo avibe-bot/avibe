@@ -11094,6 +11094,8 @@
         "notSent": "Not sent",
         "noSuchAddress": "Came back: no such address",
         "notTaken": "Came back: their server did not take it for two days",
+        "tooLargeThere": "Came back: too large for their mailbox",
+        "fileRefusedThere": "Came back: their mailbox takes no file of this kind",
         "rejected": "Came back: their server refused it as unwanted mail",
         "complained": "The receiver marked this one as spam"
       },
