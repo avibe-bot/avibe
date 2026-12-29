@@ -15,7 +15,8 @@ preserved on `feat/runtime-restart-retirement-full` at `2ee7423309`.
   queue closed. No observer launches a server, consumes inbox work or sends input.
   A clean shutdown records a confirmed exit for a generation with outstanding
   work in a separate atomic `.stopped` file. An absent record is not proof.
-  On a cold controller, inspect the recorded server through a temporary client.
+  On a cold controller, require proof that the recorded process owns the listener
+  before creating a temporary authenticated client.
   Ordinary adoption can stop processes and rewrite records; observation never
   adopts or binds a generation. Read the inbox first, then check status so a
   prompt moving out of the inbox cannot look finished. After a proven exit with
@@ -37,7 +38,9 @@ preserved on `feat/runtime-restart-retirement-full` at `2ee7423309`.
   settlement. Use the existing delivery queue. Reject stale native selections
   and writes, including after a restart. Tell the person old work may still run.
   An exact Run cancellation, archive of the owning Turn and backend disable are
-  explicit stops. Refresh and credential rotation
+  explicit stops. Persist the Run cancellation and callback choice before release.
+  Both recovery entries consume a persisted person Stop under the same Stop lock
+  before starting passive observation. Refresh and credential rotation
   leave the wait intact; a backend drain owns successor scheduling.
 - [x] Exercise the production facade and SQLite with a shared V2 inbox, a legacy
   poll, duplicate recovery, unavailable evidence, Stop racing observation, and

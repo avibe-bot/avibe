@@ -13496,10 +13496,18 @@ class SessionTurnManager:
 
         blocked, notify, turn = await asyncio.to_thread(claim)
         if blocked and opencode_owner.waiting(turn):
-            self._watch_opencode_owner(turn, adapter)
-            if notify:
-                self._owner_wait_notice(turn, "ownerWaiting")
+            await self._resume_opencode_wait(turn, adapter, notify=notify)
         return blocked
+
+    async def _resume_opencode_wait(self, turn: dict, adapter: Any = None, *, notify: bool) -> None:
+        # Both poll restore and durable recovery can see the same Stop. The
+        # Stop lock and its fresh read make a second visit a no-op.
+        if delivery_store.person_stop_origin(turn):
+            await self._stop_opencode_owner(turn, adapter=adapter)
+            return
+        self._watch_opencode_owner(turn, adapter)
+        if notify:
+            self._owner_wait_notice(turn, "ownerWaiting")
 
     async def _mark_owner_notice_delivered(self, turn_id: str) -> None:
         def save():
@@ -13561,12 +13569,29 @@ class SessionTurnManager:
                 logger.debug("OpenCode owner still unverified: %s", turn["id"], exc_info=True)
             await asyncio.sleep(5)
 
-    async def _stop_opencode_owner(self, turn: dict, *, disabled: bool = False) -> dict:
+    async def _stop_opencode_owner(
+        self, turn: dict, *, disabled: bool = False, adapter: Any = None,
+        run_id: str | None = None, suppress_callback: bool = False, stopped_by: str | None = None,
+    ) -> dict:
         tid = turn["id"]
         async with self._stop_locks.setdefault(tid, asyncio.Lock()):
             current = await asyncio.to_thread(self._read_owner_turn, tid)
             if not opencode_owner.waiting(current):
                 return {"ok": True, "session_id": turn["session_id"], "status": "stale_released"}
+            if run_id:
+                def cancel_run():
+                    with self._sqlite_engine().begin() as conn:
+                        reserve_write_lock(conn)
+                        if run_id not in delivery_store.accepted_agent_run_ids_for_turn(conn, tid):
+                            return "run_not_found"
+                        return apply_live_agent_run_cancellation_in_connection(
+                            conn, run_id, session_id=turn["session_id"], detach=False,
+                            suppress_callback=suppress_callback, stopped_by=stopped_by,
+                        )
+
+                cancellation = await asyncio.to_thread(cancel_run)
+                if cancellation != "cancel_requested":
+                    return {"ok": False, "session_id": turn["session_id"], "code": cancellation}
             observer = self._owner_observers.get(tid)
             if observer:
                 observer.cancel()
@@ -13574,7 +13599,8 @@ class SessionTurnManager:
             if disabled:
                 return await self._release_opencode_owner(current, stopped=True, confirmed=False, disabled=True)
             try:
-                adapter = self.controller.agent_service.get("opencode")
+                if adapter is None:
+                    adapter = self.controller.agent_service.get("opencode")
                 async with asyncio.timeout(2):
                     confirmed = bool(await adapter.observe_restart_owner(opencode_owner.waiting(current), stop=True))
             except Exception:
@@ -13654,9 +13680,9 @@ class SessionTurnManager:
                     and latest.get("control_receipt_outcome") == "not_active"
                 )
             if opencode_owner.waiting(latest):
-                self._watch_opencode_owner(latest)
-                if not delivery_store._start_receipt(latest).get("opencode_wait_notified"):
-                    self._owner_wait_notice(latest, "ownerWaiting")
+                await self._resume_opencode_wait(
+                    latest, notify=not delivery_store._start_receipt(latest).get("opencode_wait_notified"),
+                )
                 continue
             from storage.browser_handover_receipts import reconcile
 
@@ -16271,7 +16297,9 @@ class SessionTurnManager:
             if normalized_agent_run_id:
                 runs = await asyncio.to_thread(self.accepted_agent_run_ids_for_turn, owner["id"])
                 if normalized_agent_run_id in runs:
-                    return await self._stop_opencode_owner(owner)
+                    return await self._stop_opencode_owner(
+                        owner, run_id=normalized_agent_run_id, suppress_callback=suppress_callback, stopped_by=stopped_by,
+                    )
         memory_dead = turn is None or turn.task.done()
         if owner is not None and memory_dead and not normalized_agent_run_id:
             owner_id = str(owner["id"])

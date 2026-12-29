@@ -483,7 +483,7 @@ async def test_shutdown_proof_is_generation_specific_and_crash_waits_for_stop(ch
     server.abort_session.assert_not_called()
 
 
-@pytest.mark.parametrize("case", ["observe", "stop", "replacement", "ambiguous", "no-auth", "other-home"])
+@pytest.mark.parametrize("case", ["observe", "stop", "replacement", "ambiguous", "no-auth", "other-home", "wrong-listener"])
 async def test_cold_controller_observes_recorded_server_without_adoption(chat, tmp_path, monkeypatch, case):
     """MESSAGE-DELIVERY-353."""
     from modules.agents.opencode import server as processes
@@ -521,6 +521,7 @@ async def test_cold_controller_observes_recorded_server_without_adoption(chat, t
     monkeypatch.setattr(processes, "legacy_pid_file", lambda: tmp_path / "legacy.json")
     monkeypatch.setattr(processes._ProcessIdentity, "names_live_process", lambda _: True)
     monkeypatch.setattr(processes, "_pid_exists", lambda _: True)
+    monkeypatch.setattr(processes, "_pid_listens_on", lambda pid, port: case != "wrong-listener")
     monkeypatch.setattr(processes, "pid_belongs_to_another_home", lambda _: case == "other-home")
     monkeypatch.setattr(processes, "desktop_caller_provenance", lambda: frozenset())
     replacement = case in {"replacement", "ambiguous"}
@@ -672,6 +673,8 @@ async def test_proven_exit_reads_shared_v2_inbox_without_starting_a_server(chat,
 @pytest.mark.parametrize("control", ["archive", "run", "unrelated"])
 async def test_explicit_archive_and_owned_run_cancel_release_wait(chat, control):
     """MESSAGE-DELIVERY-354."""
+    from sqlalchemy import select
+    from storage.models import agent_runs
     from tests.test_runtime_ownership import _run
 
     server = SimpleNamespace(
@@ -684,12 +687,30 @@ async def test_explicit_archive_and_owned_run_cancel_release_wait(chat, control)
             conn.execute(update(agent_sessions).where(agent_sessions.c.id == SID).values(status="archived"))
         else:
             _run(conn, "run-old", status="running", backend="opencode", session_id=SID, delivery_id="initial")
+            conn.execute(update(agent_runs).where(agent_runs.c.id == "run-old").values(
+                callback_session_id="ses_parent", callback_status="pending",
+            ))
+
+    at_abort = []
+
+    def read_before_abort(*args):
+        with chat.engine.connect() as conn:
+            run = conn.execute(select(agent_runs).where(agent_runs.c.id == "run-old")).mappings().one()
+            at_abort.append((run["cancel_requested"], run["callback_status"]))
+
+    server.abort_session.side_effect = read_before_abort
     await chat.attach(server).restore_active_polls()
     try:
         if control == "archive":
             result = await chat.turns.cancel(SID, reset_turn_id=TID)
         else:
-            result = await chat.turns.cancel(SID, agent_run_id="run-old" if control == "run" else "other")
+            result = await chat.turns.cancel(
+                SID, agent_run_id="run-old" if control == "run" else "other", suppress_callback=True,
+                stopped_by="ses_parent",
+            )
+        if control == "run":
+            server.abort_session.assert_awaited_once()
+            assert at_abort == [(1, "skipped")]
         assert chat.sessions.is_abandoned_opencode_session(OLD) is (control != "unrelated")
         if control != "unrelated":
             assert result["ok"]
@@ -706,6 +727,43 @@ async def test_explicit_archive_and_owned_run_cancel_release_wait(chat, control)
             assert not chat.turns._owner_observers[TID].done()
     finally:
         await chat.turns.release_for_service_shutdown()
+
+
+@pytest.mark.parametrize("first", ["poll", "recovery"])
+async def test_persisted_person_stop_precedes_passive_observation(chat, first):
+    """MESSAGE-DELIVERY-354. A crash after the P0 claim must not require another press."""
+    from storage.opencode_owner import gate, poll_owner
+
+    server = SimpleNamespace(
+        generation_id="observed", protocol="v2", active_run_sessions=set(),
+        get_session_status=AsyncMock(return_value={"type": "busy"}),
+        list_pending_inbox_items=AsyncMock(return_value=[{"id": "old"}]), abort_session=AsyncMock(),
+    )
+    with chat.engine.begin() as conn:
+        turn = deliveries.get_turn(conn, TID)
+        assert deliveries.cas_turn(
+            conn, TID, expected_version=turn["version"], expected_states=(turn["state"],),
+            values={
+                "control_mode": "stop_only", "control_state": "interrupting",
+                "control_attempt_id": deliveries.new_attempt_id(), "control_receipt_json": '{"origin":"person_stop"}',
+            },
+        )
+        if first == "recovery":
+            assert gate(conn, poll_owner(chat.poll.to_dict()))[0]
+    agent = chat.attach(server, chat.restarted)
+    try:
+        if first == "poll":
+            await agent.restore_active_polls()
+        await chat.restarted.recover_durable_delivery_state(SID, service_restart=True)
+        with chat.engine.connect() as conn:
+            terminal = deliveries.get_turn(conn, TID)
+        assert terminal["terminal_outcome"] == "canceled"
+        assert chat.sessions.is_abandoned_opencode_session(OLD)
+        assert [text for _, text in chat.starts] == ["new request"]
+        server.abort_session.assert_awaited_once()
+        assert "turn.interrupted.ownerWaiting" not in chat.notices
+    finally:
+        await chat.restarted.release_for_service_shutdown()
 
 
 async def test_proven_end_without_replay_fails_old_turn_and_releases_successor(chat, monkeypatch):

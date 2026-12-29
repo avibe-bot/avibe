@@ -715,6 +715,7 @@ scenarios:
       - tests/test_opencode_owner_wait.py::test_refused_start_cannot_replay_before_stop
       - tests/test_opencode_owner_wait.py::test_disable_is_explicit_release_while_refresh_keeps_waiting
       - tests/test_opencode_owner_wait.py::test_explicit_archive_and_owned_run_cancel_release_wait
+      - tests/test_opencode_owner_wait.py::test_persisted_person_stop_precedes_passive_observation
       - tests/test_opencode_owner_wait.py::test_isolation_notice_explains_lost_native_context
   - id: MESSAGE-DELIVERY-355
     name: After a Runtime restart during model output, a surviving OpenCode generation continues the same Turn by polling its original native work; the prompt is not submitted again and recovery sends no chat notice

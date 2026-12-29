@@ -1304,6 +1304,11 @@ def recorded_observation_target(generation_id: str | None) -> OpenCodeGeneration
     if len(candidates) != 1:
         return None
     path, info = candidates[0]
+    # A matching command proves the process, not who serves the port now.
+    # Check the listener before constructing a client with generation credentials.
+    pid, port = _record_pid(info), _record_port(info)
+    if pid is None or port is None or not _pid_listens_on(pid, port):
+        return None
     return _generation_from_record(
         info, generation_id=path.stem, spec_digest=str(info.get("spec_digest") or ""),
         request_timeout_seconds=15,
