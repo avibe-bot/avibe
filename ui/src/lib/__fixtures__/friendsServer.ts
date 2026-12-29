@@ -17,6 +17,7 @@ import {
   type FriendsRefusal,
   type FriendsSnapshot,
   type LetterBlockedEntry,
+  type FriendSender,
   type OwnAvibe,
   type OwnAvibeAsk,
   type LetterFriend,
@@ -82,6 +83,7 @@ export interface FakeFriendsServerState {
   blocked: LetterBlockedEntry[];
   own?: OwnAvibe[];
   own_asks?: OwnAvibeAsk[];
+  senders?: FriendSender[];
   quietLetters?: FakeQuietLetter[];
   /** Absent where this Avibe takes no letters of strangers. */
   strangerLetters?: FakeQuietLetter[];
@@ -141,6 +143,7 @@ const cloneState = (s: FakeFriendsServerState): FakeFriendsServerState => ({
   blocked: s.blocked.map((b) => ({ ...b })),
   ...(s.own ? { own: s.own.map((o) => ({ ...o, names: o.names.map((n) => ({ ...n })) })) } : {}),
   ...(s.own_asks ? { own_asks: s.own_asks.map((a) => ({ ...a })) } : {}),
+  ...(s.senders ? { senders: s.senders } : {}),
   ...(s.quietLetters !== undefined ? { quietLetters: s.quietLetters.map(cloneQuietLetter) } : {}),
   ...(s.strangerLetters !== undefined ? { strangerLetters: s.strangerLetters.map(cloneQuietLetter) } : {}),
 });
@@ -178,6 +181,7 @@ const toFriendsSnapshot = (s: FakeFriendsServerState): FriendsSnapshot => {
     blocked,
     ...(copy.own?.length ? { own: copy.own } : {}),
     ...(copy.own_asks?.length ? { own_asks: copy.own_asks } : {}),
+    ...(copy.senders?.length ? { senders: copy.senders } : {}),
   };
 };
 
@@ -279,6 +283,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
     blocked: options.initial?.blocked ?? [],
     own: options.initial?.own ?? [],
     own_asks: options.initial?.own_asks ?? [],
+    senders: options.initial?.senders ?? [],
     quietLetters: options.initial?.quietLetters ?? [],
     ...(options.initial?.strangerLetters ? { strangerLetters: options.initial.strangerLetters } : {}),
   });

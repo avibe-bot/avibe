@@ -4,7 +4,7 @@
 // `confirm` round-trip so a late answer can never confirm or close a different draft.
 import { type FormEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, Info, TriangleAlert, UserPlus } from 'lucide-react';
+import { Check, ChevronDown, Info, TriangleAlert, UserPlus } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -14,6 +14,7 @@ import {
   FRIEND_NOTE_MAX_LENGTH,
   type FriendFindResult,
   type FriendKnownKind,
+  type FriendSender,
   type FriendsRefusal,
   type LetterFriend,
   type LetterSentRequest,
@@ -61,8 +62,11 @@ export interface AddFriendDialogProps {
     address: string;
     name?: string;
     note?: string;
+    from?: string;
     confirmed?: boolean;
   }) => Promise<FriendsActionResult<LetterSentRequest>>;
+  /** Who can ask. The other side adds exactly the address that does, so it says which, and with more than one he can choose. */
+  senders?: readonly (FriendSender & { name: string })[];
   onAdded?: (entry: LetterSentRequest) => void;
   /** Absent where ordinary addresses cannot be added. */
   onAddPerson?: (input: { address: string; name?: string }) => Promise<FriendsActionResult<LetterFriend>>;
@@ -97,6 +101,7 @@ export function AddFriendDialog({
   submitting = false,
   onFindFriend,
   onAddFriend,
+  senders = [],
   onAdded,
   onAddPerson,
   onAddedPerson,
@@ -110,6 +115,8 @@ export function AddFriendDialog({
   const [address, setAddress] = useState(initialAddress);
   const [name, setName] = useState('');
   const [note, setNote] = useState('');
+  const [chosen, setChosen] = useState<string | null>(null);
+  const sender = senders.find((item) => item.bot === chosen) ?? senders[0];
   const [refusalState, setRefusalState] = useState<AddRefusalState | null>(null);
   const [findState, setFindState] = useState<FindLookupState>({ status: 'idle' });
   const [findRetryNonce, setFindRetryNonce] = useState(0);
@@ -208,6 +215,7 @@ export function AddFriendDialog({
       setAddress('');
       setName('');
       setNote('');
+      setChosen(null);
       setRefusalState(null);
       setFindState({ status: 'idle' });
       setFindRetryNonce(0);
@@ -265,6 +273,7 @@ export function AddFriendDialog({
       address: submittedAddress,
       ...(cleanedName ? { name: cleanedName } : {}),
       ...(cleanedNote ? { note: cleanedNote } : {}),
+      ...(sender ? { from: sender.bot } : {}),
       ...(confirmed ? { confirmed: true } : {}),
     });
     if (!mountedRef.current || seq !== submitSeqRef.current) return;
@@ -466,6 +475,27 @@ export function AddFriendDialog({
               placeholder={t('contacts.mailFriends.add.notePlaceholder')}
             />
           </div>
+
+          {person || !sender ? null : senders.length === 1 ? (
+            <p className="text-xs leading-relaxed text-muted [overflow-wrap:anywhere]">{t('contacts.mailFriends.add.sentFrom', { address: sender.address })}</p>
+          ) : (
+            // The line itself is what he taps: the list of the system lies over it, unseen, so it opens as every other one does here and on a phone.
+            <div className="relative inline-flex max-w-full items-center gap-1 self-start rounded-md text-xs leading-relaxed text-muted focus-within:ring-2 focus-within:ring-ring hover:text-foreground">
+              <span aria-hidden="true" className="min-w-0 [overflow-wrap:anywhere]">{t('contacts.mailFriends.add.sentFrom', { address: sender.address })}</span>
+              <ChevronDown aria-hidden="true" className="size-3.5 shrink-0" />
+              <select
+                aria-label={t('contacts.mailFriends.add.sentFromLabel')}
+                className="absolute inset-0 size-full cursor-pointer opacity-0"
+                value={sender.bot}
+                disabled={submitting}
+                onChange={(event) => setChosen(event.target.value)}
+              >
+                {senders.map((item) => (
+                  <option key={item.bot} value={item.bot}>{`${item.name} · ${item.address}`}</option>
+                ))}
+              </select>
+            </div>
+          )}
 
           {isConfirm ? (
             <div

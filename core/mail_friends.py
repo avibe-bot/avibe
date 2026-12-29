@@ -23,6 +23,7 @@ from storage.models import (
 
 LIFETIME = timedelta(days=30)
 _ACTIVE = ("friend", "asked", "stopped")
+ASKS_AS = "asks_as"  # Whom he has let ask, where he chose. It is that address that the other side adds, so a second try asks as the same one.
 
 
 def changed(conn: Connection) -> None:
@@ -150,7 +151,7 @@ def _active(scope):
 
 def _withdraw(conn, scope, instance):
     mail_key_notices.settle(conn, scope, instance)
-    conn.execute(work.delete().filter_by(**scope, slot=instance).where(work.c.kind.in_(("request", "yes"))))
+    conn.execute(work.delete().filter_by(**scope, slot=instance).where(work.c.kind.in_(("request", "yes", ASKS_AS))))
     c = outbox.c
     mail.outbox_end(conn, (c.backend_origin == scope["backend_origin"]) & (c.local_instance_id == scope["local_instance_id"])
                     & (c.target_id == instance) & c.state.in_(mail.NOT_GONE), "withdrawn")
@@ -170,6 +171,12 @@ def _sender(conn, proposer=None, addressed=None):
     if not first:
         raise MailError("no_own_mailbox")
     return first
+
+
+def senders(conn, label: str) -> list[dict]:
+    """Who can ask, whoever asks where he does not choose first: as in `_sender`."""
+    rows = conn.execute(select(names.c.bot, names.c.name).filter_by(closed_at=None, writes_from=True).order_by(names.c.bot != "main", names.c.since, names.c.name)).all()
+    return [dict(bot=bot, address=f"{name}@{label}") for bot, name in rows]
 
 
 def _schedule(conn, scope, peer, request, to, now, *, proposer=None, note="", addressed=None):
@@ -229,7 +236,7 @@ class Friends:
             return True
 
     def _grant(self, conn, peer: Peer, name: str, now, *, incoming=None, note="", proposer=None, confirmed=False,
-               claim=False, nickname=None, same_owner=None):
+               claim=False, nickname=None, same_owner=None, asks_as=None):
         if peer.instance_id == self.binding.local_instance_id or _owner(conn, self.scope, peer.label) == self.binding.local_instance_id:
             raise MailError("self")
         mail_pins.validate_peer(peer, self.binding, self.label)
@@ -278,7 +285,13 @@ class Friends:
                       display_name=(incoming["subject"] or None) if incoming else None,
                       same_owner=incoming["same_owner"] if incoming else same_owner, key_changed=None)
         conn.execute(insert(friends).values(**self.scope, **values).on_conflict_do_update(set_=values))
-        bot = _schedule(conn, self.scope, peer, request, name, now, proposer=proposer, note=note,
+        if asks_as:
+            _put(conn, self.scope, ASKS_AS, peer.instance_id, dict(bot=asks_as), now)
+        elif claim or incoming:
+            conn.execute(work.delete().filter_by(**self.scope, kind=ASKS_AS, slot=peer.instance_id))
+        elif before := _entry(conn, self.scope, ASKS_AS, peer.instance_id):
+            asks_as = json.loads(before.payload_json)["bot"]
+        bot = _schedule(conn, self.scope, peer, request, name, now, proposer=asks_as or proposer, note=note,
                         addressed=incoming and incoming["to"])
         if incoming:
             mail_quiet.befriended(conn, self.scope, peer, now)

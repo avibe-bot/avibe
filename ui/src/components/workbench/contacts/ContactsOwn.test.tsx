@@ -14,7 +14,7 @@ import { createFakeFriendsServer } from '@/lib/__fixtures__/friendsServer';
 import { createFakePartnerMailboxServer } from '@/lib/__fixtures__/partnerMailboxServer';
 import type { BotCardAddress, WorkbenchEventHandlers } from '@/lib/apiClient/types';
 import type { Bot } from '@/lib/bots';
-import type { OwnAvibe, OwnAvibeAsk } from '@/components/workbench/letters/friendsApi';
+import type { FriendSender, OwnAvibe, OwnAvibeAsk } from '@/components/workbench/letters/friendsApi';
 import { RouteSurfaceActiveContext } from '@/lib/routeSurfaceActivity';
 import {
   OWNER_INSTANCE_CAPABILITIES,
@@ -358,5 +358,43 @@ describe('「我的实例」', () => {
     start({});
     await screen.findByText('奶酪包');
     expect(document.querySelector('[data-contacts-kind="own"]')).toBeNull();
+  });
+});
+
+describe('「加为好友」 says who asks', () => {
+  const PM = { bot: 'main', address: 'pm@alex' };
+  const DESK = { bot: 'release', address: 'desk@alex' };
+  const open = async (senders: FriendSender[]) => {
+    const server = createFakeFriendsServer({ initial: { senders } });
+    wireServers(server, createFakePartnerMailboxServer());
+    renderContacts();
+    fireEvent.click(await screen.findByRole('button', { name: '添加' }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('对方给你的地址'), { target: { value: 'qa@harbor' } });
+    return dialog;
+  };
+  const send = async (dialog: HTMLElement) => {
+    const button = within(dialog).getByRole('button', { name: '发送申请' }) as HTMLButtonElement;
+    await waitFor(() => expect(button.disabled).toBe(false), { timeout: 3000 });
+    fireEvent.click(button);
+    await waitFor(() => expect(asked('/api/mail/friends/add')).toHaveLength(1));
+    return JSON.parse(String(asked('/api/mail/friends/add')[0][1]?.body));
+  };
+
+  it('with one address as a line, and nothing to choose', async () => {
+    const dialog = await open([PM]);
+    expect(within(dialog).getByText('从 pm@alex 发出')).toBeTruthy();
+    expect(within(dialog).queryByRole('combobox')).toBeNull();
+    expect(await send(dialog)).toMatchObject({ address: 'qa@harbor', from: 'main' });
+  });
+
+  it('with more the line itself opens the list, the main partner first', async () => {
+    const dialog = await open([PM, DESK]);
+    const list = within(dialog).getByRole('combobox', { name: '谁来发' }) as HTMLSelectElement;
+    expect([...list.options].map((option) => option.text)).toEqual(['奶酪包 · pm@alex', '发布负责人 · desk@alex']);
+    expect(list.value).toBe('main');
+    fireEvent.change(list, { target: { value: 'release' } });
+    expect(within(dialog).getByText('从 desk@alex 发出')).toBeTruthy();
+    expect(await send(dialog)).toMatchObject({ from: 'release' });
   });
 });

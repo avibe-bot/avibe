@@ -296,7 +296,7 @@ describe('ContactsPage Friends slice', () => {
       await Promise.resolve();
     });
     expect(within(dlg).getByText('今天只能加 Avibe 上的伙伴。')).toBeTruthy();
-    expect((within(dlg).getByRole('button', { name: '加为好友' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((within(dlg).getByRole('button', { name: '发送申请' }) as HTMLButtonElement).disabled).toBe(true);
 
     fireEvent.change(input, { target: { value: 'qa@sub.harbor.avibe.email' } });
     await act(async () => {
@@ -312,7 +312,7 @@ describe('ContactsPage Friends slice', () => {
       await Promise.resolve();
     });
     expect(within(dlg).getByText(/harbor 查到了/)).toBeTruthy();
-    expect((within(dlg).getByRole('button', { name: '加为好友' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((within(dlg).getByRole('button', { name: '发送申请' }) as HTMLButtonElement).disabled).toBe(false);
 
     // Full page flow: known -> 打开它, and add with name + note.
     cleanup();
@@ -366,7 +366,7 @@ describe('ContactsPage Friends slice', () => {
       target: { value: '对接月度账单' },
     });
     await act(async () => {
-      fireEvent.click(within(dialog2).getByRole('button', { name: '加为好友' }));
+      fireEvent.click(within(dialog2).getByRole('button', { name: '发送申请' }));
       await Promise.resolve();
       await Promise.resolve();
       await Promise.resolve();
@@ -414,7 +414,7 @@ describe('ContactsPage Friends slice', () => {
       vi.advanceTimersByTime(500);
       await Promise.resolve();
     });
-    fireEvent.click(within(dialog).getByRole('button', { name: '加为好友' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: '发送申请' }));
     expect(onAddFriend).toHaveBeenCalledTimes(1);
 
     // User changes address to b@beta while a@alpha is still in flight.
@@ -432,7 +432,7 @@ describe('ContactsPage Friends slice', () => {
     expect(within(dialog).queryByRole('button', { name: '仍然发送' })).toBeNull();
 
     // Case 1B: Late `ok` for b@beta after user closed and reopened the sheet must NOT close it or navigate!
-    fireEvent.click(within(dialog).getByRole('button', { name: '加为好友' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: '发送申请' }));
     expect(onAddFriend).toHaveBeenCalledTimes(2);
     fireEvent.keyDown(dialog, { key: 'Escape' });
     expect(onOpenChange).toHaveBeenCalledWith(false);
@@ -510,7 +510,7 @@ describe('ContactsPage Friends slice', () => {
       await Promise.resolve();
     });
     await act(async () => {
-      fireEvent.click(within(dialog).getByRole('button', { name: '加为好友' }));
+      fireEvent.click(within(dialog).getByRole('button', { name: '发送申请' }));
       await Promise.resolve();
       await Promise.resolve();
       await Promise.resolve();
@@ -626,7 +626,7 @@ describe('ContactsPage Friends slice', () => {
     });
     const ownLine = within(dialog).getByText('这是你的另一台 Avibe。也要加一次好友：到那台上点一次同意。');
     expect(ownLine.className).toContain('text-muted');
-    expect((within(dialog).getByRole('button', { name: '加为好友' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((within(dialog).getByRole('button', { name: '发送申请' }) as HTMLButtonElement).disabled).toBe(false);
   });
 
   it('keeps edit sheet open with typed draft on `changed` (#4a) and keeps notice visible when an acted-on request disappears on `changed` (#4b)', async () => {
@@ -1297,6 +1297,6 @@ describe('ContactsPage Friends slice', () => {
       await Promise.resolve();
     });
     expect(within(dialog).getByText('先给一位伙伴开通邮箱。')).toBeTruthy();
-    expect((within(dialog).getByRole('button', { name: '加为好友' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((within(dialog).getByRole('button', { name: '发送申请' }) as HTMLButtonElement).disabled).toBe(true);
   });
 });

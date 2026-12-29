@@ -746,7 +746,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     expect(screen.getByTestId('location-spy').dataset.path).toBe('/contacts?view=mail&tab=strangers&open=st_2');
     expect(screen.queryByText(/交给/)).toBeNull();
 
-    fireEvent.click(screen.getByRole('button', { name: '加为好友' }));
+    fireEvent.click(screen.getByRole('button', { name: '发送申请' }));
     expect(await screen.findByDisplayValue('wang@harbor')).toBeTruthy();
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());

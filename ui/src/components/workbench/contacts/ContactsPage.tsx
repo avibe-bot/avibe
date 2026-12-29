@@ -1201,6 +1201,7 @@ export function ContactsPage({
           submitting={friendsState.adding}
           onFindFriend={friendsState.findFriend}
           onAddFriend={friendsState.addFriend}
+          senders={friendsState.senders.map((item) => ({ ...item, name: resolveBotName(item.bot) }))}
           onAddPerson={friendsState.addPerson}
           onAddedPerson={(entry) => openFriendsDetail({ kind: 'friend', id: entry.id })}
           onAdded={(entry) => {

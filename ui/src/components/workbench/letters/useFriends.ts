@@ -18,6 +18,7 @@ import {
   type LetterIncomingRequest,
   type LetterSentRequest,
   type OwnAnswer,
+  type FriendSender,
   type OwnAvibe,
   type OwnAvibeAsk,
 } from './friendsApi';
@@ -40,6 +41,7 @@ const EMPTY_PROPOSALS: LetterFriendProposal[] = [];
 const EMPTY_SENT: LetterSentRequest[] = [];
 const EMPTY_BLOCKED: LetterBlockedEntry[] = [];
 const EMPTY_OWN: OwnAvibe[] = [];
+const EMPTY_SENDERS: FriendSender[] = [];
 const EMPTY_OWN_ASKS: OwnAvibeAsk[] = [];
 const REFETCH_REFUSALS: ReadonlySet<string> = new Set([
   'changed', 'already_friend', 'already_asked', 'no_own_mailbox',
@@ -145,13 +147,14 @@ export function useFriends() {
   );
 
   const addFriend = useCallback(
-    (input: { address: string; name?: string; note?: string; confirmed?: boolean }) =>
+    (input: { address: string; name?: string; note?: string; from?: string; confirmed?: boolean }) =>
       actWithTimeout(
         {
           dedupeKey: `add:${JSON.stringify({
             address: input.address,
             name: input.name ?? '',
             note: input.note ?? '',
+            from: input.from ?? '',
             confirmed: input.confirmed === true,
           })}`,
           mark: ADD_MARK,
@@ -361,6 +364,7 @@ export function useFriends() {
     sent: live ? live.sent : EMPTY_SENT,
     blocked: blockedList,
     own: live?.own ?? EMPTY_OWN,
+    senders: live?.senders ?? EMPTY_SENDERS,
     ownAsks: live?.own_asks ?? EMPTY_OWN_ASKS,
     loaded: resource.loaded,
     loading: resource.loading,

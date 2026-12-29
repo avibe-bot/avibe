@@ -1,7 +1,7 @@
 """Private friend projections and local entry-ID operations. No network calls."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 import json
 import re
@@ -284,7 +284,7 @@ def read(conn, book: Friends, *, count: bool) -> dict:
             work.c.kind.in_(("incoming", "proposal", mail_own.ASK)),  # An answered question may have a day of its own, and counts no more.
             (work.c.kind != mail_own.ASK) & (work.c.due_at > now) | mail_own.open_question(book.scope))
         return dict(waiting=conn.scalar(waiting))
-    result = dict(cannot_check=False, friends=[], requests=[], proposals=[], sent=[], blocked=[])
+    result = dict(cannot_check=False, friends=[], requests=[], proposals=[], sent=[], blocked=[], senders=grants.senders(conn, book.label))
     names = _partners(conn)
     rows = conn.execute(select(friends).filter_by(**book.scope).where(friends.c.state != "ended")).all()
     history = _history(conn, book, names) if any(not r.blocked_at and r.state in ("friend", "stopped") for r in rows) else {}
@@ -329,10 +329,11 @@ class Target:
     note: str
     proposer: str | None = None
     instance: str | None = None
+    asks_as: str | None = None
 
 
 def validate(action, data):
-    keys = {"add": {"address", "name", "note", "confirmed"}, "answer": {"id", "answer", "confirmed"},
+    keys = {"add": {"address", "name", "note", "confirmed", "from"}, "answer": {"id", "answer", "confirmed"},
             "edit": {"id", "name", "remark", "partner"}, "find": {"address"}, "again": {"id", "confirmed"},
             "read": {"id", "bot", "at"}, "hand_over": {"id", "all", "thread"}, "fetch": {"id", "n"}, "own": {"id", "answer"}, "letters": {"box", "card", "bot", "before", "like", "name", "q"},
             "threads": {"box", "card", "bot", "pages", "like", "name", "q"}, "thread": {"id", "before", "alone"}, "decide": {"id", "answer", "digest"}}.get(action, {"id"})
@@ -420,6 +421,10 @@ def target(conn, book, action, data) -> Target | None:
         result = Target(*_address(data["address"], book.label), _line(data.get("note", ""), 100))
         if action == "find":
             return result
+        if "from" in data:
+            if not mail_names.writer(conn, data["from"]):
+                raise MailError("no_own_mailbox")
+            result = replace(result, asks_as=data["from"])
     elif action == "again":
         row = _listed(conn, book, data["id"], ("no_answer",))
         result = Target(row.name, row.label, row.note or "", row.added_by, row.instance_id)
@@ -449,7 +454,7 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
         book._grant(conn, peer, expected.name, now, note=expected.note, proposer=expected.proposer,
                     confirmed=data.get("confirmed", False), claim=action in ("add", "answer"),
                     nickname=data.get("name") or None,
-                    same_owner=same_owner)
+                    same_owner=same_owner, asks_as=expected.asks_as)
         return _one(conn, book, peer.instance_id)
     if action == "answer":
         row = _work(conn, book, uid)

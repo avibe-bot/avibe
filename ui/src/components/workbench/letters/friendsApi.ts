@@ -196,6 +196,13 @@ export interface FriendsSnapshot {
   /** Both absent where there are none. */
   own?: OwnAvibe[];
   own_asks?: OwnAvibeAsk[];
+  /** The partners here with a mailbox and the address each writes from; whoever asks where he does not choose comes first. */
+  senders?: FriendSender[];
+}
+
+export interface FriendSender {
+  bot: string;
+  address: string;
 }
 
 export interface FriendsCountSnapshot {
@@ -302,6 +309,12 @@ const parseOutsideProof = (raw: unknown): OutsideProof => (raw === 'domain' || r
 const parseKeyChanged = (raw: unknown): FriendKeyChanged | null => {
   const on = isRecord(raw) ? nonEmptyStr(raw.on) : null;
   return isRecord(raw) && on ? { on, ask_at: nullableStr(raw.ask_at) } : null;
+};
+
+const parseFriendSender = (raw: unknown): FriendSender | null => {
+  const bot = isRecord(raw) ? nonEmptyStr(raw.bot) : null;
+  const address = isRecord(raw) ? nonEmptyStr(raw.address) : null;
+  return bot && address ? { bot, address } : null;
 };
 
 const parseOwnPartner = (raw: unknown): OwnPartner | null => {
@@ -515,11 +528,13 @@ export function parseFriendsSnapshot(raw: unknown): FriendsSnapshot | null {
   }
   const own = parseItems(raw.own, parseOwnAvibe);
   const ownAsks = parseItems(raw.own_asks, parseOwnAvibeAsk);
+  const senders = parseItems(raw.senders, parseFriendSender);
   return {
     available: true,
     ...(raw.ordinary === true ? { ordinary: true as const } : {}),
     ...(own.length > 0 ? { own } : {}),
     ...(ownAsks.length > 0 ? { own_asks: ownAsks } : {}),
+    ...(senders.length > 0 ? { senders } : {}),
     cannot_check: raw.cannot_check,
     friends: parseItems(raw.friends, parseLetterFriend),
     requests: parseItems(raw.requests, parseLetterIncomingRequest),
@@ -648,13 +663,15 @@ export function createFriendsClient() {
     getFriends: (signal?: AbortSignal) => getParsed('/api/mail/friends', parseFriendsSnapshot, signal),
     findFriend: ({ address }: { address: string }, signal?: AbortSignal) =>
       postParsed('/api/mail/friends/find', { address }, parseFriendFindResult, signal),
-    addFriend: ({ address, name, note, confirmed }: { address: string; name?: string; note?: string; confirmed?: boolean }) =>
+    /** `from`: the partner that asks. It is its address that the other side adds. */
+    addFriend: ({ address, name, note, from, confirmed }: { address: string; name?: string; note?: string; from?: string; confirmed?: boolean }) =>
       postParsed(
         '/api/mail/friends/add',
         {
           address,
           ...(name ? { name } : {}),
           ...(note ? { note } : {}),
+          ...(from ? { from } : {}),
           ...(confirmed ? { confirmed: true } : {}),
         },
         parseLetterSentRequest,
