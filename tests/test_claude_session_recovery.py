@@ -99,7 +99,7 @@ async def test_missing_session_delivers_localized_notice_and_terminal_failure(
     assert controller.receiver_tasks == {}
     assert backend_dispatch_attempted(context) is False
     assert request.message == "请继续，保留这段输入"
-    expected = f"❌ {t('error.claudeSessionNotFound', language)}"
+    expected = f"❌ {t('error.chatNotOpened', language, backend='Claude Code')}"
     controller.im_client.send_message.assert_not_awaited()  # The shared road tells it, on every surface.
     notice, terminal = controller.emit_agent_message.await_args_list
     assert notice.args == (context, "notify", expected)
