@@ -19,7 +19,7 @@ import psutil
 from config import paths
 from config.v2_config import V2Config
 from core.daemon_pool import DaemonPool
-from core.folder_health import read_folder_sync
+from core.folder_health import FolderTimeout, read_folder_sync
 
 logger = logging.getLogger(__name__)
 _KEY = 'avibe_local_origin'
@@ -73,6 +73,34 @@ def _endpoint(pair):
     return getattr(ip, 'ipv4_mapped', None) or ip, pair[1]
 
 
+def _prepare():
+    # Resolve optional modules and native entry points once, before accepting requests.
+    global fcntl, termios, ctypes, _winsock, local_caller, remote_access
+    from storage import migrations  # noqa: F401 - read_network's bootstrap guard
+    from vibe import local_caller, remote_access
+
+    if sys.platform == 'win32':
+        import ctypes
+        import msvcrt  # noqa: F401 - open_snapshot's descriptor adapter
+        from core.agent_core.tools import windows_files
+
+        windows_files._kernel32()
+        _winsock = _bind_winsock(ctypes)
+    else:
+        import fcntl
+        import pwd  # noqa: F401 - expanduser for a configured executable
+        import termios
+
+
+def _bind_winsock(ffi):
+    api = ffi.WinDLL('ws2_32', use_last_error=True)
+    handle, word, pointer = ffi.c_size_t, ffi.c_ulong, ffi.c_void_p
+    api.WSAIoctl.argtypes = [handle, word, pointer, word, pointer, word, ffi.POINTER(word), pointer, pointer]
+    api.ioctlsocket.argtypes = [handle, ffi.c_long, ffi.POINTER(word)]
+    api.WSAIoctl.restype = api.ioctlsocket.restype = ffi.c_int
+    return api
+
+
 def _connected(sock) -> bool:
     if sock.fileno() < 0:
         return False
@@ -82,17 +110,13 @@ def _connected(sock) -> bool:
     if sys.platform == 'linux' and hasattr(socket, 'TCP_INFO'):
         return sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 256)[0] == 1
     if sys.platform == 'win32':
-        import ctypes
-
         # mstcpip.h: SIO_TCP_INFO, version zero; TCP_INFO_v0 starts with TCPSTATE.
         version, size = ctypes.c_ulong(), ctypes.c_ulong()
         data = ctypes.create_string_buffer(256)
-        result = ctypes.windll.ws2_32.WSAIoctl(
-            ctypes.c_size_t(sock.fileno()), ctypes.c_ulong(0xD8000027), ctypes.byref(version), 4,
-            data, len(data), ctypes.byref(size), None, None,
-        )
+        result = _winsock.WSAIoctl(sock.fileno(), 0xD8000027, ctypes.byref(version), 4,
+                                   data, len(data), ctypes.byref(size), None, None)
         if result:
-            raise ctypes.WinError(ctypes.windll.ws2_32.WSAGetLastError())
+            raise ctypes.WinError(ctypes.get_last_error())
         if size.value < 4:
             raise OSError('short TCP state')
         return int.from_bytes(data[:4], 'little') == 4
@@ -101,25 +125,17 @@ def _connected(sock) -> bool:
 
 def _unread(sock) -> int:
     if sys.platform == 'win32':
-        import ctypes
-
         count = ctypes.c_ulong()
         # winsock2.h: FIONREAD returns an unsigned long.
-        if ctypes.windll.ws2_32.ioctlsocket(ctypes.c_size_t(sock.fileno()), ctypes.c_long(0x4004667F),
-                                           ctypes.byref(count)):
-            raise ctypes.WinError(ctypes.windll.ws2_32.WSAGetLastError())
+        if _winsock.ioctlsocket(sock.fileno(), 0x4004667F, ctypes.byref(count)):
+            raise ctypes.WinError(ctypes.get_last_error())
         return count.value
-    import fcntl
-    import termios
-
     if not hasattr(termios, 'FIONREAD'):
         raise NotImplementedError('unread byte count unavailable')
     return int.from_bytes(fcntl.ioctl(sock.fileno(), termios.FIONREAD, bytes(4)), sys.byteorder)
 
 
 def _generation(errors):
-    from vibe import remote_access
-
     try:
         state = json.loads(remote_access._state_path().read_bytes())
         if not isinstance(state, dict):
@@ -138,7 +154,7 @@ def _generation(errors):
                 pid = int(stream.read())
                 if pid <= 0:
                     raise ValueError
-                hints[pid] = (None, os.fstat(stream.fileno()).st_mtime_ns)
+                hints[pid] = ((), os.fstat(stream.fileno()).st_mtime_ns)
         except FileNotFoundError:
             pass
         except Exception as exc:
@@ -148,8 +164,11 @@ def _generation(errors):
             continue
         pid = record.get('pid')
         if type(pid) is int and pid > 0:
-            _, stamp = hints.get(pid, (None, None))
-            hints[pid] = (record.get('started_at'), stamp)
+            times, stamp = hints.get(pid, ((), None))
+            started = record.get('started_at')
+            if type(started) in (int, float):
+                times += (started,)
+            hints[pid] = (times, stamp)
     try:
         configured = V2Config.read_network(recover=False).remote_access.vibe_cloud.cloudflared_path
     except FileNotFoundError:
@@ -161,37 +180,106 @@ def _generation(errors):
 
 
 def _canonical(path) -> str:
-    return os.path.normcase(os.path.realpath(os.path.expanduser(path)))
+    path = os.path.expanduser(path)
+    try:
+        return os.path.normcase(os.path.realpath(path, strict=True))
+    except FileNotFoundError:
+        return os.path.normcase(os.path.abspath(path))
+
+
+def _file_id(path):
+    try:
+        info = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return (info.st_dev, info.st_ino) if info.st_ino else None
+
+
+def _target(path):
+    resolved = _canonical(path)
+    return resolved, _file_id(resolved)
+
+
+def _process(pid):
+    process = psutil.Process(pid)
+    # psutil can construct a PID-only object on AccessDenied. Never retain one.
+    if process._ident[1] is None:
+        raise psutil.AccessDenied(pid)
+    return process
 
 
 class _Binaries:
     def __init__(self, files, failed):
-        from vibe import remote_access
-
-        self.runtime = ''
-        self.files = set()
+        self.runtime = self.directory = None
+        self.missing = set()
+        self.identities = set()
         for index, source in enumerate((lambda: paths.get_runtime_dir() / 'cloudflared',
                                         remote_access._legacy_cloudflared_path, *files)):
             try:
                 path = source() if callable(source) else source
                 if not path:
                     continue
-                resolved = read_folder_sync(path, lambda p=path: _canonical(p), timeout=_PATH_TIMEOUT)
+                resolved, identity = read_folder_sync(path, lambda p=path: _target(p), timeout=_PATH_TIMEOUT)
                 if index == 0:
                     self.runtime = resolved + os.sep
+                    self.directory = identity
+                elif identity is None:
+                    self.missing.add(resolved)
                 else:
-                    self.files.add(resolved)
+                    self.identities.add(identity)
             except Exception as exc:
                 failed(exc)
 
-    def matches(self, process) -> bool:
+    def _matches(self, path, parents):
+        # Keep the previous OS-path evidence only where there is no target to stat.
+        if path in self.missing or (self.directory is None and self.runtime and path.startswith(self.runtime)):
+            return True
+        if self.identities and _file_id(path) in self.identities:
+            return True
+        if self.directory is not None:
+            parent = os.path.dirname(path)
+            while parent and parent != path:
+                if parent not in parents:
+                    parents[parent] = _file_id(parent)
+                if parents[parent] == self.directory:
+                    return True
+                path, parent = parent, os.path.dirname(parent)
+        return False
+
+    def matches(self, process):
         # Only the OS path. Process.exe() also guesses from the command line.
         path = os.path.normcase(process._proc.exe())
-        return path in self.files or bool(self.runtime and path.startswith(self.runtime))
+        return path and read_folder_sync(path, lambda: self._matches(path, {}), timeout=_PATH_TIMEOUT)
+
+    def match_batch(self, paths, errors):
+        # Bound filesystem work off the request path. One unreadable path must not
+        # hide another executable in the same batch.
+        def collect():
+            parents, matches, failures = {}, set(), []
+            for path in paths:
+                try:
+                    if self._matches(path, parents):
+                        matches.add(path)
+                except PermissionError:
+                    continue  # An unreadable unrelated executable, as in process discovery.
+                except Exception as exc:
+                    failures.append(exc)
+            return matches, failures
+
+        try:
+            matches, failures = read_folder_sync(paths[0], collect, timeout=_PATH_TIMEOUT)
+        except FolderTimeout as exc:
+            if len(paths) == 1:
+                errors.append(exc)
+                return set()
+            mid = len(paths) // 2
+            return self.match_batch(paths[:mid], errors) | self.match_batch(paths[mid:], errors)
+        errors.extend(failures)
+        return matches
 
 
 class _Connectors:
-    """One UI listener's set of (pid, OS creation time) identities."""
+    """One UI listener's set of psutil process identities, retained across clock steps."""
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -204,6 +292,13 @@ class _Connectors:
         self._scanning = False
         self._scan_result = None
         self.slots = asyncio.Semaphore(_WORKER_COUNT)
+        try:
+            _prepare()
+        except Exception as exc:
+            self.failed(exc)
+            self._ready = False
+        else:
+            self._ready = True
 
     def unavailable(self, reason):
         now = time.monotonic()
@@ -233,16 +328,17 @@ class _Connectors:
             with self._lock:
                 generation = self._generation
                 binaries = self._binaries
-            found = set()
+            found, by_path, errors = set(), {}, []
             result = _Origin.LOCAL
             try:
                 for pid in psutil.pids():
                     if pid <= 0:
                         continue
                     try:
-                        process = psutil.Process(pid)
-                        if binaries.matches(process):
-                            found.add((pid, process.create_time()))
+                        process = _process(pid)
+                        path = os.path.normcase(process._proc.exe())
+                        if path:
+                            by_path.setdefault(path, []).append(process)
                     except psutil.NoSuchProcess:
                         continue
                     except Exception as exc:
@@ -251,11 +347,19 @@ class _Connectors:
                         result = self.failed(exc)
                         if result is _Origin.RETRY:
                             break
+                names = list(by_path)
+                for start in range(0, len(names), 32):
+                    for path in binaries.match_batch(names[start:start + 32], errors):
+                        found.update(by_path[path])
+                if (problem := self._problems(errors)) and result is not _Origin.RETRY:
+                    result = problem
             except Exception as exc:
                 result = self.failed(exc)
             with self._lock:
-                self._known.update(found)
                 if generation is self._generation:
+                    self._known.update(found)
+                    if result is _Origin.UNAVAILABLE and errors:
+                        self._retry_at = time.monotonic() + _PATH_RETRY
                     self._scan_result = result
                     self._scanning = False
                     return
@@ -268,14 +372,13 @@ class _Connectors:
         for pid, hint in hints.items():
             if self._retry_at is None and previous.get(pid) == hint and old_files == files:
                 continue
-            started, _ = hint
+            starts, _ = hint
             try:
-                process = psutil.Process(pid)
-                created = process.create_time()
-                # The record is timestamped just after launch.
-                recorded = isinstance(started, (float, int)) and abs(created - started) <= 2
+                process = _process(pid)
+                # Wall time is only for the initial association with a launch record.
+                recorded = any(abs(process.create_time() - started) <= 2 for started in starts)
                 if recorded or binaries.matches(process):
-                    self._known.add((pid, created))
+                    self._known.add(process)
             except psutil.NoSuchProcess:
                 continue
             except Exception as exc:
@@ -289,8 +392,12 @@ class _Connectors:
         self._generation = generation
         return None
 
-    def _refresh(self):
+    def _refresh(self, lost=()):
         with self._lock:
+            if lost:
+                self._known.difference_update(lost)
+                # A process lifetime ended even if nothing on disk moved. Recheck all hints.
+                self._retry_at = 0.
             errors = []
             generation = _generation(errors)
             problem = self._problems(errors)
@@ -308,6 +415,9 @@ class _Connectors:
             return tuple(self._known), result
 
     def start(self):
+        if not self._ready:
+            return
+
         def initial():
             try:
                 self._refresh()
@@ -319,14 +429,11 @@ class _Connectors:
         except Exception as exc:
             self.failed(exc)
 
-    def local(self, sock, client, server) -> _Origin:
-        candidates, result = self._refresh()
-        raw_client, raw_server = client, server
-        client, server = _endpoint(client), _endpoint(server)
-        for pid, created in candidates:
+    def _inspect_candidates(self, candidates, client, server, result):
+        lost = set()
+        for process in candidates:
             try:
-                process = psutil.Process(pid)
-                if process.create_time() == created:
+                if _process(process.pid) == process:
                     rows = process.net_connections(kind='tcp')
                     for row in rows:
                         try:
@@ -338,7 +445,7 @@ class _Connectors:
                                 result = self.failed(exc)
                             continue
                         if process.is_running():
-                            return _Origin.CONNECTOR
+                            return _Origin.CONNECTOR, lost
                         result = _Origin.RETRY
                         break
                     else:
@@ -350,8 +457,30 @@ class _Connectors:
                 if result is not _Origin.RETRY:
                     result = problem
                 continue
-            with self._lock:
-                self._known.discard((pid, created))
+            lost.add(process)
+        return result, lost
+
+    def local(self, sock, client, server) -> _Origin:
+        if not self._ready:
+            return _Origin.UNAVAILABLE
+        candidates, result = self._refresh()
+        raw_client, raw_server = client, server
+        client, server = _endpoint(client), _endpoint(server)
+        result, lost = self._inspect_candidates(candidates, client, server, result)
+        if lost:
+            refreshed, scan = self._refresh(lost)
+            if result is _Origin.CONNECTOR:
+                return result
+            if result is _Origin.RETRY or scan is _Origin.RETRY:
+                return _Origin.RETRY
+            # Check newly published replacements now, without looping on repeated turnover.
+            replacements = set(refreshed).difference(candidates)
+            result, lost = self._inspect_candidates(replacements, client, server, None)
+            if lost:
+                self._refresh(lost)
+            candidates = refreshed
+        if result is _Origin.CONNECTOR:
+            return result
         if result is None:
             self.unavailable('incomplete_scan')
             result = _Origin.UNAVAILABLE
@@ -367,18 +496,15 @@ class _Connectors:
                 return _Origin.RETRY
             return problem
         try:
-            from vibe.local_caller import CallerGone, _at_the_other_end
-
-            try:
-                pid = _at_the_other_end(raw_client, raw_server)
-                if pid is None:
-                    self.unavailable('unidentified_peer')
-                    return _Origin.RETRY if result is _Origin.RETRY else _Origin.UNAVAILABLE
-                if (pid, psutil.Process(pid).create_time()) in candidates:
-                    return _Origin.CONNECTOR
-                return result
-            except (CallerGone, psutil.NoSuchProcess):
-                return _Origin.RETRY
+            pid = local_caller._at_the_other_end(raw_client, raw_server)
+            if pid is None:
+                self.unavailable('unidentified_peer')
+                return _Origin.RETRY if result is _Origin.RETRY else _Origin.UNAVAILABLE
+            if _process(pid) in candidates:
+                return _Origin.CONNECTOR
+            return result
+        except (local_caller.CallerGone, psutil.NoSuchProcess):
+            return _Origin.RETRY
         except Exception as exc:
             problem = self.failed(exc)
             if result is _Origin.RETRY or (sock is not None and sock.fileno() < 0):

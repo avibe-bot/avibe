@@ -57,19 +57,25 @@ async def _client_process(**env):
     # A separate client process can outlive several UI listeners.
     program = '''
 import http.client, json, sys
+held = None
 for line in sys.stdin:
-    port, headers = json.loads(line)
-    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    port, headers, keep = json.loads(line)
+    conn = (held if keep else None) or http.client.HTTPConnection('127.0.0.1', port, timeout=10)
     conn.request('GET', '/api/session', headers=headers)
     reply = conn.getresponse()
     print(json.dumps([reply.status, reply.read().decode()]), flush=True)
-    conn.close()
+    if keep:
+        assert conn.sock is not None
+        conn.auto_open = False
+        held = conn
+    else:
+        conn.close()
 '''
     process = await asyncio.create_subprocess_exec(sys.executable, '-I', '-c', program, env={**os.environ, **env},
                                                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
 
-    async def ask(client, headers=None):
-        process.stdin.write((json.dumps([client.base_url.port, headers or {}]) + '\n').encode())
+    async def ask(client, headers=None, *, keep=False):
+        process.stdin.write((json.dumps([client.base_url.port, headers or {}, keep]) + '\n').encode())
         await process.stdin.drain()
         status, body = json.loads(await asyncio.wait_for(process.stdout.readline(), 12))
         return httpx.Response(status, content=body)
@@ -187,6 +193,45 @@ async def test_signed_public_origin_has_identical_session_without_lookup(bound, 
         assert normal.json()['authenticated'] and normal.json()['sub'] == 'reader'
         assert via_connector.content == normal.content and not lookups
         _nonlocal(await connector(client))
+
+
+async def test_signed_direct_session_and_events_skip_local_origin(bound, tmp_path, monkeypatch, lookups):
+    from tests import test_direct_ingress as direct
+
+    _record()
+    cookie = remote_session_cookie(bound, 'reader@example.test', 'reader', role='member', access_source='email')
+    session = f'{remote_access.SESSION_COOKIE_NAME}={cookie}'
+    headers = {'Host': direct.HOSTNAME, 'Cookie': session, 'CF-Connecting-IP': '192.0.2.1', 'X-Forwarded-Proto': 'https'}
+    async with _listener() as client:
+        public = await client.get('/api/session', headers=headers)
+        assert public.status_code == 200 and public.json()['authenticated']
+        assert public.json()['sub'] == 'reader' and public.json()['instance_role'] == 'member'
+
+    # The direct listener has no UI origin table. Count even attempted checks before socket enumeration.
+    check, allowed = AsyncMock(wraps=local_origin.check), Mock(wraps=local_origin.allowed)
+    monkeypatch.setattr(local_origin, 'check', check)
+    monkeypatch.setattr(local_origin, 'allowed', allowed)
+    marked = []
+
+    async def observe(scope, receive, send):
+        if scope.get(ui.DIRECT_INGRESS_SCOPE_KEY) is not None:
+            marked.append(scope['type'])
+        await ui.app(scope, receive, send)
+
+    async with direct._running(observe, tmp_path) as harness:
+        request = direct._request('/api/session', direct.HOSTNAME, f'Cookie: {session}')
+        status, _, body = await asyncio.to_thread(direct._through_ingress, harness, request)
+        assert status == 200 and body == public.content
+        tls = direct._client_context(harness.certificate.cafile)
+        status, sock = await asyncio.to_thread(direct._connect, harness.transport_port)
+        assert status == 200
+        async with connect(f'wss://{direct.HOSTNAME}/api/events', sock=sock, ssl=tls, server_hostname=direct.HOSTNAME,
+                           proxy=None, origin=f'https://{direct.HOSTNAME}', additional_headers={'Cookie': session}) as ws:
+            assert await asyncio.wait_for(ws.recv(), 5) == ': stream connected\n\n'
+            assert '"via":"direct"' in await asyncio.wait_for(ws.recv(), 5)
+    assert marked == ['http', 'websocket']
+    assert check.call_count == allowed.call_count == 0
+    assert not lookups
 
 
 async def test_declared_loopback_proxy_on_and_off(bound, connector, lookups, monkeypatch, caplog):
@@ -343,7 +388,7 @@ async def test_local_page_uses_independent_worker(connector, lookups, monkeypatc
 
 
 def _accepted(stack, server, table, *, finished=False, payload=b'queued'):
-    peer = stack.enter_context(socket.create_connection(server.getsockname(), timeout=2))
+    peer = stack.enter_context(socket.create_connection(server.getsockname()[:2], timeout=2))
     sock = stack.enter_context(server.accept()[0])
     scope = {'type': 'http', 'method': 'GET', 'path': '/api/session', 'client': sock.getpeername(),
              'server': sock.getsockname(), 'state': {local_origin._KEY: local_origin._Connection(table, sock)}}
@@ -544,6 +589,186 @@ async def test_socket_read_failure(bound, monkeypatch, read, error, local):
         scope = _accepted(stack, server, table)
         assert await local_origin.check(scope) is local
         assert scope['state'][local_origin._KEY].lookup is None
+
+
+async def test_clock_steps_keep_connector_and_local_opens_settled(connector, monkeypatch, lookups):
+    scans = Mock(wraps=psutil.pids)
+    monkeypatch.setattr(psutil, 'pids', scans)
+    original = psutil.Process.create_time
+    async with _listener() as client:
+        _nonlocal(await connector(client, keep=True))
+        assert scans.call_count == 1
+        for step in (15, -15, 7200, -7200):
+            monkeypatch.setattr(psutil.Process, 'create_time', lambda process, delta=step: original(process) + delta)
+            lookups.clear()
+            replies = await asyncio.gather(*(client.get('/api/session', headers={'Connection': 'close'})
+                                             for _ in range(3)))
+            assert all(r.status_code == 200 and r.json()['author_id'] == 'local' for r in replies)
+            _nonlocal(await connector(client, keep=True))
+            _nonlocal(await connector(client))
+            assert scans.call_count == 1 and len(lookups) == 4
+
+
+async def test_repeated_hint_preserves_recorded_start(bound):
+    _record()
+    state = json.loads(remote_access._state_path().read_text())
+    state.update(candidate={'pid': os.getpid(), 'started_at': True}, draining={'pid': os.getpid()})
+    remote_access._state_path().write_text(json.dumps(state))
+    async with _listener() as client:
+        _nonlocal(await client.get('/api/session'))
+
+
+async def test_replaced_identity_rechecks_record_and_scan(bound, monkeypatch):
+    _record()
+    scans = Mock(wraps=psutil.pids)
+    monkeypatch.setattr(psutil, 'pids', scans)
+    table = local_origin._Connectors()
+    await _settled(table)
+    original = psutil.Process._get_ident
+    monkeypatch.setattr(psutil.Process, '_get_ident', lambda p: (p.pid, original(p)[1] + 1))
+    with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+        scope = _accepted(stack, server, table)
+        await local_origin.check(scope)
+        await _settled(table)
+        assert scans.call_count == 2
+        assert not await local_origin.check({**scope, 'state': {local_origin._KEY: scope['state'][local_origin._KEY]}})
+
+
+async def test_process_gone_after_socket_match_is_not_settled(bound, monkeypatch):
+    _record()
+    table = local_origin._Connectors()
+    await _settled(table)
+    monkeypatch.setattr(psutil.Process, 'is_running', lambda process: False)
+    with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+        scope = _accepted(stack, server, table)
+        assert not await local_origin.check(scope)
+        assert scope['state'][local_origin._KEY].lookup is None
+
+
+async def test_origin_dependencies_ready_before_lookup(bound, monkeypatch):
+    import builtins
+
+    _record()
+    table = local_origin._Connectors()
+    await _settled(table)
+    original = builtins.__import__
+
+    def exhausted(name, globals=None, *args, **kwargs):
+        if globals is vars(local_origin):
+            raise ImportError(f'dlopen failed with errno={errno.EMFILE}')
+        return original(name, globals, *args, **kwargs)
+
+    with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+        scope = _accepted(stack, server, table)
+        monkeypatch.setattr(builtins, '__import__', exhausted)
+        assert not await local_origin.check(scope)
+        assert scope['state'][local_origin._KEY].lookup is not None
+
+
+async def test_missing_origin_dependency_at_install_keeps_serving(bound, monkeypatch, caplog):
+    monkeypatch.setattr(local_origin, '_prepare', Mock(side_effect=ImportError('unavailable')))
+    async with _listener() as client:
+        assert (await client.get('/api/session')).json()['author_id'] == 'local'
+    assert 'reason=ImportError' in caplog.text
+
+
+@pytest.mark.parametrize(('read', 'error', 'retry'), [('_connected', 10054, True), ('_unread', 10057, True),
+                                                       ('_connected', 10055, True), ('_unread', 10042, False)])
+def test_winsock_saved_error(monkeypatch, read, error, retry):
+    import ctypes
+
+    def os_error(value):
+        exc = OSError()
+        exc.winerror = value
+        return exc
+
+    load = Mock(return_value=SimpleNamespace(WSAIoctl=Mock(return_value=-1), ioctlsocket=Mock(return_value=-1)))
+    ffi = Mock(wraps=ctypes, WinDLL=load, get_last_error=lambda: error, WinError=os_error)
+    ffi.c_ulong = ctypes.c_ulong
+    api = local_origin._bind_winsock(ffi)
+    load.assert_called_once_with('ws2_32', use_last_error=True)
+    monkeypatch.setattr(local_origin, '_winsock', api, raising=False)
+    monkeypatch.setattr(local_origin, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setattr(local_origin, 'ctypes', ffi, raising=False)
+    with pytest.raises(OSError) as caught:
+        getattr(local_origin, read)(SimpleNamespace(fileno=lambda: 7))
+    assert caught.value.winerror == error
+    assert (local_origin._failure(caught.value, socket_read=True) is local_origin._Origin.RETRY) is retry
+
+
+@pytest.mark.parametrize('source', ['file', 'tree'])
+async def test_executable_file_identity_across_spellings(bound, monkeypatch, tmp_path, source):
+    if source == 'tree':
+        directory = paths.get_runtime_dir() / 'cloudflared'
+        directory.mkdir()
+        alias = directory.with_name('CloudFlared')
+        if not alias.exists():
+            alias.symlink_to(directory, target_is_directory=True)
+        binary = alias / 'previous' / 'cloudflared'
+        binary.parent.mkdir()
+    else:
+        configured = tmp_path / 'Connector'
+        configured.touch()
+        binary = tmp_path / 'connector'
+        if not binary.exists():
+            binary.hardlink_to(configured)
+        bound.remote_access.vibe_cloud.cloudflared_path = str(configured)
+        bound.save()
+    binary.touch()
+    monkeypatch.setattr(type(psutil.Process()._proc), 'exe', lambda process: str(binary))
+    table = local_origin._Connectors()
+    await _settled(table)
+    with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+        assert not await local_origin.check(_accepted(stack, server, table))
+
+
+@pytest.mark.parametrize('candidate', [False, True])
+async def test_pid_file_identifies_executable_before_scan(bound, monkeypatch, candidate):
+    binary = remote_access._legacy_cloudflared_path()
+    monkeypatch.setattr(type(psutil.Process()._proc), 'exe', lambda process: str(binary))
+    monkeypatch.setattr(psutil, 'pids', lambda: [])
+    table = local_origin._Connectors()
+    await _settled(table)
+    path = remote_access._candidate_pid_path() if candidate else remote_access._pid_path()
+    path.write_text(str(os.getpid()))
+    with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+        assert not await local_origin.check(_accepted(stack, server, table))
+
+
+@pytest.mark.parametrize('retry', [False, True], ids=['generation-changed', 'retry-scan'])
+async def test_process_scan_repeated_when_needed(bound, monkeypatch, tmp_path, retry):
+    started, release = threading.Event(), threading.Event()
+    binary = tmp_path / 'tool'
+    binary.touch()
+    attempts = []
+
+    def processes():
+        attempts.append(1)
+        if len(attempts) == 1:
+            if retry:
+                raise OSError(errno.EMFILE, 'test')
+            started.set()
+            release.wait(5)
+        return [os.getpid()]
+
+    monkeypatch.setattr(psutil, 'pids', processes)
+    monkeypatch.setattr(type(psutil.Process()._proc), 'exe', lambda process: str(binary))
+    table = local_origin._Connectors()
+    if retry:
+        remote_access._state_path().write_text(json.dumps({'binary_path': str(binary)}))
+        await _settled(table)
+    else:
+        try:
+            await asyncio.to_thread(table._refresh)
+            assert await asyncio.to_thread(started.wait, 2)
+            remote_access._state_path().write_text(json.dumps({'binary_path': str(binary)}))
+            await asyncio.to_thread(table._refresh)
+        finally:
+            release.set()
+    await _settled(table)
+    with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+        assert not await local_origin.check(_accepted(stack, server, table))
+        assert len(attempts) == 2
 
 
 @pytest.mark.parametrize('error', [psutil.NoSuchProcess, psutil.ZombieProcess])
@@ -766,6 +991,42 @@ async def test_exact_get_probes_do_not_set_connection_origin(ready_listener, loo
             assert (await client.request(method, path, headers={'Connection': 'close'})).status_code == 503
 
 
+async def test_unrecorded_half_close_uses_accepted_socket(bound):
+    table = local_origin._Connectors()
+    await _settled(table)
+    with socket.create_server(('127.0.0.1', 0)) as server, socket.create_connection(server.getsockname()) as peer:
+        with server.accept()[0] as sock:
+            sock.settimeout(1)
+            peer.shutdown(socket.SHUT_WR)
+            assert sock.recv(1) == b''
+            verdict = await asyncio.to_thread(table.local, sock, sock.getpeername(), sock.getsockname())
+            assert verdict is local_origin._Origin.RETRY
+
+
+async def test_gone_peer_gets_health_body_without_device_headers(ready_listener, monkeypatch):
+    remote_access._state_path().unlink()
+    monkeypatch.setattr(ui, '_DEVICE_LISTENER', 'c' * 32)
+    table = local_origin._Connectors()
+    await _settled(table)
+    sent = []
+
+    async def capture(message):
+        sent.append(message)
+
+    # The request is already buffered when its peer leaves. Deliver it to the app even on EOF.
+    with ExitStack() as stack, socket.create_server(('127.0.0.1', 0)) as server:
+        scope = _accepted(stack, server, table, finished=True)
+        sock = scope['state'][local_origin._KEY].sock
+        sock.settimeout(1)
+        assert sock.recv(32) == b'queued' and sock.recv(1) == b''
+        scope.update(path='/health', scheme='http', http_version='1.1', query_string=b'',
+                     headers=[(b'host', b'localhost'), (proof.CHALLENGE.lower().encode(), b'd' * 32)])
+        await ui.app(scope, AsyncMock(return_value={'type': 'http.request', 'body': b''}), capture)
+    headers = httpx.Headers(sent[0]['headers'])
+    assert sent[0]['status'] == 200 and json.loads(sent[1]['body']) == {'status': 'ok'}
+    assert proof.ACK not in headers and proof.LISTENER not in headers
+
+
 async def test_health_challenge_follows_request_origin(ready_listener, monkeypatch):
     monkeypatch.setattr(ui, '_DEVICE_LISTENER', 'c' * 32)
     attempts = Mock(side_effect=[psutil.AccessDenied(), OSError(errno.EMFILE, 'test'), []])
@@ -921,6 +1182,92 @@ async def test_queued_peer_without_identity_keeps_local_decision(bound, monkeypa
             }}
             assert await local_origin.check(scope)
             assert 'reason=unidentified_peer' in caplog.text
+
+
+async def test_mail_action_checks_origin_before_caller(bound, monkeypatch):
+    caller = Mock(side_effect=local_caller.CallerGone)
+    monkeypatch.setattr(local_caller, 'local_caller', caller)
+    async with _listener() as client:
+        headers = {'Origin': str(client.base_url).rstrip('/'), 'Connection': 'close',
+                   'Cookie': 'vibe_csrf_token=test', 'X-Vibe-CSRF-Token': 'test'}
+        path = '/api/mail/friends/add'
+        assert (await client.post(path, headers=headers, json={})).json() == {'error': 'later'}
+        _record()
+        _nonlocal(await client.post(path, headers=headers, json={}))
+        assert caller.call_count == 1
+
+
+@pytest.mark.parametrize('mapped', [False, True], ids=['ipv6-loopback', 'ipv4-mapped'])
+async def test_connector_loopback_address_forms(bound, mapped):
+    _record()
+    table = local_origin._Connectors()
+    await _settled(table)
+    address, family = (('127.0.0.1', 0), socket.AF_INET) if mapped else (('::1', 0), socket.AF_INET6)
+    with ExitStack() as stack, socket.create_server(address, family=family) as server:
+        scope = _accepted(stack, server, table)
+        if mapped:
+            for key in ('client', 'server'):
+                scope[key] = ('::ffff:127.0.0.1', scope[key][1])
+        assert not await local_origin.check(scope)
+        assert scope['state'][local_origin._KEY].lookup.result() is local_origin._Origin.CONNECTOR
+
+
+async def test_docker_bridge_origin_never_looks_up_processes(bound, monkeypatch, lookups):
+    _record()
+    monkeypatch.setenv('VIBE_REMOTE_ALLOW_DOCKER_LOOPBACK_PEERS', '1')
+    monkeypatch.setenv('VIBE_REMOTE_DOCKER_LOOPBACK_BIND_HOST', '127.0.0.1')
+    monkeypatch.setenv('VIBE_REMOTE_DOCKER_LOOPBACK_PEER_IPS', '172.17.0.1')
+
+    async def bridge(scope, receive, send):
+        await ui.app({**scope, 'client': ('172.17.0.1', scope['client'][1])}, receive, send)
+
+    async with _listener(bridge) as client:
+        response = await client.get('/api/session')
+        assert response.status_code == 200 and not response.json()['remote']
+        assert not lookups
+
+
+@pytest.mark.parametrize('path', ['/api/events', '/api/terminal/test', '/show/test/__vite_hmr'])
+async def test_connector_websocket_routes_use_local_origin(bound, path, lookups):
+    _record()
+    connections = []
+
+    async def observe(scope, receive, send):
+        connections.append(scope['state'][local_origin._KEY])
+        await ui.app(scope, receive, send)
+
+    async with _listener(observe) as client:
+        origin = str(client.base_url).rstrip('/')
+        with pytest.raises(InvalidStatus) as refused:
+            async with connect(f'ws://127.0.0.1:{client.base_url.port}{path}', origin=origin, proxy=None):
+                pytest.fail('upgrade accepted')
+        assert refused.value.response.status_code == 403
+        assert len(lookups) == 1 and connections[0].lookup.result() is local_origin._Origin.CONNECTOR
+
+
+async def test_http_then_websocket_reuses_origin(bound, lookups):
+    import http.client
+
+    _record()
+
+    def exchange(port):
+        client = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+        try:
+            client.request('GET', '/api/session')
+            reply = client.getresponse()
+            assert reply.status == 503 and json.loads(reply.read())['error'] == 'remote_access_host_mismatch'
+            client.auto_open = False
+            client.request('GET', '/api/events', headers={
+                'Connection': 'Upgrade', 'Upgrade': 'websocket', 'Origin': f'http://127.0.0.1:{port}',
+                'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==', 'Sec-WebSocket-Version': '13',
+            })
+            assert client.getresponse().status == 403
+        finally:
+            client.close()
+
+    async with _listener() as client:
+        await asyncio.to_thread(exchange, client.base_url.port)
+    assert len(lookups) == 1
 
 
 async def test_keep_alive_shares_one_lookup_and_direct_policy(bound, lookups):
