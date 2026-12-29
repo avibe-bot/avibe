@@ -1,4 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { unified } from 'unified';
+import remarkParse from 'remark-parse';
+import remarkGfm from 'remark-gfm';
+import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly';
 
 import {
   MARKDOWN_BOUNDS,
@@ -74,7 +78,7 @@ describe('exceededMarkdownBound', () => {
     const inlineBracketCode = `**Example**: \`${'['.repeat(25)}0${']'.repeat(25)}\``;
     const inlineDoubleTickCode = `\`\`${'*a **b '.repeat(300)}${' c** d*'.repeat(300)}\`\``;
     const unclosedTickOver = `\`${'['.repeat(30)}0${']'.repeat(30)}`;
-    const distinctUnmatchedTicks = `Example ${Array.from({ length: 900 }, (_, i) => '`'.repeat(i + 1)).join(' x ')}`;
+    const distinctUnmatchedTicks = `Example ${Array.from({ length: 600 }, (_, i) => '`'.repeat(i + 1)).join(' x ')}`;
 
     expect(exceededMarkdownBound(inlineBracketCode)).toBeNull();
     expect(exceededMarkdownBound(inlineDoubleTickCode)).toBeNull();
@@ -93,8 +97,8 @@ describe('exceededMarkdownBound', () => {
       '@@ -1,4 +1,4 @@\n' +
       '-const old_var_name = a * b;\n' +
       '+const new_var_name = a * b + 1;\n'
-    ).repeat(400);
-    const log = '2026-12-30 INFO [worker_pool] task_runner_id_123: a * b = ok_status\n'.repeat(2_000);
+    ).repeat(100);
+    const log = '2026-12-30 INFO [worker_pool] task_runner_id_123: a * b = ok_status\n'.repeat(100);
     const prose = 'Here is **bold** and *italic* prose with `code`, a_b_c, and [a link](https://example.com).\n\n'.repeat(1_000);
     const rule = `${'-'.repeat(60)}\n\ntext`;
 
@@ -133,6 +137,8 @@ describe('exceededMarkdownBound', () => {
       `Text ${'[^a]'.repeat(240)}\n\n[^a]: note`,
       `Text ${'[a]('.repeat(430)}tail`,
       `${'- '.repeat(MARKDOWN_BOUNDS.maxBlockDepth)}-word`,
+      `> \t${']'.repeat(1_600)} tail`,
+      `x${']'.repeat(1_600)} tail`,
     ];
 
     for (const full of samples) {
@@ -148,4 +154,53 @@ describe('exceededMarkdownBound', () => {
       }
     }
   });
+});
+
+describe('one paragraph holds a bounded number of marks', () => {
+  const long = (unit: string) => unit.repeat(Math.floor(60_000 / unit.length));
+  it.each([['closers', ']'], ['instructions', '<?'], ['dashes', 'a---'], ['open code', '``\\\n'], ['addresses', '__a@b.c'], ['pipes', '|a ']])('shows %s as plain text', (_name, unit) => {
+    expect(exceededMarkdownBound(`x${long(unit)}`)).not.toBeNull();
+  });
+  it('counts a paragraph, not the message, and nothing inside a fence', () => {
+    expect(exceededMarkdownBound('see [a](https://a.example) and `b` - **c**\n\n'.repeat(2_000))).toBeNull();
+    expect(exceededMarkdownBound(`\`\`\`\n${long('a[0] | b < c - d\n')}\`\`\`\n`)).toBeNull();
+  });
+  it.each(['> \t', 'x\n0)\t~~~', 'x\n10) \t'])('skips nothing as code after a tab it cannot be sure of: %j', lead => {
+    expect(exceededMarkdownBound(lead + ']'.repeat(1_600))).toBe('marks');
+  });
+
+  it('agrees with the parser across fixed-seed prefixes so prose paragraphs stay within the mark bound', () => {
+    const parser = unified().use(remarkParse).use(remarkGfm).use(remarkCjkFriendly);
+    const atoms = [
+      '> ', '>', '- ', '-', '* ', '1. ', '10) ', '+ ', ' ', '  ', '    ', '\t',
+      '```', '```js', '~~~', '````', '\n', '\n\n', '\r', '\r\n', 'a',
+      '| a | b |\n|---|---|\n', '`', '``', '# ', '---', '<div>', '</div>',
+      '<!--', '-->', '[a]: b', '[^1]: ', '\\', '<pre>', '\u00a0', '\f', '\v', '0',
+    ];
+    const suffixes = ['', '\n', '\nx'];
+    const payload = ']'.repeat(MARKDOWN_BOUNDS.maxMarksPerBlock + 100);
+
+    type AstNode = { type?: string; value?: string; children?: AstNode[] };
+    const hasProsePayload = (node: AstNode): boolean =>
+      (node.type === 'text' && typeof node.value === 'string' && node.value.includes(payload)) ||
+      (Array.isArray(node.children) && node.children.some(hasProsePayload));
+
+    for (const seed of [1, 2, 3]) {
+      let state = seed;
+      const next = () => {
+        state = (state * 1103515245 + 12345) & 0x7fffffff;
+        return state / 0x7fffffff;
+      };
+      const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)];
+
+      for (let trial = 0; trial < 1_000; trial += 1) {
+        const count = 1 + Math.floor(next() * 7);
+        let prefix = '';
+        for (let i = 0; i < count; i += 1) prefix += pick(atoms);
+        const sample = prefix + payload + pick(suffixes);
+        if (exceededMarkdownBound(sample) !== null) continue;
+        expect(hasProsePayload(parser.parse(sample) as AstNode), JSON.stringify(prefix)).toBe(false);
+      }
+    }
+  }, 20_000);
 });

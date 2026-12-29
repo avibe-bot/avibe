@@ -3,13 +3,15 @@
 // Markdown formatting while staying fast and monotonic across streaming chunks.
 
 export const MARKDOWN_BOUNDS = {
-  maxChars: 500_000,
+  maxChars: 200_000,
   maxBlockDepth: 24,
   maxBlockContainers: 6_000,
   maxTableCells: 20_000,
   maxEmphasisUnitsPerBlock: 400,
   maxBracketDepth: 24,
   maxLinkOpenersPerBlock: 400,
+  // The parser looks back or ahead over its whole paragraph for each of these, so their number is what a paragraph costs.
+  maxMarksPerBlock: 1_500,
   maxLinkedBrackets: 2_000,
   maxFootnoteRefs: 200,
 } as const;
@@ -22,6 +24,7 @@ export type MarkdownBoundReason =
   | 'emphasis'
   | 'bracket-depth'
   | 'link-openers'
+  | 'marks'
   | 'linked-brackets'
   | 'footnotes';
 
@@ -52,6 +55,8 @@ const CH_a = 97;
 const CH_z = 122;
 const CH_PIPE = 124;
 const CH_TILDE = 126;
+
+const MARKS = new Set([...'[]<*_~`&\\|!-'].map(c => c.charCodeAt(0)));
 
 function isSpaceOrTab(code: number): boolean {
   return code === CH_SPACE || code === CH_TAB;
@@ -300,6 +305,13 @@ export function exceededMarkdownBound(text: string): MarkdownBoundReason | null 
   const listCol: number[] = [];
   let totalContainers = 0;
   let canStartIndentedCode = true;
+  // Code is skipped only while we are sure that it is code. What a tab before it means depends on columns that only the
+  // parser knows. From the first such line on nothing is skipped any more: too much counted is plain text, too little is no bound.
+  let sure = true;
+  const stillSure = (from: number, to: number) => {
+    for (let t = from; sure && t < to; t += 1) if (text.charCodeAt(t) === CH_TAB) sure = false;
+    return sure;
+  };
 
   let inTableCols = 0;
   let prevHeaderStart = -1;
@@ -309,6 +321,7 @@ export function exceededMarkdownBound(text: string): MarkdownBoundReason | null 
   let blockEmphasis = 0;
   let blockBracketDepth = 0;
   let blockLinkOpeners = 0;
+  let blockMarks = 0;
   let totalBrackets = 0;
   let hasLinkDef = false;
   let footnoteRefs = 0;
@@ -320,6 +333,7 @@ export function exceededMarkdownBound(text: string): MarkdownBoundReason | null 
     blockEmphasis = 0;
     blockBracketDepth = 0;
     blockLinkOpeners = 0;
+    blockMarks = 0;
     canStartIndentedCode = allowIndentedCode;
   };
 
@@ -491,7 +505,7 @@ export function exceededMarkdownBound(text: string): MarkdownBoundReason | null 
         : 0;
 
     // 4. Indented code block (4+ spaces past current container content column).
-    if (canStartIndentedCode && indent >= baseCol + 4) {
+    if (canStartIndentedCode && indent >= baseCol + 4 && stillSure(pos, i)) {
       totalContainers += lineBq;
       if (totalContainers > MARKDOWN_BOUNDS.maxBlockContainers) return 'block-containers';
       resetBlock(true);
@@ -595,7 +609,7 @@ export function exceededMarkdownBound(text: string): MarkdownBoundReason | null 
     }
 
     // Indented code block beginning on the first line of a list item or inner blockquote.
-    if ((lineListMarkers > 0 || inlineBq > 0) && markerCol - baseForMarker >= 4) {
+    if ((lineListMarkers > 0 || inlineBq > 0) && markerCol - baseForMarker >= 4 && stillSure(pos, i)) {
       resetBlock(true);
       pos = nextPos;
       continue;
@@ -604,7 +618,7 @@ export function exceededMarkdownBound(text: string): MarkdownBoundReason | null 
     // 6. Opening fenced code block (` ``` ` or `~~~`).
     if (markerCol - baseForMarker < 4) {
       const fLen = matchOpeningFenceLen(text, i, lineEnd);
-      if (fLen > 0) {
+      if (fLen > 0 && stillSure(pos, i)) {
         fenceChar = text.charCodeAt(i);
         fenceLen = fLen;
         fenceBq = lineBq + inlineBq;
@@ -625,6 +639,7 @@ export function exceededMarkdownBound(text: string): MarkdownBoundReason | null 
       blockEmphasis = 0;
       blockBracketDepth = 0;
       blockLinkOpeners = 0;
+      blockMarks = 0;
       prevHeaderStart = -1;
       prevHeaderEnd = -1;
       canStartIndentedCode = false;
@@ -645,6 +660,7 @@ export function exceededMarkdownBound(text: string): MarkdownBoundReason | null 
           blockEmphasis = 0;
           blockBracketDepth = 0;
           blockLinkOpeners = 0;
+          blockMarks = 0;
           canStartIndentedCode = false;
           startedTable = true;
         }
@@ -674,6 +690,8 @@ export function exceededMarkdownBound(text: string): MarkdownBoundReason | null 
     let tickRunPos: Map<number, number> | null = null;
     for (let k = i; k < lineEnd; k += 1) {
       const ch = text.charCodeAt(k);
+      // A run of dashes is one, like the runs below.
+      if (MARKS.has(ch) && (ch !== CH_DASH || text.charCodeAt(k - 1) !== CH_DASH) && (blockMarks += 1) > MARKDOWN_BOUNDS.maxMarksPerBlock) return 'marks';
       if (ch === CH_BACKSLASH) {
         if (k + 1 < lineEnd) k += 1;
         continue;
