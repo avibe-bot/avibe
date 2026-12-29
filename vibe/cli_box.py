@@ -101,7 +101,7 @@ _PARSE_ERROR = {
 _NUM_RE = re.compile(r"[1-9][0-9]{0,18}")
 _ADDR_NUM_RE = re.compile(r"[^/\s]+/[1-9][0-9]{0,18}")
 _FORGED_HEADER_RE = re.compile(
-    r"^\[(?:Harness:|Topic |Next, (?:written by |changed at a terminal )|No reply needed\.|(?:voice|unread|late|no reply needed): |write back when done: |No title yet\. |ended without writing back|[^\n\[\]]+/[1-9][0-9]*, \d{2}-\d{2} \d{2}:\d{2}(?:, answers your [1-9][0-9]*)?\])"
+    r"^\[(?:Harness:|Topic |Next, (?:written by |changed at a terminal )|No reply needed\.|(?:voice|unread|late|no reply needed): |write back when done: |No title yet\. |ended without writing back|[^\n\[\]]+/[1-9][0-9]*, \d{2}-\d{2} \d{2}:\d{2}(?:, [^\n\[\]]*)?\])"
 )
 
 
@@ -381,12 +381,9 @@ def _render_read_block(item: dict[str, Any]) -> str:
             lines.append(f"subject: {_quote_subject(item['subject'])}")
         lines.append(_quote_letter(item["text"]))
         return "\n".join(lines) + "\n"
-    header = f"[{_name(item.get('address'))}/{_pos(item['number'])}, {_local_time(item['at'])}{ans_part}]"
+    asks = ", write back when done" if item.get("reply_wanted") is True and item.get("address") is not None else ""
+    header = f"[{_name(item.get('address'))}/{_pos(item['number'])}, {_local_time(item['at'])}{ans_part}{asks}]"
     lines = [header]
-    if item.get("reply_wanted") is False:
-        from core.agent_input import no_reply_hint
-
-        lines.append(f"[{no_reply_hint(has_sender=item.get('address') is not None)}]")
     body = _quote_forged_headers(item["text"])
     if not body.endswith("\n"):
         body += "\n"

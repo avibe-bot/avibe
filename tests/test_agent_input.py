@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from core.agent_input import NO_REPLY_HOW, UNREAD_HOW, VOICE_HOW, WRITE_BACK_HOW, AgentInputMetadata, without_legacy_metadata
+from core.agent_input import UNREAD_HOW, VOICE_HOW, WRITE_BACK_HOW, AgentInputMetadata, without_legacy_metadata
 from vibe.i18n import get_supported_languages, get_translator
 
 
@@ -201,13 +201,12 @@ def test_every_harness_input_names_its_source_on_its_first_line(tmp_path, trigge
             id="cli-with-legacy-callback",
         ),
         pytest.param({"source_kind": "cli"}, None, id="cli-without-callback"),
-        pytest.param({"source_kind": "agent", "source_actor": "ses_main", "no_reply": True},
-                     "No reply needed. If you do not do it, tell the sender.", id="no-reply-from-bot"),
+        # Nothing is asked, so nothing is said of it (Product, 2026-12-29).
+        pytest.param({"source_kind": "agent", "source_actor": "ses_main", "no_reply": True}, None, id="nothing-asked-by-a-bot"),
         pytest.param({"source_kind": "agent", "source_actor": "sescaller01", "message_sender": "sescaller01",
-                      "message_number": 50414, "no_reply": True},
-                     "No reply needed. If you do not do it, tell the sender.", id="numbered-no-reply"),
+                      "message_number": 50414, "no_reply": True}, None, id="numbered-and-nothing-asked"),
         pytest.param({"source_kind": "cli", "no_reply": True}, "No reply needed.", id="no-reply-from-cli"),
-        pytest.param({"source_kind": "agent", "source_actor": "seschild01", "no_reply": True}, "No reply needed. If you do not do it, tell the sender.", id="no-reply-from-own-delegate"),
+        pytest.param({"source_kind": "agent", "source_actor": "seschild01", "no_reply": True}, None, id="nothing-asked-by-an-own-delegate"),
         pytest.param(
             {"source_kind": "callback", "source_actor": "run-0", "parent_run_id": "run-0",
              "source_session_id": "seschild01", "callback_session_id": "sescaller01"},
@@ -225,7 +224,7 @@ def test_an_agent_run_input_says_where_its_result_goes(tmp_path, metadata, hint)
     rendered = prepared.render("Review the login flow.", SimpleNamespace(include_time_info=False))
     lines = rendered.splitlines()
     assert lines[0].startswith("[Harness: ") and lines[0].endswith(", no reply needed]") is bool(hint and hint.startswith("No reply"))
-    how = [] if hint in (None, "No reply needed.") else [NO_REPLY_HOW if hint.startswith("No reply") else WRITE_BACK_HOW]
+    how = [] if hint in (None, "No reply needed.") else [WRITE_BACK_HOW]
     assert lines[1:] == [*how, "Review the login flow."]
 
 

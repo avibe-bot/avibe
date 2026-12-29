@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
 from core.agent_core.messages import ImageBlock, TextBlock, UserMessage
-from core.agent_input import harness_hint, harness_source, im_dispatch_text, released_harness_hint
+from core.agent_input import harness_hint, harness_source, im_dispatch_text, released_harness_hints
 from storage.models import message_deliveries, messages
 
 
@@ -138,8 +138,7 @@ def host_only_input(
 def _written_hint(spec: dict, session: str, header: str) -> str:
     """The hint in a header without stored member records: the one its own release wrote."""
     lines = header.removeprefix(_handoff_from_header(header) + "\n\n").splitlines()
-    hints = (harness_hint(spec, receiver=session), released_harness_hint(spec, receiver=session))
-    return next((hint for hint in hints if f"[{hint}]" in lines), "")
+    return next((hint for hint in released_harness_hints(spec, receiver=session) if f"[{hint}]" in lines), "")
 
 
 def _legacy(original: UserMessage, content: dict, meta: dict, ids: list[str], session: str, digests: dict):

@@ -43,9 +43,7 @@ Each trigger creates a Run. People see all three in the app under Timers & waits
 Title every new Session; `delegate-work` picks Agent, model, effort. Put text under `<<'MSG_END'` (double quotes expand `$` and backticks); `vibe agent run`, `vibe task` and `vibe watch` also take `--message '<line>'` for one plain line.
 
 ### Reporting
-A result comes as a letter; nothing waits inline. Failures report at once. Who owes you an answer and is idle is named once: `product is idle, your 50412 "…" has no answer`, never while it works or waits (`vibe who`).
-
-`--no-reply`: no answer is owed.
+A result comes as a letter; nothing waits inline. Failures report at once. Whoever you asked (`--ask`, `vibe agent run`) and who then sits idle for half an hour is named once: `product is idle, your 50412 "…" has no answer`.
 
 ### Tasks and Watches
 Use `--at` only for real clock constraints (a user-chosen time, low-traffic window, timeout check)—not to guess when upstream work or shared resources finish, nor to look at intervals (let the upstream Session hand off on completion, or use a `Watch`).

@@ -6835,8 +6835,6 @@
       "source": "Source",
       "parentRun": "Parent run",
       "callback": "Callback",
-      "replyPolicy": "Reply policy",
-      "noReply": "No reply needed",
       "notifyOnFailure": "Notify on failure",
       "effort": "effort {{value}}",
       "waitingSince": "Waiting since",

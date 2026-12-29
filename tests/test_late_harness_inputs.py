@@ -417,7 +417,8 @@ def test_a_single_letter_read_again_after_a_restart_says_what_it_said(managers, 
     _run(engine, "A", "A", source_kind="agent", source_actor="sesabc1234567", created_at="2026-11-29T11:00:00Z")
     row = _row(engine, "A")
     before = _render(manager, [row]).splitlines()
-    asks = "no reply needed" if quiet else "write back when done"
-    assert before[0] == f"[Harness: agent run A from #<sesabc1234567>, written 16:45, 70 minutes late, {asks}]"
+    asks = "" if quiet else ", write back when done"
+    assert before[0] == f"[Harness: agent run A from #<sesabc1234567>, written 16:45, 70 minutes late{asks}]"
     _accept(engine, [row])
-    assert _render(manager, [_row(engine, "A")]).splitlines()[:3] == before[:3]
+    above = 2 if quiet else 3
+    assert _render(manager, [_row(engine, "A")]).splitlines()[:above] == before[:above]

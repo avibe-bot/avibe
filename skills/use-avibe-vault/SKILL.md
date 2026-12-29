@@ -19,7 +19,7 @@ Core concepts:
 - In `vibe vault list` / `find`, a keypair row's `agent_signable: true` means the Agent may call `vibe vault sign`; it does **not** mean signing is approval-free. Read `always_ask: true` for the current ask-before-signing policy. These are independent: a standard keypair can be agent-signable while still requiring approval for every signature.
 
 Rules:
-- After an approval Avibe resumes this Session by itself; Vault's `--no-callback` turns that off. `vibe send --no-reply` has nothing to do with it.
+- After an approval Avibe resumes this Session by itself; Vault's `--no-callback` turns that off.
 - Refer to secrets only by secret name, record ref (`NAME.field`), tag, or skill tag.
 - Static secrets can be used with `run` / `fetch`; keypair secrets can only be used with `vibe vault sign`. Keypairs do not accept field refs.
 - HD signing requires `--chain evm|bitcoin|solana`; `--account N` defaults to 0 and must appear in the listed enabled accounts (0–19). EVM uses recoverable ECDSA; Solana uses Ed25519. HD Bitcoin adds optional `--address-type p2pkh|p2wpkh|p2tr`; a protected wallet accepts `p2pkh`/`p2wpkh` only when that account lists them: Legacy/Native SegWit use low-S `ecdsa-secp256k1-der`, Taproot uses `schnorr-secp256k1-bip341-keypath`. Omission remains the original Taproot default. Omit `--scheme`, or supply the matching scheme. `--address-type` requires `--chain bitcoin`; all three HD selectors (`--chain`, `--account`, `--address-type`) are errors on ordinary keypairs, whose existing scheme-based commands remain unchanged.
