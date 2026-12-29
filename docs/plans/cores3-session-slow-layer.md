@@ -667,3 +667,33 @@ this worktree lacks its local Vite/TypeScript dependencies and resolved an old
 global `tsc`; no successful candidate UI build is claimed by that attempt.
 The complete candidate still requires independent exact-head review and fresh
 GitHub checks before delivery.
+
+### Short-clip diagnostic parity closure
+
+Independent review of `e5c1025776843cd866ce031bf3a2984f7c3ca939` confirmed
+the two lifecycle closures and their shared-consumer compatibility, but found
+one new nonblocking P3: the managed host converted an upstream short-clip
+failure to a successful `not_heard` response without its diagnostic detail.
+This is the sixth findings-bearing head; "no blocking findings" was not
+recorded as "zero findings." The orchestrator independently reproduced the
+missing 502 detail and approved only this diagnostic closure in decision 2145.
+
+The host now carries the existing typed `VoiceUpstreamFailure.detail` on that
+recovered response. The plugin uses the same fixed diagnostic predicate as
+`HostFailure`, extracted without changing its allowed values, before adding
+`stt_failure` to the turn log. The host still owns short-clip recovery; phases,
+budgets, receipt matching and permissions do not change.
+
+The existing real managed WSS/UDS/local-HTTP consumer test now covers short
+502, successful 200 with an empty transcript, and long 502. Before the fix,
+only the short-502 diagnostic assertion failed; the two controls passed.
+Successful empty transcription has no failure diagnostic, and upstream
+response text is absent from both IPC payloads and the listener's log.
+The independent 845-case run and three repeated 67-case lifecycle runs belong
+to the preceding e5c1 head, not this follow-up.
+
+After the diagnostic fix, compatibility, realtime, slow-budget and the existing
+legacy short-clip refusal regression pass 100 cases without skips. Changed
+Python files pass Ruff, and the whitespace check passes. The UI build is being
+prepared with the worktree's lockfile and an isolated HOME/npm configuration
+and cache; its outcome must be recorded separately before any push.

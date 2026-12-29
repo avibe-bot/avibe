@@ -15,7 +15,7 @@ from aiohttp import WSMsgType, web
 from .attempt import confirm
 from .codec import FRAME_MS, MAX_FRAMES, NO_SPEECH_FRAMES, SHORT_CLIP_FRAMES, Codec, Utterance
 from .controls import DeviceControls
-from .host import Host, HostFailure
+from .host import Host, HostFailure, failure_detail
 from .pairing import Pairing
 
 WAKE_IDS = {"xiaowai-xiaowai", "hi-xiaowai", "xiaowai-tongxue"}
@@ -475,6 +475,9 @@ class Conversation:
                 return "", "not_heard"
             raise
         if session_mode and transcript.get("outcome") == "not_heard":
+            detail = failure_detail(transcript.get("failure_detail"))
+            if detail is not None:
+                self.turn_log["stt_failure"] = detail
             return "", "not_heard"
         text = transcript["text"]
         words = re.sub(r"[\s。！？,.!?，、…]", "", text)

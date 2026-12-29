@@ -338,9 +338,9 @@ async def test_managed_reply_plays_and_matching_wire_drain_settles_it(device_run
     assert len(runtime.tool.calls) == 1
 
 
-@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize(("short", "status"), [(False, 502), (True, 502), (True, 200)])
 async def test_managed_stt_failure_reaches_plugin_without_changing_short_clip_policy(
-    device_runtime, monkeypatch, short,
+    device_runtime, monkeypatch, short, status,
 ):
     """A real managed peer carries safe STT diagnostics; only the host recovers short clips."""
     runtime = device_runtime
@@ -349,6 +349,8 @@ async def test_managed_stt_failure_reaches_plugin_without_changing_short_clip_po
     async def transcribe(request):
         requests.append(await request.read())
         await asyncio.sleep(.06)
+        if status == 200:
+            return web.json_response({"text": ""})
         return web.Response(status=502, text="private provider failure body")
 
     async def speech(request):
@@ -395,6 +397,10 @@ async def test_managed_stt_failure_reaches_plugin_without_changing_short_clip_po
                 "stt", "voice_upstream_unavailable", 502,
             )
             assert turn["stt_ms"] >= 50 and spoken == []
+        if status == 502:
+            assert payload.get("failure_detail") == turn.get("stt_failure") == 502
+        else:
+            assert "failure_detail" not in payload and "stt_failure" not in turn
         assert "private provider failure body" not in json.dumps(rows)
         assert "private provider failure body" not in json.dumps([call[3] for call in calls])
         assert runtime.tool.calls == []

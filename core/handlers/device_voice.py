@@ -498,6 +498,8 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
                 if not args.get("short_clip", False) or str(error) != "voice_upstream_unavailable":
                     raise
                 payload = {"text": "", "outcome": "not_heard"}
+                if isinstance(error, VoiceUpstreamFailure):
+                    payload["failure_detail"] = error.detail
             await sessions.check(peer, conversation)
             conversation.unheard_request = args["request_id"] if not re.sub(r"[\s。！？,.!?，、…]", "", payload["text"]) else None
             if conversation.unheard_request:
