@@ -459,7 +459,8 @@ async def test_no_wire_start_before_host_marker_ack_or_after_processing_deadline
             assert receipts == [
                 {"conversation_id": "conversation", "request_id": "request",
                  "segment_ids": ["s1", "s2"], "phase": "started"},
-                {"conversation_id": "conversation", "request_id": "request", "segment_ids": ["s1", "s2"]},
+                {"conversation_id": "conversation", "request_id": "request", "segment_ids": ["s1", "s2"],
+                 "_admission_deadline": 1140.0},
             ]
         else:
             with pytest.raises(ValueError, match="^deadline$"):

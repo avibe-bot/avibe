@@ -250,7 +250,7 @@ async def device_runtime(device_codec, device_home, tmp_path, monkeypatch, publi
             controller.vibe_agent_store.close()
 
 
-async def test_disconnect_during_tool_keeps_the_bound_session_reply(device_runtime):
+async def test_disconnect_during_tool_keeps_the_bound_session_reply(device_runtime, monkeypatch):
     """Voice waiting ends; real admitted work completes and publishes its committed Web row once."""
     from avibe_device import v2_service
     from avibe_device.codec import Codec
@@ -342,7 +342,41 @@ async def test_disconnect_during_tool_keeps_the_bound_session_reply(device_runti
                 stop = await ws.receive_json(timeout=8)
                 assert stop == {**start, "state": "stop"}
                 await ws.send_json(stop)
-                following = await _drain(ws)
+                # Exercise the actual signed connection's drain IPC while a
+                # second connection owns SQLite's writer. Only release it in
+                # the retry gap after BEGIN IMMEDIATE returned SQLITE_BUSY.
+                import threading
+                import time
+                from core.handlers import device_session
+
+                loop = asyncio.get_running_loop()
+                busy, resume = asyncio.Event(), threading.Event()
+                def pause(seconds):
+                    loop.call_soon_threadsafe(busy.set)
+                    assert resume.wait(5)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(device_session, "time", SimpleNamespace(
+                        time=time.time, monotonic=time.monotonic, monotonic_ns=time.monotonic_ns, sleep=pause))
+                    blocker = runtime.engine.connect()
+                    blocker.exec_driver_sql("BEGIN IMMEDIATE")
+                    draining = asyncio.create_task(_drain(ws))
+                    waiting = asyncio.create_task(busy.wait())
+                    try:
+                        done, _ = await asyncio.wait({draining, waiting}, timeout=8, return_when=asyncio.FIRST_COMPLETED)
+                        if draining in done:
+                            await draining
+                        assert waiting in done and not draining.done()
+                        blocker.rollback()
+                        resume.set()
+                        following = await asyncio.wait_for(draining, 8)
+                    finally:
+                        resume.set()
+                        blocker.rollback()
+                        blocker.close()
+                        waiting.cancel()
+                        draining.cancel()
+                        await asyncio.gather(waiting, draining, return_exceptions=True)
                 assert following["request_id"] != start["request_id"]
                 assert runtime.speech_texts[-1] == ANSWER
                 await ws.close()

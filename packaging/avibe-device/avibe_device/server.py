@@ -789,6 +789,7 @@ class Conversation:
         await asyncio.wait_for(self._play(frame_stream(), log, played), PLAYBACK_SECONDS)
 
     async def _play(self, frames, log, played):
+        deadline = time.monotonic() + PLAYBACK_SECONDS
         self.playback_id = str(uuid4())
         await self.send("tts", "start", playback=True)
         await self.ack("playback", "started", playback=True)
@@ -808,7 +809,9 @@ class Conversation:
         await self.ack("playback", "drained", playback=True)
         if played:
             await self.host.call("playback", conversation_id=self.conversation_id,
-                                 request_id=self.request_id, segment_ids=played)
+                                 request_id=self.request_id, segment_ids=played,
+                                 **({"_admission_deadline": time.time() + max(0, deadline - time.monotonic())}
+                                    if self.session_mode else {}))
 
 
 def create_app(pairing: Pairing, host=None, *, inactivity=20, threshold=600, settling=0.2,

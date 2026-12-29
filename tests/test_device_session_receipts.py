@@ -81,6 +81,14 @@ class ReceiptHarness:
         self.conversation = self.owner._conversation(response["conversation_id"])
         return self.conversation
 
+    def read(self, rid):
+        from storage import surface_text
+
+        with self.engine.connect() as conn:
+            binding = self.conversation.binding
+            state = surface_text._status(conn, binding, rid)
+            return state, surface_text._output_page(conn, binding, state, 0)
+
     async def reserve(self, body="Original question", *, rid=None):
         rid = rid or str(uuid4())
         state, _ = await self.owner.submit(self.peer, self.conversation, rid, body)
@@ -228,7 +236,7 @@ async def test_fallback_hands_off_a_compound_instruction_without_polling(receipt
     async def must_not_poll(*_):
         pytest.fail("a fresh handoff must not read a reply")
 
-    monkeypatch.setattr(h.owner, "read", must_not_poll)
+    monkeypatch.setattr(h.owner, "recovery_results", must_not_poll)
     rid, _ = await h.answer("Hello, check the build.")
     assert h.speech == ["I'll ask Vibey to handle it."]
     assert h.conversation.envelope.source_request_id is None
@@ -409,7 +417,7 @@ async def test_steered_capture_uses_terminal_truth_and_its_own_addressed_output(
     rid = await h.reserve("Update")
     row = h.complete(rid, body, steered_from=old, addressed=True, outcome=outcome)
     before = h.counts()
-    state, page, *_ = await h.owner.read(h.peer, h.conversation, rid)
+    state, page = h.read(rid)
     assert state["stream_request_id"] == old and page["outputs"][0]["output_id"] == row["id"]
     await h.answer()
     playable = outcome == "completed" and body == "Update result."
@@ -776,7 +784,7 @@ async def test_shared_output_attribution_controls_recovery(receipt_owner, mixed,
     h = receipt_owner
     rid = await h.reserve()
     h.complete(rid, "Attributed answer.", mixed=mixed, addressed=addressed)
-    status, page, *_ = await h.owner.read(h.peer, h.conversation, rid)
+    status, page = h.read(rid)
     assert status["completed"] and bool(page["outputs"]) is audible
     await h.answer()
     assert h.speech == (["Attributed answer."] if audible else [])
@@ -884,3 +892,248 @@ async def test_expired_window_scan_stays_read_only_and_off_loop(receipt_owner, m
     assert sum("SELECT session_turns.terminal_at" in sql for sql in queries) == 128
     assert not any("FROM messages INDEXED" in sql or sql.startswith(("INSERT", "UPDATE", "DELETE")) for sql in queries)
     print(f"Expired window: {len(queries)} statements, {elapsed * 1000:.1f} ms")
+
+
+@pytest.mark.parametrize("during_retry", ["release", "exhaust", "deadline", "unpair", "replace"])
+async def test_real_drain_writer_contention_retries_only_current_receipt(receipt_owner, monkeypatch, during_retry):
+    import threading
+    import time
+    from core.handlers import device_session
+
+    h = receipt_owner
+    rid = await h.reserve()
+    row = h.complete(rid, "A completed result.")
+    await h.answer()
+    old = h.conversation
+    envelope = old.envelope
+    await h.owner.playback(h.peer, old.id, envelope.request_id, envelope.segments, phase="started")
+    # A real second SQLite connection conflicts at BEGIN IMMEDIATE. Pause in
+    # the retry gap, after both the Store lock and the attempted connection left.
+    loop = asyncio.get_running_loop()
+    busy = asyncio.Event()
+    resume = threading.Event()
+    offset = 0
+    attempts = []
+
+    def pause(seconds):
+        attempts.append(seconds)
+        loop.call_soon_threadsafe(busy.set)
+        assert resume.wait(5)
+
+    monkeypatch.setattr(device_session, "time", SimpleNamespace(
+        time=lambda: time.time() + offset, monotonic=lambda: time.monotonic() + offset,
+        monotonic_ns=time.monotonic_ns, sleep=pause))
+    blocker = h.engine.connect()
+    blocker.exec_driver_sql("BEGIN IMMEDIATE")
+    deadline = time.time() + 1.5 if during_retry == "deadline" else None
+    drain = asyncio.create_task(h.owner.playback(h.peer, old.id, envelope.request_id, envelope.segments, **({"deadline": deadline} if deadline is not None else {})))
+    waiting = asyncio.create_task(busy.wait())
+    try:
+        done, _ = await asyncio.wait({drain, waiting}, timeout=4, return_when=asyncio.FIRST_COMPLETED)
+        if drain in done:
+            await drain  # The previous head raises actual SQLITE_BUSY here.
+        assert waiting in done and not drain.done()
+        if during_retry == "exhaust":
+            offset = device_session.WRITE_RETRY_SECONDS + 1
+        elif during_retry == "deadline":
+            offset = 1.6
+        elif during_retry == "unpair":
+            await asyncio.to_thread(h.store.unpair, old.binding.binding_id)
+        elif during_retry == "replace":
+            await h.open()
+            await h.answer()
+            newer_envelope = h.conversation.envelope
+        if during_retry == "release":
+            blocker.rollback()
+        resume.set()
+        if during_retry == "release":
+            await asyncio.wait_for(drain, 4)
+        else:
+            reason = "deadline_expired" if during_retry == "deadline" else "device_session_(busy|unavailable)"
+            with pytest.raises(ValueError, match=reason):
+                await asyncio.wait_for(drain, 4)
+    finally:
+        resume.set()
+        blocker.rollback()
+        blocker.close()
+        waiting.cancel()
+        await asyncio.gather(drain, waiting, return_exceptions=True)
+    assert attempts and old.envelope is None
+    if during_retry == "release":
+        assert list(h.pending_entries[rid]["settled"]) == [row["id"]]
+        assert len(attempts) == 1
+    else:
+        assert h.pending_entries[rid]["settled"] == {}
+    if during_retry == "replace":
+        assert h.owner.conversations == {h.conversation.id: h.conversation}
+        assert h.conversation.envelope is newer_envelope
+        assert h.speech == ["A completed result."]
+
+
+async def test_drain_write_failure_releases_only_attempted_envelope(receipt_owner, monkeypatch):
+    from storage import device_pending
+    from sqlalchemy.exc import OperationalError
+
+    h = receipt_owner
+    rid = await h.reserve()
+    h.complete(rid, "Still waiting.")
+    await h.answer()
+    attempts = []
+
+    def fail(*args):
+        attempts.append(True)
+        raise OperationalError("INSERT", (), RuntimeError("fixture write failure"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(device_pending, "_save", fail)
+        with pytest.raises(OperationalError):
+            await h.drain()
+    assert attempts == [True] and h.pending_entries[rid]["settled"] == {}
+    assert h.conversation.envelope is None
+    await h.answer()
+    assert h.speech == ["Still waiting."]
+    await h.drain()
+    assert h.pending_entries[rid]["settled"]
+
+
+async def test_open_read_failure_preserves_old_owner(receipt_owner, monkeypatch):
+    h = receipt_owner
+    old = h.conversation
+
+    def fail(*args):
+        raise ValueError("fixture presentation failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(h.owner, "_display_name", fail)
+        with pytest.raises(ValueError, match="fixture presentation failure"):
+            await h.open()
+    assert not old.closed and h.owner.conversations == {old.id: old}
+    await h.answer("hello")
+    await h.drain()
+
+
+async def test_cancelled_open_before_publication_keeps_old_owner(receipt_owner, monkeypatch):
+    import threading
+    from contextlib import contextmanager
+
+    h = receipt_owner
+    old = h.conversation
+    entered, exited = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    original = h.owner._display_name
+    bound = h.owner._bound
+
+    def blocked(*args):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return original(*args)
+
+    @contextmanager
+    def observe(*args, **kwargs):
+        try:
+            with bound(*args, **kwargs) as value:
+                yield value
+        finally:
+            if kwargs.get("binding_id"):
+                loop.call_soon_threadsafe(exited.set)
+
+    monkeypatch.setattr(h.owner, "_display_name", blocked)
+    monkeypatch.setattr(h.owner, "_bound", observe)
+    opening = asyncio.create_task(h.open())
+    try:
+        await asyncio.wait_for(entered.wait(), 4)
+        opening.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(opening, 4)
+        assert not old.closed and h.owner.conversations == {old.id: old}
+    finally:
+        release.set()
+        await asyncio.gather(opening, return_exceptions=True)
+        await asyncio.wait_for(exited.wait(), 4)
+    assert not old.closed and h.owner.conversations == {old.id: old}
+
+
+@pytest.mark.parametrize("replace_before_cancel", [False, True])
+async def test_cancelled_open_after_publication_revokes_only_its_candidate(receipt_owner, monkeypatch, replace_before_cancel):
+    import threading
+    from contextlib import contextmanager
+
+    h = receipt_owner
+    old = h.conversation
+    published, exited = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    bound = h.owner._bound
+    first = True
+
+    @contextmanager
+    def pause_after_publish(*args, **kwargs):
+        nonlocal first
+        with bound(*args, **kwargs) as value:
+            yield value
+        if first and kwargs.get("binding_id"):
+            first = False
+            loop.call_soon_threadsafe(published.set)
+            try:
+                assert release.wait(5)
+            finally:
+                loop.call_soon_threadsafe(exited.set)
+
+    monkeypatch.setattr(h.owner, "_bound", pause_after_publish)
+    opening = asyncio.create_task(h.open())
+    try:
+        await asyncio.wait_for(published.wait(), 4)
+        [candidate] = h.owner.conversations.values()
+        assert old.closed and candidate is not old
+        newer = await h.open() if replace_before_cancel else None
+        opening.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(opening, 4)
+        assert candidate.closed
+        assert h.owner.conversations == ({newer.id: newer} if newer else {})
+    finally:
+        release.set()
+        await asyncio.gather(opening, return_exceptions=True)
+        await asyncio.wait_for(exited.wait(), 4)
+
+
+async def test_cross_launch_exact_retry_confirms_only_original_handoff(receipt_owner):
+    h = receipt_owner
+    prior = await h.reserve("Earlier request")
+    h.complete(prior, "Earlier result.")
+    rid = await h.reserve("Original question")
+    before = h.counts()
+    h.launch = replace(h.launch, launch_id="another-launch")
+    await h.open()
+    await h.answer("Original question", rid=rid)
+    assert h.speech == ["I'll ask Vibey to handle it."]
+    await h.drain()
+    assert h.counts() == before and not h.pending_entries[prior]["settled"]
+    h.complete(rid, "Original result.")
+    completed = h.counts()
+    _, response = await h.answer("Original question", rid=rid)
+    assert response["outcome"] == "silent" and not h.speech
+    assert h.counts() == completed
+    assert not h.pending_entries[rid]["settled"] and not h.pending_entries[prior]["settled"]
+
+
+async def test_optional_write_that_rolls_back_real_outer_transaction_cannot_acknowledge_work(receipt_owner):
+    from sqlalchemy.exc import SQLAlchemyError
+
+    h = receipt_owner
+    before = h.counts()
+    # Disposable fixture only: SQLite itself aborts the complete transaction,
+    # rather than merely refusing a statement inside the optional savepoint.
+    with h.engine.begin() as conn:
+        conn.exec_driver_sql(f"""CREATE TRIGGER fail_pending_fixture BEFORE INSERT ON state_meta
+            WHEN NEW.key = '{voice_hardware_setting.PENDING_KEY}'
+            BEGIN SELECT RAISE(ROLLBACK, 'fixture outer rollback'); END""")
+    try:
+        with pytest.raises(SQLAlchemyError):
+            await h.answer("Original question")
+        assert h.counts() == before and not h.pending_entries
+        assert not h.dispatches and not h.speech and h.conversation.envelope is None
+    finally:
+        with h.engine.begin() as conn:
+            conn.exec_driver_sql("DROP TRIGGER fail_pending_fixture")

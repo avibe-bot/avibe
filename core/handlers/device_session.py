@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import threading
 import time
 from uuid import uuid4
 
@@ -23,6 +24,24 @@ from vibe.i18n import t
 
 POLICY = "device_voice_session_v1"
 REPLY_MARGIN_SECONDS = .2
+WRITE_RETRY_SECONDS = 2
+
+
+class _WriterBusy(Exception):
+    """BEGIN IMMEDIATE failed before any mutation in this attempt."""
+
+
+def _retry_writer(operation, deadline):
+    budget = WRITE_RETRY_SECONDS if deadline is None else min(WRITE_RETRY_SECONDS, max(0, deadline - time.time()))
+    until = time.monotonic() + budget
+    while True:
+        if time.monotonic() >= until:
+            raise ValueError("deadline_expired" if deadline is not None and time.time() >= deadline else "device_session_busy")
+        try:
+            return operation(until)
+        except _WriterBusy:
+            # BEGIN failed and the connection and Store flock have been released.
+            time.sleep(min(.02, max(0, until - time.monotonic())))
 
 
 @dataclass(frozen=True)
@@ -84,7 +103,7 @@ class DeviceSessions:
         return aid
 
     @contextmanager
-    def _bound(self, peer, binding=None, *, binding_id=None, generation=None, write=False, deadline=None, conversation=None):
+    def _bound(self, peer, binding=None, *, binding_id=None, generation=None, write=False, deadline=None, conversation=None, after_read=None, cancelled=None):
         """Lock order: plugin binding lock, then SQLite. Management never waits on IPC.
 
         The launcher verifier performs no inverse management-lock acquisition.
@@ -107,7 +126,7 @@ class DeviceSessions:
                 conn.exec_driver_sql("PRAGMA busy_timeout = 10")
                 conn.rollback()
             try:
-                with store._locked(deadline=deadline):
+                with store._locked(deadline=deadline, cancelled=cancelled):
                     if conversation is not None and conversation.closed:
                         raise ValueError("device_session_unavailable")
                     if self.listeners.verify_peer(peer) != launch:
@@ -118,7 +137,14 @@ class DeviceSessions:
                             or current["binding_id"] != binding_id or row["generation"] != generation):
                         raise ValueError("device_session_unavailable")
                     with conn.begin():
-                        conn.exec_driver_sql("BEGIN IMMEDIATE" if write else "BEGIN")
+                        try:
+                            conn.exec_driver_sql("BEGIN IMMEDIATE" if write else "BEGIN")
+                        except Exception as error:
+                            from storage.db import _is_sqlite_busy
+
+                            if write and _is_sqlite_busy(error):
+                                raise _WriterBusy from error
+                            raise
                         if not voice_hardware_setting.enabled(conn):
                             raise ValueError("device_session_unavailable")
                         aid = self._agent(conn, current["bot"])
@@ -126,6 +152,10 @@ class DeviceSessions:
                         if binding is not None and actual != binding:
                             raise ValueError("device_session_unavailable")
                         yield conn, actual
+                    if after_read is not None:
+                        # The read transaction finished successfully; the Store
+                        # flock still serializes publication with drain writers.
+                        after_read()
             finally:
                 if old_timeout is not None:
                     from sqlalchemy.exc import SQLAlchemyError
@@ -142,18 +172,58 @@ class DeviceSessions:
         if (set(args) != {"action", "device_id", "binding_id", "generation"}
                 or args["device_id"] != args["binding_id"] or type(args["generation"]) is not int):
             raise ValueError("invalid_device_request")
-        def resolve():
-            with self._bound(peer, binding_id=args["binding_id"], generation=args["generation"]) as (conn, binding):
-                # Serialize conversation replacement with the same Store flock
-                # used by the receipt writer, before returning to the event loop.
+        cancelled = threading.Event()
+        publishing = threading.Lock()
+        candidate = None
+        published = False
+
+        def publish():
+            nonlocal published
+            if cancelled.is_set():
+                return
+            if self.listeners.verify_peer(peer) != candidate.binding.launch:
+                raise ValueError("device_session_unavailable")
+            with publishing:
+                if cancelled.is_set():
+                    return
                 for key, old in list(self.conversations.items()):
-                    if old.binding.launch.model == binding.launch.model:
+                    if old.binding.launch.model == candidate.binding.launch.model:
                         old.closed = True
                         self.conversations.pop(key)
-                conversation = Conversation(str(uuid4()), binding, display_name=self._display_name(conn, binding))
-                self.conversations[conversation.id] = conversation
-                return conversation
-        conversation = await asyncio.to_thread(resolve)
+                self.conversations[candidate.id] = candidate
+                published = True
+
+        def resolve():
+            nonlocal candidate
+            with self._bound(peer, binding_id=args["binding_id"], generation=args["generation"],
+                             after_read=publish, cancelled=cancelled) as (conn, binding):
+                candidate = Conversation(str(uuid4()), binding, display_name=self._display_name(conn, binding))
+            return candidate
+
+        def revoke():
+            from avibe_device.v2 import Store
+
+            with Store(candidate.binding.launch.root)._locked():
+                if self.conversations.get(candidate.id) is candidate:
+                    candidate.closed = True
+                    self.conversations.pop(candidate.id)
+
+        task = asyncio.create_task(asyncio.to_thread(resolve))
+        try:
+            conversation = await asyncio.shield(task)
+        except BaseException:
+            with publishing:
+                cancelled.set()
+                acquired = published
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            if acquired:
+                # Only a published candidate needs a landed cleanup. A newer
+                # owner is never touched, even if it wins the Store lock first.
+                step, _ = await land_step(asyncio.to_thread(revoke))
+                step.result()
+            # A blocked read that never published can finish on its worker.
+            # The cancellation fence prevents it from replacing the owner.
+            raise
         return {"conversation_id": conversation.id, "execution_policy": POLICY, "device_control": True}
 
     def _conversation(self, cid):
@@ -202,33 +272,21 @@ class DeviceSessions:
         rid, text = transcript({"type": "input.text", "request_id": request_id, "text": text})
         if rid not in conversation.requests and len(conversation.requests) >= 128:
             raise ValueError("device_request_limit")
-        def reserve():
-            from storage.db import _is_sqlite_busy
+        def reserve(until):
+            with self._bound(peer, conversation.binding, write=True, deadline=until, conversation=conversation) as (conn, binding):
+                if deadline is not None and time.time() >= deadline:
+                    raise ValueError("deadline_expired")
+                from avibe_device.v2 import Store
 
-            until = time.monotonic() + min(2, max(0, deadline - time.time()) if deadline is not None else 2)
-            while True:
-                if time.monotonic() >= until:
-                    raise ValueError("deadline_expired" if deadline is not None else "device_session_busy")
-                try:
-                    with self._bound(peer, conversation.binding, write=True, deadline=until, conversation=conversation) as (conn, binding):
-                        if deadline is not None and time.time() >= deadline:
-                            raise ValueError("deadline_expired")
-                        from avibe_device.v2 import Store
-
-                        store = Store(binding.launch.root)
-                        protected = conversation.envelope.source_request_id if conversation.envelope else None
-                        state, created = device_pending.reserve(conn, store, binding, rid, text, protected=protected)
-                        eligible = created or device_pending.contains(conn, store, binding, rid)
-                        name = self._display_name(conn, binding)
-                        if deadline is not None and time.time() >= deadline:
-                            raise ValueError("deadline_expired")
-                    return state, eligible, name
-                except Exception as error:
-                    if not _is_sqlite_busy(error):
-                        raise
-                # No Store lock or SQLite connection survives this retry gap.
-                time.sleep(min(.02, max(0, until - time.monotonic())))
-        step, cancelled = await land_step(asyncio.to_thread(reserve))
+                store = Store(binding.launch.root)
+                protected = conversation.envelope.source_request_id if conversation.envelope else None
+                state, created = device_pending.reserve(conn, store, binding, rid, text, protected=protected)
+                eligible = created or device_pending.contains(conn, store, binding, rid)
+                name = self._display_name(conn, binding)
+                if deadline is not None and time.time() >= deadline:
+                    raise ValueError("deadline_expired")
+            return state, eligible, name
+        step, cancelled = await land_step(asyncio.to_thread(_retry_writer, reserve, deadline))
         state, eligible, conversation.display_name = step.result()
         # Handoff is synchronous after the atomic reservation, including when
         # disconnect arrived during that reservation. It owns no audio waiter.
@@ -239,19 +297,6 @@ class DeviceSessions:
         if cancelled:
             raise asyncio.CancelledError
         return state, eligible
-
-    async def read(self, peer, conversation, rid):
-        def read():
-            with self._bound(peer, conversation.binding, conversation=conversation) as (conn, binding):
-                status = surface_text._status(conn, binding, rid)
-                page = surface_text._output_page(conn, binding, status, 0)
-                name = self._display_name(conn, binding)
-                contacts = surface_text.mail_names_in(conn, page["outputs"])
-                return status, page, name, contacts
-        result = await asyncio.to_thread(read)
-        if conversation.closed:
-            raise ValueError("device_session_unavailable")
-        return result
 
     def _language(self):
         return getattr(self.controller.config, "language", "en")
@@ -315,7 +360,9 @@ class DeviceSessions:
         if reply is None:
             state, eligible = await self.submit(peer, conversation, rid, text, deadline=deadline)
             if not eligible:
-                # A duplicate from another launch cannot regain speech.
+                # A retry without a current durable window cannot regain speech.
+                # An eligible cross-launch retry may confirm ongoing handoff,
+                # but never creates work or speaks a completed result here.
                 return {"request_id": rid, "outcome": "silent"}
             if state["completed"] and state.get("outcome") == "completed":
                 return {"request_id": rid, "outcome": "silent"}
@@ -368,7 +415,7 @@ class DeviceSessions:
             conversation.unavailable_outputs.update(envelope.outputs)
         conversation.envelope = None
 
-    async def playback(self, peer, cid, rid, segments, *, phase="drained"):
+    async def playback(self, peer, cid, rid, segments, *, phase="drained", deadline=None):
         conversation, envelope = await self._envelope(peer, cid, rid, segments)
         if phase == "started" and envelope.phase == "prepared":
             # This freezes eligibility before wire playback, never a heard receipt.
@@ -377,24 +424,31 @@ class DeviceSessions:
         if phase != "drained" or envelope.phase != "started":
             raise ValueError("device_playback_mismatch")
         if envelope.result is not None:
-            def settle():
+            def settle(until):
                 from avibe_device.v2 import Store
 
-                with self._bound(peer, conversation.binding, write=True, conversation=conversation) as (conn, binding):
+                with self._bound(peer, conversation.binding, write=True, deadline=until, conversation=conversation) as (conn, binding):
+                    if time.monotonic() >= until:
+                        raise ValueError("deadline_expired")
                     if conversation.envelope is not envelope or envelope.phase != "started":
                         return False
                     active = device_pending.Envelope(envelope.result, conversation.id, "", envelope.request_id,
                                                      envelope.request_id, tuple(envelope.segments))
                     receipt = device_pending.Envelope(envelope.result, cid, "", rid, rid, tuple(segments))
                     name = self._display_name(conn, binding)
-                    return device_pending.settle(conn, Store(binding.launch.root), binding, active, receipt,
+                    settled = device_pending.settle(conn, Store(binding.launch.root), binding, active, receipt,
                         phase=phase, playable=lambda outputs: self._project(outputs, name, binding.bot,
                                                                             conversation.unavailable_outputs))
-            step, cancelled = await land_step(asyncio.to_thread(settle))
-            step.result()
-            if conversation.envelope is envelope:
-                conversation.envelope = None
-            if cancelled:
-                raise asyncio.CancelledError
+                    if time.monotonic() >= until:
+                        raise ValueError("deadline_expired")
+                    return settled
+            try:
+                step, cancelled = await land_step(asyncio.to_thread(_retry_writer, settle, deadline))
+                step.result()
+                if cancelled:
+                    raise asyncio.CancelledError
+            finally:
+                if conversation.envelope is envelope:
+                    conversation.envelope = None
         else:
             conversation.envelope = None

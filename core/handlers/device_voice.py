@@ -520,7 +520,7 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
               and set(args) in ({"action", "conversation_id", "request_id", "segment_ids"},
                                 {"action", "conversation_id", "request_id", "segment_ids", "phase"})):
             await sessions.playback(peer, args["conversation_id"], args["request_id"], args["segment_ids"],
-                                    phase=args.get("phase", "drained"))
+                                    phase=args.get("phase", "drained"), deadline=request.deadline)
             payload = {}
         elif action == "playback_unavailable" and set(args) == {
                 "action", "conversation_id", "request_id", "segment_ids", "reason"}:

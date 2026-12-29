@@ -16,8 +16,10 @@ idle draft 3.2 (PM decision, December 29, 2026). Integration follows the fallbac
   Its scope is the confirmed binding, generation, target revision, Bot and
   agent. The existing Surface request and original Delivery own identity
   and lifecycle. Only newly created reservations enter the window, in the
-  same writer transaction. Optional metadata failure rolls back its savepoint
-  and never rejects a valid submission. Keep the latest 128 requests, protecting
+  same writer transaction. An optional metadata failure can degrade to Web
+  only if its savepoint rolls back and the physical outer transaction remains
+  live. If SQLite aborts that transaction, admission fails and no handoff is
+  acknowledged. Keep the latest 128 requests, protecting
   the active envelope. No output body or independent dispatch queue is stored.
   Both creation and consumption require a served post-cut epoch. The official
   restore gate rejects those snapshots before publication.
@@ -94,6 +96,50 @@ The isolated managed child test changes the actual listener launch, rebuilds
 the owner, opens a new signed TLS connection, captures silence first, speaks
 the existing result and durably settles its revision. No second Bot input.
 
+The first checkpoint follow-up shares a bounded writer-acquisition retry
+between admission and drain. Only actual SQLite BUSY at BEGIN IMMEDIATE is
+retried; the connection and Store flock are released between attempts. Each
+attempt checks its current owner and scope again. Drain uses the earlier of
+the remaining playback/IPC deadline and a two-second local retry ceiling.
+Failure ends only the attempted envelope and never claims a heard result.
+Open finishes its read transaction before publishing under the Store flock.
+A cancellation before publication retains the previous owner; cancellation
+after publication removes only its own candidate, even if a newer owner has
+already won. The listener's existing playback and acknowledgment budgets
+are unchanged. The same rules apply to an exact retry across a managed
+launch: an eligible unfinished request may confirm its existing handoff,
+without creating another Delivery or settling any pending output.
+
 The next checkpoint integrates the draft 3.3 idle negotiation, owner takeover,
 commit-scoped live opportunity and completion notices. The first checkpoint
 retains the legacy hello and wire behavior.
+
+### Managed checkpoint review follow-up evidence
+
+The reviewed base `61619c27f893fc7b50d045c9074d5837473080fa` had two
+findings classes: actual drain writer contention and failed/cancelled open
+publication. Running the new focused consumers against that exact detached
+checkout reproduced five failures (one passing superseding-owner control):
+real `SQLITE_BUSY` at `BEGIN IMMEDIATE`, an envelope left active after a write
+failure, a failed presentation read replacing the old owner, cancellation
+before publication replacing the old owner, and cancellation after
+publication leaving an orphan candidate. The revised owner passes all these
+consumers. The drain tests use a separate physical SQLite writer and pause
+only after the failed attempt gives up its connection and flock. Releasing it
+before the next attempt settles exactly once; keeping it held through the
+local or IPC deadline, unpairing, or replacing the owner cannot settle. The
+managed restart test now sends an actual matching wire drain while another
+connection holds the writer, then observes the retry and the next capture
+only after the real receipt is accepted. A fixture-only SQLite RAISE(ROLLBACK)
+proves that a lost outer writer cannot acknowledge work. No schema or trigger
+ships.
+
+Combined local verification, with the real codec available: 231 passed, zero
+skips/failures. Suites: `test_device_pending`, `test_device_session_receipts`,
+`test_device_session_e2e`, `test_device_session_controls`,
+`test_device_session_contention`, `test_device_slow_budget`,
+`test_device_host_compatibility`, `test_device_pairing_v2`. This includes the
+real managed legacy/retarget/playback consumers. Their assertions now read
+actual durable scope and settled output revisions. The previously observed
+premature greeting disconnect did not recur. Ruff and whitespace checks
+pass. No idle negotiation is enabled by this checkpoint.
