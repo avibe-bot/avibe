@@ -265,6 +265,7 @@ async def test_failed_start_is_not_running_and_preserves_intent(hardware, startu
 @pytest.mark.asyncio
 async def test_wrapper_process_cannot_borrow_the_ready_listeners_identity(hardware, monkeypatch):
     """A launcher shim returning a different child cannot establish authority."""
+    import asyncio
     import subprocess
     import sys
     import time
@@ -276,7 +277,10 @@ async def test_wrapper_process_cannot_borrow_the_ready_listeners_identity(hardwa
     actual_launch = v2_service.launch
 
     def wrapped_launch(*args, **kwargs):
-        actual = actual_launch(*args, **kwargs)
+        # A shim which starts an independent detached child cannot return a
+        # different Popen as authority, even if that detached child is ready.
+        detached = {key: value for key, value in kwargs.items() if key != "startup_fd"}
+        actual = actual_launch(*args, **detached)
         deadline = time.monotonic() + 5
         while verified_listener(hardware.root) is None:
             assert actual.poll() is None and time.monotonic() < deadline
@@ -291,6 +295,11 @@ async def test_wrapper_process_cannot_borrow_the_ready_listeners_identity(hardwa
     hardware.manager.timeout = 0.1
     with pytest.raises(VoiceboxError, match="listener_failed"):
         await hardware.manager.ensure_async(hardware.model)
+    # A bounded caller can return while a shim is still inside Popen/readiness.
+    # Its slot remains reserved until that actual worker finishes own cleanup.
+    async with asyncio.timeout(5):
+        while hardware.manager._slot is not None:
+            await asyncio.sleep(.01)
     actual, wrapper = hardware.children
     assert actual.poll() is None and wrapper.poll() is not None
     with socket.socket(socket.AF_UNIX) as client:
@@ -314,7 +323,7 @@ async def test_active_lease_identity_is_rechecked_on_each_peer_validation(hardwa
         peer = unix_peer_identity(client)
     assert hardware.manager.verify_peer(peer) == launch
     record = json.loads((hardware.root / "listener.json").read_text())
-    assert record["created"] == launch.created and record["nonce"] == launch.lease_nonce
+    assert record["start_token"] == launch.start_token and record["nonce"] == launch.lease_nonce
     (hardware.root / "listener.json").unlink()
     with pytest.raises(VoiceboxError, match="listener_unverified"):
         hardware.manager.verify_peer(peer)
@@ -358,6 +367,7 @@ def test_change_lock_serializes_other_processes(listener_home):
 @pytest.mark.asyncio
 async def test_unsupported_platform_has_a_typed_boundary_before_posix_calls(monkeypatch):
     """Simulate platform refusal only; this is not native Windows validation."""
+    from core import device_listener
     from core.device_listener import ManagedListeners, voicebox_change_lock
     from vibe.voicebox_settings import VoiceboxError
 
@@ -371,7 +381,9 @@ async def test_unsupported_platform_has_a_typed_boundary_before_posix_calls(monk
             acquired.set()
 
     with monkeypatch.context() as patch:
-        patch.setattr(os, "name", "nt")
+        # Only this boundary sees Windows. Changing process-wide os.name also
+        # makes unrelated cold imports choose WindowsPath on the POSIX runner.
+        patch.setattr(device_listener, "os", SimpleNamespace(name="nt"))
         # Cleanup remains usable on Windows; management and peer authority do not.
         with voicebox_change_lock():
             other = threading.Thread(target=cleanup_mutation)
@@ -383,3 +395,4 @@ async def test_unsupported_platform_has_a_typed_boundary_before_posix_calls(monk
             await manager.ensure_async("cores3")
         with pytest.raises(VoiceboxError, match="unsupported_platform"):
             manager.verify_peer(None)
+    manager.close()

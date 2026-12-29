@@ -190,8 +190,9 @@ connection within the bounded shutdown path while preserving pairing and alias.
 SIGTERM disposes the running process without changing its enabled preference.
 After `enable`, explicitly run `serve` again. There is no hidden daemon,
 autostart integration, automatic host restart, subscription, or durable speech
-outbox. `status` describes the configured pairing; `doctor` checks the codec
-and host capability separately. TTS availability is authoritative only when
+outbox. `status` describes the configured pairing; `doctor` reads the pairing
+snapshot and checks the codec and host target availability without repairing
+pairing state or requesting managed Session status. TTS availability is authoritative only when
 the cloud accepts a synthesis request, not inferred from an ASR-ready flag.
 Each listener is bound to a lifecycle generation. Even an immediate
 `stop`/`disable` followed by `enable` invalidates the old listener, connections

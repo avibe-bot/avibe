@@ -13,16 +13,20 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import subprocess
+import socket
 import sqlite3
 import threading
 import time
 from uuid import uuid4
 
 import psutil
+from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
+from sqlalchemy.pool import NullPool
 from sqlalchemy.exc import OperationalError
 
 from core.control_ipc import UnixPeerIdentity
+from core.daemon_pool import DaemonPool
 from vibe.voicebox_settings import VoiceboxError
 
 
@@ -83,6 +87,8 @@ class _Attempt:
     cancelled: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
     child: subprocess.Popen | None = None
+    gate: socket.socket | None = None
+    committed: bool = False
 
 
 @dataclass(frozen=True)
@@ -90,7 +96,7 @@ class ManagedLaunch:
     model: str
     root: Path
     pid: int
-    created: float
+    start_token: str
     lease_nonce: str
     launch_id: str
 
@@ -104,35 +110,32 @@ class ManagedListeners:
         self._launches: dict[str, tuple[ManagedLaunch, subprocess.Popen]] = {}
         self._registry_lock = threading.Lock()
         self._active: _Attempt | None = None
+        self._slot: _Attempt | None = None
+        self._pool = DaemonPool(max_workers=1, thread_name_prefix="device-lifecycle")
         self._closed = False
 
-    @property
-    def engine(self) -> Engine:
-        if self._engine is None:
-            from storage.db import get_cached_sqlite_engine
-
-            self._engine = get_cached_sqlite_engine()
-        return self._engine
-
     def _reserve(self) -> _Attempt:
-        # No executor is scheduled until this short in-memory decision succeeds.
+        # This short slot covers probe + lifecycle. A timed-out waiter never
+        # releases it: only the actual worker can admit another operation.
         with self._registry_lock:
             if self._closed:
                 raise VoiceboxError("listener_cancelled")
-            if self._active is not None:
+            if self._slot is not None:
                 raise VoiceboxError("busy")
             attempt = _Attempt(time.monotonic() + self.timeout)
-            self._active = attempt
+            self._slot = attempt
             return attempt
 
     def _release(self, attempt: _Attempt) -> None:
         with self._registry_lock:
             if self._active is attempt:
                 self._active = None
+            if self._slot is attempt:
+                self._slot = None
             attempt.done.set()
 
     def _discard(self, model: str, attempt: _Attempt) -> None:
-        if attempt.child is not None:
+        if attempt.child is not None and not attempt.committed:
             with self._registry_lock:
                 current = self._launches.get(model)
                 if current is not None and current[1] is attempt.child:
@@ -140,76 +143,240 @@ class ManagedListeners:
             self._end_child(attempt.child)
             attempt.child = None
 
+    @staticmethod
+    def _revoke_gate(attempt: _Attempt) -> None:
+        # Only the parent direction. The worker retains the child descriptor
+        # until Popen returns, so cancellation cannot recycle a pass_fds number.
+        if attempt.gate is not None:
+            try:
+                attempt.gate.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            attempt.gate.close()
+            attempt.gate = None
+
     def _cancel(self, attempt: _Attempt) -> None:
         with self._registry_lock:
             attempt.cancelled.set()
+            self._revoke_gate(attempt)
 
-    async def ensure_async(self, model: str, *, startup: bool = False) -> ManagedLaunch:
-        """Reserve before scheduling; cancellation joins and cleans our actual child."""
-        from core.runtime_work import land_step
-
-        attempt = self._reserve()
+    def _run(self, model: str, startup: bool, attempt: _Attempt) -> ManagedLaunch:
         try:
-            result, cancelled = await land_step(
-                asyncio.to_thread(self._ensure, model, startup=startup, attempt=attempt),
-                on_cancel=lambda: self._cancel(attempt),
-            )
-            if cancelled or attempt.cancelled.is_set():
-                # Cancellation can race the worker's successful registration.
-                # Retire only a child spawned by this attempt, never a prior one.
-                result.exception()
-                if attempt.child is not None:
-                    ended, _ = await land_step(asyncio.to_thread(self._discard, model, attempt))
-                    ended.result()
-                raise asyncio.CancelledError
-            return result.result()
+            _checkpoint(attempt.deadline, attempt.cancelled)
+            enabled, desired = self._read_intent(model, attempt)
+            _checkpoint(attempt.deadline, attempt.cancelled)
+            if not enabled:
+                raise VoiceboxError("voice_hardware_off")
+            if desired is not True and not (startup and desired is None):
+                raise VoiceboxError("listener_not_desired")
+            with self._registry_lock:
+                _checkpoint(attempt.deadline, attempt.cancelled)
+                self._active = attempt
+            result = self._ensure(model, startup=startup, attempt=attempt)
+            with self._registry_lock:
+                if not attempt.committed:
+                    _checkpoint(attempt.deadline, attempt.cancelled)
+            return result
+        except BaseException:
+            self._discard(model, attempt)
+            raise
         finally:
+            with self._registry_lock:
+                # COMMIT, if sent, precedes EOF on this ordered socket.
+                self._revoke_gate(attempt)
             self._release(attempt)
 
-    async def aclose(self) -> None:
-        """Fence new work and join the active owner; healthy detached children stay.
+    async def _settle(self, attempt: _Attempt, grace: float = .25) -> bool:
+        """Give normal own-child cleanup a short grace; never join a stuck thread."""
+        deadline = time.monotonic() + grace
+        cancelled = False
+        while not attempt.done.is_set() and time.monotonic() < deadline:
+            try:
+                await asyncio.sleep(min(.01, max(0, deadline - time.monotonic())))
+            except asyncio.CancelledError:
+                cancelled = True
+                self._cancel(attempt)
+        return cancelled
 
-        The lifecycle budget is shared across waits. Failed-child termination has
-        its own bounded two-second cleanup budget. Kernel/filesystem calls are not
-        promised hard realtime. Polling the completion event needs no extra worker.
-        """
-        from core.runtime_work import land_step
+    async def ensure_async(self, model: str, *, startup: bool = False) -> ManagedLaunch:
+        """One daemon worker; canceled/timed-out callers never surrender its slot."""
+        from vibe.voicebox_settings import model_or_error
 
+        if os.name == "nt":
+            raise VoiceboxError("unsupported_platform")
+        model = model_or_error(model)
+        attempt = self._reserve()
+        try:
+            future = self._pool.submit(lambda: self._run(model, startup, attempt))
+        except BaseException:
+            self._release(attempt)
+            raise
+        pending = asyncio.wrap_future(future)
+        # The worker may finish after the caller or its event loop has gone.
+        # Consume errors without requiring that caller to rejoin it at shutdown.
+        pending.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        try:
+            while not pending.done():
+                if attempt.cancelled.is_set():
+                    raise asyncio.CancelledError
+                remaining = attempt.deadline - time.monotonic()
+                if remaining <= 0:
+                    raise VoiceboxError("listener_failed")
+                await asyncio.wait({pending}, timeout=min(.02, remaining))
+            if attempt.cancelled.is_set():
+                raise asyncio.CancelledError
+            return pending.result()
+        except BaseException:
+            self._cancel(attempt)
+            if await self._settle(attempt):
+                raise asyncio.CancelledError from None
+            raise
+
+    def close(self) -> None:
+        """Synchronously fence every caller and revoke peer authority before awaits."""
         with self._registry_lock:
             self._closed = True
-            attempt = self._active
-            if attempt is not None:
-                attempt.cancelled.set()
-        if attempt is not None:
-            async def joined():
-                while not attempt.done.is_set():
-                    await asyncio.sleep(.01)
-            result, cancelled = await land_step(joined())
-            result.result()
-            if cancelled:
-                raise asyncio.CancelledError
+            if self._slot is not None:
+                self._slot.cancelled.set()
+                self._revoke_gate(self._slot)
+            self._launches.clear()
+        # Keep the queued operation: it must run its cancellation check/finally
+        # to relinquish the slot. There can be only one, and it is daemon-owned.
+        self._pool.shutdown(wait=False)
+
+    async def aclose(self) -> None:
+        """Fence first, then allow at most 250 ms of ordinary cleanup.
+
+        A stuck OS call cannot hold IPC cleanup or interpreter exit hostage.
+        Its worker retains the slot and must recheck cancellation before effects
+        when it resumes. A completed detached child retains legacy lifetime.
+        """
+        self.close()
+        with self._registry_lock:
+            attempt = self._slot
+        if attempt is not None and await self._settle(attempt):
+            raise asyncio.CancelledError
 
     @contextmanager
     def _intent_connection(self, attempt: _Attempt, *, write: bool = False):
-        """Do not turn optional intent reads/migration into a long SQLite wait."""
+        """Existing-only independent connection: no checkout, bootstrap or migration.
+
+        Reads use mode=ro against already live state. Existing WAL read marks may
+        change, but no durable product writes or recovery are requested. This
+        assumes ordinary service connections stay open during the probe; fd and
+        inode checks cannot prevent a concurrent external unlink or pool dispose.
+        The legacy intent write uses the service's admitted writer; an explicitly
+        supplied engine contributes its file path only.
+        """
+        from config.paths import get_sqlite_state_path
+        from storage.registry_binding import IncompatibleDatabaseRevisionError, RegistryBinding
+
+        _checkpoint(attempt.deadline, attempt.cancelled)
+        engine = None
         try:
-            with self.engine.connect() as conn:
-                previous = conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one()
-                try:
+            if write and self._engine is None:
+                from storage.db import try_admitted_sqlite_writer
+                with try_admitted_sqlite_writer() as conn:
                     _checkpoint(attempt.deadline, attempt.cancelled)
-                    milliseconds = max(1, min(50, int((attempt.deadline - time.monotonic()) * 1000)))
-                    conn.exec_driver_sql(f"PRAGMA busy_timeout={milliseconds}")
                     yield conn
-                    if write:
-                        _checkpoint(attempt.deadline, attempt.cancelled)
-                        conn.commit()
-                finally:
-                    conn.rollback()
-                    conn.exec_driver_sql(f"PRAGMA busy_timeout={previous}")
-        except OperationalError as error:
-            code = getattr(error.orig, "sqlite_errorcode", 0) & 0xff
+                    _checkpoint(attempt.deadline, attempt.cancelled)
+                return
+            path = self._engine.url.database if self._engine is not None else get_sqlite_state_path()
+            if not path or str(path) == ":memory:":
+                raise VoiceboxError("state_unavailable")
+            binding = RegistryBinding(Path(path))
+            _checkpoint(attempt.deadline, attempt.cancelled)
+            if binding.identity is None or not binding.check().st_size:
+                raise VoiceboxError("state_unavailable")
+            wal_files = self._live_wal_files(binding.path) if not write else ()
+
+            def check_files():
+                binding.check()
+                for path, fd, identity in wal_files:
+                    current, opened = path.stat(), os.fstat(fd)
+                    if (not current.st_size or (current.st_dev, current.st_ino) != identity
+                            or (opened.st_dev, opened.st_ino) != identity):
+                        raise VoiceboxError("state_unavailable")
+
+            def connect():
+                _checkpoint(attempt.deadline, attempt.cancelled)
+                check_files()
+                db = sqlite3.connect(binding.path.as_uri() + ("?mode=rw" if write else "?mode=ro"),
+                                     uri=True, timeout=0)
+                db.set_progress_handler(
+                    lambda: int(attempt.cancelled.is_set() or time.monotonic() >= attempt.deadline), 32)
+                return db
+
+            engine = create_engine("sqlite://", creator=connect, poolclass=NullPool)
+            with engine.connect() as conn:
+                _checkpoint(attempt.deadline, attempt.cancelled)
+                binding.check()
+                if write:
+                    conn.exec_driver_sql("BEGIN IMMEDIATE")
+                yield conn
+                _checkpoint(attempt.deadline, attempt.cancelled)
+                check_files()
+                if write:
+                    conn.commit()
+        except (OSError, psutil.Error, IncompatibleDatabaseRevisionError):
+            raise VoiceboxError("state_unavailable") from None
+        except (OperationalError, sqlite3.Error) as error:
+            code = getattr(getattr(error, "orig", error), "sqlite_errorcode", 0) & 0xff
+            _checkpoint(attempt.deadline, attempt.cancelled)
             busy = code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
             raise VoiceboxError("busy" if busy else "state_unavailable") from None
+        finally:
+            if engine is not None:
+                engine.dispose()
+
+    @staticmethod
+    def _live_wal_files(path: Path) -> tuple:
+        """Refuse WAL recovery unless this process already holds the live files.
+
+        Do not duplicate/close SQLite fds: POSIX record locks belong to the
+        process and closing another fd could release SQLite's locks. Evidence
+        is checked before and after the independent read, without a shared
+        factory/pool lock or a connection checkout. Concurrent last-connection
+        close is outside this normal service-lifetime assumption.
+        """
+        opened = {Path(item.path): item.fd for item in psutil.Process().open_files()}
+        db_fd = opened.get(path)
+        if db_fd is None:
+            raise VoiceboxError("state_unavailable")
+        # Read the already owned descriptor without opening/closing an extra DB
+        # fd, which could disturb process-scoped SQLite locks.
+        header = os.pread(db_fd, 100, 0)
+        if len(header) != 100 or not header.startswith(b"SQLite format 3\0"):
+            raise VoiceboxError("state_unavailable")
+        if header[18:20] != b"\x02\x02":
+            # A rollback journal might require recovery. Optional restore never
+            # attempts to distinguish a hot journal from an abandoned one.
+            if Path(str(path) + "-journal").exists():
+                raise VoiceboxError("state_unavailable")
+            required = (path,)
+        else:
+            required = (path, Path(str(path) + "-wal"), Path(str(path) + "-shm"))
+        observed = {item: item.stat() for item in required}
+        if any(not info.st_size for info in observed.values()):
+            raise VoiceboxError("state_unavailable")
+        result = []
+        for item, info in observed.items():
+            fd = opened.get(item)
+            if fd is None:
+                raise VoiceboxError("state_unavailable")
+            actual = os.fstat(fd)
+            identity = (info.st_dev, info.st_ino)
+            if (actual.st_dev, actual.st_ino) != identity:
+                raise VoiceboxError("state_unavailable")
+            result.append((item, fd, identity))
+        return tuple(result)
+
+    def _read_intent(self, model: str, attempt: _Attempt) -> tuple[bool, bool | None]:
+        from storage import voice_hardware_setting
+
+        with self._intent_connection(attempt) as conn:
+            return (voice_hardware_setting.enabled(conn),
+                    voice_hardware_setting.desired_running(conn, model))
 
     def _ensure(self, model: str, *, startup: bool, attempt: _Attempt) -> ManagedLaunch:
         """All blocking lifecycle work runs under one deadline and cancellation fence."""
@@ -222,9 +389,7 @@ class ManagedListeners:
         model = settings.model_or_error(model)
         deadline, cancelled = attempt.deadline, attempt.cancelled
         with voicebox_change_lock(deadline=deadline, cancelled=cancelled):
-            with self._intent_connection(attempt) as conn:
-                enabled = voice_hardware_setting.enabled(conn)
-                desired = voice_hardware_setting.desired_running(conn, model)
+            enabled, desired = self._read_intent(model, attempt)
             if not enabled:
                 raise VoiceboxError("voice_hardware_off")
             service, _ = settings.load_plugin()
@@ -265,7 +430,7 @@ class ManagedListeners:
                 if status.get("listener") is not None or (root.exists() and lease_held(root)):
                     if not startup:
                         raise VoiceboxError("listener_already_running")
-                    if verified_listener(root) is None:
+                    if verified_listener(root, allow_legacy=True) is None:
                         raise VoiceboxError("listener_unverified")
                     _checkpoint(deadline, cancelled)
                     cooperative_stop_v2(root, source="runtime", deadline=deadline, cancelled=cancelled)
@@ -273,26 +438,58 @@ class ManagedListeners:
                 # must not be replaced while starting or losing its lease.
                 if current is not None and current[1].poll() is None:
                     raise VoiceboxError("listener_still_running")
+                # A cooperative stop may consume most of the budget. Read the
+                # durable intent again immediately before preparing a new child.
+                enabled, desired = self._read_intent(model, attempt)
+                if not enabled:
+                    raise VoiceboxError("voice_hardware_off")
+                if desired is not True:
+                    raise VoiceboxError("listener_not_desired")
                 host = settings.lan_address()
                 if host is None:
                     raise VoiceboxError("no_lan_address")
                 _checkpoint(deadline, cancelled)
-                child = service.launch(root, bind=host, port=settings.LISTENER_PORT,
-                                       source="runtime" if startup else "settings",
-                                       deadline=deadline, cancelled=cancelled)
-                attempt.child = child
+                parent_gate, child_gate = socket.socketpair()
+                parent_gate.setblocking(False)
                 try:
-                    created = psutil.Process(child.pid).create_time()
+                    with self._registry_lock:
+                        _checkpoint(deadline, cancelled)
+                        attempt.gate = parent_gate
+                    # The child cannot touch Codec/Store/listener until this
+                    # actual Popen has returned and the Controller grants START.
+                    child = service.launch(root, bind=host, port=settings.LISTENER_PORT,
+                                           source="runtime" if startup else "settings",
+                                           deadline=deadline, cancelled=cancelled,
+                                           startup_fd=child_gate.fileno())
+                    attempt.child = child
+                finally:
+                    child_gate.close()
+                    if attempt.gate is not parent_gate:
+                        parent_gate.close()
+                try:
+                    from vibe.runtime import process_start_token
+                    token = process_start_token(child.pid)
+                    if token is None:
+                        raise VoiceboxError("listener_failed")
+                    with self._registry_lock:
+                        _checkpoint(deadline, cancelled)
+                        if attempt.gate is None or attempt.gate.send(b"S") != 1:
+                            raise VoiceboxError("listener_failed")
                     while child.poll() is None:
                         _checkpoint(deadline, cancelled)
                         owner = verified_listener(root)
                         if (owner is not None and owner["pid"] == child.pid
-                                and owner["created"] == created):
-                            launch = ManagedLaunch(model, root, child.pid, created, owner["nonce"], str(uuid4()))
+                                and owner["start_token"] == token):
+                            launch = ManagedLaunch(model, root, child.pid, token, owner["nonce"], str(uuid4()))
                             if self._live(launch, child):
                                 with self._registry_lock:
                                     _checkpoint(deadline, cancelled)
+                                    # Delivery + detach is one cancellation fence.
+                                    # No authority remains if the COMMIT write fails.
+                                    if attempt.gate is None or attempt.gate.send(b"C") != 1:
+                                        raise VoiceboxError("listener_failed")
                                     self._launches[model] = (launch, child)
+                                    attempt.committed = True
                                 return launch
                         if time.monotonic() >= deadline:
                             break
@@ -327,7 +524,7 @@ class ManagedListeners:
         if child.pid != launch.pid or child.poll() is not None:
             return False
         owner = verified_listener(launch.root)
-        return (owner is not None and owner["pid"] == launch.pid and owner["created"] == launch.created
+        return (owner is not None and owner["pid"] == launch.pid and owner["start_token"] == launch.start_token
                 and owner["nonce"] == launch.lease_nonce)
 
     def verify_peer(self, peer: UnixPeerIdentity | None) -> ManagedLaunch:

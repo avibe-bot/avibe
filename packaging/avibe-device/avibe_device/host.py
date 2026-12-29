@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 
+from .sentence import is_complete_sentence
+
 
 TARGET_HINT = "Run vibe device voicebox target --bot <enabled-bot-handle>, then vibe device voicebox doctor. The Bot must use Vibey and have a model."
 TARGET_CODES = {"device_target_missing", "device_target_disabled", "device_target_not_bot",
@@ -75,8 +77,8 @@ class Host:
                     if kind == "sentence":
                         sentences += 1
                         text = event.get("text")
-                        if (sentences > (3 if action == "voice_turn" else 2) or not isinstance(text, str) or not text.strip()
-                                or len(text) > 120 or text.rstrip()[-1] not in "。！？.!?"):
+                        if (sentences > (3 if action == "voice_turn" else 2) or not is_complete_sentence(text)
+                                or len(text) > 120):
                             raise ValueError("host_voice_unavailable")
                     if kind == "audio":
                         audio_segments += 1

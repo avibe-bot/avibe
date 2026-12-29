@@ -123,14 +123,133 @@ def check_bind(bind: str, port: int) -> None:
         raise PairingError("invalid_port")
 
 
+class ManagedStartup:
+    """Temporary inherited-FD dependency, never an identity or registration RPC.
+
+    START permits preparation; COMMIT detaches only after the Controller proves
+    actual readiness. Before COMMIT a tiny daemon monitor exits this process on
+    EOF/deadline, after a short normal-unwind grace. The fallback also works if
+    Codec or a filesystem call stalls the main thread.
+    Already-entered atomic OS writes may finish; no later stage is authorized.
+    Process exit releases sockets/lease, so stale files cannot prove liveness.
+    This is not subtree cleanup: an external codec verifier already spawned
+    without this FD may outlive the listener, including its temporary files.
+    """
+
+    def __init__(self, fd: int, deadline: float):
+        import math
+        import socket
+
+        if type(fd) is not int or fd < 3 or not isinstance(deadline, (float, int)) or not math.isfinite(deadline):
+            raise PairingError("listener_failed")
+        self.deadline = deadline
+        self.socket = socket.socket(fileno=fd)
+        self.socket.setblocking(False)
+        self._state_lock = threading.Lock()
+        self.started = threading.Event()
+        self.prepared = threading.Event()
+        self.committed = threading.Event()
+        self.cancelled = threading.Event()
+        self._wake = None
+        threading.Thread(target=self._watch, name="device-startup-dependency", daemon=True).start()
+
+    def _watch(self):
+        import select
+
+        try:
+            for expected in (b"S", b"C"):
+                while True:
+                    remaining = self.deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise PairingError("listener_failed")
+                    if select.select([self.socket], [], [], min(.05, remaining))[0]:
+                        # Publish the parsed grant before check() can see the
+                        # following EOF. Both observations share this short lock.
+                        with self._state_lock:
+                            data = self.socket.recv(1)
+                            if data != expected or time.monotonic() >= self.deadline:
+                                raise PairingError("listener_failed")
+                            if expected == b"S":
+                                self.started.set()
+                            else:
+                                if not self.prepared.is_set():
+                                    raise PairingError("listener_failed")
+                                self.committed.set()
+                        break
+            self.socket.close()
+        except BaseException:
+            if self.committed.is_set():
+                return
+            self.cancelled.set()
+            with contextlib.suppress(OSError):
+                self.socket.close()
+            if self._wake is not None:
+                with contextlib.suppress(RuntimeError):
+                    self._wake()
+            # Let a responsive child unwind its runner/control socket/lease.
+            # Native/Codec/FS stalls cannot prevent this startup-only fallback.
+            time.sleep(.25)
+            # No accepted device work exists. Never signal an external PID.
+            os._exit(1)
+
+    def wake_on_cancel(self, loop, stopped):
+        """Wake normal cleanup without making the monitor depend on that loop."""
+        self._wake = lambda: loop.call_soon_threadsafe(stopped.set)
+        if self.cancelled.is_set():
+            self._wake()
+
+    def wait_start(self):
+        while not self.started.wait(.01):
+            if self.cancelled.is_set():
+                raise PairingError("listener_cancelled")
+            if time.monotonic() >= self.deadline:
+                raise PairingError("listener_failed")
+        self.check()
+
+    def check(self):
+        import select
+        import socket
+
+        with self._state_lock:
+            if self.committed.is_set():
+                return
+            if self.cancelled.is_set() or time.monotonic() >= self.deadline or not self.started.is_set():
+                raise PairingError("listener_cancelled")
+            try:
+                if select.select([self.socket], [], [], 0)[0] and not self.socket.recv(1, socket.MSG_PEEK):
+                    raise PairingError("listener_cancelled")
+            except (OSError, ValueError):
+                raise PairingError("listener_cancelled") from None
+
+    def store(self, root):
+        gate = self
+
+        class PreparingStore(Store):
+            @contextlib.contextmanager
+            def _locked(self, **kwargs):
+                if not gate.committed.is_set():
+                    kwargs.update(deadline=gate.deadline, cancelled=gate.cancelled)
+                with super()._locked(**kwargs):
+                    gate.check()
+                    yield
+
+            def _write(self, row):
+                gate.check()
+                return super()._write(row)
+
+        return PreparingStore(root)
+
+
 async def serve_v2(root, *, bind: str, port: int, stopped: asyncio.Event | None = None, host=None,
-                   ready=None) -> None:
+                   ready=None, startup: ManagedStartup | None = None) -> None:
     """Hold the instance listener lease until stopped. One listener per state directory."""
     from aiohttp import web
     from . import lifecycle, listener_log
 
     check_bind(bind, port)
-    store = Store(root)
+    check = startup.check if startup is not None else lambda: None
+    check()
+    store = startup.store(root) if startup is not None else Store(root)
     identity = Identity(root)
 
     class _Lease:  # lifecycle helpers take an object with a ``root``.
@@ -138,16 +257,23 @@ async def serve_v2(root, *, bind: str, port: int, stopped: asyncio.Event | None 
 
     lease = _Lease()
     lease.root = root
-    with lifecycle.locked(lease):
+    lifecycle_guard = (lifecycle.locked(lease) if startup is None
+                       else _cooperative_lock(root, startup.deadline, startup.cancelled))
+    with lifecycle_guard:
+        check()
         lock = lifecycle.claim(lease)
         if lock is None:
             raise PairingError("listener_already_running")
         try:
+            check()
             owner = lifecycle.register(lock)
+            check()
             # Whatever readiness record exists belongs to an earlier holder: drop it before anything.
             (root / "listener.json").unlink(missing_ok=True)
             # Under the lease: create or verify state and identity before anything is answered.
+            check()
             fingerprint = store.initialize(identity)
+            check()
             store.reset_requests()  # Requests and codes of a previous (possibly crashed) listener die.
         except BaseException:
             os.close(lock)
@@ -157,6 +283,8 @@ async def serve_v2(root, *, bind: str, port: int, stopped: asyncio.Event | None 
     stop_requested = asyncio.Event()
     install_signals = stopped is None
     stopped = stopped or asyncio.Event()
+    if startup is not None:
+        startup.wake_on_cancel(loop, stopped)
     control_path = root / "control.sock"
     def on_signal(sig):
         listener_log.event(root, "stop_received", "signal", reason=sig.name)
@@ -182,17 +310,32 @@ async def serve_v2(root, *, bind: str, port: int, stopped: asyncio.Event | None 
             finally:
                 writer.close()
 
+        check()
         control_path.unlink(missing_ok=True)
         control = await asyncio.start_unix_server(handle_control, path=str(control_path), limit=1024)
         os.chmod(control_path, 0o600)
-        runner = web.AppRunner(create_v2_app(store, fingerprint, host), access_log=None, shutdown_timeout=5)
+        app = create_v2_app(store, fingerprint, host)
+        if startup is not None:
+            @web.middleware
+            async def admitted(request, handler):
+                if not startup.committed.is_set():
+                    raise web.HTTPServiceUnavailable()
+                return await handler(request)
+            app.middlewares.insert(0, admitted)
+        runner = web.AppRunner(app, access_log=None, shutdown_timeout=5)
         await runner.setup()
+        check()
         await web.TCPSite(runner, bind, port, ssl_context=identity.ssl_context()).start()
+        check()
+        if startup is not None:
+            startup.prepared.set()
         _write_listener(root, bind, port, owner)  # Only after the socket is bound.
-        listener_log.event(root, "ready", "runtime")
+        check()
+        listener_log.event(root, "ready", "runtime", nonblocking=startup is not None)
         if ready is not None:
             ready.set()
         while not stopped.is_set() and not stop_requested.is_set():
+            check()
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(stopped.wait(), 0.25)
     finally:
@@ -218,6 +361,8 @@ def _write_listener(root, bind: str, port: int, owner: dict) -> None:
 
     record = {"protocol": "v2", "pid": owner["pid"], "created": owner["created"], "nonce": owner["nonce"],
               "host": bind, "port": port}
+    if "start_token" in owner:
+        record["start_token"] = owner["start_token"]
     _atomic_write(root / "listener.json", json.dumps(record).encode(), 0o600)
 
 
@@ -241,20 +386,34 @@ def lease_held(root) -> bool:
     return False
 
 
+def _same_execution(process, owner: dict) -> bool:
+    from .lifecycle import same_execution
+
+    return same_execution(process, owner)
+
+
+def _records_agree(owner, record) -> bool:
+    """listener.json was written by the lease holder serve.lock names (both formats alike)."""
+    return (isinstance(owner, dict) and isinstance(record, dict) and record.get("protocol") == "v2"
+            and record.get("nonce") == owner.get("nonce") and record.get("pid") == owner.get("pid")
+            and record.get("created") == owner.get("created")
+            and ("start_token" in record) == ("start_token" in owner)
+            and record.get("start_token") == owner.get("start_token"))
+
+
 def listener(root) -> dict | None:
     """The address of a v2 listener serving right now, or None. Never touches the lease lock.
 
     Readiness is proven by the live process, not by a file: the record (written only after the
-    socket is bound) must name a process that exists with the same creation time, and the same
-    nonce the current lease owner stamped into serve.lock. A record left by a crashed listener,
-    read while someone else holds the lease, or written by another protocol, never counts.
+    socket is bound) must name the process the current lease owner stamped into serve.lock, with
+    the same nonce, and that process must still be the same execution (its start token, or for
+    a released record its exact creation time). A record left by a crashed listener, read while
+    someone else holds the lease, or written by another protocol, never counts.
     """
     try:
         owner = json.loads((root / "serve.lock").read_text())
         record = json.loads((root / "listener.json").read_text())
-        if (not isinstance(owner, dict) or not isinstance(record, dict) or record.get("protocol") != "v2"
-                or record.get("nonce") != owner.get("nonce") or record.get("pid") != owner.get("pid")
-                or record.get("created") != owner.get("created") or not _alive(record)):
+        if not _records_agree(owner, record) or not _alive(record):
             return None
         return {"host": str(record["host"]), "port": int(record["port"])}
     except (OSError, ValueError, KeyError, TypeError):
@@ -262,34 +421,41 @@ def listener(root) -> dict | None:
 
 
 def _alive(owner: dict) -> bool:
-    """That process exists and is the same one (creation time guards PID reuse)."""
+    """That process exists and is the same execution (start token, or a released exact creation time)."""
     import psutil
 
     try:
         process = psutil.Process(int(owner["pid"]))
-        return process.create_time() == owner.get("created") and process.status() != psutil.STATUS_ZOMBIE
+        return _same_execution(process, owner) and process.status() != psutil.STATUS_ZOMBIE
     except (psutil.Error, KeyError, TypeError, ValueError):
         return False
 
 
-def verified_listener(root) -> dict | None:
-    """Return a live, ready same-user lease identity for managed launch checks.
+def verified_listener(root, *, allow_legacy: bool = False) -> dict | None:
+    """Return a live, ready, held same-user lease identity for managed checks.
 
-    This worker-only check also requires the lease to be held. Unlike the legacy
-    address projection, it is only used after managed readiness or during an
-    explicitly serialized startup handoff.
+    By default only a start-token lease qualifies, judged by that token and never by a
+    wall-clock time. ``allow_legacy`` exists for the one consumer that cooperatively
+    replaces a released listener at startup: a lease without ``start_token`` is then
+    accepted on its exact recorded creation time. Neither path reads ``listener()``.
     """
     import psutil
 
     try:
         owner = json.loads((root / "serve.lock").read_text())
+        record = json.loads((root / "listener.json").read_text())
         if (not isinstance(owner, dict) or type(owner.get("pid")) is not int
-                or owner["pid"] <= 1 or not isinstance(owner.get("nonce"), str)
-                or not owner["nonce"] or listener(root) is None or not lease_held(root)):
+                or owner["pid"] <= 1 or not isinstance(owner.get("nonce"), str) or not owner["nonce"]
+                or not _records_agree(owner, record)):
+            return None
+        str(record["host"]), int(record["port"])
+        if "start_token" not in owner and not allow_legacy:
+            return None
+        if not lease_held(root):
             return None
         process = psutil.Process(owner["pid"])
-        if (process.create_time() != owner.get("created") or process.uids().real != os.getuid()
-                or process.status() == psutil.STATUS_ZOMBIE):
+        if (process.uids().real != os.getuid() or process.status() == psutil.STATUS_ZOMBIE
+                or not _same_execution(process, owner)):
             return None
         # Reject a lease transition between the readiness and process reads.
         if json.loads((root / "serve.lock").read_text()) != owner:
@@ -349,7 +515,7 @@ def cooperative_stop_v2(root, *, source: str = "service", timeout: float = 8.0,
         if lock is not None:
             os.close(lock)
             return
-        owner = verified_listener(root)
+        owner = verified_listener(root, allow_legacy=True)
         if owner is None:
             raise PairingError("listener_unverified")
         _lifecycle_checkpoint(deadline, cancelled)

@@ -63,10 +63,10 @@ versions are compatibility cases, not alternate trust mechanisms.
 | Interface | Producer / consumer | Exact fields and semantics |
 | --- | --- | --- |
 | `v2_service.SESSION_BINDING_VERSION = 1` | Plugin / Controller | Independent of unchanged management `API_VERSION = 2`; management remains available without this capability. |
-| `v2_service.launch(root, bind, port, source)` | Controller / plugin | Fixed program and argv, returns the actual `Popen` child. Never returns another lease winner as its own child. Controller records PID and creation time, then verifies ready lease identity. |
+| `v2_service.launch(root, bind, port, source)` | Controller / plugin | Fixed program and argv, returns the actual `Popen` child. Never returns another lease winner as its own child. Managed startup additionally inherits a temporary lifecycle FD and deadline; no preparation before permission and no device admission before commit. Controller records PID and stable process start token, then verifies ready lease identity. |
 | `device.voice.listener`, `action="ensure"`, `model` | Owner UI / Controller | Only these selectors; no PID, root, program, Bot, intent or registration fields. Requires the exact same-UID kernel peer to match this instance's token-backed UI runtime PID record and current process start token. Reads existing enabled/desired intent; idempotent for a healthy managed child. Does not take over another live listener. |
-| `handle_control_request(..., peer=...)` | Unix server / handler | Server-owned kernel UDS peer identity, never decoded from payload/header/caller_env. PID and creation time must match Controller's registered live child and active instance lease. |
-| `ManagedLaunch` | Controller only | `model`, `root`, `pid`, `created`, `lease_nonce`, `launch_id`; process-local registration from its own child, no registration RPC or bootstrap secret. |
+| `handle_control_request(..., peer=...)` | Unix server / handler | Server-owned kernel UDS peer identity, never decoded from payload/header/caller_env. PID, same UID and stable process start token must match Controller's registered live child and active instance lease. |
+| `ManagedLaunch` | Controller only | `model`, `root`, `pid`, `start_token`, `lease_nonce`, `launch_id`; process-local registration from its own child, no registration RPC or bootstrap secret. |
 | `Binding` | Authenticated listener / Controller | `binding_id`, `generation`; Controller compares with current confirmed Store binding and resolves current Bot. No default Bot and no persistent target revision. |
 | `device.voice status` | Controller / plugin Host | New host advertises `device_voice_session_v1` for a verified managed peer; ordinary callers cannot obtain Session authority. New host unverified listener fails unavailable. Old host's `device_voice_chat_v2` selects only its released isolated behavior. |
 | `device.voice open` | Negotiated plugin / Controller | Existing `device_id` plus `binding_id`, `generation` only after Session policy negotiation. Response keeps existing conversation shape and explicit `execution_policy`. Old host is never sent new strict fields. |
@@ -111,18 +111,58 @@ existing verified lease/control nonce. It waits for lease release before
 spawning. Unknown identity, failed cooperative stop or retained lease fails
 closed. No arbitrary-PID kill or adoption; normal ensure never takes over.
 
-Ordinary IPC serves before optional hardware restore. Controller owns one
-restore task and joins it and its launch worker during teardown. Managed
-Store/instance-lock waits, cooperative stop and readiness share a monotonic
-deadline and cancellation fence. Expired attempts cannot spawn or register
-late children. Codec validation stays in the actual child, before listening;
-managed diagnostic logging never waits on a contested log lock. These bounds
-do not claim that all filesystem or OS calls have hard wall-clock limits.
+Ordinary IPC serves before optional hardware restore. The startup probe uses
+an independent, read-only existing SQLite file, never shared-pool checkout,
+schema initialization or a write. Disabled, unavailable and busy probes do not
+create a lifecycle attempt or acquire its flock. The Controller owns one
+feature-local `DaemonPool` worker and reserves its single slot before
+scheduling; the slot remains occupied until the worker actually exits.
+Shutdown synchronously revokes authority and fences new and active attempts,
+performs ordinary IPC/socket cleanup, then allows a short hardware cleanup grace.
+Neither the default executor nor interpreter thread shutdown joins this worker.
+
+Managed Store/instance-lock waits, cooperative stop and readiness share a
+monotonic deadline and cancellation fence. The temporary inherited FD is a
+lifecycle dependency, not authentication or a registration RPC. The child
+cannot touch Codec/Store/listener preparation before the parent has its actual
+Popen and grants preparation. Until commit, parent loss, cancellation, invalid
+messages or expiry end the child; device requests remain closed. Only verified
+stable identity, active lease and actual readiness permit final registration
+and detach under the cancellation fence. Healthy committed detached children
+retain the existing restart semantics. A delayed Popen may physically create
+its child after cancellation, but that child cannot start preparation, and the
+attempt still cleans only its own child. Managed diagnostic logging never waits
+on a contested log lock. An already-entered OS or atomic filesystem operation
+cannot be recalled; the guarantees fence subsequent stages and live authority,
+not hard realtime completion of arbitrary kernel I/O.
+
+Decision 1825 retains one explicit cleanup limit in the existing codec
+verification path. An emergency exit of an uncommitted listener can interrupt
+its `subprocess.run` and temporary-directory cleanup. A fixed local read-only
+verification subprocess already started without the lifecycle FD may continue,
+and its isolated temporary files may remain. Its parent's original 20-second
+timeout no longer provides a bound after that parent exits. This is not a claim
+that the entire codec subprocess tree is joined. Normal cleanup remains the
+preferred path; the Controller does not wait for the verifier before retiring
+ordinary IPC. Shared codec verification and signature requirements are unchanged.
+
+Here read-only means no durable database, WAL or settings mutation, migration,
+recovery or creation of absent sidecars. SQLite's normal existing-SHM read locks
+and read marks are permitted (decision 1818); it is not a claim that every SHM
+byte or timestamp stays unchanged. A live WAL must be read consistently, never
+with `immutable=1`. Missing, empty or unproven live sidecars make the optional
+probe unavailable. Pre-stat alone cannot prove absence of a concurrent file
+retirement; restore relies on the service's existing admitted database lifetime
+and skips uncertain cases. Confirmed legacy intent migration is a separate
+authorized bounded write, not part of the probe.
 Windows retains its existing in-process cleanup lock for off/uninstall while
 managed listener launch remains unsupported there.
 
-Readiness is the conjunction of the actual child, matching process creation
-time and verified lease. A shim which forks away from Popen's PID fails closed.
+Readiness is the conjunction of the actual child, matching stable process start
+token and verified lease. New-format records never fall back to wall-clock
+creation time when a token is missing or unreadable. Only explicit cooperative
+upgrade of an old-format holder may use the original exact creation-time check;
+it does not make that holder a managed peer. A shim which forks away from Popen's PID fails closed.
 A surviving unregistered legacy listener is not readiness. A normal Controller
 restart restores the listener before the next natural wake; no Settings visit
 is required. Listener crashes do not acquire a new automatic restart loop.
@@ -411,3 +451,96 @@ Validation: the focused test passed five consecutive runs in fresh processes;
 the complete 48-case receipts file passed twice in fresh processes. Ruff and
 diff whitespace checks passed. Earlier failure evidence remains recorded
 above; these bounded repetitions are not a claim about all machine loads.
+
+### cyh review of the fourth findings-bearing head
+
+GitHub comment `8170074704` reviewed `2ebfea6f9d` and required six closures.
+Items 1 and 4 repeat the earlier optional-lifecycle and terminal-truth classes.
+The orchestrator independently checked the complete inventory, stopped editing
+under the circuit breaker, and authorized one bounded closure in decisions
+1769, 1778 and 1790. This is not a new Surface/Delivery architecture, firmware
+change, idle policy or installation.
+
+| Requirement | Owning decision |
+| --- | --- |
+| 1: optional restore and shutdown | Read-only preflight without shared checkout; one feature-owned daemon worker; bounded teardown after synchronous authority revocation; managed-only temporary FD startup/commit dependency with a real process-exit test. |
+| 2: clock-stable listener identity | Reuse `runtime.process_start_token` in lease/readiness and Controller Popen identity. Keep old fields for released readers; old-format cooperative upgrade is explicit and conservative. |
+| 3–4: completed steers and terminal truth | One outcome decision serves immediate speech, optional notices and recovery. Failed, canceled or retired work cannot advertise or speak a success result. Successful attributable complete output may speak even when addressed to a later capture; ongoing work alone gets a transition/steer acknowledgment. |
+| 5: quoted sentence endings | Host projection and plugin event validation share a pure complete-sentence predicate. Closing quotes retained by the splitter are accepted without changing the spoken text or sentence/character/audio limits. |
+| 6: ordinary doctor | Reuse read-only target diagnostics without calling managed status or exposing Session IDs/listener capabilities. Ordinary callers retain their existing refusal on execution and ensure. |
+
+The terminal regression matrix initially failed 14 cases for the intended
+outcome/steer errors, with 7 controls passing. The expanded receipt owner tests
+use real binding, Delivery, Turn and output rows; their listener identity and
+Agent execution remain explicit fixtures. A separate three-case optional-notice
+comparison loaded the reviewed DeviceSessions implementation into the test
+process: failed/canceled old outputs failed, and the active-steer control passed.
+It did not modify the checkout or claim a full historical checkout run.
+The current receipt and quote consumption files pass 91 cases. An intermediate
+test fixture incorrectly tried to create two active Turns in one Session and
+failed the existing uniqueness constraint before its assertion; it now uses
+real steer acceptance into the one active Turn. This setup failure is not
+claimed as regression evidence.
+
+The old PR head's CI shard 10 also exposed an unmigrated status caller in
+`test_voice_cold_custody_runs_off_loop`: a bare ordinary caller was refused before
+its expected `asr_available` field, yielding `KeyError`. This was reproduced
+locally. Decision 1818 permits only that fixture to enter the actual managed
+handler with a real DeviceSessions owner and an explicit peer-verification
+double. The original cold unseal/off-loop assertion remains; ordinary callers
+remain refused, and the test is not redirected to the legacy handler.
+
+The same old head's CI shard 5 exposed a separate platform-test fixture issue:
+globally replacing `os.name` made a cold Linux import construct `WindowsPath`.
+Decision 1825 limits the correction to the listener module's platform signal,
+without changing product support or warming imports to hide the failure.
+The aggregate fast gate reports these two shard failures; it is not a third
+root cause. The simulated platform check remains distinct from native Windows
+evidence, which is still absent.
+
+Lifecycle regression evidence includes a saturated real pool with hardware
+disabled, a complete IPC host process exiting with a permanently blocked
+optional worker, an actual delayed Popen whose late child cannot enter Codec
+or Store, precommit claim/WSS refusal, and a committed detached child surviving
+Controller close. The ready-child cancellation test first exposed leftover
+readiness files; cancellation now wakes ordinary cleanup before a 250 ms
+child-local emergency-exit fallback. A real-process test pauses the monitor
+between reading COMMIT and publishing it, guarding the COMMIT-followed-by-EOF
+race. Both cleanup and commit-race tests failed before their respective fixes.
+The final lifecycle/listener/identity/pairing/Session compatibility group passed
+112 tests without skips; the platform-boundary test separately passed in a
+cold pytest process.
+
+The benign nested verifier test proves the narrower emergency-exit guarantee:
+the uncommitted listener exits first, the already spawned subprocess has no
+startup FD and briefly continues, then exits on its own. No Store/lease or
+listening port appears. This demonstrates the cleanup limit, not a production
+verifier timeout or whole-subtree guarantee.
+
+Final local integration of 16 device/settings/custody files passed 534 tests
+with no skips. The real-listener cases used the existing PyAV libopus through
+the test fixture's process-local source override and normal isolated installer;
+production dependency discovery and signature verification were unchanged.
+The full internal-server file separately passed 176 cases during this closure.
+All changed and new Python files passed Ruff, and the diff whitespace check
+passed. UI code was unchanged this round; its prior build/typecheck and
+22 component-test results are historical evidence, not rerun results.
+These local checks do not erase the two failures on the old remote head or
+constitute a new-head CI pass.
+
+The pre-review upstream refresh reached `f874508d63`, 17 commits after the
+original base. Shared paths remain the four catalogs, `vibe/runtime.py` and
+`vibe/ui_server.py`; their upstream hunks concern mail/memory/backend-error
+copy, mail routes and other-home service PID reservation. Upstream also changes
+ordinary Vibey overflow/refusal recovery in `#6879`. Although those files do
+not overlap this branch, they are part of normal Session execution and are
+included in the independent review inventory for terminal-output interaction.
+No rebased or merged checkout has been built or tested.
+
+Four nonconditional observations from the same review are recorded without
+implementation in this round: Settings can show an unregistered legacy/manual
+listener as running; the partner display name is currently English; pending
+unrepresentable results can exhaust the optional-notice scan budget; and the
+caller-verification error's suggested page reload does not replace the UI
+server identity. These remain separate follow-up inventory, not merge-blocking
+requirements added to this closure.

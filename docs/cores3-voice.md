@@ -20,6 +20,11 @@ work receives a short transition using the partner's current display name;
 work continues in the conversation. A new utterance while work is running
 can steer it and receives a short acknowledgment.
 
+If the work has already ended, the reply reflects that outcome. Failed or
+cancelled work is described as such, even if it left some text in Web. A
+successful reply addressed to the latest utterance can be spoken; a successful
+request without an attributable reply reports that there is no spoken result.
+
 Each capture gets one audio envelope, with at most two complete sentences
 and 120 characters total. Avibe does not cut off an answer's final number,
 negation or outcome to make it fit. Replies that cannot fit safely remain
@@ -79,6 +84,8 @@ failed start reports that it is not running while retaining the intent for a
 later explicit attempt or normal restart. If Settings cannot confirm the
 outcome, it refreshes the status; check that status before trying again.
 Unverified old listeners are never treated as ready for Session work.
+When voice hardware is off, startup does not attempt to launch it. Optional
+hardware startup cannot keep the other Avibe connections from closing.
 
 ## Authority and privacy
 

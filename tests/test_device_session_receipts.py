@@ -86,17 +86,24 @@ class ReceiptHarness:
         self.states[rid] = state
         return rid
 
-    def complete(self, rid, body, *, mixed=False, addressed=False, outcome="completed"):
+    def complete(self, rid, body, *, mixed=False, addressed=False, outcome="completed", steered_from=None):
         """Seed a committed output using real Delivery writers; no execution is simulated."""
         tid = "trn_" + uuid4().hex
         with self.engine.begin() as conn:
-            original = deliveries.get_delivery(conn, self.states[rid]["delivery_id"])
+            original = deliveries.get_delivery(conn, self.states[steered_from or rid]["delivery_id"])
             deliveries.claim_start_batch(conn, turn_id=tid, session_id="ses_main", backend="vibey",
                                                 deliveries=[original], dispatch_text="fixture input")
             turn = deliveries.get_turn(conn, tid)
             assert deliveries.bind_native_start(conn, tid, expected_version=turn["version"],
                 runtime_key="owner-test", runtime_turn_id=tid, native_turn_id="owner-test:" + tid)
             assert deliveries.materialize_start_acceptance(conn, turn_id=tid, evidence={"kind": "owner_fixture"})
+            if steered_from:
+                update = deliveries.get_delivery(conn, self.states[rid]["delivery_id"])
+                attempt = str(uuid4())
+                assert deliveries.open_steer_attempt(conn, update["id"], expected_version=update["version"],
+                    turn_id=tid, attempt_id=attempt, expected_native_turn_id="owner-test:" + tid)
+                assert deliveries.materialize_steer_acceptance(conn, leader_delivery_id=update["id"],
+                    expected_attempt_id=attempt, turn_id=tid, evidence={"kind": "owner_fixture"})
             if mixed:
                 web = admit_input(conn, InputEnvelope(
                     session_id="ses_main", scope_id=None, sender=InputSender("user"), kind="user",
@@ -108,12 +115,13 @@ class ReceiptHarness:
                     turn_id=tid, attempt_id=attempt, expected_native_turn_id="owner-test:" + tid)
                 assert deliveries.materialize_steer_acceptance(conn, leader_delivery_id=web["id"],
                     expected_attempt_id=attempt, turn_id=tid, evidence={"kind": "owner_fixture"})
-            parent = deliveries.get_delivery(conn, original["id"])["message_id"]
+            parent = deliveries.get_delivery(conn, self.states[rid]["delivery_id"])["message_id"]
             row = messages_service.append(conn, scope_id=None, session_id="ses_main", platform="avibe",
                 author="agent", source="agent", message_type="result", text=body, content={"kind": "result"},
                 metadata={"turn_id": tid, **({"answer_to": parent} if addressed else {})})
-            assert deliveries.terminalize_turn(conn, tid, outcome=outcome, settled_by="terminal_result",
-                                               evidence_kind="owner_fixture")["changed"]
+            if outcome is not None:
+                assert deliveries.terminalize_turn(conn, tid, outcome=outcome, settled_by="terminal_result",
+                                                   evidence_kind="owner_fixture")["changed"]
         return row
 
     async def emit(self, event):
@@ -304,13 +312,94 @@ async def test_short_upstream_failure_is_host_owned_and_retains_fixed_reason(rec
     ("", "failed", "This request did not finish. You can check its status in Avibe."),
     ("", "canceled", "This request was cancelled. You can check its status in Avibe."),
     ("```python\nprint(1)\n```", "completed", "Your result is ready in Avibe."),
+    *[(body, outcome, expected) for body in ("Short result.", "A" * 130 + ".")
+      for outcome, expected in (
+          ("failed", "This request did not finish. You can check its status in Avibe."),
+          ("canceled", "This request was cancelled. You can check its status in Avibe."),
+      )],
 ])
 async def test_terminal_copy_depends_on_attributed_output_and_actual_outcome(receipt_owner, body, outcome, expected):
     h = receipt_owner
     rid = await h.reserve()
     h.complete(rid, body, outcome=outcome)
+    before = h.counts()
     await h.answer("Original question", rid=rid)
     assert h.speech == [expected]
+    assert h.conversation.envelope.source_request_id is None
+    await h.drain()
+    if outcome in {"failed", "canceled"}:
+        await h.answer()
+        assert not h.speech
+        assert not h.owner.pending[h.conversation.binding][rid].settled_outputs
+    assert h.counts() == before
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed", "canceled", None])
+@pytest.mark.parametrize("body", ["", "Update result.", "A" * 130 + "."])
+async def test_steered_capture_uses_terminal_truth_and_its_own_addressed_output(receipt_owner, outcome, body):
+    """A later capture shares the Turn, but only its addressed reply can be spoken."""
+    h = receipt_owner
+    old = await h.reserve("Original")
+    rid = await h.reserve("Update")
+    row = h.complete(rid, body, steered_from=old, addressed=True, outcome=outcome)
+    before = h.counts()
+    state, page, _ = await h.owner.read(h.peer, h.conversation, rid)
+    assert state["stream_request_id"] == old and page["outputs"][0]["output_id"] == row["id"]
+    await h.answer("Update", rid=rid)
+    expected = (
+        h.owner._copy("sessionSteer") if outcome is None else
+        h.owner._copy("sessionCancelled") if outcome == "canceled" else
+        h.owner._copy("sessionNotFinished") if outcome == "failed" else
+        body if body == "Update result." else
+        h.owner._copy("sessionResultInWeb") if body else h.owner._copy("sessionNoSpokenResult")
+    )
+    assert h.speech == [expected]
+    playable = outcome == "completed" and body == "Update result."
+    assert h.conversation.envelope.source_request_id == (rid if playable else None)
+    assert not h.owner.pending[h.conversation.binding][rid].settled_outputs
+    await h.drain()
+    assert (rid not in h.owner.pending[h.conversation.binding]) is playable
+    assert not h.owner.pending[h.conversation.binding][old].settled_outputs
+    await h.answer()
+    assert not h.speech  # No old-answer attribution, active output, or failed-result replay.
+    with h.engine.connect() as conn:
+        assert conn.scalar(select(messages.c.content_text).where(messages.c.id == row["id"])) == body
+    assert h.counts() == before
+
+
+async def test_retired_capture_reports_not_finished_without_claiming_web_output(receipt_owner):
+    h = receipt_owner
+    rid = await h.reserve()
+    with h.engine.begin() as conn:
+        assert deliveries.retire_reserved(conn, "ses_main", h.states[rid]["delivery_id"], reason="fixture")
+    before = h.counts()
+    await h.answer("Original question", rid=rid)
+    assert h.speech == [h.owner._copy("sessionNotFinished")]
+    assert h.conversation.envelope.source_request_id is None
+    await h.drain()
+    assert not h.owner.pending[h.conversation.binding][rid].settled_outputs
+    assert h.counts() == before
+
+
+@pytest.mark.parametrize("outcome", ["failed", "canceled", None])
+async def test_unfinished_or_failed_output_never_advertises_an_earlier_result(receipt_owner, outcome):
+    h = receipt_owner
+    old = await h.reserve("Old")
+    if outcome is None:
+        fresh = await h.reserve("Fresh")
+        h.complete(fresh, "Old output.", steered_from=old, outcome=None)
+        expected = h.owner._copy("sessionSteer")
+    else:
+        h.complete(old, "Old output.", outcome=outcome)
+        fresh = await h.reserve("Fresh")
+        h.complete(fresh, "Fresh result.")
+        expected = "Fresh result."
+    await h.answer("Fresh", rid=fresh)
+    assert h.speech == [expected]
+    assert not h.conversation.envelope.has_notice
+    await h.drain()
+    assert old in h.owner.pending[h.conversation.binding]
+    assert not h.owner.pending[h.conversation.binding][old].settled_outputs
 
 
 async def test_absolute_quick_reply_deadline_bounds_slow_reads_after_admission(receipt_owner, monkeypatch):

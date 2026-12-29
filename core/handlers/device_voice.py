@@ -439,7 +439,26 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
     action = args.get("action")
     # Target diagnostics are used by Owner pairing management, before any listener exists.
     if action == "target":
-        return await _handle_legacy_device_voice(controller, request, run_sync=run_sync, emit=emit)
+        from core.bots import bot_display_name
+        from core.handlers.device_chat import DeviceChat, TargetBotError
+        from vibe.i18n import t
+
+        if request.expired:
+            return _failure(controller, "deadline_expired", "expired")
+        if set(args) != {"action", "bot"}:
+            return _failure(controller, "invalid_device_request", "invalidRequest")
+        try:
+            # Resolve the existing Bot without installing a legacy conversation
+            # owner on a Controller that only serves managed Sessions.
+            bot = await DeviceChat(controller).target(args["bot"])
+            return result({"ok": True, "kind": "device_voice", "bot": bot.handle,
+                           "display_name": bot_display_name(bot.agent, "en") or bot.handle})
+        except TargetBotError as error:
+            response = _failure(controller, error.code, error.code)
+            response["payload"]["hint"] = t("device.targetHint", getattr(controller.config, "language", "en"))
+            return response
+        except (ValueError, TypeError, OSError, asyncio.TimeoutError):
+            return _failure(controller, "device_voice_unavailable", "unavailable")
     if request.expired:
         return _failure(controller, "deadline_expired", "expired")
     sessions = getattr(controller, "device_sessions", None)

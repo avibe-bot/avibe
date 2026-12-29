@@ -251,8 +251,32 @@ class DeviceSessions:
     def _copy(self, key, **values):
         return t("device." + key, getattr(self.controller.config, "language", "en"), **values)
 
+    def _reply(self, conversation, rid, state, page, name):
+        """One lifecycle decision for immediate speech, notices and recovery.
+
+        Output pages already enforce recipient attribution. A committed row does
+        not make an unfinished or failed Turn successful, including later input
+        steered into that Turn.
+        """
+        if state.get("state") == "retired":
+            return None, "sessionNotFinished"
+        if state["completed"]:
+            if state.get("outcome") == "canceled":
+                return None, "sessionCancelled"
+            if state.get("outcome") != "completed":
+                return None, "sessionNotFinished"
+            projection = self._project(conversation, rid, page, name)
+            if projection:
+                return projection, None
+            return None, ("sessionResultInWeb" if any(row["text"].strip() for row in page["outputs"])
+                          else "sessionNoSpokenResult")
+        if state.get("turn_id") and state.get("stream_request_id") != rid:
+            return None, "sessionSteer"
+        return None, "sessionTransition"
+
     def _project(self, conversation, rid, page, name):
         import hashlib
+        from avibe_device.sentence import is_complete_sentence
 
         pending = self.pending[conversation.binding].get(rid)
         if pending is None or not page["outputs_complete"]:
@@ -267,7 +291,7 @@ class DeviceSessions:
             if key in pending.settled_outputs or key in pending.unavailable_outputs or not prose:
                 continue
             chunks = [part for _, _, part in sentences(prose)]
-            if (not chunks or any(len(part) > 120 or part[-1] not in "。！？.!?" for part in chunks)
+            if (not chunks or any(len(part) > 120 or not is_complete_sentence(part) for part in chunks)
                     or len(parts) + len(chunks) > 2
                     or sum(map(len, parts + chunks)) > 120):
                 # Do not truncate a result that might put its number, negation or
@@ -309,24 +333,9 @@ class DeviceSessions:
                 break
             name = current_name or name
             conversation.display_name = name
-            if state.get("turn_id") and state.get("stream_request_id") != rid:
-                parts = (self._copy("sessionSteer"),)
-                break
-            selection = self._project(conversation, rid, page, name)
-            if selection:
-                parts = selection[0]
-                break
-            parts = (self._copy("sessionTransition", name=name),)
-            if state["completed"]:
-                if any(row["text"].strip() for row in page["outputs"]):
-                    key = "sessionResultInWeb"
-                elif state.get("outcome") == "canceled":
-                    key = "sessionCancelled"
-                elif state.get("outcome") == "failed" or state.get("state") == "retired":
-                    key = "sessionNotFinished"
-                else:
-                    key = "sessionNoSpokenResult"
-                parts = (self._copy(key),)
+            selection, key = self._reply(conversation, rid, state, page, name)
+            parts = selection[0] if selection else (self._copy(key, name=name),)
+            if selection or state["completed"] or key == "sessionSteer":
                 break
             await asyncio.sleep(min(.05, max(0, until - time.monotonic())))
         else:
@@ -344,8 +353,8 @@ class DeviceSessions:
                     for original in tuple(self.pending[conversation.binding]):
                         if original == rid:
                             continue
-                        _, older_page, older_name = await self.read(peer, conversation, original)
-                        if self._project(conversation, original, older_page, older_name):
+                        older_state, older_page, older_name = await self.read(peer, conversation, original)
+                        if self._reply(conversation, original, older_state, older_page, older_name)[0]:
                             # This receipt names only the new answer.
                             parts = (*parts, notice)
                             has_notice = True
@@ -363,8 +372,8 @@ class DeviceSessions:
     async def recover(self, peer, conversation, rid, emit, *, explicit=False):
         outcome = None
         for original in tuple(self.pending[conversation.binding]):
-            _, page, name = await self.read(peer, conversation, original)
-            projection = self._project(conversation, original, page, name)
+            state, page, name = await self.read(peer, conversation, original)
+            projection, _ = self._reply(conversation, original, state, page, name)
             if projection:
                 parts, outputs = projection
                 envelope = Envelope(rid, original, outputs, parts)
@@ -421,5 +430,5 @@ class DeviceSessions:
             state, page, name = await self.read(peer, conversation, envelope.source_request_id)
             pending = self.pending[conversation.binding].get(envelope.source_request_id)
             if (state["completed"] and pending and not pending.unavailable_outputs
-                    and self._project(conversation, envelope.source_request_id, page, name) is None):
+                    and self._reply(conversation, envelope.source_request_id, state, page, name)[0] is None):
                 self.pending[conversation.binding].pop(envelope.source_request_id, None)

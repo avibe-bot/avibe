@@ -165,6 +165,8 @@ def main(argv=None) -> int:
     serve_v2_parser = commands.add_parser("serve-v2", help="Foreground code-pairing listener (pinned TLS)")
     serve_v2_parser.add_argument("--bind", required=True)
     serve_v2_parser.add_argument("--port", type=int, default=8766)
+    serve_v2_parser.add_argument("--startup-fd", type=int, help=argparse.SUPPRESS)
+    serve_v2_parser.add_argument("--startup-deadline", type=float, help=argparse.SUPPRESS)
     commands.add_parser("stop-v2")
     commands.add_parser("v2-status")
     commands.add_parser("window-status")
@@ -196,7 +198,13 @@ def main(argv=None) -> int:
         elif args.command == "doctor":
             from .host import Host
 
-            checks = {**pairing.status(), "codec_available": False, "host_available": False}
+            # Atomic pairing snapshots are safe to inspect without the recovery
+            # lock: diagnostics must neither create state nor finish provisioning.
+            row = pairing._read()
+            checks = {"enabled": row.get("enabled", False), "paired": bool(row.get("device_id")),
+                      "bot": row.get("bot", "main"), "device_id": row.get("device_id"),
+                      "name": row.get("name", "Vibey"), "running": pairing.running(),
+                      "codec_available": False, "host_available": False, "target_available": False}
             try:
                 from .codec import Codec
 
@@ -205,18 +213,17 @@ def main(argv=None) -> int:
             except (ImportError, OSError):
                 pass
             try:
-                checks.update(asyncio.run(Host().call("status")))
+                checks.update(asyncio.run(Host().call("target", bot=checks["bot"])))
                 checks["host_available"] = True
-                checks.update(asyncio.run(Host().call("target", bot=pairing.status()["bot"])))
                 checks["target_available"] = True
-            except ValueError as error:
+            except (ValueError, OSError, ImportError) as error:
                 from .host import TargetUnavailable, TARGET_HINT
 
                 checks["target_available"] = False
                 if isinstance(error, TargetUnavailable):
-                    checks.update(code=error.code, hint=TARGET_HINT)
+                    checks.update(host_available=True, code=error.code, hint=TARGET_HINT)
             print(json.dumps(checks))
-            return 0 if checks.get("target_available") else 1
+            return 0 if checks["paired"] and checks["codec_available"] and checks["target_available"] else 1
         elif args.command in {"serve-v2", "stop-v2", "v2-status"}:
             from .v2 import PairingError
             from . import v2_service
@@ -224,11 +231,17 @@ def main(argv=None) -> int:
             try:
                 if args.command == "serve-v2":
                     from .codec import Codec
-                    from .v2_server import serve_v2
+                    from .v2_server import ManagedStartup, serve_v2
 
                     try:
-                        Codec()  # Fail dependency checks before opening a listener.
-                        asyncio.run(serve_v2(args.state_dir, bind=args.bind, port=args.port))
+                        startup = None
+                        if args.startup_fd is not None or args.startup_deadline is not None:
+                            startup = ManagedStartup(args.startup_fd, args.startup_deadline)
+                            startup.wait_start()
+                        Codec()  # A managed child needs START before even checking dependencies.
+                        if startup is not None:
+                            startup.check()
+                        asyncio.run(serve_v2(args.state_dir, bind=args.bind, port=args.port, startup=startup))
                     except Exception as exc:
                         import errno
                         import sys

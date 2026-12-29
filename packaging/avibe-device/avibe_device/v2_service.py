@@ -42,7 +42,8 @@ def status(root: Path, *, deadline: float | None = None, cancelled: threading.Ev
 
 
 def launch(root: Path, *, bind: str, port: int = DEFAULT_PORT, source: str = "service",
-           deadline: float | None = None, cancelled: threading.Event | None = None) -> subprocess.Popen:
+           deadline: float | None = None, cancelled: threading.Event | None = None,
+           startup_fd: int | None = None) -> subprocess.Popen:
     """Spawn our own child, without adopting an existing or concurrent lease holder.
 
     The Controller owns managed readiness and registration. The released ``start`` API
@@ -58,11 +59,17 @@ def launch(root: Path, *, bind: str, port: int = DEFAULT_PORT, source: str = "se
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     # A fixed argv: no shell, no caller-supplied program, no secret in the process list.
     _lifecycle_checkpoint(deadline, cancelled)
+    argv = [sys.executable, "-m", "avibe_device.cli", "--state-dir", str(root), "serve-v2",
+            "--bind", bind, "--port", str(port)]
+    if startup_fd is not None:
+        if deadline is None:
+            raise PairingError("listener_failed")
+        argv.extend(["--startup-fd", str(startup_fd), "--startup-deadline", str(deadline)])
     child = subprocess.Popen(
-        [sys.executable, "-m", "avibe_device.cli", "--state-dir", str(root), "serve-v2",
-         "--bind", bind, "--port", str(port)],
+        argv,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-        start_new_session=True, close_fds=True, cwd=str(root), env=dict(os.environ))
+        start_new_session=True, close_fds=True, cwd=str(root), env=dict(os.environ),
+        pass_fds=() if startup_fd is None else (startup_fd,))
     # The host never leaves a zombie behind: reap this child whenever it exits.
     listener_log.event(root, "spawn", source, pid=child.pid, nonblocking=deadline is not None)
     threading.Thread(target=listener_log.reap, args=(root, child, source), name="avibe-device-reaper", daemon=True).start()
