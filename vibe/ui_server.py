@@ -11667,7 +11667,7 @@ def _session_experiments(context) -> dict[str, bool]:
         return {'revise_latest': False}
     flags = {'revise_latest': context.has_role('member'), 'topic_list': True}
     try:
-        engine = _existing_projects_read_engine()
+        engine = _existing_projects_engine()
         if engine is None:
             return flags
         with engine.connect() as conn:
@@ -12658,18 +12658,17 @@ def _projects_engine():
     return get_cached_sqlite_engine()
 
 
-def _existing_projects_read_engine():
-    """Read-only engine for an already-present state database, or None before first start."""
-    from storage.db import get_cached_sqlite_engine, resolve_sqlite_path
+def _existing_projects_engine():
+    """Cached writer engine for an already-present state database, or None before first start."""
+    from storage.db import resolve_sqlite_path
 
-    original = paths.get_sqlite_state_path()
-    db_path = resolve_sqlite_path(original)
+    db_path = resolve_sqlite_path(paths.get_sqlite_state_path())
     try:
         if db_path.stat().st_size == 0:
             return None
     except FileNotFoundError:
         return None
-    return get_cached_sqlite_engine(original, read_only=True)
+    return _projects_engine()
 
 
 async def _session_db(connection_scope, operation, *args, **kwargs):
@@ -12690,7 +12689,7 @@ def _reader_access_digest(context) -> str | None:
     from storage import project_access_service
 
     try:
-        engine = _existing_projects_read_engine()
+        engine = _existing_projects_engine()
         if engine is None:
             return None
         with engine.connect() as conn:

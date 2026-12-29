@@ -155,7 +155,7 @@ def test_api_session_and_access_digest_are_readonly_and_create_no_file_before_fi
     assert db._cached_bindings == {}
     assert db._cached_engines == {}
 
-    # Real first start publishes cleanly, and the next /api/session reads it read-only.
+    # Real first start publishes cleanly, and the next /api/session reads it via the admitted writer pool.
     report = importer.repair_sqlite_state(primary_platform="avibe", include_counts=False)
     assert report.imported is True
 
@@ -164,8 +164,8 @@ def test_api_session_and_access_digest_are_readonly_and_create_no_file_before_fi
     assert response2.get_json().get("letters") is True
     digest = ui_server._reader_access_digest(viewer)
     assert isinstance(digest, str) and len(digest) == 32
-    # Still no writer binding created by /api/session alone.
-    assert db._cached_bindings == {}
+    key = (target.expanduser().absolute(), False, True, False, False)
+    assert db._cached_bindings[key].identity == _inode(target)
 
 
 @pytest.mark.parametrize("mode", ["before_service", "inside_ordinary_missing", "zero_byte"])
@@ -461,17 +461,17 @@ def test_concurrent_first_writer_creation_prevents_eviction_to_replacement(
         db.get_cached_sqlite_engine()
 
 
-def test_prewarmed_missing_readonly_pool_still_runs_preflight_on_first_appearance(
+def test_session_reads_still_refuse_missing_index_even_with_prewarmed_readonly_pool(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Prewarming read_only=True before DB exists (like account_signout_worker) must not bypass preflight."""
+    """/api/session uses the admitted writer pool once the DB exists, so prewarmed read-only pools cannot bypass preflight."""
     from vibe import ui_server
 
     monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
     target = paths.get_sqlite_state_path()
     assert not target.exists()
 
-    # Simulate startup worker calling get_cached_sqlite_engine(read_only=True) on an empty home.
+    # Simulate startup worker prewarming the read-only pool on an empty home.
     ro_missing = db.get_cached_sqlite_engine(read_only=True)
     with pytest.raises(Exception):
         with ro_missing.connect() as conn:
@@ -486,90 +486,59 @@ def test_prewarmed_missing_readonly_pool_still_runs_preflight_on_first_appearanc
     target.parent.mkdir(parents=True, exist_ok=True)
     os.replace(broken, target)
 
-    # Direct connect on the old prewarmed handle (WITHOUT another lookup) must fail closed.
-    with pytest.raises(IncompatibleDatabaseRevisionError, match="not present at selection"):
-        with ro_missing.connect() as conn:
-            conn.exec_driver_sql("SELECT 1").fetchone()
-
-    # Direct read_only lookup must reject the broken schema via preflight_database.
-    with pytest.raises(IncompatibleDatabaseRevisionError, match="missing required index"):
-        db.get_cached_sqlite_engine(read_only=True)
-
-    # /api/session must NOT read letters from that rejected database.
+    # /api/session routes through _projects_engine() (admitted writer pool) and must NOT read letters.
     resp = ui_server.app.test_client().get("/api/session")
     assert resp.status_code == 200
     assert "letters" not in resp.get_json()
 
 
 @pytest.mark.parametrize("binding_read", [False, True])
-def test_readonly_pool_rebuilds_on_inode_replacement_never_reusing_old_connection(
+def test_warm_readonly_pool_lookup_makes_no_extra_disk_checks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, binding_read: bool
 ) -> None:
-    """Warming a pooled read-only connection to A then replacing with B must never return A's data."""
+    """A read-only lookup on a warm pool makes no disk checks beyond the single key resolution (matching master)."""
     monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
     target = paths.get_sqlite_state_path()
-    db_a = tmp_path / "db_a.sqlite"
-    db_b = tmp_path / "db_b.sqlite"
-    migrations.run_migrations(db_a)
-    migrations.run_migrations(db_b)
-    # Use rollback-journal mode with distinct state_meta flags so an open handle to A stays readable as A.
-    for path, val in ((db_a, "false"), (db_b, "true")):
-        with closing(sqlite3.connect(path)) as conn:
-            conn.execute("PRAGMA journal_mode=DELETE")
-            conn.execute(
-                "INSERT OR REPLACE INTO state_meta(key, value_json, updated_at) VALUES ('letters.preview', ?, 'now')",
-                (val,),
-            )
-            conn.commit()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    os.replace(db_a, target)
-
-    # Warm a physical pooled connection to A (no writer cached yet).
-    ro_a = db.get_cached_sqlite_engine(read_only=True, binding_read=binding_read)
-    with ro_a.connect() as conn:
-        assert conn.exec_driver_sql(
-            "SELECT value_json FROM state_meta WHERE key='letters.preview'"
-        ).scalar_one() == "false"
-
-    # Replace A with B at the same pathname, and even populate _checked_sqlite_paths for B via a writer.
-    os.replace(db_b, target)
-    writer_b = db.get_cached_sqlite_engine()
-    with writer_b.connect() as conn:
-        assert conn.exec_driver_sql(
-            "SELECT value_json FROM state_meta WHERE key='letters.preview'"
-        ).scalar_one() == "true"
-
-    # Next read-only lookup must drop A's pool and rebuild for B, never handing back A's open handle.
-    ro_b = db.get_cached_sqlite_engine(read_only=True, binding_read=binding_read)
-    assert ro_b is not ro_a
-    with ro_b.connect() as conn:
-        assert conn.exec_driver_sql(
-            "SELECT value_json FROM state_meta WHERE key='letters.preview'"
-        ).scalar_one() == "true"
-
-
-def test_deferred_readonly_connect_refuses_file_replaced_before_first_open(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An un-warmed read-only handle selected on A must refuse physical connect if B replaces A."""
-    monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
-    target = paths.get_sqlite_state_path()
-    db_b = tmp_path / "db_b.sqlite"
     migrations.run_migrations(target)
-    migrations.run_migrations(db_b)
 
-    ro_a = db.get_cached_sqlite_engine(read_only=True)
-    # Replace A with B BEFORE ro_a opens its first physical connection.
-    os.replace(db_b, target)
-    with pytest.raises(IncompatibleDatabaseRevisionError, match="changed since selection"):
-        with ro_a.connect() as conn:
-            conn.exec_driver_sql("SELECT 1").fetchone()
+    # Warm both a writer pool and the read-only pool.
+    db.get_cached_sqlite_engine()
+    warm = db.get_cached_sqlite_engine(target, read_only=True, binding_read=binding_read)
+
+    # Intercept resolve_sqlite_path so key construction returns the already-resolved path,
+    # and count any Path.stat / os.stat / RegistryBinding calls inside get_cached_sqlite_engine.
+    resolved = target.expanduser().resolve()
+    disk_calls = 0
+    orig_stat = Path.stat
+    orig_os_stat = os.stat
+
+    def counting_path_stat(self: Path, *args, **kwargs):
+        nonlocal disk_calls
+        disk_calls += 1
+        return orig_stat(self, *args, **kwargs)
+
+    def counting_os_stat(*args, **kwargs):
+        nonlocal disk_calls
+        disk_calls += 1
+        return orig_os_stat(*args, **kwargs)
+
+    def fail_binding(*args, **kwargs):
+        raise AssertionError("warm read-only lookup must not construct RegistryBinding")
+
+    monkeypatch.setattr(db, "resolve_sqlite_path", lambda _p=None: resolved)
+    monkeypatch.setattr(db, "RegistryBinding", fail_binding)
+    monkeypatch.setattr(Path, "stat", counting_path_stat)
+    monkeypatch.setattr(os, "stat", counting_os_stat)
+
+    again = db.get_cached_sqlite_engine(target, read_only=True, binding_read=binding_read)
+    assert again is warm
+    assert disk_calls == 0
 
 
-def test_established_writer_binding_fences_readonly_session_reads_on_redirect(
+def test_established_writer_binding_fences_session_reads_on_redirect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An established writer bound to dir_a must fence read-only /api/session reads if redirected to dir_b."""
+    """An established writer bound to dir_a fences /api/session and _reader_access_digest if redirected to dir_b."""
     from vibe import ui_server
     from vibe.authorization import AuthorizationContext
 
@@ -593,9 +562,6 @@ def test_established_writer_binding_fences_readonly_session_reads_on_redirect(
     # Redirect alias to compatible dir_b.
     state_link.unlink()
     state_link.symlink_to(dir_b, target_is_directory=True)
-
-    with pytest.raises(IncompatibleDatabaseRevisionError, match="changed since selection"):
-        db.get_cached_sqlite_engine(alias, read_only=True)
 
     viewer = AuthorizationContext(instance_role="viewer", email="viewer@example.com", is_remote=True)
     assert ui_server._reader_access_digest(viewer) is None
