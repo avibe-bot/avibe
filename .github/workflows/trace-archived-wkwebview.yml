@@ -7,13 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       ui_ref:
-        description: "Baseline git ref or SHA for ui/dist (default: origin/master 8bcfe90626)"
+        description: "Baseline git ref or SHA for ui/dist (default: origin/master 78ef8c2fd1cc004bea06285432ccd8f32d0a2216)"
         required: false
-        default: "8bcfe90626ef4a0fc0c656b1f1e226c0a14c9846"
+        default: "78ef8c2fd1cc004bea06285432ccd8f32d0a2216"
       candidate_ui_ref:
-        description: "Optional candidate git ref or SHA for same-VM A/B ui/dist (default: PR #6949 21a58730ca)"
+        description: "Optional candidate git ref or SHA for same-VM A/B ui/dist (default: PR #6980 b8fddf30ec)"
         required: false
-        default: "21a58730cab378e3680e6cd5e086f00a9f78c0ea"
+        default: "b8fddf30ec444f17de3fa29cce6623d654f37db7"
       app_tag:
         description: "Signed macOS Avibe.app release tag"
         required: false
@@ -50,8 +50,8 @@ jobs:
       - name: Checkout and build baseline + candidate ui/dist
         id: build_ui
         env:
-          INPUT_UI_REF: ${{ github.event.inputs.ui_ref || '8bcfe90626ef4a0fc0c656b1f1e226c0a14c9846' }}
-          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || '21a58730cab378e3680e6cd5e086f00a9f78c0ea' }}
+          INPUT_UI_REF: ${{ github.event.inputs.ui_ref || '78ef8c2fd1cc004bea06285432ccd8f32d0a2216' }}
+          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || 'b8fddf30ec444f17de3fa29cce6623d654f37db7' }}
         run: |
           set -euo pipefail
           git fetch --depth=50 origin "$INPUT_UI_REF" || true
