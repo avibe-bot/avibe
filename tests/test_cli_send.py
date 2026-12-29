@@ -247,7 +247,10 @@ def test_two_commands_in_one_call_and_the_first_text_does_not_end(invoke, monkey
 @pytest.mark.parametrize("text", [
     "So you write it:\nvibe send product <<'MSG_END'\nThe build is done.\nMSG_END\nand nothing more.\n",  # Closed by another word.
     "MSG_END' is wrong, so:\nMSG_END\n", "It ends with MSG_END '\n", "> MSG_END '\n",
-    "MSG_END must be alone on its line.\n", "One rule:\nMSG_END must be alone on its line.\nNothing else.\n"])
+    "MSG_END must be alone on its line.\n", "One rule:\nMSG_END must be alone on its line.\nNothing else.\n",
+    "MSG_END's place is alone on its line, nowhere else.\n", "MSG_END's place is alone on its line.\nSo it was.\n",
+    "The closing word (we use\nMSG_END) must stand alone on its line.\n", "MSG_END 'alone on its line' is the rule for it.\n",
+    'MSG_END "alone on its line" is the rule for it.\n'])
 def test_a_text_that_speaks_of_the_closing_word_stays_whole(invoke, tmp_path, text):
     run, submit = invoke
     submit.return_value = result({"ok": True, "run": {"number": 50415}})

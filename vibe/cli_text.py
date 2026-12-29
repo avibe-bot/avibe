@@ -41,7 +41,8 @@ def text(value: str, argument: str) -> str:
 #: What ends a text on standard input in every example an Agent reads.
 _END = "MSG_END"
 #: The word with a piece of a command or of a program behind it, however long: ``MSG_END' 2>/dev/null``, ``MSG_END'.replace(``.
-_BROKEN = re.compile(_END + r"""\s*(?:['"`)\]}|;&\\]|\d?[<>]|\.\w+\()""")
+#: "MSG_END's place" and "(we use\nMSG_END) must stand alone" are sentences: a letter behind the quote, a word behind the bracket.
+_BROKEN = re.compile(_END + r"""(?:\s*(?:['"`](?!\w)|[|;&\\]|\d?[<>])|\s*[)\]}](?!\s*[^\W\d])|\.\w+\()""")
 
 
 def closed(value: str) -> tuple[str, str | None]:
