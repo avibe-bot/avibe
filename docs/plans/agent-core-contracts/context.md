@@ -195,7 +195,14 @@ A request the provider rejects as overflow (`ProviderError.kind == "overflow"`, 
 `ai/errors.is_overflow_message`, HTTP 413, and `context_length_exceeded`) before anything was streamed, and with no
 content in its partial, enters the overflow ladder (§8) and is rebuilt and sent again. Any other overflow is never
 retried, even when the adapter reports no partial, since the user may have seen what was streamed: a partial with
-content is committed as a non-final response, and the run ends `context_exhausted`. A checkpoint turn's own
+content is committed as a non-final response, and the run ends `context_exhausted`. The single replacement after a
+refusal and the host's closing request also cannot be replayed. At a terminal overflow, use the sent view, not the
+new partial as a new opportunity to discard its input. Try one mechanical reduction (§8 c) for the next request.
+If the memo framing costs the saving, check the furthest legal cut before giving up. Count any committed partial
+against the saving, including for tool-result cuts. `RunEnded.overflow_relieved` reports a committed reduction;
+the cause stays `overflow`. Do not spend another terminal cut without a subsequent answer or tool step. A
+non-final partial carries `overflow_partial` in response metadata so that even a partial with an ordinary stop
+cannot count as that answer on reload. No checkpoint model call or automatic replay. A checkpoint turn's own
 requests (§6) never run this stage (no clearing, checkpoint, or ladder; one compaction is in flight per Session);
 each is sent only when it can fit.
 
@@ -542,8 +549,9 @@ detail in its earlier record, and every checkpoint stays in its own row.
 
 ## 8. Overflow ladder
 
-Bounded per model request. Each step makes the next request smaller; the ladder takes at least one step and stops
-once the request fits:
+Bounded per model request. A fixed number of refusals cannot establish exhaustion when the provider counts more
+than the local estimate. Bound history reduction by the units still movable, not by the number of sends or the
+estimated size (a summary can be larger than what it replaces):
 
 - (a) **Normal checkpoint**, unless one already ran for this request, there is nothing to summarize, the Session
   is cooling (§10), or the whole context cannot fit a forked request. A provider overflow moves on to (b).
@@ -568,11 +576,25 @@ once the request fits:
   the drop must still free the room. Otherwise the row carries none of it, and when the previous checkpoint had anything, its message says, in
   place of the framing, "An earlier checkpoint was too large for this model and was omitted; see the earlier
   record." (the pointer clause only when there is an `<earlier-record>`); the history stays retrievable there.
-  Repeated while the request still does not fit.
+  Repeated while the request still does not fit. Each mechanical drop after a provider refusal measures half
+  without the in-flight inputs and prefers the later cut in a tie. A pasted document kept on both sides can
+  otherwise force an upload per tool step. Checkpoint cuts and ordinary preflight stay unchanged.
+  Every cut removes at least one whole unit other than the live Turn's inputs. New steers are themselves kept
+  inputs, so cannot replenish this supply. With no cut left, the newest tool batch can be halved up to three
+  times, down to its notes (§3), with no tool replay.
+
+  After a provider refusal these mechanical changes are provisional. Keep just the latest drop and last edit per
+  result on the request, projecting them over real rows (including new steers). No checkpoint from that trial.
+  Publish in one transaction before the first output or `Done`, not on upload. Even an empty `Done` accepts
+  the smaller request: a quiet tick and a silent refusal both need that view on the next send. If the write
+  fails, do not admit that answer or execute its tools. A Stop, disconnect or overflow at every size before
+  acceptance leaves no trial cut behind.
+  Attempt audits still record the sends. An actual checkpoint, local preflight before refusal, and the single
+  reduction for the next request after terminal overflow (§3) are not provisional.
 - (d) **Stop**: when the request and its minimal request (what the drop would leave of it: the drop's own row, §8 c,
   plus the last unit; §3) both cannot fit (checked in the stage, §3,
   before provider admission), when nothing more can move out of a request that cannot fit or that the provider
-  refused, or after 4 provider overflows of one request, the run ends
+  refused and the newest batch cannot be shortened further within its allowance, the run ends
   `context_exhausted` and the `context_exhausted` event says what fills the context. No model is called for a
   context that cannot fit. The error's kind names what is too large, decided by measurement when moving the
   conversation out cannot help: a part of the newest unit is named only when the request the stop judged (the
@@ -585,7 +607,8 @@ once the request fits:
 An attempt the provider refused, or that is retried, is never context (§10, invariant 4).
 
 With a provider that always overflows, one request makes at most two checkpoint model calls, then drops
-mechanically, and stops after its fourth overflow.
+mechanically. A provider accepting the fifth request answers in the same Turn. A fresh reader sees the reduction
+after an interruption even when only a delta, not a partial, reached the loop.
 
 ## 9. What the adapter supplies
 
@@ -750,8 +773,8 @@ every-exit audit: `test_loop.py`) that fails when its order or owner is broken.
    C-10 §7), and the stop check's minimal request (§3: the drop's own
    row for that cut, built by the one builder of checkpoint rows and projected like any context; with fewer than two
    units, the request itself). The one bound
-   that extends a budget by arithmetic is the checkpoint turn's tool room, from its latest request's budget (§6);
-   the stop message after the fourth overflow re-measures the refused request. The single-unit stop (§8 d) is in
+   that extends a budget by arithmetic is the checkpoint turn's tool room, from its latest request's budget (§6).
+   The single-unit stop (§8 d) is in
    the stage, before provider admission. Checkpoint requests take the same pipeline. In v1 an Agent with a
    `ContextConfig` takes no user hooks (a configuration error), so nothing else can rewrite a request C-9 owns;
    hooks with context management are a post-v1 design item (plan §10).
