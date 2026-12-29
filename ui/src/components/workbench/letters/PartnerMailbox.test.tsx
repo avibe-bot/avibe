@@ -630,7 +630,7 @@ describe('PartnerMailbox (Cut 1)', () => {
     expect(within(dialog).getByText('开通以后的地址')).toBeTruthy();
     expect(within(dialog).queryByText('整个地址')).toBeNull();
     fireEvent.click(within(dialog).getByRole('button', { name: '开通' }));
-    expect((await screen.findByText('helper@studio')).closest('.select-none')).toBeNull();
+    await waitFor(() => expect(screen.getByText('helper@studio').closest('.select-none')).toBeNull());
   });
 
   it('copies address with 2s checkmark feedback (sr-only status without jump), selects text when clipboard fails, and shares on mobile', async () => {

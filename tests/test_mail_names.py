@@ -375,7 +375,9 @@ def test_the_press_waits_until_it_is_registered_and_then_the_partner_is_told(man
     client, headers = _personal()
 
     def nap(_):
-        assert _lines() == [] and client.get(ROOT).get_json()["registering"]
+        # From within the press, so not by the page itself, which is still busy with it.
+        page, status = mailboxes.request_mailbox(get_cached_sqlite_engine, instance_owner_context(), "list", {})
+        assert _lines() == [] and status == 200 and page["registering"]
         with get_cached_sqlite_engine().begin() as conn:
             _registers(conn)
 

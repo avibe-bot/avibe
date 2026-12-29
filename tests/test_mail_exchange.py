@@ -726,7 +726,10 @@ def test_a_mailbox_that_is_not_registered_after_a_minute_says_why(homes, answer,
     assert homes.tick("One") == State.READY and told() is None and not mail_names.waiting(engine)
     homes.relay.override["pull"] = 503, {"error": "unavailable"}
     homes.relay.advance(400), homes.tick("One")
+    pulls = homes.relay.calls["pull"]
     assert told() is None  # Registered, and what comes then may be over in a moment.
+    homes.tick("One")
+    assert homes.relay.calls["pull"] == pulls  # A round in between that does not try again, and it takes nothing back.
     homes.relay.advance(61)
     assert told() == "later"
     del homes.relay.override["pull"]

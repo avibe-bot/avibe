@@ -268,6 +268,7 @@ class _Round:
         self.store = PeerMailStore(MailStore(self.engine, self.config), self.binding, self.label)
         self.marker, self.stale_marker = _Marker.read(self.engine, self.binding)
         self.network_failed = False
+        self.unreached: str | None = None  # Why nothing could be fetched, of a mailbox that is registered.
         self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=exchange.stop)
         self.relay.deadline = deadline
         self.friends = FriendExchange(self)
@@ -343,6 +344,8 @@ class _Round:
             if exc.code == Failure.NETWORK:
                 self.network_failed = True
                 network = not exc.retry_after
+            if kind == "pull" or exc.code == Failure.NETWORK:
+                self.unreached = exc.why
             if exc.code == Failure.STATE:
                 self.exchange.active = None
             retry = exc.retry_after
@@ -1004,11 +1007,14 @@ class MailExchange:
             _unexpected("key notice", exc)
             return None
 
-    def _pause(self, state: State, retry: float = 0, *, network=False, why: str = "") -> None:
+    def _say(self, state: State, why: str) -> None:
         # Once for each reason. Without it a mailbox could stay unregistered for days, and nobody could find out why.
         if (state, why) != self.paused and state not in (State.OFF, State.UNPAIRED):
             logging.getLogger(__name__).warning("Mail exchange waits: %s%s", state.value, f" ({why})" if why else "")
         self.paused = state, why
+
+    def _pause(self, state: State, retry: float = 0, *, network=False, why: str = "") -> None:
+        self._say(state, why)
         self.network_pause = network and not retry
         self.state = state
         self.failures = min(6, self.failures + 1)
@@ -1086,7 +1092,10 @@ class MailExchange:
             self._pause(State.RETRY)
         else:
             self.state = round_.state
-            self.paused = None
+            if round_.unreached is not None:
+                self._say(self.state, round_.unreached)
+            elif not self._fetch_failed():
+                self.paused = None
             self.network_pause = False
             self.failures = self.retry_at = 0
             return result
@@ -1100,8 +1109,14 @@ class MailExchange:
                 _unexpected("expiry", secondary)
         return round_.submission or (round_.unqueued(Outcome.UNAVAILABLE) if submit else None)
 
+    def _fetch_failed(self) -> bool:
+        """Also in a round that only leaves the next try for later."""
+        return ("pull", "") in self.delays
+
     def _tell_why(self) -> None:
         """For the page: why a mailbox cannot be registered, or why nothing arrives in one that is."""
+        if self.state == State.READY and self._fetch_failed():
+            return
         why = None if self.state in (State.READY, State.OFF, State.UNPAIRED) else _WAITS.get(self.state, "later")
         if why == self.waits:
             return
