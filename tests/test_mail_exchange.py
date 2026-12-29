@@ -700,7 +700,7 @@ def test_unavailable_before_registration_does_not_queue_a_letter(homes, status, 
     ((409, {"error": "rebind_required"}), "pair_again"), ((401, {"error": "invalid_device_secret"}), "pair_again"),
     ((503, {"error": "unavailable"}), "later"), (None, "allow"),
 ])
-def test_a_mailbox_that_is_not_registered_after_a_minute_says_why(homes, answer, why):
+def test_a_mailbox_that_is_not_registered_after_a_minute_says_why(homes, monkeypatch, answer, why):
     """rk opened one, or thought so, and nobody could tell him which. The page has it from here: tests/test_mail_names.py."""
     engine = homes.use("One").engine
 
@@ -715,6 +715,11 @@ def test_a_mailbox_that_is_not_registered_after_a_minute_says_why(homes, answer,
     assert told() is None  # Most are registered within seconds.
     homes.relay.advance(61)
     assert told() == why
+    heard = []
+    monkeypatch.setattr(mail_exchange, "publish_mailboxes_updated", lambda: heard.append(told()))
+    homes.relay.advance(3700)
+    homes.tick("One"), homes.tick("One")
+    assert heard == [why]  # A card that stands open asks for nothing by itself. Once is enough.
     homes.tick("One", restart=True)
     assert told() == why  # Since when is not forgotten with the service.
     homes.relay.override["get"], homes.pipes.locked = (503, {"error": "unavailable"}), False

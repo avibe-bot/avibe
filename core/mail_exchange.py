@@ -980,6 +980,7 @@ class MailExchange:
         self.strangers: Hand | None = None
         self.polled_at: float | None = None
         self.paused: tuple[State, str] | None = None  # What the log has been told last.
+        self.shown: str | None = None  # And the page, of what lasts.
         self.lane_busy = False
         self._scope = None
 
@@ -1130,6 +1131,11 @@ class MailExchange:
                         changed = mail_names.all_opened(conn) or changed
                 if changed:
                     publish_mailboxes_updated()
+            # The page has it only after a minute, and an open card asks by itself for nothing: so it is told once more by then.
+            shown = why and mail_names.waiting(self.engine, long=True)
+            if shown and shown != self.shown:
+                publish_mailboxes_updated()
+            self.shown = shown
         except Exception as exc:
             _unexpected("reason", exc)  # A round never fails over it. The next one tells it.
 

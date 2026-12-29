@@ -328,7 +328,7 @@ describe('PartnerMailbox (Cut 1)', () => {
     // Focus lands on the section heading instead of falling onto document.body.
     expect(document.activeElement).not.toBe(document.body);
     expect(document.activeElement?.textContent).toContain('邮箱');
-    expect(screen.queryByText('写信用这个')).toBeNull(); // With one name there is nothing else it could write from.
+    expect(screen.queryByText('默认')).toBeNull(); // With one name there is nothing else it could write from.
     expect(screen.getByText('只有好友能给它写信。')).toBeTruthy();
   });
 
@@ -852,7 +852,7 @@ describe('PartnerMailbox (Cut 1)', () => {
     renderMailbox({ bot: 'main', partnerName: 'Helper', lng: 'en' });
     await screen.findByText('helper@studio');
     expect(screen.getByText('Mailbox')).toBeTruthy();
-    expect(screen.getByText('Writes from this')).toBeTruthy();
+    expect(screen.queryByText('Default')).toBeNull();
     expect(screen.getByText('Only friends can write to it.')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Share address' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Close mailbox' })).toBeTruthy();
@@ -995,7 +995,7 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     expect(within(dialog).getByText('本地正在写的备注')).toBeTruthy();
 
     // Toggle writes_from ON for `hiring`: switches primary to `hiring`.
-    const writesSwitch = within(dialog).getByRole('switch', { name: '写信用这个' });
+    const writesSwitch = within(dialog).getByRole('switch', { name: '默认用它寄信' });
     fireEvent.click(writesSwitch);
     await act(async () => {
       await Promise.resolve();
@@ -1005,12 +1005,12 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
 
     // Toggling writes_from OFF when >1 active names shows the switch-another-first hint.
     fireEvent.click(writesSwitch);
-    expect(within(dialog).getByText('总有一个开着：要先打开别的，才能关掉这个。')).toBeTruthy();
+    expect(within(dialog).getByText('总要有一个是默认的：先把别的设成默认，这个就自动不是了。')).toBeTruthy();
 
     // Trying to delete while writes_from is ON asks to switch first.
     fireEvent.click(within(dialog).getByRole('button', { name: '删掉这个名字' }));
     expect(
-      within(dialog).getByText('这是现在写信用的名字。请先在别的名字上打开「写信用这个」，再删掉它。'),
+      within(dialog).getByText('这是现在默认寄信的地址。先把别的设成默认，再删掉它。'),
     ).toBeTruthy();
   });
 
@@ -1035,7 +1035,7 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
 
     // Hold the writes_from POST, then edit and save the note while writes_from is still in flight.
     const heldSwitch = server.pauseNext('change');
-    fireEvent.click(within(dialog).getByRole('switch', { name: '写信用这个' }));
+    fireEvent.click(within(dialog).getByRole('switch', { name: '默认用它寄信' }));
     await heldSwitch.entered;
 
     fireEvent.click(within(dialog).getByRole('button', { name: /备注/ }));
@@ -1292,7 +1292,7 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     server.setActionRefusal('change', { error: 'changed' });
     fireEvent.click(screen.getByRole('button', { name: /^hiring@studio/ }));
     const detailDlg = await screen.findByRole('dialog');
-    fireEvent.click(within(detailDlg).getByRole('switch', { name: '写信用这个' }));
+    fireEvent.click(within(detailDlg).getByRole('switch', { name: '默认用它寄信' }));
     await waitFor(() => expect(within(detailDlg).getByRole('alert').textContent).toBe('这条记录刚刚变了。'));
     await waitFor(() => expect(getCount).toBeGreaterThan(getsBeforeChange));
 
@@ -1335,8 +1335,8 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     expect(within(dialog).queryByRole('button', { name: '删掉这个名字' })).toBeNull();
 
     // Toggling off the only name's switch shows the single-name explanation.
-    fireEvent.click(within(dialog).getByRole('switch', { name: '写信用这个' }));
-    expect(within(dialog).getByText('它只有这一个名字，写信就用它。')).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole('switch', { name: '默认用它寄信' }));
+    expect(within(dialog).getByText('它只有这一个地址，寄信就用它。')).toBeTruthy();
   });
 
   it('retains existing mailbox on an unreadable 200 GET body and suppresses follow-up reads if letters flips false during a pending mutation', async () => {
@@ -1583,7 +1583,7 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     const postPaused = hSwitch.waitPostPaused();
     hSwitch.armPauseNextPost();
     hSwitch.arm502NoApply();
-    fireEvent.click(within(detailDlg).getByRole('switch', { name: '写信用这个' }));
+    fireEvent.click(within(detailDlg).getByRole('switch', { name: '默认用它寄信' }));
     await postPaused;
 
     // Background GET lands BEFORE the 502 (bump Date.now past the 5 s gatherer window so SSE triggers immediately)!
@@ -1605,25 +1605,25 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     await waitFor(() =>
       expect(within(detailDlg).getByRole('alert').textContent).toBe('没有收到回应，不知道有没有生效。'),
     );
-    expect(within(detailDlg).queryByRole('switch', { name: '写信用这个' })).toBeNull();
+    expect(within(detailDlg).queryByRole('switch', { name: '默认用它寄信' })).toBeNull();
 
     // (a) Close sheet and reopen the SAME name while the read is held -> switch STILL hidden!
     fireEvent.click(within(detailDlg).getByRole('button', { name: '关闭' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     fireEvent.click(screen.getByRole('button', { name: /^hiring@studio/ }));
     detailDlg = await screen.findByRole('dialog');
-    expect(within(detailDlg).queryByRole('switch', { name: '写信用这个' })).toBeNull();
+    expect(within(detailDlg).queryByRole('switch', { name: '默认用它寄信' })).toBeNull();
 
     // (a) Close and open the OTHER name (`product@studio`) while the read is held -> switch STILL hidden!
     fireEvent.click(within(detailDlg).getByRole('button', { name: '关闭' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     fireEvent.click(screen.getByRole('button', { name: /^product@studio/ }));
     detailDlg = await screen.findByRole('dialog');
-    expect(within(detailDlg).queryByRole('switch', { name: '写信用这个' })).toBeNull();
+    expect(within(detailDlg).queryByRole('switch', { name: '默认用它寄信' })).toBeNull();
 
     // Release the held read -> switch reappears across the partner!
     await hSwitch.releaseAllGets();
-    expect(await within(detailDlg).findByRole('switch', { name: '写信用这个' })).toBeTruthy();
+    expect(await within(detailDlg).findByRole('switch', { name: '默认用它寄信' })).toBeTruthy();
 
     // --- SHOULD 3: uncertain sentence clears when read answers; note editor & AddNameSheet auto-close when confirmed ---
     // Note editor: apply on server + 502 + hold GET -> shows uncertain -> release GET -> note editor closes & shows new note!

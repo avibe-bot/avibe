@@ -110,9 +110,9 @@ def waits(conn: Connection, *, at_once: bool = False) -> str | None:
     return said.get("why") if at_once or said.get("since", "~") <= (_now() - timedelta(minutes=1)).isoformat() else None
 
 
-def waiting(engine) -> str | None:
+def waiting(engine, *, long=False) -> str | None:
     with engine.connect() as conn:
-        return waits(conn, at_once=True)
+        return waits(conn, at_once=not long)
 
 
 def remember_waits(conn: Connection, why: str | None) -> bool:
