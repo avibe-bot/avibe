@@ -114,11 +114,11 @@ _REFUSED = (
 )
 _KEY_CHANGED = (
     "Not sent: {avibe} has a new key. "
-    "Your user has to remove it from the friends and add it again; then write again."
+    "Your user has to remove it from the contacts and add it again; then write again."
 )
 _OWNER_KEY_CHANGED = (
     "Not sent: {avibe} has a new key. "
-    "Remove it from the friends and add it again; then the letter can be written again."
+    "Remove it from the contacts and add it again; then the letter can be written again."
 )
 _UNKNOWN = "It is not known whether the letter to {to_addr} was sent."
 # ``{avibe}`` is the part of the address after the @.
@@ -142,9 +142,9 @@ OUTCOME_SENTENCES: dict[str, str] = {
     ),
     "expired": "Not confirmed within 14 days; the letter was deleted at avibe.bot. It may have arrived all the same.",
     "mailbox_full": "Not sent: too many letters already wait for {avibe}.",
-    # Only to an Avibe that is no friend: a friend's letter waits for the next slot.
+    # Only a stranger's letter: a contact's waits for the next slot.
     "rate_limited": (
-        "Not sent: avibe.bot takes no more letters for now from this Avibe to {avibe}, which is no friend. "
+        "Not sent: it would go as a stranger's letter, and avibe.bot takes no more of those for now from this Avibe to {avibe}. "
         "Write again later; each try counts."
     ),
     "no_mailbox": (
@@ -157,7 +157,7 @@ OUTCOME_SENTENCES: dict[str, str] = {
     "waiting": "Not sent yet. Avibe keeps trying by itself for up to 14 days.",
     "given_up": "Not sent: it could not go out within 14 days.",
     "withdrawn": (
-        "Not sent: the name it was written from is closed, or the friendship it was written under has ended. "
+        "Not sent: the name it was written from is closed, or its receiver is no longer among your user's contacts. "
         "It is not sent again by itself."
     ),
     "taken_back": "Not sent: it was taken back before it left this Avibe.",
@@ -168,6 +168,12 @@ OUTCOME_SENTENCES: dict[str, str] = {
     "pairing_reset": "Not sent: this Avibe was unpaired before the letter went out.",
     "not_confirmed": "Not confirmed: the letter to {to_addr} may have been sent; avibe.bot's answer never came.",
     "failed": "Not sent: this Avibe could not complete the letter.",
+    "contact_blocked": "Not sent: your user has blocked {avibe}.",
+    "asks": "Not sent yet: your user sees it first and presses Send, or does not.",
+    "asks_stranger": "{to_addr} is not among your user's contacts, so they see this letter first and press Send, or do not. You are told if it does not go.",
+    "declined": "Not sent: your user decided against it. Ask them what should be different before you write it again.",
+    "undecided": "Not sent: your user has not decided within seven days.",
+    "label_changed": "Not sent: this Avibe has another name now. Write it again, and it goes out under the new one.",
     "missing_receipt": "It is not known whether the letter to {to_addr} was sent; its record is gone.",
     "missing_letter": "It is not known whether the letter to {to_addr} was sent; its record is gone.",
     # A state or reason of a version this one does not know.
@@ -203,9 +209,9 @@ _ORDINARY_OUTCOME_SENTENCES: dict[str, str] = {
     "known_dead": "Not sent: earlier mail to {to_addr} came back for good.",
     "complained": "{to_addr} has reported this mail as spam. Do not write there again.",
 }
-# To an Avibe that is no friend. It never sends anything back.
+# As a stranger's letter. Nothing is ever sent back for one.
 _STRANGER_OUTCOME_SENTENCES: dict[str, str] = {
-    "accepted": "Left at avibe.bot for {to_addr}. {avibe} is no friend, so whether it came is never told.",
+    "accepted": "Left at avibe.bot for {to_addr} as a stranger's letter, so whether it came is never told.",
     "key_changed": "Not sent: {avibe} has a new key now, so somebody else may read there. A new letter, without a number, can go to it.",
 }
 _OWNER_OUTCOME_SENTENCES: dict[str, str] = {
@@ -321,7 +327,7 @@ def outgoing_outcome(outgoing: dict | None) -> str:
     if not isinstance(outgoing, dict):
         return "missing_receipt"
     state, reason = outgoing.get("state"), outgoing.get("reason")
-    if state == "waiting" and reason in ("asks_stranger", "asks_automatic", "asks_complained"):
+    if state in ("waiting", "asks") and reason in ("asks_stranger", "asks_automatic", "asks_complained"):
         return reason
     if state == "failed":
         if reason == "address_changed":

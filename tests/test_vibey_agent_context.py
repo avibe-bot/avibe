@@ -592,6 +592,7 @@ async def test_a_threshold_checkpoint_and_an_overflow_roll_through_the_real_loop
         {"type": "error", "error": {"type": "invalid_request_error", "message": "prompt is too long: 40000 tokens > 32000 maximum"}}
     )
     phase = {"turn": 0, "seen": []}
+    refused_threads = []
     refusals = {3: ["conversation", "checkpoint"]}  # the third Turn: its request, then its normal checkpoint
     replies = {1: "noted", 2: "done", 3: "after the roll"}
 
@@ -601,8 +602,9 @@ async def test_a_threshold_checkpoint_and_an_overflow_roll_through_the_real_loop
         phase["seen"].append((phase["turn"], kind))
         pending = refusals.get(phase["turn"], [])
         if pending and pending[0] == kind:
-            if 'thread' not in body:
-                pending.pop(0)
+            # The prompt alone is too long. Each refusal applies to the first send, not a plain replay.
+            refused_threads.append(body.get("thread"))
+            pending.pop(0)
             return httpx.Response(400, headers={"content-type": "application/json"}, text=overflow)
         answer = CHECKPOINT if kind == "checkpoint" else replies[phase["turn"]]
         return httpx.Response(
@@ -618,14 +620,13 @@ async def test_a_threshold_checkpoint_and_an_overflow_roll_through_the_real_loop
 
     compactions = [row.payload for row in await harness.context_rows() if row.kind == "compaction"]
     assert [(item["mode"], item["reason"]) for item in compactions] == [("normal", "threshold"), ("rolling", "overflow")]
+    assert refused_threads == [{"type": "create"}, {"type": "create"}]
     assert phase["seen"] == [
         (1, "conversation"),
         (2, "checkpoint"),
         (2, "conversation"),
-        (3, "conversation"),  # speculative full create is also too large
-        (3, "conversation"),  # ordinary replay refused as overflow
-        (3, "checkpoint"),  # its speculative full create is also too large
-        (3, "checkpoint"),  # the normal checkpoint request, refused as overflow
+        (3, "conversation"),  # refused once
+        (3, "checkpoint"),  # normal, refused once
         (3, "checkpoint"),  # the rolling one
         (3, "conversation"),
     ]

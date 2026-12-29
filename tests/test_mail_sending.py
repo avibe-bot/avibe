@@ -17,6 +17,7 @@ from core.handlers import mail as handler
 from core.mail_exchange import State
 from core.mail_sending_lane import OutgoingMail
 from storage import models
+from tests.mail_relay_double import run_sync
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_outside import _contact, _last, post as post
 from tests.test_mail_strangers import _rows, _wakes, shell as shell
@@ -26,6 +27,14 @@ SCOPE = dict(backend_origin="https://backend.test", local_instance_id="Two")
 FAILED = mail.mail_failures.WAITING
 
 
+def test_the_stand_in_is_no_wider_than_what_it_stands_for():
+    import inspect
+
+    from core.runtime_work import RuntimeWorkSupervisor
+
+    assert list(inspect.signature(RuntimeWorkSupervisor.run_sync).parameters) == ["self", *inspect.signature(run_sync).parameters]
+
+
 @pytest.fixture
 def out(homes, post, shell, monkeypatch, tmp_path):  # noqa: F811
     """Two may send, Li stands in his Contacts, and the lane is driven by hand."""
@@ -33,9 +42,7 @@ def out(homes, post, shell, monkeypatch, tmp_path):  # noqa: F811
     homes.relay.outgoing = {}
     homes.relay.retry = None
     _contact(homes, "Li@Acme.example")
-    with homes.services["Two"].engine.begin() as conn:
-        conn.execute(models.state_meta.insert().values(key="letters.sending", value_json="true", updated_at="now"))
-    work = SimpleNamespace(engine=None, service=None, stopped=False, beside=[], _translate=None, supervisor=SimpleNamespace(run_sync=asyncio.to_thread, notify_lane_after=lambda lane, delay: None))
+    work = SimpleNamespace(engine=None, service=None, stopped=False, beside=[], _translate=None, supervisor=SimpleNamespace(run_sync=run_sync, notify_lane_after=lambda lane, delay: None))
     lane = OutgoingMail(work)
 
     def run(steps=10):
@@ -69,6 +76,7 @@ def out(homes, post, shell, monkeypatch, tmp_path):  # noqa: F811
     def box(*argv):
         return shell("Two", "outbox", *argv)[1]
 
+    assert run() == 1 and homes.relay.calls.pop("outside/outcomes") == 1  # avibe.bot has been asked, and sends for Two.
     return SimpleNamespace(send=send, run=run, later=later, standing=standing, box=box, relay=homes.relay, homes=homes, lane=lane, shell=shell, post=post)
 
 
@@ -88,6 +96,61 @@ def test_a_mail_goes_out_once_with_everything_that_was_written(out, tmp_path):
     assert out.standing() == ("accepted", None, False, "sent") and out.run() == 0 and len(out.relay.amazon) == 1
     row, = _rows(out.homes, "Two", "outgoing")
     assert (row.to_addr, row.peer_instance_id, row.from_addr) == ("Li@acme.example", LI, "bob@two.avibe.email") and row.peer_message_id.endswith("@ap-southeast-1.amazonses.com>")
+
+
+def test_nobody_gets_a_mail_from_an_address_alone(out, monkeypatch):
+    """The main partner has no name of its own until its user gives it one, and is called 歪比 on his page. On test-app its mails would have left without any."""
+    from core import mail_names
+    from tests.test_mail_pages import _open, _threads
+
+    monkeypatch.setattr(mail_names, "_bots", lambda conn: {"main": "", "bob": "", "coo": "运营官"})
+    assert [mail_names.called(None, bot, "歪比") for bot in ("main", "bob", "coo")] == ["歪比", "bob", "运营官"]
+    out.send()
+    assert out.relay.amazon[0]["display"] == "bob"
+    monkeypatch.setattr(mail_names, "_bots", lambda conn: {"bob": name})
+    for name in ("<>:@", "\u202e", "=?UTF-8?B?YQ==?=", "  "):  # Nothing of these may go out. And no other name than his page shows him.
+        out.send(go=False)
+    assert {letter["fromName"] for row in _threads(out.homes) for letter in _open(out.homes, row["id"])["letters"]} == {"bob"}
+    # The page's word for the main one, in the language of this Avibe.
+    monkeypatch.setattr(mail_names, "_bots", lambda conn: {"main": ""})
+    monkeypatch.setattr(mail_names, "writer", lambda conn, bot: "bot")
+    monkeypatch.setattr(mail, "_sender", lambda conn, session: "main")
+    monkeypatch.setattr(mail_sending, "forbidden", lambda *who: None)
+    with out.homes.use("Two").engine.connect() as conn:
+        said = [mail_sending.draft(conn, mail_sending.Binding(**SCOPE), "two", "ses_main", LI, "Hello.", "x", None, *more).display for more in ((), ("zh",))]
+    assert said == ["Vibey", "歪比"]
+
+
+def test_whatever_he_can_approve_is_taken():
+    """avibe.bot holds the same table, byte for byte. After he has pressed Send nothing may be refused that could have been known before."""
+    from core.mail_people import ordinary
+
+    table = json.loads((Path(__file__).parent / "fixtures/mail_outgoing.json").read_text())
+    assert [mail_sending._clean(name, 100, "<>\"\\,;:@") for name in table["display"]] == table["display"]
+    assert [mail_sending._clean(line, mail.MAX_SUBJECT_CHARS) for line in table["subject"]] == table["subject"]
+    assert all(map(ordinary, table["address"]["goes"])) and not any(ordinary(one) for one in table["address"]["never"][:3])
+
+
+def test_an_old_office_name_hears_before_it_writes(out):
+    with out.homes.use("Two").engine.begin() as conn:
+        conn.execute(models.mail_names.update().filter_by(bot="bob").values(name="admin"))
+    code, said = out.send()
+    assert code == 1 and 'under the name "admin"' in said and "Default sending address" in said and not out.relay.amazon
+    with out.homes.use("Two").engine.begin() as conn:
+        conn.execute(models.mail_names.update().filter_by(bot="bob").values(name="bot"))
+    assert out.send()[0] == 0 and out.relay.amazon[0]["name"] == "bot"
+
+
+def test_the_page_shows_the_name_that_went_out(out, monkeypatch):
+    from core import mail_names
+    from tests.test_mail_pages import _open, _threads
+
+    monkeypatch.setattr(mail_names, "_bots", lambda conn: {"bob": "歪比（alex 的 AI）"})
+    out.send()
+    monkeypatch.setattr(mail_names, "_bots", lambda conn: {"bob": "Somebody else"})  # Called anew since.
+    call, = out.relay.amazon
+    letter, = _open(out.homes, _threads(out.homes)[0]["id"])["letters"]
+    assert call["display"] == letter["fromName"] == "歪比（alex 的 AI）"
 
 
 def test_the_command_does_not_wait_for_what_nobody_knows(out, monkeypatch):
@@ -308,9 +371,9 @@ def test_asked_again_when_it_leaves(out):
     assert code == 1 and "your user has blocked li@acme.example" in said
     with out.homes.use("Two").engine.begin() as conn:
         conn.execute(work.delete().filter_by(kind="blocked"))
-    assert write(lambda conn: conn.execute(models.state_meta.delete().filter_by(key="letters.sending"))) == ("waiting", None)  # Paused, not refused.
+    assert write(lambda conn: _row(conn, "false")) == ("waiting", None)  # Paused, not refused.
     with out.homes.use("Two").engine.begin() as conn:
-        conn.execute(models.state_meta.insert().values(key="letters.sending", value_json="true", updated_at="now"))
+        _row(conn)
     assert out.run() and out.standing()[:2] == ("accepted", None) and len(out.relay.amazon) == 1
 
 
@@ -347,11 +410,11 @@ def test_after_a_fortnight_nobody_waits_any_more_also_without_a_connection(out):
     out.relay.said = ["uncertain"]
     code, said = out.send()
     assert out.standing() == ("waiting", None, True, "uncertain") and "for up to 24 hours" not in out.box() and "is not sent again by itself" in out.box()
-    calls = dict(out.relay.calls)
+    calls = out.relay.calls["outside/send"]
     out.relay.losses.update({"outside/send": "before", "outside/outcomes": "before"})
     out.later(14 * 86400 + 1)
     assert out.standing()[:2] == ("failed", "not_confirmed") and FAILED in _notices(out.homes)
-    assert dict(out.relay.calls) == calls and "14 days" not in out.box() and out.run() == 0
+    assert out.relay.calls["outside/send"] == calls and "14 days" not in out.box() and out.run() == 0
 
 
 @pytest.mark.parametrize("what, reason", [("taken back", "taken_back"), ("blocked", "contact_blocked"), ("taken away", "asks_stranger"), ("closed", "withdrawn")])
@@ -510,7 +573,7 @@ def test_not_for_now_can_become_never_and_never_the_other_way(out):
         assert out.standing()[:2] == ("failed", stands)
 
 
-def test_it_asks_often_then_seldom_then_never(out):
+def test_it_asks_often_then_seldom(out):
     out.send()
     calls = lambda: out.relay.calls["outside/outcomes"]  # noqa: E731
     out.later(1)
@@ -524,7 +587,7 @@ def test_it_asks_often_then_seldom_then_never(out):
     out.later(3601)
     assert calls() == seldom + 1
     out.later(12 * 86400)
-    assert out.later(3700) == 0
+    assert out.later(3700) == 1 and out.later(3000) == 0  # Nothing is left to hear of a mail. Whether avibe.bot sends for it is asked on.
 
 
 def test_when_avibe_bot_counts_anew_everything_is_read_once_more(out):
@@ -551,7 +614,7 @@ def test_after_a_complaint_nobody_is_written_to_without_him(out):
     out.relay.ask_until = None
     out.later(31 * 86400)
     with out.homes.use("Two").engine.connect() as conn:
-        assert mail_sending.word(conn)["ask_until"] < out.relay.now.isoformat()
+        assert not mail_sending.asked_lately(conn)
 
 
 def test_a_word_that_comes_after_he_unpaired_is_nobodys(out, monkeypatch):
@@ -654,10 +717,146 @@ def _number(homes, uid):  # noqa: F811
         return conn.scalar(select(models.mail_numbers.c.number).filter_by(row_id=uid))
 
 
-def test_without_the_row_nothing_runs_and_nothing_is_offered(out):
+def _row(conn, said=None):
+    """The way to stop it on this computer. None: no row, which stops nothing."""
+    conn.execute(models.state_meta.delete().filter_by(key="letters.sending"))
+    if said is not None:
+        conn.execute(models.state_meta.insert().values(key="letters.sending", value_json=said, updated_at="now"))
+
+
+def _page(out):
+    """What the page of a partner's mailbox is told."""
+    from vibe.authorization import instance_owner_context
+    from vibe.mailboxes import request_mailbox
+
+    engine = out.homes.use("Two").engine
+    return request_mailbox(lambda: engine, instance_owner_context(), "list", {})[0]
+
+
+def _open_word(out):
+    with out.homes.use("Two").engine.connect() as conn:
+        return mail_sending.word(conn)
+
+
+@pytest.mark.parametrize("key", ["letters.sending", "letters.outside", "letters.strangers", "letters.preview"])
+def test_a_row_that_says_false_stops_it_and_avibe_bot_is_not_even_asked(out, key):
     with out.homes.use("Two").engine.begin() as conn:
-        conn.execute(models.state_meta.delete().filter_by(key="letters.sending"))
-    assert "none can be sent yet" in out.send()[1] and out.run() == 0 and out.relay.calls["outside/send"] == out.relay.calls["outside/outcomes"] == 0
+        conn.execute(models.state_meta.delete().filter_by(key=key))
+        conn.execute(models.state_meta.insert().values(key=key, value_json="false", updated_at="now"))
+    assert out.send()[0] == 1 and out.later(4000) == 0 and out.relay.calls["outside/send"] == out.relay.calls["outside/outcomes"] == 0
+
+
+def test_it_is_open_when_avibe_bot_says_so_and_before_that_nobody_writes_for_nothing(out):
+    """No version, no switch and no line on a computer: its list alone opens it, within the hour."""
+    out.relay.outgoing = None
+    assert out.later(4000) == 1 and _open_word(out)["open"] is False
+    code, said = out.send(to=WU, go=False)
+    assert code == 1 and "none can be sent yet" in said
+    with out.homes.use("Two").engine.connect() as conn:
+        assert conn.scalar(select(models.mail_sending.c.row_id)) is None  # No card either: he would press for nothing.
+    assert out.later(3000) == 0 and out.relay.calls["outside/outcomes"] == 1  # Asked once an hour, not more.
+    assert _page(out)["sending"] is False
+    out.relay.outgoing = {}
+    assert out.later(700) == 1 and _open_word(out)["open"] is True and _page(out)["sending"] is True
+    assert out.send()[0] == 0 and out.standing()[0] == "accepted" and out.relay.calls["outside/send"] == 1
+
+
+def test_when_it_closes_nothing_is_forgotten_and_what_he_let_go_waits(out):
+    until = (mail._now() - timedelta(days=1)).isoformat()
+    out.send(go=False)
+    with out.homes.use("Two").engine.begin() as conn:
+        mail_sending.remember(conn, until, 7)
+    was, out.relay.outgoing = out.relay.outgoing, None
+    out.later(4000)
+    said = _open_word(out)
+    assert said.pop("of") and said == dict(open=False, ask_until=until, after=7) and out.standing()[0] == "waiting"
+    assert "none can be sent yet" in out.send("Another.")[1]
+    out.relay.outgoing = was
+    out.later(4000)
+    assert out.standing()[0] == "accepted" and len(out.relay.amazon) == 1
+
+
+def test_its_yes_was_said_to_one_pairing_and_to_no_other(out):
+    """A new owner, before anybody has cleared away what was said to the one before him."""
+    with out.homes.use("Two").engine.begin() as conn:
+        mail_sending.remember(conn, None, 0, of="the pairing before")
+    assert "none can be sent yet" in out.send(go=False)[1]
+    assert "sending" not in _page(out)  # As before the first mailbox, when nobody asks: not said is no "no".
+    out.lane.asked_at = 0.0
+    out.run()
+    assert _page(out)["sending"] is True and out.send()[0] == 0
+
+
+@pytest.mark.parametrize("pressed", [False, True])
+def test_avibe_bot_looks_at_its_list_for_each_mail_whatever_was_said_before(out, pressed):
+    """The yes of the last hour still stands here. What nobody has pressed Send for is asked about first; what he let go is tried, and refused there."""
+    out.send(go=False)
+    if pressed:
+        with out.homes.use("Two").engine.begin() as conn:
+            conn.execute(models.mail_sending.update().values(approved_at="t"))
+    out.relay.outgoing = None
+    out.run()
+    assert (out.relay.calls["outside/send"], out.relay.calls["outside/outcomes"]) == ((1, 0) if pressed else (0, 1))
+    assert out.standing()[:2] == ("waiting", None) and not out.relay.amazon
+
+
+@pytest.mark.parametrize("hours, shut, left", [(2, False, 1), (2, True, 0), (25, False, 0)])
+def test_what_waited_goes_once_it_opens_if_its_day_is_not_over_and_nothing_forbids_it(out, hours, shut, left):
+    was, out.relay.outgoing = out.relay.outgoing, None
+    out.send()
+    for _ in range(hours):
+        out.later(3600)
+    if shut:
+        with out.homes.use("Two").engine.begin() as conn:
+            mail_friends._put(conn, SCOPE, "blocked", LI, dict(label="acme.example", address="li", name=None), mail._now())
+    out.relay.outgoing = was
+    for _ in range(3):
+        out.later(3700)
+    assert len(out.relay.amazon) == left and out.standing()[0] == ("accepted" if left else "failed")
+
+
+def test_a_question_that_was_lost_is_no_answer_and_is_asked_again_soon(out):
+    with out.homes.use("Two").engine.begin() as conn:
+        conn.execute(models.state_meta.delete().filter_by(key="letters.sending_word"))  # As before the first answer, or for a new owner.
+    assert "none can be sent yet" in out.send(go=False)[1]
+    out.relay.losses["outside/outcomes"] = "before"
+    out.lane.asked_at = 0.0
+    out.run()
+    assert _open_word(out) == {}
+    assert out.later(310) and _open_word(out)["open"] is True and out.send()[0] == 0
+    out.relay.losses["outside/outcomes"] = "before"  # Its last clear word counts.
+    out.later(4000)
+    assert _open_word(out)["open"] is True
+
+
+def test_what_a_version_before_wrote_down_does_not_open_it(out):
+    with out.homes.use("Two").engine.begin() as conn:
+        conn.execute(models.state_meta.update().filter_by(key="letters.sending_word").values(value_json='{"ask_until": null, "after": 0}'))
+    assert out.send(go=False)[0] == 1
+    assert out.later(310) and out.send()[0] == 0
+
+
+def test_reading_mail_opens_no_secret(out, monkeypatch):
+    """What would become of an answer is told beside each mail, while the database is locked for writing."""
+    from vibe import system_secrets
+
+    for n in range(3):
+        out.post(message_id=f"<m{n}@acme.example>", subject=f"mail {n}", **{"from": LI})
+
+    def opened(*args, **kwargs):
+        raise OSError("the secret cannot be opened")
+
+    monkeypatch.setattr(system_secrets, "resolve_remote_access", opened)
+    code, said = out.shell("Two", "inbox", "read")
+    assert code == 0 and all(f"mail {n}" in said for n in range(3)) and "You can answer it" in said
+
+
+def test_an_avibe_without_a_mailbox_asks_nothing(out):
+    out.homes.switch_off("Two")
+    out.homes.tick("Two")
+    for _ in range(50):
+        assert out.later(4000) == 0
+    assert not out.relay.calls["outside/outcomes"]
 
 
 @pytest.mark.parametrize("row", ['["Li@Acme.example"]', "[]", '[""]', "[5]", "false", "null", "{", '"true"', "1"])
@@ -665,7 +864,7 @@ def test_while_it_is_tried_nobody_else_gets_one(out, row):
     _contact(out.homes, WU)
     out.send(go=False)
     with out.homes.use("Two").engine.begin() as conn:
-        conn.execute(models.state_meta.update().filter_by(key="letters.sending").values(value_json=row))
+        _row(conn, row)
     code, said = out.send(to=WU, go=False)
     assert code == 1 and "none can be sent yet" in said and out.run() < 3
     assert [mail["to"] for mail in out.relay.amazon] == (["Li@acme.example"] if "Li" in row else [])

@@ -29,6 +29,9 @@ export interface FrameSpec {
   route?: FrameRoute;
   /** A CSS selector the screenshot hovers before capturing, for hover states (cards, menus). */
   hover?: string;
+  /** Milliseconds the pointer rests on `hover` before the capture, for a card that opens later than the
+   *  usual moment (the sidebar's Bot card: five seconds). */
+  hoverWait?: number;
   /** What the screenshot clicks, in order, before capturing: a state only a click opens (a menu, a
    *  confirmation, an expanded section). Playwright selectors (CSS, `role=…`, `text=…`); `{t:<key>}`
    *  stands for that copy in the frame's language, so a selector by name works in zh and en:

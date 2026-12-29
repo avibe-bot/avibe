@@ -1,5 +1,6 @@
 """In-process mail relay at the paired HTTPS socket boundary. No plaintext API."""
 
+import asyncio
 import hashlib
 import http.client
 import io
@@ -562,3 +563,20 @@ class RelayDouble:
                     del self.rows[key]
             results.append(dict(id=key, status=200))
         return (409 if all(r["status"] == 409 for r in results) else 200), {"results": results}
+
+
+async def run_sync(operation):
+    """As narrow as `RuntimeWorkSupervisor.run_sync`: one call, and nothing with it. A wider stand-in hid that no card was ever noted as shown."""
+    return await asyncio.to_thread(operation)
+
+
+def stopped(engine, *keys) -> None:
+    """The rows that stop letters on this computer: ``letters.preview``, ``letters.strangers``, ``letters.outside``. Exactly these, no others."""
+    from storage.models import state_meta
+
+    names = ("letters.preview", "letters.strangers", "letters.outside")
+    assert set(keys) <= set(names)
+    with engine.begin() as conn:
+        conn.execute(state_meta.delete().where(state_meta.c.key.in_(names)))
+        for key in keys:
+            conn.execute(state_meta.insert().values(key=key, value_json="false", updated_at="t"))

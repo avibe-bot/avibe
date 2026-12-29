@@ -133,7 +133,7 @@ function inboxEndingFixtures(todos: TodosFixture): WorkbenchFixtures {
       projects: [],
       inboxSessions: SAMPLE_INBOX,
       unreadBySession: {},
-      storage: { 'vibe-remote:inbox-filter': JSON.stringify({ tab: 'todo' }) },
+      inboxTab: 'todo',
       todos,
     },
   );

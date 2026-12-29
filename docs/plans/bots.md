@@ -204,9 +204,12 @@ Owner decisions 2026-11-01, from the mockups in this Session's Show Page
   `.bot-avatar-selected`, which the phone's Bot switch sheet uses too; the halo
   is `--shadow-glow-selected-mint`, wider and stronger in Light so it reads
   over white); unread shows as a cyan count; a running Turn shows as a pulsing
-  mint dot. With few Bots an "Add" slot (dashed circle)
-  follows the avatars; with more, the avatars scroll horizontally with a fading
-  right edge and "Add" stays pinned at the right.
+  mint dot. In the desktop sidebar the avatars wrap, as many to a row as fit and
+  two rows at most, with an "Add" slot (dashed circle) last among them; more
+  scroll up and down with a soft lower edge (owner decision, 2026-12-29). The
+  hover card opens there once the pointer has rested five seconds on one avatar.
+  On a phone's page the avatars are one row that scrolls sideways, with "Add"
+  pinned at the right once they overflow.
 - **Theme.** Emoji avatars keep one hue with a light and a dark well.
 - **The main Bot's mascot has no well (owner decision, 2026-11-04, superseding
   2026-11-03).** Alone or among other Bots (the strip, its hover card, the

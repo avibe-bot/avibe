@@ -1387,6 +1387,9 @@ def test_validated_backend_request_connects_to_pinned_ip_without_hostname_dns(mo
             captured["timeout"] = timeout
             captured["context"] = context
 
+        def connect(self):
+            pass
+
         def request(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None):
             captured["method"] = method
             captured["path"] = path
@@ -1438,9 +1441,12 @@ def test_validated_backend_request_retries_next_pinned_address(monkeypatch) -> N
             self.host = host
             attempts.append(host)
 
-        def request(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None):
+        def connect(self):
             if self.host == "93.184.216.34":
                 raise OSError("first address unavailable")
+
+        def request(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None):
+            pass
 
         def getresponse(self):
             return FakeResponse()
@@ -1502,6 +1508,9 @@ def test_validated_backend_request_uses_https_proxy_connect_to_pinned_ip(monkeyp
             captured["proxy_headers"] = proxy_headers
             captured["timeout"] = timeout
             captured["context"] = context
+
+        def connect(self):
+            pass
 
         def request(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None):
             captured["method"] = method
@@ -4105,6 +4114,13 @@ def test_copied_connector_stop_forgets_but_does_not_stop_the_original(tmp_path, 
             assert remote_access._is_cloudflared_pid(process.pid)
             with monkeypatch.context() as m:
                 m.setenv("AVIBE_HOME", str(shutil.copytree(home, tmp_path / "copy")))
+                from tests.process_helpers import deny_stamped_home
+
+                with m.context() as denied:
+                    deny_stamped_home(denied, home)
+                    result = remote_access._stop_connector(config)
+                    assert result["error"] == "cloudflared_process_unknown"
+                    assert remote_access._read_pid() == process.pid and process.poll() is None
                 result = remote_access._stop_connector(config)
                 assert process.returncode is None
                 assert not result["stopped"] and not remote_access._pid_path().exists()

@@ -10,7 +10,7 @@ pub(super) async fn connect_as(c: &Client, credential: &WindowRegistration, expe
     let route = c.route().unwrap();
     connect_at(route.proxy, route.host, credential, expected).await
 }
-async fn connect_at(
+pub(super) async fn connect_at(
     proxy: std::net::SocketAddrV4,
     host: &str,
     credential: &WindowRegistration,

@@ -1,7 +1,11 @@
 // Friends pages hook built directly on the shared `useLettersResource`.
 // Code-only: returns refusal codes (with optional `timedOut` flag on deadline abort), never user-facing sentences.
-import { useCallback, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 
+import {
+  buildContactMentionEntries,
+  type ContactMentionEntry,
+} from '@/components/workbench/contacts/friendsModel';
 import { LettersApiError } from './lettersWire';
 
 import {
@@ -9,14 +13,11 @@ import {
   FriendsApiError,
   type FriendFindResult,
   type FriendProposalAnswer,
-  type FriendRequestAnswer,
   type FriendsRefusal,
   type FriendsSnapshot,
   type LetterBlockedEntry,
   type LetterFriend,
   type LetterFriendProposal,
-  type LetterIncomingRequest,
-  type LetterSentRequest,
   type OwnAnswer,
   type OwnAvibe,
   type OwnAvibeAsk,
@@ -35,14 +36,12 @@ const ADD_MARK = 'add';
 const idMark = (id: string) => `id:${id}`;
 
 const EMPTY_FRIENDS: LetterFriend[] = [];
-const EMPTY_REQUESTS: LetterIncomingRequest[] = [];
 const EMPTY_PROPOSALS: LetterFriendProposal[] = [];
-const EMPTY_SENT: LetterSentRequest[] = [];
 const EMPTY_BLOCKED: LetterBlockedEntry[] = [];
 const EMPTY_OWN: OwnAvibe[] = [];
 const EMPTY_OWN_ASKS: OwnAvibeAsk[] = [];
 const REFETCH_REFUSALS: ReadonlySet<string> = new Set([
-  'changed', 'already_friend', 'already_asked', 'no_own_mailbox',
+  'changed', 'already_friend', 'no_own_mailbox',
   'not_paired', 'pair_again', 'not_offered', 'forbidden', 'unknown',
 ]);
 
@@ -54,6 +53,22 @@ const removeById = <T extends { id: string }>(list: T[], id: string): T[] =>
   list.filter((item) => item.id !== id);
 
 /** Merge an `edit` friend response without clobbering existing `with` / `last` when the server omits history. */
+/** His name and remark for one partner, as he has just written them. */
+function nameOwnPartner(own: OwnAvibe[] | undefined, id: string, partner: string, { name, remark }: { name?: string; remark?: string }) {
+  return own?.map((avibe) =>
+    avibe.id !== id
+      ? avibe
+      : {
+          ...avibe,
+          names: avibe.names.map((item) =>
+            item.name !== partner
+              ? item
+              : { ...item, ...(name === undefined ? {} : { called: name || null }), ...(remark === undefined ? {} : { remark: remark || null }) },
+          ),
+        },
+  );
+}
+
 function mergeEditedFriend(prevList: LetterFriend[], updated: LetterFriend): LetterFriend[] {
   const existing = prevList.find((item) => item.id === updated.id);
   const merged: LetterFriend = {
@@ -67,11 +82,12 @@ function mergeEditedFriend(prevList: LetterFriend[], updated: LetterFriend): Let
   return upsertById(prevList, merged);
 }
 
-export function useFriends() {
+export function useFriends(options?: { enabled?: boolean }) {
   const resource = useLettersResource<FriendsSnapshot, FriendsRefusal>({
     read: defaultFriendsClient.getFriends,
     event: 'friends',
     shouldRefetchOnRefusal: (refusal) => REFETCH_REFUSALS.has(refusal.error),
+    enabled: options?.enabled,
   });
   const { act, enabled, pendingMarks, snapshot } = resource;
   // Remember the exact blocked-entry object (not its id) while restoring a blocked friend:
@@ -129,44 +145,29 @@ export function useFriends() {
   );
 
   const addFriend = useCallback(
-    (input: { address: string; name?: string; note?: string; confirmed?: boolean }) =>
+    (input: { address: string; name?: string; confirmed?: boolean; letter?: string }) =>
       actWithTimeout(
-        {
-          dedupeKey: `add:${JSON.stringify({
-            address: input.address,
-            name: input.name ?? '',
-            note: input.note ?? '',
-            confirmed: input.confirmed === true,
-          })}`,
-          mark: ADD_MARK,
-        },
+        { dedupeKey: `add:${JSON.stringify({ address: input.address, name: input.name ?? '', confirmed: input.confirmed === true })}`, mark: ADD_MARK },
         () => defaultFriendsClient.addFriend(input),
         (prev, entry) => ({
           ...prev,
           available: true,
-          sent: upsertById(prev.sent, entry),
-          blocked: prev.blocked.filter((b) => b.avibe !== entry.avibe && b.address !== entry.address),
+          friends: upsertById(prev.friends, entry),
+          proposals: prev.proposals.filter((item) => item.address !== entry.address),
+          blocked: prev.blocked.filter((item) => item.address !== entry.address),
         }),
       ),
     [actWithTimeout],
   );
-  const addPerson = useCallback(
-    (input: { address: string; name?: string }) =>
-      actWithTimeout(
-        { dedupeKey: `person:${JSON.stringify({ address: input.address, name: input.name ?? '' })}`, mark: ADD_MARK },
-        () => defaultFriendsClient.addPerson(input),
-        (prev, entry) => ({ ...prev, available: true, friends: upsertById(prev.friends, entry) }),
-      ),
-    [actWithTimeout],
-  );
   const editFriend = useCallback(
-    (input: { id: string; name?: string; remark?: string }) =>
+    (input: { id: string; name?: string; remark?: string; partner?: string }) =>
       actWithTimeout(
         {
           dedupeKey: `edit:${JSON.stringify({
             id: input.id,
             name: input.name,
             remark: input.remark,
+            partner: input.partner,
           })}`,
           mark: idMark(input.id),
           serialize: true,
@@ -179,22 +180,7 @@ export function useFriends() {
             outcome.kind === 'friend'
               ? mergeEditedFriend(prev.friends, outcome.entry)
               : prev.friends,
-          sent: outcome.kind === 'sent' ? upsertById(prev.sent, outcome.entry) : prev.sent,
-        }),
-      ),
-    [actWithTimeout],
-  );
-  const answerRequest = useCallback(
-    (input: { id: string; answer: FriendRequestAnswer }) =>
-      actWithTimeout(
-        { dedupeKey: `answer:${JSON.stringify(input)}`, mark: idMark(input.id), serialize: true },
-        () => defaultFriendsClient.answerRequest(input),
-        (prev, outcome) => ({
-          ...prev,
-          available: true,
-          requests: removeById(prev.requests, input.id),
-          friends: outcome.kind === 'friend' ? upsertById(prev.friends, outcome.entry) : prev.friends,
-          blocked: outcome.kind === 'blocked' ? upsertById(prev.blocked, outcome.entry) : prev.blocked,
+          own: input.partner === undefined ? prev.own : nameOwnPartner(prev.own, input.id, input.partner, input),
         }),
       ),
     [actWithTimeout],
@@ -216,7 +202,7 @@ export function useFriends() {
           ...prev,
           available: true,
           proposals: removeById(prev.proposals, input.id),
-          sent: outcome.kind === 'sent' ? upsertById(prev.sent, outcome.entry) : prev.sent,
+          friends: outcome.kind === 'friend' ? upsertById(prev.friends, outcome.entry) : prev.friends,
         }),
       ),
     [actWithTimeout],
@@ -235,28 +221,6 @@ export function useFriends() {
           friends: outcome.kind === 'friend' ? upsertById(prev.friends, outcome.entry) : prev.friends,
           blocked: outcome.kind === 'blocked' ? upsertById(prev.blocked, outcome.entry) : removeById(prev.blocked, input.id),
         }),
-      ),
-    [actWithTimeout],
-  );
-  const withdrawSent = useCallback(
-    (id: string) =>
-      actWithTimeout(
-        { dedupeKey: `withdraw:${JSON.stringify({ id })}`, mark: idMark(id), serialize: true },
-        () => defaultFriendsClient.withdrawSent(id),
-        (prev) => ({ ...prev, sent: removeById(prev.sent, id) }),
-      ),
-    [actWithTimeout],
-  );
-  const againSent = useCallback(
-    (input: { id: string; confirmed?: boolean }) =>
-      actWithTimeout(
-        {
-          dedupeKey: `again:${JSON.stringify({ id: input.id, confirmed: input.confirmed === true })}`,
-          mark: idMark(input.id),
-          serialize: true,
-        },
-        () => defaultFriendsClient.againSent(input),
-        (prev, entry) => ({ ...prev, available: true, sent: upsertById(prev.sent, entry) }),
       ),
     [actWithTimeout],
   );
@@ -338,9 +302,7 @@ export function useFriends() {
     reason: resource.reason,
     cannotCheck: live?.cannot_check === true,
     friends: live ? live.friends : EMPTY_FRIENDS,
-    requests: live ? live.requests : EMPTY_REQUESTS,
     proposals: live ? live.proposals : EMPTY_PROPOSALS,
-    sent: live ? live.sent : EMPTY_SENT,
     blocked: blockedList,
     own: live?.own ?? EMPTY_OWN,
     ownAsks: live?.own_asks ?? EMPTY_OWN_ASKS,
@@ -352,16 +314,15 @@ export function useFriends() {
     isPending,
     isRestoringBlocked,
     refresh: resource.refresh,
+    snapshotVersion: resource.snapshotVersion,
+    requestFreshAfter: resource.requestFreshAfter,
     findFriend,
     addFriend,
-    /** Only while ordinary mail comes in. */
-    addPerson: live?.ordinary ? addPerson : undefined,
+    /** Ordinary mail comes in here, so an ordinary address can stand in Contacts. */
+    ordinary: live?.ordinary === true,
     editFriend,
-    answerRequest,
     answerProposal,
     answerOwn,
-    withdrawSent,
-    againSent,
     removeFriend,
     blockFriend,
     unblockFriend,
@@ -369,3 +330,14 @@ export function useFriends() {
 }
 
 export type UseFriendsState = ReturnType<typeof useFriends>;
+
+const EMPTY_CONTACT_MENTIONS: readonly ContactMentionEntry[] = [];
+
+/** Contacts offered in the `@` picker of partner chats, loaded only while `enabled` is true. */
+export function useContactMentionEntries(enabled: boolean): readonly ContactMentionEntry[] {
+  const { friends, own } = useFriends({ enabled });
+  return useMemo(
+    () => (enabled ? buildContactMentionEntries(friends, own) : EMPTY_CONTACT_MENTIONS),
+    [enabled, friends, own],
+  );
+}

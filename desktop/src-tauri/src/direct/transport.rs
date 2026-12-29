@@ -416,6 +416,8 @@ struct Observation {
 
 pub(super) struct Link {
     pub conn: Connection,
+    #[cfg(test)]
+    pub(super) fixture_endpoint: Endpoint,
     pub offer: Offer,
     pub plan: Selection,
     commits: Mutex<Commits>,
@@ -599,20 +601,22 @@ impl Link {
     }
     #[cfg(test)]
     pub(super) async fn dial(ep: &Endpoint, offer: Offer, host: &Authority, clock: Clock) -> Option<Arc<Self>> {
-        Self::dial_detailed(ep, offer, host, clock).await.ok()
+        Self::dial_detailed(ep, offer, host, clock, None).await.ok()
     }
     pub(super) async fn dial_detailed(
         ep: &Endpoint,
         offer: Offer,
         host: &Authority,
         clock: Clock,
+        lan: Option<iroh::EndpointAddr>,
     ) -> Result<Arc<Self>, Timed> {
+        let lan_only = lan.is_some();
+        let addr = lan.unwrap_or_else(|| offer.bootstrap());
         let begun = clock.now();
         let remaining = offer.until.saturating_sub(begun);
         if remaining.is_zero() {
             return Err(Timed(Fault(Stage::Dial, FaultCode::Expired), Duration::ZERO));
         }
-        let addr = offer.bootstrap();
         let until = Instant::now() + remaining.min(Duration::from_secs(5));
         let conn = match timeout_at(until, ep.connect(addr, ALPN)).await {
             Ok(Ok(conn)) => conn,
@@ -630,6 +634,8 @@ impl Link {
             clock,
             deadline: tokio::sync::watch::channel(offer.until).0,
             conn,
+            #[cfg(test)]
+            fixture_endpoint: ep.clone(),
             offer,
             plan: Selection::default(),
             commits: Mutex::default(),
@@ -643,6 +649,26 @@ impl Link {
             recovered: tokio::sync::watch::channel(()).0,
             accepted: Mutex::default(),
         });
+        if lan_only {
+            // The relay may finish its transport handshake first. Wait for a
+            // selected LAN path before opening even the health CONNECT.
+            let ready = timeout_at(until, async {
+                let mut paths = link.conn.paths_stream();
+                while !matches!(link.selected_path(), Some(SelectedPath::Lan(_))) {
+                    if paths.next().await.is_none() || link.conn.close_reason().is_some() {
+                        return false;
+                    }
+                }
+                true
+            })
+            .await;
+            if !matches!(ready, Ok(true)) {
+                return Err(Timed(
+                    Fault(Stage::Dial, FaultCode::PathUnselected),
+                    link.clock.now().saturating_sub(begun),
+                ));
+            }
+        }
         let mut at = Step {
             stage: Stage::Open,
             since: link.clock.now(),

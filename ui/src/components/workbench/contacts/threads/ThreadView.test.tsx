@@ -53,11 +53,12 @@ describe('a mail thread, open', () => {
 
   it('says that the partner was not woken only until our partner has written in it, and the day of deletion whenever there is one', () => {
     render(view(strange([letter(false, zhou)])));
-    expect(status()).toContain('没有叫醒Vibey');
+    expect(facts()).toBe('不在通讯录里，以后来信不叫醒伙伴，也不提醒你。');
     expect(status()).toContain('自动删除');
     cleanup();
     render(view(strange([letter(false, zhou), letter(true, zhou, { state: 'sent' })], { deleteOn: null })));
     expect(status()).toBe('不在通讯录里');
+    expect(facts()).toBe('');
     cleanup();
     // A letter of ours older than the ones that are loaded counts, and a day of deletion that is there is shown.
     render(view(strange([letter(false, zhou)], { ours: true })));
@@ -122,10 +123,10 @@ describe('a mail thread, open', () => {
     expect(document.querySelector('[data-thread-act]')).toBeNull();
   });
 
-  it('says of another Avibe that is no friend what its letters are, also among all the letters', () => {
+  it('says of another Avibe that is not in Contacts what its letters are, also among all the letters', () => {
     const avibe: MailParty = { kind: 'stranger', name: '阿树', address: 'shu@tree-lab', proven: true };
     render(view(strange([letter(true, avibe), letter(false, avibe)], { box: 'all', reason: null, deleteOn: null })));
-    expect(facts()).toContain('不是好友');
+    expect(facts()).toContain('不在通讯录里。');
     expect(facts()).toContain('tree-lab');
     cleanup();
     // Only ours so far: nothing came, so nothing is said of where it came from.
@@ -183,13 +184,28 @@ describe('a mail thread, open', () => {
     expect(document.querySelectorAll('[data-send="add"]')).toHaveLength(1);
   });
 
+  it('shows on a letter of ours the name its receiver reads, whatever its partner is called by now', () => {
+    render(view(strange([letter(true, zhou, { state: 'sent', fromName: '歪比（alex 的 AI）' })], { box: 'all', reason: null, deleteOn: null })));
+    expect(document.querySelector('[data-letter]')?.textContent).toContain('歪比（alex 的 AI）');
+  });
+
   it('hands his answer over for the letter he saw', () => {
     const onDecide = vi.fn();
     const waiting = letter(true, zhou, { state: 'asks', text: '照片收到了。' });
     render(view(strange([letter(false, zhou), waiting]), { onDecide }));
     expect([...document.querySelectorAll('[data-letter-body]')].pop()?.textContent).toBe('照片收到了。');
     fireEvent.click(document.querySelector<HTMLElement>('[data-send="send"]')!);
-    expect(onDecide).toHaveBeenCalledWith(waiting.id, 'send');
+    expect(onDecide).toHaveBeenCalledWith(waiting.id, 'send', undefined);
+    expect(document.querySelector('select')).toBeNull();  // One address: the letter's head says it.
+  });
+
+  it('lets him send it from another address of the partner', () => {
+    const onDecide = vi.fn();
+    const waiting = letter(true, zhou, { state: 'asks', froms: ['pm@alex', 'jobs@alex'] });
+    render(view(strange([letter(false, zhou), waiting]), { onDecide }));
+    fireEvent.change(document.querySelector('select')!, { target: { value: 'jobs@alex' } });
+    fireEvent.click(document.querySelector<HTMLElement>('[data-send="send"]')!);
+    expect(onDecide).toHaveBeenCalledWith(waiting.id, 'send', 'jobs@alex');
   });
 
   it('offers talking to the partner about a letter of ours too, but not about one that still waits for his answer', () => {

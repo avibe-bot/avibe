@@ -197,6 +197,9 @@ const STRIP_BOTS = [
   fixtureBot('research', 'Research', '🔭', 265),
   fixtureBot('writer', 'Writer', '✍️', 150),
   fixtureBot('legal', 'Legal', '⚖️', 12),
+  fixtureBot('finance', 'Finance', '🧾', 90),
+  fixtureBot('designer', 'Designer', '🎨', 330),
+  fixtureBot('analyst', 'Analyst', '📊', 220),
 ];
 const stripBots: BotsState = {
   enabled: true,
@@ -205,7 +208,7 @@ const stripBots: BotsState = {
   loaded: true,
   listed: true,
   mainBot: STRIP_BOTS[0],
-  limit: { count: 5, max: 5 },
+  limit: { count: 8, max: 8 },
   atLimit: true,
   statusBySession: {},
   botForSession: (sessionId) => STRIP_BOTS.find((bot) => bot.session_id === sessionId),
@@ -226,7 +229,7 @@ function Opened() {
 }
 
 /** The Bots strip (`?surface=strip`): hold any Bot's avatar to speak to it, as BotHoldProvider wires
- *  it over the shell. More Bots than fit, so the strip also scrolls sideways. */
+ *  it over the shell. More Bots than fit, so the strip also scrolls. */
 export function BotStripHarness() {
   return (
     <MemoryRouter>

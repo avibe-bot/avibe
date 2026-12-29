@@ -14,7 +14,7 @@ import type { UseQuietMailState } from '../letters/useQuietMail';
 import { useSendDecision } from '../letters/useSendDecision';
 import { useThread, useThreads } from '../letters/useThreads';
 import { PartnerCardBodySkeleton } from './contactsPrimitives';
-import { formatFriendsRefusal, isJudgedJunk, ownPartnerAsFriend, resolvePartnerDisplayName, sanitizeStrangerName } from './friendsModel';
+import { formatFriendsRefusal, isJudgedJunk, ownPartnerAsFriend, ownPartnerLabel, resolvePartnerDisplayName, sanitizeStrangerName } from './friendsModel';
 import type { MailSelection } from './mailRoute';
 import { ThreadsPageView } from './threads/ThreadsPageView';
 import { ThreadView } from './threads/ThreadView';
@@ -24,6 +24,8 @@ export interface ContactsMailProps {
   selection: MailSelection;
   /** Whose card Back leads to; `null`: the contacts. */
   home: 'card' | 'partner' | null;
+  /** Opened from the Inbox (or a stranger first-letter push): Back leads back to the Inbox. */
+  fromInbox?: boolean;
   now: number;
   isDesktop: boolean;
   botForHandle: (handle: string) => Bot | undefined | null;
@@ -38,7 +40,9 @@ export interface ContactsMailProps {
   onCloseLetter: () => void;
   /** Leaves the whole page, to where it was opened from. */
   onLeave: () => void;
-  onAddFriend: (address: string) => void;
+  /** Its key is another one than he knew: that needs his word, and the window for adding has the question. */
+  /** `letter`: the one he adds the writer of. The question is about that letter, so it goes along. */
+  onAskAgain: (address: string, letter?: string) => void;
   /** Hangs this letter above the box of that partner's chat, and goes there. */
   onTalk: (bot: string, letterId: string, row?: ListedLetter) => void;
 }
@@ -61,7 +65,7 @@ function usePartner(botForHandle: ContactsMailProps['botForHandle'], resolveBotN
 
 /** Mount one per tab and narrowing (`key`). */
 export function ContactsMail(props: ContactsMailProps) {
-  const { selection, home, now, isDesktop, botForHandle, resolveBotName, friends, onGo, onLeave } = props;
+  const { selection, home, fromInbox = false, now, isDesktop, botForHandle, resolveBotName, friends, onGo, onLeave } = props;
   const { t } = useTranslation();
   const { tab, card, name = null, bot, like = null, open } = selection;
   const [search, setSearch] = useState('');
@@ -70,8 +74,9 @@ export function ContactsMail(props: ContactsMailProps) {
 
   const own = card ? friends.own.find((item) => item.id === card) : undefined;
   const friend = own ? ownPartnerAsFriend(own, name) : card ? friends.friends.find((item) => item.id === card) : undefined;
+  const ownLabel = own ? ownPartnerLabel(own, own.names.find((item) => item.name === name) ?? own.names[0]) : null;
   const other = friend ?? (card ? friends.blocked.find((item) => item.id === card) : undefined);
-  const otherName = other ? (other.name && sanitizeStrangerName(other.name).trim()) || other.address : null;
+  const otherName = other ? (own ? ownLabel : other.name && sanitizeStrangerName(other.name).trim()) || other.address : null;
   const partnerName = bot ? resolvePartnerDisplayName(bot, null, resolveBotName) : null;
   const narrowedName = like ? list.of ?? '…' : [otherName, partnerName].filter(Boolean).join(' · ');
 
@@ -94,9 +99,9 @@ export function ContactsMail(props: ContactsMailProps) {
     <ThreadsPageView
       tab={tab}
       tabs={{ strangers: list.strangers }}
-      onTab={(next) => onGo({ ...selection, tab: next, like: null, open: null }, { replace: true })}
+      onTab={(next) => onGo({ ...selection, tab: next, like: null, open: null, from: null }, { replace: true })}
       narrowed={narrowedName ? { kind: bot && !other && !like ? 'partner' : 'person', name: narrowedName } : null}
-      onClearNarrowed={() => onGo({ ...selection, card: null, name: null, bot: null, like: null, open: null }, { replace: true })}
+      onClearNarrowed={() => onGo({ ...selection, card: null, name: null, bot: null, like: null, open: null, from: null }, { replace: true })}
       search={search}
       onSearch={setSearch}
       threads={list.threads.map((row) => ({ ...row, partner: partner(row.partner) }))}
@@ -108,18 +113,18 @@ export function ContactsMail(props: ContactsMailProps) {
       onRetry={list.reason ? undefined : () => void list.refresh()}
       now={now}
       onOpen={(row) => {
-        if (row.id !== open) onGo({ ...selection, open: row.id }, { from: `[data-thread="${row.id}"]` });
+        if (row.id !== open) onGo({ ...selection, open: row.id, from: null }, { from: `[data-thread="${row.id}"]` });
       }}
       selectedId={list.threads.find((row) => open === row.id || open === row.newest.id)?.id ?? open}
       detailId={open}
       detail={open ? <OpenThread key={open} {...props} letterId={open} /> : null}
       onBack={onLeave}
-      backLabel={isDesktop || !open ? (home === 'card' ? otherName : home === 'partner' ? partnerName : null) : null}
+      backLabel={fromInbox ? t('workbench.inbox.title') : (isDesktop || !open ? (home === 'card' ? otherName : home === 'partner' ? partnerName : null) : null)}
     />
   );
 }
 
-function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsListed, resolveBotName, friends, junk, onGo, onCloseLetter, onAddFriend, onTalk }:
+function OpenThread({ letterId, selection, fromInbox = false, now, isDesktop, botForHandle, botsListed, resolveBotName, friends, junk, onGo, onCloseLetter, onAskAgain, onTalk }:
   ContactsMailProps & { letterId: string }) {
   const { t } = useTranslation();
   const finePointer = useFinePointer();
@@ -131,7 +136,7 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
   const [failed, setFailed] = useState<{ message: string; box: MailThread['box'] } | null>(null);
   const busy = useRef(false);
   const onBack = isDesktop ? undefined : onCloseLetter;
-  const title = t('contacts.mail.title');
+  const title = fromInbox ? t('workbench.inbox.title') : t('contacts.mail.title');
 
   if (!read) {
     return (
@@ -187,9 +192,9 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
     const stays = isDesktop ? letterId : null;
     const his = thread.letters.find((letter) => !letter.mine && letter.who.address === who.address);
     if (who.id && who.kind !== 'stranger') {
-      onGo({ ...selection, card: who.id, name: who.own ? who.address.split('@')[0] : null, bot: null, like: null, tab: thread.box === 'junk' ? 'junk' : 'all', open: stays });
+      onGo({ ...selection, card: who.id, name: who.own ? who.address.split('@')[0] : null, bot: null, like: null, tab: thread.box === 'junk' ? 'junk' : 'all', open: stays, from: null });
     } else if (his && thread.box !== 'all') {
-      onGo({ ...selection, card: null, name: null, bot: null, like: his.id, tab: thread.box, open: stays });
+      onGo({ ...selection, card: null, name: null, bot: null, like: his.id, tab: thread.box, open: stays, from: null });
     }
   };
   const talk = (id: string) => {
@@ -206,7 +211,7 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
   return (
     <>
       {failed && failed.box === thread.box ? <p role="alert" data-thread-failed="" className="mb-3 text-xs leading-relaxed text-destructive-ink">{failed.message}</p> : null}
-      {thread.letters.some((letter) => letter.id === send.failedLetterId && letter.state === 'asks') ? <p role="alert" className="mb-3 text-xs leading-relaxed text-destructive-ink">{t(refreshError ? 'contacts.mailFriends.refusal.timedOut' : 'contacts.mail.send.failed')}</p> : null}
+      {thread.letters.some((letter) => letter.id === send.failedLetterId && letter.state === 'asks') ? <p role="alert" className="mb-3 text-xs leading-relaxed text-destructive-ink">{send.failedFrom ? t('contacts.mail.send.fromGone', { address: send.failedFrom }) : t(refreshError ? 'contacts.mailFriends.refusal.timedOut' : 'contacts.mail.send.failed')}</p> : null}
       <ThreadView
         thread={thread}
         now={now}
@@ -228,24 +233,23 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
         // Only with a partner who is here. Of junk nobody is told: first it has to be 「不是垃圾」.
         onTalk={bot && botForHandle(bot) ? talk : undefined}
         onAddPerson={async (address) => {
-          const kind = thread.letters.find((letter) => letter.who.address === address)?.who.kind;
-          if (kind === 'friend' || kind === 'stranger') {
-            onAddFriend(address); // Another Avibe: both sides agree, so there is a dialog.
-            return false;
-          }
-          if (!friends.addPerson) return false;
-          return act(async () => {
-            const done = await friends.addPerson!({ address });
-            return done.ok ? { ok: true } : { ok: false, message: formatFriendsRefusal(done.refusal, t, { context: 'add', timedOut: done.timedOut }) };
+          let asks = false;
+          const wrote = thread.letters.filter((letter) => !letter.mine && letter.who.kind === 'stranger' && letter.who.address === address).pop()?.id; // By now somebody else may have that name.
+          const done = await act(async () => {
+            const res = await friends.addFriend({ address, ...(wrote ? { letter: wrote } : {}) });
+            asks = !res.ok && res.refusal.error === 'confirm';
+            return res.ok || asks ? { ok: true } : { ok: false, message: formatFriendsRefusal(res.refusal, t, { context: 'add', timedOut: res.timedOut }) };
           });
+          if (asks) onAskAgain(address, wrote);
+          return done && !asks;
         }}
         inContacts={(address) => friends.friends.some((item) => item.address.toLowerCase() === address.toLowerCase())}
-        onDecide={(id, answer) => void send.decide(thread.letters.find((letter) => letter.id === id), answer)}
+        onDecide={(id, answer, from) => void send.decide(thread.letters.find((letter) => letter.id === id), answer, from)}
         deciding={send.deciding}
         changedLetterId={send.changedLetterId}
         onBlock={last && thread.blockable ? () => void act(async () => {
           const done = await friends.blockFriend(last);
-          if (done.ok) onCloseLetter(); // It lies in 垃圾箱 now, with all of his.
+          if (done.ok && !fromInbox) onCloseLetter(); // It lies in 垃圾箱 now, with all of his.
           return done.ok ? { ok: true } : { ok: false, message: formatFriendsRefusal(done.refusal, t, { context: 'block', timedOut: done.timedOut }) };
         }) : undefined}
         // To a partner who was removed nothing can be handed over; others of the same sender may be for somebody who is here.

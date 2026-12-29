@@ -1229,9 +1229,12 @@ body,
   min-height: 100%;
 }
 
+html {
+  background: var(--color-background);
+}
+
 html,
 body {
-  background: var(--color-background);
   color: var(--color-foreground);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
@@ -1240,53 +1243,35 @@ body {
   margin: 0;
 }
 
-/* Page-family glow utilities. On desktop (md+), applied on the document-scrolling
-   <main> with fixed attachment; on phones (< md), AppShell paints the glow on its
-   non-scrolling viewport shell instead of the overflow-y-auto <main> and drops
-   fixed attachment, so iOS WebKit never repaints a stretched copy into <main>'s
-   scrolled-contents layer clipped to the padded content bounds. */
+/* Page-family glow utilities. On desktop (md+), AppShell paints the active
+   console/settings glow on a dedicated `position: fixed; inset: 0; -z-10`
+   backdrop behind `<main>` instead of using `background-attachment: fixed` on
+   the document-scrolling `<main>` (which disqualifies fast scrolling in macOS
+   WKWebView Core Animation and repaints every mounted row in
+   `updateEventRegions()` on every scroll tick). On phones (< md), AppShell
+   paints the glow on its non-scrolling viewport shell instead of the
+   overflow-y-auto `<main>`. Keeping default `background-attachment: scroll`
+   everywhere avoids non-root fixed attachments across all viewports. */
 @utility page-glow-console {
   background: var(--gradient-console);
-  background-attachment: fixed;
-  @media (width < 48rem) {
-    background-attachment: scroll;
-  }
 }
 @utility page-glow-settings {
   background: var(--gradient-settings);
-  background-attachment: fixed;
-  @media (width < 48rem) {
-    background-attachment: scroll;
-  }
 }
 .page-glow-wizard-welcome {
   background: var(--gradient-wizard-welcome);
-  background-attachment: fixed;
 }
 .page-glow-wizard-backends {
   background: var(--gradient-wizard-backends);
-  background-attachment: fixed;
 }
 .page-glow-wizard-platforms {
   background: var(--gradient-wizard-platforms);
-  background-attachment: fixed;
 }
 .page-glow-wizard-slack {
   background: var(--gradient-wizard-slack);
-  background-attachment: fixed;
 }
 .page-glow-wizard-summary {
   background: var(--gradient-wizard-summary);
-  background-attachment: fixed;
-}
-@media (width < 48rem) {
-  .page-glow-wizard-welcome,
-  .page-glow-wizard-backends,
-  .page-glow-wizard-platforms,
-  .page-glow-wizard-slack,
-  .page-glow-wizard-summary {
-    background-attachment: scroll;
-  }
 }
 
 body {
@@ -1641,6 +1626,10 @@ pre,
   line-height: 1.6;
   color: var(--foreground);
   word-break: break-word;
+}
+.vr-markdown .vr-markdown-plain {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .vr-markdown--inherit-size { font-size: inherit; }
 .vr-markdown > :first-child { margin-top: 0; }
@@ -2363,6 +2352,44 @@ html[data-dragging] * {
 }
 .bot-strip-scroller.bot-strip-fade {
   mask-image: linear-gradient(to right, transparent, #000 12px, #000 calc(100% - 28px), transparent);
+}
+/* In the sidebar the slots wrap: two rows at most, more scroll up and down. A slot is the 44px avatar
+   button, a 4px gap and the 11px name at its 1.25 line, and is held to that height: an emoji in a name or a
+   browser's smallest font size makes a line taller, which must not set two full rows scrolling. The box reaches 14px past the second row into the
+   empty space below the strip, so the next row fades out there and the second one stays whole. */
+.bot-strip-scroller.bot-strip-rows {
+  --bot-strip-slot: calc(44px + 0.25rem + 13.75px);
+  --bot-strip-above: 0px;
+  --bot-strip-below: 0px;
+  --bot-strip-edge-x: linear-gradient(to right, transparent, #000 12px);
+  --bot-strip-edge-y: linear-gradient(to bottom, transparent calc(var(--bot-strip-above) - 1px), #000 var(--bot-strip-above), #000 calc(100% - var(--bot-strip-below)), transparent);
+  max-height: calc(2 * var(--bot-strip-slot) + 0.25rem + 37px);
+  margin-bottom: -14px;
+  /* 2px less at the right than one row has: four slots also fit beside the web sidebar's 1px border. */
+  padding-right: 12px;
+  padding-bottom: 16px;
+  /* What is scrolled into view stops at the rows, not under the soft edges. */
+  scroll-padding: 20px 0 16px;
+  -webkit-mask-image: var(--bot-strip-edge-x), var(--bot-strip-edge-y);
+  -webkit-mask-composite: source-in;
+  mask-image: var(--bot-strip-edge-x), var(--bot-strip-edge-y);
+  mask-composite: intersect;
+}
+.bot-strip-rows > * {
+  height: var(--bot-strip-slot);
+}
+.bot-strip-rows > * > * {
+  flex-shrink: 0;
+}
+.bot-strip-scroller.bot-strip-more-above {
+  /* Closes over the names of the row above, which would touch the section's label, and leaves the unread
+     counts of the row below whole: the one ends where the other begins, 17px into the box at the end of
+     the scroll, and the letters end a little higher than their line. */
+  --bot-strip-above: 17.5px;
+}
+.bot-strip-scroller.bot-strip-more-below {
+  /* Late, so the tops of the next row's avatars stand at full strength before they fade, also in Light. */
+  --bot-strip-below: 6px;
 }
 /* Mobile capability pill strip: soft edge fade while tabs overflow horizontally. */
 .capability-tabs-fade-right {

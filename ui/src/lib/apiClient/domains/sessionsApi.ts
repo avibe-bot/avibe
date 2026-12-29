@@ -329,12 +329,15 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     listArchivedChats: async (params?: {
       limit?: number;
       cursor?: string | null;
+      q?: string | null;
       cache?: boolean;
       handleError?: boolean;
     }): Promise<ArchivedChatsPage> => {
       const search = new URLSearchParams();
       if (typeof params?.limit === 'number') search.set('limit', String(params.limit));
       if (params?.cursor) search.set('cursor', params.cursor);
+      const query = params?.q?.trim();
+      if (query) search.set('q', query);
       const qs = search.toString();
       const path = qs ? `/api/archived-chats?${qs}` : '/api/archived-chats';
       if (params?.handleError === false) {

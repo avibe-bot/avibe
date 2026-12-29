@@ -124,6 +124,9 @@ import {
 import { useLatestRef } from '../../lib/useLatestRef';
 import { readVoiceTakesOrNull } from '../../lib/voiceTakeStore';
 import type { MentionSearchResult } from './MentionEditor';
+import { buildContactMentionEntries, type ContactMentionEntry } from './contacts/friendsModel';
+import { ChatMailFriendsContext } from './letters/chatMailFriendsContext';
+import { useFriends } from './letters/useFriends';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
 import { ChatFindBar, ChatFindLoadingPill } from './ChatFindBar';
 import { loadRestoredLatestWindow, useChatFind, type ReloadLatestWindowOptions, type WindowSliceSnapshot } from './useChatFind';
@@ -621,6 +624,14 @@ export const ChatPage: React.FC = () => {
   const archivedPartnerTopicRef = useLatestRef(partnerTopic && readOnlyReason === 'archived');
   const topicPartner = partnerTopic ? session.partner ?? null : null;
   const botConversation = mainChat || partnerTopic;
+  // Contacts in the `@` picker and in-chat contact proposal cards belong solely to a partner's
+  // rooms and share one `useFriends` read for the whole page.
+  const mailFriendsEnabled = botConversation && !closed;
+  const mailFriends = useFriends({ enabled: mailFriendsEnabled });
+  const contactMentionEntries = useMemo<readonly ContactMentionEntry[]>(
+    () => (mailFriendsEnabled ? buildContactMentionEntries(mailFriends.friends, mailFriends.own) : []),
+    [mailFriendsEnabled, mailFriends.friends, mailFriends.own],
+  );
   const answers = useConversationBot(botsState, { sessionId, mainChat, topic: partnerTopic, partner: topicPartner });
   const { detailsHidden, served: servedHidden, lastDetailAt, noteServed, noteDetail } = answers;
   const metadataWritable = sessionCanChat && !readOnly;
@@ -3733,6 +3744,9 @@ export const ChatPage: React.FC = () => {
       };
       const known = new Set(messagesRef.current.map((row) => row.id));
       const sentAt = new Date().toISOString();
+      // A button quotes the message it stands on. The instance makes that quote; here it is only drawn from the start.
+      const pressedOn = metadata?.quick_reply_for ? messagesRef.current.find((row) => row.id === metadata.quick_reply_for) : undefined;
+      const drawnQuote = pressedOn ? quoteOf(pressedOn) : quote;
       // The composer emptied in this same task: until the answer settles this send,
       // its words stay on the device, so a page torn down meanwhile can give them
       // back (lib/unacknowledgedSends).
@@ -3791,7 +3805,7 @@ export const ChatPage: React.FC = () => {
         native_message_id: null,
         parent_native_message_id: null,
         text,
-        ...(quote ? { quote } : {}),
+        ...(drawnQuote ? { quote: drawnQuote } : {}),
         ...(inside.length ? { passages: placed(text, inside) } : {}),
         content: content ?? {},
         metadata: sentMetadata,
@@ -4058,9 +4072,10 @@ export const ChatPage: React.FC = () => {
     ],
   );
 
-  // @ mention source (docs/plans/bots.md D3): the Owner's Bots first, then every
-  // enabled Agent, filtered client-side (both sets are small and already loaded).
-  // An Agent that is a Bot appears once, as the Bot.
+  // @ mention source (docs/plans/bots.md D3): the Owner's Bots first, then
+  // Contacts (partner chats only: Avibe friends, partners of his other Avibes,
+  // and ordinary mail addresses), then every enabled Agent — all filtered
+  // client-side from already-loaded state. An Agent that is a Bot appears once.
   const searchAgents = useCallback(
     async (query: string): Promise<MentionSearchResult[]> => {
       const q = query.trim().toLowerCase();
@@ -4070,6 +4085,19 @@ export const ChatPage: React.FC = () => {
       const botResults: MentionSearchResult[] = bots
         .filter((bot) => !q || botDisplayName(bot).toLowerCase().includes(q) || bot.handle.includes(q))
         .map((bot) => ({ kind: 'bot', handle: bot.handle, display_name: botDisplayName(bot), avatar: bot.avatar }));
+      const matchingContacts = contactMentionEntries.filter(
+        (entry) =>
+          !q || entry.display_name.toLowerCase().includes(q) || entry.address.toLowerCase().includes(q),
+      );
+      // Keep Agents below reachable in the unfiltered `@` list even when Contacts is large;
+      // typing any filter searches every Contact without capping.
+      const shownContacts = q ? matchingContacts : matchingContacts.slice(0, 8);
+      const contactResults: MentionSearchResult[] = shownContacts.map((entry) => ({
+        kind: 'mail',
+        address: entry.address,
+        display_name: entry.display_name,
+        has_name: entry.has_name,
+      }));
       const agentResults: MentionSearchResult[] = agents
         .filter((a) => isSelectableAgent(a, botAgents))
         // Names with the marker terminator (`>`) or a newline can't round-trip
@@ -4077,9 +4105,9 @@ export const ChatPage: React.FC = () => {
         .filter((a) => !/[>\n]/.test(a.name))
         .filter((a) => !q || a.name.toLowerCase().includes(q))
         .map((a) => ({ kind: 'agent', name: a.name, agent_id: a.id, backend: a.backend, description: a.description }));
-      return [...botResults, ...agentResults];
+      return [...botResults, ...contactResults, ...agentResults];
     },
-    [agents, bots, botsListed, canManageBots, botDisplayName],
+    [agents, bots, botsListed, canManageBots, botDisplayName, contactMentionEntries],
   );
 
   // # reference source: when the topic list is on, search the reader's topic
@@ -6566,12 +6594,13 @@ export const ChatPage: React.FC = () => {
             <ChatOfflineNotice migrating={serviceMigrating} />
           </div>
         )}
-        <ToolRewriteProvider
-          bootstrapConfig={cachedBootstrapConfig}
-          isOwner={Boolean(capabilities.can_manage_instance && !readerProvisional)}
-          sessionId={sessionId ?? null}
-        >
-          <Transcript
+        <ChatMailFriendsContext.Provider value={mailFriendsEnabled ? mailFriends : null}>
+          <ToolRewriteProvider
+            bootstrapConfig={cachedBootstrapConfig}
+            isOwner={Boolean(capabilities.can_manage_instance && !readerProvisional)}
+            sessionId={sessionId ?? null}
+          >
+            <Transcript
             externalScrollRef={transcriptScrollRef}
           find={transcriptFind}
           findOverlay={transcriptFindOverlay}
@@ -6630,7 +6659,8 @@ export const ChatPage: React.FC = () => {
             onRevisionShown={handleRevisionShown}
             surfaceVisible={!reviseLatestEnabled || chatSurfaceVisible}
           />
-        </ToolRewriteProvider>
+          </ToolRewriteProvider>
+        </ChatMailFriendsContext.Provider>
         <ActivityStrip
           state={runtimeState}
           sessionId={sessionId ?? ''}

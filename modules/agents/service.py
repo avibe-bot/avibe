@@ -779,6 +779,12 @@ class AgentService:
         agent = gate.agent if gate is not None and gate.agent is not None else current_agent
         # The terminal can hand this same gate to a successor while Stop awaits the adapter.
         stop_token = gate.token if gate is not None else None
+        # A Turn-scoped Stop must not adopt the successor's token. A restored
+        # owner may have no local gate; its identity was checked at admission.
+        expected = payload.get(AGENT_RUNTIME_TURN_TOKEN)
+        if stop_token and expected and expected != stop_token and payload.get("turn_token"):
+            request.stop_failure_reason = "runtime_owner_unavailable"
+            return False
         if stop_token:
             self._stamp_runtime_turn(request, runtime_key, stop_token)
         handled = await agent.handle_stop(request)

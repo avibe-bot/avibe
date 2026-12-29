@@ -104,6 +104,7 @@ class OwnerAuthorizationDecision:
 class _PendingBadgeReconciliation:
     revision: int
     context: AuthorizationContext | None
+    expand_owner: bool
     retry_attempts: int = 0
     delay_seconds: float = BADGE_RECONCILIATION_DELAY_SECONDS
     wakeup: threading.Event = field(default_factory=threading.Event)
@@ -925,11 +926,22 @@ def _inbox_payload(message: dict[str, Any], inbox_row: dict[str, Any]) -> dict[s
     return {
         "title": inbox_row.get("title") or inbox_row.get("project_name") or "avibe",
         "body": (message.get("text") or inbox_row.get("preview_text") or "").strip()[:240],
-        "url": _notification_url(session_id, message.get("id")),
+        "url": _contact_request_url(message) or _notification_url(session_id, message.get("id")),
         "tag": f"session:{session_id}" if session_id else "harness:failure",
         "message_id": message.get("id"),
         "session_id": session_id,
     }
+
+
+def _contact_request_url(message: dict[str, Any]) -> str | None:
+    """What is for the owner alone: the tap opens that very question. ``msg`` says which message has been read by it. Where the notice counts several
+    it opens where they all stand."""
+
+    metadata = message.get("metadata") if isinstance(message.get("metadata"), dict) else _parse_metadata(message.get("metadata_json"))
+    if message.get("type") != "notify" or metadata.get("event") != "contact_request":
+        return None
+    query = {"ask": metadata["contact_request"]} if metadata.get("contact_request") else {}
+    return "/contacts?" + urllib.parse.urlencode({**query, "msg": message.get("id")})
 
 
 def _notification_url(session_id: Any, message_id: Any) -> str:
@@ -1043,9 +1055,9 @@ def _workspace_principal(route: dict[str, Any]) -> tuple[Any, str]:
 
     config, _ = _load_notification_config()
     state = binding_state(config)
-    if state is BindingState.UNBOUND and (route.get('folder_alert') or route.get('failure') or route.get('auth_expired')):
+    if state is BindingState.UNBOUND and (route.get('folder_alert') or route.get('failure') or route.get('auth_expired') or route.get('asks')):
         return config, "local"
-    if not (route.get('folder_alert') or route.get('last_resort') or route.get('auth_expired')):
+    if not (route.get('folder_alert') or route.get('last_resort') or route.get('auth_expired') or route.get('asks')):
         raise _WorkspaceSkip("workspace_not_last_resort")
     if state is not BindingState.BOUND:
         raise _WorkspaceSkip("workspace_binding_unavailable")
@@ -1063,20 +1075,12 @@ def _workspace_principal(route: dict[str, Any]) -> tuple[Any, str]:
     return config, f"remote:{subject}"
 
 
-def _workspace_owner_metadata(conn, principal) -> dict[str, Any]:
-    """Only local reads, including after waiting for another delivery or the issuer."""
+def _stored_remote_owner(conn, config, key: str) -> tuple[AuthorizationContext, str, int]:
+    """Current local evidence only, never the subscription or a previous request."""
     from storage import device_registry, remote_access_authorization_service as grants
     from vibe import remote_access
-    from vibe.network_position import BindingState, binding_state
 
-    config, key = principal
-    latest, _ = _load_notification_config()
-    state = binding_state(latest)
-    if key == "local" and state is BindingState.UNBOUND:
-        return {WEB_PUSH_USER_KEY_METADATA: key}
     cloud = config.remote_access.vibe_cloud
-    if key == "local" or state is not BindingState.BOUND or latest.remote_access.vibe_cloud != cloud:
-        raise _WorkspaceSkip("workspace_binding_changed")
     subject = key.removeprefix("remote:")
     binding = remote_access.device_binding(config)
     generation = grants.instance_binding_generation(
@@ -1093,6 +1097,22 @@ def _workspace_owner_metadata(conn, principal) -> dict[str, Any]:
     if not (context.is_remote and context.is_instance_owner
             and context.instance_access_source == "owner" and context.subject == subject):
         raise _WorkspaceSkip("workspace_not_owner")
+    return context, binding, generation
+
+
+def _workspace_owner_metadata(conn, principal) -> dict[str, Any]:
+    """Only local reads, including after waiting for another delivery or the issuer."""
+    from vibe.network_position import BindingState, binding_state
+
+    config, key = principal
+    latest, _ = _load_notification_config()
+    state = binding_state(latest)
+    if key == "local" and state is BindingState.UNBOUND:
+        return {WEB_PUSH_USER_KEY_METADATA: key}
+    cloud = config.remote_access.vibe_cloud
+    if key == "local" or state is not BindingState.BOUND or latest.remote_access.vibe_cloud != cloud:
+        raise _WorkspaceSkip("workspace_binding_changed")
+    context, binding, generation = _stored_remote_owner(conn, config, key)
     record = web_push_authorization_context_record(key, context)
     if not record:
         raise _WorkspaceSkip("workspace_incomplete_grant")
@@ -1162,7 +1182,9 @@ def _web_push_owner_metadata_for_message(
         failure = agent_row[2] == "notify" and metadata.get("event") == "backend_failure"
         marked = metadata.get("replayed") is True and isinstance(metadata.get("workspace_creator_session_id"), str)
         auth_expired = agent_row[2] == "notify" and metadata.get("event") == "model_auth_expired"
-        return session_id, {"failure": failure, "last_resort": failure and marked, "auth_expired": auth_expired}
+        # A question about his Contacts: the owner's alone.
+        asks = agent_row[2] == "notify" and metadata.get("event") == "contact_request"
+        return session_id, {"failure": failure, "last_resort": failure and marked, "auth_expired": auth_expired, **({"asks": True} if asks else {})}
 
     user_rows = conn.execute(
         select(messages.c.metadata_json)
@@ -1345,7 +1367,14 @@ def _badge_count_for_user_key(
     )
     if preferences is None:
         preferences = get_notification_preferences(user_key)
-    return badge_total(category_counts, preferences)
+    return badge_total(category_counts, preferences, first_letters(conn, None if user_key == "local" else contexts[user_key]))
+
+
+def first_letters(conn, context: AuthorizationContext | None) -> int:
+    """How many of them stand in his Inbox. They are the owner's alone; no context is this computer."""
+    from core import mail_key_notices
+
+    return len(mail_key_notices.rows(conn)) if context is None or context.is_instance_owner else 0
 
 
 def _owner_delivery_lock(user_key: str):
@@ -1397,12 +1426,48 @@ def _badge_retry_delay(exc: Exception) -> float | None:
     )
 
 
+def _other_owner_badges(reader: str) -> dict[str, AuthorizationContext | None]:
+    from core.web_push import is_native_relay_subscription
+    from storage.db import sqlite_engine_scope
+    from vibe.network_position import BindingState, binding_state
+
+    config, _ = _load_notification_config()
+    if (not _paired_instance_id(config) or binding_state(config) is not BindingState.BOUND
+            or not config.remote_access.vibe_cloud.has_credential("session_secret")):
+        return {}
+    targets: dict[str, AuthorizationContext | None] = {}
+    with sqlite_engine_scope() as engine, engine.connect() as conn:
+        conn.exec_driver_sql("BEGIN")
+        if reader != "local":
+            if not reader.startswith("remote:"):
+                return {}
+            try:
+                _stored_remote_owner(conn, config, reader)
+            except _WorkspaceSkip:
+                return {}
+        keys = {sub["user_key"] for sub in web_push_service.list_enabled(conn) if is_native_relay_subscription(sub)}
+        for key in keys - {reader}:
+            if key == "local":
+                targets[key] = None
+            elif key.startswith("remote:"):
+                try:
+                    targets[key] = _stored_remote_owner(conn, config, key)[0]
+                except _WorkspaceSkip:
+                    continue
+                except Exception:
+                    logger.warning("web push badge: could not verify a remote owner")
+    return targets
+
+
 def schedule_badge_reconciliation(
     user_key: str,
     context: AuthorizationContext | None,
 ) -> None:
     """Coalesce owner badge changes and reconcile them off the request path."""
+    _queue_badge_reconciliation(user_key, context, expand_owner=True)
 
+
+def _queue_badge_reconciliation(user_key: str, context: AuthorizationContext | None, *, expand_owner: bool) -> None:
     user_key = user_key.strip() if isinstance(user_key, str) else ""
     if not user_key:
         return
@@ -1413,11 +1478,13 @@ def schedule_badge_reconciliation(
             _BADGE_RECONCILIATIONS[user_key] = _PendingBadgeReconciliation(
                 revision=1,
                 context=context,
+                expand_owner=expand_owner,
             )
             start_worker = True
         else:
             pending.revision += 1
             pending.context = context
+            pending.expand_owner |= expand_owner
             pending.retry_attempts = 0
             pending.delay_seconds = BADGE_RECONCILIATION_DELAY_SECONDS
             pending.wakeup.set()
@@ -1455,6 +1522,15 @@ def _badge_reconciliation_worker(user_key: str) -> None:
             if pending.revision != revision:
                 continue
             context = pending.context
+            # Consume only the coalesced read. A retry or a sibling wake must not bounce back.
+            expand_owner = pending.expand_owner
+            pending.expand_owner = False
+        if expand_owner:
+            try:
+                for key, owner in _other_owner_badges(user_key).items():
+                    _queue_badge_reconciliation(key, owner, expand_owner=False)
+            except Exception:
+                logger.warning("web push badge: could not find other owner subscriptions")
         retry_after = None
         try:
             retry_after = _reconcile_badge_for_owner(user_key, context)
@@ -1755,6 +1831,14 @@ def _on_screen(conn, session_id, message_id, owners, cutoff):
     except Exception:
         logger.warning('web push: screen hints unavailable')
         return set()
+
+
+def push_first_letter(text, letter, pending) -> None:
+    """The first letter of somebody nobody here knows, to the owner alone. It is no message in any chat. ``letter``: a tap opens it; None: the page
+    where they all lie. ``pending``: he has not seen it meanwhile."""
+    url = "/contacts?" + urllib.parse.urlencode({"view": "mail", "tab": "strangers", **({"open": letter, "from": "inbox"} if letter else {})})  # Back leads to the row's place.
+    payload = dict(title="Avibe", body=text, tag=f"letter:{letter or 'first'}", url=url, session_id=WORKSPACE_NOTICE_SESSION_ID)
+    threading.Thread(target=_send_to_enabled_subscriptions, args=(payload, pending), daemon=True).start()
 
 
 def push_folder_alert(text, pending):

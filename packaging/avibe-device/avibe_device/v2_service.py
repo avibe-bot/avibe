@@ -15,18 +15,21 @@ import time
 
 from . import listener_log
 from .v2 import DEFAULT_PORT, Identity, PairingError, Store, descriptor
-from .v2_server import check_bind, listener, stop_v2
+from .v2_server import _lifecycle_checkpoint, check_bind, listener, stop_v2
 
 API_VERSION = 2
+SESSION_BINDING_VERSION = 1
 LISTENER_ACTION_SOURCE = True
 OPERATIONS = ("status", "start", "stop", "bind", "target", "unpair", "reset")
 
 
-def status(root: Path) -> dict:
+def status(root: Path, *, deadline: float | None = None, cancelled: threading.Event | None = None) -> dict:
     root = Path(root)
     address = listener(root)
     try:
-        projection = Store(root).status()
+        store = Store(root)
+        with store._locked(deadline=deadline, cancelled=cancelled):
+            projection = store._project(store._read())
     except PairingError as error:
         if error.code != "state_unavailable":
             raise  # Transient (state_io): this read fails, nothing suggests a reset.
@@ -38,23 +41,47 @@ def status(root: Path) -> dict:
     return {"version": API_VERSION, "state": "ok", **projection, "listener": address, "descriptor": link}
 
 
-def start(root: Path, *, bind: str, port: int = DEFAULT_PORT, timeout: float = 8.0, source: str = "service") -> dict:
+def launch(root: Path, *, bind: str, port: int = DEFAULT_PORT, source: str = "service",
+           deadline: float | None = None, cancelled: threading.Event | None = None,
+           startup_fd: int | None = None) -> subprocess.Popen:
+    """Spawn our own child, without adopting an existing or concurrent lease holder.
+
+    The Controller owns managed readiness and registration. The released ``start`` API
+    below retains its detached/concurrent-start semantics for older hosts. Managed
+    callers pass the deadline after bounded Store preflight; the child rechecks
+    Store and codec before readiness. Legacy callers retain status preflight.
+    """
     root = Path(root).absolute()  # The child's cwd and --state-dir must name the same directory.
     check_bind(bind, port)
-    if listener(root) is not None:
-        return status(root)
-    if status(root).get("state") == "unavailable":
+    _lifecycle_checkpoint(deadline, cancelled)
+    if deadline is None and status(root).get("state") == "unavailable":
         raise PairingError("state_unavailable")  # Only an explicit reset gets out of this.
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     # A fixed argv: no shell, no caller-supplied program, no secret in the process list.
+    _lifecycle_checkpoint(deadline, cancelled)
+    argv = [sys.executable, "-m", "avibe_device.cli", "--state-dir", str(root), "serve-v2",
+            "--bind", bind, "--port", str(port)]
+    if startup_fd is not None:
+        if deadline is None:
+            raise PairingError("listener_failed")
+        argv.extend(["--startup-fd", str(startup_fd), "--startup-deadline", str(deadline)])
     child = subprocess.Popen(
-        [sys.executable, "-m", "avibe_device.cli", "--state-dir", str(root), "serve-v2",
-         "--bind", bind, "--port", str(port)],
+        argv,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-        start_new_session=True, close_fds=True, cwd=str(root), env=dict(os.environ))
+        start_new_session=True, close_fds=True, cwd=str(root), env=dict(os.environ),
+        pass_fds=() if startup_fd is None else (startup_fd,))
     # The host never leaves a zombie behind: reap this child whenever it exits.
-    listener_log.event(root, "spawn", source, pid=child.pid)
+    listener_log.event(root, "spawn", source, pid=child.pid, nonblocking=deadline is not None)
     threading.Thread(target=listener_log.reap, args=(root, child, source), name="avibe-device-reaper", daemon=True).start()
+    return child
+
+
+def start(root: Path, *, bind: str, port: int = DEFAULT_PORT, timeout: float = 8.0, source: str = "service") -> dict:
+    root = Path(root).absolute()
+    check_bind(bind, port)
+    if listener(root) is not None:
+        return status(root)
+    child = launch(root, bind=bind, port=port, source=source)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if listener(root) is not None:

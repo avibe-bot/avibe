@@ -117,6 +117,8 @@ export type ArchivedChatRow = {
   code: string | null;
   /** Partner handle when this archived row is a partner's topic; null for an ordinary chat. */
   partner?: string | null;
+  /** Stored partner display name (present even if the partner was later removed, when still known). */
+  partner_name?: string | null;
 };
 
 export type ArchivedChatsPage = {
@@ -613,6 +615,18 @@ export type InboxSession = {
   category?: InboxCategory;
 };
 
+/** A stranger's first letter that rang and has not been seen yet (owner only). */
+export type InboxFirstLetter = {
+  id: string;
+  letter: string;
+  address: string;
+  partner: string;
+  name: string | null;
+  at: string;
+  rang_at: string;
+  text: string;
+};
+
 export type InboxFeedResult = {
   sessions: InboxSession[];
   next_cursor: string | null;
@@ -621,6 +635,8 @@ export type InboxFeedResult = {
   category_by_session?: Record<string, InboxCategory>;
   /** Sessions explicitly marked unread by the reader. */
   marked_unread?: string[];
+  /** Stranger first letters that rang and have not been seen yet (owner only). */
+  first_letters?: InboxFirstLetter[];
   /** The chats whose eyes stand, and since when (`lib/seenChats`). */
   seen_by_session?: Record<string, string>;
   /** The emojis in this person's menu (`lib/atHand`). */

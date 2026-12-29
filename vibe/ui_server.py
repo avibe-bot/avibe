@@ -1,6 +1,7 @@
 import base64
 import asyncio
 import errno
+import contextvars
 import functools
 import gzip
 import hashlib
@@ -97,10 +98,10 @@ from modules.agents.catalog import (
     NATIVE_CLI_BACKENDS,
     display_name_for_backend,
 )
-from vibe import direct_path_use
+from vibe import direct_path_use, ui_liveness
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe.ui_surface_routes import is_surface_websocket, refuse_nonlocal_surface, register_surface_routes
-from vibe import declared_proxy, ui_network_access
+from vibe import declared_proxy, local_origin, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
 from vibe.setup_network_stream import serve_setup_connection
 from vibe.http_request_diagnostics import RequestCounterMiddleware, RequestCounters
@@ -957,7 +958,9 @@ def _declared_proxy_admits(config, headers, peer, *, direct_ingress, websocket=F
 
 
 def _trusted_public_origin_local_request(config: V2Config | None) -> bool:
-    return _declared_proxy_admits(config, request.headers, _request_peer_address(), direct_ingress=_is_direct_ingress_request())
+    peer = _request_peer_address()
+    return (_declared_proxy_admits(config, request.headers, peer, direct_ingress=_is_direct_ingress_request())
+            and (not peer.is_loopback or local_origin.allowed(request._request.scope)))
 
 
 def _is_mutation_guard_exempt() -> bool:
@@ -1095,9 +1098,9 @@ def _steer_session_messages_enabled() -> bool:
         return False
 
 
-def _has_cloudflare_forwarded_metadata() -> bool:
+def _has_cloudflare_forwarded_metadata(headers) -> bool:
     return any(
-        request.headers.get(header)
+        headers.get(header)
         for header in (
             "CF-Connecting-IP",
             "CF-Ray",
@@ -1128,7 +1131,7 @@ def _has_forwarded_metadata() -> bool:
     )
     if any(request.headers.get(header) for header in forwarded_headers):
         return True
-    return _has_cloudflare_forwarded_metadata()
+    return _has_cloudflare_forwarded_metadata(request.headers)
 
 
 def _is_direct_ingress_request() -> bool:
@@ -1149,18 +1152,14 @@ def _is_loopback_origin_proxy_request() -> bool:
         return False
     if _has_trusted_forwarded_metadata():
         return False
-    if request.headers.get("Forwarded") or request.headers.get("X-Forwarded-For"):
-        return False
-    client_ip_headers = (
-        "X-Real-IP",
-        "X-Original-Forwarded-For",
-        "True-Client-IP",
-    )
-    if any(request.headers.get(header) for header in client_ip_headers):
-        return False
-    if _has_cloudflare_forwarded_metadata():
-        return False
-    return bool(request.headers.get("X-Forwarded-Host") or request.headers.get("X-Forwarded-Proto"))
+    return _loopback_proxy_headers(request.headers) and local_origin.allowed(request._request.scope)
+
+
+def _loopback_proxy_headers(headers) -> bool:
+    return (bool(headers.get('X-Forwarded-Host') or headers.get('X-Forwarded-Proto'))
+            and not any(headers.get(name) for name in (
+                'Forwarded', 'X-Forwarded-For', 'X-Real-IP', 'X-Original-Forwarded-For', 'True-Client-IP',
+            )) and not _has_cloudflare_forwarded_metadata(headers))
 
 
 def _is_loopback_peer() -> bool:
@@ -1470,7 +1469,8 @@ def _is_trusted_docker_peer() -> bool:
         return False
     address = getattr(address, "ipv4_mapped", None) or address
 
-    return address in _trusted_docker_loopback_peer_addresses()
+    return (address in _trusted_docker_loopback_peer_addresses()
+            and (not address.is_loopback or local_origin.allowed(request._request.scope)))
 
 
 def _is_trusted_docker_loopback_request() -> bool:
@@ -1757,7 +1757,7 @@ def _is_local_request(config: V2Config | None = None) -> bool:
     if _trusted_public_origin_local_request(config):
         return True
     if not _has_trusted_forwarded_metadata() and _is_loopback_peer() and _effective_loopback_host():
-        return True
+        return local_origin.allowed(request._request.scope)
     if _is_trusted_docker_loopback_request():
         return True
     return binding_state(config) is BindingState.UNBOUND and _is_setup_host_request(config)
@@ -1771,7 +1771,7 @@ def _is_direct_loopback_connection() -> bool:
     """
 
     return (not _is_direct_ingress_request() and not _has_forwarded_metadata()
-            and _is_loopback_peer() and _is_loopback_host(request.host))
+            and _is_loopback_peer() and _is_loopback_host(request.host) and local_origin.allowed(request._request.scope))
 
 
 def _same_origin_browser_request() -> bool:
@@ -4027,7 +4027,7 @@ class _InstanceAddressRoleMiddleware:
         if not managed:
             await self.app(scope, receive, send)
             return
-        decision = await asyncio.to_thread(instance_address.decide, host, forwarded)
+        decision = await ui_liveness.offload(instance_address.decide, host, forwarded)
         if decision == "pass":
             task = asyncio.current_task()
             for name in managed:
@@ -4272,8 +4272,13 @@ class _SetupNetworkMiddleware:
             not _websocket_has_forwarded_metadata(conn)
             and _is_loopback_host(host)
             and ((peer is not None and peer.is_loopback) or _websocket_client_host(conn) == "testclient")
+            and await local_origin.check(scope)
         ):
-            await self.app(scope, receive, send)
+            token = ui_liveness.loopback.set(ui_liveness.active())
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                ui_liveness.loopback.reset(token)
             return
         # Keep Uvicorn's secure transport semantics for a same-host tunnel or
         # an explicitly trusted proxy. Never rewrite the actual socket peer or
@@ -4288,9 +4293,12 @@ class _SetupNetworkMiddleware:
             and scope.get("method") == "GET"
             and scope.get("path") == "/api/vault/agent/status"
         )
-        config, state = await asyncio.to_thread(
-            lambda: position_snapshot(recover=not non_recovering_status_read)
-        )
+        if ui_liveness.active():
+            config, state = await ui_liveness.position(position_snapshot)
+        else:
+            config, state = await asyncio.to_thread(
+                lambda: position_snapshot(recover=not non_recovering_status_read)
+            )
         name = _websocket_normalized_host(conn)
         if state is not BindingState.UNBOUND and config is not None and _remote_access_host_allowed(config, name):
             # The signed route handles its own role, expiry and revocation.
@@ -4299,7 +4307,9 @@ class _SetupNetworkMiddleware:
         if state is not BindingState.UNAVAILABLE and _websocket_is_trusted_docker_loopback_request(conn):
             await self.app(scope, receive, send)
             return
-        if await asyncio.to_thread(_websocket_trusted_public_origin_local_request, conn, config):
+        if (await ui_liveness.offload(_declared_proxy_admits, config, conn.headers, peer, direct_ingress=False,
+                                      websocket=scope['type'] == 'websocket')
+                and (not peer.is_loopback or await local_origin.check(scope))):
             # The lease belongs to this pair even across binding publication. A
             # subsequent withdrawal must not fall through to another old grant.
             def same_proxy(current, current_state):
@@ -4308,6 +4318,9 @@ class _SetupNetworkMiddleware:
             await serve_setup_connection(self.app, scope, receive, send, same_proxy)
             return
         if state is BindingState.UNBOUND:
+            if (scope['type'] == 'http' and peer is not None and peer.is_loopback and _is_loopback_host(host)
+                    and not _websocket_has_trusted_forwarded_metadata(conn) and _loopback_proxy_headers(conn.headers)):
+                await local_origin.check(scope)
             # A private-IP stream must keep its own admission. Classify the
             # origin, not the result of a second, fallible interface lookup:
             # a transient lookup failure cannot turn a LAN lease into an
@@ -4331,9 +4344,9 @@ class _SetupNetworkMiddleware:
             state is BindingState.BOUND
             and path == "/health"
             and scope["method"] == "GET"
-            and await asyncio.to_thread(_websocket_is_setup_host_request, conn, config)
+            and await ui_liveness.offload(_websocket_is_setup_host_request, conn, config)
         ):
-            response = JSONResponse(await asyncio.to_thread(_health_payload), headers={"Cache-Control": "no-store"})
+            response = JSONResponse(await ui_liveness.payload(), headers={"Cache-Control": "no-store"})
         elif state is BindingState.BOUND and _is_retired_setup_document(conn, config, name):
             response = _retired_setup_notice(conn)
         else:
@@ -4445,7 +4458,7 @@ class _DirectIngressLiveHostMiddleware:
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] in {"http", "websocket"} and scope.get(DIRECT_INGRESS_SCOPE_KEY) is not None:
             host = next((value for key, value in scope.get("headers") or () if key == b"host"), b"")
-            if not await asyncio.to_thread(_direct_ingress_host_is_current, host.decode("latin-1")):
+            if not await ui_liveness.offload(_direct_ingress_host_is_current, host.decode("latin-1")):
                 if scope["type"] == "websocket":
                     await send({"type": "websocket.close", "code": 1008})
                     return
@@ -4461,6 +4474,7 @@ class _DirectIngressLiveHostMiddleware:
 
 
 app.add_middleware(_DirectIngressLiveHostMiddleware)
+app.add_middleware(ui_liveness.HealthBudget)
 
 
 class _ShowOpeningLog:
@@ -4824,22 +4838,26 @@ async def api_health():
     return jsonify({'ok': True, 'system_credentials': summary})
 
 
-def _health_payload() -> dict[str, str]:
-    """Public liveness: only the phase, never the progress or runtime identity."""
-    from vibe import runtime
-
-    if runtime.database_migration_in_progress():
-        return {"status": "ok", "phase": "database_migrating"}
-    return {"status": "ok"}
-
-
 @app.route("/health")
 async def health():
-    result = jsonify(await asyncio.to_thread(_health_payload))
+    result = jsonify(await ui_liveness.payload())
     result.headers["Cache-Control"] = "no-store"
     if _DEVICE_LISTENER is not None and _is_direct_loopback_connection():
-        from vibe.device_listener_readiness import CHALLENGE, acknowledgement
-        result.headers.update(await acknowledgement(_DEVICE_LISTENER, request.headers.get(CHALLENGE)))
+        from vibe.device_listener_readiness import CHALLENGE, _valid, acknowledgement
+        challenge = request.headers.get(CHALLENGE)
+
+        async def proof():
+            if not await local_origin.check(request._request.scope, challenge=True):
+                return {}
+            return await acknowledgement(_DEVICE_LISTENER, challenge)
+
+        if _valid(challenge):
+            try:
+                # Only a challenged listener needs Controller IPC. Give it most
+                # of the ticket client's one second, leaving room for the reply.
+                result.headers.update(await asyncio.wait_for(proof(), .75))
+            except Exception:
+                pass  # No fresh proof: omit it without losing public liveness.
     return result
 
 
@@ -5052,7 +5070,7 @@ async def websocket_echo(websocket: WebSocket):
             client_address = ipaddress.ip_address(client_host)
         except ValueError:
             client_address = None
-        if client_address is None or not client_address.is_loopback:
+        if client_address is None or not client_address.is_loopback or not await local_origin.check(websocket.scope):
             await websocket.close(code=1008)
             return
 
@@ -5405,6 +5423,7 @@ async def terminal_session_delete(session_id: str):
 def _terminal_http_request_adapter() -> SimpleNamespace:
     scheme = "wss" if request.is_secure else "ws"
     return SimpleNamespace(
+        scope=request._request.scope,
         headers=request.headers,
         cookies=request.cookies,
         client=SimpleNamespace(host=request.remote_addr or ""),
@@ -5683,7 +5702,7 @@ def _websocket_is_local_request(websocket: Any, config: V2Config | None = None) 
         and client_address.is_loopback
         and _is_loopback_host(_websocket_effective_request_host(websocket))
     ):
-        return True
+        return local_origin.allowed(getattr(websocket, 'scope', None) or {})
     if _websocket_is_trusted_docker_loopback_request(websocket):
         return True
     return binding_state(config) is BindingState.UNBOUND and _websocket_is_setup_host_request(websocket, config)
@@ -5846,7 +5865,8 @@ def _websocket_is_trusted_docker_peer(websocket: Any) -> bool:
     if address is None:
         return False
 
-    return address in _trusted_docker_loopback_peer_addresses()
+    return (address in _trusted_docker_loopback_peer_addresses()
+            and (not address.is_loopback or local_origin.allowed(getattr(websocket, 'scope', None) or {})))
 
 
 def _websocket_is_trusted_docker_loopback_request(websocket: Any) -> bool:
@@ -5868,9 +5888,11 @@ def _websocket_is_private_peer_address(address: ipaddress._BaseAddress | None) -
 
 def _websocket_trusted_public_origin_local_request(websocket: Any, config: V2Config | None) -> bool:
     scope = getattr(websocket, 'scope', {}) or {}
-    return _declared_proxy_admits(config, websocket.headers, _websocket_peer_address(websocket),
-                                  direct_ingress=scope.get(DIRECT_INGRESS_SCOPE_KEY) is not None,
-                                  websocket=scope.get('type') == 'websocket')
+    peer = _websocket_peer_address(websocket)
+    return (_declared_proxy_admits(config, websocket.headers, peer,
+                                   direct_ingress=scope.get(DIRECT_INGRESS_SCOPE_KEY) is not None,
+                                   websocket=scope.get('type') == 'websocket')
+            and (not peer.is_loopback or local_origin.allowed(scope)))
 
 
 def _websocket_peer_shares_setup_host_network(
@@ -6539,10 +6561,11 @@ def _voicebox_settings(model=None):
     return VoiceboxSettings(bots, model=model, enabled=enabled)
 
 
-# One voice hardware change at a time in this process: reading the switch, starting or stopping the
-# listener and recording the switch happen together, so a successful "off" can never be followed by a
-# listener that a concurrent start began against the old switch value. Reads (status) do not wait.
-_VOICEBOX_CHANGE_LOCK = threading.Lock()
+def _voicebox_change_lock():
+    # Controller ensure/restore and UI management share this instance lock.
+    from core.device_listener import voicebox_change_lock
+
+    return voicebox_change_lock()
 
 
 def _record_voicebox_desired_running(models, value: bool) -> None:
@@ -6553,11 +6576,49 @@ def _record_voicebox_desired_running(models, value: bool) -> None:
             voice_hardware_setting.set_desired_running(conn, model, value)
 
 
+def _ensure_voicebox_listener(model: str) -> None:
+    """Ask the Controller, once, to ensure the listener the Owner's recorded intent names.
+
+    Only typed outcomes leave. A connection that never reached the Controller is a
+    failed start; an exchange that may have reached it is unconfirmed, so the page
+    re-reads status and the recorded intent stays (no replay: ensure is not retried).
+    """
+    from core import control_ipc
+    from core.control_requests import new_request
+    from vibe import internal_client
+    from vibe.voicebox_settings import ENSURE_REFUSALS, VoiceboxError
+
+    try:
+        response = internal_client.control_request_sync(new_request(
+            "device.voice.listener", {"action": "ensure", "model": model}).to_payload(), timeout=12)
+    except internal_client.InternalServerTimeout:
+        raise VoiceboxError("listener_unconfirmed") from None
+    except (internal_client.InternalServerUnavailable, control_ipc.ControlIpcDescriptorError):
+        raise VoiceboxError("listener_failed") from None
+    payload = response.get("payload") if isinstance(response, dict) else None
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        code = payload.get("code") if isinstance(payload, dict) else None
+        raise VoiceboxError(code if code in ENSURE_REFUSALS else "listener_failed")
+
+
 def _voicebox_change(operation, *args, model=None):
-    """Read the switch and act on it as one step (see _VOICEBOX_CHANGE_LOCK)."""
+    """Owner writes intent under the shared lock; Controller alone ensures it."""
     if operation == "status":
         return _voicebox_settings(model).status()
-    with _VOICEBOX_CHANGE_LOCK:
+    if operation == "start":
+        from vibe.voicebox_settings import VoiceboxError
+
+        with _voicebox_change_lock():
+            settings = _voicebox_settings(model)
+            settings._ready()
+            _record_voicebox_desired_running((settings.model,), True)
+        # Never hold the management lock across an IPC wait for its other owner.
+        _ensure_voicebox_listener(settings.model)
+        status = settings.status()
+        if not status.get("running"):
+            raise VoiceboxError("listener_failed")
+        return status
+    with _voicebox_change_lock():
         if operation == "uninstall":
             from vibe import api
             from vibe.voicebox_settings import MODELS, VoiceboxError
@@ -6571,9 +6632,7 @@ def _voicebox_change(operation, *args, model=None):
                 _voicebox_settings(each).switch_off(source="uninstall")
         settings = _voicebox_settings(model)
         result = getattr(settings, operation)(*args)
-        if operation == "start":
-            _record_voicebox_desired_running((settings.model,), True)
-        elif operation == "stop":
+        if operation == "stop":
             _record_voicebox_desired_running((settings.model,), False)
         elif operation == "uninstall":
             from vibe.voicebox_settings import MODELS
@@ -6587,7 +6646,7 @@ def _voicebox_switch(enabled: bool) -> None:
     from storage import voice_hardware_setting
     from vibe.voicebox_settings import MODELS
 
-    with _VOICEBOX_CHANGE_LOCK:
+    with _voicebox_change_lock():
         if not enabled:
             for model in MODELS:
                 _voicebox_settings(model).switch_off()
@@ -6618,56 +6677,6 @@ async def _voicebox_run(run):
             raise
         # Voice hardware clients read a string error code, not a localized Bot error object.
         return jsonify({"ok": False, "error": code}), 409
-
-
-def _reconcile_voicebox_listeners_on_startup() -> dict[str, list[str]]:
-    """Restore durable listener intent without requiring an Owner request context.
-
-    Released installations have no desired-running row. A confirmed pairing is the only legacy
-    state strong enough to migrate to on: unpaired and not-yet-confirmed devices stay off. Each
-    model is isolated so a plugin, address, or state failure never aborts UI startup.
-    """
-    from storage import voice_hardware_setting
-    from vibe.voicebox_settings import MODELS, VoiceboxError, VoiceboxSettings
-
-    outcome: dict[str, list[str]] = {"restored": [], "skipped": [], "failed": []}
-    for model in MODELS:
-        try:
-            with _VOICEBOX_CHANGE_LOCK:
-                with _projects_engine().connect() as conn:
-                    enabled = voice_hardware_setting.enabled(conn)
-                if not enabled:
-                    outcome["skipped"].append(model)
-                    continue
-                settings = VoiceboxSettings([], model=model, enabled=True)
-                status = settings.status()
-                binding = status.get("binding") if isinstance(status.get("binding"), dict) else None
-                if not status.get("installed") or not status.get("paired") or not binding or not binding.get("confirmed"):
-                    outcome["skipped"].append(model)
-                    continue
-                with _projects_engine().begin() as conn:
-                    desired = voice_hardware_setting.desired_running(conn, model)
-                    if desired is None:
-                        # Legacy installs could retain a confirmed binding but had no durable
-                        # distinction between an Owner stop and a Runtime-owned process exit.
-                        voice_hardware_setting.set_desired_running(conn, model, True)
-                        desired = True
-                if not desired or status.get("running"):
-                    outcome["skipped"].append(model)
-                    continue
-                settings.start()
-                outcome["restored"].append(model)
-                logger.info("Restored voice hardware listener for model=%s", model)
-        except Exception as exc:
-            code = exc.code if isinstance(exc, VoiceboxError) else type(exc).__name__
-            outcome["failed"].append(model)
-            logger.warning(
-                "Voice hardware listener restore failed for model=%s: %s",
-                model,
-                code,
-                exc_info=not isinstance(exc, VoiceboxError),
-            )
-    return outcome
 
 
 def _voicebox_body(*keys):
@@ -6741,7 +6750,7 @@ async def voicebox_settings_plugin(starlette_request: FastAPIRequest):
 
             # Under the change lock: an uninstall or off either finished before this reads the
             # switch, or sees this job running (it only registers the job and returns).
-            with _VOICEBOX_CHANGE_LOCK:
+            with _voicebox_change_lock():
                 settings = _voicebox_settings(body.get("model"))
                 if not settings.enabled:
                     raise VoiceboxError("voice_hardware_off")
@@ -6825,7 +6834,7 @@ def _mail_owner(context) -> None:
 #: Who may write to whom without being asked, and which letter a partner gets in the user's name: only he himself decides that,
 #: at this computer too.
 _HIS_OWN_HAND = frozenset("/api/mail/" + act for act in (
-    "friends/add", "friends/answer", "friends/again", "friends/own", "friends/unblock", "mailboxes/open", "mailboxes/add", "mailboxes/change", "quiet/hand_over", "sending/decide"))
+    "friends/add", "friends/answer", "friends/own", "friends/unblock", "mailboxes/open", "mailboxes/add", "mailboxes/change", "quiet/hand_over", "sending/decide"))
 
 
 def _by_his_own_hand(context, path: str, client, server) -> str:
@@ -6861,6 +6870,30 @@ def _letter_to_quote(session_id: str, quote) -> dict | None:
     return quotable(_projects_engine, context, message_quotes.letter_named(quote), bot_handle_for_session_id(person)) if person else None
 
 
+def _mail_friends(context, action: str, data, *, acts: bool) -> tuple[dict, int]:
+    """What he does with a stranger's first letter ends its row in the Inbox, so the number on his phone too."""
+    from core import web_push_notifications
+    from vibe.mail_friends import request_friends
+
+    def stand() -> int:
+        try:
+            with _projects_engine().connect() as conn:
+                return web_push_notifications.first_letters(conn, context)
+        except Exception as exc:  # Never in the way of what he does.
+            logger.warning("web push badge: the first letters could not be counted: %s", type(exc).__name__)
+            return 0
+
+    before = stand() if acts else 0
+    answer = request_friends(_projects_engine, context, action, data)
+    if before and stand() != before:
+        web_push_notifications.schedule_badge_reconciliation(_notification_user_key_for_context(context), context)
+    return answer
+
+
+# He waits until avibe.bot knows it, up to 20 seconds. The pool that every page shares has six threads on a small computer.
+_MAILBOX_OPENINGS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mailbox-opening")
+
+
 @app.get("/api/mail/letters", include_in_schema=False)
 @app.post("/api/mail/letters/fetch", include_in_schema=False)
 @app.get("/api/mail/threads", include_in_schema=False)
@@ -6878,8 +6911,6 @@ def _letter_to_quote(session_id: str, quote) -> dict | None:
 @app.get("/api/mail/friends/read", include_in_schema=False)
 @app.post("/api/mail/friends/add", include_in_schema=False)
 @app.post("/api/mail/friends/answer", include_in_schema=False)
-@app.post("/api/mail/friends/withdraw", include_in_schema=False)
-@app.post("/api/mail/friends/again", include_in_schema=False)
 @app.post("/api/mail/friends/remove", include_in_schema=False)
 @app.post("/api/mail/friends/find", include_in_schema=False)
 @app.post("/api/mail/friends/edit", include_in_schema=False)
@@ -6925,11 +6956,13 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 if path in _HIS_OWN_HAND:
                     road = await asyncio.to_thread(_by_his_own_hand, context, path, starlette_request.scope.get("client"), starlette_request.scope.get("server"))
             if path.startswith(("/api/mail/friends", "/api/mail/quiet", "/api/mail/strangers", "/api/mail/letters", "/api/mail/threads", "/api/mail/sending")):
-                from vibe.mail_friends import request_friends
-                result, status = await asyncio.to_thread(request_friends, _projects_engine, context, action, data)
+                result, status = await asyncio.to_thread(_mail_friends, context, action, data, acts=request.method != "GET")
             else:
-                result, status = await asyncio.to_thread(request_mailbox, _projects_engine, context, action, data,
-                                                         ring=app.mail_ring)
+                ask = functools.partial(request_mailbox, _projects_engine, context, action, data, ring=app.mail_ring)
+                if action == "open":
+                    result, status = await asyncio.get_running_loop().run_in_executor(_MAILBOX_OPENINGS, contextvars.copy_context().run, ask)
+                else:
+                    result, status = await asyncio.to_thread(ask)
             if road and status == 200:
                 # No address: the entry has it, and its number leads there.
                 logger.info("Mail: %s, %s, entry %s", path, road, result.get("id") or data.get("id") or data.get("bot"))
@@ -7459,6 +7492,7 @@ def vault_authz_webauthn_options_post():
         return jsonify(
             api.create_vault_authz_webauthn_options(
                 origin=_vault_sandbox_webauthn_origin(),
+                vault_host=_effective_normalized_host(),
                 user_context=context,
             )
         )
@@ -11679,7 +11713,10 @@ def _session_experiments(context) -> dict[str, bool]:
         return {'revise_latest': False}
     flags = {'revise_latest': context.has_role('member'), 'topic_list': True}
     try:
-        with _projects_engine().connect() as conn:
+        engine = _existing_projects_engine()
+        if engine is None:
+            return flags
+        with engine.connect() as conn:
             if mailboxes.letters_released(conn):
                 try:
                     _mail_owner(context)
@@ -12667,6 +12704,19 @@ def _projects_engine():
     return get_cached_sqlite_engine()
 
 
+def _existing_projects_engine():
+    """Cached writer engine for an already-present state database, or None before first start."""
+    from storage.db import resolve_sqlite_path
+
+    db_path = resolve_sqlite_path(paths.get_sqlite_state_path())
+    try:
+        if db_path.stat().st_size == 0:
+            return None
+    except FileNotFoundError:
+        return None
+    return _projects_engine()
+
+
 async def _session_db(connection_scope, operation, *args, **kwargs):
     """Open, use and return the connection on one worker; never carry it across an await."""
     def run():
@@ -12685,7 +12735,10 @@ def _reader_access_digest(context) -> str | None:
     from storage import project_access_service
 
     try:
-        with _projects_engine().connect() as conn:
+        engine = _existing_projects_engine()
+        if engine is None:
+            return None
+        with engine.connect() as conn:
             return project_access_service.reader_access_digest(conn, context)
     except Exception:
         logger.warning("Reader access digest unavailable", exc_info=True)
@@ -12850,7 +12903,13 @@ async def archived_chats_read(starlette_request: FastAPIRequest):
 
         def read(conn):
             conn.exec_driver_sql("BEGIN")  # pin roles, count, keys and blockers together
-            return topic_list.archived_chats(conn, context, limit=args.get("limit", "30"), cursor=args.get("cursor"))
+            return topic_list.archived_chats(
+                conn,
+                context,
+                limit=args.get("limit", "30"),
+                cursor=args.get("cursor"),
+                q=args.get("q"),
+            )
 
         try:
             return jsonify(await _session_db(lambda: _projects_engine().connect(), read))
@@ -16077,6 +16136,15 @@ async def sessions_messages_create(session_id: str):
     if isinstance(content, dict):
         for private in (message_quotes.KEY, message_quotes.PASSAGES, 'quote', 'passages'):
             content.pop(private, None)
+        if isinstance(content.get("references"), list):
+            # Never persist private contact nicknames in delivery/message snapshots;
+            # read-time enrichment resolves live names solely for the personal owner.
+            content["references"] = [
+                {k: v for k, v in ref.items() if k != "display_name"}
+                if isinstance(ref, dict) and ref.get("kind") == "mail"
+                else ref
+                for ref in content["references"]
+            ]
     quote, passages = (payload.get('quote'), payload.get('passages')) if not retry_for else (None, None)
     if text is None and not content:
         return jsonify({"error": "text or content is required"}), 400
@@ -16373,7 +16441,12 @@ async def sessions_messages_create(session_id: str):
                     web_push_authorization_context
                 ]
             stored = content if isinstance(content, dict) else None
-            if quote is not None:
+            # Only a choice that counts: what an old page sends for a button that is gone is said to other words by now.
+            button = (message_quotes.pressed(conn, session_id, reserved_answer.request_id, reply.held_of(reserved_answer.request_id) if reply else None)
+                      if reserved_answer and reserved_answer.quick and not (reply and reply.unverified) else None)
+            if button:
+                stored = {**(stored or {}), message_quotes.KEY: button}
+            elif quote is not None:
                 stored = {**(stored or {}), message_quotes.KEY: message_quotes.capture(conn, session_id, quote, letter=letter)}
             if certain:
                 stored = {**(stored or {}), message_quotes.PASSAGES: certain}
@@ -17027,6 +17100,7 @@ def sessions_mark_read(session_id: str):
                     hidden_session_ids=hidden_session_ids,
                 )
                 bots = current_bot_session_ids(conn)
+                letters = web_push_notifications.first_letters(conn, authorization_context)
     except LookupError as err:
         return jsonify({"error": str(err)}), 404
 
@@ -17068,6 +17142,7 @@ def sessions_mark_read(session_id: str):
                 hidden_session_ids=hidden_session_ids,
             )
             bots = current_bot_session_ids(conn)
+            letters = web_push_notifications.first_letters(conn, authorization_context)
     elif seen:
         # A second device may have consumed the badge before this one saw the edit.
         try:
@@ -17082,15 +17157,21 @@ def sessions_mark_read(session_id: str):
     current_badge_total = notification_badge_total(
         unread_by_category,
         preferences,
+        letters,
     )
     counts = dict(marked_unread=marked_unread, unread_counts=unread_counts, unread_by_session=unread_by_session,
                   category_by_session=category_by_session, unread_by_category=unread_by_category, badge_total=current_badge_total)
     if updated:
-        previous = dict(unread_by_session)
-        previous[session_id] = before_target.get(session_id, 0)
-        previous_badge_total = notification_badge_total(
-            split_unread_counts(previous, bot_session_ids=bots), preferences,
-        )
+        # Another owner device may count this category even when the reader muted it.
+        # This is only a wake-up hint; the worker checks current grants before expanding.
+        if user_key == "local" or (authorization_context.is_instance_owner and authorization_context.instance_access_source == "owner"):
+            reconcile = before_target.get(session_id, 0) != unread_by_session.get(session_id, 0)
+        else:
+            previous = dict(unread_by_session)
+            previous[session_id] = before_target.get(session_id, 0)
+            reconcile = current_badge_total != notification_badge_total(
+                split_unread_counts(previous, bot_session_ids=bots), preferences, letters,
+            )
         broker.publish(
             "inbox.unread.changed",
             {
@@ -17100,7 +17181,7 @@ def sessions_mark_read(session_id: str):
                 **counts,
             },
         )
-        if previous_badge_total != current_badge_total:
+        if reconcile:
             try:
                 web_push_notifications.schedule_badge_reconciliation(
                     user_key,
@@ -17569,6 +17650,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
     if event_type in _BOT_MESSAGE_EVENTS:
         from core.mention_resolution import (
             enrich_message_rows_in_conn,
+            extract_mail_mention_addresses,
             extract_mention_candidates,
         )
         from storage.message_deliveries import public_message_metadata
@@ -17628,12 +17710,15 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
         needs_resolve = (
             author in {"agent", "harness"}
             and isinstance(text, str)
-            and any(
-                extract_mention_candidates(
-                    text, include_bare_sessions=True, unwrap_mention_code_spans=True
+            and (
+                any(
+                    extract_mention_candidates(
+                        text, include_bare_sessions=True, unwrap_mention_code_spans=True
+                    )
                 )
+                or bool(extract_mail_mention_addresses(text, unwrap_mention_code_spans=True))
             )
-        ) or has_refs
+        ) or has_refs or (isinstance(text, str) and "@<mail:" in text)
         event_name = (data.get("metadata") or {}).get("event") if isinstance(data.get("metadata"), dict) else None
         is_topic_lifecycle = author == "system" and data.get("type") == "notify" and event_name in TOPIC_LIFECYCLE_EVENTS
         if needs_resolve or is_topic_lifecycle:
@@ -17755,6 +17840,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
         badge_total as notification_badge_total,
         get_notification_preferences,
     )
+    from core.web_push_notifications import first_letters
     from storage import messages_service
 
     engine = _projects_engine()
@@ -17791,6 +17877,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
         current_badge_total = notification_badge_total(
             unread_by_category,
             get_notification_preferences(_notification_user_key_for_context(context)),
+            first_letters(conn, context),
         )
     return json.dumps(
         {
@@ -18279,9 +18366,14 @@ def inbox_list():
             bot_session_ids=bots,
         )
         result["unread_by_category"] = category_counts
+        if context is None or context.is_instance_owner:  # Beside the conversations, under a name of its own: the page adds it to each of its sums.
+            from core import mail_key_notices
+
+            result["first_letters"] = mail_key_notices.rows(conn)
         result["badge_total"] = badge_total(
             category_counts,
             get_notification_preferences(_web_push_user_key()),
+            len(result.get("first_letters", ())),
         )
     return jsonify(result)
 
@@ -22429,7 +22521,6 @@ def _reconcile_remote_access_for_ui_start(config: V2Config | None) -> None:
 
 _inbox_bridge_task: "asyncio.Task | None" = None
 _startup_dependency_reconcile_task: "asyncio.Task | None" = None
-_voicebox_listener_reconcile_task: "asyncio.Task | None" = None
 _terminal_service: TerminalService | None = None
 _direct_lifecycle: Any | None = None
 
@@ -22563,38 +22654,6 @@ async def _wait_for_ui_host_ready() -> None:
         await asyncio.sleep(1)
 
 
-async def _reconcile_voicebox_listener_task() -> None:
-    await _wait_for_ui_host_ready()
-    try:
-        await asyncio.to_thread(_reconcile_voicebox_listeners_on_startup)
-    except Exception:
-        # The synchronous reconciler isolates model failures too; this guards infrastructure
-        # failures around the worker itself. UI availability never depends on optional hardware.
-        logger.warning("Voice hardware listener startup reconcile raised", exc_info=True)
-
-
-async def _start_voicebox_listener_reconcile() -> None:
-    global _voicebox_listener_reconcile_task
-    if _voicebox_listener_reconcile_task is None or _voicebox_listener_reconcile_task.done():
-        _voicebox_listener_reconcile_task = asyncio.create_task(
-            _reconcile_voicebox_listener_task(),
-            name="voicebox-listener-reconcile",
-        )
-
-
-async def _stop_voicebox_listener_reconcile() -> None:
-    global _voicebox_listener_reconcile_task
-    task, _voicebox_listener_reconcile_task = _voicebox_listener_reconcile_task, None
-    if task is not None and not task.done():
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            logger.debug("voice hardware listener reconcile shutdown raised", exc_info=True)
-
-
 async def _reconcile_startup_dependencies_task(*, warm_feeds: bool = False) -> None:
     start = time.monotonic()
     try:
@@ -22714,8 +22773,6 @@ async def _stop_startup_dependency_reconcile() -> None:
 
 app.add_event_handler("startup", sweep_orphan_show_runtime_servers_on_startup)
 app.add_event_handler("startup", _start_startup_dependency_reconcile)
-app.add_event_handler("startup", _start_voicebox_listener_reconcile)
-app.add_event_handler("shutdown", _stop_voicebox_listener_reconcile)
 app.add_event_handler("shutdown", _stop_startup_dependency_reconcile)
 app.add_event_handler("shutdown", stop_show_runtime_on_shutdown)
 
@@ -22748,6 +22805,7 @@ def _create_ui_server(config):
     class _UIServer(uvicorn.Server):
         async def startup(self, sockets=None):
             started = time.monotonic()
+            local_origin.install(self.config)
             await super().startup(sockets=sockets)
             logger.info(
                 "UI startup phase=lifespan_and_listen duration_ms=%d started=%s",

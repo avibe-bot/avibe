@@ -127,6 +127,10 @@ SENDING_NOTES = frozenset({"not_accepted", "no_such_address", "rejected", "not_t
 UNCERTAIN = frozenset({"not_confirmed", "expired", "unknown", "missing_receipt"})
 
 
+#: What has not left: it waits for its turn, for a friend's new key, or for its user. Whatever ends one of these ends all of them.
+NOT_GONE = ("waiting", "held", "asks")
+
+
 def outbox_end(conn: Connection, where, reason: str | None, *, taken: bool = False, ends=None, **values) -> None:
     """End one or many receipts and change the sender's unseen set under the same writer."""
     c = mail_outbox.c
@@ -445,7 +449,7 @@ class MailStore:
                     deadlines.kind == "note", deadlines.entry_id == c.letter_id, deadlines.expires_at > now.isoformat(),
                 ).exists()
                 pending = select(c.row_id).where(c.row_id == letters.c.id,
-                                                 c.state.in_(("waiting", "held")) | recent | uncertain).exists()
+                                                 c.state.in_(NOT_GONE) | recent | uncertain).exists()
                 expired &= ~pending
                 deletable = peers.where(~pending)
                 mail_failures.reconcile(conn, select(letters.c.from_bot, letters.c.id, letters.c.date).where(

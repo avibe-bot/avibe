@@ -589,6 +589,15 @@ pub fn clear_badge(app: &AppHandle) {
     let _ = app.run_on_main_thread(move || paint_badge(&handle, 0));
 }
 
+pub(crate) fn clear_badge_on_invalidation(app: &AppHandle, generation: u64) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if crate::instance_client::epoch_matches(&handle, generation) {
+            paint_badge(&handle, 0);
+        }
+    });
+}
+
 fn dispatch(window: &Webview, enabled: bool) {
     let script = format!(
         "window.dispatchEvent(new CustomEvent({}, {{ detail: {} }}));",

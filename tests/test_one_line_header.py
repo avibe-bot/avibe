@@ -99,11 +99,6 @@ def lines(text="…", *, config=BOTH, **facts):
                  [f'[Now: {TIME}, in Project "avibe" (/work/avibe), browser]'], id="another-backend-in-a-project"),
     pytest.param(dict(harness_source="retry"), ["[Harness: retry]"], id="retry-has-both-its-times"),
     pytest.param(dict(harness_source='Watch 3f82 "PR 6595 review"'), [f'[Harness: Watch 3f82 "PR 6595 review", {TIME}]'], id="watch"),
-    pytest.param(dict(harness_source="Next, written by you 12-27 09:30, no answer came"),
-                 [f"[Next, written by you 12-27 09:30, no answer came, {TIME}]"], id="own-plan"),
-    pytest.param(dict(harness_source="Next, written by you 12-27 09:30", harness_late_warning=True, harness_members=(
-                     ("Next, written by you 12-27 09:30", "", "due 09:40, 36 minutes late"),)),
-                 [f"[Next, written by you 12-27 09:30, due 09:40, 36 minutes late, {TIME}]", LATE_HOW], id="own-plan-late"),
     pytest.param(dict(source="browser; surface=main", voice=True, workbench_owner=True), [f"[Now: {TIME}, browser, voice]", VOICE_HOW],
                  id="another-backend"),
 ])

@@ -103,6 +103,11 @@ def test_a_control_cut_in_the_middle_is_not_shown(cut, shown):
     assert strip_cut_controls(cut) == shown
 
 
+@pytest.mark.parametrize("opening", ["it`s done. ", "See `x ", "Use `"])
+def test_a_stray_backtick_never_discloses_private_attributes_or_body(opening):
+    assert strip_cut_controls(opening + '<envelope to="bob" subject="hidden">secret') == opening.rstrip()
+
+
 def test_no_cut_shows_a_word_from_inside_a_control():
     for control in ('<silent>secret</silent>', '<silent\nreason="secret">secret</silent>',
                     '<envelope subject="fix /> secret" when="secret"/>', '<envelope\nsubject="secret"/>'):

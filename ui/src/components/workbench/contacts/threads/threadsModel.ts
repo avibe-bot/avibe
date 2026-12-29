@@ -114,6 +114,8 @@ export interface MailLetter {
   cut?: boolean;
   /** Only for `mine`: the address it is written from, and its own subject. Neither need be the thread's, and he says yes to these. */
   from?: string | null;
+  /** The name its receiver reads. The partner may be called something else by now. */
+  fromName?: string | null;
   subject?: string | null;
   /** Its subject is another matter than the thread's, not only an answer to it. */
   otherSubject?: boolean;
@@ -129,6 +131,8 @@ export interface MailLetter {
   first?: boolean;
   /** Its address or name looks like somebody's who stands in Contacts, and is another: that one. */
   lookalike?: { name: string; address: string } | null;
+  /** Only while it asks, where the partner has more than one address: from which he can let it go. The one on the letter first. */
+  froms?: string[];
   /** Only while it asks: handed back with his answer, so that his yes is for exactly the words he saw. */
   digest?: string | null;
   /** A letter that came and wants its answers elsewhere. Ours goes to the sender all the same. */

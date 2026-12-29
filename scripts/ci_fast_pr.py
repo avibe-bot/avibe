@@ -182,6 +182,7 @@ MIGRATION_GUARD_FILES = frozenset({
     'vibe/desktop_runtime.py',
     'vibe/instance_address.py',
     'vibe/internal_client.py',
+    'vibe/local_origin.py',
     'vibe/paths.py',
     'vibe/permissions.py',
     'vibe/release_asset_download.py',

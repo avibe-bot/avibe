@@ -495,7 +495,7 @@ async def test_member_control_uses_the_off_projection_for_an_open_bot(client, mo
         mail_box.describe(conn, hidden, "alice", own=True, group=hidden)
         assert not hidden
     with db.begin() as conn:
-        conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
+        conn.execute(models.state_meta.update().filter_by(key="letters.preview").values(value_json="false"))
     assert json.dumps(await snapshot()) == json.dumps(on)
     for op, args in lists.items():
         result, sql = _trace(db, lambda: box(db, ALICE, op, **args))
@@ -591,7 +591,7 @@ def test_organization_and_config_errors_precede_caller_and_address_validation(ho
         monkeypatch.setattr(V2Config, "load", lambda **kwargs: (_ for _ in ()).throw(error()))
         assert execute_mail(db, "", args)["code"] == "not_paired"
     with db.begin() as conn:
-        conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
+        conn.execute(models.state_meta.update().filter_by(key="letters.preview").values(value_json="false"))
     assert execute_mail(db, "", args)["code"] == "not_offered"
 
 
@@ -710,7 +710,7 @@ async def test_mail_controls_and_roster_only_for_a_direct_personal_owner(homes, 
         assert all(r["execution"] == "not_executed" and r["payload"]["code"] == "instance_access_forbidden" for r in mutations)
         assert _unread(peer.store, "bob") == 1 and peer.pending()
         with db.begin() as conn:
-            conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
+            conn.execute(models.state_meta.update().filter_by(key="letters.preview").values(value_json="false"))
         assert [await call(op, args) for op, args in boxes.items()] == answers
 
 
@@ -763,7 +763,7 @@ async def test_authorized_submission_uses_the_mail_worker_and_never_resubmits_on
             assert conn.scalars(select(models.mail_numbers.c.number)).all() == [1]
 
 
-def test_only_the_original_bot_can_retract_a_proposal_or_user_approved_request(homes):  # noqa: F811
+def test_only_the_original_bot_can_retract_its_proposal(homes):  # noqa: F811
     def act(verb, sid=ALICE, address="bob@two"):
         note = {"note": "why"} if verb == "mail.propose" else {}
         return _operation(homes, "One", sid, verb, address=address, **note)
@@ -776,10 +776,7 @@ def test_only_the_original_bot_can_retract_a_proposal_or_user_approved_request(h
     assert act(add)["ok"]
     proposal, = _api(homes, "One")["proposals"]
     _api(homes, "One", "answer", id=proposal["id"], answer="agree")
-    assert act(remove, CAROL)["code"] == "no_open_request"
-    assert act(remove)["was"] == "request"
-    _api(homes, "One", "add", address="bob@two")
-    assert act(remove)["code"] == "no_open_request"
+    assert act(remove)["code"] == "is_friend" and _api(homes, "One")["friends"]  # Whom his user has let in stays with his user.
 
 
 def test_who_separates_private_notes_from_another_bots_writing_address(homes):  # noqa: F811

@@ -209,13 +209,26 @@ def final_is_read(conn: Connection, session_id: str, sources: list[dict]) -> dic
 
 
 def shows_its_final_message(conn: Connection, session_id: str, turn_id: str) -> bool:
-    """Whether the user reads the final message of this unmarked Turn, in a Session that otherwise speaks with ``vibe send``. The
-    result of a Run can be posted somewhere else instead."""
+    """Whether the user reads the final message of this unmarked Turn, in a Session that otherwise speaks with ``vibe send`` or
+    did so before a switch was turned back: it goes on as it remembers. The result of a Run can be posted somewhere else instead."""
     from storage import message_deliveries as store
 
     without = _without_address(conn, [row['id'] for row in store.deliveries_for_turn(conn, turn_id)], 'delivery_id')
     # Of a Turn that has heard only a topic nobody is shown the final message, whatever holds its way.
-    return speaks_otherwise(conn, session_id) and not (without and posted(conn, without)) and not store.topic_only(conn, turn_id)
+    return ((speaks_otherwise(conn, session_id) or _has_spoken(conn, session_id))
+            and not (without and posted(conn, without)) and not store.topic_only(conn, turn_id))
+
+
+def _has_spoken(conn: Connection, session_id: str) -> bool:
+    """Whether this Session ever said something in its own chat with ``vibe send``, or one it was forked from: it remembers that as
+    its own. By the pair of who wrote to whom, so its letters to others, thousands of them, are not looked at. One to itself is not
+    that, nor a final message with a number: only what the command said carries its Turn."""
+    from storage.agent_transcript import _ancestry
+
+    a = agent_messages.c
+    return any(conn.scalar(select(a.number).where(
+        a.sender_session_id == member, a.receiver_session_id == member,
+        a.room_message_id.is_not(None), a.sender_turn_id.is_not(None)).limit(1)) is not None for member, _ in _ancestry(conn, session_id))
 
 
 def _said_in_a_topic(conn: Connection, delivery_ids: list[str]) -> bool:

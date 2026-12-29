@@ -1,7 +1,6 @@
-// 「加为好友」 (Add friend) dialog (`spec-contacts.md`: add, add-not-found, add-off, add-already, add-own, add-mail).
-// Debounced 500 ms `find` lookup (one at a time, stale answers discarded, retry button on `later`/`limit`),
-// optional 64-char name, 100-char plain-text note, 「打开它」 for known entries, and address-bound
-// `confirm` round-trip so a late answer can never confirm or close a different draft.
+// 「加进通讯录」 (Add to Contacts) dialog. Debounced 500 ms `find` lookup (one at a time, stale answers discarded, retry button on
+// `later`/`limit`), optional 64-char name, 「打开它」 for known entries, and address-bound `confirm` round-trip so a late answer can
+// never confirm or close a different draft. One tap adds, whatever kind of address it is: nobody is asked, and nobody is told.
 import { type FormEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, Info, TriangleAlert, UserPlus } from 'lucide-react';
@@ -11,14 +10,12 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import { Input } from '@/components/ui/input';
 import {
   FRIEND_NAME_MAX_LENGTH,
-  FRIEND_NOTE_MAX_LENGTH,
   type FriendFindResult,
   type FriendKnownKind,
   type FriendsRefusal,
   type LetterFriend,
-  type LetterSentRequest,
 } from '@/components/workbench/letters/friendsApi';
-import { PAIR_AVIBE_HREF } from '@/components/workbench/letters/partnerMailboxApi';
+import { AVIBE_MAIL_SUFFIX, PAIR_AVIBE_HREF } from '@/components/workbench/letters/partnerMailboxApi';
 import type {
   FriendsActionResult,
   FriendsFindActionResult,
@@ -30,7 +27,6 @@ import { ContactsActionLink } from './contactsPrimitives';
 import {
   formatFriendsRefusal,
   sanitizeFriendNameInput,
-  sanitizeFriendNoteInput,
   sanitizeStrangerName,
 } from './friendsModel';
 
@@ -54,19 +50,20 @@ export interface AddFriendDialogProps {
   open: boolean;
   /** Filled in as it opens, e.g. from a stranger's letter. */
   initialAddress?: string;
+  /** The letter it was opened from: he adds whoever wrote that one, and by now somebody else may have the address. */
+  letter?: string;
   onOpenChange: (open: boolean) => void;
   submitting?: boolean;
   onFindFriend?: (address: string, signal?: AbortSignal) => Promise<FriendsFindActionResult>;
   onAddFriend: (input: {
     address: string;
     name?: string;
-    note?: string;
     confirmed?: boolean;
-  }) => Promise<FriendsActionResult<LetterSentRequest>>;
-  onAdded?: (entry: LetterSentRequest) => void;
-  /** Absent where ordinary addresses cannot be added. */
-  onAddPerson?: (input: { address: string; name?: string }) => Promise<FriendsActionResult<LetterFriend>>;
-  onAddedPerson?: (entry: LetterFriend) => void;
+    letter?: string;
+  }) => Promise<FriendsActionResult<LetterFriend>>;
+  onAdded?: (entry: LetterFriend) => void;
+  /** Ordinary mail comes in here, so an ordinary address can be added. */
+  ordinary?: boolean;
   onOpenKnown?: (target: { kind: FriendKnownKind; id: string }) => void;
   /** SPA navigator (passes `settingsOverlayContinuationState` for Settings links). */
   onNavigate?: (href: string) => void;
@@ -75,8 +72,6 @@ export interface AddFriendDialogProps {
 const preventComposingEnter = (event: KeyboardEvent<HTMLInputElement>) => {
   if (event.key === 'Enter' && isComposingKey(event)) event.preventDefault();
 };
-
-const AVIBE_MAIL_SUFFIX = '.avibe.email';
 
 function splitAddressHalves(trimmed: string): { local: string; avibe: string; isEmail: boolean } | null {
   const at = trimmed.indexOf('@');
@@ -95,23 +90,21 @@ function splitAddressHalves(trimmed: string): { local: string; avibe: string; is
 export function AddFriendDialog({
   open,
   initialAddress = '',
+  letter,
   onOpenChange,
   submitting = false,
   onFindFriend,
   onAddFriend,
   onAdded,
-  onAddPerson,
-  onAddedPerson,
+  ordinary = false,
   onOpenKnown,
   onNavigate,
 }: AddFriendDialogProps) {
   const { t } = useTranslation();
   const addressId = useId();
   const nameId = useId();
-  const noteId = useId();
   const [address, setAddress] = useState(initialAddress);
   const [name, setName] = useState('');
-  const [note, setNote] = useState('');
   const [refusalState, setRefusalState] = useState<AddRefusalState | null>(null);
   const [findState, setFindState] = useState<FindLookupState>({ status: 'idle' });
   const [findRetryNonce, setFindRetryNonce] = useState(0);
@@ -121,7 +114,7 @@ export function AddFriendDialog({
   const findAbortRef = useRef<AbortController | null>(null);
   const submitSeqRef = useRef(0);
   const onFindRef = useRef(onFindFriend);
-  const onAddPersonRef = useRef(onAddPerson);
+  const ordinaryRef = useRef(ordinary);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -136,8 +129,8 @@ export function AddFriendDialog({
 
   useEffect(() => {
     onFindRef.current = onFindFriend;
-    onAddPersonRef.current = onAddPerson;
-  }, [onAddPerson, onFindFriend]);
+    ordinaryRef.current = ordinary;
+  }, [ordinary, onFindFriend]);
 
   // Debounced 500ms lookup: one in flight at a time, any late answer for older words is discarded.
   useEffect(() => {
@@ -169,7 +162,7 @@ export function AddFriendDialog({
         setFindState({ status: 'incomplete', query: trimmed });
         return;
       }
-      if (halves.isEmail && !onAddPersonRef.current) {
+      if (halves.isEmail && !ordinaryRef.current) {
         setFindState({ status: 'email', query: trimmed });
         return;
       }
@@ -209,7 +202,6 @@ export function AddFriendDialog({
       findAbortRef.current = null;
       setAddress('');
       setName('');
-      setNote('');
       setRefusalState(null);
       setFindState({ status: 'idle' });
       setFindRetryNonce(0);
@@ -231,27 +223,12 @@ export function AddFriendDialog({
       : null;
   const isChecking = findState.status === 'checking' && findState.query === trimmedAddress;
 
-  // An ordinary address: nobody is asked, so there is no word to send along either.
-  const person = currentFind?.result === 'outside' && onAddPerson ? currentFind : null;
+  const person = currentFind?.result === 'outside' ? currentFind : null;
+  const canAdd = person !== null || currentFind?.result === 'found';
 
-  const submitPerson = async () => {
-    if (!person || !onAddPerson || submitting) return;
-    const seq = ++submitSeqRef.current;
-    setRefusalState(null);
-    const cleanedName = sanitizeFriendNameInput(name).trim();
-    const res = await onAddPerson({ address: person.address, ...(cleanedName ? { name: cleanedName } : {}) });
-    if (!mountedRef.current || seq !== submitSeqRef.current) return;
-    if (res.ok) {
-      handleOpenChange(false);
-      onAddedPerson?.(res.data);
-      return;
-    }
-    setRefusalState({ address: trimmedAddress, refusal: res.refusal, timedOut: res.timedOut });
-  };
-
-  const submitRequest = async (confirmed = false) => {
+  const submit = async (confirmed = false) => {
     if (!trimmedAddress || submitting) return;
-    if (onFindFriend && currentFind?.result !== 'found') return;
+    if (onFindFriend && !canAdd) return;
     // A changed-key confirmation belongs strictly to the exact address it was given for.
     const submittedAddress = confirmed ? activeRefusal?.address : trimmedAddress;
     if (!submittedAddress) return;
@@ -262,12 +239,11 @@ export function AddFriendDialog({
     const seq = ++submitSeqRef.current;
     setRefusalState(null);
     const cleanedName = sanitizeFriendNameInput(name).trim();
-    const cleanedNote = sanitizeFriendNoteInput(note).trim();
     const res = await onAddFriend({
-      address: submittedAddress,
+      address: person?.address ?? submittedAddress,
       ...(cleanedName ? { name: cleanedName } : {}),
-      ...(cleanedNote ? { note: cleanedNote } : {}),
       ...(confirmed ? { confirmed: true } : {}),
+      ...(letter && submittedAddress === initialAddress.trim() ? { letter } : {}),
     });
     if (!mountedRef.current || seq !== submitSeqRef.current) return;
     if (res.ok) {
@@ -290,11 +266,7 @@ export function AddFriendDialog({
       onOpenKnown(target);
       return;
     }
-    if (person) {
-      void submitPerson();
-      return;
-    }
-    void submitRequest(false);
+    void submit(false);
   };
 
   // Compute live lookup status line under the address field.
@@ -310,7 +282,7 @@ export function AddFriendDialog({
   } else if (currentFind?.result === 'found') {
     if (currentFind.former) {
       findLine = {
-        text: t('contacts.mailFriends.requests.warningFormerAvibe', { avibe: currentFind.avibe }),
+        text: t('contacts.mailFriends.add.formerAvibe', { avibe: currentFind.avibe }),
         tone: 'warning',
       };
     } else if (currentFind.same_owner === true) {
@@ -318,10 +290,7 @@ export function AddFriendDialog({
       findLine = { text: t('contacts.mailFriends.add.findOwn'), tone: 'plain' };
     } else {
       findLine = {
-        text: t('contacts.mailFriends.add.findFound', {
-          avibe: currentFind.avibe,
-          local: halves?.local ?? '',
-        }),
+        text: t('contacts.mailFriends.add.findFound', { avibe: currentFind.avibe }),
         tone: 'ok',
       };
     }
@@ -338,10 +307,6 @@ export function AddFriendDialog({
         }),
         tone: 'plain',
       };
-    } else if (currentFind.kind === 'sent') {
-      findLine = { text: t('contacts.mailFriends.add.findKnownSent'), tone: 'plain' };
-    } else if (currentFind.kind === 'request') {
-      findLine = { text: t('contacts.mailFriends.add.findKnownRequest'), tone: 'plain' };
     } else {
       findLine = { text: t('contacts.mailFriends.add.findKnownBlocked'), tone: 'plain' };
     }
@@ -372,14 +337,14 @@ export function AddFriendDialog({
 
   const isKnownWithOpener = currentFind?.result === 'known' && Boolean(onOpenKnown);
   const canSubmitAdd = onFindFriend
-    ? (currentFind?.result === 'found' || person !== null) && !submitting
+    ? canAdd && !submitting
     : Boolean(trimmedAddress) && !submitting;
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="sm:max-w-md" closeLabel={t('common.close')}>
         <DialogHeader>
-          <DialogTitle>{t(person ? 'contacts.mailFriends.add.titleOutside' : 'contacts.mailFriends.add.title')}</DialogTitle>
+          <DialogTitle>{t('contacts.mailFriends.add.title')}</DialogTitle>
         </DialogHeader>
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-4">
@@ -431,6 +396,7 @@ export function AddFriendDialog({
                 ) : null}
               </div>
             ) : null}
+            {canAdd && !isConfirm ? <p className="text-xs leading-relaxed text-muted">{t('contacts.mailFriends.add.whatItDoes')}</p> : null}
           </div>
 
           <div className="flex flex-col gap-1.5">
@@ -451,24 +417,6 @@ export function AddFriendDialog({
             />
           </div>
 
-          <div className={cn('flex flex-col gap-1.5', person && 'hidden')}>
-            <label htmlFor={noteId} className="text-xs font-medium text-muted">
-              {t('contacts.mailFriends.add.noteLabel')}
-            </label>
-            <Input
-              id={noteId}
-              value={note}
-              disabled={submitting}
-              maxLength={FRIEND_NOTE_MAX_LENGTH}
-              onChange={(event) => {
-                setNote(sanitizeFriendNoteInput(event.target.value));
-                if (refusal?.error === 'invalid_request') setRefusalState(null);
-              }}
-              onKeyDown={preventComposingEnter}
-              placeholder={t('contacts.mailFriends.add.notePlaceholder')}
-            />
-          </div>
-
           {isConfirm ? (
             <div
               role="alert"
@@ -483,7 +431,7 @@ export function AddFriendDialog({
                   variant="brand"
                   size="sm"
                   disabled={submitting}
-                  onClick={() => void submitRequest(true)}
+                  onClick={() => void submit(true)}
                 >
                   {t('contacts.mailFriends.add.confirmSubmit')}
                 </Button>
@@ -535,16 +483,11 @@ export function AddFriendDialog({
               {isKnownWithOpener
                 ? t('contacts.mailFriends.add.openExisting')
                 : submitting
-                  ? t(person ? 'contacts.mailFriends.strangers.addingOutside' : 'contacts.mailFriends.add.submitting')
-                  : t(person ? 'contacts.mailFriends.add.submitOutside' : 'contacts.mailFriends.add.submit')}
+                  ? t('contacts.mailFriends.add.submitting')
+                  : t('contacts.mailFriends.add.submit')}
             </Button>
           ) : null}
 
-          {person ? null : (
-            <p className="text-xs leading-relaxed text-muted">
-              {t('contacts.mailFriends.add.footer')}
-            </p>
-          )}
         </form>
       </DialogContent>
     </Dialog>

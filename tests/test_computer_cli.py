@@ -602,6 +602,26 @@ def test_desktop_refusal_codes_match_driver_surfaces_and_platform_meanings() -> 
     assert "`desktop_state_unavailable`" not in skill
 
 
+def test_cmd_computer_desktop_type_json_keeps_interrupted_prefix(monkeypatch, capsys) -> None:
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses-cli")
+    text = "中🦀\r\nleft"
+    args = cli.build_parser().parse_args([
+        "computer", "desktop-input", "--json", "--args-json",
+        json.dumps({"frame_id": "old", "action": {"kind": "type", "text": text}}),
+    ])
+    refusal = {"code": "desktop_target_changed", "dispatched": None, "characters_sent": 4}
+    body = {
+        "ok": True,
+        "tool": "avibe_desktop_input",
+        "result": _structured({"frame_id": "fresh", "refusal": refusal}),
+    }
+    with patch("vibe.internal_client.computer_use_sync", return_value={"status_code": 200, "body": body}):
+        assert cli.cmd_computer(args) == 1
+    emitted = json.loads(capsys.readouterr().out)["result"]["structuredContent"]
+    assert emitted == {"frame_id": "fresh", "refusal": refusal}
+    assert text[emitted["refusal"]["characters_sent"]:] == "left"
+
+
 def test_cmd_computer_desktop_input_forwards_drag_action(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],

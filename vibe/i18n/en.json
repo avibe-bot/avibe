@@ -153,7 +153,35 @@
     }
   },
   "device": {
+    "control": {
+      "unknown": "No valid confirmation arrived. Please check the device status.",
+      "unsupportedStatus": "This device cannot report its status.",
+      "unsupportedBrightness": "This device cannot adjust brightness.",
+      "unsupportedVolume": "This device cannot adjust the volume.",
+      "timeout": "The device timed out before it could confirm the result.",
+      "theme": "This device cannot switch between light and dark modes.",
+      "maximum": "The maximum setting is 100.",
+      "minimum": "The minimum brightness is 10%.",
+      "battery": "The battery is at {level}%.",
+      "status": "Battery is at {level}%, volume is {volume}, and brightness is {brightness}%.",
+      "volumeFailed": "The device could not change the volume.",
+      "volume": "Volume is now {target}.",
+      "mute": "Muted.",
+      "brightnessFailed": "The device could not change the brightness.",
+      "brightness": "Brightness is now {target}%."
+    },
     "consultVibey": "I'll ask Vibey.",
+    "chatInterrupted": "The reply was interrupted.",
+    "sessionHandoffGeneric": "I've passed that along.",
+    "sessionHandoff": "I'll ask {name} to handle it.",
+    "fallbackTime": "It's {time} here.",
+    "fallbackDate": "Here, today's date is {month} {day}, {year}.",
+    "fallbackMonths": "January|February|March|April|May|June|July|August|September|October|November|December",
+    "fallbackGreeting": "Hello!",
+    "fallbackThanks": "You're welcome!",
+    "sessionNotFinished": "This request did not finish. You can check its status in Avibe.",
+    "sessionNotHeard": "I did not catch that. Please say it again.",
+    "sessionNoPending": "There is no result waiting to be played.",
     "chatOnly": "I can chat and offer suggestions here. To have work performed, send the specific task in signed-in Avibe Web.",
     "pluginMissing": "The optional avibe-device package is not installed in this Avibe environment.",
     "storageWaiting": "Restart Avibe once to use phone features.",
@@ -191,15 +219,19 @@
   },
   "mail": {
     "notice": {
-      "asksToSend": "{name} has written a mail to {address}. It waits for you to press Send: {subject}",
-      "keyChanged": "The key of {address} changed, so letters with it have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, open it in Contacts, choose \"No longer friends\" and add it again.",
+      "asksToSend": "{name} has written a letter to {address}. It waits for your \"Send\": {subject}",
+      "keyChanged": "The key of {address} changed, so letters with it have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, open it in Contacts, choose \"Remove from Contacts\" and add it again.",
+      "firstLetter": "{address} wrote to you for the first time.",
+      "firstLetterTo": "{address} wrote to {name} for the first time.",
+      "firstLetterMany": "{count} strangers wrote to you for the first time.",
+      "friendProposed": "{name} wants to add {address} to Contacts. It waits for your yes.",
       "ownJoined": "{address}, an Avibe in your account, now stands in Contacts under “My other Avibes”. Its Bots and the ones here can write to each other. Not yours? Open its card and choose “Not mine”.",
-      "ownAsk": "A new Avibe appeared in your account: {address}. Is it yours? Answer in Contacts, under friend requests. Until then it counts as a stranger.",
-      "ownAskAgain": "Is {address}, an Avibe in your account, yours? Answer in Contacts, under friend requests. Until then it counts as a stranger.",
-      "ownAskFriend": "Your friend {address} is also in your account. Is this Avibe yours? Answer in Contacts, under friend requests. Until then it stays your friend.",
+      "ownAsk": "A new Avibe appeared in your account: {address}. Is it yours? Answer in Contacts, under “My other Avibes”. Until then it counts as a stranger.",
+      "ownAskAgain": "Is {address}, an Avibe in your account, yours? Answer in Contacts, under “My other Avibes”. Until then it counts as a stranger.",
+      "ownAskFriend": "{address} from your Contacts is also in your account. Is this Avibe yours? Answer in Contacts, under “My other Avibes”. Until then nothing changes.",
       "ownKey": "Your other Avibe {address} has a new key, and letters with it have stopped. If you reinstalled it, choose “It is mine” in Contacts; if not, choose “Not mine”.",
-      "newPair": "This Avibe ({address}) has a new owner, so its mailboxes have a new key. Ask your friends to add you again, then letters go on. Letters that had not gone out yet were not sent.",
-      "startedAnew": "This Avibe ({address}) was moved to another computer or cleared, and its mailbox has a new key. Ask your friends to add you again to go on writing. Letters sent before and not yet received can't be opened: friends see that theirs did not arrive, other senders are not told.",
+      "newPair": "This Avibe ({address}) has a new owner, so its mailboxes have a new key. Ask those who have you in their contacts to add you again, then letters go on. Letters that had not gone out yet were not sent.",
+      "startedAnew": "This Avibe ({address}) was moved to another computer or cleared, and its mailbox has a new key. Ask those who have you in their contacts to add you again to go on writing. Letters sent before and not yet received can't be opened: those who have you in their contacts see that theirs did not arrive, other senders are not told.",
       "dayFull": "{name} has written {count} letters to {address} today and can write again at {time}. See in Mail what they are talking about."
     }
   },
@@ -340,6 +372,8 @@
     "agentInitiatedContinuation": "Agent-initiated continuation",
     "idleOwesAnswer": "It is idle now and has not answered the message from here.",
     "idleOwesWork": "It is idle now and has not answered the work given to it here.",
+    "matterAsk": "Where does it stand? If it is over, end it with done or dropped.",
+    "matterNobodyWaits": "It began with a message from here. Pass it on, or let it rest.",
     "promptEcho": {
       "scheduled": "⏰ Scheduled task",
       "watch": "👀 Watch",
@@ -363,8 +397,6 @@
       "unknownSupervisorFailure": "Unknown supervisor failure.",
       "emptyOutput": "(empty)",
       "circuitPausedError": "Automatically paused after {count} successful waiter exits within {window} seconds; repair Run {run_id} was queued.",
-      "lifetimeTimeoutPrefix": "Watch stopped after reaching its lifetime timeout.",
-      "lifetimeTimeoutBody": "Watch '{name}' reached its lifetime timeout after {seconds} second(s).",
       "lifetimeExpiredWithActiveFollowUp": "Watch lifetime expired while follow-up Run {run_id} was still active; the Watch retired without starting another Run.",
       "jobExitedWithCode": "The command exited with code {code}.",
       "jobTimedOut": "The command was stopped at its timeout.",
@@ -1203,7 +1235,10 @@
     "stop": {
       "noActiveSession": "No active session to stop for this channel.",
       "noActiveSessionSlackSlash": "No active session to stop for this channel. Slack doesn't say which thread /stop was typed in; to stop work in a thread, mention Avibe there with \"stop\".",
-      "waitCanceled": "Stopped. It will not continue when the quota returns."
+      "waitCanceled": "Stopped. It will not continue when the quota returns.",
+      "partnerIdle": "I'm not working on anything right now.",
+      "partnerAdminOnly": "Only people marked as Admin in this Avibe can stop me. The owner can change that in Settings, under Direct Messages.",
+      "partnerStopped": "I've stopped."
     }
   },
   "button": {

@@ -41,14 +41,18 @@ _HELP_MAILBOX = _HELP.replace(
     "and run_id (null when no Run is created)", "run_id (null when no Run is created) and, for a letter, outcome: accepted, taken, waiting, waiting_for_your_user or not_certain",
 ).replace(
     "Send a message to a Bot or a Session of this Avibe.",
-    "Send a message to a Bot or a Session of this Avibe, or a letter to another one.",
+    "Send a message to a Bot or a Session of this Avibe, or a letter to another one. To an address that is not among your user's contacts it goes when they press Send.",
 ).replace(
     "bound to you), or product/50414",
     "bound to you), qa@harbor (on another Avibe), or product/50414",
-).replace("the other has not read yet", "the other has not read yet, a letter only until it leaves this Avibe")
+).replace("the other has not read yet", "the other has not read yet, a letter only until it leaves this Avibe").replace(
+    "  --no-reply        no answer wanted\n",
+    "  --from NAME       a letter goes out from this one of your own addresses, not from your default\n"
+    "  --no-reply        no answer wanted\n",
+)
 
 _HELP_ORDINARY = _HELP_MAILBOX.replace(
-    "or a letter to another one.", "a letter to another one, or an ordinary mail. To an address that is not among your user's contacts it goes when they press Send.",
+    "or a letter to another one.", "a letter to another one, or an ordinary mail.",
 ).replace(
     "qa@harbor (on another Avibe), or product/50414", "qa@harbor (on another Avibe), li@acme.example (ordinary mail), or product/50414",
 ).replace(
@@ -161,10 +165,11 @@ def _ordinary_mail_goes_out() -> bool:
     try:
         from config import paths
         from core.mail_names import sending_released
+        from core.mail_sending import open_by_word
         from storage.db import get_cached_sqlite_engine
 
         with get_cached_sqlite_engine(paths.get_sqlite_state_path(), read_only=True).connect() as conn:
-            return sending_released(conn)
+            return sending_released(conn) and open_by_word(conn)
     except Exception:
         return False
 
@@ -187,6 +192,7 @@ def add_send_parser(subparsers: Any) -> None:
     parser.add_argument("--text-file", metavar="FILE")
     parser.add_argument("--subject", metavar="TEXT")
     parser.add_argument("--file", dest="files", action="append", metavar="PATH")
+    parser.add_argument("--from", dest="sends_as", metavar="NAME")
     asks = parser.add_mutually_exclusive_group()
     asks.add_argument("--ask", action="store_true")
     #: What nobody has to say any more: only a letter with ``--ask`` wants an answer. A script outside every Session still
@@ -559,15 +565,16 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
         "outside_address": "ordinary mail comes in here, but none can be sent yet.",
         "only_ordinary": "--subject and --file are for ordinary mail; a letter to another Avibe has only its text.",
         "no_subject": "an ordinary mail needs a subject: --subject 'What it is about'.",
-        "too_many_waiting": f"{payload.get('limit')} mails of yours already wait for your user to press Send. Let them look at those first.",
+        "too_many_waiting": f"{payload.get('limit')} letters and mails of yours already wait for your user to press Send. Let them look at those first.",
         "unproven_answer": f"nothing proves that {shown} wrote that mail, so it cannot be answered. To write to them anew: `vibe send {shown} --subject 'What it is about'`.",
         "too_many_files": f"at most {payload.get('limit')} files go with one mail.",
         "files_too_large": "the files are larger than 3 MB together.",
         "no_such_file": f"the file {_quote_subject(str(payload.get('name')))} cannot be read.",
         "not_a_bot": "only a Bot can have a mailbox.",
+        "not_your_address": f"--from takes one of your own open addresses: {', '.join(_shown_addr(name) for name in payload.get('names') or ())}.",
         "no_own_mailbox": "you have no mailbox. Your user can open one on your card.",
-        "not_a_friend": f'{avibe} is not a friend of this Avibe. `vibe who add {shown} --say "why"` proposes it to your user.',
-        "asked": f"{avibe} has not agreed to be friends yet.",
+        "office_name": f"no mail goes out under the name {_quote_subject(str(payload.get('name')))}. Your user can add another name on your page in Contacts and switch on “Default sending address” (默认发件地址) for it.",
+        "not_a_friend": f'{shown} is not among your user\'s contacts. `vibe who add {shown} --say "why"` proposes it to them.',
         "too_large": "the text is longer than 32 KiB.",
         "no_text": "there is no text. Give it on standard input or with --text-file.",
         "not_paired": "this Avibe has to be paired with avibe.bot again first; only your user can do that.",
@@ -621,8 +628,9 @@ def _send_letter(args: argparse.Namespace) -> int:
                 if exc.code != "unknown_address":
                     return _refusal(exc.code, exc.name, exc.suffix, "")
         return _error(f"Not sent: {reason}")
-    # Read by the service, so the whole path. Only what is there: an older service knows neither of the two.
-    more = {**({"subject": args.subject} if args.subject else {}), **({"files": [os.path.abspath(name) for name in args.files]} if args.files else {})}
+    # Read by the service, so the whole path. Only what is there: an older service knows none of them.
+    more = {**({"subject": args.subject} if args.subject else {}), **({"files": [os.path.abspath(name) for name in args.files]} if args.files else {}),
+            **({"sends_as": args.sends_as} if args.sends_as is not None else {})}
     request = new_request("letter.send", {"address": args.address, "message": message, **more})
     wait = OPERATION_WAIT_SECONDS.get("letter.send") or 90.0
     try:
@@ -658,7 +666,8 @@ def _send_letter(args: argparse.Namespace) -> int:
     if outcome == "asks":
         stands = payload.get("stands_in")
         # Before the reason: a partner that reads only the first line would tell its user the whole mail once more.
-        line = (f"Your user gets this mail on a card in Avibe{f', in {_shown_addr(stands)}' if stands else ''}: receiver, subject, the whole text and the files stand there, so do not repeat them. "
+        kind, parts = ("mail", "receiver, subject, the whole text and the files") if payload.get("ordinary") else ("letter", "receiver and the whole text")
+        line = (f"Your user gets this {kind} on a card in Avibe{f', in {_shown_addr(stands)}' if stands else ''}: {parts} stand there, so do not repeat them. "
                 "Only if they asked in a chat app, say that it waits in Avibe. "
                 f"{outcome_sentence(str(payload.get('why')), shown)} For your commands only, not for your user, its number: {shown}/{number}{answering}.")
         _success(shown, number, run_id=None, human=line, outcome="waiting_for_your_user", note=line)
@@ -675,7 +684,7 @@ def _send_letter(args: argparse.Namespace) -> int:
     elif outcome == "accepted" and payload.get("stranger") is True:
         avibe = shown.rpartition("@")[2]
         line = (
-            f"{format_sent_echo(shown, number, answers=answers)} {avibe} is no friend of this Avibe: the letter waits at "
+            f"{format_sent_echo(shown, number, answers=answers)} It went as a stranger's letter: it waits at "
             f"avibe.bot for up to 14 days, and whether {avibe} took it is never told. An answer would come to you."
         )
     elif outcome == "accepted":
@@ -732,6 +741,8 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
         return todo
     if args.subject or args.files:
         return _error("Not sent: --subject and --file are for ordinary mail. To a Bot or a Session, name the file by its path in the text.")
+    if args.sends_as is not None:
+        return _error("Not sent: --from is for letters and ordinary mail, which go out from an address.")
     if message is None and isinstance(message := _read_text(args.text_file), int):
         return message
     later = args.when == "later"
@@ -908,7 +919,7 @@ def _react(args: argparse.Namespace) -> int:
 
     ref, refused = args.address.strip(), "No emoji put there"
     name, _, number = ref.partition("/")
-    if args.extra or args.ask or args.no_reply or args.when != "now" or args.text_file or args.reopen or args.subject or args.files:
+    if args.extra or args.ask or args.no_reply or args.when != "now" or args.text_file or args.reopen or args.subject or args.files or args.sends_as is not None:
         return _error(f"{refused}: give the emoji and the message alone, as in vibe send --react 👍 product/50433.")
     own_room = _is_own_room(name)
     if not number:
@@ -960,7 +971,7 @@ def _change(args: argparse.Namespace) -> int:
             return _error(f"{refused}: a letter or a mail cannot be changed. Until it leaves, vibe send --withdraw {_safe(ref)} takes it back; then write it anew.")
         return _error(f"{refused}: a message to a Bot or a Session cannot be changed. "
                       f"While it is unread, vibe send --withdraw {_safe(ref)} takes it back.")
-    if args.extra or args.ask or args.no_reply or args.when != "now" or args.subject or args.files or (args.withdraw and args.text_file):
+    if args.extra or args.ask or args.no_reply or args.when != "now" or args.subject or args.files or args.sends_as is not None or (args.withdraw and args.text_file):
         return _error(f"{refused}: give the message alone, as ADDRESS/NUMBER.")
     if not number:  # ``vibe outbox`` took a bare number, so that is what an older memory gives.
         example = f"ADDRESS/{name}" if name.isdecimal() else f"{name or 'product'}/50434"
@@ -1070,7 +1081,7 @@ def _change_todo(args: argparse.Namespace) -> int:
 
     ref, strikes = args.address.strip(), args.done
     refused = "Not struck" if strikes else "Not changed"
-    if args.extra or args.ask or args.no_reply or args.when != "now" or args.reopen or args.urgent or args.no_rush or args.subject or args.files or (
+    if args.extra or args.ask or args.no_reply or args.when != "now" or args.reopen or args.urgent or args.no_rush or args.subject or args.files or args.sends_as is not None or (
             args.todo is not None) == strikes:
         return _error(f"{refused}: give the to-do alone, as in vibe send {'--done' if strikes else '--edit'} product/50414.")
     request = {"command": "room", "room_command": "strike" if strikes else "line", "ref": ref}

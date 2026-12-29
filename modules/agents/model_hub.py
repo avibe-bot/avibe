@@ -306,7 +306,22 @@ def persisted_launch_identity(launch: ModelHubLaunch | None) -> dict[str, str] |
         "channel": launch.channel,
         "source_id": launch.source_id,
         "target_model": launch.target_model,
+        # Where the attempt asks for its model: ``gateway_left_behind`` compares it after a restart.
+        **({"gateway": launch.gateway_base_url} if launch.channel == "hub" and launch.gateway_base_url else {}),
     }
+
+
+def gateway_left_behind(controller: Any, launch: ModelHubLaunch | None) -> bool:
+    """Whether a taken-over attempt asks for its model at the gateway of an Avibe that is gone.
+
+    Each start takes a new port and new tokens, so nothing at the old address answers it again. An attempt whose record
+    names no address, and a runtime without a gateway of its own, prove nothing.
+    """
+
+    gateway = getattr(getattr(controller, "model_hub_runtime", None), "turn_gateway", None)
+    if gateway is None or launch is None or launch.channel != "hub" or not launch.gateway_base_url:
+        return False
+    return gateway.base_url is None or launch.gateway_base_url != f"{gateway.base_url}/{launch.backend}"
 
 
 def bind_persisted_launch(context: Any, payload: object) -> ModelHubLaunch | None:
@@ -333,6 +348,7 @@ def bind_persisted_launch(context: Any, payload: object) -> ModelHubLaunch | Non
         target_model=target_model,
         runtime_model=target_model,
         source_id=source_id,
+        gateway_base_url=gateway if channel == "hub" and isinstance(gateway := payload.get("gateway"), str) else None,
         # Restoring an identity means the attempt outlived the runtime that
         # started it, so every attempt this runtime starts is newer. The
         # pre-attempt generation states exactly that: a later attempt on this

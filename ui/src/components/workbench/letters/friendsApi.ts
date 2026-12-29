@@ -21,17 +21,13 @@ import {
 } from './lettersWire';
 
 export const FRIEND_NAME_MAX_LENGTH = 64;
-export const FRIEND_NOTE_MAX_LENGTH = 100;
 export const FRIEND_REMARK_MAX_LENGTH = 200;
 
 export type FriendState = 'friend' | 'stopped' | 'paused';
-export type SentFriendRequestState = 'waiting' | 'no_answer' | 'held_back';
 export type FriendActorKind = 'owner' | 'bot' | 'them';
-export type FriendRequestAnswer = 'agree' | 'dismiss' | 'block';
 export type FriendProposalAnswer = 'agree' | 'decline';
 export type OwnAnswer = 'mine' | 'not_mine';
-export type FriendAnswerChoice = FriendRequestAnswer | FriendProposalAnswer;
-export type FriendKnownKind = 'friend' | 'sent' | 'request' | 'blocked';
+export type FriendKnownKind = 'friend' | 'blocked';
 
 export interface FriendActor {
   kind: FriendActorKind;
@@ -54,7 +50,7 @@ export interface FriendDealing {
 
 /** One letter between a friend and a partner, as the owner reads it (`GET /api/mail/friends/read`). */
 export type ExchangedLetterState =
-  | 'left' | 'waiting' | 'uncertain' | 'accepted' | 'taken' | 'noMailbox' | 'full' | 'refused' | 'unreadable'
+  | 'left' | 'notAdded' | 'waiting' | 'uncertain' | 'accepted' | 'taken' | 'noMailbox' | 'full' | 'refused' | 'unreadable'
   | 'keyReplaced' | 'keyChanged' | 'expired' | 'notSent' | 'unknown';
 
 /** What the newest letter from an ordinary address proved: its domain, that the domain offers no proof, or no letter yet. */
@@ -82,27 +78,6 @@ export interface LetterFriend {
   last?: string | null;
 }
 
-export interface IncomingRequestWarning {
-  kind: 'other_avibe';
-  friend: string;
-  /** The name belonged to somebody who is not a friend any more. */
-  former?: boolean;
-}
-
-export interface LetterIncomingRequest {
-  id: string;
-  avibe: string;
-  address: string;
-  name: string | null;
-  wants: string | null;
-  wants_name?: string | null;
-  note: string;
-  at: string;
-  same_owner_claim: boolean;
-  warning: IncomingRequestWarning | null;
-  key_changed_on: string | null;
-}
-
 export interface LetterFriendProposal {
   id: string;
   bot: string;
@@ -113,22 +88,14 @@ export interface LetterFriendProposal {
   session: string | null;
 }
 
-export interface LetterSentRequest {
-  id: string;
-  avibe: string;
-  address: string;
-  name?: string | null;
-  named?: boolean;
-  note: string;
-  at: string;
-  by: FriendActor;
-  state: SentFriendRequestState;
-}
-
 /** A partner on another Avibe of his, by the name it writes from. */
 export interface OwnPartner {
   name: string;
+  /** What it is called there. */
   display: string | null;
+  /** His own name and remark for it. Of this Avibe alone: that other one never hears of them. */
+  called?: string | null;
+  remark?: string | null;
   last: string | null;
   with: FriendDealing[];
 }
@@ -164,11 +131,12 @@ export interface LetterBlockedEntry {
   address: string;
   name: string | null;
   at: string;
-  /** `"friend"` when blocked from a friend's card; `"request"` when blocked from an incoming request; `"own"`: it is
-   *  in his account and he said 「不是我的」. */
+  /** `"friend"` when blocked from a contact's card; `"request"`: a stranger; `"own"`: it is in his account and he said 「不是我的」. */
   was?: BlockedOriginKind;
   /** Count of silent letters currently kept for this blocked friend (0 for blocked requests). */
   quiet?: number;
+  /** Blocked by its one address, and its whole Avibe is blocked too: letting this one go lets go both. */
+  whole?: boolean;
 }
 
 export type FriendFindResult =
@@ -185,9 +153,7 @@ export interface FriendsSnapshot {
   reason?: LettersUnavailableReason;
   cannot_check: boolean;
   friends: LetterFriend[];
-  requests: LetterIncomingRequest[];
   proposals: LetterFriendProposal[];
-  sent: LetterSentRequest[];
   blocked: LetterBlockedEntry[];
   /** Both absent where there are none. */
   own?: OwnAvibe[];
@@ -202,13 +168,11 @@ export interface FriendsCountSnapshot {
 
 export type FriendsAnswerOutcome =
   | { kind: 'friend'; entry: LetterFriend }
-  | { kind: 'sent'; entry: LetterSentRequest }
   | { kind: 'blocked'; entry: LetterBlockedEntry }
   | { kind: 'empty' };
 
 export type FriendsEditOutcome =
   | { kind: 'friend'; entry: LetterFriend }
-  | { kind: 'sent'; entry: LetterSentRequest }
   | { kind: 'empty' };
 
 const FRIENDS_SIMPLE_REFUSAL_CODES = [
@@ -218,8 +182,8 @@ const FRIENDS_SIMPLE_REFUSAL_CODES = [
   'unknown_avibe',
   'self',
   'already_friend',
-  'already_asked',
   'no_own_mailbox',
+  'not_your_address',
 ] as const;
 
 type FriendsSimpleRefusalCode = (typeof FRIENDS_SIMPLE_REFUSAL_CODES)[number] | CommonLettersRefusalCode;
@@ -229,7 +193,8 @@ export type FriendsRefusal =
   | SimpleRefusal<FriendsSimpleRefusalCode | 'forbidden' | 'unknown'>
   | { error: 'limit'; retry_after: number }
   /** One yes answers both, so whoever draws this says both. */
-  | { error: 'confirm'; key_changed_on: string | null; other_avibe?: string };
+  /** `others`: who else of that Avibe stands in Contacts, for whom the new key will count too. */
+  | { error: 'confirm'; key_changed_on: string | null; other_avibe?: string; others?: string[] };
 
 export class FriendsApiError extends LettersApiError<FriendsRefusal> {
   constructor(status: number, refusal: FriendsRefusal, message?: string, noServerAnswer = false) {
@@ -246,8 +211,7 @@ export class FriendsApiError extends LettersApiError<FriendsRefusal> {
 export type FriendsClient = ReturnType<typeof createFriendsClient>;
 
 const FRIEND_STATES: ReadonlySet<string> = new Set<FriendState>(['friend', 'stopped', 'paused']);
-const SENT_STATES: ReadonlySet<string> = new Set<SentFriendRequestState>(['waiting', 'no_answer', 'held_back']);
-const KNOWN_KINDS: ReadonlySet<string> = new Set<FriendKnownKind>(['friend', 'sent', 'request', 'blocked']);
+const KNOWN_KINDS: ReadonlySet<string> = new Set<FriendKnownKind>(['friend', 'blocked']);
 
 const makeError = (status: number, refusal: FriendsRefusal, message?: string, noServerAnswer = false) =>
   new FriendsApiError(status, refusal, message, noServerAnswer);
@@ -303,7 +267,7 @@ const parseKeyChanged = (raw: unknown): FriendKeyChanged | null => {
 const parseOwnPartner = (raw: unknown): OwnPartner | null => {
   const name = isRecord(raw) ? nonEmptyStr(raw.name) : null;
   if (!isRecord(raw) || !name) return null;
-  return { name, display: nonEmptyStr(raw.display), last: nullableStr(raw.last), with: parseItems(raw.with, parseFriendDealing) };
+  return { name, display: nonEmptyStr(raw.display), called: nonEmptyStr(raw.called), remark: nonEmptyStr(raw.remark), last: nullableStr(raw.last), with: parseItems(raw.with, parseFriendDealing) };
 };
 
 export function parseOwnAvibe(raw: unknown): OwnAvibe | null {
@@ -362,38 +326,6 @@ export function parseLetterFriend(raw: unknown): LetterFriend | null {
   };
 }
 
-export function parseLetterIncomingRequest(raw: unknown): LetterIncomingRequest | null {
-  if (!isRecord(raw)) return null;
-  const id = nonEmptyStr(raw.id);
-  const avibe = nonEmptyStr(raw.avibe);
-  const address = nonEmptyStr(raw.address);
-  if (!id || !avibe || !address) return null;
-  // A warning of an unknown kind (or missing `friend`) leaves out the whole request,
-  // never stripping the warning to render a seemingly harmless request.
-  let warning: IncomingRequestWarning | null = null;
-  if (raw.warning !== null && raw.warning !== undefined) {
-    if (!isRecord(raw.warning) || raw.warning.kind !== 'other_avibe') return null;
-    const friend = nonEmptyStr(raw.warning.friend);
-    if (!friend) return null;
-    warning = { kind: 'other_avibe', friend, ...(raw.warning.former === true ? { former: true } : {}) };
-  }
-  const wantsRef = parseBotRef(raw.wants);
-  const wantsName = wantsRef.name ?? nullableStr(raw.wants_name);
-  return {
-    id,
-    avibe,
-    address,
-    name: nullableStr(raw.name),
-    wants: wantsRef.bot,
-    ...(wantsName !== null ? { wants_name: wantsName } : {}),
-    note: strOrEmpty(raw.note),
-    at: strOrEmpty(raw.at),
-    same_owner_claim: raw.same_owner_claim === true,
-    warning,
-    key_changed_on: nullableStr(raw.key_changed_on),
-  };
-}
-
 export function parseLetterFriendProposal(raw: unknown): LetterFriendProposal | null {
   if (!isRecord(raw)) return null;
   const id = nonEmptyStr(raw.id);
@@ -410,28 +342,6 @@ export function parseLetterFriendProposal(raw: unknown): LetterFriendProposal | 
     reason: strOrEmpty(raw.reason),
     at: strOrEmpty(raw.at),
     session: nullableStr(raw.session),
-  };
-}
-
-export function parseLetterSentRequest(raw: unknown): LetterSentRequest | null {
-  if (!isRecord(raw)) return null;
-  const id = nonEmptyStr(raw.id);
-  const avibe = nonEmptyStr(raw.avibe);
-  const address = nonEmptyStr(raw.address);
-  const by = parseActor(raw.by);
-  if (!id || !avibe || !address || !by || typeof raw.state !== 'string' || !SENT_STATES.has(raw.state)) {
-    return null;
-  }
-  return {
-    id,
-    avibe,
-    address,
-    name: nullableStr(raw.name),
-    named: raw.named === true,
-    note: strOrEmpty(raw.note),
-    at: strOrEmpty(raw.at),
-    by,
-    state: raw.state as SentFriendRequestState,
   };
 }
 
@@ -452,6 +362,7 @@ export function parseLetterBlockedEntry(raw: unknown): LetterBlockedEntry | null
     at: strOrEmpty(raw.at),
     ...(was !== undefined ? { was } : {}),
     ...(quiet !== null ? { quiet } : {}),
+    ...(raw.whole === true ? { whole: true } : {}),
   };
 }
 
@@ -494,18 +405,14 @@ export function parseFriendsSnapshot(raw: unknown): FriendsSnapshot | null {
       ...(reason !== undefined ? { reason } : {}),
       cannot_check: false,
       friends: [],
-      requests: [],
       proposals: [],
-      sent: [],
       blocked: [],
     };
   }
   if (
     typeof raw.cannot_check !== 'boolean'
     || !Array.isArray(raw.friends)
-    || !Array.isArray(raw.requests)
     || !Array.isArray(raw.proposals)
-    || !Array.isArray(raw.sent)
   ) {
     return null;
   }
@@ -518,9 +425,7 @@ export function parseFriendsSnapshot(raw: unknown): FriendsSnapshot | null {
     ...(ownAsks.length > 0 ? { own_asks: ownAsks } : {}),
     cannot_check: raw.cannot_check,
     friends: parseItems(raw.friends, parseLetterFriend),
-    requests: parseItems(raw.requests, parseLetterIncomingRequest),
     proposals: parseItems(raw.proposals, parseLetterFriendProposal),
-    sent: parseItems(raw.sent, parseLetterSentRequest),
     blocked: parseItems(raw.blocked, parseLetterBlockedEntry),
   };
 }
@@ -548,7 +453,8 @@ export function parseFriendsRefusal(status: number, body: unknown): FriendsRefus
       const other = nonEmptyStr(data.other_avibe);
       const date = nonEmptyStr(data.key_changed_on);
       if (!other && !date) return { error: 'unknown' };
-      return { error: 'confirm', key_changed_on: date, ...(other ? { other_avibe: other } : {}) };
+      const others = Array.isArray(data.others) ? data.others.filter((each): each is string => typeof each === 'string' && each !== '') : [];
+      return { error: 'confirm', key_changed_on: date, ...(other ? { other_avibe: other } : {}), ...(others.length ? { others } : {}) };
     },
   });
 }
@@ -558,20 +464,12 @@ export function parseFriendsAnswerOutcome(raw: unknown): FriendsAnswerOutcome | 
   if (raw.id === undefined) return { kind: 'empty' };
   const friend = parseLetterFriend(raw);
   if (friend) return { kind: 'friend', entry: friend };
-  const sent = parseLetterSentRequest(raw);
-  if (sent) return { kind: 'sent', entry: sent };
   if (raw.state === undefined) {
     const blocked = parseLetterBlockedEntry(raw);
     if (blocked) return { kind: 'blocked', entry: blocked };
   }
-  if (
-    nonEmptyStr(raw.id) !== null
-    && typeof raw.state === 'string'
-    && !FRIEND_STATES.has(raw.state)
-    && !SENT_STATES.has(raw.state)
-  ) {
-    return { kind: 'empty' };
-  }
+  // A state of a version this one does not know: it was done, and what it became is read with the list.
+  if (nonEmptyStr(raw.id) !== null && typeof raw.state === 'string' && !FRIEND_STATES.has(raw.state)) return { kind: 'empty' };
   return null;
 }
 
@@ -580,8 +478,6 @@ export function parseFriendsEditOutcome(raw: unknown): FriendsEditOutcome | null
   if (raw.id === undefined) return { kind: 'empty' };
   const friend = parseLetterFriend(raw);
   if (friend) return { kind: 'friend', entry: friend };
-  const sent = parseLetterSentRequest(raw);
-  if (sent) return { kind: 'sent', entry: sent };
   return null;
 }
 
@@ -602,10 +498,14 @@ const LETTER_FAILURES: Readonly<Record<string, ExchangedLetterState>> = {
   no_exchange: 'notSent',
   pairing_reset: 'notSent',
   address_changed: 'notSent',
+  contact_blocked: 'notSent',
+  rate_limited: 'notSent',
+  failed: 'notSent',
 };
 
 /** A state or reason of a version this one does not know is said to be unknown, never delivered. */
 export function exchangedLetterState(state: unknown, reason: unknown, uncertain: boolean): ExchangedLetterState {
+  if (state === 'left' && reason === 'not_added') return 'notAdded';
   if (state === 'accepted' || state === 'taken' || state === 'left') return state;
   if (state === 'waiting') return uncertain ? 'uncertain' : 'waiting';
   if (state === 'held') return 'keyChanged';
@@ -641,35 +541,22 @@ export function createFriendsClient() {
     getFriends: (signal?: AbortSignal) => getParsed('/api/mail/friends', parseFriendsSnapshot, signal),
     findFriend: ({ address }: { address: string }, signal?: AbortSignal) =>
       postParsed('/api/mail/friends/find', { address }, parseFriendFindResult, signal),
-    addFriend: ({ address, name, note, confirmed }: { address: string; name?: string; note?: string; confirmed?: boolean }) =>
-      postParsed(
-        '/api/mail/friends/add',
-        {
-          address,
-          ...(name ? { name } : {}),
-          ...(note ? { note } : {}),
-          ...(confirmed ? { confirmed: true } : {}),
-        },
-        parseLetterSentRequest,
-      ),
-    /** An ordinary address: no request goes out, and it is there at once. */
-    addPerson: ({ address, name }: { address: string; name?: string }) =>
-      postParsed('/api/mail/friends/add', { address, ...(name ? { name } : {}) }, (raw) => {
-        const entry = parseLetterFriend(raw);
-        return entry?.outside ? entry : null;
-      }),
-    editFriend: ({ id, name, remark }: { id: string; name?: string; remark?: string }) =>
+    /** It is there at once, whatever kind of address it is: nobody is asked, and nobody is told. `letter`: the one whose writer he adds, for by
+     *  now somebody else may have that name. */
+    addFriend: ({ address, name, confirmed, letter }: { address: string; name?: string; confirmed?: boolean; letter?: string }) =>
+      postParsed('/api/mail/friends/add', { address, ...(name ? { name } : {}), ...(confirmed ? { confirmed: true } : {}), ...(letter ? { letter } : {}) }, parseLetterFriend),
+    /** `partner`: of an Avibe of his own the one that he means, by the name it writes from. */
+    editFriend: ({ id, name, remark, partner }: { id: string; name?: string; remark?: string; partner?: string }) =>
       postParsed(
         '/api/mail/friends/edit',
         {
           id,
           ...(name !== undefined ? { name } : {}),
           ...(remark !== undefined ? { remark } : {}),
+          ...(partner !== undefined ? { partner } : {}),
         },
         parseFriendsEditOutcome,
       ),
-    answerRequest: ({ id, answer }: { id: string; answer: FriendRequestAnswer }) =>
-      postParsed('/api/mail/friends/answer', { id, answer }, parseFriendsAnswerOutcome),
     answerProposal: ({ id, answer, confirmed }: { id: string; answer: FriendProposalAnswer; confirmed?: boolean }) =>
       postParsed(
         '/api/mail/friends/answer',
@@ -679,11 +566,6 @@ export function createFriendsClient() {
     /** Whether an Avibe in his account is his. What it became comes back: a friend again, or put out. */
     answerOwn: ({ id, answer }: { id: string; answer: OwnAnswer }) =>
       postParsed('/api/mail/friends/own', { id, answer }, parseFriendsAnswerOutcome),
-    withdrawSent: async (id: string) => {
-      await postParsed('/api/mail/friends/withdraw', { id }, (raw) => (isRecord(raw) ? true : null));
-    },
-    againSent: ({ id, confirmed }: { id: string; confirmed?: boolean }) =>
-      postParsed('/api/mail/friends/again', { id, ...(confirmed ? { confirmed: true } : {}) }, parseLetterSentRequest),
     removeFriend: async (id: string) => {
       await postParsed('/api/mail/friends/remove', { id }, (raw) => (isRecord(raw) ? true : null));
     },

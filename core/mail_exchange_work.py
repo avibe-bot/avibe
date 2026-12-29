@@ -64,6 +64,15 @@ def registration_known(conn, config: V2Config, label: str) -> bool:
                 and data.get("binding") == binding_tag(origin, instance))
 
 
+def registered(conn, config: V2Config) -> bool:
+    """Whether avibe.bot has had this Avibe's key since a mailbox was opened here, be it under an earlier name of the Avibe: from then on an address is
+    one that works. Until then it is shown nowhere, for nobody reaches it (the owner, 12-29)."""
+    cloud = config.remote_access.vibe_cloud
+    data = read_marker(conn.scalar(select(state_meta.c.value_json).filter_by(key="mail.exchange")))
+    return bool(cloud.is_runtime_paired() and data.get("withdraw") and not data.get("deleting") and data.get("registered_label")
+                and data.get("binding") == binding_tag(cloud.backend_url.strip().rstrip("/"), cloud.instance_id.strip()))
+
+
 def read_marker(raw: str | None) -> dict:
     """Ignore future fields. An unreadable obligation is not evidence of Off."""
     if raw is None:

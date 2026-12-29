@@ -21,17 +21,16 @@ await computer.desktop.input(frame.frame_id, { kind: "click", point: { display_i
 - **One frame, one input.** A frame lasts 60s, only the Session's latest
   counts, and an input spends it: observe before every action.
   `effect: "unverifiable"` means sent, not done; observe to check.
-- **Actions.** `click`, `double_click`, `right_click`, and `move` take a
-  `point`. `drag` takes `from` and `to` (each with `display_id`), optional
-  `button` (`"left"` default, `"right"`, `"middle"`), `steps` (1–200, default
-  20), and `duration_ms` (0–10000, default 500). Keys go to `focus`, which
-  must match the observed window: `{ kind: "key", key: "return" }` (or escape,
-  tab, backspace, up, a letter), `{ kind: "hotkey", key: "a", modifiers:
-  ["cmd"] }` (`ctrl` on Windows; 1–4 of `cmd`, `shift`, `option`, `ctrl`, `fn`
-  on macOS; `ctrl`, `shift`, `alt`, `win` on Windows; not window tools'
-  `keys`), and `{ kind: "type", text: "Quarterly notes" }` (1–64 chars; stops
-  if that window changes (on macOS, even its title)). Shortcuts may do
-  nothing; observe to check.
+- **Actions.** `click`, `double_click`, `right_click`, `move` take `point`;
+  `drag` takes `from`, `to` (with `display_id`), optional `button` (`"left"`
+  default, `"right"`, `"middle"`), `steps` (1–200, default 20), `duration_ms`
+  (0–10000, default 500). Keys target `focus`: `{ kind: "key", key: "return" }`
+  (escape, tab, backspace, up, letter), `{ kind: "hotkey", key: "a",
+  modifiers: ["cmd"] }` (`ctrl` on Windows; 1–4 of `cmd`/`shift`/`option`/
+  `ctrl`/`fn` on macOS, `ctrl`/`shift`/`alt`/`win` on Windows; not `keys`),
+  `{ kind: "type", text: "Quarterly notes" }` (1–500 chars; stops on window
+  change with `characters_sent`; a tab/page change in that window does not stop
+  it, and line breaks can submit—stop before one and observe).
 - **Apps.** `app.launch()` (macOS; `.exe` path on Windows per `SKILL.md`)
   does not guarantee focus or a window. Click a window or call
   `await win.activate()`, then confirm `focus`. To discard a document you

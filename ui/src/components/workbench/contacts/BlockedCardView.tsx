@@ -195,6 +195,8 @@ export function BlockedCardView({
         <p className="px-1 text-xs leading-relaxed text-muted">
           {t('contacts.mailFriends.blocked.repliesQuiet')}
         </p>
+      ) : entry.whole ? (
+        <p className="px-1 text-xs leading-relaxed text-muted">{t('contacts.mailFriends.blocked.wholeToo', { avibe: entry.avibe })}</p>
       ) : null}
 
       {undo ? (
@@ -212,7 +214,7 @@ export function BlockedCardView({
               ? t('contacts.own.gone.mistake')
               : isUnblocking
                 ? t('contacts.mailFriends.blocked.unblocking')
-                : t('contacts.mailFriends.blocked.unblock')}
+                : t(entry.whole ? 'contacts.mailFriends.blocked.unblockBoth' : 'contacts.mailFriends.blocked.unblock')}
           </Button>
         </div>
       ) : null}

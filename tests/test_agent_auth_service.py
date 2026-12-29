@@ -739,8 +739,11 @@ class AgentAuthServiceTests(_IsolatedClaudeConfigDirMixin, unittest.IsolatedAsyn
             side_effect=RuntimeError("Failed to clear Claude Code settings env")
         )
 
-        await service.start_setup(context, backend="claude", force_reset=True, claude_login_method="console")
+        with self.assertLogs("core.agent_auth_service", level="ERROR") as logs:
+            await service.start_setup(context, backend="claude", force_reset=True, claude_login_method="console")
 
+        self.assertIn("RuntimeError", logs.output[-1])
+        self.assertNotIn("Failed to clear Claude Code settings env", logs.output[-1])
         self.assertEqual(len(controller.im_client.sent_messages), 1)
         self.assertEqual(len(controller.im_client.sent_button_messages), 1)
         _, text, keyboard = controller.im_client.sent_button_messages[0]

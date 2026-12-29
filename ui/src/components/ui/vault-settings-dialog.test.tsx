@@ -8,6 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { VaultPasskeyStatus, VaultSettingsResult } from '@/context/ApiContext';
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
+import { notifyVaultPasskeyStatusChanged } from '@/lib/vaultPasskeys';
+import { getVaultSandboxPolicy } from '@/lib/vaultSandboxPolicy';
 
 const api = vi.hoisted(() => ({
   getVaultSettings: vi.fn(),
@@ -24,6 +26,9 @@ const api = vi.hoisted(() => ({
 const vault = vi.hoisted(() => ({
   lockAndResetForPolicyChange: vi.fn(),
   clearAfterPasskeyReset: vi.fn(),
+  hasPasskey: vi.fn(() => true),
+  refresh: vi.fn().mockResolvedValue(undefined),
+  unlockPasskey: vi.fn().mockResolvedValue(undefined),
 }));
 
 const applyPasskeyChangedState = vi.hoisted(() => vi.fn());
@@ -197,6 +202,9 @@ beforeEach(() => {
   api.cancelVaultPasskeyChange.mockReset().mockResolvedValue({ ok: true, cancelled: true, passkey: PASSKEY_PROTECTED });
   vault.lockAndResetForPolicyChange.mockReset();
   vault.clearAfterPasskeyReset.mockReset();
+  vault.hasPasskey.mockReset().mockReturnValue(true);
+  vault.refresh.mockReset().mockResolvedValue(undefined);
+  vault.unlockPasskey.mockReset().mockResolvedValue(undefined);
   applyPasskeyChangedState.mockReset();
   reconcilePasskeyChangeCommit.mockReset();
   runPasskeyChangeStep1.mockReset();
@@ -338,6 +346,14 @@ describe('VaultSettingsDialog passkey section states', () => {
 });
 
 describe('VaultSettingsDialog passkey change flow', () => {
+  beforeEach(() => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'false');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it('walks Settings -> ChangeIntro -> Step 1 -> ChangeVerify -> Step 2 -> Confirming -> Changed with verbatim ZH copy', async () => {
     api.getVaultSettings.mockResolvedValue(settingsResponse(PASSKEY_PROTECTED));
     runPasskeyChangeStep1.mockResolvedValue({ ok: true, staged: STAGED_PAYLOAD });
@@ -1018,6 +1034,8 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     );
     expect(await screen.findByText('两把通行密钥都已可用，平时用哪一把都可以打开保险库。')).toBeTruthy();
     expect(screen.getByText('已添加')).toBeTruthy();
+    // VaultsPage already called applyPasskeyChangedState before opening Settings; handoff must not duplicate it.
+    expect(applyPasskeyChangedState).not.toHaveBeenCalled();
     first.unmount();
 
     // 2. Step-3 leave after passkey made (or Step-2 time-over with madePasskey) -> shows post-create note, no red alert.
@@ -1173,6 +1191,353 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     expect(await screen.findByText(zh.vaults.settings.passkey.lostDialog.twoKeysFactSafe)).toBeTruthy();
     expect(screen.getByText(zh.vaults.settings.passkey.lostDialog.twoKeysFactBothLost)).toBeTruthy();
     expect(screen.queryByText(zh.vaults.settings.passkey.lostDialog.twoKeysFactReplace)).toBeNull();
+  });
+
+  it('refreshes Settings live on notifyVaultPasskeyStatusChanged while open and re-enables Add/Change after rollback clears', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    const pendingPasskey: VaultPasskeyStatus = {
+      configured: true,
+      protected_count: 2,
+      key_count: 1,
+      max_keys: 2,
+      keys: [KEY_ONEPW],
+      revoke_rollback_pending: true,
+      can_add: false,
+      add_blocked_reason: 'revoke_rollback_pending',
+      can_change: false,
+      change_blocked_reason: 'revoke_rollback_pending',
+      can_reset: false,
+      is_owner: true,
+      legacy: false,
+    };
+    const clearedPasskey: VaultPasskeyStatus = {
+      ...pendingPasskey,
+      revoke_rollback_pending: false,
+      can_add: true,
+      add_blocked_reason: null,
+      can_change: true,
+      change_blocked_reason: null,
+    };
+
+    api.getVaultSettings
+      .mockResolvedValueOnce(settingsResponse(pendingPasskey))
+      .mockResolvedValueOnce(settingsResponse(clearedPasskey));
+
+    const { unmount } = await renderDialog('zh');
+    expect(await screen.findByText(zh.vaults.settings.passkey.noteRevokeRollbackPending)).toBeTruthy();
+    expect((screen.getByRole('button', { name: '添加第二把' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: '更换' }) as HTMLButtonElement).disabled).toBe(true);
+
+    notifyVaultPasskeyStatusChanged();
+
+    await waitFor(() => {
+      expect(screen.queryByText(zh.vaults.settings.passkey.noteRevokeRollbackPending)).toBeNull();
+      expect((screen.getByRole('button', { name: '添加第二把' }) as HTMLButtonElement).disabled).toBe(false);
+      expect((screen.getByRole('button', { name: '更换' }) as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    unmount();
+    const callsAfterUnmount = api.getVaultSettings.mock.calls.length;
+    notifyVaultPasskeyStatusChanged();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(api.getVaultSettings).toHaveBeenCalledTimes(callsAfterUnmount);
+  });
+
+  it('clicks inline Open it now to refresh (when root not loaded), unlock, and clear revoke_rollback_pending; handles cancel & errors cleanly', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    const pendingPasskey: VaultPasskeyStatus = {
+      configured: true,
+      protected_count: 0,
+      key_count: 1,
+      max_keys: 2,
+      keys: [KEY_ONEPW],
+      revoke_rollback_pending: true,
+      can_add: false,
+      add_blocked_reason: 'revoke_rollback_pending',
+      can_change: false,
+      change_blocked_reason: 'revoke_rollback_pending',
+      can_reset: true,
+      is_owner: true,
+      legacy: false,
+    };
+    const clearedPasskey: VaultPasskeyStatus = {
+      ...pendingPasskey,
+      revoke_rollback_pending: false,
+      can_add: true,
+      add_blocked_reason: null,
+      can_change: true,
+      change_blocked_reason: null,
+    };
+
+    const callOrder: string[] = [];
+    let loaded = false;
+    vault.hasPasskey.mockImplementation(() => loaded);
+    vault.refresh.mockImplementation(async () => {
+      callOrder.push('refresh');
+      loaded = true;
+    });
+    vault.unlockPasskey.mockImplementation(async () => {
+      callOrder.push('unlockPasskey');
+    });
+    api.getVaultSettings
+      .mockResolvedValueOnce(settingsResponse(pendingPasskey))
+      .mockImplementationOnce(async () => {
+        callOrder.push('getVaultSettings');
+        return settingsResponse(clearedPasskey);
+      });
+
+    await renderDialog('zh');
+    const openNowBtn = await screen.findByRole('button', { name: zh.vaults.settings.passkey.openNow });
+    fireEvent.click(openNowBtn);
+
+    await waitFor(() => {
+      expect(screen.queryByText(zh.vaults.settings.passkey.noteRevokeRollbackPending)).toBeNull();
+      expect(screen.queryByRole('button', { name: zh.vaults.settings.passkey.openNow })).toBeNull();
+      expect((screen.getByRole('button', { name: '添加第二把' }) as HTMLButtonElement).disabled).toBe(false);
+      expect((screen.getByRole('button', { name: '更换' }) as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(callOrder).toEqual(['refresh', 'unlockPasskey', 'getVaultSettings']);
+    cleanup();
+
+    // User cancel stays quiet (no alarming alert); real failure shows inline error.
+    vault.hasPasskey.mockReturnValue(true);
+    vault.refresh.mockClear();
+    vault.unlockPasskey
+      .mockReset()
+      .mockRejectedValueOnce(Object.assign(new Error('cancelled'), { code: 'passkey_cancelled' }))
+      .mockRejectedValueOnce(Object.assign(new Error('unlock failed'), { code: 'passkey_uv_missing' }));
+    api.getVaultSettings.mockResolvedValue(settingsResponse(pendingPasskey));
+
+    await renderDialog('en');
+    const enBtn = await screen.findByRole('button', { name: en.vaults.settings.passkey.openNow });
+    fireEvent.click(enBtn);
+    await waitFor(() => expect(vault.unlockPasskey).toHaveBeenCalledTimes(1));
+    expect(vault.refresh).toHaveBeenCalledWith({ force: true, throwOnError: true });
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.openNow }));
+    expect(await screen.findByRole('alert')).toBeTruthy();
+  });
+
+  it('shows friendly discoveryFailed (without calling unlockPasskey) when refresh fails to load a root, and friendly prfUnavailableUnlock on passkey_prf_unavailable', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    const pendingPasskey: VaultPasskeyStatus = {
+      configured: true,
+      protected_count: 1,
+      key_count: 1,
+      max_keys: 2,
+      keys: [KEY_ONEPW],
+      revoke_rollback_pending: true,
+      can_add: false,
+      add_blocked_reason: 'revoke_rollback_pending',
+      can_change: false,
+      change_blocked_reason: 'revoke_rollback_pending',
+      can_reset: false,
+      is_owner: true,
+      legacy: false,
+    };
+
+    // (a) refresh() resolves without discovering a root (offline / sandbox unreachable) ->
+    //     shows discoveryFailed, never raw "vault-not-setup", and never calls unlockPasskey().
+    vault.hasPasskey.mockReturnValue(false);
+    vault.refresh.mockResolvedValue(undefined);
+    api.getVaultSettings.mockResolvedValue(settingsResponse(pendingPasskey));
+
+    await renderDialog('en');
+    fireEvent.click(await screen.findByRole('button', { name: en.vaults.settings.passkey.openNow }));
+    const discoveryAlert = await screen.findByRole('alert');
+    expect(discoveryAlert.textContent).toBe(en.vaults.protectedUnlock.errors.discoveryFailed);
+    expect(discoveryAlert.textContent).not.toContain('vault-not-setup');
+    expect(vault.refresh).toHaveBeenCalledWith({ force: true, throwOnError: true });
+    expect(vault.unlockPasskey).not.toHaveBeenCalled();
+    cleanup();
+
+    // (a2) refresh({ force: true, throwOnError: true }) rejects while an old root is still cached ->
+    //      shows discoveryFailed and never calls unlockPasskey() against the stale root.
+    vault.hasPasskey.mockReturnValue(true);
+    vault.refresh.mockRejectedValueOnce(new Error('vmk-discovery-failed'));
+    api.getVaultSettings.mockResolvedValue(settingsResponse(pendingPasskey));
+
+    await renderDialog('en');
+    fireEvent.click(await screen.findByRole('button', { name: en.vaults.settings.passkey.openNow }));
+    const forcedErrAlert = await screen.findByRole('alert');
+    expect(forcedErrAlert.textContent).toBe(en.vaults.protectedUnlock.errors.discoveryFailed);
+    expect(vault.unlockPasskey).not.toHaveBeenCalled();
+    cleanup();
+
+    // (b) unlockPasskey() rejects with passkey_prf_unavailable -> shows friendly prfUnavailableUnlock copy.
+    vault.hasPasskey.mockReturnValue(true);
+    vault.refresh.mockResolvedValue(undefined);
+    vault.unlockPasskey.mockRejectedValueOnce(
+      Object.assign(new Error('passkey-prf-unavailable'), { code: 'passkey_prf_unavailable' }),
+    );
+    api.getVaultSettings.mockResolvedValue(settingsResponse(pendingPasskey));
+
+    await renderDialog('zh');
+    fireEvent.click(await screen.findByRole('button', { name: zh.vaults.settings.passkey.openNow }));
+    const prfAlert = await screen.findByRole('alert');
+    expect(prfAlert.textContent).toBe(zh.vaults.protectedUnlock.errors.prfUnavailableUnlock);
+    expect(prfAlert.textContent).not.toContain('passkey-prf-unavailable');
+    expect(prfAlert.textContent).not.toBe(zh.vaults.settings.loadFailed);
+  });
+
+  it('shows spinner and aria-busy only on Open it now while unlocking, keeping Change and Add disabled without spinners', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    const pendingPasskey: VaultPasskeyStatus = {
+      configured: true,
+      protected_count: 1,
+      key_count: 1,
+      max_keys: 2,
+      keys: [KEY_ONEPW],
+      revoke_rollback_pending: true,
+      can_add: false,
+      add_blocked_reason: 'revoke_rollback_pending',
+      can_change: false,
+      change_blocked_reason: 'revoke_rollback_pending',
+      can_reset: false,
+      is_owner: true,
+      legacy: false,
+    };
+
+    let resolveUnlock!: () => void;
+    vault.hasPasskey.mockReturnValue(true);
+    vault.unlockPasskey.mockReturnValueOnce(new Promise<void>((resolve) => { resolveUnlock = resolve; }));
+    api.getVaultSettings.mockResolvedValue(settingsResponse(pendingPasskey));
+
+    await renderDialog('zh');
+    const openNowBtn = (await screen.findByRole('button', { name: zh.vaults.settings.passkey.openNow })) as HTMLButtonElement;
+    const changeBtn = screen.getByRole('button', { name: zh.vaults.settings.passkey.change }) as HTMLButtonElement;
+    const addBtn = screen.getByRole('button', { name: zh.vaults.settings.passkey.addSecond }) as HTMLButtonElement;
+
+    fireEvent.click(openNowBtn);
+
+    await waitFor(() => {
+      expect(openNowBtn.disabled).toBe(true);
+      expect(openNowBtn.getAttribute('aria-busy')).toBe('true');
+      expect(openNowBtn.querySelector('.animate-spin')).not.toBeNull();
+    });
+    expect(changeBtn.disabled).toBe(true);
+    expect(changeBtn.querySelector('.animate-spin')).toBeNull();
+    expect(addBtn.disabled).toBe(true);
+    expect(addBtn.querySelector('.animate-spin')).toBeNull();
+
+    resolveUnlock();
+    await waitFor(() => expect(openNowBtn.getAttribute('aria-busy')).toBeNull());
+  });
+
+  it('hides inline Open it now when revoke_rollback_pending is false, in desktop browser-handoff mode, or when blocked by entry issue', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    const pendingPasskey: VaultPasskeyStatus = {
+      configured: true,
+      protected_count: 2,
+      key_count: 1,
+      max_keys: 2,
+      keys: [KEY_ONEPW],
+      revoke_rollback_pending: true,
+      can_add: false,
+      add_blocked_reason: 'revoke_rollback_pending',
+      can_change: false,
+      change_blocked_reason: 'revoke_rollback_pending',
+      can_reset: false,
+      is_owner: true,
+      legacy: false,
+    };
+
+    // 1. revoke_rollback_pending === false -> hidden.
+    api.getVaultSettings.mockResolvedValue(settingsResponse({ ...pendingPasskey, revoke_rollback_pending: false, can_add: true, can_change: true }));
+    await renderDialog('zh');
+    await screen.findByText('保护着 2 个条目');
+    expect(screen.queryByRole('button', { name: zh.vaults.settings.passkey.openNow })).toBeNull();
+    cleanup();
+
+    // 2. needsBrowserForAdd (desktop shell) -> hidden even when revoke_rollback_pending is true.
+    (window as unknown as { __AVIBE_DESKTOP_SHELL__?: boolean }).__AVIBE_DESKTOP_SHELL__ = true;
+    api.getVaultSettings.mockResolvedValue(settingsResponse(pendingPasskey));
+    await renderDialog('zh');
+    expect(await screen.findByText(zh.vaults.settings.passkey.noteRevokeRollbackPending)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: zh.vaults.settings.passkey.openNow })).toBeNull();
+    Reflect.deleteProperty(window, '__AVIBE_DESKTOP_SHELL__');
+    cleanup();
+
+    // 3. blockedByEntry (non-secure non-localhost address) -> hidden.
+    vi.stubGlobal('location', new URL('http://192.168.1.20:5123'));
+    vi.stubGlobal('isSecureContext', false);
+    api.getVaultSettings.mockResolvedValue(settingsResponse(pendingPasskey));
+    await renderDialog('zh');
+    expect(await screen.findByText(zh.vaults.settings.passkey.noteRevokeRollbackPending)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: zh.vaults.settings.passkey.openNow })).toBeNull();
+  });
+
+  it('fences background passkey-status GETs so a stale response cannot overwrite a newer Strict policy save', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    const pendingPasskey: VaultPasskeyStatus = {
+      configured: true,
+      protected_count: 2,
+      key_count: 1,
+      max_keys: 2,
+      keys: [KEY_ONEPW],
+      revoke_rollback_pending: true,
+      can_add: false,
+      add_blocked_reason: 'revoke_rollback_pending',
+      can_change: false,
+      change_blocked_reason: 'revoke_rollback_pending',
+      can_reset: false,
+      is_owner: true,
+      legacy: false,
+    };
+    const clearedPasskey: VaultPasskeyStatus = {
+      ...pendingPasskey,
+      revoke_rollback_pending: false,
+      can_add: true,
+      add_blocked_reason: null,
+      can_change: true,
+      change_blocked_reason: null,
+    };
+    const strictPolicy = { windowSeconds: 600, strictApprovals: true, parentValueSealAllowed: true };
+
+    let resolveBgGet!: (res: VaultSettingsResult) => void;
+    const bgGetPromise = new Promise<VaultSettingsResult>((resolve) => {
+      resolveBgGet = resolve;
+    });
+
+    api.getVaultSettings
+      .mockResolvedValueOnce(settingsResponse(pendingPasskey))
+      .mockReturnValueOnce(bgGetPromise);
+    api.saveVaultSettings.mockResolvedValueOnce({
+      ok: true,
+      settings: { unlock_window_seconds: 600, strict_approvals: true, last_grant_ttl: 300 },
+      policy: strictPolicy,
+      passkey: pendingPasskey,
+    });
+
+    await renderDialog('en');
+    const strictSwitch = (await screen.findByRole('switch', { name: en.vaults.settings.strict })) as HTMLButtonElement;
+    expect(strictSwitch.getAttribute('aria-checked')).toBe('false');
+
+    // Background passkey-status notification starts a slow GET carrying stale strictApprovals: false.
+    notifyVaultPasskeyStatusChanged();
+    await waitFor(() => expect(api.getVaultSettings).toHaveBeenCalledTimes(2));
+
+    // User enables Strict approvals before that background GET finishes.
+    fireEvent.click(strictSwitch);
+    await waitFor(() => expect(api.saveVaultSettings).toHaveBeenCalledWith({ strict_approvals: true }));
+    await waitFor(() => expect(strictSwitch.getAttribute('aria-checked')).toBe('true'));
+    expect(getVaultSandboxPolicy().strictApprovals).toBe(true);
+
+    // Now the stale background GET resolves with relaxed policy + cleared passkey state.
+    resolveBgGet({
+      ok: true,
+      settings: { unlock_window_seconds: 600, strict_approvals: false, last_grant_ttl: 300 },
+      policy: BASE_POLICY,
+      passkey: clearedPasskey,
+    });
+
+    // Passkey state refreshes live, while Strict control and sandbox policy mirror stay strict!
+    await waitFor(() => {
+      expect(screen.queryByText(en.vaults.settings.passkey.noteRevokeRollbackPending)).toBeNull();
+    });
+    expect(strictSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(getVaultSandboxPolicy().strictApprovals).toBe(true);
   });
 });
 

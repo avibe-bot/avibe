@@ -40,7 +40,7 @@ def post(homes, monkeypatch, tmp_path):  # noqa: F811
     monkeypatch.setattr(mail_files, "root", lambda: tmp_path / "files")
     _open(homes)
     with homes.services["Two"].engine.begin() as conn:
-        conn.execute(models.state_meta.insert().values(key="letters.outside", value_json="true", updated_at="now"))
+        conn.execute(models.state_meta.update().filter_by(key="letters.outside").values(value_json="true"))
     homes.relay.outside = "open"
     _pull(homes)
 
@@ -86,8 +86,8 @@ def test_a_stranger_wakes_nobody_and_is_read_as_what_he_is(homes, shell, post): 
 
 
 @pytest.mark.parametrize("head,known,where,wakes,says", [
-    ({}, True, (None, None), True, "It comes from acme.example, and the address is in your user's Contacts; who wrote it"),
-    ({"from": "LI@acme.example"}, True, (None, None), True, "It comes from acme.example, and the address"),
+    ({}, True, (None, None), True, "Ordinary mail from an address in your user's Contacts. That acme.example sent it is proven; it was written outside this Avibe"),
+    ({"from": "LI@acme.example"}, True, (None, None), True, "That acme.example sent it is proven"),
     ({"proof": "no_rule"}, True, (None, None), True, "but acme.example offers no proof: anybody could have written this under it."),
     ({"proof": "failed"}, True, (None, "outside_posing"), False, "nothing proves that acme.example sent it: somebody may be posing"),
     ({"proof": "none"}, True, (None, "outside_unchecked"), False, "whether acme.example sent it could not be checked."),
@@ -308,7 +308,7 @@ def test_the_relays_word_is_remembered_and_an_older_one_still_gives_strangers(ho
 
 def test_without_our_switch_no_word_of_it(homes, post):  # noqa: F811
     with homes.services["Two"].engine.begin() as conn:
-        conn.execute(models.state_meta.delete().filter_by(key="letters.outside"))
+        conn.execute(models.state_meta.update().filter_by(key="letters.outside").values(value_json="false"))
     post()
     assert _rows(homes, "Two") == [] and len(homes.relay.strangers) == 1
 

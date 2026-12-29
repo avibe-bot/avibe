@@ -829,6 +829,7 @@ scenarios:
     kind: recovery
     layer: unit
     test:
+      - tests/test_model_hub_streamed_transport.py::test_first_output_flushes_prefix_and_blocks_replay
       - tests/test_model_hub_streamed_transport.py::test_transport_replay_scope
       - tests/test_model_hub_streamed_transport.py::test_stream_read_error_uses_private_replay_scope
       - tests/test_model_hub_streamed_transport.py::test_replacement_streams_live_and_cannot_replay_again
@@ -845,11 +846,12 @@ scenarios:
       - tests/test_model_hub_streamed_overload_lifecycle.py::test_vibey_overload_uses_backup_without_leaking_origin_or_pinned_content
       - tests/test_model_hub_streamed_overload_lifecycle.py::test_other_protocols_still_stream_before_terminal_and_never_replay
   - id: MH-RETRY-OVERLOAD-002
-    name: Buffered Responses withhold output and retain spool and upstream ownership through cancellation
+    name: OpenCode Responses withhold output and retain spool and upstream ownership through cancellation
     status: covered
     kind: recovery
     layer: unit
     test:
+      - tests/test_model_hub_streamed_overload_lifecycle.py::test_opencode_replaces_a_private_tool_attempt_without_exposing_it
       - tests/test_model_hub_streamed_overload_lifecycle.py::test_initial_response_waits_for_terminal_and_owns_spool_until_cleanup
       - tests/test_model_hub_streamed_overload_lifecycle.py::test_spool_io_failure_is_local_metered_and_never_replayed
       - tests/test_model_hub_streamed_overload_lifecycle.py::test_cancellation_during_replay_wait_keeps_only_the_metered_failed_attempt

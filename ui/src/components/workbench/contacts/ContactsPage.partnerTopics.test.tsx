@@ -13,7 +13,8 @@ import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationCon
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
 import type { BotCard, HarnessWaitsCountsResult, WorkbenchEventHandlers } from '@/lib/apiClient/types';
-import { TOPIC_LIST_DISABLED } from '@/lib/apiClient/domains/topicListApi';
+import { createTopicListApi, TOPIC_LIST_DISABLED } from '@/lib/apiClient/domains/topicListApi';
+import { createApiTransport } from '@/lib/apiClient/transport';
 import { nextBotActivityReadOrder, type Bot } from '@/lib/bots';
 import { APP_SHELL_SCROLL_ID } from '@/lib/mobileProjectsListMemory';
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
@@ -24,7 +25,10 @@ vi.mock('../CapabilityTabs', () => ({ CapabilityTabs: () => <div data-testid="ca
 
 import { ContactsPage } from './ContactsPage';
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 function createI18n() {
   const inst = i18next.createInstance();
@@ -282,5 +286,24 @@ describe('ContactsPage partner topics section', () => {
     mountContacts({ readPartnerTopicsPage: disabledRead });
     await waitFor(() => expect(disabledRead).toHaveBeenCalledTimes(1));
     expect(document.querySelector('[data-partner-topics]')).toBeNull();
+  });
+
+  it('shows 暂时读不到列表。 without a corner toast when readPartnerTopicsPage answers 500', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const showToast = vi.fn();
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => new Response(JSON.stringify({ error: 'internal' }), { status: 500 }));
+    const topicApi = createTopicListApi(
+      createApiTransport({ showToast, tRef: { current: ((key: string) => key) as never } }),
+    );
+
+    mountContacts({ readPartnerTopicsPage: topicApi.readPartnerTopicsPage });
+
+    expect(await screen.findByText('暂时读不到列表。')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '重试' })).toBeTruthy();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0][0])).toContain('/api/topic-list/page?partner=main');
+    expect(showToast).not.toHaveBeenCalled();
   });
 });

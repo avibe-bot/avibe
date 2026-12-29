@@ -21,7 +21,7 @@ import pytest
 from sqlalchemy import event
 
 from config.v2_config import V2Config
-from core import mail, mail_exchange, mail_exchange_work, mail_failures, mail_peer, mail_relay
+from core import mail, mail_exchange, mail_exchange_work, mail_failures, mail_names, mail_peer, mail_relay
 from core.mail import Address, MailStore
 from core.mail_exchange import MailExchange, Outcome, State
 from core.mail_exchange_work import ExchangeWork
@@ -70,7 +70,7 @@ class Homes:
             engine = get_cached_sqlite_engine()
             tables = [t for t in models.metadata.tables.values() if t.name.startswith("mail_")]
             models.metadata.create_all(engine, tables=[models.state_meta, models.agents, models.scopes, models.agent_sessions,
-                                                       models.runtime_records, models.agent_messages, *tables])
+                                                       models.runtime_records, models.agent_messages, *tables, models.session_turns, models.message_deliveries, models.messages])
             with engine.begin() as conn:
                 _seed(conn)
             self.services[name] = MailExchange(engine)
@@ -417,7 +417,7 @@ def test_preview_pause_restart_preserves_both_directions_and_withdrawal(homes):
     assert pending.outcome == Outcome.WAITING
     gate = models.state_meta
     with other.engine.begin() as conn:
-        conn.execute(gate.delete().filter_by(key="letters.preview"))
+        conn.execute(gate.update().filter_by(key="letters.preview").values(value_json="false"))
     calls, helper = homes.relay.calls.copy(), homes.pipes.calls.copy()
     homes.relay.advance(300)
     assert homes.tick("Two", restart=True) == State.OFF
@@ -430,7 +430,7 @@ def test_preview_pause_restart_preserves_both_directions_and_withdrawal(homes):
         assert conn.scalar(select(models.mail_names.c.name).filter_by(bot="bob", closed_at=None))
         assert conn.scalar(select(models.mail_outbox.c.state).filter_by(letter_id=pending.letter_id)) == "waiting"
         assert not conn.scalar(select(models.mail_letters.c.id).filter_by(route="incoming"))
-        conn.execute(gate.insert().values(key="letters.preview", value_json="true", updated_at="t"))
+        conn.execute(gate.update().filter_by(key="letters.preview").values(value_json="true"))
     assert homes.tick("Two", restart=True) == State.READY
     assert len(homes.received()) == 1 and homes.outcome("Two", pending.letter_id) == Outcome.ACCEPTED
     assert homes.tick("One") == State.READY
@@ -447,7 +447,7 @@ def test_pause_at_last_guard_does_not_send_or_withdraw(homes, monkeypatch):
         sealed = seal(*args, **kwargs)
         if kwargs["content"] != b"\0":
             with engine.begin() as conn:
-                conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
+                conn.execute(models.state_meta.update().filter_by(key="letters.preview").values(value_json="false"))
         return sealed
 
     monkeypatch.setattr(identity, "seal_letter", pause_after_sealing)
@@ -458,7 +458,7 @@ def test_pause_at_last_guard_does_not_send_or_withdraw(homes, monkeypatch):
     assert homes.tick("One", restart=True) == State.OFF
     assert relay.calls == calls and relay.live("One")
     with engine.begin() as conn:
-        conn.execute(models.state_meta.insert().values(key="letters.preview", value_json="true", updated_at="t"))
+        conn.execute(models.state_meta.update().filter_by(key="letters.preview").values(value_json="true"))
     assert homes.tick("One", restart=True) == State.OFF
     assert relay.calls["delete"] == 1 and not relay.live("One")
 
@@ -468,13 +468,13 @@ def test_no_preview_no_worker_or_key(homes):
 
     engine = homes.use("One").engine
     with engine.begin() as conn:
-        conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
+        conn.execute(models.state_meta.update().filter_by(key="letters.preview").values(value_json="false"))
     assert ExchangeWork(engine, None).scan(limit=1, occupied=set(), cursor=None) == ([], False)
     assert homes.tick("One") == State.OFF
     assert not identity.mail_key_path().exists() and not homes.pipes.calls and not homes.relay.calls
     assert not (mail_exchange.get_state_dir() / "mail-exchange.lock").exists()
     with engine.connect() as conn:
-        assert not conn.scalar(select(models.state_meta.c.key).where(models.state_meta.c.key.in_(("mail.exchange", "letters.preview"))))
+        assert not conn.scalar(select(models.state_meta.c.key).where(models.state_meta.c.key == "mail.exchange"))
 
 
 def test_off_scan_is_read_only_without_a_config_or_a_key(homes, monkeypatch):
@@ -694,6 +694,57 @@ def test_unavailable_before_registration_does_not_queue_a_letter(homes, status, 
     assert homes.send().outcome == Outcome.UNAVAILABLE
     assert server.calls == {"get": 1} and not homes.pipes.calls
     assert not MailStore(homes.use("One").engine).log()
+
+
+@pytest.mark.parametrize("answer, why", [
+    ((409, {"error": "rebind_required"}), "pair_again"), ((401, {"error": "invalid_device_secret"}), "pair_again"),
+    ((503, {"error": "unavailable"}), "later"), (None, "allow"),
+])
+def test_a_mailbox_that_is_not_registered_after_a_minute_says_why(homes, monkeypatch, answer, why):
+    """rk opened one, or thought so, and nobody could tell him which. The page has it from here: tests/test_mail_names.py."""
+    engine = homes.use("One").engine
+
+    def told():
+        with engine.connect() as conn:
+            return mail_names.waits(conn)
+
+    if answer:
+        homes.relay.override["get"] = answer
+    homes.pipes.locked = not answer
+    homes.tick("One")
+    assert told() is None  # Most are registered within seconds.
+    homes.relay.advance(61)
+    assert told() == why
+    heard = []
+    monkeypatch.setattr(mail_exchange, "publish_mailboxes_updated", lambda: heard.append(told()))
+    homes.relay.advance(3700)
+    homes.tick("One"), homes.tick("One")
+    assert heard == [why]  # A card that stands open asks for nothing by itself. Once is enough.
+    homes.tick("One", restart=True)
+    assert told() == why  # Since when is not forgotten with the service.
+    homes.relay.override["get"], homes.pipes.locked = (503, {"error": "unavailable"}), False
+    homes.relay.advance(3700)
+    homes.tick("One")
+    assert told() == "later"  # Another reason, and still since then.
+    del homes.relay.override["get"]
+    homes.relay.advance(3700)
+    assert homes.tick("One") == State.READY and told() is None and mail_names.waiting(engine) == (None, None)
+    homes.relay.override["pull"] = 503, {"error": "unavailable"}
+    homes.relay.advance(400), homes.tick("One")
+    pulls = homes.relay.calls["pull"]
+    assert told() is None  # Registered, and what comes then may be over in a moment.
+    homes.tick("One")
+    assert homes.relay.calls["pull"] == pulls  # A round in between that does not try again, and it takes nothing back.
+    homes.relay.advance(61)
+    assert told() == "later"
+    del homes.relay.override["pull"]
+    homes.relay.advance(400)
+    assert homes.tick("One") == State.READY and told() is None and mail_names.waiting(engine) == (None, None)
+
+
+def test_that_the_reason_cannot_be_written_stops_no_letter(homes, monkeypatch):
+    monkeypatch.setattr(mail_names, "waiting", lambda engine: 1 / 0)
+    assert homes.tick("One") == State.READY
 
 
 def test_existing_slot_and_empty_directory_are_not_permission_to_rotate(homes):

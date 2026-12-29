@@ -14,7 +14,8 @@ from aiohttp import WSMsgType, web
 
 from .attempt import confirm
 from .codec import FRAME_MS, MAX_FRAMES, NO_SPEECH_FRAMES, SHORT_CLIP_FRAMES, Codec, Utterance
-from .host import Host, HostFailure
+from .controls import DeviceControls
+from .host import REASONS, Host, HostFailure, failure_detail
 from .pairing import Pairing
 
 WAKE_IDS = {"xiaowai-xiaowai", "hi-xiaowai", "xiaowai-tongxue"}
@@ -32,8 +33,8 @@ PLAYBACK_SECONDS = 40  # tts/start to playback/drained, both echoes included.
 MAX_PLAYBACK_FRAMES = int((PLAYBACK_SECONDS - 2 * ACK_SECONDS) * 1000 // FRAME_MS)  # 30 s of speech.
 # Fixed vocabularies for diagnostics: nothing else is ever written.
 PHASES = ("hello", "trigger", "open", "start", "capture", "stop", "realtime", "stt", "answer", "tts", "playback", "settle")
-OUTCOMES = ("ok", "no_trigger", "no_speech", "not_heard", "farewell", "timeout", "deadline", "failed", "rejected",
-            "disconnected", "aborted", "ended", "cancelled")
+OUTCOMES = ("ok", "no_trigger", "no_speech", "silent", "not_heard", "farewell", "timeout", "deadline", "failed", "rejected",
+            "disconnected", "aborted", "ended", "cancelled", "interrupted")
 CODES = {"voice_capability_required", "invalid_wake", "control_mismatch", "invalid_drain_evidence",
          "unexpected_hello", "unexpected_detect", "unexpected_control", "unexpected_audio", "invalid_control",
          "queue_full", "device_disconnected", "device_aborted", "device_scope_ended", "request_mismatch",
@@ -41,9 +42,6 @@ CODES = {"voice_capability_required", "invalid_wake", "control_mismatch", "inval
          "deadline_expired", "invalid_device_request", "local_device_only", "invalid_scope_operation",
          "device_target_missing", "device_target_disabled", "device_target_not_bot", "device_target_backend",
          "device_target_model", "device_target_invalid", "invalid_audio", "truncated_cloud_wav", "deadline"}
-# Why the host could not do it (from its fixed list); the phase says which step: stt, answer or tts.
-REASONS = {"voice_unavailable", "voice_upstream_unavailable", "voice_response_too_large", "audio_too_large",
-           "invalid_speech", "speech_withheld", "invalid_device_id", "chat_failed"}
 AUDIO_PHASES = {"start", "capture", "stop"}  # Audio may arrive around the listen echoes.
 CONTROL_PHASES = {"hello", "trigger", "start", "stop", "playback"}  # Where an echo or event is due.
 AUDIO = {"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60}
@@ -57,8 +55,12 @@ class AudioSegment:
     discarded: bool = False
 
 
-class ScopeEnded(ValueError):
+class ScopeEnded(RuntimeError):
     """A device connection no longer owns permission to initiate work."""
+
+
+class _PlaybackUnavailable(ValueError):
+    """A complete, unstarted envelope is deterministically unplayable."""
 
 
 class ConnectionScope:
@@ -98,7 +100,7 @@ class ConnectionScope:
         return await self.spawn(invoke())
 
     async def call(self, action, **arguments):
-        if action not in {"open", "transcribe", "speech", "playback"}:
+        if action not in {"status", "open", "transcribe", "speech", "playback", "playback_unavailable", "chat_stream", "device_control"}:
             raise ValueError("invalid_scope_operation")
 
         async def invoke():
@@ -120,8 +122,13 @@ class ConnectionScope:
     async def prepare(self, request):
         return await self._effect(lambda: self.ws.prepare(request))
 
-    async def send_json(self, value):
-        await self._effect(lambda: self.ws.send_json(value))
+    async def send_json(self, value, *, deadline=None):
+        async def write():
+            # Pairing validation may block past the timer before asyncio can fire it.
+            if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+                raise asyncio.TimeoutError
+            await self.ws.send_json(value)
+        await self._effect(write)
 
     async def send_bytes(self, value):
         await self._effect(lambda: self.ws.send_bytes(value))
@@ -186,7 +193,9 @@ class Conversation:
         # the same room, so a new connection starts calibrated instead of from FLOOR_INIT.
         self.room = room
         self.conversation_id = None
+        self.session_mode = False
         self.session_id = str(uuid4())
+        self.controls = DeviceControls(self.session_id, scope.send_json)
         self.request_id = ""
         self.playback_id = ""
         self.codec = Codec()
@@ -197,6 +206,7 @@ class Conversation:
         self.turns = 0
 
     def _reject(self, code: str):
+        self.scope.ended = True
         self.closed_by = code
         raise ValueError(code)
 
@@ -210,6 +220,9 @@ class Conversation:
                 if not isinstance(payload, dict):
                     self._reject("invalid_control")
                 kind = payload.get("type")
+                if kind == "mcp" and self.controls.enabled:
+                    self.controls.receive(payload)
+                    continue
                 if kind == "abort":
                     self._reject("device_aborted")
                 if kind == "hello":
@@ -322,10 +335,30 @@ class Conversation:
             raise ValueError("invalid_wake")
         self.diagnostics("conversation", trigger="wake")
         self.phase = "open"
-        opened = await asyncio.wait_for(
-            self.host.call("open", device_id=self.device_id, bot=self.scope.pairing.read().get("bot", "main")),
-            OPEN_SECONDS)
+        async with asyncio.timeout(OPEN_SECONDS):
+            binding = self.scope.pairing.read()
+            if "binding_id" in binding:
+                status = await self.host.call("status")
+                policy = status.get("execution_policy")
+            else:
+                # Released v1 peers keep their old-host contract. A new host
+                # still refuses them at the managed Session admission gate.
+                policy = "device_voice_chat_v2"
+            if policy == "device_voice_session_v1":
+                opened = await self.host.call("open", device_id=self.device_id,
+                    binding_id=binding.get("binding_id"), generation=binding.get("generation"))
+                if opened.get("execution_policy") != policy:
+                    raise ValueError("host_voice_unavailable")
+            elif policy == "device_voice_chat_v2":
+                opened = await self.host.call("open", device_id=self.device_id, bot=binding.get("bot", "main"))
+            else:
+                raise ValueError("host_voice_unavailable")
+            self.session_mode = policy == "device_voice_session_v1"
         self.conversation_id = opened["conversation_id"]
+        # Older controllers cannot own the confirmation. Never send a tool
+        # before both ends have opted into the complete control turn.
+        if opened.get("device_control") is True:
+            self.controls.negotiate(hello["features"])
         return "wake"
 
     async def _turns(self):
@@ -359,7 +392,7 @@ class Conversation:
                 enter("stop")
                 await self.send("listen", "stop")
                 await self.ack("listen", "stop", discard_audio=True)
-                if not utterance.started:  # no_speech, or the wall clock ran out before any start.
+                if not utterance.started and not self.session_mode:  # Released isolated host behavior.
                     enter("settle")
                     log["outcome"] = "no_speech"
                     return  # Nobody spoke: the round ends quietly and the device returns to idle.
@@ -368,12 +401,15 @@ class Conversation:
                 if frames is None:
                     log["outcome"] = "farewell"
                     return
+                if frames == "silent":
+                    log["outcome"] = "silent" if utterance.started else "no_speech"
+                    return
                 if frames == "not_heard":
                     enter("settle")
                     log["outcome"] = "not_heard"
                     continue  # Nothing to answer: listen again; five quiet seconds end it as usual.
                 enter("settle")
-                log["outcome"] = "ok"
+                log["outcome"] = "interrupted" if frames == "interrupted" else "ok"
                 await asyncio.sleep(self.settling)
             except BaseException as caught:
                 error = caught
@@ -414,21 +450,32 @@ class Conversation:
     async def _reply(self, utterance: Utterance, deadline: float, enter, log) -> str | None:
         self.processing_started_ns = time.monotonic_ns()
         self.turn_log = log
+        if self.session_mode:
+            return await self._session_answer_and_play(utterance, deadline, enter, log)
         return await self._answer_and_play(utterance, deadline, enter, log)
 
     async def _transcribe(self, utterance, deadline):
         short = utterance.voiced_frames < SHORT_CLIP_FRAMES
+        session_mode = getattr(self, "session_mode", False)
+        # Managed transcription always verifies this capture before local controls.
+        context = ({"conversation_id": self.conversation_id, "request_id": self.request_id}
+                   if session_mode or not self.controls.enabled else {})
         try:
             transcript = await asyncio.wait_for(
                 self.host.call("transcribe", audio=base64.b64encode(utterance.wav()).decode("ascii"),
-                               conversation_id=self.conversation_id, request_id=self.request_id),
+                               **context, **({"short_clip": short} if session_mode else {})),
                 max(0.0, deadline - time.monotonic()))
         except ValueError as error:
             if isinstance(error, HostFailure) and error.detail is not None:
                 self.turn_log["stt_failure"] = error.detail
-            if short and getattr(error, "reason", None) == "voice_upstream_unavailable":
+            if not session_mode and short and getattr(error, "reason", None) == "voice_upstream_unavailable":
                 return "", "not_heard"
             raise
+        if session_mode and transcript.get("outcome") == "not_heard":
+            detail = failure_detail(transcript.get("failure_detail"))
+            if detail is not None:
+                self.turn_log["stt_failure"] = detail
+            return "", "not_heard"
         text = transcript["text"]
         words = re.sub(r"[\s。！？,.!?，、…]", "", text)
         if not words:
@@ -443,11 +490,116 @@ class Conversation:
         key = name + "_ms"
         self.turn_log[key] = min(self.turn_log.get(key, elapsed), elapsed)
 
+    async def _session_answer_and_play(self, utterance, deadline, enter, log):
+        """One bounded capture, one host-selected envelope, then validated drain.
+
+        No realtime or isolated-chat fallback can undo trusted Session refusal.
+        The Session submission outlives this connection; all audio work is awaited
+        here and cancellation propagates through the existing Host IPC context.
+        """
+        text = ""
+        if utterance.started:
+            enter("stt")
+            text, outcome = await self._transcribe(utterance, deadline - 16)
+            if outcome is None:
+                return None
+        if utterance.started and time.monotonic() >= deadline - 16:
+            raise asyncio.TimeoutError
+        enter("answer")
+        chunks = []
+        async def emit(event):
+            if event["event"] == "sentence":
+                chunks.append(event)
+                self._timing("first_sentence", event["at_ns"])
+        async with asyncio.timeout(max(0.0, deadline - 16 - time.monotonic())):
+            reply = await self.controls.run(text) if text else None
+            if reply is not None:
+                response = await self.host.call("device_control",
+                    conversation_id=self.conversation_id, request_id=self.request_id, text=text, output=reply)
+                await emit({"event": "sentence", "text": reply, "at_ns": time.monotonic_ns(),
+                            "segment_id": response["segment_id"]})
+        if reply is None:
+            # Keep twelve seconds for TTS and encoding after the reply fence.
+            response = await asyncio.wait_for(self.host.call("chat_stream", _emit=emit,
+                _admission_deadline=time.time() + max(0, deadline - 16 - time.monotonic()),
+                conversation_id=self.conversation_id, request_id=self.request_id, text=text),
+                max(0.0, deadline - 12 - time.monotonic()))
+        if response.get("outcome") == "silent":
+            return "silent"
+        outcome = "not_heard" if response.get("outcome") == "not_heard" else "played"
+        if not chunks:
+            raise ValueError("speech_withheld")
+        self._timing("answer_complete")
+        enter("tts")
+        queue = asyncio.Queue()
+        try:
+            async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+                for chunk in chunks:
+                    try:
+                        response = await self.host.call("speech", text=chunk["text"])
+                    except HostFailure as error:
+                        if error.reason == "invalid_speech":
+                            raise _PlaybackUnavailable("invalid_speech") from error
+                        raise
+                    audio = base64.b64decode(response["audio"], validate=True)
+                    future = asyncio.get_running_loop().create_future()
+                    future.set_result(audio)
+                    queue.put_nowait(AudioSegment(future, chunk["segment_id"]))
+                queue.put_nowait(None)
+            await self._play_complete(queue, deadline, enter, log)
+        except _PlaybackUnavailable as error:
+            # Only an acknowledged, pre-start deterministic failure can retire
+            # selected output. Provider/codec failures and lost drain remain retryable.
+            await asyncio.wait_for(self.host.call("playback_unavailable",
+                conversation_id=self.conversation_id, request_id=self.request_id,
+                segment_ids=[chunk["segment_id"] for chunk in chunks], reason=str(error)),
+                max(0.0, deadline - time.monotonic()))
+            return "silent"
+        return outcome
+
+    async def _play_complete(self, sentences, deadline, enter, log):
+        """Validate the whole Session envelope before playback's separate clock.
+
+        No sentence is cut away after speech starts to meet the byte/audio or
+        processing budget. The legacy incremental route keeps its own player.
+        """
+        encoded = []
+        count = 0
+        while (segment := await sentences.get()) is not None:
+            if time.monotonic() >= deadline:
+                raise ValueError("deadline")
+            frames = self.codec.output_frames(await segment.audio, reset=count == 0)
+            count += len(frames)
+            if time.monotonic() >= deadline:
+                raise ValueError("deadline")
+            encoded.append((segment.id, frames))
+        if not encoded:
+            raise ValueError("invalid_audio")
+        if count > MAX_PLAYBACK_FRAMES:
+            raise _PlaybackUnavailable("audio_too_long")
+        self._timing("first_audio_validated")
+        await asyncio.wait_for(self.host.call("playback",
+            conversation_id=self.conversation_id, request_id=self.request_id,
+            segment_ids=[segment_id for segment_id, _ in encoded], phase="started"),
+            max(0.0, deadline - time.monotonic()))
+        if time.monotonic() >= deadline:
+            raise ValueError("deadline")
+        played = []
+
+        async def frame_stream():
+            for segment_id, frames in encoded:
+                for frame in frames:
+                    yield frame
+                played.append(segment_id)
+
+        enter("playback")
+        await asyncio.wait_for(self._play(frame_stream(), log, played), PLAYBACK_SECONDS)
+
     async def _answer_and_play(self, utterance, deadline, enter, log):
         enter("realtime")
         # At most fifty 600-ms PCM segments, a host transition and two Vibey
-        # sentences, plus two fallback sentences and the terminal marker. Keep
-        # network completion independent of paced device playback.
+        # sentences, plus two fallback sentences, an interruption notice and
+        # the terminal marker. Network completion is independent of playback.
         sentences = asyncio.Queue(maxsize=64)
         tasks, realtime_segments, played = [], [], []
         failed = asyncio.get_running_loop().create_future()
@@ -506,40 +658,64 @@ class Conversation:
 
         async def answer():
             nonlocal outcome, producer_phase
-            try:
-                result = await self.host.voice_turn(self.conversation_id, self.request_id,
-                                                    base64.b64encode(utterance.wav()).decode("ascii"), emit=realtime_emit)
-                outcome = {"farewell": None, "not_heard": "not_heard", "played": "played"}[result.get("outcome", "played")]
-            except ScopeEnded:
-                raise
-            except (ValueError, asyncio.TimeoutError) as error:
-                if getattr(error, "reason", None) in {"chat_failed", "speech_withheld"}:
-                    producer_phase = "answer"
-                    raise
-                log["realtime_fallback"] = 1
-                if isinstance(error, HostFailure) and error.detail is not None:
-                    log["realtime_failure"] = error.detail
-                for segment in realtime_segments:
-                    if not segment.started:
-                        segment.discarded = True
-                        segment.audio.cancel()
-                producer_phase = "stt"
-                stage("stt")
-                # Already playing a realtime prefix? The wire phase must stay
-                # playback, so measure the fallback independently of enter().
-                started = time.monotonic()
+            # Realtime can speak before a transcript exists. Classify first only
+            # on boards that negotiated local voice tools.
+            if not self.controls.enabled:
                 try:
-                    text, outcome = await self._transcribe(utterance, deadline)
-                finally:
-                    log.setdefault("stt_ms", int((time.monotonic() - started) * 1000))
-                if outcome == "played":
-                    producer_phase = "answer"
-                    stage("answer")
+                    result = await self.host.voice_turn(self.conversation_id, self.request_id,
+                                                        base64.b64encode(utterance.wav()).decode("ascii"), emit=realtime_emit)
+                    outcome = {"farewell": None, "not_heard": "not_heard", "played": "played"}[result.get("outcome", "played")]
+                except ScopeEnded:
+                    raise
+                except (ValueError, asyncio.TimeoutError) as error:
+                    if getattr(error, "reason", None) in {"chat_failed", "speech_withheld", "chat_interrupted"}:
+                        producer_phase = "answer"
+                        raise
+                    log["realtime_fallback"] = 1
+                    if isinstance(error, HostFailure) and error.detail is not None:
+                        log["realtime_failure"] = error.detail
+                    for segment in realtime_segments:
+                        if not segment.started:
+                            segment.discarded = True
+                            segment.audio.cancel()
+                else:
+                    return
+            producer_phase = "stt"
+            stage("stt")
+            # Already playing a realtime prefix? The wire phase must stay
+            # playback, so measure transcription independently of enter().
+            started = time.monotonic()
+            try:
+                text, outcome = await self._transcribe(utterance, deadline)
+            finally:
+                log.setdefault("stt_ms", int((time.monotonic() - started) * 1000))
+            if outcome == "played":
+                producer_phase = "answer"
+                stage("answer")
+                reply = await self.controls.run(text)
+                if reply is None:
                     await self.host.answer(self.conversation_id, self.request_id, text, emit=emit)
+                else:
+                    recorded = await self.host.call("device_control", conversation_id=self.conversation_id,
+                                                    request_id=self.request_id, text=text, output=reply)
+                    await emit({"event": "sentence", "text": reply, "at_ns": time.monotonic_ns(),
+                                "segment_id": recorded["segment_id"]})
+        async def produce():
+            nonlocal outcome
+            try:
+                await answer()
+            except HostFailure as error:
+                if error.speech_notice is None:
+                    raise
+                # Preserve any complete sentences. The notice is local to this
+                # envelope, with no segment ID or model transcript attribution.
+                outcome = "interrupted"
+                log["host_reason"] = error.reason
+                await emit({"event": "sentence", "text": error.speech_notice, "at_ns": time.monotonic_ns()})
             self._timing("answer_complete")
             await sentences.put(None)
 
-        model = asyncio.create_task(guarded(None, answer))
+        model = asyncio.create_task(guarded(None, produce))
         playback = asyncio.create_task(self._play_sentences(sentences, deadline, enter, log, played))
         tasks.extend([model, playback])
         try:
@@ -549,7 +725,7 @@ class Conversation:
                 enter(phase)
                 raise error
             await playback
-            if outcome == "played" and not log.get("speech_frames"):
+            if outcome in {"played", "interrupted"} and not log.get("speech_frames"):
                 raise ValueError("invalid_audio")
             return outcome
         finally:

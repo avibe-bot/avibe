@@ -7,7 +7,7 @@ import { teamFixtures } from '../../shell/teamFixtures';
 import { settingsConfig } from '../settings/fixtures';
 import { phoneShell, workbenchFixtures } from '../workbench/fixtures';
 import photoUrl from '../../assets/blog-header-night.jpg';
-import { PICTURE_ID, SendCardsScene, ThreadsDeskScene, ThreadsPhoneScene, type ThreadsScene } from './mailThreadsScenes';
+import { PICTURE_ID, ProposalCardsScene, SendCardsScene, ThreadsDeskScene, ThreadsPhoneScene, type ThreadsScene } from './mailThreadsScenes';
 
 const shellBots = [
   bot('main', '', '你的第一联系人：和你商量，替你分派和跟进', { kind: 'mascot' }),
@@ -49,13 +49,14 @@ const designFrames = frames([
   phone('phone-stranger-info', '邮件 · 手机 · 点开说明：每个按钮会做什么', { open: 't_notion' }, { click: ['[aria-label="{t:contacts.mail.thread.whatTheButtonsDo}"]'] }),
   phone('phone-waiting', '邮件 · 手机 · 陌生人的来信，伙伴的回信等你发送', { open: 't_zhou' }, { height: 1100 }),
   phone('phone-waiting-first', '邮件 · 手机 · 第一次写给这个地址：等你发送', { open: 't_editor' }, { height: 1400 }),
+  phone('phone-waiting-from', '邮件 · 手机 · 伙伴有两个地址：等你发送时能换从哪个发', { open: 't_editor', froms: true }, { height: 1400 }),
   phone('phone-posing', '邮件 · 手机 · 用了李工的地址，没通过验证', { open: 't_posing' }),
   phone('phone-posing-long', '邮件 · 手机 · 冒名的地址很长：整个都在，不截断', { open: 't_posing', longAddress: true }),
-  phone('phone-strange-avibe', '邮件 · 手机 · 另一台 Avibe 上的陌生人：还不是好友', { open: 't_shu' }),
+  phone('phone-strange-avibe', '邮件 · 手机 · 另一台 Avibe 上的陌生人', { open: 't_shu' }),
   phone('phone-new-key', '邮件 · 手机 · 写过信，但它的钥匙换了', { open: 't_hang' }),
   phone('phone-waits', '邮件 · 手机 · 在通讯录里，但域名不提供证明', { open: 't_sun' }),
   phone('phone-nobody', '邮件 · 手机 · 信里没有能用的寄信地址', { open: 't_nobody' }),
-  phone('phone-strange-avibe-all', '邮件 · 手机 · 伙伴给它写过信的另一台 Avibe，还不是好友', { open: 't_bo' }),
+  phone('phone-strange-avibe-all', '邮件 · 手机 · 伙伴给它写过信的另一台 Avibe，不在通讯录里', { open: 't_bo' }),
   phone('phone-strangers', '邮件 · 手机 · 陌生人', { which: 'strangers' }),
   phone('phone-junk', '邮件 · 手机 · 垃圾箱', { which: 'junk' }),
   phone('phone-junk-thread', '邮件 · 手机 · 垃圾箱里的一封：为什么在这里，是谁判断的', { which: 'junk', open: 't_prize' }),
@@ -77,6 +78,7 @@ const designFrames = frames([
   desk('desktop-explained', '邮件 · 1440 的窗口 · 鼠标停在按钮上：它会做什么', { open: 't_notion' }, { hover: '[data-thread-act="add"]', wait: 600 }),
   desk('desktop-waiting-reply', '邮件 · 1440 的窗口 · 陌生人寄来一张图，伙伴的回信等你发送', { open: 't_zhou', letters: [0] }, { height: 1400 }),
   desk('desktop-waiting', '邮件 · 1440 的窗口 · 第一次写给这个地址：等你发送', { open: 't_editor' }, { height: 1100 }),
+  desk('desktop-waiting-from', '邮件 · 1440 的窗口 · 伙伴有两个地址：等你发送时能换从哪个发', { open: 't_editor', froms: true }, { height: 1100 }),
   desk('desktop-lookalike', '邮件 · 1440 的窗口 · 地址很像通讯录里的人：两个回答一样重', { open: 't_editor', lookalike: true }, { height: 1100 }),
   desk('desktop-complained', '邮件 · 1440 的窗口 · 有人标成了垃圾：写给通讯录里的人也先问', { open: 't_editor', why: 'complained' }, { height: 1100 }),
   desk('desktop-changed', '邮件 · 1440 的窗口 · 点的时候信已经改过：没有发出', { open: 't_editor', changed: true }, { height: 1100 }),
@@ -86,7 +88,7 @@ const designFrames = frames([
   desk('desktop-taken-back', '邮件 · 1440 的窗口 · 伙伴自己收回了', { open: 't_editor', state: 'taken_back' }, { height: 1100 }),
   desk('desktop-day-full', '邮件 · 1440 的窗口 · 今天的额度用完了', { open: 't_editor', state: 'day_full' }, { height: 1100 }),
   desk('desktop-uncertain', '邮件 · 1440 的窗口 · 发到一半断了', { open: 't_editor', state: 'uncertain' }, { height: 1100 }),
-  desk('desktop-friend', '邮件 · 1440 的窗口 · 好友的伙伴，没有标题', { open: 't_island' }),
+  desk('desktop-friend', '邮件 · 1440 的窗口 · 一位联系人，没有标题', { open: 't_island' }),
   desk('desktop-long', '邮件 · 1440 的窗口 · 很长的标题，没验证的陌生人', { open: 't_wang' }),
   desk('desktop-came-back', '邮件 · 1440 的窗口 · 我们的信退回来了', { open: 't_tang' }),
   desk('desktop-junk', '邮件 · 1440 的窗口 · 垃圾箱', { which: 'junk', open: 't_prize' }),
@@ -100,6 +102,16 @@ const designFrames = frames([
     route: ROUTE,
     fixtures,
     render: () => <SendCardsScene />,
+  },
+  {
+    name: 'phone-proposal-cards',
+    title: '邮件 · 手机 · 伙伴聊天里想加联系人：带理由的卡片，和回答后的两行',
+    width: 390,
+    height: 520,
+    status: 'shipped',
+    route: ROUTE,
+    fixtures,
+    render: () => <ProposalCardsScene />,
   },
 ]);
 

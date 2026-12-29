@@ -117,7 +117,7 @@ fn a_direct_only_instance_is_routed_before_its_first_load_from_its_first_open() 
         assert!(wiring.starts_at_creation(&target(ONE)));
         // An automatic instance that has never answered: only where a
         // window is routed live.
-        assert_eq!(wiring.starts_at_creation(&target(TWO)), routing == Routing::Live);
+        assert!(wiring.starts_at_creation(&target(TWO)));
         let session = wiring.open(target(ONE), material(), None, now);
         // Routed as it is made, whichever way this system routes.
         let routed = wiring.window_created(session, VIEW);

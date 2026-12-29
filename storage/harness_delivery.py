@@ -44,7 +44,7 @@ def _retire(conn: Connection, row: dict[str, Any], run_ids: list[str], reason: s
     if run_ids:
         settle_agent_runs_for_turn_in_connection(
             conn, run_ids, ok=False, error=reason,
-            delivery_failure={"reason": reason, "sent_time": row["current_attempt_opened_at"] or row["submitted_at"]},
+            delivery_failure={"reason": reason, "sent_time": (row["current_attempt_opened_at"] or row["submitted_at"])[:19] + "Z"},
         )
     _defer_queue_updated_from_connection(conn, row["session_id"])
 
@@ -209,13 +209,19 @@ def _overtakes(conn: Connection, run) -> int:
     return len(seqs)
 
 
+def reworded(metadata: dict, *, by: str | None) -> None:
+    """Whose words a Task has now, for the line it comes back under (``whose_note``). ``by``: None at a terminal, which can be
+    the user himself."""
+    metadata["words"] = {"by": by, "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+
+
 def whose_note(conn: Connection, run_ids: list[str], receiver: str) -> dict[str, str]:
     """Who wrote the words of each Task that comes back, and when, said in its line: a note is nobody's consent.
 
     A small model took "delete the old drafts", which it had written itself, for the yes the user had not given yet
     (Product, 2026-12-27). The Session that set it is on record with it; one set at a terminal names nobody. The Run took a
-    copy along with the words, so a change made since says nothing about these. A plan of a closing slip says so itself
-    (``core.session_plans.header``). Not a Watch: it brings what its command printed too, which can be the user's own yes.
+    copy along with the words, so a change made since says nothing about these. What a Session waits for says so itself
+    (``storage.matters.whose``). Not a Watch: it brings what its command printed too, which can be the user's own yes.
     """
     from storage.rooms import address_of
 
@@ -227,7 +233,7 @@ def whose_note(conn: Connection, run_ids: list[str], receiver: str) -> dict[str,
         try:
             facts = json.loads(metadata)
             words = facts.get("words") or {"by": (facts.get("created_by") or {}).get("caller", {}).get("session_id"), "at": created_at}
-            if facts.get("plan") or not words["by"]:
+            if not words["by"]:
                 continue
             when = ""
             with suppress(Exception):  # Without a time that can be read, the writer alone.

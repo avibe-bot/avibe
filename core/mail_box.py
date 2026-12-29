@@ -5,10 +5,11 @@ import json
 from sqlalchemy import case, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from core import mail, mail_failures, mail_fetch, mail_files, mail_names, mail_own
+from core import mail, mail_failures, mail_fetch, mail_files, mail_friends, mail_names, mail_outside, mail_own, mail_people
+from core.mail_friends import contacts
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.models import (
-    mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs,
+    mail_friend_work as work, mail_friends as friends, mail_known as known_to, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs,
     messages, runtime_records,
 )
 from config.v2_config import V2Config
@@ -44,6 +45,236 @@ def caller(conn, sid):
     return None
 
 
+_SHOWN_NAMES_CHUNK = 400
+
+
+def shown_names(conn, addresses) -> dict[str, str | None]:
+    """What each address is called in his Contacts, or None when absent or unnamed.
+
+    Covers partners of his own other Avibes (his name first, else ``display · avibe``),
+    active Avibe friends, and ordinary email addresses in Contacts. Every query is
+    bounded strictly to the requested addresses via primary-key or ``ix_mail_friends_label``
+    index lookups. Fails closed when letters are not offered or the instance is unbound.
+    """
+    requested = list(dict.fromkeys(str(addr) for addr in addresses if isinstance(addr, str) and addr))
+    if not requested:
+        return {}
+    empty = {addr: None for addr in requested}
+    if not offered(conn):
+        return empty
+    try:
+        cloud = V2Config.load(recover=False, persist_migrations=False).remote_access.vibe_cloud
+        if not cloud.is_runtime_paired():
+            return empty
+        origin = cloud.backend_url.strip().rstrip("/")
+        local = cloud.instance_id.strip()
+    except (OSError, ValueError):
+        return empty
+    if not origin or not local:
+        return empty
+    scope = dict(backend_origin=origin, local_instance_id=local)
+
+    avibe_labels: list[str] = []
+    seen_labels: set[str] = set()
+    avibe_names_by_label: dict[str, set[str]] = {}
+    outside_slots: list[str] = []
+    seen_outside: set[str] = set()
+    for addr in requested:
+        low = addr.lower()
+        local_part, sep, domain = low.rpartition("@")
+        if not sep or not local_part or not domain:
+            continue
+        stripped = domain.removesuffix(mail._SUFFIX) if domain.endswith(mail._SUFFIX) else domain
+        if "." in stripped:
+            if low not in seen_outside:
+                seen_outside.add(low)
+                outside_slots.append(low)
+        else:
+            avibe_names_by_label.setdefault(stripped, set()).add(local_part)
+            if stripped not in seen_labels:
+                seen_labels.add(stripped)
+                avibe_labels.append(stripped)
+
+    by_addr: dict[str, str | None] = {}
+    if avibe_labels:
+        own_rows: list[tuple[str, str]] = []
+        friend_rows = []
+        for offset in range(0, len(avibe_labels), _SHOWN_NAMES_CHUNK):
+            chunk = avibe_labels[offset : offset + _SHOWN_NAMES_CHUNK]
+            for row in conn.execute(
+                select(
+                    friends.c.instance_id,
+                    friends.c.label,
+                    friends.c.name,
+                    friends.c.nickname,
+                    friends.c.display_name,
+                    friends.c.added_by,
+                )
+                .filter_by(**scope)
+                .where(
+                    friends.c.label.in_(chunk),
+                    friends.c.state.in_(("friend", "stopped")),
+                    friends.c.blocked_at.is_(None),
+                )
+            ):
+                if row.added_by == mail_own.OWN:
+                    own_rows.append((row.instance_id, row.label))
+                else:
+                    friend_rows.append(row)
+        if friend_rows:
+            # Match mail_friends.contacts() / of() semantics (primary row, ALSO rows,
+            # pre-12-24 whole-Avibe rows, and per-address blocks) via bounded PK seeks.
+            who_slots = [
+                f"{partner_name}@{row.instance_id}"
+                for row in friend_rows
+                for partner_name in sorted(avibe_names_by_label.get(row.label.lower(), ()))
+            ]
+            also_nick_by_slot: dict[str, str | None] = {}
+            blocked_who: set[str] = set()
+            for offset in range(0, len(who_slots), _SHOWN_NAMES_CHUNK):
+                chunk = who_slots[offset : offset + _SHOWN_NAMES_CHUNK]
+                for wrow in conn.execute(
+                    select(work.c.kind, work.c.slot, work.c.payload_json)
+                    .filter_by(**scope)
+                    .where(
+                        work.c.kind.in_((mail_friends.ALSO, "blocked")),
+                        work.c.slot.in_(chunk),
+                    )
+                ):
+                    if wrow.kind == "blocked":
+                        blocked_who.add(wrow.slot)
+                    else:
+                        try:
+                            payload = json.loads(wrow.payload_json)
+                        except (TypeError, ValueError):
+                            continue
+                        nick = payload.get("nickname")
+                        also_nick_by_slot[wrow.slot] = (
+                            nick.strip() if isinstance(nick, str) and nick.strip() else None
+                        )
+            for row in friend_rows:
+                row_label = row.label.lower()
+                row_name = row.name.lower() if isinstance(row.name, str) and row.name else None
+                row_shown = (row.nickname or row.display_name or "").strip() or None
+                for partner_name in avibe_names_by_label.get(row_label, ()):
+                    who = f"{partner_name}@{row.instance_id}"
+                    if who in blocked_who:
+                        continue
+                    addr_key = f"{partner_name}@{row_label}"
+                    if row_name == partner_name:
+                        by_addr.setdefault(addr_key, row_shown)
+                    elif who in also_nick_by_slot:
+                        by_addr.setdefault(addr_key, also_nick_by_slot[who])
+                    elif row_name is None:
+                        by_addr.setdefault(addr_key, row_shown)
+        if own_rows:
+            own_label_by_id = dict(own_rows)
+            own_ids = list(own_label_by_id)
+            away_ids: set[str] = set()
+            own_names_by_id: dict[str, list[dict]] = {}
+            for offset in range(0, len(own_ids), _SHOWN_NAMES_CHUNK):
+                chunk = own_ids[offset : offset + _SHOWN_NAMES_CHUNK]
+                for wrow in conn.execute(
+                    select(work.c.kind, work.c.slot, work.c.payload_json)
+                    .filter_by(**scope)
+                    .where(
+                        work.c.kind.in_((mail_own.NAMES, mail_own.AWAY)),
+                        work.c.slot.in_(chunk),
+                    )
+                ):
+                    if wrow.kind == mail_own.AWAY:
+                        away_ids.add(wrow.slot)
+                    else:
+                        try:
+                            payload = json.loads(wrow.payload_json)
+                        except (TypeError, ValueError):
+                            continue
+                        names_list = payload.get("names")
+                        if isinstance(names_list, list):
+                            own_names_by_id[wrow.slot] = names_list
+            called_slots = [
+                f"{inst_id} {partner_name}"
+                for inst_id, avibe in own_label_by_id.items()
+                if inst_id not in away_ids
+                for partner_name in sorted(avibe_names_by_label.get(avibe.lower(), ()))
+            ]
+            own_called_by_slot: dict[str, str] = {}
+            for offset in range(0, len(called_slots), _SHOWN_NAMES_CHUNK):
+                chunk = called_slots[offset : offset + _SHOWN_NAMES_CHUNK]
+                for wrow in conn.execute(
+                    select(work.c.slot, work.c.payload_json)
+                    .filter_by(**scope, kind=mail_own.CALLED)
+                    .where(work.c.slot.in_(chunk))
+                ):
+                    try:
+                        payload = json.loads(wrow.payload_json)
+                    except (TypeError, ValueError):
+                        continue
+                    called_str = payload.get("name")
+                    if isinstance(called_str, str) and called_str.strip():
+                        own_called_by_slot[wrow.slot] = called_str.strip()
+            for inst_id, avibe in own_label_by_id.items():
+                if inst_id in away_ids:
+                    continue
+                for each in own_names_by_id.get(inst_id, ()):
+                    if not isinstance(each, dict) or not each.get("name"):
+                        continue
+                    partner_name = each["name"]
+                    addr_key = f"{partner_name}@{avibe}".lower()
+                    called_name = own_called_by_slot.get(f"{inst_id} {partner_name.lower()}")
+                    display = each.get("display")
+                    label = (
+                        called_name
+                        if called_name
+                        else f"{display.strip()} · {avibe}"
+                        if isinstance(display, str) and display.strip()
+                        else None
+                    )
+                    by_addr[addr_key] = label
+
+    if outside_slots and mail_names.outside_released(conn):
+        matched_outside: list[tuple[str, str]] = []
+        for offset in range(0, len(outside_slots), _SHOWN_NAMES_CHUNK):
+            chunk = outside_slots[offset : offset + _SHOWN_NAMES_CHUNK]
+            for row in conn.execute(
+                select(work.c.slot, work.c.payload_json)
+                .filter_by(**scope, kind=mail_people.KIND)
+                .where(work.c.slot.in_(chunk))
+            ):
+                matched_outside.append((row.slot, row.payload_json))
+        if matched_outside:
+            person_keys = list(dict.fromkeys(mail_outside.person(slot) for slot, _ in matched_outside))
+            shut: set[str] = set()
+            for offset in range(0, len(person_keys), _SHOWN_NAMES_CHUNK):
+                chunk = person_keys[offset : offset + _SHOWN_NAMES_CHUNK]
+                shut.update(
+                    conn.scalars(
+                        select(work.c.slot)
+                        .filter_by(**scope, kind="blocked")
+                        .where(work.c.slot.in_(chunk))
+                    )
+                )
+            for slot, payload_json in matched_outside:
+                if mail_outside.person(slot) in shut:
+                    continue
+                try:
+                    data = json.loads(payload_json)
+                except (TypeError, ValueError):
+                    continue
+                name = (data.get("nickname") or data.get("name") or "").strip() or None
+                by_addr.setdefault(slot.lower(), name)
+
+    def _lookup(addr: str) -> str | None:
+        key = addr.lower()
+        if key in by_addr:
+            return by_addr[key]
+        if key.endswith(mail._SUFFIX):
+            return by_addr.get(key.removesuffix(mail._SUFFIX))
+        return None
+
+    return {addr: _lookup(addr) for addr in requested}
+
+
 def describe(conn, out, bot, *, own=False, group=None):
     if not offered(conn):
         return
@@ -58,26 +289,31 @@ def describe(conn, out, bot, *, own=False, group=None):
     if group is not None:
         origin, local = config.remote_access.vibe_cloud.runtime_credentials()[:2]
         rows = conn.exec_driver_sql("""
-            SELECT 'writer', name FROM mail_names WHERE bot=? AND closed_at IS NULL AND writes_from=1
+            SELECT 'writer', name, NULL FROM mail_names WHERE bot=? AND closed_at IS NULL AND writes_from=1
             UNION ALL
-            SELECT CASE WHEN blocked_at IS NOT NULL THEN 'blocked' ELSE state END, name || '@' || label
+            SELECT CASE WHEN blocked_at IS NOT NULL THEN 'blocked' ELSE state END, name || '@' || label, nickname
               FROM mail_friends WHERE backend_origin=? AND local_instance_id=? AND state<>'ended' AND name IS NOT NULL
                 AND added_by IS NOT '@own'
             UNION ALL
-            SELECT 'waiting_for_user', json_extract(payload_json, '$.address') FROM mail_friend_work
+            SELECT 'waiting_for_user', json_extract(payload_json, '$.address'), NULL FROM mail_friend_work
               WHERE backend_origin=? AND local_instance_id=? AND kind='proposal' AND due_at>?
         """, (bot, origin, local, origin, local, mail._now().isoformat())).all()
-        items = [dict(address=address, state=state) for state, address in rows if state != "writer"]
-        items += [dict(address=f"{each['name']}@{entry['avibe']}", state="own", **({"display": each["display"]} if each["display"] else {}))
+        # `called` is his own name for them, `display` what they call themselves.
+        items = [dict(address=address, state=state, **({"called": his} if his else {})) for state, address, his in rows if state != "writer"]
+        items += [dict(address=f"{one.name}@{one.row.label}", state="blocked" if one.row.blocked_at else one.row.state, **({"called": one.nickname} if one.nickname else {}))
+                  for one in contacts(conn, dict(backend_origin=origin, local_instance_id=local)).values() if one.also]
+        items += [dict(address=f"{each['name']}@{entry['avibe']}", state="own", **{key: each[key] for key in ("called", "display") if each[key]})
                   for entry in mail_own.listed(conn, dict(backend_origin=origin, local_instance_id=local), {})[0] if entry["state"] == "friend"
                   for each in entry["names"]]
-        group["friends"] = dict(can_write=any(state == "writer" for state, _ in rows), items=sorted(items, key=lambda item: item["address"]))
-    label = mail.instance_label(config)
+        group["friends"] = dict(can_write=any(state == "writer" for state, *_ in rows), items=sorted(items, key=lambda item: item["address"]))
+    from core.mail_exchange_work import registered
+
+    label = mail.instance_label(config) + mail_names.address_suffix(conn)
     c = names.c
     query = select(c.name, c.writes_from).where(c.bot == bot, c.closed_at.is_(None), ~c.removed)
     query = query.add_columns(c.note) if own else query.where(c.writes_from)
     addresses = []
-    for row in conn.execute(query.order_by(c.writes_from.desc(), c.name)):
+    for row in conn.execute(query.order_by(c.writes_from.desc(), c.name)).all() if registered(conn, config) and not mail_names.opening(conn, bot) else ():  # Else nobody reaches it yet.
         item = dict(address=f"{row.name}@{label}", writes_from=row.writes_from)
         if own and row.note:
             item["note"] = row.note
@@ -166,7 +402,7 @@ def _state(row, now):
         return "not_certain", "unconfirmed"
     if row.state == "accepted" and row.accepted_at and row.accepted_at <= (now - timedelta(days=14)).isoformat():
         return "not_certain", "expired"
-    if row.state == "waiting" and row.reason in ("asks_stranger", "asks_automatic", "asks_complained"):
+    if row.state in ("waiting", "asks") and row.reason in ("asks_stranger", "asks_automatic", "asks_complained"):
         return "waiting_for_your_user", row.reason
     if row.state in ("waiting", "accepted"):
         return "waiting", None
@@ -227,7 +463,7 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
         if not history:
             # Drive the lookup by the live states, recent endings and remaining notice debt.
             query = query.where(c.id.in_(text("""
-                SELECT row_id FROM mail_outbox WHERE state='waiting' OR (state='accepted' AND accepted_at>:relay)
+                SELECT row_id FROM mail_outbox WHERE state IN ('waiting', 'asks') OR (state='accepted' AND accepted_at>:relay)
                 UNION ALL SELECT row_id FROM mail_numbers WHERE ended_at>:week
                 UNION ALL SELECT value FROM json_each(:unseen)
                 UNION ALL SELECT id FROM mail_letters WHERE from_bot=:sender AND date>:week AND route='outgoing'
@@ -369,10 +605,13 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
     contact = select(work.c.id).join(refs, (refs.c.backend_origin == work.c.backend_origin) & (
         refs.c.local_instance_id == work.c.local_instance_id)).where(
         c.outside.is_not(None), refs.c.row_id == c.id, work.c.kind == "outside", work.c.slot == func.lower(c.from_addr)).exists()
+    wrote = select(known_to.c.who).join(refs, (refs.c.backend_origin == known_to.c.backend_origin) & (
+        refs.c.local_instance_id == known_to.c.local_instance_id)).where(
+        c.outside.is_not(None), refs.c.row_id == c.id, known_to.c.bot == bot, known_to.c.who == func.lower(c.from_addr)).exists()
     own = select(friends.c.entry_id).join(refs, (refs.c.backend_origin == friends.c.backend_origin) & (
         refs.c.local_instance_id == friends.c.local_instance_id)).where(
         refs.c.row_id == c.id, friends.c.instance_id == c.peer_instance_id, friends.c.added_by == mail_own.OWN).exists()
-    bodies = select(c.id, c.body, c.subject, c.quiet, c.read_at, c.outside, answer.label("answers"), contact.label("known"), own.label("own")).where(
+    bodies = select(c.id, c.body, c.subject, c.quiet, c.read_at, c.outside, answer.label("answers"), contact.label("known"), wrote.label("wrote"), own.label("own")).where(
         c.id.in_(list(selected)))
     for row in conn.execute(bodies):
         item = selected[row.id]
@@ -384,7 +623,7 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
         if row.own:
             item["own"] = True
         if row.outside:
-            _outside(conn, bot, row.id, item, dict(json.loads(row.outside), known=bool(row.known)), row.quiet)
+            _outside(conn, bot, row.id, item, dict(json.loads(row.outside), known=bool(row.known), wrote=bool(row.wrote)), row.quiet)
         elif row.quiet:
             item["blocked"] = True
         items.append(item)
@@ -404,7 +643,7 @@ def _outside(conn, bot, uid, item, facts, quiet):
         item["text"] = shown[:mail_files.SHOWN].decode(errors="ignore")
     else:
         facts["whole"] = None
-    item["outside"] = {key: facts[key] for key in ("proof", "known", "name", "cut", "files", "whole", "missing", "more")}
+    item["outside"] = {key: facts[key] for key in ("proof", "known", "wrote", "name", "cut", "files", "whole", "missing", "more")}
     if not quiet:
         from core.mail_sending import answer
 
@@ -441,9 +680,9 @@ def withdraw(conn, bot, number, *, address=None):
     fields = dict(number=number, address=row.address.removesuffix(mail._SUFFIX), letter=True)
     if row.reason == "taken_back":
         return dict(ok=True, already=True, **fields)
-    if row.state == "waiting" and row.attempted_at is None:
+    if row.state in ("waiting", "asks") and row.attempted_at is None:
         changed = conn.execute(outbox.update().where(o.row_id.in_(owned.with_only_columns(letters.c.id)),
-                               o.state == "waiting", o.attempted_at.is_(None)).values(
+                               o.state == row.state, o.attempted_at.is_(None)).values(
             state="failed", reason="taken_back", sealed=None, sealed_at=None, sealed_for=None))
         if changed.rowcount != 1:
             raise RuntimeError("mailbox_changed")

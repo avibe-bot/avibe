@@ -11,6 +11,8 @@ from config.v2_config import V2Config
 from core import mail, mail_friends, mail_list, mail_names, mail_pages, mail_quiet
 from core.mail import Address
 from storage import models
+from storage.db import get_cached_sqlite_engine
+from tests.mail_relay_double import stopped
 from tests.test_mail import _read_letters
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_friend_settings import _api
@@ -88,6 +90,19 @@ def _narrowed(homes):  # noqa: F811
     listed = {row["id"] for box in ("all", "junk") for row in _all(homes, box=box)}
     for uid in letters - listed:
         assert [_api(homes, "Two", action, 409, id=uid)["error"] for action in ("thread", "seen")] == ["changed"] * 2
+
+
+def test_the_marks_of_a_letter_are_taken_out_and_those_of_a_mail_stand_as_it_goes(homes, post):  # noqa: F811
+    """A partner writes Markdown to a partner. An ordinary mail is plain text: whoever gets it sees the marks, so his page shows them too."""
+    _mixed(homes, post)
+    body = "## Hello\n\n- I am `pm@alex`, **the first** one\n- see [the page](https://acme.example/x)\n\n```sh\nls *.md\n```\n2 * 3"
+    _write(homes, models.mail_letters.update().values(body=body))
+    rows = _all(homes) + _all(homes, box="junk")
+    assert {row["ordinary"] for row in rows} == {True, False}
+    for row in rows:
+        assert row["first"] == (" ".join(body.split()) if row["ordinary"] else "Hello I am pm@alex, the first one see the page ls *.md 2 * 3")
+        assert {letter["text"] for letter in _open(homes, row["id"])["letters"]} == {body}  # Opened, each stands as it was written.
+    assert {row["newest"]["text"] for row in _threads(homes)} == {row["first"] for row in _all(homes)}
 
 
 def test_whatever_the_list_has_stands_in_one_thread(out, post, monkeypatch):
@@ -329,8 +344,9 @@ def test_only_the_direct_owner_in_his_own_browser(management_http, monkeypatch):
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_kind = "personal"
     config.save()
+    stopped(get_cached_sqlite_engine(), "letters.preview")
     assert client.get(path).get_json() == dict(available=False, reason="not_offered")
-    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
+    stopped(get_cached_sqlite_engine(), "letters.strangers", "letters.outside")
     for wrong in ("?id=entry", "?box=all&box=junk", "/thread", "/thread?id=x&session=y"):
         assert client.get(path + wrong).status_code == 403, wrong
     for wrong in ("?card=" + "x" * 257, "?box=other", "?box=", "?pages=0", "?pages=x", "?bot=%00", "/thread?id="):

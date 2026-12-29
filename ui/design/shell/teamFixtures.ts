@@ -96,7 +96,7 @@ export const fullFixtures: WorkbenchFixtures = {
   unreadBySession: { ses_main: 1, ses_cso: 2, ses_demo_cache: 3 },
 };
 
-/** An install from before the limit, over it: it keeps every Bot, and the strip scrolls sideways. */
+/** An install from before the limit, over it: it keeps every Bot, and the strip scrolls. */
 export const manyBots = [
   ...fullTeam,
   bot('qa', '测试', '回归清单与缺陷复现', { kind: 'emoji', emoji: '🧪', hue: 265 }),

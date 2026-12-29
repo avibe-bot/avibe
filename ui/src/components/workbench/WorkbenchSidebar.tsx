@@ -1009,6 +1009,7 @@ const SidebarInboxControl: React.FC<{
     badgeTotal,
     unreadSessions,
     inboxSessions,
+    firstLetters,
     loading: inboxLoading,
     feedStatus: inboxFeedStatus,
     refresh: refreshInbox,
@@ -1133,6 +1134,7 @@ const SidebarInboxControl: React.FC<{
       {popoverOpen && (
         <InboxHoverPopover
           sessions={inboxSessions}
+          firstLetters={firstLetters}
           unreadBySession={unreadBySession}
           categoryBySession={categoryBySession}
           markedUnread={markedUnread}

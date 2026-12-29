@@ -14,7 +14,7 @@ import stat
 import subprocess
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Literal, Mapping
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping
 
 import psutil
 
@@ -47,6 +47,8 @@ class ProcessIdentity:
     # is not the same as absent (``worker_fingerprint`` is then ``None`` too).
     marker_readable: bool = True
     other_home: bool = False
+    home_readable: bool = True
+    other_user: bool = False  # Only checked on POSIX when the environment is unreadable.
 
 
 @dataclass(frozen=True)
@@ -77,8 +79,8 @@ def process_identity_subprocess_env(marker: str, base: Mapping[str, str] | None 
     return env
 
 
-def process_belongs_to_another_home(env: Mapping[str, str]) -> bool:
-    """Only two existing, distinct directories prove a copy, not a move or alias.
+def process_belongs_to_another_home(env: Mapping[str, str]) -> bool | None:
+    """True for a copy, False for local/moved/legacy, None for a failed comparison.
 
     The path travels with the live worker, never with the copied database. It
     can veto a signal, never authorize one. Older workers have no such path.
@@ -87,17 +89,20 @@ def process_belongs_to_another_home(env: Mapping[str, str]) -> bool:
     if not isinstance(prior, str) or not os.path.isabs(prior):
         return False
     try:
-        owner = os.stat(prior)
+        try:
+            owner = os.stat(prior)
+        except FileNotFoundError:
+            return False  # The original directory moved.
         here = os.stat(paths.get_vibe_remote_dir())
     except (OSError, ValueError):
-        return False
+        return None  # A denied stat is not evidence of a move.
     return bool(
         owner.st_ino and here.st_ino and stat.S_ISDIR(owner.st_mode) and stat.S_ISDIR(here.st_mode)
         and not os.path.samestat(owner, here)
     )
 
 
-def pid_belongs_to_another_home(pid: int) -> bool:
+def pid_belongs_to_another_home(pid: int) -> bool | None:
     """For recorded servers with their own identity proofs, apply just the live-home veto."""
     try:
         env = psutil.Process(pid).environ()
@@ -216,12 +221,17 @@ def process_identity_is_foreign(expected: PersistedProcessIdentity, live: Proces
 def process_identity_recycled(expected: PersistedProcessIdentity, live: ProcessIdentity) -> bool:
     """Whether the recorded pid now provably belongs to another process.
 
-    Only a different birth time AND a readable environment without the matching
-    marker says so; a marker match wins over a shifted birth time, and an
-    unreadable marker proves nothing either way.
+    A matching marker wins over a shifted birth time. With the environment
+    denied, only a different real UID or a distinct Windows creation stamp
+    proves reuse. POSIX wall-clock birth times can shift under a live worker.
     """
 
-    return live.marker_readable and live.create_time != expected.create_time and not _marker_matches(expected, live)
+    if not live.marker_readable:
+        return live.other_user or (
+            os.name == "nt" and math.isfinite(live.create_time) and live.create_time > 0
+            and abs(live.create_time - expected.create_time) > 1.0
+        )
+    return live.create_time != expected.create_time and not _marker_matches(expected, live)
 
 
 def _open_process_identity(pid: int) -> tuple[psutil.Process, ProcessIdentity]:
@@ -229,7 +239,7 @@ def _open_process_identity(pid: int) -> tuple[psutil.Process, ProcessIdentity]:
     create_time = float(process.create_time())
     worker_fingerprint = None
     marker_readable = True
-    other_home = False
+    other_user = False
     try:
         env = process.environ()
         marker = env.get(PROCESS_IDENTITY_ENV)
@@ -243,6 +253,12 @@ def _open_process_identity(pid: int) -> tuple[psutil.Process, ProcessIdentity]:
     except (psutil.Error, OSError):
         marker = None
         marker_readable = False
+        other_home = None  # The same denied read hid the home stamp too.
+        if os.name != "nt":
+            try:
+                other_user = process.uids().real != os.getuid()
+            except (psutil.Error, OSError, AttributeError):
+                pass  # No readable owner is not evidence of a stranger.
     if isinstance(marker, str) and marker:
         worker_fingerprint = fingerprint_process_marker(marker)
     return process, ProcessIdentity(
@@ -250,8 +266,62 @@ def _open_process_identity(pid: int) -> tuple[psutil.Process, ProcessIdentity]:
         create_time=create_time,
         worker_fingerprint=worker_fingerprint,
         marker_readable=marker_readable,
-        other_home=other_home,
+        other_home=other_home is True,
+        home_readable=other_home is not None,
+        other_user=other_user,
     )
+
+
+class _RecoveryReads:
+    """One retry budget per tree, shared by discovery, TERM and KILL. Never cache proof."""
+
+    def __init__(
+        self, logger: logging.Logger, label: str, expected: PersistedProcessIdentity, *, retry_reads: bool = True,
+    ) -> None:
+        self.expected = expected
+        self.logger = logger
+        self.label = label
+        self.delays = iter((0.05, 0.2, 0.55) if retry_reads else ())
+        self.remaining = 1.0
+
+    def retry(self) -> bool:
+        # Charge time spent waiting for proof, not the TERM grace period.
+        delay = next(self.delays, None)
+        if delay is None or delay >= self.remaining:
+            return False
+        started = time.monotonic()
+        time.sleep(delay)
+        self.remaining -= time.monotonic() - started
+        return self.remaining > 0
+
+    def read(self, pid: int) -> tuple[psutil.Process, ProcessIdentity] | None:
+        try:
+            process, live = _open_process_identity(pid)
+        except (psutil.NoSuchProcess, ProcessLookupError):
+            raise
+        except (psutil.Error, OSError, ValueError):
+            return None
+        # No home lookup can turn a different marker into ours.
+        if live.marker_readable and (live.home_readable or not _marker_matches(self.expected, live)):
+            return process, live
+        if pid == self.expected.pid and process_identity_recycled(self.expected, live):
+            return process, live  # Only the leader can be compared with its recorded birth.
+        return None
+
+    def open(self, pid: int) -> tuple[psutil.Process, ProcessIdentity]:
+        while (result := self.read(pid)) is None:
+            if not self.retry():
+                self.logger.warning("%s pid=%s: unreadable worker identity", self.label, pid)
+                raise psutil.AccessDenied(pid)
+        return result
+
+    def mismatch(self, live: ProcessIdentity) -> None:
+        reason = "another marker" if live.worker_fingerprint else "missing marker"
+        if not live.marker_readable:
+            reason = "recycled pid"
+        elif live.other_home and _marker_matches(self.expected, live):
+            reason = "another home"
+        self.logger.warning("%s pid=%s: %s", self.label, live.pid, reason)
 
 
 def inspect_process_identity(pid: int) -> ProcessIdentity | None:
@@ -328,26 +398,15 @@ def _safe_signal_known_process_group(
     *,
     expected_identity: PersistedProcessIdentity | None = None,
     require_leader: bool = True,
+    recovery: _RecoveryReads | None = None,
 ) -> bool:
     if os.name == "nt" or not hasattr(os, "getpgid") or not hasattr(os, "killpg"):
         return False
-    try:
-        own_pgid = os.getpgrp()
-    except Exception:
-        logger.debug("Failed to inspect the service process group while signaling %s pid=%s", label, pid, exc_info=True)
-        return False
-    if pgid == own_pgid:
-        logger.error(
-            "Refusing to signal %s process group for pid=%s because it matches the avibe service pgid=%s",
-            label,
-            pid,
-            own_pgid,
-        )
-        return False
     if expected_identity is not None:
+        recovery = recovery or _RecoveryReads(logger, label, expected_identity)
         if require_leader:
             try:
-                _process, live_identity = _open_process_identity(expected_identity.pid)
+                _process, live_identity = recovery.open(expected_identity.pid)
                 live_pgid = os.getpgid(expected_identity.pid)
             except (ProcessLookupError, psutil.NoSuchProcess):
                 logger.warning(
@@ -364,20 +423,37 @@ def _safe_signal_known_process_group(
                     exc_info=True,
                 )
                 return False
-            if live_pgid != pgid or not process_identity_matches(expected_identity, live_identity):
+            if not process_identity_matches(expected_identity, live_identity):
+                recovery.mismatch(live_identity)
+                return False
+            if live_pgid != pgid:
                 logger.warning(
-                    "Refusing to signal %s process group pgid=%s because its supervisor identity changed",
+                    "Refusing to signal %s process group pgid=%s because its supervisor moved",
                     label,
                     pgid,
                 )
                 return False
-        elif not process_group_matches_identity(pgid, expected_identity, logger, label):
+        elif process_group_identity_status(pgid, expected_identity, logger, label, recovery=recovery) != "match":
             logger.warning(
                 "Refusing to signal %s process group pgid=%s without a matching supervisor marker",
                 label,
                 pgid,
             )
             return False
+    # Recheck our own group after any wait for worker proof.
+    try:
+        own_pgid = os.getpgrp()
+    except Exception:
+        logger.debug("Failed to inspect the service process group while signaling %s pid=%s", label, pid, exc_info=True)
+        return False
+    if pgid == own_pgid:
+        logger.error(
+            "Refusing to signal %s process group for pid=%s because it matches the avibe service pgid=%s",
+            label,
+            pid,
+            own_pgid,
+        )
+        return False
     try:
         logger.info(
             "Signaling %s process group pgid=%s pid=%s signal=%s service_pgid=%s",
@@ -449,13 +525,52 @@ def process_group_exists(pgid: int, logger: logging.Logger, label: str) -> bool:
     return _process_group_exists(pgid, logger, label)
 
 
+def _group_identities(pgid: int, recovery: _RecoveryReads | None) -> Iterator[ProcessIdentity | None]:
+    # The user command may be permanently unreadable. Give the anchor a
+    # chance before sleeping, then revisit only unreadable members, together.
+    candidates: Iterable[int] = (p.info.get("pid") for p in psutil.process_iter(["pid"]))
+    while True:
+        unreadable = []
+        for pid in candidates:
+            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+                continue
+            try:
+                if os.getpgid(pid) != pgid:
+                    continue
+            except (OSError, ValueError, OverflowError):
+                continue
+            if recovery is None:
+                yield inspect_process_identity(pid)
+                continue
+            try:
+                result = recovery.read(pid)
+                if result is None:
+                    unreadable.append(pid)
+                elif os.getpgid(pid) == pgid:
+                    yield result[1]
+            except (psutil.NoSuchProcess, OSError):
+                yield None
+        if not unreadable or recovery is None:
+            return
+        if not recovery.retry():
+            recovery.logger.warning("%s pgid=%s: unreadable worker identity", recovery.label, pgid)
+            yield None
+            return
+        candidates = unreadable
+
+
 def process_group_identity_status(
     pgid: int,
     expected_identity: PersistedProcessIdentity,
     logger: logging.Logger,
     label: str,
+    *,
+    recovery: _RecoveryReads | None = None,
 ) -> str:
-    """Return match, foreign, mismatch, or unknown for a persisted process group."""
+    """Return match, foreign, home_unknown, mismatch, or unknown for a persisted group.
+
+    A marker with an unreadable home still proves activity, not authority to signal.
+    """
     if (
         os.name == "nt"
         or not isinstance(pgid, int)
@@ -466,28 +581,19 @@ def process_group_identity_status(
         return "unknown"
     saw_marker = False
     saw_unverified_member = False
+    nonmatching_member = None
     try:
-        processes = psutil.process_iter(["pid"])
-        for process in processes:
-            pid = process.info.get("pid")
-            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-                continue
-            try:
-                if os.getpgid(pid) != pgid:
-                    continue
-            except (ProcessLookupError, PermissionError):
-                continue
-            except Exception:
-                logger.debug(
-                    "Failed to inspect %s process group member pid=%s",
-                    label,
-                    pid,
-                    exc_info=True,
-                )
-                continue
-            live_identity = inspect_process_identity(pid)
+        for live_identity in _group_identities(pgid, recovery):
             if live_identity is not None and _marker_matches(expected_identity, live_identity):
+                if not live_identity.home_readable:
+                    return "home_unknown"
+                if recovery and live_identity.other_home:
+                    recovery.mismatch(live_identity)
                 return "foreign" if live_identity.other_home else "match"
+            if recovery and live_identity is not None:
+                # An unmarked command alongside its anchor is normal. Report
+                # a mismatch only if no member can vouch for the group.
+                nonmatching_member = live_identity
             if (
                 live_identity is None
                 or live_identity.create_time < expected_identity.create_time
@@ -503,24 +609,9 @@ def process_group_identity_status(
             pgid,
             exc_info=True,
         )
+    if recovery and nonmatching_member is not None:
+        recovery.mismatch(nonmatching_member)
     return "mismatch" if saw_marker and not saw_unverified_member else "unknown"
-
-
-def process_group_matches_identity(
-    pgid: int,
-    expected_identity: PersistedProcessIdentity,
-    logger: logging.Logger,
-    label: str,
-) -> bool:
-    return (
-        process_group_identity_status(
-            pgid,
-            expected_identity,
-            logger,
-            label,
-        )
-        == "match"
-    )
 
 
 def _wait_for_process_group_exit(
@@ -546,6 +637,7 @@ def terminate_process_group_by_pgid(
     *,
     expected_identity: PersistedProcessIdentity,
     terminate_timeout: float = DEFAULT_PROCESS_TERMINATE_TIMEOUT_SECONDS,
+    recovery: _RecoveryReads | None = None,
 ) -> bool:
     """Terminate a persisted isolated group after its original leader exited."""
     if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 0:
@@ -566,6 +658,7 @@ def terminate_process_group_by_pgid(
         return False
     if not _process_group_exists(pgid, logger, label):
         return True
+    recovery = recovery or _RecoveryReads(logger, label, expected_identity)
     if not _safe_signal_known_process_group(
         pgid,
         expected_identity.pid,
@@ -573,6 +666,7 @@ def terminate_process_group_by_pgid(
         logger,
         label,
         expected_identity=expected_identity,
+        recovery=recovery,
         require_leader=False,
     ):
         return False
@@ -587,6 +681,7 @@ def terminate_process_group_by_pgid(
         logger,
         label,
         expected_identity=expected_identity,
+        recovery=recovery,
         require_leader=False,
     ):
         return False
@@ -606,16 +701,129 @@ def _windows_process_tree(process: psutil.Process) -> list[psutil.Process]:
     return children + [process]
 
 
+def _in_foreground_job() -> bool:
+    # Foreground membership is a job-control policy, not proof of who sent
+    # SIGINT. All standard streams may be redirected, so use /dev/tty.
+    try:
+        fd = os.open("/dev/tty", os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            return os.tcgetpgrp(fd) == os.getpgrp()
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
+def interrupt_foreground_process(
+    process: subprocess.Popen, sig: int, *, terminate_requested: Callable[[], bool],
+) -> None:
+    """Stop only this child's tree, never the caller's (possibly shared) job.
+
+    Keep psutil's PID/birth handles across reparenting. Don't look up the
+    descendants by environment: they may be the recipients of a secret.
+    The caller holds the Popen and does not wait concurrently.
+    """
+    def _refresh_descendants(deadline: float) -> list[psutil.Process]:
+        # Keep PID/birth handles even after reparenting. Never resolve a
+        # reaped root by its bare PID again.
+        parents = list(descendants)
+        if process.poll() is None:
+            try:
+                parents.insert(0, psutil.Process(process.pid))
+            except (psutil.Error, OSError):
+                pass
+        targets = set(descendants)
+        for parent in parents:
+            if time.monotonic() >= deadline:
+                break
+            try:
+                targets.update(parent.children(recursive=True))
+            except (psutil.Error, OSError):
+                pass
+        return list(targets)
+
+    if process.poll() is not None:
+        return
+    started = time.monotonic()
+    try:
+        descendants = psutil.Process(process.pid).children(recursive=True)
+    except (psutil.Error, OSError):
+        descendants = []
+    if os.name != "nt" and sig == signal.SIGINT and _in_foreground_job():
+        # Treat every foreground INT as terminal-owned: Python's handler
+        # cannot tell a PID-directed INT from Ctrl-C. Never risk a second
+        # interrupt. Supervisors use TERM, including during this wait.
+        if process.stdin is not None and not process.stdin.closed:
+            # Stop a pending write without flushing buffered input into an
+            # interrupted command. The other end must see EOF before wait.
+            try:
+                getattr(process.stdin, "raw", process.stdin).close()
+            except OSError:
+                pass
+        while not terminate_requested():
+            try:
+                process.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                continue
+            _, descendants = psutil.wait_procs(descendants, timeout=0.1)
+            if not descendants:
+                return
+        sig = signal.SIGTERM
+        started = time.monotonic()
+        # Capture children born during the wait before TERM can orphan them.
+        descendants = _refresh_descendants(started + 0.5)
+    if os.name != "nt":
+        for child in descendants:
+            try:
+                child.send_signal(sig)
+            except (psutil.Error, OSError):
+                pass
+    # On Windows the root was launched with CREATE_NEW_PROCESS_GROUP.
+    # Windowless children have no console; still force them down below.
+    grace_end = started + 0.75
+    try:
+        process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else sig)
+    except OSError:
+        grace_end = started
+
+    # Popen alone reaps the direct child. Its exit does not prove that the
+    # command (or a grandchild ignoring termination) has exited.
+    for force, end in ((False, grace_end), (True, started + 2.0)):
+        if force:
+            descendants = _refresh_descendants(started + 1.5)
+            for child in descendants:
+                try:
+                    child.kill()
+                except (psutil.Error, OSError):
+                    pass
+            try:
+                process.kill()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=max(0.0, end - time.monotonic()))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            _, descendants = psutil.wait_procs(descendants, timeout=max(0.0, end - time.monotonic()))
+        except (psutil.Error, OSError):
+            # An unconfirmed exit must not skip escalation or caller teardown.
+            pass
+        if not descendants and process.returncode is not None:
+            return
+
+
 def _terminate_windows_process_tree(
     logger: logging.Logger,
     label: str,
     *,
     expected_identity: PersistedProcessIdentity,
     terminate_timeout: float,
+    recovery: _RecoveryReads,
 ) -> bool:
     try:
-        process, live_identity = _open_process_identity(expected_identity.pid)
-    except psutil.NoSuchProcess:
+        process, live_identity = recovery.open(expected_identity.pid)
+    except (psutil.NoSuchProcess, ProcessLookupError):
         return True
     except (psutil.Error, OSError, ValueError):
         logger.debug("Failed to revalidate Windows supervisor for %s", label, exc_info=True)
@@ -623,7 +831,7 @@ def _terminate_windows_process_tree(
     if process_identity_recycled(expected_identity, live_identity):
         return True
     if not process_identity_matches(expected_identity, live_identity):
-        logger.warning("Refusing to signal %s because its supervisor marker changed", label)
+        recovery.mismatch(live_identity)
         return False
 
     victims = _windows_process_tree(process)
@@ -674,6 +882,7 @@ def terminate_process_tree_by_pid(
     *,
     expected_identity: PersistedProcessIdentity,
     terminate_timeout: float = DEFAULT_PROCESS_TERMINATE_TIMEOUT_SECONDS,
+    recovery: _RecoveryReads | None = None,
 ) -> bool:
     """Terminate an isolated process tree identified only by its root PID.
 
@@ -692,18 +901,20 @@ def terminate_process_tree_by_pid(
         logger.error("Refusing to terminate %s pid=%s without a matching inspected identity", label, pid)
         return False
 
+    recovery = recovery or _RecoveryReads(logger, label, expected_identity)
     try:
-        process, live_identity = _open_process_identity(pid)
-    except psutil.NoSuchProcess:
-        return True
+        process, live_identity = recovery.open(pid)
+    except (ProcessLookupError, psutil.NoSuchProcess):
+        # A leader can exit during the retry and leave the group behind.
+        return not process_group_exists(pid, logger, label)
     except (psutil.Error, OSError, ValueError):
         logger.debug("Failed to inspect %s pid=%s before termination", label, pid, exc_info=True)
         return False
     if process_identity_recycled(expected_identity, live_identity):
-        logger.warning("Refusing to terminate %s pid=%s because its process identity changed", label, pid)
+        recovery.mismatch(live_identity)
         return True
     if not process_identity_matches(expected_identity, live_identity):
-        logger.warning("Refusing to terminate %s pid=%s because its worker marker changed", label, pid)
+        recovery.mismatch(live_identity)
         return False
 
     if os.name == "nt":
@@ -712,12 +923,13 @@ def terminate_process_tree_by_pid(
             label,
             expected_identity=expected_identity,
             terminate_timeout=terminate_timeout,
+            recovery=recovery,
         )
 
     try:
         pgid = os.getpgid(pid)
     except ProcessLookupError:
-        return True
+        return not process_group_exists(pid, logger, label)
     except Exception:
         logger.debug("Failed to inspect %s process group pid=%s", label, pid, exc_info=True)
         return False
@@ -737,6 +949,7 @@ def terminate_process_tree_by_pid(
         logger,
         label,
         expected_identity=expected_identity,
+        recovery=recovery,
         require_leader=True,
     ):
         return False
@@ -751,6 +964,7 @@ def terminate_process_tree_by_pid(
         logger,
         label,
         expected_identity=expected_identity,
+        recovery=recovery,
         require_leader=True,
     ):
         return False
@@ -778,7 +992,8 @@ def orphaned_process_tree_presence(
     copy, but for different reasons and with different remedies -- one is a running
     process, the other is a pass that could not look -- and only ``gone`` is proof
     that the recorded tree has stopped, which is what lets a caller both proceed and
-    retire the record.
+    retire the record. On Windows there is no process group to consult: an
+    occupied pid with an unreadable marker is uncertain unless reuse is proved.
     """
 
     if not isinstance(expected_identity, PersistedProcessIdentity):
@@ -792,7 +1007,11 @@ def orphaned_process_tree_presence(
         return "unknown"
     if liveness == "alive":
         live_identity = inspect_process_identity(pid)
-        if live_identity is None:
+        if live_identity is not None and not live_identity.marker_readable:
+            # An isolated group's number cannot be reissued as a pid while
+            # the old group survives. A new occupant proves the tree is gone.
+            return "gone" if process_identity_recycled(expected_identity, live_identity) else "unknown"
+        if live_identity is None or not live_identity.home_readable:
             # Occupied, but unreadable: cannot show it is ours, cannot show it is not.
             return "unknown"
         if process_identity_matches(expected_identity, live_identity):
@@ -816,6 +1035,7 @@ def reap_orphaned_process_tree(
     label: str,
     *,
     expected_identity: PersistedProcessIdentity,
+    retry_reads: bool = True,
 ) -> ProcessReapOutcome:
     """Kill whatever is left of a managed tree whose owner died, by identity.
 
@@ -842,20 +1062,26 @@ def reap_orphaned_process_tree(
     if not isinstance(expected_identity, PersistedProcessIdentity):
         return "gone"
     pid = expected_identity.pid
-    liveness = probe_process_liveness(pid, expected_identity=expected_identity)
-    if liveness == "foreign":
-        return "foreign"
-    if liveness == "unknown":
-        # The probe could not read the process table; that says nothing about the
-        # process, so it cannot be the reason a handle on it is dropped.
+    recovery = _RecoveryReads(logger, label, expected_identity, retry_reads=retry_reads)
+    try:
+        _, live = recovery.open(pid)
+    except (psutil.NoSuchProcess, ProcessLookupError):
+        pass  # Check the surviving group below.
+    except (psutil.Error, OSError, ValueError):
         return "unconfirmed"
-    if liveness == "alive":
+    else:
+        if not process_identity_matches(expected_identity, live):
+            recovery.mismatch(live)
+            if process_identity_is_foreign(expected_identity, live):
+                return "foreign"
+            return "reaped" if process_identity_recycled(expected_identity, live) else "unconfirmed"
         try:
             if terminate_process_tree_by_pid(
                 pid,
                 logger,
                 label,
                 expected_identity=expected_identity,
+                recovery=recovery,
             ):
                 return "reaped"
         except Exception:
@@ -866,7 +1092,7 @@ def reap_orphaned_process_tree(
 
     if not process_group_exists(pid, logger, label):
         return "gone"
-    status = process_group_identity_status(pid, expected_identity, logger, label)
+    status = process_group_identity_status(pid, expected_identity, logger, label, recovery=recovery)
     if status == "foreign":
         return "foreign"
     if status == "mismatch":
@@ -892,6 +1118,7 @@ def reap_orphaned_process_tree(
             logger,
             label,
             expected_identity=expected_identity,
+            recovery=recovery,
         ):
             return "reaped"
     except Exception:
@@ -956,8 +1183,14 @@ def processes_carrying_marker(
         except UnicodeError:
             continue
         if fingerprint is not None and hmac.compare_digest(fingerprint, worker_fingerprint):
-            if not local_only or not process_belongs_to_another_home(env):
-                found.append(process)
+            if local_only:
+                other_home = process_belongs_to_another_home(env)
+                if other_home is None:
+                    unknown = True  # Keep the receipt; absence was not proved.
+                    continue
+                if other_home:
+                    continue
+            found.append(process)
     if unknown:
         raise PermissionError("process marker absence is unconfirmed")
     return found

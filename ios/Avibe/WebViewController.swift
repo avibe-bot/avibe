@@ -450,8 +450,8 @@ final class WebViewFactory {
             self?.deviceLinkAdmission(webView, origin)
         },
         deviceLinkEnabled: deviceLinkEnabled,
-        onSelectionFollow: { [weak self] webView, seq in
-            self?.selectionTouchForwarder.follow(seq: seq, in: webView)
+        onSelectionFollow: { [weak self] webView, seq, mode in
+            self?.selectionTouchForwarder.follow(seq: seq, mode: mode, in: webView)
         }
     )
 

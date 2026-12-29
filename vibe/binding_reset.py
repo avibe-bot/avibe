@@ -335,15 +335,16 @@ def _advance(record, *, open_source=None):
             # After the first write: an optional step needs the transaction it must not lose.
             from storage import device_proofs
             device_proofs.end(conn, int(time.time()))
-            conn.execute(state_meta.delete().where(state_meta.c.key.in_(("mail.exchange", mail_names.OUTSIDE_WORD, mail_names.SENDING_WORD))
-                                                   | state_meta.c.key.startswith(mail_names.SEEN, autoescape=True)))
+            conn.execute(state_meta.delete().where(state_meta.c.key.in_(("mail.exchange", mail_names.OUTSIDE_WORD, mail_names.SENDING_WORD, mail_names.WAITS))
+                                                   | state_meta.c.key.startswith(mail_names.SEEN, autoescape=True)
+                                                   | state_meta.c.key.startswith(mail_names.OPENING, autoescape=True)))
             # A new pairing must not inherit correspondents, wire references
             # or delivery work. Replay decisions follow the key in artifacts.
             # Keep a detached receipt with the local history, never an address,
             # key, binding or retry payload. A replay of reset is idempotent.
             if mail_names.close_mailbox(conn, None, mail._now()):
                 conn.execution_options(mailboxes_changed=True)
-            mail.outbox_end(conn, mail_outbox.c.state.in_(("waiting", "held")), "pairing_reset")
+            mail.outbox_end(conn, mail_outbox.c.state.in_(mail.NOT_GONE), "pairing_reset")
             conn.execute(mail_outbox.update().where(mail_outbox.c.backend_origin.is_not(None)).values(
                 backend_origin=None, local_instance_id=None, peer_json=None, target_id=None,
                 wire_parent=None, wire_thread=None, request=None, receipt=None))

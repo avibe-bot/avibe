@@ -142,7 +142,7 @@ shows the Bots and every live Session, as before.
 
 ```bash
 vibe who                      # your tree: what waits on you, open dispatches, active in the last 6 hours, what you wait on
-vibe who product              # one Bot: its matters, open dispatches, and peers active in the last 6 hours
+vibe who product              # one Bot: what it has in hand, its matters, open dispatches, and peers active in the last 6 hours
 vibe who product --all        # same Bot card with up to 100 matters and 24 hours of recent peers
 vibe who ses3eqbd6mtfe        # one Session with every field
 vibe who --q quota            # search visible Bots and Sessions active in the last 24 hours matching any word
@@ -195,7 +195,7 @@ lists its own addresses (with the writing address first), `vibe who --bot HANDLE
 shows another Bot's writing address when open, and `vibe who --all` adds the
 friends on other Avibes at the end. `vibe who add ADDRESS --say TEXT` proposes a
 friend on another Avibe to your user (at most 100 characters in one line), and
-`vibe who remove ADDRESS` takes back a friend request you proposed.
+`vibe who remove ADDRESS` takes back somebody you proposed for the contacts.
 
 ### Changes run in the service
 
@@ -520,6 +520,7 @@ views described below; they do not create database tables:
 | `sessions` | `session_id`, `title`, `agent_name`, `backend`, `model`, `status`, `workdir`, `created_at`, `last_active_at`, `parent_session_id` | One row per Session. `parent_session_id` is the Session whose Agent started it with `vibe agent run`. For a Bot's topic, `agent_name` and `backend` come from the answering Bot. |
 | `transcript` | `session_id`, `at`, `topic`, `role`, `kind`, `text`, `turn_id`, `message_id`, `number`, `context_seq` | Every message with text, in delivery time `at`. A Bot's `session_id` covers its main topic and all others; `topic` says where: `top...`, or its handle for the main one, and `NULL` in an ordinary Session. A topic's own id also works as `session_id`. `role` is `user`, `agent`, or `harness` (input Avibe delivered: another Agent's brief, a callback, a Watch or Task); `kind` is the message type, such as `result` for an Agent's reply; `number` is the message number as in `product/50431`, `NULL` where there is none; `context_seq` is the place of an input or reply in the Session's context. |
 | `turns` | `session_id`, `turn_id`, `started_at`, `ended_at`, `outcome`, `input`, `reply` | One row per recorded Agent Turn: the text it was given and its final reply. Older history without Turn records is in `transcript`. |
+| `tool_results` | The columns of `agent_events` | One row per tool result in a Session's context, with the full result in `content_json`. Search here, not in `agent_events`, which keeps only a few fields (such as tool name and call id) of some older results. For each call's name, arguments and status, use `tool_calls`. |
 | `_cache_rows` | Internal source view for cache diagnostics | Response, attempt, and fork-turn rows normalized before `cache_requests`; use `cache_requests` for a stable public shape. |
 | `request_uploads` | `request_id`, `session_id`, `turn_id`, `at`, `purpose`, `successful_wires` | Completed Vibey adapter POSTs, including sessionless calls. Expand the JSON array for measured body bytes and serving Source; `NULL` means unknown. Receipt-only rows do not enter cache statistics. |
 | `cache_requests` | `request_id`, `session_id`, `turn_id`, `at`, `started_at`, `provider`, `protocol`, `model`, `purpose`, classification/facts, valuation | Per-request Vibey cache facts and a current-list cost valuation. Rows with no `cache` object are explicitly `timestamp_inferred`; `valuation` is JSON and may be a lower bound or have no USD value. |

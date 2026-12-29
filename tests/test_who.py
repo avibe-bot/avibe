@@ -364,6 +364,16 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
     assert code == 0 and "matters (6): Devices · Mobile App · Desktop · Release · …" in output
     full = invoke("--bot", "product", "--all")[1]
     assert "Release · Support · Signing; waiting for review" in full and "Private" not in full
+    # What it has in hand by name stands under the name another Session waits for it by, on its card and in the list.
+    from storage import matters
+
+    with BotService() as service, service.engine.begin() as conn:
+        matters.hold(conn, bot.session_id, "none", {"rc42": "signing"}, datetime.now(timezone.utc))
+        matters.wait(conn, "other", "walk", {"after": "product/rc42", "message": "walk it"}, datetime.now(timezone.utc))
+    assert '\n  in hand: product/rc42: "signing" (1 waiting)\n' in invoke("--bot", "product")[1]
+    assert 'in hand: rc42: "signing" (1 waiting) · 6 matters' in invoke("--all")[1]
+    with BotService() as service, service.engine.begin() as conn:
+        matters.hold(conn, bot.session_id, "none", {"rc42": None}, datetime.now(timezone.utc))
     index.write_text("## Notes\n- This is not an open matter.\n")
     assert len(invoke("--bot", "product")[1].splitlines()) == 1
     refused = invoke("set", "No caller")[1]
@@ -901,6 +911,20 @@ def test_text_names_the_decided_sections_and_overflow():
     # Single-session full card still shows full waits overflow.
     full_text = render({"session": row})
     assert "+3 more Watches/Tasks" in full_text and "+2 more Sessions" in full_text
+
+
+def test_what_is_in_hand_stands_under_the_name_another_session_can_wait_for():
+    from vibe.who_output import render
+
+    own = dict(text="as of yesterday", set_at="x", age_seconds=9, turns_since=0, more_turns=False, possibly_stale=False)
+    row = dict(session_id="sesaaaaaaaaaa", ref="#<sesaaaaaaaaaa>", title="T", state="idle", state_age_seconds=60, **{"from": None}, own_line=own, doing="as of yesterday",
+               doing_source="own_line", last="Something said", project=None, started_at=None, last_active_at=None, waits=[],
+               in_hand=[dict(name=f"rc3{n}", line="signing", waiting=n) for n in range(4)])
+    card = render({"session": row})
+    assert """  in hand: sesaaaaaaaaaa/rc30: "signing"\n  in hand: sesaaaaaaaaaa/rc31: "signing" (1 waiting)\n""" in card
+    assert "doing" not in card and "last asked" not in card and "as of yesterday" not in card  # Once, and by name.
+    roster = render({"bots": [], "sessions": {"yours": [], "live": [row], "recent": []}, "remaining": 0, "remaining_is_lower_bound": False, "hours": 24})
+    assert "in hand: rc30: \"signing\", rc31: \"signing\" (1 waiting), rc32: \"signing\" (2 waiting) and 1 more" in roster
 
 
 def test_a_running_bot_reads_working():

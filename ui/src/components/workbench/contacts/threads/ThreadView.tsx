@@ -19,6 +19,7 @@ import { sanitizeDisplayText, sanitizeStrangerName, senderReasonKey } from '../f
 import { LetterFiles } from '../LetterFiles';
 import { LetterText } from '../LetterText';
 import { TalkButton } from '../TalkButton';
+import { SentFrom } from '../SentFrom';
 import { PartyFace } from './PartyFace';
 import {
   CAME_BACK,
@@ -79,7 +80,8 @@ export interface ThreadViewProps {
   changedLetterId?: string | null;
 }
 
-export type SendAnswer = (letterId: string, answer: 'send' | 'decline') => void;
+/** `from`: he sends it from another address of the partner than the one on the letter. */
+export type SendAnswer = (letterId: string, answer: 'send' | 'decline', from?: string) => void;
 type Partner = MailThread['partner'];
 
 /** What a button does, said when the pointer rests on it. Nothing for a finger: it has the ⓘ. */
@@ -177,7 +179,7 @@ function LetterHead({
   const { t } = useTranslation();
   // A mail without a usable sender: there is no name and no address to show, the thread's head says why.
   const nobody = !letter.mine && letter.who.nobody === true;
-  const name = letter.mine ? partner.name : nobody ? t('contacts.mail.thread.noSender') : partyName(letter.who);
+  const name = letter.mine ? letter.fromName ?? partner.name : nobody ? t('contacts.mail.thread.noSender') : partyName(letter.who);
   const posing = !letter.mine && Boolean(letter.who.known) && !letter.who.proven;
   const domain = letter.who.address.split('@').pop() ?? '';
   // A name is a way to that one's letters only where it leads somewhere: among all letters, to somebody with a card;
@@ -326,6 +328,16 @@ function AsksWhy({ letter, partner, inContacts }: { letter: MailLetter; partner:
   );
 }
 
+/** To another Avibe: how far it got, as a single letter says it today. */
+function Delivery({ of }: { of: NonNullable<MailLetter['delivery']> }) {
+  const { t } = useTranslation();
+  return (
+    <p data-letter-delivery={of} role="status" className={clsx('text-xs font-medium', NOT_DELIVERED.has(of) ? 'text-destructive-ink' : 'text-muted')}>
+      {t(EXCHANGED_STATE_KEYS[of]).replace(/[。.]\s*$/, '')}
+    </p>
+  );
+}
+
 /** What he can do about a letter of ours that waits, and how it ended. One tap decides one thing. */
 function SendDecision({
   letter,
@@ -352,8 +364,15 @@ function SendDecision({
 }) {
   const { t } = useTranslation();
   const state = letter.state ?? 'asks';
+  const [chosen, setChosen] = useState<string | null>(null);
+  const froms = letter.froms ?? [];
+  const from = froms.find((item) => item === chosen) ?? froms[0];
   const warning = letter.lookalike ?? null;
-  const stranger = addsHere && (letter.asksWhy ?? 'stranger') === 'stranger';
+  // Somebody at an Avibe becomes a friend by asking there, and the other side has to agree: a press here could not do that.
+  const outside = letter.who.kind === 'address' || letter.who.kind === 'person';
+  const stranger = addsHere && outside && (letter.asksWhy ?? 'stranger') === 'stranger';
+  // He let it go to another Avibe: from then on it is on its way like every letter there.
+  if (letter.delivery) return <Delivery of={letter.delivery} />;
   if (state !== 'asks') {
     const tone = stateTone(letter);
     return (
@@ -371,6 +390,10 @@ function SendDecision({
           {t('contacts.mail.send.changed')}
         </p>
       ) : null}
+      {/* With one address the letter's head says it. */}
+      {from && froms.length > 1 ? (
+        <SentFrom address={from} value={from} options={froms.map((item) => ({ value: item, label: item }))} disabled={deciding !== null} onChoose={setChosen} />
+      ) : null}
       <div className="flex flex-wrap items-center gap-2">
         {/* A page that warns pushes no answer: under a warning both answers are plain. */}
         <Button
@@ -380,7 +403,7 @@ function SendDecision({
           className={CARD_BUTTON}
           data-send="send"
           disabled={deciding !== null}
-          onClick={() => onDecide?.(letter.id, 'send')}
+          onClick={() => onDecide?.(letter.id, 'send', from !== froms[0] ? from : undefined)}
         >
           {t('contacts.mail.send.send')}
         </Button>
@@ -405,7 +428,7 @@ function SendDecision({
             onClick={() => onAddPerson?.(letter.who.address)}
           >
             <UserPlus aria-hidden="true" />
-            {t('contacts.mailFriends.strangers.addOutside')}
+            {t('contacts.mailFriends.strangers.add')}
           </Button>
         )}
       </div>
@@ -482,12 +505,7 @@ function OpenLetter({
           {t(SEND_STATE_KEYS[state], { partner: thread.partner.name })}
         </p>
       ) : null}
-      {/* To another Avibe: how far it got, as a single letter says it today. */}
-      {letter.mine && letter.delivery ? (
-        <p data-letter-delivery={letter.delivery} role="status" className={clsx('text-xs font-medium', NOT_DELIVERED.has(letter.delivery) ? 'text-destructive-ink' : 'text-muted')}>
-          {t(EXCHANGED_STATE_KEYS[letter.delivery]).replace(/[。.]\s*$/, '')}
-        </p>
-      ) : null}
+      {letter.mine && letter.delivery ? <Delivery of={letter.delivery} /> : null}
       <LetterBody letter={letter} veiled={thread.box === 'junk' || (Boolean(letter.who.known) && !letter.who.proven)} onFilesChanged={onFilesChanged} />
       {waits ? (
         <SendDecision
@@ -517,7 +535,7 @@ function OpenLetter({
 
 function FoldedLetter({ letter, thread, now, onOpen }: { letter: MailLetter; thread: MailThread; now: number; onOpen: () => void }) {
   const { t } = useTranslation();
-  const name = letter.mine ? thread.partner.name : letter.who.nobody ? t('contacts.mail.thread.noSender') : partyName(letter.who);
+  const name = letter.mine ? letter.fromName ?? thread.partner.name : letter.who.nobody ? t('contacts.mail.thread.noSender') : partyName(letter.who);
   return (
     <li data-letter={letter.id}>
       <button
@@ -578,7 +596,6 @@ export function ThreadView({
   const warned = posing || thread.reason === 'new_key';
   // He knows the address, but its domain offers no proof: it lies with the strangers and is in Contacts all the same.
   const waits = thread.reason === 'outside_waits';
-  const outside = about.kind === 'address' || about.kind === 'person';
   const last = thread.letters.length - 1;
   // Of a long thread the middle is one line: the first, that line, the two before the newest, the newest.
   const KEEP = 4;
@@ -594,15 +611,14 @@ export function ThreadView({
   // Under the subject: whole sentences, each on a line of its own, then one line of short facts.
   const sentences: string[] = [];
   const status: string[] = [];
-  // What is said of a stranger is true of this one: an ordinary address is not in Contacts, another Avibe is no
-  // friend yet, one that waits for proof is in Contacts and says why it lies here, a mail without a sender says so.
+  // What is said of a stranger is true of this one: he is not in Contacts, one that waits for proof is in Contacts and says why it lies here, a mail without a sender says so.
   if (strange && !warned) {
     if (waits) sentences.push(t('contacts.mailFriends.strangers.outside.facts.waits', { partner }));
     else if (nobody) sentences.push(t('contacts.mailFriends.strangers.outside.facts.nobody', { partner }));
-    else if (outside) status.push(oursIn ? t('contacts.mail.thread.notInContacts') : t('contacts.mail.thread.notWoken', { partner }));
-    else status.push(oursIn ? t('contacts.mail.thread.notFriend') : t('contacts.mail.thread.notFriendNotWoken', { partner }));
+    else if (oursIn) status.push(t('contacts.mail.thread.notInContacts')); // Whom our partner has written to may well wake it.
+    else sentences.push(t('contacts.mail.thread.stranger'));
   }
-  // Our partner wrote to another Avibe that is no friend: its letters lie among all the others, and say what they are.
+  // Our partner wrote to another Avibe that is not in Contacts: its letters lie among all the others, and say what they are.
   // Only once one has come: before that there is nothing whose sender could be spoken of.
   const came = Boolean(thread.about) || thread.letters.some((letter) => !letter.mine);
   if (thread.box === 'all' && came && about.kind === 'stranger') sentences.push(t('contacts.mailFriends.exchanged.fromStranger', { avibe: aboutDomain }));
@@ -623,7 +639,7 @@ export function ThreadView({
   const statusLine = status.reduce((all, each) => (all ? t('contacts.mail.thread.statusJoin', { first: all, second: each }) : each), '');
   const talk = junk ? undefined : onTalk;
 
-  const addHint = t(outside ? 'contacts.mailFriends.strangers.addOutsideHint' : 'contacts.mailFriends.strangers.addHint', { partner });
+  const addHint = t('contacts.mailFriends.strangers.addHint', { partner });
   const blockHint = t('contacts.mailFriends.strangers.blockHint');
   const hints: string[] = [];
   const acts: ReactNode[] = [];
@@ -638,14 +654,14 @@ export function ThreadView({
           className={CARD_BUTTON}
           data-thread-act="add"
           onClick={() => {
-            // The answer first: to another Avibe a dialog opens, and an address can be refused.
+            // The answer first: an address can be refused, and one whose key is another than he knew needs his word in the window for adding.
             void Promise.resolve(onAddPerson(about.address)).then((added) => {
               if (added !== false) setAddedHere(thread.id);
             });
           }}
         >
           <UserPlus aria-hidden="true" />
-          {t(outside ? 'contacts.mailFriends.strangers.addOutside' : 'contacts.mailFriends.strangers.add')}
+          {t('contacts.mailFriends.strangers.add')}
         </Button>
       </Explained>,
     );
@@ -862,7 +878,7 @@ export interface SendLetterCardProps {
 export function SendLetterCard({ letter, partner, subject: rawSubject, answers = null, now, inContacts, deciding = null, changed = false, onAddPerson, onDecide, onOpenThread }: SendLetterCardProps) {
   const { t } = useTranslation();
   // Once it is decided the letter says itself how it went, whoever decided it and wherever.
-  const state = letter.state ?? 'asks';
+  const state = letter.delivery ? null : letter.state ?? 'asks';
   const subject = sanitizeDisplayText(rawSubject).trim();
   return (
     <div data-send-card={letter.id} className="flex w-full max-w-xl flex-col gap-3 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0">

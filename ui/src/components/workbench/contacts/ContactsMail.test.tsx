@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 // 「邮件」: which list the page asks for, what a tap opens, and where Back leads. The views have tests of their own.
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate, type InitialEntry } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiContext } from '@/context/apiContextInstance';
@@ -72,7 +72,21 @@ function serve(path: string, init?: RequestInit): Response {
     state.seen.push(JSON.parse(String(init?.body)).id);
     return answer({ ok: true });
   }
-  if (route === '/api/mail/friends') return answer({ cannot_check: false, friends: [friend], requests: [], proposals: [], sent: [], blocked: state.blocked });
+  if (route === '/api/mail/friends') return answer({ cannot_check: false, friends: [friend], proposals: [], sent: [], blocked: state.blocked });
+  if (route === '/api/mail/friends/add') {
+    const body = JSON.parse(String(init?.body || '{}')) as { address?: string };
+    return answer({
+      ok: true,
+      friend: {
+        ...friend,
+        id: 'f_added',
+        address: body.address ?? STRANGER.address,
+        name: null,
+        named: false,
+      },
+    });
+  }
+  if (route === '/api/mail/friends/block') return answer({ ok: true });
   if (route === '/api/mail/friends/count') return answer({ waiting: 0 });
   if (route === '/api/mail/strangers') return state.strangers ? answer({ count: 1, senders: [] }) : answer({ available: false, reason: 'not_offered' });
   if (route === '/api/mail/quiet') return answer({ count: 0, senders: [] });
@@ -95,7 +109,8 @@ const element = (selector: string) =>
   });
 const threadRow = (id: string) => element(`[data-thread="${id}"]`);
 
-function open(entry: string) {
+function open(entry: InitialEntry | InitialEntry[]) {
+  const entries = Array.isArray(entry) ? entry : [entry];
   const api = {
     getHarnessWaitsCounts: vi.fn().mockResolvedValue({ ok: true, counts: { waiting: 0, problem: 0 } }),
     getBotCard: vi.fn().mockRejectedValue(new Error('off')), connectWorkbenchEvents: vi.fn(() => () => {}), ...drafts,
@@ -106,7 +121,7 @@ function open(entry: string) {
     displayName: (b: Bot) => b.display_name, holdOrder: () => () => {}, refresh: vi.fn().mockResolvedValue(undefined),
   } as unknown as BotsState;
   return render(
-    <MemoryRouter initialEntries={[entry]}>
+    <MemoryRouter initialEntries={entries} initialIndex={entries.length - 1}>
       <RouteSurfaceActiveContext.Provider value>
         <ApiContext.Provider value={api}>
           <InstanceAuthorizationContext.Provider value={{ capabilities: OWNER_INSTANCE_CAPABILITIES, letters: true } as never}>
@@ -572,6 +587,90 @@ describe('「邮件」 in 通讯录', () => {
     expect(document.querySelectorAll('[data-thread]')).toHaveLength(1);
     expect(mine.querySelector('[data-thread-state]')).toBeTruthy();
   });
+
+  it('returns to the Inbox when opened from the Inbox (phone and desktop) or by a push, and back to 邮件 when opened from 邮件', async () => {
+    const strangerRow = row('s1', { box: 'strangers', reason: 'avibe', who: STRANGER });
+    state.pages['box=strangers'] = { threads: [strangerRow], more: false };
+    const prevState = window.history.state;
+
+    try {
+      // 1. Opened from Inbox row on phone -> top-left says 收件箱, Back pops one step to /inbox.
+      window.history.replaceState({ idx: 1 }, '');
+      open(['/inbox', { pathname: '/contacts', search: '?view=mail&tab=strangers&open=s1&from=inbox', state: { fromInboxRow: true } }]);
+      const phoneBack = await element('[data-thread-back]');
+      expect(phoneBack.textContent).toContain('收件箱');
+      fireEvent.click(phoneBack);
+      await waitFor(() => expect(where()).toBe('/inbox'));
+      cleanup();
+
+      // 2. Opened from Inbox row on desktop -> top-left page back button says 收件箱, Back pops to /inbox.
+      desktop.is = true;
+      window.history.replaceState({ idx: 1 }, '');
+      open(['/inbox', { pathname: '/contacts', search: '?view=mail&tab=strangers&open=s1&from=inbox', state: { fromInboxRow: true } }]);
+      await element('[data-thread-open="s1"]');
+      const desktopBack = screen.getByRole('button', { name: '收件箱' });
+      fireEvent.click(desktopBack);
+      await waitFor(() => expect(where()).toBe('/inbox'));
+      cleanup();
+
+      // 3. Opened by a push tapped in a running app (previous entry is a chat, no fromInboxRow state) -> goes to /inbox, not /chat/x.
+      desktop.is = false;
+      window.history.replaceState({ idx: 1 }, '');
+      open(['/chat/x', '/contacts?view=mail&tab=strangers&open=s1&from=inbox']);
+      const warmPushBack = await element('[data-thread-back]');
+      expect(warmPushBack.textContent).toContain('收件箱');
+      fireEvent.click(warmPushBack);
+      await waitFor(() => expect(where()).toBe('/inbox'));
+      cleanup();
+
+      // 4. Opened by the push URL with no earlier in-app history -> top-left says 收件箱, Back goes to /inbox.
+      desktop.is = false;
+      window.history.replaceState({ idx: 0 }, '');
+      open('/contacts?view=mail&tab=strangers&open=s1');
+      const pushBack = await element('[data-thread-back]');
+      expect(pushBack.textContent).toContain('收件箱');
+      fireEvent.click(pushBack);
+      await waitFor(() => expect(where()).toBe('/inbox'));
+      cleanup();
+
+      // 5. Opened from 「邮件」 -> top-left says 邮件, Back returns to 「邮件」 (not /inbox).
+      window.history.replaceState({ idx: 1 }, '');
+      open('/contacts?view=mail&tab=strangers');
+      fireEvent.click(await threadRow('s1'));
+      const mailBack = await element('[data-thread-back]');
+      expect(mailBack.textContent).toContain('邮件');
+      fireEvent.click(mailBack);
+      await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=strangers'));
+    } finally {
+      window.history.replaceState(prevState, '');
+    }
+  });
+
+  it('stays on the letter without jumping after adding or blocking a stranger opened from the Inbox', async () => {
+    const strangerRow = row('s2', { box: 'strangers', reason: 'avibe', who: STRANGER });
+    state.pages['box=strangers'] = { threads: [strangerRow], more: false };
+    const prevState = window.history.state;
+
+    try {
+      window.history.replaceState({ idx: 1 }, '');
+      open(['/inbox', '/contacts?view=mail&tab=strangers&open=s2&from=inbox']);
+      await element('[data-thread-open="s2"]');
+
+      // Adding to Contacts keeps the user on the letter.
+      fireEvent.click(screen.getByRole('button', { name: '加进通讯录' }));
+      await waitFor(() => expect(apiFetchMock).toHaveBeenCalledWith('/api/mail/friends/add', expect.anything()));
+      expect(where()).toBe('/contacts?view=mail&tab=strangers&open=s2&from=inbox');
+      expect(document.querySelector('[data-thread-open="s2"]')).not.toBeNull();
+
+      // Blocking also keeps the user on the letter (no jump away).
+      fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
+      await waitFor(() => expect(apiFetchMock).toHaveBeenCalledWith('/api/mail/friends/block', expect.anything()));
+      expect(where()).toBe('/contacts?view=mail&tab=strangers&open=s2&from=inbox');
+      expect(document.querySelector('[data-thread-open="s2"]')).not.toBeNull();
+    } finally {
+      window.history.replaceState(prevState, '');
+    }
+  });
 });
 
 describe('addresses of 「邮件」', () => {
@@ -607,7 +706,7 @@ describe('addresses of 「邮件」', () => {
     expect(mailPath(read('?view=mail&tab=junk&friend=f1&like=L')!)).toBe('/contacts?view=mail&tab=junk&friend=f1');
   });
 
-  it.each(['', '?view=requests', '?friend=f1', '?sent=s1', '?blocked=b1'])('%s is something else', (search) => {
+  it.each(['', '?ask=q1', '?friend=f1', '?blocked=b1'])('%s is something else', (search) => {
     expect(read(search)).toBeNull();
   });
 });

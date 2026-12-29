@@ -93,11 +93,20 @@ BOT_PROFILE_EVENT = "bot_profile_changed"
 TOPIC_OPENED_EVENT = "topic_opened"
 TOPIC_ENDED_EVENT = "topic_ended"
 TOPIC_LIFECYCLE_EVENTS = frozenset({TOPIC_OPENED_EVENT, TOPIC_ENDED_EVENT})
-# Like stop: IDs, these transcript-only rows can be excluded using the
+# Like transcript-only facts, these rows can be excluded using the
 # covering inbox indexes, without parsing message bodies for every Session.
 BOT_PROFILE_ID_PREFIX = "bot-profile:"
 # The lines a partner's reset or return draws in its topics say something about the partner, never a word of it.
 ROOM_LINE_EVENTS = frozenset({"conversation_reset", "context_returned"})
+
+
+# Stop and resume instructions belong to model context, never to a new Turn.
+_CONTEXT_FACT_PATTERNS = ("stop:%", "continue:%")
+EXCLUDE_CONTEXT_FACTS_SQL = " AND ".join(f"id NOT LIKE '{pattern}'" for pattern in _CONTEXT_FACT_PATTERNS)
+
+
+def exclude_context_facts(message_id):
+    return and_(*(message_id.not_like(pattern) for pattern in _CONTEXT_FACT_PATTERNS))
 
 
 def _new_message_id() -> str:
@@ -1046,6 +1055,7 @@ def _replace_find_mentions(text: str, references: list[Mapping[str, Any]]) -> st
         return text
     bot_names: dict[str, str] = {}
     agent_names: dict[str, str] = {}
+    mail_names_map: dict[str, str] = {}
     session_titles: dict[str, str] = {}
     for ref in references:
         kind = ref.get("kind")
@@ -1060,6 +1070,10 @@ def _replace_find_mentions(text: str, references: list[Mapping[str, Any]]) -> st
             name = ref["name"]
             agent_names[name] = name
             agent_names[name.lower()] = name
+        elif kind == "mail" and isinstance(ref.get("address"), str) and ref["address"]:
+            addr = ref["address"]
+            shown = ref.get("display_name")
+            mail_names_map[addr] = shown if isinstance(shown, str) and shown else addr
         elif (
             kind == "session"
             and isinstance(ref.get("session_id"), str)
@@ -1077,6 +1091,10 @@ def _replace_find_mentions(text: str, references: list[Mapping[str, Any]]) -> st
             handle = raw_inner[4:].strip()
             name = bot_names.get(handle)
             return f"@{name}" if name else match.group(0)
+        if raw_inner.startswith("mail:"):
+            addr = raw_inner[5:].strip()
+            shown = mail_names_map.get(addr)
+            return f"@{shown}" if shown else match.group(0)
         if raw_inner.startswith("agent:"):
             raw_agent = raw_inner[6:].strip()
             name = agent_names.get(raw_agent) or agent_names.get(raw_agent.lower())
@@ -1698,8 +1716,7 @@ def _history_keys(conn, session_id, streams, limit, older, anchor, anchor_id, to
     extra_id_filter = ""
     if exclude_bot_profile:
         params["bot_profile"] = BOT_PROFILE_ID_PREFIX + "%"
-        params["stop_prefix"] = "stop:%"
-        extra_id_filter = " AND id NOT LIKE :bot_profile AND id NOT LIKE :stop_prefix"
+        extra_id_filter = f" AND id NOT LIKE :bot_profile AND {EXCLUDE_CONTEXT_FACTS_SQL}"
     parts = []
     for i, (author, kind) in enumerate(streams):
         params[f"a{i}"] = author
@@ -1794,7 +1811,7 @@ def activity_message_filter(types, table=messages, topics=False):
     """
     c = table.c
     stamp = case((func.json_valid(c.metadata_json), func.json_type(c.metadata_json, '$.reply_tool_envelope')))
-    return and_(topics or _in_chat(table), c.type.in_(types), c.id.not_like("stop:%"),
+    return and_(topics or _in_chat(table), c.type.in_(types), exclude_context_facts(c.id),
                 c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"),
                 or_(c.type != 'assistant', stamp.is_distinct_from('true')))
 
@@ -2637,7 +2654,7 @@ def _inbox_message(msg, session_id, platform):
     # Every caller restricts type to catalog sets excluding topic_removed.
     # Repeating that test here would fault in each message's table page.
     where = and_(msg.c.session_id == session_id, msg.c.id.not_like(TOPIC_INPUT + '%'),
-                 msg.c.id.not_like(BOT_PROFILE_ID_PREFIX + '%'), msg.c.id.not_like('stop:%'))
+                 msg.c.id.not_like(BOT_PROFILE_ID_PREFIX + '%'), exclude_context_facts(msg.c.id))
     return where if platform is None else and_(where, msg.c.platform == platform)
 
 

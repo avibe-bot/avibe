@@ -113,6 +113,7 @@ import {
   PASSKEY_ROTATE_RESOLVE_EXPIRED_OP,
   PASSKEY_ROTATE_REVOKE_OP,
   PASSKEY_ROTATE_VERIFY_OP,
+  normalizeExistingAaguid,
   parsePasskeyRotateAuthorizeResult,
   parsePasskeyRotateCreateOrRevokeResult,
   parsePasskeyRotateRevokeResult,
@@ -526,9 +527,9 @@ export type VaultAuthorizationWindow = {
   close: () => void;
   /**
    * Detaches this still-open popup from Sandbox #1 so `resetVaultSandboxClient()` does not close
-   * it, then returns a launcher that reloads the SAME popup with a fresh random query parameter
-   * (forcing a full document reload into cold Sandbox #2) once called after reset.
-   * Returns `null` if the popup is already closed.
+   * it, then returns a launcher that hops the SAME popup through `about:blank` to unload Sandbox #1
+   * before navigating to the clean fragment-only sandbox URL for cold Sandbox #2 once called after
+   * reset. Returns `null` if the popup is already closed.
    */
   detachForColdReload?: () => (() => VaultAuthorizationWindow | null) | null;
 };
@@ -573,47 +574,196 @@ function showWindowLoading(popup: Window): void {
   }
 }
 
+const COLD_BLANK_UNLOAD_POLL_MS = 15;
+const COLD_BLANK_UNLOAD_FALLBACK_MS = 2_000;
+const COLD_BLANK_UNLOAD_LOADING_MAX_MS = 5_000;
+
+function isPopupClosed(popup: Window): boolean {
+  try {
+    return popup.closed;
+  } catch {
+    return true;
+  }
+}
+
+function isSameOriginAboutBlankCommitted(popup: Window): boolean {
+  try {
+    return popup.location.href === 'about:blank' && popup.document.readyState === 'complete';
+  } catch {
+    return false;
+  }
+}
+
+function isSameOriginAboutBlankLoading(popup: Window): boolean {
+  try {
+    return popup.location.href === 'about:blank' && popup.document.readyState !== 'complete';
+  } catch {
+    return false;
+  }
+}
+
+/** Forces a true full-document unload of Sandbox #1 by hopping through `about:blank` before
+ *  navigating to the clean fragment-only sandbox URL. Built `vault-sandbox` forbids any query
+ *  string on its versioned document URL, so a query cache-buster cannot be used. */
+async function waitForColdBlankUnload(popup: Window, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || isPopupClosed(popup)) {
+    throw new VaultSandboxError('sandbox_reset', 'Sandbox authorization was cancelled', true);
+  }
+  popup.location.replace('about:blank');
+  if (signal.aborted || isPopupClosed(popup)) {
+    throw new VaultSandboxError('sandbox_reset', 'Sandbox authorization was cancelled', true);
+  }
+  if (isSameOriginAboutBlankCommitted(popup)) {
+    showWindowLoading(popup);
+    return;
+  }
+
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  let loadingMaxTimer: ReturnType<typeof setTimeout> | null = null;
+  let onAbort: (() => void) | null = null;
+  const cleanup = (): void => {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (fallbackTimer !== null) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    if (loadingMaxTimer !== null) {
+      clearTimeout(loadingMaxTimer);
+      loadingMaxTimer = null;
+    }
+    if (onAbort !== null) {
+      signal.removeEventListener('abort', onAbort);
+      onAbort = null;
+    }
+  };
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const finishResolve = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+      const finishReject = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new VaultSandboxError('sandbox_reset', 'Sandbox authorization was cancelled', true));
+      };
+      onAbort = (): void => finishReject();
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted || isPopupClosed(popup)) {
+        finishReject();
+        return;
+      }
+
+      pollTimer = setInterval(() => {
+        if (signal.aborted || isPopupClosed(popup)) {
+          finishReject();
+          return;
+        }
+        if (isSameOriginAboutBlankCommitted(popup)) {
+          showWindowLoading(popup);
+          finishResolve();
+        }
+      }, COLD_BLANK_UNLOAD_POLL_MS);
+
+      fallbackTimer = setTimeout(() => {
+        if (signal.aborted || isPopupClosed(popup)) {
+          finishReject();
+          return;
+        }
+        if (isSameOriginAboutBlankCommitted(popup)) {
+          showWindowLoading(popup);
+          finishResolve();
+          return;
+        }
+        if (isSameOriginAboutBlankLoading(popup)) {
+          return;
+        }
+        finishResolve();
+      }, COLD_BLANK_UNLOAD_FALLBACK_MS);
+
+      loadingMaxTimer = setTimeout(() => {
+        if (signal.aborted || isPopupClosed(popup)) {
+          finishReject();
+          return;
+        }
+        if (isSameOriginAboutBlankCommitted(popup)) {
+          showWindowLoading(popup);
+        }
+        finishResolve();
+      }, COLD_BLANK_UNLOAD_LOADING_MAX_MS);
+    });
+  } finally {
+    cleanup();
+  }
+}
+
 function bindAuthorizationPopup(popup: Window, forceDocumentReload: boolean): ReservedWindow {
   const id = randomId();
   const generation = clientGeneration;
   const signal = generationController.signal;
+  const windowController = new AbortController();
+  const forwardAbort = (): void => windowController.abort();
+  if (signal.aborted) {
+    windowController.abort();
+  } else {
+    signal.addEventListener('abort', forwardAbort, { once: true });
+  }
   let closed = false;
   let detached = false;
+  const windowClosed = (): boolean => isPopupClosed(popup);
   const close = (): void => {
     closed = true;
     authorizationWindows.delete(id);
+    windowController.abort();
     if (detached) return;
     try { if (!popup.closed) popup.close(); } catch { /* Already closed. */ }
   };
   const assertOpen = (): void => {
-    if (closed || detached || popup.closed || generation !== clientGeneration) {
+    if (closed || detached || windowClosed() || generation !== clientGeneration) {
       throw new VaultSandboxError('sandbox_reset', 'Sandbox authorization was cancelled', true);
     }
   };
-  const ready = verifyVaultSandboxIntegrity(signal).then(() => {
+  const ready = (
+    forceDocumentReload
+      ? Promise.all([
+        verifyVaultSandboxIntegrity(windowController.signal),
+        waitForColdBlankUnload(popup, windowController.signal),
+      ])
+      : verifyVaultSandboxIntegrity(windowController.signal)
+  ).then(() => {
     assertOpen();
     const url = new URL(VAULT_SANDBOX_IFRAME_URL);
-    // Distinct query parameter forces a true full-document reload when reusing an open popup
-    // already on VAULT_SANDBOX_IFRAME_URL (hash-only replace would not clear volatile memory).
-    if (forceDocumentReload) url.searchParams.set('step', id);
+    // Built vault-sandbox forbids any query string on its versioned document URL, so
+    // parameters stay strictly fragment-only; cold reloads unload Sandbox #1 via about:blank.
+    url.search = '';
     url.hash = new URLSearchParams({ mode: 'authorize', id, ...getVaultSandboxAppearance() }).toString();
     popup.location.replace(url.toString());
   }).catch((error: unknown) => {
-    const cancelled = closed || detached || popup.closed || generation !== clientGeneration;
+    windowController.abort();
+    const cancelled = closed || detached || windowClosed() || generation !== clientGeneration;
     if (!detached) {
       try { if (!popup.closed) popup.close(); } catch { /* Already closed. */ }
     }
     if (cancelled) throw new VaultSandboxError('sandbox_reset', 'Sandbox authorization was cancelled', true);
     throw error;
+  }).finally(() => {
+    signal.removeEventListener('abort', forwardAbort);
   });
   void ready.catch(() => undefined); // The eventual RPC observes this rejection.
-  const windowClosed = (): boolean => {
-    try { return popup.closed; } catch { return true; }
-  };
   const detachForColdReload = (): (() => VaultAuthorizationWindow | null) | null => {
     if (closed || detached || windowClosed()) return null;
     detached = true;
     authorizationWindows.delete(id);
+    windowController.abort();
     return () => {
       if (windowClosed()) return null;
       return bindAuthorizationPopup(popup, true);
@@ -1756,6 +1906,7 @@ export class VaultSandboxClient {
       context: PasskeyRotateAuthorizeContext;
       wrapMeta: string;
       existingProviderId?: string | null;
+      existingAaguid?: string | null;
       uiContext?: PasskeyRotateUiContext;
     },
     authorizationWindow?: string,
@@ -1763,12 +1914,14 @@ export class VaultSandboxClient {
     if (!(await this.supportsPasskeyRotate())) {
       throw new VaultSandboxError('passkey_rotate_unavailable', 'This sandbox build cannot change the passkey');
     }
+    const existingAaguid = normalizeExistingAaguid(payload.existingAaguid);
     const result = await this.request<unknown>(
       PASSKEY_ROTATE_AUTHORIZE_OP,
       {
         context: payload.context,
         wrapMeta: payload.wrapMeta,
         ...(payload.existingProviderId !== undefined ? { existingProviderId: payload.existingProviderId } : {}),
+        ...(existingAaguid !== undefined ? { existingAaguid } : {}),
         ...(payload.uiContext !== undefined ? { uiContext: payload.uiContext } : {}),
       },
       { timeoutMs: INTERACTIVE_TIMEOUT_MS, interactive: true, authorizationWindow },
@@ -1788,6 +1941,7 @@ export class VaultSandboxClient {
       authzRegistrationOptions: Record<string, unknown>;
       records?: PasskeyRotateRecordInput[];
       existingProviderId?: string | null;
+      existingAaguid?: string | null;
       uiContext?: PasskeyRotateUiContext;
     },
     authorizationWindow?: string,
@@ -1795,8 +1949,9 @@ export class VaultSandboxClient {
     if (!(await this.supportsPasskeyRotate())) {
       throw new VaultSandboxError('passkey_rotate_unavailable', 'This sandbox build cannot change the passkey');
     }
-    // NEVER forward any legacy-Apple override flag from the Avibe page: Step-2 retries,
-    // legacy-Apple confirmation, and halfway revoke happen strictly inside the top-level sandbox window.
+    // NEVER forward any legacy-Apple or unverified-store override flag from the Avibe page: Step-2 retries,
+    // store confirmations, and halfway revoke happen strictly inside the top-level sandbox window.
+    const existingAaguid = normalizeExistingAaguid(payload.existingAaguid);
     const result = await this.request<unknown>(
       PASSKEY_ROTATE_CREATE_OP,
       {
@@ -1806,6 +1961,7 @@ export class VaultSandboxClient {
         authzRegistrationOptions: payload.authzRegistrationOptions,
         ...(payload.records !== undefined ? { records: payload.records } : {}),
         ...(payload.existingProviderId !== undefined ? { existingProviderId: payload.existingProviderId } : {}),
+        ...(existingAaguid !== undefined ? { existingAaguid } : {}),
         ...(payload.uiContext !== undefined ? { uiContext: payload.uiContext } : {}),
       },
       { timeoutMs: INTERACTIVE_TIMEOUT_MS, interactive: true, authorizationWindow },

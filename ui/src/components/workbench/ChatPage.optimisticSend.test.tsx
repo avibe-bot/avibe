@@ -959,6 +959,9 @@ describe('ChatPage optimistic send', () => {
     expect((screen.getByRole('button', { name: 'No' }) as HTMLButtonElement).disabled).toBe(true);
     const [post] = posts;
     expect(post.body.metadata).toEqual({ quick_reply_for: 'm1', client_message_id: expect.any(String) });
+    // It quotes the message it stands on from the start. The instance makes that quote itself, so none is sent.
+    expect(answerRows('Yes')[0].querySelector('[data-message-quote]')?.textContent).toBe('Pick one');
+    expect(post.body).not.toHaveProperty('quote');
 
     await act(async () => post.reply.resolve(Response.json({ already_answered: true })));
 

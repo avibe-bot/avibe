@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import type { InboxSession } from '../../context/ApiContext';
-import { writeInboxFilter } from '../../lib/inboxFilterMemory';
+import { keepInboxTab } from '../../lib/inboxFilterMemory';
 import { POSITION_KEPT_MS } from './useInboxScrollRestoration';
 import { APP_SHELL_SCROLL_ID } from '../../lib/mobileProjectsListMemory';
 import { InboxPage } from './InboxPage';
@@ -82,7 +82,6 @@ const open = (id: number) => {
 const back = () => fireEvent.click(screen.getByText('Back'));
 
 beforeEach(() => {
-  writeInboxFilter('unread');
   feed.inboxSessions = Array.from({ length: 70 }, (_, index) => row(index + 1));
   feed.unreadBySession = Object.fromEntries(feed.inboxSessions.map((s) => [s.session_id, 1]));
   feed.loading = false;
@@ -263,7 +262,7 @@ describe('Inbox return position', () => {
     mount();
     shell.scrollTop = 650;
     open(3);
-    writeInboxFilter('all');
+    keepInboxTab(`inbox-${entry}`, 'all');
     back();
     expect(shell.scrollTop).toBe(0);
   });

@@ -765,6 +765,11 @@ def service_instance_running(pid: int) -> bool:
 
 def database_migration_in_progress(db_path: Path | None = None) -> bool:
     """Nonblocking UI admission, including migrations without a service owner."""
+    return database_migration_observation(db_path) is not False
+
+
+def database_migration_observation(db_path: Path | None = None) -> bool | None:
+    """Unknown blocks SQLite admission but is not evidence of a phase change."""
     from storage.lock import migration_lock_busy, migration_lock_state
 
     try:
@@ -780,13 +785,13 @@ def database_migration_in_progress(db_path: Path | None = None) -> bool:
                 return True
         state = migration_lock_state(target)
         if state != 'held':
-            return state == 'unknown'
+            return None if state == 'unknown' else False
         # A running service excludes upgrades and offline restores, but its
         # backup pruning and expiry also take this lock.
         holder = resolve_service_owner_pid(include_starting=False)
         return holder is None or not service_instance_running(holder)
     except OSError:
-        return True  # An unreadable lock is not permission to enter SQLite.
+        return None  # An unreadable lock is not permission to enter SQLite.
 
 
 def mark_service_instance_started() -> None:
@@ -2324,10 +2329,10 @@ def _pid_stamp(stat: os.stat_result) -> list[int]:
     return [stat.st_ino, stat.st_mtime_ns]
 
 
-def _pid_record_lock(path: Path):
+def _pid_record_lock(path: Path, *, timeout_seconds: float | None = 30.0):
     from storage.lock import MigrationFileLock
 
-    return MigrationFileLock(path.with_suffix(".pid.lock"))
+    return MigrationFileLock(path.with_suffix(".pid.lock"), timeout_seconds=timeout_seconds)
 
 
 def _write_runtime_pid(path: Path, pid: int) -> None:
@@ -2357,12 +2362,12 @@ class _RuntimePidRecord:
     start_token: str | None
 
     @classmethod
-    def read(cls, path: Path) -> "_RuntimePidRecord | None":
+    def read(cls, path: Path, *, timeout_seconds: float | None = 30.0) -> "_RuntimePidRecord | None":
         # No record is a valid snapshot; avoid creating a directory just to
         # establish absence. Otherwise take the same gate as both writers.
         if not path.exists():
             return None
-        with _pid_record_lock(path):
+        with _pid_record_lock(path, timeout_seconds=timeout_seconds):
             return cls._read_locked(path)
 
     @classmethod
@@ -2399,6 +2404,33 @@ class _RuntimePidRecord:
                     self.path.unlink(missing_ok=True)
             except FileNotFoundError:
                 pass
+
+
+def recorded_ui_matches(pid: int, *, timeout_seconds: float = 0.5) -> bool:
+    """Whether ``pid`` is the UI process currently recorded for this home, by its start token.
+
+    The kernel-resolved peer PID must equal the recorded PID and the live process
+    must carry the recorded start token. A released numeric-only record, a numeric
+    file rewritten without its identity, a malformed identity or an unreadable
+    token never matches; neither argv nor ancestry is consulted. The record lock is
+    bounded: a busy lock raises ``TimeoutError`` (temporarily unavailable), never a
+    match. This reads same-user files, so it protects against ordinary local
+    callers, not against a process that rewrites this user's runtime records.
+    """
+
+    if type(pid) is not int or pid <= 0:
+        return False
+    from storage.lock import MigrationLockTimeout
+
+    try:
+        record = _RuntimePidRecord.read(paths.get_runtime_ui_pid_path(), timeout_seconds=timeout_seconds)
+    except MigrationLockTimeout:
+        raise
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        return False
+    if record is None or record.pid != pid or not isinstance(record.start_token, str):
+        return False
+    return process_start_token(pid) == record.start_token
 
 
 def _verified_service_stop_lock(pid: int) -> bool:
@@ -2645,12 +2677,18 @@ def _stop_runtime_pid(
     return stopped
 
 
+def _read_positive_pid(pid_path: Path) -> int:
+    pid = int(read_snapshot(pid_path, encoding="utf-8").strip())
+    if pid <= 0:
+        raise ValueError("Invalid pid")
+    return pid
+
+
 def _read_pid_file(pid_path: Path) -> int | None:
     try:
-        pid = int(read_snapshot(pid_path, encoding="utf-8").strip())
+        return _read_positive_pid(pid_path)
     except (OSError, ValueError):
         return None
-    return pid if pid > 0 else None
 
 
 def service_lock_held_by(pid: int) -> bool:
@@ -3904,18 +3942,27 @@ def ui_pid_file_points_to_running_ui(pid_path: Path | None = None) -> bool:
     return bool(pid and pid_alive(pid) and _pid_matches_ui_server(pid))
 
 
-def recorded_ui_is_gone(pid_path: Path | None = None) -> bool:
+def recorded_ui_is_gone(pid_path: Path | None = None, *, require_readable: bool = False) -> bool:
     """Whether no UI runs under the recorded pid, as far as can be known.
 
     Gone means no record, a dead pid, or a pid now running another program. A
     live pid whose command cannot be read is not gone: it may be the UI, and one
-    started beside it would only die on its port.
+    started beside it would only die on its port. Handover with survivors
+    also requires a readable record if one exists.
     """
 
-    pid = _read_pid_file(pid_path or paths.get_runtime_ui_pid_path())
-    if not pid or not pid_alive(pid):
+    try:
+        pid = _read_positive_pid(pid_path or paths.get_runtime_ui_pid_path())
+    except FileNotFoundError:
         return True
-    command = get_process_command(pid)
+    except (OSError, ValueError):
+        return not require_readable
+    try:
+        if not pid_alive(pid):
+            return True
+        command = get_process_command(pid)
+    except OverflowError:
+        return False
     return command is not None and not _is_ui_server_command(command)
 
 
@@ -5000,6 +5047,45 @@ def _stop_desktop_processes(processes: list[psutil.Process], timeout: float = 5)
     logger.error("Desktop Runtime processes did not exit: %s", [process.pid for process in alive])
 
 
+def _settle_desktop_roles(
+    found: list[_ScannedDesktopProcess], left: list[_ScannedDesktopProcess]
+) -> list[_ScannedDesktopProcess]:
+    """Wait only on survivors, without another machine-wide scan or signal."""
+
+    survivors = {entry.report.pid: entry for entry in left}
+    # Losing access to a command line during shutdown must not turn a known
+    # service or UI into an unknown. The original handle checks pid reuse.
+    for entry in found:
+        if entry.report.role in ("service", "ui") and not _desktop_process_gone(entry.process):
+            survivors[entry.report.pid] = entry
+
+    deadline = time.monotonic() + 2.0
+    while any(entry.report.role is not None for entry in survivors.values()):
+        delay = deadline - time.monotonic()
+        if delay <= 0:
+            break
+        time.sleep(min(0.1, delay))
+        for pid, entry in list(survivors.items()):
+            if entry.report.role is None:
+                continue
+            if _desktop_process_gone(entry.process):
+                del survivors[pid]
+            elif entry.report.role == _UNKNOWN_DESKTOP_ROLE:
+                try:
+                    role = _desktop_process_role(entry.process)
+                except psutil.NoSuchProcess:
+                    del survivors[pid]
+                    continue
+                # Reading argv uses the numeric pid, which may have changed
+                # hands while we were looking. Never report its successor.
+                if _desktop_process_gone(entry.process):
+                    del survivors[pid]
+                else:
+                    report = DesktopRuntimeProcess(pid, role, entry.report.name)
+                    survivors[pid] = _ScannedDesktopProcess(entry.process, report, entry.lineage)
+    return list(survivors.values())
+
+
 def stop_desktop_runtime(runtime_id: str) -> DesktopRuntimeStopResult:
     """Stop only what the desktop Runtime ``runtime_id`` started.
 
@@ -5009,8 +5095,8 @@ def stop_desktop_runtime(runtime_id: str) -> DesktopRuntimeStopResult:
     never signalled. Service processes stop first, then the UI, each through
     the handle the scan returned; then every backend installer tree of this
     Runtime whose owning UI has exited; then its OpenCode server. A rescan
-    decides the outcome. Installer staging and records stay for the next
-    claim of their backend root.
+    decides the outcome after a short grace period for surviving roles.
+    Installer staging and records stay for the next claim of their backend root.
 
     Other programs carrying the id, such as agent CLIs and the tunnel
     connector, are reported and left running. With no role process carrying
@@ -5054,7 +5140,7 @@ def stop_desktop_runtime(runtime_id: str) -> DesktopRuntimeStopResult:
     opencode = targets("opencode")
     _stop_desktop_processes(opencode)
 
-    left = _scan_desktop_runtime(fingerprint, lineage)
+    left = _settle_desktop_roles(found, _scan_desktop_runtime(fingerprint, lineage))
     return DesktopRuntimeStopResult(
         remaining=tuple(entry.report for entry in left if entry.report.role is not None),
         left_running=tuple(entry.report for entry in left if entry.report.role is None and not entry.lineage),

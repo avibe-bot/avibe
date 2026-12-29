@@ -14,7 +14,7 @@ import mimetypes
 import os
 import shutil
 import stat
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -23,7 +23,7 @@ from uuid import uuid4
 from sqlalchemy import false, func, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_box, mail_files, mail_friends, mail_names, mail_threads
+from core import mail, mail_asks, mail_box, mail_files, mail_friends, mail_names, mail_threads
 from core.folder_health import read_folder_sync
 from core.mail import Address, Envelope, MailError
 from core.mail_content import _CONTROL
@@ -37,6 +37,7 @@ from storage.agent_messages import reserve_number
 from storage.agent_session_rows import reserve_write_lock
 from storage.models import media_objects, mail_known as known, mail_letters as letters, mail_numbers, mail_outbox as outbox, mail_peer_refs as came, mail_sending as sending, state_meta
 from vibe.account_session_revoke import pairing_epoch
+from vibe.i18n import t
 
 logger = logging.getLogger(__name__)
 FILES, FILES_BYTES = 10, 3_000_000
@@ -87,14 +88,39 @@ def bound(config) -> tuple[Binding, str]:
 
 
 def word(conn) -> dict:
-    """What avibe.bot said last: `ask_until`, since somebody has complained his user decides about each mail until then; `after`, the number
-    up to which its outcomes are read."""
+    """What avibe.bot said last: `open`, whether it sends for this Avibe at all, said to the pairing `of`; `ask_until`, since somebody has complained his user decides
+    about each mail until then; `after`, the number up to which its outcomes are read."""
     raw = conn.scalar(select(state_meta.c.value_json).filter_by(key=mail_names.SENDING_WORD))
     return json.loads(raw) if raw else {}
 
 
-def remember(conn, until: str | None, after: int) -> None:
-    values = dict(value_json=json.dumps(dict(ask_until=until, after=after)), updated_at=mail._now().isoformat())
+def open_by_word(conn) -> bool:
+    """Only to tell what would become of a mail, in a read and under any lock: neither the settings nor the pairing's secret is opened for it.
+    Whoever writes one is asked by `offered`."""
+    return word(conn).get("open") is True
+
+
+def told(conn, epoch: str | None = None) -> bool | None:
+    """What avibe.bot said last to this pairing: whether it sends from here. None: nothing yet, as before the first mailbox, when nobody asks."""
+    said, epoch = word(conn), epoch or _epoch()
+    return said.get("open") is True if epoch and said.get("of") == epoch else None
+
+
+def offered(conn, epoch: str | None = None) -> bool:
+    """Asked before one is written, so that nobody writes, or presses Send, for nothing. It opens nothing by itself: avibe.bot looks at its
+    list once more for each mail. No word yet, or one that was said to another pairing, is a no. After that its last clear word counts, for a
+    question that was lost says neither. A mail that his user has let go does not ask this: each try hears it from avibe.bot, and waits."""
+    return told(conn, epoch) is True
+
+
+def _epoch() -> str:
+    from config.v2_config import V2Config
+
+    return pairing_epoch(V2Config.load())
+
+
+def remember(conn, until: str | None, after: int, *, open_: bool = True, of: str | None = None) -> None:
+    values = dict(value_json=json.dumps(dict(open=open_, of=of or _epoch(), ask_until=until, after=after)), updated_at=mail._now().isoformat())
     conn.execute(insert(state_meta).values(key=mail_names.SENDING_WORD, **values).on_conflict_do_update(index_elements=["key"], set_=values))
 
 
@@ -107,6 +133,12 @@ def forbidden(conn, scope: dict, bot: str, name: str, to: str) -> str | None:
     if mail_friends._entry(conn, scope, "blocked", person(to)):
         return "contact_blocked"
     return None
+
+
+def asking(conn, scope: dict, bot: str) -> int:
+    """How many mails of this partner wait for its user."""
+    return conn.scalar(select(func.count()).select_from(_open(scope, "asks").add_columns(letters.c.id).join(
+        letters, letters.c.id == sending.c.row_id).where(letters.c.from_bot == bot).subquery()))
 
 
 def asks(conn, scope: dict, to: str, automatic: bool) -> str | None:
@@ -132,7 +164,7 @@ def _unproven(conn, scope: dict, address: str, facts: dict) -> bool:
 def answer(conn, scope: dict, bot: str, address: str, name: str, facts: dict) -> str | None:
     """What becomes of an answer to this mail, written now: it `goes`, his user `asks` to see it first, or it does not go, for the mail is
     `unproven`, or for whatever else. `draft` asks the same again when one is written."""
-    if not ordinary(address) or forbidden(conn, scope, bot, name, address):
+    if not ordinary(address) or mail_names.reserved(name) or not open_by_word(conn) or forbidden(conn, scope, bot, name, address):
         return None
     if _unproven(conn, scope, address, facts):
         return "unproven"
@@ -145,9 +177,9 @@ def _clean(text: str, limit: int, without: str = "") -> str:
     return " ".join(_CONTROL.sub(" ", kept).split()).replace("=?", "= ?")[:limit].strip()
 
 
-def draft(conn, binding: Binding, label: str, session_id: str, address: str, body: str, subject: str | None, answers: int | None) -> Draft:
+def draft(conn, binding: Binding, label: str, session_id: str, address: str, body: str, subject: str | None, answers: int | None, language: str = "en", epoch: str | None = None, sends_as: str | None = None) -> Draft:
     scope = asdict(binding)
-    if not mail_names.sending_released(conn, address):
+    if not mail_names.sending_released(conn, address) or not offered(conn, epoch):
         raise MailError("outside_address")
     bot = mail._sender(conn, session_id)
     name = mail_names.writer(conn, bot)
@@ -159,21 +191,26 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
         if not conn.scalar(select(came.c.row_id).filter_by(**scope, row_id=parent.id)):
             raise MailError("wrong_answer", number=answers)  # From before this pairing: its matter is not this owner's any more.
         name = parent.to_addr.partition("@")[0]
-        if mail_names.recipient(conn, name) != bot:
+        if sends_as is None and mail_names.recipient(conn, name) != bot:
             raise MailError("reply_name_closed", name=name)
         facts = json.loads(parent.outside or "{}")
+    if sends_as is not None:
+        name = mail_names.sends_as(conn, bot, sends_as, label)
+    if mail_names.reserved(name):  # From a time when it could still be opened.
+        raise MailError("office_name", name=name)
     if refused := forbidden(conn, scope, bot, name, address):
         raise MailError(refused)
     if parent is not None and _unproven(conn, scope, address, facts):
         raise MailError("unproven_answer")
     why = asks(conn, scope, address, bool(facts.get("auto")))
-    if why and conn.scalar(select(func.count()).select_from(_open(scope, "asks").add_columns(letters.c.id).join(
-            letters, letters.c.id == sending.c.row_id).where(letters.c.from_bot == bot).subquery())) >= ASKING:
-        raise MailError("too_many_waiting", limit=ASKING)
+    if why:
+        mail_asks.crowded(conn, scope, bot)
     if not body.strip() or "\0" in body:
         raise MailError("no_text")
-    called = mail_names._bots(conn).get(bot) or ""
-    display = "" if "=?" in called else _clean(called, 100, "<>\"\\,;:@")
+    # As its user sees it, or the receiver would get a mail from nobody but an address. A name of which nothing may go out is none.
+    usual = t("error.bots.mainBotDefaultName", language) if bot == "main" else bot
+    called = mail_names.called(conn, bot, usual)
+    display = ("" if "=?" in called else _clean(called, 100, "<>\"\\,;:@")) or usual
     if len(body.encode(errors="replace")) > mail.MAX_BODY_BYTES:
         raise MailError("too_large")
     subject = _clean(subject or "", mail.MAX_SUBJECT_CHARS)
@@ -251,10 +288,10 @@ def digest(letter_id: str, one: Draft, files: list[File]) -> str:
     return whole.hexdigest()
 
 
-def write(store: mail.MailStore, config, session_id: str, address: str, body: str, *, subject=None, files=(), answers=None, topic: str | None = None) -> str:
+def write(store: mail.MailStore, config, session_id: str, address: str, body: str, *, subject=None, files=(), answers=None, topic: str | None = None, sends_as: str | None = None) -> str:
     """Off the controller's loop. The files are copied before any lock; if no mail comes of it, they go again."""
     binding, label = bound(config)
-    args = binding, label, session_id, address, body, subject, answers
+    args = binding, label, session_id, address, body, subject, answers, getattr(config, "language", None) or "en", pairing_epoch(config), sends_as
     with store._connection(history=True) as conn:
         draft(conn, *args)  # Whatever is refused anyway is refused before a file is read.
         called = _called(conn, files)
@@ -298,7 +335,32 @@ def ask(conn, uid: str, why: str, now: datetime) -> None:
     conn.execution_options(mail_friends_changed=True)
 
 
-def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool) -> str:
+def _written(row, uid: str) -> tuple[Draft, list[File] | None]:
+    """The whole mail as it lies here. None instead of the files: one of them is not there any more."""
+    one = Draft(row.from_bot, row.name, row.label, row.display, row.to_addr, row.subject, row.body, None, tuple(json.loads(row.refs_json)))
+    try:
+        return one, [File(file["name"], file["type"], _plain(mail_files.place(uid, file), FILES_BYTES + 1)) for file in json.loads(row.files_json)]
+    except OSError:
+        return one, None
+
+
+def as_from(conn, uid: str, wanted: str, label: str) -> tuple[str, str] | None:
+    """He sends it from another address of that partner than the one that stands on the card: the name, and what the mail is by its digest then.
+    Read before the answer is written, for it takes the files. None: it is no ordinary mail."""
+    row = conn.execute(select(sending, letters.c.to_addr, letters.c.from_bot, letters.c.subject, letters.c.body).join(
+        letters, letters.c.id == sending.c.row_id).where(sending.c.row_id == uid)).first()
+    if not row:
+        return None
+    one, files = _written(row, uid)
+    if files is None or digest(row.letter_id, one, files) != row.digest:
+        raise MailError("changed")
+    name = mail_names.sends_as(conn, row.from_bot, wanted, label)
+    if mail_names.reserved(name):  # As where it is written.
+        raise MailError("office_name", name=name)
+    return name, digest(row.letter_id, replace(one, name=name), files)
+
+
+def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool, *, sends_as: tuple[str, str] | None = None) -> str:
     """His answer to the very mail he saw, and to no other. Where it stands now. It is spent with this: whatever comes next asks anew."""
     now = mail._now()
     row = conn.execute(select(sending, letters.c.to_addr, letters.c.from_bot).join(letters, letters.c.id == sending.c.row_id).where(
@@ -311,11 +373,14 @@ def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool) -> s
     if not send:
         end(conn, uid, "declined")
         return "declined"
-    if refused := forbidden(conn, scope, row.from_bot, row.name, row.to_addr):
+    name, whole = sends_as or (row.name, whole)
+    if refused := forbidden(conn, scope, row.from_bot, name, row.to_addr):
         end(conn, uid, refused)
         return "not_sent"
     stamp = now.isoformat()
-    conn.execute(sending.update().filter_by(row_id=uid).values(state="ready", reason=None, approved_at=stamp, tries=0, due_at=stamp, until=(now + TRIED_FOR).isoformat()))
+    if sends_as:
+        conn.execute(letters.update().filter_by(id=uid).values(from_addr=str(Address(name, row.label))))
+    conn.execute(sending.update().filter_by(row_id=uid).values(name=name, digest=whole, state="ready", reason=None, approved_at=stamp, tries=0, due_at=stamp, until=(now + TRIED_FOR).isoformat()))
     conn.execute(outbox.update().where(outbox.c.row_id == uid, outbox.c.state == "waiting").values(reason=None))
     conn.execution_options(mail_friends_changed=True)
     return "sending"
@@ -468,13 +533,7 @@ def leaving(store: mail.MailStore, binding: Binding, epoch: str, label: str, uid
             return None
         # In hand: longer than the call can take. No other service takes it up meanwhile, and if this one dies it is soon tried again.
         conn.execute(sending.update().filter_by(row_id=uid).values(tries=tries, due_at=(now + IN_HAND).isoformat()))
-    files = []
-    try:
-        for file in json.loads(row.files_json):
-            files.append(File(file["name"], file["type"], _plain(mail_files.place(uid, file), FILES_BYTES + 1)))
-    except OSError:
-        files = None
-    one = Draft(row.from_bot, row.name, row.label, row.display, row.to_addr, row.subject, row.body, None, tuple(json.loads(row.refs_json)))
+    one, files = _written(row, uid)
     if files is None or digest(row.letter_id, one, files) != row.digest:
         with store._connection(write=True, history=True) as conn:
             end(conn, uid, "failed")  # Something here is not what was written any more.

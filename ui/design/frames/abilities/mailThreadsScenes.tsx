@@ -4,6 +4,7 @@
 // Every name, address and sentence here is made up.
 import { useTranslation } from 'react-i18next';
 
+import { MailProposalCardFrame, MailProposalSettledLine } from '@/components/workbench/letters/MailProposalInChat';
 import { ThreadsPageView, type ThreadsPageViewProps } from '@/components/workbench/contacts/threads/ThreadsPageView';
 import { SendLetterCard, ThreadView } from '@/components/workbench/contacts/threads/ThreadView';
 import {
@@ -237,6 +238,8 @@ export interface ThreadsScene {
   state?: SendState;
   why?: 'complained';
   lookalike?: boolean;
+  /** The partner has a second address, so he can choose from which one it goes. */
+  froms?: boolean;
   changed?: boolean;
   /** The partner the thread belongs to is no partner any more. */
   partnerGone?: boolean;
@@ -256,12 +259,12 @@ function listOf(which: ThreadsCase, week: MailThread[]): MailThreadRow[] {
 }
 
 /** The week, with the letter to the editor as a scene wants it. */
-function weekOf({ state, why, lookalike, longAddress }: ThreadsScene): MailThread[] {
+function weekOf({ state, why, lookalike, froms, longAddress }: ThreadsScene): MailThread[] {
   if (longAddress) {
     const long = (who: MailParty): MailParty => ({ ...who, address: 'li.gong.accounts-receivable@acme-pay-settlement.example' });
     return THREADS.map((each) => (each.id !== 't_posing' ? each : { ...each, letters: each.letters.map((one) => ({ ...one, who: long(one.who) })) }));
   }
-  if (!state && !why && !lookalike) return THREADS;
+  if (!state && !why && !lookalike && !froms) return THREADS;
   return THREADS.map((each) =>
     each.id !== 't_editor'
       ? each
@@ -270,6 +273,7 @@ function weekOf({ state, why, lookalike, longAddress }: ThreadsScene): MailThrea
           letters: each.letters.map((one) => ({
             ...one,
             ...(state ? { state, stateAt: ago(3 * MIN) } : {}),
+            ...(froms ? { froms: [COO.address, 'press@lumen.avibe.example'] } : {}),
             ...(why ? { asksWhy: why, first: false, who: LIN } : {}),
             ...(lookalike ? { who: { ...one.who, address: 'chenmin@harbor-studi0.example' }, lookalike: { name: '陈敏', address: CHEN.address } } : {}),
           })),
@@ -367,6 +371,35 @@ export function SendCardsScene() {
         onAddPerson={noop}
         onDecide={noop}
       />
+    </div>
+  );
+}
+
+/** A partner's proposal to add somebody to Contacts in its own chat: waiting with a reason,
+ *  then the quiet lines afterwards (in Contacts with a link to its card, and not in Contacts). */
+export function ProposalCardsScene() {
+  const noopAnswer = async () => ({ ok: true as const, data: undefined as never });
+  return (
+    <div className="flex min-h-full flex-col gap-5 bg-background p-4">
+      <MailProposalCardFrame
+        proposal={{
+          id: 'prop_chat_1',
+          bot: 'coo',
+          bot_name: '运营',
+          address: 'vibey@rk',
+          reason: '对方负责这次联调，加进通讯录以后它的来信可以直接叫醒我。',
+          at: ago(8 * MIN),
+          session: 'ses_coo',
+        }}
+        partnerName={COO.name}
+        avatar={COO.avatar}
+        pending={false}
+        onAnswer={noopAnswer}
+      />
+      <div className="flex flex-col gap-2 border-t border-border pt-4">
+        <MailProposalSettledLine address="vibey@rk" cardHref="/contacts?friend=fr_rk" />
+        <MailProposalSettledLine address="desk@atlas" cardHref={null} />
+      </div>
     </div>
   );
 }

@@ -895,18 +895,32 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
         On phones (< md), the page glow lives on this non-scrolling viewport shell rather
         than on the overflow-y-auto <main>: iOS WebKit repaints fixed backgrounds on an
         accelerated overflow scroller into its scrolled-contents layer sized to scrollHeight
-        and cropped to the padded content bounds, creating visible side seams. */}
+        and cropped to the padded content bounds, creating visible side seams.
+        On desktop (md+), console/settings glows render on a dedicated `-z-10` fixed
+        viewport backdrop below so `<main>` stays free of `background-attachment: fixed`;
+        keeping this outer shell transparent on `md+` when glowing lets that backdrop
+        shine through without creating a new stacking context. */}
     <div
       className={clsx(
         'flex h-[var(--app-shell-h)] flex-col overflow-hidden text-foreground',
         pageGlow === 'settings'
-          ? 'max-md:page-glow-settings md:bg-background'
+          ? 'max-md:page-glow-settings'
           : pageGlow === 'console'
-            ? 'max-md:page-glow-console md:bg-background'
+            ? 'max-md:page-glow-console'
             : 'bg-background',
         !chromeless && 'md:block md:h-auto md:min-h-screen md:overflow-visible'
       )}
     >
+      {(pageGlow === 'console' || pageGlow === 'settings') && (
+        <div
+          aria-hidden="true"
+          data-app-shell-glow={pageGlow}
+          className={clsx(
+            'pointer-events-none fixed inset-0 -z-10 hidden md:block',
+            pageGlow === 'settings' ? 'page-glow-settings' : 'page-glow-console',
+          )}
+        />
+      )}
       <ConfigRecoveryNotice config={config} />
       {/* Windows cover the sidebar (z-10 < z-20). AppsLauncher portals its button and Dock
           above the window layer so app switching remains reachable even when maximized. */}
@@ -1093,18 +1107,13 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
           !chromeless && (bottomNavVisible ? 'pb-[var(--mobile-nav-clearance)]' : 'pb-0'),
           // The Workbench home draws on flat $--background. The console
           // aurora stays with the rest of its page family (Agents, Skills,
-          // Harness, Vaults, Inbox, chat), so this is scoped to `/` alone and
-          // repaints nothing else. `bg-background` rather than no class at all:
-          // the flatness is the decision, and a computed `background-image: none`
-          // is what a test can hold it to. Below md the non-scrolling shell
-          // above owns the aurora so `<main>` stays transparent while scrolling.
-          pageGlow === 'settings'
-            ? 'md:page-glow-settings'
-            : pageGlow === 'flat'
-              ? 'bg-background'
-              : pageGlow === 'console'
-                ? 'md:page-glow-console'
-                : undefined
+          // Harness, Vaults, Inbox, chat) via the fixed viewport backdrop above
+          // on desktop and the non-scrolling shell below md, so `<main>` stays
+          // transparent while scrolling and never uses `background-attachment: fixed`.
+          // `bg-background` on flat `/` rather than no class at all: the flatness
+          // is the decision, and a computed `background-image: none` is what a
+          // test can hold it to.
+          pageGlow === 'flat' ? 'bg-background' : undefined
         )}
       >
         <MacOSLoginSessionNotice overlay={(isChat || isNewTopic || isSearch) && !isDesktop} above={(isChat || isNewTopic) && isDesktop} toolbar={windowChrome} />

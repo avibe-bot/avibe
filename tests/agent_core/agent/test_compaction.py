@@ -2204,6 +2204,60 @@ async def test_interrupting_the_first_tool_batch_counts_the_partial_before_promi
     assert any(r.kind == "context_edit" for r in rows) == events[-1].overflow_relieved == (partial_tokens == 30)
 
 
+@pytest.mark.parametrize("envelope", [anthropic_error, model_hub_error])
+@pytest.mark.parametrize("combined", [False, True], ids=["input", "input-plus-output"])
+async def test_only_input_overflow_skips_same_size_thread_and_effort_replays(monkeypatch, tmp_path, envelope, combined):
+    # A provider script at the Agent boundary misses the adapter's speculative thread replay.
+    from core.agent_core.ai import message_threads as mt
+    from core.agent_core.ai.anthropic import AnthropicAdapter
+    from tests.agent_core.ai.test_hosted_pause_turn import _response, _text
+
+    monkeypatch.setattr(mt, "get_state_dir", lambda: tmp_path)
+    monkeypatch.setattr(mt, "parents", type(mt.parents)())
+    monkeypatch.setattr(mt, "claims", type(mt.claims)())
+    sent = []
+
+    def gateway(wire):
+        body = json.loads(wire.content)
+        messages = body["messages"]
+        count = sum(b["type"] == "tool_result" for m in messages for b in m["content"] if isinstance(b, dict))
+        fork = "<context-checkpoint-request>" in json.dumps(messages)
+        sent.append((fork, count, body.get("output_config"), body.get("thread")))
+        if combined:
+            if body.get("output_config"):
+                return httpx.Response(400, json=envelope(WINDOW_REFUSAL))
+        elif fork or count > 2:
+            # The reported numbers are unrelated to the fixture. Only the diagnostic's shape matters.
+            return httpx.Response(400, json=envelope("prompt is too long: 2243670 tokens > 1000000 maximum"))
+        return httpx.Response(200, text=_response(_text("accepted"), stop_reason="end_turn", input_tokens=9_000, output_tokens=2))
+
+    store = InMemoryTranscriptStore()
+    await _history_on_a_large_window(store, [5_000] * 8)
+    route = ModelSelection(replace(ENDPOINT, model_id="claude-opus-5-6"),
+                           replace(LARGE.capabilities, supports_reasoning=True, reasoning_efforts=()))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
+        agent = make_agent(AnthropicAdapter(client), store=store, selection=route, reasoning_effort="high")
+        events = await run(agent, "keep this", row="live")
+        assert events[-1].reason == "completed"
+        high = {"effort": "high"}
+        assert sent[0] == (False, 8, high, {"type": "create"})
+        if combined:
+            # A smaller output budget may suffice. Try plain, then drop the unstated level, not history.
+            assert [s[:3] for s in sent] == [(False, 8, high), (False, 8, high), (False, 8, None)]
+            assert sent[1][3] is None
+            assert not any(r.kind == "compaction" for r in await store.load("session"))
+            return
+        assert [(fork, count) for fork, count, _, _ in sent] == [
+            (False, 8), (True, 8), (True, 4), (False, 4), (False, 2),
+        ]
+        assert (await run(agent, "next", row="next"))[-1].reason == "completed"
+    assert len(sent) == 6 and sent[-1][:2] == (False, 2)
+    assert all(config == high for fork, _, config, _ in sent if not fork)
+    rows = await store.load("session")
+    assert [r.payload["mode"] for r in rows if r.kind == "compaction"] == ["dropped"]
+    assert [r.message.content[0].text for r in rows if r.kind == "response"][-2:] == ["accepted", "accepted"]
+
+
 async def test_a_provider_with_a_smaller_window_can_answer_after_more_than_four_refusals():
     store = InMemoryTranscriptStore()
     await _history_on_a_large_window(store, [4_000] * 24)

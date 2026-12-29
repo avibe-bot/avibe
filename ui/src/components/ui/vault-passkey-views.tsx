@@ -8,6 +8,7 @@ import { passkeyChangeBlockedMessage } from '@/lib/vaultPasskeyChange';
 import {
   formatVaultPasskeyFact,
   formatVaultPasskeyName,
+  formatVaultPasskeyNameTag,
   isPasskeyPlaceUnidentified,
   isPasskeyStandardDrifted,
   isPasskeyStopped,
@@ -94,10 +95,26 @@ export function VaultPasskeyDialogFoot({ children }: { children: React.ReactNode
   );
 }
 
+function isLaterPasskey(
+  vaultKey: Pick<VaultPasskeyKeySummary, 'id' | 'created_at'>,
+  beside: Pick<VaultPasskeyKeySummary, 'id' | 'created_at'> | undefined,
+  isSecondRow: boolean,
+): boolean {
+  if (!beside || beside.id === vaultKey.id) return false;
+  const selfMs = new Date(vaultKey.created_at).getTime();
+  const besideMs = new Date(beside.created_at).getTime();
+  if (Number.isFinite(selfMs) && Number.isFinite(besideMs) && selfMs !== besideMs) {
+    return selfMs > besideMs;
+  }
+  return isSecondRow;
+}
+
 function PasskeyRowItem({
   vaultKey,
   beside,
+  isLaterKey,
   badge,
+  isJustAddedOrReplaced,
   canChange,
   busy,
   showAction,
@@ -105,7 +122,9 @@ function PasskeyRowItem({
 }: {
   vaultKey: VaultPasskeyKeySummary;
   beside?: VaultPasskeyKeySummary;
+  isLaterKey: boolean;
   badge?: string;
+  isJustAddedOrReplaced: boolean;
   canChange: boolean;
   busy: boolean;
   showAction: boolean;
@@ -122,6 +141,8 @@ function PasskeyRowItem({
       ? t('vaults.settings.passkey.faultDriftedBadge')
       : null;
   const factLine = formatVaultPasskeyFact(vaultKey, t, language);
+  const nameTag = formatVaultPasskeyNameTag(vaultKey, t, beside);
+  const showUnplacedNote = isLaterKey && isPasskeyPlaceUnidentified(vaultKey);
 
   return (
     <li className="flex flex-col gap-1.5 py-3">
@@ -129,6 +150,11 @@ function PasskeyRowItem({
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-passkey-body font-medium text-foreground">
             {formatVaultPasskeyName(vaultKey, t, language, beside)}
+            {nameTag ? (
+              <span className="font-mono text-2xs font-normal text-muted">
+                {nameTag}
+              </span>
+            ) : null}
             {badge ? (
               <Badge variant="success" className="px-1.5 py-0 text-2xs">
                 <Check className="size-2.5" />
@@ -157,9 +183,13 @@ function PasskeyRowItem({
           </Button>
         ) : null}
       </div>
-      {isPasskeyPlaceUnidentified(vaultKey) ? (
+      {showUnplacedNote ? (
         <p className="text-xs leading-relaxed text-muted">
-          {t('vaults.settings.passkey.noteUnplaced')}
+          {t(
+            isJustAddedOrReplaced
+              ? 'vaults.settings.passkey.noteUnplacedJustAdded'
+              : 'vaults.settings.passkey.noteUnplaced',
+          )}
         </p>
       ) : null}
     </li>
@@ -184,11 +214,13 @@ export function VaultPasskeySettingsView({
   needsBrowserForAdd = false,
   entryIssue = null,
   actionBusy = false,
+  unlocking = false,
   onUnlockWindowChange,
   onStrictChange,
   onStartChange,
   onStartChangeKey,
   onStartAdd,
+  onUnlockNow,
   onStartReset,
   onOpenLost,
 }: {
@@ -204,11 +236,13 @@ export function VaultPasskeySettingsView({
   needsBrowserForAdd?: boolean;
   entryIssue?: Exclude<VaultEntryIssue, 'desktop'> | null;
   actionBusy?: boolean;
+  unlocking?: boolean;
   onUnlockWindowChange: (next: VaultUnlockWindowChoice) => void;
   onStrictChange: (next: boolean) => void;
   onStartChange: () => void;
   onStartChangeKey?: (factorId: string) => void;
   onStartAdd?: () => void;
+  onUnlockNow?: () => void;
   onStartReset: () => void;
   onOpenLost: () => void;
 }) {
@@ -281,6 +315,7 @@ export function VaultPasskeySettingsView({
     : t('vaults.settings.passkey.addSecond');
 
   const blockedByEntry = Boolean(entryIssue) && !needsBrowserForAdd;
+  const anyActionBusy = actionBusy || unlocking;
 
   return (
     <>
@@ -380,7 +415,7 @@ export function VaultPasskeySettingsView({
                       variant="outline"
                       size="sm"
                       className="shrink-0 max-md:h-10"
-                      disabled={actionBusy}
+                      disabled={anyActionBusy}
                       onClick={onStartReset}
                     >
                       {t('vaults.settings.passkey.reset')}
@@ -389,16 +424,21 @@ export function VaultPasskeySettingsView({
                 </div>
                 <div className="pl-12">
                   <ul className="mt-3 flex flex-col divide-y divide-border border-t border-border">
-                    {keys.map((key) => {
+                    {keys.map((key, index) => {
                       const beside = keys.find((other) => other.id !== key.id);
+                      const isJustAddedOrReplaced = Boolean(
+                        highlightedKeyId === key.id && (rowNote === 'added' || rowNote === 'changed'),
+                      );
                       const badge = keyRowBadgeText && highlightedKeyId === key.id ? keyRowBadgeText : undefined;
                       return (
                         <PasskeyRowItem
                           key={key.id}
                           vaultKey={key}
                           beside={beside}
+                          isLaterKey={isLaterPasskey(key, beside, index > 0)}
                           badge={badge}
-                          canChange={passkey.can_change !== false && !blockedByEntry}
+                          isJustAddedOrReplaced={isJustAddedOrReplaced}
+                          canChange={passkey.can_change !== false && !blockedByEntry && !unlocking}
                           busy={actionBusy}
                           showAction={allowTwoKeyManagement}
                           onChange={() => {
@@ -440,7 +480,19 @@ export function VaultPasskeySettingsView({
                     ) : null}
                     {passkey.revoke_rollback_pending ? (
                       <span className="text-muted">
-                        {t('vaults.settings.passkey.noteRevokeRollbackPending')}
+                        <span>{t('vaults.settings.passkey.noteRevokeRollbackPending')}</span>
+                        {allowTwoKeyManagement && !blockedByEntry && !needsBrowserForAdd && onUnlockNow ? (
+                          <button
+                            type="button"
+                            disabled={anyActionBusy}
+                            aria-busy={unlocking || undefined}
+                            onClick={onUnlockNow}
+                            className="relative ml-1.5 inline-flex cursor-pointer items-center gap-1 whitespace-nowrap align-baseline font-medium text-cyan-ink hover:underline disabled:cursor-not-allowed disabled:opacity-50 max-md:after:absolute max-md:after:-inset-x-2 max-md:after:-inset-y-2.5 max-md:after:content-['']"
+                          >
+                            {unlocking ? <Loader2 aria-hidden className="size-3 animate-spin" /> : null}
+                            {t('vaults.settings.passkey.openNow')}
+                          </button>
+                        ) : null}
                       </span>
                     ) : null}
                     {allowTwoKeyManagement && !passkey.revoke_rollback_pending && passkey.can_change === false ? (
@@ -462,7 +514,7 @@ export function VaultPasskeySettingsView({
                         variant="outline"
                         size="sm"
                         className="mb-1.5 max-md:h-10"
-                        disabled={passkey.can_add === false || blockedByEntry || actionBusy}
+                        disabled={passkey.can_add === false || blockedByEntry || anyActionBusy}
                         onClick={onStartAdd}
                       >
                         {actionBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Plus />}

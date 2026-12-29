@@ -195,6 +195,7 @@ HARNESS_SOURCE_FIELDS = (
     "failed_message_target",
     "failed_message_words",
     "old_command",
+    "matter",
 )
 #: ``source_actor`` of a failure notice: ``<run>:notice:<status>`` (``core.scheduled_tasks``).
 _NOTICE_ACTOR_MARKER = ":notice:"
@@ -280,8 +281,6 @@ def _im_label(im: Mapping[str, Any], *, show_sender: bool = True, address: bool 
     return " ".join(fields)
 
 
-#: The header of a plan the Session wrote itself (``core.session_plans``). Its own word: never consent, never more rights.
-NEXT_PLAN = ("Next, written by ", "Next, changed at a terminal ")
 #: How the line ends that says somebody is idle and owes an answer (``core.handlers.delegation_safety_net``). It says it all.
 _NO_ANSWER = " has no answer"
 
@@ -317,10 +316,6 @@ def harness_source(
     origin = f"from {_mention(session)}" if session else ""
     if trigger == "watch":
         parts = ["Watch", definition, name]
-    elif trigger == "scheduled" and isinstance(plan := spec.get("task_plan"), Mapping):
-        from core.session_plans import alone
-
-        return alone(plan).strip("[]")
     elif trigger == "scheduled":
         parts = ["Task", definition, name]
     elif trigger == "mail":
@@ -337,6 +332,8 @@ def harness_source(
         who = _token(spec.get("failed_message_target")) or (bot.group(1) if bot else session)
         what = f"your {_named(owed, spec.get('failed_message_words'))}" if type(owed) is int and owed > 0 else "the work you gave it"
         parts = [f"{who} is idle, {what}{_NO_ANSWER}"]
+    elif trigger == "agent_run" and source_kind == "callback" and isinstance(matter := spec.get("matter"), Mapping):
+        return _matter(matter)
     elif trigger == "agent_run" and source_kind == "callback" and actor.startswith("vault:"):
         parts = ["Vault request", _token(actor[len("vault:") :])]
     elif trigger == "agent_run" and source_kind == "callback" and _NOTICE_ACTOR_MARKER in actor:
@@ -380,6 +377,28 @@ def harness_source(
     else:
         parts = [trigger or "background input", run_id, origin]
     return " ".join(part for part in parts if part)
+
+
+def _matter(news: Mapping[str, Any]) -> str:
+    """What has happened to a matter that this Session waits for or has in hand (``core.handlers.matter_news``).
+
+    Its name and its words are somebody's own. They are kept without a bracket (``storage.matters.plain``), and the name stands
+    in quotes, so that no line of ours ever begins or ends with one."""
+    kind, name, who = news.get("kind"), str(news.get("matter") or ""), _token(news.get("of"))
+    words = f': "{news["words"]}"' if news.get("words") else ""
+    if kind == "ask":
+        waiting = news.get("waiting") or 1
+        return f'{waiting} {"is" if waiting == 1 else "are"} waiting for your {name}, which still says "{news.get("line") or ""}"'
+    if kind == "circle":
+        ring = " -> ".join(f'"{each}"' for each in news.get("ring") or ())
+        return f"nobody goes on here, each waits for the next: {ring}"
+    if kind == "answered":
+        return f"the user has answered {name}, which you waited for"
+    if kind == "reset":
+        return f'"{name}" of {who} has ended: its memory was reset; ask it again if you still need this'
+    if kind == "gone":
+        return f"{who} is put away, and {name} with it"
+    return f'"{name}" of {who} {"was dropped" if kind == "dropped" else "is done"}{words}{"; nobody waits for it" if kind == "nobody_waits" else ""}'
 
 
 def _named(number: int, words: Any) -> str:
@@ -442,6 +461,10 @@ def harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
     """
     if _token(spec.get("task_trigger_kind")) != "agent_run":
         return ""
+    if isinstance(matter := spec.get("matter"), Mapping) and matter.get("written_at"):
+        from storage.matters import whose
+
+        return whose(matter["written_at"])  # What follows is what the Session told itself.
     source_kind = _token(spec.get("source_kind"))
     if source_kind not in {"agent", "cli"}:
         return ""
@@ -587,7 +610,7 @@ class MentionedEntry:
 
 
 _TOPIC_HEADER_PREFIX_RE = re.compile(r'^Topic (?P<addr>[^\s/\],"]+?)(?:/[1-9][0-9]*)?(?: "(?P<title>[^"]*)")?(?=, |$)')
-_MENTION_ITEM_RE = re.compile(r'(?P<addr>[A-Za-z0-9_-]+)(?: "(?P<title>[^"]*)")?(?: of [a-z0-9-]+)?')
+_MENTION_ITEM_RE = re.compile(r'(?P<addr>[^\s,\[\]"]+)(?: "(?P<title>[^"]*)")?(?: of [a-z0-9-]+)?')
 
 
 def _titles_in_fact_line(line: str) -> list[tuple[str, str]]:
@@ -944,8 +967,7 @@ class AgentInputMetadata:
                     body = ""
                 following = [time, _owed(hint)[0], *waiting]
                 facts = [label, self.place, late.removesuffix(".") if any(following) else late, *following]
-            # A plan of its own that has come has no other source, and a person in a chat app is none of the Harness.
-            mark = "[" if label.startswith((*NEXT_PLAN, _IM_ROOM)) else HARNESS_MARKER + " "
+            mark = "[" if label.startswith(_IM_ROOM) else HARNESS_MARKER + " "  # A person in a chat app is none of the Harness.
             lines.append(f"{mark}{', '.join(filter(None, facts))}]")
         else:
             # A person's apparent system header always follows their real identity.

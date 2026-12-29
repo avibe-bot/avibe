@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 
 import type { InboxSession } from '../../context/ApiContext';
-import { writeInboxFilter } from '../../lib/inboxFilterMemory';
+import { keepInboxTab } from '../../lib/inboxFilterMemory';
 import { InboxPage } from './InboxPage';
 
 // A live update draws again the card it is about, not the whole Inbox (#3256 kept the
@@ -61,7 +61,7 @@ const page = () => (
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'], now: Date.UTC(2026, 10, 6, 8, 0, 0) });
-  writeInboxFilter('all');
+  keepInboxTab('default', 'all');
   feed.inboxSessions = ['a', 'b', 'c'].map((id) => row(id, `2026-11-06T07:5${id.charCodeAt(0) - 97}:00Z`));
   feed.unreadBySession = { a: 1, b: 1, c: 1 };
   relative.calls = [];

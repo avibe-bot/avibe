@@ -268,14 +268,14 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     expect(screen.getByText(/20.*你加的/)).toBeTruthy();
     openCardMenu();
     fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
-    const confirmRegion = screen.getByRole('region', { name: /Cedar 运维 \(ops@cedar\)/ });
+    const confirmRegion = screen.getByRole('region', { name: /拉黑 cedar 这台 Avibe/ });
     expect(confirmRegion).toBeTruthy();
     const cancelBtn = screen.getByRole('button', { name: '取消' });
     expect(document.activeElement).toBe(cancelBtn);
 
     // Press Escape directly on the focused element -> closes confirmation & returns focus to the ⋯.
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
-    expect(screen.queryByRole('region', { name: /Cedar 运维/ })).toBeNull();
+    expect(screen.queryByRole('region', { name: /拉黑/ })).toBeNull();
 
     // Confirm block: 502 HTML first -> NO ANSWER copy + re-read (#1), then real block succeeds.
     openCardMenu();
@@ -310,7 +310,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     });
     await waitFor(() => expect(screen.getByRole('button', { name: '更多操作' })).toBeTruthy());
     openCardMenu();
-    expect(screen.getByRole('button', { name: '不再是好友' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '移出通讯录' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '拉黑' })).toBeTruthy();
   });
 
@@ -500,7 +500,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     fireEvent.click(screen.getByRole('button', { name: '再试一次' }));
     await waitFor(() => expect(screen.getByRole('button', { name: '更多操作' })).toBeTruthy());
     openCardMenu();
-    expect(screen.getByRole('button', { name: '不再是好友' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '移出通讯录' })).toBeTruthy();
 
     // R2 #3: Phone list scrolled far down -> open friend -> block -> Back:
     // list stays at its scroll position and title takes focus with preventScroll: true!
@@ -691,7 +691,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     });
 
     expect(await screen.findByText('release@studio')).toBeTruthy();
-    expect(screen.getByText('写信用这个')).toBeTruthy();
+    expect(screen.getByText('默认发件地址')).toBeTruthy();
     expect(screen.getByText('qa@studio')).toBeTruthy();
     expect(screen.getByRole('button', { name: '分享地址' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '开通邮箱' })).toBeNull();
@@ -725,7 +725,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     at: `2026-12-24T14:0${id.slice(-1)}:00Z`, reason: 'avibe', subject: '', text: `body of ${id}`, gone_on: '2027-01-23', ...over,
   });
 
-  it('opens the letter of a stranger, offers 加为好友 with the address filled in, and 拉黑 moves the sender to 垃圾箱', async () => {
+  it('opens the letter of a stranger, adds it at one tap or asks about its key, and 拉黑 moves the sender to 垃圾箱', async () => {
     const friendsServer = createFakeFriendsServer({
       initial: {
         strangerLetters: [stranger('st_1'), stranger('st_2'), stranger('st_3', {
@@ -742,14 +742,17 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     fireEvent.click(document.querySelector('[data-thread="st_2"]')!);
     const paper = () => document.querySelector('[data-thread-open]')?.textContent ?? '';
     await waitFor(() => expect(paper()).toContain('body of st_2'));
-    expect(screen.getByText(/^还不是好友，没有叫醒发布负责人.*自动删除$/)).toBeTruthy();
+    expect(screen.getByText('不在通讯录里，以后来信不叫醒伙伴，也不提醒你。')).toBeTruthy();
     expect(screen.getByTestId('location-spy').dataset.path).toBe('/contacts?view=mail&tab=strangers&open=st_2');
     expect(screen.queryByText(/交给/)).toBeNull();
 
-    fireEvent.click(screen.getByRole('button', { name: '加为好友' }));
+    // Its key is another one than he knew: the window for adding has the question, and nothing says that it was added.
+    friendsServer.queueRefusal('add', { error: 'confirm', key_changed_on: '2026-12-24' });
+    fireEvent.click(screen.getByRole('button', { name: '加进通讯录' }));
     expect(await screen.findByDisplayValue('wang@harbor')).toBeTruthy();
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(document.querySelector('[data-thread-added]')).toBeNull();
 
     friendsServer.queueRefusal('block', { error: 'later' });
     fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
@@ -774,33 +777,5 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     fireEvent.click(document.querySelector('[data-thread="ql_1"]')!);
     expect((await screen.findAllByText(/没有 hr 这个地址，可能写错了/)).length).toBeGreaterThan(0);
     expect(screen.queryByText(/交给/)).toBeNull();
-  });
-
-  it('says what an agreement changes: what comes in, or, where strangers may write too, what wakes a partner', async () => {
-    const at = '2026-12-24T12:00:00Z';
-    const requests = [{ id: 'rq_1', avibe: 'nimbus', address: 'books@nimbus', name: null, wants: { bot: 'release', name: '' }, note: '',
-      at, same_owner_claim: false, warning: null, key_changed_on: null }] as never;
-    const sent = [{ id: 'se_1', avibe: 'cedar', address: 'ops@cedar', name: null, note: '', by: { kind: 'owner', bot: null }, at, state: 'waiting' }] as never;
-    const says = async (strangers: boolean, entry: string, line: string) => {
-      wireServers(createFakeFriendsServer({ initial: { requests, sent, ...(strangers ? { strangerLetters: [] } : {}) } }), createFakePartnerMailboxServer(MAILBOX));
-      const view = renderContacts({ isDesktop: false, initialEntry: entry });
-      expect(await screen.findByText(line)).toBeTruthy();
-      view.unmount();
-    };
-    await says(false, '/contacts?view=requests', '1 位想给你的伙伴写信。你同意了，信才进得来。');
-    await says(true, '/contacts?view=requests', '1 位想加你为好友。同意后，来信会叫醒伙伴。');
-    await says(false, '/contacts?sent=se_1', '对方同意以后，两边才能写信。');
-    await says(true, '/contacts?sent=se_1', '对方同意后，两边的来信都会叫醒伙伴。');
-    // Nothing is claimed while the page does not know yet, or cannot.
-    for (const [entry, there] of [['/contacts?view=requests', 'books@nimbus'], ['/contacts?sent=se_1', 'ops@cedar']]) {
-      wireServers(createFakeFriendsServer({ initial: { requests, sent, strangerLetters: [] } }), createFakePartnerMailboxServer(MAILBOX));
-      const real = apiFetchMock.getMockImplementation()!;
-      apiFetchMock.mockImplementation((path, init) =>
-        String(path).startsWith('/api/mail/strangers') ? Promise.resolve(new Response('{"error":"later"}', { status: 503 })) : real(path, init));
-      const view = renderContacts({ isDesktop: false, initialEntry: entry });
-      expect((await screen.findAllByText(new RegExp(there))).length).toBeGreaterThan(0);
-      expect(screen.queryByText(/才进得来|才能写信|叫醒伙伴/)).toBeNull();
-      view.unmount();
-    }
   });
 });

@@ -6,7 +6,7 @@ import socket
 from contextlib import contextmanager
 from dataclasses import dataclass
 from ipaddress import IPv4Interface, IPv4Network
-from threading import Event, Thread
+from threading import Lock, Thread
 
 import uvicorn
 
@@ -72,99 +72,168 @@ def _configured_interfaces() -> list[IPv4Interface]:
     return []
 
 
-async def _serve(stopped: asyncio.Event, generation, *, accepting, local: bool):
-    bindings: dict[tuple[str, int], IPv4Network | None] = {}
-    loopback = None
-    if local and accepting():
-        config = uvicorn.Config(
-            create_local_browser_app(bindings, generation=generation, accepting=accepting),
-            lifespan="off", proxy_headers=False, ws="none",
-            access_log=False, log_config=None, http="h11", h11_max_incomplete_event_size=16_384,
-            limit_concurrency=64, backlog=32, timeout_graceful_shutdown=1,
-        )
-        config.load()
-        loopback = await _bind("127.0.0.1", None, config)
-        if loopback is None:
-            logger.warning("Browser channel loopback listener unavailable")
-        else:
-            bindings[loopback.address] = None
+@dataclass(frozen=True)
+class _EndpointSnapshot:
+    epoch: int
+    accepting: bool
+    loopback: tuple[str, int] | None
+    lans: tuple[tuple[tuple[str, int], IPv4Network], ...]
+
+    def bindings(self):
+        return dict(self.lans) | ({self.loopback: None} if self.loopback is not None else {})
+
+
+class _EndpointState:
+    """Publish one snapshot to ingress and to the account publisher."""
+
+    def __init__(self, loop):
+        self._loop = loop
+        self._lock = Lock()
+        self._snapshot = _EndpointSnapshot(0, True, None, ())
+        self.changed = asyncio.Event()
+        self.stopped = asyncio.Event()
+
+    def read(self):
+        with self._lock:
+            return self._snapshot
+
+    def current(self, snapshot):
+        with self._lock:
+            return self._snapshot.accepting and self._snapshot.epoch == snapshot.epoch
+
+    def replace(self, loopback, lans):
+        with self._lock:
+            previous = self._snapshot
+            if not previous.accepting or (previous.loopback, previous.lans) == (loopback, lans):
+                return
+            self._snapshot = _EndpointSnapshot(previous.epoch + 1, True, loopback, lans)
+        self.changed.set()
+
+    def stop(self):
+        with self._lock:
+            previous = self._snapshot
+            if not previous.accepting:
+                return
+            self._snapshot = _EndpointSnapshot(previous.epoch + 1, False, None, ())
+        try:
+            self._loop.call_soon_threadsafe(self.changed.set)
+            self._loop.call_soon_threadsafe(self.stopped.set)
+        except RuntimeError:
+            if not self._loop.is_closed():
+                raise
+
+
+async def _serve(state: _EndpointState, generation, *, local: bool):
+    loopback = publisher = None
     lans: dict[str, _Listener] = {}
-    desired: list[LanCandidate] = []
-    changed = asyncio.Event()
-    port = loopback.address[1] if loopback else None
+    owned: dict[int, _Listener] = {}
+    closing: set[asyncio.Task] = set()
+
+    async def bind(host, network, config):
+        listener = await _bind(host, network, config)
+        if listener is not None:
+            owned[id(listener)] = listener
+        return listener
+
+    def update(hosts=()):
+        state.replace(loopback.address if loopback is not None else None,
+                      tuple((lans[host].address, lans[host].network) for host in hosts if host in lans))
+
+    async def close_listeners(listeners):
+        for listener in listeners:
+            closing.add(asyncio.create_task(listener.close()))
+            del owned[id(listener)]
+        if closing:
+            tasks = tuple(closing)
+            for result in await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True)):
+                if isinstance(result, Exception):
+                    logger.warning("Browser channel listener close failed", exc_info=result)
+            closing.difference_update(tasks)
 
     async def publish():
         sequence = 0
-        while accepting():
-            changed.clear()
+        while True:
+            state.changed.clear()
+            snapshot = state.read()
+            if not snapshot.accepting:
+                return
+            port = snapshot.loopback[1] if snapshot.loopback is not None else None
+            fields = {}
+            if port is not None:
+                fields["lan_candidates"] = [
+                    LanCandidate(host=host, port=lan_port) for (host, lan_port), _ in snapshot.lans
+                ]
+            sequence += 1
+            if device_channel_release.controller_number(generation) is not None:
+                fields["publish_sequence"] = sequence
             try:
-                # A local snapshot replaces the predecessor's LAN endpoints,
-                # even on the first attempt. HTTPS-only registration omits both.
-                snapshot = list(desired)
-                fields = {"lan_candidates": snapshot} if port is not None else {}
-                sequence += 1
-                if device_channel_release.controller_number(generation) is not None:
-                    fields["publish_sequence"] = sequence
-                    if port is not None:
-                        fields["endpoints_current"] = lambda seen=snapshot: accepting() and desired == seen
-                await asyncio.to_thread(register_browser_identity, generation=generation, loopback_port=port, **fields)
+                await asyncio.to_thread(
+                    register_browser_identity, generation=generation, loopback_port=port,
+                    endpoints_current=lambda seen=snapshot: state.current(seen), **fields,
+                )
             except MobileError as error:
-                if error.code == PAIRING_REQUIRED:
+                if error.code == PAIRING_REQUIRED and state.current(snapshot):
                     logger.warning("Browser endpoint publication needs a new pairing")
                     return
                 logger.debug("Browser channel local registration unavailable")
-            if not accepting():
-                break
+            if not state.read().accepting:
+                return
             try:
-                await asyncio.wait_for(changed.wait(), timeout=_REFRESH_SECONDS)
+                await asyncio.wait_for(state.changed.wait(), timeout=_REFRESH_SECONDS)
             except asyncio.TimeoutError:
                 pass
 
-    publisher = asyncio.create_task(publish())
     try:
+        if local and state.read().accepting:
+            config = uvicorn.Config(
+                create_local_browser_app(lambda: state.read().bindings(), generation=generation,
+                                         accepting=lambda: state.read().accepting),
+                lifespan="off", proxy_headers=False, ws="none",
+                access_log=False, log_config=None, http="h11", h11_max_incomplete_event_size=16_384,
+                limit_concurrency=64, backlog=32, timeout_graceful_shutdown=1,
+            )
+            config.load()
+            loopback = await bind("127.0.0.1", None, config)
+            if loopback is None:
+                logger.warning("Browser channel loopback listener unavailable")
+            update()
+        publisher = asyncio.create_task(publish())
         if loopback is None:
-            await stopped.wait()
-        while loopback is not None and accepting():
+            await state.stopped.wait()
+        while loopback is not None and state.read().accepting:
             eligible = {str(item.ip): item.network for item in await asyncio.to_thread(_configured_interfaces)}
-            if not accepting():
+            if not state.read().accepting:
                 break
             removed = []
             for host, listener in tuple(lans.items()):
                 if eligible.get(host) != listener.network:
-                    del lans[host]
-                    del bindings[listener.address]
-                    removed.append(listener)
+                    # Resolve the binding before publishing the replacement. A
+                    # concurrent stop owns the snapshot, not socket cleanup.
+                    removed.append(lans.pop(listener.address[0]))
             if removed:
-                # A refresh can run while socket shutdown waits for streams.
-                # Withdrawal must already be visible to the publisher.
-                desired = [candidate for candidate in desired if candidate["host"] in lans]
-                changed.set()
-                await asyncio.gather(*(listener.close() for listener in removed))
-            if not accepting():
-                break
+                update(eligible)
+                await close_listeners(removed)
             for host, network in eligible.items():
+                if not state.read().accepting:
+                    break
                 if host not in lans:
-                    listener = await _bind(host, network, config)
-                    if listener:
+                    listener = await bind(host, network, config)
+                    if listener is not None:
                         lans[host] = listener
-                        bindings[listener.address] = network
-            next_candidates: list[LanCandidate] = [
-                {"host": host, "port": lans[host].address[1]} for host in eligible if host in lans
-            ]
-            if next_candidates != desired:
-                desired = next_candidates
-                changed.set()
+            update(eligible)
             try:
-                await asyncio.wait_for(stopped.wait(), timeout=_SCAN_SECONDS)
+                await asyncio.wait_for(state.stopped.wait(), timeout=_SCAN_SECONDS)
             except asyncio.TimeoutError:
                 pass
     finally:
-        changed.set()
-        bindings.clear()
-        await asyncio.gather(*(listener.close() for listener in (loopback, *lans.values()) if listener is not None))
-        # Let the lease age out on process exit. A retiring process must not
-        # overwrite an advertisement from its successor during handover.
-        await publisher
+        # Withdrawal wins before any shutdown I/O, even if a bind just returned.
+        state.stop()
+        # A withdrawal can fail after removing a listener from the active map.
+        # A socket stays owned until a close task takes it, regardless of state.
+        await close_listeners(tuple(owned.values()))
+        # Let the lease age out; a retiring process must not overwrite its successor.
+        if publisher is not None:
+            await publisher
 
 
 def local_browser_channel_enabled() -> bool:
@@ -187,31 +256,22 @@ def serving_browser_loopback(*, controller=None):
         return
 
     loop = asyncio.new_event_loop()
-    stopped = asyncio.Event()
-    stop_requested = Event()
-
-    def stop():
-        stop_requested.set()
-        if not loop.is_closed():
-            try:
-                loop.call_soon_threadsafe(stopped.set)
-            except RuntimeError:
-                pass  # The listener exited and closed its loop first.
+    state = _EndpointState(loop)
 
     def run():
         try:
-            loop.run_until_complete(
-                _serve(stopped, generation, accepting=lambda: not stop_requested.is_set(),
-                       local=local_browser_channel_enabled()),
-            )
+            loop.run_until_complete(_serve(state, generation, local=local_browser_channel_enabled()))
+        except Exception:
+            logger.exception("Browser channel listener exited unexpectedly")
         finally:
+            state.stop()
             loop.run_until_complete(loop.shutdown_default_executor())
             loop.close()
 
     serving = Thread(target=run, name="browser-local-channel", daemon=True)
     serving.start()
     try:
-        yield stop
+        yield state.stop
     finally:
-        stop()
+        state.stop()
         serving.join(timeout=6)

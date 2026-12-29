@@ -476,9 +476,7 @@ def test_sessions_mark_read_partial_idempotent_muted_and_404_parity(
     assert len(published) == 1
     assert len(reconciled) == 1
 
-    # 2. Muted sessions preference: marking the remaining message read publishes
-    # SSE (updated == 1) but does not schedule badge reconciliation because
-    # previous_badge_total == current_badge_total == 0.
+    # 2. The local owner's muted category may still count on the phone.
     set_notification_preferences("local", {"sessions": False})
     published.clear()
     reconciled.clear()
@@ -499,7 +497,7 @@ def test_sessions_mark_read_partial_idempotent_muted_and_404_parity(
         "badge_total": 0,
     }
     assert len(published) == 1
-    assert reconciled == []
+    assert len(reconciled) == 1
 
     # 3. Repeat mark-read when already read (updated == 0): exact payload shape,
     # no SSE publish, no badge reconciliation.

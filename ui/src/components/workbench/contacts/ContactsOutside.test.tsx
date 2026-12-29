@@ -154,7 +154,8 @@ describe('ordinary mail in 通讯录', () => {
       cut: true, files: [{ name: '验收清单.pdf', size: 188416 }], missing: [{ name: '大图.png', size: 5242880 }], more_missing: 2,
     });
     open('/contacts?stranger=st_wang@harbor.example');
-    expect(await screen.findByText('不在通讯录里，没有叫醒发布负责人 · 2027 年 1 月 25 日自动删除')).toBeTruthy();
+    expect(await screen.findByText('不在通讯录里，以后来信不叫醒伙伴，也不提醒你。')).toBeTruthy();
+    expect(screen.getByText('2027 年 1 月 25 日自动删除')).toBeTruthy();
     expect(document.querySelector('[data-unproven]')).toBeNull();
     expect(screen.getByText('验收清单.pdf').closest('a, button')).toBeNull();
     expect(screen.getByText('184 KB')).toBeTruthy();
@@ -287,8 +288,8 @@ describe('ordinary mail in 通讯录', () => {
     open('/contacts');
     fireEvent.click(await screen.findByRole('button', { name: /加好友|加为好友|添加/ }));
     fireEvent.change(screen.getByLabelText('对方给你的地址'), { target: { value: 'li@acme.example' } });
-    expect(await screen.findByText(/^这是外面的邮箱。/, undefined, { timeout: 3000 })).toBeTruthy();
-    expect(screen.getByLabelText('说一句话（可以不写）').closest('.hidden')).toBeTruthy();
+    expect(await screen.findByText('这是外面的邮箱。', undefined, { timeout: 3000 })).toBeTruthy();
+    expect(screen.getByText('加进来以后，它来信会叫醒伙伴，伙伴也能直接给它写信。')).toBeTruthy();
     fireEvent.change(screen.getByLabelText('你怎么称呼它'), { target: { value: '李工' } });
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '加进通讯录' }));
     await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/contacts?friend=p1'));
