@@ -57,10 +57,8 @@ def _slash_handler(
     )
     controller = SimpleNamespace(
         session_turns=gate,
-        session_handler=SimpleNamespace(
-            get_base_session_id=lambda _ctx: "telegram_C1",
-            get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
-        ),
+        session_handler=SimpleNamespace(get_base_session_id=lambda _ctx: "telegram_C1"),
+        resolve_agent_run_target=lambda _ctx, **kw: SimpleNamespace(workdir="/tmp"),
         agent_service=SimpleNamespace(handle_stop=agent_stop or AsyncMock(return_value=False)),
         resolve_agent_for_context=lambda _ctx: "vibey",
     )
@@ -88,6 +86,7 @@ def _inline_handler(
         cancel=cancel,
     )
     controller = SimpleNamespace(
+        resolve_agent_run_target=lambda _ctx, **kw: SimpleNamespace(workdir="/tmp"),
         session_turns=manager,
         resolve_agent_for_context=lambda _ctx: "vibey",
         agent_service=SimpleNamespace(handle_stop=AsyncMock(return_value=False)),
@@ -95,7 +94,7 @@ def _inline_handler(
     handler = MessageHandler.__new__(MessageHandler)
     handler.controller = controller
     handler.session_handler = SimpleNamespace(
-        get_session_info=lambda _ctx: ("slack_T1", "/tmp", "slack_T1:/tmp"),
+        get_base_session_id=lambda _ctx: "slack_T1",
     )
     handler.sessions = SimpleNamespace(get_agent_session_row_id=Mock(return_value=None))
     handler._get_session_key = Mock(return_value="slack::C1")
@@ -123,9 +122,9 @@ async def invoke_im_stop(gate, sid: str, *, inline: bool) -> None:
         controller.session_turns = gate
     if getattr(controller, "session_handler", None) is None:
         controller.session_handler = SimpleNamespace(
-            get_session_info=lambda _ctx: (sid, "/", sid),
             get_base_session_id=lambda _ctx: sid,
         )
+    controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/")
     send = AsyncMock()
     if inline:
         handler = MessageHandler.__new__(MessageHandler)
@@ -602,7 +601,7 @@ async def test_inline_stop_real_sqlite_failed_wait_retirement_reports_error_and_
     handler = MessageHandler.__new__(MessageHandler)
     handler.controller = gate.controller
     handler.session_handler = SimpleNamespace(
-        get_session_info=lambda _ctx: ("slack_T1", "/tmp", "slack_T1:/tmp"),
+        get_base_session_id=lambda _ctx: "slack_T1",
     )
     handler.sessions = SimpleNamespace(get_agent_session_row_id=Mock(return_value=None))
     handler._get_session_key = Mock(return_value="slack::C1")
@@ -749,10 +748,8 @@ async def test_slash_stop_real_sqlite_wait_only_then_repeat_and_active_turn(
 
     gate.controller.session_turns = gate
     gate.controller.config = SimpleNamespace(language=lang)
-    gate.controller.session_handler = SimpleNamespace(
-        get_base_session_id=lambda _ctx: "telegram_C1",
-        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
-    )
+    gate.controller.session_handler = SimpleNamespace(get_base_session_id=lambda _ctx: "telegram_C1")
+    gate.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
     gate.controller.agent_service.handle_stop = AsyncMock(return_value=False)
 
     handler = CommandHandlers.__new__(CommandHandlers)
@@ -800,10 +797,8 @@ async def test_slash_stop_real_sqlite_failed_wait_retirement_never_sends_wait_li
 
     gate.controller.session_turns = gate
     gate.controller.config = SimpleNamespace(language="en")
-    gate.controller.session_handler = SimpleNamespace(
-        get_base_session_id=lambda _ctx: "telegram_C1",
-        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
-    )
+    gate.controller.session_handler = SimpleNamespace(get_base_session_id=lambda _ctx: "telegram_C1")
+    gate.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
     gate.controller.agent_service.handle_stop = AsyncMock(return_value=False)
 
     handler = CommandHandlers.__new__(CommandHandlers)
@@ -877,10 +872,8 @@ async def test_slash_stop_real_sqlite_room_lookup_exception_falls_back_and_repor
 
     gate.controller.session_turns = gate
     gate.controller.config = SimpleNamespace(language="en")
-    gate.controller.session_handler = SimpleNamespace(
-        get_base_session_id=lambda _ctx: "telegram_C1",
-        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
-    )
+    gate.controller.session_handler = SimpleNamespace(get_base_session_id=lambda _ctx: "telegram_C1")
+    gate.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
     gate.controller.agent_service.handle_stop = fake_agent_stop
 
     handler = CommandHandlers.__new__(CommandHandlers)
@@ -963,8 +956,8 @@ async def test_slash_stop_real_sqlite_empty_lookup_unchanged(
     gate.controller.config = SimpleNamespace(language="en")
     gate.controller.session_handler = SimpleNamespace(
         get_base_session_id=lambda _ctx: "telegram_unknown" if case.startswith("unknown_room") else "telegram_C1",
-        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
     )
+    gate.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
     gate.controller.agent_service.handle_stop = agent_stop
 
     handler = CommandHandlers.__new__(CommandHandlers)
@@ -1002,8 +995,7 @@ async def test_slash_stop_base_session_id_exception_reuses_fallback_with_one_err
 
     handler, gate, send = _slash_handler(agent_stop=agent_stop)
     handler.controller.session_handler = SimpleNamespace(
-        get_base_session_id=Mock(side_effect=RuntimeError("private anchor fault")),
-        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
+        get_base_session_id=Mock(side_effect=[RuntimeError("private anchor fault"), "telegram_C1"]),
     )
     ctx = _slash_context(session_id=None)
 
@@ -1145,7 +1137,7 @@ async def test_inline_stop_real_sqlite_wait_only_then_repeat_and_active_turn(
     handler.controller = gate.controller
     handler.config = gate.controller.config
     handler.session_handler = SimpleNamespace(
-        get_session_info=lambda _ctx: ("slack_T1", "/tmp", "slack_T1:/tmp"),
+        get_base_session_id=lambda _ctx: "slack_T1",
     )
     handler.sessions = SimpleNamespace(get_agent_session_row_id=Mock(return_value=None))
     handler._get_session_key = Mock(return_value="slack::C1")
@@ -1773,8 +1765,7 @@ async def test_slash_stop_failure_line_never_leaks_not_active_when_wait_may_exis
     if case == "lookup_failed":
         handler, _, send = _slash_handler(agent_stop=AsyncMock(side_effect=claude_like_not_active))
         handler.controller.session_handler = SimpleNamespace(
-            get_base_session_id=Mock(side_effect=RuntimeError("lookup fault")),
-            get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
+            get_base_session_id=Mock(side_effect=[RuntimeError("lookup fault"), "telegram_C1"]),
         )
         ctx = _slash_context(session_id=None)
     elif case == "wait_lookup_then_cancel_raises":
@@ -1828,10 +1819,8 @@ async def test_slash_stop_active_turn_lookup_exception_routes_through_gate_cance
 
     gate.controller.session_turns = gate
     gate.controller.config = SimpleNamespace(language="en")
-    gate.controller.session_handler = SimpleNamespace(
-        get_base_session_id=lambda _ctx: "telegram_C1",
-        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
-    )
+    gate.controller.session_handler = SimpleNamespace(get_base_session_id=lambda _ctx: "telegram_C1")
+    gate.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
     gate.controller.agent_service.handle_stop = AsyncMock(return_value=False)
 
     if state == "cancelled":
@@ -2210,7 +2199,6 @@ async def test_incoming_inline_stop_message_after_failure_sends_one_answer_and_n
     )
     handler.session_handler = SimpleNamespace(
         get_base_session_id=lambda _ctx: f"{platform}_T1",
-        get_session_info=lambda _ctx, **_kw: (f"{platform}_T1", "/tmp", f"{platform}_T1:/tmp"),
     )
     handler._get_session_key = Mock(return_value=f"{platform}::C1")
     handler._t = lambda key, **kw: translator(key, **kw)
@@ -2281,7 +2269,6 @@ def _build_real_room_stop_press(gate, lang: str, platform: str, entry: str, monk
         )
         handler.session_handler = SimpleNamespace(
             get_base_session_id=lambda _c: f"{platform}_T1",
-            get_session_info=lambda _c, **_kw: (f"{platform}_T1", "/tmp", f"{platform}_T1:/tmp"),
         )
         handler._get_session_key = Mock(return_value=f"{platform}::C1")
         handler._t = lambda key, **kw: translator(key, **kw)

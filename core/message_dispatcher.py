@@ -3985,6 +3985,7 @@ class ConsolidatedMessageDispatcher:
             ) as commit:
                 primary_message_id: Optional[str] = None
                 scheduled_anchor_message_id: Optional[str] = None
+                buttons_on: list[str] = []
                 delivered_as_attachment = False
                 # Set once the result has been split-sent, whether or not it fully
                 # arrived: the fallback must not split-send the same content again.
@@ -4070,6 +4071,7 @@ class ConsolidatedMessageDispatcher:
                             delivery_buttons,
                             parse_mode,
                             subtext=done_footer,
+                            buttons_on=buttons_on,
                         )
                         scheduled_anchor_message_id = primary_message_id
                     except Exception as err:
@@ -4094,6 +4096,7 @@ class ConsolidatedMessageDispatcher:
                             delivery_buttons,
                             parse_mode,
                             subtext=done_footer,
+                            buttons_on=buttons_on,
                         )
                         scheduled_anchor_message_id = primary_message_id
                     except Exception as err:
@@ -4167,6 +4170,7 @@ class ConsolidatedMessageDispatcher:
                                 delivery_buttons,
                                 parse_mode,
                                 subtext=done_footer,
+                                buttons_on=buttons_on,
                             )
                             scheduled_anchor_message_id = primary_message_id
                             if primary_message_id is not None:
@@ -4290,7 +4294,8 @@ class ConsolidatedMessageDispatcher:
                             communication_type,
                             persisted_result_text,
                             result_footer=folded_footer,
-                            metadata=output_metadata,
+                            # A button pressed there names that message, and quotes this one (``message_quotes.pressed_in_app``).
+                            metadata={**(output_metadata or {}), "carried_ids": buttons_on} if buttons_on else output_metadata,
                             native_message_id=native_output_id,
                             citations=citations,
                             existing_row_id=existing_row_id,
@@ -4742,7 +4747,9 @@ class ConsolidatedMessageDispatcher:
         buttons,
         parse_mode,
         subtext: Optional[str] = None,
+        buttons_on: Optional[list[str]] = None,
     ) -> str:
+        """``buttons_on`` is told the app's own id of the message that has the buttons."""
         keyboard = None
         if buttons and self._supports_quick_replies(context):
             keyboard = self._build_quick_reply_keyboard(context, buttons)
@@ -4754,18 +4761,20 @@ class ConsolidatedMessageDispatcher:
 
         native_markdown_sender = getattr(im_client, "send_markdown_message", None)
         if parse_mode == "markdown" and callable(native_markdown_sender):
-            return await native_markdown_sender(context, text, keyboard=keyboard, **footer)
-
-        if keyboard is not None:
-            return await im_client.send_message_with_buttons(
+            sent = await native_markdown_sender(context, text, keyboard=keyboard, **footer)
+        elif keyboard is not None:
+            sent = await im_client.send_message_with_buttons(
                 context,
                 text,
                 keyboard,
                 parse_mode=parse_mode,
                 **footer,
             )
-
-        return await im_client.send_message(context, text, parse_mode=parse_mode, **footer)
+        else:
+            sent = await im_client.send_message(context, text, parse_mode=parse_mode, **footer)
+        if keyboard is not None and sent and buttons_on is not None:
+            buttons_on.append(str(sent))
+        return sent
 
     async def _send_split_result_messages(
         self,
@@ -4775,6 +4784,7 @@ class ConsolidatedMessageDispatcher:
         buttons,
         parse_mode,
         subtext: Optional[str] = None,
+        buttons_on: Optional[list[str]] = None,
     ) -> Optional[str]:
         """Deliver a long result as multiple fresh messages.
 
@@ -4807,7 +4817,7 @@ class ConsolidatedMessageDispatcher:
             if want_buttons:
                 try:
                     message_id = await self._send_result_inline(
-                        im_client, context, chunk, buttons, parse_mode, subtext=chunk_subtext
+                        im_client, context, chunk, buttons, parse_mode, subtext=chunk_subtext, buttons_on=buttons_on
                     )
                 except Exception as err:
                     logger.warning("Failed to send split result chunk with quick replies, falling back: %s", err)

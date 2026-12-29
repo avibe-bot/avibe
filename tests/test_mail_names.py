@@ -154,6 +154,19 @@ def test_closed_name_reservation_is_per_bot_and_does_not_transfer_the_note(manag
             assert not result["open"] and all(n["closed_at"] for n in result["names"])
 
 
+def test_the_name_it_goes_by_here_is_proposed_and_its_sounds_only_where_that_may_not_be(management_http):
+    """On his Mac 运营官, whom everybody calls `coo`, was proposed as `yunyingguan`."""
+    with BotService() as bots:
+        bots.ensure_main_bot()
+        bots.update_bot("main", display_name="歪比")
+        for handle, display in (("coo", "运营官"), ("admin", "Ann"), ("webmaster", "Root")):
+            bots.create_bot(display_name=display, handle=handle)
+        with bots.engine.begin() as conn:
+            assert [mail_names.suggest(conn, bot) for bot in ("coo", "main", "admin", "webmaster")] == ["coo", "waibi", "ann", "mail"]
+            mail_names.edit(conn, "open", {"bot": "main", "name": "coo"})
+            assert mail_names.suggest(conn, "coo") == "coo-2"
+
+
 def test_handle_stays_reserved_when_only_a_closed_mailbox_remains(management_http, tmp_path):
     with BotService() as bots:
         gone = bots.create_bot(display_name="Gone")
@@ -287,7 +300,7 @@ def test_everybody_may_open_a_mailbox_and_one_row_stops_letters_at_once(manageme
 
     with engine.connect() as conn:
         assert not conn.scalar(select(setting.c.key).where(setting.c.key.like("letters.%")))
-    assert released() == [True, True, True, False]  # Ordinary mail out of here keeps its own row.
+    assert released() == [True] * 4  # Whether ordinary mail goes out is avibe.bot's word beside it: tests/test_mail_sending.py.
     assert client.get("/api/session").get_json()["letters"]
     stopped(engine, "letters.preview")
     unavailable()
@@ -295,7 +308,7 @@ def test_everybody_may_open_a_mailbox_and_one_row_stops_letters_at_once(manageme
     for anything in ("true", '{"enabled":true}', "0", "null", '"false"'):  # Also what an earlier version was switched on with.
         with engine.begin() as conn:
             conn.execute(setting.update().values(value_json=anything).filter_by(key="letters.preview"))
-        assert released() == [True, True, True, False]
+        assert released() == [True] * 4
     result = client.request("POST", ROOT + "/open", json={"bot": "main", "name": "desk"}, headers=headers)
     assert result.status_code == 200 and result.get_json()["open"] and asked.times == 1
     with engine.connect() as conn:

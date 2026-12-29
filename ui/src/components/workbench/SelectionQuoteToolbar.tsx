@@ -49,6 +49,18 @@ const TOOLBAR_H = 36;
 const GAP = 8;
 const EDGE = 8;
 const PRESS_GRACE_MS = 700;
+// The toolbar comes when the finger or the mouse button is let go. While it is down, only a selection
+// that has stood still this long brings it (owner, 2026-12-29). The same where nobody tells the lift:
+// a handle of a standing selection gives the page a touchstart and never an end (iOS 27, measured).
+const STANDS_STILL_MS = 1500;
+// A change by the keyboard or by the page itself settles this long.
+const SETTLE_MS = 150;
+// After a finger's lift: iOS writes its last range a few ms later, and the App's own correction beside
+// a punctuation mark takes 35 ms more (SelectionEndGuard.js). A double tap selects after its lift.
+const LIFT_MS = 60;
+const TAP_SELECTS_MS = 500;
+// An App may tell the lift of a handle, on the document or the window.
+const HANDLE_LIFT_EVENT = 'avibe:native:selection.lift';
 // The native click that follows a pointer or keyboard activation already handled.
 const CLICK_AFTER_ACTIVATION_MS = 700;
 // iOS keeps touch sequences that start within this padding around a selection
@@ -65,6 +77,14 @@ const toSelectionRect = (rect: DOMRect | DOMRectReadOnly): SelectionRect => ({
   width: rect.width,
   height: rect.height,
 });
+
+const selectedRange = (): Range | null => {
+  const selection = window.getSelection();
+  return selection && !selection.isCollapsed && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+};
+const sameStart = (a: Range, b: Range) => a.startContainer === b.startContainer && a.startOffset === b.startOffset;
+const sameEnd = (a: Range, b: Range) => a.endContainer === b.endContainer && a.endOffset === b.endOffset;
+const sameRange = (a: Range | null, b: Range | null) => Boolean(a && b && sameStart(a, b) && sameEnd(a, b));
 
 /** The message whose bubble holds all of the selection, and which of its words. */
 const messageOf = (range: Range): Pick<SelectionState, 'from' | 'passage'> => {
@@ -161,6 +181,8 @@ export const SelectionQuoteToolbar: React.FC<{
     deferred: boolean;
   } | null>(null);
   const pressExpiryRef = useRef<number | null>(null);
+  // The range the toolbar stands over: the browser also reports changes that change nothing.
+  const drawnRef = useRef<Range | null>(null);
   const activatedAtRef = useRef(Number.NEGATIVE_INFINITY);
   // A receipt for the touch action already run on pointerup, not a selection
   // lock. Only its trailing touchend is consumed; a new gesture clears it.
@@ -180,6 +202,7 @@ export const SelectionQuoteToolbar: React.FC<{
   const recompute = useCallback(() => {
     const container = containerRef.current;
     if (!container) return;
+    drawnRef.current = null;
     const selection = window.getSelection();
     if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
       setSel(null);
@@ -205,6 +228,7 @@ export const SelectionQuoteToolbar: React.FC<{
       setSel(null);
       return;
     }
+    drawnRef.current = range.cloneRange();
     const where = messageOf(range);
     const quoted = where.from ? selectedWords(range) : null;
     setSel({
@@ -245,9 +269,38 @@ export const SelectionQuoteToolbar: React.FC<{
     const container = containerRef.current;
     if (!container) return;
     let timer = 0;
-    // Debounce so the toolbar appears when the selection settles, not on every
-    // intermediate range while dragging the selection / handles.
-    const onPointerDown = () => {
+    // What makes the selection now; until something is pressed, what this device is used with.
+    let by: 'mouse' | 'finger' | 'keys' = isTouch ? 'finger' : 'mouse';
+    // The mouse button or the finger that makes it is down, and its release will be told.
+    let held = false;
+    // The range that stood when the finger came down: it may be on one of its handles.
+    let standing: Range | null = null;
+    let liftedAt = Number.NEGATIVE_INFINITY;
+    const showIn = (ms: number) => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = 0;
+        recompute();
+      }, ms);
+    };
+    const hold = (on: 'mouse' | 'finger', told: boolean) => {
+      by = on;
+      held = told;
+      liftedAt = Number.NEGATIVE_INFINITY;
+      if (timer) showIn(STANDS_STILL_MS);
+    };
+    const letGo = (ms: number) => {
+      if (!held) return;
+      held = false;
+      showIn(ms);
+    };
+    const inToolbar = (e: Event) => Boolean(toolbarRef.current?.contains(e.target as Node));
+    const onPointerDown = (e: PointerEvent) => {
+      if (!inToolbar(e) && e.pointerType === 'mouse') {
+        standing = null;
+        // A Mac's ctrl-click opens the menu, and its release is never told.
+        hold('mouse', e.button === 0 && !e.ctrlKey);
+      }
       // A new gesture invalidates any prior button press, including one whose
       // terminal event was delivered outside the toolbar or not delivered at all.
       touchActivationRef.current = null;
@@ -266,6 +319,44 @@ export const SelectionQuoteToolbar: React.FC<{
       e.stopPropagation();
       e.stopImmediatePropagation();
     };
+    // A second click may be followed by a third, which selects more.
+    const onMouseUp = (e: MouseEvent) => {
+      if (by === 'mouse') letGo(e.detail > 1 ? SETTLE_MS : 0);
+    };
+    // A release nobody reported (over the system's menu, after a native drag) shows in the next move.
+    const onPointerMove = (e: PointerEvent) => {
+      if (by === 'mouse' && e.pointerType === 'mouse' && !(e.buttons & 1)) letGo(0);
+    };
+    const onMouseTaken = () => {
+      if (by === 'mouse') letGo(0);
+    };
+    const onTouchStart = (e: TouchEvent) => {
+      if (inToolbar(e) || e.touches.length > 1) return;
+      standing = selectedRange()?.cloneRange() ?? null;
+      hold('finger', !standing);
+    };
+    // After a handle the end comes late, with the next finger, whose start follows at once.
+    const onTouchEnd = (e: TouchEvent) => {
+      if (by !== 'finger' || e.touches.length > 0) return;
+      standing = null;
+      liftedAt = performance.now();
+      if (held) letGo(LIFT_MS);
+      else if (timer) showIn(SETTLE_MS);
+    };
+    const onTouchCancel = () => {
+      if (by === 'finger') letGo(STANDS_STILL_MS);
+    };
+    const onHandleLift = () => {
+      held = false;
+      standing = null;
+      liftedAt = performance.now();
+      showIn(LIFT_MS);
+    };
+    const onKeyDown = () => {
+      if (by === 'mouse' && held) return;
+      by = 'keys';
+      held = false;
+    };
     const onSelectionChange = () => {
       generationRef.current += 1;
       setCopied(false);
@@ -282,8 +373,23 @@ export const SelectionQuoteToolbar: React.FC<{
         return;
       }
       clearPress();
-      window.clearTimeout(timer);
-      timer = window.setTimeout(recompute, 150);
+      const range = selectedRange();
+      if (by === 'keys' || sameRange(range, drawnRef.current)) {
+        showIn(SETTLE_MS);
+        return;
+      }
+      // Drawn already, so this is no last write of the lift before it.
+      if (drawnRef.current) liftedAt = Number.NEGATIVE_INFINITY;
+      drawnRef.current = null;
+      setSel(null);
+      // A press on other words, not on a handle, moves both ends; its lift is told.
+      if (standing && (!range || !(sameStart(range, standing) || sameEnd(range, standing)))) {
+        standing = null;
+        held = true;
+      }
+      if (held || standing) showIn(STANDS_STILL_MS);
+      else if (by === 'mouse') showIn(SETTLE_MS);
+      else showIn(performance.now() - liftedAt < TAP_SELECTS_MS ? LIFT_MS : STANDS_STILL_MS);
     };
     // Follow the selection through scrolling: hide while scrolling, then re-show
     // at the new position once it settles. The toolbar persists as long as the
@@ -291,12 +397,21 @@ export const SelectionQuoteToolbar: React.FC<{
     const onScroll = () => {
       clearPress();
       setSel(null);
-      window.clearTimeout(timer);
-      timer = window.setTimeout(recompute, 150);
+      showIn(held ? STANDS_STILL_MS : SETTLE_MS);
     };
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('click', onDocumentClick, true);
     document.addEventListener('selectionchange', onSelectionChange);
+    document.addEventListener('mouseup', onMouseUp, true);
+    document.addEventListener('pointermove', onPointerMove, { capture: true, passive: true });
+    document.addEventListener('pointercancel', onMouseTaken, true);
+    document.addEventListener('dragend', onMouseTaken, true);
+    window.addEventListener('blur', onMouseTaken);
+    document.addEventListener('touchstart', onTouchStart, { capture: true, passive: true });
+    document.addEventListener('touchend', onTouchEnd, true);
+    document.addEventListener('touchcancel', onTouchCancel, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener(HANDLE_LIFT_EVENT, onHandleLift, true);
     container.addEventListener('scroll', onScroll, { passive: true });
     return () => {
       window.clearTimeout(timer);
@@ -304,9 +419,19 @@ export const SelectionQuoteToolbar: React.FC<{
       document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('click', onDocumentClick, true);
       document.removeEventListener('selectionchange', onSelectionChange);
+      document.removeEventListener('mouseup', onMouseUp, true);
+      document.removeEventListener('pointermove', onPointerMove, true);
+      document.removeEventListener('pointercancel', onMouseTaken, true);
+      document.removeEventListener('dragend', onMouseTaken, true);
+      window.removeEventListener('blur', onMouseTaken);
+      document.removeEventListener('touchstart', onTouchStart, true);
+      document.removeEventListener('touchend', onTouchEnd, true);
+      document.removeEventListener('touchcancel', onTouchCancel, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener(HANDLE_LIFT_EVENT, onHandleLift, true);
       container.removeEventListener('scroll', onScroll);
     };
-  }, [armPressExpiry, clearPress, containerRef, recompute]);
+  }, [armPressExpiry, clearPress, containerRef, isTouch, recompute]);
 
   const canTodo = Boolean(canManageTodos && todosStatus !== 'forbidden' && todoPlace?.partner && !todoPlace.readOnly);
 

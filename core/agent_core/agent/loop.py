@@ -79,6 +79,7 @@ from core.agent_core.agent.state import HookStateError, state_representation
 from core.agent_core.ai._common import endpoint_origin, native_hosted_tools, portable_endpoint, search_history_endpoint
 from core.agent_core.ai import message_threads
 from core.agent_core.ai.body_budget import BodyBudget
+from core.agent_core.ai.errors import is_input_overflow
 from core.agent_core.ai.image_recovery import ImageTrial
 from core.agent_core.ai.preview import preview_wire_request
 from core.agent_core.ai.provider import (
@@ -1450,12 +1451,13 @@ class Agent:
                         else None
                     )
                     # The level may be what the Source rejects, and nobody said it takes one: the request goes out once
-                    # more without it, so an unknown level never costs the Turn. An overflow counts, before the history
-                    # is shrunk for it: a level can raise ``max_tokens`` past what a small model has.
+                    # more without it. A level can raise max_tokens past a small window, but dropping it cannot
+                    # repair a prompt the provider explicitly says is already too long on its own.
                     drop_effort = (
                         isinstance(terminal, ProviderError)
                         and terminal.kind in {"invalid_request", "overflow"}
                         and not terminal.oversized_bytes and terminal.status != 413
+                        and not is_input_overflow(terminal)
                         and rerender is None
                         and not streamed
                         and (terminal.partial is None or not terminal.partial.content)

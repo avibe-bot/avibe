@@ -16,6 +16,7 @@ from types import MappingProxyType
 from typing import Any
 
 _ROTATION_PIN = "2210a6e1e31de20a5212fb97a8cb29058ff456fb9856e43b3978d0fd7a574a33"
+_TWO_PASSKEYS_PIN = "850ea3782bbb3c6fff474eef7f8652dc9766e0abf31708c63de82667addec6b1"
 _TYPES = ("p2pkh", "p2wpkh", "p2tr")
 _PIN_KEYS = {"schema", "algorithm", "sandboxOrigin", "sandboxVersion", "buildHash", "resources", "manifestHash"}
 _SUPPORT_KEYS = {"ordinary_input_types", "hd_input_types", "ecdsa_return_types"}
@@ -78,11 +79,20 @@ CAPABILITIES_BY_PIN_ID = MappingProxyType({
         "hd_input_types": _TYPES,
         "ecdsa_return_types": _TYPES,
     }),
+    _TWO_PASSKEYS_PIN: MappingProxyType({
+        "ordinary_input_types": _TYPES,
+        "hd_input_types": _TYPES,
+        "ecdsa_return_types": _TYPES,
+    }),
 })
 
-PASSKEY_CHANGE_PIN_IDS: frozenset[str] = frozenset({_ROTATION_PIN})
+PASSKEY_CHANGE_PIN_IDS: frozenset[str] = frozenset({
+    _ROTATION_PIN,
+    _TWO_PASSKEYS_PIN,
+})
 TOTP_REVEAL_PIN_IDS: frozenset[str] = frozenset({
     _ROTATION_PIN,
+    _TWO_PASSKEYS_PIN,
     "d0f87242c7d3e08c59dca829ddd6d3c666579bfdb36d90f85327ced2cde45f90",
 })
 

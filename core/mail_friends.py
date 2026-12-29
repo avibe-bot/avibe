@@ -153,7 +153,7 @@ def _withdraw(conn, scope, instance):
     conn.execute(work.delete().filter_by(**scope, slot=instance).where(work.c.kind.in_(("request", "yes"))))
     c = outbox.c
     mail.outbox_end(conn, (c.backend_origin == scope["backend_origin"]) & (c.local_instance_id == scope["local_instance_id"])
-                    & (c.target_id == instance) & c.state.in_(("waiting", "held")), "withdrawn")
+                    & (c.target_id == instance) & c.state.in_(mail.NOT_GONE), "withdrawn")
 
 
 def _sender(conn, proposer=None, addressed=None):

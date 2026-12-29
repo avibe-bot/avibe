@@ -234,7 +234,7 @@ class BaseHandler:
                 label = assistant_history.saved_label(metadata, binding["id"], backend)
         return label or self._t("common.removedAssistant")
 
-    def _settings_error_text(self, error: Exception) -> str:
+    def _settings_error_text(self, error: Exception, *, fallback: str | None = None) -> str:
         """Describe a refused settings save the way the Web settings pages do."""
         code = getattr(error, "code", None)
         if code == "settings_conflict":
@@ -243,7 +243,7 @@ class BaseHandler:
             agent = getattr(error, "agent_name", "")
             key = "error.agentIsBot" if code == "agent_is_bot" else "error.scopeAgentUnavailable"
             return f"{self._t(f'{key}.message', agent=agent)} {self._t(f'{key}.hint')}"
-        return str(error)
+        return fallback if fallback is not None else str(error)
 
     def _context_can_start_fresh_session_without_reset(self, context: MessageContext) -> bool:
         im_client = self._get_im_client(context)

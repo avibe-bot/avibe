@@ -71,16 +71,15 @@ def outside_released(conn: Connection) -> bool:
     return strangers_released(conn) and not conn.scalar(select(_stopped(OUTSIDE)))
 
 
-SENDING_RELEASED = False
-
-
 def sending_released(conn: Connection, to: str | None = None) -> bool:
-    """Ordinary mail out of here. Only ever together with the mail that comes in, which it answers. While it is being tried, the row
-    names the only addresses that get one: nobody has to remember not to write to others."""
+    """Ordinary mail out of here, as far as this computer decides. Only ever together with the mail that comes in, which it answers. No row
+    stops nothing, as above. A row can also name the only addresses that get one, and what it says otherwise, or cannot be read, stops all.
+    Whether avibe.bot sends for this Avibe is its own word: `mail_sending.offered`."""
     if not outside_released(conn):
         return False
-    row = True if SENDING_RELEASED else _json(conn.scalar(select(state_meta.c.value_json).filter_by(key="letters.sending")))
-    return row is True or isinstance(row, list) and any(isinstance(one, str) and one and (to is None or one.lower() == to.lower()) for one in row)
+    raw = conn.scalar(select(state_meta.c.value_json).filter_by(key="letters.sending"))
+    row = _json(raw)
+    return raw is None or row is True or isinstance(row, list) and any(isinstance(one, str) and one and (to is None or one.lower() == to.lower()) for one in row)
 
 
 def _json(raw: str | None):
@@ -201,12 +200,12 @@ def list_mailboxes(conn: Connection, origin: str, instance_id: str) -> list[dict
 
 
 def suggest(conn: Connection, bot: str) -> str:
+    """The name everybody here calls it by. Only where a mailbox may not bear that one, as `main`, the sounds of its display name."""
     display = _bots(conn).get(bot)
     if display is None:
         raise Refused("changed")
-    base = fallback_handle_base(display)[:32].rstrip("-")
-    if len(base) < 2 or reserved(base) or base == "main":
-        base = "mail"
+    sounds = fallback_handle_base(display)[:32].rstrip("-")
+    base = next((name for name in (bot, sounds) if len(name) >= 2 and name != "main" and not reserved(name)), "mail")
     taken = set(conn.scalars(select(names.c.name)))
     candidate = base
     number = 1
@@ -218,14 +217,14 @@ def suggest(conn: Connection, bot: str) -> str:
 
 
 def _withdraw(conn: Connection, bot: str, name: str | None = None) -> None:
-    from core.mail import outbox_end
+    from core.mail import NOT_GONE, outbox_end
 
     c = mail_outbox.c
     source = select(mail_letters.c.id).correlate(mail_outbox).where(
         mail_letters.c.id == c.row_id, mail_letters.c.route == "outgoing", mail_letters.c.from_bot == bot)
     if name is not None:
         source = source.where(mail_letters.c.from_addr.startswith(name + "@"))
-    outbox_end(conn, c.state.in_(("waiting", "held")) & source.exists(), "withdrawn")
+    outbox_end(conn, c.state.in_(NOT_GONE) & source.exists(), "withdrawn")
 
 
 def close_mailbox(conn: Connection, bot: str | None, now: datetime, *, removed=False) -> bool:

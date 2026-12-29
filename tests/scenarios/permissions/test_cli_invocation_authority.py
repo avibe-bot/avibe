@@ -488,8 +488,8 @@ def test_permissions_026_every_cli_command_declares_a_role_floor():
     assert commands - set(cli._CLI_COMMAND_FLOORS) == set()
     # And nothing is classified that the parser cannot reach, so a renamed
     # command cannot leave a floor behind that silently guards nothing.
-    # These two are no commands of their own: `vibe send --done` and `--edit --todo` ask the service for them.
-    asked_by_send = {("room", "strike"), ("room", "line")}
+    # These are no commands of their own: `vibe send` asks the service for them (`--edit`, `--withdraw`, `--react`, `--done`).
+    asked_by_send = {("room", verb) for verb in ("rewrite", "withdraw", "react", "strike", "line")}
     assert set(cli._CLI_COMMAND_FLOORS) - reachable == asked_by_send <= set(OPERATIONS.values())
     # These namespaces are themselves runnable without selecting a leaf. `device` is one: its own words are the
     # phone-device leaves, and the Owner floor on the bare path is the optional LAN voice device's.

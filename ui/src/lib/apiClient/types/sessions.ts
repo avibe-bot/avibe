@@ -117,6 +117,8 @@ export type ArchivedChatRow = {
   code: string | null;
   /** Partner handle when this archived row is a partner's topic; null for an ordinary chat. */
   partner?: string | null;
+  /** Stored partner display name (present even if the partner was later removed, when still known). */
+  partner_name?: string | null;
 };
 
 export type ArchivedChatsPage = {

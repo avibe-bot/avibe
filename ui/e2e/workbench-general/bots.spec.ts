@@ -809,6 +809,19 @@ test('the strip wraps: one row while it fits, two at most, then it scrolls with 
   await expect(scroller).not.toHaveClass(/bot-strip-more-below/);
   await expect(scroller).toHaveClass(/bot-strip-more-above/);
   await expect(strip.getByRole('button', { name: 'Add a Bot' })).toBeInViewport({ ratio: 1 });
+  // The upper edge closes over the names of the row above (their letters end 1.5px over the line's end)
+  // and opens before the unread counts of the first whole row, which stand 4px over their avatars.
+  const edge = await scroller.evaluate((node) => {
+    const top = node.getBoundingClientRect().top;
+    const slots = [...node.children].map((slot) => slot.getBoundingClientRect());
+    return {
+      closed: parseFloat(getComputedStyle(node).getPropertyValue('--bot-strip-above')) - 1,
+      letters: Math.max(...slots.filter((slot) => slot.top < top).map((slot) => slot.bottom - top)) - 1.5,
+      counts: Math.min(...slots.filter((slot) => slot.top >= top).map((slot) => slot.top - top)) - 4,
+    };
+  });
+  expect(edge.letters).toBeLessThanOrEqual(edge.closed);
+  expect(edge.counts).toBeGreaterThanOrEqual(edge.closed);
   await page.mouse.move(900, 600);
   await sidebarOf(page).screenshot({ animations: 'disabled', path: `${SHOTS}/bots-strip-scrolled-light.png` });
 

@@ -55,9 +55,8 @@ def _make_handler(
         session_turns=gate,
         session_handler=SimpleNamespace(
             get_base_session_id=lambda ctx: f"{ctx.platform}_{ctx.channel_id}",
-            get_working_path=lambda _ctx: "/tmp",
-            get_session_info=lambda ctx: (f"{ctx.platform}_{ctx.channel_id}", "/tmp", f"{ctx.platform}_{ctx.channel_id}:/tmp"),
         ),
+        resolve_agent_run_target=lambda _ctx, **kw: SimpleNamespace(workdir="/tmp"),
         agent_service=SimpleNamespace(handle_stop=agent_stop or AsyncMock(return_value=False)),
         resolve_agent_for_context=lambda _ctx: "claude",
     )
@@ -182,7 +181,8 @@ async def test_slack_text_slash_stop_and_inline_stop_keep_existing_copy(monkeypa
         agent_service=SimpleNamespace(handle_stop=AsyncMock(return_value=False)),
         resolve_agent_for_context=lambda _ctx: "claude",
     )
-    msg_handler.session_handler = SimpleNamespace(get_session_info=lambda _ctx: ("slack_T1", "/tmp", "slack_T1:/tmp"))
+    msg_handler.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
+    msg_handler.session_handler = SimpleNamespace(get_base_session_id=lambda _ctx: "slack_T1")
     msg_handler._get_session_key = Mock(return_value="slack::C123")
     msg_handler._t = lambda key, **kwargs: translator(key, **kwargs)
     inline_send = AsyncMock()
@@ -308,8 +308,9 @@ async def test_slack_mention_stop_in_thread_reaches_inline_stop(
         agent_auth_service=SimpleNamespace(maybe_consume_setup_reply=AsyncMock(return_value=False)),
         resolve_agent_for_context=lambda _ctx: "claude",
     )
+    msg_handler.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
     msg_handler.session_handler = SimpleNamespace(
-        get_session_info=lambda ctx: (f"slack_{ctx.thread_id}", "/tmp", f"slack_{ctx.thread_id}:/tmp"),
+        get_base_session_id=lambda ctx: f"slack_{ctx.thread_id}",
     )
     msg_handler._get_session_key = Mock(return_value=f"slack::{channel_id}")
     msg_handler._get_settings_manager = Mock(return_value=None)

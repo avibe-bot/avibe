@@ -4228,7 +4228,7 @@ class SessionTurnManager:
             context.platform_specific['ticked_lines'] = [*((first.get('metadata') or {}).get(message_reactions.TICKED) or ()),
                                                          *self._answered_todos(deliveries)]
         whole, inside = ((first.get('content') or {}).get(key) for key in (message_quotes.KEY, message_quotes.PASSAGES))
-        if first.get('source') == 'user' and first.get('platform') == 'avibe' and (whole or inside):
+        if first.get('source') == 'user' and (whole or inside):
             with self._sqlite_engine().connect() as conn:
                 context.platform_specific['quotes'] = message_quotes.named(conn, room_of(deliveries[0]), first['content'])
                 if whole and whole['span']:  # Sent when selected words still hung above the box: not in his text.

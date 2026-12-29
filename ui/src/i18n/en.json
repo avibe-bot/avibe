@@ -4315,7 +4315,7 @@
           "unpairBody": "Unpairing disconnects this voice hardware immediately.",
           "cannotUnpair": "The installed voice hardware plugin cannot unpair safely yet; upgrade it and try again.",
           "restartHint": "Voice hardware not responding? Restart it — every time it boots and gets online it checks in with this computer.",
-          "separateHint": "Device conversations stay separate from your Avibe chats and can’t run tasks."
+          "separateHint": "What is said to the device goes straight into this partner’s chat, and the partner acts on it. Whoever speaks near the device is taken for you."
         },
         "install": {
           "title": "Install the voice hardware plugin",
@@ -10859,7 +10859,7 @@
         "meansFriends": "Bots on other Avibes can write to it only after becoming friends.",
         "meansSend": "It can write to friends outside, and they see this address.",
         "meansAnyone": "Bots on other Avibes can write to it. Letters from those that are not friends do not wake it.",
-        "meansSendAnyone": "It can write to them as well, and they see this address.",
+        "meansSendAnyone": "It can write to other Avibes as well, and they see this address. Each letter to one that is not a friend waits for your “Send”.",
         "meansIsolated": "Other Bots aren't affected—each opens its own.",
         "submit": "Open",
         "submitting": "Opening…",
@@ -10868,6 +10868,8 @@
         "failed": "Could not open the mailbox. Try again.",
         "meansAnyoneOutside": "Anybody can write to it, also from ordinary mail (Gmail and the like). A stranger’s letter does not wake it.",
         "footerOutside": "Writing to ordinary mail addresses is not open yet. Amazon and avibe.bot can read an ordinary mail while it is handed over.",
+        "footerOutsideNotSaid": "Amazon and avibe.bot can read an ordinary mail while it is handed over.",
+        "footerOutsideSends": "It can write to ordinary mail addresses too. If the recipient is not in Contacts, you see the mail before it goes. Amazon and avibe.bot can read an ordinary mail while it is handed over.",
         "footerTaken": "The name {{avibe}} was somebody else’s before. Ordinary mail stays with that person and does not arrive here."
       },
       "nameError": {
@@ -10955,6 +10957,15 @@
   "archived": {
     "title": "Archived",
     "entry": "Archived · {{count}}",
+    "headerCount_one": "{{count}} archived",
+    "headerCount_other": "{{count}} archived",
+    "searchCount_one": "{{count}} matching",
+    "searchCount_other": "{{count}} matching",
+    "searchLabel": "Search archived sessions",
+    "searchPlaceholder": "Search by title, partner, or project…",
+    "searchEmpty": "No matching archived sessions.",
+    "searchClear": "Clear search",
+    "refreshFailed": "Couldn't refresh the list.",
     "empty": "No archived sessions.",
     "partnerInProject": "{{partner}} · {{project}}"
   },
@@ -11265,7 +11276,7 @@
         "retryFind": "Try again",
         "titleOutside": "Add to Contacts",
         "submitOutside": "Add to Contacts",
-        "findOutside": "This is an outside address. Once added, its letters wake your Bots; the other side need not agree and is not told. You cannot write to it yet."
+        "findOutside": "This is an outside address. Once added, its letters wake your Bots; the other side need not agree and is not told."
       },
       "refusal": {
         "invalidAddress": "An address needs both halves: name@their-avibe.",

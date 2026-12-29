@@ -342,6 +342,7 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_log_contract():
             "Your user has to remove it from the friends and add it again; then write again."
         ),
         Outcome.BLOCKED: "Not sent: your user has blocked other since its key changed.",
+        Outcome.ASKS: "Not sent yet: your user sees it first and presses Send, or does not.",
         Outcome.WAITING: "Not sent yet. Avibe keeps trying by itself for up to 14 days.",
         Outcome.GIVEN_UP: "Not sent: it could not go out within 14 days.",
         Outcome.WITHDRAWN: (

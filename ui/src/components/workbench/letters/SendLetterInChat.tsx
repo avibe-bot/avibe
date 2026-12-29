@@ -59,7 +59,7 @@ export default function SendLetterInChat({ letterId, line, readOnly = false }: {
         subject={letter.subject ?? thread.subject}
         answers={answers}
         now={now}
-        inContacts={Boolean(letter.who.id)}
+        inContacts={Boolean(letter.who.id) || letter.who.kind === 'friend'}
         deciding={deciding?.answer ?? (readOnly ? 'send' : null)}
         changed={changedLetterId === letterId}
         onAddPerson={readOnly ? undefined : (address) => void add(address)}

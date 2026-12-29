@@ -602,6 +602,9 @@ const LETTER_FAILURES: Readonly<Record<string, ExchangedLetterState>> = {
   no_exchange: 'notSent',
   pairing_reset: 'notSent',
   address_changed: 'notSent',
+  contact_blocked: 'notSent',
+  rate_limited: 'notSent',
+  failed: 'notSent',
 };
 
 /** A state or reason of a version this one does not know is said to be unknown, never delivered. */

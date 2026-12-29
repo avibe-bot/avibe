@@ -416,7 +416,7 @@ def test_send_help_mentions_letters_only_for_open_mailbox(monkeypatch, capsys):
         parser.parse_args(["send", "--help"])
     assert on_exit.value.code == 0
     on_help = capsys.readouterr().out
-    assert "Send a message to a Bot or a Session of this Avibe, or a letter to another one. The text comes from standard input.\n" in on_help
+    assert "Send a message to a Bot or a Session of this Avibe, or a letter to another one. To one that is no friend it goes when your user presses Send. The text comes from standard input.\n" in on_help
     assert "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), discord::channel::123 (a room of a chat app bound to you), qa@harbor (on another Avibe), or product/50414 to answer that message\n" in on_help
 
 
@@ -1251,6 +1251,7 @@ def _wire_real_box(homes, which: str, sid: str):
 
 def test_real_server_join_send(homes, monkeypatch, capsys):  # noqa: F811
     homes.start()
+    _ensure_full_schema(homes, "One")
     parser = cli.build_parser()
     monkeypatch.setattr(internal_client, "control_request_sync", _wire_real_send(homes, "One", "ses_alice"))
     monkeypatch.setattr(sys, "stdin", io.StringIO("Hello from Alice\n"))
@@ -1274,6 +1275,7 @@ def test_real_server_join_send(homes, monkeypatch, capsys):  # noqa: F811
 
 def test_real_server_join_inbox(homes, monkeypatch, capsys):  # noqa: F811
     homes.start()
+    _ensure_full_schema(homes, "One")
     parser = cli.build_parser()
     monkeypatch.setattr(internal_client, "control_request_sync", _wire_real_send(homes, "One", "ses_alice"))
     monkeypatch.setattr(sys, "stdin", io.StringIO("Hello from Alice\n"))
@@ -1299,6 +1301,7 @@ def test_real_server_join_inbox(homes, monkeypatch, capsys):  # noqa: F811
 
 def test_real_server_join_outbox(homes, monkeypatch, capsys):  # noqa: F811
     homes.start()
+    _ensure_full_schema(homes, "One")
     parser = cli.build_parser()
     monkeypatch.setattr(internal_client, "control_request_sync", _wire_real_send(homes, "One", "ses_alice"))
     monkeypatch.setattr(sys, "stdin", io.StringIO("Hello from Alice\n"))
@@ -1619,7 +1622,7 @@ def test_every_pre_storage_letter_send_code_from_server_modules_never_prints_not
         def __init__(self, exc: Exception):
             self.exc = exc
 
-        def send(self, session_id, address, subject, body, *, reply_to=None):
+        def send(self, session_id, address, subject, body, *, reply_to=None, topic=None):
             raise self.exc
 
     target = Address("qa", "harbor")

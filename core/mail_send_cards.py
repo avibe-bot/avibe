@@ -24,7 +24,8 @@ def _inert(line: str) -> str:
 
 
 async def post(engine, row, translate) -> bool:
-    """The letter's number names the message: a crash between the two never shows it twice."""
+    """The letter's number names the message: a crash between the two never shows it twice. A letter to another Avibe has no subject;
+    its first line stands there instead."""
     from core.bots import bot_session_id
     from core.message_mirror import persist_agent_message_async
     from modules.im.base import MessageContext

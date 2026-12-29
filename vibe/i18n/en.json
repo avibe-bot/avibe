@@ -217,7 +217,7 @@
   },
   "mail": {
     "notice": {
-      "asksToSend": "{name} has written a mail to {address}. It waits for you to press Send: {subject}",
+      "asksToSend": "{name} has written a letter to {address}. It waits for your \"Send\": {subject}",
       "keyChanged": "The key of {address} changed, so letters with it have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, open it in Contacts, choose \"No longer friends\" and add it again.",
       "ownJoined": "{address}, an Avibe in your account, now stands in Contacts under “My other Avibes”. Its Bots and the ones here can write to each other. Not yours? Open its card and choose “Not mine”.",
       "ownAsk": "A new Avibe appeared in your account: {address}. Is it yours? Answer in Contacts, under friend requests. Until then it counts as a stranger.",
@@ -389,8 +389,6 @@
       "unknownSupervisorFailure": "Unknown supervisor failure.",
       "emptyOutput": "(empty)",
       "circuitPausedError": "Automatically paused after {count} successful waiter exits within {window} seconds; repair Run {run_id} was queued.",
-      "lifetimeTimeoutPrefix": "Watch stopped after reaching its lifetime timeout.",
-      "lifetimeTimeoutBody": "Watch '{name}' reached its lifetime timeout after {seconds} second(s).",
       "lifetimeExpiredWithActiveFollowUp": "Watch lifetime expired while follow-up Run {run_id} was still active; the Watch retired without starting another Run.",
       "jobExitedWithCode": "The command exited with code {code}.",
       "jobTimedOut": "The command was stopped at its timeout.",

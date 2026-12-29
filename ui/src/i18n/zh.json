@@ -4315,7 +4315,7 @@
           "unpairBody": "取消配对会立刻断开这台语音硬件。",
           "cannotUnpair": "当前版本的语音硬件插件还不能安全解除配对，升级后再试。",
           "restartHint": "语音硬件没反应？把它重启一次——每次开机联网，它都会到这台电脑来报到一次。",
-          "separateHint": "设备上的对话和 Avibe 里的聊天分开，也不能执行任务。"
+          "separateHint": "对着设备说的话，会直接进这位伙伴的对话，它会照着去做。谁在设备旁边说话，它都当成是你说的。"
         },
         "install": {
           "title": "安装语音硬件插件",
@@ -10859,7 +10859,7 @@
         "meansFriends": "别的 Avibe 上的伙伴，成了好友才能给它写信。",
         "meansSend": "它可以给外面的好友写信，对方看到的是这个地址。",
         "meansAnyone": "别的 Avibe 上的伙伴都能给它写信。不是好友的，来信不叫醒它。",
-        "meansSendAnyone": "它也可以给它们写信，对方看到的是这个地址。",
+        "meansSendAnyone": "它也能写信给别的 Avibe，对方看到的是这个地址。不是好友的，每封先等你点「发送」。",
         "meansIsolated": "别的伙伴不受影响，各开各的。",
         "submit": "开通",
         "submitting": "正在开通…",
@@ -10868,6 +10868,8 @@
         "failed": "没有开通，再试一次。",
         "meansAnyoneOutside": "谁都能写信给它，普通邮箱（Gmail 等）也行。陌生人的来信不叫醒它。",
         "footerOutside": "往普通邮箱寄信还没开通。普通邮件交接时，亚马逊和 avibe.bot 读得到内容。",
+        "footerOutsideNotSaid": "普通邮件交接时，亚马逊和 avibe.bot 读得到内容。",
+        "footerOutsideSends": "它也能往普通邮箱寄信。收信人不在通讯录里的，先给你看过再寄。普通邮件交接时，亚马逊和 avibe.bot 读得到内容。",
         "footerTaken": "{{avibe}} 这个名字以前是别人的，普通邮件还归那个人，这里收不到。"
       },
       "nameError": {
@@ -10955,6 +10957,15 @@
   "archived": {
     "title": "已归档",
     "entry": "已归档 · {{count}}",
+    "headerCount_one": "共 {{count}} 条",
+    "headerCount_other": "共 {{count}} 条",
+    "searchCount_one": "找到 {{count}} 条",
+    "searchCount_other": "找到 {{count}} 条",
+    "searchLabel": "搜索已归档会话",
+    "searchPlaceholder": "按标题、伙伴或项目搜索…",
+    "searchEmpty": "没有找到匹配的已归档会话。",
+    "searchClear": "清空搜索",
+    "refreshFailed": "没能刷新列表。",
     "empty": "没有已归档的会话。",
     "partnerInProject": "{{partner}} · {{project}}"
   },
@@ -11265,7 +11276,7 @@
         "retryFind": "再试一次",
         "titleOutside": "加进通讯录",
         "submitOutside": "加进通讯录",
-        "findOutside": "这是外面的邮箱。加进来以后，它来信就叫醒伙伴；对方不用同意，也不会知道。现在还不能写给它。"
+        "findOutside": "这是外面的邮箱。加进来以后，它来信就叫醒伙伴；对方不用同意，也不会知道。"
       },
       "refusal": {
         "invalidAddress": "地址要两半：名字@那台 Avibe。",

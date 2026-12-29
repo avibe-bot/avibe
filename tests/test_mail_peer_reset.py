@@ -69,6 +69,8 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     stored = _receive(client, to_bot="desk")
     queued = client.queue("ses_main", OTHER, "bob", "", "pending")
 
+    asks = client.queue("ses_main", OTHER, "bob", "", "waits for his yes").letter_id
+
     def attempted(peer=OTHER):
         key = client.queue("ses_main", peer, "bob", "", "maybe").letter_id
         assert client.prepare(key, peer)
@@ -98,7 +100,7 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     old = previous.queue("ses_main", OTHER, "bob", "", "old").letter_id
     assert previous.save_seal(old, OTHER, b"sealed")
     assert previous.attempting(old, b"sealed")
-    client.remember_address()
+    client.remember_address("epoch")
     assert client.status(old).reason == "not_confirmed"
     assert _legacy_hold(client, ROTATED).action == "held"
     owner = _owner(client)
@@ -118,6 +120,7 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
         conn.execute(mail_friend_work.insert(), [dict(id=kind, kind=kind, slot="other", backend_origin="origin",
                                                       local_instance_id="home", created_at="t", payload_json="{}")
                                                  for kind in ("yes", "blocked", "incoming", "proposal", "list")])
+        conn.execute(mail_outbox.update().filter_by(letter_id=asks).values(state="asks"))
         row = conn.execute(select(mail_outbox).filter_by(letter_id=reset_key)).one()
         assert row.receipt and row.request
         conn.execute(state_meta.insert().values(key="mail.exchange", value_json='{"withdraw":true}', updated_at="t"))
@@ -155,7 +158,7 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     assert reset.resume() == {"state": "unpaired"}
     assert not slot.exists()
     with engine.connect() as conn:
-        assert mail_failures.count(conn, "main") == 8  # Two more by reset; replay adds none.
+        assert mail_failures.count(conn, "main") == 9  # Three more by reset; replay adds none.
         assert not conn.execute(select(state_meta).where(state_meta.c.key.in_(("mail.exchange", "letters.outside_word")))).first()
         assert not conn.execute(select(mail_decisions)).first()
         remaining, = conn.execute(select(mail_friend_work)).all()
@@ -170,6 +173,7 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
             assert receipt.sealed is receipt.sealed_at is receipt.sealed_for is None
             assert receipt.backend_origin is receipt.local_instance_id is receipt.peer_json is receipt.target_id is None
     assert client.status(reset_key, session_id="ses_main").reason == "not_confirmed"
+    assert client.status(asks, session_id="ses_main").reason == "pairing_reset"
     with pytest.raises(ValueError, match="no_own_mailbox"):
         client.pending()
     status = client.status(queued.letter_id, session_id="ses_main")

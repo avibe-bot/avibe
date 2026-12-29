@@ -242,6 +242,19 @@ def parse_retry_after(value: str | None) -> float | None:
         return None
 
 
+def is_input_overflow(error: ProviderError) -> bool:
+    """An input-only rejection, not a combined window or output-budget error.
+
+    Match the whole diagnostic, including after Model Hub's introduction. Never infer a
+    window from the numbers: the overflow ladder still decides how much to move.
+    """
+    return (
+        error.kind == "overflow" and error.status == 400 and not error.silence_exhausted
+        and error.refusal is None and not (error.partial and error.partial.content)
+        and re.search(r"(?:^|[:：] *)prompt is too long: [0-9]+ tokens > [0-9]+ maximum\Z", error.message.strip()) is not None
+    )
+
+
 def is_overflow_message(message: str, *, status: int | None = None) -> bool:
     if status == 413:
         return True
