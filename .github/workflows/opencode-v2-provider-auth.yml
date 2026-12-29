@@ -1,0 +1,92 @@
+name: OpenCode 2 provider auth verification
+
+on:
+  push:
+    branches:
+      - diag/opencode-v2-provider-auth
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opencode-v2-provider-auth-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  verify:
+    name: opencode-v2-provider-auth (ubuntu-24.04)
+    if: github.repository == 'avibe-bot/avibe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout verification fixture
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+
+      - name: Download and verify pinned wheel and OpenCode 2 binary
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/oc2-stage"
+          mkdir -m 0700 -p "$STAGE/bin"
+
+          WHL_URL="https://github.com/avibe-bot/avibe/releases/download/gh-v3.2.15rc39/avibe_os-3.2.15rc39-py3-none-any.whl"
+          WHL_PATH="$STAGE/avibe_os-3.2.15rc39-py3-none-any.whl"
+          WHL_BYTES="24736036"
+          WHL_SHA="39252b0eef7efd60e8ffb025fe309e8890900ae93667ed8dc6ed7720c16cc1f7"
+
+          OC_URL="https://github.com/anomalyco/opencode/releases/download/v2.6.7/opencode-linux-x64.tar.gz"
+          OC_TGZ="$STAGE/opencode-linux-x64.tar.gz"
+          OC_BYTES="129773307"
+          OC_SHA="528ca8f31e1260ac12e3a1898227637fec5254fd0286f0b56dbe740b8ba87217"
+
+          curl -fsSL -o "$WHL_PATH" "$WHL_URL"
+          test "$(stat -c '%s' "$WHL_PATH")" = "$WHL_BYTES"
+          echo "$WHL_SHA  $WHL_PATH" | sha256sum -c -
+
+          curl -fsSL -o "$OC_TGZ" "$OC_URL"
+          test "$(stat -c '%s' "$OC_TGZ")" = "$OC_BYTES"
+          echo "$OC_SHA  $OC_TGZ" | sha256sum -c -
+
+          tar -xzf "$OC_TGZ" -C "$STAGE/bin"
+          chmod +x "$STAGE/bin/opencode"
+          "$STAGE/bin/opencode" --version
+
+          python3 -m venv "$STAGE/venv"
+          "$STAGE/venv/bin/pip" install -q "$WHL_PATH"
+          "$STAGE/venv/bin/pip" check
+          "$STAGE/venv/bin/vibe" version
+
+      - name: Run isolated synthetic OpenCode 2 provider auth checks
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/oc2-stage"
+          REPORT="$RUNNER_TEMP/opencode-v2-provider-auth-verdict.json"
+          "$STAGE/venv/bin/python" -IB .github/opencode-v2/verify_provider_auth.py \
+            --venv "$STAGE/venv" \
+            --opencode-bin "$STAGE/bin/opencode" \
+            --work-root "$RUNNER_TEMP/oc2-run" \
+            --report "$REPORT"
+          cat "$REPORT"
+
+      - name: Upload scrubbed verdict artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: opencode-v2-provider-auth-${{ github.run_id }}
+          path: ${{ runner.temp }}/opencode-v2-provider-auth-verdict.json
+          if-no-files-found: warn
+          retention-days: 7
