@@ -496,7 +496,7 @@ async def test_a_turn_that_has_begun_is_answered_whatever_the_switch_says_by_now
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('before', ['spoke', 'wrote a letter', 'nothing'])
+@pytest.mark.parametrize('before', ['spoke', 'wrote a letter', 'answered a script', 'nothing'])
 async def test_who_has_learnt_to_speak_is_told_when_its_final_message_is_shown_again(chat, monkeypatch, before):
     """The switch is turned back, and the chat goes on as it remembers. As a letter its words would come back to itself, and
     he would never see them. Who never spoke that way writes itself a letter, as ever."""
@@ -505,6 +505,10 @@ async def test_who_has_learnt_to_speak_is_told_when_its_final_message_is_shown_a
     from tests.test_speech_route import _request
 
     engine, owner, wakes, sid = chat
+    if before == 'answered a script':  # Its final message was shown while the switch was on, and has a number.
+        await answer_a_script(engine, owner, wakes, sid)
+        with engine.connect() as conn:
+            assert room_numbers.number_for(conn, sid, rows(engine, sid)[-1]['id'])
     send(owner, sid, 'What is left?', key='one')
     tid = await begin(engine, wakes[-1])
     if before == 'spoke':
