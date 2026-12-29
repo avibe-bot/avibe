@@ -11261,7 +11261,7 @@
         "findFound": "Found {{avibe}}. Whether {{local}} is there will only be known when they reply.",
         "findOwn": "This is another Avibe of yours. Add it once too: agree on that Avibe.",
         "findSelf": "This is this Avibe itself.",
-        "findNotFound": "No Avibe named {{avibe}} was found.",
+        "findNotFound": "No mailbox was found at {{avibe}}. They have to open one for a Bot first.",
         "findNeedBothHalves": "An address needs both halves: name@their-avibe.",
         "findKnownFriend": "Already in your contacts: {{name}}.",
         "findKnownSent": "You already sent a request; waiting for them to agree.",
@@ -11280,7 +11280,7 @@
       },
       "refusal": {
         "invalidAddress": "An address needs both halves: name@their-avibe.",
-        "unknownAvibe": "No such Avibe was found.",
+        "unknownAvibe": "No mailbox was found at this Avibe. They have to open one first.",
         "self": "This is this Avibe itself.",
         "alreadyFriend": "Already in your contacts.",
         "alreadyAsked": "You already sent a request; waiting for them to agree.",

@@ -971,6 +971,7 @@ class MailExchange:
         self.list_key: bytes | None = None
         self.strangers: Hand | None = None
         self.polled_at: float | None = None
+        self.paused: tuple[State, str] | None = None  # What the log has been told last.
         self.lane_busy = False
         self._scope = None
 
@@ -998,7 +999,11 @@ class MailExchange:
             _unexpected("key notice", exc)
             return None
 
-    def _pause(self, state: State, retry: float = 0, *, network=False) -> None:
+    def _pause(self, state: State, retry: float = 0, *, network=False, why: str = "") -> None:
+        # Once for each reason. Without it a mailbox could stay unregistered for days, and nobody could find out why.
+        if (state, why) != self.paused and state not in (State.OFF, State.UNPAIRED):
+            logging.getLogger(__name__).warning("Mail exchange waits: %s%s", state.value, f" ({why})" if why else "")
+        self.paused = state, why
         self.network_pause = network and not retry
         self.state = state
         self.failures = min(6, self.failures + 1)
@@ -1056,7 +1061,7 @@ class MailExchange:
                     return round_.submission
             if exc.code in (Failure.STATE, Failure.PROTOCOL, Failure.NO_MAILBOX):
                 self.active = None
-            self._pause(state, exc.retry_after, network=exc.code == Failure.NETWORK)
+            self._pause(state, exc.retry_after, network=exc.code == Failure.NETWORK, why=exc.why)
         except _Pause as exc:
             self._pause(exc.state)
             if exc.state == State.ABSENT:
@@ -1076,6 +1081,7 @@ class MailExchange:
             self._pause(State.RETRY)
         else:
             self.state = round_.state
+            self.paused = None
             self.network_pause = False
             self.failures = self.retry_at = 0
             return result
