@@ -339,6 +339,24 @@ async function reportProtectedPasskeyVerified(
   }
 }
 
+const VERIFIED_TELEMETRY_AWAIT_TIMEOUT_MS = 2500;
+
+async function awaitBestEffortVerifiedTelemetry(promise: Promise<void>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, VERIFIED_TELEMETRY_AWAIT_TIMEOUT_MS);
+      }),
+    ]);
+  } catch {
+    // Best-effort telemetry must never reject or interfere with a completed operation.
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 function isRealUnlockResult<T extends { copyIndex?: unknown }>(
   result: T | null | undefined,
 ): result is T & { copyIndex: number } {
@@ -398,11 +416,7 @@ async function reportProtectedOpUnlockTelemetry(
       false,
     );
     if (result.rootUnlockProof) {
-      try {
-        await verifiedPromise;
-      } catch {
-        // Best-effort telemetry must never reject or interfere with a completed operation.
-      }
+      await awaitBestEffortVerifiedTelemetry(verifiedPromise);
     } else {
       void verifiedPromise;
     }
@@ -929,11 +943,7 @@ export function useProtectedVault() {
     reportDriftedFailover(api, result, activeWrapMeta, verifiedRootEpoch, 'unlock');
     const verifiedPromise = reportProtectedPasskeyVerified(api, activeWrapMeta, result, verifiedRootEpoch);
     if (result.rootUnlockProof) {
-      try {
-        await verifiedPromise;
-      } catch {
-        // Best-effort telemetry must never reject or interfere with a completed unlock.
-      }
+      await awaitBestEffortVerifiedTelemetry(verifiedPromise);
     } else {
       void verifiedPromise;
     }

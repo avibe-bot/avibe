@@ -9,6 +9,7 @@ import type { VaultPasskeyStatus, VaultSettingsResult } from '@/context/ApiConte
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
 import { notifyVaultPasskeyStatusChanged } from '@/lib/vaultPasskeys';
+import { getVaultSandboxPolicy } from '@/lib/vaultSandboxPolicy';
 
 const api = vi.hoisted(() => ({
   getVaultSettings: vi.fn(),
@@ -1349,6 +1350,78 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     await renderDialog('zh');
     expect(await screen.findByText(zh.vaults.settings.passkey.noteRevokeRollbackPending)).toBeTruthy();
     expect(screen.queryByRole('button', { name: zh.vaults.settings.passkey.openNow })).toBeNull();
+  });
+
+  it('fences background passkey-status GETs so a stale response cannot overwrite a newer Strict policy save', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    const pendingPasskey: VaultPasskeyStatus = {
+      configured: true,
+      protected_count: 2,
+      key_count: 1,
+      max_keys: 2,
+      keys: [KEY_ONEPW],
+      revoke_rollback_pending: true,
+      can_add: false,
+      add_blocked_reason: 'revoke_rollback_pending',
+      can_change: false,
+      change_blocked_reason: 'revoke_rollback_pending',
+      can_reset: false,
+      is_owner: true,
+      legacy: false,
+    };
+    const clearedPasskey: VaultPasskeyStatus = {
+      ...pendingPasskey,
+      revoke_rollback_pending: false,
+      can_add: true,
+      add_blocked_reason: null,
+      can_change: true,
+      change_blocked_reason: null,
+    };
+    const strictPolicy = { windowSeconds: 600, strictApprovals: true, parentValueSealAllowed: true };
+
+    let resolveBgGet!: (res: VaultSettingsResult) => void;
+    const bgGetPromise = new Promise<VaultSettingsResult>((resolve) => {
+      resolveBgGet = resolve;
+    });
+
+    api.getVaultSettings
+      .mockResolvedValueOnce(settingsResponse(pendingPasskey))
+      .mockReturnValueOnce(bgGetPromise);
+    api.saveVaultSettings.mockResolvedValueOnce({
+      ok: true,
+      settings: { unlock_window_seconds: 600, strict_approvals: true, last_grant_ttl: 300 },
+      policy: strictPolicy,
+      passkey: pendingPasskey,
+    });
+
+    await renderDialog('en');
+    const strictSwitch = (await screen.findByRole('switch', { name: en.vaults.settings.strict })) as HTMLButtonElement;
+    expect(strictSwitch.getAttribute('aria-checked')).toBe('false');
+
+    // Background passkey-status notification starts a slow GET carrying stale strictApprovals: false.
+    notifyVaultPasskeyStatusChanged();
+    await waitFor(() => expect(api.getVaultSettings).toHaveBeenCalledTimes(2));
+
+    // User enables Strict approvals before that background GET finishes.
+    fireEvent.click(strictSwitch);
+    await waitFor(() => expect(api.saveVaultSettings).toHaveBeenCalledWith({ strict_approvals: true }));
+    await waitFor(() => expect(strictSwitch.getAttribute('aria-checked')).toBe('true'));
+    expect(getVaultSandboxPolicy().strictApprovals).toBe(true);
+
+    // Now the stale background GET resolves with relaxed policy + cleared passkey state.
+    resolveBgGet({
+      ok: true,
+      settings: { unlock_window_seconds: 600, strict_approvals: false, last_grant_ttl: 300 },
+      policy: BASE_POLICY,
+      passkey: clearedPasskey,
+    });
+
+    // Passkey state refreshes live, while Strict control and sandbox policy mirror stay strict!
+    await waitFor(() => {
+      expect(screen.queryByText(en.vaults.settings.passkey.noteRevokeRollbackPending)).toBeNull();
+    });
+    expect(strictSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(getVaultSandboxPolicy().strictApprovals).toBe(true);
   });
 });
 

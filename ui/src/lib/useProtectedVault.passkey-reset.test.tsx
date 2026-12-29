@@ -1240,4 +1240,75 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
     delete (api as Record<string, unknown>).getVaultSettings;
     delete (api as Record<string, unknown>).recordVaultPasskeyVerified;
   });
+
+  it('bounds the rollback_clear_proof telemetry wait so a stalled HTTP request never blocks delivery', async () => {
+    vi.useFakeTimers();
+    try {
+      const { useProtectedVault } = await import('./useProtectedVault');
+      const proof = '6'.repeat(64);
+      const rootSha = '7'.repeat(64);
+      const getVaultSettings = vi.fn().mockResolvedValue({
+        ok: true,
+        passkey: {
+          configured: true,
+          protected_count: 1,
+          key_count: 1,
+          is_owner: true,
+          can_reset: false,
+          keys: [
+            {
+              id: 'vaf_only',
+              provider_id: 'apple_passwords',
+              independence: 'verified',
+              created_at: '2026-12-27T06:00:00.000Z',
+              last_verified_at: null,
+              status: 'active',
+              verified_browser_count: 1,
+              verified_device_count: 1,
+              is_legacy: false,
+            },
+          ],
+        },
+      });
+      // Stalled verification POST that never resolves.
+      const recordVaultPasskeyVerified = vi.fn(() => new Promise(() => {}));
+      Object.assign(api, { getVaultSettings, recordVaultPasskeyVerified });
+      api.getVaultVmk.mockResolvedValue({ ok: true, exists: true, wrap_meta: WRAP_META });
+
+      const { result } = renderHook(() => useProtectedVault());
+
+      sandbox.approveRelease.mockResolvedValueOnce({
+        blindBoxes: [{ ciphertext: 'bb', nonce: 'n', ephemeralPublicKey: 'pk' } as never],
+        copyIndex: 0,
+        rootUnlockProof: proof,
+        rootSha256: rootSha,
+      });
+      const approvePromise = result.current.approveProtectedRelease([
+        {
+          material: { name: 'STRIPE_LIVE_KEY', envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: WRAP_META } },
+          context: {} as never,
+        },
+      ]);
+      await vi.advanceTimersByTimeAsync(2600);
+      await expect(approvePromise).resolves.toHaveLength(1);
+
+      sandbox.unlock.mockResolvedValueOnce({
+        state: 'unlocked',
+        wrapMeta: WRAP_META,
+        expiresAt: Date.now() + 60_000,
+        copyIndex: 0,
+        rootUnlockProof: proof,
+        rootSha256: rootSha,
+      });
+      const unlockPromise = result.current.unlockPasskey();
+      await vi.advanceTimersByTimeAsync(2600);
+      await expect(unlockPromise).resolves.toBeUndefined();
+
+      expect(recordVaultPasskeyVerified).toHaveBeenCalledTimes(2);
+      delete (api as Record<string, unknown>).getVaultSettings;
+      delete (api as Record<string, unknown>).recordVaultPasskeyVerified;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

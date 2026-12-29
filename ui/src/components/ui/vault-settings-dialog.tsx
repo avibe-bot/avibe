@@ -173,6 +173,9 @@ export const VaultSettingsDialog: React.FC<{
   // disable renders), so responses never interleave — a stale failure can't leave an optimistic
   // value displayed, and a slow response can't overwrite a newer one.
   const saveInFlightRef = useRef(false);
+  // Monotonic generation bumped when any policy PATCH starts so an in-flight GET (initial load or
+  // background refresh) can never overwrite a newer autosaved policy or revert `setVaultSandboxPolicy`.
+  const policyGenerationRef = useRef(0);
   // Tracks a staged rotation sitting idle in `change-verify` so dismissing/closing the dialog
   // fires a single scoped `/cancel` without waiting 5 minutes for TTL expiry.
   const verifyStagedIdRef = useRef<string | null>(null);
@@ -217,14 +220,19 @@ export const VaultSettingsDialog: React.FC<{
   );
 
   const applyLoadedSettings = useCallback(
-    (res: Awaited<ReturnType<typeof api.getVaultSettings>>, { silent }: { silent: boolean }) => {
+    (
+      res: Awaited<ReturnType<typeof api.getVaultSettings>>,
+      { silent, policyGenAt, passkeyOnly = false }: { silent: boolean; policyGenAt: number; passkeyOnly?: boolean },
+    ) => {
       if (res?.ok && hasValidPolicy(res)) {
-        // Derive the controls from the validated `policy`, not the unvalidated `settings` — a
-        // skewed deploy could return a valid policy with a missing/malformed `settings` block,
-        // and reading `settings` would default the controls to relaxed values.
-        setUnlockWindow(unlockWindowChoice(res.policy.windowSeconds));
-        setStrict(res.policy.strictApprovals);
-        setVaultSandboxPolicy(res.policy);
+        if (!passkeyOnly && policyGenAt === policyGenerationRef.current && !saveInFlightRef.current) {
+          // Derive the controls from the validated `policy`, not the unvalidated `settings` — a
+          // skewed deploy could return a valid policy with a missing/malformed `settings` block,
+          // and reading `settings` would default the controls to relaxed values.
+          setUnlockWindow(unlockWindowChoice(res.policy.windowSeconds));
+          setStrict(res.policy.strictApprovals);
+          setVaultSandboxPolicy(res.policy);
+        }
         if (pendingHighlightBeforeIdsRef.current && res.passkey?.keys) {
           setHighlightedKeyId(findNewKeyIdByIds(pendingHighlightBeforeIdsRef.current, res.passkey.keys));
           pendingHighlightBeforeIdsRef.current = null;
@@ -240,10 +248,11 @@ export const VaultSettingsDialog: React.FC<{
     [t, updatePasskeyState],
   );
 
-  const refreshSettingsSilently = useCallback(async () => {
+  const refreshSettingsSilently = useCallback(async (opts: { passkeyOnly?: boolean } = {}) => {
+    const policyGenAt = policyGenerationRef.current;
     try {
       const res = await api.getVaultSettings();
-      if (openRef.current) applyLoadedSettings(res, { silent: true });
+      if (openRef.current) applyLoadedSettings(res, { silent: true, policyGenAt, passkeyOnly: opts.passkeyOnly });
     } catch {
       // Keep inline error visible; silent refresh is best-effort.
     }
@@ -380,11 +389,12 @@ export const VaultSettingsDialog: React.FC<{
       });
     }
 
+    const policyGenAt = policyGenerationRef.current;
     api
       .getVaultSettings()
       .then((res) => {
         if (!alive) return;
-        applyLoadedSettings(res, { silent: false });
+        applyLoadedSettings(res, { silent: false, policyGenAt });
       })
       .catch((err: unknown) => {
         if (alive) setError(err instanceof Error ? err.message : String(err));
@@ -400,7 +410,7 @@ export const VaultSettingsDialog: React.FC<{
   useEffect(() => {
     if (!open) return;
     return subscribeVaultPasskeyStatusChanged(() => {
-      void refreshSettingsSilently();
+      void refreshSettingsSilently({ passkeyOnly: true });
     });
   }, [open, refreshSettingsSilently]);
 
@@ -410,6 +420,7 @@ export const VaultSettingsDialog: React.FC<{
   // The daemon returns the normalized settings + policy, so mirror both back on success.
   const save = useCallback(
     async (patch: Partial<VaultSettings>, revert: () => void): Promise<boolean> => {
+      policyGenerationRef.current += 1;
       saveInFlightRef.current = true;
       setSaving(true);
       setError(null);
@@ -587,7 +598,7 @@ export const VaultSettingsDialog: React.FC<{
     try {
       if (!vault.hasPasskey()) await vault.refresh();
       await vault.unlockPasskey();
-      if (openRef.current) await refreshSettingsSilently();
+      if (openRef.current) await refreshSettingsSilently({ passkeyOnly: true });
     } catch (err: unknown) {
       if (!openRef.current) return;
       if (isVaultPasskeyFallback(err) || isUnlockCancelledError(err)) return;
