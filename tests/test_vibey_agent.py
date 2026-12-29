@@ -6781,10 +6781,11 @@ async def test_responses_transport_cut_keeps_the_written_prefix_and_continues(
     from modules.agents.vibey.models import registry_providers
 
     continuation_policy(initial_delay_s=0)
-    prefixes = [f"Sentence {index + 1}." for index in range(cuts)]
+    prefixes = ["Clean the", " hinge with  纸巾"][:cuts]
     # Partners speak only through explicit sends. Their unsent drafts stay private.
     partner = conversation != SESSION
-    suffix = "" if partner else "Last sentence."
+    suffix = "" if partner else (" hinge." if cuts == 1 else "，擦干。")
+    answer = "Clean the hinge." if cuts == 1 else "Clean the hinge with  纸巾，擦干。"
     error = {"code": code, "message": "upstream transport failed"}
     frames = {
         "error": {"type": "error", **error},
@@ -6837,11 +6838,18 @@ async def test_responses_transport_cut_keeps_the_written_prefix_and_continues(
             assert request["input"] == previous
             continue
         assert assistant_texts == prefixes[:index]
-        assert "Continue from its last words" in request["input"][-1]["content"][0]["text"]
+        assert "Continue at the very character" in request["input"][-1]["content"][0]["text"]
     assert tool.calls == []
     with engine.connect() as conn:
         page = messages_service.list_session_messages(conn, session_id=conversation, types=["interim", "result", "user"])
-        assert [row["text"] for row in page["messages"]] == ([prompt] if partner else [prompt, *prefixes, suffix])
+        assert [row["text"] for row in page["messages"]] == ([prompt] if partner else [prompt, answer])
+        if not partner:
+            [result] = harness.rows("result")
+            assert result["content_text"] == answer
+            assert messages_service.search_messages(conn, query="the hinge", types=["result"])["total"] == 1
+            assert not harness.rows("interim")
+            shown = [row for name, row in published if name == "message.new" and row["type"] in {"interim", "result"}]
+            assert [(row["id"], row["text"]) for row in shown] == [(result["id"], answer)]
         if conversation != harness.session_id:
             main = messages_service.list_session_messages(conn, session_id=harness.session_id, types=["interim", "result"])
             assert not main["messages"]
@@ -6861,7 +6869,7 @@ async def test_responses_transport_cut_keeps_the_written_prefix_and_continues(
 async def test_responses_transport_cut_delivers_the_complete_im_reply_once(
     engine, session, tmp_path, published, continuation_policy, monkeypatch, platform, style, restart,
 ):
-    """The final IM message contains the recovered answer even when progress is transient or hidden."""
+    """Repeated cuts rejoin a mixed-language sentence in the one final IM reply."""
     from dataclasses import replace
 
     import httpx
@@ -6873,13 +6881,14 @@ async def test_responses_transport_cut_delivers_the_complete_im_reply_once(
         with engine.begin() as conn:
             scope_id = upsert_scope(conn, platform=platform, scope_type="channel", native_id="C1", now=NOW)
         monkeypatch.setitem(_SCOPES, platform, scope_id)
-    prefixes = ["First paragraph. What follows stays together.", "Second paragraph."]
-    suffix = "Last paragraph."
+    prefixes = ["已验证", "，bui", "ld ", " 42", " passed  并开始预"]
+    suffix = "热。"
+    expected = "已验证，build 42 passed  并开始预热。"
     stream = _TEXT_STREAMS["openai_responses"][1]
     prefix_stream = stream[:stream.index('data: {"type":"response.completed"')]
     cut = _sse_lines({"type": "error", "code": "upstream_stream_read_error", "message": "upstream stream failed"})
-    bodies = [prefix_stream.replace('"hi"', json.dumps(part)) + cut for part in prefixes]
-    bodies.append(stream.replace('"hi"', json.dumps(suffix)))
+    bodies = [prefix_stream.replace('"hi"', json.dumps(part, ensure_ascii=False)) + cut for part in prefixes]
+    bodies.append(stream.replace('"hi"', json.dumps(suffix, ensure_ascii=False)))
     sent = []
 
     def gateway(request):
@@ -6890,7 +6899,7 @@ async def test_responses_transport_cut_delivers_the_complete_im_reply_once(
         harness = _Harness(engine, tmp_path, platform, [], providers=registry_providers(media_loader=None, client=client))
         harness.controller.hub_protocol = "openai_responses"
         harness.controller.get_progress_style_for_context = lambda _context: style
-        request = harness.request("Write three paragraphs.")
+        request = harness.request("Report the verification and what happens next.")
         if restart:
             async def before_delivery(_run):
                 pass
@@ -6899,6 +6908,7 @@ async def test_responses_transport_cut_delivers_the_complete_im_reply_once(
                 boundary.setattr(harness.agent, "_settle", before_delivery)
                 await harness.agent.handle_message(request)
             [committed] = harness.rows("result")
+            assert committed["content_text"] == expected
             turn_id = _turn(request.context)
             with engine.begin() as conn:
                 turn = message_deliveries.get_turn(conn, turn_id)
@@ -6913,22 +6923,24 @@ async def test_responses_transport_cut_delivers_the_complete_im_reply_once(
             request = replace(request, context=context, message="", user_message="")
         await harness.agent.handle_message(request)
 
-    assert len(sent) == 3
-    assert harness.controller.im_client.routes == [("C1", "reply", "\n\n".join([*prefixes, suffix]))]
+    assert len(sent) == len(prefixes) + 1
+    assert harness.controller.im_client.routes == [("C1", "reply", expected)]
     assert [terminal["is_error"] for terminal in harness.controller.terminals] == [False]
     assert not harness.rows("notify")
 
 
+@pytest.mark.parametrize("surface", ["avibe", "telegram"])
 @pytest.mark.parametrize("end", ["stop", "exhausted"])
-async def test_an_incomplete_im_reply_keeps_only_the_available_answer_text(
-    engine, session, tmp_path, published, continuation_policy, end,
+async def test_an_incomplete_reply_keeps_only_the_available_answer_text(
+    engine, session, tmp_path, published, continuation_policy, end, surface,
 ):
-    """Stop and exhausted recovery settle normally and keep prose already accepted for continuation."""
+    """Stop and exhaustion each send the available prose once without breaking its sentence."""
     from core.agent_core.ai.provider import ProviderError
 
     continuation_policy(initial_delay_s=0)
     origin = Origin("test-provider", "openai_responses", "test-model")
-    prefix, tail = "Already written.", "More before the cut."
+    prefixes = ["读取 build", " 42：", "检查  ", "已完"]
+    tail = "成，ready"
     started = asyncio.Event()
 
     def cut(body, *, retry_after=None):
@@ -6943,9 +6955,9 @@ async def test_an_incomplete_im_reply_keeps_only_the_available_answer_text(
         yield ProviderError("aborted", "stopped", False, partial=AssistantMessage((text(tail),), origin, "aborted"))
 
     last_attempt = until_stopped if end == "stop" else [cut(tail, retry_after=121)]
-    harness = _Harness(engine, tmp_path, "telegram", [[cut(prefix)], last_attempt])
+    harness = _Harness(engine, tmp_path, surface, [[cut(prefix)] for prefix in prefixes] + [last_attempt])
     harness.controller.settings_manager.hidden.add("assistant")
-    request = harness.request("Write two paragraphs.")
+    request = harness.request("Report the configuration check.")
     if end == "stop":
         running = asyncio.create_task(harness.agent.handle_message(request))
         try:
@@ -6956,17 +6968,23 @@ async def test_an_incomplete_im_reply_keeps_only_the_available_answer_text(
     else:
         await harness.agent.handle_message(request)
 
-    assert len(harness.provider.requests) == 2
-    body = prefix if end == "stop" else f"{prefix}\n\n{tail}"
-    assert [sent for _, route, sent in harness.controller.im_client.routes if route == "reply"][:1] == [body]
+    assert len(harness.provider.requests) == len(prefixes) + 1
+    body = "读取 build 42：检查  已完" if end == "stop" else "读取 build 42：检查  已完成，ready"
+    if surface == "avibe":
+        with engine.connect() as conn:
+            page = messages_service.list_session_messages(conn, session_id=session, types=["interim", "result"])
+            assert [row["text"] for row in page["messages"]] == [body]
+    else:
+        assert [sent for _, route, sent in harness.controller.im_client.routes if route == "reply"] == [body]
     [terminal] = harness.controller.terminals
     if end == "stop":
         assert terminal["settled_by"] == "stopped"
         assert not harness.rows("notify")
     else:
         assert terminal["is_error"] and len(harness.rows("notify")) == 1
-    assert sum(sent.count(prefix) for sent in harness.controller.im_client.sent) == 1
-    assert sum(sent.count(tail) for sent in harness.controller.im_client.sent) == (end == "exhausted")
+    if surface != "avibe":
+        assert harness.controller.im_client.sent[0] == body
+        assert len(harness.controller.im_client.sent) == (1 if end == "stop" else 2)
 
 
 @pytest.mark.parametrize("drop", sorted(_THINKING_DROPS))

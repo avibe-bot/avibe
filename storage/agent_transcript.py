@@ -213,6 +213,39 @@ def _response_type(message: AssistantMessage, *, final: bool, display_text: str,
 PARAGRAPH_BREAK = "\n\n"
 
 
+def join_continuation(prefix: str, rest: str) -> str:
+    """Only collapse a duplicated space at the cut, including inside a word or a code block."""
+    if prefix.endswith(" ") and rest.startswith(" "):
+        return prefix + rest[1:]
+    return prefix + rest
+
+
+def continuation_prefix(conn: Connection, session_id: str, turn_id: str, *, before: int | None = None) -> str:
+    """The kept prose since the last reply. Read only this Turn and its exact context-copy IDs."""
+    # Continue markers and their half copies are context, never display rows. A completed
+    # answer (including a reply superseded by a steer) owns all earlier fragments.
+    rows = conn.execute(text(
+        "SELECT type, CASE WHEN type = 'assistant' AND EXISTS "
+        "(SELECT 1 FROM messages AS fact WHERE fact.id = 'continue:' || messages.id) "
+        "THEN (SELECT json_extract(copy.content_json, '$.model.message') FROM messages AS copy "
+        "WHERE copy.id = 'half:' || messages.id) END AS prefix "
+        "FROM messages INDEXED BY ix_messages_turn_id "
+        f"WHERE ({MESSAGE_TURN_ID_SQL}) = :turn_id AND session_id = :session_id AND context_seq IS NOT NULL "
+        "AND (:before IS NULL OR context_seq < :before) AND type IN ('assistant', 'result', 'error', 'output', 'interim') "
+        "ORDER BY context_seq DESC"
+    ), {"session_id": session_id, "turn_id": turn_id, "before": before})
+    parts = []
+    for kind, data in rows:
+        if kind != "assistant":
+            break
+        if data:
+            parts.append(render_text(message_from_dict(json.loads(data))))
+    body = ""
+    for part in reversed(parts):
+        body = join_continuation(body, part)
+    return body
+
+
 def text_parts(message: AssistantMessage) -> list[tuple[str, TextBlock]]:
     """A response's text blocks as its display joins them: each non-empty block with what goes before it.
 
@@ -666,6 +699,10 @@ class SQLiteTranscriptStore:
             if shown and not hidden:
                 # A slip beside a command is for the system too, not a step.
                 shown = read(shown).prose if spoken.get("slip") is True else for_a_person
+            if origin.turn_id and not hidden and not private and resolved_type == "result" and shown.strip():
+                # Commit the whole display before publication or crash recovery. The model already
+                # has the earlier words in its private copies, so its payload stays suffix-only.
+                shown = join_continuation(continuation_prefix(conn, session_id, origin.turn_id, before=seq), shown)
             kind = 'assistant' if private or hidden or resolved_type == 'result' and not shown.strip() else resolved_type
             row = messages_service.append(
                 conn,
@@ -717,7 +754,9 @@ class SQLiteTranscriptStore:
             _append_half_copy(conn, session_id, turn_id, f"half:{row_id}", at, origin, body)
             fact = UserMessage((TextBlock(
                 text="[The connection to the model was lost while writing the preceding answer. "
-                "Continue from its last words without repeating the text already written.]",
+                "Continue at the very character where it stopped, without repeating the text already written. "
+                "Your text is joined to it exactly as it comes: begin with a space if a new word begins there, "
+                "with none if the word goes on or a space already stands there.]",
             ),))
             conn.execute(messages.insert().values(
                 id=mid, session_id=session_id, platform="avibe", author="system", source="harness",

@@ -150,6 +150,8 @@ from storage.agent_transcript import (
     TranscriptError,
     call_instance_result,
     committed_final,
+    continuation_prefix,
+    join_continuation,
     final_outcome,
     render_text,
     text_parts,
@@ -285,7 +287,7 @@ class _Run:
     replied: dict[str, bool] = field(default_factory=dict)
     # The row of an answer that broke off, held until a newer response replaces it or the Turn ends on it.
     half: Optional[str] = None
-    kept_im_prefix: bool = False
+    kept_prefix: bool = False
     # A rerun's final as its row committed it, undelivered: preserves pre-upgrade display text.
     committed_display: Optional[str] = None
     # Steer attempts ``Agent.steer`` accepted into this run: reconcile's in-process evidence.
@@ -1953,7 +1955,7 @@ class VibeyAgent(BaseAgent):
             failed = final_outcome(final, replied=replied) == "failed" or run_failed_after_commit
             if failed:
                 self._log_failure(run, reason, kind, origin, diagnostic)
-            prefix = await self._interrupted_im_prefix(run, run.final_row) if not quiet_refusal else ""
+            prefix = await self._interrupted_prefix(run, run.final_row) if not quiet_refusal else ""
             body, citations = self._display_with_citations(final, final=True, replied=bool(replied))
             if not prefix and run.committed_display is not None and citations is None:
                 body = run.committed_display
@@ -1969,7 +1971,7 @@ class VibeyAgent(BaseAgent):
                     context, diagnostic or (kind or "failed final"), error_kind=_hub_error_kind(kind)
                 )
             if prefix:
-                body = f"{prefix}\n\n{body}" if body.strip() else prefix
+                body = join_continuation(prefix, body) if body.strip() else prefix
             if body.strip():
                 # The same result path as the other backends; the row is already the message.
                 output = replace(terminal_output_for(request), persisted_row_id=run.final_row)
@@ -2007,19 +2009,22 @@ class VibeyAgent(BaseAgent):
             return
         by_design = reason in _COMPLETED and kind is None
         lost = self._connection_broke(run, kind)
-        prefix = await self._interrupted_im_prefix(run)
+        prefix = await self._interrupted_prefix(run)
         if prefix:
             partial = run.responses.get(run.half) if run.half else None
             run.half = None
             if partial is not None and not by_design and not run.stop_requested:
-                tail = self._interrupted_im_text(partial)
+                tail = self._interrupted_text(partial)
                 if tail:
-                    prefix = f"{prefix}\n\n{tail}"
+                    prefix = join_continuation(prefix, tail)
             output = MessageOutput(
                 completes_turn=False, completes_run=False, idempotency_key=f"interrupted:{run.turn_id}",
             )
             try:
-                await emit_output(self.controller, context, Reply(prefix, output=output))
+                if routed_delivery_context(context).platform == "avibe":
+                    await emit_output(self.controller, context, Narration(prefix, unfinished=True, output=output))
+                else:
+                    await emit_output(self.controller, context, Reply(prefix, output=output))
             except Exception:
                 logger.exception("Vibey could not show the unfinished reply for Turn %s", run.turn_id)
         else:
@@ -3001,62 +3006,36 @@ class VibeyAgent(BaseAgent):
             or (run.request.context.platform_specific or {}).get("speaks_by_send")
         ):
             return
-        body = self._committed_display(message, final=False)
+        body = self._interrupted_text(message)
         if not body.strip():
             return
-        if routed_delivery_context(run.request.context).platform == "avibe":
-            await self._release_half(run, ended=True)
-        else:
-            # The final IM reply owns these words. Progress can be hidden, replaced, or retained as a separate log.
-            run.half = None
-            run.kept_im_prefix = True
+        # Keep the failed attempt private until the answer has a single delivery row.
         await self._transcript.append_stream_continuation(run.session_id, run.turn_id, row_id, message.origin, body)
+        run.half = None
+        run.kept_prefix = True
 
-    async def _interrupted_im_prefix(self, run: _Run, reply_id: str | None = None) -> str:
-        """Read the prefixes kept for this reply, including after a restart before delivery."""
-        context = run.request.context
-        flags = context.platform_specific or {}
-        if (not run.kept_im_prefix and not flags.get("vibey_resume")) or flags.get("speaks_by_send"):
-            return ""
-        if routed_delivery_context(context).platform == "avibe":
-            return ""
-
-        responses = []
-        for row in await self.store.load_turn(run.session_id, run.turn_id):
-            if row.row_id == reply_id:
-                break
-            if isinstance(row.message, AssistantMessage):
-                responses.append((row.row_id, row.message))
-        else:
-            if reply_id is not None:
-                return ""
-        if not responses:
+    async def _interrupted_prefix(self, run: _Run, reply_id: str | None = None) -> str:
+        """The exact same prefix the transcript committed, including on restart before dispatch."""
+        flags = run.request.context.platform_specific or {}
+        if (not run.kept_prefix and not flags.get("vibey_resume")) or flags.get("speaks_by_send"):
             return ""
 
-        def read_types() -> dict[str, str]:
-            # load_turn owns the indexed transcript read. The hidden half copies have no Turn owner; look them up
-            # by their exact IDs. The original response's row type marks a completed reply, including after a steer.
-            ids = [f"half:{row_id}" if message.stop_reason == "error" else row_id for row_id, message in responses]
+        def read() -> str:
             with self._engine.connect() as conn:
-                rows = conn.execute(select(messages.c.id, messages.c.type).where(
-                    messages.c.session_id == run.session_id, messages.c.id.in_(ids),
-                ))
-                return {row_id: message_type for row_id, message_type in rows}
+                before = None
+                if reply_id is not None:
+                    before = conn.scalar(select(messages.c.context_seq).where(messages.c.id == reply_id))
+                    if before is None:
+                        return ""
+                return continuation_prefix(conn, run.session_id, run.turn_id, before=before)
 
-        row_types = await asyncio.to_thread(read_types)
-        parts = []
-        for row_id, message in reversed(responses):
-            if row_types.get(row_id) in {"result", "error", "output"}:
-                break
-            if f"half:{row_id}" in row_types and (part := self._interrupted_im_text(message)):
-                parts.append(part)
-        return "\n\n".join(reversed(parts))
+        return await asyncio.to_thread(read)
 
-    def _interrupted_im_text(self, message: AssistantMessage) -> str:
+    def _interrupted_text(self, message: AssistantMessage) -> str:
         body, citations = self._display_with_citations(message, final=False)
         if "<envelope" in body:
             body = process_reply(body, include_quick_replies=False, keep_file_links=True).visible_text
-        return (materialize_citations(body, citations) or "").strip()
+        return materialize_citations(body, citations) or ""
 
     async def _release_half(self, run: _Run, *, ended: bool = False) -> None:
         """Show the retained part of a broken answer or leave it in the process log.
@@ -3089,8 +3068,8 @@ class VibeyAgent(BaseAgent):
             body = read(body).prose
         elif body:
             body = await self._for_people(run.session_id, body, message, final=reply)
-        if reply and (prefix := await self._interrupted_im_prefix(run, row_id)):
-            body = f"{prefix}\n\n{body}" if body.strip() else prefix
+        if reply and (prefix := await self._interrupted_prefix(run, row_id)):
+            body = join_continuation(prefix, body) if body.strip() else prefix
         if not body.strip():
             return
         event: Reply | Narration

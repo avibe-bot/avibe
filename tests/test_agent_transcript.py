@@ -227,7 +227,7 @@ async def test_stream_continuation_is_context_only(engine) -> None:
     await store.append_stream_continuation(sid, "turn_cut", "cut", ORIGIN, "Once")
     entries = await store.load(sid)
     assert [entry.kind for entry in entries] == ["input", "response", "input"]
-    assert "Continue from" in entries[-1].message.content[0].text
+    assert "Continue at the very character" in entries[-1].message.content[0].text
     with engine.connect() as conn:
         origin = _turn_origin(conn, sid)
         assert (origin.platform, origin.scope_id, origin.turn_id) == ("slack", home, "turn_cut")
