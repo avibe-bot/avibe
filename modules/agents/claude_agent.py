@@ -2189,11 +2189,15 @@ class ClaudeAgent(BaseAgent):
         try:
             stopped_request = None
             retained_terminal_owner = False
+            expected_turn_id = self._current_turn_id(composite_key, request.context)
             async with self._steering_lock(composite_key):
                 # Only a fresh press can retry, never a recovery scan. Even a
                 # reused SDK client can have moved on while we waited for steering.
                 ambiguous = self._ambiguous_interrupt_keys().get(composite_key)
                 turn_id = self._current_turn_id(composite_key, request.context)
+                if turn_id != expected_turn_id:
+                    request.stop_failure_reason = "runtime_owner_unavailable"
+                    return False
                 if (ambiguous or retry_turn) and not (
                     ambiguous and ambiguous[0] is client and retry_turn and retry_turn == ambiguous[1] == turn_id
                 ):
@@ -2217,9 +2221,11 @@ class ClaudeAgent(BaseAgent):
                             interrupting.result()
                     finally:
                         self._stop_interrupts.pop(composite_key, None)
-                except Exception:
+                except (Exception, asyncio.CancelledError) as exc:
                     self._steering_closing_keys().discard(composite_key)
                     self._ambiguous_interrupt_keys()[composite_key] = (client, turn_id)
+                    if isinstance(exc, asyncio.CancelledError):
+                        payload["stop_failure_reason"] = "interrupt_failed"
                     raise
                 stop_epoch = self._advance_steering_stop_epoch(composite_key)
                 # Claim the pending Result owner before releasing the lock. A

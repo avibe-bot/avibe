@@ -2955,11 +2955,13 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
     async def handle_stop(self, request: AgentRequest) -> bool:
         lock = self._session_manager.get_session_lock(request.base_session_id)
+        expected = self._active_requests.get(request.base_session_id)
         async with lock:
-            # Read the task only after claiming the same ownership boundary used
-            # to start and retire requests. A result that completed while Stop
-            # waited for the lock remains authoritative.
+            # The same Session may change owners while Stop waits for the lock.
             task = self._active_requests.get(request.base_session_id)
+            if task is not expected:
+                request.stop_failure_reason = "runtime_owner_unavailable"
+                return False
             if not task or task.done():
                 request.stop_failure_reason = "not_active"
                 return False
@@ -3124,7 +3126,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     await server.abort_session(request_session[0], request_session[1])
                 return True
 
-            if _task_is_stopping(task) or (state is not None and state.closing):
+            if (_task_is_stopping(task) or (state is not None and state.closing)
+                    or getattr(self, "_active_requests", {}).get(base_session_id, task) is not task):
                 return False
             session_manager = getattr(self, "_session_manager", None)
             live_request_session = (
