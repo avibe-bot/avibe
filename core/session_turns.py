@@ -4126,16 +4126,18 @@ class SessionTurnManager:
 
     @staticmethod
     def _plan_lines(conn, session_id, deliveries) -> tuple[str, ...]:
-        """What stands before an input: once what of the last slip was not kept, and a plan it answers. Only a look."""
-        from core import closing_slip, session_plans
+        """What stands before an input: once what of the last slip was not kept, who waits for what the Session has in hand, and
+        what it waited for itself with this answer. Only a look."""
+        from core import closing_slip
+        from storage import matters
 
         ids = [str(row["id"]) for row in deliveries]
-        message, turn = (deliveries[0]["message_id"], deliveries[0]["turn_id"]) if deliveries[0]["state"] == "accepted" else (None, None)
+        message = deliveries[0]["message_id"] if deliveries[0]["state"] == "accepted" else None
         try:
             told = closing_slip.untold(conn, session_id, message)
-            return tuple([f"[{line}]" for line in told] + session_plans.before(conn, session_id, ids, message_id=message, accepted_by=turn))
+            return tuple([f"[{line}]" for line in told] + matters.waiting_lines(conn, session_id, message_id=message) + matters.before(conn, session_id, ids, message_id=message))
         except Exception:
-            logger.warning("Could not read the plans of Session=%s", session_id, exc_info=True)
+            logger.warning("Could not read what Session=%s waits for", session_id, exc_info=True)
             return ()
 
     @staticmethod

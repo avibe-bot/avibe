@@ -297,6 +297,52 @@ session_who_lines = Table(
     Column("set_at", String, nullable=False),
 )
 
+#: What a Session has in hand by name, and who waits for which of it (``storage.matters``).
+session_matters = Table(
+    "session_matters", metadata,
+    Column("session_id", String, primary_key=True),
+    Column("key", Text, primary_key=True),
+    Column("name", Text, nullable=False),
+    Column("line", Text, nullable=False),
+    Column("set_at", String, nullable=False),
+    Column("set_turn", String),
+    Column("begun_at", String, nullable=False),
+    Column("begun_by", String),
+    Column("letter", String),
+    Column("asked_at", String),
+    Column("told", Integer, nullable=False, server_default="0"),
+    Column("told_with", String),
+    Column("ended", String),
+    Column("authority_json", Text),
+)
+
+session_waits = Table(
+    "session_waits", metadata,
+    Column("session_id", String, primary_key=True),
+    Column("key", Text, primary_key=True),
+    Column("name", Text, nullable=False),
+    Column("message", Text, nullable=False),
+    Column("address", Text, nullable=False),
+    Column("on_session", String),
+    Column("on_key", Text),
+    Column("on_number", Integer),
+    Column("written_at", String, nullable=False),
+    Column("authority_json", Text),
+    Column("stranger", Integer, nullable=False, server_default="0"),
+    Column("came_with", String),
+    Column("heard", String),
+    Index("ix_waits_matter", "on_session", "on_key"),
+    Index("ix_waits_number", "on_number"),
+)
+
+matter_news = Table(
+    "matter_news", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("session_id", String, nullable=False),
+    Column("facts_json", Text, nullable=False),
+    Column("created_at", String, nullable=False),
+)
+
 topics = Table(
     "topics",
     metadata,

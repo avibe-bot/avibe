@@ -119,6 +119,7 @@ class RuntimeWorkLane(str, Enum):
     FAILURE_NOTICES = "failure_notices"
     STALE_RUNS = "stale_runs"
     DELEGATION_SAFETY_NET = "delegation_safety_net"
+    MATTER_NEWS = "matter_news"
 
 
 @dataclass(frozen=True)
@@ -198,6 +199,7 @@ _EVENT_LANES = {
         RuntimeWorkLane.FAILURE_NOTICES,
         RuntimeWorkLane.STALE_RUNS,
         RuntimeWorkLane.DELEGATION_SAFETY_NET,
+        RuntimeWorkLane.MATTER_NEWS,
     ),
     VAULTS_UPDATED_EVENT: (RuntimeWorkLane.VAULT_CALLBACKS,),
     DEFINITIONS_UPDATED_EVENT: (

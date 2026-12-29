@@ -8,7 +8,7 @@ import json
 import pytest
 
 from core import closing_slip
-from storage import message_deliveries as store, quota_continuations as quota
+from storage import matters, message_deliveries as store, quota_continuations as quota
 from storage.background_turn_runs import run_update_event_transaction
 from storage.models import agent_sessions
 from tests.test_partner_topic_talk import _start_topic, create, local_owner, send, talk  # noqa: F401
@@ -54,6 +54,14 @@ async def test_after_a_wait_for_the_quota(talk, here, told):  # noqa: F811
         assert quota.pending(conn, PERSON)
     _, later = await _accept(gate, PERSON)
     assert later != turn and _comes_back(engine, later) == (None if told else _his_address(owner, here))
+    # And whoever else spoke in the first one is still behind what the later one writes down for itself (``storage.matters``).
+    said = {'platform_specific': {'im_origin': {'role': 'member'}}}
+    with engine.begin() as conn:
+        assert not matters.by_a_stranger(conn, later)
+        for path, facts in (('scheduled_provenance', said), ('merged_harness_sources', [said['platform_specific']])):
+            conn.exec_driver_sql(f"UPDATE messages SET metadata_json = json_set(json_remove(metadata_json, '$.scheduled_provenance'), '$.{path}', json(?)) "
+                                 "WHERE id = (SELECT message_id FROM message_deliveries WHERE turn_id = ? AND message_id IS NOT NULL)", (json.dumps(facts), turn))
+            assert matters.by_a_stranger(conn, later)
 
 
 @pytest.mark.parametrize('told', [False, True])

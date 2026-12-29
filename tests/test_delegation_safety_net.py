@@ -2101,3 +2101,40 @@ def test_a_carried_copy_of_an_old_report_does_not_answer_a_newer_dispatch(harnes
     _accept(h, report, suffix="~carry")
     assert _pair(h)["state"] == "open"
     assert h.lane._notify(_pair(h))
+
+
+@pytest.mark.parametrize("how,settles", [("nobody waits", True), ("begun before", True), ("the sender waits", True), ("another matter", False)])
+async def test_a_matter_that_ends_is_the_word_back_to_the_letter_it_began_with(harness, how, settles):
+    """The end is told by the system, so the maker writes no letter. Nobody says of him then that he owes an answer."""
+    from datetime import timezone
+
+    from core.handlers.matter_news import MatterNews
+    from storage import matters, turn_speech
+
+    h, now = harness, datetime.now(timezone.utc)
+    with h.engine.begin() as conn:
+        turn_speech.set_slip(conn, True)
+        if how == "another matter":
+            matters.hold(conn, "sesB", "none", {"fix": "his own"}, now)
+    run = _send(h)
+    turn = _accept(h, run, finish=False)
+    with h.engine.begin() as conn:
+        if how != "nobody waits":
+            matters.hold(conn, "sesB", turn, {"fix": "at it"}, now)
+        if how in ("the sender waits", "another matter"):
+            matters.wait(conn, "sesA", "next", {"after": "sesB/fix", "message": "go on"}, now)
+        matters.hold(conn, "sesB", turn, {"fix": {"done": "finished"}}, now)
+    _finish(h, turn, [run])
+    pair, news = _pair(h), MatterNews(h.service)
+    assert pair["state"] == "open" and not h.lane._notify(pair)  # The news is there and no input yet.
+    items, _ = news.scan(limit=8, occupied=frozenset(), cursor=None)
+    for item in items:
+        await news.process(item)
+    [told] = h.requests.list_pending()
+    assert told.session_id == "sesA"
+    if settles:
+        assert not h.lane._notify(pair)  # Nor while it is queued.
+    _accept(h, told)
+    assert _pair(h)["state"] == ("answered" if settles else "open")
+    h.lane._notify(pair)
+    assert len(_notices(h)) == (not settles)

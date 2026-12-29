@@ -13625,6 +13625,7 @@ def test_hfr_164_hfr_165_service_restart_joins_only_its_harness_lane_generations
             RuntimeWorkLane.FAILURE_NOTICES,
             RuntimeWorkLane.STALE_RUNS,
             RuntimeWorkLane.DELEGATION_SAFETY_NET,
+            RuntimeWorkLane.MATTER_NEWS,
         }
         expected_controller_lanes = {
             RuntimeWorkLane.SESSION_DELIVERIES,
@@ -21751,7 +21752,7 @@ def test_both_run_stores_settle_a_fire_with_the_command_it_ran(
         assert claimed is not None, f"{label}: could not claim the fire"
         # The executor's re-stamp: the definition was edited between enqueue and claim.
         executed = ScheduledTask.from_dict({**task.to_dict(), "shell_command": "echo edited", "cron": "*/5 * * * *",
-                                            "metadata": {**task.metadata, "on_failure": "none", "words": {"by": "ses_product", "at": "x"}, "plan": {"name": "x"}}})
+                                            "metadata": {**task.metadata, "on_failure": "none", "words": {"by": "ses_product", "at": "x"}}})
         assert store.record_task_execution_snapshot(claimed, executed), f"{label}: failed to record execution"
 
         assert (
@@ -21763,7 +21764,6 @@ def test_both_run_stores_settle_a_fire_with_the_command_it_ran(
         assert settled is not None, f"{label}: the settled run is unreadable"
         assert settled["metadata"]["on_failure"] == "none"
         assert settled["metadata"]["words"]["by"] == "ses_product"  # Whose words it brings (``whose_note``).
-        assert settled["metadata"]["plan"] == {"name": "x"}  # And whether they are still a plan of its Session.
         assert "owed_failure_notice" not in settled["metadata"]
         assert settled["metadata"].get(COMMAND_SNAPSHOT_METADATA_KEY) == {
             "shell": "echo edited",

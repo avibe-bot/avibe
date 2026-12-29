@@ -26,14 +26,12 @@ _CLAUDE_SHOWS_NOTHING = (
 
 #: In place of that sentence where the final message is a slip for the system (``core.closing_slip``), behind the section.
 CLOSING_SLIP = (
-    "Nobody sees your final message. It is your closing slip for the system: one JSON object and nothing else. "
-    "Every key is optional; left out means unchanged.\n"
-    '{{"doing": "what you have in hand, one line",\n'
-    ' "did": "what this Turn did",\n'
-    ' "next": {{"voice fix": {{"at": "2026-12-27T10:00+08:00", "after": "{handle}/50434", "message": "what you tell yourself then"}}}}}}\n'
-    "next holds your plans by name: name one again with only what changes, its message stays; null drops it, the others stay. "
-    "Each message comes back to you as an input, at that time or when that message is answered, whichever is first. "
-    "A plan needs one of the two."
+    "Nobody sees your final message. It is your closing slip for the system: one JSON object and nothing else.\n"
+    '{{"doing": {{"rc36": "signing the Mac build", "test machine": {{"done": "free again"}}}},\n'
+    ' "next": {{"dark cards": {{"after": "sesk8m4q2p7x/rc36", "message": "push it, then onto test-app"}}}}}}\n'
+    "doing: each matter you have in hand, by name. It stands until you end it with done or dropped; whoever waits for it is woken with your words.\n"
+    "next: what you wait for, SESSION/NAME as `vibe who` shows it or a message you sent the user. When it has ended, your message comes back to you.\n"
+    "Leave out what has not changed; null drops a plan."
 )
 
 #: Row 3 — replaces the ``## Silent replies`` section in ``base-capabilities-body`` where topics are off (v6 ``PURE-PLAIN``).

@@ -112,6 +112,7 @@ OPENER_REQUIRES_REFUSAL = frozenset({
     '20261228_0155',  # Head admission and Vault factor reads require the new nullable custody columns.
     '20261227_0152',  # Head admission requires the two message_search_words tables in model metadata.
     '20261229_0158',  # Head admission requires the Surface registry tables in model metadata.
+    '20261229_0160',  # Head admission requires the tables of matters in hand and waits in model metadata.
     '20261229_0159',  # Head admission requires the topic column of mail_sending in model metadata, even with mail off.
 })  # Required model schema needs a service update before opening.
 EXTRA = {"opaque": ["future", {"value": 7}]}

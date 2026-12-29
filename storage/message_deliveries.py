@@ -1165,19 +1165,24 @@ def admitted_authority(snapshot: Any) -> dict[str, Any] | None:
     return None
 
 
+def person_of(authority: Mapping[str, Any] | None):
+    """Whom a snapshot of rights stands for. None is the Owner at this machine; what is empty, or no longer holds, is nobody."""
+    from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY, resource_user_context_from_metadata
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+
+    if authority is None:
+        return instance_owner_context()
+    return (resource_user_context_from_metadata({RESOURCE_USER_CONTEXT_METADATA_KEY: authority}) if authority else None
+            ) or AuthorizationContext(is_remote=True)
+
+
 def for_same_person(conn: Connection, delivery: Mapping[str, Any], turn: Mapping[str, Any]) -> bool:
     """Whether an input comes from the person this Turn runs for. Without a snapshot that is the Owner at this machine."""
-    from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY, resource_user_context_from_metadata
-    from vibe.authorization import AuthorizationContext, instance_owner_context, same_person
+    from vibe.authorization import same_person
 
     def person(row):
         snapshot = (message_for_delivery(conn, row) or row["snapshot_json"]) if row else None
-        authority = admitted_authority(snapshot)
-        if snapshot and authority is None:
-            return instance_owner_context()
-        # What is gone, or no longer holds, is nobody, not the Owner.
-        return (resource_user_context_from_metadata({RESOURCE_USER_CONTEXT_METADATA_KEY: authority}) if authority else None
-                ) or AuthorizationContext(is_remote=True)
+        return person_of(admitted_authority(snapshot) if snapshot else {})  # What is gone is nobody, not the Owner.
 
     return same_person(person(delivery), person(get_delivery(conn, turn["initial_delivery_id"])))
 
@@ -1231,6 +1236,8 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
         _canonical_json(content.get(message_quotes.KEY)),
         # Passages stand at a place in their own text, so a message with some is taken by itself.
         value.get("id") if content.get(message_quotes.PASSAGES) else None,
+        # So does the news of a matter: what the Session told itself belongs to that one (``storage.matters``).
+        value.get("id") if _json_object(_json_object(metadata.get("scheduled_provenance")).get("platform_specific")).get("matter") else None,
         # What he ticked before these words stands above them, and not above what he wrote before he ticked it.
         _canonical_json(metadata.get(TICKED)),
         # A single frozen reference cannot describe unrelated queued inputs.
@@ -2384,13 +2391,14 @@ def claimed_workbench_message_payload(
 
 
 def _speech_accepted(conn, turn, rows) -> None:
-    """What stood before this input is its own now: a plan that waited for it, and what of the last slip was not kept."""
+    """What stood before this input is its own now: what waited for it, and what of the last slip was not kept."""
     if _json_object(turn.get("terminal_evidence_json")).get("slip") is True and turn.get("state") != "terminal":
-        from core import closing_slip, session_plans
+        from core import closing_slip
+        from storage import matters
 
         ids = [str(row["id"]) for row in rows]
-        with session_plans.aside(conn, turn["session_id"]):  # The input is what counts.
-            session_plans.take_over(conn, turn["session_id"], ids, rows[0]["message_id"])
+        with matters.aside(conn, turn["session_id"]):  # The input is what counts.
+            matters.take_over(conn, turn["session_id"], ids, rows[0]["message_id"])
             closing_slip.told_with(conn, turn["session_id"], rows[0]["message_id"])
 
 
