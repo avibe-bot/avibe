@@ -1391,7 +1391,7 @@ describe('VaultAuthorizationWindow cold reload via about:blank', () => {
     expect(replace).toHaveBeenCalledTimes(1);
     expect(postMessage).not.toHaveBeenCalled();
 
-    // Browser finishes committing same-origin about:blank well before the 250ms opaque fallback.
+    // Browser finishes committing same-origin about:blank well before the 2000ms opaque fallback.
     commitSameOriginAboutBlank('complete');
     await vi.advanceTimersByTimeAsync(15);
     await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(2));
@@ -1434,13 +1434,17 @@ describe('VaultAuthorizationWindow cold reload via about:blank', () => {
       { interactive: true, authorizationWindow: reloaded.id },
     );
 
-    // Still waiting before the 250ms opaque-origin fallback elapses.
-    await vi.advanceTimersByTimeAsync(200);
+    // Still waiting past the old 250ms cap and right before the 2000ms opaque-origin fallback.
+    await vi.advanceTimersByTimeAsync(250);
     expect(replace).toHaveBeenCalledTimes(1);
     expect(postMessage).not.toHaveBeenCalled();
 
-    // At 250ms the bounded fallback resolves and navigates to clean fragment-only sandbox URL.
-    await vi.advanceTimersByTimeAsync(60);
+    await vi.advanceTimersByTimeAsync(1_650);
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // At 2000ms the bounded fallback resolves and navigates to clean fragment-only sandbox URL.
+    await vi.advanceTimersByTimeAsync(100);
     await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(2));
     expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
     assertCleanSandboxUrl(replace.mock.calls[1][0], reloaded.id);
@@ -1454,12 +1458,158 @@ describe('VaultAuthorizationWindow cold reload via about:blank', () => {
     reloaded.close();
   });
 
-  it.each(['reset', 'popup-close', 'handle-close'] as const)(
-    'rejects cleanly with sandbox_reset and never navigates to sandbox on %s during the about:blank hop',
-    async (mode) => {
+  it('resolves immediately on a slow same-origin about:blank commit at 800ms without waiting for 2000ms', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+    vi.spyOn(i18next, 't').mockReturnValue('Loading secure window...' as never);
+    stubReleaseFetch();
+    const { blankDoc, replace, commitSameOriginAboutBlank } = makeCrossOriginPopup();
+
+    const firstWindow = openVaultAuthorizationWindow()!;
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+    blankDoc.body.replaceChildren();
+    blankDoc.title = '';
+
+    const reloadSameWindow = firstWindow.detachForColdReload!()!;
+    resetVaultSandboxClient();
+    replace.mockClear();
+
+    const reloaded = reloadSameWindow()!;
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+
+    const { instance, postMessage } = setupSandbox2Client();
+    const pending = instance.request<{ verified: boolean }>(
+      'verifyReplacementPasskey',
+      {},
+      { interactive: true, authorizationWindow: reloaded.id },
+    );
+
+    // Still cross-origin past the old 250ms cap up to 785ms.
+    await vi.advanceTimersByTimeAsync(785);
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // Same-origin about:blank commits at ~800ms -> navigates immediately without waiting for 2000ms.
+    commitSameOriginAboutBlank('complete');
+    await vi.advanceTimersByTimeAsync(15);
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(2));
+    expect(blankDoc.body.querySelector('p')?.textContent).toBe('Loading secure window...');
+    expect(blankDoc.title).toBe('Loading secure window...');
+    assertCleanSandboxUrl(replace.mock.calls[1][0], reloaded.id);
+
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const [wire] = postMessage.mock.calls[0];
+    const req = instance.pending.get((wire as { id: string }).id)!;
+    window.clearTimeout(req.timer);
+    req.resolve({ verified: true });
+    await expect(pending).resolves.toEqual({ verified: true });
+    reloaded.close();
+  });
+
+  it('keeps waiting past 2000ms when same-origin about:blank is still loading and resolves once readyState completes', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+    vi.spyOn(i18next, 't').mockReturnValue('Loading secure window...' as never);
+    stubReleaseFetch();
+    const { blankDoc, replace, commitSameOriginAboutBlank } = makeCrossOriginPopup();
+
+    const firstWindow = openVaultAuthorizationWindow()!;
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+    blankDoc.body.replaceChildren();
+    blankDoc.title = '';
+
+    const reloadSameWindow = firstWindow.detachForColdReload!()!;
+    resetVaultSandboxClient();
+    replace.mockClear();
+
+    const reloaded = reloadSameWindow()!;
+    const { instance, postMessage } = setupSandbox2Client();
+    const pending = instance.request<{ verified: boolean }>(
+      'verifyReplacementPasskey',
+      {},
+      { interactive: true, authorizationWindow: reloaded.id },
+    );
+
+    // Same-origin about:blank starts loading before 2000ms and is still loading at 2000ms.
+    await vi.advanceTimersByTimeAsync(1_500);
+    commitSameOriginAboutBlank('loading');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // Still loading at 2485ms -> does not jump early.
+    await vi.advanceTimersByTimeAsync(485);
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // Finishes loading at 2500ms -> renders loading placeholder and navigates to Sandbox #2.
+    commitSameOriginAboutBlank('complete');
+    await vi.advanceTimersByTimeAsync(15);
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(2));
+    expect(blankDoc.body.querySelector('p')?.textContent).toBe('Loading secure window...');
+    assertCleanSandboxUrl(replace.mock.calls[1][0], reloaded.id);
+
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const [wire] = postMessage.mock.calls[0];
+    const req = instance.pending.get((wire as { id: string }).id)!;
+    window.clearTimeout(req.timer);
+    req.resolve({ verified: true });
+    await expect(pending).resolves.toEqual({ verified: true });
+    reloaded.close();
+  });
+
+  it('bounds an indefinite same-origin about:blank loading state at the 5000ms ceiling', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+    stubReleaseFetch();
+    const { replace, commitSameOriginAboutBlank } = makeCrossOriginPopup();
+
+    const firstWindow = openVaultAuthorizationWindow()!;
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+
+    const reloadSameWindow = firstWindow.detachForColdReload!()!;
+    resetVaultSandboxClient();
+    replace.mockClear();
+
+    const reloaded = reloadSameWindow()!;
+    const { instance, postMessage } = setupSandbox2Client();
+    const pending = instance.request<{ verified: boolean }>(
+      'verifyReplacementPasskey',
+      {},
+      { interactive: true, authorizationWindow: reloaded.id },
+    );
+
+    await vi.advanceTimersByTimeAsync(1_500);
+    commitSameOriginAboutBlank('loading');
+    await vi.advanceTimersByTimeAsync(3_450); // 4950ms elapsed
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // At 5000ms the bounded loading ceiling resolves and navigates to clean fragment-only sandbox URL.
+    await vi.advanceTimersByTimeAsync(50);
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(2));
+    assertCleanSandboxUrl(replace.mock.calls[1][0], reloaded.id);
+
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const [wire] = postMessage.mock.calls[0];
+    const req = instance.pending.get((wire as { id: string }).id)!;
+    window.clearTimeout(req.timer);
+    req.resolve({ verified: true });
+    await expect(pending).resolves.toEqual({ verified: true });
+    reloaded.close();
+  });
+
+  it.each([
+    ['initial cross-origin wait', 'reset'],
+    ['initial cross-origin wait', 'popup-close'],
+    ['initial cross-origin wait', 'handle-close'],
+    ['extended loading wait past 2000ms', 'reset'],
+    ['extended loading wait past 2000ms', 'popup-close'],
+    ['extended loading wait past 2000ms', 'handle-close'],
+  ] as const)(
+    'rejects cleanly with sandbox_reset and never navigates to sandbox during %s on %s',
+    async (phase, mode) => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
       stubReleaseFetch();
-      const { popup, replace } = makeCrossOriginPopup();
+      const { popup, replace, commitSameOriginAboutBlank } = makeCrossOriginPopup();
 
       const firstWindow = openVaultAuthorizationWindow()!;
       await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
@@ -1480,8 +1630,13 @@ describe('VaultAuthorizationWindow cold reload via about:blank', () => {
       );
       const rejection = expect(pending).rejects.toMatchObject({ code: 'sandbox_reset' });
 
-      // Let send() attach to authorization.ready while about:blank unload is still polling.
-      await vi.advanceTimersByTimeAsync(15);
+      if (phase === 'initial cross-origin wait') {
+        await vi.advanceTimersByTimeAsync(15);
+      } else {
+        await vi.advanceTimersByTimeAsync(1_500);
+        commitSameOriginAboutBlank('loading');
+        await vi.advanceTimersByTimeAsync(1_000); // 2500ms elapsed, past 2000ms fallback
+      }
       expect(replace).toHaveBeenCalledTimes(1);
 
       if (mode === 'reset') resetVaultSandboxClient();
