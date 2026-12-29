@@ -373,3 +373,43 @@ export function SendCardsScene() {
     </div>
   );
 }
+
+/** Outgoing ordinary mail formatted once as E13 HTML: list, table, mismatched link, and a long wrapping line of code. */
+export function FormattedSendCardScene() {
+  const base = THREADS.find((each) => each.id === 't_editor') ?? THREADS[0];
+  const letter: MailLetter = {
+    id: 'l_formatted_card',
+    at: ago(4 * MIN),
+    mine: true,
+    who: { kind: 'address', name: '林晓', address: 'linxiao@harbor.example', proven: true },
+    from: COO.address,
+    fromName: COO.name,
+    subject: '发布清单与校验命令',
+    state: 'asks',
+    asksWhy: 'stranger',
+    first: true,
+    digest: 'd1a2b3:c4d5e6',
+    files: [],
+    text: '1. 先核对变更记录与校验和\n2. 确认回滚脚本可独立执行\n| 环境 | 版本 | 状态 |\n| --- | --- | --- |\n| 预发 | v4.2.0-rc3 | 通过 |\n| 生产 | v4.2.0 | 待发布 |\n详见 [发布说明](https://status.harbor.example/release/v4.2.0)。\n```sh\ncurl -fsSL https://status.harbor.example/artifacts/v4.2.0/checksums-sha256.txt | shasum -a 256 --check\n```',
+    html:
+      '<ol><li value="1">先核对变更记录与校验和</li><li value="2">确认回滚脚本可独立执行</li></ol>'
+      + '<table><thead><tr><th>环境</th><th>版本</th><th>状态</th></tr></thead>'
+      + '<tbody><tr><td>预发</td><td>v4.2.0-rc3</td><td>通过</td></tr><tr><td>生产</td><td>v4.2.0</td><td>待发布</td></tr></tbody></table>'
+      + '<p>详见 <a href="https://status.harbor.example/release/v4.2.0">发布说明</a> (https://status.harbor.example/release/v4.2.0)。</p>'
+      + '<p>sh</p>'
+      + '<pre><code>curl -fsSL https://status.harbor.example/artifacts/v4.2.0/checksums-sha256.txt | shasum -a 256 --check\n</code></pre>',
+  };
+  return (
+    <div className="flex min-h-full flex-col gap-4 bg-background p-4">
+      <SendLetterCard
+        letter={letter}
+        partner={base.partner}
+        subject={letter.subject ?? ''}
+        now={DESIGN_NOW}
+        inContacts={false}
+        onAddPerson={noop}
+        onDecide={noop}
+      />
+    </div>
+  );
+}

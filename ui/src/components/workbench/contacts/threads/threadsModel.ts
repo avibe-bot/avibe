@@ -103,6 +103,8 @@ export interface MailLetter {
   /** The other side of THIS letter: its writer, or whom ours is written to. */
   who: MailParty;
   text: string;
+  /** Formatted HTML of an outgoing ordinary mail, made once on this Avibe; rendered without re-parsing Markdown. */
+  html?: string;
   files: LetterFile[];
   /** Files too large for the letter: they wait until somebody wants them, as on a single letter today. */
   later?: LargeFile[];

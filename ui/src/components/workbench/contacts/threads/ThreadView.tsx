@@ -20,6 +20,7 @@ import { LetterFiles } from '../LetterFiles';
 import { LetterText } from '../LetterText';
 import { TalkButton } from '../TalkButton';
 import { SentFrom } from '../SentFrom';
+import { plainMailHtml, readMailHtml } from './mailHtml';
 import { PartyFace } from './PartyFace';
 import {
   CAME_BACK,
@@ -245,14 +246,29 @@ function LetterHead({
   );
 }
 
+/** Formatted outgoing ordinary mail carries server-built E13 HTML; everything else renders text. */
+function isFormattedOrdinaryOutgoing(letter: MailLetter): boolean {
+  return (
+    letter.mine
+    && (letter.who.kind === 'address' || letter.who.kind === 'person')
+    && typeof letter.html === 'string'
+    && letter.html.length > 0
+  );
+}
+
 /** The words and the files of one letter. `clamp`: in a card, a long one says how much follows. */
 function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: { letter: MailLetter; clamp?: boolean; veiled?: boolean; onFilesChanged?: () => void }) {
   const { t } = useTranslation();
   const [whole, setWhole] = useState(!clamp);
   const text = sanitizeDisplayText(letter.text);
+  const hasHtml = isFormattedOrdinaryOutgoing(letter);
+  const htmlElements = hasHtml ? readMailHtml(letter.html!) : null;
+  const htmlRefused = hasHtml && htmlElements === null;
   const lines = text.split('\n');
   const SHOWN = 10;
-  const cut = !whole && lines.length > SHOWN + 2;
+  const cutByLines = !whole && !htmlRefused && lines.length > SHOWN + 2;
+  const cutByChars = !whole && hasHtml && !htmlRefused && !cutByLines && text.length > 800;
+  const cut = cutByLines || cutByChars;
   const left = letter.left ?? [];
   const moreLeft = letter.moreLeft ?? 0;
   const filesShown = letter.files.length > 0 || (letter.later?.length ?? 0) > 0;
@@ -260,9 +276,30 @@ function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: {
   const unreadable = letter.cut === true && !text.trim() && !filesShown && left.length === 0;
   return (
     <>
-      <div data-letter-body="" className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
-        <LetterText text={cut ? firstLines(text, SHOWN) : text} marked={!letter.mine && (letter.who.kind === 'address' || letter.who.kind === 'person')} />
-      </div>
+      {hasHtml && !htmlRefused ? (
+        <div
+          data-letter-body=""
+          data-letter-html="ok"
+          data-untrusted-markdown=""
+          className={clsx('vr-markdown vr-markdown--inherit-size min-w-0 max-w-full text-sm leading-relaxed text-foreground', cut && 'relative max-h-[15rem] overflow-hidden')}
+        >
+          {htmlElements}
+          {cut ? (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-surface to-transparent"
+            />
+          ) : null}
+        </div>
+      ) : htmlRefused ? (
+        <div data-letter-body="" data-letter-html="refused" className="min-w-0 whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
+          {letter.html}
+        </div>
+      ) : (
+        <div data-letter-body="" className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
+          <LetterText text={cutByLines ? firstLines(text, SHOWN) : text} marked={!letter.mine && (letter.who.kind === 'address' || letter.who.kind === 'person')} />
+        </div>
+      )}
       {letter.cut ? (
         <p data-letter-cut="" className="text-xs leading-relaxed text-muted">
           {t(unreadable ? 'contacts.mailFriends.paper.unreadable' : 'contacts.mailFriends.paper.cut')}
@@ -275,7 +312,7 @@ function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: {
           onClick={() => setWhole(true)}
           className="self-start text-xs font-medium text-mint-ink underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          {t('contacts.mail.send.wholeText', { count: lines.length - SHOWN })}
+          {cutByLines ? t('contacts.mail.send.wholeText', { count: lines.length - SHOWN }) : t('contacts.mail.send.showAll')}
         </button>
       ) : null}
       <LetterFiles files={letter.files} veiled={veiled} later={letter.later} until={letter.laterUntil} letterId={letter.id} onChanged={onFilesChanged} />
@@ -536,6 +573,7 @@ function OpenLetter({
 function FoldedLetter({ letter, thread, now, onOpen }: { letter: MailLetter; thread: MailThread; now: number; onOpen: () => void }) {
   const { t } = useTranslation();
   const name = letter.mine ? letter.fromName ?? thread.partner.name : letter.who.nobody ? t('contacts.mail.thread.noSender') : partyName(letter.who);
+  const preview = (isFormattedOrdinaryOutgoing(letter) ? plainMailHtml(letter.html!) : null) ?? firstWords(letter);
   return (
     <li data-letter={letter.id}>
       <button
@@ -546,7 +584,7 @@ function FoldedLetter({ letter, thread, now, onOpen }: { letter: MailLetter; thr
       >
         {letter.mine ? <BotAvatar avatar={thread.partner.avatar ?? null} name={thread.partner.name} size={20} inList /> : <PartyFace who={letter.who} size={20} inList />}
         <bdi className="shrink-0 text-scope-body font-medium text-foreground">{name}</bdi>
-        <bdi className="min-w-0 flex-1 truncate text-scope-body text-muted">{firstWords(letter)}</bdi>
+        <bdi className="min-w-0 flex-1 truncate text-scope-body text-muted">{preview}</bdi>
         <span className="shrink-0 text-scope-meta tabular-nums text-muted">{letterTime(letter.at, now, t)}</span>
       </button>
     </li>

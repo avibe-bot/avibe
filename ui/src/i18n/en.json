@@ -11135,6 +11135,7 @@
         "answersTo": "Answers {{name}}’s letter of {{day}}",
         "wholeText_one": "Show all ({{count}} more line)",
         "wholeText_other": "Show all ({{count}} more lines)",
+        "showAll": "Show all",
         "changed": "This letter was changed just now, and nothing was sent. Read it again.",
         "from": "Sent from {{address}}",
         "fromLabel": "Send from",
