@@ -4635,7 +4635,11 @@ class SessionTurnManager:
                     delivery_id, steer_result(SteerOutcome.REFUSED, reason="remote_chat_access_forbidden", denials=denied_ids),
                     context=context, expected_attempt_id=attempt_id, retire_delivery_ids=set(denied_ids),
                 )
+            handed_at = delivery_store.turn_now_iso()
             receipt = await self._attempt_steer(backend, request)
+            return await self._finish_steer(
+                delivery_id, receipt, context=context, expected_attempt_id=attempt_id, handed_at=handed_at,
+            )
         return await self._finish_steer(delivery_id, receipt, context=context, expected_attempt_id=attempt_id)
 
     async def _reconcile_steer_attempt(
@@ -6275,6 +6279,7 @@ class SessionTurnManager:
         context: Optional["MessageContext"],
         expected_attempt_id: Optional[str] = None,
         retire_delivery_ids: set[str] | None = None,
+        handed_at: str | None = None,
     ) -> DeliveryResult:
         from core.runtime_work import land_step, rearm_caught_cancellation
 
@@ -6381,6 +6386,7 @@ class SessionTurnManager:
                         expected_attempt_id=attempt_id,
                         turn_id=tx_target_turn_id,
                         evidence={"kind": "steer_receipt", "receipt": body},
+                        handed_at=handed_at,
                     )
                     if not accepted_rows:
                         return (
