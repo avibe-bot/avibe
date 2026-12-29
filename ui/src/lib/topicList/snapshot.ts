@@ -1,6 +1,7 @@
 import type { WorkbenchProject } from '@/context/ApiContext';
 
 import { readLocalSnapshot, writeLocalSnapshot } from '../localSnapshots';
+import { WORKBENCH_LIST_PAGE_SIZE } from '../workbenchListPageSize';
 import { ROOT } from './state';
 import type { TopicPlace, TopicRowData } from './types';
 
@@ -21,7 +22,7 @@ import type { TopicPlace, TopicRowData } from './types';
 const KEY = 'topics:list';
 const SCHEMA = 1;
 /** Rows kept per place at most: the first page. */
-export const STORED_ROWS = 8;
+export const STORED_ROWS = WORKBENCH_LIST_PAGE_SIZE;
 /** Places kept, the root and the open Projects before others. */
 export const STORED_PLACES = 24;
 

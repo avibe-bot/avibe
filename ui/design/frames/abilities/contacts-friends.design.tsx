@@ -1,5 +1,5 @@
-// 通讯录 (Contacts), Friends slice: outside friends, pending requests, proposals,
-// own second Avibe, stopped key-change card, sent request, and blocked request entry.
+// 通讯录 (Contacts), those he has added: the list, somebody a partner proposes, adding, their cards,
+// own second Avibe, stopped key-change card, and blocked entries.
 // Rendered from the shipped Contacts components using the public design cast only.
 import type { ReactNode } from 'react';
 
@@ -13,12 +13,10 @@ import {
   EditFriendScene,
   FriendCardScene,
   FriendsBookScene,
-  FriendsRequestsScene,
   AddAvibeScene,
   AddOutsideScene,
   OutsidePersonScene,
   PartnerReadOnlyAddressesScene,
-  SentRequestCardScene,
 } from './contactsFriendsFixtures';
 
 const isEn = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('lang') === 'en';
@@ -30,7 +28,7 @@ const shellBots = [
 const api = {
   ...(teamFixtures.api as Record<string, unknown>),
   '/api/config': { ...settingsConfig, language: undefined },
-  '/api/mail/friends': { cannot_check: false, friends: [], requests: [], proposals: [], sent: [], blocked: [], ordinary: true },
+  '/api/mail/friends': { cannot_check: false, friends: [], proposals: [], blocked: [], ordinary: true },
   '/api/mail/friends/find': { result: 'outside', address: 'li@acme.example', name: isEn ? 'Lee' : '李工' },
 };
 const fixtures: WorkbenchFixtures = workbenchFixtures(api, {
@@ -48,7 +46,7 @@ const lookedUp = (former: boolean): WorkbenchFixtures => ({
   api: { ...fixtures.api, '/api/mail/friends/find': { result: 'found', avibe: 'harbor', same_owner: false, former } },
 });
 
-const ROUTE = '/agents';
+const ROUTE = '/contacts';
 const phoneFrame = (name: string, title: string, node: ReactNode, height = 844): FrameSpec => ({
   name,
   title,
@@ -61,15 +59,14 @@ const phoneFrame = (name: string, title: string, node: ReactNode, height = 844):
 });
 
 const designFrames = frames([
-  phoneFrame('book-friends', '通讯录 · 好友、申请与已拉黑', <FriendsBookScene />),
-  phoneFrame('requests', '通讯录 · 好友申请（收到与提议）', <FriendsRequestsScene />),
-  phoneFrame('friend-card', '通讯录 · 外面好友的名片', <FriendCardScene variant="outside" />),
-  { ...phoneFrame('friend-card-menu', '通讯录 · 好友名片的更多操作', <FriendCardScene variant="outside" />), click: ['[data-friend-menu]'] },
+  phoneFrame('book-friends', '通讯录 · 联系人与已拉黑', <FriendsBookScene />),
+  phoneFrame('book-proposed', '通讯录 · 一位伙伴想加一位', <FriendsBookScene proposed />, 1100),
+  phoneFrame('friend-card', '通讯录 · 外面联系人的名片', <FriendCardScene variant="outside" />),
+  { ...phoneFrame('friend-card-menu', '通讯录 · 名片的更多操作', <FriendCardScene variant="outside" />), click: ['[data-friend-menu]'] },
   phoneFrame('friend-card-own', '通讯录 · 我的另一台 Avibe 名片', <FriendCardScene variant="own" />),
-  phoneFrame('friend-card-stopped', '通讯录 · 钥匙换了的好友名片', <FriendCardScene variant="stopped" />),
-  phoneFrame('sent-card', '通讯录 · 发出的好友申请', <SentRequestCardScene />),
-  phoneFrame('blocked-card', '通讯录 · 已拉黑的好友', <BlockedCardScene variant="friend" />),
-  phoneFrame('blocked-stranger-card', '通讯录 · 已拉黑的申请方', <BlockedCardScene variant="request" />),
+  phoneFrame('friend-card-stopped', '通讯录 · 钥匙换了的名片', <FriendCardScene variant="stopped" />),
+  phoneFrame('blocked-card', '通讯录 · 已拉黑的联系人', <BlockedCardScene variant="friend" />),
+  phoneFrame('blocked-stranger-card', '通讯录 · 已拉黑的陌生人', <BlockedCardScene variant="request" />),
   phoneFrame('outside-person', '通讯录 · 外面的人', <OutsidePersonScene />),
   phoneFrame('outside-person-no-proof', '通讯录 · 外面的人，域名不提供证明', <OutsidePersonScene proof="no_rule" />),
   // The dialog looks an address up half a second after the last key.
@@ -80,7 +77,7 @@ const designFrames = frames([
   phoneFrame('partner-card-readonly', '通讯录 · 伙伴名片（管理者/查看者只读邮箱）', <PartnerReadOnlyAddressesScene />),
   {
     name: 'desktop-friends',
-    title: '通讯录 · 桌面双栏（好友与名片）',
+    title: '通讯录 · 桌面双栏（联系人与名片）',
     width: 1440,
     height: 900,
     status: 'shipped',

@@ -329,7 +329,7 @@ describe('PartnerMailbox (Cut 1)', () => {
     expect(document.activeElement).not.toBe(document.body);
     expect(document.activeElement?.textContent).toContain('邮箱');
     expect(screen.queryByText('默认发件地址')).toBeNull(); // With one name there is nothing else it could write from.
-    expect(screen.getByText('只有好友能给它写信。')).toBeTruthy();
+    expect(screen.getByText('只有通讯录里的能给它写信。')).toBeTruthy();
   });
 
   it('says who can write to it, also where strangers may', async () => {
@@ -338,13 +338,13 @@ describe('PartnerMailbox (Cut 1)', () => {
     renderMailbox({ bot: 'main' });
     fireEvent.click(await screen.findByRole('button', { name: '开通邮箱' }));
     const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText('别的 Avibe 上的伙伴都能给它写信。不是好友的，来信不叫醒它。')).toBeTruthy();
-    expect(within(dialog).queryByText(/成了好友才能/)).toBeNull();
+    expect(within(dialog).getByText('别的 Avibe 上的伙伴都能给它写信。不在通讯录里的，来信不叫醒它。')).toBeTruthy();
+    expect(within(dialog).queryByText(/你加进通讯录的才能/)).toBeNull();
     const input = within(dialog).getByLabelText('它的名字') as HTMLInputElement;
     await waitFor(() => expect(input.value).toBe('helper'));
     fireEvent.click(within(dialog).getByRole('button', { name: '开通' }));
-    expect(await screen.findByText('别的 Avibe 都能给它写信。只有好友，和它主动写过信的，来信才叫醒它。')).toBeTruthy();
-    expect(screen.queryByText('只有好友能给它写信。')).toBeNull();
+    expect(await screen.findByText('别的 Avibe 都能给它写信。只有通讯录里的，和它主动写过信的，来信才叫醒它。')).toBeTruthy();
+    expect(screen.queryByText('只有通讯录里的能给它写信。')).toBeNull();
   });
 
   it.each([
@@ -401,7 +401,7 @@ describe('PartnerMailbox (Cut 1)', () => {
     fireEvent.click(await screen.findByRole('button', { name: '开通邮箱' }));
     expect(await screen.findByText('studio 这个名字以前是别人的，普通邮件还归那个人，这里收不到。')).toBeTruthy();
     expect(await screen.findByText('helper@studio')).toBeTruthy(); // The whole one would lead to somebody else.
-    expect(screen.getByText('别的 Avibe 上的伙伴都能给它写信。不是好友的，来信不叫醒它。')).toBeTruthy();
+    expect(screen.getByText('别的 Avibe 上的伙伴都能给它写信。不在通讯录里的，来信不叫醒它。')).toBeTruthy();
   });
 
   it('never lets a late suggest response overwrite what the owner already typed', async () => {
@@ -856,7 +856,7 @@ describe('PartnerMailbox (Cut 1)', () => {
     await screen.findByText('helper@studio');
     expect(screen.getByText('Mailbox')).toBeTruthy();
     expect(screen.queryByText('Default sending address')).toBeNull();
-    expect(screen.getByText('Only friends can write to it.')).toBeTruthy();
+    expect(screen.getByText('Only your contacts can write to it.')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Share address' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Close mailbox' })).toBeTruthy();
   });
@@ -947,7 +947,7 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     // Click address row using its natural accessible text (address + note).
     fireEvent.click(screen.getByRole('button', { name: /^hiring@studio/ }));
     const dialog = screen.getByRole('dialog');
-    expect(within(dialog).getByText('3 位好友写过这个地址')).toBeTruthy();
+    expect(within(dialog).getByText('3 位联系人写过这个地址')).toBeTruthy();
     expect(within(dialog).getByText('名字不能改。要换：加一个新的，再删掉旧的。')).toBeTruthy();
 
     // Open note edit by natural text (备注 + note value).

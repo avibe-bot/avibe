@@ -21312,9 +21312,10 @@ def test_a_probe_that_cannot_read_the_process_keeps_its_identity(
         signalled.append(pid)
         return True
 
-    monkeypatch.setattr(
-        process_isolation, "probe_process_liveness", lambda _pid, **kw: "unknown"
-    )
+    def unreadable(_pid):
+        raise PermissionError
+
+    monkeypatch.setattr(process_isolation, "_open_process_identity", unreadable)
     monkeypatch.setattr(
         process_isolation, "terminate_process_tree_by_pid", _record_kill
     )

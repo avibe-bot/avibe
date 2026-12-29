@@ -105,7 +105,7 @@ def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool, *, l
     conn.execute(work.delete().filter_by(**scope, kind=KIND, slot=uid))
     key_id = json.loads(row.peer_json)["key_id"]
     # Whom he lets it write to is known to it from now on, and an answer wakes it. It never spares a card.
-    conn.execute(insert(known).values(**scope, bot=row.from_bot, who=row.target_id, key_id=key_id, since=stamp).on_conflict_do_update(
+    conn.execute(insert(known).values(**scope, bot=row.from_bot, who=row.to_bot, key_id=key_id, since=stamp).on_conflict_do_update(
         set_=dict(key_id=key_id, since=stamp), where=known.c.key_id != key_id))
     grants.changed(conn)  # The exchange looks at once.
     conn.execution_options(mail_friends_changed=True)
@@ -124,7 +124,7 @@ def _forbidden(conn, scope: dict, row, label: str) -> str | None:
     if blocked(conn, Binding(**scope), row.target_id):
         return "blocked"
     # A friend by now, or asked to be one: it goes all the same, and is a friend's letter there. He has said yes to it.
-    return "contact_blocked" if grants._entry(conn, scope, "blocked", row.target_id) else None
+    return "contact_blocked" if any(grants._entry(conn, scope, "blocked", each) for each in (row.target_id, row.to_bot)) else None
 
 
 def answered(conn, scope: dict) -> bool:
@@ -186,9 +186,10 @@ def lost(conn, scope: dict, epoch: str) -> bool:
 
 
 def _shut_out(scope: dict):
-    """He has blocked that Avibe since, wherever he did it: its thread is gone from his page, so he cannot answer this any more."""
+    """He has blocked that Avibe or that address since, wherever he did it: its thread is gone from his page, so he cannot answer this any more."""
     shut = work.alias("shut")
-    return select(shut.c.id).where(shut.c.kind == "blocked", shut.c.slot == outbox.c.target_id, *(shut.c[key] == value for key, value in scope.items())).exists()
+    to = select(letters.c.to_bot).where(letters.c.id == outbox.c.row_id).scalar_subquery()
+    return select(shut.c.id).where(shut.c.kind == "blocked", (shut.c.slot == outbox.c.target_id) | (shut.c.slot == to), *(shut.c[key] == value for key, value in scope.items())).exists()
 
 
 def _asked(scope: dict, epoch: str):

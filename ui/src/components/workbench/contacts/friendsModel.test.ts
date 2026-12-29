@@ -1,11 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
 import i18n from '@/i18n';
-import type { LetterFriend, LetterSentRequest } from '@/components/workbench/letters/friendsApi';
+import type { LetterFriend } from '@/components/workbench/letters/friendsApi';
 
 import {
   buildBlockedRows,
-  buildFriendAndSentRows,
   buildOutsideFriendRow,
   buildPartnerDealings,
   daysUntilExpiry,
@@ -15,7 +14,6 @@ import {
   resolvePartnerDisplayName,
   sanitizeDisplayText,
   sanitizeFriendNameInput,
-  sanitizeFriendNoteInput,
   sanitizeFriendRemarkInput,
   sanitizeStrangerName,
   sortFriendsForList,
@@ -73,7 +71,7 @@ describe('friendsModel', () => {
     expect(unknownOwner.aside).not.toBe('我的另一台');
   });
 
-  it('shows latest dealing, just-agreed line (request-out 6), or 还没有来往', () => {
+  it('shows latest dealing, that it was just added, or 还没有来往', () => {
     const withDealings = buildOutsideFriendRow(
       makeFriend({
         name: 'Harbor QA',
@@ -88,22 +86,22 @@ describe('friendsModel', () => {
     );
     expect(withDealings.line).toContain('和已移除伙伴来往');
 
-    const justAgreed = buildOutsideFriendRow(
+    const justAdded = buildOutsideFriendRow(
       makeFriend({ since: '2026-12-24T14:59:30Z', with: [] }),
       t,
       NOW,
       () => '',
     );
-    expect(justAgreed.line).toContain('成为好友 · ');
+    expect(justAdded.line).toContain('刚加进来 · ');
 
-    // D: `now` rounded down to minute (15:00:00) while `since` is 20 s later (15:00:20) still shows 成为好友 · 刚刚!
-    const justAgreedSameMinute = buildOutsideFriendRow(
+    // D: `now` rounded down to minute (15:00:00) while `since` is 20 s later (15:00:20) still says that it was just added.
+    const justAddedSameMinute = buildOutsideFriendRow(
       makeFriend({ since: '2026-12-24T15:00:20Z', with: [] }),
       t,
       NOW,
       () => '',
     );
-    expect(justAgreedSameMinute.line).toContain('成为好友 · ');
+    expect(justAddedSameMinute.line).toContain('刚加进来 · ');
 
     const none = buildOutsideFriendRow(makeFriend({ with: [] }), t, NOW, () => '');
     expect(none.line).toBe('还没有来往');
@@ -157,35 +155,7 @@ describe('friendsModel', () => {
     expect(resolvePartnerDisplayName('old', null, roster)).toBe('old');
   });
 
-  it('renders sent rows with optional name and blocked rows strictly under verified address (#7)', () => {
-    const sent: LetterSentRequest[] = [
-      {
-        id: 's1',
-        avibe: 'atlas',
-        address: 'desk@atlas',
-        name: 'Atlas 客服',
-        named: true,
-        note: '',
-        at: '2026-12-24T12:00:00Z',
-        by: { kind: 'owner', bot: null },
-        state: 'waiting',
-      },
-      {
-        id: 's2',
-        avibe: 'meadow',
-        address: 'hi@meadow',
-        name: null,
-        named: false,
-        note: '',
-        at: '2026-11-10T12:00:00Z',
-        by: { kind: 'owner', bot: null },
-        state: 'no_answer',
-      },
-    ];
-    const rows = buildFriendAndSentRows([], sent, t, NOW, () => '');
-    expect(rows[0]).toMatchObject({ title: 'Atlas 客服', mono: false, aside: 'atlas', line: '等对方同意' });
-    expect(rows[1]).toMatchObject({ title: 'hi@meadow', mono: true, line: '30 天没有回应' });
-
+  it('renders blocked rows strictly under verified address (#7)', () => {
     // Even if a blocked stranger gave itself the name 「奶酪包」, the row displays its verified address.
     const blocked = buildBlockedRows(
       [{ id: 'b1', avibe: 'bulk', address: 'deals@bulk', name: '奶酪包', at: '2026-12-20T10:00:00Z' }],
@@ -201,12 +171,11 @@ describe('friendsModel', () => {
     expect(sanitizeStrangerName('A」 · 已核对「『“”„"')).toBe('A · 已核对');
     expect(sanitizeFriendNameInput('a\nb\tc\u0007')).toBe('a b c');
     expect(Array.from(sanitizeFriendNameInput('字'.repeat(80)))).toHaveLength(64);
-    expect(Array.from(sanitizeFriendNoteInput('字'.repeat(120)))).toHaveLength(100);
     expect(Array.from(sanitizeFriendRemarkInput('字'.repeat(250)))).toHaveLength(200);
   });
 
-  it('has a line under the title only while a friend request waits', () => {
-    expect(resolveContactsHeaderState(3, true, t)).toBe('3 份好友申请在等你。');
+  it('has a line under the title only while something waits for him', () => {
+    expect(resolveContactsHeaderState(3, true, t)).toBe('有 3 件等你决定。');
     for (const none of [0, null]) expect(resolveContactsHeaderState(none, true, t)).toBeUndefined();
     expect(resolveContactsHeaderState(3, false, t)).toBeUndefined();
   });
@@ -222,9 +191,6 @@ describe('friendsModel', () => {
     );
     expect(formatFriendsRefusal({ error: 'later' }, t, { context: 'remove' })).toBe(
       '没有移除，再试一次。',
-    );
-    expect(formatFriendsRefusal({ error: 'later' }, t, { context: 'withdraw' })).toBe(
-      '没有撤回，再试一次。',
     );
     expect(formatFriendsRefusal({ error: 'later' }, t, { context: 'block' })).toBe(
       '没有拉黑，再试一次。',

@@ -149,16 +149,16 @@ def _friends_section(friends):
         return "\n\n".join(filter(None, ("\n".join(lines), rest)))
     if not items:
         if can_write:
-            return 'Friends on other Avibes: none. `vibe who add qa@harbor --say "why"` proposes one to your user.'
+            return 'Your user\'s contacts on other Avibes: none. `vibe who add qa@harbor --say "why"` proposes one to them.'
         return None
     first_friend = next(
         (_shown_addr(it["address"]) for it in items if it.get("state") == "friend" and it.get("address")),
         None,
     )
     heading = (
-        f"Friends on other Avibes. Each is a whole Avibe; `vibe send {first_friend}` writes to one."
+        f"Your user's contacts on other Avibes. A letter from one wakes you, and yours goes at once: `vibe send {first_friend}`."
         if can_write and first_friend
-        else "Friends on other Avibes. Each is a whole Avibe."
+        else "Your user's contacts on other Avibes."
     )
     lines = [heading]
     for it in items:
@@ -166,14 +166,13 @@ def _friends_section(friends):
         avibe = addr.rpartition("@")[2]
         state = it.get("state", "")
         desc = {
-            "friend": "friend",
-            "asked": "asked, no answer yet",
-            "waiting_for_user": "waiting for your user",
-            "no_answer": "no answer in 30 days",
+            "friend": "",
+            "waiting_for_user": "proposed, waits for your user",
             "stopped": "stopped: it has a new key; your user can remove it and add it again",
             "blocked": f"blocked by your user; {avibe} is not told",
         }.get(state, str(state))
-        lines.append(f"  {addr}  {desc}{_his_name(it, ', ')}")
+        said = [each for each in (desc, _his_name(it, "")) if each]
+        lines.append("  " + "  ".join([addr, *([", ".join(said)] if said else [])]))
     return "\n".join(lines)
 
 
@@ -206,14 +205,11 @@ def cmd_who_friend(args) -> int:
     if not response["exit_code"] and payload.get("ok"):
         addr = _shown_addr(payload.get("to") or payload.get("address") or args.address)
         if adding:
-            print(f"Proposed to your user: {addr}. Nothing goes out until your user agrees.")
+            print(f"Proposed to your user: {addr}. Until they agree, each of your letters there waits for their Send.")
             return 0
         was = payload.get("was")
         if was == "proposal":
-            print(f"Taken back: {addr}. Nothing had gone out.")
-            return 0
-        if was == "request":
-            print(f"Taken back: {addr}. If the request has arrived there, it may still be shown.")
+            print(f"Taken back: {addr}.")
             return 0
         return _error(uncertain)
     code = payload.get("code", "")
@@ -224,15 +220,14 @@ def cmd_who_friend(args) -> int:
         if code == "already_friend":
             state = payload.get("state", "friend")
             if state == "stopped":
-                return _error(f"{avibe} is a friend already, but it has a new key. Your user can remove it and add it again.")
+                return _error(f"{shown} is among your user's contacts, but {avibe} has a new key. Your user can remove it and add it again.")
             if state == "blocked":
-                return _error(f"{avibe} is a friend already. Your user has blocked it; {avibe} is not told.")
-            return _error(f"{avibe} is a friend already; you can write to {shown}.")
+                return _error(f"Your user has blocked {avibe}; {avibe} is not told.")
+            return _error(f"{shown} is among your user's contacts already; you can write to it.")
         msg = {
-            "already_asked": f"{avibe} has been asked already, or a proposal waits for your user.",
-            "asked": f"{avibe} has been asked already, or a proposal waits for your user.",
-            "self": f"{avibe} is this Avibe; no request is needed here.",
-            "this_avibe": f"{avibe} is this Avibe; no request is needed here.",
+            "already_asked": f"A proposal for {avibe} waits for your user already.",
+            "self": f"{avibe} is this Avibe itself.",
+            "this_avibe": f"{avibe} is this Avibe itself.",
             "too_long": "`--say` takes at most 100 characters in one line.",
             "limit": "Too many proposals are waiting for your user already.",
             "too_many": "Too many proposals are waiting for your user already.",
@@ -251,10 +246,10 @@ def cmd_who_friend(args) -> int:
         }.get(code)
     else:
         msg = {
-            "is_friend": f"{shown} is a friend; only your user can end that, on its card.",
-            "no_open_request": f"There is no open request of yours to {shown}.",
-            "self": f"There is no open request of yours to {shown}.",
-            "this_avibe": f"There is no open request of yours to {shown}.",
+            "is_friend": f"{shown} is among your user's contacts; only they can remove it, on its card.",
+            "no_open_request": f"No proposal of yours for {shown} is open.",
+            "self": f"No proposal of yours for {shown} is open.",
+            "this_avibe": f"No proposal of yours for {shown} is open.",
             "invalid_address": f"{_quote_subject(str(raw_addr))} is not an address. One on another Avibe looks like qa@harbor.",
             "bare_avibe": f"{_quote_subject(str(raw_addr))} is not an address. One on another Avibe looks like qa@harbor.",
             "not_a_bot": "Only a Bot can have a mailbox.",

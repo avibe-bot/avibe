@@ -61,8 +61,6 @@ def _directory(engine, identity, action, target, credentials, fence):
         directory = Relay(credentials, fence, dial_slots=_dials)
         if action == "find":
             directory.deadline = monotonic() + 5
-        if target.instance:
-            return directory.lookup_entry(instance_id=target.instance)
         result = directory.lookup_entry(label=target.label)
     finally:
         _lookups.release()
@@ -205,7 +203,7 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
                 return ordinary
             target = settings.target(conn, book, action, data)
             if action == "find":
-                if known := settings.find(conn, book, target.label):
+                if known := settings.find(conn, book, target.label, target.name):
                     return known
                 if not scope[3]:
                     raise MailError("no_own_mailbox")
@@ -223,7 +221,7 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
                 raise MailError("self")
             if action == "find":
                 with admitted(expected=scope) as (conn, book, _, _):
-                    if known := settings.find(conn, book, target.label, peer.instance_id):
+                    if known := settings.find(conn, book, target.label, target.name, peer.instance_id):
                         return known
                     former = dict(former=True) if another(conn, book.scope, peer.label, peer.instance_id) else {}
                     return dict(result="found", avibe=peer.label, same_owner=same_owner, **former)

@@ -178,10 +178,7 @@ def taken(round_, old, new) -> None:
                 mail_sending.c.pairing_epoch != round_.scope.pairing_epoch)), "pairing_reset")  # Ordinary mail has its pairing beside it.
             mail_asks.orphans(conn, scope, round_.scope.pairing_epoch)  # Their question too is of the owner before.
             conn.execute(state_meta.delete().filter_by(key=mail_names.SENDING_WORD))  # avibe.bot counts for each owner anew.
-            unsent = select(work.c.slot).filter_by(**scope).where(work.c.kind.in_(("request", "yes")))
-            for row in conn.execute(select(friends).filter_by(**scope).where(
-                    friends.c.state.in_(("asked", "no_answer")) | friends.c.instance_id.in_(unsent))).all():
-                book.remove_in(conn, row)
+            conn.execute(work.delete().filter_by(**scope).where(work.c.kind.in_(("request", "yes"))))
             mail_own.OwnAvibes(book).let_go(conn)
             grants._put(conn, scope, KIND, _MARK, dict(mark, taken=new.key_id), mail._now())
 

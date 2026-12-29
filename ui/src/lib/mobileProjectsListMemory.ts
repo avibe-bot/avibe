@@ -1,4 +1,6 @@
-export const MOBILE_SESSION_PAGE_SIZE = 8;
+import { WORKBENCH_LIST_PAGE_SIZE } from './workbenchListPageSize';
+
+export const MOBILE_SESSION_PAGE_SIZE = WORKBENCH_LIST_PAGE_SIZE;
 export const APP_SHELL_SCROLL_ID = 'app-shell-scroll';
 
 export type MobileProjectsVisibleCounts = Record<string, number>;
