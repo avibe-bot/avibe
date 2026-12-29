@@ -46,11 +46,12 @@ Owner, 2026-12-29. `storage/matters.py` acts on written facts alone. It never gu
 time in it is the half hour a maker rests before he is asked.
 
 - **A name** is found without regard to capitals and spaces. `after` is `SESSION/NAME`, as `vibe who` shows it, or the
-  address of a message the Session sent the user. What is not there comes back in the same Turn, once, with the list of
-  what that Session has in hand (`wrong_names`): nobody would ever wake a Session that sleeps on a wrong name.
+  address of a message the Session sent the user. Every wait of the Turn that would not be kept comes back in the same Turn,
+  once, with the reason (`closing_slip.refused`): nobody would ever wake a Session that sleeps on a wrong name.
 - **An end** (`done`, `dropped`, or `null`) takes the matter out of hand and wakes everybody who waits for it, once, with
   the maker's words and the waiter's own `message`. The last twenty ends stay to be found: who names one meanwhile is woken
-  at once. An end that is said again tells nobody.
+  at once. An end that is said again tells nobody, and a wait that is written again for an end its Session was told of is
+  not kept: by habit it would wake its own Session without end. The same holds for a circle.
 - **`done` and nobody waits** is told to the Session whose letter began the Turn in which the name first stood, unless the
   maker has written to it since.
 - **The maker** reads `[8 are waiting for your rc36]` above an input when the number has grown. He is asked once for each
@@ -64,7 +65,14 @@ time in it is the half hour a maker rests before he is asked.
 - What the system has to tell stands in `matter_news` from the transaction that found it until the one that queues the
   input (`core/handlers/matter_news.py`), so a restart neither loses it nor tells it twice.
 - What a Session told itself comes back as `[Next, written by you 12-29 16:30, not by the user]`: its own word, nobody's
-  consent. Written in the Turn of somebody with less rights than the owner, it comes as an input of its own, with those rights.
+  consent. Written in the Turn of somebody with less rights than the owner, it comes as an input of its own, with those rights;
+  written while a stranger spoke in a room of a chat app, it comes by itself too. A message keeps the rights it was written
+  with: who changes only `after` in another person's Turn must write it again.
+- **The maker's words** come along only to a wait of the same person. Where nobody waits, and in the question to the maker,
+  the input has the rights of the Turn that wrote the line, as a letter from there has.
+- **Whoever is there no more**, put away by an older version too, or a partner who was removed, is found from the waits.
+- **A Session that waits is not idle**: `X is idle, your 50412 has no answer` is not said of it while the user or somebody
+  who is at work can still end its wait.
 - The names stand in the environment block (`matters:`, `waits:`), so that a Session knows them after a checkpoint.
 
 ## Limits
@@ -74,4 +82,5 @@ time in it is the half hour a maker rests before he is asked.
 - A process that dies between the line and its answer ends the Turn there: those words stay lost.
 - A matter that its Session never ends is asked about once. After that whoever waits for it goes on waiting.
 - Claude Code, Codex, OpenCode and Antigravity write no slip yet: nobody can wait for a matter of theirs by name.
-- Switched off again, what stands stays as it is, and what has ended is still told.
+- Switched off again, what stands stays as it is, and what has ended is still told. Nobody is asked any more, and an answer the
+  user gives in that time ends no wait.

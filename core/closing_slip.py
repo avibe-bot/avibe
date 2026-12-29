@@ -125,22 +125,33 @@ def _known(value: dict) -> dict:
         facts["doing"] = ""  # Nothing in hand any more, as an empty one says.
     elif isinstance(value.get("doing"), dict):
         facts["matters"] = value["doing"]
-    plans = value.get("next")
-    if isinstance(plans, dict):
-        facts["next"] = {" ".join(name.split()): plan for name, plan in plans.items() if name.strip() and (plan is None or isinstance(plan, dict))}
+    if isinstance(plans := value.get("next") or {}, dict):
+        plans = {" ".join(name.split()): plan for name, plan in plans.items() if name.strip()}
+    else:
+        plans = {"next": plans}  # Nothing can be made of it, and the Session is told so: it may sleep on it.
+    if plans or value.get("next") == {}:
+        facts["next"] = plans
     return facts
 
 
 def joined(slips: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     """The slips of one Turn in their order: a later key counts over an earlier one, of ``next`` and of what is in hand each name
-    for itself."""
+    for itself, however it is spelled (``storage.matters.named``)."""
+    from storage.matters import NotKept, named
+
+    def key(name: str) -> str:
+        try:
+            return named(name)[0]
+        except NotKept:
+            return name
+
     facts: dict[str, Any] = {}
-    named: dict[str, dict[str, Any]] = {"next": {}, "matters": {}}
+    latest: dict[str, dict[str, tuple[str, Any]]] = {"next": {}, "matters": {}}
     for slip in slips:
         facts.update(slip)
-        for key, of in named.items():
-            of.update(slip.get(key, {}))
-    return {**facts, **{key: of for key, of in named.items() if of}}
+        for part, of in latest.items():
+            of.update({key(name): (name, value) for name, value in slip.get(part, {}).items()})
+    return {**facts, **{part: dict(of.values()) for part, of in latest.items() if of}}
 
 
 def _strictly(value: dict) -> bool:
@@ -245,8 +256,7 @@ def _writes_slips(conn: Connection, session_id: str) -> bool:
         for member, until in _ancestry(conn, session_id))
 
 
-def of_turn(conn: Connection, session_id: str, turn_id: str) -> tuple[dict[str, Any], bool]:
-    """Everything the slips of this Turn said, also beside a command and from before a restart, and whether one was broken."""
+def _slips(conn: Connection, session_id: str, turn_id: str) -> list[Slip]:
     from core.agent_core.messages import message_from_dict
     from storage.agent_transcript import render_text
 
@@ -255,7 +265,12 @@ def of_turn(conn: Connection, session_id: str, turn_id: str) -> tuple[dict[str, 
         "AND context_seq IS NOT NULL AND (instr(content_json, 'doing') OR instr(content_json, 'did') OR instr(content_json, 'next') "
         " OR NOT instr(content_json, '\"tool_call\"')) "  # One that ends in the middle of its first key.
         "ORDER BY context_seq"), {"turn": turn_id, "sid": session_id}).scalars().all()
-    slips = [read(render_text(message_from_dict(json.loads(row)["model"]["message"]))) for row in raw]
+    return [read(render_text(message_from_dict(json.loads(row)["model"]["message"]))) for row in raw]
+
+
+def of_turn(conn: Connection, session_id: str, turn_id: str) -> tuple[dict[str, Any], bool]:
+    """Everything the slips of this Turn said, also beside a command and from before a restart, and whether one was broken."""
+    slips = _slips(conn, session_id, turn_id)
     return joined(slip.facts for slip in slips), any(slip.broken for slip in slips)
 
 
@@ -364,20 +379,17 @@ def lost(conn: Connection, turn_id: str, length: int | bool) -> tuple[bool, Mapp
     return not (heard and _an_emoji_says_it(conn, turns[-1], heard["message_id"], length)), heard
 
 
-def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bool = True) -> tuple[str, str] | None:
-    """The line for words that are lost, kept as an input of this very Turn: its row and its text. None when they are not.
+def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bool = True, *, refused: str | None = None) -> tuple[str, str] | None:
+    """The line for words that are lost, and what the Session would sleep on in vain (``refused``), kept as an input of this very
+    Turn: its row and its text. None when there is neither. ``length``: 0 where there are no words.
 
     It stands in the memory of the Session alone: the mark of its id keeps it out of every chat.
     """
-    gone, heard = lost(conn, turn_id, length)
-    if not gone:
-        return None
-    return ask_once(conn, session_id, turn_id, _line(conn, session_id, heard))
-
-
-def ask_once(conn: Connection, session_id: str, turn_id: str, line: str) -> tuple[str, str]:
     from storage import messages_service
 
+    gone, heard = lost(conn, turn_id, length) if length else (False, None)
+    if not (line := "\n".join(filter(None, (_line(conn, session_id, heard) if gone else None, refused)))):
+        return None
     # A process that died before the answer to it was written left one behind.
     left = conn.execute(sql(
         f"SELECT id, content_text FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND author_name = :net AND context_seq IS NULL LIMIT 1"),
@@ -390,20 +402,49 @@ def ask_once(conn: Connection, session_id: str, turn_id: str, line: str) -> tupl
     return row["id"], line
 
 
-def wrong_names(conn: Connection, session_id: str, said: str) -> str | None:
-    """The line for what this last text waits for and is not there. It comes back in the same Turn: a Session that sleeps on a
-    wrong name is woken by nobody, and may never have another input to be told with (Product, 2026-12-29)."""
+def waits_of(conn: Connection, session_id: str, turn_id: str, said: str) -> tuple[dict[str, Any], bool]:
+    """What this Turn waits for, its last text (``said``) with it, and whether that text has a slip nobody can read, which may have
+    said it too."""
+    last = read(said)
+    return joined(slip.facts for slip in (*_slips(conn, session_id, turn_id), last)).get("next", {}), last.broken and '"next"' in said
+
+
+def refused(conn: Connection, session_id: str, turn_id: str, plans: Mapping[str, Any], unread: bool, now: datetime,
+            *, authority: Mapping[str, Any] | None = None) -> str | None:
+    """The line for the waits that would not be kept. It comes back in the same Turn: a Session that sleeps on one is woken by
+    nobody, and may never have another input to be told with (Product, 2026-12-29). They are really written, and undone."""
     from storage import matters
 
-    wrong = []
-    for name, plan in read(said).facts.get("next", {}).items():
+    trial = conn.begin_nested()
+    try:
+        wrong = _wait(conn, session_id, turn_id, plans, now, authority)
+    finally:
+        trial.rollback()
+    why = [*([f"{UNREAD}"] if unread else []), *(f'"{name}": {why}.' for name, why in wrong if not isinstance(why, matters.Heard))]
+    return f"[Nothing would wake you for this in your next. {' '.join(why)} Write it again with what is there, or with null.]" if why else None
+
+
+def _wait(conn: Connection, session_id: str, turn_id: str, plans: Mapping[str, Any], now: datetime,
+          authority: Mapping[str, Any] | None) -> list[tuple[str, Exception]]:
+    """Write what the Turn waits for; returns what was not kept, and why."""
+    from storage import matters
+
+    wrong, stranger = [], bool(plans) and matters.by_a_stranger(conn, turn_id)
+    for name, plan in plans.items():
         try:
-            matters.check(conn, session_id, name, plan)
-        except matters.WrongName as why:
-            wrong.append(f'"{name[:matters.LONGEST_NAME]}": {why}.')
-        except matters.NotKept:
-            pass  # Told with the next input, like all that is not kept.
-    return f"[Nothing would wake you for this in your next. {' '.join(wrong)} Write it again with what is there, or with null.]" if wrong else None
+            matters.wait(conn, session_id, name, plan, now, authority=authority, stranger=stranger)
+        except matters.NotKept as why:
+            wrong.append((matters.plain(name)[:matters.LONGEST_NAME], why))
+    return wrong
+
+
+UNREAD = "Your last slip was not read: it is not valid JSON."
+LEFT_OUT = "Your last slip was not kept: a fault in Avibe. What it said of your matters and waits, say it again."
+
+
+def left_out(conn: Connection, session_id: str, row_id: str) -> None:
+    """For the next input, where a fault of ours has kept nothing of it."""
+    _mark(conn, session_id, row_id, {"told": [LEFT_OUT]})
 
 
 #: In the evidence of an end: another program than Vibey has left words in its final message.
@@ -510,12 +551,13 @@ def _mark(conn: Connection, session_id: str, row_id: str, facts: Mapping[str, An
     ), {"kept": json.dumps(facts, ensure_ascii=False), "row": row_id, "sid": session_id})
 
 
-def beside(conn: Connection, session_id: str, turn_id: str, facts: Mapping[str, Any], now: datetime) -> None:
-    """What a text beside a command says of the matters in hand counts at once: a Turn can go on for an hour, and somebody waits.
+def beside(conn: Connection, session_id: str, turn_id: str, facts: Mapping[str, Any], now: datetime,
+           *, authority: Mapping[str, Any] | None = None) -> None:
+    """What a text says of the matters in hand beside a command counts at once: a Turn can go on for an hour, and somebody waits.
     The end of the Turn takes it once more with the rest, which changes nothing, and tells what was not kept."""
     from storage import matters
 
-    matters.hold(conn, session_id, turn_id, facts["matters"], now)
+    matters.hold(conn, session_id, turn_id, facts["matters"], now, authority=authority)
     _who(conn, session_id, facts, now)
 
 
@@ -528,12 +570,8 @@ def take(conn: Connection, session_id: str, turn_id: str, row_id: str, facts: Ma
     """
     from storage import matters
 
-    told = [*told, *matters.hold(conn, session_id, turn_id, facts.get("matters", {}), now)]
-    for name, plan in facts.get("next", {}).items():
-        try:
-            matters.wait(conn, session_id, name, plan, now, authority=authority)
-        except matters.NotKept as why:
-            told.append(f'Your next "{name[:matters.LONGEST_NAME]}" was not kept: {why}.')
+    told = [*told, *matters.hold(conn, session_id, turn_id, facts.get("matters", {}), now, authority=authority),
+            *(f'Your next "{name}" was not kept: {why}.' for name, why in _wait(conn, session_id, turn_id, facts.get("next", {}), now, authority))]
     if facts.get("next"):
         matters.circles(conn, session_id, now)
     _mark(conn, session_id, row_id, {"told": told} if told else {})

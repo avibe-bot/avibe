@@ -13,7 +13,7 @@ from uuid import uuid4
 from sqlalchemy import text as sql
 
 from core.runtime_work import RuntimeWorkItem, RuntimeWorkLane
-from storage import matters
+from storage import matters, turn_speech
 from storage.agent_session_rows import reserve_write_lock
 from storage.background import enqueue_run_in_connection, run_update_event_transaction
 from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
@@ -37,21 +37,33 @@ class MatterNews:
         with store.engine.connect() as conn:
             rows = conn.execute(sql(
                 "SELECT min(id) AS id, session_id FROM matter_news GROUP BY session_id ORDER BY id LIMIT :limit"), {"limit": limit + len(occupied) + 1}).all()
-            items = [RuntimeWorkItem(f"news:{row.session_id}", {"id": row.id, "session_id": row.session_id}) for row in rows if f"news:{row.session_id}" not in occupied]
-            if len(items) <= limit:
+            away = matters.away(conn)
+            items = [RuntimeWorkItem(key, {"away": sid}) for sid in away if (key := f"away:{sid}") not in occupied]
+            items += [RuntimeWorkItem(f"news:{row.session_id}", {"id": row.id, "session_id": row.session_id}) for row in rows if f"news:{row.session_id}" not in occupied]
+            if len(items) <= limit and turn_speech.slip_enabled(conn):  # Switched off, nobody reads the answer.
                 rested = (datetime.now(timezone.utc) - matters.REST).isoformat()[:19]
                 for row in conn.execute(sql(matters.SOMEBODY_WAITS)).mappings():
                     key = f"ask:{row['session_id']}"
-                    # One who waits for something himself will be woken: he rests, and nothing is forgotten.
+                    # One who waits for something himself will be woken: he rests, and nothing is forgotten (``does_nothing``).
                     if key not in occupied and (row["turns"] >= matters.SAME_WORDS or (
-                            row["rests_since"][:19] <= rested and not matters.waits(conn, row["session_id"]) and does_nothing(conn, row["session_id"], row["set_at"]))):
+                            row["rests_since"][:19] <= rested and does_nothing(conn, row["session_id"], row["set_at"]))):
                         items.append(RuntimeWorkItem(key, dict(row)))
         return items[:limit], len(items) > limit
 
     async def process(self, item: RuntimeWorkItem) -> bool:
-        if await self.service._run_runtime_sync(self._tell if "id" in item.observation else self._ask, item.observation):
+        work = self._tell if "id" in item.observation else self._put_away if "away" in item.observation else self._ask
+        if await self.service._run_runtime_sync(work, item.observation):
             self.service._wake_runtime_work(RuntimeWorkLane.REQUESTS)
         return True
+
+    def _put_away(self, observation: Mapping[str, Any]) -> bool:
+        """Whoever waits for somebody who is there no more is told, whatever put him away."""
+        with run_update_event_transaction(self.service.request_store.sqlite_backend.engine) as conn:
+            reserve_write_lock(conn)
+            if observation["away"] in matters.away(conn):
+                matters.session_ended(conn, observation["away"])
+        self.service._wake_runtime_work(RuntimeWorkLane.MATTER_NEWS)
+        return False
 
     def _ask(self, observation: Mapping[str, Any]) -> bool:
         """Once for each matter. The question is news like any other."""
@@ -80,14 +92,16 @@ class MatterNews:
                 return False  # Told by now, or there is nobody any more to tell.
             facts = json.loads(raw)
             own = facts.pop("next", None)
+            # With the rights the words were written with: its own, or the maker's.
+            authority = own["authority_json"] if own else facts.pop("authority_json", None)
             who = {sid: sender_address(conn, sid) for sid in {facts.get("of"), *(each.partition("/")[0] for each in facts.get("ring", ()))} if sid}
             news = {**facts, **({"of": who[facts["of"]]} if facts.get("of") else {}),
-                    **({"ring": [f'{who[each.partition("/")[0]]}/{each.partition("/")[2]}' for each in facts["ring"]]} if facts.get("ring") else {})}
+                    **({"ring": [who[sid] + slash + name for sid, slash, name in (each.partition("/") for each in facts["ring"])]} if facts.get("ring") else {})}
             if own:
                 news["written_at"] = own["written_at"]
             metadata: dict[str, Any] = {"matter": news, "delivery_intent": delivery_intent_for_trigger("callback")}
-            if own and own.get("authority_json"):
-                metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = json.loads(own["authority_json"])
+            if authority is not None:
+                metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = json.loads(authority)
             now = datetime.now(timezone.utc).isoformat()
             enqueue_run_in_connection(conn, {
                 "id": uuid4().hex[:12], "run_type": "agent_run", "status": "queued", "source_kind": "callback", "source_actor": ACTOR,

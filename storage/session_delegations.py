@@ -231,15 +231,24 @@ def _goes_on(conn: Connection, session_id: str, since: str) -> bool:
     Somebody in that chain who is at work will answer or be told of. Somebody at its end who does nothing any more and owes
     an answer is told of to the one before him, who wakes. Where neither is there, they all wait for each other: a circle
     in which nobody would ever be told.
+
+    What it waits for by name (``storage.matters``) counts as well: an answer of the user like an approval, a matter of
+    somebody else like a letter. Its maker is asked once where it stands; once he was, nothing more will come of his rest.
     """
+    from storage import matters, turn_speech
+
+    by_name = turn_speech.slip_enabled(conn)  # Switched off, nobody ends a matter any more.
     # Two letters can lead to the same Session. For the older one a Watch may count that is too old for the later one.
-    seen, todo = {}, [(session_id, since)]
+    seen, todo = {}, [(session_id, since, False)]
     while todo:
-        current, since = todo.pop()
-        if current in seen and since >= seen[current]:
+        current, since, heard_of = todo.pop()
+        if (current, heard_of) in seen and since >= seen[current, heard_of]:
             continue
-        seen[current] = since
-        if any(_has_rows(conn, query) for query in own_work_queries(current, since)):
+        seen[current, heard_of] = since
+        if any(_has_rows(conn, query) for query in own_work_queries(current, since)) or matters.has_news(conn, current):
+            return True
+        waits = matters.waits(conn, current) if by_name else ()
+        if any(wait["on_number"] for wait in waits):
             return True
         others = conn.execute(select(session_delegations.c.recipient_session_id, session_delegations.c.updated_at).select_from(session_delegations.join(
             agent_sessions, agent_sessions.c.id == session_delegations.c.recipient_session_id,
@@ -247,9 +256,11 @@ def _goes_on(conn: Connection, session_id: str, since: str) -> bool:
             session_delegations.c.sender_session_id == current, session_delegations.c.state == "open",
             agent_sessions.c.status != "archived",
         )).all()
-        if not others and current != session_id:
+        others = [(*each, True) for each in others] + [
+            (wait["on_session"], wait["written_at"], not matters.was_asked(conn, wait["on_session"], wait["on_key"])) for wait in waits]
+        if not others and heard_of:
             return True
-        todo.extend(tuple(each) for each in others)
+        todo.extend(others)
     return False
 
 

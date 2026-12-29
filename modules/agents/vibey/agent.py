@@ -1498,21 +1498,28 @@ class VibeyAgent(BaseAgent):
     def _take_slip(self, run: _Run) -> None:
         """The slip is for the system; whatever is wrong with it, the Turn ends as it would have."""
         from core import closing_slip
-        from core.caller_context import caller_resource_user_context_from_env
 
         try:
             with self._engine.connect() as conn:
                 facts, broken = closing_slip.of_turn(conn, run.session_id, run.turn_id)
                 if not (facts or broken) or closing_slip.taken(conn, run.final_row):
                     return
-            told = ["Your last slip was not read: it is not valid JSON."] if broken else []
-            authority = caller_resource_user_context_from_env(self._turn_environment(run.request, run.cwd or None))
+            told = [closing_slip.UNREAD] if broken else []
             with self._engine.begin() as conn:
                 reserve_write_lock(conn)
-                closing_slip.take(conn, run.session_id, run.turn_id, run.final_row, facts, told, datetime.now(timezone.utc), authority=authority)
+                closing_slip.take(conn, run.session_id, run.turn_id, run.final_row, facts, told, datetime.now(timezone.utc), authority=self._whose_turn(run))
             self._wake_whoever_waits()
         except Exception:
             logger.warning("The closing slip of Turn=%s was left out", run.turn_id, exc_info=True)
+            with suppress(Exception), self._engine.begin() as conn:
+                reserve_write_lock(conn)
+                closing_slip.left_out(conn, run.session_id, run.final_row)
+
+    def _whose_turn(self, run: _Run) -> Mapping[str, Any] | None:
+        """The rights its commands have, for what it writes to be read later. None is the owner's."""
+        from core.caller_context import caller_resource_user_context_from_env
+
+        return caller_resource_user_context_from_env(self._turn_environment(run.request, run.cwd or None))
 
     def _wake_whoever_waits(self) -> None:
         """At once, and not at the next round of the supervisor."""
@@ -1527,7 +1534,7 @@ class VibeyAgent(BaseAgent):
         try:
             with self._engine.begin() as conn:
                 reserve_write_lock(conn)
-                closing_slip.beside(conn, run.session_id, run.turn_id, facts, datetime.now(timezone.utc))
+                closing_slip.beside(conn, run.session_id, run.turn_id, facts, datetime.now(timezone.utc), authority=self._whose_turn(run))
             self._wake_whoever_waits()
         except Exception:
             logger.warning("What Turn=%s has in hand was left for its end", run.turn_id, exc_info=True)
@@ -1538,24 +1545,25 @@ class VibeyAgent(BaseAgent):
 
         return await asyncio.to_thread(for_people, self._engine, session_id, body, message, final=final) if "{" in body else body
 
-    def _bring_back(self, session_id: str, turn_id: str, message: AssistantMessage, *, slip: bool) -> tuple[str, str] | None:
-        """``core.closing_slip``: the line for words that reached nobody. A fault here never costs the Turn its end."""
+    def _bring_back(self, run: _Run, message: AssistantMessage) -> tuple[str, str] | None:
+        """``core.closing_slip``: the line for words that reached nobody, and for what it would wait for in vain. A fault here never costs the Turn its end."""
         from core import closing_slip
         from storage.agent_transcript import render_text
 
         try:
             said = render_text(message)
-            words = closing_slip.last_words(said, slip=slip)
+            session_id, turn_id, words = run.session_id, run.turn_id, closing_slip.last_words(said, slip=run.slip)
             with self._engine.connect() as conn:  # Nearly always it was told: no Turn takes the writer's lock for that.
                 gone = bool(words) and closing_slip.lost(conn, turn_id, len(words))[0]
-                wrong = closing_slip.wrong_names(conn, session_id, said) if slip and not gone else None
-            if not (gone or wrong):
+                plans, unread = closing_slip.waits_of(conn, session_id, turn_id, said) if run.slip else ({}, False)
+            if not (gone or plans or unread):
                 return None
             with self._engine.begin() as conn:
                 reserve_write_lock(conn)
-                return closing_slip.bring_back(conn, session_id, turn_id, len(words)) if gone else closing_slip.ask_once(conn, session_id, turn_id, wrong)
+                refused = closing_slip.refused(conn, session_id, turn_id, plans, unread, datetime.now(timezone.utc), authority=self._whose_turn(run)) if plans or unread else None
+                return closing_slip.bring_back(conn, session_id, turn_id, len(words) if gone else 0, refused=refused)
         except Exception:
-            logger.warning("The closing net of Turn=%s was left out", turn_id, exc_info=True)
+            logger.warning("The closing net of Turn=%s was left out", run.turn_id, exc_info=True)
             return None
 
     def _build_agent(
@@ -1583,7 +1591,7 @@ class VibeyAgent(BaseAgent):
             run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
             if run is None or run.stop_requested or message.stop_reason not in {"stop", "tool_use"}:
                 return None
-            line = await asyncio.to_thread(self._bring_back, session_id, run.turn_id, message, slip=run.slip)
+            line = await asyncio.to_thread(self._bring_back, run, message)
             if line is None:
                 return None
             return AgentInput(line[0], UserMessage(content=(TextBlock(line[1]),)))
@@ -1796,6 +1804,8 @@ class VibeyAgent(BaseAgent):
             elif event.superseded:
                 if not run.request.context.platform_specific.get('speaks_by_send'):
                     await self._emit_reply(run, event.message_id)
+                elif run.slip and message is not None:
+                    await self._without_slip(run, self._display_with_citations(message, final=False)[0])
             elif broke_off:
                 run.half = event.message_id if half else run.half
             else:
@@ -2979,18 +2989,22 @@ class VibeyAgent(BaseAgent):
         """
         await self._emit_non_final(run, row_id, reply=True)
 
+    async def _without_slip(self, run: _Run, body: str) -> str:
+        """The words of a text that does not end the Turn. What its slip says of the matters in hand counts at once."""
+        from core.closing_slip import read
+
+        slip = read(body)
+        if slip.facts.get("matters"):
+            await asyncio.to_thread(self._take_beside, run, slip.facts)
+        return slip.prose
+
     async def _emit_non_final(
         self, run: _Run, row_id: str, *, reply: bool, process_only: bool = False, unfinished: bool = False
     ) -> None:
         message = run.responses.get(row_id)
         body, citations = self._display_with_citations(message, final=False) if message is not None else ("", None)
         if run.slip and body:
-            from core.closing_slip import read
-
-            slip = read(body)
-            if slip.facts.get("matters"):
-                await asyncio.to_thread(self._take_beside, run, slip.facts)
-            body = slip.prose
+            body = await self._without_slip(run, body)
         elif body:
             body = await self._for_people(run.session_id, body, message, final=reply)
         if not body.strip():

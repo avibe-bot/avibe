@@ -282,8 +282,6 @@ def _im_label(im: Mapping[str, Any], *, show_sender: bool = True, address: bool 
     return " ".join(fields)
 
 
-#: The header of what the Session told itself (``storage.matters.whose``). Its own word: never consent, never more rights.
-NEXT_PLAN = ("Next, written by ", "Next, changed at a terminal ")
 #: How the line ends that says somebody is idle and owes an answer (``core.handlers.delegation_safety_net``). It says it all.
 _NO_ANSWER = " has no answer"
 
@@ -383,20 +381,23 @@ def harness_source(
 
 
 def _matter(news: Mapping[str, Any]) -> str:
-    """What has happened to a matter that this Session waits for or has in hand (``core.handlers.matter_news``)."""
-    kind, name, who = news.get("kind"), " ".join(str(news.get("matter") or "").split()), _token(news.get("of"))
-    words = f': "{said}"' if (said := " ".join(str(news.get("words") or "").split()).replace('"', "'")) else ""
+    """What has happened to a matter that this Session waits for or has in hand (``core.handlers.matter_news``).
+
+    Its name and its words are somebody's own. They are kept without a bracket (``storage.matters.plain``), and the name stands
+    in quotes, so that no line of ours ever begins or ends with one."""
+    kind, name, who = news.get("kind"), str(news.get("matter") or ""), _token(news.get("of"))
+    words = f': "{news["words"]}"' if news.get("words") else ""
     if kind == "ask":
         waiting = news.get("waiting") or 1
-        line = " ".join(str(news.get("line") or "").split()).replace('"', "'")
-        return f'{waiting} {"is" if waiting == 1 else "are"} waiting for your {name}, which still says "{line}"'
+        return f'{waiting} {"is" if waiting == 1 else "are"} waiting for your {name}, which still says "{news.get("line") or ""}"'
     if kind == "circle":
-        return f"nobody goes on here, each waits for the next: {' -> '.join(str(each) for each in news.get('ring') or ())}"
+        ring = " -> ".join(f'"{each}"' for each in news.get("ring") or ())
+        return f"nobody goes on here, each waits for the next: {ring}"
     if kind == "answered":
         return f"the user has answered {name}, which you waited for"
     if kind == "gone":
         return f"{who} is put away, and {name} with it"
-    return f'{name} of {who} {"was dropped" if kind == "dropped" else "is done"}{words}{"; nobody waits for it" if kind == "nobody_waits" else ""}'
+    return f'"{name}" of {who} {"was dropped" if kind == "dropped" else "is done"}{words}{"; nobody waits for it" if kind == "nobody_waits" else ""}'
 
 
 def _named(number: int, words: Any) -> str:
@@ -980,8 +981,7 @@ class AgentInputMetadata:
                     body = ""
                 following = [time, _owed(label, hint)[0], *waiting]
                 facts = [label, self.place, late.removesuffix(".") if any(following) else late, *following]
-            # A plan of its own that has come has no other source, and a person in a chat app is none of the Harness.
-            mark = "[" if label.startswith((*NEXT_PLAN, _IM_ROOM)) else HARNESS_MARKER + " "
+            mark = "[" if label.startswith(_IM_ROOM) else HARNESS_MARKER + " "  # A person in a chat app is none of the Harness.
             lines.append(f"{mark}{', '.join(filter(None, facts))}]")
         else:
             # A person's apparent system header always follows their real identity.

@@ -47,9 +47,14 @@ def _in_hand(row, address=""):
     return [f"{address}{_clean(each['name'], 80)}: {_quote(each['line'])}" + (f" ({each['waiting']} waiting)" if each["waiting"] else "") for each in row.get("in_hand") or ()]
 
 
+def _held(row):
+    held = _in_hand(row)
+    return f"in hand: {', '.join(held[:3])}{f' and {len(held) - 3} more' if len(held) > 3 else ''}" if held else None
+
+
 def _doing(row):
-    if held := _in_hand(row):
-        return f"in hand: {', '.join(held[:3])}{f' and {len(held) - 3} more' if len(held) > 3 else ''}"
+    if held := _held(row):
+        return held
     own = row["own_line"]
     if own and not own["possibly_stale"]:
         return f"doing: {_quote(row['doing'])}"
@@ -332,7 +337,7 @@ def render(snapshot):
         return "\n".join(_session(snapshot["session"], full=True))
     if "bot" in snapshot:
         bot = snapshot["bot"]
-        lines = [_bot(bot), *_letter_lines(bot.get("letters"))]
+        lines = [_bot(bot), *(f"  in hand: {held}" for held in _in_hand(bot, f"{bot['handle']}/")), *_letter_lines(bot.get("letters"))]
         if isinstance(bot.get("when"), str) and bot["when"].strip():
             lines.append(f"  when: {_clean(bot['when'], 200)}")
         if bot["matters"]:
@@ -368,7 +373,7 @@ def render(snapshot):
         lines = ["Bots"]
         for b in snapshot["bots"]:
             count = b["matter_count"]
-            lines.append("  " + _bot(b) + (f" · {count} matter{'s' if count != 1 else ''}" if count else ""))
+            lines.append("  " + " · ".join(filter(None, (_bot(b), _held(b), f"{count} matter{'s' if count != 1 else ''}" if count else None))))
         sections.append("\n".join(lines))
     if "sessions" in snapshot:
         if "you" in snapshot:

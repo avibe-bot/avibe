@@ -312,6 +312,7 @@ session_matters = Table(
     Column("told", Integer, nullable=False, server_default="0"),
     Column("told_with", String),
     Column("ended", String),
+    Column("authority_json", Text),
 )
 
 session_waits = Table(
@@ -326,7 +327,9 @@ session_waits = Table(
     Column("on_number", Integer),
     Column("written_at", String, nullable=False),
     Column("authority_json", Text),
+    Column("stranger", Integer, nullable=False, server_default="0"),
     Column("came_with", String),
+    Column("heard", String),
     Index("ix_waits_matter", "on_session", "on_key"),
     Index("ix_waits_number", "on_number"),
 )

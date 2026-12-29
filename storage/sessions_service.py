@@ -3084,6 +3084,7 @@ def _delete_agent_session_rows(
 
         agent_transcript.discard_checkpoint_work(conn, session_id)
         message_revisions.clear_head(conn, session_id)
+        matters.session_ended(conn, session_id)
         if has_retained_history:
             row = conn.execute(
                 select(agent_sessions.c.session_anchor).where(
@@ -3140,7 +3141,6 @@ def _delete_agent_session_rows(
         conn.execute(session_digest_runs.delete().where(session_digest_runs.c.session_id == session_id))
         conn.execute(session_status.delete().where(session_status.c.session_id == session_id))
         conn.execute(session_who_lines.delete().where(session_who_lines.c.session_id == session_id))
-        matters.session_ended(conn, session_id)
         deleted += 1
     return deleted
 

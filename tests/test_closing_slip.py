@@ -40,10 +40,10 @@ DOING = {'doing': 'the quote', 'did': 'read the letter'}
     # Two in one text: the later key counts, of the plans each for itself.
     ('{"doing": "a", "next": {"x": null, "y": {"at": "1"}}}\n{"doing": "b", "next": {"y": {"at": "2"}}}',
      {'doing': 'b', 'next': {'x': None, 'y': {'at': '2'}}}, ''),
-    # A broken key takes nothing else with it.
+    # A broken key takes nothing else with it. A wait nobody can read is kept to be told of: the Session would sleep on it.
     ('{"doing": 3, "did": "two\\nlines", "next": {"a": {"at": "10:00"}, "b": null, "c": 4, " ": {}}, "mood": "good"}',
-     {'did': 'two lines', 'next': {'a': {'at': '10:00'}, 'b': None}}, ''),
-    ('{"next": ["a list"]}', {}, ''),
+     {'did': 'two lines', 'next': {'a': {'at': '10:00'}, 'b': None, 'c': 4}}, ''),
+    ('{"next": ["a list"]}', {'next': {'next': ['a list']}}, ''), ('{"next": []}', {}, ''),
     # An answer that is JSON is an answer, fenced or not, also where one of our keys stands inside.
     ('{"answer": 42}', {}, '{"answer": 42}'), ('```json\n{"answer": 42}\n```', {}, '```json\n{"answer": 42}\n```'),
     # Behind words on the same line, in the ninth line as in the first, and with a line break in a string.
@@ -504,7 +504,7 @@ async def test_a_wrong_name_comes_back_in_the_same_turn_and_what_was_not_kept_is
                                                    [Done(assistant(''))]], session_id=SID)
     await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
     assert len(harness.provider.requests) == 2 and not harness.controller.terminals[-1]['is_error']  # Once, and never a failure.
-    assert _inputs(harness)[-1] == ('[Nothing would wake you for this in your next. "a": "nobody/x" is neither a matter of another Session nor a message '
+    assert _inputs(harness)[-1] == ('[Nothing would wake you for this in your next. Your last slip was not read: it is not valid JSON. "a": "nobody/x" is neither a matter of another Session nor a message '
                                     'you sent the user. Write it again with what is there, or with null.]')
     broken = 'Your last slip was not read: it is not valid JSON.'
 
@@ -520,6 +520,118 @@ async def test_a_wrong_name_comes_back_in_the_same_turn_and_what_was_not_kept_is
     assert told() == told('msg_joined') == [] and told('msg_1') == [broken, why]
     await harness.agent.handle_message(harness.request('And now?', **FROM_A_TASK))
     assert told('msg_1') == told() == []
+
+
+def _next(**plans):
+    return json.dumps({'next': plans})
+
+
+BESIDE_ONE = (ToolCallBlock('c1', 'read', {'path': '/nowhere'}),)
+NOBODY = '"nobody/x" is neither a matter of another Session nor a message you sent the user.'
+
+
+@pytest.mark.parametrize('scripts,line', [
+    ([_next(a={'after': 'sesk8m4q2p7x/x'})], '"a": it has no message.'),
+    ([_next(a={'after': 'sesk8m4q2p7x/x', 'message': 'x' * 4001})], '"a": its message is longer than 4000 characters.'),
+    ([_next(a='sesk8m4q2p7x/x')], '"a": write what it waits for and your message.'),
+    (['{"next": "the machine"}'], '"next": write what it waits for and your message.'),
+    ([_next(**{f'n{n}': {'after': 'sesk8m4q2p7x/x', 'message': 'go'} for n in range(21)})], '"n20": you wait for 20 things already; drop one with null.'),
+    ([(_next(a={'after': 'nobody/x', 'message': 'go'}), BESIDE_ONE), '{}'], f'"a": {NOBODY}'),
+    ([(_next(a={'after': 'nobody/x', 'message': 'go'}), BESIDE_ONE), ''], f'"a": {NOBODY}'),
+    (['{"next": {"a": {"after": "sesk8m4q2p7x/x",}'], 'Your last slip was not read: it is not valid JSON.'),
+])
+async def test_every_wait_of_the_turn_that_would_not_be_kept_comes_back_before_it_ends(engine, slip, tmp_path, scripts, line):  # noqa: F811
+    """Whatever the reason, and wherever in the Turn it stood: a Session that sleeps on it is woken by nobody."""
+    from storage import matters
+
+    with engine.begin() as conn:
+        _insert_session(conn, 'sesk8m4q2p7x', _SCOPES['avibe'])
+        matters.hold(conn, 'sesk8m4q2p7x', 'none', {'x': 'y'}, datetime.now(timezone.utc))
+    said = [Done(assistant(each)) if isinstance(each, str) else Done(assistant(each[0], calls=each[1])) for each in scripts]
+    harness = _Harness(engine, tmp_path, 'avibe', [*([each] for each in said), [Done(assistant(_next(a={'after': 'sesk8m4q2p7x/x', 'message': 'go'})))]], session_id=SID)
+    await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
+    assert len(harness.provider.requests) == len(scripts) + 1
+    assert _inputs(harness)[-1] == f'[Nothing would wake you for this in your next. {line} Write it again with what is there, or with null.]'
+    with engine.connect() as conn:  # What was only tried has left nothing behind, and the right one stands.
+        assert [row['name'] for row in matters.waits(conn, SID)][-1:] == (['n9'] if 'n20' in line else ['a']) and conn.exec_driver_sql('SELECT count(*) FROM matter_news').scalar() == 0
+
+
+async def test_lost_words_and_a_wrong_name_come_back_together(engine, slip, tmp_path):  # noqa: F811
+    """There is one line in a Turn, so it has to say both."""
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('It is 42.\n' + _next(a={'after': 'nobody/x', 'message': 'go'})))], [Done(assistant(''))]], session_id=SID)
+    await harness.agent.handle_message(harness.request('What is it?', **ASKED))
+    lost, wrong = _inputs(harness)[-1].split('\n')
+    assert _is_the_line(lost) and wrong == f'[Nothing would wake you for this in your next. "a": {NOBODY} Write it again with what is there, or with null.]'
+
+
+async def test_a_wait_written_again_by_habit_costs_no_step(engine, slip, tmp_path):  # noqa: F811
+    from storage import matters
+
+    now = datetime.now(timezone.utc)
+    with engine.begin() as conn:
+        _insert_session(conn, 'sesk8m4q2p7x', _SCOPES['avibe'])
+        matters.hold(conn, 'sesk8m4q2p7x', 'none', {'x': 'y'}, now)
+        matters.wait(conn, SID, 'a', {'after': 'sesk8m4q2p7x/x', 'message': 'go'}, now)
+        matters.hold(conn, 'sesk8m4q2p7x', 'none', {'x': {'done': 'out'}}, now)
+        conn.exec_driver_sql('DELETE FROM matter_news')  # The Turn below is the one it began.
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(_next(a={'after': 'sesk8m4q2p7x/x', 'message': 'go'})))]], session_id=SID)
+    await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
+    with engine.connect() as conn:
+        assert len(harness.provider.requests) == 1 and not matters.waits(conn, SID)
+        assert conn.exec_driver_sql('SELECT count(*) FROM matter_news').scalar() == 0
+        assert closing_slip.untold(conn, SID, None) == ['Your next "a" was not kept: you have been told of sesk8m4q2p7x/x, and it wakes you no more.']
+
+
+async def test_a_slip_that_a_fault_of_ours_left_out_is_told(engine, slip, tmp_path, monkeypatch):  # noqa: F811
+    def fault(*args, **kwargs):
+        raise KeyError('begun_by')
+
+    monkeypatch.setattr('storage.matters.hold', fault)
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('{"doing": {"a": "x"}}'))]], session_id=SID)
+    await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
+    with engine.connect() as conn:
+        assert closing_slip.untold(conn, SID, None) == [closing_slip.LEFT_OUT]
+
+
+async def test_what_ends_in_a_text_that_his_message_overtook_counts_at_once(engine, slip, tmp_path):  # noqa: F811
+    """That text ends no Turn: it goes on with what he wrote, maybe for an hour."""
+    from storage import matters
+
+    with engine.begin() as conn:
+        matters.hold(conn, SID, 'none', {'machine': 'taken'}, datetime.now(timezone.utc))
+    first, second = _Held(Done(assistant('{"doing": {"machine": {"done": "free"}}}'))), _Held(Done(assistant('{}')))
+    harness = _Harness(engine, tmp_path, 'avibe', [first, second], session_id=SID)
+    request = harness.request('Go on', **FROM_A_TASK)
+    running = asyncio.create_task(harness.agent.handle_message(request))
+    await asyncio.wait_for(first.begun.wait(), 10)
+    await _joins(harness, request, 'And then the next one', message_kind='original')
+    first.go.set()
+    await asyncio.wait_for(second.begun.wait(), 10)
+
+    def held():
+        with engine.connect() as conn:
+            return [row['name'] for row in matters.in_hand(conn, SID)]
+
+    for _ in range(100):
+        if not held():
+            break
+        await asyncio.sleep(.05)
+    assert held() == [] and not running.done()
+    second.go.set()
+    await asyncio.wait_for(running, 20)
+
+
+@pytest.mark.parametrize('role,stranger', [('admin', False), ('member', True), (None, True)])
+async def test_a_wait_remembers_that_a_stranger_spoke_when_it_was_written(engine, slip, tmp_path, role, stranger):  # noqa: F811
+    from storage import matters
+
+    with engine.begin() as conn:
+        _insert_session(conn, 'sesk8m4q2p7x', _SCOPES['avibe'])
+        matters.hold(conn, 'sesk8m4q2p7x', 'none', {'x': 'y'}, datetime.now(timezone.utc))
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(_next(a={'after': 'sesk8m4q2p7x/x', 'message': 'go'})))]] * 2, session_id=SID)
+    await harness.agent.handle_message(harness.request('What is it?', **_in_a_room(role)))
+    with engine.connect() as conn:
+        assert [bool(row['stranger']) for row in matters.waits(conn, SID)] == [stranger]
 
 
 @pytest.mark.parametrize('scripts', [

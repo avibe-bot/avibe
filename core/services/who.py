@@ -1107,7 +1107,7 @@ class Roster:
         for chunk in _chunks(wanted, _IN_BATCH_SIZE):
             rows += self.query(
                 "SELECT m.session_id, m.name, m.line, m.begun_at, (SELECT count(*) FROM session_waits w WHERE w.on_session = m.session_id AND w.on_key = m.key "
-                f"AND w.came_with IS NULL) AS waiting FROM session_matters m WHERE m.session_id IN ({_placeholders(len(chunk))}) AND m.ended IS NULL", *chunk)
+                f"AND w.came_with IS NULL AND w.heard IS NULL) AS waiting FROM session_matters m WHERE m.session_id IN ({_placeholders(len(chunk))}) AND m.ended IS NULL", *chunk)
         for sid in wanted:
             batch.in_hand[sid] = [dict(name=row["name"], line=row["line"], waiting=row["waiting"])
                                   for row in sorted((row for row in rows if row["session_id"] == sid), key=lambda row: (row["begun_at"], row["name"]))]
@@ -1155,6 +1155,7 @@ class Roster:
             state_age_seconds=_seconds(self.now, since),
             **({"waiting_for_quota": _batch.quota_waits[sid]} if sid in _batch.quota_waits else {}),
             matter_count=len(matters),
+            in_hand=self.in_hand(sid, _batch),
         )
         if detail:
             open_ids, more_open = self.children(bot.session_id)
@@ -1412,6 +1413,7 @@ class Roster:
         bot_batch = _DetailBatch()
         self._prefetch_sessions(bot_sids)
         self._prefetch_states([sid for sid in bot_sids if self._sessions.get(sid)], bot_batch)
+        self._prefetch_in_hand(bot_sids, bot_batch)
         matched_bots = []
         for bot_obj in self.bots.values():
             bot_row = self.bot(bot_obj, detail=False, all_rows=False, _batch=bot_batch)
@@ -1664,6 +1666,7 @@ class Roster:
             [sid for sid in [*winner_sids, *bot_sids] if not self.hidden(sid) and self._sessions.get(sid)],
             batch,
         )
+        self._prefetch_in_hand(bot_sids, batch)
         self._prefetch_details(winner_sids, batch)
         sections = {group: [self.detail(sid, _batch=batch) for sid in sids] for group, sids in section_ids.items()}
         return dict(

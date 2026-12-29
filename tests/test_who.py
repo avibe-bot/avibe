@@ -364,6 +364,16 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
     assert code == 0 and "matters (6): Devices · Mobile App · Desktop · Release · …" in output
     full = invoke("--bot", "product", "--all")[1]
     assert "Release · Support · Signing; waiting for review" in full and "Private" not in full
+    # What it has in hand by name stands under the name another Session waits for it by, on its card and in the list.
+    from storage import matters
+
+    with BotService() as service, service.engine.begin() as conn:
+        matters.hold(conn, bot.session_id, "none", {"rc42": "signing"}, datetime.now(timezone.utc))
+        matters.wait(conn, "other", "walk", {"after": "product/rc42", "message": "walk it"}, datetime.now(timezone.utc))
+    assert '\n  in hand: product/rc42: "signing" (1 waiting)\n' in invoke("--bot", "product")[1]
+    assert 'in hand: rc42: "signing" (1 waiting) · 6 matters' in invoke("--all")[1]
+    with BotService() as service, service.engine.begin() as conn:
+        matters.hold(conn, bot.session_id, "none", {"rc42": None}, datetime.now(timezone.utc))
     index.write_text("## Notes\n- This is not an open matter.\n")
     assert len(invoke("--bot", "product")[1].splitlines()) == 1
     refused = invoke("set", "No caller")[1]
