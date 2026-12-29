@@ -100,7 +100,7 @@ from modules.agents.catalog import (
 from vibe import direct_path_use
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe.ui_surface_routes import is_surface_websocket, refuse_nonlocal_surface, register_surface_routes
-from vibe import declared_proxy, ui_network_access
+from vibe import declared_proxy, local_origin, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
 from vibe.setup_network_stream import serve_setup_connection
 from vibe.http_request_diagnostics import RequestCounterMiddleware, RequestCounters
@@ -943,7 +943,7 @@ def _trusted_public_origin_matches(
     )
 
 
-def _declared_proxy_admits(config, headers, peer, *, direct_ingress, websocket=False):
+def _declared_proxy_admits(config, headers, peer, *, scope, direct_ingress, websocket=False):
     if direct_ingress or peer is None or not headers.get('x-forwarded-host'):
         return False
     origin = declared_proxy.forwarded_origin(headers, websocket=websocket)
@@ -953,11 +953,13 @@ def _declared_proxy_admits(config, headers, peer, *, direct_ingress, websocket=F
     if not config or _remote_access_host_allowed(config, host):
         return False
     policy = declared_proxy.listener_policy(config)
-    return policy is not None and policy.admits(peer, origin)
+    return (policy is not None and policy.admits(peer, origin)
+            and (not peer.is_loopback or local_origin.allowed(scope)))
 
 
 def _trusted_public_origin_local_request(config: V2Config | None) -> bool:
-    return _declared_proxy_admits(config, request.headers, _request_peer_address(), direct_ingress=_is_direct_ingress_request())
+    return _declared_proxy_admits(config, request.headers, _request_peer_address(),
+                                  scope=request._request.scope, direct_ingress=_is_direct_ingress_request())
 
 
 def _is_mutation_guard_exempt() -> bool:
@@ -1095,9 +1097,9 @@ def _steer_session_messages_enabled() -> bool:
         return False
 
 
-def _has_cloudflare_forwarded_metadata() -> bool:
+def _has_cloudflare_forwarded_metadata(headers) -> bool:
     return any(
-        request.headers.get(header)
+        headers.get(header)
         for header in (
             "CF-Connecting-IP",
             "CF-Ray",
@@ -1128,7 +1130,7 @@ def _has_forwarded_metadata() -> bool:
     )
     if any(request.headers.get(header) for header in forwarded_headers):
         return True
-    return _has_cloudflare_forwarded_metadata()
+    return _has_cloudflare_forwarded_metadata(request.headers)
 
 
 def _is_direct_ingress_request() -> bool:
@@ -1149,18 +1151,14 @@ def _is_loopback_origin_proxy_request() -> bool:
         return False
     if _has_trusted_forwarded_metadata():
         return False
-    if request.headers.get("Forwarded") or request.headers.get("X-Forwarded-For"):
-        return False
-    client_ip_headers = (
-        "X-Real-IP",
-        "X-Original-Forwarded-For",
-        "True-Client-IP",
-    )
-    if any(request.headers.get(header) for header in client_ip_headers):
-        return False
-    if _has_cloudflare_forwarded_metadata():
-        return False
-    return bool(request.headers.get("X-Forwarded-Host") or request.headers.get("X-Forwarded-Proto"))
+    return _loopback_proxy_headers(request.headers) and local_origin.allowed(request._request.scope)
+
+
+def _loopback_proxy_headers(headers) -> bool:
+    return (bool(headers.get('X-Forwarded-Host') or headers.get('X-Forwarded-Proto'))
+            and not any(headers.get(name) for name in (
+                'Forwarded', 'X-Forwarded-For', 'X-Real-IP', 'X-Original-Forwarded-For', 'True-Client-IP',
+            )) and not _has_cloudflare_forwarded_metadata(headers))
 
 
 def _is_loopback_peer() -> bool:
@@ -1470,7 +1468,8 @@ def _is_trusted_docker_peer() -> bool:
         return False
     address = getattr(address, "ipv4_mapped", None) or address
 
-    return address in _trusted_docker_loopback_peer_addresses()
+    return (address in _trusted_docker_loopback_peer_addresses()
+            and (not address.is_loopback or local_origin.allowed(request._request.scope)))
 
 
 def _is_trusted_docker_loopback_request() -> bool:
@@ -1757,7 +1756,7 @@ def _is_local_request(config: V2Config | None = None) -> bool:
     if _trusted_public_origin_local_request(config):
         return True
     if not _has_trusted_forwarded_metadata() and _is_loopback_peer() and _effective_loopback_host():
-        return True
+        return local_origin.allowed(request._request.scope)
     if _is_trusted_docker_loopback_request():
         return True
     return binding_state(config) is BindingState.UNBOUND and _is_setup_host_request(config)
@@ -1771,7 +1770,7 @@ def _is_direct_loopback_connection() -> bool:
     """
 
     return (not _is_direct_ingress_request() and not _has_forwarded_metadata()
-            and _is_loopback_peer() and _is_loopback_host(request.host))
+            and _is_loopback_peer() and _is_loopback_host(request.host) and local_origin.allowed(request._request.scope))
 
 
 def _same_origin_browser_request() -> bool:
@@ -4272,6 +4271,7 @@ class _SetupNetworkMiddleware:
             not _websocket_has_forwarded_metadata(conn)
             and _is_loopback_host(host)
             and ((peer is not None and peer.is_loopback) or _websocket_client_host(conn) == "testclient")
+            and await local_origin.check(scope)
         ):
             await self.app(scope, receive, send)
             return
@@ -4299,7 +4299,8 @@ class _SetupNetworkMiddleware:
         if state is not BindingState.UNAVAILABLE and _websocket_is_trusted_docker_loopback_request(conn):
             await self.app(scope, receive, send)
             return
-        if await asyncio.to_thread(_websocket_trusted_public_origin_local_request, conn, config):
+        if (await asyncio.to_thread(_websocket_trusted_public_origin_local_request, conn, config)
+                and (not peer.is_loopback or await local_origin.check(scope))):
             # The lease belongs to this pair even across binding publication. A
             # subsequent withdrawal must not fall through to another old grant.
             def same_proxy(current, current_state):
@@ -4308,6 +4309,9 @@ class _SetupNetworkMiddleware:
             await serve_setup_connection(self.app, scope, receive, send, same_proxy)
             return
         if state is BindingState.UNBOUND:
+            if (scope['type'] == 'http' and peer is not None and peer.is_loopback and _is_loopback_host(host)
+                    and not _websocket_has_trusted_forwarded_metadata(conn) and _loopback_proxy_headers(conn.headers)):
+                await local_origin.check(scope)
             # A private-IP stream must keep its own admission. Classify the
             # origin, not the result of a second, fallible interface lookup:
             # a transient lookup failure cannot turn a LAN lease into an
@@ -5052,7 +5056,7 @@ async def websocket_echo(websocket: WebSocket):
             client_address = ipaddress.ip_address(client_host)
         except ValueError:
             client_address = None
-        if client_address is None or not client_address.is_loopback:
+        if client_address is None or not client_address.is_loopback or not await local_origin.check(websocket.scope):
             await websocket.close(code=1008)
             return
 
@@ -5405,6 +5409,7 @@ async def terminal_session_delete(session_id: str):
 def _terminal_http_request_adapter() -> SimpleNamespace:
     scheme = "wss" if request.is_secure else "ws"
     return SimpleNamespace(
+        scope=request._request.scope,
         headers=request.headers,
         cookies=request.cookies,
         client=SimpleNamespace(host=request.remote_addr or ""),
@@ -5683,7 +5688,7 @@ def _websocket_is_local_request(websocket: Any, config: V2Config | None = None) 
         and client_address.is_loopback
         and _is_loopback_host(_websocket_effective_request_host(websocket))
     ):
-        return True
+        return local_origin.allowed(getattr(websocket, 'scope', None) or {})
     if _websocket_is_trusted_docker_loopback_request(websocket):
         return True
     return binding_state(config) is BindingState.UNBOUND and _websocket_is_setup_host_request(websocket, config)
@@ -5846,7 +5851,8 @@ def _websocket_is_trusted_docker_peer(websocket: Any) -> bool:
     if address is None:
         return False
 
-    return address in _trusted_docker_loopback_peer_addresses()
+    return (address in _trusted_docker_loopback_peer_addresses()
+            and (not address.is_loopback or local_origin.allowed(getattr(websocket, 'scope', None) or {})))
 
 
 def _websocket_is_trusted_docker_loopback_request(websocket: Any) -> bool:
@@ -5869,7 +5875,7 @@ def _websocket_is_private_peer_address(address: ipaddress._BaseAddress | None) -
 def _websocket_trusted_public_origin_local_request(websocket: Any, config: V2Config | None) -> bool:
     scope = getattr(websocket, 'scope', {}) or {}
     return _declared_proxy_admits(config, websocket.headers, _websocket_peer_address(websocket),
-                                  direct_ingress=scope.get(DIRECT_INGRESS_SCOPE_KEY) is not None,
+                                  scope=scope, direct_ingress=scope.get(DIRECT_INGRESS_SCOPE_KEY) is not None,
                                   websocket=scope.get('type') == 'websocket')
 
 
@@ -22689,6 +22695,7 @@ def _create_ui_server(config):
     class _UIServer(uvicorn.Server):
         async def startup(self, sockets=None):
             started = time.monotonic()
+            local_origin.install(self.config)
             await super().startup(sockets=sockets)
             logger.info(
                 "UI startup phase=lifespan_and_listen duration_ms=%d started=%s",
