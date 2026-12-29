@@ -10,6 +10,7 @@ import i18n from '@/i18n';
 
 import { SendLetterCard, ThreadView, type ThreadViewProps } from './ThreadView';
 import { PartyFace } from './PartyFace';
+import { canonicalContactAddress, contactAddressHue } from '../friendsModel';
 import type { MailLetter, MailParty, MailThread } from './threadsModel';
 
 const NOW = Date.parse('2026-11-01T08:00:00Z');
@@ -413,7 +414,7 @@ describe('a mail thread, open', () => {
     }
   });
 
-  it('draws hue-coloured initial faces in PartyFace while keeping gold question mark and grey no-sender icons', () => {
+  it('draws light-ground address-derived hue faces in PartyFace while keeping gold question mark and grey no-sender icons', () => {
     const { container } = render(
       <>
         <PartyFace who={chen} size={32} />
@@ -421,11 +422,34 @@ describe('a mail thread, open', () => {
         <PartyFace who={noSender} size={32} />
       </>,
     );
-    const colored = container.querySelector<HTMLElement>('.bot-avatar-initial');
+    const colored = container.querySelector<HTMLElement>('[data-contact-avatar]');
     expect(colored).not.toBeNull();
-    expect(colored?.style.getPropertyValue('--bot-hue')).not.toBe('');
+    expect(colored?.className).toContain('bot-avatar-emoji');
+    expect(colored?.style.getPropertyValue('--bot-hue')).toBe(String(contactAddressHue(chen.address)));
     expect(colored?.textContent).toBe('陈');
     expect(container.querySelector('[data-party-face="unproven"]')).not.toBeNull();
     expect(container.querySelector('[data-party-face="nobody"]')).not.toBeNull();
+  });
+
+  it('canonicalizes contact addresses for hue derivation: lowercase, without +tag, and short name@avibe regardless of suffix or display name', () => {
+    expect(canonicalContactAddress('QA@Harbor')).toBe('qa@harbor');
+    expect(canonicalContactAddress('qa@harbor.avibe.email')).toBe('qa@harbor');
+    expect(canonicalContactAddress('QA+alerts@Harbor.Avibe.Email')).toBe('qa@harbor');
+    expect(canonicalContactAddress('Alice+news@Example.COM')).toBe('alice@example.com');
+    expect(canonicalContactAddress('harbor.avibe.email')).toBe('harbor');
+    expect(contactAddressHue('qa@harbor')).toBe(contactAddressHue('QA+ops@harbor.avibe.email'));
+    expect(contactAddressHue('alice@example.com')).toBe(contactAddressHue('Alice+tag@EXAMPLE.COM'));
+
+    // Same address with a renamed display name keeps the same hue; two people of the same name with different addresses can differ.
+    const renamedChen: MailParty = { ...chen, name: '陈总' };
+    const otherChen: MailParty = { ...chen, id: 'p2', address: 'chenmin@other-studio.example' };
+    const first = render(<PartyFace who={chen} size={32} />);
+    const hue1 = first.container.querySelector<HTMLElement>('[data-contact-avatar]')?.style.getPropertyValue('--bot-hue');
+    first.unmount();
+    const second = render(<PartyFace who={renamedChen} size={32} />);
+    const hue2 = second.container.querySelector<HTMLElement>('[data-contact-avatar]')?.style.getPropertyValue('--bot-hue');
+    second.unmount();
+    expect(hue1).toBe(hue2);
+    expect(contactAddressHue(chen.address)).not.toBe(contactAddressHue(otherChen.address));
   });
 });

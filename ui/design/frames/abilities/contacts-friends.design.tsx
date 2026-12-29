@@ -59,7 +59,7 @@ const phoneFrame = (name: string, title: string, node: ReactNode, height = 844):
 });
 
 const designFrames = frames([
-  phoneFrame('book-friends', '通讯录 · 联系人与已拉黑', <FriendsBookScene />),
+  phoneFrame('book-friends', '通讯录 · 联系人与已拉黑', <FriendsBookScene />, 1120),
   phoneFrame('book-proposed', '通讯录 · 一位伙伴想加一位', <FriendsBookScene proposed />, 1100),
   phoneFrame('friend-card', '通讯录 · 外面联系人的名片', <FriendCardScene variant="outside" />),
   { ...phoneFrame('friend-card-menu', '通讯录 · 名片的更多操作', <FriendCardScene variant="outside" />), click: ['[data-friend-menu]'] },

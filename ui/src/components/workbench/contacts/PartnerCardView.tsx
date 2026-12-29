@@ -18,6 +18,7 @@ import { useSeenChat } from '@/lib/seenChats';
 import type { TopicRowData } from '@/lib/topicList/types';
 import type { PartnerTopicsState } from '@/lib/topicList/usePartnerTopics';
 
+import { ContactAvatar } from './ContactAvatar';
 import type { PartnerCardModel, PartnerCardOwnLine } from './contactsModel';
 import {
   CARD_BUTTON,
@@ -346,7 +347,7 @@ export function PartnerCardView({
               <ContactsRow
                 key={item.friendId}
                 dataHandle={`partner-dealing:${item.friendId}`}
-                lead={<BotAvatar avatar={null} name={item.name} size={40} inList />}
+                lead={<ContactAvatar name={item.name} address={item.address} size={40} />}
                 title={item.name}
                 mono={item.mono}
                 line={item.line}

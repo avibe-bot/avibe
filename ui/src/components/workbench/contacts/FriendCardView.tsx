@@ -17,6 +17,7 @@ import { useCopyAddressFeedback } from '@/components/workbench/letters/usePartne
 import type { Bot } from '@/lib/bots';
 import { cn } from '@/lib/utils';
 
+import { ContactAvatar } from './ContactAvatar';
 import { formatRelativeTimestamp } from './contactsModel';
 import { CARD_BUTTON, CARD_MENU_ITEM, ContactsGroup, ContactsRow, PartnerCardBodySkeleton } from './contactsPrimitives';
 import { EditFriendDialog } from './EditFriendDialog';
@@ -282,7 +283,7 @@ export function FriendCardView({
       {onBack ? <BackButton onBack={onBack} /> : null}
 
       <div className="flex items-center gap-3.5 md:gap-3">
-        <BotAvatar avatar={null} name={displayName} size={56} className="md:!size-10 md:!text-[17px]" />
+        <ContactAvatar name={displayName} address={friend.address} size={56} className="md:!size-10 md:!text-[17px]" />
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <h2
             className={cn(

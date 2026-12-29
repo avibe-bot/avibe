@@ -4,11 +4,12 @@ import { QuestionMark, UserX } from 'lucide-react';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 
+import { ContactAvatar } from '../ContactAvatar';
 import { partyName, type MailParty } from './threadsModel';
 
-/** The face of the other side: a friend's partner has its own; everyone else gets the default initial on their
- *  name's hue (`BotAvatar`); one that uses a name he knows without proof, a question mark in gold; a mail without
- *  a sender, nobody's. */
+/** The face of the other side: a friend's partner has its own; everyone else gets a light-ground initial
+ *  whose hue comes from their canonical address (`ContactAvatar`); one that uses a name he knows without
+ *  proof, a question mark in gold; a mail without a sender, nobody's. */
 export function PartyFace({ who, size = 24, inList = false }: { who: MailParty; size?: number; inList?: boolean }) {
   if (who.nobody) {
     return (
@@ -29,5 +30,6 @@ export function PartyFace({ who, size = 24, inList = false }: { who: MailParty; 
       </span>
     );
   }
-  return <BotAvatar avatar={who.avatar ?? null} name={partyName(who)} size={size} inList={inList} />;
+  if (who.avatar) return <BotAvatar avatar={who.avatar} name={partyName(who)} size={size} inList={inList} />;
+  return <ContactAvatar name={partyName(who)} address={who.address} size={size} />;
 }

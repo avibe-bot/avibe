@@ -11,6 +11,7 @@ import { BotAvatar } from '@/components/ui/bot-avatar';
 import { PageSectionTitle } from '@/components/workbench/PageSectionTitle';
 import { WorkbenchPageHeader } from '@/components/workbench/WorkbenchPageHeader';
 
+import { ContactAvatar } from './ContactAvatar';
 import type { PartnerListRowModel, WaitsRowModel } from './contactsModel';
 import {
   ContactsGroup,
@@ -280,7 +281,7 @@ export function ContactsPageView({
                     <ContactsRow
                       key={row.key}
                       dataHandle={row.key}
-                      lead={<BotAvatar avatar={null} name={row.title} size={40} inList />}
+                      lead={<ContactAvatar name={row.title} address={row.address ?? row.title} size={40} />}
                       title={row.title}
                       aside={row.avibe}
                       line={row.line}
@@ -305,7 +306,7 @@ export function ContactsPageView({
                       <ContactsRow
                         key={key}
                         dataHandle={key}
-                        lead={<BotAvatar avatar={null} name={row.title} size={40} inList />}
+                        lead={<ContactAvatar name={row.title} address={row.address ?? row.title} size={40} />}
                         title={row.title}
                         aside={row.aside}
                         mono={row.mono}

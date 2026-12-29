@@ -10,6 +10,7 @@ import type { FriendProposalAnswer, LetterFriendProposal, OwnAnswer, OwnAvibeAsk
 import type { FriendsActionResult } from '@/components/workbench/letters/useFriends';
 import type { Bot } from '@/lib/bots';
 
+import { ContactAvatar } from './ContactAvatar';
 import { formatRelativeTimestamp } from './contactsModel';
 import { CARD_BUTTON } from './contactsPrimitives';
 import { formatFriendsRefusal, sanitizeDisplayText } from './friendsModel';
@@ -54,7 +55,7 @@ export function OwnQuestion({ ask, now, pending, focused, onAnswer }: {
     if (!res.ok) setError(formatFriendsRefusal(res.refusal, t, { context: 'decline', timedOut: res.timedOut }));
   };
   return (
-    <Question id={ask.id} focused={focused} error={error} lead={<BotAvatar avatar={null} name={ask.avibe} size={40} inList />}>
+    <Question id={ask.id} focused={focused} error={error} lead={<ContactAvatar name={ask.avibe} address={ask.avibe} size={40} />}>
       <span className="flex min-w-0 flex-col gap-0.5">
         <span className="min-w-0 break-all font-mono text-sm font-semibold text-foreground">{ask.avibe}</span>
         <span className="text-xs text-muted">{rel ? t('contacts.own.ask.metaJoin', { first: appeared, second: rel }) : appeared}</span>
@@ -82,7 +83,7 @@ export function OwnQuestion({ ask, now, pending, focused, onAnswer }: {
 export function KeptInContacts({ id, avibe, accountHref }: { id: string; avibe: string; accountHref?: string | null }) {
   const { t } = useTranslation();
   return (
-    <Question id={id} error={null} lead={<BotAvatar avatar={null} name={avibe} size={40} inList />}>
+    <Question id={id} error={null} lead={<ContactAvatar name={avibe} address={avibe} size={40} />}>
       <span className="flex min-w-0 flex-col gap-0.5">
         <span className="min-w-0 break-all font-mono text-sm font-semibold text-foreground">{avibe}</span>
         <span role="status" className="text-sm text-foreground">{t('contacts.own.kept')}</span>
