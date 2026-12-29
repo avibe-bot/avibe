@@ -2082,10 +2082,22 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
         };
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let status = {
+            use avibe_runtime_host::bootstrap::PostPauseRetryState;
             use avibe_runtime_host::update_rollback::RollbackDecision as D;
             let (mut collected_pending, mut retried) = (false, false);
+            let mut handover_retry: Option<(LoopbackOrigin, BootstrapStatus)> = None;
             loop {
-                let status = host.bootstrap(&sink, trigger).await;
+                let status = if let Some((checked_origin, previous_status)) = handover_retry.take() {
+                    match host.bootstrap_after_handover_pause(&sink, &checked_origin).await {
+                        Some(status) => status,
+                        None => {
+                            sink.publish(previous_status.clone());
+                            break previous_status;
+                        }
+                    }
+                } else {
+                    host.bootstrap(&sink, trigger).await
+                };
                 if status.phase == BootstrapPhase::Ready {
                     break status;
                 }
@@ -2107,6 +2119,40 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
                         ));
                         if !pause_between_rollback_rounds(&app, &activity, Duration::from_secs(30)).await {
                             return;
+                        }
+                        if status.notice.code == BootstrapNoticeCode::RuntimeStopFailed {
+                            let parsed_origin = LoopbackOrigin::parse(&status.origin).ok();
+                            let home = avibe_runtime_host::current_avibe_home();
+                            match host
+                                .post_pause_retry_state(parsed_origin.as_ref(), home.as_deref())
+                                .await
+                            {
+                                PostPauseRetryState::Proceed => {
+                                    if let Some(checked_origin) = parsed_origin {
+                                        // Consume the pending-collection slot for this code-2 retry so a
+                                        // slow ordinary receipt failure on helper #2 cannot re-enter
+                                        // bootstrap() and spawn a third helper.
+                                        collected_pending = true;
+                                        handover_retry = Some((checked_origin, status));
+                                    } else {
+                                        sink.publish(status.clone());
+                                        break status;
+                                    }
+                                }
+                                PostPauseRetryState::AdoptReady => {
+                                    if let Some(origin) = parsed_origin.as_ref() {
+                                        if let Some(ready) = host.adopt_ready_without_launch(&sink, origin).await {
+                                            break ready;
+                                        }
+                                    }
+                                    sink.publish(status.clone());
+                                    break status;
+                                }
+                                PostPauseRetryState::Abstain => {
+                                    sink.publish(status.clone());
+                                    break status;
+                                }
+                            }
                         }
                     }
                     _ => break status,
