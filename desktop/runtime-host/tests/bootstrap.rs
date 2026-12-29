@@ -4550,3 +4550,287 @@ async fn finding_a_timeout_with_uncollected_helper_requires_two_real_launches_be
         RollbackDecision::RolledBack
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn handover_code2_retries_once_without_failed_starts_and_checks_after_pause() {
+    use avibe_runtime_host::bootstrap::PostPauseRetryState;
+    use avibe_runtime_host::update_rollback::{
+        cleanup_on_ready, run_rollback_if_eligible, RollbackDecision, RollbackOps, SwapOutcome, UpdateRollbackRecord,
+        UpdateRollbackState, UpdateRollbackStore, MACOS_ROLLBACK_BACKUP_NAME, UPDATE_ROLLBACK_FILE,
+    };
+    use avibe_runtime_host::{DatabaseRevisionCheck, RollbackStopOutcome};
+    use std::path::Path;
+
+    struct NoRollbackOps<'a>(&'a RuntimeHost, bool);
+    impl RollbackOps for NoRollbackOps<'_> {
+        fn is_exiting(&self) -> bool {
+            self.1
+        }
+        fn has_uncollected_launch(&self) -> bool {
+            self.0.has_uncollected_launch()
+        }
+        fn check_old_bundle_and_db(&self, _: &Path, _: &str, _: Option<&str>) -> Option<DatabaseRevisionCheck> {
+            panic!("must not enter rollback exchange")
+        }
+        fn stop_new_runtime(&self, _: Option<&str>, _: &Path) -> RollbackStopOutcome {
+            panic!("must not stop runtime")
+        }
+        fn persist_skipped_version(&self, _: &str) -> std::io::Result<()> {
+            panic!("must not skip version")
+        }
+        fn swap_and_launch_old(&self, _: &Path, _: &str, _: Option<&str>) -> Result<SwapOutcome, String> {
+            panic!("must not swap bundle")
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("avibe-home");
+    let runtime_dir = home.join("runtime");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let lock_path = runtime_dir.join("service.lock");
+    let app_parent = root.path().join("Applications");
+    let backup = app_parent.join(MACOS_ROLLBACK_BACKUP_NAME);
+    std::fs::create_dir_all(&backup).unwrap();
+    let orig = origin();
+
+    // 1. Handover code 2 -> RetryBeforeRollback (failed_starts stays 0) -> post-pause Proceed -> 2nd try succeeds.
+    {
+        let store = UpdateRollbackStore::new(root.path().join("rb-succeeds.json"));
+        store
+            .write(&UpdateRollbackRecord::pending("3.2.15", "3.2.16", Some(predecessor())))
+            .unwrap();
+        let launcher = FakeLauncher::bundled_exiting(LaunchExit::HandoverFailed);
+        let probe = FakeProbe::serving([
+            Served::Nothing,                  // initial probe before launch 1
+            Served::Nothing,                  // poll after launch 1 -> clears HandoverFailed
+            Served::Nothing,                  // post_pause_retry_state -> Proceed
+            Served::Nothing,                  // initial probe before launch 2
+            Served::Ready(Some(bundle_id())), // launch 2 becomes ready
+        ]);
+        let host = runtime_host(probe, launcher.clone(), fast_settings());
+
+        let r1 = boot(&host, Launch).await;
+        assert_eq!(r1.notice.code, BootstrapNoticeCode::RuntimeStopFailed);
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                Launch,
+                &r1,
+                Some(&backup),
+                &NoRollbackOps(&host, false)
+            ),
+            RollbackDecision::RetryBeforeRollback
+        );
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
+
+        let parsed = LoopbackOrigin::parse(&r1.origin).ok();
+        assert_eq!(
+            host.post_pause_retry_state(parsed.as_ref(), Some(&home)).await,
+            PostPauseRetryState::Proceed
+        );
+
+        let r2 = boot(&host, Launch).await;
+        assert_eq!(r2.phase, BootstrapPhase::Ready);
+        assert_eq!(launcher.calls(), 2);
+        cleanup_on_ready(&store, "3.2.16", Some(&app_parent));
+        assert_eq!(store.read().unwrap(), None);
+        assert!(!backup.exists());
+    }
+
+    // 2. Code 2 -> pause -> ordinary failure: failed_starts is 1 (not 2) and nothing was exchanged.
+    {
+        let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
+        store
+            .write(&UpdateRollbackRecord::pending("3.2.15", "3.2.16", Some(predecessor())))
+            .unwrap();
+        let h1 = runtime_host(
+            FakeProbe::serving([Served::Nothing]),
+            FakeLauncher::bundled_exiting(LaunchExit::HandoverFailed),
+            fast_settings(),
+        );
+        let s1 = boot(&h1, Launch).await;
+        assert_eq!(s1.notice.code, BootstrapNoticeCode::RuntimeStopFailed);
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                Launch,
+                &s1,
+                Some(&app_parent),
+                &NoRollbackOps(&h1, false)
+            ),
+            RollbackDecision::RetryBeforeRollback
+        );
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
+
+        let h2 = runtime_host(
+            FakeProbe::serving([Served::Nothing]),
+            FakeLauncher::bundled_exiting(LaunchExit::Failed),
+            fast_settings(),
+        );
+        let s2 = boot(&h2, Launch).await;
+        assert_eq!(s2.notice.code, BootstrapNoticeCode::LauncherExited);
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                Launch,
+                &s2,
+                Some(&app_parent),
+                &NoRollbackOps(&h2, false)
+            ),
+            RollbackDecision::RetryBeforeRollback
+        );
+        let rec = store.read().unwrap().unwrap();
+        assert_eq!(rec.failed_starts, 1, "code 2 must not consume an ordinary failed_start");
+        assert_eq!(rec.state, UpdateRollbackState::PendingVerification);
+
+        // Exiting in between never retries or mutates state.
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                Launch,
+                &s1,
+                Some(&app_parent),
+                &NoRollbackOps(&h1, true)
+            ),
+            RollbackDecision::Exiting
+        );
+    }
+
+    // 3. Refused start (HandoverRefused -> RuntimeOwnershipLost) stays NotEligible.
+    {
+        let store = UpdateRollbackStore::new(root.path().join("rb-refused.json"));
+        store
+            .write(&UpdateRollbackRecord::pending("3.2.15", "3.2.16", Some(predecessor())))
+            .unwrap();
+        let refused_host = runtime_host(
+            FakeProbe::serving([Served::Nothing]),
+            FakeLauncher::bundled_exiting(LaunchExit::HandoverRefused),
+            fast_settings(),
+        );
+        let refused = boot(&refused_host, Launch).await;
+        assert_eq!(refused.notice.code, BootstrapNoticeCode::RuntimeOwnershipLost);
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                Launch,
+                &refused,
+                Some(&app_parent),
+                &NoRollbackOps(&refused_host, false),
+            ),
+            RollbackDecision::NotEligible
+        );
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
+    }
+
+    // 4. Single look after pause:
+    //    - Absent + free lock -> Proceed
+    //    - Ready Mine -> AdoptReady -> adopt_ready_without_launch adopts with 0 launches
+    //    - Anything else or any doubt (Foreign, Unmanaged, Mine unready, Migrating, Unknown,
+    //      timed-out probe, held lock, missing origin/home) -> Abstain
+    let absent_host = runtime_host(
+        FakeProbe::serving([Served::Nothing]),
+        FakeLauncher::bundled(),
+        fast_settings(),
+    );
+    assert_eq!(
+        absent_host.post_pause_retry_state(Some(&orig), Some(&home)).await,
+        PostPauseRetryState::Proceed
+    );
+    assert_eq!(
+        absent_host.post_pause_retry_state(None, Some(&home)).await,
+        PostPauseRetryState::Abstain
+    );
+    assert_eq!(
+        absent_host.post_pause_retry_state(Some(&orig), None).await,
+        PostPauseRetryState::Abstain
+    );
+    assert_eq!(
+        absent_host
+            .post_pause_retry_state(Some(&orig), Some(&root.path().join("missing-home")))
+            .await,
+        PostPauseRetryState::Abstain
+    );
+
+    let adopt_launcher = FakeLauncher::bundled();
+    let adopt_host = runtime_host(
+        FakeProbe::serving([Served::Ready(Some(bundle_id()))]),
+        adopt_launcher.clone(),
+        fast_settings(),
+    );
+    assert_eq!(
+        adopt_host.post_pause_retry_state(Some(&orig), Some(&home)).await,
+        PostPauseRetryState::AdoptReady
+    );
+    let adopted = adopt_host
+        .adopt_ready_without_launch(&avibe_runtime_host::DiscardStatus, &orig)
+        .await;
+    assert!(adopted.is_some_and(|s| s.phase == BootstrapPhase::Ready));
+    assert_eq!(adopt_launcher.calls(), 0, "adoption-only must never spawn a helper");
+
+    // If readiness vanishes or isn't ours before adopt_ready_without_launch, abstain with 0 launches.
+    for vanished in [
+        Served::Nothing,
+        Served::Starting,
+        Served::Migrating,
+        Served::Ready(None),
+        Served::Ready(Some(predecessor())),
+    ] {
+        let l = FakeLauncher::bundled();
+        let h = runtime_host(FakeProbe::serving([vanished]), l.clone(), fast_settings());
+        assert!(h
+            .adopt_ready_without_launch(&avibe_runtime_host::DiscardStatus, &orig)
+            .await
+            .is_none());
+        assert_eq!(l.calls(), 0);
+    }
+
+    for (label, served) in [
+        ("unknown/other-port", Served::Starting),
+        ("migrating", Served::Migrating),
+        ("unmanaged-cli", Served::Ready(None)),
+        ("foreign-predecessor", Served::Ready(Some(predecessor()))),
+        ("own-ui-mismatch", Served::UiMismatch(bundle_id())),
+    ] {
+        let h = runtime_host(FakeProbe::serving([served]), FakeLauncher::bundled(), fast_settings());
+        assert_eq!(
+            h.post_pause_retry_state(Some(&orig), Some(&home)).await,
+            PostPauseRetryState::Abstain,
+            "{label} must abstain"
+        );
+    }
+
+    // Timed-out probe -> Abstain.
+    let timed_out_host = RuntimeHost::new(
+        HeldProbe::holding(0, [Served::Nothing]),
+        FakeLauncher::bundled(),
+        fast_settings(),
+    );
+    assert_eq!(
+        timed_out_host.post_pause_retry_state(Some(&orig), Some(&home)).await,
+        PostPauseRetryState::Abstain
+    );
+
+    // Held service.lock while /ready is Absent -> Abstain.
+    let held_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    held_file.lock().expect("acquire exclusive service.lock");
+    assert_eq!(
+        absent_host.post_pause_retry_state(Some(&orig), Some(&home)).await,
+        PostPauseRetryState::Abstain
+    );
+    drop(held_file);
+    assert_eq!(
+        absent_host.post_pause_retry_state(Some(&orig), Some(&home)).await,
+        PostPauseRetryState::Proceed
+    );
+}

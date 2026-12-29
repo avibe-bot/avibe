@@ -1995,6 +1995,80 @@ fn should_reveal_on_bootstrap_failure(gate: &native_frame::InitialMainWindowGate
     phase == BootstrapPhase::Failed && gate.is_background_startup()
 }
 
+/// Yields `ACTIVITY_BOOTSTRAP` to `ACTIVITY_ROLLBACK_WAIT` while waiting
+/// (bounded) for an already-presented startup receipt failure helper to exit,
+/// then atomically reclaims `ACTIVITY_BOOTSTRAP` (respecting `dialog_pending`).
+/// Returns `None` if Quit/exit interrupted the wait, or `Some(cleared)`.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+async fn wait_for_presented_receipt_exit(
+    app: &AppHandle,
+    activity: &AtomicU8,
+    host: &RuntimeHost,
+    max_wait: Duration,
+) -> Option<bool> {
+    if is_exiting(app) {
+        let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+        return None;
+    }
+    if activity
+        .compare_exchange(
+            ACTIVITY_BOOTSTRAP,
+            ACTIVITY_ROLLBACK_WAIT,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return None;
+    }
+    let cleared = host
+        .wait_for_presented_failure_exit(max_wait, || {
+            is_exiting(app) || activity.load(Ordering::SeqCst) != ACTIVITY_ROLLBACK_WAIT
+        })
+        .await;
+    loop {
+        if is_exiting(app) || activity.load(Ordering::SeqCst) != ACTIVITY_ROLLBACK_WAIT {
+            let _ = activity.compare_exchange(
+                ACTIVITY_ROLLBACK_WAIT,
+                ACTIVITY_IDLE,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            return None;
+        }
+        if !app.state::<Shell>().dialog_pending.load(Ordering::SeqCst) {
+            if activity
+                .compare_exchange(
+                    ACTIVITY_ROLLBACK_WAIT,
+                    ACTIVITY_BOOTSTRAP,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                return None;
+            }
+            if app.state::<Shell>().dialog_pending.load(Ordering::SeqCst) {
+                let _ = activity.compare_exchange(
+                    ACTIVITY_BOOTSTRAP,
+                    ACTIVITY_ROLLBACK_WAIT,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if is_exiting(app) {
+        let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+        return None;
+    }
+    Some(cleared)
+}
+
 /// Yields bootstrap ownership to `ACTIVITY_ROLLBACK_WAIT` between rollback
 /// rounds so Quit (and session-end stop) can interrupt the wait without letting
 /// a second bootstrap, Stop Runtime, or uninstall steal ownership.
@@ -2082,6 +2156,7 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
         };
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let status = {
+            use avibe_runtime_host::bootstrap::PostPauseRetryState;
             use avibe_runtime_host::update_rollback::RollbackDecision as D;
             let (mut collected_pending, mut retried) = (false, false);
             loop {
@@ -2089,7 +2164,20 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
                 if status.phase == BootstrapPhase::Ready {
                     break status;
                 }
-                match updater::handle_launch_failure(&app, &host, trigger, &status).await {
+                let mut decision = updater::handle_launch_failure(&app, &host, trigger, &status).await;
+                if decision == D::WaitPendingLaunch && !collected_pending && host.has_presented_receipt_failure() {
+                    collected_pending = true;
+                    let Some(cleared) =
+                        wait_for_presented_receipt_exit(&app, &activity, &host, Duration::from_secs(5)).await
+                    else {
+                        return;
+                    };
+                    if !cleared {
+                        break status;
+                    }
+                    decision = updater::handle_launch_failure(&app, &host, trigger, &status).await;
+                }
+                match decision {
                     D::RolledBack => return,
                     D::NewRuntimeReady => break host.bootstrap(&sink, BootstrapTrigger::Recovery).await,
                     D::WaitPendingLaunch if !collected_pending => {
@@ -2107,6 +2195,29 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
                         ));
                         if !pause_between_rollback_rounds(&app, &activity, Duration::from_secs(30)).await {
                             return;
+                        }
+                        if status.notice.code == BootstrapNoticeCode::RuntimeStopFailed {
+                            let parsed_origin = LoopbackOrigin::parse(&status.origin).ok();
+                            let home = avibe_runtime_host::current_avibe_home();
+                            match host
+                                .post_pause_retry_state(parsed_origin.as_ref(), home.as_deref())
+                                .await
+                            {
+                                PostPauseRetryState::Proceed => {}
+                                PostPauseRetryState::AdoptReady => {
+                                    if let Some(origin) = parsed_origin.as_ref() {
+                                        if let Some(ready) = host.adopt_ready_without_launch(&sink, origin).await {
+                                            break ready;
+                                        }
+                                    }
+                                    sink.publish(status.clone());
+                                    break status;
+                                }
+                                PostPauseRetryState::Abstain => {
+                                    sink.publish(status.clone());
+                                    break status;
+                                }
+                            }
                         }
                     }
                     _ => break status,

@@ -274,6 +274,20 @@ pub enum RollbackStopOutcome {
     StopFailed,
 }
 
+/// Result of one read-only look at the endpoint and target home's
+/// `service.lock` after the 30 s pause following a handover code-2 failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostPauseRetryState {
+    /// `/ready` is `Absent` and `service.lock` is `Free`; safe to start.
+    Proceed,
+    /// Our own bundled Runtime (`Presence::Mine { ready: true }`) is already
+    /// serving; adopt it without launching anything.
+    AdoptReady,
+    /// Anything else (foreign/unmanaged/unready/migrating/unknown, held or
+    /// unreadable lock, unresolved origin/home, timeout, or stopping); abstain.
+    Abstain,
+}
+
 /// What the last successful bootstrap run adopted: the monitor's baseline.
 #[derive(Clone)]
 struct Adoption {
@@ -544,6 +558,36 @@ impl RuntimeHost {
             s.attempt = None;
         }
         s.attempt.is_some()
+    }
+
+    /// Whether a retained launch attempt has already presented a terminal
+    /// startup receipt failure and is only waiting for its helper process to
+    /// exit.
+    pub fn has_presented_receipt_failure(&self) -> bool {
+        self.launched_runtime()
+            .attempt
+            .as_ref()
+            .is_some_and(|a| a.watch.receipt_failure_presented())
+    }
+
+    /// Waits (bounded by `max_wait`, interruptible by `cancelled` or `stopping`)
+    /// for an already-presented failed launch helper to exit and release its
+    /// launch slot without starting another bootstrap run.
+    pub async fn wait_for_presented_failure_exit(&self, max_wait: Duration, cancelled: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            if !self.has_uncollected_launch() {
+                return true;
+            }
+            if cancelled() || self.launched_runtime().stopping {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return !self.has_uncollected_launch();
+            }
+            sleep(Duration::from_millis(50).min(remaining)).await;
+        }
     }
 
     /// Whether the served Controller last carried this shell's Runtime identity.
@@ -1155,6 +1199,109 @@ impl RuntimeHost {
             Presence::Mine { .. } => RollbackStopOutcome::StopFailed,
             _ => RollbackStopOutcome::Occupied,
         }
+    }
+
+    /// Single look at `/ready` and `<avibe_home>/runtime/service.lock` after
+    /// the 30 s handover-retry pause.
+    ///
+    /// Probes `/ready` first and `service.lock` second so neither a starting
+    /// service (locks before binding `/ready`) nor a stopping service (closes
+    /// `/ready` before releasing `service.lock`) can slip through as free.
+    /// Fails closed (`Abstain`) on any doubt or non-bundled listener.
+    pub async fn post_pause_retry_state(
+        &self,
+        origin: Option<&LoopbackOrigin>,
+        avibe_home: Option<&Path>,
+    ) -> PostPauseRetryState {
+        if self.launched_runtime().stopping {
+            return PostPauseRetryState::Abstain;
+        }
+        let Some(origin) = origin else {
+            return PostPauseRetryState::Abstain;
+        };
+        let launcher = self.launcher.clone();
+        let explicit_home = avibe_home.map(Path::to_path_buf);
+        let (expected_id, home) = tokio::task::spawn_blocking(move || {
+            let resolved = launcher.resolve().ok();
+            let expected_id = resolved
+                .as_ref()
+                .and_then(|r| r.expected_runtime_id().map(str::to_owned));
+            let home = explicit_home.or_else(|| resolved.as_ref().and_then(|r| r.runtime_home()));
+            (expected_id, home)
+        })
+        .await
+        .unwrap_or((None, None));
+        let Some(home) = home else {
+            return PostPauseRetryState::Abstain;
+        };
+        let presence = tokio::time::timeout(
+            self.settings.probe_timeout,
+            self.probe.presence(origin, expected_id.as_deref()),
+        )
+        .await
+        .ok();
+        match presence {
+            Some(Presence::Mine { ready: true }) => PostPauseRetryState::AdoptReady,
+            Some(Presence::Absent) => {
+                let lock_state = tokio::task::spawn_blocking(move || {
+                    if !std::fs::metadata(&home).is_ok_and(|meta| meta.is_dir()) {
+                        return crate::migration::LockState::Unknown;
+                    }
+                    let lock_path = home.join("runtime").join("service.lock");
+                    crate::migration::probe_service_lock_state(&lock_path)
+                })
+                .await
+                .unwrap_or(crate::migration::LockState::Unknown);
+                if lock_state == crate::migration::LockState::Free && !self.launched_runtime().stopping {
+                    PostPauseRetryState::Proceed
+                } else {
+                    PostPauseRetryState::Abstain
+                }
+            }
+            _ => PostPauseRetryState::Abstain,
+        }
+    }
+
+    /// Adoption-only check for our own ready bundled Runtime
+    /// (`Presence::Mine { ready: true }`) at `origin`. Never prepares or spawns
+    /// a launch helper and never hands over; returns `None` if readiness no
+    /// longer holds.
+    pub async fn adopt_ready_without_launch(
+        &self,
+        sink: &dyn StatusSink,
+        origin: &LoopbackOrigin,
+    ) -> Option<BootstrapStatus> {
+        let run = {
+            let mut state = self.launched_runtime();
+            if state.stopping {
+                return None;
+            }
+            state.begin_run()
+        };
+        let launcher_factory = self.launcher.clone();
+        let (resolved, home) = tokio::task::spawn_blocking(move || {
+            let resolved = launcher_factory.resolve().ok();
+            let home = resolved.as_ref().and_then(|r| r.runtime_home());
+            (resolved, home)
+        })
+        .await
+        .ok()?;
+        let presence = self.observe_presence(run, origin, resolved.as_ref()).await;
+        if !self.receipt_run_current(run) || !matches!(presence, Presence::Mine { ready: true }) {
+            return None;
+        }
+        let status = self
+            .adopt(
+                sink,
+                origin,
+                (run, 1),
+                presence,
+                resolved.as_ref(),
+                home.as_deref(),
+                BootstrapNoticeCode::Ready,
+            )
+            .await;
+        (status.phase == BootstrapPhase::Ready).then_some(status)
     }
 
     /// Stops this shell's Runtime, scoped to its identity, for Stop and Quit.
@@ -4125,6 +4272,212 @@ mod tests {
                 "{trigger:?} must never spawn on absent same-home port rebind"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn receipt_handover_failed_waits_for_exit_without_touching_failed_starts() {
+        use crate::launcher::{LaunchExit, LaunchWatch, LaunchedRuntime};
+        use crate::receipt::{
+            ReceiptEvent, StartupReceipt, StartupReceiptOutcome, StartupReceiptReason, StartupReceiptStream,
+        };
+        use crate::update_rollback::{
+            run_rollback_if_eligible, RollbackDecision, RollbackOps, SwapOutcome, UpdateRollbackRecord,
+            UpdateRollbackStore, UPDATE_ROLLBACK_FILE,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        const ORIGIN: &str = "http://127.0.0.1:5123";
+
+        #[derive(Clone)]
+        struct ReceiptHandoverLauncher {
+            watches: Arc<Mutex<Vec<LaunchWatch>>>,
+            launches: Arc<AtomicUsize>,
+            home: PathBuf,
+        }
+        impl RuntimeLauncher for ReceiptHandoverLauncher {
+            fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
+                Ok(Arc::new(self.clone()))
+            }
+            fn owns_private_files(&self) -> bool {
+                true
+            }
+        }
+        impl ResolvedRuntimeLauncher for ReceiptHandoverLauncher {
+            fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError> {
+                Ok(LoopbackOrigin::parse(ORIGIN).expect("origin"))
+            }
+            fn runtime_home(&self) -> Option<PathBuf> {
+                Some(self.home.clone())
+            }
+            fn expected_runtime_id(&self) -> Option<&str> {
+                Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            }
+            fn launch(&self, _hand_over: bool) -> Result<LaunchedRuntime, LaunchError> {
+                let idx = self.launches.fetch_add(1, Ordering::SeqCst);
+                let watch = self.watches.lock().expect("watches")[idx].clone();
+                Ok(LaunchedRuntime { pid: 1, watch })
+            }
+        }
+
+        struct AbsentProbe;
+        #[async_trait::async_trait]
+        impl HealthProbe for AbsentProbe {
+            async fn presence(&self, _origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+                Presence::Absent
+            }
+        }
+
+        struct Ops<'a>(&'a RuntimeHost);
+        impl RollbackOps for Ops<'_> {
+            fn is_exiting(&self) -> bool {
+                false
+            }
+            fn has_uncollected_launch(&self) -> bool {
+                self.0.has_uncollected_launch()
+            }
+            fn check_old_bundle_and_db(
+                &self,
+                _: &Path,
+                _: &str,
+                _: Option<&str>,
+            ) -> Option<crate::migration::DatabaseRevisionCheck> {
+                panic!("handover code 2 must never enter rollback")
+            }
+            fn stop_new_runtime(&self, _: Option<&str>, _: &Path) -> RollbackStopOutcome {
+                panic!("handover code 2 must never enter rollback")
+            }
+            fn persist_skipped_version(&self, _: &str) -> std::io::Result<()> {
+                panic!("handover code 2 must never enter rollback")
+            }
+            fn swap_and_launch_old(&self, _: &Path, _: &str, _: Option<&str>) -> Result<SwapOutcome, String> {
+                panic!("handover code 2 must never enter rollback")
+            }
+        }
+
+        let failed_receipt = ReceiptEvent::Receipt(StartupReceipt {
+            schema_version: 1,
+            outcome: StartupReceiptOutcome::Failed,
+            origin: ORIGIN.to_owned(),
+            reason: Some(StartupReceiptReason::HandoverFailed),
+            pid: None,
+            label: None,
+            path: None,
+            need_bytes: None,
+            nothing_changed: None,
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("avibe-home");
+        std::fs::create_dir_all(home.join("runtime")).unwrap();
+        let app_parent = root.path().join("Applications");
+        std::fs::create_dir_all(&app_parent).unwrap();
+        let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
+        store
+            .write(&UpdateRollbackRecord::pending("3.2.15", "3.2.16", None))
+            .unwrap();
+
+        let w1 = LaunchWatch::with_receipt(StartupReceiptStream::from_events([failed_receipt]));
+        let launcher = ReceiptHandoverLauncher {
+            watches: Arc::new(Mutex::new(vec![w1.clone()])),
+            launches: Arc::new(AtomicUsize::new(0)),
+            home: home.clone(),
+        };
+        let host = RuntimeHost::new(
+            Arc::new(AbsentProbe),
+            Arc::new(launcher.clone()),
+            RuntimeHostSettings {
+                poll_interval: Duration::from_millis(10),
+                ready_timeout: Duration::from_secs(1),
+                probe_timeout: Duration::from_millis(50),
+                ..RuntimeHostSettings::default()
+            },
+        );
+
+        let s1 = host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
+        assert_eq!(s1.notice.code, BootstrapNoticeCode::RuntimeStopFailed);
+        assert!(host.has_presented_receipt_failure());
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &s1,
+                Some(&app_parent),
+                &Ops(&host)
+            ),
+            RollbackDecision::WaitPendingLaunch
+        );
+
+        // Helper exits 200 ms later; wait_for_presented_failure_exit collects it cleanly
+        // without re-entering bootstrap() or launching helper #2 early.
+        let w1_exit = w1.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            w1_exit.record_exit_for_test(LaunchExit::HandoverFailed);
+        });
+        assert!(
+            host.wait_for_presented_failure_exit(Duration::from_secs(5), || false)
+                .await
+        );
+        assert!(!host.has_uncollected_launch());
+        assert_eq!(launcher.launches.load(Ordering::SeqCst), 1);
+
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &s1,
+                Some(&app_parent),
+                &Ops(&host)
+            ),
+            RollbackDecision::RetryBeforeRollback
+        );
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
+
+        // Quitting during wait_for_presented_failure_exit aborts promptly.
+        let stuck_watch = LaunchWatch::with_receipt(StartupReceiptStream::from_events([ReceiptEvent::Receipt(
+            StartupReceipt {
+                schema_version: 1,
+                outcome: StartupReceiptOutcome::Failed,
+                origin: ORIGIN.to_owned(),
+                reason: Some(StartupReceiptReason::HandoverFailed),
+                pid: None,
+                label: None,
+                path: None,
+                need_bytes: None,
+                nothing_changed: None,
+            },
+        )]));
+        let stuck_launcher = ReceiptHandoverLauncher {
+            watches: Arc::new(Mutex::new(vec![stuck_watch])),
+            launches: Arc::new(AtomicUsize::new(0)),
+            home,
+        };
+        let stuck_host = RuntimeHost::new(
+            Arc::new(AbsentProbe),
+            Arc::new(stuck_launcher),
+            RuntimeHostSettings {
+                poll_interval: Duration::from_millis(10),
+                ready_timeout: Duration::from_secs(1),
+                probe_timeout: Duration::from_millis(50),
+                ..RuntimeHostSettings::default()
+            },
+        );
+        let _ = stuck_host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
+        let quit = Arc::new(AtomicBool::new(false));
+        let quit_trigger = quit.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            quit_trigger.store(true, Ordering::SeqCst);
+        });
+        let started = tokio::time::Instant::now();
+        assert!(
+            !stuck_host
+                .wait_for_presented_failure_exit(Duration::from_secs(5), || quit.load(Ordering::SeqCst))
+                .await
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }
 
