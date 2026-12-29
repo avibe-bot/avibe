@@ -114,6 +114,8 @@ export interface MailLetter {
   cut?: boolean;
   /** Only for `mine`: the address it is written from, and its own subject. Neither need be the thread's, and he says yes to these. */
   from?: string | null;
+  /** The name its receiver reads. The partner may be called something else by now. */
+  fromName?: string | null;
   subject?: string | null;
   /** Its subject is another matter than the thread's, not only an answer to it. */
   otherSubject?: boolean;

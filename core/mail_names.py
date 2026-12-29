@@ -154,6 +154,11 @@ def _bots(conn: Connection) -> dict[str, str]:
             if bot.handle not in SYSTEM_BOT_HANDLES and bot.agent.enabled and bot.agent.backend == BOT_BACKEND}
 
 
+def called(conn: Connection, bot: str, main: str) -> str:
+    """How a partner is called wherever its user sees it. The main one may have no name of its own: then it is the page's word for it, `main`."""
+    return _bots(conn).get(bot) or (main if bot == "main" else bot)
+
+
 def mailbox(conn: Connection, bot: str) -> dict:
     rows = conn.execute(select(names).filter_by(bot=bot).order_by(names.c.since, names.c.name)).all()
     return {"bot": bot, "open": any(not row.closed_at for row in rows), "names": [
