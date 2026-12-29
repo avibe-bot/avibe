@@ -23,7 +23,7 @@ TEXT, SIZE, DEPTH, CELLS, RUNS, MARKS = 32 * 1024, 128 * 1024, 10, 5000, 2000, 1
 _SIGNS = frozenset("*_~`#>|[]()!\\-+<")
 _UNSEEN = re.compile("[\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff\x00-\x08\x0b-\x1f\x7f-\x9f]")  # Not the joiners: 👨‍👩‍👧 is one.
 #: More marks at the beginning of a line than we draw. A rule, `- - - - -`, is none of them.
-_DEEP = re.compile(r"^(?![ \t]*(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,})$)(?:[ \t]*(?:>|[*+-](?=[ \t])|\d{1,9}[.)](?=[ \t]))){%d}" % (DEPTH + 1), re.M)
+_DEEP = re.compile(r"^(?!(?:[ \t]*>){0,3}[ \t]*(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,})$)(?:[ \t]*(?:>|[*+-](?=[ \t])|\d{1,9}[.)](?=[ \t]))){%d}" % (DEPTH + 1), re.M)
 _HREF = re.compile(r"(?:https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#](?:(?![\\\"<>])[!-~])*)?|mailto:(?:(?![\\\"<>?@])[!-~])+@[A-Za-z0-9.-]+)\Z")
 _BEHIND = re.compile(r" \(((?:[^<>()]|\([^<>()]*\))*)\)")
 _PLAIN = {"paragraph": "p", "blockquote": "blockquote", "bullet_list": "ul", "ordered_list": "ol", "table": "table", "thead": "thead", "tbody": "tbody", "tr": "tr", "th": "th", "td": "td"}
@@ -229,7 +229,7 @@ def _link(url: str, plain: str, words: str, out, said, *, itself=False, inside=F
     if not itself:
         said.append(url)
     shown = _written(bare)
-    if inside or not _BEHIND.match(f" ({shown})"):
+    if inside or len(shown) > 4100 or not _BEHIND.fullmatch(f" ({shown})"):
         href = None
     if not plain.strip():
         plain, words = bare, shown

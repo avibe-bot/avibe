@@ -58,6 +58,11 @@ def test_no_text_holds_up_the_computer_it_is_written_on(text):
     assert time.perf_counter() - began < 5  # On this Mac the worst takes half a second.
 
 
+def test_an_address_too_long_to_be_followed_is_words():
+    page, _ = mail_html.render("[a](https://a.example/" + "x" * 5000 + ")")
+    assert page.startswith("<p>a (https://a.example/xxx") and "<a" not in page
+
+
 def test_no_sign_that_turns_the_writing_is_kept():
     assert mail_html.clean("a\u202eb\u2066c\ufeff\x07\r\nd\re") == "abc\nd\ne" and mail_html.clean("👨\u200d👩\u200d👧") == "👨\u200d👩\u200d👧"
 

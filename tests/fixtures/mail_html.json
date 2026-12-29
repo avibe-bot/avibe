@@ -1,5 +1,7 @@
 {
 "shown": [
+{"name": "a rule in a quotation", "text": "> - - - - - - - - - - - -\n> a", "html": "<blockquote><hr><p>a</p></blockquote>"},
+{"name": "a bracket that closes too early", "text": "[a](<https://a.example/x)>)", "html": "<p>a (https://a.example/x))</p>"},
 {"name": "an apostrophe in an address", "text": "[cat](https://a.example/Li's?q='x')", "html": "<p><a href=\"https://a.example/Li's?q='x'\">cat</a> (https://a.example/Li's?q='x')</p>"},
 {"name": "brackets in brackets in an address", "text": "[w](https://a.example/a_(b_(c)))", "html": "<p>w (https://a.example/a_(b_(c)))</p>"},
 {"name": "a picture of the web in a link", "text": "[![p](https://a.example/p.png)](https://b.example/)", "html": "<p><a href=\"https://b.example/\">p (https://a.example/p.png)</a> (https://b.example/)</p>"},
