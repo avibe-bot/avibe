@@ -596,8 +596,6 @@ def main() -> int:
             json.dumps({
                 "setup_completed": True,
                 "language": "en",
-                "mode": "self_host",
-                "gateway": {"enabled": False, "runtime_default_applied": True},
             }, indent=2) + "\n",
             encoding="utf-8",
         )
@@ -660,7 +658,7 @@ def main() -> int:
             # ---- SHOT 1: Settings -> Dark (while scrolling) ----
             click_node_by_match(app_proc.pid, label_exact=("Settings",), label_substr=("Settings",), roles=frozenset({"AXLink", "AXButton"}), desc="open Settings (for Dark)")
             time.sleep(1.0)
-            click_node_by_match(app_proc.pid, label_exact=("Dark",), label_substr=("Dark",), roles=frozenset({"AXRadioButton", "AXButton", "AXStaticText"}), desc="select Dark theme")
+            click_node_by_match(app_proc.pid, label_exact=("Dark",), roles=frozenset({"AXRadioButton", "AXButton", "AXStaticText"}), desc="select Dark theme")
             time.sleep(0.8)
             evidence["steps"]["settings_dark_scrolling"] = smooth_scroll_and_capture(
                 pid=app_proc.pid,
@@ -700,7 +698,7 @@ def main() -> int:
             click_node_by_match(app_proc.pid, label_exact=("Settings",), label_substr=("Settings",), roles=frozenset({"AXLink", "AXButton"}), desc="open Settings (for Light)")
             time.sleep(0.8)
             scroll_back_to_top(app_proc.pid, win_bin, scroll_bin)
-            click_node_by_match(app_proc.pid, label_exact=("Light",), label_substr=("Light",), roles=frozenset({"AXRadioButton", "AXButton", "AXStaticText"}), desc="select Light theme")
+            click_node_by_match(app_proc.pid, label_exact=("Light",), roles=frozenset({"AXRadioButton", "AXButton", "AXStaticText"}), desc="select Light theme")
             time.sleep(0.8)
             evidence["steps"]["settings_light_scrolling"] = smooth_scroll_and_capture(
                 pid=app_proc.pid,
@@ -745,15 +743,20 @@ def main() -> int:
             s_light = evidence["steps"]["settings_light_scrolling"]
             c_dark = evidence["steps"]["console_dark_scrolling"]
             c_light = evidence["steps"]["console_light_scrolling"]
-            for name, st in (
-                ("settings_dark_scrolling", s_dark),
-                ("console_dark_scrolling", c_dark),
-                ("settings_light_scrolling", s_light),
-                ("console_light_scrolling", c_light),
+            for name, st, expect_dark in (
+                ("settings_dark_scrolling", s_dark, True),
+                ("console_dark_scrolling", c_dark, True),
+                ("settings_light_scrolling", s_light, False),
+                ("console_light_scrolling", c_light, False),
             ):
                 scrolled = st["anchor_scrolled_out_of_view"] or (st["scroll_delta_y"] is not None and st["scroll_delta_y"] <= -40)
                 if not scrolled:
                     raise RuntimeError(f"{name} did not scroll enough: {st}")
+                luma = st["png"].get("right_pane_mean_luma")
+                if expect_dark and not (isinstance(luma, (int, float)) and luma < 80):
+                    raise RuntimeError(f"{name} expected Dark theme (luma<80), got {luma}")
+                if not expect_dark and not (isinstance(luma, (int, float)) and luma > 180):
+                    raise RuntimeError(f"{name} expected Light theme (luma>180), got {luma}")
             evidence["ok"] = True
         except Exception as exc:
             evidence["ok"] = False
