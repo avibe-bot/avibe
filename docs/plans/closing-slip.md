@@ -50,8 +50,9 @@ time in it is the half hour a maker rests before he is asked.
   once, with the reason (`closing_slip.refused`): nobody would ever wake a Session that sleeps on a wrong name.
 - **An end** (`done`, `dropped`, or `null`) takes the matter out of hand and wakes everybody who waits for it, once, with
   the maker's words and the waiter's own `message`. The last twenty ends stay to be found: who names one meanwhile is woken
-  at once. An end that is said again tells nobody, and a wait that is written again for an end its Session was told of is
-  not kept: by habit it would wake its own Session without end. The same holds for a circle.
+  at once. An end that is said again tells nobody, and the same wait, word for word, for an end its Session was told of is
+  not kept: by habit it would wake its own Session without end. New words for that end mean the next one of its name, so they
+  come back in the same Turn: it is not in hand yet. A circle is told once.
 - **`done` and nobody waits** is told to the Session whose letter began the Turn in which the name first stood, unless the
   maker has written to it since.
 - **The maker** reads `[8 are waiting for your rc36]` above an input when the number has grown. He is asked once for each
