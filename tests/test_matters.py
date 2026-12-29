@@ -510,3 +510,16 @@ def test_a_lead_at_work_on_it_does_not_rest_after_he_was_asked(h):
         assert matters.ask(conn, LEAD, 'rc36', NOW + timedelta(hours=3))
         conn.exec_driver_sql('DELETE FROM matter_news')
         assert not does_nothing(conn, DESIGN, NOW.isoformat())
+
+
+def test_asked_again_in_the_turn_of_his_answer_the_question_is_a_new_one(h):
+    """The wait that has had its answer stays with the old message. On the new one the same words would pass for a habit."""
+    with h.engine.begin() as conn:
+        for number in (77, 88):
+            conn.exec_driver_sql("INSERT INTO agent_messages (number, room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at) "
+                                 "VALUES (?, ?, ?, ?, 'room', 'room', 0, 'n')", (number, f'msg_{number}', DESIGN, DESIGN))
+        matters.wait(conn, DESIGN, 'cards', {'after': 'sesB/77', 'message': 'go'}, NOW)
+        conn.exec_driver_sql("UPDATE session_waits SET came_with = 'msg_his'")
+        matters.moved(conn, 77, 88)
+        matters.wait(conn, DESIGN, 'cards', {'after': 'sesB/88', 'message': 'go'}, NOW)
+        assert [row['address'] for row in matters.waits(conn, DESIGN)] == ['sesB/88']
