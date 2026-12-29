@@ -229,7 +229,11 @@ describe('the surfaces\' copy', () => {
     await expect(loadSurfaceCopy('vaults')).rejects.toThrow('transient network blip');
     read.mockRestore();
 
+    // Retried in the other language, the copy is there in both: also after switching back.
+    await i18n.changeLanguage('en');
     await loadSurfaceCopy('vaults');
+    expect(i18n.t(key as never)).toBe(lookup(en, key));
+    await i18n.changeLanguage('zh');
     expect(i18n.t(key as never)).toBe(lookup(zh, key));
   });
 });

@@ -32,7 +32,7 @@ import { RunningStatus, SidebarStatusNotice, SidebarStatusRow } from './SidebarS
 import { ServiceStartButton } from './ServiceStartButton';
 import { formatStartupRefusalMessage } from '../lib/startupRefusal';
 import { deriveReadinessFromStatus, resolveServiceDisplayState } from '../lib/useServiceReadiness';
-import { lazyPage, resetFailedPages } from '../lib/lazyPage';
+import { lazyPage } from '../lib/lazyPage';
 import { withCopy } from '../i18n/surfaceCopy';
 import { useBots } from '../context/BotsContext';
 import { closeVoiceConsent, useVoiceConsentAsking } from '../lib/voiceConsent';
@@ -1135,9 +1135,8 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
         )}>
           {/* A crashing page only replaces the content area — the sidebar + chrome stay usable, and
               navigating elsewhere clears the error without a manual retry. Key on location.key (not
-              just pathname) so a query-only navigation (e.g. /search?q=…) also resets. A page whose
-              code failed to load is fetched again the next time it is opened. */}
-          <ErrorBoundary variant="page" resetKeys={errorBoundaryResetKeys} onError={resetFailedPages}>
+              just pathname) so a query-only navigation (e.g. /search?q=…) also resets. */}
+          <ErrorBoundary variant="page" resetKeys={errorBoundaryResetKeys}>
             <Outlet />
           </ErrorBoundary>
         </div>

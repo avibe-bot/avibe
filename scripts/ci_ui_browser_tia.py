@@ -214,6 +214,7 @@ WORKBENCH_BUILD_SPECS = frozenset({
     "pending-voice-offline.spec.ts",
     "inbox-skeleton-loading.spec.ts",
     "show-share-loading.spec.ts",
+    "page-file-failure.spec.ts",
 })
 
 # Workbench-general specs excluded from automated dev-server PR targeting
@@ -301,6 +302,7 @@ SPEC_EST_SEC: dict[tuple[str, str], int] = {
     ("workbench-general-build", "inbox-skeleton-loading.spec.ts"): 45,
     ("workbench-general-build", "pending-voice-offline.spec.ts"): 45,
     ("workbench-general-build", "show-share-loading.spec.ts"): 50,
+    ("workbench-general-build", "page-file-failure.spec.ts"): 60,
     ("vault-integrity", "entry.spec.ts"): 45,
     ("vault-integrity", "integrity.spec.ts"): 45,
     ("vault-integrity", "entry-save-layout.spec.ts"): 35,

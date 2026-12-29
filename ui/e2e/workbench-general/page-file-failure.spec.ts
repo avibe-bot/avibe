@@ -110,6 +110,23 @@ test('a file that is gone ends in the card without a loop, and its button loads 
   await expect(composer(page)).toBeVisible();
 });
 
+test('Settings over a page opens again after its file failed once', async ({ page }) => {
+  await serveChat(page);
+  await noPrefetch(page);
+  const settings = await breakFile(page, /\/assets\/settingsRoutePages-[^/]+\.js/);
+  await open(page, '/inbox');
+  await expect(page.getByRole('heading', { name: en.workbench.inbox.title })).toBeVisible();
+  await page.locator('a[href="/settings/general"]').first().click();
+  await expect(card(page)).toBeVisible();
+  settings.broken = false;
+
+  await page.goBack();
+  await expect(card(page)).toHaveCount(0);
+  await page.locator('a[href="/settings/general"]').first().click();
+  await expect(page.locator('a[href="/settings/notifications"]').first()).toBeVisible();
+  await expect(card(page)).toHaveCount(0);
+});
+
 test('a page whose words failed in the background opens with them, never with their keys', async ({ page }) => {
   await serveChat(page);
   const words = await breakFile(page, /\/assets\/inbox-[^/]+\.js/);

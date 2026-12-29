@@ -8,12 +8,13 @@ export type LazyPage<P extends object> = ComponentType<P> & {
   reset: () => void;
 };
 
-/** The components whose load failed in a render, for the page's error boundary. */
+/** The components whose load failed in a render. */
 const failedPages = new Set<() => void>();
 
 /**
- * Forgets every load that failed in a render. The routed page's boundary calls it once it shows
- * the error card, so opening a page again fetches it again instead of repeating the old failure.
+ * Forgets every load that failed in a render. The error boundary (components/ui/error-boundary)
+ * calls it once its fallback is up, so opening the page or dialog again fetches it again instead
+ * of repeating the old failure.
  */
 export function resetFailedPages(): void {
   for (const reset of [...failedPages]) reset();
