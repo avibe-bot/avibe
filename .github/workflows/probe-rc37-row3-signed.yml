@@ -57,8 +57,8 @@ jobs:
           ROW3_V2_DMG: Avibe_3.2.15-rc.41_aarch64-apple-darwin.dmg
           ROW3_V2_SHA256: 6e9437915d1c62a7f489618d8a367b3e1330720bfa3045a07621adcd2e6bf96c
           ROW3_EXPECT_DB_SUBSTR: "0159"
-          ROW3_REQUIRE_BUTTON: "0"
-          ROW3_T1_ONLY: "0"
+          ROW3_REQUIRE_BUTTON: "1"
+          ROW3_T1_ONLY: "1"
           ROW3_WITH_OPENCODE: "0"
           ROW3_BACK_SH_SHA256: 510faf29972c43a997571e198346cd6fae49da043fe7f87ad55767044fc18300
           ROW3_EVIDENCE_DIR: ${{ runner.temp }}/row3-evidence
