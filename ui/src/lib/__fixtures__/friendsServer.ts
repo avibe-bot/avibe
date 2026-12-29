@@ -706,7 +706,7 @@ export const FRIENDS_SCENE_FIXTURES = {
   pairAgain: { available: false, reason: 'pair_again', cannot_check: false, friends: [], proposals: [], blocked: [] } satisfies FriendsSnapshot,
   notOffered: { available: false, reason: 'not_offered', cannot_check: false, friends: [], proposals: [], blocked: [] } satisfies FriendsSnapshot,
   later: { available: false, reason: 'later', cannot_check: false, friends: [], proposals: [], blocked: [] } satisfies FriendsSnapshot,
-  waitingProposal: {
+  waitingProposals: {
     available: true,
     cannot_check: false,
     friends: [{
@@ -718,6 +718,8 @@ export const FRIENDS_SCENE_FIXTURES = {
     proposals: [{
       id: 'prop_1', bot: 'product', address: 'desk@atlas',
       reason: 'Atlas support handles our after-sales tickets directly.', at: '2026-12-24T14:15:00Z', session: 'ses_product',
+    }, {
+      id: 'prop_2', bot: 'money', address: 'books@nimbus', reason: '', at: '2026-12-24T13:00:00Z', session: null,
     }],
    
     blocked: [],

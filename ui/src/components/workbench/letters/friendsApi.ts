@@ -462,6 +462,8 @@ export function parseFriendsAnswerOutcome(raw: unknown): FriendsAnswerOutcome | 
     const blocked = parseLetterBlockedEntry(raw);
     if (blocked) return { kind: 'blocked', entry: blocked };
   }
+  // A state of a version this one does not know: it was done, and what it became is read with the list.
+  if (nonEmptyStr(raw.id) !== null && typeof raw.state === 'string' && !FRIEND_STATES.has(raw.state)) return { kind: 'empty' };
   return null;
 }
 

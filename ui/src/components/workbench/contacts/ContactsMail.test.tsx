@@ -72,7 +72,7 @@ function serve(path: string, init?: RequestInit): Response {
     state.seen.push(JSON.parse(String(init?.body)).id);
     return answer({ ok: true });
   }
-  if (route === '/api/mail/friends') return answer({ cannot_check: false, friends: [friend], requests: [], proposals: [], sent: [], blocked: state.blocked });
+  if (route === '/api/mail/friends') return answer({ cannot_check: false, friends: [friend], proposals: [], sent: [], blocked: state.blocked });
   if (route === '/api/mail/friends/count') return answer({ waiting: 0 });
   if (route === '/api/mail/strangers') return state.strangers ? answer({ count: 1, senders: [] }) : answer({ available: false, reason: 'not_offered' });
   if (route === '/api/mail/quiet') return answer({ count: 0, senders: [] });
@@ -607,7 +607,7 @@ describe('addresses of 「邮件」', () => {
     expect(mailPath(read('?view=mail&tab=junk&friend=f1&like=L')!)).toBe('/contacts?view=mail&tab=junk&friend=f1');
   });
 
-  it.each(['', '?view=requests', '?friend=f1', '?sent=s1', '?blocked=b1'])('%s is something else', (search) => {
+  it.each(['', '?ask=q1', '?friend=f1', '?blocked=b1'])('%s is something else', (search) => {
     expect(read(search)).toBeNull();
   });
 });

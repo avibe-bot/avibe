@@ -587,7 +587,6 @@ export function ThreadView({
   const warned = posing || thread.reason === 'new_key';
   // He knows the address, but its domain offers no proof: it lies with the strangers and is in Contacts all the same.
   const waits = thread.reason === 'outside_waits';
-  const outside = about.kind === 'address' || about.kind === 'person';
   const last = thread.letters.length - 1;
   // Of a long thread the middle is one line: the first, that line, the two before the newest, the newest.
   const KEEP = 4;

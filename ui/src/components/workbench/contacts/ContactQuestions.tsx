@@ -121,7 +121,7 @@ export function ProposedContact({ proposal, partnerName, avatar, pending, focuse
   const reason = sanitizeDisplayText(proposal.reason).trim();
   const words = { partner: partnerName, address: proposal.address };
   return (
-    <Question id={proposal.id} focused={focused} error={error} lead={<BotAvatar avatar={avatar} name={partnerName} size={40} inList />}>
+    <Question id={proposal.id} focused={focused} error={error} lead={<BotAvatar avatar={avatar ?? null} name={partnerName} size={40} inList />}>
       <p className="whitespace-pre-wrap text-sm leading-relaxed text-foreground [overflow-wrap:anywhere]">
         {reason ? t('contacts.mailFriends.proposal.withReason', { ...words, reason }) : t('contacts.mailFriends.proposal.plain', words)}
       </p>

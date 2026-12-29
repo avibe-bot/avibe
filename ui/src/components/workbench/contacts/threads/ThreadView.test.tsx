@@ -53,11 +53,12 @@ describe('a mail thread, open', () => {
 
   it('says that the partner was not woken only until our partner has written in it, and the day of deletion whenever there is one', () => {
     render(view(strange([letter(false, zhou)])));
-    expect(status()).toContain('没有叫醒Vibey');
+    expect(facts()).toBe('不在通讯录里，以后来信不叫醒伙伴，也不提醒你。');
     expect(status()).toContain('自动删除');
     cleanup();
     render(view(strange([letter(false, zhou), letter(true, zhou, { state: 'sent' })], { deleteOn: null })));
     expect(status()).toBe('不在通讯录里');
+    expect(facts()).toBe('');
     cleanup();
     // A letter of ours older than the ones that are loaded counts, and a day of deletion that is there is shown.
     render(view(strange([letter(false, zhou)], { ours: true })));
@@ -122,10 +123,10 @@ describe('a mail thread, open', () => {
     expect(document.querySelector('[data-thread-act]')).toBeNull();
   });
 
-  it('says of another Avibe that is no friend what its letters are, also among all the letters', () => {
+  it('says of another Avibe that is not in Contacts what its letters are, also among all the letters', () => {
     const avibe: MailParty = { kind: 'stranger', name: '阿树', address: 'shu@tree-lab', proven: true };
     render(view(strange([letter(true, avibe), letter(false, avibe)], { box: 'all', reason: null, deleteOn: null })));
-    expect(facts()).toContain('不是好友');
+    expect(facts()).toContain('不在通讯录里。');
     expect(facts()).toContain('tree-lab');
     cleanup();
     // Only ours so far: nothing came, so nothing is said of where it came from.

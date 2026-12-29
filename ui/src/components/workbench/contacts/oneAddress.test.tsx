@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-// An entry in Contacts is one address: another partner of a friend's Avibe comes in with nobody asked, and a block says what it takes.
+// An entry in Contacts is one address, there at one tap with nobody asked and nobody told, and a block says what it takes.
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,30 +19,22 @@ describe('one address, one entry', () => {
   beforeEach(() => i18n.changeLanguage('zh'));
   afterEach(cleanup);
 
-  it('takes another partner of a friend’s Avibe in at once: no note, no sender, no request', async () => {
-    const found = parseFriendFindResult({ result: 'beside', avibe: 'rk', address: 'testt@rk' })!;
-    const onAddFriend = vi.fn();
-    const onAddBeside = vi.fn().mockResolvedValue({ ok: true, data: friend('testt@rk') });
-    const onAddedPerson = vi.fn();
+  it('takes an address in at once: no note, no sender, no request', async () => {
+    const found = parseFriendFindResult({ result: 'found', avibe: 'rk', same_owner: false })!;
+    const onAddFriend = vi.fn().mockResolvedValue({ ok: true, data: friend('testt@rk') });
+    const onAdded = vi.fn();
     render(
-      <AddFriendDialog
-        open
-        onOpenChange={() => {}}
-        onFindFriend={async () => ({ ok: true, data: found })}
-        onAddFriend={onAddFriend}
-        onAddBeside={onAddBeside}
-        onAddedPerson={onAddedPerson}
-        senders={[{ bot: 'main', address: 'pm@alex', name: '歪比' }]}
-      />,
+      <AddFriendDialog open onOpenChange={() => {}} onFindFriend={async () => ({ ok: true, data: found })} onAddFriend={onAddFriend} onAdded={onAdded} />,
       { wrapper: MemoryRouter },
     );
+    expect(screen.queryByText(/它来信会叫醒伙伴/)).toBeNull(); // Not before there is somebody to add.
     fireEvent.change(screen.getByLabelText('对方给你的地址'), { target: { value: 'testt@rk' } });
-    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('rk 上已经有你的好友，对方不用再同意。加进来以后，它来信就叫醒伙伴。'), { timeout: 3000 });
-    expect(screen.queryByText('从 pm@alex 发出')).toBeNull();
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('有 rk 这台 Avibe。testt 在不在，要它回信才知道。'), { timeout: 3000 });
+    expect(screen.getByText('加进来以后，它来信会叫醒伙伴，伙伴也能直接给它写信。')).toBeTruthy();
+    expect(screen.getAllByRole('textbox')).toHaveLength(2); // The address, and how he calls it.
     fireEvent.click(screen.getByRole('button', { name: '加进通讯录' }));
-    await waitFor(() => expect(onAddedPerson).toHaveBeenCalled());
-    expect(onAddBeside).toHaveBeenCalledWith({ address: 'testt@rk' });
-    expect(onAddFriend).not.toHaveBeenCalled();
+    await waitFor(() => expect(onAdded).toHaveBeenCalled());
+    expect(onAddFriend).toHaveBeenCalledWith({ address: 'testt@rk' });
   });
 
   it('says whether a block takes one address or the whole Avibe', () => {
