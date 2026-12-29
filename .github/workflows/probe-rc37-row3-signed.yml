@@ -23,7 +23,7 @@ jobs:
     name: Row 3 signed macOS App press gate (V1 <-> V2 + Watch & Command Task)
     if: github.repository == 'avibe-bot/avibe'
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -44,7 +44,7 @@ jobs:
           which opencode
           opencode --version
 
-      - name: Run Row A.6 BUTTON + B.12 OpenCode 3-way cut (REAL rc41 <-> rc42 + Watch, Command Task, OpenCode, #6930)
+      - name: Run 10-hop rc41 -> rc42 button handover frequency & recovery probe (OpenCode mid-command)
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
@@ -60,12 +60,13 @@ jobs:
           ROW3_REQUIRE_BUTTON: "1"
           ROW3_T1_ONLY: "0"
           ROW3_WITH_OPENCODE: "1"
+          HANDOVER_HOPS: "10"
           ROW3_BACK_SH_SHA256: 510faf29972c43a997571e198346cd6fae49da043fe7f87ad55767044fc18300
           ROW3_EVIDENCE_DIR: ${{ runner.temp }}/row3-evidence
         run: |
           uv run --no-project --python 3.12 \
             --with sqlalchemy --with alembic --with httpx --with packaging --with pyyaml --with psutil \
-            python scripts/_probe_rc37_row3_signed.py
+            python scripts/_probe_handover_10x.py
 
       - name: Upload Row 3 signed-App evidence
         if: always()
