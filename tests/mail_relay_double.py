@@ -1,5 +1,6 @@
 """In-process mail relay at the paired HTTPS socket boundary. No plaintext API."""
 
+import asyncio
 import hashlib
 import http.client
 import io
@@ -562,3 +563,8 @@ class RelayDouble:
                     del self.rows[key]
             results.append(dict(id=key, status=200))
         return (409 if all(r["status"] == 409 for r in results) else 200), {"results": results}
+
+
+async def run_sync(operation):
+    """As narrow as `RuntimeWorkSupervisor.run_sync`: one call, and nothing with it. A wider stand-in hid that no card was ever noted as shown."""
+    return await asyncio.to_thread(operation)

@@ -1343,7 +1343,7 @@ class SessionTurnManager:
         state.computer_use_admission_closed = True
         turn = self.in_flight.get(raw_session_id)
         if turn is not None:
-            turn.computer_use_admission_closed = True
+            self._close_turn_computer_use_admission(turn)
 
     async def acquire_lifecycle_admission(
         self,
@@ -1422,6 +1422,9 @@ class SessionTurnManager:
                     raw_session_id,
                     state,
                 )
+            # Only a committed archive revokes input; failed transitions reopen admission.
+            if turn is not None and self.in_flight.get(raw_session_id) is turn:
+                self._close_turn_computer_use_admission(turn)
             return result
         except BaseException:
             state.computer_use_admission_closed = was_computer_use_admission_closed
@@ -7143,17 +7146,15 @@ class SessionTurnManager:
                 else:
                     if stop_context.platform_specific is None:
                         stop_context.platform_specific = {}
-                    stop_context.platform_specific.update(
-                        {
-                            "turn_token": logical_turn_id,
-                            "agent_runtime_turn_key": str(
-                                durable_turn.get("runtime_key") or ""
-                            ),
-                            "agent_runtime_turn_token": str(
-                                durable_turn.get("runtime_turn_id") or ""
-                            ),
-                        }
-                    )
+                    stop_context.platform_specific["turn_token"] = logical_turn_id
+                    runtime = (str(durable_turn.get("runtime_key") or ""), str(durable_turn.get("runtime_turn_id") or ""))
+                    # A Turn that outlived its Avibe still names that one's runtime turn. Stamped with it, the Stop's own
+                    # ending would be dropped here as a superseded one, and the Turn would never end.
+                    owns = getattr(getattr(self.controller, "agent_service", None), "runtime_turn_is_current", None)
+                    if not callable(owns) or owns(*runtime):
+                        stop_context.platform_specific.update(
+                            agent_runtime_turn_key=runtime[0], agent_runtime_turn_token=runtime[1],
+                        )
         return runtime_turn, stop_context, unavailable_reason
 
     async def _signal_interrupt(
@@ -8059,6 +8060,15 @@ class SessionTurnManager:
 
     def _close_turn_computer_use_admission(self, turn: Turn) -> None:
         turn.computer_use_admission_closed = True
+        try:
+            computer_server = getattr(self.controller, "computer_use_server", None)
+            interrupt = getattr(computer_server, "interrupt_desktop_input", None)
+            if callable(interrupt):
+                session_id = self.controller._session_id_from_context(turn.context)
+                if session_id and self.in_flight.get(session_id) is turn:
+                    interrupt(session_id)
+        except Exception:
+            logger.warning("Could not interrupt desktop input on Turn closure", exc_info=True)
         script_sessions = getattr(self.controller, "computer_script_sessions", None)
         invalidate_turn = getattr(script_sessions, "invalidate_turn", None)
         if callable(invalidate_turn):
@@ -14751,6 +14761,7 @@ class SessionTurnManager:
                     entry = self.in_flight.get(session_id)
                     if entry is not None and entry.task is asyncio.current_task():
                         entry.finishing = True
+                        self._close_turn_computer_use_admission(entry)
                     self._mark_model_hub_turn_finishing(
                         context, fallback_turn_id=logical_turn_id
                     )
@@ -17137,6 +17148,8 @@ class SessionTurnManager:
             settled_by=(
                 str((sink or {}).get("settled_by") or "")
                 or (current.cancel_settled_by if current is not None else None)
+                # A Turn that outlived its Avibe has no runner here to say that it was stopped; its ending says so.
+                or (SETTLED_BY_STOPPED if latched_settlement == SETTLED_BY_STOPPED else None)
             ),
             terminal_evidence=(
                 dict(latch.get("terminal_evidence") or {})
@@ -17313,6 +17326,7 @@ class SessionTurnManager:
                 current = self.in_flight.get(session_id)
                 if current is not None and current.task is asyncio.current_task():
                     current.finishing = True
+                    self._close_turn_computer_use_admission(current)
                 await self._join_pending_native_start(turn_token)
                 await self._join_terminal_cleanup(turn_token)
                 sink = self.get_turn_sink(session_key)

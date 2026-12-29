@@ -17,6 +17,7 @@ from core.handlers import mail as handler
 from core.mail_exchange import State
 from core.mail_sending_lane import OutgoingMail
 from storage import models
+from tests.mail_relay_double import run_sync
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_outside import _contact, _last, post as post
 from tests.test_mail_strangers import _rows, _wakes, shell as shell
@@ -24,6 +25,14 @@ from tests.test_mail_strangers import _rows, _wakes, shell as shell
 LI, WU = "li@acme.example", "wu@other.example"
 SCOPE = dict(backend_origin="https://backend.test", local_instance_id="Two")
 FAILED = mail.mail_failures.WAITING
+
+
+def test_the_stand_in_is_no_wider_than_what_it_stands_for():
+    import inspect
+
+    from core.runtime_work import RuntimeWorkSupervisor
+
+    assert list(inspect.signature(RuntimeWorkSupervisor.run_sync).parameters) == ["self", *inspect.signature(run_sync).parameters]
 
 
 @pytest.fixture
@@ -35,7 +44,7 @@ def out(homes, post, shell, monkeypatch, tmp_path):  # noqa: F811
     _contact(homes, "Li@Acme.example")
     with homes.services["Two"].engine.begin() as conn:
         conn.execute(models.state_meta.insert().values(key="letters.sending", value_json="true", updated_at="now"))
-    work = SimpleNamespace(engine=None, service=None, stopped=False, beside=[], _translate=None, supervisor=SimpleNamespace(run_sync=asyncio.to_thread, notify_lane_after=lambda lane, delay: None))
+    work = SimpleNamespace(engine=None, service=None, stopped=False, beside=[], _translate=None, supervisor=SimpleNamespace(run_sync=run_sync, notify_lane_after=lambda lane, delay: None))
     lane = OutgoingMail(work)
 
     def run(steps=10):
@@ -88,6 +97,61 @@ def test_a_mail_goes_out_once_with_everything_that_was_written(out, tmp_path):
     assert out.standing() == ("accepted", None, False, "sent") and out.run() == 0 and len(out.relay.amazon) == 1
     row, = _rows(out.homes, "Two", "outgoing")
     assert (row.to_addr, row.peer_instance_id, row.from_addr) == ("Li@acme.example", LI, "bob@two.avibe.email") and row.peer_message_id.endswith("@ap-southeast-1.amazonses.com>")
+
+
+def test_nobody_gets_a_mail_from_an_address_alone(out, monkeypatch):
+    """The main partner has no name of its own until its user gives it one, and is called 歪比 on his page. On test-app its mails would have left without any."""
+    from core import mail_names
+    from tests.test_mail_pages import _open, _threads
+
+    monkeypatch.setattr(mail_names, "_bots", lambda conn: {"main": "", "bob": "", "coo": "运营官"})
+    assert [mail_names.called(None, bot, "歪比") for bot in ("main", "bob", "coo")] == ["歪比", "bob", "运营官"]
+    out.send()
+    assert out.relay.amazon[0]["display"] == "bob"
+    monkeypatch.setattr(mail_names, "_bots", lambda conn: {"bob": name})
+    for name in ("<>:@", "\u202e", "=?UTF-8?B?YQ==?=", "  "):  # Nothing of these may go out. And no other name than his page shows him.
+        out.send(go=False)
+    assert {letter["fromName"] for row in _threads(out.homes) for letter in _open(out.homes, row["id"])["letters"]} == {"bob"}
+    # The page's word for the main one, in the language of this Avibe.
+    monkeypatch.setattr(mail_names, "_bots", lambda conn: {"main": ""})
+    monkeypatch.setattr(mail_names, "writer", lambda conn, bot: "bot")
+    monkeypatch.setattr(mail, "_sender", lambda conn, session: "main")
+    monkeypatch.setattr(mail_sending, "forbidden", lambda *who: None)
+    with out.homes.use("Two").engine.connect() as conn:
+        said = [mail_sending.draft(conn, mail_sending.Binding(**SCOPE), "two", "ses_main", LI, "Hello.", "x", None, *more).display for more in ((), ("zh",))]
+    assert said == ["Vibey", "歪比"]
+
+
+def test_whatever_he_can_approve_is_taken():
+    """avibe.bot holds the same table, byte for byte. After he has pressed Send nothing may be refused that could have been known before."""
+    from core.mail_people import ordinary
+
+    table = json.loads((Path(__file__).parent / "fixtures/mail_outgoing.json").read_text())
+    assert [mail_sending._clean(name, 100, "<>\"\\,;:@") for name in table["display"]] == table["display"]
+    assert [mail_sending._clean(line, mail.MAX_SUBJECT_CHARS) for line in table["subject"]] == table["subject"]
+    assert all(map(ordinary, table["address"]["goes"])) and not any(ordinary(one) for one in table["address"]["never"][:3])
+
+
+def test_an_old_office_name_hears_before_it_writes(out):
+    with out.homes.use("Two").engine.begin() as conn:
+        conn.execute(models.mail_names.update().filter_by(bot="bob").values(name="admin"))
+    code, said = out.send()
+    assert code == 1 and 'under the name "admin"' in said and "Writes from this" in said and not out.relay.amazon
+    with out.homes.use("Two").engine.begin() as conn:
+        conn.execute(models.mail_names.update().filter_by(bot="bob").values(name="bot"))
+    assert out.send()[0] == 0 and out.relay.amazon[0]["name"] == "bot"
+
+
+def test_the_page_shows_the_name_that_went_out(out, monkeypatch):
+    from core import mail_names
+    from tests.test_mail_pages import _open, _threads
+
+    monkeypatch.setattr(mail_names, "_bots", lambda conn: {"bob": "歪比（alex 的 AI）"})
+    out.send()
+    monkeypatch.setattr(mail_names, "_bots", lambda conn: {"bob": "Somebody else"})  # Called anew since.
+    call, = out.relay.amazon
+    letter, = _open(out.homes, _threads(out.homes)[0]["id"])["letters"]
+    assert call["display"] == letter["fromName"] == "歪比（alex 的 AI）"
 
 
 def test_the_command_does_not_wait_for_what_nobody_knows(out, monkeypatch):

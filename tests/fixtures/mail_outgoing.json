@@ -1,0 +1,96 @@
+{
+ "names": {
+  "words": [
+   "abuse",
+   "admin",
+   "administrator",
+   "donotreply",
+   "hostmaster",
+   "mailer",
+   "mailerdaemon",
+   "noreply",
+   "postmaster",
+   "root",
+   "security",
+   "webmaster"
+  ],
+  "part": "avibe",
+  "writes": [
+   "bot",
+   "main",
+   "waibi",
+   "vibey",
+   "mail",
+   "coo",
+   "wai",
+   "support",
+   "billing",
+   "sales",
+   "hello",
+   "money",
+   "account",
+   "official",
+   "state",
+   "42",
+   "x-1",
+   "rooter",
+   "my-admin",
+   "admin-li",
+   "securityteam",
+   "mailers"
+  ],
+  "never": [
+   "postmaster",
+   "post-master",
+   "no-reply",
+   "noreply",
+   "mailer-daemon",
+   "root",
+   "webmaster",
+   "admin",
+   "ad-min",
+   "administrator",
+   "security",
+   "avibe",
+   "av-ibe-team",
+   "my-avibe",
+   "avibe-support"
+  ]
+ },
+ "display": [
+  "歪比",
+  "歪比（alex 的 AI）",
+  "李工 (Sales)",
+  "O'Neil & Sons",
+  "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+  "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+  "👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧",
+  "no-reply"
+ ],
+ "subject": [
+  "周五的会",
+  "Re: 你好",
+  "\"Offer\" <new>, 50%; a@b",
+  "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+  "字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字",
+  "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+  ""
+ ],
+ "address": {
+  "goes": [
+   "li@acme.example",
+   "Li.Lee+tag@Acme.example",
+   "o'neil@xn--fiqs8s.example",
+   "a/b@acme.example",
+   "x@a.xn--fiqs8s"
+  ],
+  "never": [
+   "x@1.2.3.4",
+   "x@example.123",
+   "x@acme",
+   "li@avibe.email",
+   "bot@test.avibe.email",
+   "=?a?=@acme.example"
+  ]
+ }
+}

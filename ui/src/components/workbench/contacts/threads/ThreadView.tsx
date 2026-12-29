@@ -177,7 +177,7 @@ function LetterHead({
   const { t } = useTranslation();
   // A mail without a usable sender: there is no name and no address to show, the thread's head says why.
   const nobody = !letter.mine && letter.who.nobody === true;
-  const name = letter.mine ? partner.name : nobody ? t('contacts.mail.thread.noSender') : partyName(letter.who);
+  const name = letter.mine ? letter.fromName ?? partner.name : nobody ? t('contacts.mail.thread.noSender') : partyName(letter.who);
   const posing = !letter.mine && Boolean(letter.who.known) && !letter.who.proven;
   const domain = letter.who.address.split('@').pop() ?? '';
   // A name is a way to that one's letters only where it leads somewhere: among all letters, to somebody with a card;
@@ -517,7 +517,7 @@ function OpenLetter({
 
 function FoldedLetter({ letter, thread, now, onOpen }: { letter: MailLetter; thread: MailThread; now: number; onOpen: () => void }) {
   const { t } = useTranslation();
-  const name = letter.mine ? thread.partner.name : letter.who.nobody ? t('contacts.mail.thread.noSender') : partyName(letter.who);
+  const name = letter.mine ? letter.fromName ?? thread.partner.name : letter.who.nobody ? t('contacts.mail.thread.noSender') : partyName(letter.who);
   return (
     <li data-letter={letter.id}>
       <button

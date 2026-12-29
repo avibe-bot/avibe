@@ -1139,4 +1139,126 @@ describe('VaultSandboxClient authorizeStandardReveal', () => {
       },
     ]);
   });
+
+  it('forwards existingAaguid on passkeyRotate RPCs ONLY when defined and validates confirmUnverifiedStore as boolean', async () => {
+    const rotateOps = [
+      'status',
+      'authorizePasskeyRotate',
+      'createReplacementPasskey',
+      'verifyReplacementPasskey',
+      'cancelPasskeyRotate',
+    ];
+    const rotateContext = {
+      v: 1 as const,
+      purpose: 'vault-passkey-rotate-authorize' as const,
+      rotationId: 'rot_1',
+      challengeId: 'chg_1',
+      nonce: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      expiresAt: '2026-12-29T06:00:00.000Z',
+      rpId: 'sandbox.avibe.bot',
+      origin: 'https://sandbox.avibe.bot',
+      vaultHost: 'localhost',
+      protectedCount: 1,
+      oldRootSha256: '0'.repeat(64),
+      factors: [{ factorId: 'fac_1', credentialId: 'Y3JlZA==' }],
+    };
+    const validAuthz = {
+      rotationId: 'rot_1',
+      challengeId: 'chg_1',
+      assertion: validResult.assertion,
+    };
+    const validCreate = {
+      rotationId: 'rot_1',
+      newWrapMeta: '{"v":1,"copies":[]}',
+      registration: {
+        challenge_id: 'reg_1',
+        credential: { id: 'cred', rawId: 'Y3JlZA==', type: 'public-key' as const, response: {} },
+      },
+      tag1: 'a'.repeat(64),
+      confirmUnverifiedStore: true,
+    };
+
+    // 1. Legacy 1-key rotation (existingAaguid omitted): ZERO extra fields sent to pinned 06c70f76!
+    const legacyAuthz = client(rotateOps, validAuthz);
+    await legacyAuthz.instance.authorizePasskeyRotate({ context: rotateContext, wrapMeta: '{"v":1}' }, 'win-1');
+    expect(legacyAuthz.request.mock.calls[0]?.[1]).toEqual({ context: rotateContext, wrapMeta: '{"v":1}' });
+    expect(legacyAuthz.request.mock.calls[0]?.[1]).not.toHaveProperty('existingAaguid');
+
+    const legacyCreate = client(rotateOps, validCreate);
+    const created = await legacyCreate.instance.createReplacementPasskey({
+      rotationId: 'rot_1',
+      serverNonce: 'srv_1',
+      vaultUserHandle: 'vh_1',
+      authzRegistrationOptions: { challenge_id: 'reg_1' },
+    });
+    expect(created).toMatchObject({ confirmUnverifiedStore: true });
+    expect(legacyCreate.request.mock.calls[0]?.[1]).not.toHaveProperty('existingAaguid');
+
+    // 2. Explicit 2-key mode with uppercase/whitespace existingAaguid: normalized to lowercase canonical UUID.
+    const twoKeyAuthz = client(rotateOps, validAuthz);
+    await twoKeyAuthz.instance.authorizePasskeyRotate(
+      {
+        context: rotateContext,
+        wrapMeta: '{"v":1}',
+        existingProviderId: 'apple_passwords',
+        existingAaguid: '  FBFC3007-154E-4ECC-8C0B-6E020557D7BD ',
+      },
+      'win-2',
+    );
+    expect(twoKeyAuthz.request.mock.calls[0]?.[1]).toEqual({
+      context: rotateContext,
+      wrapMeta: '{"v":1}',
+      existingProviderId: 'apple_passwords',
+      existingAaguid: 'fbfc3007-154e-4ecc-8c0b-6e020557d7bd',
+    });
+
+    // 3. Null, empty, or malformed existingAaguid is omitted (never sent as null/garbage to sandbox).
+    for (const badAaguid of [null, '', '  ', 'not-a-uuid']) {
+      const sanitizedAuthz = client(rotateOps, validAuthz);
+      await sanitizedAuthz.instance.authorizePasskeyRotate(
+        {
+          context: rotateContext,
+          wrapMeta: '{"v":1}',
+          existingProviderId: null,
+          existingAaguid: badAaguid,
+        },
+        'win-3',
+      );
+      expect(sanitizedAuthz.request.mock.calls[0]?.[1]).toEqual({
+        context: rotateContext,
+        wrapMeta: '{"v":1}',
+        existingProviderId: null,
+      });
+      expect(sanitizedAuthz.request.mock.calls[0]?.[1]).not.toHaveProperty('existingAaguid');
+
+      const sanitizedCreate = client(rotateOps, validCreate);
+      await sanitizedCreate.instance.createReplacementPasskey({
+        rotationId: 'rot_1',
+        serverNonce: 'srv_1',
+        vaultUserHandle: 'vh_1',
+        authzRegistrationOptions: { challenge_id: 'reg_1' },
+        existingProviderId: null,
+        existingAaguid: badAaguid,
+      });
+      expect(sanitizedCreate.request.mock.calls[0]?.[1]).toEqual({
+        rotationId: 'rot_1',
+        serverNonce: 'srv_1',
+        vaultUserHandle: 'vh_1',
+        authzRegistrationOptions: { challenge_id: 'reg_1' },
+        existingProviderId: null,
+      });
+      expect(sanitizedCreate.request.mock.calls[0]?.[1]).not.toHaveProperty('existingAaguid');
+    }
+
+    // 4. Rejects non-boolean confirmUnverifiedStore from sandbox.
+    const badCreate = client(rotateOps, { ...validCreate, confirmUnverifiedStore: 'true' });
+    await expect(
+      badCreate.instance.createReplacementPasskey({
+        rotationId: 'rot_1',
+        serverNonce: 'srv_1',
+        vaultUserHandle: 'vh_1',
+        authzRegistrationOptions: { challenge_id: 'reg_1' },
+      }),
+    ).rejects.toMatchObject({ code: 'passkey_rotate_result_invalid' });
+  });
 });

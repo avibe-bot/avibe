@@ -345,6 +345,8 @@ export interface VaultPasskeyKeySummary {
   last_verified_at: string | null;
   /** UTC ISO timestamp when this key was marked failed/drifted, when reported by the server. */
   drifted_at?: string | null;
+  /** Optional 4-lowercase-hex suffix matching the password manager entry name; null for legacy keys. */
+  name_tag?: string | null;
   status: VaultPasskeyKeyStatus | string;
   verified_browser_count: number;
   verified_device_count: number;
@@ -417,6 +419,8 @@ export interface VaultPasskeyChangeBeginResult {
   authorizing_factor_id?: string;
   existing_provider_id?: VaultPasskeyProviderId | null;
   surviving_provider_id?: VaultPasskeyProviderId | null;
+  existing_aaguid?: string | null;
+  surviving_aaguid?: string | null;
   context?: PasskeyRotateAuthorizeContext;
   wrap_meta?: string;
   code?: string;

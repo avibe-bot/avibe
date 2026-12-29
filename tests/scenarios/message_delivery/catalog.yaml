@@ -728,5 +728,11 @@ scenarios:
     layer: integration
     test:
       - tests/test_opencode_v2_recovery_f3_f6.py::test_surviving_generation_resumes_same_turn_at_all_cut_points[model-output]
+  - id: MESSAGE-DELIVERY-357
+    name: After a crash, a person's Stop on a Turn that outlived its Avibe ends it once as stopped, leaves the history mark and sends the waiting message
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_stop_after_restart.py::test_stop_ends_a_turn_that_outlived_its_avibe_and_the_next_message_goes
 next_priority:
   - MESSAGE-DELIVERY-342

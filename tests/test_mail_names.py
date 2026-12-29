@@ -1,6 +1,7 @@
 """Mailbox ownership and the release gate. PERMISSIONS-013."""
 
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 import sqlite3
 
@@ -205,6 +206,15 @@ def test_names_have_one_exact_spelling_and_no_implicit_handles():
         mail_names.check_name(name)
 
 
+def test_what_the_page_takes_can_write():
+    """avibe.bot holds the same table, byte for byte (its tests/fixtures/mail_outgoing.json): on 12-29 the first mail of all was refused there, for `bot`."""
+    table = json.loads((Path(__file__).parent / "fixtures/mail_outgoing.json").read_text())["names"]
+    assert mail_names._RESERVED == set(table["words"]) and table["part"] == "avibe"
+    for name in table["writes"] + table["never"]:
+        mail_names.check_name(name)
+        assert mail_names.reserved(name) == (name in table["never"])
+
+
 def test_service_names_and_avibe_cannot_be_claimed_but_a_name_somebody_has_keeps_working(management_http):
     now, data = datetime.now(timezone.utc), dict(bot="main", note="")
     for name in ("postmaster", "hostmaster", "webmaster", "abuse", "mailer", "mailer-daemon", "noreply", "no-reply",
@@ -214,7 +224,7 @@ def test_service_names_and_avibe_cannot_be_claimed_but_a_name_somebody_has_keeps
         with pytest.raises(mail_names.Refused, match="name_reserved"):
             mail_names._claim(None, "main", name, None, True, now)
     # The part behind the @ says whose they are.
-    assert not any(map(mail_names.reserved, ("support", "security", "billing", "rooty", "mailers")))
+    assert not any(map(mail_names.reserved, ("support", "billing", "rooty", "mailers")))
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_kind = "personal"
     config.save()

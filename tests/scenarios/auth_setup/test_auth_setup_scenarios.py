@@ -7739,7 +7739,7 @@ def test_vault_passkey_reset_reenrollment_restores_signing_policy(monkeypatch, t
     blocked = client.post(path + "/challenge", json={"always_ask": False}, headers=headers)
     assert blocked.status_code == 409 and blocked.get_json()["code"] == "vault_policy_setup_required"
     replacement, new_user, _ = enroll(b"replacement")
-    assert new_user["id"] != old_user["id"] and new_user["name"] != old_user["name"]
+    assert new_user["id"] != old_user["id"]  # Display tags are not identifiers across resets.
     context = client.post(path + "/challenge", json={"always_ask": False}, headers=headers).get_json()["context"]
     factor, = context["factors"]
     authorization = replacement.assertion_authz(

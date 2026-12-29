@@ -15,6 +15,7 @@ import type { BotRuntimeStatus } from '@/context/BotsContext';
 import type { RuntimeStatus } from '@/context/StatusContext';
 import type { ServiceReadiness } from '@/lib/useServiceReadiness';
 import type { Bot, BotAvatar, BotLimit, MainBotUnavailableCode } from '@/lib/bots';
+import type { InboxFilter } from '@/lib/inboxFilterMemory';
 import type { NotificationPreferences } from '@/lib/notificationPreferences';
 import type { TopicPlace, TopicRowData } from '@/lib/topicList/types';
 import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES, type InstanceKind, type InstanceRole } from '@/lib/sessionInfo';
@@ -160,6 +161,8 @@ export interface WorkbenchFixtures {
   /** What the phone app's `direct.status()` answers (with the `direct` capability): the status, and
    *  what the shell adds for diagnosis (`path`, `connections`). */
   nativeDirectStatus?: Record<string, unknown>;
+  /** The Inbox tab the frame's visit was left on; a visit otherwise opens on Unread. */
+  inboxTab?: InboxFilter;
   /** Web Storage entries the frame starts with (a remembered preference, such as a collapsed section). */
   storage?: Record<string, string>;
   /** API responses by path plus query (`/api/inbox?session=ses_pm&limit=1`) or by path, for anything else a frame fetches.

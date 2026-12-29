@@ -316,6 +316,7 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
         "chat": {"action", "conversation_id", "request_id", "text"},
         "chat_stream": {"action", "conversation_id", "request_id", "text"},
         "voice_turn": {"action", "conversation_id", "request_id", "audio"},
+        "device_control": {"action", "conversation_id", "request_id", "text", "output"},
         "playback": {"action", "conversation_id", "request_id", "segment_ids"},
         "history": {"action", "conversation_id"},
     }
@@ -365,7 +366,8 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
                 if not isinstance(device_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", device_id):
                     raise ValueError("invalid_device_id")
                 if action == "open":
-                    payload = {"conversation_id": await chat.open(device_id, args.get("bot", "main"))}
+                    payload = {"conversation_id": await chat.open(device_id, args.get("bot", "main")),
+                               "device_control": True}
                 else:
                     await chat.close_device(device_id)
                     payload = {}
@@ -380,6 +382,8 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
                 # on expiry; a slow consultation must not start another answer.
                 payload = await chat.voice_turn(
                     args["conversation_id"], args["request_id"], args["audio"], emit)
+            elif action == "device_control":
+                payload = await chat.device_control(args["conversation_id"], args["request_id"], args["text"], args["output"])
             elif action == "playback":
                 await chat.playback(args["conversation_id"], args["request_id"], args["segment_ids"])
                 payload = {}

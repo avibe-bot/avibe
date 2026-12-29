@@ -172,6 +172,9 @@ async def test_first_stop_in_owner_wait_reaches_history_and_next_turn(chat, conf
     def interrupt(*args):
         with chat.engine.connect() as conn:
             at_abort.append(deliveries.person_stop_origin(deliveries.get_turn(conn, TID)))
+        # A passive observer must see busy until Stop actually interrupts the owner.
+        if confirmed:
+            server.get_session_status.return_value = {"type": "idle"}
 
     server = SimpleNamespace(
         generation_id="observed", protocol="v2", active_run_sessions=set(),
@@ -191,7 +194,6 @@ async def test_first_stop_in_owner_wait_reaches_history_and_next_turn(chat, conf
                     "control_receipt_outcome": "refused" if prior == "refused" else None,
                 },
             )
-    server.get_session_status.return_value = {"type": "idle" if confirmed else "busy"}
     assert (await chat.turns.cancel(SID, person_stop=True))["ok"]
     assert chat.sessions.is_abandoned_opencode_session(OLD) is not confirmed
     assert [text for _, text in chat.starts] == ["new request"]
@@ -335,6 +337,7 @@ async def test_stop_wins_over_read_only_observation_without_waiting_for_it(chat,
         assert not chat.sessions.is_abandoned_opencode_session(OLD)
         assert [text for _, text in chat.starts] == ["new request"]
         server.abort_session.assert_not_called()
+        _assert_stop_history(chat, by_person=False)
         return
     if state != "missing-generation":
         await asyncio.wait_for(entered.wait(), 2)

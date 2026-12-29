@@ -153,6 +153,23 @@
     }
   },
   "device": {
+    "control": {
+      "unknown": "没有收到设备的有效确认，请检查设备状态。",
+      "unsupportedStatus": "这台设备不支持查询状态。",
+      "unsupportedBrightness": "这台设备不支持调亮度。",
+      "unsupportedVolume": "这台设备不支持调音量。",
+      "timeout": "设备响应超时，暂时无法确认结果。",
+      "theme": "这台设备不支持切换深浅色模式。",
+      "maximum": "最高只能调到100。",
+      "minimum": "亮度最低只能调到10%。",
+      "battery": "电量还剩{level}%。",
+      "status": "电量{level}%，音量{volume}，亮度{brightness}%。",
+      "volumeFailed": "设备未能调整音量。",
+      "volume": "音量调到{target}了。",
+      "mute": "已静音。",
+      "brightnessFailed": "设备未能调整亮度。",
+      "brightness": "亮度调到{target}%了。"
+    },
     "consultVibey": "我问问 Vibey。",
     "chatOnly": "我在这里可以陪你聊、提供建议。要实际办事，请到已登录的 Avibe 网页发送具体任务。",
     "pluginMissing": "此 Avibe 环境尚未安装可选的 avibe-device 插件。",

@@ -251,6 +251,19 @@ class DeviceChat:
         await self._save(conversation)
         await emit({**event, "segment_id": segment_id})
 
+    async def device_control(self, conversation_id, request_id, text, output):
+        if any(not isinstance(value, str) or not value.strip() or len(value) > 120 for value in (text, output)):
+            raise ValueError("invalid_device_request")
+        conversation, record = self._begin(conversation_id, request_id, fallback=True)
+        try:
+            segment_id = "s" + str(len(record["segments"]) + 1)
+            record.update(input=text, output=output, route="device_control", status="completed")
+            record["segments"].append({"id": segment_id, "text": output, "source": "device_control"})
+            await self._save(conversation)
+            return {"segment_id": segment_id}
+        finally:
+            conversation.task = None
+
     async def playback(self, conversation_id, request_id, segment_ids):
         conversation = self.active
         if (conversation is None or conversation.id != identifier(conversation_id) or conversation.closed
