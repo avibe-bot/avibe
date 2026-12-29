@@ -471,7 +471,7 @@ async def test_native_projection_fault_does_not_block_input(managers, backend, m
     assert caplog.text.count("Stop context") == 1 and "private details" not in caplog.text
 
 
-@pytest.mark.parametrize("entry", ["web", "running", "inline", "missing_runtime", "prior_control"])
+@pytest.mark.parametrize("entry", ["web", "running", "running_busy", "inline", "missing_runtime", "prior_control"])
 async def test_person_origin_survives_control_entry(managers, monkeypatch, entry):
     manager, _, db, _, _ = managers
     tid, ctx = await _activate(manager)
@@ -489,9 +489,11 @@ async def test_person_origin_survives_control_entry(managers, monkeypatch, entry
         monkeypatch.setattr(internal_client, "_async_transport", lambda _: httpx.ASGITransport(app=app))
         monkeypatch.setattr(ui_server, "_projects_engine", lambda: db)
         await ui_server.sessions_cancel("ses_fsm")
-    elif entry == "running":
+    elif entry in ("running", "running_busy"):
         from core.services.running_agents import _settle_workbench_turn
 
+        if entry == "running_busy":
+            manager._probe_stop_writer = AsyncMock(side_effect=asyncio.TimeoutError)
         assert (await _settle_workbench_turn(controller, "ses_fsm", backend="codex"))["ok"]
     elif entry == "inline":
         handler = MessageHandler.__new__(MessageHandler)
@@ -507,8 +509,11 @@ async def test_person_origin_survives_control_entry(managers, monkeypatch, entry
             assert (await manager.cancel("ses_fsm"))["ok"]
         manager._active_identity = lambda *_: None
         assert (await manager.cancel("ses_fsm", person_stop=True))["reason"] == "runtime_gone"
+    # Under contention the person gets the answer before the receipt writer finishes.
+    if note := manager._early_stops.get(tid):
+        await asyncio.wait_for(asyncio.shield(note.task), 3)
     with db.begin() as conn:
-        if entry in ("web", "running", "inline"):
+        if entry in ("web", "running", "running_busy", "inline"):
             assert store.get_turn(conn, tid)["control_receipt_outcome"] == "accepted"
             store.terminalize_turn(conn, tid, outcome="canceled", settled_by="stopped", evidence_kind="terminal_result")
         evidence = json.loads(store.get_turn(conn, tid)["terminal_evidence_json"])
