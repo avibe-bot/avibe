@@ -472,7 +472,7 @@ def test_surface_text_conversation_resolves_mail_names_and_falls_back_on_error(m
     monkeypatch.setattr(
         surface_store,
         "mail_names",
-        lambda _link, addrs: {a: ("Sam" if a == "pm@example" else None) for a in addrs},
+        lambda _link, outputs: {"pm@example": "Sam", "ops@sandbox": None},
     )
     page = {
         "outputs": [
@@ -483,12 +483,71 @@ def test_surface_text_conversation_resolves_mail_names_and_falls_back_on_error(m
     assert outputs[0]["text"] == "Sent to Sam and ops."
 
     # Optional contact-name lookup failure never blocks speech; falls back to local part before @.
-    def _boom(_link, _addrs):
+    def _boom(_link, _outputs):
         raise RuntimeError("db busy")
 
     monkeypatch.setattr(surface_store, "mail_names", _boom)
     fallback = asyncio.run(conv._outputs({"turn_id": "t1"}, page))
     assert fallback[0]["text"] == "Sent to pm and ops."
+
+
+def test_device_session_speaks_contact_name_and_unnamed_local_part(tmp_path, monkeypatch):
+    import asyncio
+    from contextlib import contextmanager
+    from core.handlers.device_session import Binding, Conversation, DeviceSessions, Pending
+    from storage import surface_text as surface_store
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "packaging" / "avibe-device"))
+    engine = create_engine(f"sqlite:///{tmp_path / 'voice.sqlite'}")
+    metadata.create_all(engine)
+    _patch_mail_env(monkeypatch, letters_on=True, outside_on=True)
+    with engine.begin() as conn:
+        _seed_contacts(conn, "https://avibe.bot", "inst_local")
+        # Make ops@sandbox unnamed so the device exercises both named ("Sam") and unnamed ("ops").
+        conn.execute(
+            mail_friends.update()
+            .where(mail_friends.c.instance_id == "inst_sandbox")
+            .values(display_name=None, nickname=None)
+        )
+
+    binding = Binding(launch="l1", binding_id="b1", generation=1, bot="main", bot_agent_id="ag_main")
+    conversation = Conversation(id="c1", binding=binding)
+    sessions = DeviceSessions(SimpleNamespace(config=SimpleNamespace(language="en")), listeners={}, wakes=None)
+    sessions.pending[binding] = {"r1": Pending(request_id="r1", delivery_id="d1")}
+
+    @contextmanager
+    def _fake_bound(_peer, _binding):
+        with engine.connect() as conn:
+            yield conn, _binding
+
+    monkeypatch.setattr(sessions, "_bound", _fake_bound)
+    monkeypatch.setattr(sessions, "_display_name", lambda _conn, _binding: "Partner")
+    monkeypatch.setattr(
+        surface_store,
+        "_status",
+        lambda _conn, _binding, _rid: {"state": "accepted", "completed": True, "outcome": "completed"},
+    )
+    monkeypatch.setattr(
+        surface_store,
+        "_output_page",
+        lambda _conn, _binding, _status, _after: {
+            "outputs": [
+                {
+                    "output_id": "m1",
+                    "request_id": "r1",
+                    "text": "I wrote to @<mail:pm@example> and @<mail:ops@sandbox>.",
+                }
+            ],
+            "outputs_complete": True,
+        },
+    )
+
+    state, page, name, contacts = asyncio.run(sessions.read("peer", conversation, "r1"))
+    assert contacts == {"pm@example": "Sam", "ops@sandbox": None}
+    projected = sessions._project(conversation, "r1", state, page, name, contacts)
+    assert projected is not None
+    parts, _ = projected
+    assert parts == ("I wrote to Sam and ops.",)
 
 
 def test_waiting_and_claimed_delivery_rows_hide_private_contact_name_from_non_owners(monkeypatch):

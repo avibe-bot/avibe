@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from sqlalchemy import bindparam, select, text as sql_text
 
@@ -149,15 +150,34 @@ def presentation(link: registry.Link) -> str | None:
         return name if isinstance(name, str) and name.strip() else None
 
 
-def mail_names(link: registry.Link, addresses) -> dict[str, str | None]:
-    """Optional contact names for speech projection, never blocking output delivery."""
+_MAIL_MENTION_RE = re.compile(r"@<mail:([^>]+)>")
+
+
+def mail_names_in(conn, outputs) -> dict[str, str | None]:
+    """Optional contact names for speech projection of *outputs*, never blocking output delivery."""
+    addrs = [
+        match[1].strip()
+        for row in outputs
+        if isinstance(row.get("text"), str) and "@<mail:" in row["text"]
+        for match in _MAIL_MENTION_RE.finditer(row["text"])
+        if match[1].strip()
+    ]
+    if not addrs:
+        return {}
     from core import mail_box
 
+    try:
+        return mail_box.shown_names(conn, addrs)
+    except Exception:
+        return {}
+
+
+def mail_names(link: registry.Link, outputs) -> dict[str, str | None]:
+    """Optional contact names for speech projection, never blocking output delivery."""
+    if not any(isinstance(row.get("text"), str) and "@<mail:" in row["text"] for row in outputs):
+        return {}
     with registry.request_reader(link) as conn:
-        try:
-            return mail_box.shown_names(conn, addresses)
-        except Exception:
-            return {}
+        return mail_names_in(conn, outputs)
 
 
 def output_page(link: registry.Link, request_id: str, turn_id: str | None, after: int = 0) -> dict:

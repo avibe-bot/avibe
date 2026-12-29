@@ -111,18 +111,11 @@ class TextConversation:
                 display_name = name
             if not isinstance(display_name, str) or not display_name.strip():
                 raise wire.SurfaceError("presentation_unavailable", 503)
-        mail_addrs = [
-            match[1].strip()
-            for row in page["outputs"]
-            if "@<mail:" in row["text"]
-            for match in _SPOKEN_MAIL_MENTION_RE.finditer(row["text"])
-            if match[1].strip()
-        ]
         resolved_mail_names: dict[str, str | None] = {}
-        if mail_addrs:
+        if any("@<mail:" in row["text"] for row in page["outputs"]):
             try:
                 resolved_mail_names = await asyncio.to_thread(
-                    store.mail_names, self.connection.link, mail_addrs
+                    store.mail_names, self.connection.link, page["outputs"]
                 )
             except Exception:
                 resolved_mail_names = {}
