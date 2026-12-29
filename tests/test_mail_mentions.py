@@ -664,6 +664,10 @@ def test_http_message_create_strips_mail_display_name_before_delivery_snapshot(
                     initial_delivery_id=dlv_id,
                     state="active",
                     backend="vibey",
+                    start_attempt_id="attempt_mail_mention_test",
+                    dispatch_text="Ask @<mail:pm@littlemax>",
+                    dispatch_sha256="0" * 64,
+                    start_receipt_outcome="accepted",
                     created_at=now_iso,
                     updated_at=now_iso,
                 )
