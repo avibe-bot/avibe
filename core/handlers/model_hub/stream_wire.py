@@ -1310,7 +1310,10 @@ class ProtocolFactProjector:
         usage = _usage_from_scalar_paths(self.taxonomy.usage, self._scalars)
         served_tier = self._served_tier()
         hosted_tools = self._hosted_tools(streamed=streamed)
-        model_output_started = any(
+        # Delivery is irreversible even when a tool opens before its first
+        # arguments. Reasoning also counts for health while still private.
+        delivery_started = self._responses_delivery_started(event_name)
+        model_output_started = delivery_started or any(
             envelope.event_name == event_name and self._selector_matches(envelope)
             for envelope in self.taxonomy.model_output_envelopes
         )
@@ -1404,7 +1407,7 @@ class ProtocolFactProjector:
         return ProtocolObservation(
             hosted_activity=self._responses_hosted_activity(event_name),
             model_output_started=model_output_started,
-            responses_delivery_started=self._responses_delivery_started(event_name),
+            responses_delivery_started=delivery_started,
             sequence_number=sequence_number,
             usage=usage,
             recovery_verified=model_output_started,
@@ -1675,11 +1678,12 @@ def observe_protocol_response(
     # evidence shares the incremental reader's handling of malformed JSON.
     projector = ProtocolFactProjector(protocol)
     projector.feed(data)
-    recovery_verified = projector.finish(
+    projected = projector.finish(
         streamed=streamed,
         event_name=event_name,
         previous_sequence_number=previous_sequence_number,
-    ).recovery_verified
+    )
+    recovery_verified = projected.recovery_verified
 
     if not streamed:
         if any(
@@ -1706,7 +1710,7 @@ def observe_protocol_response(
         if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate >= 0:
             sequence_number = max(previous_sequence_number, candidate)
 
-    model_output_started = is_protocol_model_output(protocol, event_name, payload)
+    model_output_started = projected.model_output_started
     for envelope in taxonomy.terminal_envelopes:
         if envelope.event_name != event_name:
             continue
@@ -1739,6 +1743,7 @@ def observe_protocol_response(
         )
     return ProtocolObservation(
         model_output_started=model_output_started,
+        responses_delivery_started=projected.responses_delivery_started,
         sequence_number=sequence_number,
         usage=usage,
         recovery_verified=recovery_verified,

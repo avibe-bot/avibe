@@ -464,6 +464,10 @@ class _RenderedTurnOutcome:
     message: str | None
 
 
+class _SpoolReadError(OSError):
+    """Local prefix storage failed independently of the live upstream."""
+
+
 class _DownstreamDisconnected(ConnectionError):
     pass
 
@@ -1442,7 +1446,6 @@ class ModelHubTurnGateway:
                         payload,
                         protocol=protocol,
                         buffer_responses=buffer_responses,
-                        commit_on_output=commit_on_output,
                         vibey_stream=execution.vibey_stream,
                         headers=caller_headers,
                         thread_calls=thread_calls,
@@ -1709,8 +1712,11 @@ class ModelHubTurnGateway:
 
     @staticmethod
     async def _read_buffered_stream(payload: BinaryIO) -> AsyncIterator[bytes]:
-        while chunk := await run_owned_in_thread(payload.read, _RESPONSE_CHUNK_BYTES):
-            yield chunk
+        try:
+            while chunk := await run_owned_in_thread(payload.read, _RESPONSE_CHUNK_BYTES):
+                yield chunk
+        except OSError as exc:
+            raise _SpoolReadError(*exc.args) from exc
 
     async def _resolved_response(
         self,
@@ -1892,13 +1898,15 @@ class ModelHubTurnGateway:
             trailing = tool_name_rewriter.finish()
             if trailing:
                 await self._downstream_io(response.write(trailing))
-        except OSError as exc:
+        except _SpoolReadError as exc:
             if opaque_observer is not None and not opaque_committed:
                 opaque_observer.finish(complete=False)
-            if buffered is None or isinstance(exc, _DownstreamDisconnected):
-                raise
-            # The producer was already settled/metered before local playback.
-            # Delivery loss must not turn its success into Source ill health.
+            # A private body has already settled. A live prefix still owns its
+            # producer, including any usage observed before local delivery failed.
+            if execution.live_prefix is not None:
+                await self._settle_metered_turn(
+                    execution, terminalizer, termination_origin="local_delivery_failure", defer_projection=True,
+                )
             detail = local_error_detail(exc)
             terminalizer.engine_down(local_error_detail=detail)
             rendered = self._commit_and_render_turn_outcome(

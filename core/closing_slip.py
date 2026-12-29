@@ -286,11 +286,12 @@ def came_back(conn: Connection, session_id: str, turn_id: str) -> int | None:
     Whatever comes in later is new work.
     """
     from storage.agent_transcript import INPUT_TYPES
+    from storage.messages_service import EXCLUDE_CONTEXT_FACTS_SQL
 
     types = ", ".join(f"'{kind}'" for kind in INPUT_TYPES)
     last = conn.execute(sql(
         f"SELECT context_seq, author, author_name, {MESSAGE_TURN_ID_SQL} FROM messages WHERE session_id = :sid AND context_seq IS NOT NULL "
-        f"AND type IN ({types}) AND id NOT LIKE 'stop:%' ORDER BY context_seq DESC LIMIT 1"), {"sid": session_id}).first()
+        f"AND type IN ({types}) AND {EXCLUDE_CONTEXT_FACTS_SQL} ORDER BY context_seq DESC LIMIT 1"), {"sid": session_id}).first()
     return last[0] if last and tuple(last[1:]) == ("harness", NET, turn_id) else None
 
 

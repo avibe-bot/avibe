@@ -6854,6 +6854,121 @@ async def test_responses_transport_cut_keeps_the_written_prefix_and_continues(
     assert [block.text for partial in partials for block in partial.content if isinstance(block, TextBlock)] == prefixes
 
 
+@pytest.mark.parametrize("platform,style,restart", [
+    ("slack", "concise", False), ("discord", "off", False), ("telegram", "verbose", False),
+    ("slack", "concise", True),
+])
+async def test_responses_transport_cut_delivers_the_complete_im_reply_once(
+    engine, session, tmp_path, published, continuation_policy, monkeypatch, platform, style, restart,
+):
+    """The final IM message contains the recovered answer even when progress is transient or hidden."""
+    from dataclasses import replace
+
+    import httpx
+
+    from modules.agents.vibey.models import registry_providers
+
+    continuation_policy(initial_delay_s=0)
+    if platform not in _SCOPES:
+        with engine.begin() as conn:
+            scope_id = upsert_scope(conn, platform=platform, scope_type="channel", native_id="C1", now=NOW)
+        monkeypatch.setitem(_SCOPES, platform, scope_id)
+    prefixes = ["First paragraph. What follows stays together.", "Second paragraph."]
+    suffix = "Last paragraph."
+    stream = _TEXT_STREAMS["openai_responses"][1]
+    prefix_stream = stream[:stream.index('data: {"type":"response.completed"')]
+    cut = _sse_lines({"type": "error", "code": "upstream_stream_read_error", "message": "upstream stream failed"})
+    bodies = [prefix_stream.replace('"hi"', json.dumps(part)) + cut for part in prefixes]
+    bodies.append(stream.replace('"hi"', json.dumps(suffix)))
+    sent = []
+
+    def gateway(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=bodies.pop(0))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
+        harness = _Harness(engine, tmp_path, platform, [], providers=registry_providers(media_loader=None, client=client))
+        harness.controller.hub_protocol = "openai_responses"
+        harness.controller.get_progress_style_for_context = lambda _context: style
+        request = harness.request("Write three paragraphs.")
+        if restart:
+            async def before_delivery(_run):
+                pass
+
+            with monkeypatch.context() as boundary:
+                boundary.setattr(harness.agent, "_settle", before_delivery)
+                await harness.agent.handle_message(request)
+            [committed] = harness.rows("result")
+            turn_id = _turn(request.context)
+            with engine.begin() as conn:
+                turn = message_deliveries.get_turn(conn, turn_id)
+                assert message_deliveries.rotate_restart_generation(
+                    conn, turn_id, expected_version=int(turn["version"]), streak=1,
+                    response_seq=committed["context_seq"],
+                )
+            harness.controller.message_dispatcher = ConsolidatedMessageDispatcher(harness.controller)
+            harness.new_agent()
+            context = _context(platform, SESSION, turn_id=turn_id, delivery_id=request.context.platform_specific["delivery_id"])
+            context.platform_specific.update({"vibey_resume": True, "vibey_source_turn_id": turn_id})
+            request = replace(request, context=context, message="", user_message="")
+        await harness.agent.handle_message(request)
+
+    assert len(sent) == 3
+    assert harness.controller.im_client.routes == [("C1", "reply", "\n\n".join([*prefixes, suffix]))]
+    assert [terminal["is_error"] for terminal in harness.controller.terminals] == [False]
+    assert not harness.rows("notify")
+
+
+@pytest.mark.parametrize("end", ["stop", "exhausted"])
+async def test_an_incomplete_im_reply_keeps_only_the_available_answer_text(
+    engine, session, tmp_path, published, continuation_policy, end,
+):
+    """Stop and exhausted recovery settle normally and keep prose already accepted for continuation."""
+    from core.agent_core.ai.provider import ProviderError
+
+    continuation_policy(initial_delay_s=0)
+    origin = Origin("test-provider", "openai_responses", "test-model")
+    prefix, tail = "Already written.", "More before the cut."
+    started = asyncio.Event()
+
+    def cut(body, *, retry_after=None):
+        partial = AssistantMessage((text(body),), origin, "error", error_kind="interrupted")
+        return ProviderError(
+            "interrupted", "upstream interrupted", False, partial=partial, continuable=True, retry_after_s=retry_after,
+        )
+
+    async def until_stopped(_request, cancel):
+        started.set()
+        await cancel.wait()
+        yield ProviderError("aborted", "stopped", False, partial=AssistantMessage((text(tail),), origin, "aborted"))
+
+    last_attempt = until_stopped if end == "stop" else [cut(tail, retry_after=121)]
+    harness = _Harness(engine, tmp_path, "telegram", [[cut(prefix)], last_attempt])
+    harness.controller.settings_manager.hidden.add("assistant")
+    request = harness.request("Write two paragraphs.")
+    if end == "stop":
+        running = asyncio.create_task(harness.agent.handle_message(request))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            assert await harness.agent.handle_stop(request)
+        finally:
+            await asyncio.wait_for(running, 5)
+    else:
+        await harness.agent.handle_message(request)
+
+    assert len(harness.provider.requests) == 2
+    body = prefix if end == "stop" else f"{prefix}\n\n{tail}"
+    assert [sent for _, route, sent in harness.controller.im_client.routes if route == "reply"][:1] == [body]
+    [terminal] = harness.controller.terminals
+    if end == "stop":
+        assert terminal["settled_by"] == "stopped"
+        assert not harness.rows("notify")
+    else:
+        assert terminal["is_error"] and len(harness.rows("notify")) == 1
+    assert sum(sent.count(prefix) for sent in harness.controller.im_client.sent) == 1
+    assert sum(sent.count(tail) for sent in harness.controller.im_client.sent) == (end == "exhausted")
+
+
 @pytest.mark.parametrize("drop", sorted(_THINKING_DROPS))
 @pytest.mark.parametrize("drops", [1, 2])
 async def test_a_stream_that_drops_after_thinking_alone_gets_provider_retry_then_transcript_continuation(

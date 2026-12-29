@@ -1269,7 +1269,7 @@ def _turn_origin(
         .where(
             messages.c.session_id == session_id,
             messages.c.context_seq.is_not(None),
-            messages.c.type.in_(INPUT_TYPES), messages.c.id.not_like("stop:%"),
+            messages.c.type.in_(INPUT_TYPES), messages_service.exclude_context_facts(messages.c.id),
         )
         .order_by(messages.c.context_seq.desc())
         .limit(1)
@@ -1715,7 +1715,7 @@ def committed_final(conn: Connection, session_id: str, turn_id: str) -> Optional
         .where(
             messages.c.session_id == session_id,
             messages.c.context_seq > response.context_seq,
-            messages.c.type.in_(INPUT_TYPES), messages.c.id.not_like("stop:%"),
+            messages.c.type.in_(INPUT_TYPES), messages_service.exclude_context_facts(messages.c.id),
         )
         .limit(1)
     ).first()

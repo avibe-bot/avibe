@@ -285,3 +285,47 @@ async def test_first_output_flushes_prefix_and_blocks_replay(tmp_path, first_out
                 release.set()
             await gateway._drain_turn_requests("turn_lifecycle")
     assert len(calls) == 1 and clock.delays == []
+
+
+@pytest.mark.parametrize("start", [
+    pytest.param(event({"type": f"response.output_item.{phase}", "item": {
+        "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "fixture_tool", "arguments": "{}",
+    }}), id=f"function-{phase}") for phase in ("added", "done")
+] + [
+    pytest.param(event({"type": "response.custom_tool_call_input.delta", "delta": "input"}), id="custom-input"),
+])
+@pytest.mark.parametrize("terminal", [ending(error="server_error"), ending(error="insufficient_quota"), b""],
+                         ids=["overload", "quota", "eof"])
+async def test_tool_only_stream_ends_without_replay(tmp_path, start, terminal):
+    """MH-RETRY-HTTP2-001: the tool alone commits delivery even if no text ever arrives."""
+    service, clock, models = configured_service(tmp_path)
+    release = asyncio.Event()
+    calls = []
+
+    async def respond(request):
+        calls.append(await request.json())
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        await response.write(start)
+        await release.wait()
+        if terminal:
+            await response.write(terminal)
+        return response
+
+    async with loopback_engine(tmp_path, service, respond) as (adapter, _):
+        async with gateway_client(service, "codex", models["codex"]) as (gateway, client, url, headers):
+            try:
+                async with client.post(url, headers=headers, json={"model": "shared-model", "stream": True}, timeout=3) as response:
+                    assert response.status == 200
+                    assert await response.content.readexactly(len(start)) == start
+                    release.set()
+                    tail = await response.read()
+                    if terminal:
+                        assert tail == terminal
+                    else:
+                        assert b"event: error" in tail
+            finally:
+                release.set()
+            await gateway._drain_turn_requests("turn_lifecycle")
+            assert adapter._active_transports == 0
+    assert len(calls) == 1 and clock.delays == []

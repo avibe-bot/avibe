@@ -71,7 +71,6 @@ class ModelHubRequest(dict[str, Any]):
         pinned_hop: tuple[str, str | None] | None = None,
         pin_identity_claim: Callable[[str, bool], bool] | None = None,
         buffer_responses: bool = False,
-        commit_on_output: bool = False,
         source_probe: bool = False,
         speed: str | None = None,
         routing_effort: str | None = None,
@@ -83,7 +82,6 @@ class ModelHubRequest(dict[str, Any]):
         super().__init__(payload)
         self.vibey_stream = vibey_stream
         self.buffer_responses = buffer_responses  # gateway owns the uncommitted first stream
-        self.commit_on_output = commit_on_output
         self.protocol = protocol
         self.headers = dict(headers or {})
         # Launch snapshot, not wire JSON. Every retry compares against this
@@ -122,8 +120,7 @@ class ModelHubRequest(dict[str, Any]):
             routing_effort=self.routing_effort,
             primary_origin=self.primary_origin, pinned_hop=self.pinned_hop,
             pin_identity_claim=self.pin_identity_claim, speed=self.speed, thread_calls=self.thread_calls,
-            buffer_responses=self.buffer_responses, commit_on_output=self.commit_on_output,
-            source_probe=self.source_probe,
+            buffer_responses=self.buffer_responses, source_probe=self.source_probe,
             plain_thread_recovery=self.plain_thread_recovery, vibey_stream=self.vibey_stream,
             short_first_byte=self.short_first_byte if short_first_byte is None else short_first_byte,
         )

@@ -732,13 +732,18 @@ async def test_consultation_uses_remaining_processing_budget_without_restarting_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("route", "code", "language", "prefix", "notice"), [
-    ("early_error", "upstream_http2_stream_error", "en", [FIRST], "The reply was interrupted."),
-    ("function_only", "upstream_stream_read_error", "zh", ["我问问 Vibey。", FIRST], "回复中断了。"),
+@pytest.mark.parametrize(("route", "terminal", "language", "prefix", "notice"), [
+    ("early_error", {"type": "error", "code": "upstream_http2_stream_error", "message": "PRIVATE"},
+     "en", [FIRST], "The reply was interrupted."),
+    ("function_only", {"type": "error", "code": "upstream_stream_read_error", "message": "PRIVATE"},
+     "zh", ["我问问 Vibey。", FIRST], "回复中断了。"),
+    ("early_error", {"type": "response.failed", "response": {"status": "failed", "error": {
+        "code": "server_error", "message": "Our servers are currently overloaded. Please try again later.",
+    }}}, "en", [FIRST], "The reply was interrupted."),
     ("early_error", None, "en", [], "The reply was interrupted."),
 ])
 async def test_responses_disconnect_drains_playable_prefix_and_speaks_a_short_notice(
-        plugin, controller, monkeypatch, tmp_path, route, code, language, prefix, notice):  # noqa: F811
+        plugin, controller, monkeypatch, tmp_path, route, terminal, language, prefix, notice):  # noqa: F811
     replay = Replay(route)
     replay.release_input.set()
     release_error = asyncio.Event()
@@ -757,9 +762,8 @@ async def test_responses_disconnect_drains_playable_prefix_and_speaks_a_short_no
                      "content_index": 0, "delta": delta}
             await response.write(f"data: {json.dumps(event)}\n\n".encode())
         await release_error.wait()
-        if code:
-            error = {"type": "error", "code": code, "message": "SYNTHETIC PRIVATE UPSTREAM DETAILS"}
-            await response.write(f"data: {json.dumps(error)}\n\n".encode())
+        if terminal:
+            await response.write(f"data: {json.dumps(terminal)}\n\n".encode())
         return response
 
     async def transcribe(_):

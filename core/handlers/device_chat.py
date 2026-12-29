@@ -483,7 +483,7 @@ class DeviceChat:
                         raise ToolsForbidden("device_chat_tools_forbidden")
                     if isinstance(event, ProviderError):
                         if (on_text is not None and streamed_chars and endpoint.protocol == "openai_responses"
-                                and event.kind in {"interrupted", "network"}):
+                                and event.kind in {"interrupted", "network", "overloaded"}):
                             raise ChatStreamInterrupted("chat_interrupted")
                         raise ValueError("device_chat_response_refused")
                     if isinstance(event, TextDelta) and event.delta:

@@ -290,7 +290,7 @@ def test_other_protocols_still_stream_before_terminal_and_never_replay(tmp_path,
 
 @pytest.mark.parametrize("stage,terminal", [
     ("write", True), ("read", True), ("limit", True),
-    ("write", False), ("limit", False),
+    ("write", False), ("limit", False), ("read", False),
 ])
 def test_spool_io_failure_is_local_metered_and_never_replayed(tmp_path, monkeypatch, stage, terminal):
     """MH-RETRY-OVERLOAD-002: added disk I/O cannot lose usage or blame the provider."""
@@ -304,6 +304,11 @@ def test_spool_io_failure_is_local_metered_and_never_replayed(tmp_path, monkeypa
             "type": "response.created", "response": {"usage": {"input_tokens": 13, "output_tokens": 1}},
         }) + THINKING
 
+        live_read = stage == "read" and not terminal
+        first_text = event({"type": "response.output_text.delta", "delta": "first live text"})
+        prefix_written = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
         def faulty_spool(*args, **kwargs):
             payload = original(*args, **kwargs)
             files.append(payload)
@@ -311,6 +316,15 @@ def test_spool_io_failure_is_local_metered_and_never_replayed(tmp_path, monkeypa
             def fail_io(*_args):
                 raise OSError(28 if stage == "write" else 5, "fixture local disk error")
 
+            if live_read:
+                write = payload.write
+
+                def signal_write(chunk):
+                    size = write(chunk)
+                    loop.call_soon_threadsafe(prefix_written.set)
+                    return size
+
+                payload.write = signal_write
             if stage != "limit":
                 setattr(payload, stage, fail_io)
             return payload
@@ -328,6 +342,10 @@ def test_spool_io_failure_is_local_metered_and_never_replayed(tmp_path, monkeypa
             await response.prepare(request)
             try:
                 await response.write(body)
+                if live_read:
+                    # Keep the engine prelude private until the gateway owns the spool.
+                    await prefix_written.wait()
+                    await response.write(first_text)
                 # No terminal exists when storage fails. Only gateway teardown
                 # may close this still-live upstream, not a fixture timeout.
                 await asyncio.Future()
@@ -336,7 +354,7 @@ def test_spool_io_failure_is_local_metered_and_never_replayed(tmp_path, monkeypa
 
         async with loopback_engine(tmp_path, service, respond) as (adapter, _):
             async with gateway_client(service, "codex", models["codex"]) as (gateway, client, url, headers):
-                async with client.post(url, headers=headers, json={"model": "shared-model", "stream": True}) as response:
+                async with client.post(url, headers=headers, json={"model": "shared-model", "stream": True}, timeout=4) as response:
                     response_body = await response.read()
                     assert response.status == (200 if stage == "read" else 502)
                     assert b"engine_down" in response_body

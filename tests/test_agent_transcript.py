@@ -213,6 +213,44 @@ COMPACTION = {  # the current C-9 ``Compaction`` shape (transcript-rows.schema.j
 
 
 
+async def test_stream_continuation_is_context_only(engine) -> None:
+    from core.closing_slip import NET, came_back
+    from storage.agent_transcript import _turn_origin, committed_final
+
+    sid = "ses_interrupted"
+    with engine.begin() as conn:
+        home = _scope(conn, "C-home")
+        _session(conn, sid, home)
+        first = _accepted_turn(conn, sid, home, "write", "turn_cut")
+    store = SQLiteTranscriptStore(engine)
+    await store.consume_input(sid, first, _user("write"))
+    await store.append_stream_continuation(sid, "turn_cut", "cut", ORIGIN, "Once")
+    entries = await store.load(sid)
+    assert [entry.kind for entry in entries] == ["input", "response", "input"]
+    assert "Continue from" in entries[-1].message.content[0].text
+    with engine.connect() as conn:
+        origin = _turn_origin(conn, sid)
+        assert (origin.platform, origin.scope_id, origin.turn_id) == ("slack", home, "turn_cut")
+        assert not conn.scalar(select(messages.c.id).where(
+            messages.c.session_id == sid, messages_service.activity_message_filter(("agent_initiated",)),
+        ))
+        assert not conn.scalar(select(messages.c.id).where(
+            messages_service._inbox_message(messages, sid, None), messages.c.type == "agent_initiated",
+        ))
+
+    await store.append_response(sid, _assistant("Done"), final=True)
+    with engine.begin() as conn:
+        line = messages_service.append(
+            conn, scope_id=None, session_id=sid, platform="avibe", author="harness", author_name=NET,
+            source="harness", message_type="harness", text="Unheard", metadata={"turn_id": "turn_cut"},
+        )
+    marker = await store.consume_input(sid, line["id"], _user("Unheard"))
+    await store.append_stream_continuation(sid, "turn_cut", "cut_again", ORIGIN, "More")
+    with engine.connect() as conn:
+        assert came_back(conn, sid, "turn_cut") == marker.context_seq
+        assert committed_final(conn, sid, "turn_cut") is not None
+
+
 async def test_every_kind_round_trips_in_one_order_attributed_to_the_turn(engine) -> None:
     with engine.begin() as conn:
         home = _scope(conn, "C-home")
