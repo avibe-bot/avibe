@@ -18,6 +18,7 @@ import type { useProtectedVault } from '@/lib/useProtectedVault';
 
 import { frames, type FrameSpec } from '../../frame';
 import { VaultKeyLostView, VaultKeyNotice, VaultKeysSection, VaultKeysStatus } from '../../kit/vault-two-passkeys';
+import { DESIGN_NOW } from '../../shell/clock';
 import { PatchedScreen } from '../../shell/PatchedScreen';
 import type { WorkbenchFixtures } from '../../shell/fixtures';
 import { consolePage, phoneShell } from '../workbench/fixtures';
@@ -86,6 +87,47 @@ const REPLACED = '已重新加密，旧通行密钥已停用，留着不碍事�
 const onlyOne: VaultPasskeyStatus = {
   configured: true, protected_count: N, can_reset: false, reset_blocked_reason: 'protected_items_exist',
   can_change: true, change_blocked_reason: null, staged_change_state: null, is_owner: true, legacy: false,
+};
+const sameDayTagged: VaultPasskeyStatus = {
+  configured: true,
+  protected_count: N,
+  key_count: 2,
+  max_keys: 2,
+  keys: [
+    {
+      id: 'vaf_same_day_1',
+      provider_id: null,
+      independence: 'unverified',
+      created_at: firstSameDay.createdAt,
+      last_verified_at: new Date(DESIGN_NOW).toISOString(),
+      name_tag: '3f9c',
+      status: 'active',
+      verified_browser_count: 1,
+      verified_device_count: 1,
+      is_legacy: false,
+    },
+    {
+      id: 'vaf_same_day_2',
+      provider_id: null,
+      independence: 'unverified',
+      created_at: secondUnplaced.createdAt,
+      last_verified_at: new Date(DESIGN_NOW).toISOString(),
+      name_tag: 'a1b2',
+      status: 'active',
+      verified_browser_count: 1,
+      verified_device_count: 1,
+      is_legacy: false,
+    },
+  ],
+  can_add: false,
+  add_blocked_reason: 'max_keys',
+  can_reset: false,
+  reset_blocked_reason: 'protected_items_exist',
+  can_change: true,
+  change_blocked_reason: null,
+  staged_change_state: null,
+  is_owner: true,
+  legacy: false,
 };
 
 type Vault = ReturnType<typeof useProtectedVault>;
@@ -178,6 +220,23 @@ const designFrames = frames([
   ...both('settings-same-day', '保护档设置 · 两把都只有日期、又是同一天建的：加上时间', quiet, page(null, settings(
     <VaultKeysSection keys={[firstSameDay, secondUnplaced]} protectedCount={N} />,
   ))),
+  ...both('settings-same-day-tags', '保护档设置 · 同一天建的两把：名称旁显示 4 位十六进制标签', quiet, page(null, dialog(
+    <VaultPasskeySettingsView
+      loading={false}
+      saving={false}
+      unlockWindow="600"
+      strict={false}
+      passkey={sameDayTagged}
+      rowNote={null}
+      error={null}
+      twoPasskeysEnabled
+      onUnlockWindowChange={noop}
+      onStrictChange={noop}
+      onStartChange={noop}
+      onStartReset={noop}
+      onOpenLost={noop}
+    />,
+  )), { status: 'shipped' }),
   ...both('settings-two', '保护档设置 · 两把，平常的一天', quiet, page(null, settings(<VaultKeysSection keys={[first, second]} protectedCount={N} />))),
   ...both('settings-member', '保护档设置 · 不是所有者：只看到有几把', quiet, page(null, settings(
     <VaultKeysStatus keyCount={2} protectedCount={N} />,
