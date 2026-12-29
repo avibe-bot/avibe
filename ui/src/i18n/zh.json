@@ -11135,7 +11135,8 @@
         "wholeText_other": "展开全文（还有 {{count}} 行）",
         "changed": "这封信刚才改过了，没有发出。再看一遍。",
         "from": "从 {{address}} 发出",
-        "fromLabel": "从哪个地址发"
+        "fromLabel": "从哪个地址发",
+        "fromGone": "信没有发出：{{address}} 已经不能用了。看一眼现在从哪个地址发，再点一次。"
       }
     },
     "mailFriends": {
@@ -11201,8 +11202,10 @@
         "subtitle": "已拉黑 · {{date}}，你拉黑的",
         "subtitlePlain": "已拉黑 · 你拉黑的",
         "unblock": "取消拉黑",
+        "unblockBoth": "都取消拉黑",
         "unblocking": "正在取消…",
         "notFound": "已拉黑里没有这位。",
+        "wholeToo": "{{avibe}} 整台也拉黑着，会一起取消。",
         "quietRow": "它的信，在垃圾箱里",
         "repliesQuiet": "你的伙伴给它写信，它的回信也不提醒。"
       },

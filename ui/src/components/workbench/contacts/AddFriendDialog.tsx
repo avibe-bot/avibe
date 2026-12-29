@@ -50,6 +50,8 @@ export interface AddFriendDialogProps {
   open: boolean;
   /** Filled in as it opens, e.g. from a stranger's letter. */
   initialAddress?: string;
+  /** The letter it was opened from: he adds whoever wrote that one, and by now somebody else may have the address. */
+  letter?: string;
   onOpenChange: (open: boolean) => void;
   submitting?: boolean;
   onFindFriend?: (address: string, signal?: AbortSignal) => Promise<FriendsFindActionResult>;
@@ -57,6 +59,7 @@ export interface AddFriendDialogProps {
     address: string;
     name?: string;
     confirmed?: boolean;
+    letter?: string;
   }) => Promise<FriendsActionResult<LetterFriend>>;
   onAdded?: (entry: LetterFriend) => void;
   /** Ordinary mail comes in here, so an ordinary address can be added. */
@@ -87,6 +90,7 @@ function splitAddressHalves(trimmed: string): { local: string; avibe: string; is
 export function AddFriendDialog({
   open,
   initialAddress = '',
+  letter,
   onOpenChange,
   submitting = false,
   onFindFriend,
@@ -239,6 +243,7 @@ export function AddFriendDialog({
       address: person?.address ?? submittedAddress,
       ...(cleanedName ? { name: cleanedName } : {}),
       ...(confirmed ? { confirmed: true } : {}),
+      ...(letter && submittedAddress === initialAddress.trim() ? { letter } : {}),
     });
     if (!mountedRef.current || seq !== submitSeqRef.current) return;
     if (res.ok) {

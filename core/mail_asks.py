@@ -95,7 +95,7 @@ def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool, *, l
     if not send:
         end(conn, scope, uid, "declined")
         return "declined"
-    if sends_as:  # He sends it from another address of that partner than the one that stands on the card.
+    if sends_as is not None:  # He sends it from another address of that partner than the one that stands on the card.
         address = str(mail.Address(mail_names.sends_as(conn, row.from_bot, sends_as, label), label))
         conn.execute(letters.update().filter_by(id=uid).values(from_addr=address))
         row = _letter(conn, scope, uid)

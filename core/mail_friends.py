@@ -98,8 +98,7 @@ def also(conn, scope, friend, name: str, now, *, nickname=None, remark=None, by=
     _put(conn, scope, ALSO, who, dict(nickname=nickname, remark=remark, **(dict(by=by) if by else {})), now, uid=uid)
     _proposed(conn, scope, friend, name, now)
     _asked(conn, scope, _peer(friend), name, now)
-    if not friend.blocked_at:  # Else with the end of that block.
-        mail_quiet.befriended(conn, scope, _peer(friend), now, name=name)
+    mail_quiet.befriended(conn, scope, _peer(friend), now, name=name)
     mail_key_notices.welcomed(conn, scope, now)
     changed(conn)
 
@@ -151,6 +150,14 @@ def annotate(conn, scope, each: Contact, *, nickname, remark) -> None:
     else:
         conn.execute(friends.update().filter_by(**scope, entry_id=each.id).values(nickname=nickname, remark=remark))
     changed(conn)
+
+
+def not_of(wrote: str | None, peer, now) -> dict:
+    """He adds whoever wrote a letter, and that is not who has the address now: another Avibe took the name, or it has another key since."""
+    instance, _, key = (wrote or "").partition("#")
+    if instance and instance != peer.instance_id:
+        return dict(other_avibe=peer.label)
+    return dict(key_changed_on=now.date().isoformat()) if key and key != peer.key_id else {}
 
 
 def take_out(conn, scope, each: Contact, *, reason="withdrawn") -> None:
@@ -374,7 +381,8 @@ class Friends:
 
     def take_in(self, conn, peer: Peer, name: str, now, *, confirmed=False, nickname=None, same_owner=None, by=None, wrote=None) -> None:
         """The first address of an Avibe, or of one whose key changed the first that he adds again, with the pair of keys that avibe.bot has for it now.
-        It counts at once. ``by``: the partner that proposed it. ``wrote``: the Avibe whose letter he adds it from."""
+        It counts at once. ``by``: the partner that proposed it. ``wrote``: the Avibe whose letter he adds it from,
+        and with a stranger's its key (`stranger_scope`)."""
         if peer.instance_id == self.binding.local_instance_id or _owner(conn, self.scope, peer.label) == self.binding.local_instance_id:
             raise MailError("self")
         mail_pins.validate_peer(peer, self.binding, self.label)
@@ -387,8 +395,8 @@ class Friends:
             raise MailError("limit", retry_after=60)
         pin = mail_pins._pin(conn, self.binding, peer.instance_id)
         if not confirmed:
-            warnings = {}
-            if another(conn, self.scope, peer.label, peer.instance_id) or wrote not in (None, peer.instance_id):
+            warnings = not_of(wrote, peer, now)
+            if another(conn, self.scope, peer.label, peer.instance_id):
                 warnings["other_avibe"] = peer.label
             if pin and pin.keys() != peer.keys():
                 warnings["key_changed_on"] = now.date().isoformat()

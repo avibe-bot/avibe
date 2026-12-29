@@ -114,6 +114,17 @@ describe('a letter that waits, in the chat', () => {
     expect(decided().map((body) => body.digest)).toEqual(['d1', 'd2']);
   });
 
+  it('says that nothing was sent when the address he chose is gone, and never only "press again"', async () => {
+    state.letter = waits({ froms: ['bot@studio', 'jobs@studio'] });
+    show();
+    fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'jobs@studio' } });
+    state.decide = async () => { state.letter = waits(); return answer({ error: 'not_your_address', names: ['bot'] }, 409); };
+    await press('发送');
+    await screen.findByText('信没有发出：jobs@studio 已经不能用了。看一眼现在从哪个地址发，再点一次。');
+    expect(screen.queryByText('刚才那一下没有办成，再点一次。')).toBeNull();
+    expect(decided()).toEqual([{ id: 'L', answer: 'send', digest: 'd1', from: 'jobs@studio' }]);
+  });
+
   it('asks once however often he taps, and after a lost answer shows how it stands', async () => {
     let release = (_: Response) => {};
     state.decide = () => new Promise((resolve) => { release = resolve; });

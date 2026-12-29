@@ -542,7 +542,7 @@ class PeerMailStore:
             if parent.read_at is None:
                 raise MailError("unread_answer")
             name = parent.to_addr.partition("@")[0]
-            if not sends_as and mail_names.recipient(conn, name) != sender:
+            if sends_as is None and mail_names.recipient(conn, name) != sender:
                 raise MailError("reply_name_closed", name=name)
             hops = parent.hops + 1
             if self._own(conn, instance_id):  # Two of his own Avibes at work. For them the day has an end, not the thread.
@@ -551,7 +551,7 @@ class PeerMailStore:
             thread_id = parent.thread_id
             root = select(letters.c.id).where(letters.c.message_id == thread_id).scalar_subquery()
             wire_thread = conn.scalar(select(refs.c.wire_id).filter_by(**scope).where(refs.c.row_id == root))
-        if sends_as:
+        if sends_as is not None:
             name = mail_names.sends_as(conn, sender, sends_as, self.local_label)
         if hops > mail.MAX_HOPS:
             raise MailError("hop_limit", hops=hops)

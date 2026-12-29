@@ -163,7 +163,7 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
 
     def decide():
         wanted, renamed = data.get("from"), None
-        if wanted:
+        if wanted is not None:
             with admitted() as (conn, book, _, _):
                 renamed = mail_sending.as_from(conn, data["id"], wanted, book.label)
         with admitted(write=True) as (conn, book, _, epoch):

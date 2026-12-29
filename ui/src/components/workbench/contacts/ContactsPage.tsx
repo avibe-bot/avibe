@@ -193,9 +193,9 @@ export function ContactsPage({
 
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   // A new draft each time it opens, with the address of the letter it was opened from.
-  const [addDraft, setAddDraft] = useState({ address: '', nth: 0 });
-  const openAddDialog = useCallback((address = '') => {
-    setAddDraft((prev) => ({ address, nth: prev.nth + 1 }));
+  const [addDraft, setAddDraft] = useState<{ address: string; letter?: string; nth: number }>({ address: '', nth: 0 });
+  const openAddDialog = useCallback((address = '', letter?: string) => {
+    setAddDraft((prev) => ({ address, letter, nth: prev.nth + 1 }));
     setAddDialogOpen(true);
   }, []);
   // Of whose Avibe he just said 「不是我的」 though he had added it himself, and where: there it is said that it stays in his contacts.
@@ -1125,6 +1125,7 @@ export function ContactsPage({
           key={addDraft.nth}
           open={addDialogOpen}
           initialAddress={addDraft.address}
+          letter={addDraft.letter}
           onOpenChange={setAddDialogOpen}
           submitting={friendsState.adding}
           onFindFriend={friendsState.findFriend}

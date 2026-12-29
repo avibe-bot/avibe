@@ -84,6 +84,14 @@ def test_ordinary_mail_goes_from_it_too(out):  # noqa: F811
     assert code == 1 and "bob, hiring" in said and len(out.relay.amazon) == 2
 
 
+def test_an_empty_name_is_none_of_its_own_and_never_the_default(homes, shell, out):  # noqa: F811
+    """An empty variable in a script: `--from "$NAME"`."""
+    _friends(homes)
+    assert shell("One", "send", "bob@two", "--from", "", text="x") == (1, "Not sent: --from takes one of your own open addresses: alice.\n")
+    assert shell("One", "send", "carol", "--from", "", text="x")[0] == 1 and not _rows(homes, "One", "outgoing")
+    assert out.send("Hello.", "--from", "") == (1, "Not sent: --from takes one of your own open addresses: bob.\n") and not out.relay.amazon
+
+
 def test_nothing_else_takes_it(shell, homes):  # noqa: F811
     assert shell("One", "send", "carol", "--from", "sales", text="x") == (1, "Not sent: --from is for letters and ordinary mail, which go out from an address.\n")
 
@@ -103,6 +111,16 @@ def test_he_changes_it_on_the_card_of_an_ordinary_mail(out, cards, tmp_path):  #
     call, = out.relay.amazon
     assert (call["name"], call["text"], len(call["files"])) == ("hiring", "Dear Wu", 1) and out.standing()[0] == "accepted"
     assert _from(_rows(out.homes, "Two", "outgoing")[-1]) == "hiring"
+
+
+def test_no_ordinary_mail_goes_out_under_a_reserved_name_by_the_card_either(out, cards, monkeypatch):  # noqa: F811
+    out.send("Dear Wu", to="wu@other.example")
+    _another(out.homes)
+    monkeypatch.setattr(mail_names, "reserved", lambda name: name == "hiring")  # From a time when it could still be opened.
+    uid = cards[0][1]
+    letter, = _api(out.homes, "Two", "thread", id=uid)["letters"]
+    assert "froms" not in letter  # One that is left is no choice.
+    assert _ask(out, uid, status=409, **{"from": "hiring@two"})["error"] == "office_name" and not out.relay.amazon
 
 
 def test_he_changes_it_on_the_card_of_a_letter(homes):  # noqa: F811

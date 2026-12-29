@@ -251,22 +251,27 @@ def test_whom_he_has_blocked_alone_stays_blocked_when_he_lets_the_last_contact_g
     assert {row.quiet for row in _rows(homes, "Two")} == {None} and _listed(homes) == ["alice@one", "carol@one"]
 
 
-def test_nobody_vanishes_who_is_let_go_while_the_whole_avibe_is_blocked(homes):  # noqa: F811
+def test_one_who_is_let_go_while_the_whole_avibe_is_blocked_lets_go_both_as_the_card_says(homes):  # noqa: F811
     _friends(homes)
     _api(homes, "Two", "add", address="carol@one", name="Carol there")
     _api(homes, "Two", "block", id=_uid(homes, "carol@one"))
     _api(homes, "Two", "block", id=_uid(homes, "alice@one"))
     _send(homes, "while both were blocked", by="carol")
     _goes(homes)
+    assert {each["address"]: each.get("whole", False) for each in _api(homes, "Two")["blocked"]} == {"alice@one": False, "carol@one": True}
     _api(homes, "Two", "unblock", id=_uid(homes, "carol@one", group="blocked"))
-    assert _listed(homes) == [] and _listed(homes, group="blocked") == ["alice@one", "carol@one"]
-    assert [row.quiet for row in _rows(homes, "Two")] == ["blocked"] and not _wakes(homes, "Two")  # The block of the whole still holds for it.
-    _send(homes, "still in Junk", by="carol")
-    _goes(homes)
-    assert next(each["quiet"] for each in _api(homes, "Two")["blocked"] if each["address"] == "carol@one") == 2
-    _api(homes, "Two", "unblock", id=_uid(homes, "carol@one", group="blocked"))  # Whichever of the two he lets go: it is one block.
     assert _listed(homes) == ["alice@one", "carol@one"] and not _api(homes, "Two")["blocked"]
-    assert [(row.quiet, row.stranger) for row in _rows(homes, "Two")] == [(None, None)] * 2 and _wakes(homes, "Two") == ["bob"]
+    assert [(row.quiet, row.stranger) for row in _rows(homes, "Two")] == [(None, None)] and _wakes(homes, "Two") == ["bob"]
+
+
+def test_a_third_one_stays_blocked_alone_when_one_of_them_lets_go_the_whole(homes):  # noqa: F811
+    _friends(homes)
+    for each in ("carol", "dave"):
+        _api(homes, "Two", "add", address=f"{each}@one")
+        _api(homes, "Two", "block", id=_uid(homes, f"{each}@one"))
+    _api(homes, "Two", "block", id=_uid(homes, "alice@one"))
+    _api(homes, "Two", "unblock", id=_uid(homes, "carol@one", group="blocked"))
+    assert _listed(homes) == ["alice@one", "carol@one"] and [(each["address"], each.get("whole")) for each in _api(homes, "Two")["blocked"]] == [("dave@one", None)]
 
 
 @pytest.mark.parametrize("who", ["alice", "carol"])
@@ -393,10 +398,30 @@ def test_he_is_asked_where_the_name_under_a_letter_is_somebody_elses_by_now(home
     letter, = _rows(homes, "Two")
     with homes.services["Two"].engine.begin() as conn:
         conn.execute(models.mail_letters.update().filter_by(id=letter.id).values(peer_instance_id="Third"))
+        conn.execute(models.mail_peer_refs.update().filter_by(row_id=letter.id).values(peer_instance_id="Third#its-key"))
     said = _api(homes, "Two", "add", 409, address="alice@one", letter=letter.id)
     assert (said["error"], said["other_avibe"]) == ("confirm", "one") and not _api(homes, "Two")["friends"]
     assert _api(homes, "Two", "add", address="alice@one", letter=letter.id, confirmed=True)["state"] == "friend"
     assert _api(homes, "Two", "add", 409, address="carol@one", letter=letter.id)["error"] == "confirm"
+
+
+def test_he_is_asked_where_the_key_under_a_letter_is_not_theirs_any_more(homes):  # noqa: F811
+    """A stranger has no pinned key that could tell it. The letter itself says under which key it came."""
+    from tests.test_mail_strangers import _send as _written
+
+    _open(homes)
+    _written(homes, "hello")
+    _goes(homes)
+    letter, = _rows(homes, "Two")
+    refs = models.mail_peer_refs
+    with homes.services["Two"].engine.begin() as conn:
+        assert conn.scalar(refs.select().with_only_columns(refs.c.peer_instance_id).filter_by(row_id=letter.id)) == f"One#{homes.relay.keys['One'].key_id}"
+        conn.execute(refs.update().filter_by(row_id=letter.id).values(peer_instance_id="One#an-older-key"))
+    said = _api(homes, "Two", "add", 409, address="alice@one", letter=letter.id)
+    assert said["error"] == "confirm" and said["key_changed_on"] and "other_avibe" not in said and not _api(homes, "Two")["friends"]
+    assert _api(homes, "Two", "add", address="alice@one", letter=letter.id, confirmed=True)["state"] == "friend"
+    # The same for another address there, where the friendship and its key stand already.
+    assert _api(homes, "Two", "add", 409, address="carol@one", letter=letter.id)["key_changed_on"]
 
 
 def test_a_reserved_name_is_nobodys_also_on_the_friends_way(homes):  # noqa: F811

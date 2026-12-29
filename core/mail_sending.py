@@ -191,10 +191,10 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
         if not conn.scalar(select(came.c.row_id).filter_by(**scope, row_id=parent.id)):
             raise MailError("wrong_answer", number=answers)  # From before this pairing: its matter is not this owner's any more.
         name = parent.to_addr.partition("@")[0]
-        if not sends_as and mail_names.recipient(conn, name) != bot:
+        if sends_as is None and mail_names.recipient(conn, name) != bot:
             raise MailError("reply_name_closed", name=name)
         facts = json.loads(parent.outside or "{}")
-    if sends_as:
+    if sends_as is not None:
         name = mail_names.sends_as(conn, bot, sends_as, label)
     if mail_names.reserved(name):  # From a time when it could still be opened.
         raise MailError("office_name", name=name)
@@ -355,6 +355,8 @@ def as_from(conn, uid: str, wanted: str, label: str) -> tuple[str, str] | None:
     if files is None or digest(row.letter_id, one, files) != row.digest:
         raise MailError("changed")
     name = mail_names.sends_as(conn, row.from_bot, wanted, label)
+    if mail_names.reserved(name):  # As where it is written.
+        raise MailError("office_name", name=name)
     return name, digest(row.letter_id, replace(one, name=name), files)
 
 

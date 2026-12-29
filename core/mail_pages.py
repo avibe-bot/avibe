@@ -158,6 +158,8 @@ def _question(conn, scope, row) -> dict:
     mine, _, here = row.from_addr.partition("@")
     n = mail_names.names.c
     own = conn.scalars(select(n.name).where(n.bot == select(c.from_bot).where(c.id == row.id).scalar_subquery(), n.closed_at.is_(None), ~n.removed).order_by(n.name != mine, n.name)).all()
+    if row.digest is not None:  # Under these no ordinary mail goes out.
+        own = [name for name in own if name == mine or not mail_names.reserved(name)]
     froms = dict(froms=[f"{name}@{here.removesuffix(mail._SUFFIX)}" for name in own]) if len(own) > 1 else {}
     if row.digest is None:  # To an Avibe that is no friend. It has no subject, no files and no other reason.
         return dict(froms, asksWhy="stranger", first=not before, lookalike=_like_a_friend(conn, scope, address.removesuffix(mail._SUFFIX)), digest=mail_asks.digest(conn, scope, row.id))

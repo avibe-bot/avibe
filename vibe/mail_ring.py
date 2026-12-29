@@ -357,7 +357,7 @@ class MailRing:
                 from vibe.internal_client import wake_mail_exchange
 
                 if (admitted or self._current(trailing)) and not self._closed:
-                    logging.getLogger(__name__).info("Mail ring: a letter waits at avibe.bot")
+                    logging.getLogger(__name__).info("Mail ring: something waits at avibe.bot")
                     wake_mail_exchange()
                     wake_at = suspend_elapsed() + 5
                 trailing = None

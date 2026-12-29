@@ -4,10 +4,11 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { parseFriendFindResult, parseLetterFriend } from '@/components/workbench/letters/friendsApi';
+import { parseFriendFindResult, parseLetterBlockedEntry, parseLetterFriend } from '@/components/workbench/letters/friendsApi';
 import i18n from '@/i18n';
 
 import { AddFriendDialog } from './AddFriendDialog';
+import { BlockedCardView } from './BlockedCardView';
 import { FriendCardView } from './FriendCardView';
 import { blockQuestion } from './friendsModel';
 
@@ -43,6 +44,20 @@ describe('one address, one entry', () => {
     expect(blockQuestion(t, 'zh', all[1], all)).toBe('拉黑 testt@rk？它的信不再出现，对方不会知道。vibey@rk 不受影响。');
     expect(blockQuestion(t, 'zh', all[2], all)).toBe('拉黑 other 这台 Avibe？它上面所有伙伴的信都不再出现，对方不会知道。');
     expect(blockQuestion(i18n.getFixedT('en'), 'en', all[1], all)).toBe('Block testt@rk? Its letters stop appearing, and it is not told. vibey@rk: not affected.');
+  });
+
+  it('says on the card of one address that its whole Avibe goes with it, before he presses', () => {
+    const show = (whole: boolean) => render(
+      <BlockedCardView entry={parseLetterBlockedEntry({ id: 'b1', avibe: 'rk', address: 'testt@rk', name: null, at: '2026-12-29T08:00:00Z', was: 'request', quiet: 0, whole })} now={Date.parse('2026-12-29T09:00:00Z')} onUnblock={vi.fn()} />,
+      { wrapper: MemoryRouter },
+    );
+    show(true);
+    expect(screen.getByText('rk 整台也拉黑着，会一起取消。')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '都取消拉黑' })).toBeTruthy();
+    cleanup();
+    show(false);
+    expect(screen.queryByText(/整台也拉黑着/)).toBeNull();
+    expect(screen.getByRole('button', { name: '取消拉黑' })).toBeTruthy();
   });
 
   it('asks so on the card', async () => {

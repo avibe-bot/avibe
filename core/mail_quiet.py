@@ -299,9 +299,9 @@ def _unblock_stranger(conn, book, uid, candidates, now):
     from core.mail_threads import keep_ours
 
     peer = conn.scalar(select(work.c.slot).filter_by(**book.scope, kind="blocked", id=uid))
-    whole = conn.scalar(select(friends.c.blocked_at).filter_by(**book.scope, instance_id=(peer or "").rpartition("@")[2]))
-    # As long as its whole Avibe is blocked, what this one wrote stays where it is. It comes with the rest.
-    rows = [] if whole else conn.execute(candidates.where((letters.c.peer_instance_id == peer) | (letters.c.from_bot == peer))).all()
+    if whole := conn.scalar(select(friends.c.entry_id).filter_by(**book.scope, instance_id=(peer or "").rpartition("@")[2]).where(friends.c.blocked_at.is_not(None))):
+        change(conn, book, "unblock", whole)  # That covers this address too. As its card says, he lets go both.
+    rows = conn.execute(candidates.where((letters.c.peer_instance_id == peer) | (letters.c.from_bot == peer))).all()
     _release(conn, rows, now)
     book.unblock_in(conn, uid)  # Last: where the address goes back into Contacts, what it wrote meanwhile is a contact's.
     keep_ours(conn, book.scope, {row.id for row in rows})
@@ -333,7 +333,7 @@ def _block_address(conn, book, one, now):
 
 
 def change(conn, book, action, uid, *, everything=False, thread=False):
-    from core.mail_friends import _peer, contact, contacts
+    from core.mail_friends import contact, contacts
 
     now = mail._now()
     if action == "hand_over" and (everything or thread):
@@ -349,9 +349,6 @@ def change(conn, book, action, uid, *, everything=False, thread=False):
             raise mail.MailError("no_partner")
         _release(conn, [row], now, hand_over=True)
         return
-    one = contact(conn, book.scope, uid) if action == "unblock" else None
-    if one and one.also and one.row.blocked_at:
-        uid = one.row.entry_id  # It is the block of the whole Avibe that still holds for this address.
     row = conn.execute(select(friends).filter_by(**book.scope, entry_id=uid)).first()
     if action == "block" and (one := contact(conn, book.scope, uid)) and len(contacts(conn, book.scope, one.row.instance_id)) > 1:
         return _block_address(conn, book, one, now)
@@ -363,8 +360,6 @@ def change(conn, book, action, uid, *, everything=False, thread=False):
         alone = work.alias("alone").c  # Whom of that Avibe he has blocked by the one address stays blocked.
         his = select(alone.id).where(*(alone[k] == v for k, v in book.scope.items()), alone.kind == "blocked", alone.slot == letters.c.from_bot).exists()
         _release(conn, conn.execute(candidates.where(letters.c.peer_instance_id == row.instance_id, ~his)).all(), now)
-        for each in contacts(conn, book.scope, row.instance_id).values():  # Of one who came back into Contacts meanwhile they are a contact's.
-            befriended(conn, book.scope, _peer(row), now, name=each.name)
     else:
         # Silence asked for before the notice of a changed key went out.
         mail_key_notices.settle(conn, book.scope, row.instance_id)
