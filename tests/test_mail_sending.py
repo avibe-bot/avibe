@@ -190,15 +190,20 @@ def test_a_pipe_is_no_file(out, tmp_path):
 def test_what_he_put_into_the_chat_goes_out_under_its_own_name(out, tmp_path):
     """There it lies as 551dcd62-..._.txt, and that is how his partner knows it. Found on test-app, 12-29."""
     folder = tmp_path.resolve()
-    his, hers, gone = folder / "551dcd62-d032_.txt", folder / "0ff1ce00-aaaa_.txt", folder / "deadbeef_.pdf"
-    for file in (his, hers, gone):
+    his, hers, gone, back = folder / "551dcd62-d032_.txt", folder / "0ff1ce00-aaaa_.txt", folder / "deadbeef_.pdf", folder / "0badcafe_.txt"
+    for file in (his, hers, gone, back):
         file.write_text("10:00")
     with out.homes.use("Two").engine.begin() as conn:
-        for n, (path, source, name) in enumerate(((his, "user_upload", "时间安排.txt"), (hers, "agent", "not his.txt"), (gone, "user_upload", "\u202egpj.setup.exe"))):
-            conn.execute(models.media_objects.insert().values(token=f"t{n}", kind="file", source=source, local_path=str(path), file_name=name, created_at="now"))
-    assert out.send("Here.", "--file", str(his), "--file", str(hers))[0] == 0
+        for n, (path, source, name) in enumerate(((his, "user_upload", "时间安排.txt"), (hers, "agent", "not his.txt"), (gone, "user_upload", "\u202egpj.setup.exe"), (his, "user_upload", "taken away.txt"), (back, "user_upload", "taken away.txt"))):
+            conn.execute(models.media_objects.insert().values(
+                token=f"t{n}", kind="file", source=source, local_path=str(path), file_name=name, created_at=f"now {n}", revoked_at="now" if n > 2 else None))
+    (folder / "in").mkdir()
+    twice = str(folder / "in" / ".." / his.name)  # Another way to the same file.
+    assert out.send("Here.", *(part for file in (his, twice, hers, back) for part in ("--file", str(file))))[0] == 0
     call, = out.relay.amazon
-    assert [file["name"] for file in call["files"]] == ["时间安排.txt", "0ff1ce00-aaaa_.txt"]
+    assert [file["name"] for file in call["files"]] == ["时间安排.txt", "时间安排.txt", "0ff1ce00-aaaa_.txt", "0badcafe_.txt"]
+    with out.homes.use("Two").engine.connect() as conn:
+        assert mail_sending._called(conn, ["/no/\ud800"]) == mail_sending._called(conn, []) == {}
     assert "gpj.setup.exe" in out.send("Here.", "--file", str(gone))[1] and len(out.relay.amazon) == 1  # And what it was is what counts for its kind.
 
 
