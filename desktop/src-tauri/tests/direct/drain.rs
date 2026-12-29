@@ -216,7 +216,7 @@ async fn a_refused_probe_says_how_long_its_own_stage_ran() {
             server.close().await;
         });
         assert_eq!(
-            client.probe_detailed(ep.clone(), target).await,
+            client.probe_detailed(ep.clone(), target, None).await,
             Err(Timed(
                 Fault(Stage::Connect, FaultCode::Status),
                 Duration::from_millis(700)
@@ -259,7 +259,7 @@ async fn a_connect_that_no_leg_carried_counts_as_a_failed_direct_leg_where_one_w
             let _ = timeout(Duration::from_secs(20), conn.closed()).await;
             server.close().await;
         });
-        assert_eq!(client.probe_detailed(ep.clone(), target).await, Ok(()));
+        assert_eq!(client.probe_detailed(ep.clone(), target, None).await, Ok(()));
         let handover = client.handover();
         let window = handover.window_credential("instance-view").unwrap();
         drop(super::credential_tests::connect_as(&client, &window, 502).await);
@@ -358,7 +358,7 @@ async fn a_withdrawal_says_why_and_on_which_path_the_link_was() {
                 }
                 server.close().await;
             });
-            assert_eq!(client.probe_detailed(ep.clone(), target).await, Ok(()));
+            assert_eq!(client.probe_detailed(ep.clone(), target, None).await, Ok(()));
             let mut links = client.links.subscribe();
             let link = client.links.borrow().clone().expect("a published link");
             match ending {

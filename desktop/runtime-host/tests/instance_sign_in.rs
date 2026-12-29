@@ -110,7 +110,13 @@ struct View;
 impl ClientView for View {
     fn changed(&self, _: &ClientState) {}
     fn invalidate(&self, _: u64) {}
-    async fn commit(&self, epoch: Epoch, _: ClientTarget, _: Vec<cookie::Cookie<'static>>) -> Result<(), ClientError> {
+    async fn commit(
+        &self,
+        epoch: Epoch,
+        _: ClientTarget,
+        _: Vec<cookie::Cookie<'static>>,
+        _: avibe_runtime_host::instance_client::transport::NativeRendezvous,
+    ) -> Result<(), ClientError> {
         epoch.check()
     }
     async fn restore(

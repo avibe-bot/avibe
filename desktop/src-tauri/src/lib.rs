@@ -2661,6 +2661,7 @@ fn build_main_child(
     directory: Option<std::path::PathBuf>,
     generation: u64,
     destination: &Url,
+    direct_route: Option<(direct::shell::AtCreation, tokio::sync::oneshot::Sender<bool>)>,
 ) -> Option<tauri::Webview> {
     let physical = app.get_window(MAIN_WINDOW)?;
     let config = app
@@ -2728,17 +2729,7 @@ fn build_main_child(
     if disposable && cfg!(windows) {
         builder = builder.on_permission_request(|_, kind| direct::shell::remote_instance_permission(kind));
     }
-    // Another computer's instance that gets a route (on macOS every one
-    // that may have a direct session, on Windows one that has answered on
-    // the direct path before): its client starts now, so that the view's
-    // route is in place before its first load. Never beside a configured
-    // proxy.
-    let direct_route = if disposable {
-        direct::shell::instance_view_route(app, destination)
-    } else {
-        None
-    };
-    if let Some(arguments) = direct_route.as_ref().and_then(|route| route.arguments.as_deref()) {
+    if let Some(arguments) = direct_route.as_ref().and_then(|(route, _)| route.arguments.as_deref()) {
         builder = builder.additional_browser_args(arguments);
     }
     // Its page is told this window's path, and may ask for a hand-over.
@@ -2777,8 +2768,8 @@ fn build_main_child(
         let _ = view.close();
         return None;
     }
-    if let Some(route) = direct_route {
-        direct::shell::window_created(app, label, route);
+    if let Some((route, ack)) = direct_route {
+        direct::shell::window_created(app, label, route, ack);
     }
     #[cfg(target_os = "macos")]
     {
