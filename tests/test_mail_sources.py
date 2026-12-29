@@ -65,6 +65,11 @@ def test_the_vault_lies_where_it_was_put(home, monkeypatch, tmp_path):
     assert [_why(_put(path)) for path in (tmp_path / "keys/machine.key", home / ".avibe/state/vault/machine.key", tmp_path / "elsewhere/state/a", home / ".avault/a")] == ["file_is_ours"] * 4
 
 
+def test_an_old_installation_beside_the_new_one_stays_shut(home):
+    (home / ".avibe").mkdir()
+    assert [_why(_put(home / ".vibe_remote" / where)) for where in ("state/vault/machine.key", "bots/coo/a.txt")] == ["file_is_ours"] * 2
+
+
 def test_the_folder_of_an_old_installation_is_avibes_too(home, monkeypatch):
     monkeypatch.delenv("AVIBE_HOME")
     monkeypatch.setattr(mail_sources.paths, "get_vibe_remote_dir", lambda: home / ".vibe_remote")
@@ -96,16 +101,30 @@ def test_what_is_too_large_is_not_even_read(home, monkeypatch):
 
 
 def test_a_file_that_somebody_still_writes_does_not_go(home, monkeypatch):
-    path = _put(home / "work/a.bin", b"x" * 100)
-    real = mail_sources.sha256
+    path = _put(home / "work/a.bin", b"x" * (PIECE + 100))
+    real = mail_sources._piece
 
     def grows(*args):
-        with open(path, "ab") as file:
-            file.write(b"y")
-        return real(*args)
+        try:
+            return real(*args)
+        finally:
+            with open(path, "ab") as file:
+                file.write(b"y")
 
-    monkeypatch.setattr(mail_sources, "sha256", grows)
+    monkeypatch.setattr(mail_sources, "_piece", grows)
     assert _why(path) == "file_changed"
+
+
+def test_a_disk_that_stops_in_the_middle_holds_nobody_up(home, monkeypatch):
+    import threading
+    import time
+
+    path, goes_on, real = _put(home / "work/a.bin", b"x" * (PIECE + 100)), threading.Event(), mail_sources._piece
+    monkeypatch.setattr(mail_sources, "_SECONDS", 0.3)
+    monkeypatch.setattr(mail_sources, "_piece", lambda path, place: goes_on.wait(20) and None if place else real(path, place))
+    began = time.monotonic()
+    assert _why(path) == "no_such_file" and time.monotonic() - began < 5
+    goes_on.set()
 
 
 @pytest.mark.parametrize("change", ["other bytes", "longer", "shorter", "gone", "another file"])
@@ -136,5 +155,5 @@ def test_a_large_file_takes_no_room_in_memory(home):
         file.truncate(5 * PIECE)
     tracemalloc.start()
     mail_sources.take(str(path))
-    assert tracemalloc.get_traced_memory()[1] < 8 << 20
+    assert tracemalloc.get_traced_memory()[1] < 3 * PIECE
     tracemalloc.stop()
