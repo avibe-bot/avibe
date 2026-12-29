@@ -44,7 +44,7 @@ jobs:
           which opencode
           opencode --version
 
-      - name: Run rc43 List A.1 (10-hop rc42 -> rc43 button handover + desktop-handover.json + A.8)
+      - name: Run rc43 forced-fault handover check (Try again + Quit/Reopen)
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
@@ -60,8 +60,8 @@ jobs:
           ROW3_REQUIRE_BUTTON: "1"
           ROW3_T1_ONLY: "0"
           ROW3_WITH_OPENCODE: "1"
-          HANDOVER_HOPS: "10"
-          HANDOVER_FORCED_FAULT: "0"
+          HANDOVER_HOPS: "1"
+          HANDOVER_FORCED_FAULT: "1"
           ROW3_BACK_SH_SHA256: 510faf29972c43a997571e198346cd6fae49da043fe7f87ad55767044fc18300
           ROW3_EVIDENCE_DIR: ${{ runner.temp }}/row3-evidence
         run: |
