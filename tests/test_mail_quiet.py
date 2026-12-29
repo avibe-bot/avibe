@@ -398,7 +398,7 @@ def test_open_name_while_unpaired_expires_locally_after_a_fenced_or_busy_scan(ho
         if interrupt == "stop":
             lane.stop()
         else:
-            conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
+            conn.execute(models.state_meta.update().filter_by(key="letters.preview").values(value_json="false"))
 
     with monkeypatch.context() as patch:
         patch.setattr(agent_session_rows, "reserve_write_lock", interrupted)
@@ -407,7 +407,7 @@ def test_open_name_while_unpaired_expires_locally_after_a_fenced_or_busy_scan(ho
     with engine.begin() as conn:
         assert conn.scalar(select(models.mail_letters.c.quiet).filter_by(id=letter.id)) == "blocked"
         if interrupt == "pause":
-            conn.execute(models.state_meta.insert().values(key="letters.preview", value_json="true", updated_at="t"))
+            conn.execute(models.state_meta.update().filter_by(key="letters.preview").values(value_json="true"))
     next_lane = ExchangeWork(engine, None)
     assert next_lane.scan(limit=1, occupied=set(), cursor=None) == ([], False)
     assert not book.store.log() and next_lane.service is None and homes.relay.calls == calls

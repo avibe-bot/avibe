@@ -40,7 +40,7 @@ def post(homes, monkeypatch, tmp_path):  # noqa: F811
     monkeypatch.setattr(mail_files, "root", lambda: tmp_path / "files")
     _open(homes)
     with homes.services["Two"].engine.begin() as conn:
-        conn.execute(models.state_meta.insert().values(key="letters.outside", value_json="true", updated_at="now"))
+        conn.execute(models.state_meta.update().filter_by(key="letters.outside").values(value_json="true"))
     homes.relay.outside = "open"
     _pull(homes)
 
@@ -308,7 +308,7 @@ def test_the_relays_word_is_remembered_and_an_older_one_still_gives_strangers(ho
 
 def test_without_our_switch_no_word_of_it(homes, post):  # noqa: F811
     with homes.services["Two"].engine.begin() as conn:
-        conn.execute(models.state_meta.delete().filter_by(key="letters.outside"))
+        conn.execute(models.state_meta.update().filter_by(key="letters.outside").values(value_json="false"))
     post()
     assert _rows(homes, "Two") == [] and len(homes.relay.strangers) == 1
 

@@ -20,7 +20,7 @@ def _open(homes, *names):
     """Our own rollout, on both sides unless named."""
     for name in names or homes.services:
         with homes.services[name].engine.begin() as conn:
-            conn.execute(models.state_meta.insert().values(key="letters.strangers", value_json="true", updated_at="now"))
+            conn.execute(models.state_meta.update().filter_by(key="letters.strangers").values(value_json="true"))
     for name in homes.services:
         assert homes.tick(name) == State.READY
 
@@ -428,7 +428,7 @@ def test_only_a_number_goes_ahead_of_a_strangers_letter(homes):  # noqa: F811
     assert mail.strangers_at_start(engine, "ses_bob", "t", "an older try") == 0
     assert mail.strangers_at_start(engine, "ses_alice", "t", "a") == 0
     with engine.begin() as conn:
-        conn.execute(models.state_meta.delete().filter_by(key="letters.strangers"))
+        conn.execute(models.state_meta.update().filter_by(key="letters.strangers").values(value_json="false"))
     assert mail.strangers_at_start(engine, "ses_bob", "t", "a") == 0
 
 

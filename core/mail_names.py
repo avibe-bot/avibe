@@ -46,34 +46,29 @@ def check_name(name: str) -> None:
         raise Refused("name_invalid", 422, rule="hyphen")
 
 
-LETTERS_RELEASED = False
+#: Letters between friends, those of Avibes that are no friends, and ordinary mail coming in. They are there for everybody. A row in ``state_meta``
+#: with one of these names that says ``false`` stops it on this computer at once, and no page shows it: the way out when something goes wrong.
+#: No row, or one that says anything else, stops nothing. For whom avibe.bot carries letters it decides itself, and says so when one is asked for.
+LETTERS, STRANGERS, OUTSIDE = "letters.preview", "letters.strangers", "letters.outside"
 
 
-def _preview():
-    return select(state_meta.c.key).filter_by(key="letters.preview", value_json="true").exists()
+def _stopped(key: str):
+    return select(state_meta.c.key).filter_by(key=key, value_json="false").exists()
 
 
 def letters_released(conn: Connection) -> bool:
-    """Read only. Never create or import an instance override."""
-    return LETTERS_RELEASED or bool(conn.scalar(select(_preview())))
-
-
-STRANGERS_RELEASED = False
+    """Read only. Asked again before every step, so a stop holds from the next one on."""
+    return not conn.scalar(select(_stopped(LETTERS)))
 
 
 def strangers_released(conn: Connection) -> bool:
     """Letters from and to Avibes that are no friends. Only ever together with letters."""
-    return letters_released(conn) and (STRANGERS_RELEASED or bool(conn.scalar(select(
-        select(state_meta.c.key).filter_by(key="letters.strangers", value_json="true").exists()))))
-
-
-OUTSIDE_RELEASED = False
+    return letters_released(conn) and not conn.scalar(select(_stopped(STRANGERS)))
 
 
 def outside_released(conn: Connection) -> bool:
     """Ordinary mail. Only ever together with strangers' letters."""
-    return strangers_released(conn) and (OUTSIDE_RELEASED or bool(conn.scalar(select(
-        select(state_meta.c.key).filter_by(key="letters.outside", value_json="true").exists()))))
+    return strangers_released(conn) and not conn.scalar(select(_stopped(OUTSIDE)))
 
 
 SENDING_RELEASED = False
@@ -113,11 +108,11 @@ def remember_outside(conn: Connection, word: str) -> None:
 
 def advertises_mail(conn: Connection, bot: str) -> bool:
     own = select(names.c.name).filter_by(bot=bot, closed_at=None, writes_from=True).exists()
-    return bool(conn.scalar(select(own if LETTERS_RELEASED else _preview() & own)))
+    return bool(conn.scalar(select(~_stopped(LETTERS) & own)))
 
 
 def has_open_mailbox() -> bool:
-    """Best-effort disclosure before reset, even during a preview pause. Never bootstrap or wait for SQLite."""
+    """Best-effort disclosure before reset, also while letters are stopped. Never bootstrap or wait for SQLite."""
     try:
         import sqlite3
         from contextlib import closing

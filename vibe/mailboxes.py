@@ -1,8 +1,10 @@
-"""Owner-only local mailbox settings. No directory or custody operations."""
+"""Owner-only local mailbox settings. No custody operations, and one question to avibe.bot: whether it carries letters for this Avibe."""
 
 from __future__ import annotations
 
 from contextlib import contextmanager
+from threading import BoundedSemaphore
+from time import monotonic
 
 from config.v2_config import V2Config
 from core import mail, mail_handover, mail_names
@@ -81,6 +83,30 @@ def owner_access(engine, context, *, write=False, history=False):
             yield conn, owner_config(context)
 
 
+_dials = BoundedSemaphore(2)
+
+
+def _offered(engine, context) -> None:
+    """Asked before a mailbox opens. Without letters at avibe.bot nobody could reach its address, and its card would say for ever that it is
+    being registered. Only a clear no counts: where avibe.bot cannot be reached, the mailbox opens and is registered later."""
+    from core.mail_relay import Failure, Relay, RelayError
+
+    with owner_access(engine, context, history=True) as (_, config):
+        cloud, status = resolve_remote_access(config)
+        credentials = None if status.error else cloud.runtime_credentials()
+    if not credentials:
+        return  # The opening itself says why.
+    try:
+        relay = Relay(credentials, lambda: None, dial_slots=_dials)
+        relay.deadline = monotonic() + 5
+        relay.get()
+    except ValueError:
+        return  # An address or a number of an Avibe that is none.
+    except RelayError as exc:
+        if exc.code == Failure.ABSENT:
+            raise mail_names.Refused("not_offered") from None
+
+
 def request_mailbox(get_engine, context: AuthorizationContext, action: str, data: dict, *, ring=None) -> tuple[dict, int]:
     """Off-loop. Retry admission and the complete transaction, never its notification."""
     require_room_owner(context)
@@ -117,6 +143,8 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
     try:
         if action in ("list", "suggest"):
             return attempt(), 200
+        if action == "open":
+            _offered(get_engine(), context)
         result = retry_sqlite_write(attempt)
     except mail_names.Refused as exc:
         if action == "list":

@@ -9,6 +9,8 @@ from sqlalchemy import event, select
 from config.v2_config import V2Config
 from core import mail, mail_list, mail_names, mail_people, mail_quiet
 from storage import models
+from storage.db import get_cached_sqlite_engine
+from tests.mail_relay_double import stopped
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_friend_settings import _api
 from tests.test_mail_friends import _next
@@ -142,7 +144,7 @@ def test_what_a_partner_writes_with_an_avibe_that_is_no_friend_stands_in_the_lis
     assert next(row for row in _all(homes) if row["mine"])["state"] == "left"  # Nothing ever comes back, so no day makes it a failure.
     _check(homes)
     # Without our switch for strangers there is no trace of it.
-    _write(homes, models.state_meta.delete().filter_by(key="letters.strangers"))
+    _write(homes, models.state_meta.update().filter_by(key="letters.strangers").values(value_json="false"))
     assert _all(homes) == [] and _opened(homes, answer["id"], "letters", answer["id"], "bob") is None
 
 
@@ -488,8 +490,9 @@ def test_only_the_direct_owner_in_his_own_browser(management_http, monkeypatch):
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_kind = "personal"
     config.save()
+    stopped(get_cached_sqlite_engine(), "letters.preview")
     assert client.get(path).get_json() == dict(available=False, reason="not_offered")
-    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
+    stopped(get_cached_sqlite_engine(), "letters.strangers", "letters.outside")
     for wrong in ("?id=entry", "?box=all&box=junk", "?session=ses_main", "?bot=main&session_id=x"):
         assert client.get(path + wrong).status_code == 403
     assert client.request("GET", path, headers={"X-Avibe-Session-Id": "ses_main"}).status_code == 403

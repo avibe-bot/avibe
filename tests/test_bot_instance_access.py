@@ -16,6 +16,7 @@ from core.bots import BotService
 from storage import messages_service
 from storage.db import create_sqlite_engine
 from storage.models import agent_sessions
+from tests.mail_relay_double import stopped
 from tests.ui_server_test_helpers import csrf_headers, remote_peer, remote_session_cookie, save_config
 from vibe import internal_client, remote_access, ui_server
 from vibe.authorization import AuthorizationContext
@@ -273,7 +274,6 @@ def test_card_projects_only_open_addresses_for_visible_partners(installed_state,
     from tests.ui_server_test_helpers import _save_config
 
     monkeypatch.setattr(internal_client, "list_running_agents", AsyncMock(return_value={}))
-    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", False)
     engine = get_cached_sqlite_engine()
     with engine.begin() as conn:
         mail_names.edit(conn, "open", dict(bot="visible", name="alias", note="private"))
@@ -287,14 +287,6 @@ def test_card_projects_only_open_addresses_for_visible_partners(installed_state,
         assert response.status_code == 200
         return response.get_json()["card"]
 
-    def preview(on):
-        with engine.begin() as conn:
-            if on:
-                conn.execute(state_meta.insert().values(key="letters.preview", value_json="true", updated_at="t"))
-            else:
-                conn.execute(state_meta.delete().filter_by(key="letters.preview"))
-
-    preview(True)
     assert "addresses" not in card(signed_client(installed_state, role))  # unpaired
     client = signed_client(_save_config(tmp_path, paired=True, instance_kind="personal"), role)
     assert card(client)["addresses"] == [dict(address="writer@alex", writes_from=True),
@@ -303,7 +295,7 @@ def test_card_projects_only_open_addresses_for_visible_partners(installed_state,
     for hidden in ("ops", "removed"):
         assert call(client, "GET", f"/api/bots/{hidden}/card").status_code == 404
 
-    preview(False)
+    stopped(engine, "letters.preview")
     reads = []
 
     def capture(conn, cursor, statement, parameters, context, many):
@@ -317,7 +309,7 @@ def test_card_projects_only_open_addresses_for_visible_partners(installed_state,
     finally:
         event.remove(reader, "before_cursor_execute", capture)
     assert len(reads) == 1 and "state_meta.key =" in reads[0].replace('"', '') and "mail_names" not in reads[0]
-    preview(True)
+    stopped(engine)
     with engine.begin() as conn:
         mail_names.edit(conn, "close", dict(bot="visible"))
     assert "addresses" not in card(client)

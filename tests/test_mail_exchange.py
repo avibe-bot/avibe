@@ -417,7 +417,7 @@ def test_preview_pause_restart_preserves_both_directions_and_withdrawal(homes):
     assert pending.outcome == Outcome.WAITING
     gate = models.state_meta
     with other.engine.begin() as conn:
-        conn.execute(gate.delete().filter_by(key="letters.preview"))
+        conn.execute(gate.update().filter_by(key="letters.preview").values(value_json="false"))
     calls, helper = homes.relay.calls.copy(), homes.pipes.calls.copy()
     homes.relay.advance(300)
     assert homes.tick("Two", restart=True) == State.OFF
@@ -430,7 +430,7 @@ def test_preview_pause_restart_preserves_both_directions_and_withdrawal(homes):
         assert conn.scalar(select(models.mail_names.c.name).filter_by(bot="bob", closed_at=None))
         assert conn.scalar(select(models.mail_outbox.c.state).filter_by(letter_id=pending.letter_id)) == "waiting"
         assert not conn.scalar(select(models.mail_letters.c.id).filter_by(route="incoming"))
-        conn.execute(gate.insert().values(key="letters.preview", value_json="true", updated_at="t"))
+        conn.execute(gate.update().filter_by(key="letters.preview").values(value_json="true"))
     assert homes.tick("Two", restart=True) == State.READY
     assert len(homes.received()) == 1 and homes.outcome("Two", pending.letter_id) == Outcome.ACCEPTED
     assert homes.tick("One") == State.READY
@@ -447,7 +447,7 @@ def test_pause_at_last_guard_does_not_send_or_withdraw(homes, monkeypatch):
         sealed = seal(*args, **kwargs)
         if kwargs["content"] != b"\0":
             with engine.begin() as conn:
-                conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
+                conn.execute(models.state_meta.update().filter_by(key="letters.preview").values(value_json="false"))
         return sealed
 
     monkeypatch.setattr(identity, "seal_letter", pause_after_sealing)
@@ -458,7 +458,7 @@ def test_pause_at_last_guard_does_not_send_or_withdraw(homes, monkeypatch):
     assert homes.tick("One", restart=True) == State.OFF
     assert relay.calls == calls and relay.live("One")
     with engine.begin() as conn:
-        conn.execute(models.state_meta.insert().values(key="letters.preview", value_json="true", updated_at="t"))
+        conn.execute(models.state_meta.update().filter_by(key="letters.preview").values(value_json="true"))
     assert homes.tick("One", restart=True) == State.OFF
     assert relay.calls["delete"] == 1 and not relay.live("One")
 
@@ -468,13 +468,13 @@ def test_no_preview_no_worker_or_key(homes):
 
     engine = homes.use("One").engine
     with engine.begin() as conn:
-        conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
+        conn.execute(models.state_meta.update().filter_by(key="letters.preview").values(value_json="false"))
     assert ExchangeWork(engine, None).scan(limit=1, occupied=set(), cursor=None) == ([], False)
     assert homes.tick("One") == State.OFF
     assert not identity.mail_key_path().exists() and not homes.pipes.calls and not homes.relay.calls
     assert not (mail_exchange.get_state_dir() / "mail-exchange.lock").exists()
     with engine.connect() as conn:
-        assert not conn.scalar(select(models.state_meta.c.key).where(models.state_meta.c.key.in_(("mail.exchange", "letters.preview"))))
+        assert not conn.scalar(select(models.state_meta.c.key).where(models.state_meta.c.key == "mail.exchange"))
 
 
 def test_off_scan_is_read_only_without_a_config_or_a_key(homes, monkeypatch):
