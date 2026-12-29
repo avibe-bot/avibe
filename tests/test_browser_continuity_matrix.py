@@ -1415,7 +1415,7 @@ _RED_FAMILIES: dict[str, tuple[str, list[tuple[str, str, str]]]] = {
                                                              "https_only_stopped"])),
     "after a LAN withdrawal the stale snapshot still sends its identity-only first PUT or claim POST "
     "(endpoints_current guards only endpoint-bearing PUTs) and records the reply as its acknowledgement": (
-        "recorded an acknowledgement no frozen intent or claim proves",
+        "recorded an acknowledgement the frozen evidence and the peer reply do not prove",
         _cells("endpoint_publication", ["first_put", "claim_presend"], ["lan_removed"])),
     "a stopped listener's publisher still sends identity-only PUTs and claim POSTs; endpoints_current guards "
     "only endpoint-bearing PUTs": (

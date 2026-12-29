@@ -131,7 +131,7 @@ class EndpointRun:
                     listener.server.shutdown = gated
                 if run.on_bind is not None and run.on_bind[0](network):
                     hook, run.on_bind = run.on_bind[1], None
-                    hook(listener)
+                    run._guard(hook, listener)
             return listener
 
         def register(**fields):
@@ -188,19 +188,36 @@ class EndpointRun:
         step = next((item for item in self.script if item.method == method
                      and (item.when is None or item.when(payload))), None)
         if step is None:
-            return self.world.account.request(config, method, payload)
+            reply, row = self._land(config, method, payload)
+            return self._deliver(reply, row)
         self.script.remove(step)
-        reply = self.world.account.request(config, method, payload) if step.land and not step.late else None
+        reply = row = None
+        if step.land and not step.late:
+            reply, row = self._land(config, method, payload)
         if step.act is not None:
             self._guard(step.act)
         if step.late:
-            reply = self.world.account.request(config, method, payload)
+            reply, row = self._land(config, method, payload)
         if step.writer is not None:
             self.writer_hooks[threading.get_ident()] = step.writer
         if step.reply == "lost":
             raise TimeoutError("fixture: account reply lost")
         if step.reply == "refused":
             raise remote_access.BackendRequestError(409, {"error": "pairing_changed"})
+        return self._deliver(reply, row)
+
+    def _land(self, config, method, payload):
+        """The account applies the request; remember the registration it then holds."""
+        reply = self.world.account.request(config, method, payload)
+        return reply, self.world.account.row
+
+    def _deliver(self, reply, row):
+        # Peer evidence: what a successful reply delivered to the publication
+        # that is in flight proves the account held.
+        from core.browser_publication_contract import observation
+
+        if self.inflight is not None and row is not None:
+            self.inflight.setdefault("observed", []).append(observation({"registration": row}))
         return reply
 
     def opening_writer(self):
@@ -355,9 +372,22 @@ def listener_scenario(world, monkeypatch, row):
     seen = SimpleNamespace(run=run, withdrawn=set(), aborted=None, refused=None, joined=None, republished=None)
     if row in ("lan_removed", "lan_replaced"):
         run.shutdown_gate = threading.Event()
+    ready = threading.Event()  # Set once this run's stop callback exists.
+    if row in ("late_bind_after_stop", "loopback_bind_after_stop"):
+        # Armed before the listener thread starts: the initial loopback bind
+        # can complete before the context yields.
+        def late(listener):
+            require(ready.wait(5), "the stop callback never became available")
+            seen.withdrawn = {(listener.address[0], listener.address[1])}
+            run.stop()
+            run.mark()
+
+        run.on_bind = ((lambda network: network is not None) if row == "late_bind_after_stop"
+                       else (lambda network: network is None), late)
     before = set(threading.enumerate())
     with run.loopback.serving_browser_loopback(controller=world.lifetime) as stop:
         run.stop = stop
+        ready.set()
         run.adopt_thread(before)
 
         def withdraw(payload, interfaces):
@@ -409,13 +439,7 @@ def listener_scenario(world, monkeypatch, row):
 
             run.on_put(_has_lan, crash)
         elif row in ("late_bind_after_stop", "loopback_bind_after_stop"):
-            def late(listener):
-                seen.withdrawn = {(listener.address[0], listener.address[1])}
-                stop()
-                run.mark()
-
-            run.on_bind = ((lambda network: network is not None) if row == "late_bind_after_stop"
-                           else (lambda network: network is None), late)
+            pass  # Armed above, before the listener thread started.
         elif row == "close_fault":
             run.close_fault = OSError("fixture: LAN listener close failed")
             run.on_put(_has_lan, lambda payload: run.mark())
@@ -623,28 +647,31 @@ def publication_scenario(world, monkeypatch, row, column):
     return seen
 
 
-def _journal_transition(at, journal):
-    """Only verify()'s own transitions, justified by the frozen local evidence.
+def _journal_transition(at, journal, observed):
+    """Only verify()'s own transitions, each proved by both halves of the evidence.
 
     Result writes (conflict, the high fence, an acknowledgement) must not be
-    decided for a withdrawn snapshot, except that a winner proved by an
-    intent or claim already frozen at the transition stays as history.
-    Pre-send PUT and claim intent records are not result application; the
-    own-call zero-send check judges what they may lead to.
+    decided for a withdrawn snapshot, except that a winner stays as history
+    when an intent or claim frozen at the transition predicts it and a
+    successful reply delivered to this call (``observed``) shows the account
+    holding it. A foreign observation proves nothing. Pre-send PUT and claim
+    intent records are not result application; the own-call zero-send check
+    judges what they may lead to.
     """
     assert not journal.conflict, "the stale publication result wedged the journal as a conflict"
     assert journal.high == at.high, "the stale publication advanced the journal's high-water generation"
 
     def proved(value):
-        # A PUT reply or readback proves its own intent; a claim reply proves
-        # its result. A foreign observation proves neither.
-        return value is not None and ((at.put is not None and at.put.matches(value))
-                                      or (at.claim is not None and value == at.claim.result()))
+        local = value is not None and ((at.put is not None and at.put.matches(value))
+                                       or (at.claim is not None and value == at.claim.result()))
+        return local and value in observed
 
     if journal.ack != at.ack:
-        assert proved(journal.ack), "the stale publication recorded an acknowledgement no frozen intent or claim proves"
+        assert proved(journal.ack), \
+            "the stale publication recorded an acknowledgement the frozen evidence and the peer reply do not prove"
     # verify(): a proved claim settles an older PUT (83-85, 142-145); an exact
-    # known PUT settles itself and makes the claim impossible (149-152).
+    # known PUT settles itself and makes the claim impossible (149-152); a
+    # durable ack settles its intents once the peer shows it again (125-131).
     settled = proved(journal.ack)
     if journal.put != at.put:
         assert journal.put is None and settled or journal.put is not None and (at.put is None or settled), \
@@ -671,7 +698,7 @@ def publication_result(seen, row, column):
         f"the stale publication ended as {target['code']}, not a typed verification-pending result"
     # The result's own durable effects, read when it returned, before recovery ran.
     assert target["key"] == at.key, "the stale publication result rewrote or cleared the local receipt"
-    _journal_transition(at.journal, target["journal"])
+    _journal_transition(at.journal, target["journal"], target.get("observed", []))
     # The withdrawn snapshot's own call: nothing it had not sent before the
     # withdrawal may leave afterwards, including a claim the next snapshot
     # would also need.
