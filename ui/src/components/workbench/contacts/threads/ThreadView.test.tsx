@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import i18n from '@/i18n';
 
-import { ThreadView, type ThreadViewProps } from './ThreadView';
+import { SendLetterCard, ThreadView, type ThreadViewProps } from './ThreadView';
 import type { MailLetter, MailParty, MailThread } from './threadsModel';
 
 const NOW = Date.parse('2026-11-01T08:00:00Z');
@@ -215,5 +215,127 @@ describe('a mail thread, open', () => {
     cleanup();
     render(view(strange([letter(false, zhou), letter(true, zhou, { state: 'asks' })], { box: 'all', reason: null, deleteOn: null }), { onTalk }));
     expect(document.querySelectorAll('[data-letter-talk]')).toHaveLength(0);
+  });
+
+  it('renders formatted outgoing ordinary mail HTML in SendLetterCard and open thread, and bare text when html is absent', () => {
+    const html =
+      '<p><strong>Friday</strong>, 3 pm:</p>'
+      + '<ol><li value="3">the plan</li><li value="4">the money</li></ol>'
+      + '<table><thead><tr><th>Item</th></tr></thead><tbody><tr><td>A</td></tr></tbody></table>'
+      + '<p>See <a href="https://status.harbor.example/v4">notes</a> (https://status.harbor.example/v4)</p>'
+      + '<pre><code>echo long_code_line_here\n</code></pre>';
+    const formatted = letter(true, zhou, {
+      state: 'asks',
+      digest: 'abc123:def456',
+      text: '**Friday**, 3 pm:\n\n3. the plan\n4. the money',
+      html,
+    });
+    render(<SendLetterCard letter={formatted} partner={partner} subject="Plan" now={NOW} inContacts={false} />);
+    const body = document.querySelector<HTMLElement>('[data-letter-body]')!;
+    expect(body.getAttribute('data-letter-html')).toBe('ok');
+    expect(body.hasAttribute('data-untrusted-markdown')).toBe(true);
+    expect(body.querySelector('strong')?.textContent).toBe('Friday');
+    expect(body.querySelector('ol > li')?.getAttribute('value')).toBe('3');
+    expect(body.querySelector('table th')?.textContent).toBe('Item');
+    expect(body.querySelector('a')?.getAttribute('href')).toBe('https://status.harbor.example/v4');
+    expect(body.textContent).toContain('(https://status.harbor.example/v4)');
+    expect(body.querySelector('pre > code')?.textContent).toContain('echo long_code_line_here');
+
+    // Without html: bare text with Markdown marks left verbatim (no second Markdown parse).
+    cleanup();
+    const bare = letter(true, zhou, { state: 'asks', digest: 'abc123:none', text: '**not bold** and `code`' });
+    render(<SendLetterCard letter={bare} partner={partner} subject="Bare" now={NOW} inContacts={false} />);
+    const bareBody = document.querySelector<HTMLElement>('[data-letter-body]')!;
+    expect(bareBody.getAttribute('data-letter-html')).toBeNull();
+    expect(bareBody.querySelector('strong')).toBeNull();
+    expect(bareBody.textContent).toBe('**not bold** and `code`');
+  });
+
+  it('shows the whole html string as plain text when html is not whole or fails E13, and strips marks in folded rows', () => {
+    const truncated = '<p><strong>Friday</strong>, half';
+    const broken = letter(true, zhou, { state: 'asks', text: '**Friday**, half', html: truncated });
+    render(<SendLetterCard letter={broken} partner={partner} subject="Broken" now={NOW} inContacts={false} />);
+    const body = document.querySelector<HTMLElement>('[data-letter-body]')!;
+    expect(body.getAttribute('data-letter-html')).toBe('refused');
+    expect(body.querySelector('strong')).toBeNull();
+    expect(body.textContent).toBe(truncated);
+
+    // Folded outgoing formatted letter strips Markdown marks via its valid HTML; incoming ordinary mail ignores html.
+    cleanup();
+    const older = letter(true, zhou, {
+      id: 'l_old_fmt',
+      state: 'sent',
+      text: '**Friday**, 3 pm:\n\n1. the plan',
+      html: '<p><strong>Friday</strong>, 3 pm:</p><ol><li value="1">the plan</li></ol>',
+    });
+    const incoming = letter(false, zhou, {
+      id: 'l_in_ord',
+      text: '**plain incoming**',
+      html: '<p><strong>must be ignored</strong></p>',
+    });
+    render(view(strange([older, incoming], { box: 'all', reason: null, deleteOn: null }), { open: new Set([incoming.id]) }));
+    const folded = document.querySelector<HTMLElement>('[data-letter-folded]')!;
+    expect(folded.textContent).toContain('Friday, 3 pm: the plan');
+    expect(folded.textContent).not.toContain('**');
+    const inBody = document.querySelector<HTMLElement>(`[data-letter="${incoming.id}"] [data-letter-body]`)!;
+    expect(inBody.querySelector('strong')).toBeNull();
+    expect(inBody.textContent).toBe('**plain incoming**');
+  });
+
+  it('clamps long formatted HTML in SendLetterCard by height and expands on click', () => {
+    const longText = Array.from({ length: 16 }, (_, i) => `- item ${i + 1}`).join('\n');
+    const longHtml = `<ul>${Array.from({ length: 16 }, (_, i) => `<li>item ${i + 1}</li>`).join('')}</ul>`;
+    const waiting = letter(true, zhou, { state: 'asks', text: longText, html: longHtml });
+    render(<SendLetterCard letter={waiting} partner={partner} subject="Long" now={NOW} inContacts={false} />);
+    expect(document.querySelector('[data-letter-body]')?.className).toContain('max-h-[15rem]');
+    const expand = document.querySelector<HTMLButtonElement>('[data-letter-whole]')!;
+    fireEvent.click(expand);
+    expect(document.querySelector('[data-letter-body]')?.className).not.toContain('max-h-[15rem]');
+    expect(document.querySelector('[data-letter-whole]')).toBeNull();
+  });
+
+  it('draws inline cid:N pictures from kept files in formatted mail while keeping every file listed underneath', () => {
+    const waiting = letter(true, zhou, {
+      state: 'asks',
+      text: 'Look:\n\n![](photo.png)',
+      html: '<p>Look:</p><p><img src="cid:1" alt="photo.png"></p>',
+      files: [
+        { id: 'pic_1', name: 'photo.png', size: 24_576, picture: { width: 800, height: 600 } },
+        { id: 'doc_2', name: 'plan.pdf', size: 102_400 },
+      ],
+    });
+    render(<SendLetterCard letter={waiting} partner={partner} subject="With photo" now={NOW} inContacts={false} />);
+    const body = document.querySelector<HTMLElement>('[data-letter-body]')!;
+    expect(body.getAttribute('data-letter-html')).toBe('ok');
+    const inlineImg = body.querySelector('img');
+    expect(inlineImg).not.toBeNull();
+    expect(inlineImg?.getAttribute('alt')).toBe('photo.png');
+    expect(inlineImg?.getAttribute('src')).toContain('/api/media/pic_1');
+
+    // E19: every file stays in the list under the letter by name and size, and the inline picture is not duplicated as a thumbnail.
+    const filesSection = document.querySelector<HTMLElement>('[data-letter-files]')!;
+    expect(filesSection.textContent).toContain('photo.png');
+    expect(filesSection.textContent).toContain('plan.pdf');
+    expect(filesSection.querySelector('[data-letter-pictures]')).toBeNull();
+
+    // Two that are too much together: the first is drawn, the other is its name in the text and stands in the list.
+    cleanup();
+    const large = { width: 9000, height: 5500 };
+    const many = letter(true, zhou, { ...waiting, html: '<p><img src="cid:1" alt="a.png"> <img src="cid:2" alt="b.png"> <img src="cid:3" alt="c.png"></p>',
+      files: ['a.png', 'b.png', 'c.png'].map((name, n) => ({ id: `pic_${n}`, name, size: 9_000, picture: large })) });
+    render(<SendLetterCard letter={many} partner={partner} subject="Large" now={NOW} inContacts={false} />);
+    expect([...document.querySelectorAll('[data-letter-body] img')].map((each) => each.getAttribute('alt'))).toEqual(['a.png', 'b.png']);
+    expect(document.querySelector('[data-letter-body]')!.textContent).toContain('c.png');
+    expect(document.querySelector('[data-letter-files]')!.textContent).toContain('c.png');
+
+    // Anything else in <img> refuses the whole HTML string and shows it verbatim as plain text.
+    cleanup();
+    const badHtml = '<p><img src="https://evil.example/x.png" alt="photo.png"></p>';
+    const bad = letter(true, zhou, { ...waiting, html: badHtml });
+    render(<SendLetterCard letter={bad} partner={partner} subject="Bad img" now={NOW} inContacts={false} />);
+    const badBody = document.querySelector<HTMLElement>('[data-letter-body]')!;
+    expect(badBody.getAttribute('data-letter-html')).toBe('refused');
+    expect(badBody.querySelector('img')).toBeNull();
+    expect(badBody.textContent).toBe(badHtml);
   });
 });

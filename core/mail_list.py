@@ -284,7 +284,7 @@ def _rows(conn, scope, names, ids, first=_FIRST) -> list[dict]:
     query = select(c.id, c.date, c.route, c.from_addr, c.to_addr, c.from_bot, c.to_bot, c.peer_instance_id, c.subject, func.substr(c.body, 1, 600).label("body"),
                    c.read_at, c.quiet, c.stranger, c.outside, o.state, o.reason, o.attempted_at, o.accepted_at, f.nickname, f.display_name,
                    select(refs.c.row_id).where(refs.c.row_id == c.id, refs.c.peer_instance_id.contains("#")).exists().label("abroad"), o.stranger.label("other_road"), settings.in_his_threads(c.id).label("in_his_threads"), settings.not_added(scope).label("not_added"),
-                   s.state.label("sent"), f.entry_id, f.blocked_at, p.id.label("person_id"), p.payload_json.label("contact"), b.id.label("block_id")).select_from(letters).outerjoin(
+                   s.state.label("sent"), s.reason.label("why"), f.entry_id, f.blocked_at, p.id.label("person_id"), p.payload_json.label("contact"), b.id.label("block_id")).select_from(letters).outerjoin(
         outbox, o.row_id == c.id).outerjoin(sending, s.row_id == c.id).outerjoin(
         friends, (f.instance_id == c.peer_instance_id) & (f.backend_origin == scope["backend_origin"])
         & (f.local_instance_id == scope["local_instance_id"]) & _live(f)).outerjoin(
@@ -325,7 +325,7 @@ def fetch(conn, book, uid, n, *, strangers=True) -> dict:
 
 
 #: What the page has words of its own for. Everything else that never left says that alone.
-_TOLD = frozenset({"day_full", "address_full", "stopped", "known_dead", "virus", "label_changed", "taken_back", "declined", "undecided", "no_such_address", "not_taken", "rejected", "complained"})
+_TOLD = frozenset({"too_large_there", "file_refused_there", "day_full", "address_full", "stopped", "known_dead", "virus", "label_changed", "taken_back", "declined", "undecided", "no_such_address", "not_taken", "rejected", "complained"})
 
 
 def page_state(sent, state, reason) -> str:
@@ -340,7 +340,7 @@ def page_state(sent, state, reason) -> str:
 
 
 def _spoken(body: str) -> str:
-    """The words of a letter between Avibes, without their Markdown, as in the Inbox. Ordinary mail has none: its marks go out, and came in, as they stand."""
+    """The words of what a partner wrote, without their Markdown, as in the Inbox. In ordinary mail that came in, the marks are its own, and stand."""
     return " ".join(topic_summary.strip_markdown_line(line) for line in body.splitlines() if not messages_service._FIND_MD_FENCE_RE.match(line))
 
 
@@ -379,6 +379,6 @@ def _row(row, names, his, people, first=_FIRST) -> dict:
             # His own name for somebody is never lent to a mail that only uses the address. The warning says it, as `known`.
             who["known"], who["name"] = who["name"] or who["address"], None
     return dict(id=row.id, at=row.date, mine=mine, box=place, who=who, partner=partner, title=row.subject,
-                ordinary=ordinary, first=" ".join((row.body if ordinary else _spoken(row.body)).split())[:first], files=len(facts["files"]) + len(facts.get("later", {}).get("files", ())) if facts else 0, read=bool(row.read_at),
-                **(dict(state=page_state(row.sent, row.state, row.reason), reason=None, uncertain=False) if row.sent else
+                ordinary=ordinary, first=" ".join((row.body if ordinary and not mine else _spoken(row.body)).split())[:first], files=len(facts["files"]) + len(facts.get("later", {}).get("files", ())) if facts else 0, read=bool(row.read_at),
+                **(dict(state=page_state(row.sent, row.state, mail.came_back(row.reason, row.why)), reason=None, uncertain=False) if row.sent else
                    settings.sent_state(row, stranger=bool(row.other_road) and not ordinary) if mine else dict(state=None, reason=row.quiet or row.stranger, uncertain=False)))

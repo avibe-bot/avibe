@@ -505,7 +505,7 @@ class Relay:
         if action == "friends":
             method = "PUT"
         data = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("ascii")
-        cap = {"friends": PULL_BYTES, "send": 98_304, "outside/send": 4_190_000, "notes": 16_384, "ack": 16_384, "refuse": 16_384}.get(
+        cap = {"friends": PULL_BYTES, "send": 98_304, "outside/send": 4_340_000, "notes": 16_384, "ack": 16_384, "refuse": 16_384}.get(
             action.removeprefix("strangers/"), 2048)
         _require(not data or len(data) <= cap)
         deadline = time.monotonic() + (_PULL_DEADLINE if action.endswith("pull") else _FILES_DEADLINE if action == "outside/send" else _DEADLINE)

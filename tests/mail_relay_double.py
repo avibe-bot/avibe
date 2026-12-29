@@ -1,5 +1,6 @@
 """In-process mail relay at the paired HTTPS socket boundary. No plaintext API."""
 
+import base64
 import asyncio
 import hashlib
 import http.client
@@ -17,6 +18,7 @@ from uuid import uuid4
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 
+from core import mail_html
 from core.mail_pins import Peer
 from tests.test_mail import NOW
 from vibe import mail_custody as custody, remote_access
@@ -116,7 +118,7 @@ class Connection:
         else:
             assert headers.pop("Content-Type") == "application/json"
             assert len(data) <= {"friends": 1_572_864, "send": 98_304, "ack": 16_384,
-                                 "refuse": 16_384, "notes": 16_384, "outside/send": 4_200_000}.get(action.removeprefix("strangers/"), 2048)
+                                 "refuse": 16_384, "notes": 16_384, "outside/send": 4_350_000}.get(action.removeprefix("strangers/"), 2048)
         assert not headers
         if action == "key":
             action = method.lower()
@@ -154,6 +156,7 @@ class RelayDouble:
     pull_cap = 64
     listed = list_key = None
     poll_after_seconds = 30
+    takes_html = True
 
     def __init__(self, monkeypatch):
         self.now = NOW
@@ -313,7 +316,9 @@ class RelayDouble:
             rows = sorted((row for row in self.outgoing.values() if row[0] == name and row[5] > body["after"]), key=lambda row: row[5])[:100]
             return 200, dict(outcomes=[dict(letter_id=row[1]["letter_id"], state=row[2], reason=row[3], message_id=row[4], change=row[5]) for row in rows],
                              last=self.changes, more=len(rows) == 100, stopped=None, ask_until=self.ask_until)
-        assert body.keys() == {"letter_id", "key_id", "name", "label", "display", "to", "subject", "text", "files", "in_reply_to", "references"}
+        assert body.keys() - {"html"} == {"letter_id", "key_id", "name", "label", "display", "to", "subject", "text", "files", "in_reply_to", "references"}
+        if "html" in body and (not self.takes_html or not mail_html.check(body["html"], [mail_html.Shown(file["name"], mail_html.picture(base64.b64decode(file["data"])[:12]) is not None) for file in body["files"]])):
+            return 400, {"error": "invalid_request"}  # The whole call, before a row is written. An avibe.bot from before 12-30 takes none.
         if self.early:
             return self.early.pop(0)
         if body["key_id"] != self.keys[name].key_id or not self.live(name):

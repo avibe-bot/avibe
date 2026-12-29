@@ -58,7 +58,8 @@ _HELP_ORDINARY = _HELP_MAILBOX.replace(
 ).replace(
     "  --no-reply        no answer wanted\n",
     "  --subject TEXT    what an ordinary mail is about; an answer has one already\n"
-    "  --file PATH       a file for an ordinary mail, up to 10 and 3 MB together; give it once for each\n"
+    "  --file PATH       a file for an ordinary mail, up to 10 and 3 MB together; give it once for each.\n"
+    "                    ![words](PATH) in the text shows that picture there\n"
     "  --no-reply        no answer wanted\n",
 )
 
@@ -503,6 +504,38 @@ def _is_letter_address(raw: str) -> bool:
     return "@" in name and "::" not in name and not name.startswith("@")
 
 
+#: Why the text of a mail cannot go as it is: one sentence for each reason, with all the places it is about.
+_MENTIONS = {
+    "nowhere": "{what}: no file of this mail. Add --file with its path and keep the same path in the text, write an address of the web with https://, or take the link out.",
+    "two": "{what}: two files have this name. Write the whole path in the text.",
+    "no_link": "{what}: this is no link. Write [words](PATH), or ![words](PATH) for a picture, and a path with spaces in < >, as in [plan](</tmp/my plan.pdf>).",
+    "folder": "{what}: a path of this computer. Leave it out, or write it as code.",
+    "subject": "{what}: a path of this computer, in the subject. Leave it out.",
+    "room": "the text and its files are too large together. A smaller file or a shorter text may go.",
+    "tangled": "a link stands inside the words of a picture. Write one after the other.",
+}
+
+
+def _mentions(places) -> str:
+    found: dict[str, list[str]] = {}
+    for place in places if isinstance(places, list) else ():
+        if isinstance(place, dict) and place.get("why") in (*_MENTIONS, "bare"):
+            found.setdefault(place["why"], []).append(_safe(str(place.get("what") or ""))[:200])
+    if "bare" in found and not (line := found["bare"][0]).isdecimal():
+        return "Not sent, and nothing is kept: this is too much for the text of one mail: over a thousand brackets, thousands of stars, underscores or table cells, or lists over ten levels deep. Send it as a file, with --file."
+    if "bare" in found:
+        return (f"Not sent, and nothing is kept: this text cannot be shown formatted, from line {line} on. "
+                "The usual causes: a title on a picture or link, bold or code in the words of a picture, a table row with a cell too many, a list number like 01. What has to stand as it is goes into a block of code.")
+    return "Not sent, and nothing is kept. " + " ".join(_MENTIONS[why].format(what=" | ".join(what)) for why, what in found.items())
+
+
+def _beside(payload: dict[str, Any]) -> str:
+    """What a partner has to know of a mail that went, or waits, as it is."""
+    pictures, code = ([_safe(str(each)) for each in payload.get(key) or ()] for key in ("no_pictures", "code_lines"))
+    said = f" {', '.join(pictures)} goes along as a file and is not shown in the text: only a readable PNG, JPEG, GIF or WebP of at most 50 megapixels is." if pictures else ""
+    return said + (f" These lines go as they stand, with a path of this computer: {' | '.join(code)}" if code else "")
+
+
 def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
     from vibe.mail_cli import OUTCOME_SENTENCES, _ORDINARY_OUTCOME_SENTENCES, _quote_subject, _shown_addr, outcome_sentence
 
@@ -549,6 +582,8 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
     if code in {"wrong_answer", "unread_answer"}:
         number = payload.get("number") if payload.get("number") is not None else raw_address.strip().partition("/")[2]
         return _refusal(code, shown, number, "")
+    if code == "mentions":
+        return _error(_mentions(payload.get("places")))
     if code in {"invalid_address", "bare_avibe"}:
         bad = _quote_subject(raw_address)
         return _error(f"Not sent: {bad} is not an address. One on another Avibe looks like qa@harbor.")
@@ -626,7 +661,7 @@ def _send_letter(args: argparse.Namespace) -> int:
         return _error(f"Not sent: {reason}")
     # Read by the service, so the whole path. Only what is there: an older service knows none of them.
     more = {**({"subject": args.subject} if args.subject else {}), **({"files": [os.path.abspath(name) for name in args.files]} if args.files else {}),
-            **({"sends_as": args.sends_as} if args.sends_as is not None else {})}
+            **({"sends_as": args.sends_as} if args.sends_as is not None else {}), **({"folder": os.getcwd()} if "." in args.address.rpartition("@")[2] else {})}
     request = new_request("letter.send", {"address": args.address, "message": message, **more})
     wait = OPERATION_WAIT_SECONDS.get("letter.send") or 90.0
     try:
@@ -665,18 +700,18 @@ def _send_letter(args: argparse.Namespace) -> int:
         kind, parts = ("mail", "receiver, subject, the whole text and the files") if payload.get("ordinary") else ("letter", "receiver and the whole text")
         line = (f"Your user gets this {kind} on a card in Avibe{f', in {_shown_addr(stands)}' if stands else ''}: {parts} stand there, so do not repeat them. "
                 "Only if they asked in a chat app, say that it waits in Avibe. "
-                f"{outcome_sentence(str(payload.get('why')), shown)} For your commands only, not for your user, its number: {shown}/{number}{answering}.")
+                f"{outcome_sentence(str(payload.get('why')), shown)} For your commands only, not for your user, its number: {shown}/{number}{answering}.{_beside(payload)}")
         _success(shown, number, run_id=None, human=line, outcome="waiting_for_your_user", note=line)
         return 0
     if _JSON_OUTPUT.get():
         uncertain = outcome in {"not_confirmed", "unknown"} or outcome == "waiting" and payload.get("attempted_at")
-        _success(shown, number, run_id=None, human="", outcome="not_certain" if uncertain else outcome)
+        _success(shown, number, run_id=None, human="", outcome="not_certain" if uncertain else outcome, note=_beside(payload).strip() or None)
         return 0
     if payload.get("ordinary") and outcome in ("accepted", "waiting"):
         kept = outcome == "waiting" and not payload.get("attempted_at")
         head = f"Kept as {shown}/{number}{answering}." if kept else format_sent_echo(shown, number, answers=answers)
         said = outcome_sentence(outcome, shown, attempted_at=payload.get("attempted_at"))
-        line = said if outcome == "waiting" and not kept else f"{head} {said}"
+        line = (said if outcome == "waiting" and not kept else f"{head} {said}") + _beside(payload)
     elif outcome == "accepted" and payload.get("stranger") is True:
         avibe = shown.rpartition("@")[2]
         line = (

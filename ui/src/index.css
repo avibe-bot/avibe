@@ -1847,6 +1847,32 @@ pre,
 .vr-markdown img { max-width: 100%; border-radius: 8px; }
 .vr-markdown strong { font-weight: 700; }
 
+/* Letters (untrusted Markdown & formatted outgoing mail): code and tables ALWAYS
+   wrap so long lines or wide columns cannot push words out of sight to the right. */
+.vr-markdown[data-untrusted-markdown] pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-x: hidden;
+}
+.vr-markdown[data-untrusted-markdown] pre code {
+  white-space: inherit;
+  overflow-wrap: inherit;
+}
+/* What cannot shrink so far (thirty columns on a phone) can still be reached. */
+.vr-markdown[data-untrusted-markdown] .vr-table-scroll {
+  overflow-x: auto;
+}
+.vr-markdown[data-untrusted-markdown] table {
+  width: 100%;
+  table-layout: fixed;
+}
+.vr-markdown[data-untrusted-markdown] th,
+.vr-markdown[data-untrusted-markdown] td {
+  max-width: none;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 /* Compact inline-ish markdown for inbox previews: inherit the host row's small
    font-size + color, collapse block spacing, and tame headings / code blocks so
    a clamped 2–3 line snippet stays tidy instead of rendering full-size blocks.
