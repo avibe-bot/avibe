@@ -242,11 +242,15 @@ patch, whose raw selector stays background-only.
 this behavior in `0007-windows-desktop-control.patch`. Both accept 1–2000
 Unicode scalars per `type` action. The full scene and target checks remain
 before and after the audit and before the first key. Later keys recheck frame
-expiry, live policy and platform permissions or token/desktop availability,
-then only the visible focused window. Its PID, window ID, layer, app name and
-bundle ID (macOS) or process image (Windows) must still match. Windows also
-rechecks target integrity. A changed document title or resized editor alone
-no longer interrupts typing. macOS reuses one event source for Unicode text.
+expiry, live policy and Accessibility (macOS) or token/desktop availability
+(Windows), then only the visible focused window. macOS checks Screen Recording
+at dispatch entry and before capture, not between keys. Both observation and
+typing use synchronous system-wide AX focus, rejecting explicit WindowServer
+disagreement even without an AppKit event loop. The focused window's PID,
+window ID, layer, app name and bundle ID (macOS) or process image (Windows)
+must still match. Windows also rechecks target integrity. A changed document
+title or resized editor alone no longer interrupts typing. macOS reuses one
+event source for Unicode text.
 
 An interrupted `type` reports `characters_sent` alongside `dispatched: null`
 in the fresh frame's `refusal`, or in the driver error when there is no fresh

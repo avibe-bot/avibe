@@ -39,7 +39,7 @@
         },
         {
           "file": "patches/0009-macos-desktop-typing.patch",
-          "sha256": "0816c98248f4d0360c78c7b4ab6f30e6e82ed483c40e7298f9d8ae3ba642e010"
+          "sha256": "c375ebb3ceb228b9d3be59d6133931e999991d2bb2301846f2c179a3419a3831"
         }
       ],
       "patch_order": [

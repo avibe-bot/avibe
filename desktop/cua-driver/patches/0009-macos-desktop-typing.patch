@@ -1,3 +1,31 @@
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/ax/bindings.rs b/libs/cua-driver/rust/crates/platform-macos/src/ax/bindings.rs
+index a194016..775541e 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/ax/bindings.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/ax/bindings.rs
+@@ -518,6 +518,23 @@ pub unsafe fn focused_element_of_pid(pid: i32) -> Option<AXUIElementRef> {
+     Some(value as AXUIElementRef)
+ }
+
++/// Read system-wide focus synchronously, even without an AppKit event loop.
++pub fn focused_application_pid() -> Option<i32> {
++    unsafe {
++        let system = AXUIElementCreateSystemWide();
++        if system.is_null() {
++            return None;
++        }
++        let app = copy_element_attr(system, "AXFocusedApplication");
++        CFRelease(system as CFTypeRef);
++        let app = app?;
++        let mut pid = 0;
++        let status = AXUIElementGetPid(app, &mut pid);
++        CFRelease(app as CFTypeRef);
++        (status == kAXErrorSuccess && pid > 0).then_some(pid)
++    }
++}
++
+ /// Return the CGWindowID of the application's focused AX window.
+ ///
+ /// This is a narrow read-only proof used before global keyboard delivery: an
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/input/keyboard.rs b/libs/cua-driver/rust/crates/platform-macos/src/input/keyboard.rs
 index dca9973..dad45d7 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/input/keyboard.rs
@@ -116,7 +144,7 @@ index bdcdd25..b659d77 100644
      observed: Option<&Window>,
      live: Option<&'a Window>,
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
-index 9e02d41..3fc5ce0 100644
+index 9e02d41..1f733f5 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
 @@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
@@ -314,7 +342,7 @@ index 9e02d41..3fc5ce0 100644
  fn dispatch(
      session: &str,
      frame: &Frame,
-@@ -603,19 +689,44 @@ fn dispatch(
+@@ -603,19 +689,46 @@ fn dispatch(
              keyboard::hotkey(target.pid, &key, &modifiers)
          }
          Action::Type { text } => {
@@ -344,7 +372,9 @@ index 9e02d41..3fc5ce0 100644
 +                    {
 +                        return Err(Refusal::TargetChanged);
 +                    }
-+                    if !crate::permissions::status::current_status().all_granted() {
++                    // No capture between keys. Dispatch checks both grants and any
++                    // fresh observation checks Screen Recording again before capture.
++                    if !crate::permissions::status::accessibility_granted() {
 +                        return Err(Refusal::DesktopSceneUnavailable);
 +                    }
 +                    Ok(desktop_frame::focused_typing_identity())
@@ -367,7 +397,7 @@ index 9e02d41..3fc5ce0 100644
      })
  }
 
-@@ -733,6 +844,173 @@ mod tests {
+@@ -733,6 +846,173 @@ mod tests {
          }
      }
 
@@ -542,16 +572,39 @@ index 9e02d41..3fc5ce0 100644
      async fn desktop_drag_validates_arguments_and_requires_a_fresh_frame() {
          let directory = tempfile::tempdir().unwrap();
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
-index 4ab6ed1..8619146 100644
+index 4ab6ed1..0e8c3e4 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
-@@ -16,6 +16,22 @@ pub(super) struct Scene {
+@@ -16,6 +16,45 @@ pub(super) struct Scene {
      pub focus: Option<(i32, u32)>,
  }
 
++// NSWorkspace may keep reporting the old app without a pumped AppKit run loop.
++// Observation and dispatch must agree on the same synchronous source of focus.
++fn live_focus() -> Option<(i32, u32)> {
++    resolve_focus(
++        crate::ax::bindings::focused_application_pid(),
++        crate::ax::bindings::focused_window_id_of_pid,
++        crate::input::skylight::front_process_matches,
++    )
++}
++
++fn resolve_focus(
++    focused_pid: Option<i32>,
++    focused_window: impl FnOnce(i32) -> Option<u32>,
++    front_process_matches: impl FnOnce(i32, u32) -> Option<bool>,
++) -> Option<(i32, u32)> {
++    let pid = focused_pid?;
++    let window_id = focused_window(pid)?;
++    // WindowServer can veto AX focus, but cannot supply missing AX evidence.
++    if front_process_matches(pid, window_id) == Some(false) {
++        return None;
++    }
++    Some((pid, window_id))
++}
++
 +pub(super) fn focused_typing_identity() -> Option<admission::TypingIdentity> {
-+    let pid = crate::apps::frontmost_pid()?;
-+    let window_id = crate::ax::bindings::focused_window_id_of_pid(pid)?;
++    let (pid, window_id) = live_focus()?;
 +    let window = crate::windows::desktop_typing_window(window_id)?;
 +    if window.pid != pid {
 +        return None;
@@ -568,6 +621,45 @@ index 4ab6ed1..8619146 100644
  impl Scene {
      pub(super) fn read() -> Result<Self> {
          let mut displays = CGDisplay::active_displays()
+@@ -63,14 +102,10 @@ impl Scene {
+         if windows.is_empty() {
+             bail!("The visible window stack is unavailable");
+         }
+-        let focus = crate::apps::frontmost_pid().and_then(|pid| {
+-            let window = crate::ax::bindings::focused_window_id_of_pid(pid)?;
+-            Some((pid, window))
+-        });
+         Ok(Self {
+             displays,
+             windows,
+-            focus,
++            focus: live_focus(),
+         })
+     }
+
+@@ -271,6 +306,22 @@ pub(super) fn capture(
+ mod tests {
+     use super::*;
+
++    #[test]
++    fn live_focus_requires_ax_and_rejects_window_server_disagreement() {
++        let window = |pid| match pid {
++            11 => Some(101),
++            22 => Some(202),
++            _ => None,
++        };
++        assert_eq!(resolve_focus(None, window, |_, _| Some(true)), None);
++        assert_eq!(resolve_focus(Some(33), window, |_, _| Some(true)), None);
++        // AX still reports A during activation, but WindowServer has switched to B.
++        let front = |pid, id| Some((pid, id) == (22, 202));
++        assert_eq!(resolve_focus(Some(11), window, front), None);
++        assert_eq!(resolve_focus(Some(22), window, front), Some((22, 202)));
++        assert_eq!(resolve_focus(Some(22), window, |_, _| None), Some((22, 202)));
++    }
++
+     #[test]
+     fn cocoa_coordinates_flip_about_primary_height_not_the_hit_display() {
+         for ((x, y), expected_y) in [
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/windows.rs b/libs/cua-driver/rust/crates/platform-macos/src/windows.rs
 index 2e9e15b..09a91f9 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/windows.rs
