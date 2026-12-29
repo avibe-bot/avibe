@@ -4329,6 +4329,45 @@ def _assert_attached_then_snapshot(peer, hold_id, call):
     assert call.result(timeout=5)["snapshot"] == "Fixture snapshot after attachment"
 
 
+def test_snapshot_read_follows_released_resume(account_socket, monkeypatch):
+    """Probe F: the previous attachment is still waiting on this protected stream."""
+    state = account_socket
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+        state.client.portal.call(state.service.wait_for_user, caller, hold_id)
+        assert peer.receive() == {"type": "hold.waiting_for_user", "hold_id": hold_id}
+        successor = replace(caller, turn_id="snapshot-successor")
+        state.client.portal.call(_start_snapshot_turn, state, successor)
+        accepted = _accept_reply(caller, successor.turn_id)
+        read_custody = browser_channel._read_custody_projection
+        refused = threading.Event()
+
+        def refuse_resume_once(*args, **kwargs):
+            if not refused.is_set():
+                refused.set()
+                raise registry.ChannelRegistryUnavailable
+            return read_custody(*args, **kwargs)
+
+        monkeypatch.setattr(browser_channel, "_read_custody_projection", refuse_resume_once)
+        state.client.portal.call(partial(
+            state.service.resume_reply, caller.session_id, successor.turn_id, role="steer", delivery_ids=(accepted,),
+        ))
+        assert refused.wait(3)
+        row = browser_channel._read_grant(hold_id=hold_id)
+        assert row["owner_turn_id"] == successor.turn_id and row["wait_started_at"] is None
+        call = state.client.portal.start_task_soon(_snapshot_call, state, successor, hold_id)
+        with pytest.raises(asyncio.TimeoutError):
+            peer.receive(timeout=0.1)
+        assert peer.receive(timeout=5) == {"type": "hold.resumed", "hold_id": hold_id}
+        read = peer.receive(timeout=3)
+        assert read["type"] == "browser.read" and read["hold_id"] == hold_id
+        peer.send(_snapshot_reply(read, "ok", snapshot="Fixture snapshot after resume"))
+        assert call.result(timeout=5)["snapshot"] == "Fixture snapshot after resume"
+        with pytest.raises(asyncio.TimeoutError):
+            peer.receive(timeout=browser_channel.ACCOUNT_RETRY_DELAY + 0.5)
+
+
 def test_offer_survives_sqlite_writer_timeout_before_stream_delivery(account_socket, monkeypatch):
     state = account_socket
     start_delivery = threading.Event()

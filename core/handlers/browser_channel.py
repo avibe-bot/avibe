@@ -86,10 +86,21 @@ class PendingSnapshot:
     chain: str
     deadline: float
     result: asyncio.Future[SnapshotResult | str] = field(repr=False)
-    parked: bool = False  # The read waits for this stream to release its attachment.
+    parked: bool = False  # The stream has not released readable custody yet.
 
     def frame(self):
         return {"type": "browser.read", "hold_id": self.hold_id, "operation_id": self.operation_id, "kind": "snapshot"}
+
+
+@dataclass(frozen=True)
+class ReleasedCustody:
+    hold_id: str
+    revision: int
+    waiting: bool
+
+    @classmethod
+    def from_row(cls, row):
+        return cls(row["id"], row["revision"], row["wait_started_at"] is not None)
 
 
 class CustodyProjection(dict):
@@ -122,7 +133,7 @@ class Connection:
     verified_hold_id: str | None = None
     authority_paused: bool = False
     retained_hold_id: str | None = None
-    custody_projection: tuple[str, int] | None = None  # Last revision released by this stream.
+    custody_projection: ReleasedCustody | None = None
     deferred_hold_id: str | None = None
     pending_proof_reply: str | None = None
 
@@ -297,7 +308,7 @@ class BrowserChannel:
                     )
                     if receivable:
                         self._queue_custody(connection, row, recovering=recovering)
-                    elif deferred and not recovering and connection.custody_projection != (hold_id, row["revision"]):
+                    elif deferred and not recovering and connection.custody_projection != ReleasedCustody.from_row(row):
                         self._send_recovery(connection, "pending", hold_id)
                         connection.recovered_hold_id = None
             self._retry_offers(connection)
@@ -602,16 +613,20 @@ class BrowserChannel:
                         raise MobileError("browser_offline", 409)
                     if connection.snapshot is not None:
                         raise MobileError("busy", 409)
-                    if not _released(connection, hold_id):
-                        # The browser proved consent before the owner Turn was live.
-                        self._send_recovery(connection, "attached", hold_id, row)
-                        connection.recovered_hold_id = hold_id
                     pending = PendingSnapshot(
                         hold_id, secrets.token_hex(16), caller.session_id, chain,
                         loop.time() + SNAPSHOT_TIMEOUT, loop.create_future(),
                     )
                     connection.snapshot = pending
-                    self._send(connection, pending.frame())
+                    if _released(connection, hold_id) and not _released_readable(connection, hold_id, row):
+                        # The peer is still waiting or has an older revision.
+                        # Keep the same operation until the stream releases its update.
+                        pending.parked = True
+                        self._defer_custody(connection, hold_id)
+                    else:
+                        if not _released(connection, hold_id):
+                            self._queue_custody(connection, row)
+                        self._send(connection, pending.frame())
                     break
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -668,14 +683,15 @@ class BrowserChannel:
             pending.result.cancel()
 
     def _authorize_snapshot(self, connection: Connection, pending: PendingSnapshot, row, *, require_fresh=True) -> None:
-        if (connection.closed.is_set() or not _released(connection, pending.hold_id)
-                or connection.authority_paused):
+        if connection.closed.is_set() or connection.authority_paused:
             raise MobileError("connection_interrupted", 409)
         _require_snapshot_grant(row, connection.admission, pending)
         if not self._receiving_turn_live(pending.session_id, pending.chain):
             raise MobileError("active_turn_required", 409)
         if row["wait_started_at"] is not None:
             raise MobileError("user_turn", 409)
+        if not _released_readable(connection, pending.hold_id, row):
+            raise MobileError("connection_interrupted", 409)
         if connection.terminal_code is not None:
             raise MobileError(connection.terminal_code, 409)
         if require_fresh and _account_expired(connection.admission):
@@ -686,8 +702,8 @@ class BrowserChannel:
         if (pending is None or pending.operation_id != frame["operation_id"]
                 or pending.result.done() or asyncio.get_running_loop().time() >= pending.deadline):
             return None
-        if not _released(connection, pending.hold_id):
-            # Never ahead of the attachment it depends on; custody_frame requeues it.
+        if not _released_readable(connection, pending.hold_id):
+            # A queued attachment or resume is not evidence that the browser saw it.
             pending.parked = True
             return None
         try:
@@ -698,6 +714,11 @@ class BrowserChannel:
                 _cancel_snapshot(connection, error.code)
             return None
         if connection.snapshot is not pending or pending.result.done():
+            return None
+        if row["wait_started_at"] is None and not _released_readable(connection, pending.hold_id, row):
+            # The durable revision advanced between admission and stream delivery.
+            pending.parked = True
+            self._defer_custody(connection, pending.hold_id)
             return None
         try:
             self._authorize_snapshot(connection, pending, row)
@@ -1044,7 +1065,7 @@ class BrowserChannel:
             if row["ended_reason"]:
                 self._clear_ended_grant(connection, row)
                 return None
-            projection = (hold_id, row["revision"])
+            projection = ReleasedCustody.from_row(row)
             emitted = connection.custody_projection
             # An explicit consent proof still needs a receipt even if this
             # stream already announced the same revision unsolicited.
@@ -1055,7 +1076,7 @@ class BrowserChannel:
             if not proof_reply and marker.revision != row["revision"]:
                 self._defer_custody(connection, hold_id)
                 return None
-            waiting = row["wait_started_at"] is not None
+            waiting = projection.waiting
             connection.pending_proof_reply = None
             connection.deferred_hold_id = None
             if not waiting and not self._receiving_turn_live(row["session_id"], row["owner_turn_id"]):
@@ -1064,10 +1085,11 @@ class BrowserChannel:
             connection.custody_projection = projection
             connection.recovered_hold_id = hold_id
             pending = connection.snapshot
-            if pending is not None and pending.parked and pending.hold_id == hold_id and not pending.result.done():
+            if (pending is not None and pending.parked and pending.hold_id == hold_id
+                    and not pending.result.done() and _released_readable(connection, hold_id, row)):
                 pending.parked = False
                 self._send(connection, pending.frame())
-            if proof_reply or emitted is None or emitted[0] != hold_id:
+            if proof_reply or emitted is None or emitted.hold_id != hold_id:
                 return {"type": "hold.recovery", "code": "attached", "hold_id": hold_id, "waiting_for_user": waiting}
             return {"type": "hold.waiting_for_user" if waiting else "hold.resumed", "hold_id": hold_id}
 
@@ -1105,7 +1127,7 @@ class BrowserChannel:
             connection.deferred_hold_id = None
         if connection.pending_proof_reply == hold_id:
             connection.pending_proof_reply = None
-        if connection.custody_projection is not None and connection.custody_projection[0] == hold_id:
+        if _released(connection, hold_id):
             connection.custody_projection = None
         matched = False
         for field in _ACCOUNT_HOLD_FIELDS:
@@ -1451,7 +1473,13 @@ def _chain(caller: CallerContext) -> str:
 
 
 def _released(connection: Connection, hold_id) -> bool:
-    return connection.custody_projection is not None and connection.custody_projection[0] == hold_id
+    return connection.custody_projection is not None and connection.custody_projection.hold_id == hold_id
+
+
+def _released_readable(connection: Connection, hold_id: str, row=None) -> bool:
+    released = connection.custody_projection
+    return (released is not None and released.hold_id == hold_id and not released.waiting
+            and (row is None or released == ReleasedCustody.from_row(row)))
 
 
 def _owns_wait(connection: Connection, wait: ReplyWait) -> bool:
