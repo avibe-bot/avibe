@@ -126,10 +126,21 @@ class HealthBudget:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope['type'] != 'http' or scope['method'] != 'GET' or scope['path'] != '/health':
-            await self.app(scope, receive, send)
-            return
-        token = _active.set(True)
+        # A pipelined request can inherit the previous request's context from
+        # send(), before its finally block runs. Bind both flags on every entry.
+        health = scope['type'] == 'http' and scope['method'] == 'GET' and scope['path'] == '/health'
+        token = _active.set(health)
+        local = loopback.set(False)
+        try:
+            if health:
+                await self._bounded(scope, receive, send)
+            else:
+                await self.app(scope, receive, send)
+        finally:
+            loopback.reset(local)
+            _active.reset(token)
+
+    async def _bounded(self, scope, receive, send):
         started = False
 
         async def forward(message):
@@ -143,5 +154,3 @@ class HealthBudget:
             if started:
                 raise
             await Response(status_code=503, headers={'Cache-Control': 'no-store'})(scope, receive, send)
-        finally:
-            _active.reset(token)

@@ -4273,9 +4273,11 @@ class _SetupNetworkMiddleware:
             and _is_loopback_host(host)
             and ((peer is not None and peer.is_loopback) or _websocket_client_host(conn) == "testclient")
         ):
-            if ui_liveness.active():
-                ui_liveness.loopback.set(True)
-            await self.app(scope, receive, send)
+            token = ui_liveness.loopback.set(ui_liveness.active())
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                ui_liveness.loopback.reset(token)
             return
         # Keep Uvicorn's secure transport semantics for a same-host tunnel or
         # an explicitly trusted proxy. Never rewrite the actual socket peer or

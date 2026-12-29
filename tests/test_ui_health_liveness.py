@@ -75,6 +75,34 @@ async def test_busy_default_pool(bound, monkeypatch, road):
             await holder.retire()
 
 
+async def test_pipelined_status_keeps_nonrecovering_admission(bound, monkeypatch):
+    # A server can schedule the next request from send(), before the previous
+    # middleware unwinds. Separate clients alone never exercise that handoff.
+    reads = []
+    original = ui_server.position_snapshot
+
+    def snapshot(*, recover=True):
+        reads.append(recover)
+        return original(recover=recover)
+
+    monkeypatch.setattr(ui_server, 'position_snapshot', snapshot)
+    async with client(LAN) as remote:
+        pending = []
+
+        async def pipeline(scope, receive, send):
+            async def forward(message):
+                if message['type'] == 'http.response.body' and not message.get('more_body'):
+                    pending.append(asyncio.create_task(remote.get('/api/vault/agent/status')))
+                await send(message)
+
+            await ui_server.app(scope, receive, forward)
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=pipeline), base_url=HOST) as local:
+            assert (await local.get('/health')).status_code == 200
+        assert (await pending[0]).status_code == 503
+        assert reads == [False]
+
+
 async def test_stalled_proof_is_omitted(bound, monkeypatch):
     monkeypatch.setattr(ui_server, '_DEVICE_LISTENER', 'a' * 32)
     release = threading.Event()
