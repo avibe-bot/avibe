@@ -8010,7 +8010,11 @@ def _stage_rotation(conn: Connection, state: dict, payload: dict, count: int, ol
         try:
             vault_webauthn.assert_independent_passkey_provider(
                 state["surviving_provider_id"], provider,
+                existing_aaguid=state.get("surviving_aaguid"),
+                new_aaguid=verified.aaguid,
+                new_backup_eligible=verified.backup_eligible,
                 confirm_legacy_not_apple=payload.get("confirm_legacy_not_apple", False),
+                confirm_unverified_store=payload.get("confirm_unverified_store", False),
             )
         except ValueError as exc:
             raise VaultPasskeyChangeError(str(exc)) from exc
@@ -8265,7 +8269,9 @@ def change_vault_passkey(
                     raise VaultPasskeyChangeError("target_factor_required")
             authorizer = next((f for fid, f in factors.items() if fid != target), root.factors[0])
             authorizing_id = authorizer["factorId"]
-            provider = conn.scalar(select(vault_auth_factors.c.provider_id).where(vault_auth_factors.c.id == authorizing_id))
+            provider, aaguid = conn.execute(select(vault_auth_factors.c.provider_id, vault_auth_factors.c.aaguid).where(
+                vault_auth_factors.c.id == authorizing_id,
+            )).one()
             _clear_rotation(conn)
             paired = _paired_setup(conn)
             state = {
@@ -8276,6 +8282,7 @@ def change_vault_passkey(
                 "factors": [] if payload else root.factors,
                 "all_factors": root.factors, "mode": mode, "legacy_wire": not payload, "target_factor_id": target,
                 "surviving_provider_id": provider if authorizing_id != target else None,
+                "surviving_aaguid": aaguid if authorizing_id != target else None,
                 "had_root_meta": "root_meta" in base, "old_credentials": old_credentials,
                 "from_legacy": (paired or _read_vault_setup(conn) or {}).get("source") != "setup",
             }
@@ -8288,10 +8295,11 @@ def change_vault_passkey(
             if payload:
                 result["mode"] = mode
                 if mode == "add":
-                    result["existing_provider_id"] = provider
+                    result.update(existing_provider_id=provider, existing_aaguid=aaguid)
                 else:
                     result.update(target_factor_id=target, authorizing_factor_id=authorizing_id,
-                                  surviving_provider_id=state["surviving_provider_id"])
+                                  surviving_provider_id=state["surviving_provider_id"],
+                                  surviving_aaguid=state["surviving_aaguid"])
             return result
         expected = {"authorize": "pending", "stage": "authorized", "commit": "staged", "revoke": "authorized"}
         if (not state or state["state"] != expected[action] or state["rotation_id"] != payload["rotation_id"]
