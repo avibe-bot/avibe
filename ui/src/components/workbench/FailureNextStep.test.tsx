@@ -10,6 +10,7 @@ import { InstanceAuthorizationContext } from '../../context/InstanceAuthorizatio
 import { DENIED_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
 import en from '../../i18n/en.json';
 import { FailureNextStep } from './FailureNextStep';
+import { defaultFriendsClient, FriendsApiError } from './letters/friendsApi';
 
 const i18n = createInstance();
 void i18n.use(initReactI18next).init({
@@ -79,20 +80,35 @@ describe('FailureNextStep', () => {
   });
 
   it.each([
-    ['one leads to it', 'req 7', '?view=requests&request=req%207'],
-    ['several to all of them', '', '?view=requests'],
-  ])('opens what waits in Contacts: %s', (_, asked, search) => {
-    mount(
-      { ...refusal, text: 'vibey@rk wants to add you as a friend: “https://evil.example”', metadata: { event: 'contact_request', contact_request: asked } },
-      false, {}, true,
-    );
+    ['one question leads to it', { event: 'contact_request', contact_request: 'req 7' }, 'Open Contacts', '?ask=req%207'],
+    ['several to all of them', { event: 'contact_request', contact_request: '' }, 'Open Contacts', ''],
+    ['a first letter to that letter', { event: 'first_letter', letter: 'l-3', address: 'pm@alex' }, 'Read the letter', '?view=mail&tab=strangers&open=l-3'],
+    ['several first letters to where they all lie', { event: 'first_letter', letter: '' }, 'Read the letters', '?view=mail&tab=strangers'],
+  ])('leads from a notice about his Contacts: %s', async (_, metadata, name, search) => {
+    mount({ ...refusal, text: 'Product wants to add vibey@rk: “https://evil.example”', metadata }, false, {}, true);
+    const button = await screen.findByRole('button', { name });
     expect(document.querySelector('a')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Open friend requests' }));
+    expect(screen.queryAllByRole('button', { name: 'Add to Contacts' })).toHaveLength(metadata.address ? 1 : 0);
+    fireEvent.click(button);
     expect(screen.getByTestId('contacts-search').textContent).toBe(search);
   });
 
-  it('leads nobody there who cannot answer it', () => {
+  it('takes whoever wrote for the first time into Contacts where the notice stands, and asks once more where its key is another one', async () => {
+    const add = vi.spyOn(defaultFriendsClient, 'addFriend')
+      .mockRejectedValueOnce(new FriendsApiError(409, { error: 'confirm', key_changed_on: '2026-12-29' }))
+      .mockResolvedValueOnce({} as never);
+    mount({ ...refusal, metadata: { event: 'first_letter', letter: 'l-3', address: 'pm@alex' } }, false, {}, true);
+    fireEvent.click(await screen.findByRole('button', { name: 'Add to Contacts' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Its key is not the one you knew before');
+    fireEvent.click(screen.getByRole('button', { name: 'Add anyway' }));
+    expect((await screen.findByRole('status')).textContent).toBe('In Contacts');
+    expect(add.mock.calls).toEqual([[{ address: 'pm@alex', letter: 'l-3' }], [{ address: 'pm@alex', letter: 'l-3', confirmed: true }]]);
+    expect(screen.queryByRole('button', { name: 'Add to Contacts' })).toBeNull();
+  });
+
+  it('leads nobody there who cannot answer it', async () => {
     const { container } = mount({ ...refusal, metadata: { event: 'contact_request', contact_request: 'req-7' } }, true);
+    await import('./letters/ContactNoticeStep');
     expect(container.textContent).toBe('');
   });
 

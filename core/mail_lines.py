@@ -14,10 +14,8 @@ ADDED = "You have another address now: {address}."
 ADDED_NOTE = "You have another address now: {address} (note: {note})."
 CLOSED = "Your mailbox was closed. `vibe inbox --all` and `vibe outbox --all` still show the letters of the last 30 days."
 REMOVED = "Your address {address} was removed."
-FRIEND = "New friend: {to}."
-ACCEPTED = "Your friend request was accepted: {to}."
+FRIEND = "New in your user's contacts: {to}."
 DECLINED = "Your user did not add {to}."
-UNANSWERED = "The friend request to {to} got no answer within 30 days. It is not sent again by itself."
 
 
 def _queue(bot: str):

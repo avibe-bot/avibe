@@ -371,7 +371,7 @@ def composer_delivery_key(
                 {"token": a["token"]} if isinstance(a, dict) and a.get("token") else a for a in attachments
             ]
     if isinstance(body.get("references"), list):
-        targets = {"session": "session_id", "bot": "handle", "agent": "name"}
+        targets = {"session": "session_id", "bot": "handle", "agent": "name", "mail": "address"}
         refs = body.pop("references")
         for ref in refs:
             kind = ref.get("kind") if isinstance(ref, dict) else None
@@ -1114,7 +1114,12 @@ def public_delivery_payload(row: dict[str, Any], conn=None, context=None) -> dic
 
 
 def public_delivery_payloads(rows, conn, context):
-    return message_quotes.project(conn, [_public_delivery(row) for row in rows], context, editable=True)
+    projected = message_quotes.project(conn, [_public_delivery(row) for row in rows], context, editable=True)
+    if conn is not None and projected:
+        from core.mention_resolution import enrich_message_rows_in_conn
+
+        enrich_message_rows_in_conn(conn, projected, authorization_context=context)
+    return projected
 
 
 def _public_delivery(row):

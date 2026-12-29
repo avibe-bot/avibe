@@ -770,7 +770,7 @@ describe('ConnectionPage · binding again', () => {
     fireEvent.click(unbindBtn);
     const openDialog = await screen.findByRole('dialog');
     expect(listMailboxes).toHaveBeenCalledTimes(1);
-    expect(openDialog.textContent).toContain('邮箱会全部关掉，好友要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。');
+    expect(openDialog.textContent).toContain('邮箱会全部关掉，联系人要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。');
     fireEvent.click(within(openDialog).getByRole('button', { name: '取消' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
@@ -787,14 +787,14 @@ describe('ConnectionPage · binding again', () => {
     fireEvent.click(unbindBtn);
     const failedReadDialog = await screen.findByRole('dialog');
     expect(failedReadDialog.textContent).toContain(`解除 ${host} 的绑定？`);
-    expect(failedReadDialog.textContent).toContain('邮箱会全部关掉，好友要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。');
+    expect(failedReadDialog.textContent).toContain('邮箱会全部关掉，联系人要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。');
     fireEvent.click(within(failedReadDialog).getByRole('button', { name: '取消' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
     listMailboxes.mockResolvedValueOnce({ available: false, reason: 'later', avibe: null, bots: [] });
     fireEvent.click(unbindBtn);
     const laterReadDialog = await screen.findByRole('dialog');
-    expect(laterReadDialog.textContent).toContain('邮箱会全部关掉，好友要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。');
+    expect(laterReadDialog.textContent).toContain('邮箱会全部关掉，联系人要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。');
     fireEvent.click(within(laterReadDialog).getByRole('button', { name: '取消' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
@@ -825,7 +825,7 @@ describe('ConnectionPage · binding again', () => {
       await Promise.resolve();
     });
     const slowDialog = await screen.findByRole('dialog');
-    expect(slowDialog.textContent).toContain('邮箱会全部关掉，好友要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。');
+    expect(slowDialog.textContent).toContain('邮箱会全部关掉，联系人要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。');
     expect(unbindBtn.getAttribute('aria-disabled')).toBeNull();
     fireEvent.click(within(slowDialog).getByRole('button', { name: '取消' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
@@ -863,7 +863,7 @@ describe('ConnectionPage · binding again', () => {
     fireEvent.click(asNewBtn);
     const cloudDialog = await screen.findByRole('dialog');
     expect(previewResetSpy).toHaveBeenCalledTimes(2);
-    expect(cloudDialog.textContent).toContain('邮箱会全部关掉，好友要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。');
+    expect(cloudDialog.textContent).toContain('邮箱会全部关掉，联系人要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。');
     cloudMount.unmount();
 
     vi.spyOn(devicesApi, 'devices').mockResolvedValue({ devices: [], unlinkedHealth: [], signedOut: [], bulk: null, unbind: { state: 'notUnbound', reason: 'invalidCredential' } });
@@ -872,7 +872,7 @@ describe('ConnectionPage · binding again', () => {
     fireEvent.click(await screen.findByRole('button', { name: '作为一台新电脑重新绑定' }));
     const localDialog = await screen.findByRole('dialog');
     expect(localDialog.textContent).toContain('这一步不会动 avibe.bot 上的任何东西。');
-    expect(localDialog.textContent).toContain('邮箱会全部关掉，好友要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。');
+    expect(localDialog.textContent).toContain('邮箱会全部关掉，联系人要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。');
     localMount.unmount();
   });
 

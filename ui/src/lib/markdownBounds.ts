@@ -594,6 +594,13 @@ export function exceededMarkdownBound(text: string): MarkdownBoundReason | null 
       continue;
     }
 
+    // Indented code block beginning on the first line of a list item or inner blockquote.
+    if ((lineListMarkers > 0 || inlineBq > 0) && markerCol - baseForMarker >= 4) {
+      resetBlock(true);
+      pos = nextPos;
+      continue;
+    }
+
     // 6. Opening fenced code block (` ``` ` or `~~~`).
     if (markerCol - baseForMarker < 4) {
       const fLen = matchOpeningFenceLen(text, i, lineEnd);

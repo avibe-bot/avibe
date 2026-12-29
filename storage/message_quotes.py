@@ -92,7 +92,7 @@ def request_key(value):
 
 
 #: A mention is one word however it is spelled: ``@<agent:name>``, ``@<Name>`` and ``@name``, ``#<session>`` and ``#session``.
-_MENTION = re.compile(r'(?<=[@#])<(?:(?:agent|bot):)?([^<>\n]+)>')
+_MENTION = re.compile(r'(?<=[@#])<(?:(?:agent|bot|mail):)?([^<>\n]+)>')
 
 
 _NAME = frozenset('abcdefghijklmnopqrstuvwxyz0123456789_-')

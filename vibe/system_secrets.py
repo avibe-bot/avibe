@@ -757,7 +757,7 @@ def _resolved_runtime(config: V2Config, selected) -> tuple[V2Config, dict[str, s
         "Resolved %d runtime credentials in %.1f ms; failures: %s",
         len(resolved.values),
         resolved.elapsed_ms,
-        resolved.errors,
+        len(resolved.errors),
     )
     runtime = copy.deepcopy(config)
     runtime._runtime_only = True

@@ -2483,7 +2483,7 @@ async def test_bot_bound_room_denies_unverified_stop_without_agent_fallback(plat
         text = "stop" if entry == "inline_stop" else "/stop"
         assert await mh._handle_turn(ctx, text, source=MessageHandler.TURN_SOURCE_HUMAN) is None
 
-    assert [c.args[1] for c in send.await_args_list] == ["只有这台 Avibe 的管理者能让我停下。"]
+    assert [c.args[1] for c in send.await_args_list] == ["只有这台 Avibe 里标为管理员的人能让我停下。所有者可以在「设置」的「私聊」里改。"]
     cancel.assert_not_awaited()
     agent_stop.assert_not_awaited()
     deliver.assert_not_awaited()

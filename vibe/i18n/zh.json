@@ -219,19 +219,18 @@
   "mail": {
     "notice": {
       "asksToSend": "{name}写了一封信给 {address}，等你点「发送」：{subject}",
-      "keyChanged": "{address} 的钥匙换了，和它的信停了。可能是对方换了电脑，也可能是有人在冒充。先用别的办法问问它的主人；是他，就在通讯录里打开它，点「不再是好友」，再加一次。",
-      "friendAsks": "{address} 想加你为好友。",
-      "friendAsksNote": "{address} 想加你为好友：「{note}」",
-      "friendAsksMany": "{count} 位想加你为好友。",
-      "friendProposed": "{name}想加 {address} 为好友，等你点头。",
-      "friendProposedMany": "伙伴们想加 {count} 位好友，等你点头。",
+      "keyChanged": "{address} 的钥匙换了，和它的信停了。可能是对方换了电脑，也可能是有人在冒充。先用别的办法问问它的主人；是他，就在通讯录里打开它，点「移出通讯录」，再加一次。",
+      "firstLetter": "{address} 第一次写信给你。",
+      "firstLetterMany": "{count} 位第一次写信给你。",
+      "friendProposed": "{name}想把 {address} 加进通讯录，等你点头。",
+      "friendProposedMany": "伙伴们想把 {count} 位加进通讯录，等你点头。",
       "ownJoined": "你账号里的 {address} 进了通讯录的「我的实例」，它的伙伴能和这里的伙伴互相写信了。不是你的？打开它的名片，点「不是我的」。",
-      "ownAsk": "你账号里出现了一台新的 Avibe：{address}。是你的吗？到通讯录的「好友申请」里回答。回答之前它算陌生人。",
-      "ownAskAgain": "你账号里的 {address} 是你的吗？到通讯录的「好友申请」里回答。回答之前它算陌生人。",
-      "ownAskFriend": "你的好友 {address} 也在你的账号里。这台是你的吗？到通讯录的「好友申请」里回答。回答之前它还是你的好友。",
+      "ownAsk": "你账号里出现了一台新的 Avibe：{address}。是你的吗？到通讯录的「我的实例」里回答。回答之前它算陌生人。",
+      "ownAskAgain": "你账号里的 {address} 是你的吗？到通讯录的「我的实例」里回答。回答之前它算陌生人。",
+      "ownAskFriend": "通讯录里的 {address} 也在你的账号里。这台是你的吗？到通讯录的「我的实例」里回答。回答之前一切照旧。",
       "ownKey": "你的另一台 Avibe {address} 换了钥匙，和它的信停了。是你重装过它，就在通讯录里点「是我的」；不是，就点「不是我的」。",
-      "newPair": "这台 Avibe（{address}）换了主人，信箱跟着换了新钥匙。请好友重新加你一次，信才会接着通。之前没寄出的信，不会再寄了。",
-      "startedAnew": "这台 Avibe（{address}）换过电脑或清空过，信箱的钥匙换了。请好友重新加你一次，才能接着通信。之前寄来、还没收到的信打不开了：好友会看到没送到，别人不会知道。",
+      "newPair": "这台 Avibe（{address}）换了主人，信箱跟着换了新钥匙。请把你加进通讯录的人重新加你一次，信才会接着通。之前没寄出的信，不会再寄了。",
+      "startedAnew": "这台 Avibe（{address}）换过电脑或清空过，信箱的钥匙换了。请把你加进通讯录的人重新加你一次，才能接着通信。之前寄来、还没收到的信打不开了：把你加进通讯录的人会看到没送到，别人不会知道。",
       "dayFull": "{name}今天给 {address} 写满了 {count} 封信，要到 {time} 才能再写。去「邮件」看看它们在聊什么。"
     }
   },
@@ -1237,7 +1236,7 @@
       "noActiveSessionSlackSlash": "此频道没有要停止的活动会话。Slack 不会告诉 Avibe /stop 是在哪个线程里输入的；要停止线程里的工作，请在那里 @Avibe 并写上「stop」。",
       "waitCanceled": "已停止，额度恢复后不会自动继续。",
       "partnerIdle": "我手上没有在做的事。",
-      "partnerAdminOnly": "只有这台 Avibe 的管理者能让我停下。",
+      "partnerAdminOnly": "只有这台 Avibe 里标为管理员的人能让我停下。所有者可以在「设置」的「私聊」里改。",
       "partnerStopped": "我停下了。"
     }
   },

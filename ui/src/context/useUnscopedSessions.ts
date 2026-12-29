@@ -7,8 +7,9 @@ import { EXPERIMENTS_CHANGED_EVENT } from '@/lib/experimentsChanged';
 import { orderProjectSessions } from '@/lib/sessionPinning';
 import { isTopicListOn } from '@/lib/topicList/switchStore';
 import { useConsumerActivation } from '@/lib/useConsumerActivation';
+import { WORKBENCH_LIST_PAGE_SIZE } from '@/lib/workbenchListPageSize';
 
-const PAGE_SIZE = 8;
+const PAGE_SIZE = WORKBENCH_LIST_PAGE_SIZE;
 const MAX_REFRESH_LIMIT = 200;
 const REFRESH_DEBOUNCE_MS = 150;
 const REFRESH_MAX_WAIT_MS = 600;

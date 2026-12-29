@@ -36,6 +36,7 @@ import {
   normalizeAgentKey,
   parseMentionHref,
   type AgentReference,
+  type MailReference,
   type MentionReference,
   type SessionReference,
 } from '@/lib/mentions';
@@ -52,6 +53,7 @@ import {
 import { shouldShowPlainMarkdown } from '@/lib/markdownBounds';
 import { AgentMentionChip } from './agent-mention-chip';
 import { BotMentionChip } from './bot-mention-chip';
+import { MailMentionChip } from './mail-mention-chip';
 import { SessionMentionChip } from './session-mention-chip';
 import { cn, copyTextToClipboard } from '@/lib/utils';
 
@@ -584,6 +586,7 @@ const MarkdownImage = React.memo<{
 
 const EMPTY_SESSION_REF_MAP = new Map<string, SessionReference>();
 const EMPTY_AGENT_REF_MAP = new Map<string, AgentReference>();
+const EMPTY_MAIL_REF_MAP = new Map<string, MailReference>();
 
 type MarkedPassages = NonNullable<ReturnType<typeof markedPassages>>;
 
@@ -602,6 +605,7 @@ type MarkdownRenderContextValue = {
   onOpenLocalFile?: (target: LocalFileLinkTarget) => void | Promise<void>;
   sessionRefMap: Map<string, SessionReference>;
   agentRefMap: Map<string, AgentReference>;
+  mailRefMap: Map<string, MailReference>;
 };
 
 const DEFAULT_MARKDOWN_RENDER_CONTEXT: MarkdownRenderContextValue = {
@@ -613,6 +617,7 @@ const DEFAULT_MARKDOWN_RENDER_CONTEXT: MarkdownRenderContextValue = {
   onOpenLocalFile: undefined,
   sessionRefMap: EMPTY_SESSION_REF_MAP,
   agentRefMap: EMPTY_AGENT_REF_MAP,
+  mailRefMap: EMPTY_MAIL_REF_MAP,
 };
 
 const MarkdownRenderContext = React.createContext<MarkdownRenderContextValue>(
@@ -651,6 +656,7 @@ const MarkdownAnchorNode = withSourceSpan<{ href?: string; children?: React.Reac
       onOpenLocalFile,
       sessionRefMap,
       agentRefMap,
+      mailRefMap,
     } = ctx;
     const url = href ? String(href) : '';
     const mention = parseMentionHref(url);
@@ -660,6 +666,16 @@ const MarkdownAnchorNode = withSourceSpan<{ href?: string; children?: React.Reac
           handle={mention.value}
           fallback={children}
           interactive={interactive}
+        />
+      );
+    }
+    if (mention?.target === 'mail') {
+      const ref = mailRefMap.get(mention.value) ?? mailRefMap.get(mention.value.toLowerCase());
+      return (
+        <MailMentionChip
+          address={ref?.address ?? mention.value}
+          displayName={ref?.display_name ?? null}
+          fallback={children}
         />
       );
     }
@@ -1222,6 +1238,17 @@ export const Markdown = React.memo(function Markdown({
     }
     return map.size > 0 ? map : EMPTY_AGENT_REF_MAP;
   }, [references]);
+  const mailRefMap = React.useMemo(() => {
+    if (!references?.length) return EMPTY_MAIL_REF_MAP;
+    const map = new Map<string, MailReference>();
+    for (const ref of references) {
+      if (ref.kind === 'mail') {
+        map.set(ref.address, ref);
+        map.set(ref.address.toLowerCase(), ref);
+      }
+    }
+    return map.size > 0 ? map : EMPTY_MAIL_REF_MAP;
+  }, [references]);
   const plain = React.useMemo(() => shouldShowPlainMarkdown(content), [content]);
   const prepared = React.useMemo(() => {
     if (plain) {
@@ -1292,7 +1319,8 @@ export const Markdown = React.memo(function Markdown({
       localFileWorkdir === undefined &&
       onOpenLocalFile === undefined &&
       sessionRefMap === EMPTY_SESSION_REF_MAP &&
-      agentRefMap === EMPTY_AGENT_REF_MAP
+      agentRefMap === EMPTY_AGENT_REF_MAP &&
+      mailRefMap === EMPTY_MAIL_REF_MAP
         ? DEFAULT_MARKDOWN_RENDER_CONTEXT
         : {
             interactive,
@@ -1307,8 +1335,9 @@ export const Markdown = React.memo(function Markdown({
             onOpenLocalFile,
             sessionRefMap,
             agentRefMap,
+            mailRefMap,
           },
-    [interactive, prepared.quoted, onOpenSentence, passages, onOpenPassage, secretRequests, prepared.binding, readOnly, localFileWorkdir, onOpenLocalFile, sessionRefMap, agentRefMap],
+    [interactive, prepared.quoted, onOpenSentence, passages, onOpenPassage, secretRequests, prepared.binding, readOnly, localFileWorkdir, onOpenLocalFile, sessionRefMap, agentRefMap, mailRefMap],
   );
   const components = interactive ? INTERACTIVE_COMPONENTS : STATIC_COMPONENTS;
 

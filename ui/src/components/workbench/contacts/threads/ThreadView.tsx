@@ -419,7 +419,7 @@ function SendDecision({
             onClick={() => onAddPerson?.(letter.who.address)}
           >
             <UserPlus aria-hidden="true" />
-            {t('contacts.mailFriends.strangers.addOutside')}
+            {t('contacts.mailFriends.strangers.add')}
           </Button>
         )}
       </div>
@@ -587,7 +587,6 @@ export function ThreadView({
   const warned = posing || thread.reason === 'new_key';
   // He knows the address, but its domain offers no proof: it lies with the strangers and is in Contacts all the same.
   const waits = thread.reason === 'outside_waits';
-  const outside = about.kind === 'address' || about.kind === 'person';
   const last = thread.letters.length - 1;
   // Of a long thread the middle is one line: the first, that line, the two before the newest, the newest.
   const KEEP = 4;
@@ -603,15 +602,14 @@ export function ThreadView({
   // Under the subject: whole sentences, each on a line of its own, then one line of short facts.
   const sentences: string[] = [];
   const status: string[] = [];
-  // What is said of a stranger is true of this one: an ordinary address is not in Contacts, another Avibe is no
-  // friend yet, one that waits for proof is in Contacts and says why it lies here, a mail without a sender says so.
+  // What is said of a stranger is true of this one: he is not in Contacts, one that waits for proof is in Contacts and says why it lies here, a mail without a sender says so.
   if (strange && !warned) {
     if (waits) sentences.push(t('contacts.mailFriends.strangers.outside.facts.waits', { partner }));
     else if (nobody) sentences.push(t('contacts.mailFriends.strangers.outside.facts.nobody', { partner }));
-    else if (outside) status.push(oursIn ? t('contacts.mail.thread.notInContacts') : t('contacts.mail.thread.notWoken', { partner }));
-    else status.push(oursIn ? t('contacts.mail.thread.notFriend') : t('contacts.mail.thread.notFriendNotWoken', { partner }));
+    else if (oursIn) status.push(t('contacts.mail.thread.notInContacts')); // Whom our partner has written to may well wake it.
+    else sentences.push(t('contacts.mail.thread.stranger'));
   }
-  // Our partner wrote to another Avibe that is no friend: its letters lie among all the others, and say what they are.
+  // Our partner wrote to another Avibe that is not in Contacts: its letters lie among all the others, and say what they are.
   // Only once one has come: before that there is nothing whose sender could be spoken of.
   const came = Boolean(thread.about) || thread.letters.some((letter) => !letter.mine);
   if (thread.box === 'all' && came && about.kind === 'stranger') sentences.push(t('contacts.mailFriends.exchanged.fromStranger', { avibe: aboutDomain }));
@@ -632,7 +630,7 @@ export function ThreadView({
   const statusLine = status.reduce((all, each) => (all ? t('contacts.mail.thread.statusJoin', { first: all, second: each }) : each), '');
   const talk = junk ? undefined : onTalk;
 
-  const addHint = t(outside ? 'contacts.mailFriends.strangers.addOutsideHint' : 'contacts.mailFriends.strangers.addHint', { partner });
+  const addHint = t('contacts.mailFriends.strangers.addHint', { partner });
   const blockHint = t('contacts.mailFriends.strangers.blockHint');
   const hints: string[] = [];
   const acts: ReactNode[] = [];
@@ -647,14 +645,14 @@ export function ThreadView({
           className={CARD_BUTTON}
           data-thread-act="add"
           onClick={() => {
-            // The answer first: to another Avibe a dialog opens, and an address can be refused.
+            // The answer first: an address can be refused, and one whose key is another than he knew needs his word in the window for adding.
             void Promise.resolve(onAddPerson(about.address)).then((added) => {
               if (added !== false) setAddedHere(thread.id);
             });
           }}
         >
           <UserPlus aria-hidden="true" />
-          {t(outside ? 'contacts.mailFriends.strangers.addOutside' : 'contacts.mailFriends.strangers.add')}
+          {t('contacts.mailFriends.strangers.add')}
         </Button>
       </Explained>,
     );

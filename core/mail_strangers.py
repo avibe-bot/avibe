@@ -1,4 +1,4 @@
-"""Letters from Avibes that are no friends. They come by a lane of their own and wake nobody.
+"""Letters from Avibes that do not stand in Contacts. They come by a lane of their own and wake nobody. The first one of each rings once.
 
 The relay says nothing about who wrote one. The sealed letter does, and the directory has
 to name the same pair. No pin, no friend and no receipt come of it.
@@ -11,15 +11,15 @@ from uuid import uuid4
 
 from sqlalchemy import func, select
 
-from core import mail, mail_friends, mail_names, mail_own, mail_quiet
+from core import mail, mail_friends, mail_key_notices, mail_names, mail_own, mail_quiet
 from core.mail import Address, Envelope
-from core.mail_content import parse_content
+from core.mail_content import Content, parse_content
 from core.mail_peer import Opened, PeerMailStore, _ref_scope, _reference, stranger_scope
 from core.mail_pins import Peer, blocked, validate_peer
 from core.ulid import ulid
 from storage.agent_messages import reserve_number
 from storage.models import (
-    mail_decisions as decisions, mail_known as known, mail_letters as letters, mail_numbers,
+    mail_decisions as decisions, mail_letters as letters, mail_numbers,
     mail_open_limits as limits, mail_peer_refs as refs,
 )
 
@@ -109,8 +109,18 @@ class StrangerStore:
             validate_peer(peer, self.binding, self.peers.local_label)
         except (ValueError, RecursionError, mail.MailError):
             return Taken(), None
+        friend = self.peers._friend(conn, peer.instance_id) if standing == "friend" else None
+        if friend and not mail_friends.stands(conn, self.scope, friend, value.from_name):
+            standing = None  # Another partner of a friend's Avibe.
         if value.type != "stranger" or (standing is None and mail_names.reserved(value.from_name)):
             return Taken(), None
+        return self._write(conn, peer, value, standing)
+
+    def first_words(self, conn, peer: Peer, value: Content, now) -> str | None:
+        """What an older Avibe has sent along with its request."""
+        return self._write(conn, peer, value, None, now)[1]
+
+    def _write(self, conn, peer: Peer, value: Content, standing: str | None, now=None) -> tuple[Taken, str | None]:
         bot = mail_names.recipient(conn, value.to_name)
         if bot and not mail._recipient_enabled(conn, bot):
             bot = None
@@ -119,13 +129,12 @@ class StrangerStore:
         away, standing = standing == "away", None if standing == "away" else standing
         if not bot:
             quiet = "no_name"
-        elif standing == "blocked" or blocked(conn, self.binding, peer.instance_id) or mail_friends._entry(
-                conn, self.scope, "blocked", peer.instance_id):
+        elif standing == "blocked" or blocked(conn, self.binding, peer.instance_id) or self.peers._shut(
+                conn, peer.instance_id, f"{value.from_name}@{peer.instance_id}"):
             quiet = "blocked"
         if standing is None:
-            wrote = None if away else conn.scalar(select(known.c.key_id).filter_by(**self.scope, bot=bot or "", who=peer.instance_id))
-            stranger = None if wrote == peer.key_id else "new_key" if wrote else "avibe"
-        now = mail._now()
+            stranger = "avibe" if away else self.peers.known(conn, peer, value.from_name, bot)
+        now = now or mail._now()
         # A friend's letter keeps to the friend's threads, whichever way it came.
         scope = _ref_scope(self.binding, peer.instance_id if standing else stranger_scope(peer))
         parent = _reference(conn, scope, value.in_reply_to)
@@ -150,6 +159,8 @@ class StrangerStore:
         self.peers.answered(conn, parent, bot)
         if quiet or stranger:
             mail_quiet.keep(conn, uid, now)
+        if stranger == "avibe" and not quiet and not away:
+            mail_key_notices.first(conn, self.scope, peer.instance_id, uid, envelope.from_addr.removesuffix(mail._SUFFIX), now)
         if wakes:
             mail._arm_notice(conn, bot, envelope.date, empty_before=empty)
         conn.execution_options(mail_friends_changed=True)  # The owner's pages show it.

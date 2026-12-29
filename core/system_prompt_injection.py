@@ -379,11 +379,17 @@ _SILENT_REPLIES_RE = re.compile(r"## Silent replies\n.*?(?=\n\n## Send files)", 
 
 _MENTIONS = "`@<agent:vibey>` and `#<sesabc1234567>` name a Bot, an Agent and a Session;"
 _TOPIC_MENTIONS = "`@<agent:vibey>`, `#<sesabc1234567>` and `#<topk7m2x9qf4c>` name a Bot, an Agent, a Session and a topic;"
+_CONTACT_MENTION = ", `@<mail:pm@example>` a contact outside, to whom you write with `vibe send pm@example`"
 
 
-def _with_topic_mentions(block: RenderedPromptBlock) -> RenderedPromptBlock:
-    """Where there are topics, anybody can name one so that it is a link."""
-    return RenderedPromptBlock(block.module_id, block.text.replace(_MENTIONS, _TOPIC_MENTIONS))
+def _with_mentions(block: RenderedPromptBlock, *, topics: bool, contacts: bool) -> RenderedPromptBlock:
+    """Where there are topics or letters, say how to name them."""
+    if not topics and not contacts:
+        return block
+    target = _TOPIC_MENTIONS if topics else _MENTIONS
+    if contacts:
+        target = f"{target[:-1]}{_CONTACT_MENTION};"
+    return RenderedPromptBlock(block.module_id, block.text.replace(_MENTIONS, target))
 
 
 _OWN_STATUS = ", and keep your own status current with `vibe who set '<line>'`"
@@ -460,6 +466,9 @@ def build_system_prompt_blocks(
     vault_skill_available = any(
         skill.name == "use-avibe-vault" for skill in advertisable_skills
     )
+    letters_skill_available = bool(speaks_as) and any(
+        skill.name == "use-letters" for skill in advertisable_skills
+    )
 
     blocks = [
         render_prompt_block("base-capabilities-intro"),
@@ -500,7 +509,13 @@ def build_system_prompt_blocks(
             )
             if slip:
                 block = _without_own_status(block)
-            blocks.append(_with_topic_mentions(block) if names_topics else block)
+            blocks.append(
+                _with_mentions(
+                    block,
+                    topics=names_topics,
+                    contacts=letters_skill_available,
+                )
+            )
         if bot is not None and projects is not None:
             blocks.append(render_prompt_block("projects-prompt", project_catalog=_format_project_catalog(projects)))
     if include_context_guidance:

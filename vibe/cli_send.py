@@ -41,14 +41,14 @@ _HELP_MAILBOX = _HELP.replace(
     "and run_id (null when no Run is created)", "run_id (null when no Run is created) and, for a letter, outcome: accepted, taken, waiting, waiting_for_your_user or not_certain",
 ).replace(
     "Send a message to a Bot or a Session of this Avibe.",
-    "Send a message to a Bot or a Session of this Avibe, or a letter to another one. To one that is no friend it goes when your user presses Send.",
+    "Send a message to a Bot or a Session of this Avibe, or a letter to another one. To an address that is not among your user's contacts it goes when they press Send.",
 ).replace(
     "bound to you), or product/50414",
     "bound to you), qa@harbor (on another Avibe), or product/50414",
 ).replace("the other has not read yet", "the other has not read yet, a letter only until it leaves this Avibe")
 
 _HELP_ORDINARY = _HELP_MAILBOX.replace(
-    "or a letter to another one. To one that is no friend it goes when your user presses Send.", "a letter to another one, or an ordinary mail. To an address that is not among your user's contacts it goes when they press Send.",
+    "or a letter to another one.", "a letter to another one, or an ordinary mail.",
 ).replace(
     "qa@harbor (on another Avibe), or product/50414", "qa@harbor (on another Avibe), li@acme.example (ordinary mail), or product/50414",
 ).replace(
@@ -564,8 +564,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
         "not_a_bot": "only a Bot can have a mailbox.",
         "no_own_mailbox": "you have no mailbox. Your user can open one on your card.",
         "office_name": f"no mail goes out under the name {_quote_subject(str(payload.get('name')))}. Your user can add another name on your page in Contacts and switch on “Default sending address” (默认发件地址) for it.",
-        "not_a_friend": f'{avibe} is not a friend of this Avibe. `vibe who add {shown} --say "why"` proposes it to your user.',
-        "asked": f"{avibe} has not agreed to be friends yet.",
+        "not_a_friend": f'{shown} is not among your user\'s contacts. `vibe who add {shown} --say "why"` proposes it to them.',
         "too_large": "the text is longer than 32 KiB.",
         "no_text": "there is no text. Give it on standard input or with --text-file.",
         "not_paired": "this Avibe has to be paired with avibe.bot again first; only your user can do that.",
@@ -674,7 +673,7 @@ def _send_letter(args: argparse.Namespace) -> int:
     elif outcome == "accepted" and payload.get("stranger") is True:
         avibe = shown.rpartition("@")[2]
         line = (
-            f"{format_sent_echo(shown, number, answers=answers)} {avibe} is no friend of this Avibe: the letter waits at "
+            f"{format_sent_echo(shown, number, answers=answers)} It went as a stranger's letter: it waits at "
             f"avibe.bot for up to 14 days, and whether {avibe} took it is never told. An answer would come to you."
         )
     elif outcome == "accepted":

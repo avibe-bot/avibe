@@ -63,11 +63,13 @@ describe('exceededMarkdownBound', () => {
     const validIndentedClose = `\`\`\`\n   \`\`\`\n${'>'.repeat(30)} outside code\n`;
     const listIndentedFakeClose = `- item\n  \`\`\`\n      \`\`\`\n  ${'>'.repeat(30)} still inside list code\n  \`\`\`\n`;
     const listDedentedAfterCode = `- item\n  \`\`\`\n  code\n${'>'.repeat(30)} outside list\n`;
+    const listFirstLineIndentedCode = `-     ${'['.repeat(25)}0${']'.repeat(25)}`;
 
     expect(exceededMarkdownBound(indentedFakeClose)).toBeNull();
     expect(exceededMarkdownBound(validIndentedClose)).toBe('block-depth');
     expect(exceededMarkdownBound(listIndentedFakeClose)).toBeNull();
     expect(exceededMarkdownBound(listDedentedAfterCode)).toBe('block-depth');
+    expect(exceededMarkdownBound(listFirstLineIndentedCode)).toBeNull();
 
     const inlineBracketCode = `**Example**: \`${'['.repeat(25)}0${']'.repeat(25)}\``;
     const inlineDoubleTickCode = `\`\`${'*a **b '.repeat(300)}${' c** d*'.repeat(300)}\`\``;

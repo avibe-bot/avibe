@@ -25,13 +25,15 @@ export default function SendLetterInChat({ letterId, line, readOnly = false }: {
   const { deciding, changedLetterId, failedLetterId, decide } = useSendDecision(refresh);
   const [refused, setRefused] = useState<string | null>(null);
   const adding = useRef(false);
+  const askedOnce = useRef<string | null>(null); // Its key is another one than he knew: he has read the question, and a second press is his yes.
   const add = async (address: string) => {
     if (adding.current) return;
     adding.current = true;
     setRefused(null);
     try {
-      await defaultFriendsClient.addPerson({ address });
+      await defaultFriendsClient.addFriend({ address, ...(askedOnce.current === address ? { confirmed: true } : {}) });
     } catch (err) {
+      if (err instanceof FriendsApiError && err.refusal.error === 'confirm') askedOnce.current = address;
       setRefused(err instanceof FriendsApiError ? formatFriendsRefusal(err.refusal, t, { context: 'add', timedOut: err.noServerAnswer }) : t('contacts.mailFriends.refusal.timedOut'));
     }
     await refresh();

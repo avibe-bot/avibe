@@ -13,7 +13,7 @@ from datetime import timedelta
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_asks, mail_files, mail_list, mail_names, mail_people, mail_quiet, mail_threads
+from core import mail, mail_asks, mail_files, mail_friends as grants, mail_list, mail_names, mail_people, mail_quiet, mail_threads
 from core.mail import MailError
 from core.mail_list import _among
 from core.mail_outside import NOBODY
@@ -127,12 +127,14 @@ def _alike(mine: str, there: str) -> int:
 def _like_a_friend(conn, scope, address: str) -> dict | None:
     """The same among Avibes: a friend's address that this one could be taken for. A name alone is nobody's, only the Avibe behind it is."""
     mine, best = address.lower(), (0, None)
-    for entry in conn.execute(select(friends.c.name, friends.c.label, friends.c.nickname, friends.c.display_name).filter_by(**scope).where(
-            friends.c.state.in_(("friend", "stopped"))).order_by(friends.c.label)).all():
+    own = conn.execute(select(friends.c.name, friends.c.label, friends.c.nickname, friends.c.display_name).filter_by(**scope, added_by="@own").where(
+        friends.c.state.in_(("friend", "stopped"))))
+    known = [(one.name, one.row.label, one.shown) for one in grants.contacts(conn, scope).values()] + [(row.name, row.label, row.nickname or row.display_name) for row in own]
+    for name, label, shown in sorted(known, key=lambda each: each[1]):
         # As if each Avibe were a domain, which is how somebody reads it.
-        theirs = f"{entry.name or mine.partition('@')[0]}@{entry.label}"
+        theirs = f"{name or mine.partition('@')[0]}@{label}"
         if theirs != mine and (alike := _alike(mine + ".avibe", theirs + ".avibe")) > best[0]:
-            best = alike, dict(name=entry.nickname or entry.display_name or theirs, address=theirs)
+            best = alike, dict(name=shown or theirs, address=theirs)
     return best[1]
 
 
@@ -192,7 +194,8 @@ def page(conn, book, names, *, box="all", card=None, bot=None, pages=1, like=Non
     who = whose and (mail_people.person(whose[1]) if whose[0] == mail_people.KIND else whose[1])
     words = q.split()[:mail_list.WORDS]
     shown = mail_list._names_shown(conn, scope, names) if words else None
-    sources = list(mail_list._sources(scope, box, whose, bot, strangers, name))
+    sources = list(mail_list._sources(scope, box, whose, bot, strangers, mail_list.named(conn, scope, card, name)))
+    who = mail_list._peer(whose, who)
     whole = sources if box == "junk" else list(mail_list._sources(scope, "all", None, None, strangers))
     wanted, size, at, passed, threads = int(pages) * PAGE, 4 * (PAGE + 1), None, set(), {}
     while len(threads) <= wanted:
@@ -281,7 +284,7 @@ def thread(conn, book, names, uid, *, before=None, alone=False, strangers=True) 
         answered = select(c.in_reply_to).where(c.id == uid).scalar_subquery()
         some = [*conn.scalars(select(c.id).where(c.message_id == answered, _among(c.id, {row.id for row in rows}))), uid]
     full = {row["id"]: row for row in mail_list._rows(conn, scope, names, some)}
-    result = []
+    result, people = [], grants.contacts(conn, scope)
     for row in conn.execute(select(c.id, c.body, c.outside, c.subject, c.from_addr, c.to_addr, c.peer_instance_id, s.files_json, s.digest, s.display, s.reason.label("why"),
                                    (s.approved_at.is_not(None)).label("approved")).outerjoin(
             sending, s.row_id == c.id).where(c.id.in_(some)).order_by(c.date, c.id)):
@@ -296,8 +299,8 @@ def thread(conn, book, names, uid, *, before=None, alone=False, strangers=True) 
             # Of ours, under which name, address and subject it goes: none need be that of the thread, nor what its partner is called by now.
             **({"from": row.from_addr.removesuffix(mail._SUFFIX), "fromName": row.display or None, "subject": row.subject,
                 "otherSubject": mail_threads.matter(row.subject) != mail_threads.matter(summary[0]["subject"])} if head["mine"] else dict(reason=head["reason"], replyTo=json.loads(row.outside).get("reply_to") if row.outside else None))))
-        if head["state"] == "asks" and (entry := conn.execute(select(friends.c.entry_id).filter_by(**scope, instance_id=row.peer_instance_id).where(friends.c.state.in_(("friend", "stopped")))).first()):
-            result[-1]["who"].update(kind="friend", id=entry.entry_id)  # He has become one while it waited: nobody is told that he is not in Contacts.
+        if head["state"] == "asks" and (one := grants.of(people, f"{row.to_addr.partition('@')[0]}@{row.peer_instance_id}")):
+            result[-1]["who"].update(kind="friend", id=one.id)  # He has become one while it waited: nobody is told that he is not in Contacts.
     last = next((row for row in reversed(rows) if row.route == "incoming"), None)
     ordinary = bool(last) and "@" in (last.peer_instance_id or "")
     blockable = bool(last) and summary[0]["box"] == "strangers" and not (

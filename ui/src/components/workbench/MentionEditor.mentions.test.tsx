@@ -408,4 +408,137 @@ describe('MentionEditor typed mentions', () => {
     expect(labelSpan?.textContent).toBe(longBotName);
     expect(labelSpan?.className).not.toContain('max-w-80');
   });
+
+  it('shows the Contacts group between local partners and Agents, hides it when empty, and serializes by address', async () => {
+    const ref = createRef<MentionEditorHandle>();
+    const onChange = vi.fn();
+    render(
+      <InstanceAuthorizationContext.Provider value={authValue(true)}>
+        <I18nextProvider i18n={i18n}>
+          <MentionEditor
+            ref={ref}
+            placeholder="Message"
+            onChange={onChange}
+            onSubmit={vi.fn()}
+            onSearchAgents={async () => [
+              { kind: 'bot', handle: 'main', display_name: '歪比', avatar: null },
+              { kind: 'mail', address: 'pm@example', display_name: 'Sam', has_name: true },
+              { kind: 'mail', address: 'wai@sample', display_name: '歪比 · sample', has_name: true },
+              { kind: 'mail', address: 'alice@example.com', display_name: 'Sam', has_name: true },
+              { kind: 'mail', address: 'ops@sandbox', display_name: 'ops@sandbox', has_name: false },
+              { kind: 'agent', name: 'vibey', backend: 'vibey' },
+            ]}
+            onSearchSessions={async () => []}
+          />
+        </I18nextProvider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    const editor = screen.getByLabelText('Message');
+    await waitFor(() => expect(ref.current).not.toBeNull());
+
+    act(() => {
+      ref.current?.focus();
+      fireEvent.focus(editor);
+      ref.current?.setText('@');
+    });
+
+    const items = await waitFor(() => {
+      const found = Array.from(document.querySelectorAll('[data-mention-picker] [role="menuitem"]'));
+      expect(found).toHaveLength(6);
+      return found;
+    });
+
+    // Exactly one non-interactive Contacts heading sits before the first contact row.
+    const headings = Array.from(document.querySelectorAll('[data-mention-picker] [role="presentation"]'));
+    expect(headings).toHaveLength(1);
+    expect(headings[0].textContent).toBe(i18n.t('contacts.title'));
+
+    // Contact rows show name + quiet address; unnamed contact does not duplicate the address.
+    expect(items[1].textContent).toContain('Sam');
+    expect(items[1].textContent).toContain('pm@example');
+    expect(items[2].textContent).toContain('歪比 · sample');
+    expect(items[2].textContent).toContain('wai@sample');
+    expect(items[3].textContent).toContain('Sam');
+    expect(items[3].textContent).toContain('alice@example.com');
+    const unnamedMonoSpans = Array.from(items[4].querySelectorAll('span.font-mono'));
+    expect(unnamedMonoSpans).toHaveLength(1);
+    expect(unnamedMonoSpans[0].textContent).toBe('ops@sandbox');
+
+    // Picking the second same-named contact serializes its exact address, not the first's.
+    act(() => {
+      fireEvent.click(items[3]);
+    });
+    await waitFor(() => {
+      const last = onChange.mock.calls.at(-1);
+      expect(last?.[0]).toBe('@<mail:alice@example.com>');
+      expect(last?.[1]).toEqual([
+        { kind: 'mail', address: 'alice@example.com', display_name: 'Sam' },
+      ]);
+    });
+
+    // When no contacts match, the Contacts heading is omitted completely.
+    cleanup();
+    const emptyRef = createRef<MentionEditorHandle>();
+    render(
+      <InstanceAuthorizationContext.Provider value={authValue(true)}>
+        <I18nextProvider i18n={i18n}>
+          <MentionEditor
+            ref={emptyRef}
+            placeholder="Empty"
+            onChange={vi.fn()}
+            onSubmit={vi.fn()}
+            onSearchAgents={async () => [
+              { kind: 'bot', handle: 'main', display_name: '歪比', avatar: null },
+              { kind: 'agent', name: 'vibey', backend: 'vibey' },
+            ]}
+            onSearchSessions={async () => []}
+          />
+        </I18nextProvider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    const emptyEditor = screen.getByLabelText('Empty');
+    await waitFor(() => expect(emptyRef.current).not.toBeNull());
+    act(() => {
+      emptyRef.current?.focus();
+      fireEvent.focus(emptyEditor);
+      emptyRef.current?.setText('@');
+    });
+    await waitFor(() => {
+      expect(document.querySelectorAll('[data-mention-picker] [role="menuitem"]')).toHaveLength(2);
+    });
+    expect(document.querySelectorAll('[data-mention-picker] [role="presentation"]')).toHaveLength(0);
+  });
+
+  it('keeps # session results capped at 12 even with the wider @ menu limit', async () => {
+    const ref = createRef<MentionEditorHandle>();
+    render(
+      <InstanceAuthorizationContext.Provider value={authValue(false)}>
+        <I18nextProvider i18n={i18n}>
+          <MentionEditor
+            ref={ref}
+            placeholder="HashCap"
+            onChange={vi.fn()}
+            onSubmit={vi.fn()}
+            onSearchAgents={async () => []}
+            onSearchSessions={async () =>
+              Array.from({ length: 18 }, (_, i) => ({
+                session_id: `sescap${String(i).padStart(6, '0')}`,
+                title: `Session ${i + 1}`,
+              }))
+            }
+          />
+        </I18nextProvider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    const editor = screen.getByLabelText('HashCap');
+    await waitFor(() => expect(ref.current).not.toBeNull());
+    act(() => {
+      ref.current?.focus();
+      fireEvent.focus(editor);
+      ref.current?.setText('#');
+    });
+    await waitFor(() => {
+      expect(document.querySelectorAll('[data-mention-picker] [role="menuitem"]')).toHaveLength(12);
+    });
+  });
 });

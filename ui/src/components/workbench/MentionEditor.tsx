@@ -63,6 +63,7 @@ import type { BotAvatar as BotAvatarSpec } from '../../lib/bots';
 import { useBots } from '../../context/BotsContext';
 import { BotAvatar } from '../ui/bot-avatar';
 import { BackendAvatar } from '../visual';
+import { monogramInitial } from './contacts/friendsModel';
 import { TopicFace } from './topics/TopicFace';
 import type { BackendId } from '../../lib/agentBackends';
 import {
@@ -88,7 +89,14 @@ export type BotSearchResult = {
   display_name: string;
   avatar: BotAvatarSpec | null;
 };
-export type MentionSearchResult = AgentSearchResult | BotSearchResult;
+/** A Contact in the `@` list of partner chats: friends, partners of his other Avibes, and ordinary addresses. */
+export type MailSearchResult = {
+  kind: 'mail';
+  address: string;
+  display_name: string;
+  has_name?: boolean;
+};
+export type MentionSearchResult = AgentSearchResult | BotSearchResult | MailSearchResult;
 export type SessionSearchResult = {
   session_id: string;
   title?: string | null;
@@ -193,6 +201,15 @@ function nodeToMarkerText(node: LexicalNode, refs: MentionReference[]): string {
       if (data.kind === 'bot' && typeof data.handle === 'string' && data.handle) {
         refs.push({ kind: 'bot', handle: data.handle, display_name: value });
         return `@<bot:${data.handle}>`;
+      }
+      if (data.kind === 'mail' && typeof data.address === 'string' && data.address && !/[>\s]/.test(data.address)) {
+        const hasName = data.hasName !== false && value !== data.address;
+        refs.push({
+          kind: 'mail',
+          address: data.address,
+          ...(hasName ? { display_name: value } : {}),
+        });
+        return `@<mail:${data.address}>`;
       }
       // The marker terminates at the first `>`; a name containing `>` (or a
       // newline) would serialize to an ambiguous `@<a>b>`. Such names can't be
@@ -998,6 +1015,9 @@ const MentionMenuItem = forwardRef<HTMLLIElement, BeautifulMentionsMenuItemProps
       agentBackend: _agentBackend,
       kind: _kind,
       handle: _handle,
+      address: _address,
+      hasName: _hasName,
+      groupLabel: _groupLabel,
       agentId: _agentId,
       backend: _backend,
       groupStart: _groupStart,
@@ -1009,21 +1029,33 @@ const MentionMenuItem = forwardRef<HTMLLIElement, BeautifulMentionsMenuItemProps
     const topicListEnabled = useTopicListEnabled();
     const data = (item.data ?? {}) as Record<string, string | number | boolean | null>;
     const isBot = item.trigger === '@' && data.kind === 'bot';
+    const isMail = item.trigger === '@' && data.kind === 'mail';
+    const groupLabel = typeof data.groupLabel === 'string' && data.groupLabel ? data.groupLabel : null;
+    const mailAddress = isMail && typeof data.address === 'string' ? data.address : '';
+    const mailHasName = isMail && data.hasName !== false;
     // Agents show their backend as a secondary hint; sessions show only the title.
-    const secondary = item.trigger === '@' && !isBot && data.backend != null ? String(data.backend) : '';
-    return (
+    const secondary = item.trigger === '@' && !isBot && !isMail && data.backend != null ? String(data.backend) : '';
+    const row = (
       <li
         ref={ref}
         className={cn(
           'flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-sm outline-none',
           selected ? 'bg-accent/10 text-accent-ink' : 'text-text',
-          // Bots lead the list; a hairline separates them from the Agents (D3).
-          data.groupStart === true && 'relative mt-1.5 before:absolute before:inset-x-1 before:-top-1 before:h-px before:bg-border',
+          // A hairline separates groups unless a group heading above already drew it.
+          !groupLabel && data.groupStart === true && 'relative mt-1.5 before:absolute before:inset-x-1 before:-top-1 before:h-px before:bg-border',
         )}
         {...props}
       >
         {isBot ? (
           <MentionBotAvatar handle={String(data.handle ?? '')} name={item.value} inList />
+        ) : isMail ? (
+          // ui/design: chat/at-mention-contacts/desktop
+          <span
+            aria-hidden="true"
+            className="flex size-[18px] shrink-0 items-center justify-center rounded-full bg-wash text-[10px] font-medium text-muted"
+          >
+            {monogramInitial(item.value)}
+          </span>
         ) : item.trigger === '@' && data.backend != null ? (
           <BackendAvatar backend={String(data.backend) as BackendId} size={16} className="size-4 shrink-0 text-muted" />
         ) : item.trigger === '#' && topicListEnabled ? (
@@ -1038,15 +1070,40 @@ const MentionMenuItem = forwardRef<HTMLLIElement, BeautifulMentionsMenuItemProps
         ) : (
           <span className="shrink-0 text-muted">{item.trigger}</span>
         )}
-        <span className={cn('min-w-0 truncate', item.trigger === '#' && topicListEnabled && 'max-w-80')}>
+        <span
+          className={cn(
+            'min-w-0 truncate',
+            item.trigger === '#' && topicListEnabled && 'max-w-80',
+            isMail && !mailHasName && 'font-mono text-[13px]',
+          )}
+        >
           {item.value}
         </span>
         {isBot ? (
           <span className="ml-auto shrink-0 font-mono text-xs text-muted">{t('bots.handle', { handle: String(data.handle ?? '') })}</span>
+        ) : isMail && mailHasName && mailAddress ? (
+          <span className="ml-auto max-w-[12rem] shrink-0 truncate font-mono text-xs text-muted">{mailAddress}</span>
         ) : secondary ? (
           <span className="ml-auto shrink-0 text-xs text-muted">{secondary}</span>
         ) : null}
       </li>
+    );
+    if (!groupLabel) return row;
+    return (
+      <>
+        <li
+          role="presentation"
+          aria-hidden="true"
+          onMouseDown={(event) => event.preventDefault()}
+          className={cn(
+            'select-none px-2 pb-1 text-[11px] font-medium text-muted',
+            data.groupStart === true ? 'mt-1.5 border-t border-border pt-2' : 'pt-1',
+          )}
+        >
+          {groupLabel}
+        </li>
+        {row}
+      </>
     );
   },
 );
@@ -1156,12 +1213,27 @@ export const MentionEditor = memo(forwardRef<MentionEditorHandle, MentionEditorP
         if (trigger === '@') {
           const results = await onSearchAgentsRef.current(query);
           const hasBots = results.some((result) => result.kind === 'bot');
+          const hasMail = results.some((result) => result.kind === 'mail');
+          let firstMail = true;
           let firstAgent = true;
           return results.map((result): BeautifulMentionsItem => {
             if (result.kind === 'bot') {
               return { value: result.display_name, kind: 'bot', handle: result.handle };
             }
-            const groupStart = hasBots && firstAgent;
+            if (result.kind === 'mail') {
+              const groupStart = hasBots && firstMail;
+              const groupLabel = firstMail ? tRef.current('contacts.title') : null;
+              firstMail = false;
+              return {
+                value: result.display_name,
+                kind: 'mail',
+                address: result.address,
+                hasName: result.has_name !== false,
+                groupStart,
+                groupLabel,
+              };
+            }
+            const groupStart = (hasBots || hasMail) && firstAgent;
             firstAgent = false;
             return {
               value: result.name,
@@ -1174,7 +1246,7 @@ export const MentionEditor = memo(forwardRef<MentionEditorHandle, MentionEditorP
         }
         if (trigger === '#') {
           const sessions = await onSearchSessionsRef.current(query);
-          return sessions.map((s): BeautifulMentionsItem => {
+          return sessions.slice(0, 12).map((s): BeautifulMentionsItem => {
             const title = s.title?.trim() ?? '';
             const face = {
               partner: s.partner ?? null,
@@ -1258,7 +1330,7 @@ export const MentionEditor = memo(forwardRef<MentionEditorHandle, MentionEditorP
           triggers={MENTION_TRIGGERS}
           onSearch={onSearch}
           searchDelay={150}
-          menuItemLimit={12}
+          menuItemLimit={24}
           // Allow `@`/`#` after a word boundary without a leading space (including
           // CJK, which has no inter-word spaces) but NOT inside a Latin word / number
           // / `_` token, so ordinary text like `name@host` or `C#` doesn't open the
