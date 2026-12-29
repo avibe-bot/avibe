@@ -26,6 +26,7 @@ import {
   type TextEdit,
 } from './citations';
 import { readHealthRequest } from './healthRequests';
+import { shouldShowPlainMarkdown } from './markdownBounds';
 import { isProxyMediaUrl } from './mediaProxy';
 import { linkifyMentions, type MentionReference } from './mentions';
 import { resultFooterParts } from './resultFooter';
@@ -508,6 +509,12 @@ function visibleTranscriptBlocks(
   const cached = renderedBlocksCache.get(message);
   if (cached && cached.key === cacheKey) return cached.blocks;
 
+  if (shouldShowPlainMarkdown(body)) {
+    const blocks = [body];
+    renderedBlocksCache.set(message, { key: cacheKey, blocks });
+    return blocks;
+  }
+
   const isUser = row.kind === 'user';
   const isHarness = row.kind === 'harness';
   const agentAuthored = isAgentAuthored(message);
@@ -541,13 +548,16 @@ function visibleTranscriptBlocks(
 
   const annotateCitations = Boolean(binding?.bound.length);
   const processor = getMarkdownProcessor(softBreaks, annotateCitations);
-  const mdast = processor.parse(text);
-  const hast = processor.runSync(mdast) as unknown as HastNode;
-
   const blocks: string[] = [];
-  visitHastBlocks(hast, binding, (_block, _slots, combinedText) => {
-    if (combinedText) blocks.push(combinedText);
-  });
+  try {
+    const mdast = processor.parse(text);
+    const hast = processor.runSync(mdast) as unknown as HastNode;
+    visitHastBlocks(hast, binding, (_block, _slots, combinedText) => {
+      if (combinedText) blocks.push(combinedText);
+    });
+  } catch {
+    blocks.push(body);
+  }
 
   renderedBlocksCache.set(message, { key: cacheKey, blocks });
   return blocks;
