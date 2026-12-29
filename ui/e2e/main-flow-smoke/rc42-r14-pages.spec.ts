@@ -375,7 +375,7 @@ test('rc42 Row 14 (#6942, #6944, #6949, #6952, #6938): Page changes + Stranger A
     );
     await searchInput.fill('NO_MATCH_ZZZ999');
     expect((await emptyRespP).status()).toBe(200);
-    await expect(archPage).toContainText('没有找到匹配的已归档会话', { timeout: 10_000 });
+    await expect(archPage).toContainText(/没有找到匹配的(已归档会话|已结束话题)/, { timeout: 10_000 });
 
     // Clear search -> full list returns
     const clearBtn = archPage.getByRole('button', { name: /清空搜索|Clear search/i }).first();
