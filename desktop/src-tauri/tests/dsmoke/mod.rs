@@ -1599,13 +1599,16 @@ async fn run_all_cases(
             // AccountApp's ReturnHome navigates the runtime WebView back to
             // the local Workbench root; wait for that load to finish so
             // eval_js never fires mid-navigation on WebView2.
-            let _ = wait_for_pair(
+            if let Err(err) = wait_for_pair(
                 &mut load_rx,
                 Duration::from_secs(6),
                 "Workbench home reload after sign-in",
                 |_, url| url.starts_with(&local_origin_str),
             )
-            .await;
+            .await
+            {
+                eprintln!("dsmoke: post-sign-in home reload wait did not settle: {err}");
+            }
         }
         // On Windows, a replacement `main-runtime-*` child created while the
         // physical window was hidden can inherit collapsed bounds so Workbench
@@ -1681,10 +1684,21 @@ async fn run_all_cases(
         let chat_ready = poll_js_until(
             &app,
             &hub,
-            "const ed = document.querySelector('main [data-composer-root] [contenteditable=\"true\"]'); \
+            "const root = document.querySelector('main [data-composer-root]'); \
+             const ed = root ? root.querySelector('[contenteditable=\"true\"]') : null; \
+             const textarea = root ? root.querySelector('textarea') : null; \
+             const alert = document.querySelector('main [role=\"alert\"]'); \
              const m = location.pathname.match(/^\\/chat\\/([^/]+)$/); \
              const sid = m && !m[1].startsWith('__new_') ? m[1] : null; \
-             return { sessionId: sid, pathname: location.pathname, hasEditor: Boolean(ed) };",
+             return { \
+               sessionId: sid, \
+               pathname: location.pathname, \
+               hasEditor: Boolean(ed), \
+               hasComposerRoot: Boolean(root), \
+               hasTextarea: Boolean(textarea), \
+               hasAlert: Boolean(alert), \
+               text: (document.querySelector('main')?.innerText || document.body?.innerText || '').trim().slice(0, 200) \
+             };",
             Duration::from_secs(25),
             |v| v["sessionId"].as_str().is_some() && v["hasEditor"].as_bool() == Some(true),
         )
