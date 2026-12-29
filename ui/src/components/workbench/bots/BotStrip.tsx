@@ -602,7 +602,7 @@ const BotSlot = memo(function BotSlot({
             }}
             aria-label={unavailable ? name : label}
             aria-describedby={unavailable ? unavailableNoteId : undefined}
-            title={unavailable ? t('workbench.home.mainBotUnavailable') : shortcut ? t('bots.shortcutTooltip', { name, shortcut }) : nameTitle}
+            title={unavailable ? t('workbench.home.mainBotUnavailable') : nameTitle}
             aria-keyshortcuts={shortcut ? `${shortcut.startsWith('⌘') ? 'Meta' : 'Control'}+${index + 1}` : undefined}
             aria-current={selected && !unavailable ? 'page' : undefined}
             className={clsx(

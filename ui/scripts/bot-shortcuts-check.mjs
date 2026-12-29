@@ -81,7 +81,6 @@ for (const lang of ['en', 'zh']) {
       await page.screenshot({ path: `${shots}${lang}-${theme}-numbers.png` });
       await page.keyboard.up('Meta');
       await expect(page.locator('[data-bot-shortcut-number]')).toHaveCount(0);
-      await expect(page.locator('[data-bot-hold-anchor="pm"]')).toHaveAttribute('title', 'PM ⌘2');
       await page.locator('[data-bot-handle="pm"]').hover();
       await expect(page.getByText('⌘2', { exact: true })).toBeVisible({ timeout: 8_000 });
       await page.goto(`${ORIGIN}/settings/shortcuts?theme=${theme}`);

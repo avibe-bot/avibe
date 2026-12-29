@@ -178,6 +178,9 @@ describe('BotStrip', () => {
 
     Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
     view.rerender(<Strip />);
+    // No browser tooltip in the Mac app either: the card and the held ⌘ tell the shortcut.
+    expect(screen.getByRole('button', { name: 'Vibey' }).title).toBe('');
+    expect(screen.getByRole('button', { name: 'Vibey' }).getAttribute('aria-keyshortcuts')).toBe('Meta+1');
     fireEvent.keyDown(input, { code: 'Digit2', metaKey: true });
     expect(screen.getByTestId('path').textContent).toBe('/chat/ses_cso');
     expect(authorize).toHaveBeenCalledTimes(1);
