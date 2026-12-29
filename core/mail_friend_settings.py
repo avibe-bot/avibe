@@ -1,14 +1,14 @@
 """Private friend projections and local entry-ID operations. No network calls."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 import json
 import re
 
 from sqlalchemy import case, func, select, tuple_, union_all
 
-from core import mail, mail_friends as grants, mail_names, mail_own, mail_people, mail_pins, mail_quiet
+from core import mail, mail_friends as grants, mail_key_notices, mail_names, mail_own, mail_people, mail_pins, mail_quiet
 from core.mail import MailError
 from core.mail_content import _CONTROL
 from core.mail_friends import Friends, friends, work
@@ -63,8 +63,9 @@ def propose(conn, book: Friends, session: str, address: str, note: str) -> dict:
     if conn.scalar(select(func.count()).select_from(work).filter_by(**book.scope, kind="proposal")) >= 20:
         raise MailError("limit")
     address = f"{name}@{label}"
-    grants._put(conn, book.scope, "proposal", label, dict(address=address, bot=bot, session=session, reason=note),
-                now, due=now + grants.LIFETIME)
+    uid = grants._put(conn, book.scope, "proposal", label, dict(address=address, bot=bot, session=session, reason=note),
+                      now, due=now + grants.LIFETIME)
+    mail_key_notices.ask(conn, book.scope, "propose:", label, uid, address, now, again=grants.LIFETIME, name=mail_names._bots(conn).get(bot) or (None if bot == "main" else bot))
     return {"to": address}
 
 
@@ -284,6 +285,11 @@ def read(conn, book: Friends, *, count: bool) -> dict:
             (work.c.kind != mail_own.ASK) & (work.c.due_at > now) | mail_own.open_question(book.scope))
         return dict(waiting=conn.scalar(waiting))
     result = dict(cannot_check=False, friends=[], requests=[], proposals=[], sent=[], blocked=[])
+    from core.mail_exchange_work import registered
+
+    # From an address that does not work yet nobody asks: the other side would add exactly that one.
+    if registered(conn, book.store.config) and (asking := [each for each in grants.senders(conn, book.label) if not mail_names.opening(conn, each["bot"])]):
+        result["senders"] = asking
     names = _partners(conn)
     rows = conn.execute(select(friends).filter_by(**book.scope).where(friends.c.state != "ended")).all()
     history = _history(conn, book, names) if any(not r.blocked_at and r.state in ("friend", "stopped") for r in rows) else {}
@@ -328,11 +334,12 @@ class Target:
     note: str
     proposer: str | None = None
     instance: str | None = None
+    asks_as: str | None = None
 
 
 def validate(action, data):
-    keys = {"add": {"address", "name", "note", "confirmed"}, "answer": {"id", "answer", "confirmed"},
-            "edit": {"id", "name", "remark"}, "find": {"address"}, "again": {"id", "confirmed"},
+    keys = {"add": {"address", "name", "note", "confirmed", "from"}, "answer": {"id", "answer", "confirmed"},
+            "edit": {"id", "name", "remark", "partner"}, "find": {"address"}, "again": {"id", "confirmed"},
             "read": {"id", "bot", "at"}, "hand_over": {"id", "all", "thread"}, "fetch": {"id", "n"}, "own": {"id", "answer"}, "letters": {"box", "card", "bot", "before", "like", "name", "q"},
             "threads": {"box", "card", "bot", "pages", "like", "name", "q"}, "thread": {"id", "before", "alone"}, "decide": {"id", "answer", "digest"}}.get(action, {"id"})
     listing = action in ("letters", "threads")
@@ -345,7 +352,7 @@ def validate(action, data):
                                          or "before" in data and not all(data["before"].partition("|"))
                                          or "pages" in data and not re.fullmatch("[1-9][0-9]{0,2}", data["pages"])))
             or (action in ("add", "find") and "address" not in data)
-            or (action == "edit" and not data.keys() & {"name", "remark"})
+            or (action == "edit" and (not data.keys() & {"name", "remark"} or not re.fullmatch("[a-z0-9-]{2,32}", data.get("partner", "main"))))
             or (action == "read" and not data.get("bot"))
             or (action == "fetch" and not re.fullmatch("[0-9]", data.get("n", "")))
             or ("name" in data and listing and ("card" not in data or not re.fullmatch("[a-z0-9-]{2,32}", data["name"])))
@@ -419,6 +426,10 @@ def target(conn, book, action, data) -> Target | None:
         result = Target(*_address(data["address"], book.label), _line(data.get("note", ""), 100))
         if action == "find":
             return result
+        if "from" in data:
+            if not mail_names.writer(conn, data["from"]):
+                raise MailError("no_own_mailbox")
+            result = replace(result, asks_as=data["from"])
     elif action == "again":
         row = _listed(conn, book, data["id"], ("no_answer",))
         result = Target(row.name, row.label, row.note or "", row.added_by, row.instance_id)
@@ -448,7 +459,7 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
         book._grant(conn, peer, expected.name, now, note=expected.note, proposer=expected.proposer,
                     confirmed=data.get("confirmed", False), claim=action in ("add", "answer"),
                     nickname=data.get("name") or None,
-                    same_owner=same_owner)
+                    same_owner=same_owner, asks_as=expected.asks_as)
         return _one(conn, book, peer.instance_id)
     if action == "answer":
         row = _work(conn, book, uid)
@@ -494,6 +505,11 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
         return mail_people.entry(mail_people.find(conn, book.scope, uid))
     elif action == "edit":
         row = _listed(conn, book, uid, (*grants._ACTIVE, "no_answer"))
+        if (row.added_by == mail_own.OWN) != ("partner" in data):  # A friend is one entry. Of his own Avibes each partner is.
+            raise MailError("invalid_request")
+        if "partner" in data:
+            mail_own.call(conn, book.scope, row, data["partner"], data)
+            return {}
         conn.execute(friends.update().filter_by(**book.scope, entry_id=uid).values(
             nickname=data.get("name", row.nickname) or None, remark=data.get("remark", row.remark) or None))
         grants.changed(conn)

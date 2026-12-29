@@ -18,6 +18,7 @@ import {
   type LetterIncomingRequest,
   type LetterSentRequest,
   type OwnAnswer,
+  type FriendSender,
   type OwnAvibe,
   type OwnAvibeAsk,
 } from './friendsApi';
@@ -40,6 +41,7 @@ const EMPTY_PROPOSALS: LetterFriendProposal[] = [];
 const EMPTY_SENT: LetterSentRequest[] = [];
 const EMPTY_BLOCKED: LetterBlockedEntry[] = [];
 const EMPTY_OWN: OwnAvibe[] = [];
+const EMPTY_SENDERS: FriendSender[] = [];
 const EMPTY_OWN_ASKS: OwnAvibeAsk[] = [];
 const REFETCH_REFUSALS: ReadonlySet<string> = new Set([
   'changed', 'already_friend', 'already_asked', 'no_own_mailbox',
@@ -54,6 +56,22 @@ const removeById = <T extends { id: string }>(list: T[], id: string): T[] =>
   list.filter((item) => item.id !== id);
 
 /** Merge an `edit` friend response without clobbering existing `with` / `last` when the server omits history. */
+/** His name and remark for one partner, as he has just written them. */
+function nameOwnPartner(own: OwnAvibe[] | undefined, id: string, partner: string, { name, remark }: { name?: string; remark?: string }) {
+  return own?.map((avibe) =>
+    avibe.id !== id
+      ? avibe
+      : {
+          ...avibe,
+          names: avibe.names.map((item) =>
+            item.name !== partner
+              ? item
+              : { ...item, ...(name === undefined ? {} : { called: name || null }), ...(remark === undefined ? {} : { remark: remark || null }) },
+          ),
+        },
+  );
+}
+
 function mergeEditedFriend(prevList: LetterFriend[], updated: LetterFriend): LetterFriend[] {
   const existing = prevList.find((item) => item.id === updated.id);
   const merged: LetterFriend = {
@@ -71,6 +89,7 @@ export function useFriends() {
   const resource = useLettersResource<FriendsSnapshot, FriendsRefusal>({
     read: defaultFriendsClient.getFriends,
     event: 'friends',
+    namesMailboxes: true, // `senders`: from which address a request goes out.
     shouldRefetchOnRefusal: (refusal) => REFETCH_REFUSALS.has(refusal.error),
   });
   const { act, enabled, pendingMarks, snapshot } = resource;
@@ -129,13 +148,14 @@ export function useFriends() {
   );
 
   const addFriend = useCallback(
-    (input: { address: string; name?: string; note?: string; confirmed?: boolean }) =>
+    (input: { address: string; name?: string; note?: string; from?: string; confirmed?: boolean }) =>
       actWithTimeout(
         {
           dedupeKey: `add:${JSON.stringify({
             address: input.address,
             name: input.name ?? '',
             note: input.note ?? '',
+            from: input.from ?? '',
             confirmed: input.confirmed === true,
           })}`,
           mark: ADD_MARK,
@@ -160,13 +180,14 @@ export function useFriends() {
     [actWithTimeout],
   );
   const editFriend = useCallback(
-    (input: { id: string; name?: string; remark?: string }) =>
+    (input: { id: string; name?: string; remark?: string; partner?: string }) =>
       actWithTimeout(
         {
           dedupeKey: `edit:${JSON.stringify({
             id: input.id,
             name: input.name,
             remark: input.remark,
+            partner: input.partner,
           })}`,
           mark: idMark(input.id),
           serialize: true,
@@ -180,6 +201,7 @@ export function useFriends() {
               ? mergeEditedFriend(prev.friends, outcome.entry)
               : prev.friends,
           sent: outcome.kind === 'sent' ? upsertById(prev.sent, outcome.entry) : prev.sent,
+          own: input.partner === undefined ? prev.own : nameOwnPartner(prev.own, input.id, input.partner, input),
         }),
       ),
     [actWithTimeout],
@@ -343,6 +365,7 @@ export function useFriends() {
     sent: live ? live.sent : EMPTY_SENT,
     blocked: blockedList,
     own: live?.own ?? EMPTY_OWN,
+    senders: live?.senders ?? EMPTY_SENDERS,
     ownAsks: live?.own_asks ?? EMPTY_OWN_ASKS,
     loaded: resource.loaded,
     loading: resource.loading,

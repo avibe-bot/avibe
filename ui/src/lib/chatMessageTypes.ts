@@ -140,6 +140,16 @@ export function isModelAuthExpiredNotice(
     && message.metadata?.event === 'model_auth_expired';
 }
 
+/** Somebody waits for the owner's answer in Contacts (`core/mail_key_notices.py`). */
+export function isContactRequestNotice(
+  message: TerminalAgentMessageCandidate & { source?: string | null },
+): boolean {
+  return message.type === 'notify'
+    && message.author === 'agent'
+    && message.source === 'agent'
+    && message.metadata?.event === 'contact_request';
+}
+
 // This is action eligibility, not transcript visibility. The server additionally
 // rechecks the durable failed-Turn boundary and current Session authority. A
 // Turn whose running commands continue as Watches (``watch_ids``) is not retried:

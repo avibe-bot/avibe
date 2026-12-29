@@ -2,7 +2,7 @@
 // with confirmation) and proposals from this Avibe's own partners (`spec-mailbox.md`: request-in 1-9).
 // Stranger-authored text is stripped of bidi/zero-width marks and isolated in its own `<bdi>` or
 // framed plain-text block—never Markdown, never clickable links, and never cutting the verified `@avibe`.
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Ban, Check, ChevronLeft, UserCheck, X } from 'lucide-react';
 
@@ -68,7 +68,11 @@ export interface FriendRequestsViewProps {
     confirmed?: boolean;
   }) => Promise<FriendsActionResult<unknown>>;
   onBack?: () => void;
+  /** The one a notice has led to: it is brought into view, once, and what else waits stays where it is. */
+  focusId?: string | null;
 }
+
+const CARDS = '[data-own-ask-id], [data-friend-request-id], [data-friend-proposal-id]';
 
 export function FriendRequestsView({
   ownAsks = [],
@@ -88,8 +92,22 @@ export function FriendRequestsView({
   onBlockRequest,
   onAnswerProposal,
   onBack,
+  focusId = null,
 }: FriendRequestsViewProps) {
   const { t } = useTranslation();
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const shownRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!focusId || shownRef.current === focusId) return;
+    const card = [...(rootRef.current?.querySelectorAll<HTMLElement>(CARDS) ?? [])].find((item) =>
+      [item.dataset.ownAskId, item.dataset.friendRequestId, item.dataset.friendProposalId].includes(focusId),
+    );
+    if (!card) return; // Not read yet, or answered meanwhile: then the page says what still waits.
+    shownRef.current = focusId;
+    card.tabIndex = -1;
+    card.scrollIntoView?.({ block: 'center' });
+    card.focus({ preventScroll: true });
+  });
   const [itemError, setItemError] = useState<Record<string, string | null>>({});
   const [confirmProposal, setConfirmProposal] = useState<Record<string, string | null>>({});
   const [confirmBlockId, setConfirmBlockId] = useState<string | null>(null);
@@ -210,7 +228,7 @@ export function FriendRequestsView({
   };
 
   return (
-    <div className="flex w-full flex-col gap-4">
+    <div ref={rootRef} className="flex w-full flex-col gap-4">
       {onBack ? (
         <button
           type="button"

@@ -14,6 +14,7 @@ import {
   type LetterFriend,
   type LetterSentRequest,
   type OwnAvibe,
+  type OwnPartner,
 } from '@/components/workbench/letters/friendsApi';
 import type { OutsideFacts, QuietSenderReason } from '@/components/workbench/letters/quietMailApi';
 
@@ -399,13 +400,20 @@ export function readOwnKey(key: string): { id: string; name: string | null } {
  * A partner on another Avibe of his, as the friends' card and rows take one. Without `name`, or with one that Avibe no
  * longer tells of: its first. An Avibe that has told no names yet stands under its own.
  */
+/** Where one line has to tell it from everybody: his name for it, else its own with its Avibe's, for many a main partner has the same one. As the
+ *  server says it in 「邮件」 (`mail_own.called`). Null: it has none, and its address stands. */
+export const ownPartnerLabel = (own: OwnAvibe, partner: OwnPartner | null | undefined): string | null =>
+  partner?.called || (partner?.display && sanitizeStrangerName(partner.display).trim() ? `${sanitizeStrangerName(partner.display).trim()} · ${own.avibe}` : null);
+
 export function ownPartnerAsFriend(own: OwnAvibe, name: string | null): LetterFriend {
   const partner = own.names.find((item) => item.name === name) ?? own.names[0];
   return {
     id: own.id,
     avibe: own.avibe,
     address: partner ? `${partner.name}@${own.avibe}` : own.avibe,
-    name: partner?.display ?? null,
+    name: partner?.called ?? partner?.display ?? null,
+    named: Boolean(partner?.called),
+    remark: partner?.remark ?? null,
     since: own.since,
     added_by: { kind: 'owner', bot: null },
     state: own.state,

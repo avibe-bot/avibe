@@ -805,3 +805,14 @@ def test_quiet_columns_are_additive_do_not_scan_history_and_preserve_deadlines(t
         assert db.execute("PRAGMA index_list(mail_letters)").fetchall() == indexes
         assert db.execute("SELECT blocked_at FROM mail_friends").fetchall() == [("then",)]
         assert db.execute("SELECT due_at FROM mail_friend_work").fetchall() == [("later",)]
+
+
+def test_whoever_waits_for_an_opening_holds_no_thread_of_the_other_pages(management_http, asked, monkeypatch):
+    """On a small computer they share six (the gate deputy, 12-29)."""
+    import threading
+
+    client, headers = _personal()
+    waits = []
+    monkeypatch.setattr(mailboxes, "_wait", lambda *args: waits.append(threading.current_thread().name))
+    assert _press(client, headers, name="desk")[0] == 409
+    assert len(waits) == 1 and waits[0].startswith("mailbox-opening")

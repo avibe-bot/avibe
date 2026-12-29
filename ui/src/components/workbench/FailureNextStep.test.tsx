@@ -28,10 +28,14 @@ function ModelsPage() {
 
 type StepProps = Omit<Parameters<typeof FailureNextStep>[0], 'message'>;
 
-function mount(message: WorkbenchMessage, canManage: boolean, props: StepProps = {}) {
+function ContactsPage() {
+  return <output data-testid="contacts-search">{useLocation().search}</output>;
+}
+
+function mount(message: WorkbenchMessage, canManage: boolean, props: StepProps = {}, owner = false) {
   const authorization = {
-    remote: true, instanceKind: null, instanceRole: null,
-    capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_chat: true, can_manage_instance: canManage },
+    remote: true, instanceKind: null, instanceRole: null, letters: owner,
+    capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_chat: true, can_manage_instance: canManage, is_instance_owner: owner },
   };
   return render(
     <I18nextProvider i18n={i18n}>
@@ -40,6 +44,7 @@ function mount(message: WorkbenchMessage, canManage: boolean, props: StepProps =
           <Routes>
             <Route path="/chat/session" element={<FailureNextStep message={message} {...props} />} />
             <Route path="/settings/models" element={<ModelsPage />} />
+            <Route path="/contacts" element={<ContactsPage />} />
           </Routes>
         </MemoryRouter>
       </InstanceAuthorizationContext.Provider>
@@ -70,6 +75,24 @@ describe('FailureNextStep', () => {
 
   it('draws nothing for a notice without the step', () => {
     const { container } = mount({ ...refusal, metadata: { ...refusal.metadata, failure_next_step: undefined } }, true);
+    expect(container.textContent).toBe('');
+  });
+
+  it.each([
+    ['one leads to it', 'req 7', '?view=requests&request=req%207'],
+    ['several to all of them', '', '?view=requests'],
+  ])('opens what waits in Contacts: %s', (_, asked, search) => {
+    mount(
+      { ...refusal, text: 'vibey@rk wants to add you as a friend: “https://evil.example”', metadata: { event: 'contact_request', contact_request: asked } },
+      false, {}, true,
+    );
+    expect(document.querySelector('a')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Open friend requests' }));
+    expect(screen.getByTestId('contacts-search').textContent).toBe(search);
+  });
+
+  it('leads nobody there who cannot answer it', () => {
+    const { container } = mount({ ...refusal, metadata: { event: 'contact_request', contact_request: 'req-7' } }, true);
     expect(container.textContent).toBe('');
   });
 

@@ -7340,6 +7340,7 @@
     },
     "failureNextStep": {
       "openModels": "打开「模型」页",
+      "openContactRequests": "打开「好友申请」",
       "askAdmin": "请联系 Avibe 管理员在「模型」页处理。",
       "continueOnVibey": "切换到 Vibey 继续",
       "continuedOnVibey": "已切换到 Vibey"
@@ -11263,7 +11264,10 @@
         "namePlaceholder": "可以不写",
         "noteLabel": "说一句话（可以不写）",
         "notePlaceholder": "比如：你是谁，为什么想来往",
-        "submit": "加为好友",
+        "submit": "发送申请",
+        "sentFrom": "从 {{address}} 发出",
+        "sentFromLabel": "谁来发",
+        "sentFromOption": "{{name}} · {{address}}",
         "submitting": "正在发送…",
         "openExisting": "打开它",
         "findChecking": "正在查…",

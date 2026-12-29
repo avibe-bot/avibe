@@ -25,7 +25,7 @@ everything goes on.
 # Ordinary mail
 
 avibe.bot takes in the mail and hands it over sealed, as a letter
-of kind 2 in the strangers' lane (avibe-backend, `docs/mail-relay.md`, "Ordinary mail coming in"). Nothing can be sent yet.
+of kind 2 in the strangers' lane (avibe-backend, `docs/mail-relay.md`, "Ordinary mail coming in"). What goes out: `core/mail_sending.py`, opened by avibe.bot's word alone.
 
 - TAKEN ONLY from a row the relay marks `outside`, signed by one of the gateway's two keys (`GATEWAY_KEYS` in
   `core/mail_outside.py`: the one in use and a spare that only the owner keeps), and never with a sender at `avibe.email`. Kind 1 on such a row, or kind 2 on

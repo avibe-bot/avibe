@@ -7340,6 +7340,7 @@
     },
     "failureNextStep": {
       "openModels": "Open Models",
+      "openContactRequests": "Open friend requests",
       "askAdmin": "Ask an Avibe admin to fix this in Models.",
       "continueOnVibey": "Continue with Vibey",
       "continuedOnVibey": "Switched to Vibey"
@@ -11263,7 +11264,10 @@
         "namePlaceholder": "Optional",
         "noteLabel": "Say a few words (optional)",
         "notePlaceholder": "e.g. Who you are and why you'd like to connect",
-        "submit": "Add friend",
+        "submit": "Send request",
+        "sentFrom": "Sent from {{address}}",
+        "sentFromLabel": "Who asks",
+        "sentFromOption": "{{name}} · {{address}}",
         "submitting": "Sending…",
         "openExisting": "Open",
         "findChecking": "Checking…",

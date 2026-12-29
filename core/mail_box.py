@@ -58,20 +58,21 @@ def describe(conn, out, bot, *, own=False, group=None):
     if group is not None:
         origin, local = config.remote_access.vibe_cloud.runtime_credentials()[:2]
         rows = conn.exec_driver_sql("""
-            SELECT 'writer', name FROM mail_names WHERE bot=? AND closed_at IS NULL AND writes_from=1
+            SELECT 'writer', name, NULL FROM mail_names WHERE bot=? AND closed_at IS NULL AND writes_from=1
             UNION ALL
-            SELECT CASE WHEN blocked_at IS NOT NULL THEN 'blocked' ELSE state END, name || '@' || label
+            SELECT CASE WHEN blocked_at IS NOT NULL THEN 'blocked' ELSE state END, name || '@' || label, nickname
               FROM mail_friends WHERE backend_origin=? AND local_instance_id=? AND state<>'ended' AND name IS NOT NULL
                 AND added_by IS NOT '@own'
             UNION ALL
-            SELECT 'waiting_for_user', json_extract(payload_json, '$.address') FROM mail_friend_work
+            SELECT 'waiting_for_user', json_extract(payload_json, '$.address'), NULL FROM mail_friend_work
               WHERE backend_origin=? AND local_instance_id=? AND kind='proposal' AND due_at>?
         """, (bot, origin, local, origin, local, mail._now().isoformat())).all()
-        items = [dict(address=address, state=state) for state, address in rows if state != "writer"]
-        items += [dict(address=f"{each['name']}@{entry['avibe']}", state="own", **({"display": each["display"]} if each["display"] else {}))
+        # `called` is his own name for them, `display` what they call themselves.
+        items = [dict(address=address, state=state, **({"called": his} if his else {})) for state, address, his in rows if state != "writer"]
+        items += [dict(address=f"{each['name']}@{entry['avibe']}", state="own", **{key: each[key] for key in ("called", "display") if each[key]})
                   for entry in mail_own.listed(conn, dict(backend_origin=origin, local_instance_id=local), {})[0] if entry["state"] == "friend"
                   for each in entry["names"]]
-        group["friends"] = dict(can_write=any(state == "writer" for state, _ in rows), items=sorted(items, key=lambda item: item["address"]))
+        group["friends"] = dict(can_write=any(state == "writer" for state, *_ in rows), items=sorted(items, key=lambda item: item["address"]))
     from core.mail_exchange_work import registered
 
     label = mail.instance_label(config) + mail_names.address_suffix(conn)
