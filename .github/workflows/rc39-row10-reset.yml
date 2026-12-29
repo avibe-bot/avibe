@@ -116,6 +116,7 @@ jobs:
           unset PYTHONPATH
           export PYTHONNOUSERSITE=1
 
+          uv python install 3.12 >/dev/null
           HOST_PY="$(uv python find 3.12)"
           WHEEL_DIR="${RUNNER_TEMP}/wheels"
           VENV_DIR="${RUNNER_TEMP}/venvs"
@@ -153,21 +154,21 @@ jobs:
           download_and_verify "$OLD_WHEEL_TAG" "$OLD_WHEEL_FILE" "$OLD_WHEEL_SHA256" "$OLD_WHEEL_BYTES"
           OLD_VENV="${VENV_DIR}/rc36"
           OLD_PYTHON="${OLD_VENV}/bin/python"
-          uv venv --quiet --python 3.12 "$OLD_VENV"
-          uv pip install --quiet --python "$OLD_PYTHON" "${WHEEL_DIR}/${OLD_WHEEL_FILE}" psutil
+          uv venv --python 3.12 "$OLD_VENV" >/dev/null
+          uv pip install --python "$OLD_PYTHON" "${WHEEL_DIR}/${OLD_WHEEL_FILE}" psutil >/dev/null
 
           # 2. Prepare current environment: frozen checkout source (rehearsal) or pinned rc39 wheel (final).
           if [ "$RUN_MODE" = "wheel" ]; then
             download_and_verify "$NEW_WHEEL_TAG" "$NEW_WHEEL_FILE" "$NEW_WHEEL_SHA256" "$NEW_WHEEL_BYTES"
             CURRENT_VENV="${VENV_DIR}/rc39"
             CURRENT_PYTHON="${CURRENT_VENV}/bin/python"
-            uv venv --quiet --python 3.12 "$CURRENT_VENV"
-            uv pip install --quiet --python "$CURRENT_PYTHON" "${WHEEL_DIR}/${NEW_WHEEL_FILE}" psutil playwright
+            uv venv --python 3.12 "$CURRENT_VENV" >/dev/null
+            uv pip install --python "$CURRENT_PYTHON" "${WHEEL_DIR}/${NEW_WHEEL_FILE}" psutil playwright >/dev/null
           else
-            uv sync --quiet --python 3.12 --locked --no-install-project --group dev
+            uv sync --python 3.12 --locked --no-install-project --group dev >/dev/null
             CURRENT_VENV="${GITHUB_WORKSPACE}/.venv"
             CURRENT_PYTHON="${CURRENT_VENV}/bin/python"
-            uv pip install --quiet --python "$CURRENT_PYTHON" psutil playwright
+            uv pip install --python "$CURRENT_PYTHON" psutil playwright >/dev/null
           fi
 
           # 3. Install headless Chromium and Linux runtime dependencies for Playwright.
