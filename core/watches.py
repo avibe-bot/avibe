@@ -4127,7 +4127,7 @@ def _lifetime_timeout_hook_body(watch: ManagedWatch) -> str:
     phrase = "without a new event" if watch.mode == "forever" else "without its event"
     body = (
         f"Watch '{watch_label}' ended {phrase}: it reached its lifetime of {seconds} s.\n"
-        "To go on watching, create it again, with more time or once you know what held it up."
+        "To go on watching, create it again, with more time if needed."
     )
     return _append_watch_message(body, watch)
 
@@ -4153,16 +4153,14 @@ def _failure_hook_body(
         lines = [f"Watch '{watch_label}' ended without its event: {reason}"]
         if not timed_out and detail:
             lines.append(f"Error: {detail}")
-        lines.append(
-            "To go on watching, create it again, with more time or once you know what held it up."
-        )
+        lines.append("To go on watching, create it again, with more time if needed.")
         return _append_watch_message("\n".join(lines), watch)
 
     if startup_failed:
         lines = [f"Watch '{watch_label}' failed: the waiter could not start."]
         if detail:
             lines.append(f"Error: {detail}")
-        lines.append("To go on watching, fix the waiter and create it again.")
+        lines.append("Nothing is known of the event. Fix the waiter and create it again.")
         return _append_watch_message("\n".join(lines), watch)
 
     if os.name != "nt" and exit_code < 0:
@@ -4172,13 +4170,13 @@ def _failure_hook_body(
         ]
         if detail:
             lines.append(f"Error: {detail}")
-        lines.append("To go on watching, create it again once you know why it was stopped.")
+        lines.append("Nothing is known of the event. To go on watching, create it again.")
         return _append_watch_message("\n".join(lines), watch)
 
     lines = [f"Watch '{watch_label}' failed: the waiter exited with code {exit_code}."]
     if detail:
         lines.append(f"Error: {detail}")
-    lines.append("To go on watching, fix the waiter and create it again.")
+    lines.append("Nothing is known of the event. Fix the waiter and create it again.")
     return _append_watch_message("\n".join(lines), watch)
 
 

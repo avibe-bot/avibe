@@ -1418,7 +1418,7 @@ def test_managed_watch_service_turns_spawn_error_into_failed_cycle(tmp_path: Pat
     assert saved.last_error
     assert len(pending) == 1
     assert pending[0].prompt.startswith("Watch 'Broken waiter' failed: the waiter could not start.\nError: ")
-    assert "fix the waiter and create it again" in pending[0].prompt
+    assert "Fix the waiter and create it again." in pending[0].prompt
     assert (
         pending[0].metadata[WATCH_HOOK_OUTCOME_METADATA_KEY]
         == WATCH_HOOK_OUTCOME_WAITER_FAILURE
@@ -2582,7 +2582,7 @@ def test_managed_watch_service_once_non_retry_error_disables_and_enqueues_failur
     assert len(pending) == 1
     assert pending[0].prompt == (
         "Watch 'Broken once waiter' failed: the waiter exited with code 1.\n"
-        "To go on watching, fix the waiter and create it again.\n\n"
+        "Nothing is known of the event. Fix the waiter and create it again.\n\n"
         "Its message, written for when it fires:\n"
         "Investigate the failure."
     )
@@ -7175,7 +7175,7 @@ def test_once_watch_startup_exception_and_legacy_prefix_preserve_order(
     assert prompt == (
         "Watch 'Legacy waiter' failed: the waiter could not start.\n"
         "Error: supervisor exited during startup\n"
-        "To go on watching, fix the waiter and create it again.\n\n"
+        "Nothing is known of the event. Fix the waiter and create it again.\n\n"
         "Its message, written for when it fires:\n"
         "Event happened on legacy watch."
     )
