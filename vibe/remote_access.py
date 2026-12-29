@@ -2737,7 +2737,7 @@ def start_authorization_revision_polling(
     def loop() -> None:
         from vibe.binding_health import RevisionMonitor
         from vibe.binding_admission import reset_in_progress
-        monitor = RevisionMonitor()
+        monitor = RevisionMonitor(interval_seconds=interval_seconds)
         retry_delay = 1
         retry_at = 0.
         while True:
@@ -5321,7 +5321,8 @@ def _stop_withdrawn_connector(epoch: str) -> None:
     from vibe import binding_health
     from vibe.binding_admission import reset_in_progress
 
-    if _read_pid() is None and not _state_connector('candidate') and not _state_connector('draining'):
+    if (_read_pid() is None and not _state_connector('candidate') and not _state_connector('draining')
+            and _read_pid_file(_candidate_pid_path()) is None):
         return
     try:
         with _connector_lifecycle(timeout=0, required=True):
@@ -5333,8 +5334,7 @@ def _stop_withdrawn_connector(epoch: str) -> None:
             journal, error = _read_pending_pairing_record()
             if error or (journal and not _issuer_replay_refused(journal)):
                 return
-            if _stop_connector(config).get('stopped'):
-                logger.info('Stopped tunnel connector: device registration withdrawn')
+            _stop_connector(config, withdrawn=True)
     except _ConnectorLifecycleBusy:
         return  # Retry on the next confirmed observation.
 
@@ -5348,7 +5348,8 @@ def stop_connector() -> dict[str, Any]:
         return {"ok": False, "error": "remote_access_busy", "stopped": False}
 
 
-def _stop_connector(config: V2Config | None = None) -> dict[str, Any]:
+def _stop_connector(config: V2Config | None = None, *, withdrawn: bool = False) -> dict[str, Any]:
+    reason = 'Stopped tunnel connector: device registration withdrawn' if withdrawn else None
     try:
         config = config or V2Config.load()
     except Exception:
@@ -5358,6 +5359,8 @@ def _stop_connector(config: V2Config | None = None) -> dict[str, Any]:
         for connector_name in ("candidate", "draining"):
             connector = _state_connector(connector_name) or {}
             connector_pid = connector.get("pid")
+            if withdrawn and connector_name == 'candidate' and not isinstance(connector_pid, int):
+                connector_pid = _read_pid_file(_candidate_pid_path())
             connector_state = _cloudflared_pid_state(connector_pid)
             if connector_state == "unknown":
                 result = {**status(config), "ok": False, "error": "cloudflared_process_unknown", "stopped": False}
@@ -5367,6 +5370,9 @@ def _stop_connector(config: V2Config | None = None) -> dict[str, Any]:
                 result = {**status(config), "ok": False, "error": "cloudflared_stop_failed", "stopped": False}
                 _report_runtime_status_async(config, event="stop_failed", last_error="cloudflared_stop_failed")
                 return result
+            if connector_state == 'cloudflared' and reason:
+                logger.info(reason)
+                reason = None  # Only one line even if several slots were running.
             if _state_path().exists():
                 _replace_state_connector(connector_name, None)
             if connector_name == "candidate":
@@ -5388,6 +5394,8 @@ def _stop_connector(config: V2Config | None = None) -> dict[str, Any]:
                 result = {**status(config), "ok": False, "error": "cloudflared_stop_failed", "stopped": False}
                 _report_runtime_status_async(config, event="stop_failed", last_error="cloudflared_stop_failed")
                 return result
+            if reason:
+                logger.info(reason)
             _pid_path().unlink(missing_ok=True)
             _state_path().unlink(missing_ok=True)
         if pid is not None and not stopped and _is_cloudflared_pid(pid):

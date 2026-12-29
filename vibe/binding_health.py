@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import http.client
 import json
+import math
 import time
 from urllib.parse import quote, urlsplit
 
@@ -31,8 +32,7 @@ def rejected_at_epoch(epoch: str | None) -> float | None:
 
 
 def withdrawn_at_epoch(epoch: str | None) -> float | None:
-    value = _rejection(epoch).get('withdrawn_at')
-    return value if type(value) in (int, float) else None
+    return _rejection(epoch).get('withdrawn_at')
 
 
 def _rejection(epoch: str | None) -> dict:
@@ -44,6 +44,9 @@ def _rejection(epoch: str | None) -> dict:
         return {}
     if not isinstance(record, dict) or record.get("epoch") != epoch or type(record.get("since")) not in (int, float):
         return {}
+    stamp = record.get('withdrawn_at')
+    if type(stamp) is not int and not (type(stamp) is float and math.isfinite(stamp)):
+        record.pop('withdrawn_at', None)
     return record
 
 
@@ -144,6 +147,7 @@ class RevisionMonitor:
     withdrawals: int = 0
     withdrawal_seconds: float = 0.0
     last_withdrawal: float | None = None
+    interval_seconds: float = 15
 
     def reset(self) -> None:
         self.epoch, self.first, self.next_probe = None, None, 0.0
@@ -162,9 +166,9 @@ class RevisionMonitor:
             if result != 'unknown':
                 self.withdrawals, self.withdrawal_seconds = 0, 0.0
             return False
-        # Count only intervals between consecutive reads within two polling ticks.
-        if self.last_withdrawal is not None and 0 < now - self.last_withdrawal <= 30:
-            self.withdrawal_seconds += now - self.last_withdrawal
+        # Allow a skipped tick and request latency, but cap the credit for a long sleep.
+        if self.last_withdrawal is not None and now > self.last_withdrawal:
+            self.withdrawal_seconds += min(now - self.last_withdrawal, 2.5 * self.interval_seconds)
         self.last_withdrawal = now
         self.withdrawals += 1
         return self.withdrawals >= 6 and self.withdrawal_seconds >= 120
@@ -188,9 +192,10 @@ class RevisionMonitor:
                 _set(config, rejected=False)
         record = _rejection(self.epoch)
         withdrawn_at = record.get('withdrawn_at')
-        if type(withdrawn_at) in (int, float):
-            slow = time.time() - withdrawn_at >= 3600
+        if withdrawn_at is not None:
+            slow = time.time() >= withdrawn_at + 3600
         else:
             slow = bool(record) and not self.withdrawals and time.time() - record['since'] >= 120
         self.next_probe = now + (300 if slow else 15)
-        return confirmed and type(withdrawn_at) in (int, float)
+        # A deferred stop needs a fresh word, not a second confirmation window.
+        return result == 'withdrawn' and withdrawn_at is not None
