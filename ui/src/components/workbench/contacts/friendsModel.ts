@@ -491,6 +491,13 @@ function fallbackFailureForContext(context: FriendsRefusalContext, t: TFunction)
   }
 }
 
+/** Up to three by name, more of them as the first two and how many. */
+function fewNames(names: readonly string[], t: TFunction): string {
+  const shown = names.map((name) => sanitizeDisplayText(name).trim());
+  const joined = (some: string[]) => some.join(t('contacts.mailFriends.add.othersJoin'));
+  return shown.length <= 3 ? joined(shown) : t('contacts.mailFriends.add.othersMore', { names: joined(shown.slice(0, 2)), count: shown.length, more: shown.length - 2 });
+}
+
 /** Map a server refusal code from `/api/mail/friends/*` to action-appropriate localized copy. */
 export function formatFriendsRefusal(
   refusal: FriendsRefusal,
@@ -531,7 +538,7 @@ export function formatFriendsRefusal(
       return [
         refusal.other_avibe && t('contacts.mailFriends.add.formerAvibe', { avibe: refusal.other_avibe }),
         refusal.key_changed_on && t('contacts.mailFriends.add.confirmKeyChanged'),
-        refusal.others?.length && t('contacts.mailFriends.add.confirmOthers', { addresses: refusal.others.map(sanitizeDisplayText).join(t('contacts.mailFriends.add.othersJoin')) }),
+        refusal.others?.length && t('contacts.mailFriends.add.confirmOthers', { names: fewNames(refusal.others, t) }),
       ].filter(Boolean).join('\n');
     case 'changed':
       return t('contacts.mailFriends.refusal.changed');

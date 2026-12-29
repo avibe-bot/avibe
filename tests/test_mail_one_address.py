@@ -251,6 +251,21 @@ def test_whom_he_has_blocked_alone_stays_blocked_when_he_lets_the_last_contact_g
     assert {row.quiet for row in _rows(homes, "Two")} == {None} and _listed(homes) == ["alice@one", "carol@one"]
 
 
+def test_nobody_vanishes_who_is_let_go_while_the_whole_avibe_is_blocked(homes):  # noqa: F811
+    _friends(homes)
+    _api(homes, "Two", "add", address="carol@one", name="Carol there")
+    _api(homes, "Two", "block", id=_uid(homes, "carol@one"))
+    _api(homes, "Two", "block", id=_uid(homes, "alice@one"))
+    _api(homes, "Two", "unblock", id=_uid(homes, "carol@one", group="blocked"))
+    assert _listed(homes) == [] and _listed(homes, group="blocked") == ["alice@one", "carol@one"]
+    _send(homes, "still in Junk", by="carol")
+    _goes(homes)
+    assert next(each["quiet"] for each in _api(homes, "Two")["blocked"] if each["address"] == "carol@one") == 1
+    _api(homes, "Two", "unblock", id=_uid(homes, "carol@one", group="blocked"))  # Whichever of the two he lets go: it is one block.
+    assert _listed(homes) == ["alice@one", "carol@one"] and not _api(homes, "Two")["blocked"]
+    assert [(row.quiet, row.stranger) for row in _rows(homes, "Two")] == [(None, None)]
+
+
 def test_a_changed_key_is_taken_for_all_of_that_avibe_when_he_adds_one_of_them_again(homes):  # noqa: F811
     """As the card says: take it out and add it again. Somebody else of that Avibe stands there too, and is not in the way."""
     from dataclasses import replace
@@ -270,7 +285,7 @@ def test_a_changed_key_is_taken_for_all_of_that_avibe_when_he_adds_one_of_them_a
     _api(homes, "Two", "remove", id=_uid(homes, "alice@one"))
     assert _api(homes, "Two", "find", address="alice@one")["result"] == "found"
     said = _api(homes, "Two", "add", 409, address="alice@one")
-    assert said["error"] == "confirm" and said["key_changed_on"] and said["others"] == ["carol@one"] and {each["state"] for each in _api(homes, "Two")["friends"]} == {"stopped"}
+    assert said["error"] == "confirm" and said["key_changed_on"] and said["others"] == ["Carol there"] and {each["state"] for each in _api(homes, "Two")["friends"]} == {"stopped"}
     entry = _api(homes, "Two", "add", address="alice@one", confirmed=True)
     assert (entry["address"], entry["state"]) == ("alice@one", "friend")
     assert {(each["address"], each["name"], each["state"], each["key_changed"]) for each in _api(homes, "Two")["friends"]} == {("alice@one", None, "friend", None), ("carol@one", "Carol there", "friend", None)}

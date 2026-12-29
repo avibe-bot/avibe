@@ -347,6 +347,9 @@ def change(conn, book, action, uid, *, everything=False, thread=False):
             raise mail.MailError("no_partner")
         _release(conn, [row], now, hand_over=True)
         return
+    one = contact(conn, book.scope, uid) if action == "unblock" else None
+    if one and one.also and one.row.blocked_at:
+        uid = one.row.entry_id  # It is the block of the whole Avibe that still holds for this address.
     row = conn.execute(select(friends).filter_by(**book.scope, entry_id=uid)).first()
     if action == "block" and (one := contact(conn, book.scope, uid)) and len(contacts(conn, book.scope, one.row.instance_id)) > 1:
         return _block_address(conn, book, one, now)

@@ -300,7 +300,12 @@ def read(conn, book: Friends, *, count: bool) -> dict:
                                           quiet=quiet.get(row.instance_id, 0)))
             continue
         result["friends"].append(_entry(row, names, dates, dealings))
-    result["friends"].extend(_beside(one, names, dates, dealings) for one in grants.contacts(conn, book.scope).values() if one.also and not one.row.blocked_at)
+    for one in grants.contacts(conn, book.scope).values():
+        if one.also and one.row.blocked_at:  # He has let this one go while its whole Avibe is still blocked, and with it this one.
+            result["blocked"].append(dict(id=one.id, avibe=one.row.label, address=f"{one.name}@{one.row.label}", name=one.shown, at=one.row.blocked_at, was="friend",
+                                          quiet=quiet.get(f"{one.name}@{one.row.instance_id}", 0)))
+        elif one.also:
+            result["friends"].append(_beside(one, names, dates, dealings))
     if mail_names.outside_released(conn):
         result["friends"].extend(mail_people.listed(conn, book.scope, names))
         if mail_names.outside_word(conn) == "open":

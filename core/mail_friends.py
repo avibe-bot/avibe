@@ -391,7 +391,7 @@ class Friends:
             if pin and pin.keys() != peer.keys():
                 warnings["key_changed_on"] = now.date().isoformat()
                 if again:  # For whom else the new pair will count.
-                    warnings["others"] = sorted(f"{each.name}@{peer.label}" for each in contacts(conn, self.scope, peer.instance_id).values() if each.name)
+                    warnings["others"] = sorted(each.nickname or f"{each.name}@{peer.label}" for each in contacts(conn, self.scope, peer.instance_id).values() if each.name)
             if warnings:
                 raise MailError("confirm", **warnings)
         if again:
