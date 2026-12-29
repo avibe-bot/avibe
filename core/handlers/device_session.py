@@ -496,8 +496,17 @@ class DeviceSessions:
     def _copy(self, key, **values):
         return t("device." + key, self._language(), **values)
 
+    def _bound_projector(self, conn, binding, conversation):
+        name = self._display_name(conn, binding)
+
+        def project(outputs):
+            mail_names = surface_text.mail_names_in(conn, outputs)
+            return self._project(outputs, name, binding.bot, conversation.unavailable_outputs, mail_names=mail_names)
+
+        return project
+
     @staticmethod
-    def _project(outputs, name, bot, unavailable=None):
+    def _project(outputs, name, bot, unavailable=None, *, mail_names=None):
         import hashlib
         from avibe_device.sentence import is_complete_sentence
 
@@ -505,7 +514,8 @@ class DeviceSessions:
         over_budget = False
         unavailable = unavailable or {}
         for output in outputs:
-            prose = spoken_text(output["text"], name, bot)
+            prose = (spoken_text(output["text"], name, bot, mail_names)
+                     if mail_names else spoken_text(output["text"], name, bot))
             key = output["output_id"], hashlib.sha256(output["text"].encode("utf-8")).hexdigest()
             if not prose:
                 skipped.append(key)
@@ -528,10 +538,8 @@ class DeviceSessions:
             from avibe_device.v2 import Store
 
             with self._bound(peer, conversation.binding, conversation=conversation) as (conn, binding):
-                name = self._display_name(conn, binding)
                 return device_pending.awaiting_wake(conn, Store(binding.launch.root), binding,
-                    lambda outputs: self._project(outputs, name, binding.bot, conversation.unavailable_outputs),
-                    include_news=include_news)
+                    self._bound_projector(conn, binding, conversation), include_news=include_news)
         results = await asyncio.to_thread(read)
         if conversation.closed:
             raise ValueError("device_session_unavailable")
@@ -645,12 +653,10 @@ class DeviceSessions:
                                                      envelope.request_id, tuple(envelope.segments))
                     receipt = device_pending.Envelope(envelope.result, conversation.epoch or cid,
                                                        rid if envelope.notify else "", playback_id or rid, rid, tuple(segments))
-                    name = self._display_name(conn, binding)
                     # The deadline bounds writer admission, not the commit of
                     # an acquired and fully verified drain receipt.
                     return device_pending.settle(conn, Store(binding.launch.root), binding, active, receipt,
-                        phase=phase, playable=lambda outputs: self._project(outputs, name, binding.bot,
-                                                                            conversation.unavailable_outputs))
+                        phase=phase, playable=self._bound_projector(conn, binding, conversation))
             try:
                 step, cancelled = await land_step(asyncio.to_thread(_retry_writer, settle, deadline))
                 settled = step.result()
@@ -819,9 +825,8 @@ class DeviceSessions:
 
         def read():
             with self._bound(peer, conversation.binding, conversation=conversation) as (conn, binding):
-                name = self._display_name(conn, binding)
                 return device_pending.current_result(conn, Store(binding.launch.root), binding, selected.request_id,
-                    lambda outputs: self._project(outputs, name, binding.bot, conversation.unavailable_outputs))
+                    self._bound_projector(conn, binding, conversation))
         # Resolve the zone before reading current durable eligibility. A voice
         # off write can commit while that worker is still resolving the zone.
         await self._refresh_quiet_policy(conversation, for_send=True)

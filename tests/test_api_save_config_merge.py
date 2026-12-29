@@ -1370,6 +1370,22 @@ def test_partial_save_preserves_skill_observability_policy(
     assert V2Config.load().runtime.skill_observability_enabled is enabled
 
 
+def test_unrelated_config_save_keeps_voice_quiet_preferences(monkeypatch, tmp_path, sqlite_schema_db_factory):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")
+    full = _full_config_payload()
+    quiet = {"voice_hardware_timezone": "Asia/Kathmandu", "voice_hardware_quiet_start": "21:15",
+             "voice_hardware_quiet_end": "07:45"}
+    full["runtime"].update(quiet)
+    V2Config.from_payload(full).save()
+
+    assert {key: getattr(V2Config.load().runtime, key) for key in quiet} == quiet
+    saved = api.save_config({"runtime": {"log_level": "DEBUG"}})
+    assert saved.runtime.log_level == "DEBUG"
+    reloaded = V2Config.load()
+    assert {key: getattr(reloaded.runtime, key) for key in quiet} == quiet
+
+
 def test_full_config_serializers_cover_every_config_field(monkeypatch, tmp_path, sqlite_schema_db_factory):
     """Mechanism guard for the whole class: both full-config serializers
     (``V2Config.save`` on disk and ``config_to_payload``, the save merge base)
