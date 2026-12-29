@@ -132,7 +132,7 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
                     strangers["outside"] = word or "open"
                 return dict(available=True, avibe=label, bots=bots, **strangers,
                             registering=any(bot["open"] for bot in bots) and not registration_known(conn, config, label))
-            result = mail_names.edit(conn, action, data, label=instance_label(config))
+            result = mail_names.edit(conn, action, data, label=instance_label(config) + mail_names.address_suffix(conn))
             if action == "open":
                 mail_handover.opened(conn, config)
             return result

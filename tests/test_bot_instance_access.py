@@ -289,8 +289,10 @@ def test_card_projects_only_open_addresses_for_visible_partners(installed_state,
 
     assert "addresses" not in card(signed_client(installed_state, role))  # unpaired
     client = signed_client(_save_config(tmp_path, paired=True, instance_kind="personal"), role)
-    assert card(client)["addresses"] == [dict(address="writer@alex", writes_from=True),
-                                          dict(address="alias@alex", writes_from=False)]
+    assert card(client)["addresses"] == [dict(address="writer@alex.avibe.email", writes_from=True),
+                                          dict(address="alias@alex.avibe.email", writes_from=False)]
+    stopped(engine, "letters.outside")  # Without ordinary mail only another Avibe can write there, and the short one is enough for it.
+    assert [each["address"] for each in card(client)["addresses"]] == ["writer@alex", "alias@alex"]
     assert all("addresses" not in row for row in call(client, "GET", "/api/bots").get_json()["bots"])
     for hidden in ("ops", "removed"):
         assert call(client, "GET", f"/api/bots/{hidden}/card").status_code == 404

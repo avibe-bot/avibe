@@ -414,8 +414,8 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch, ask
         work = mail_lines.work
         lines = [json.loads(raw) for raw in conn.scalars(select(work.c.payload_json).filter_by(
             backend_origin="", local_instance_id="main", kind="notice").order_by(work.c.due_at))]
-    assert lines == [f"You have a mailbox now: second-2@{label}.",
-                     f'You have another address now: desk@{label} (note: "first").']
+    assert lines == [f"You have a mailbox now: second-2@{label}.avibe.email.",
+                     f'You have another address now: desk@{label}.avibe.email (note: "first").']
     post("add", 422, name="another", writes_from=1)
     post("close", 403, session_id="ses_main")
     assert call("GET", ROOT + "?session=ses_main").status_code == 403

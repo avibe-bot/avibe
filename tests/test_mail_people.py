@@ -201,3 +201,24 @@ def test_the_mailbox_page_knows_whether_ordinary_mail_comes_in(homes, post):  # 
         homes.relay.outside = said
         _pull(homes)
         assert word() == shown
+
+
+def test_a_partner_knows_the_address_that_works_from_everywhere(homes, post):  # noqa: F811
+    from core import mail_box
+    from tests.test_mail_strangers import _pull
+    from vibe.who_output import _letter_lines
+
+    def told(name="Two", bot="bob", **own):
+        found = {}
+        with homes.use(name).engine.connect() as conn:
+            mail_box.describe(conn, found, bot, **own)
+        said = [each["address"] for each in found["letters"]["addresses"]]
+        assert [line.split()[1] for line in _letter_lines(found["letters"])] == said  # And so it is printed.
+        return said
+
+    assert told() == told(own=True) == ["bob@two.avibe.email"] and told("One", "alice") == ["alice@one"]  # Nothing heard yet, as on the page.
+    for said, whole in (("taken", False), ("closed", False), ("open", True)):  # Taken: whoever had the name before gets that mail.
+        homes.relay.outside = said
+        _pull(homes)
+        assert told() == ["bob@two" + ".avibe.email" * whole]
+    assert mail_box.parse("Bob@Two.avibe.email/7") == mail_box.parse("bob@two/7") == ("bob", "two", 7)  # Another Avibe takes both, and seals it.

@@ -72,7 +72,7 @@ def describe(conn, out, bot, *, own=False, group=None):
                   for entry in mail_own.listed(conn, dict(backend_origin=origin, local_instance_id=local), {})[0] if entry["state"] == "friend"
                   for each in entry["names"]]
         group["friends"] = dict(can_write=any(state == "writer" for state, _ in rows), items=sorted(items, key=lambda item: item["address"]))
-    label = mail.instance_label(config)
+    label = mail.instance_label(config) + mail_names.address_suffix(conn)
     c = names.c
     query = select(c.name, c.writes_from).where(c.bot == bot, c.closed_at.is_(None), ~c.removed)
     query = query.add_columns(c.note) if own else query.where(c.writes_from)
