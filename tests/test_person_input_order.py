@@ -1,6 +1,7 @@
 """MESSAGE-DELIVERY-358: a partner hears ordinary inputs in reservation order."""
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
 import pytest
@@ -110,7 +111,7 @@ async def test_unmarked_turn_leaves_topic_for_next_turn(managers, room):  # noqa
 
 
 @pytest.mark.parametrize("path", ["pending", "runtime", "restart"])
-async def test_serial_consumer_uses_insertion_not_clock(managers, room, path):  # noqa: F811
+async def test_serial_consumer_uses_insertion_not_clock(managers, room, path, monkeypatch):  # noqa: F811
     """Only one worker per Session: the predecessor can be beyond its first page."""
     manager, _, engine, _, _ = managers
     if path == "pending":
@@ -130,7 +131,9 @@ async def test_serial_consumer_uses_insertion_not_clock(managers, room, path):  
     if path == "pending":
         for row in rows:
             assert (await asyncio.wait_for(_send(manager, row), 1)).state == "pending_steer"
+        _reservation_clock(monkeypatch, rows[0], 30)
         with engine.begin() as conn:
+            assert store.earlier_partner_input(conn, rows[1], tid) == rows[0]["id"]
             turn = store.get_turn(conn, tid)
             assert turn["state"] == "starting"
             assert store.bind_native_start(conn, tid, expected_version=turn["version"], runtime_key="runtime",
@@ -218,7 +221,7 @@ async def test_one_slow_lookup_among_six_words(managers, source):  # noqa: F811
 
 
 @pytest.mark.parametrize("phase", ["preparing", "receipt", "refused", "unknown", "deadline"])
-async def test_handoff_does_not_invert_or_replay(managers, phase):  # noqa: F811
+async def test_handoff_does_not_invert_or_replay(managers, phase, monkeypatch):  # noqa: F811
     manager, _, engine, _, _ = managers
     await _activate(manager)
     older, newer = _reserve(engine, "Alpha"), _reserve(engine, "Beta")
@@ -243,6 +246,7 @@ async def test_handoff_does_not_invert_or_replay(managers, phase):  # noqa: F811
     manager.INPUT_ORDER_SECONDS = .25 if phase == "deadline" else 5
     a = asyncio.create_task(_send(manager, older))
     await asyncio.wait_for(reached.wait(), 2)
+    _reservation_clock(monkeypatch, older, 30)
     b = asyncio.create_task(_send(manager, newer))
     try:
         if phase == "deadline":
@@ -256,6 +260,67 @@ async def test_handoff_does_not_invert_or_replay(managers, phase):  # noqa: F811
         await asyncio.wait_for(asyncio.gather(a, b), 2)
     assert heard == ["Alpha", "Beta"]
     assert _row(engine, newer["id"])["state"] == "accepted"
+
+
+def _reservation_clock(monkeypatch, row, seconds):
+    """Advance Avibe's wall clock, never the monotonic per-caller timeout."""
+    stamp = store.initial_delivery_event(row)["at"]
+    reserved = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=timezone.utc):
+            return (reserved + timedelta(seconds=seconds)).astimezone(tz)
+
+    monkeypatch.setattr(store, "datetime", Clock)
+
+
+async def test_dead_reservation_stops_holding_five_sends(managers, room, monkeypatch):  # noqa: F811
+    manager, _, engine, _, _ = managers
+    tid, _ = await _activate(manager)
+    _mark_speech(engine, tid)
+    heard = []
+    _listen(manager, heard)
+    older = _reserve(engine, "Alpha", room=room)
+    _reservation_clock(monkeypatch, older, 9)
+
+    async def five():
+        for i in range(5):
+            row = _reserve(engine, f"w{i}", room=room)
+            assert (await _send(manager, row)).state == "accepted"
+
+    async def cross_cutoff():
+        while older["id"] not in manager._input_waiters:
+            await asyncio.sleep(.01)
+        assert not heard
+        _reservation_clock(monkeypatch, older, 10)
+
+    # The first waiter must notice expiry without a wake. The next four
+    # must not each start a fresh five-second wait on the same dead sender.
+    await asyncio.wait_for(asyncio.gather(five(), cross_cutoff()), 2)
+    assert _row(engine, older["id"])["state"] == "reserved"
+    await manager.recover_durable_delivery_state(SID)
+    await _send(manager, older)
+    assert heard == ["w0", "w1", "w2", "w3", "w4", "Alpha"]
+
+
+async def test_slow_im_sender_keeps_its_local_reservation(managers):  # noqa: F811
+    manager, _, engine, _, _ = managers
+    await _activate(manager)
+    heard = []
+    _listen(manager, heard)
+    older = _reserve(engine, "Alpha", "slack")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE message_deliveries SET submitted_at=? WHERE id=?",
+                             ("2000-01-01T00:00:00Z", older["id"]))
+    newer = _reserve(engine, "Beta")
+
+    async def delayed_wake():
+        await asyncio.sleep(3)
+        await _send(manager, older)
+
+    await asyncio.wait_for(asyncio.gather(delayed_wake(), _send(manager, newer)), 6)
+    assert heard == [older["dispatch_text"], "Beta"]
 
 
 @pytest.mark.parametrize("fate", ["withdrawn", "abandoned", "restart", "next", "stop"])

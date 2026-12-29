@@ -5226,7 +5226,7 @@ class SessionTurnManager:
         def still_waiting() -> bool:
             with self._sqlite_engine().connect() as conn:
                 row = delivery_store.get_delivery(conn, previous)
-                return bool(row and row["state"] in ("reserved", "pending_steer", "steering"))
+                return bool(row and delivery_store.holds_partner_input(row))
 
         event = self._input_waiters.setdefault(previous, asyncio.Event())
         while not event.is_set() and time.monotonic() < deadline:
