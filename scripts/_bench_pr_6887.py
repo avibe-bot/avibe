@@ -120,6 +120,8 @@ def _send_sigterm_and_time_exit(
     avibe_home: Path,
     service_pid: int,
     timeout: float = 35.0,
+    stack_dump_path: Path | None = None,
+    dump_at_s: tuple[float, ...] = (),
 ) -> dict[str, Any]:
     """Send SIGTERM directly to the service process and time its exit + lock release.
 
@@ -135,8 +137,24 @@ def _send_sigterm_and_time_exit(
     deadline = time.monotonic() + timeout
     svc_exit_s: float | None = None
     lock_free_s: float | None = None
+    pending_dumps = sorted(float(s) for s in dump_at_s)
+    dumps_captured: list[dict[str, Any]] = []
     while time.monotonic() < deadline:
         now = time.monotonic()
+        elapsed = now - t0
+        if stack_dump_path is not None and pending_dumps and elapsed >= pending_dumps[0] and svc_exit_s is None:
+            mark_s = pending_dumps.pop(0)
+            prev_len = stack_dump_path.stat().st_size if stack_dump_path.is_file() else 0
+            try:
+                os.kill(service_pid, signal.SIGUSR1)
+            except ProcessLookupError:
+                pass
+            time.sleep(0.35)
+            chunk = ""
+            if stack_dump_path.is_file():
+                raw_dump = stack_dump_path.read_text(encoding="utf-8", errors="replace")
+                chunk = raw_dump[prev_len:]
+            dumps_captured.append({"at_s": round(elapsed, 2), "mark_s": mark_s, "stacks": chunk})
         if svc_exit_s is None:
             try:
                 p = psutil.Process(service_pid)
@@ -177,6 +195,7 @@ def _send_sigterm_and_time_exit(
                 "leftover_service_pids": [],
                 "leftover_supervisor_pids": [],
                 "lock_still_locked": False,
+                **({"stack_dumps": dumps_captured} if dumps_captured else {}),
             }
         time.sleep(0.02)
 
@@ -191,6 +210,7 @@ def _send_sigterm_and_time_exit(
         "leftover_ui_pids": list(snap.ui_pids),
         "leftover_supervisor_pids": list(snap.supervisor_pids),
         "lock_still_locked": bool(lock_state.get("locked")),
+        **({"stack_dumps": dumps_captured} if dumps_captured else {}),
     }
 
 
@@ -231,14 +251,16 @@ def _write_pool_hold_sitecustomize(hook_dir: Path) -> None:
     (hook_dir / "sitecustomize.py").write_text(
         textwrap.dedent(
             """\
-            import json, os, sys, threading, time
+            import faulthandler, json, os, signal, sys, threading, time
             from pathlib import Path
 
             _MODE = os.environ.get("AVIBE_BENCH_POOL_MODE", "")
             _TRIGGER = os.environ.get("AVIBE_BENCH_POOL_TRIGGER", "")
             _READY = os.environ.get("AVIBE_BENCH_POOL_READY", "")
             _SOCK = os.environ.get("AVIBE_BENCH_SOCK_PATH", "")
+            _STACK_DUMP = os.environ.get("AVIBE_BENCH_STACK_DUMP", "")
             _HELD = []
+            _STACK_FH = None
 
             def _is_service_proc() -> bool:
                 joined = " ".join(sys.argv)
@@ -248,6 +270,13 @@ def _write_pool_hold_sitecustomize(hook_dir: Path) -> None:
                     or " main.py" in joined
                     or (len(sys.argv) >= 1 and os.path.basename(sys.argv[0]) == "main.py")
                 )
+
+            if _STACK_DUMP and _is_service_proc():
+                try:
+                    _STACK_FH = open(_STACK_DUMP, "a", encoding="utf-8", buffering=1)
+                    faulthandler.register(signal.SIGUSR1, file=_STACK_FH, all_threads=True, chain=False)
+                except Exception:
+                    pass
 
             def _hold_all() -> None:
                 from storage.db import get_cached_sqlite_engine
@@ -958,9 +987,172 @@ def run_voice_on_stubborn_suite(args: argparse.Namespace) -> dict[str, Any]:
             out.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def run_full_pool_stacks_suite(args: argparse.Namespace) -> dict[str, Any]:
+    """Capture 30s & 65s C-level faulthandler thread stacks for full-pool SIGTERM shutdown."""
+    repo_root = Path(args.repo_root).resolve()
+    python_exe = gate.normalize_python_path(args.python)
+    avault_bin = Path(args.avault_bin).resolve()
+    manifest_path = os.environ["VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH"]
+    work_root = Path(args.work_root).resolve() if args.work_root else Path(tempfile.gettempdir())
+    work_root.mkdir(parents=True, exist_ok=True)
+
+    result: dict[str, Any] = {
+        "schema_version": 1,
+        "mode": "full_pool_stacks",
+        "label": args.label,
+        "platform": sys.platform,
+        "arch": platform.machine(),
+        "ok": False,
+        "error": None,
+        "stop_full_pool_steady": None,
+        "stop_full_pool_startup": None,
+    }
+    base, avibe_home, runner_home, tmp_dir, ui_port = _setup_case(
+        work_root=work_root,
+        case_name=f"fps-{args.label[:4]}",
+        python_exe=python_exe,
+        repo_root=repo_root,
+        avault_bin=avault_bin,
+        manifest_path=manifest_path,
+    )
+    try:
+        # Warmup once so DB & engine exist cleanly.
+        p_warm = _start_vibe(
+            python_exe=python_exe, repo_root=repo_root, avibe_home=avibe_home,
+            runner_home=runner_home, tmp_dir=tmp_dir, manifest_path=manifest_path,
+        )
+        svc_pid, _ = _wait_for_service_ready(avibe_home=avibe_home, ui_port=ui_port, start_proc=p_warm, timeout=90.0)
+        p_warm.wait(timeout=30.0)
+        warm_stop = _send_sigterm_and_time_exit(avibe_home=avibe_home, service_pid=svc_pid, timeout=35.0)
+        if not warm_stop["ok"]:
+            raise BenchError(f"warmup_stop_failed:{warm_stop}")
+
+        hook_dir = base / "pool_hook"
+        _write_pool_hold_sitecustomize(hook_dir)
+
+        def _read_log_tail(max_lines: int = 80) -> str:
+            lp = avibe_home / "logs" / "vibe_remote.log"
+            if not lp.is_file():
+                return ""
+            return "\n".join(lp.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:])
+
+        # 1. Steady-state full pool (20/20 permanently held) — wait up to 75s, dump stacks at 30s & 65s.
+        trig_steady = base / "hold-steady.trigger"
+        ready_steady = base / "hold-steady.ready"
+        dump_steady = base / "stacks-steady.txt"
+        p_st = _start_vibe(
+            python_exe=python_exe, repo_root=repo_root, avibe_home=avibe_home,
+            runner_home=runner_home, tmp_dir=tmp_dir, manifest_path=manifest_path,
+            prepend_pythonpath=hook_dir,
+            extra_env={
+                "AVIBE_BENCH_POOL_MODE": "steady",
+                "AVIBE_BENCH_POOL_TRIGGER": str(trig_steady),
+                "AVIBE_BENCH_POOL_READY": str(ready_steady),
+                "AVIBE_BENCH_STACK_DUMP": str(dump_steady),
+            },
+        )
+        svc_pid, _ = _wait_for_service_ready(avibe_home=avibe_home, ui_port=ui_port, timeout=60.0)
+        p_st.wait(timeout=15.0)
+        trig_steady.write_text("go", encoding="utf-8")
+        dl = time.monotonic() + 15.0
+        while not ready_steady.exists() and time.monotonic() < dl:
+            time.sleep(0.02)
+        if not ready_steady.exists():
+            raise BenchError("full_pool_steady_hook_did_not_arm")
+        pool_info = json.loads(ready_steady.read_text(encoding="utf-8"))
+        st_stop = _send_sigterm_and_time_exit(
+            avibe_home=avibe_home,
+            service_pid=svc_pid,
+            timeout=75.0,
+            stack_dump_path=dump_steady,
+            dump_at_s=(30.0, 65.0),
+        )
+        result["stop_full_pool_steady"] = {
+            "pool": pool_info,
+            **st_stop,
+            "vibe_remote_log_tail": _read_log_tail(80),
+        }
+        print(
+            f"[{args.label}] full_pool_steady: ok={st_stop['ok']} exit={st_stop['service_exit_s']}s "
+            f"dumps={len(st_stop.get('stack_dumps') or [])}",
+            flush=True,
+        )
+        if not st_stop["ok"]:
+            gate.cleanup_home_processes(
+                avibe_home=avibe_home, python_exe=python_exe, repo_root=repo_root,
+                runner_home=runner_home, tmp_dir=tmp_dir, manifest_path=manifest_path,
+            )
+
+        # 2. Startup full pool (20/20 held as dispatch.sock appears) — wait up to 75s, dump stacks at 30s & 65s.
+        ready_startup = base / "hold-startup.ready"
+        dump_startup = base / "stacks-startup.txt"
+        sock_path = avibe_home / "state" / "dispatch.sock"
+        p_su = _start_vibe(
+            python_exe=python_exe, repo_root=repo_root, avibe_home=avibe_home,
+            runner_home=runner_home, tmp_dir=tmp_dir, manifest_path=manifest_path,
+            prepend_pythonpath=hook_dir,
+            extra_env={
+                "AVIBE_BENCH_POOL_MODE": "startup",
+                "AVIBE_BENCH_POOL_READY": str(ready_startup),
+                "AVIBE_BENCH_SOCK_PATH": str(sock_path),
+                "AVIBE_BENCH_STACK_DUMP": str(dump_startup),
+            },
+        )
+        dl = time.monotonic() + 45.0
+        while not ready_startup.exists() and time.monotonic() < dl:
+            time.sleep(0.02)
+        if not ready_startup.exists():
+            raise BenchError("full_pool_startup_hook_did_not_arm")
+        pool_su_info = json.loads(ready_startup.read_text(encoding="utf-8"))
+        time.sleep(0.15)
+        svc_pid_su = int(pool_su_info["pid"])
+        su_stop = _send_sigterm_and_time_exit(
+            avibe_home=avibe_home,
+            service_pid=svc_pid_su,
+            timeout=75.0,
+            stack_dump_path=dump_startup,
+            dump_at_s=(30.0, 65.0),
+        )
+        try:
+            p_su.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            p_su.kill()
+            p_su.wait(timeout=5.0)
+        result["stop_full_pool_startup"] = {
+            "pool": pool_su_info,
+            **su_stop,
+            "vibe_remote_log_tail": _read_log_tail(80),
+        }
+        print(
+            f"[{args.label}] full_pool_startup: ok={su_stop['ok']} exit={su_stop['service_exit_s']}s "
+            f"dumps={len(su_stop.get('stack_dumps') or [])}",
+            flush=True,
+        )
+        if not su_stop["ok"]:
+            gate.cleanup_home_processes(
+                avibe_home=avibe_home, python_exe=python_exe, repo_root=repo_root,
+                runner_home=runner_home, tmp_dir=tmp_dir, manifest_path=manifest_path,
+            )
+
+        result["ok"] = True
+        return result
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}:{str(exc)[:300]}"
+        raise
+    finally:
+        if args.evidence_path:
+            out = Path(args.evidence_path)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _cleanup_case(
+            base=base, avibe_home=avibe_home, python_exe=python_exe,
+            repo_root=repo_root, runner_home=runner_home, tmp_dir=tmp_dir, manifest_path=manifest_path,
+        )
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", choices=("voice-off", "voice-on-stubborn"), required=True)
+    p.add_argument("--mode", choices=("voice-off", "voice-on-stubborn", "full-pool-stacks"), required=True)
     p.add_argument("--repo-root", required=True)
     p.add_argument("--python", required=True)
     p.add_argument("--avault-bin", required=True)
@@ -973,6 +1165,8 @@ def main() -> int:
     try:
         if args.mode == "voice-off":
             res = run_voice_off_suite(args)
+        elif args.mode == "full-pool-stacks":
+            res = run_full_pool_stacks_suite(args)
         else:
             res = run_voice_on_stubborn_suite(args)
         return 0 if res.get("ok") else 2

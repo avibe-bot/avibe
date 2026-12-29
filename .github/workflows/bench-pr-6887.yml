@@ -170,84 +170,33 @@ jobs:
               'from vibe import runtime; val = runtime.systemd_scope_possible(); print("systemd_scope_possible=", val); assert val is False, val'
           fi
 
-      - name: Test 1 (Voice OFF) — baseline (cfcb000d)
+      - name: Full-pool 30s/65s stack diagnostic — baseline (cfcb000d)
         env:
           VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH: ${{ runner.temp }}/model-hub-engine/offline-manifest-baseline.json
         run: |
           bash "$RUNNER_TEMP/run_isolated.sh" \
             baseline/.venv/bin/python harness/scripts/_bench_pr_6887.py \
-            --mode voice-off \
+            --mode full-pool-stacks \
             --repo-root "$PWD/baseline" \
             --python "$PWD/baseline/.venv/bin/python" \
             --avault-bin "$AVAULT_VERIFIED_BIN" \
             --label baseline \
-            --cycles 10 \
             --work-root /tmp \
-            --evidence-path "$RUNNER_TEMP/bench-evidence/test1_baseline.json"
+            --evidence-path "$RUNNER_TEMP/bench-evidence/full_pool_stacks_baseline.json"
 
-      - name: Test 1 (Voice OFF) — candidate (#6887 9fc36a0f)
+      - name: Full-pool 30s/65s stack diagnostic — candidate (#6887 9fc36a0f)
         env:
           VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH: ${{ runner.temp }}/model-hub-engine/offline-manifest-candidate.json
         run: |
           bash "$RUNNER_TEMP/run_isolated.sh" \
             candidate/.venv/bin/python harness/scripts/_bench_pr_6887.py \
-            --mode voice-off \
-            --repo-root "$PWD/candidate" \
-            --python "$PWD/candidate/.venv/bin/python" \
-            --avault-bin "$AVAULT_VERIFIED_BIN" \
-            --label candidate \
-            --cycles 10 \
-            --work-root /tmp \
-            --evidence-path "$RUNNER_TEMP/bench-evidence/test1_candidate.json"
-
-      - name: Test 2 (5 busy restarts under load) — baseline (cfcb000d)
-        env:
-          VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH: ${{ runner.temp }}/model-hub-engine/offline-manifest-baseline.json
-        run: |
-          bash "$RUNNER_TEMP/run_isolated.sh" \
-            baseline/.venv/bin/python harness/scripts/smoke_restart_prewarm_gate.py \
-            --repo-root "$PWD/baseline" \
-            --python "$PWD/baseline/.venv/bin/python" \
-            --avault-bin "$AVAULT_VERIFIED_BIN" \
-            --label baseline \
-            --expect-prewarm \
-            --skip-fault-scenarios \
-            --runs 5 \
-            --work-root /tmp \
-            --evidence-path "$RUNNER_TEMP/bench-evidence/test2_baseline.json"
-
-      - name: Test 2 (5 busy restarts under load) — candidate (#6887 9fc36a0f)
-        env:
-          VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH: ${{ runner.temp }}/model-hub-engine/offline-manifest-candidate.json
-        run: |
-          bash "$RUNNER_TEMP/run_isolated.sh" \
-            candidate/.venv/bin/python harness/scripts/smoke_restart_prewarm_gate.py \
-            --repo-root "$PWD/candidate" \
-            --python "$PWD/candidate/.venv/bin/python" \
-            --avault-bin "$AVAULT_VERIFIED_BIN" \
-            --label candidate \
-            --expect-prewarm \
-            --skip-fault-scenarios \
-            --runs 5 \
-            --work-root /tmp \
-            --compare-baseline "$RUNNER_TEMP/bench-evidence/test2_baseline.json" \
-            --evidence-path "$RUNNER_TEMP/bench-evidence/test2_candidate.json"
-
-      - name: Test 3 (Voice ON stubborn SIGTERM-ignoring child) — candidate (#6887 9fc36a0f)
-        id: test3
-        continue-on-error: true
-        env:
-          VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH: ${{ runner.temp }}/model-hub-engine/offline-manifest-candidate.json
-        run: |
-          bash "$RUNNER_TEMP/run_isolated.sh" \
-            candidate/.venv/bin/python harness/scripts/_bench_pr_6887.py \
-            --mode voice-on-stubborn \
+            --mode full-pool-stacks \
             --repo-root "$PWD/candidate" \
             --python "$PWD/candidate/.venv/bin/python" \
             --avault-bin "$AVAULT_VERIFIED_BIN" \
             --label candidate \
             --work-root /tmp \
-            --evidence-path "$RUNNER_TEMP/bench-evidence/test3_candidate.json"
+            --evidence-path "$RUNNER_TEMP/bench-evidence/full_pool_stacks_candidate.json"
 
       - name: Upload PR #6887 bench evidence
         if: always()
@@ -257,10 +206,3 @@ jobs:
           path: ${{ runner.temp }}/bench-evidence
           if-no-files-found: warn
           retention-days: 7
-
-      - name: Fail job if Test 3 flagged a stubborn-child defect
-        if: steps.test3.outcome != 'success'
-        run: |
-          echo "Test 3 (Voice ON stubborn child) failed — see uploaded test3_candidate.json"
-          cat "$RUNNER_TEMP/bench-evidence/test3_candidate.json" || true
-          exit 1
