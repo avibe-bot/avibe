@@ -272,9 +272,12 @@ local gate. The original exact-head evidence remains attached to its own SHA.
   including across a legacy reconnect. A changed output or a new rendering is
   eligible again. The marker is separate from heard receipts; it retains the
   badge and Web result until the usual TTL/scope invalidation. Provider/codec
-  failure and invalid speech never get that durable marker. An already enabled
-  Settings write keeps the old switch stamp; true off still clears the window
-  in its original transaction.
+  failure and invalid speech never get that durable marker. If the rendering
+  becomes stale during preparation, a report for the exact prepared envelope
+  ends that attempt without marking or settling and leaves the idle link
+  usable. A mismatched owner or envelope, or a failed writer, still fails the
+  report. An already enabled Settings write keeps the old switch stamp; true
+  off still clears the window in its original transaction.
 
 The known old-writer and official restore boundaries above remain. The hour
 soak on `7c64183` proved that head's idle timer, keepalive and silent wake on

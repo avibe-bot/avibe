@@ -7,6 +7,7 @@ claims of Agent execution; projection and receipt ownership consume real rows.
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import json
 from dataclasses import dataclass, replace
 import os
@@ -1213,3 +1214,27 @@ async def test_audio_limit_marker_failed_write_keeps_original_result_recoverable
     assert set(h.pending_entries[original]) == {"delivery", "settled"}
     await h.answer()
     assert h.speech == ["Original result."]
+
+
+async def test_audio_limit_report_cannot_clear_a_replaced_envelope_in_writer(receipt_owner, monkeypatch):
+    h = receipt_owner
+    original = await h.reserve()
+    h.complete(original, "Original result.")
+    rid, _ = await h.answer()
+    envelope = h.conversation.envelope
+    replacement = replace(envelope, request_id=str(uuid4()))
+    bound = h.owner._bound
+
+    @contextmanager
+    def replace_during_writer(*args, **kwargs):
+        with bound(*args, **kwargs) as snapshot:
+            if kwargs.get("write"):
+                assert envelope.phase == "withheld"
+                h.conversation.envelope = replacement
+            yield snapshot
+
+    monkeypatch.setattr(h.owner, "_bound", replace_during_writer)
+    with pytest.raises(ValueError, match="device_playback_mismatch"):
+        await h.owner.playback_unavailable(h.peer, h.conversation.id, rid, envelope.segments, "audio_too_long")
+    assert h.conversation.envelope is replacement
+    assert set(h.pending_entries[original]) == {"delivery", "settled"} and not h.pending_entries[original]["settled"]

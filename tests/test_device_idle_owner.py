@@ -112,11 +112,14 @@ async def test_modern_wrong_playback_and_old_epoch_receipts_cannot_settle(receip
     first_playback = str(uuid4())
     await h.owner.playback(h.peer, old.id, envelope.request_id, envelope.segments, phase="started", playback_id=first_playback)
     new = await modern_open(h, signed(h.store, h.board))
-    with pytest.raises(ValueError, match="device_session_unavailable"):
-        await h.owner.playback(h.peer, old.id, envelope.request_id, envelope.segments, playback_id=first_playback)
-    assert not h.pending_entries[old_rid]["settled"]
     await h.answer()
     current = new.envelope
+    with pytest.raises(ValueError, match="device_session_unavailable"):
+        await h.owner.playback(h.peer, old.id, envelope.request_id, envelope.segments, playback_id=first_playback)
+    with pytest.raises(ValueError, match="device_session_unavailable"):
+        await h.owner.playback_unavailable(h.peer, old.id, envelope.request_id, envelope.segments, "audio_too_long")
+    assert new.envelope is current
+    assert set(h.pending_entries[old_rid]) == {"delivery", "settled"} and not h.pending_entries[old_rid]["settled"]
     second_playback = str(uuid4())
     await h.owner.playback(h.peer, new.id, current.request_id, current.segments, phase="started", playback_id=second_playback)
     with pytest.raises(ValueError, match="device_playback_mismatch"):

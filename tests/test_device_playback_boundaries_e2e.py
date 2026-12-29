@@ -10,6 +10,7 @@ import os
 
 import aiohttp
 import pytest
+from sqlalchemy import select
 
 from core.handlers import device_voice
 from storage.models import mail_friends, messages
@@ -183,6 +184,71 @@ async def test_legacy_reconnect_skips_only_the_proven_oversize_rendering(device_
         assert _pending_window(runtime)["requests"][first]["settled"] == {
             first_output: hashlib.sha256(edited.encode()).hexdigest()}
         assert not runtime.tool.calls
+
+
+@pytest.mark.parametrize("path", ["wake", "notify"])
+async def test_oversize_audio_for_edited_result_keeps_idle_link(device_runtime, monkeypatch, path):
+    runtime = device_runtime
+    clock, completed = clocked(runtime, monkeypatch, zone="UTC",
+                              completed_at="2026-12-29T23:00:00" if path == "wake" else "2026-12-29T12:00:00",
+                              seconds=600)
+    use_result(runtime, SHORT)
+    edited = "The revised check passed."
+    original_audio = device_voice.cloud_audio
+    observed = _host_observer(monkeypatch)
+
+    def edit(output, text):
+        with runtime.engine.begin() as conn:
+            assert conn.execute(messages.update().where(messages.c.id == output).values(content_text=text)).rowcount == 1
+
+    async def provider(config, action, value):
+        if action == "speech" and value == SHORT:
+            runtime.speech_texts.append(value)
+            # Commit the edit after the original projection reached the speech
+            # worker but before the listener can report its real Opus overage.
+            edit(output, edited if path == "wake" else "https://example.test/result")
+            return {"audio": base64.b64encode(audio(seconds=30.06)).decode()}
+        return await original_audio(config, action, value)
+
+    monkeypatch.setattr(device_voice, "cloud_audio", provider)
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, voicebox_settings.state_dir())
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin, autoping=False) as ws:
+            sid = await idle_hello(ws)
+            rid, end = await begin_work(ws, sid, runtime)
+            await await_commit(runtime, clock, completed)
+            with runtime.engine.connect() as conn:
+                output = conn.execute(select(messages.c.id).where(messages.c.content_text == SHORT)).scalar_one()
+            await ws.send_json(end)
+            await expect_badge(ws, sid, 1)
+            if path == "wake":
+                await wake(ws, sid)
+                await _capture(ws, silent=True)
+                end = await ws.receive_json(timeout=8)
+                assert end == {"type": "conversation", "state": "end", "session_id": sid}
+                await ws.send_json(end)
+            else:
+                # The replacement is initially web-only. No notify/start or
+                # tts/start can precede this badge refresh for the updated row.
+                await expect_badge(ws, sid, 0)
+                edit(output, edited)
+            [(feedback, reply)] = [(args, reply) for _, args, _, reply in observed["calls"]
+                                   if args["action"] == "playback_unavailable"]
+            assert feedback["reason"] == "audio_too_long" and feedback["segment_ids"] == ["s1"] and reply["ok"]
+            assert not any(args["action"] in {"idle_retry", "playback"} and args["request_id"] == feedback["request_id"]
+                           for _, args, _, _ in observed["calls"])
+            entry = _pending_window(runtime)["requests"][rid]
+            assert set(entry) == {"delivery", "settled"} and not entry["settled"]
+            assert runtime.speech_texts == ["I'll ask Vibey to handle it.", SHORT]
+            await wake(ws, sid)
+            await _capture(ws, silent=True)
+            receipt = await playback(ws)
+            assert receipt["session_id"] == sid
+            await _until(lambda: _pending_window(runtime)["requests"][rid]["settled"], "edited revision drained")
+            assert _pending_window(runtime)["requests"][rid]["settled"] == {
+                output: hashlib.sha256(edited.encode()).hexdigest()}
+            assert runtime.speech_texts[-1] == edited
+            assert len(runtime.tool.calls) == 1
 
 
 async def test_idempotent_settings_on_keeps_result_across_reconnect(device_runtime):

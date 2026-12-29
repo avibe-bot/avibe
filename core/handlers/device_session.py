@@ -629,16 +629,16 @@ class DeviceSessions:
                         if time.monotonic() >= until:
                             raise ValueError("deadline_expired")
                         if conversation.envelope is not envelope or envelope.phase != "withheld":
-                            return False
-                        return device_pending.mark_audio_too_long(conn, Store(binding.launch.root), binding,
+                            raise ValueError("device_playback_mismatch")
+                        # A valid report may describe an outdated rendering.
+                        # Acknowledge the attempt without marking or settling it.
+                        device_pending.mark_audio_too_long(conn, Store(binding.launch.root), binding,
                             envelope.result, self._bound_projector(conn, binding, conversation))
 
                 step, cancelled = await land_step(asyncio.to_thread(_retry_writer, mark, deadline))
-                marked = step.result()
+                step.result()
                 if cancelled:
                     raise asyncio.CancelledError
-                if not marked:
-                    raise ValueError("device_playback_mismatch")
             elif envelope.source_request_id and reason == "invalid_speech":
                 conversation.unavailable_outputs.update(dict.fromkeys(envelope.outputs, reason))
         finally:
