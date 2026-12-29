@@ -631,12 +631,15 @@ async def test_real_lost_open_and_close_responses_fence_only_failed_candidate(de
 async def test_real_partner_admission_order_and_shared_turn_attribution(device_runtime, monkeypatch, address_device):
     """The later hardware wake joins the older Web input without borrowing its speech."""
     from types import SimpleNamespace
+    from core.handlers import device_idle
     from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
     from storage import room_numbers
     from storage.models import messages
 
     runtime = device_runtime
     clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T23:00:00", seconds=15)
+    # Age the reservation on the same fixture clock that stamped its admission.
+    monkeypatch.setattr(deliveries, "datetime", device_idle.datetime)
     manager = runtime.controller.session_turns
     service = runtime.controller.agent_service
     # This fixture substitutes the AgentService shell. Expose its actual Vibey
