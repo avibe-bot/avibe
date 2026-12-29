@@ -27,7 +27,7 @@ index a194016..775541e 100644
  ///
  /// This is a narrow read-only proof used before global keyboard delivery: an
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/input/keyboard.rs b/libs/cua-driver/rust/crates/platform-macos/src/input/keyboard.rs
-index dca9973..dad45d7 100644
+index dca9973..d543790 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/input/keyboard.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/input/keyboard.rs
 @@ -45,9 +45,12 @@ pub fn press_key(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()>
@@ -45,7 +45,7 @@ index dca9973..dad45d7 100644
      Ok(())
  }
 
-@@ -57,22 +60,24 @@ pub fn type_text(pid: i32, text: &str) -> anyhow::Result<()> {
+@@ -57,22 +60,28 @@ pub fn type_text(pid: i32, text: &str) -> anyhow::Result<()> {
          .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
 
      for ch in text.chars() {
@@ -59,7 +59,7 @@ index dca9973..dad45d7 100644
 -        down.set_flags(CGEventFlags::CGEventFlagNull);
 -        post_keyboard_event(pid, &down);
 -        std::thread::sleep(std::time::Duration::from_millis(8));
-+        type_single_char(pid, &source, ch)?;
++        type_text_chunk(pid, &source, ch.encode_utf8(&mut [0; 4]))?;
 +    }
 +    Ok(())
 +}
@@ -69,23 +69,27 @@ index dca9973..dad45d7 100644
 -        up.set_string(&ch_str);
 -        up.set_flags(CGEventFlags::CGEventFlagNull);
 -        post_keyboard_event(pid, &up);
-+pub(crate) fn type_single_char(pid: i32, source: &CGEventSource, ch: char) -> anyhow::Result<()> {
++pub(crate) const MAX_EVENT_UTF16: usize = 20;
++
++pub(crate) fn type_text_chunk(pid: i32, source: &CGEventSource, chunk: &str) -> anyhow::Result<()> {
++    anyhow::ensure!(
++        chunk.encode_utf16().count() <= MAX_EVENT_UTF16,
++        "Unicode text exceeds the CGEvent limit"
++    );
 +    // Allocate both events before posting either: failure cannot strand a key down.
 +    let down = CGEvent::new_keyboard_event(source.clone(), 0, true)
 +        .map_err(|_| anyhow::anyhow!("CGEvent keyboard down failed"))?;
 +    let up = CGEvent::new_keyboard_event(source.clone(), 0, false)
 +        .map_err(|_| anyhow::anyhow!("CGEvent keyboard up failed"))?;
-+    let mut buf = [0; 4];
-+    let text = ch.encode_utf8(&mut buf);
 +    for event in [&down, &up] {
-+        event.set_string(text);
++        event.set_string(chunk);
 +        // Chrome infers modifier state from flags; never leak Shift into the next character.
 +        event.set_flags(CGEventFlags::CGEventFlagNull);
 +        post_keyboard_event(pid, event);
          std::thread::sleep(std::time::Duration::from_millis(8));
      }
      Ok(())
-@@ -622,6 +627,11 @@ pub(super) fn post_keyboard_event(pid: i32, event: &CGEvent) {
+@@ -622,6 +631,11 @@ pub(super) fn post_keyboard_event(pid: i32, event: &CGEvent) {
  }
 
  fn post_key(pid: i32, key_code: u16, key_down: bool, flags: CGEventFlags) -> anyhow::Result<()> {
@@ -97,7 +101,7 @@ index dca9973..dad45d7 100644
      let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
          .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
      let event = CGEvent::new_keyboard_event(source, key_code, key_down)
-@@ -630,8 +640,7 @@ fn post_key(pid: i32, key_code: u16, key_down: bool, flags: CGEventFlags) -> any
+@@ -630,8 +644,7 @@ fn post_key(pid: i32, key_code: u16, key_down: bool, flags: CGEventFlags) -> any
      // the event flags, including the empty case, so an unrelated Shift/Caps
      // state cannot leak into a targeted key press.
      event.set_flags(flags);
@@ -144,18 +148,19 @@ index bdcdd25..b659d77 100644
      observed: Option<&Window>,
      live: Option<&'a Window>,
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
-index 9e02d41..06d7f7f 100644
+index 9e02d41..88ff04e 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
-@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
+@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
  use std::sync::{Arc, OnceLock};
  use std::time::{Duration, Instant};
 
 +const MAX_TYPE_CHARS: usize = 500;
++const MAX_TYPE_CHUNK_UTF16: usize = 16;
  const FRAME_LIFETIME: Duration = Duration::from_secs(60);
  const OBSERVE_TOOL: &str = "get_avibe_desktop_state";
  const INPUT_TOOL: &str = "avibe_desktop_input";
-@@ -216,7 +217,7 @@ impl Action {
+@@ -216,7 +218,7 @@ impl Action {
  fn parse_action(value: &Value) -> Result<Action, Refusal> {
      let action = serde_json::from_value::<Action>(value.clone())
          .map_err(|_| Refusal::TargetUnverified)?;
@@ -164,7 +169,7 @@ index 9e02d41..06d7f7f 100644
          || matches!(&action, Action::Hotkey { modifiers, .. } if modifiers.is_empty() || modifiers.len() > 4)
          || matches!(&action, Action::Drag { steps: Some(steps), .. } if *steps == 0 || *steps > MAX_DRAG_STEPS)
          || matches!(&action, Action::Drag { duration_ms: Some(duration_ms), .. } if *duration_ms > MAX_DRAG_DURATION_MS)
-@@ -304,35 +305,25 @@ impl DesktopControl {
+@@ -304,35 +306,25 @@ impl DesktopControl {
              _ => Err(DispatchError::Refused(Refusal::TargetChanged)),
          };
          match status {
@@ -213,7 +218,7 @@ index 9e02d41..06d7f7f 100644
  }
 
  impl From<Refusal> for DispatchError {
-@@ -341,12 +332,72 @@ impl From<Refusal> for DispatchError {
+@@ -341,12 +333,72 @@ impl From<Refusal> for DispatchError {
      }
  }
 
@@ -289,7 +294,7 @@ index 9e02d41..06d7f7f 100644
          Refusal::DesktopSceneUnavailable => "The desktop or its existing permissions are unavailable.",
          Refusal::DesktopDisabled => "Desktop control is not enabled for this Avibe instance.",
          Refusal::AuditUnavailable => "Avibe cannot write the local desktop input audit.",
-@@ -354,8 +405,10 @@ fn refusal_with_dispatch(reason: Refusal, dispatched: Option<bool>) -> ToolResul
+@@ -354,8 +406,10 @@ fn refusal_with_dispatch(reason: Refusal, dispatched: Option<bool>) -> ToolResul
              "The desktop target changed. Observe the desktop again before acting."
          }
          Refusal::TargetUnverified => "The driver could not verify the desktop input target.",
@@ -302,23 +307,114 @@ index 9e02d41..06d7f7f 100644
  }
 
  fn map_action_points(scene: &Scene, action: &Action) -> Result<Vec<(f64, f64)>, Refusal> {
-@@ -489,6 +542,39 @@ fn verify_live_targets(
+@@ -489,6 +543,127 @@ fn verify_live_targets(
      Ok(targets.into_iter().map(|w| w.cloned()).collect())
  }
 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum TypePiece<'a> {
++    Text { text: &'a str, scalars: usize },
++    Return { scalars: usize },
++}
++
++impl<'a> TypePiece<'a> {
++    fn text(text: &'a str) -> Self {
++        Self::Text {
++            text,
++            scalars: text.chars().count(),
++        }
++    }
++
++    fn scalars(self) -> usize {
++        match self {
++            Self::Text { scalars, .. } | Self::Return { scalars } => scalars,
++        }
++    }
++}
++
++fn type_pieces(mut text: &str) -> Vec<TypePiece<'_>> {
++    let mut pieces = Vec::new();
++    while !text.is_empty() {
++        // Isolate Returns first: Core Foundation can group a following mark with LF.
++        let end = text.find(['\r', '\n']).unwrap_or(text.len());
++        let (line, rest) = text.split_at(end);
++        if !line.is_empty() {
++            push_text_pieces(line, &mut pieces);
++        }
++        if rest.is_empty() {
++            break;
++        }
++        let scalars = if rest.starts_with("\r\n") { 2 } else { 1 };
++        pieces.push(TypePiece::Return { scalars });
++        text = &rest[scalars..]; // CR and LF are both single-byte scalars.
++    }
++    pieces
++}
++
++fn push_text_pieces<'a>(line: &'a str, pieces: &mut Vec<TypePiece<'a>>) {
++    use core_foundation::base::{kCFAllocatorDefault, TCFType};
++    use core_foundation::string::{
++        CFString, CFStringCreateWithCharacters, CFStringGetRangeOfComposedCharactersAtIndex,
++    };
++
++    // Copy native UTF-16 units, not encoded bytes: a leading U+FEFF is input, not a BOM.
++    let units: Vec<u16> = line.encode_utf16().collect();
++    let string = unsafe {
++        CFString::wrap_under_create_rule(CFStringCreateWithCharacters(
++            kCFAllocatorDefault,
++            units.as_ptr(),
++            units.len() as _,
++        ))
++    };
++    let mut start_byte = 0;
++    let mut start_utf16 = 0;
++    let mut offset = 0;
++    let mut cluster_end = 0;
++    let mut oversized = false;
++    for (byte, ch) in line.char_indices() {
++        let next = offset + ch.len_utf16();
++        let end = if offset >= cluster_end {
++            // offset is the UTF-16 length of line[..byte], always inside string.
++            let range = unsafe {
++                CFStringGetRangeOfComposedCharactersAtIndex(
++                    string.as_concrete_TypeRef(),
++                    offset as _,
++                )
++            };
++            cluster_end = (range.location + range.length) as usize;
++            oversized = cluster_end - offset > crate::input::keyboard::MAX_EVENT_UTF16;
++            // Reserve the entire cluster. Even 17–20 units fit in a standalone event.
++            cluster_end
++        } else if oversized {
++            // Only a cluster too large for CGEvent may break at a scalar boundary.
++            next
++        } else {
++            offset = next;
++            continue;
++        };
++        if byte > start_byte && end - start_utf16 > MAX_TYPE_CHUNK_UTF16 {
++            pieces.push(TypePiece::text(&line[start_byte..byte]));
++            start_byte = byte;
++            start_utf16 = offset;
++        }
++        offset = next;
++    }
++    pieces.push(TypePiece::text(&line[start_byte..]));
++}
++
 +// Check the entire audited target immediately before the first event. After that,
-+// only live admission and the focused identity can authorize another keystroke.
-+fn type_checked(
-+    text: &str,
++// only live admission and the focused identity can authorize another piece.
++fn type_checked<'a>(
++    text: &'a str,
 +    observed: &Window,
 +    first: impl FnOnce() -> Result<(), Refusal>,
 +    mut continuation: impl FnMut() -> Result<Option<admission::TypingIdentity>, Refusal>,
-+    mut send: impl FnMut(char) -> anyhow::Result<()>,
++    mut send: impl FnMut(TypePiece<'a>) -> anyhow::Result<()>,
 +) -> Result<(), DispatchError> {
++    let pieces = type_pieces(text);
 +    first()?;
 +    let mut sent_chars = 0;
-+    let mut chars = text.chars().peekable();
-+    while let Some(ch) = chars.next() {
++    for piece in pieces {
 +        let characters_sent = Some(sent_chars);
 +        if sent_chars > 0 {
 +            continuation()
@@ -330,11 +426,8 @@ index 9e02d41..06d7f7f 100644
 +                    characters_sent,
 +                })?;
 +        }
-+        // CRLF is one Return but consumes two input scalars. Never count UTF-16 units.
-+        let crlf = ch == '\r' && chars.next_if_eq(&'\n').is_some();
-+        let key = if ch == '\r' { '\n' } else { ch };
-+        send(key).map_err(|_| DispatchError::Input { characters_sent })?;
-+        sent_chars += 1 + usize::from(crlf);
++        send(piece).map_err(|_| DispatchError::Input { characters_sent })?;
++        sent_chars += piece.scalars();
 +    }
 +    Ok(())
 +}
@@ -342,7 +435,7 @@ index 9e02d41..06d7f7f 100644
  fn dispatch(
      session: &str,
      frame: &Frame,
-@@ -603,19 +689,46 @@ fn dispatch(
+@@ -603,19 +778,45 @@ fn dispatch(
              keyboard::hotkey(target.pid, &key, &modifiers)
          }
          Action::Type { text } => {
@@ -372,18 +465,17 @@ index 9e02d41..06d7f7f 100644
 +                    {
 +                        return Err(Refusal::TargetChanged);
 +                    }
-+                    // No capture between keys. Dispatch checks both grants and any
++                    // No capture between pieces. Dispatch checks both grants and any
 +                    // fresh observation checks Screen Recording again before capture.
 +                    if !crate::permissions::status::accessibility_granted() {
 +                        return Err(Refusal::DesktopSceneUnavailable);
 +                    }
 +                    Ok(desktop_frame::focused_typing_identity())
 +                },
-+                |ch| {
-+                    if ch == '\n' {
-+                        keyboard::press_key(target.pid, "return", &[])
-+                    } else {
-+                        keyboard::type_single_char(target.pid, &source, ch)
++                |piece| match piece {
++                    TypePiece::Return { .. } => keyboard::press_key(target.pid, "return", &[]),
++                    TypePiece::Text { text, .. } => {
++                        keyboard::type_text_chunk(target.pid, &source, text)
 +                    }
 +                },
 +            );
@@ -397,7 +489,7 @@ index 9e02d41..06d7f7f 100644
      })
  }
 
-@@ -733,6 +846,173 @@ mod tests {
+@@ -733,6 +934,290 @@ mod tests {
          }
      }
 
@@ -412,8 +504,93 @@ index 9e02d41..06d7f7f 100644
 +    }
 +
 +    #[test]
++    fn typing_keeps_composed_characters_across_the_chunk_boundary() {
++        // Exactly 15 UTF-16 units, including a leading U+FEFF and a surrogate pair.
++        let prefix = "\u{feff}🚀123456789012";
++        assert_eq!(prefix.encode_utf16().count(), 15);
++        let clusters = ["🦀", "e\u{301}", "a\u{308}", "👍🏽", "🇨🇳", "👨‍👩‍👧‍👦"];
++        for cluster in clusters {
++            let input = format!("{prefix}{cluster}!");
++            assert_eq!(
++                type_pieces(&input),
++                [
++                    TypePiece::text(prefix),
++                    TypePiece::text(&format!("{cluster}!"))
++                ]
++            );
++        }
++        assert_eq!(
++            type_pieces("\r\n\u{301}a\n\r"),
++            [
++                TypePiece::Return { scalars: 2 },
++                TypePiece::text("\u{301}a"),
++                TypePiece::Return { scalars: 1 },
++                TypePiece::Return { scalars: 1 },
++            ]
++        );
++    }
++
++    #[test]
++    fn typing_posts_a_19_unit_family_alone_and_counts_all_11_scalars() {
++        let family = "👨🏻‍👩🏼‍👧🏽‍👦🏾";
++        assert_eq!(family.encode_utf16().count(), 19);
++        let scene = scene();
++        let text = format!("{family}left");
++        let mut sent = Vec::new();
++        let error = type_checked(
++            &text,
++            scene.focused().unwrap(),
++            || Ok(()),
++            || Err(Refusal::DesktopDisabled),
++            |piece| {
++                sent.push(piece);
++                Ok(())
++            },
++        )
++        .unwrap_err();
++        assert_eq!(
++            sent,
++            [TypePiece::Text {
++                text: family,
++                scalars: 11
++            }]
++        );
++        assert_eq!(
++            error,
++            DispatchError::Interrupted {
++                reason: Refusal::DesktopDisabled,
++                characters_sent: Some(11),
++            }
++        );
++    }
++
++    #[test]
++    fn typing_splits_only_clusters_beyond_the_event_limit_on_scalar_boundaries() {
++        let family = "👨🏻‍👩🏼‍👧🏽‍👦🏾";
++        let fits = format!("{family}\u{301}");
++        assert_eq!(type_pieces(&fits), [TypePiece::text(&fits)]);
++        // 21 units. Unit 16 is the first half of the boy's surrogate pair.
++        let input = format!("{fits}\u{308}");
++        let pieces = type_pieces(&input);
++        assert_eq!(pieces.len(), 2);
++        let mut posted = String::new();
++        let mut total = 0;
++        for piece in pieces {
++            let TypePiece::Text { text, scalars } = piece else {
++                panic!("unexpected Return")
++            };
++            assert!(text.encode_utf16().count() <= 16);
++            posted.push_str(text);
++            total += scalars;
++        }
++        assert_eq!(posted, input);
++        assert_eq!(total, 13);
++    }
++
++    #[test]
 +    fn typing_accepts_long_unicode_and_only_relaxes_presentation_after_first_key() {
-+        let text = "中文A🦀".repeat(125);
++        let text = format!("{}\r\n", "中文A🦀e\u{301}".repeat(3)).repeat(25);
++        assert_eq!(text.chars().count(), 500);
 +        for invalid in [String::new(), format!("{text}x")] {
 +            assert!(matches!(
 +                parse_action(&json!({"kind": "type", "text": invalid})),
@@ -429,18 +606,34 @@ index 9e02d41..06d7f7f 100644
 +        edited.title = "● Fixture — Edited".into();
 +        edited.bounds.height += 10.0;
 +        let mut sent = String::new();
++        let mut total_scalars = 0;
++        let mut pieces = 0;
 +        let result = type_checked(
 +            &text,
 +            observed,
 +            || Ok(()),
 +            || Ok(Some(typing_identity(&edited))),
-+            |ch| {
-+                sent.push(ch);
++            |piece| {
++                match piece {
++                    TypePiece::Text { text, .. } => {
++                        assert!(!text.contains(['\r', '\n']));
++                        assert!(text.encode_utf16().count() <= 16);
++                        sent.push_str(text);
++                    }
++                    TypePiece::Return { scalars } => {
++                        assert_eq!(scalars, 2);
++                        sent.push('\n');
++                    }
++                }
++                total_scalars += piece.scalars();
++                pieces += 1;
 +                Ok(())
 +            },
 +        );
 +        assert_eq!(result, Ok(()));
-+        assert_eq!(sent, text);
++        assert_eq!(sent, text.replace("\r\n", "\n"));
++        assert_eq!(total_scalars, 500);
++        assert_eq!(pieces, 25 * 3); // 16 units, 5 units and one Return per line.
 +
 +        let error = type_checked(
 +            &text,
@@ -466,7 +659,7 @@ index 9e02d41..06d7f7f 100644
 +        let scene = scene();
 +        let observed = scene.focused().unwrap();
 +        let live = typing_identity(observed);
-+        let text = "中🦀\r\nleft";
++        let text = "中🦀e\u{301}👍🏽\r\nleft";
 +        let mut changes = vec![Ok(None)]; // lost focus or no visible window
 +        for field in 0..5 {
 +            let mut changed = live.clone();
@@ -489,25 +682,34 @@ index 9e02d41..06d7f7f 100644
 +                .err()
 +                .copied()
 +                .unwrap_or(Refusal::TargetChanged);
-+            let mut checks = [Ok(Some(live.clone())), Ok(Some(live.clone())), change].into_iter();
-+            let mut sent = String::new();
++            let mut checks = [Ok(Some(live.clone())), change].into_iter();
++            let mut sent = Vec::new();
 +            let error = type_checked(
 +                text,
 +                observed,
 +                || Ok(()),
 +                || checks.next().unwrap(),
-+                |ch| {
-+                    sent.push(ch);
++                |piece| {
++                    sent.push(piece);
 +                    Ok(())
 +                },
 +            )
 +            .unwrap_err();
-+            assert_eq!(sent, "中🦀\n");
++            assert_eq!(
++                sent,
++                [
++                    TypePiece::Text {
++                        text: "中🦀e\u{301}👍🏽",
++                        scalars: 6
++                    },
++                    TypePiece::Return { scalars: 2 },
++                ]
++            );
 +            assert_eq!(
 +                error,
 +                DispatchError::Interrupted {
 +                    reason,
-+                    characters_sent: Some(4)
++                    characters_sent: Some(8)
 +                }
 +            );
 +            if reason == Refusal::TargetChanged {
@@ -517,7 +719,7 @@ index 9e02d41..06d7f7f 100644
 +                assert_eq!(
 +                    fresh.structured_content.unwrap()["refusal"],
 +                    json!({
-+                        "code":"desktop_target_changed", "dispatched":null, "characters_sent":4
++                        "code":"desktop_target_changed", "dispatched":null, "characters_sent":8
 +                    })
 +                );
 +            }
@@ -528,7 +730,7 @@ index 9e02d41..06d7f7f 100644
 +            let count = data["characters_sent"].as_u64().unwrap() as usize;
 +            assert_eq!(text.chars().skip(count).collect::<String>(), "left");
 +            assert!(matches!(&failure.content[0], Content::Text { text, .. }
-+                if text.contains("after 4 characters were sent")));
++                if text.contains("after 8 characters were sent")));
 +        }
 +    }
 +
@@ -536,22 +738,29 @@ index 9e02d41..06d7f7f 100644
 +    fn typing_counts_only_successful_input_and_omits_progress_for_other_actions() {
 +        let scene = scene();
 +        let observed = scene.focused().unwrap();
-+        let mut sent = String::new();
++        let mut sent = Vec::new();
 +        let error = type_checked(
 +            "\r中\nx",
 +            observed,
 +            || Ok(()),
 +            || Ok(Some(typing_identity(observed))),
-+            |ch| {
-+                if ch == 'x' {
++            |piece| {
++                if matches!(piece, TypePiece::Text { text: "x", .. }) {
 +                    return Err(anyhow::anyhow!("send failed"));
 +                }
-+                sent.push(ch);
++                sent.push(piece);
 +                Ok(())
 +            },
 +        )
 +        .unwrap_err();
-+        assert_eq!(sent, "\n中\n");
++        assert_eq!(
++            sent,
++            [
++                TypePiece::Return { scalars: 1 },
++                TypePiece::text("中"),
++                TypePiece::Return { scalars: 1 },
++            ]
++        );
 +        let result = error.into_result(|| panic!("input failure does not refresh"));
 +        assert_eq!(
 +            result.structured_content.unwrap(),
