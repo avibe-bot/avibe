@@ -1239,7 +1239,7 @@ class MessageHandler(BaseHandler):
             admit_input,
         )
         from core.session_turns import DeliveryRequest
-        from storage import message_deliveries, messages_service
+        from storage import message_deliveries, message_quotes, messages_service
         from storage.agent_session_rows import reserve_write_lock
         from storage.db import get_cached_sqlite_engine
         from core.im_input import im_address, im_origin
@@ -1300,6 +1300,9 @@ class MessageHandler(BaseHandler):
                     content = {"text": display_text}
                     if attachment_refs:
                         content["attachments"] = attachment_refs
+                    button_of = (context.platform_specific or {}).get("button_of")
+                    if button_of and (quoted := message_quotes.pressed_in_app(conn, session_id, platform, button_of)):
+                        content[message_quotes.KEY] = quoted
                     envelope = InputEnvelope(
                         session_id=session_id,
                         scope_id=scope_id,
@@ -1992,6 +1995,7 @@ class MessageHandler(BaseHandler):
                     reply_payload = dict(context.platform_specific or {})
                     if quick_reply_echo_id:
                         reply_payload["processing_indicator_message_id"] = quick_reply_echo_id
+                    reply_payload["button_of"] = str(remove_target_message_id or "")  # The message it stands on, which it quotes.
                     context_for_reply = MessageContext(
                         user_id=context.user_id,
                         channel_id=context.channel_id,

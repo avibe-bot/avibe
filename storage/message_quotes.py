@@ -4,7 +4,7 @@ import json
 import logging
 import re
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, true
 
 from storage import context_visibility, message_revisions, room_numbers
 from storage.models import messages
@@ -34,14 +34,15 @@ def _optional(conn):
         logging.getLogger(__name__).warning('Chat quote unavailable: %s', type(exc).__name__)
 
 
-def _sources(conn, targets):
+def _sources(conn, targets, *, apps=False):
+    """``apps``: also what stands in a chat app. Only a button pressed there quotes it."""
     from storage.messages_service import _history_by_id, _in_chat
 
     page = _history_by_id().columns(*messages.c).subquery()
     m = page.c
     stmt = select(m.id, m.session_id, m.scope_id, m.type, m.context_seq, m.author, m.author_id, m.created_at,
                   m.content_text, m.content_json, func.json_extract(m.metadata_json, '$.topic_unsent').label('unsent')).where(
-        _in_chat(page), m.platform == 'avibe', func.json_extract(m.metadata_json, '$.delivery_suppressed').is_not(1),
+        _in_chat(page), true() if apps else m.platform == 'avibe', func.json_extract(m.metadata_json, '$.delivery_suppressed').is_not(1),
         ((m.author == 'user') & (m.type == 'user')) | ((m.author == 'agent') & m.type.in_(['output', 'result', 'interim'])))
     mask = context_visibility.Membership(conn.connection.driver_connection)
     try:
@@ -226,10 +227,24 @@ def pressed(conn, sid, mid, held=None):
     """A button he pressed quotes the message it stands on, whole, as he had it before him: in version ``held`` where the page
     says so. Every surface sends the message alone, so the quote is made here (owner, 2026-12-29)."""
     with _optional(conn):
-        if row := _sources(conn, {(sid, mid)}).get((sid, mid)):
+        if row := _sources(conn, {(sid, mid)}, apps=True).get((sid, mid)):
             row, body = _as_of(conn, sid, row, json.loads(row['content_json'] or '{}'), held) or (row, {'withdrawn': True})
             if not body.get('withdrawn') and any(_display(row, body)):
                 return dict(message_id=mid, author=row['author'], at=row['created_at'], version=body.get('revision'), span=None, form=2)
+    return None
+
+
+#: How many of a Session's answers in a chat app are looked through for the one a button stands on.
+_ANSWERS = 200
+
+
+def pressed_in_app(conn, sid, app, app_message):
+    """The same in a chat app. That names its own message, whose id was kept with ours when it went out (``carried_ids``)."""
+    with _optional(conn):
+        mid = conn.exec_driver_sql('''SELECT id FROM (SELECT id, metadata_json FROM messages
+                WHERE platform=? AND session_id=? AND author='agent' AND type IN ('result','output') ORDER BY created_at DESC LIMIT ?)
+            WHERE EXISTS (SELECT 1 FROM json_each(metadata_json,'$.carried_ids') WHERE value=?) LIMIT 1''', (app, sid, _ANSWERS, app_message)).scalar()
+        return pressed(conn, sid, mid) if mid else None
     return None
 
 
@@ -426,7 +441,7 @@ def named(conn, sid, content):
             words = first_words(quote.get('text')) if quote['state'] == 'ok' else ''
             words += '…' if words and quote.get('more') and not words.endswith('…') else ''
             other = 'taken back since' if quote['state'] != 'ok' else f"a {'picture' if quote['kind'] == 'image' else 'file'}" if 'kind' in quote else ''
-            said.append(' '.join(filter(None, (f"all of {quote['number'] or quote['message_id']}",
+            said.append(' '.join(filter(None, (f"all of {quote['number'] or room_numbers.number_for(conn, sid, quote['message_id']) or quote['message_id']}",
                                                f'"{words}"' if words else other and f'({other})'))))
         rows = _sources(conn, {(sid, each['message_id']) for each in inside if 'nth' in each}) if any('nth' in each for each in inside) else {}
         numbers = [f"{room_numbers.number_for(conn, sid, each['message_id']) or each['message_id']}"
@@ -542,7 +557,7 @@ def project(conn, rows, context=None, *, editable=False):
             pending.append((row, None, (row.get('session_id'), mid)))
     if pending and conn is not None:
         with _optional(conn):
-            sources = _sources(conn, {key for _, _, key in pending})
+            sources = _sources(conn, {key for _, _, key in pending}, apps=True)
             room_numbers.attach(conn, list(sources.values()))
             with _optional(conn):
                 attach_sender_labels(conn, list(sources.values()))
