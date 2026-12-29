@@ -66,6 +66,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts import run_macos_desktop_live_gate as gate  # noqa: E402
+from scripts import _opencode_cut_helper as oc_helper  # noqa: E402
 
 intel_smoke = gate.intel_smoke
 rc8 = gate.rc8
@@ -133,13 +134,14 @@ class TokenPlan:
     completed: threading.Event = field(default_factory=threading.Event)
 
 
-class MultiTurnMockUpstream:
+class MultiTurnMockUpstream(oc_helper.OpenCodeMockMixin):
     """Thread-safe loopback Anthropic SSE upstream supporting concurrent held Turns."""
 
     def __init__(self, *, dummy_key: str) -> None:
         self.dummy_key = dummy_key
         self.lock = threading.Lock()
         self.plans: dict[str, TokenPlan] = {}
+        self.init_opencode_plans()
         self.failed = False
         self.failure_reasons: list[str] = []
         self.total_post_messages = 0
@@ -251,8 +253,16 @@ class MultiTurnMockUpstream:
                 if "count_tokens" in parsed_path:
                     self._reply_json({"input_tokens": 128})
                     return
-                if parsed_path != "/v1/messages" or not body.get("stream"):
+                if parsed_path != "/v1/messages":
                     upstream.record_failure(f"unexpected_post:{parsed_path}")
+                    self._reply_json({"error": "unexpected"}, status=400)
+                    return
+
+                if oc_helper.handle_opencode_post(self, upstream, body, default_model=MID):
+                    return
+
+                if not body.get("stream"):
+                    upstream.record_failure(f"unexpected_non_stream_post:{parsed_path}")
                     self._reply_json({"error": "unexpected"}, status=400)
                     return
 
@@ -1204,6 +1214,13 @@ def run_signed_release(
         AVIBE_PORT=str(PORT),
     )
 
+    with_opencode = os.environ.get("ROW7_WITH_OPENCODE", "0") == "1"
+    oc_wrapper: Path | None = None
+    oc_version: str | None = None
+    if with_opencode:
+        oc_wrapper, oc_version = oc_helper.seed_opencode_wrapper_and_permission(home)
+        _log(f"[{label}] Seeded OpenCode wrapper={oc_wrapper} version={oc_version}")
+
     from config.v2_config import V2Config
     from core.services.settings import default_config
 
@@ -1294,6 +1311,23 @@ def run_signed_release(
             {"folder_path": str(project_dir), "display_name": f"Row7 {label}"},
         )["id"]
 
+        oc_sid: str | None = None
+        oc_work_dir = case_root / "oc_work"
+        oc_runs: set[int] = {1, max(2, runs // 2), runs} if with_opencode else set()
+        if with_opencode and oc_wrapper is not None:
+            src_id = (api.call("GET", "/api/models/sources").get("sources") or [])[0]["id"]
+            oc_sid = oc_helper.configure_opencode_hub_session(
+                api=api,
+                opencode_wrapper=oc_wrapper,
+                source_id=src_id,
+                stored_model=MID,
+                project_dir=oc_work_dir,
+                agent_name=f"row8-oc-{label}",
+            )
+            evidence["opencode_cli_version"] = oc_version
+            evidence["opencode_runs"] = sorted(oc_runs)
+            _log(f"[{label}] Configured OpenCode hub session {oc_sid} for runs {sorted(oc_runs)}")
+
         # Scenario 1: N consecutive busy restarts
         ready_vals: list[float] = []
         sup_vals: list[float] = []
@@ -1310,6 +1344,20 @@ def run_signed_release(
                 cli_env=cli_env,
                 project_id=project_id,
                 round_tag=round_tag,
+            )
+            oc_stage = (
+                oc_helper.stage_opencode_mid_command(
+                    label=round_tag,
+                    api=api,
+                    upstream=upstream,
+                    avibe_home=avibe_home,
+                    work_dir=oc_work_dir,
+                    oc_sid=oc_sid,
+                    expect_checkpoint=(label == "candidate"),
+                    start_timeout=120.0 if idx == 1 else 60.0,
+                )
+                if oc_sid and idx in oc_runs
+                else None
             )
             prewarm_before = count_prewarm_released(avibe_home)
             old_pid = int(current_state["service_pid"])
@@ -1351,6 +1399,17 @@ def run_signed_release(
                 bundled_python=bundled_python,
                 cli_env=cli_env,
             )
+            oc_res = (
+                oc_helper.verify_opencode_after_cut(
+                    stage=oc_stage,
+                    api=api,
+                    upstream=upstream,
+                    avibe_home=avibe_home,
+                    expect_checkpoint_cleaned=(label == "candidate"),
+                )
+                if oc_stage is not None
+                else None
+            )
             durs = status_data.get("stage_durations") or status_data.get("stage_durations_seconds") or {}
             sup_total_s = round(float(durs.get("restart_total_seconds", wall_s)), 3)
             ready_vals.append(wall_s)
@@ -1371,6 +1430,7 @@ def run_signed_release(
                     "wait_ms": w_ms,
                     "invariants_ok": True,
                     **work_ok,
+                    **({"opencode": oc_res} if oc_res is not None else {}),
                 }
             )
             _log(
