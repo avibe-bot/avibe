@@ -46,6 +46,34 @@ def test_what_nobody_can_see_is_in_neither(out):
     assert (call["text"], call["html"]) == ("Hello evil, all is well", "<p>Hello evil, all is well</p>")
 
 
+def test_no_hidden_word_leaves_in_the_text_the_subject_or_the_name_of_a_picture(out, tmp_path):
+    hidden, shapes = "".join(chr(0xE0000 + ord(ch)) for ch in "PIN 4711"), "".join(chr(0xFE00 + n) for n in (5, 0, 4, 9))
+    picture = tmp_path / f"葛\U000e0100{shapes}.png"
+    picture.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * 9)
+    code, said = out.send(f"At three.{hidden}{shapes}\n\n![x]({picture})", "--file", str(picture), subject=f"The meeting{hidden}{shapes}")
+    assert code == 0, said
+    call, = out.relay.amazon
+    assert call["subject"] == "The meeting" and call["text"].startswith("At three.\n\n") and call["html"].startswith("<p>At three.</p>") and call["files"][0]["name"] == "葛.png"
+    assert not any(n >= 0xE0000 or 0xFE00 <= n < 0xFE10 for n in map(ord, json.dumps(call, ensure_ascii=False)))
+
+
+def test_a_folder_with_such_a_sign_in_its_name_is_known_without_it(out, tmp_path):
+    folder = tmp_path / "pro\xadject"
+    folder.mkdir()
+    (folder / "p.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * 9)
+    code, said = out.send(f"Look: {folder}/p.png and {folder}/other.txt", "--file", str(folder / "p.png"))
+    assert code == 1 and f"{tmp_path}/project/other.txt" in said and not out.relay.amazon
+    assert out.send(f"Look: {folder}/p.png", "--file", str(folder / "p.png"))[0] == 0 and out.relay.amazon[0]["text"] == "Look: p.png"
+
+
+def test_a_place_in_the_subject_is_looked_for_in_what_goes_out(out, tmp_path):
+    folder = tmp_path / "alice"
+    folder.mkdir()
+    (folder / "a.txt").write_text("x")
+    code, said = out.send("Here.", "--file", str(folder / "a.txt"), subject=f"About {tmp_path}/ali\u200bce/report.pdf")
+    assert code == 1 and "report.pdf" in said and not out.relay.amazon
+
+
 def test_his_yes_is_for_what_he_sees_of_both(out, cards):
     out.send(TEXT, to=WU)
     uid = cards[0][1]

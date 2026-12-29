@@ -174,7 +174,7 @@ def answer(conn, scope: dict, bot: str, address: str, name: str, facts: dict) ->
 
 
 def _clean(text: str, limit: int, without: str = "") -> str:
-    kept = "".join(" " if ch.isspace() else ch for ch in text if ch not in _DIRECTION and ch not in without)
+    kept = "".join(" " if ch.isspace() else ch for ch in mail_html.clean(text) if ch not in _DIRECTION and ch not in without)
     # "=?" begins an encoded word, and then the reader would see other words than stand here.
     return " ".join(_CONTROL.sub(" ", kept).split()).replace("=?", "= ?")[:limit].strip()
 
@@ -257,7 +257,7 @@ def _called(conn, paths) -> dict[str, str]:
 
 
 def _own_name(path: str, called) -> str:
-    return mail_files.outgoing_name((called or {}).get(os.path.abspath(path)) or Path(path).name)
+    return mail_files.outgoing_name(mail_html.clean((called or {}).get(os.path.abspath(path)) or Path(path).name))
 
 
 def _apart(name: str, used: set[str]) -> str:
@@ -357,11 +357,11 @@ def write(store: mail.MailStore, config, session_id: str, address: str, body: st
     body = mail_html.clean(body)  # Before anything of it is kept or looked at: what cannot be seen on his card does not go out.
     rest = subject, answers, getattr(config, "language", None) or "en", pairing_epoch(config), sends_as
     with store._connection(history=True) as conn:
-        draft(conn, binding, label, session_id, address, body, *rest)  # Whatever is refused anyway is refused before a file is read.
+        first = draft(conn, binding, label, session_id, address, body, *rest)  # Whatever is refused anyway is refused before a file is read.
         called = _called(conn, files)
     found, now = read_files(files, called), mail._now()
     enclosed = [mail_paths.Enclosed(file.name, _own_name(path, called), os.path.abspath(path)) for file, path in zip(found, files)]
-    settled = mail_paths.settle(body, subject or "", enclosed, folder)
+    settled = mail_paths.settle(body, first.subject if subject else "", enclosed, folder)  # As it goes out. One that he took over from their mail is their own words.
     args = binding, label, session_id, address, settled.text, *rest
     page, shown = _format(settled.text, found), {file.name for file in found if _shown(file)}
     if told is not None:

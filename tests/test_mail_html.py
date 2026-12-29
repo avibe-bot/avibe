@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import time
+import unicodedata
 
 import pytest
 
@@ -65,6 +66,23 @@ def test_an_address_too_long_to_be_followed_is_words():
 
 def test_no_sign_that_turns_the_writing_is_kept():
     assert mail_html.clean("a\u202eb\u2066c\ufeff\x07\r\nd\re") == "abc\nd\ne" and mail_html.clean("👨\u200d👩\u200d👧") == "👨\u200d👩\u200d👧"
+
+
+def test_no_word_can_be_hidden_in_signs_that_nobody_sees():
+    """Of each family of them a whole letter can be made: one sign, or a few, for every letter of it. Behind an emoji too."""
+    secret = "PIN 4711"
+    hidden = ("".join(chr(0xE0000 + ord(ch)) for ch in secret), "".join(chr(0xE0100 + ord(ch)) for ch in secret), "".join(chr(0xFE00 + n) for ch in secret for n in divmod(ord(ch), 16)),
+              "".join("\u200c\u200d"[int(bit)] for ch in secret for bit in f"{ord(ch):08b}"), "".join("\ufe0e\ufe0f"[int(bit)] for ch in secret for bit in f"{ord(ch):08b}"))
+    for each in hidden:
+        assert mail_html.clean(f"At three.{each}") == "At three." and mail_html.clean("".join(a + b for a, b in zip("At three", each))) == "At three"
+        assert len(mail_html.clean(f"😀{each}")) <= 2  # One of them may belong to it.
+    drawn = {*range(0x600, 0x606), 0x6DD, 0x70F, 0x890, 0x891, 0x8E2, 0x110BD, 0x110CD}  # These have a shape of their own.
+    assert {n for n in range(0x110000) if unicodedata.category(chr(n)) == "Cf" and mail_html.clean(f"a{chr(n)}b") != "ab"} == drawn
+
+
+@pytest.mark.parametrize("text", ["👨\u200d👩\u200d👧", "👁\ufe0f\u200d🗨\ufe0f", "❤\ufe0f\u200d🔥", "🧑🏽\u200d💻", "🏳\ufe0f\u200d🌈", "1\ufe0f\u20e3 #\ufe0f\u20e3", "☎\ufe0f ©\ufe0f ㊗\ufe0f ↔\ufe0e", "می\u200cخواهم", "क्\u200dष"])
+def test_what_joins_or_shapes_something_stays(text):
+    assert mail_html.clean(text) == text
 
 
 def test_one_text_too_long_is_not_shown():

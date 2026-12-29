@@ -14,25 +14,12 @@ import { defaultFriendsClient } from '@/components/workbench/letters/friendsApi'
 import type { LargeFile, LetterFile } from '@/components/workbench/letters/lettersWire';
 import { formatBytes } from '@/lib/formatBytes';
 
+import { drawnAtOnce } from './drawnAtOnce';
 import { sanitizeDisplayText } from './friendsModel';
-
-/** Points and bytes of all the pictures drawn at once. What is beyond is looked at one by one: one letter must not take
- *  the page down, nor load for minutes over a phone's connection before anybody asked. */
-const AT_ONCE = { points: 100_000_000, bytes: 20 * 1024 * 1024 };
 
 const urlOf = (file: LetterFile) => (file.id ? `/api/media/${file.id}` : null);
 
 const whichOf = (file: { name: string; size: number }) => `${file.size}:${file.name}`;
-
-export function drawnAtOnce(files: LetterFile[]) {
-  let { points, bytes } = AT_ONCE;
-  return files.filter((file) => {
-    if (!file.picture) return false;
-    points -= file.picture.width * file.picture.height;
-    bytes -= file.size;
-    return points >= 0 && bytes >= 0;
-  });
-}
 
 export interface LetterFilesProps {
   files: LetterFile[];

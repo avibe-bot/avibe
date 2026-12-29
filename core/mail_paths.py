@@ -40,8 +40,13 @@ class Enclosed:
     real: str = ""  # Without the links in it.
 
 
+def _seen(words: str) -> str:
+    """As it stands in the text, which has lost the signs that nobody sees. The disk still has them."""
+    return mail_html.clean(unicodedata.normalize("NFC", words))
+
+
 def _key(path: str) -> str:
-    path = unicodedata.normalize("NFC", os.path.normpath(path))
+    path = _seen(os.path.normpath(path))
     return path.casefold() if sys.platform in ("darwin", "win32") else path
 
 
@@ -74,7 +79,7 @@ def _leads(written: str, files: list[Enclosed], folder: str) -> int | str | None
     if any(WEB.match(each) for each in said):
         return "web"
     for each in said:
-        named = [n for n, file in enumerate(files) if unicodedata.normalize("NFC", each) in (file.own, unicodedata.normalize("NFC", os.path.basename(file.path)))]
+        named = [n for n, file in enumerate(files) if _seen(each) in (file.own, _seen(os.path.basename(file.path)))]
         if named:
             return named[0] if len(named) == 1 else "two"
     at = [os.path.join(folder or os.sep, _path(each)) for each in said if "\0" not in each]
@@ -115,6 +120,7 @@ def _places(text: str) -> list[tuple[int, int, str, str]] | None:
 def _forms(file: Enclosed) -> set[str]:
     home, both = os.path.expanduser("~").rstrip(os.sep), {file.path, os.path.abspath(file.path), file.real}
     both |= {"~" + path[len(home):] for path in both if home and path.startswith(home + os.sep)}
+    both |= {_seen(path) for path in both}
     both |= {unicodedata.normalize(form, path) for path in both for form in ("NFC", "NFD")}
     both |= {quote(os.fsencode(path)) for path in both}
     return both | {start + path for path in both if path.startswith("/") for start in ("file://", "file://localhost", "file:")}
@@ -134,7 +140,7 @@ def _named(text: str, files: list[Enclosed]) -> str:
 
 
 def _plain(path: str) -> str:
-    return unicodedata.normalize("NFC", path).replace("\\", "/").casefold()
+    return _seen(path).replace("\\", "/").casefold()
 
 
 def _folders(files: list[Enclosed], folder: str, reals: dict[str, str]) -> list[re.Pattern]:

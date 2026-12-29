@@ -660,6 +660,16 @@ def test_a_subject_taken_from_the_other_one_says_what_it_says_too(out):
     assert "=?" not in out.relay.amazon[0]["subject"]
 
 
+def test_a_place_in_their_subject_is_their_own_words(out, tmp_path):
+    (tmp_path / "a.txt").write_text("x")
+    file = "--file", str(tmp_path / "a.txt")
+    out.post(message_id="<first@acme.example>", subject=f"Error in {tmp_path}/a.log", **{"from": "li@acme.example"})
+    number = _number(out.homes, _last(out.homes).id)
+    out.shell("Two", "inbox", "read")
+    assert out.send("Yes.", *file, to=f"{LI}/{number}", subject=None)[0] == 0 and out.relay.amazon[0]["subject"] == f"Re: Error in {tmp_path}/a.log"
+    assert out.send("Yes.", *file, to=f"{LI}/{number}", subject=f"Re: Error in {tmp_path}/a.log")[0] == 1  # In his own words it is his place.
+
+
 def test_an_automatic_mail_is_not_answered_without_him(out):
     out.post(auto=True, **{"from": LI})
     out.shell("Two", "inbox", "read")
