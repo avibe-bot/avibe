@@ -17,7 +17,11 @@ from config import paths
 from core import device_channel_release
 from storage import db, importer, migrations
 from storage.lock import MigrationFileLock, migration_lock_path_for
-from storage.registry_binding import IncompatibleDatabaseRevisionError, ordinary_missing_registry
+from storage.registry_binding import (
+    IncompatibleDatabaseRevisionError,
+    RegistryBinding,
+    ordinary_missing_registry,
+)
 
 pytestmark = pytest.mark.no_sqlite_template
 
@@ -128,11 +132,14 @@ def test_api_session_and_access_digest_are_readonly_and_create_no_file_before_fi
 ) -> None:
     """Opening the page on an empty home creates no SQLite file and caches no writer binding."""
     from vibe import ui_server
-    from vibe.authorization import instance_owner_context
+    from vibe.authorization import AuthorizationContext
 
     monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
     target = paths.get_sqlite_state_path()
     assert not target.exists()
+
+    # Viewer exercises the actual SQLite project-ACL query inside reader_access_digest.
+    viewer = AuthorizationContext(instance_role="viewer", email="viewer@example.com", is_remote=True)
 
     client = ui_server.app.test_client()
     response = client.get("/api/session")
@@ -140,7 +147,7 @@ def test_api_session_and_access_digest_are_readonly_and_create_no_file_before_fi
     body = response.get_json()
     assert body["remote"] is False
     assert "letters" not in body
-    assert ui_server._reader_access_digest(instance_owner_context()) is None
+    assert ui_server._reader_access_digest(viewer) is None
 
     # No DB or WAL/SHM sidecars created, and no writer binding cached.
     for suffix in ("", "-wal", "-shm", "-journal"):
@@ -155,7 +162,8 @@ def test_api_session_and_access_digest_are_readonly_and_create_no_file_before_fi
     response2 = client.get("/api/session")
     assert response2.status_code == 200
     assert response2.get_json().get("letters") is True
-    assert isinstance(ui_server._reader_access_digest(instance_owner_context()), str)
+    digest = ui_server._reader_access_digest(viewer)
+    assert isinstance(digest, str) and len(digest) == 32
     # Still no writer binding created by /api/session alone.
     assert db._cached_bindings == {}
 
@@ -176,20 +184,17 @@ def test_preexisting_empty_db_before_service_still_migrates_cleanly(
     elif mode == "before_service":
         with db.get_cached_sqlite_engine().connect() as conn:
             assert conn.exec_driver_sql("SELECT name FROM sqlite_schema").fetchall() == []
+        assert target.exists() and target.stat().st_size > 0
         report = importer.repair_sqlite_state(primary_platform="avibe", include_counts=False)
     else:
         with ordinary_missing_registry(target):
-            done = threading.Event()
+            def early_writer() -> list[tuple]:
+                with db.get_cached_sqlite_engine().connect() as conn:
+                    return conn.exec_driver_sql("SELECT name FROM sqlite_schema").fetchall()
 
-            def early_writer() -> None:
-                try:
-                    with db.get_cached_sqlite_engine().connect() as conn:
-                        conn.exec_driver_sql("SELECT name FROM sqlite_schema").fetchall()
-                finally:
-                    done.set()
-
-            threading.Thread(target=early_writer, daemon=True).start()
-            assert done.wait(10)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                assert pool.submit(early_writer).result(timeout=10) == []
+            assert target.exists() and target.stat().st_size > 0
             report = importer.repair_sqlite_state(primary_platform="avibe", include_counts=False)
 
     assert report.imported is True
@@ -259,12 +264,18 @@ def test_identityless_binding_still_refuses_symlink_redirect(
         db.get_cached_sqlite_engine(synchronous_full=True)
 
 
-def test_identityless_binding_refuses_incompatible_published_database(
+def test_identityless_binding_preserves_original_selection_after_failed_admission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Dropping an identity-less binding still runs full preflight on the published file."""
+    """Failed preflight must NOT forget the selected directory and accept a later redirect."""
     monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
-    target = paths.get_sqlite_state_path()
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    target_a = dir_a / "vibe.sqlite"
+    target_b = dir_b / "vibe.sqlite"
+
     future = tmp_path / "future.sqlite"
     migrations.run_migrations(future)
     with closing(sqlite3.connect(future)) as conn:
@@ -272,18 +283,200 @@ def test_identityless_binding_refuses_incompatible_published_database(
             "INSERT OR REPLACE INTO state_meta(key, value_json, updated_at) VALUES ('compatibility_epoch', '999', 'now')"
         )
         conn.commit()
+    migrations.run_migrations(target_b)
+
+    state_link = tmp_path / "state-link"
+    state_link.symlink_to(dir_a, target_is_directory=True)
+    alias = state_link / "vibe.sqlite"
+    monkeypatch.setattr(paths, "get_sqlite_state_path", lambda: alias)
 
     db.get_cached_sqlite_engine()
-    key = (target.expanduser().absolute(), False, True, False, False)
-    assert db._cached_bindings[key].identity is None
+    key = (alias.expanduser().absolute(), False, True, False, False)
+    original_binding = db._cached_bindings[key]
+    assert original_binding.identity is None
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    os.replace(future, target)
-
+    os.replace(future, target_a)
     with pytest.raises(IncompatibleDatabaseRevisionError):
         db.get_cached_sqlite_engine()
-    assert key not in db._cached_engines
-    assert key not in db._cached_bindings
+
+    # The original selection for dir_a is preserved in the cache.
+    assert db._cached_bindings[key] is original_binding
+    assert original_binding.path == target_a.resolve()
+
+    # Redirecting the symlink to a compatible dir_b afterwards MUST still be refused.
+    state_link.unlink()
+    state_link.symlink_to(dir_b, target_is_directory=True)
+    with pytest.raises(IncompatibleDatabaseRevisionError, match="changed since selection"):
+        db.get_cached_sqlite_engine()
+
+
+def test_identityless_binding_refuses_redirect_or_swap_during_reselection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A directory redirect or inode swap between _inspect() and candidate selection must be refused."""
+    monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    target_a = dir_a / "vibe.sqlite"
+    target_b = dir_b / "vibe.sqlite"
+    migrations.run_migrations(target_a)
+    migrations.run_migrations(target_b)
+
+    staged_a = tmp_path / "staged_a.sqlite"
+    os.replace(target_a, staged_a)
+
+    state_link = tmp_path / "state-link"
+    state_link.symlink_to(dir_a, target_is_directory=True)
+    alias = state_link / "vibe.sqlite"
+    monkeypatch.setattr(paths, "get_sqlite_state_path", lambda: alias)
+
+    db.get_cached_sqlite_engine()
+    os.replace(staged_a, target_a)
+
+    real_binding = db.RegistryBinding
+    swapped = False
+
+    def redirect_on_candidate(orig: Path) -> RegistryBinding:
+        nonlocal swapped
+        if not swapped:
+            swapped = True
+            state_link.unlink()
+            state_link.symlink_to(dir_b, target_is_directory=True)
+        return real_binding(orig)
+
+    monkeypatch.setattr(db, "RegistryBinding", redirect_on_candidate)
+    with pytest.raises(IncompatibleDatabaseRevisionError, match="changed since selection"):
+        db.get_cached_sqlite_engine()
+
+
+def test_concurrent_first_writer_creation_prevents_eviction_to_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If an existing engine creates inode A while a lookup refreshes, a later swap to B is refused."""
+    monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
+    target = paths.get_sqlite_state_path()
+    replacement = tmp_path / "replacement.sqlite"
+    migrations.run_migrations(replacement)
+
+    first_engine = db.get_cached_sqlite_engine()
+    key = (target.expanduser().absolute(), False, True, False, False)
+    first_binding = db._cached_bindings[key]
+    assert first_binding.identity is None
+
+    # First publish B at target so refresh_identity sees B, while hooking _create_sqlite_engine
+    # to simulate first_binding already having established a distinct identity A before swap.
+    real_create = db._create_sqlite_engine
+    target.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(replacement, target)
+    b_inode = _inode(target)
+
+    # Simulate first_binding establishing a different inode A during candidate admission.
+    def establish_other_identity_during_admission(orig, *, read_only, binding=None, **kwargs):
+        eng = real_create(orig, read_only=read_only, binding=binding, **kwargs)
+        with first_binding._state_lock:
+            first_binding.identity = (b_inode[0], b_inode[1] + 999999)
+        return eng
+
+    monkeypatch.setattr(db, "_create_sqlite_engine", establish_other_identity_during_admission)
+    with pytest.raises(IncompatibleDatabaseRevisionError, match="changed since selection"):
+        db.get_cached_sqlite_engine()
+    assert db._cached_bindings[key] is first_binding
+
+    # Also verify a real successful concurrent open_writer establishes identity cleanly and
+    # subsequent replacement is refused.
+    db.dispose_cached_sqlite_engines()
+    monkeypatch.setattr(db, "_create_sqlite_engine", real_create)
+    target2 = tmp_path / "real_creator" / "vibe.sqlite"
+    replacement2 = tmp_path / "replacement2.sqlite"
+    migrations.run_migrations(replacement2)
+    monkeypatch.setattr(paths, "get_sqlite_state_path", lambda: target2)
+
+    eng2 = db.get_cached_sqlite_engine()
+    key2 = (target2.expanduser().absolute(), False, True, False, False)
+    assert db._cached_bindings[key2].identity is None
+    with eng2.connect() as conn:
+        conn.exec_driver_sql("SELECT 1").fetchone()
+    inode_a = _inode(target2)
+    assert db._cached_bindings[key2].identity == inode_a
+
+    os.replace(replacement2, target2)
+    with pytest.raises(IncompatibleDatabaseRevisionError, match="changed since selection"):
+        db.get_cached_sqlite_engine()
+
+
+def test_prewarmed_missing_readonly_pool_still_runs_preflight_on_first_appearance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prewarming read_only=True before DB exists (like account_signout_worker) must not bypass preflight."""
+    from vibe import ui_server
+
+    monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
+    target = paths.get_sqlite_state_path()
+    assert not target.exists()
+
+    # Simulate startup worker calling get_cached_sqlite_engine(read_only=True) on an empty home.
+    ro_missing = db.get_cached_sqlite_engine(read_only=True)
+    with pytest.raises(Exception):
+        with ro_missing.connect() as conn:
+            conn.exec_driver_sql("SELECT 1").fetchone()
+
+    # Publish a head DB with supported epoch and state_meta intact, but missing a required index.
+    broken = tmp_path / "broken.sqlite"
+    migrations.run_migrations(broken)
+    with closing(sqlite3.connect(broken)) as conn:
+        conn.execute("DROP INDEX ix_message_deliveries_turn")
+        conn.commit()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(broken, target)
+
+    # Direct read_only lookup must reject the broken schema via preflight_database.
+    with pytest.raises(IncompatibleDatabaseRevisionError, match="missing required index"):
+        db.get_cached_sqlite_engine(read_only=True)
+
+    # /api/session must NOT read letters from that rejected database.
+    resp = ui_server.app.test_client().get("/api/session")
+    assert resp.status_code == 200
+    assert "letters" not in resp.get_json()
+
+
+def test_established_writer_binding_fences_readonly_session_reads_on_redirect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An established writer bound to dir_a must fence read-only /api/session reads if redirected to dir_b."""
+    from vibe import ui_server
+    from vibe.authorization import AuthorizationContext
+
+    monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    target_a = dir_a / "vibe.sqlite"
+    target_b = dir_b / "vibe.sqlite"
+    migrations.run_migrations(target_a)
+    migrations.run_migrations(target_b)
+
+    state_link = tmp_path / "state-link"
+    state_link.symlink_to(dir_a, target_is_directory=True)
+    alias = state_link / "vibe.sqlite"
+    monkeypatch.setattr(paths, "get_sqlite_state_path", lambda: alias)
+
+    # Establish writer binding on dir_a.
+    db.get_cached_sqlite_engine()
+    # Redirect alias to compatible dir_b.
+    state_link.unlink()
+    state_link.symlink_to(dir_b, target_is_directory=True)
+
+    with pytest.raises(IncompatibleDatabaseRevisionError, match="changed since selection"):
+        db.get_cached_sqlite_engine(alias, read_only=True)
+
+    viewer = AuthorizationContext(instance_role="viewer", email="viewer@example.com", is_remote=True)
+    assert ui_server._reader_access_digest(viewer) is None
+    resp = ui_server.app.test_client().get("/api/session")
+    assert resp.status_code == 200
+    assert "letters" not in resp.get_json()
 
 
 def test_identityless_binding_refuses_orphan_recovery_files(
@@ -386,7 +579,8 @@ def test_two_real_processes_service_publishes_while_page_asks(
     key = (target.expanduser().absolute(), False, True, False, False)
     assert db._cached_bindings[key].identity is None
 
-    # 2. Real second process runs repair_sqlite_state() (service first start).
+    # 2. Real second process runs repair_sqlite_state() (service first start), draining output to files
+    #    and bounding the wait with an explicit deadline and guaranteed reap in finally.
     env = {
         **os.environ,
         "AVIBE_HOME": str(home),
@@ -398,21 +592,37 @@ def test_two_real_processes_service_publishes_while_page_asks(
         "r = repair_sqlite_state(primary_platform='avibe', include_counts=False); "
         "assert r.imported is True, r"
     )
-    proc = subprocess.Popen(
-        [sys.executable, "-c", child_code],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+    stdout_path = tmp_path / "child.stdout"
+    stderr_path = tmp_path / "child.stderr"
+    with stdout_path.open("w", encoding="utf-8") as out_fh, stderr_path.open("w", encoding="utf-8") as err_fh:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_code],
+            env=env,
+            stdout=out_fh,
+            stderr=err_fh,
+        )
+        try:
+            deadline = time.monotonic() + 30.0
+            while proc.poll() is None:
+                if time.monotonic() >= deadline:
+                    raise AssertionError("child repair_sqlite_state timed out after 30s")
+                resp = client.get("/api/session")
+                assert resp.status_code in (200, 503)
+                time.sleep(0.02)
+            returncode = proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+    assert returncode == 0, (
+        f"child failed: rc={returncode} stdout={stdout_path.read_text(encoding='utf-8')!r} "
+        f"stderr={stderr_path.read_text(encoding='utf-8')!r}"
     )
-    # While the child process is building and publishing, keep polling /api/session in the page process.
-    # It may answer 200 before/after the migration lock or 503 while the lock is held, never 500.
-    while proc.poll() is None:
-        resp = client.get("/api/session")
-        assert resp.status_code in (200, 503)
-        time.sleep(0.02)
-    stdout, stderr = proc.communicate(timeout=30)
-    assert proc.returncode == 0, f"child failed: stdout={stdout!r} stderr={stderr!r}"
     assert target.exists()
 
     # 3. After the other process published the DB: the stale engine handle fails once,

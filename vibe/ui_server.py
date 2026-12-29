@@ -12662,13 +12662,14 @@ def _existing_projects_read_engine():
     """Read-only engine for an already-present state database, or None before first start."""
     from storage.db import get_cached_sqlite_engine, resolve_sqlite_path
 
-    db_path = resolve_sqlite_path(paths.get_sqlite_state_path())
+    original = paths.get_sqlite_state_path()
+    db_path = resolve_sqlite_path(original)
     try:
         if db_path.stat().st_size == 0:
             return None
     except FileNotFoundError:
         return None
-    return get_cached_sqlite_engine(read_only=True)
+    return get_cached_sqlite_engine(original, read_only=True)
 
 
 async def _session_db(connection_scope, operation, *args, **kwargs):

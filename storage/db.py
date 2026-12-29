@@ -306,6 +306,9 @@ _cached_bindings: dict[tuple[Path, bool, bool, bool, bool], RegistryBinding] = {
 # Same process-lifetime contract as importer.ensure_sqlite_state. A replacement
 # inode is rechecked; concurrently breaking upgrades require all writers stopped.
 _checked_sqlite_paths: dict[Path, tuple[int, int]] = {}
+# Kept separate from _checked_sqlite_paths so non-application binding_read opens
+# never authorize later writers or application readers.
+_checked_binding_read_paths: dict[Path, tuple[int, int]] = {}
 
 
 def is_migration_lock_held_by_current_thread(db_path: Path | None = None) -> bool:
@@ -361,22 +364,122 @@ def get_cached_sqlite_engine(
     disposed_engines: list[Engine] = []
     try:
         with _cached_engine_lock:
+            if read_only:
+                if device_channel_release.SHIPS_V1:
+                    for writer_full in (False, True):
+                        writer_binding = _cached_bindings.get((original, False, True, False, writer_full))
+                        if writer_binding is None:
+                            continue
+                        with writer_binding._state_lock:
+                            if writer_binding.identity is not None:
+                                writer_binding.check()
+                            else:
+                                observed_path, _ = writer_binding._inspect()
+                                if observed_path != writer_binding.path:
+                                    raise IncompatibleDatabaseRevisionError(
+                                        'Registry path or identity changed since selection'
+                                    )
+                path = key[0]
+                try:
+                    observed = path.stat()
+                except FileNotFoundError:
+                    observed = None
+                if observed is None or not observed.st_size:
+                    # Never cache an un-preflighted read-only engine for an absent or zero-byte file.
+                    stale = _cached_engines.pop(key, None)
+                    if stale is not None:
+                        disposed_engines.append(stale)
+                    return _create_sqlite_engine(path, read_only=True, binding_read=binding_read)
+                identity = (observed.st_dev, observed.st_ino)
+                engine = _cached_engines.get(key)
+                if engine is not None:
+                    checked_map = _checked_binding_read_paths if binding_read else _checked_sqlite_paths
+                    if checked_map.get(path) != identity:
+                        from storage.migrations import preflight_database
+
+                        try:
+                            decision = preflight_database(
+                                path, read_only=True, application_open=not binding_read
+                            )
+                        except sqlite3.Error as exc:
+                            raise DBAPIError.instance(
+                                "SQLite compatibility preflight",
+                                None,
+                                exc,
+                                sqlite3.Error,
+                                hide_parameters=True,
+                            ) from exc
+                        if binding_read:
+                            _checked_binding_read_paths[path] = identity
+                        elif (
+                            decision.backup_revisions is None
+                            or decision.compatible_open
+                            or decision.skip_snapshot
+                        ):
+                            _checked_sqlite_paths[path] = identity
+                    return engine
+                engine = _create_sqlite_engine(path, read_only=True, binding_read=binding_read)
+                if binding_read:
+                    _checked_binding_read_paths[path] = identity
+                _cached_engines[key] = engine
+                return engine
+
             if bound:
                 other_key = (original, False, True, False, not synchronous_full)
                 existing_binding = _cached_bindings.get(key) or _cached_bindings.get(other_key)
-                if existing_binding is not None and existing_binding.identity is None:
-                    # A binding captured before the first database existed must not outlive
-                    # that file's publication. If the same resolved path now has a file,
-                    # drop its cached pools and select afresh with full admission checks;
-                    # path redirects and recovery-file errors still raise via _inspect().
-                    observed_path, observed_info = existing_binding._inspect()
-                    if observed_path == existing_binding.path and observed_info is not None:
-                        for stale_key in (key, other_key):
-                            if _cached_bindings.get(stale_key) is existing_binding:
-                                _cached_bindings.pop(stale_key, None)
-                                stale_engine = _cached_engines.pop(stale_key, None)
-                                if stale_engine is not None:
-                                    disposed_engines.append(stale_engine)
+                if existing_binding is not None:
+                    refresh_identity: tuple[int, int] | None = None
+                    with existing_binding._state_lock:
+                        if existing_binding.identity is None:
+                            observed_path, observed_info = existing_binding._inspect()
+                            if observed_path != existing_binding.path:
+                                raise IncompatibleDatabaseRevisionError(
+                                    'Registry path or identity changed since selection'
+                                )
+                            if observed_info is not None:
+                                refresh_identity = (observed_info.st_dev, observed_info.st_ino)
+                    if refresh_identity is not None:
+                        # Keep existing_binding in the cache until a candidate matching
+                        # the exact observed path and inode passes full admission.
+                        candidate = RegistryBinding(original)
+                        if (
+                            candidate.path != existing_binding.path
+                            or candidate.identity != refresh_identity
+                        ):
+                            raise IncompatibleDatabaseRevisionError(
+                                'Registry path or identity changed since selection'
+                            )
+                        new_engine = _create_sqlite_engine(
+                            original,
+                            read_only=False,
+                            binding=candidate,
+                            synchronous_full=synchronous_full,
+                        )
+                        try:
+                            with existing_binding._state_lock:
+                                if existing_binding.identity is not None:
+                                    disposed_engines.append(new_engine)
+                                    if existing_binding.identity != candidate.identity:
+                                        raise IncompatibleDatabaseRevisionError(
+                                            'Registry path or identity changed since selection'
+                                        )
+                                    existing_binding.check()
+                                else:
+                                    candidate.check()
+                                    existing_binding._retired = True
+                                    for stale_key in (key, other_key):
+                                        if _cached_bindings.get(stale_key) is existing_binding:
+                                            _cached_bindings.pop(stale_key, None)
+                                            stale_engine = _cached_engines.pop(stale_key, None)
+                                            if stale_engine is not None:
+                                                disposed_engines.append(stale_engine)
+                                    _cached_bindings[key] = candidate
+                                    _cached_engines[key] = new_engine
+                                    return new_engine
+                        except BaseException:
+                            if new_engine not in disposed_engines:
+                                disposed_engines.append(new_engine)
+                            raise
             engine = _cached_engines.get(key)
             if engine is None:
                 if bound:
@@ -395,10 +498,8 @@ def get_cached_sqlite_engine(
                         synchronous_full=synchronous_full,
                     )
                     _cached_bindings[key] = binding
-                elif binding_read:
-                    engine = _create_sqlite_engine(key[0], read_only=True, binding_read=True)
                 else:
-                    engine = create_sqlite_engine(key[0], read_only=read_only, synchronous_full=synchronous_full)
+                    engine = create_sqlite_engine(key[0], read_only=False, synchronous_full=synchronous_full)
                 _cached_engines[key] = engine
             elif bound:
                 _cached_bindings[key].check()
@@ -660,6 +761,7 @@ def dispose_cached_sqlite_engines(db_path: Path | None = None) -> None:
             _cached_engines.clear()
             _cached_bindings.clear()
             _checked_sqlite_paths.clear()
+            _checked_binding_read_paths.clear()
         else:
             # Disposing an idle pool is not opening the database. Offline
             # recovery must be able to evict it even if live storage is gone.
@@ -674,6 +776,7 @@ def dispose_cached_sqlite_engines(db_path: Path | None = None) -> None:
                 _cached_bindings.pop(key, None)
             for target in targets:
                 _checked_sqlite_paths.pop(target, None)
+                _checked_binding_read_paths.pop(target, None)
     for engine in engines:
         engine.dispose()
 
