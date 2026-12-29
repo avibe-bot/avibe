@@ -284,7 +284,7 @@ test('rc43 Row g (#6980 glow, #6977 long press, #6942, #6944, #6949, #6952): Des
     const projectToggle = desk.locator('aside button', { hasText: /Smoke Worksp/i }).first();
     await expect(projectToggle).toBeVisible({ timeout: 10_000 });
     await projectToggle.click();
-    const firstSidebarRow = desk.locator(`aside a[href="/chat/${seed.inbox_ids[0]}"]`).first();
+    const firstSidebarRow = desk.locator(`aside [data-topic="${seed.inbox_ids[0]}"]`).first();
     await expect(firstSidebarRow).toBeVisible({ timeout: 10_000 });
     await firstSidebarRow.click({ button: 'right' });
     const sidebarMenu = desk.locator('[role="menu"]').first();
@@ -589,14 +589,14 @@ test('rc43 Row g (#6980 glow, #6977 long press, #6942, #6944, #6949, #6952): Des
     const wsBtn = phone.locator('main button', { hasText: /Smoke Workspace/i }).first();
     await expect(wsBtn).toBeVisible({ timeout: 12_000 });
     await wsBtn.click();
-    const topicRowLoc = phone.locator(`main a[href="/chat/${seed.inbox_ids[0]}"]`).first();
+    const topicRowLoc = phone.locator(`main [data-topic="${seed.inbox_ids[0]}"]`).first();
     await expect(topicRowLoc).toBeVisible({ timeout: 12_000 });
-    const topicSel = `main a[href="/chat/${seed.inbox_ids[0]}"]`;
+    const topicSel = `main [data-topic="${seed.inbox_ids[0]}"]`;
 
     // (i) Move > 8px cancels long press
     await phone.evaluate((sel) => {
       const el = document.querySelector<HTMLElement>(sel)!;
-      const target = el.closest<HTMLElement>('[data-topic-row]') || el.parentElement || el;
+      const target = el;
       const r = target.getBoundingClientRect();
       target.dispatchEvent(new PointerEvent('pointerdown', {
         bubbles: true, cancelable: true, pointerType: 'touch', pointerId: 31, isPrimary: true,
@@ -617,7 +617,7 @@ test('rc43 Row g (#6980 glow, #6977 long press, #6942, #6944, #6949, #6952): Des
     // (ii) Hold still for 580ms -> topic action sheet opens, trailing click swallowed, zero selection!
     await phone.evaluate((sel) => {
       const el = document.querySelector<HTMLElement>(sel)!;
-      const target = el.closest<HTMLElement>('[data-topic-row]') || el.parentElement || el;
+      const target = el;
       const r = target.getBoundingClientRect();
       target.dispatchEvent(new PointerEvent('pointerdown', {
         bubbles: true, cancelable: true, pointerType: 'touch', pointerId: 32, isPrimary: true,
