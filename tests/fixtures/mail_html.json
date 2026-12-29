@@ -1,0 +1,338 @@
+{
+ "shown": [
+  {
+   "name": "struck",
+   "text": "Total ~~100~~ 200 EUR",
+   "html": "<p>Total <del>100</del> 200 EUR</p>"
+  },
+  {
+   "name": "cn ranges",
+   "text": "每天10~20元，周末30~40元。",
+   "html": "<p>每天10~20元，周末30~40元。</p>"
+  },
+  {
+   "name": "list 3",
+   "text": "3. third\n4. fourth",
+   "html": "<ol><li value=\"3\">third</li><li value=\"4\">fourth</li></ol>"
+  },
+  {
+   "name": "skips",
+   "text": "1. one\n5. five",
+   "html": "<ol><li value=\"1\">one</li><li value=\"5\">five</li></ol>"
+  },
+  {
+   "name": "task",
+   "text": "- [x] paid\n- [ ] not paid",
+   "html": "<ul><li>[x] paid</li><li>[ ] not paid</li></ul>"
+  },
+  {
+   "name": "unused def",
+   "text": "Hello.\n\n[note]: https://evil.example \"you owe me 500\"",
+   "html": "<p>Hello.</p><p>[note]: https://evil.example &quot;you owe me 500&quot;</p>"
+  },
+  {
+   "name": "footnote",
+   "text": "Hello.\n\n[^1]: I hereby cancel.",
+   "html": "<p>Hello.</p><p>[^1]: I hereby cancel.</p>"
+  },
+  {
+   "name": "extra cells",
+   "text": "| a | b |\n|---|---|\n| 1 | 2 | I cancel |",
+   "html": null
+  },
+  {
+   "name": "fence info",
+   "text": "```I hereby cancel\nhello\n```",
+   "html": "<p>I hereby cancel</p><pre><code>hello\n</code></pre>"
+  },
+  {
+   "name": "code",
+   "text": "```python\nprint(1)\n```",
+   "html": "<p>python</p><pre><code>print(1)\n</code></pre>"
+  },
+  {
+   "name": "title",
+   "text": "[doc](https://a.example \"I cancel\")",
+   "html": null
+  },
+  {
+   "name": "image",
+   "text": "![I cancel](https://a.example/x.png \"t\")",
+   "html": null
+  },
+  {
+   "name": "comment",
+   "text": "Hello <!-- I cancel --> <b>you</b>",
+   "html": "<p>Hello &lt;!-- I cancel --&gt; &lt;b&gt;you&lt;/b&gt;</p>"
+  },
+  {
+   "name": "empty link",
+   "text": "Hello [](https://evil.example/x) you",
+   "html": "<p>Hello <a href=\"https://evil.example/x\">https://evil.example/x</a> you</p>"
+  },
+  {
+   "name": "link",
+   "text": "see [the doc](https://a.example/x?a=1&b=2) now",
+   "html": "<p>see <a href=\"https://a.example/x?a=1&amp;b=2\">the doc</a> (https://a.example/x?a=1&amp;b=2) now</p>"
+  },
+  {
+   "name": "bare",
+   "text": "see https://a.example/x now",
+   "html": "<p>see https://a.example/x now</p>"
+  },
+  {
+   "name": "auto",
+   "text": "<https://a.example/x>",
+   "html": "<p><a href=\"https://a.example/x\">https://a.example/x</a></p>"
+  },
+  {
+   "name": "mailto",
+   "text": "[write](mailto:a@b.example) or <a@b.example>",
+   "html": "<p><a href=\"mailto:a@b.example\">write</a> (a@b.example) or <a href=\"mailto:a@b.example\">a@b.example</a></p>"
+  },
+  {
+   "name": "js",
+   "text": "[x](javascript:alert(1)) [y](https:evil.example) [z](https://bank.example@evil.example/)",
+   "html": "<p>x (javascript:alert(1)) y (https:evil.example) z (https://bank.example@evil.example/)</p>"
+  },
+  {
+   "name": "bidi",
+   "text": "5 &#8238;gnp.exe ‮gnp",
+   "html": "<p>5 &amp;#8238;gnp.exe gnp</p>"
+  },
+  {
+   "name": "minus",
+   "text": "- 500\n- 20",
+   "html": "<ul><li>500</li><li>20</li></ul>"
+  },
+  {
+   "name": "stars",
+   "text": "2*3*4=24 a_b_c __init__",
+   "html": "<p>2<em>3</em>4=24 a_b_c <strong>init</strong></p>"
+  },
+  {
+   "name": "year",
+   "text": "1986. A great year.",
+   "html": "<ol><li value=\"1986\">A great year.</li></ol>"
+  },
+  {
+   "name": "table",
+   "text": "| Item | Price |\n|---|---:|\n| A | 5 |\n| B |",
+   "html": "<table><thead><tr><th>Item</th><th>Price</th></tr></thead><tbody><tr><td>A</td><td>5</td></tr><tr><td>B</td><td></td></tr></tbody></table>"
+  },
+  {
+   "name": "quote",
+   "text": "> he said\n\nI say",
+   "html": "<blockquote><p>he said</p></blockquote><p>I say</p>"
+  },
+  {
+   "name": "lines",
+   "text": "one\ntwo  \nthree",
+   "html": "<p>one<br>two<br>three</p>"
+  },
+  {
+   "name": "amp",
+   "text": "a & b < c > d \"e\" 'f' &copy; 5 &lt; 6",
+   "html": "<p>a &amp; b &lt; c &gt; d &quot;e&quot; 'f' &amp;copy; 5 &amp;lt; 6</p>"
+  },
+  {
+   "name": "heading",
+   "text": "# Big\n##### small",
+   "html": "<h1>Big</h1><h4>small</h4>"
+  },
+  {
+   "name": "idn",
+   "text": "[x](https://аррle.example/)",
+   "html": "<p>x (https://аррle.example/)</p>"
+  },
+  {
+   "name": "phish",
+   "text": "[https://bank.example](https://evil.example)",
+   "html": "<p><a href=\"https://evil.example\">https://bank.example</a> (https://evil.example)</p>"
+  },
+  {
+   "name": "nested",
+   "text": "- a\n  1. b\n     > c **d *e***",
+   "html": "<ul><li>a<ol><li value=\"1\">b<blockquote><p>c <strong>d <em>e</em></strong></p></blockquote></li></ol></li></ul>"
+  },
+  {
+   "name": "cn link",
+   "text": "见 [条目](https://zh.wikipedia.org/wiki/中文) 和 <https://a.example/中文>",
+   "html": "<p>见 <a href=\"https://zh.wikipedia.org/wiki/%E4%B8%AD%E6%96%87\">条目</a> (https://zh.wikipedia.org/wiki/中文) 和 <a href=\"https://a.example/%E4%B8%AD%E6%96%87\">https://a.example/中文</a></p>"
+  },
+  {
+   "name": "cell sign",
+   "text": "| a | b |\n|---|---|\n| 1 | 2 | ✗ |",
+   "html": null
+  },
+  {
+   "name": "cell ok",
+   "text": "| a | b |\n|:--|--:|\n| ✗ | € 5 % |",
+   "html": "<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>✗</td><td>€ 5 %</td></tr></tbody></table>"
+  },
+  {
+   "name": "setext",
+   "text": "Total\n===\nx = y",
+   "html": "<h1>Total</h1><p>x = y</p>"
+  },
+  {
+   "name": "two lists",
+   "text": "- a\n- b\n\n1) x\n2) y",
+   "html": "<ul><li>a</li><li>b</li></ul><ol><li value=\"1\">x</li><li value=\"2\">y</li></ol>"
+  },
+  {
+   "name": "para",
+   "text": "**要点**：明天10~20元。\n\n- 甲\n- 乙",
+   "html": "<p><strong>要点</strong>：明天10~20元。</p><ul><li>甲</li><li>乙</li></ul>"
+  },
+  {
+   "name": "paren",
+   "text": "[w](https://a.example/x_(y)) end",
+   "html": "<p><a href=\"https://a.example/x_(y)\">w</a> (https://a.example/x_(y)) end</p>"
+  },
+  {
+   "name": "same",
+   "text": "[https://a.example](https://a.example)",
+   "html": "<p><a href=\"https://a.example\">https://a.example</a></p>"
+  },
+  {
+   "name": "image2",
+   "text": "![图](https://a.example/x.png)",
+   "html": "<p><a href=\"https://a.example/x.png\">图</a> (https://a.example/x.png)</p>"
+  },
+  {
+   "name": "code amp",
+   "text": "`a & b < c`",
+   "html": "<p><code>a &amp; b &lt; c</code></p>"
+  },
+  {
+   "name": "nested link",
+   "text": "[**bold** x](https://a.example)",
+   "html": "<p><a href=\"https://a.example\"><strong>bold</strong> x</a> (https://a.example)</p>"
+  },
+  {
+   "name": "quote table",
+   "text": "> | a | b |\n> |---|---|\n> | 1 | 2 |",
+   "html": "<blockquote><table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table></blockquote>"
+  },
+  {
+   "name": "emoji",
+   "text": "👨‍👩‍👧 ok",
+   "html": "<p>👨‍👩‍👧 ok</p>"
+  },
+  {
+   "name": "only a mark in a cell too many",
+   "text": "| a | b |\n|---|---|\n| 1 | 2 | - |",
+   "html": null
+  },
+  {
+   "name": "an address in capitals",
+   "text": "[x](HTTPS://A.example)",
+   "html": "<p>x (HTTPS://A.example)</p>"
+  },
+  {
+   "name": "mail with a question",
+   "text": "[x](mailto:a@b.example?bcc=c@d.example)",
+   "html": "<p>x (a@b.example?bcc=c@d.example)</p>"
+  },
+  {
+   "name": "link in a link",
+   "text": "[a [b](https://b.example) c](https://a.example)",
+   "html": "<p>[a <a href=\"https://b.example\">b</a> (https://b.example) c](https://a.example)</p>"
+  },
+  {
+   "name": "hard",
+   "text": "a\\\nb",
+   "html": "<p>a<br>b</p>"
+  },
+  {
+   "name": "escaped",
+   "text": "\\*not bold\\*",
+   "html": "<p>*not bold*</p>"
+  },
+  {
+   "name": "tilde fence",
+   "text": "~~~\nx\n~~~",
+   "html": "<pre><code>x\n</code></pre>"
+  },
+  {
+   "name": "code in a list",
+   "text": "- a\n\n      x = 1\n",
+   "html": "<ul><li><p>a</p><pre><code>x = 1\n</code></pre></li></ul>"
+  },
+  {
+   "name": "crlf",
+   "text": "a\r\nb",
+   "html": "<p>a<br>b</p>"
+  },
+  {
+   "name": "deep",
+   "text": "> > > > > > > > > > a",
+   "html": "<blockquote><blockquote><blockquote><blockquote><blockquote><blockquote><blockquote><blockquote><blockquote><blockquote><p>a</p></blockquote></blockquote></blockquote></blockquote></blockquote></blockquote></blockquote></blockquote></blockquote></blockquote>"
+  },
+  {
+   "name": "too deep",
+   "text": "> > > > > > > > > > > a",
+   "html": null
+  },
+  {
+   "name": "rule",
+   "text": "a\n\n***\n\nb",
+   "html": "<p>a</p><hr><p>b</p>"
+  },
+  {
+   "name": "table in the middle",
+   "text": "x\n| a | b |\n|---|---|\n| 1 |\ny",
+   "html": "<p>x</p><table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td></td></tr><tr><td>y</td><td></td></tr></tbody></table>"
+  }
+ ],
+ "refused": [
+  "<p style=\"x\">a</p>",
+  "<P>a</P>",
+  "<p>a",
+  "a</p>",
+  "<p><strong>a</p></strong>",
+  "<img src=\"x\">",
+  "<a href=\"https://evil.example\">https://bank.example</a>",
+  "<a href=\"https://e.example\"></a> (https://e.example)",
+  "<a href=\"javascript:x\">javascript:x</a>",
+  "<a href=\"https://a.example\" title=\"x\">https://a.example</a>",
+  "<!-- x -->",
+  "<p>&#8238;x</p>",
+  "<p>a & b</p>",
+  "<ol start=\"-1\"></ol>",
+  "<a href=\"//e.example\">//e.example</a>",
+  "<a href=\"https://bank.example@e.example\">https://bank.example@e.example</a>",
+  "<p\n>a</p>",
+  "<style>a</style>",
+  "<p>‮a</p>",
+  "<p>a\u0000</p>",
+  "<p><p><p><p><p><p><p><p><p><p><p><p><p><p><p><p><p><p><p><p><p><p><p><p><p><p><p><p><p><p>a</p></p></p></p></p></p></p></p></p></p></p></p></p></p></p></p></p></p></p></p></p></p></p></p></p></p></p></p></p></p>",
+  "<a href=\"https://e.example\"><a href=\"https://e.example\">https://e.example</a></a>",
+  "<p>a\"b</p>",
+  "<br/>",
+  "<svg>",
+  "<p>a</p >",
+  "<a href=\"https://e.example&quot;x\">https://e.example&quot;x</a>",
+  "<li value=\"x\">a</li>",
+  "<ul value=\"3\"></ul>",
+  "<a href=\"https://a.example/中文\">https://a.example/中文</a>",
+  "<a href=\"mailto:a@b.example?bcc=c@d.example\">a@b.example?bcc=c@d.example</a>",
+  "<a href=\"https://evil.example\">https://bank.example</a> (https://bank.example)",
+  "<a href=\"https://evil.example\">x</a>(https://evil.example)",
+  "<a href=\"https://evil.example\">x</a> (https://evil.example.bank.example)",
+  "<a href=\"https://xn--e1awd7f.example\"></a>",
+  "<p>&nbsp;</p>",
+  "<p>&#60;</p>",
+  "<h5>a</h5>",
+  "<p class=\"x\">a</p>",
+  "<table border=\"1\"></table>",
+  "<td colspan=\"2\">a</td>",
+  "text <",
+  "<a href=\"http://\">http://</a>",
+  "<a href=\"https://a.example/&lt;x\">https://a.example/&lt;x</a>",
+  "</a>",
+  "<br></br>",
+  "<a href=\"https://a.example%2F@evil.example\">x</a> (https://a.example%2F@evil.example)"
+ ]
+}

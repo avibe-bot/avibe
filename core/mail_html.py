@@ -1,0 +1,190 @@
+"""Ordinary mail that goes out formatted (mail contract, E9 to E14): the Markdown a partner wrote, made into HTML once, at home.
+
+What his user sees on the card is this HTML, and it is what leaves, beside the text itself. The text is the plain part of the mail, whole. So nothing
+may stand in it that the HTML does not show: `render` holds the two against each other, character by character, and gives none where they differ. Then
+the letter is shown, and goes, as bare text.
+"""
+from __future__ import annotations
+
+import html
+import re
+import unicodedata
+from urllib.parse import unquote
+
+from markdown_it import MarkdownIt
+from markdown_it.rules_block.table import escapedSplit
+from mdurl import encode
+
+TEXT, SIZE, DEPTH, CELLS, RUNS, MARKS = 32 * 1024, 256 * 1024, 10, 5000, 2000, 1000
+#: What Markdown takes for itself, and what we put round an address. Everything else that was written has to be seen.
+_SIGNS = frozenset("*_~`#>|[]()!\\-+<")
+_UNSEEN = re.compile("[\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff\x00-\x08\x0b-\x1f\x7f-\x9f]")  # Not the joiners: 👨‍👩‍👧 is one.
+_DEEP = re.compile(r"^(?:[ \t]*(?:>|[*+-](?=[ \t])|\d{1,9}[.)](?=[ \t]))){%d}" % (DEPTH + 1), re.M)
+_HREF = re.compile(r"(?:https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#](?:(?![\\\"<>])[!-~])*)?|mailto:(?:(?![\\\"<>?@])[!-~])+@[A-Za-z0-9.-]+)\Z")
+_PLAIN = {"paragraph": "p", "blockquote": "blockquote", "bullet_list": "ul", "ordered_list": "ol", "table": "table", "thead": "thead", "tbody": "tbody", "tr": "tr", "th": "th", "td": "td"}
+_INLINE = {"strong": "strong", "em": "em", "s": "del"}
+
+# The rules that swallow words are off: a definition that nobody uses, an entity, raw HTML. Such things are the words that they are.
+_MD = MarkdownIt("commonmark", {"html": False, "maxNesting": 100}).enable(["table", "strikethrough"]).disable(["reference", "entity", "html_inline", "html_block"])
+_MD.normalizeLink = _MD.normalizeLinkText = lambda url: url  # As he wrote it. `_address` makes of it what a browser takes.
+_MD.validateLink = lambda url: True  # And says what is none.
+
+
+def clean(text: str) -> str:
+    """Before anything of it is kept: line ends as they should be, and no sign that turns the writing or that nobody can see."""
+    return _UNSEEN.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def _bounded(text: str) -> bool:
+    return len(text.encode()) <= TEXT and not _DEEP.search(text) and len(re.findall(r"[*_~]+", text)) <= RUNS and text.count("[") <= MARKS and text.count("|") <= CELLS
+
+
+def _address(url: str) -> str | None:
+    href = encode(url)
+    return href if _HREF.match(href) else None
+
+
+class _No(Exception):
+    """It cannot be shown whole."""
+
+
+def render(text: str) -> str | None:
+    """None: as bare text. ``text`` as `clean` gives it."""
+    if not _bounded(text):
+        return None
+    try:
+        page, said, gone = _draw(text, _MD.parse(text))
+    except (_No, RecursionError, IndexError, ValueError):
+        return None
+    kept = "\n".join(line for n, line in enumerate(text.split("\n")) if n not in gone)
+    return page if len(page.encode()) <= SIZE and _seen(said) == _seen(kept) else None
+
+
+def _seen(text: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFC", text) if not c.isspace() and c not in _SIGNS)
+
+
+def _draw(text: str, tokens) -> tuple[str, str, set[int]]:
+    """The HTML; in their order the words that it shows; and the lines that are nothing but a mark: under a heading, under the head of a table."""
+    out, said, gone, cells, depth, columns = [], [], set(), 0, 0, 0
+    lines = text.split("\n")
+    write = lambda words: (out.append(html.escape(words, quote=False).replace('"', "&quot;")), said.append(words))
+    for token in tokens:
+        depth += token.nesting
+        if depth > DEPTH * 2:
+            raise _No
+        kind = token.type.rpartition("_")[0]
+        if token.type == "inline":
+            _words(token.children, out, said, write)
+        elif token.type in ("fence", "code_block"):
+            if info := (token.info or "").strip():
+                out.append("<p>"), write(info), out.append("</p>")
+            out.append("<pre><code>"), write(token.content), out.append("</code></pre>")
+        elif token.type == "hr":
+            out.append("<hr>")
+        elif kind == "heading":
+            if token.nesting == 1 and token.markup in ("=", "-"):
+                gone.add(token.map[1] - 1)
+            out.append(f"<{'/' * (token.nesting < 0)}h{min(int(token.tag[1]), 4)}>")
+        elif kind == "list_item":
+            number = token.nesting == 1 and token.info
+            out.append(f'<li value="{int(number)}">' if number else f"<{'/' * (token.nesting < 0)}li>")
+            said.append(f"{number}{token.markup}" if number else "")
+        elif kind in _PLAIN:
+            if kind == "table" and token.nesting == 1:
+                gone.add(token.map[0] + 1)
+                columns = len(_cells(lines[token.map[0]]))
+            elif kind == "tr" and token.nesting == 1:
+                cells += columns
+                if cells > CELLS or len(_cells(lines[token.map[0]])) > columns:
+                    raise _No  # A cell too many is shown nowhere.
+            if not token.hidden:
+                out.append(f"<{'/' * (token.nesting < 0)}{_PLAIN[kind]}>")
+        else:
+            raise _No
+    return "".join(out), "".join(said), gone
+
+
+def _cells(line: str) -> list[str]:
+    found = escapedSplit(re.sub(r"^[\s>]*", "", line).strip())
+    return found[bool(found and not found[0].strip()):len(found) - bool(len(found) > 1 and not found[-1].strip())]
+
+
+def _words(children, out, said, write) -> None:
+    link = None
+    for token in children:
+        kind = token.type.rpartition("_")[0]
+        if token.type == "text":
+            write(token.content)
+        elif token.type == "code_inline":
+            out.append("<code>"), write(token.content), out.append("</code>")
+        elif token.type in ("softbreak", "hardbreak"):
+            out.append("<br>")
+        elif kind in _INLINE:
+            out.append(f"<{'/' * (token.nesting < 0)}{_INLINE[kind]}>")
+        elif token.type == "image":
+            if token.attrs.get("title") or any(each.type not in ("text", "softbreak") for each in token.children or ()):
+                raise _No
+            said.append(token.content)
+            _link(token.attrs["src"], token.content, html.escape(token.content, quote=False).replace('"', "&quot;"), out, said)
+        elif token.type == "link_open":
+            if token.attrs.get("title") or link:
+                raise _No
+            link = token, len(out), len(said)
+        elif token.type == "link_close":
+            opened, at, heard = link
+            words, link = "".join(out[at:]), None
+            del out[at:]
+            _link(opened.attrs["href"], "".join(said[heard:]), words, out, said, itself=opened.markup == "autolink")
+        else:
+            raise _No
+
+
+def _link(url: str, plain: str, words: str, out, said, *, itself=False) -> None:
+    """The words, and behind them the address as it was written, unless they are that address. One that is no address of the web is no link."""
+    bare, href = url.removeprefix("mailto:"), _address(url)
+    if not itself:
+        said.append(url)
+    shown = html.escape(bare, quote=False).replace('"', "&quot;")
+    if not plain.strip():
+        plain, words = bare, shown
+    open_, close = (f'<a href="{html.escape(href)}">', "</a>") if href else ("", "")
+    out.append(f"{open_}{words}{close}" + ("" if plain.strip() in (url, bare) else f" ({shown})"))
+
+
+# ---- what avibe.bot takes, said once more here: the same list, for the tests and before the page draws it
+
+_TAGS = ("p", "strong", "em", "del", "h1", "h2", "h3", "h4", "ul", "ol", "li", "blockquote", "pre", "code", "table", "thead", "tbody", "tr", "th", "td", "a")
+_TOKEN = re.compile(r'<(/?)(' + "|".join(_TAGS) + r')(?: (value|href)="([^"<>]*)")?>|<(br|hr)>|([^<>&"]+)|(&(?:amp|lt|gt|quot);)')
+
+
+def check(page: str) -> bool:
+    """Exactly what `render` writes, in its one spelling. No parser of HTML: whatever is not so is refused."""
+    if len(page.encode()) > SIZE or _UNSEEN.search(page):
+        return False
+    at, stack, link = 0, [], None
+    while at < len(page):
+        found = _TOKEN.match(page, at)
+        if not found:
+            return False
+        close, tag, name, value, *_ = found.groups()
+        at = found.end()
+        if tag and not close:
+            if (name == "href") != (tag == "a") or name == "value" and (tag != "li" or not re.fullmatch(r"\d{1,9}", value)) or len(stack) >= DEPTH * 2 + 6:
+                return False
+            if tag == "a":
+                if link or not _HREF.match(html.unescape(value)):
+                    return False
+                link = html.unescape(value), at
+            stack.append(tag)
+        elif tag:
+            if name or not stack or stack.pop() != tag:
+                return False
+            if tag == "a":
+                href, words = link[0], html.unescape(re.sub(r"<[^>]*>", "", page[link[1]:found.start()]))
+                same = lambda shown: unquote(shown) in (unquote(href), unquote(href).removeprefix("mailto:"))
+                behind = re.match(r" \(((?:[^<>()]|\([^<>()]*\))*)\)", page[at:at + 4200])
+                if not words.strip() or not same(words.strip()) and not (behind and same(html.unescape(behind[1]))):
+                    return False
+                link = None
+    return not stack
