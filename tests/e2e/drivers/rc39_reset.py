@@ -200,6 +200,21 @@ def history(db):
         f'SELECT id,context_seq,content_json,metadata_json FROM {table} WHERE session_id=? AND context_seq IS NOT NULL')}
 
 
+def reset_receipt(db, before):
+    # A fifth row alone does not establish a reset. Check the committed cut and the exact
+    # original records independently, including when a later browser assertion fails.
+    cuts = rows(db, '''SELECT context_seq, json_extract(content_json, '$.mode'),
+        json_extract(content_json, '$.first_kept_seq'), json_extract(content_json, '$.summary')
+        FROM agent_events WHERE session_id=? AND event_type='context_compaction' ''')
+    head = max(row[2] for row in before) + 1
+    cut = cuts == [(head, 'dropped', head, '')]
+    after = history(db)
+    preserved = before <= after
+    mark('reset-storage', cuts=len(cuts), exact_cut=cut, original_rows=len(before),
+         preserved=preserved, added_rows=len(after - before))
+    return cut and preserved and len(after) == len(before) + 1
+
+
 def completed(db):
     return len(rows(db, "SELECT id FROM session_turns WHERE session_id=? AND state='terminal' AND terminal_outcome='completed'"))
 
@@ -367,14 +382,17 @@ def run(args, home, model):
             '--base-url', api.url, '--session-id', SID, '--lang', 'en'], capture_output=True, timeout=120)
         if result.returncode:
             report_errors(result.stderr.decode(errors='replace'))
+            try:
+                reset_receipt(db, before)
+            except Exception as diagnostic:
+                mark('reset-storage-unavailable', kind=type(diagnostic).__name__)
             raise RuntimeError('browser-confirm')
         proof = json.loads(result.stdout)
         assert proof['ok'] and proof['clipboard_isolated'] and not proof['screenshots_saved']
         mark('browser-passed', failure_rows=proof['api_transcript_error_rows'], dividers=proof['api_reset_divider_rows'],
              clipboard=proof['clipboard_stubbed_paths'], captures=0)
+        assert reset_receipt(db, before)
         advance('fresh', expected)
-        assert before <= history(db)
-        assert len(rows(db, "SELECT id FROM agent_events WHERE session_id=? AND event_type='context_compaction'")) == 1
         mark('fresh-request')
         api.send(AFTER)
         wait('post-reset answer', lambda: completed(db) == 2)

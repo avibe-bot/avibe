@@ -17,6 +17,7 @@ Safety boundaries:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
 import re
 import sys
@@ -25,6 +26,93 @@ from urllib.parse import quote, urlparse
 from playwright.sync_api import Page, sync_playwright
 
 SAFE_STATE_RE = re.compile(r"^[A-Za-z0-9_:-]+$")
+HTTP_STATUS_RE = re.compile(r"status of (\d{3})\b")
+
+API_AREA_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("/api/vault", "api_vault"),
+    ("/api/models", "api_models"),
+    ("/api/sessions", "api_sessions"),
+    ("/api/bots", "api_bots"),
+    ("/api/inbox", "api_inbox"),
+    ("/api/version", "api_version"),
+    ("/api/update", "api_version"),
+    ("/api/remote", "api_remote"),
+    ("/api/devices", "api_remote"),
+    ("/api/mail", "api_mail"),
+    ("/api/show", "api_show"),
+    ("/api/push", "api_push"),
+    ("/api/notifications", "api_push"),
+    ("/api/skills", "api_harness"),
+    ("/api/mcp", "api_harness"),
+    ("/api/harness", "api_harness"),
+    ("/api/apps", "api_apps"),
+    ("/api/files", "api_apps"),
+    ("/api/voice", "api_voice"),
+    ("/api/speech", "api_voice"),
+    ("/api/events", "api_stream"),
+    ("/api/config", "api_core"),
+    ("/api/status", "api_core"),
+    ("/api/session", "api_core"),
+    ("/api/projects", "api_projects"),
+    ("/api/agents", "api_agents"),
+    ("/api/channels", "api_channels"),
+    ("/api/permissions", "api_access"),
+    ("/api/access", "api_access"),
+)
+
+
+def _classify_http_area(url: str) -> str:
+    path = urlparse(url).path or "/"
+    for prefix, tag in API_AREA_PREFIXES:
+        if path == prefix or path.startswith(prefix + "/"):
+            return tag
+    if path.startswith("/api/"):
+        return "api_other"
+    return "asset"
+
+
+def _classify_console_error(text: str) -> str:
+    match = HTTP_STATUS_RE.search(text)
+    if match:
+        return f"ce_http_{match.group(1)}"
+    if "ERR_BLOCKED_BY_CLIENT" in text:
+        return "ce_blocked"
+    if "ERR_ABORTED" in text:
+        return "ce_aborted"
+    if "net::ERR_" in text:
+        return "ce_net"
+    if "ErrorBoundary" in text or "The above error occurred" in text or "Uncaught" in text:
+        return "ce_react_boundary"
+    if "Warning:" in text or "same key" in text:
+        return "ce_react_warn"
+    if "[AuthGuard]" in text:
+        return "ce_auth"
+    if "[inbox]" in text:
+        return "ce_inbox"
+    if "[API]" in text:
+        return "ce_api"
+    if "Failed to check version" in text or "Failed to load config" in text or "desktop update" in text:
+        return "ce_version"
+    if "Failed to fetch status" in text:
+        return "ce_status"
+    if "[vault]" in text:
+        return "ce_vault"
+    if "Content Security Policy" in text or "Refused to " in text:
+        return "ce_csp"
+    return "ce_other"
+
+
+def _format_browser_error_state(
+    console_buckets: Counter[str],
+    http_buckets: Counter[str],
+    net_buckets: Counter[str],
+) -> str:
+    total = sum(console_buckets.values())
+    parts = [f"c:{total}"]
+    for counter, limit in ((console_buckets, 4), (http_buckets, 6), (net_buckets, 3)):
+        for key, count in sorted(counter.items(), key=lambda item: (-item[1], item[0]))[:limit]:
+            parts.append(f"{key}:{count}")
+    return "-".join(parts)
 
 COPY = {
     "en": {
@@ -117,7 +205,9 @@ def run_check(
 
     chat_url = f"{base}/chat/{quote(session_id, safe='')}"
     reset_path = f"/api/sessions/{quote(session_id, safe='')}/reset"
-    console_errors: list[str] = []
+    console_buckets: Counter[str] = Counter()
+    http_error_buckets: Counter[str] = Counter()
+    net_error_buckets: Counter[str] = Counter()
     page_errors: list[str] = []
 
     with sync_playwright() as pw:
@@ -139,14 +229,36 @@ def run_check(
             if req_url.startswith(("data:", "blob:", "about:")) or _is_loopback(req_url):
                 route.continue_()
             else:
+                net_error_buckets["net_fenced"] += 1
                 route.abort("blockedbyclient")
 
         context.route("**/*", _route_fence)
 
         page = context.new_page()
         page.set_default_timeout(timeout_ms)
-        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
-        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        def _on_console(msg) -> None:
+            if msg.type == "error":
+                console_buckets[_classify_console_error(msg.text)] += 1
+
+        def _on_response(resp) -> None:
+            if resp.status >= 400:
+                area = _classify_http_area(resp.url)
+                http_error_buckets[f"http_{area}_{resp.status}"] += 1
+
+        def _on_request_failed(req) -> None:
+            err = str(req.failure or "")
+            if "ERR_BLOCKED_BY_CLIENT" in err:
+                return
+            if "ERR_ABORTED" in err:
+                net_error_buckets["net_aborted"] += 1
+            else:
+                net_error_buckets["net_failed"] += 1
+
+        page.on("console", _on_console)
+        page.on("response", _on_response)
+        page.on("requestfailed", _on_request_failed)
+        page.on("pageerror", lambda err: page_errors.append(type(err).__name__))
 
         stage = "init"
         try:
@@ -274,7 +386,11 @@ def run_check(
                 f"api_reset_divider_rows_after:{len(reset_rows_after)}",
             )
             stage = "check_browser_errors"
-            _assert(not console_errors, f"console_error_count:{len(console_errors)}")
+            console_error_total = sum(console_buckets.values())
+            _assert(
+                console_error_total == 0,
+                _format_browser_error_state(console_buckets, http_error_buckets, net_error_buckets),
+            )
             _assert(not page_errors, f"page_error_count:{len(page_errors)}")
 
             return {
@@ -291,7 +407,7 @@ def run_check(
                 "reset_at": reset_body["reset_at"],
                 "divider_visible_after_reload": True,
                 "reset_button_gone_after_reset": True,
-                "console_error_count": len(console_errors),
+                "console_error_count": console_error_total,
                 "page_error_count": len(page_errors),
                 "clipboard_isolated": True,
                 "clipboard_stubbed_paths": ["navigator.clipboard", "document.execCommand"],
