@@ -1,0 +1,26 @@
+name: One check of who-waits-2
+on:
+  push:
+    branches: [check/who-waits-2]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0,1,2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.7"
+      - run: uv sync --locked --no-install-project --python 3.12
+      - run: |
+          mkdir out
+          printf '%s\n' tests/test_matters.py tests/test_closing_slip.py tests/test_vibey_agent.py tests/test_who.py tests/test_speaking_texts.py tests/test_every_session_ends.py tests/test_sqlite_migration_policy.py tests/test_sqlite_predecessor_contract.py tests/test_read_only_query.py tests/test_todos_partner.py tests/test_message_todo_plan.py tests/test_cli_task_command.py tests/test_whose_note.py tests/test_runtime_work_supervisor.py tests/test_scheduled_tasks.py tests/test_watches.py tests/test_empty_topic.py tests/test_vibey_bot_reply_prompt.py | awk 'NR%3==${{ matrix.shard }}' | xargs -P 4 -I{} bash check_one_file.sh {}
+          [ ! -f failed ] || { for f in $(cat failed); do echo "##### $f"; tail -300 out/$(echo $f | tr / _).txt; done; exit 1; }
