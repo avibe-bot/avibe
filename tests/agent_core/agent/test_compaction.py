@@ -2314,6 +2314,24 @@ async def test_only_the_accepted_overflow_view_is_published_before_its_output(en
     assert good.requests[0].messages[:-1] == expected
 
 
+async def test_a_cut_made_in_several_tries_links_to_a_row_that_exists():
+    store = InMemoryTranscriptStore()
+    await _history_on_a_large_window(store, [3_000] * 40)
+
+    class Smaller(Model):
+        async def stream(self, request, cancel):
+            self.requests.append(deepcopy(request))
+            yield OVERFLOW if is_checkpoint(request) or len(_calls(request)) > self.limit else Done(assistant("noted"))
+
+    for turn, limit in enumerate((12, 2)):
+        model = Smaller(); model.limit = limit
+        events = await run(make_agent(model, store=store, selection=LARGE), "go on", row=f"t{turn}")
+        assert events[-1].reason == "completed"
+        assert sum(len(_calls(r)) > limit for r in model.conversation_requests) > 1  # more than one try
+    cuts = [row for row in await store.load("session") if row.kind == "compaction"]
+    assert [cut.payload["previous_compaction_id"] for cut in cuts] == [None, *(cut.row_id for cut in cuts[:-1])]
+
+
 @pytest.mark.parametrize("stop", ["stop", "refusal"])
 async def test_an_empty_done_accepts_the_smaller_overflow_view(stop):
     # No delta precedes a quiet tick or silent refusal. Losing the accepted cut makes every tick pay again

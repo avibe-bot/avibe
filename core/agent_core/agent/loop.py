@@ -3813,6 +3813,9 @@ class Agent:
             dropped = await self._dropped(view, cut, carry=False, window=plan.window)
         payload, after = await self._compaction(request, view, plan, cut, **dropped, hosted=hosted)
         if pending is not None:
+            if pending.drop is not None:
+                # It takes the place of the provisional cut, whose own row is never written.
+                payload = {**payload, "previous_compaction_id": pending.drop["previous_compaction_id"]}
             pending.drop = payload
             return True
         if smaller_than is not None:
