@@ -45,7 +45,7 @@ def response_wav():
 @pytest.mark.parametrize("transition", ["stop_enable", "disable", "revoke"])
 @pytest.mark.parametrize("boundary", [
     "handshake_before_101", "handshake_after_101", "hello_wake", "before_open",
-    "transcribe_chat", "chat_speech", "before_tts", "playback", "writer", "open_response",
+    "transcribe_chat", "control_read", "chat_speech", "before_tts", "playback", "writer", "open_response",
 ])
 async def test_scope_cuts_off_host_and_device_effects_at_async_boundaries(tmp_path, monkeypatch, boundary, transition, short_device_dir):
     tmp_path = short_device_dir
@@ -101,10 +101,13 @@ async def test_scope_cuts_off_host_and_device_effects_at_async_boundaries(tmp_pa
             payload = {}
         elif action == "transcribe":
             await barrier("transcribe_chat")
-            payload = {"text": "你好"}
-        elif action == "chat":
+            payload = {"text": "声音大一点" if boundary == "control_read" else "你好"}
+        elif action == "chat_stream":
             await barrier("chat_speech")
-            payload = {"text": "你好。", "request_id": args["request_id"]}
+            events = [{"event": "sentence", "text": "你好。", "at_ns": time.monotonic_ns()},
+                      {"event": "result", "result": result({"ok": True, "request_id": args["request_id"]})}]
+            return web.Response(text="".join(json.dumps(event) + "\n" for event in events),
+                                content_type="application/x-ndjson")
         elif action == "speech":
             await barrier("before_tts")
             payload = {"audio": response_wav()}
@@ -192,8 +195,10 @@ async def test_scope_cuts_off_host_and_device_effects_at_async_boundaries(tmp_pa
         async with client.ws_connect(f"http://127.0.0.1:{port}/device/ws", headers={
             "Device-Id": "board", "Authorization": "Bearer " + token,
         }) as ws:
-            await ws.send_json({"type": "hello", "version": 2, "audio_params": AUDIO,
-                                "features": {"avibe_voice": 1}})
+            features = {"avibe_voice": 1}
+            if boundary == "control_read":
+                features.update(mcp=True, avibe_voice_mcp=1)
+            await ws.send_json({"type": "hello", "version": 2, "audio_params": AUDIO, "features": features})
             first = await ws.receive(timeout=3)
             if first.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}:
                 return
@@ -224,6 +229,12 @@ async def test_scope_cuts_off_host_and_device_effects_at_async_boundaries(tmp_pa
                         for pcm in [voiced] * 3 + [b"\0" * 1920] * 14:
                             await ws.send_bytes(codec.encode(pcm))
                             await asyncio.sleep(0.003)
+                elif control["type"] == "mcp":
+                    assert control["payload"]["params"]["name"] == "self.get_device_status"
+                    await barrier("control_read")
+                    await ws.send_json({**control, "payload": {
+                        "jsonrpc": "2.0", "id": control["payload"]["id"], "result": {"isError": False,
+                            "content": [{"type": "text", "text": json.dumps({"audio_speaker": {"volume": 40}})}]}}})
                 elif control["type"] == "tts":
                     assert control["state"] == "start"
                     await ws.send_json({**control, "type": "playback", "state": "started"})
