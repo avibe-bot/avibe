@@ -476,10 +476,12 @@ def main() -> int:
                         outcome = "handover_failed"
                         break
                 try:
-                    st, body = api.get_raw("/ready", timeout=1.5)
-                    if st == 200 and body.get("ready") is True and body.get("version") == v2_spec.package_version:
-                        outcome = "ready"
-                        break
+                    st_r, r_body = api.get_raw("/ready", timeout=1.5)
+                    if st_r == 200 and r_body.get("ready") is True:
+                        st_v, v_body = api.get_raw("/api/version", timeout=1.5)
+                        if st_v == 200 and v_body.get("current") == v2_spec.package_version:
+                            outcome = "ready"
+                            break
                 except Exception:
                     pass
                 time.sleep(0.2)
