@@ -8,6 +8,7 @@ import { passkeyChangeBlockedMessage } from '@/lib/vaultPasskeyChange';
 import {
   formatVaultPasskeyFact,
   formatVaultPasskeyName,
+  formatVaultPasskeyNameTag,
   isPasskeyPlaceUnidentified,
   isPasskeyStandardDrifted,
   isPasskeyStopped,
@@ -122,6 +123,7 @@ function PasskeyRowItem({
       ? t('vaults.settings.passkey.faultDriftedBadge')
       : null;
   const factLine = formatVaultPasskeyFact(vaultKey, t, language);
+  const nameTag = formatVaultPasskeyNameTag(vaultKey, beside);
 
   return (
     <li className="flex flex-col gap-1.5 py-3">
@@ -129,6 +131,11 @@ function PasskeyRowItem({
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-passkey-body font-medium text-foreground">
             {formatVaultPasskeyName(vaultKey, t, language, beside)}
+            {nameTag ? (
+              <span className="font-mono text-2xs font-normal text-muted">
+                {nameTag}
+              </span>
+            ) : null}
             {badge ? (
               <Badge variant="success" className="px-1.5 py-0 text-2xs">
                 <Check className="size-2.5" />

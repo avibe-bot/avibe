@@ -10,6 +10,7 @@ import {
   deriveVaultKeyNoticeState,
   formatVaultPasskeyFact,
   formatVaultPasskeyName,
+  formatVaultPasskeyNameTag,
   formatVaultPasskeyShort,
   hasUnverifiedPasskeyIndependence,
   isPasskeyPlaceUnidentified,
@@ -64,6 +65,41 @@ describe('vaultPasskeys dynamic naming, facts, and notice derivation', () => {
     expect(nameA).toMatch(/\d{1,2}:\d{2}/);
     expect(formatVaultPasskeyShort(sameDayB, tZh, 'zh', sameDayA, now)).toMatch(/\d{1,2}:\d{2} 那把/);
     expect(formatVaultPasskeyShort(sameDayB, tEn, 'en', sameDayA, now)).toMatch(/\d{1,2}:\d{2} passkey/);
+  });
+
+  it('returns a normalized 4-hex name_tag only when two keys share the same local creation day', () => {
+    const day1Morning = new Date(2026, 11, 29, 9, 15).toISOString();
+    const day1Afternoon = new Date(2026, 11, 29, 14, 20).toISOString();
+    const day0Morning = new Date(2026, 11, 28, 9, 15).toISOString();
+
+    const first = makeKey({ id: 'k1', created_at: day1Morning, name_tag: '3f9c' });
+    const sameDaySecond = makeKey({ id: 'k2', created_at: day1Afternoon, name_tag: ' A1B2 ' });
+    const otherDaySecond = makeKey({ id: 'k3', created_at: day0Morning, name_tag: 'a1b2' });
+    const legacySameDay = makeKey({ id: 'k4', created_at: day1Afternoon, name_tag: null });
+
+    // Single key (no sibling or self): never shown.
+    expect(formatVaultPasskeyNameTag(first)).toBeNull();
+    expect(formatVaultPasskeyNameTag(first, null)).toBeNull();
+    expect(formatVaultPasskeyNameTag(first, first)).toBeNull();
+
+    // Two keys on different local days: never shown.
+    expect(formatVaultPasskeyNameTag(first, otherDaySecond)).toBeNull();
+    expect(formatVaultPasskeyNameTag(otherDaySecond, first)).toBeNull();
+
+    // Two keys on the same local day: normalized lowercase 4-hex tag for each valid key.
+    expect(formatVaultPasskeyNameTag(first, sameDaySecond)).toBe('3f9c');
+    expect(formatVaultPasskeyNameTag(sameDaySecond, first)).toBe('a1b2');
+
+    // Legacy key without name_tag on the same day shows nothing; sibling with valid tag still shows its tag.
+    expect(formatVaultPasskeyNameTag(first, legacySameDay)).toBe('3f9c');
+    expect(formatVaultPasskeyNameTag(legacySameDay, first)).toBeNull();
+    expect(formatVaultPasskeyNameTag(makeKey({ id: 'k5', created_at: day1Afternoon, name_tag: undefined }), first)).toBeNull();
+
+    // Malformed name_tag or invalid timestamp is rejected.
+    for (const badTag of ['', '   ', '3f9', '3f9c0', 'zzzz', '3f9g', '3f-c']) {
+      expect(formatVaultPasskeyNameTag({ ...first, name_tag: badTag }, sameDaySecond)).toBeNull();
+    }
+    expect(formatVaultPasskeyNameTag({ ...first, created_at: 'not-a-date' }, sameDaySecond)).toBeNull();
   });
 
   it('uses known provider place names and flags unverified/unplaced keys honestly', () => {

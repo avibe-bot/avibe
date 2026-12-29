@@ -10,6 +10,7 @@ import { isTwoPasskeysManagementEnabled } from './vaultTwoPasskeysGate';
 
 const LATIN_EDGE = { start: /^(?=\w)/, end: /(?<=\w)$/ };
 const RECORD_ONLY_FIELDS = ['scheme', 'record_meta', 'dek_nonce', 'wrapped_dek'] as const;
+const PASSKEY_NAME_TAG_RE = /^[0-9a-f]{4}$/i;
 
 /** Set an ASCII/Latin/digit token cleanly into Chinese prose with surrounding spaces where needed. */
 function setIntoZh(name: string): string {
@@ -124,6 +125,23 @@ export function formatVaultPasskeyName(
     return t('vaults.settings.passkey.nameFromDateTime', { day, time });
   }
   return t('vaults.settings.passkey.nameFromDate', { day });
+}
+
+/**
+ * Quiet 4-lowercase-hex tag from the passkey's password-manager name, shown in Settings ONLY
+ * when two keys share the same local creation day so the user can tell them apart in Passwords.
+ */
+export function formatVaultPasskeyNameTag(
+  key: Pick<VaultPasskeyKeySummary, 'id' | 'created_at' | 'name_tag'>,
+  beside?: Pick<VaultPasskeyKeySummary, 'id' | 'created_at'> | null,
+): string | null {
+  if (typeof key.name_tag !== 'string') return null;
+  const trimmed = key.name_tag.trim();
+  if (!PASSKEY_NAME_TAG_RE.test(trimmed)) return null;
+  if (beside == null || beside.id === key.id || !isSameLocalDay(key.created_at, beside.created_at)) {
+    return null;
+  }
+  return trimmed.toLowerCase();
 }
 
 /** Passkey name formatted for inline prose: e.g. ` 1Password ` or `「12 月 27 日建的通行密钥」` in zh. */
