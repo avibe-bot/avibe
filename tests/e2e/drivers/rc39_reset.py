@@ -28,6 +28,8 @@ BACK = 'question-after-rollback-613'
 FIXTURE = 'synthetic-file-result-614'
 READ_ID = 'toolu_read_fixture'
 SEED_ANSWER = 'seed-reply-615'
+FRESH_ANSWER = 'fresh-reply-616'
+BACK_ANSWER = 'rollback-reply-617'
 TAGS = {OLD: 'old', FAILED: 'failed', AFTER: 'fresh', BACK: 'back', FIXTURE: 'file',
         READ_ID: 'call', SEED_ANSWER: 'old-reply'}
 
@@ -101,7 +103,14 @@ class Model(BaseHTTPRequestHandler):
             delta = dict(type='input_json_delta', partial_json=json.dumps({'path': str(self.server.fixture)}))
         else:
             block = dict(type='text', text='')
-            delta = dict(type='text_delta', text=SEED_ANSWER if chat and paired else f'fixture-answer-{seq}')
+            answer = f'fixture-answer-{seq}'
+            if chat and paired:
+                answer = SEED_ANSWER
+            elif chat and BACK in seen:
+                answer = BACK_ANSWER
+            elif chat and AFTER in seen:
+                answer = FRESH_ANSWER
+            delta = dict(type='text_delta', text=answer)
         message = dict(id=f'msg_fixture_{seq}', type='message', role='assistant', model=MODEL, content=[],
                        stop_reason=None, stop_sequence=None, usage=dict(input_tokens=20, output_tokens=1))
         if not body.get('stream'):
@@ -193,6 +202,30 @@ def history(db):
 
 def completed(db):
     return len(rows(db, "SELECT id FROM session_turns WHERE session_id=? AND state='terminal' AND terminal_outcome='completed'"))
+
+
+def check_completion(db, api, question, answer):
+    # A Web partner speaks by send. Its model's final block is private, unlike a failure notice.
+    # Verify the exact last response together with its own accepted, completed Turn, not a bubble.
+    records = rows(db, '''SELECT m.type, m.content_text, m.content_json, t.terminal_evidence_json
+        FROM messages m JOIN session_turns t ON t.session_id=m.session_id
+          AND t.id=json_extract(m.metadata_json, '$.turn_id')
+        WHERE m.session_id=? AND m.context_seq IS NOT NULL AND m.author='agent' AND m.source='agent'
+          AND t.start_receipt_outcome='accepted' AND t.state='terminal' AND t.terminal_outcome='completed'
+        ORDER BY m.context_seq DESC LIMIT 1''')
+    assert len(records) == 1
+    kind, display, raw, evidence = records[0]
+    msg = json.loads(raw)['model']['message']
+    private = json.loads(evidence).get('speaks_by_send') is True
+    exact = [(b['type'], b.get('text')) for b in msg['content']] == [('text', answer)]
+    page = api.rows()
+    questions = sum(r.get('type') == 'user' and r.get('text') == question for r in page)
+    exposed = sum(answer in (r.get('text') or '') for r in page)
+    mark('completion', exact=exact, private=private, hidden=kind == 'assistant' and not display,
+         question_rows=questions, exposed=exposed)
+    assert exact and msg['role'] == 'assistant' and msg['stop_reason'] == 'stop'
+    assert private and kind == 'assistant' and not display and exposed == 0
+    assert questions == 1
 
 
 def run(args, home, model):
@@ -308,7 +341,7 @@ def run(args, home, model):
         wait('first completed Turn', lambda: completed(db) == 1)
         expected = [({OLD}, True, False), ({OLD, READ_ID, FIXTURE}, False, True)]
         advance('unreadable', expected)
-        assert [r['text'] for r in api.rows() if r.get('text') == SEED_ANSWER] == [SEED_ANSWER]
+        check_completion(db, api, OLD, SEED_ANSWER)
         assert len(history(db)) == 4
         seed_ids = [r['id'] for r in api.rows()]
         stop_for_hop()
@@ -347,6 +380,7 @@ def run(args, home, model):
         wait('post-reset answer', lambda: completed(db) == 2)
         expected.append(({AFTER}, False, False))
         advance('rollback', expected)
+        check_completion(db, api, AFTER, FRESH_ANSWER)
         assert before <= history(db)
         original_ids = [r['id'] for r in api.rows()]
         stop_for_hop()
@@ -360,6 +394,7 @@ def run(args, home, model):
         wait('rollback answer', lambda: completed(db) == 3)
         expected.append(({AFTER, BACK}, False, False))
         advance('done', expected)
+        check_completion(db, api, BACK, BACK_ANSWER)
         assert before <= history(db)
         assert len(api.notices('backend_failure')) == 1
         mark('rollback-answered', unchanged_old_rows=len(before), requests=len(model.seen), old_rows_preserved=True)
