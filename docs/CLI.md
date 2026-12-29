@@ -1417,7 +1417,8 @@ vibe inbox fetch li@acme.example/50414
   sends one. To somebody in the user's contacts it goes at once; to any other address, in
   answer to an automatic mail, and for 30 days after somebody has reported a mail as spam,
   the user sees that very mail first, in the partner's chat, and presses Send or does not
-  (`"outcome": "waiting_for_your_user"`). At most five may wait, for seven days.
+  (`"outcome": "waiting_for_your_user"`, with a `"note"` for the partner: the card shows the
+  whole mail, so there is nothing to say again). At most five may wait, for seven days.
   `vibe outbox` shows what became of a mail: that it waits for the user, that it is out,
   that it came back and why, never that it was read. It is never sent twice; one whose fate
   nobody knows is shown as not certain.

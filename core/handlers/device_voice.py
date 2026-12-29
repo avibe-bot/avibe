@@ -31,6 +31,14 @@ VOICE_FAILURE_REASONS = {
 }
 
 
+class VoiceUpstreamFailure(ValueError):
+    """Keep the public reason stable; private diagnostics carry no upstream text."""
+
+    def __init__(self, detail: int | str):
+        super().__init__("voice_upstream_unavailable")
+        self.detail = detail
+
+
 def _failure(controller, code: str, key: str) -> dict:
     from vibe.i18n import t
 
@@ -256,7 +264,7 @@ async def cloud_audio(config, action: str, value: str) -> dict:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as client:
             async with client.post(url, headers=headers, allow_redirects=False, **kwargs) as response:
                 if response.status != 200:
-                    raise ValueError("voice_upstream_unavailable")
+                    raise VoiceUpstreamFailure(response.status)
                 data = bytearray()
                 first_audio_at_ns = None
                 async for chunk in response.content.iter_chunked(16384):
@@ -279,8 +287,10 @@ async def cloud_audio(config, action: str, value: str) -> dict:
                 # An empty transcript is an answer (nothing was said), not a failure: the device
                 # turn treats it as not heard and listens again.
                 return {"text": text.strip()}
-    except (aiohttp.ClientError, asyncio.TimeoutError):
-        raise ValueError("voice_upstream_unavailable") from None
+    except asyncio.TimeoutError:
+        raise VoiceUpstreamFailure("timeout") from None
+    except aiohttp.ClientError:
+        raise VoiceUpstreamFailure("network") from None
 
 
 async def handle_device_voice(controller, request: ControlRequest, *, run_sync=asyncio.to_thread, emit=None) -> dict:
@@ -409,4 +419,6 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
         reason = VOICE_FAILURE_REASONS.get(str(error)) if isinstance(error, ValueError) else None
         if reason:
             response["payload"]["reason"] = reason
+        if isinstance(error, VoiceUpstreamFailure) and action in {"voice_turn", "transcribe"}:
+            response["payload"]["failure_detail"] = error.detail
         return response
