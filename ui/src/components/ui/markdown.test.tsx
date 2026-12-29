@@ -1300,4 +1300,17 @@ describe('Markdown untrusted mode (letters from outside)', () => {
     expect(container.textContent).toContain('bot:main');
     expect(container.textContent).toContain('<button>Fake Send</button>');
   });
+
+  it('exposes checked and unchecked task-list states to assistive technology without interactive inputs', () => {
+    const { container } = renderUntrusted({
+      content: '- [x] Payment received\n- [ ] Invoice sent',
+    });
+    expect(container.querySelectorAll('input')).toHaveLength(0);
+    const boxes = [...container.querySelectorAll<HTMLElement>('[role="checkbox"]')];
+    expect(boxes).toHaveLength(2);
+    expect(boxes.map((el) => [el.getAttribute('aria-checked'), el.getAttribute('aria-disabled')])).toEqual([
+      ['true', 'true'],
+      ['false', 'true'],
+    ]);
+  });
 });

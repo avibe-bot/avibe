@@ -120,18 +120,24 @@ export function remarkRevealLetterContent() {
         if (typeof cur.identifier === 'string') usedDefs.add(cur.identifier.toLowerCase());
       } else if (cur.type === 'definition') {
         if (typeof cur.identifier === 'string') {
-          defMap.set(cur.identifier.toLowerCase(), {
-            url: stripInvisibleSigns(typeof cur.url === 'string' ? cur.url : ''),
-            title: typeof cur.title === 'string' ? stripInvisibleSigns(cur.title) : null,
-          });
+          const id = cur.identifier.toLowerCase();
+          // CommonMark resolves references against the FIRST definition for an identifier;
+          // later definitions with the same identifier are shadowed and revealed in pass 2.
+          if (!defMap.has(id)) {
+            defMap.set(id, {
+              url: stripInvisibleSigns(typeof cur.url === 'string' ? cur.url : ''),
+              title: typeof cur.title === 'string' ? stripInvisibleSigns(cur.title) : null,
+            });
+          }
         }
       }
       if (cur.children) {
-        for (const child of cur.children) collectStack.push(child);
+        for (let i = cur.children.length - 1; i >= 0; i -= 1) collectStack.push(cur.children[i]);
       }
     }
 
     let expandedTableCells = 0;
+    const keptUsedDefs = new Set<string>();
 
     // Pass 2: clean definition nodes themselves so `mdast-util-to-hast` gets sanitized URLs/titles
     // when resolving `linkReference` / `imageReference`.
@@ -155,11 +161,12 @@ export function remarkRevealLetterContent() {
           continue;
         }
 
-        // 2. Link definitions: unused definitions must not vanish; used definitions keep
-        //    sanitized URLs and clear hidden HTML titles (revealed on the referencing node).
+        // 2. Link definitions: unused AND shadowed duplicate definitions must not vanish;
+        //    the first used definition keeps its sanitized URL and clears hidden HTML titles
+        //    (revealed on the referencing node).
         if (node.type === 'definition') {
           const id = (node.identifier ?? '').toLowerCase();
-          if (!usedDefs.has(id)) {
+          if (!usedDefs.has(id) || keptUsedDefs.has(id)) {
             const raw = sliceSource(node, source)
               ?? `[${node.label ?? node.identifier ?? ''}]: ${node.url ?? ''}${node.title ? ` "${node.title}"` : ''}`;
             const clean = stripInvisibleSigns(raw);
@@ -167,6 +174,7 @@ export function remarkRevealLetterContent() {
               out.push({ type: 'paragraph', children: [{ type: 'text', value: clean }] });
             }
           } else {
+            keptUsedDefs.add(id);
             node.url = stripInvisibleSigns(node.url ?? '');
             node.title = null;
             out.push(node);

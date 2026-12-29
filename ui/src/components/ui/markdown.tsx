@@ -1072,6 +1072,16 @@ const MarkdownStaticInputNode: NonNullable<Components['input']> = ({ checked }) 
   <span aria-hidden="true" data-task-box={checked ? 'checked' : ''}>{checked ? '☑ ' : '☐ '}</span>
 );
 
+const UntrustedInputNode: NonNullable<Components['input']> = (props) => (
+  <span
+    role="checkbox"
+    aria-checked={Boolean(props.checked)}
+    aria-disabled="true"
+  >
+    <MarkdownStaticInputNode {...props} />
+  </span>
+);
+
 // A sentence of a message in this chat goes there on a tap (ui/design: chat/quote). Any other quote is only text.
 function MarkdownBlockquoteNode({ node, children }: { node?: unknown; children?: React.ReactNode }) {
   const { sentences, onOpenSentence } = React.useContext(MarkdownRenderContext);
@@ -1154,7 +1164,7 @@ const UNTRUSTED_COMPONENTS: Components = {
   img: UntrustedImgNode,
   table: UntrustedTableNode,
   pre: UntrustedPreNode,
-  input: MarkdownStaticInputNode,
+  input: UntrustedInputNode,
 };
 
 // Memoized so stepping `findActiveOccurrence` updates `<mark>` classes in-place

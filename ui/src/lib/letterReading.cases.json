@@ -120,5 +120,12 @@
     "mode": "markdown",
     "mustContain": ["ok", "and I cancel"],
     "mustHaveTypes": ["code"]
+  },
+  {
+    "name": "shadowed duplicate link definition is revealed as literal text",
+    "input": "[doc][x]\n\n[x]: https://example.com\n[x]: https://other.example \"I cancel the contract\"",
+    "mode": "markdown",
+    "mustContain": ["doc", "https://other.example", "I cancel the contract"],
+    "mustHaveTypes": ["linkReference", "definition"]
   }
 ]
