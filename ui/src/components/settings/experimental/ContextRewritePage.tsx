@@ -1688,8 +1688,18 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   return (
     <div
       data-context-rewrite-page=""
-      className="page-glow-settings flex h-full min-h-0 flex-1 flex-col gap-3 px-6 pb-5 pt-5"
+      className="relative isolate flex h-full min-h-0 flex-1 flex-col gap-3 overflow-clip px-6 pb-5 pt-5"
     >
+      {/* Align the settings gradient to full viewport coordinates without
+          `background-attachment: fixed`: the desktop editor pane ends at the
+          viewport's bottom-right edge, so a `w-screen h-screen` layer anchored
+          at `bottom-0 right-0` keeps identical gradient geometry behind the
+          rail and header while staying clipped inside the pane. */}
+      <div
+        aria-hidden="true"
+        data-context-rewrite-glow=""
+        className="pointer-events-none absolute bottom-0 right-0 -z-10 h-screen w-screen page-glow-settings"
+      />
       {/* Header */}
       <div className="flex shrink-0 flex-wrap items-end justify-between gap-4">
         <div className="flex min-w-0 flex-col gap-1">

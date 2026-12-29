@@ -1,5 +1,7 @@
 /* @vitest-environment jsdom */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -1950,7 +1952,7 @@ it('shows the startup disk-space refusal under Stopped in the Web sidebar and om
   }
 });
 
-it('keeps the mobile page glow on the non-scrolling shell instead of the scrolling main', () => {
+it('keeps the mobile page glow on the non-scrolling shell and desktop glow on a fixed backdrop instead of the scrolling main', () => {
   viewport.isDesktop = false;
   for (const path of ['/vaults', '/agents', '/inbox', '/projects']) {
     const view = render(
@@ -1964,10 +1966,21 @@ it('keeps the mobile page glow on the non-scrolling shell instead of the scrolli
     );
     const main = view.container.querySelector('main#app-shell-scroll')!;
     const shell = main.parentElement!;
+    const glow = shell.querySelector('[data-app-shell-glow="console"]')!;
     expect(shell.className.split(/\s+/)).toContain('max-md:page-glow-console');
-    expect(shell.className.split(/\s+/)).toContain('md:bg-background');
-    expect(main.className.split(/\s+/)).toContain('md:page-glow-console');
-    expect(main.className.split(/\s+/)).not.toContain('page-glow-console');
+    expect(shell.className.split(/\s+/)).not.toContain('md:bg-background');
+    expect(main.className).not.toContain('page-glow-');
+    expect(glow).toBeTruthy();
+    expect(glow.getAttribute('aria-hidden')).toBe('true');
+    expect(glow.className.split(/\s+/)).toEqual(expect.arrayContaining([
+      'pointer-events-none',
+      'fixed',
+      'inset-0',
+      '-z-10',
+      'hidden',
+      'md:block',
+      'page-glow-console',
+    ]));
     cleanup();
   }
 
@@ -1986,9 +1999,10 @@ it('keeps the mobile page glow on the non-scrolling shell instead of the scrolli
   expect(homeShell.className).not.toContain('page-glow-');
   expect(homeMain.className.split(/\s+/)).toContain('bg-background');
   expect(homeMain.className).not.toContain('page-glow-');
+  expect(homeShell.querySelector('[data-app-shell-glow]')).toBeNull();
   cleanup();
 
-  // Settings opened over Home must still take the settings glow on phones.
+  // Settings opened over Home must still take the settings glow on phones and desktop backdrop.
   const homeOrigin = {
     historyIndex: 0,
     location: { pathname: '/', search: '', hash: '', state: null, key: 'home-origin' },
@@ -2010,10 +2024,27 @@ it('keeps the mobile page glow on the non-scrolling shell instead of the scrolli
   );
   const settingsMain = settingsOverHome.container.querySelector('main#app-shell-scroll')!;
   const settingsShell = settingsMain.parentElement!;
+  const settingsGlow = settingsShell.querySelector('[data-app-shell-glow="settings"]')!;
   expect(settingsShell.className.split(/\s+/)).toContain('max-md:page-glow-settings');
-  expect(settingsShell.className.split(/\s+/)).toContain('md:bg-background');
-  expect(settingsMain.className.split(/\s+/)).toContain('md:page-glow-settings');
-  expect(settingsMain.className.split(/\s+/)).not.toContain('page-glow-settings');
+  expect(settingsShell.className.split(/\s+/)).not.toContain('md:bg-background');
+  expect(settingsMain.className).not.toContain('page-glow-');
+  expect(settingsGlow).toBeTruthy();
+  expect(settingsGlow.className.split(/\s+/)).toEqual(expect.arrayContaining([
+    'pointer-events-none',
+    'fixed',
+    'inset-0',
+    '-z-10',
+    'hidden',
+    'md:block',
+    'page-glow-settings',
+  ]));
+
+  // Guard against re-introducing `background-attachment: fixed` in source CSS,
+  // which forces macOS WKWebView to repaint all mounted rows on every scroll tick.
+  const indexCss = fs
+    .readFileSync(path.resolve(__dirname, '../index.css'), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+  expect(indexCss).not.toMatch(/background-attachment\s*:\s*fixed/i);
 });
 
 it('isolates StatusContext updates to SidebarStatusFooter without re-rendering AppShell or Outlet', async () => {
