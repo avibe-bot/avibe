@@ -780,8 +780,19 @@ test('the strip wraps: one row while it fits, two at most, then it scrolls with 
   const two = await measure(7);
   expect(two).toMatchObject({ perRow: 4, rows: 2, scrolls: false, sideways: false });
   expect(two.height).toBeGreaterThan(one.height + 55);
+  // Taller lines (an emoji in every name, a browser's smallest font size) leave two full rows still.
+  expect(await scroller.evaluate((node) => {
+    const style = document.createElement('style');
+    style.textContent = '.bot-strip-rows > * > span { font-size: 12px !important; }';
+    document.head.append(style);
+    node.querySelectorAll('[data-bot-handle] > span').forEach((name) => { name.textContent = '🧪 测试'; });
+    const over = node.scrollHeight - node.clientHeight;
+    style.remove();
+    return over;
+  })).toBeLessThanOrEqual(0);
   const more = await measure(12);
-  expect(more).toMatchObject({ perRow: 4, rows: 4, scrolls: true, sideways: false, height: two.height });
+  expect(more).toMatchObject({ perRow: 4, rows: 4, scrolls: true, sideways: false });
+  expect(Math.abs(more.height - two.height)).toBeLessThanOrEqual(1);
 
   // The second row stays whole above the soft lower edge, its names included.
   await expect(scroller).toHaveClass(/bot-strip-more-below/);

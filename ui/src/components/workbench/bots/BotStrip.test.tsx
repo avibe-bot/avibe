@@ -316,6 +316,38 @@ describe('BotStrip', () => {
     expect(screen.getByRole('dialog').textContent).toContain('"handle":"main"');
   });
 
+  it('gives up a waiting card on a right-click on the name, and when the Bot moves under the pointer', () => {
+    vi.useFakeTimers();
+    api.listInbox.mockReturnValue(new Promise(() => {}));
+    const tree = (ordered: Bot[]) => (
+      <UnsavedChangesContext.Provider value={{ setRegistration: () => {}, authorizeRouteAction: () => null }}>
+        <BotsContext.Provider value={state({ bots: ordered, canManage: false })}>
+          <MemoryRouter><BotStrip unreadBySession={{}} /></MemoryRouter>
+        </BotsContext.Provider>
+      </UnsavedChangesContext.Provider>
+    );
+    const three = [...bots, bot('pm', 'Product')];
+    const view = render(tree(three));
+    const pm = document.querySelector<HTMLElement>('[data-bot-handle="pm"]')!;
+    fireEvent.mouseEnter(pm);
+    act(() => vi.advanceTimersByTime(2_000));
+    fireEvent.pointerDown(within(pm).getByText('Product'), { button: 2 });
+    act(() => vi.advanceTimersByTime(6_000));
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    fireEvent.mouseLeave(pm);
+    fireEvent.mouseEnter(pm);
+    act(() => vi.advanceTimersByTime(2_000));
+    view.rerender(tree([three[0], three[2]]));
+    act(() => vi.advanceTimersByTime(6_000));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    // It is not shut out: the next visit opens it.
+    fireEvent.mouseLeave(pm);
+    fireEvent.mouseEnter(pm);
+    act(() => vi.advanceTimersByTime(5_000));
+    expect(screen.getByRole('dialog')).toBeTruthy();
+  });
+
   it("keeps the phone page's card and tooltips as they are", () => {
     vi.useFakeTimers();
     api.listInbox.mockReturnValue(new Promise(() => {}));

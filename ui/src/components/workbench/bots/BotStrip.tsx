@@ -250,7 +250,7 @@ export const BotStrip = memo(function BotStrip({
         aria-label={t('bots.addLabel')}
         className="group rounded-full p-[2px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
-        <span className="grid size-10 place-items-center rounded-full border border-dashed border-border-strong text-muted transition group-hover:border-mint group-hover:bg-mint-soft group-hover:text-mint-ink">
+        <span className="grid size-[40px] place-items-center rounded-full border border-dashed border-border-strong text-muted transition group-hover:border-mint group-hover:bg-mint-soft group-hover:text-mint-ink">
           <Plus className="size-4" />
         </span>
       </button>
@@ -483,6 +483,13 @@ const BotSlot = memo(function BotSlot({
     closeTimer.current = null;
   };
   useEffect(() => clearTimers, []);
+  // A card still waiting on its delay is given up when the strip changes under the pointer (a scroll,
+  // another place for this Bot, a Bot that can no longer be opened) and on any press.
+  const cancelOpen = () => {
+    if (openTimer.current !== null) window.clearTimeout(openTimer.current);
+    openTimer.current = null;
+  };
+  useEffect(() => cancelOpen, [scrollEpoch, index, unavailable]);
 
   const queueOpen = (event: React.MouseEvent) => {
     if (unavailable || menuOpen || held || !admitsHover(event)) return;
@@ -565,6 +572,7 @@ const BotSlot = memo(function BotSlot({
             queueOpen(event);
           }}
           onMouseLeave={queueClose}
+          onPointerDownCapture={cancelOpen}
         >
           <button
             type="button"
