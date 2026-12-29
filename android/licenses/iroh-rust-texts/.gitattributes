@@ -1,0 +1,2 @@
+# Preserve checksum-bound upstream license notices byte-for-byte.
+* -text -whitespace

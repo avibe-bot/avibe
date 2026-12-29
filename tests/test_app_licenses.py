@@ -142,9 +142,20 @@ def test_android_build_groups_web_notices_without_an_apple_release_pin(tmp_path)
     result = json.loads((tmp_path / licenses.OUTPUT_NAME).read_text())
     assert result["schema_version"] == 1
     assert result["native"] is None
-    assert result["sources"] == []
+    assert [(source["version"], [crate["name"] for crate in source["crates"]])
+            for source in result["sources"]] == [
+        ("0.31.2", [
+            "uniffi", "uniffi_bindgen", "uniffi_build", "uniffi_core", "uniffi_internal_macros",
+            "uniffi_macros", "uniffi_meta", "uniffi_pipeline", "uniffi_udl",
+        ]),
+        ("0.30.1", ["attohttpc"]),
+    ]
     assert result["web"]["sha256"] == digest(WEB)
-    assert [[component["name"] for component in group["components"]] for group in result["groups"]] == [
+    web_groups = [
+        [component["name"] for component in group["components"] if component["origin"] == "web"]
+        for group in result["groups"]
+    ]
+    assert [group for group in web_groups if group] == [
         ["react", "react-dom"], ["clsx"],
     ]
 

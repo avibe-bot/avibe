@@ -1162,6 +1162,9 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
         # Dictated and typed inputs never share a batch: the merged Message keeps the first
         # one's metadata, and the Agent reads one input mode per input (``is_voice_input``).
         is_voice_input(metadata),
+        # Authenticated Surface ingress sets this split-only discriminator.
+        # It is never evidence of routing authority (the admission owns that).
+        metadata.get("surface_merge_id"),
         # One materialized Message has room for exactly one quote.
         _canonical_json(content.get(message_quotes.KEY)),
         # Passages stand at a place in their own text, so a message with some is taken by itself.

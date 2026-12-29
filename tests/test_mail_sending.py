@@ -35,7 +35,7 @@ def out(homes, post, shell, monkeypatch, tmp_path):  # noqa: F811
     _contact(homes, "Li@Acme.example")
     with homes.services["Two"].engine.begin() as conn:
         conn.execute(models.state_meta.insert().values(key="letters.sending", value_json="true", updated_at="now"))
-    work = SimpleNamespace(engine=None, service=None, stopped=False, beside=[], supervisor=SimpleNamespace(run_sync=asyncio.to_thread, notify_lane_after=lambda lane, delay: None))
+    work = SimpleNamespace(engine=None, service=None, stopped=False, beside=[], _translate=None, supervisor=SimpleNamespace(run_sync=asyncio.to_thread, notify_lane_after=lambda lane, delay: None))
     lane = OutgoingMail(work)
 
     def run(steps=10):
@@ -134,7 +134,6 @@ def _notices(homes):  # noqa: F811
 
 
 @pytest.mark.parametrize("change, said", [
-    (dict(to="wu@acme.example"), "wu@acme.example is not among your user's contacts"), (dict(to="li+x@acme.example"), "is not among your user's contacts"),
     (dict(subject=None), "an ordinary mail needs a subject"), (dict(text="  "), "there is no text"), (dict(text="字" * 11_000), "longer than 32 KiB"),
     (dict(to="li@acme..example"), "is not an address"), (dict(to="a b@acme.example"), "is not an address"), (dict(to="li@acme.example/7"), "li@acme.example"),
     (dict(to="bob@two.avibe.email", subject=None), "is your own address")])
@@ -281,7 +280,8 @@ def test_asked_again_when_it_leaves(out):
         return out.standing()[:2]
 
     work = models.mail_friend_work
-    assert write(lambda conn: conn.execute(work.delete().filter_by(kind="outside"))) == ("failed", "not_in_contacts")
+    assert write(lambda conn: conn.execute(work.delete().filter_by(kind="outside"))) == ("waiting", "asks_stranger")  # Then he is asked, as for anybody else.
+    out.shell("Two", "send", "--withdraw", f"{LI}/1")
     _contact(out.homes, LI)
     assert write(lambda conn: mail_friends._put(conn, SCOPE, "blocked", LI, dict(label="acme.example", address="li", name=None), mail._now())) == ("failed", "contact_blocked")
     code, said = out.send()
@@ -295,7 +295,7 @@ def test_asked_again_when_it_leaves(out):
 
 
 def test_a_lost_answer_is_asked_for_and_never_sent_twice(out):
-    out.relay.losses.update({"outside/send": "after", "outside/outcomes": "before"})
+    out.relay.losses.update({"outside/send": "after", "outside/outcomes": [None, "before"]})
     out.send()
     assert out.standing() == ("waiting", None, True, "sending") and "not certain" in out.box() and len(out.relay.amazon) == 1
     out.later(20)
@@ -304,10 +304,9 @@ def test_a_lost_answer_is_asked_for_and_never_sent_twice(out):
 
 @pytest.mark.parametrize("status, error", [(429, "rate_limited"), (409, "state_changed"), (401, "invalid_device_secret"), (409, "rebind_required"), (404, "not_found")])
 def test_a_no_before_it_has_looked_says_nothing_of_the_first_try(out, status, error):
-    out.relay.losses.update({"outside/send": "after", "outside/outcomes": "before"})
+    out.relay.losses.update({"outside/send": "after", "outside/outcomes": [None, "before"]})
     out.send()
-    out.relay.early, out.relay.losses["outside/outcomes"] = [(status, dict(error=error))], "before"
-    out.lane.asked_at = 0
+    out.relay.early, out.relay.losses["outside/outcomes"] = [(status, dict(error=error))], "silent"
     out.later(20)
     assert out.standing()[:3] == ("waiting", None, True), out.standing()
     assert out.shell("Two", "send", "--withdraw", f"{LI}/1")[0] == 1  # Nobody says that it has not gone.
@@ -316,10 +315,10 @@ def test_a_no_before_it_has_looked_says_nothing_of_the_first_try(out, status, er
 
 
 def test_a_call_that_is_wrong_says_nothing_of_the_first_try_either(out):
-    out.relay.losses.update({"outside/send": "after", "outside/outcomes": "before"})
+    out.relay.losses.update({"outside/send": "after", "outside/outcomes": [None, "before"]})
     out.send()
     out.relay.early = [(400, dict(error="invalid_request"))]
-    out.relay.losses["outside/outcomes"] = "before"
+    out.relay.losses["outside/outcomes"] = "silent"
     out.later(20)
     assert out.standing()[:2] == ("failed", "not_confirmed") and "may have gone out" in out.box()
 
@@ -335,15 +334,15 @@ def test_after_a_fortnight_nobody_waits_any_more_also_without_a_connection(out):
     assert dict(out.relay.calls) == calls and "14 days" not in out.box() and out.run() == 0
 
 
-@pytest.mark.parametrize("what, reason", [("taken back", "taken_back"), ("blocked", "contact_blocked"), ("taken away", "not_in_contacts"), ("closed", "withdrawn")])
+@pytest.mark.parametrize("what, reason", [("taken back", "taken_back"), ("blocked", "contact_blocked"), ("taken away", "asks_stranger"), ("closed", "withdrawn")])
 @pytest.mark.parametrize("earlier", [False, True])
 def test_what_he_forbids_while_the_way_is_opened_stays_here(out, monkeypatch, what, reason, earlier):
     from core import mail_names
 
     if earlier:
-        out.relay.losses.update({"outside/send": "after", "outside/outcomes": "before"})
+        out.relay.losses.update({"outside/send": "after", "outside/outcomes": [None, "before"]})
         out.send()
-        out.relay.losses["outside/outcomes"] = "before"
+        out.relay.losses["outside/outcomes"] = "silent"
     else:
         out.send(go=False)
     real, seen = mail_sending.parted, out.relay.calls["outside/send"]
@@ -362,7 +361,8 @@ def test_what_he_forbids_while_the_way_is_opened_stays_here(out, monkeypatch, wh
 
     monkeypatch.setattr(mail_sending, "parted", parted)
     out.later(20)
-    assert out.standing()[:2] == ("failed", "not_confirmed" if earlier else reason) and len(out.relay.amazon) == earlier
+    ends = ("failed", "not_confirmed") if earlier else ("waiting" if what == "taken away" else "failed", reason)
+    assert out.standing()[:2] == ends and len(out.relay.amazon) == earlier
 
 
 def test_an_idle_look_seeks_and_never_walks_through_all_that_went_out(out):
@@ -399,7 +399,7 @@ def test_while_one_service_has_it_in_hand_no_other_takes_it(out, monkeypatch):
 
 def test_after_a_slow_failure_it_rests_and_the_next_one_goes(out, monkeypatch):
     out.send()
-    out.relay.losses.update({"outside/send": "after", "outside/outcomes": "before"})
+    out.relay.losses.update({"outside/send": "after", "outside/outcomes": [None, "silent"]})
     out.send(go=False), out.send(go=False)
     real = mail_sending.parted
     with monkeypatch.context() as patch:
@@ -527,7 +527,7 @@ def test_after_a_complaint_nobody_is_written_to_without_him(out):
     out.relay.ask_until = (out.relay.now + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     out.later(400)
     code, said = out.send()
-    assert code == 1 and "reported a mail from this Avibe as spam" in said
+    assert code == 0 and "reported a mail from this Avibe as spam" in said and len(out.relay.amazon) == 1
     out.relay.ask_until = None
     out.later(31 * 86400)
     with out.homes.use("Two").engine.connect() as conn:
@@ -581,7 +581,7 @@ def test_an_automatic_mail_is_not_answered_without_him(out):
     out.post(auto=True, **{"from": LI})
     out.shell("Two", "inbox", "read")
     code, said = out.send(to=f"{LI}/{_number(out.homes, _last(out.homes).id)}")
-    assert code == 1 and "was written by a machine" in said and not out.relay.amazon
+    assert code == 0 and "answers an automatic mail" in said and not out.relay.amazon
     assert out.send()[0] == 0 and len(out.relay.amazon) == 1  # Of his own accord he may write there.
 
 

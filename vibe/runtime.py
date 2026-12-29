@@ -3499,12 +3499,10 @@ def _resolve_service_pid(
                 if not _pid_mismatches_service(existing_pid):
                     if service_pid_recorded(existing_pid):
                         return result(existing_pid, reused=True)
-                    if _pid_reservation_is_fresh(pid_path, existing_pid):
-                        # A reservation this recent names the service whether or
-                        # not it is up yet, so the question is answered. Waiting
-                        # for the running phase used to happen here, and only
-                        # here, which is precisely why every other return below
-                        # answered a question it had not asked.
+                    # A copy can have a fresh pid file for a real service in
+                    # another home. As in _service_reservation_home, only a
+                    # definite mismatch lets us disregard the pending start.
+                    if _pid_reservation_is_fresh(pid_path, existing_pid) and _pid_home_matches_current(existing_pid) is not False:
                         return result(existing_pid, reused=True)
                     logger.warning(
                         "Ignoring stale service pid file pid=%s because it never acquired the service lock",

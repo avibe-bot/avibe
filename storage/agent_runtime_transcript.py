@@ -52,8 +52,15 @@ def _ordered(rows: Sequence[ContextEntry]) -> list[ContextEntry]:
     return result
 
 
-def _range(conn: Connection, chain: Chain, after: int = 0, *, projection: CarryProjection) -> list[ContextEntry]:
-    from storage.agent_transcript import _event_entry, _message_entry
+def _range(
+    conn: Connection, chain: Chain, after: int = 0, *, projection: CarryProjection,
+    rejected: list[Mapping[str, Any]] | None = None,
+) -> list[ContextEntry]:
+    from core.agent_core.harness.projection import is_conversation_reset
+    from storage.agent_transcript import TranscriptError, _event_entry, _message_entry
+
+    broken = None
+    unreadable: set[int] = set()
 
     entries = list(projection.base.values()) if after < projection.floor else []
     after = max(after, projection.floor)
@@ -68,8 +75,35 @@ def _range(conn: Connection, chain: Chain, after: int = 0, *, projection: CarryP
             if table is agent_events:
                 rows = hydrate_event_rows(conn, rows)
             for row in rows:
-                entries.append(decode(member, row))
-    return list(projection.apply(_ordered(entries)))
+                try:
+                    entries.append(decode(member, row))
+                except TranscriptError as error:
+                    if error.model_row is None:
+                        raise
+                    seq = error.model_row.seq
+                    if seq in unreadable:
+                        raise
+                    unreadable.add(seq)
+                    if rejected is not None:
+                        rejected.append(row)
+                    elif broken is None or seq > broken.model_row.seq:
+                        broken = error
+    entries = _ordered(entries)
+    if unreadable:
+        if any(row.context_seq in unreadable for row in entries):
+            raise TranscriptError('unreadable row shares a context sequence')
+        # A cold rebuild must not depend on decoding discarded history. Only
+        # a later reset inside this exact capped range can supersede a failure.
+        cut = max((r.context_seq for r in entries if is_conversation_reset(r)), default=0)
+        if broken is not None and cut <= broken.model_row.seq:
+            raise broken
+        if cut:
+            # These are Session facts, not messages: keep the provider's
+            # replay restrictions and the version boundary as compact_runtime does.
+            entries = [r for r in entries if r.context_seq >= cut or r.kind in {'replay_refusal', 'context_return'}]
+            if rejected is not None:
+                rejected[:] = [r for r in rejected if r['context_seq'] > cut]
+    return list(projection.apply(entries))
 
 
 def _checkpoint(conn: Connection, chain: Chain, before: int | None = None, *, projection: CarryProjection) -> Mapping[str, Any] | None:

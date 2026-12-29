@@ -13466,8 +13466,11 @@ _CLI_MAINTENANCE_LOCK_HELD_MESSAGE = (
 )
 
 
-class _ServiceExitedDuringStart(RuntimeError):
-    """The service exited during the readiness wait, after launch."""
+_SERVICE_READY_TIMEOUT_MESSAGE = "Vibe service and UI did not become ready before startup deadline"
+
+
+class _ServiceStartFailed(RuntimeError):
+    """The readiness wait ended without a service for this home."""
 
 
 def cmd_start(
@@ -13676,13 +13679,17 @@ def cmd_start(
                 service_pid,
                 ui_pid,
             )
-            raise RuntimeError("Vibe service and UI did not become ready before startup deadline")
+            raise RuntimeError(_SERVICE_READY_TIMEOUT_MESSAGE)
         elif runtime.pid_alive(service_pid):
+            # A reservation of uncertain origin blocks a duplicate launch, but
+            # liveness alone cannot turn it into this home's successful start.
+            if service_reused and runtime.resolve_service_owner_pid() != service_pid:
+                raise _ServiceStartFailed(_SERVICE_READY_TIMEOUT_MESSAGE)
             runtime.write_status("starting", "service process is still starting", service_pid, ui_pid)
         else:
             detail = runtime.service_exited_detail(service_pid)
             runtime.write_status("error", detail, service_pid, ui_pid)
-            raise _ServiceExitedDuringStart(detail)
+            raise _ServiceStartFailed(detail)
 
         ui_url = _local_ui_url(config)
 
@@ -14005,7 +14012,7 @@ def cmd_desktop_notifications(limit: int) -> int:
 def _start_from_cli(**kwargs) -> int:
     try:
         return cmd_start(**kwargs)
-    except _ServiceExitedDuringStart as exc:
+    except _ServiceStartFailed as exc:
         # cmd_start has already rolled back both children it owned.
         print(exc, file=sys.stderr)
         return 1
@@ -19759,6 +19766,7 @@ def _mail_operation(args, invocation: _ServiceInvocation):
         invocation.stores.session_engine,
         _default_session_id_from_caller(caller) or "",
         args,
+        begun=caller.message_id if caller else None,
         exchange=invocation.stores.mail_exchange,
         defer_remote=True,
         send_executor=invocation.stores.acquire_mail_send_executor,

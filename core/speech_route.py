@@ -95,7 +95,7 @@ def _identity(token: str) -> CallInstance | None:
     return None
 
 
-def _denial(conn, sid, handle, *, stale=False):
+def _denial(conn, sid, handle, *, stale=False, own=False):
     from storage import turn_speech
     from storage.message_deliveries import active_turn
 
@@ -104,6 +104,9 @@ def _denial(conn, sid, handle, *, stale=False):
         return {'ok': False, 'code': 'room_background', 'handle': handle}
     if stale or (not turn and turn_speech.speaks(conn, sid)):
         return {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}
+    if own and turn and turn_speech.shows_its_final_message(conn, sid, turn['id']):
+        # Its other Turns speak this way. Taken as a letter, the words would come back to itself, and he would never see them.
+        return {'ok': False, 'code': 'room_final_is_read', 'handle': handle}
     return None
 
 
@@ -156,9 +159,11 @@ def send_room(controller, request) -> dict | None:
         return None  # A script says nothing to a person. Its words wake the Session it belongs to, as they always have.
     if not token:
         with engine.connect() as conn:
-            return _denial(conn, sid, handle)
+            return _denial(conn, sid, handle, own=name != handle or not (args.get('queue') or args.get('later')))
     if not call:
-        return {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}
+        with engine.connect() as conn:
+            read = _denial(conn, sid, handle, own=True) or {}
+        return read if read.get('code') == 'room_final_is_read' else {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}
     try:
         address = room_address(raw, handle)
     except AddressError:
@@ -259,9 +264,11 @@ def ask_to_end(engine, sid, handle, args, *, room, sentence, language) -> dict:
 
     text, todo = topic_ending.question(sentence, language)
     token, call = _call_of(engine, args.speech_call, sid, args.operation_key)
+    if token and token.startswith(ROOMS_ONLY):
+        token = call = None  # As in ``open_topic``.
     if not call or call.session_id != sid:
         with engine.connect() as conn:
-            return _denial(conn, sid, handle) or {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}
+            return _denial(conn, sid, handle, own=True) or {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}
 
     def ask(speech, conn, prepared):
         if saved := speech.prior(conn, call, room, None, text, args.operation_key):
@@ -279,9 +286,11 @@ def ask_to_end(engine, sid, handle, args, *, room, sentence, language) -> dict:
 def open_topic(engine, sid, handle, args, *, project_id, quick_replies, language) -> dict:
     """``vibe topic new``: the topic and its first words, or neither."""
     token, call = _call_of(engine, args.speech_call, sid, args.operation_key)
+    if token and token.startswith(ROOMS_ONLY):
+        token = call = None  # A shell that speaks in rooms of chat apps alone, as in ``send_room``.
     if not call or call.session_id != sid:
         with engine.connect() as conn:
-            return _denial(conn, sid, handle) or {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}
+            return _denial(conn, sid, handle, own=True) or {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}
     return _spoken(engine, handle, token, call, args.message,
                    lambda speech, conn, prepared: speech.open_topic(
                        conn, call, args.title, project_id, args.message, args.operation_key,

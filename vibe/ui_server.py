@@ -6825,7 +6825,7 @@ def _mail_owner(context) -> None:
 #: Who may write to whom without being asked, and which letter a partner gets in the user's name: only he himself decides that,
 #: at this computer too.
 _HIS_OWN_HAND = frozenset("/api/mail/" + act for act in (
-    "friends/add", "friends/answer", "friends/again", "friends/own", "friends/unblock", "mailboxes/open", "mailboxes/add", "mailboxes/change", "quiet/hand_over"))
+    "friends/add", "friends/answer", "friends/again", "friends/own", "friends/unblock", "mailboxes/open", "mailboxes/add", "mailboxes/change", "quiet/hand_over", "sending/decide"))
 
 
 def _by_his_own_hand(context, path: str, client, server) -> str:
@@ -6866,6 +6866,7 @@ def _letter_to_quote(session_id: str, quote) -> dict | None:
 @app.get("/api/mail/threads", include_in_schema=False)
 @app.get("/api/mail/threads/thread", include_in_schema=False)
 @app.post("/api/mail/threads/seen", include_in_schema=False)
+@app.post("/api/mail/sending/decide", include_in_schema=False)
 @app.get("/api/mail/quiet", include_in_schema=False)
 @app.get("/api/mail/quiet/letter", include_in_schema=False)
 @app.post("/api/mail/quiet/hand_over", include_in_schema=False)
@@ -6904,9 +6905,9 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
             query = starlette_request.query_params
             if fields := {"suggest": {"bot"}, "letter": {"id"}, "stranger": {"id"}, "read": {"id", "bot", "at"},
                           "letters": {"box", "card", "bot", "before", "like", "name", "q"}, "threads": {"box", "card", "bot", "pages", "like", "name", "q"},
-                          "thread": {"id", "before"}}.get(action):
+                          "thread": {"id", "before", "alone"}}.get(action):
                 # `at`, `before`, and all of a list's, are optional. Never let a repeated one hide another.
-                needed = set() if action in ("letters", "threads") else fields - {"at", "before"}
+                needed = set() if action in ("letters", "threads") else fields - {"at", "before", "alone"}
                 if len(query.multi_items()) != len(query) or not needed <= query.keys() <= fields:
                     raise InstanceAuthorizationError("owner")
             elif query:
@@ -6923,7 +6924,7 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                     raise InstanceAuthorizationError("owner")
                 if path in _HIS_OWN_HAND:
                     road = await asyncio.to_thread(_by_his_own_hand, context, path, starlette_request.scope.get("client"), starlette_request.scope.get("server"))
-            if path.startswith(("/api/mail/friends", "/api/mail/quiet", "/api/mail/strangers", "/api/mail/letters", "/api/mail/threads")):
+            if path.startswith(("/api/mail/friends", "/api/mail/quiet", "/api/mail/strangers", "/api/mail/letters", "/api/mail/threads", "/api/mail/sending")):
                 from vibe.mail_friends import request_friends
                 result, status = await asyncio.to_thread(request_friends, _projects_engine, context, action, data)
             else:

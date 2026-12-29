@@ -30,14 +30,26 @@ class CallerGone(Exception):
     """Nobody is at the other end any more. A page waits for its answer."""
 
 
-def local_caller(client: tuple, server: tuple) -> Caller:
+def local_caller(client: tuple, server: tuple, *, require_identity: bool = False) -> Caller:
     """The two ends (address, port) of a direct loopback connection, ``server`` ours. Reads processes, so never on an event loop."""
     try:
         pid = _at_the_other_end(client, server)
         if pid is None:
+            if require_identity:
+                raise CallerGone
             if _hides(client, server):
                 return Caller("a program that hides", "hides from us")
             return Caller("another user's program")  # Our Agents run as we do.
+    except psutil.Error as exc:
+        raise CallerGone from exc
+    return caller_for_pid(pid)
+
+
+def caller_for_pid(pid: int) -> Caller:
+    """Classify a kernel-resolved peer through the same process ancestry policy."""
+    if not isinstance(pid, int) or pid <= 0:
+        raise CallerGone
+    try:
         process = psutil.Process(pid)
         name, line = process.name(), [process, *process.parents()]
     except psutil.Error as exc:
@@ -110,10 +122,11 @@ def _is_his_ssh(process: psutil.Process) -> bool:
 def _roots() -> set[int]:
     """Whatever Avibe starts descends from one of these: the service with its Agents, and the pages with their terminal."""
     found = {os.getpid()}
-    try:
-        found.add(int(paths.get_runtime_pid_path().read_text(encoding="utf-8").strip()))
-    except (OSError, ValueError):
-        pass
+    for path in (paths.get_runtime_pid_path(), paths.get_runtime_ui_pid_path()):
+        try:
+            found.add(int(path.read_text(encoding="utf-8").strip()))
+        except (OSError, ValueError):
+            pass
     return found
 
 

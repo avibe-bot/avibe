@@ -8902,7 +8902,7 @@ def test_boot_publishes_app_then_waits_for_controller_recovery(
     def _create_app(_controller):
         calls.append("app")
         app_created.set()
-        return object()
+        return SimpleNamespace(state=SimpleNamespace())
 
     monkeypatch.setattr(internal_server, "create_app", _create_app)
     monkeypatch.setattr(
@@ -9725,7 +9725,7 @@ def test_default_warm_freeze_is_armed_only_while_the_control_listener_serves(mon
             states.append("serving")
             raise RuntimeError("listener failed")
 
-    monkeypatch.setattr(internal_server, "create_app", lambda _c, **_k: object())
+    monkeypatch.setattr(internal_server, "create_app", lambda _c, **_k: SimpleNamespace(state=SimpleNamespace()))
     monkeypatch.setattr(uvicorn, "Config", lambda *_a, **_k: object())
     monkeypatch.setattr(uvicorn, "Server", _Server)
 

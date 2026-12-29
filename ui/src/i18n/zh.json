@@ -6589,7 +6589,7 @@
         "notFound": "找不到这个对话。",
         "unsupported": "这个对话不支持重置。",
         "pointBusy": "正在保存或回到存档点，请稍后再试。",
-        "failed": "对话没能重置，请再试一次。"
+        "failed": "对话没能重置。可以再试一次；还是不行，请反馈给我们。"
       },
       "emptyTitle": "嗨，我是{{name}}",
       "emptyBody": "想做的事、想记住的事，直接告诉我就好。我一直在这儿，也会记得我们聊过的。"
@@ -11097,13 +11097,13 @@
         "send": "发送",
         "dontSend": "不发",
         "addHint": "加进通讯录以后，给这个地址的信不用再问你。这一封还是等你点。",
+        "failed": "刚才那一下没有办成，再点一次。",
         "cannotEdit": "要改内容，告诉{{partner}}。",
-        "signature": "署名",
         "why": {
           "stranger": "这个地址不在通讯录里。",
           "strangerFirst": "这个地址不在通讯录里，以前也没有通过信。",
           "automatic": "这是给一封自动邮件的回信。",
-          "complained": "有人把{{partner}}的信标成了垃圾，30 天内每封都先问你。"
+          "complained": "有人举报过这台 Avibe 的信，30 天内每封都先给你看。"
         },
         "lookalike": "很像通讯录里的{{name}}（{{address}}），但这是另一个地址。",
         "answersTo": "回的是{{name}} {{day}}的信",

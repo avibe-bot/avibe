@@ -38,17 +38,8 @@ def cmd_surface(args) -> int:
             return 1
         path = f"/links/{args.surface_id}/{'rotation' if action == 'rotate' else 'revoke'}"
         data = {"credential_digest": args.credential_digest} if action == "rotate" else {}
-    async def complete():
-        status, result = await surface_request(wire.VERSION + path, data)
-        if status == 200 and action != "revoke":
-            # The code never leaves the Owner command. Only redemption activates the digest.
-            return await surface_request(wire.VERSION + "/redeem", {
-                "code": result["code"], "credential_digest": data["credential_digest"],
-            })
-        return status, result
-
     try:
-        status, result = asyncio.run(complete())
+        status, result = asyncio.run(surface_request(wire.VERSION + path, data))
     except InternalServerUnavailable:
         print("surface: the local Controller is unavailable", file=sys.stderr)
         return 1

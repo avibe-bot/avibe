@@ -61,13 +61,20 @@ _REASON_KEYS: dict[str, str] = {
     "context_exhausted": "contextExhausted",
     "aborted": "interrupted",
 }
+# Whose copy says to start a new chat. A partner has one chat for good, so its own copy (``<key>Partner``) offers the
+# reset, and its row the button (``RESET_ERROR_KINDS`` in ui/src/lib/botReset.ts).
+RESET_HELPS = frozenset({"vibeyAgent.error.historyUnreadable"})
 
 
-def error_key(kind: Optional[str], *, reason: Optional[str] = None) -> str:
+def error_key(
+    kind: Optional[str], *, reason: Optional[str] = None, overflow_relieved: bool = False
+) -> str:
     """The i18n key for an error kind, falling back to the run reason, then to generic copy.
 
     A kind outside ``NAMED_ERROR_KINDS`` names an exception the loop did not expect: an internal error.
     """
+    if kind == "overflow" and overflow_relieved:
+        return "vibeyAgent.error.streamInterrupted"
     name = _KIND_KEYS.get(kind or "")
     if name is None and kind and kind not in NAMED_ERROR_KINDS:
         name = "internal"
@@ -91,9 +98,17 @@ _PLATFORM_KEYS: dict[str, str] = {
 }
 
 
-def error_text(kind: Optional[str], lang: str, *, reason: Optional[str] = None) -> str:
+def error_text(
+    kind: Optional[str],
+    lang: str,
+    *,
+    reason: Optional[str] = None,
+    partner: bool = False,
+    overflow_relieved: bool = False,
+) -> str:
+    key = error_key(kind, reason=reason, overflow_relieved=overflow_relieved)
     return i18n_t(
-        error_key(kind, reason=reason),
+        f"{key}Partner" if partner and key in RESET_HELPS else key,
         lang,
         backend=display_name_for_backend("vibey"),
         minutes=f"{PROVIDER_SILENCE_TIMEOUT_S / 60:g}",
