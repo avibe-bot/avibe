@@ -297,6 +297,47 @@ session_who_lines = Table(
     Column("set_at", String, nullable=False),
 )
 
+#: What a Session has in hand by name, and who waits for which of it (``storage.matters``).
+session_matters = Table(
+    "session_matters", metadata,
+    Column("session_id", String, primary_key=True),
+    Column("key", Text, primary_key=True),
+    Column("name", Text, nullable=False),
+    Column("line", Text, nullable=False),
+    Column("set_at", String, nullable=False),
+    Column("set_turn", String),
+    Column("begun_at", String, nullable=False),
+    Column("begun_by", String),
+    Column("asked_at", String),
+    Column("told", Integer, nullable=False, server_default="0"),
+    Column("ended", String),
+)
+
+session_waits = Table(
+    "session_waits", metadata,
+    Column("session_id", String, primary_key=True),
+    Column("key", Text, primary_key=True),
+    Column("name", Text, nullable=False),
+    Column("message", Text, nullable=False),
+    Column("address", Text, nullable=False),
+    Column("on_session", String),
+    Column("on_key", Text),
+    Column("on_number", Integer),
+    Column("written_at", String, nullable=False),
+    Column("authority_json", Text),
+    Index("ix_waits_matter", "on_session", "on_key", sqlite_where=text("on_session IS NOT NULL")),
+    Index("ix_waits_number", "on_number", sqlite_where=text("on_number IS NOT NULL")),
+)
+
+matter_news = Table(
+    "matter_news", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("session_id", String, nullable=False),
+    Column("facts_json", Text, nullable=False),
+    Column("created_at", String, nullable=False),
+    sqlite_autoincrement=True,
+)
+
 topics = Table(
     "topics",
     metadata,
