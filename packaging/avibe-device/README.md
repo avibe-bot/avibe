@@ -44,9 +44,10 @@ overlap work: `answer_ms` ends when the first sentence is available,
 
 On paired boards with both `features.mcp: true` and integer `features.avibe_voice_mcp: 1`,
 Avibe transcribes first. Say “声音大一点”, “音量调到 60”, “屏幕暗一点”, “还有多少电”
-or “设备状态”. Relative changes use 15 points, bounded to 10–100. The board needs
-audible confirmations and a visible face. Mute, settings below 10 and theme
-changes get a local explanation without a device write.
+or “设备状态”. Relative changes use 15 points. Volume accepts 0–100 and brightness
+accepts 10–100. “静音” sets volume to zero, so the confirmation appears in history
+but is inaudible. The board restores zero volume to 10 on reboot. Brightness below
+10 and theme changes get a local explanation without a device write.
 Commands run on the current device before playback, with a shared 1.2-second limit.
 The device voice history stores the command and spoken response separately from Bot
 context. Other requests use the text chat

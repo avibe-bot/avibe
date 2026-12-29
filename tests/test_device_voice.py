@@ -211,7 +211,9 @@ async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeyp
                     ("屏幕暗一点", "亮度调到35%了。", [("self.get_device_status", {}),
                                               ("self.screen.set_brightness", {"brightness": 35})]),
                     ("深色模式", "这台设备不支持切换深浅色模式。", []),
-                    ("静音", "音量最低只能调到10。", []), ("亮度调到9", "亮度最低只能调到10%。", [])]
+                    ("静音", "已静音。", [("self.get_device_status", {}),
+                                     ("self.audio_speaker.set_volume", {"volume": 0})]),
+                    ("亮度调到9", "亮度最低只能调到10%。", [])]
     transcripts = iter([item[0] for item in controls] + ["苹果是什么颜色？", "那它可以吃吗？", "先不聊了"])
     provider_calls = []
     full_answers = [
@@ -1078,12 +1080,15 @@ async def test_control_correlation_limits_and_failures(plugin):
         await device._call("self.screen.set_theme", theme="dark")
     for invalid in (0, 9, 101, 30.9, True):
         with pytest.raises(ValueError):
+            await device._call("self.screen.set_brightness", brightness=invalid)
+    for invalid in (-1, 101, 30.9, True):
+        with pytest.raises(ValueError):
             await device._call("self.audio_speaker.set_volume", volume=invalid)
     assert len(frames) == 8
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("command, expected", [("音量调到六十", 60), ("音量调到十", 10)])
+@pytest.mark.parametrize("command, expected", [("音量调到六十", 60), ("音量调到十", 10), ("静音", 0), ("音量调到9", 9)])
 async def test_absolute_volume_reads_once_and_requires_positive_ack(plugin, command, expected):
     from avibe_device.controls import DeviceControls, UNKNOWN
 
@@ -1098,8 +1103,7 @@ async def test_absolute_volume_reads_once_and_requires_positive_ack(plugin, comm
 
     device = DeviceControls("session", send)
     device.negotiate({"mcp": True, "avibe_voice_mcp": 1})
-    for phrase in ("静音", "音量调到0", "亮度调到九"):
-        assert "最低" in await device.run(phrase)
+    assert "最低" in await device.run("亮度调到九")
     assert not calls
     assert await device.run(command) == "设备未能调整音量。"
     assert calls == [{"name": "self.get_device_status", "arguments": {}},
