@@ -11,6 +11,8 @@ from config.v2_config import V2Config
 from core import mail, mail_friends, mail_list, mail_names, mail_pages, mail_quiet
 from core.mail import Address
 from storage import models
+from storage.db import get_cached_sqlite_engine
+from tests.mail_relay_double import stopped
 from tests.test_mail import _read_letters
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_friend_settings import _api
@@ -261,8 +263,10 @@ STATES = {"day_full": "day_full", "stopped": "stopped", "no_such_address": "no_s
 def test_how_far_ours_is(out, reason):
     out.send(go=False)
     assert _threads(out.homes)[0]["newest"]["state"] == "sending"
+    uid = _threads(out.homes)[0]["id"]
     _write(out.homes, models.mail_outbox.update().values(state="failed", reason=reason))
-    assert _threads(out.homes)[0]["newest"]["state"] == STATES[reason]
+    assert _open(out.homes, uid)["newest"]["state"] == STATES[reason]
+    assert [row["newest"]["state"] for row in _threads(out.homes)] == ([] if reason == "taken_back" else [STATES[reason]])
 
 
 def test_what_he_wrote_to_somebody_he_has_blocked_goes_with_the_block(out):
@@ -327,8 +331,9 @@ def test_only_the_direct_owner_in_his_own_browser(management_http, monkeypatch):
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_kind = "personal"
     config.save()
+    stopped(get_cached_sqlite_engine(), "letters.preview")
     assert client.get(path).get_json() == dict(available=False, reason="not_offered")
-    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
+    stopped(get_cached_sqlite_engine(), "letters.strangers", "letters.outside")
     for wrong in ("?id=entry", "?box=all&box=junk", "/thread", "/thread?id=x&session=y"):
         assert client.get(path + wrong).status_code == 403, wrong
     for wrong in ("?card=" + "x" * 257, "?box=other", "?box=", "?pages=0", "?pages=x", "?bot=%00", "/thread?id="):
@@ -477,8 +482,8 @@ def test_no_usable_address_says_so(homes, post):  # noqa: F811
 def test_a_declined_letter_is_none_of_ours(out):
     out.send(go=False)
     assert _threads(out.homes)[0]["ours"]
-    _write(out.homes, models.mail_outbox.update().values(state="failed", reason="taken_back"))
-    assert not _threads(out.homes)[0]["ours"]
+    _write(out.homes, models.mail_outbox.update().values(state="failed", reason="declined"))
+    assert not _threads(out.homes)[0]["ours"]  # It keeps its row: he may look for what he did not let go.
     _write(out.homes, models.mail_outbox.update().values(state="failed", reason="not_confirmed"))
     assert _threads(out.homes)[0]["ours"]  # It may have arrived.
 

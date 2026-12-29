@@ -3,6 +3,7 @@ import base64
 import contextlib
 import copy
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -4322,7 +4323,37 @@ def _vault_webauthn_context(origin: str | None):
         raise VaultApiError(str(exc), code="webauthn_origin_unsupported", status=409) from exc
 
 
-def create_vault_authz_webauthn_options(*, origin: str | None = None, user_context: Any = None) -> dict:
+def _vault_instance_label(vault_host: str | None) -> str:
+    """Use only an address label, never the editable instance title or system hostname."""
+    def dns_label(host: str | None) -> str | None:
+        hostname = (host or "").lower().removesuffix(".")
+        if not hostname or hostname == "localhost" or len(hostname) > 253:
+            return None
+        try:
+            ipaddress.ip_address(hostname)
+        except ValueError:
+            labels = hostname.split(".")
+            if all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part) for part in labels):
+                return labels[0]
+        return None
+
+    try:
+        cloud = V2Config.load().remote_access.vibe_cloud
+        url = cloud.public_url if cloud.enabled else None
+        if isinstance(url, str) and url and not re.search(r"[\s\x00-\x1f\x7f\\]", url):
+            parsed = urllib.parse.urlsplit(url)
+            if parsed.scheme == "https" and parsed.username is None and parsed.port != 0:
+                label = dns_label(parsed.hostname)
+                if label:
+                    return label
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass  # Missing config, malformed URL or invalid port: use the normalized request host.
+    return dns_label(vault_host) or "local"
+
+
+def create_vault_authz_webauthn_options(
+    *, origin: str | None = None, vault_host: str | None = None, user_context: Any = None,
+) -> dict:
     from storage import vault_service
 
     context = _vault_webauthn_context(origin)
@@ -4333,6 +4364,7 @@ def create_vault_authz_webauthn_options(*, origin: str | None = None, user_conte
                 conn,
                 rp_id=context.rp_id,
                 origin=context.origin,
+                instance_label=_vault_instance_label(vault_host),
                 user_context=user_context,
             )
     except vault_service.VaultSecretAccessError as exc:
@@ -5142,6 +5174,7 @@ def change_vault_passkey(
         with _vault_passkey_transaction(_vault_engine()) as conn:
             result = vault_service.change_vault_passkey(
                 conn, action, payload, origin=context.origin, rp_id=context.rp_id, vault_host=vault_host,
+                instance_label=_vault_instance_label(vault_host) if action == "begin" else None,
                 load_binding_key=_load_or_create_vault_daemon_binding_key, user_context=user_context,
             )
     except vault_service.VaultSecretAccessError as exc:
@@ -15882,10 +15915,10 @@ def _compare_versions(current: str | None, latest: str | None) -> bool:
 
 
 def _opencode_process_status() -> str:
-    from modules.agents.opencode.server import recorded_servers
+    from modules.agents.opencode.server import recorded_server_status
 
     try:
-        return "running" if recorded_servers() else "stopped"
+        return recorded_server_status()
     except Exception:  # noqa: BLE001
         return "unknown"
 

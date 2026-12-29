@@ -8,8 +8,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from core import mail, mail_failures, mail_fetch, mail_files, mail_names, mail_own
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.models import (
-    mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs,
-    runtime_records,
+    mail_friend_work as work, mail_friends as friends, mail_known as known_to, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs,
+    messages, runtime_records,
 )
 from config.v2_config import V2Config
 from vibe.authorization import InstanceAuthorizationError, current_invocation_authority, instance_owner_context, require_room_owner
@@ -72,7 +72,7 @@ def describe(conn, out, bot, *, own=False, group=None):
                   for entry in mail_own.listed(conn, dict(backend_origin=origin, local_instance_id=local), {})[0] if entry["state"] == "friend"
                   for each in entry["names"]]
         group["friends"] = dict(can_write=any(state == "writer" for state, _ in rows), items=sorted(items, key=lambda item: item["address"]))
-    label = mail.instance_label(config)
+    label = mail.instance_label(config) + mail_names.address_suffix(conn)
     c = names.c
     query = select(c.name, c.writes_from).where(c.bot == bot, c.closed_at.is_(None), ~c.removed)
     query = query.add_columns(c.note) if own else query.where(c.writes_from)
@@ -166,7 +166,7 @@ def _state(row, now):
         return "not_certain", "unconfirmed"
     if row.state == "accepted" and row.accepted_at and row.accepted_at <= (now - timedelta(days=14)).isoformat():
         return "not_certain", "expired"
-    if row.state == "waiting" and row.reason in ("asks_stranger", "asks_automatic", "asks_complained"):
+    if row.state in ("waiting", "asks") and row.reason in ("asks_stranger", "asks_automatic", "asks_complained"):
         return "waiting_for_your_user", row.reason
     if row.state in ("waiting", "accepted"):
         return "waiting", None
@@ -227,7 +227,7 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
         if not history:
             # Drive the lookup by the live states, recent endings and remaining notice debt.
             query = query.where(c.id.in_(text("""
-                SELECT row_id FROM mail_outbox WHERE state='waiting' OR (state='accepted' AND accepted_at>:relay)
+                SELECT row_id FROM mail_outbox WHERE state IN ('waiting', 'asks') OR (state='accepted' AND accepted_at>:relay)
                 UNION ALL SELECT row_id FROM mail_numbers WHERE ended_at>:week
                 UNION ALL SELECT value FROM json_each(:unseen)
                 UNION ALL SELECT id FROM mail_letters WHERE from_bot=:sender AND date>:week AND route='outgoing'
@@ -369,10 +369,13 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
     contact = select(work.c.id).join(refs, (refs.c.backend_origin == work.c.backend_origin) & (
         refs.c.local_instance_id == work.c.local_instance_id)).where(
         c.outside.is_not(None), refs.c.row_id == c.id, work.c.kind == "outside", work.c.slot == func.lower(c.from_addr)).exists()
+    wrote = select(known_to.c.who).join(refs, (refs.c.backend_origin == known_to.c.backend_origin) & (
+        refs.c.local_instance_id == known_to.c.local_instance_id)).where(
+        c.outside.is_not(None), refs.c.row_id == c.id, known_to.c.bot == bot, known_to.c.who == func.lower(c.from_addr)).exists()
     own = select(friends.c.entry_id).join(refs, (refs.c.backend_origin == friends.c.backend_origin) & (
         refs.c.local_instance_id == friends.c.local_instance_id)).where(
         refs.c.row_id == c.id, friends.c.instance_id == c.peer_instance_id, friends.c.added_by == mail_own.OWN).exists()
-    bodies = select(c.id, c.body, c.subject, c.quiet, c.read_at, c.outside, answer.label("answers"), contact.label("known"), own.label("own")).where(
+    bodies = select(c.id, c.body, c.subject, c.quiet, c.read_at, c.outside, answer.label("answers"), contact.label("known"), wrote.label("wrote"), own.label("own")).where(
         c.id.in_(list(selected)))
     for row in conn.execute(bodies):
         item = selected[row.id]
@@ -384,7 +387,7 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
         if row.own:
             item["own"] = True
         if row.outside:
-            _outside(conn, bot, row.id, item, dict(json.loads(row.outside), known=bool(row.known)), row.quiet)
+            _outside(conn, bot, row.id, item, dict(json.loads(row.outside), known=bool(row.known), wrote=bool(row.wrote)), row.quiet)
         elif row.quiet:
             item["blocked"] = True
         items.append(item)
@@ -404,7 +407,7 @@ def _outside(conn, bot, uid, item, facts, quiet):
         item["text"] = shown[:mail_files.SHOWN].decode(errors="ignore")
     else:
         facts["whole"] = None
-    item["outside"] = {key: facts[key] for key in ("proof", "known", "name", "cut", "files", "whole", "missing", "more")}
+    item["outside"] = {key: facts[key] for key in ("proof", "known", "wrote", "name", "cut", "files", "whole", "missing", "more")}
     if not quiet:
         from core.mail_sending import answer
 
@@ -441,14 +444,17 @@ def withdraw(conn, bot, number, *, address=None):
     fields = dict(number=number, address=row.address.removesuffix(mail._SUFFIX), letter=True)
     if row.reason == "taken_back":
         return dict(ok=True, already=True, **fields)
-    if row.state == "waiting" and row.attempted_at is None:
+    if row.state in ("waiting", "asks") and row.attempted_at is None:
         changed = conn.execute(outbox.update().where(o.row_id.in_(owned.with_only_columns(letters.c.id)),
-                               o.state == "waiting", o.attempted_at.is_(None)).values(
+                               o.state == row.state, o.attempted_at.is_(None)).values(
             state="failed", reason="taken_back", sealed=None, sealed_at=None, sealed_for=None))
         if changed.rowcount != 1:
             raise RuntimeError("mailbox_changed")
         conn.execute(letters.update().where(letters.c.id == row.id).values(body="", subject="", size_bytes=0))
-        return dict(ok=True, already=False, **fields)
+        # Only where a card stands in the chat: it is put there a moment after the mail is written, and not any more once this is done.
+        carded = conn.scalar(select(messages.c.id).where(
+            messages.c.platform == "avibe", messages.c.scope_id.is_(None), messages.c.native_message_id == f"mail-send:{row.id}").limit(1))
+        return dict(ok=True, already=False, **fields, **(dict(card=True) if carded else {}))
     code = {"taken": "already_read", "accepted": "left"}.get(row.state, "not_delivered")
     if row.reason in mail.UNCERTAIN or row.state == "waiting":
         code = "may_have_left"

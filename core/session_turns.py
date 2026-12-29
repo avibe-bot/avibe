@@ -642,6 +642,7 @@ class _EarlyStop:
     signaled: bool = False
     initial_delivery_id: str | None = None
     wait_unread: bool = False
+    joined: bool = False  # A signal or its writer owned this Turn when the person pressed.
 
     def matches_wait(self, row: dict[str, Any]) -> bool:
         cut = quota.latest_cut_turn_id(row)
@@ -1032,6 +1033,8 @@ class SessionTurnManager:
         self._inflight_admissions: dict[str, _InFlightAdmission] = {}
         self._dispatching_steers: set[str] = set()
         self._dispatching_interrupts: dict[str, object] = {}
+        # Proof of a signal awaiting its receipt, not proof of who sent it.
+        self._unwritten_acceptances: set[str] = set()
         self._control_writers: dict[tuple[str, str], asyncio.Task] = {}
         self._dispatching_starts: set[str] = set()
         self._shutting_down: bool = False
@@ -1340,7 +1343,7 @@ class SessionTurnManager:
         state.computer_use_admission_closed = True
         turn = self.in_flight.get(raw_session_id)
         if turn is not None:
-            turn.computer_use_admission_closed = True
+            self._close_turn_computer_use_admission(turn)
 
     async def acquire_lifecycle_admission(
         self,
@@ -1419,6 +1422,9 @@ class SessionTurnManager:
                     raw_session_id,
                     state,
                 )
+            # Only a committed archive revokes input; failed transitions reopen admission.
+            if turn is not None and self.in_flight.get(raw_session_id) is turn:
+                self._close_turn_computer_use_admission(turn)
             return result
         except BaseException:
             state.computer_use_admission_closed = was_computer_use_admission_closed
@@ -4217,7 +4223,7 @@ class SessionTurnManager:
             context.platform_specific['ticked_lines'] = [*((first.get('metadata') or {}).get(message_reactions.TICKED) or ()),
                                                          *self._answered_todos(deliveries)]
         whole, inside = ((first.get('content') or {}).get(key) for key in (message_quotes.KEY, message_quotes.PASSAGES))
-        if first.get('source') == 'user' and first.get('platform') == 'avibe' and (whole or inside):
+        if first.get('source') == 'user' and (whole or inside):
             with self._sqlite_engine().connect() as conn:
                 context.platform_specific['quotes'] = message_quotes.named(conn, room_of(deliveries[0]), first['content'])
                 if whole and whole['span']:  # Sent when selected words still hung above the box: not in his text.
@@ -6616,6 +6622,48 @@ class SessionTurnManager:
             raise RuntimeError("replacement control supersession lost")
         return superseded
 
+    def _interrupt_owned(self, turn: dict[str, Any]) -> bool:
+        # A deferred recovery wake owns the claim even before it can write
+        # 'interrupting'. Dispatch retains ownership through a late receipt.
+        tid = turn["id"]
+        wake = self._control_writers.get(("interrupt", f"{tid}:{turn['control_attempt_id']}"))
+        return (tid in self._dispatching_interrupts or tid in self._signaling_stops
+                or (turn["control_state"] != "pending" and wake is not None and not wake.done()))
+
+    def _may_retry_interrupt(self, turn: dict[str, Any], target: _EarlyStop | None) -> bool:
+        # After restart an orphaned 'interrupting' proves no outcome. As for
+        # an unknown receipt, only the same live owner can receive a retry.
+        return (turn["state"] == "active" and turn["control_state"] in ("reconciling", "interrupting")
+                and turn["control_receipt_outcome"] not in ("accepted", "not_active")
+                and turn["session_id"] not in self._end_queue_holders
+                and not (target and target.joined) and not self._interrupt_owned(turn))
+
+    @staticmethod
+    def _control_in_progress(turn: dict[str, Any]) -> bool:
+        return turn.get("control_state") in {"pending", "interrupting", "waiting_terminal", "reconciling"}
+
+    @staticmethod
+    def _claim_p0_control(
+        conn: Connection, current: dict[str, Any], *, should_interrupt: bool, person_stop: bool,
+        delivery_id: str | None = None, successor_id: str | None = None,
+    ) -> dict[str, Any]:
+        claimed = delivery_store.cas_turn(
+            conn, current["id"], expected_version=int(current["version"]), expected_states=(str(current["state"]),),
+            values={
+                "control_state": "interrupting" if should_interrupt else "pending",
+                "control_mode": "replace" if delivery_id else "stop_only",
+                "control_attempt_id": delivery_store.new_attempt_id(),
+                "control_expected_native_turn_id": current.get("native_turn_id"),
+                "control_receipt_outcome": None,
+                "control_receipt_json": '{"origin":"person_stop"}' if person_stop and delivery_id is None else "{}",
+                "control_successor_delivery_id": delivery_id,
+                "control_successor_turn_id": successor_id,
+            },
+        )
+        if claimed is None:
+            raise RuntimeError("P0 control-slot claim lost")
+        return claimed
+
     async def _admit_p0(
         self,
         request: DeliveryRequest,
@@ -6636,7 +6684,21 @@ class SessionTurnManager:
             request.session_id,
             backend,
         ) as start_owner, run_update_event_transaction(self._sqlite_engine()) as conn:
-            reserve_write_lock(conn)
+            if request.person_stop and request.stop_target and (
+                early_stop_unknown or request.stop_target.joined or request.stop_target.turn_id in self._unwritten_acceptances
+            ):
+                # The probe has already waited for SQLite. Never block the
+                # controller for another busy_timeout to join an acceptance.
+                if not _try_reserve_write_lock(conn):
+                    if request.stop_target.turn_id in self._unwritten_acceptances:
+                        with suppress(Exception):
+                            owner = delivery_store.active_turn(conn, request.session_id)
+                            if (owner and owner["id"] == request.stop_target.turn_id and owner["control_mode"] != "replace"
+                                    and not owner["control_successor_turn_id"] and not owner["control_successor_delivery_id"]):
+                                return DeliveryResult(None, None, "waiting_terminal", owner["id"])
+                    return DeliveryResult(None, None, "reconciling", request.stop_target.turn_id, "stop_error")
+            else:
+                reserve_write_lock(conn)
             session_status = conn.execute(
                 select(agent_sessions.c.status).where(
                     agent_sessions.c.id == request.session_id
@@ -6784,12 +6846,7 @@ class SessionTurnManager:
                             cancellation,
                         )
                 early = self._early_stops.get(current_id)
-                control_in_progress = (early is not None and not request.person_stop) or current.get("control_state") in {
-                    "pending",
-                    "interrupting",
-                    "waiting_terminal",
-                    "reconciling",
-                }
+                control_in_progress = (early is not None and not request.person_stop) or self._control_in_progress(current)
                 if request.content is not None:
                     delivery = self._insert_delivery(
                         conn,
@@ -6805,6 +6862,9 @@ class SessionTurnManager:
                             str(delivery["state"]),
                             str(delivery.get("current_target_turn_id") or "") or None,
                         )
+                if (request.person_stop and request.stop_target and request.stop_target.joined and early is None
+                        and current["control_state"] not in {"pending", "interrupting", "waiting_terminal"}):
+                    return DeliveryResult(None, None, "reconciling", current_id, "joined_unconfirmed_interrupt")
                 if control_in_progress:
                     joined = True
                     if request.content is None and current.get("control_mode") == "replace":
@@ -6813,19 +6873,21 @@ class SessionTurnManager:
                             return DeliveryResult(None, None, "refused", current_id, "replacement_supersede_lost")
                         current = updated
                     if request.person_stop and (
-                        (current["control_state"] == "pending" and early_stop_unknown)
-                        or (current["control_state"] == "reconciling" and (
-                            # End frees the runtime itself. It must not first wait for the client
-                            # that has already left one interrupt unanswered.
-                            (current_id in self._unknown_interrupts and request.session_id not in self._end_queue_holders)
-                            or early is not None
-                        ))
+                        self._may_retry_interrupt(current, request.stop_target)
+                        or (current["control_state"] in {"pending", "reconciling", "interrupting"}
+                            and (early_stop_unknown or early is not None) and not self._interrupt_owned(current))
                     ):
-                        # Reclaim an unclear interrupt for a fresh press, or
-                        # persist this press's own result, preserving origin.
+                        # A fresh signal belongs to this person, not an earlier
+                        # failed replacement. A joined receipt keeps its origin.
+                        values = {"control_state": "interrupting"}
+                        if current_id not in self._unwritten_acceptances and (
+                            (early is None and not early_stop_unknown)
+                            or (early is not None and request.stop_target is early and current["control_state"] != "pending")
+                        ):
+                            values["control_receipt_json"] = '{"origin":"person_stop"}'
                         if not delivery_store.cas_turn(
                             conn, current_id, expected_version=current["version"], expected_states=(current["state"],),
-                            values={"control_state": "interrupting"},
+                            values=values,
                         ):
                             raise RuntimeError("pending interrupt claim lost")
                         attempt_id = current["control_attempt_id"]
@@ -6880,29 +6942,11 @@ class SessionTurnManager:
                         if claimed_delivery is None:
                             raise RuntimeError("P0 successor reservation claim lost")
                     should_interrupt = bool(current["state"] == "active" or early or early_stop_unknown)
-                    attempt_id = delivery_store.new_attempt_id()
-                    claimed_control = delivery_store.cas_turn(
-                        conn,
-                        current_id,
-                        expected_version=int(current["version"]),
-                        expected_states=(str(current["state"]),),
-                        values={
-                            "control_state": (
-                                "interrupting" if should_interrupt else "pending"
-                            ),
-                            "control_mode": "replace" if delivery_id else "stop_only",
-                            "control_attempt_id": attempt_id,
-                            "control_expected_native_turn_id": current.get("native_turn_id"),
-                            "control_receipt_outcome": None,
-                            "control_receipt_json": (
-                                '{"origin":"person_stop"}' if request.person_stop and delivery_id is None else "{}"
-                            ),
-                            "control_successor_delivery_id": delivery_id,
-                            "control_successor_turn_id": successor_id,
-                        },
+                    claimed_control = self._claim_p0_control(
+                        conn, current, should_interrupt=should_interrupt, person_stop=request.person_stop,
+                        delivery_id=delivery_id, successor_id=successor_id,
                     )
-                    if claimed_control is None:
-                        raise RuntimeError("P0 control-slot claim lost")
+                    attempt_id = claimed_control["control_attempt_id"]
                     projected = self.in_flight.get(request.session_id)
                     should_cancel_prewrite = bool(
                         current["state"] == "starting"
@@ -7102,17 +7146,15 @@ class SessionTurnManager:
                 else:
                     if stop_context.platform_specific is None:
                         stop_context.platform_specific = {}
-                    stop_context.platform_specific.update(
-                        {
-                            "turn_token": logical_turn_id,
-                            "agent_runtime_turn_key": str(
-                                durable_turn.get("runtime_key") or ""
-                            ),
-                            "agent_runtime_turn_token": str(
-                                durable_turn.get("runtime_turn_id") or ""
-                            ),
-                        }
-                    )
+                    stop_context.platform_specific["turn_token"] = logical_turn_id
+                    runtime = (str(durable_turn.get("runtime_key") or ""), str(durable_turn.get("runtime_turn_id") or ""))
+                    # A Turn that outlived its Avibe still names that one's runtime turn. Stamped with it, the Stop's own
+                    # ending would be dropped here as a superseded one, and the Turn would never end.
+                    owns = getattr(getattr(self.controller, "agent_service", None), "runtime_turn_is_current", None)
+                    if not callable(owns) or owns(*runtime):
+                        stop_context.platform_specific.update(
+                            agent_runtime_turn_key=runtime[0], agent_runtime_turn_token=runtime[1],
+                        )
         return runtime_turn, stop_context, unavailable_reason
 
     async def _signal_interrupt(
@@ -7126,6 +7168,7 @@ class SessionTurnManager:
         if person_turn_id in self._unknown_interrupts and session_id not in self._end_queue_holders:
             stop_context.platform_specific["retry_interrupt_turn"] = person_turn_id
         stop_context.platform_specific.pop("stop_failure_reason", None)
+        stop_context.platform_specific.pop("stop_runtime_exited", None)
         if runtime_turn is not None:
             self._close_turn_computer_use_admission(runtime_turn)
             runtime_turn.cancel_settled_by = SETTLED_BY_STOPPED
@@ -7138,6 +7181,8 @@ class SessionTurnManager:
         finally:
             stop_context.platform_specific.pop("report_interrupt_failure", None)
             stop_context.platform_specific.pop("retry_interrupt_turn", None)
+        if stop_context.platform_specific.pop("stop_runtime_exited", False):
+            self._unknown_interrupts.discard(stop_context.platform_specific.get("turn_token"))
         if not stopped and runtime_turn is not None:
             runtime_turn.cancel_settled_by = None
         return stopped, stop_error
@@ -7150,7 +7195,7 @@ class SessionTurnManager:
         self, session_id: str, logical_turn_id: str, *, attempt_id: str | None, recovery: bool = False,
         conversation_reset: bool = False, person_stop: bool = False, unknown: str | None = None,
     ) -> dict[str, Any]:
-        early = logical_turn_id in self._early_stops
+        early = logical_turn_id in self._early_stops or logical_turn_id in self._unwritten_acceptances
         runtime_turn, stop_context, unavailable_reason = self._interrupt_target(session_id, logical_turn_id)
         token = self._dispatching_interrupts[logical_turn_id] = object()
 
@@ -7169,16 +7214,30 @@ class SessionTurnManager:
                 )
             if stopped:
                 self._unknown_interrupts.discard(logical_turn_id)
+                self._unwritten_acceptances.add(logical_turn_id)
             reason = unknown or unavailable or ""
             if not stopped and not reason:
                 reason = str((stop_context.platform_specific or {}).get("stop_failure_reason") or "")
-            record = partial(
-                self._record_interrupt_receipt, session_id, logical_turn_id, attempt_id,
-                person_stop, stopped, stop_error, reason, unavailable,
-            )
+            # A native signal may be ambiguous even when SQLite never becomes
+            # writable. A failed lookup before dispatch is not such a signal.
+            if reason == "interrupt_failed":
+                self._unknown_interrupts.add(logical_turn_id)
+
+            async def record():
+                result = await self._record_interrupt_receipt(
+                    session_id, logical_turn_id, attempt_id, person_stop, stopped, stop_error, reason, unavailable,
+                )
+                # A busy BEGIN or rolled-back transaction leaves acceptance
+                # intact. The next claim records it without a native call.
+                if result is not None:
+                    self._unwritten_acceptances.discard(logical_turn_id)
+                return result
+
             if (result := await record()) is not None:
                 return result
-            task = self._record_control("receipt", f"{logical_turn_id}:{attempt_id}", record)
+            task = self._record_control("receipt", f"{logical_turn_id}:{attempt_id}", record,
+                                        bounded=not stopped and not self._definitive_interrupt_failure(
+                                            logical_turn_id, reason, stop_error))
             task.add_done_callback(release)
             if recovery:
                 return {"state": "interrupt_waiting", "reason": None}
@@ -7189,6 +7248,8 @@ class SessionTurnManager:
             done, _ = await asyncio.wait({task}, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)
             if done:
                 return task.result()
+            if person_stop and not stopped:
+                return {"state": "reconciling", "reason": reason or "stop_error"}
             with _interrupt_receipt(person_stop and stopped):
                 raise OperationalError("BEGIN IMMEDIATE", (), sqlite3.OperationalError("database is locked"))
         finally:
@@ -7211,7 +7272,12 @@ class SessionTurnManager:
                     "state": str(durable_turn.get("control_state") or "reconciling"),
                     "reason": None,
                 }
-            if stopped:
+            # Recovery may check for a missing terminal by repeating the
+            # interrupt. Only positive absence supersedes prior acceptance.
+            accepted = durable_turn["control_receipt_outcome"] == "accepted"
+            if accepted:
+                self._unknown_interrupts.discard(logical_turn_id)
+            if stopped or (accepted and (stop_error or reason != "not_active")):
                 saved = delivery_store.cas_turn(
                     conn,
                     str(logical_turn_id),
@@ -7229,8 +7295,6 @@ class SessionTurnManager:
                     "state": "waiting_terminal" if saved is not None else "reconciling",
                     "reason": None if saved is not None else "receipt_cas_lost",
                 }
-            if reason == "interrupt_failed" and durable_turn["backend"] == "claude" and durable_turn["state"] != "terminal":
-                self._unknown_interrupts.add(logical_turn_id)
             definitive = self._definitive_interrupt_failure(logical_turn_id, reason, stop_error)
             terminal_proven = definitive and reason == "not_active"
             fallback_state: str | None = None
@@ -7996,6 +8060,15 @@ class SessionTurnManager:
 
     def _close_turn_computer_use_admission(self, turn: Turn) -> None:
         turn.computer_use_admission_closed = True
+        try:
+            computer_server = getattr(self.controller, "computer_use_server", None)
+            interrupt = getattr(computer_server, "interrupt_desktop_input", None)
+            if callable(interrupt):
+                session_id = self.controller._session_id_from_context(turn.context)
+                if session_id and self.in_flight.get(session_id) is turn:
+                    interrupt(session_id)
+        except Exception:
+            logger.warning("Could not interrupt desktop input on Turn closure", exc_info=True)
         script_sessions = getattr(self.controller, "computer_script_sessions", None)
         invalidate_turn = getattr(script_sessions, "invalidate_turn", None)
         if callable(invalidate_turn):
@@ -9128,6 +9201,7 @@ class SessionTurnManager:
             self._publish_materialized_delivery(materialized_id, *successors)
         if result.get("changed"):
             self._unknown_interrupts.discard(turn_id)
+            self._unwritten_acceptances.discard(turn_id)
             if (note := self._early_stops.get(turn_id)) and note.task and note.task.done():
                 self._forget_early_stop(turn_id)
             if result.get("retired_quota_owner"):
@@ -9354,6 +9428,13 @@ class SessionTurnManager:
                             updated = None
                             if turn["control_mode"] == "replace":
                                 updated = self._supersede_replacement(conn, turn)
+                            # A retry can land its terminal before its personal
+                            # receipt. Attribute that fresh signal, not a join.
+                            if note.signaled and turn["control_state"] in {"reconciling", "interrupting"}:
+                                updated = delivery_store.cas_turn(
+                                    conn, turn_id, expected_version=(updated or turn)["version"],
+                                    expected_states=(turn["state"],), values={"control_receipt_json": '{"origin":"person_stop"}'},
+                                )
                             elif not turn["control_mode"]:
                                 updated = delivery_store.cas_turn(
                                     conn, turn_id, expected_version=turn["version"], expected_states=(turn["state"],),
@@ -11093,7 +11174,7 @@ class SessionTurnManager:
             if not acquired:
                 self._record_control("interrupt", f"{logical_turn_id}:{control[0]}", partial(
                     self._run_pending_interrupt, session_id, logical_turn_id, retry_control=control,
-                ))
+                ), bounded=pending["control_state"] != "pending")
                 return None
             claimed = delivery_store.cas_turn(
                 conn,
@@ -13609,12 +13690,24 @@ class SessionTurnManager:
             await asyncio.sleep(5)
 
     async def _stop_opencode_owner(
-        self, turn: dict, *, disabled: bool = False, adapter: Any = None,
+        self, turn: dict, *, person_stop: bool = False, disabled: bool = False, adapter: Any = None,
         run_id: str | None = None, suppress_callback: bool = False, stopped_by: str | None = None,
     ) -> dict:
         tid = turn["id"]
         async with self._stop_locks.setdefault(tid, asyncio.Lock()):
-            current = await asyncio.to_thread(self._read_owner_turn, tid)
+            if person_stop:
+                # Claim before the native interrupt. A joining Stop keeps the original control's origin.
+                def claim_stop():
+                    with self._sqlite_engine().begin() as conn:
+                        reserve_write_lock(conn)
+                        current = delivery_store.get_turn(conn, tid)
+                        if opencode_owner.waiting(current) and not self._control_in_progress(current):
+                            return self._claim_p0_control(conn, current, should_interrupt=True, person_stop=True)
+                        return current
+
+                current = await asyncio.to_thread(claim_stop)
+            else:
+                current = await asyncio.to_thread(self._read_owner_turn, tid)
             if not opencode_owner.waiting(current):
                 return {"ok": True, "session_id": turn["session_id"], "status": "stale_released"}
             if run_id:
@@ -14668,6 +14761,7 @@ class SessionTurnManager:
                     entry = self.in_flight.get(session_id)
                     if entry is not None and entry.task is asyncio.current_task():
                         entry.finishing = True
+                        self._close_turn_computer_use_admission(entry)
                     self._mark_model_hub_turn_finishing(
                         context, fallback_turn_id=logical_turn_id
                     )
@@ -15324,6 +15418,7 @@ class SessionTurnManager:
             self._early_stops.clear()
             self._early_stop_waits.clear()
             self._unknown_interrupts.clear()
+            self._unwritten_acceptances.clear()
 
     async def _flush_service_shutdown(self) -> int:
         if not self._durable_schema_available():
@@ -15950,7 +16045,9 @@ class SessionTurnManager:
         with self._sqlite_engine().connect() as conn:
             return _try_reserve_write_lock(conn)
 
-    def _record_control(self, kind: str, owner: str, retry: Callable[[], Awaitable[Any]]) -> asyncio.Task:
+    def _record_control(
+        self, kind: str, owner: str, retry: Callable[[], Awaitable[Any]], *, bounded: bool = False,
+    ) -> asyncio.Task:
         """One owned wake per durable control. Never suspend a recovery pass on SQLite."""
         key = kind, owner
         if (task := self._control_writers.get(key)) and not task.done():
@@ -15962,7 +16059,7 @@ class SessionTurnManager:
             if not done.cancelled() and (error := done.exception()):
                 logger.error("Deferred control failed: %s", key, exc_info=error)
 
-        waiter = self._wait_for_stop_writer(None, accepted=True, retry=retry, receipt=kind == "receipt")
+        waiter = self._wait_for_stop_writer(None, accepted=not bounded, retry=retry, receipt=kind == "receipt")
         task = asyncio.create_task(waiter, name=f"{kind}:{owner}")
         self._control_writers[key] = task
         task.add_done_callback(finished)
@@ -15979,7 +16076,10 @@ class SessionTurnManager:
         delay = 0.025
         while not self._shutting_down:
             if not accepted and ((target and target.turn_id in self._early_stops) or loop.time() >= deadline):
-                return
+                # A wake for an already attempted control, or a writer with no
+                # definitive receipt, may yield to a fresh press after one busy
+                # window. The durable claim remains. Never expire acceptance.
+                return {"state": "reconciling", "reason": "stop_error"} if receipt else None
             if retry:
                 # Only a miss at BEGIN returns None. Never replay work or a failed commit.
                 if (result := await retry()) is not None:
@@ -16042,7 +16142,8 @@ class SessionTurnManager:
             if not original:
                 return None
             tid = original["id"]
-            target = _EarlyStop(tid, original["start_attempt_id"], None, initial_delivery_id=original["initial_delivery_id"])
+            target = _EarlyStop(tid, original["start_attempt_id"], None, initial_delivery_id=original["initial_delivery_id"],
+                                joined=self._interrupt_owned(original))
             # Retry a transient read before yielding. A later wait could already
             # belong to another Turn, so an unread wait is never a wildcard.
             for _ in range(2):
@@ -16074,10 +16175,14 @@ class SessionTurnManager:
                 return target
             with self._sqlite_engine().connect() as conn:
                 owner = delivery_store.active_turn(conn, session_id)
-                if (not owner or owner["id"] != tid or owner["control_state"] in {"interrupting", "waiting_terminal"}
-                        or (owner["control_state"] == "reconciling" and tid not in self._unknown_interrupts)):
-                    return target
-                target.start_attempt = owner["start_attempt_id"]
+            if owner and owner["id"] == tid:
+                target.joined = target.joined or self._interrupt_owned(owner)
+            if (not owner or owner["id"] != tid or target.joined or tid in self._unwritten_acceptances
+                    or owner["control_state"] == "waiting_terminal"):
+                return target
+            if owner["control_state"] in {"interrupting", "reconciling"} and not self._may_retry_interrupt(owner, target):
+                return target
+            target.start_attempt = owner["start_attempt_id"]
             turn, context, _ = self._interrupt_target(session_id, tid)
             if context is None or (turn and (turn.finishing or backend_dispatch_attempted(context) is not True)):
                 return target
@@ -16095,7 +16200,8 @@ class SessionTurnManager:
                     reason = (context.platform_specific or {}).pop("stop_failure_reason", None)
                     if not self._definitive_interrupt_failure(tid, reason, error):
                         target.unknown_reason = str(reason or "stop_error")
-                        self._unknown_interrupts.add(tid)
+                        if reason == "interrupt_failed":
+                            self._unknown_interrupts.add(tid)
                 elif not self._shutting_down:
                     self._unknown_interrupts.discard(tid)
                     self._early_stops[tid] = target
@@ -16335,7 +16441,7 @@ class SessionTurnManager:
         person_stop = person_stop and reset_turn_id is None and normalized_agent_run_id is None
         if opencode_owner.waiting(owner):
             if person_stop or reset_turn_id == owner["id"]:
-                return await self._stop_opencode_owner(owner)
+                return await self._stop_opencode_owner(owner, person_stop=person_stop)
             if normalized_agent_run_id:
                 def reached_owner():
                     with self._sqlite_engine().connect() as conn:
@@ -17042,6 +17148,8 @@ class SessionTurnManager:
             settled_by=(
                 str((sink or {}).get("settled_by") or "")
                 or (current.cancel_settled_by if current is not None else None)
+                # A Turn that outlived its Avibe has no runner here to say that it was stopped; its ending says so.
+                or (SETTLED_BY_STOPPED if latched_settlement == SETTLED_BY_STOPPED else None)
             ),
             terminal_evidence=(
                 dict(latch.get("terminal_evidence") or {})
@@ -17218,6 +17326,7 @@ class SessionTurnManager:
                 current = self.in_flight.get(session_id)
                 if current is not None and current.task is asyncio.current_task():
                     current.finishing = True
+                    self._close_turn_computer_use_admission(current)
                 await self._join_pending_native_start(turn_token)
                 await self._join_terminal_cleanup(turn_token)
                 sink = self.get_turn_sink(session_key)

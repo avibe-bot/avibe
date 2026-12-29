@@ -9,6 +9,7 @@ from core import mail, mail_list, mail_names
 from config.v2_config import V2Config
 from storage import models
 from storage.db import get_cached_sqlite_engine
+from tests.mail_relay_double import stopped
 from tests.test_bot_instance_access import call, signed_client
 from tests.test_partner_topic_talk import talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
@@ -26,8 +27,6 @@ def letters(talk, monkeypatch):  # noqa: F811
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_kind = "personal"
     config.save()
-    for switch in ("LETTERS_RELEASED", "STRANGERS_RELEASED"):
-        monkeypatch.setattr(mail_names, switch, True)
     cloud, now = config.remote_access.vibe_cloud, mail._now()
     scope = dict(backend_origin=cloud.backend_url.rstrip("/"), local_instance_id=cloud.instance_id)
     engine = get_cached_sqlite_engine()
@@ -162,7 +161,7 @@ async def test_what_changed_after_he_hung_it_there_holds_for_him_and_for_the_par
         with engine.begin() as conn:
             conn.execute(L.update().values(quiet="scam"))
     elif change in ("strangers off", "letters off"):
-        monkeypatch.setattr(mail_names, "LETTERS_RELEASED" if change == "letters off" else "STRANGERS_RELEASED", False)
+        stopped(engine, "letters.preview" if change == "letters off" else "letters.strangers")
     else:
         config = V2Config.load()
         cloud = config.remote_access.vibe_cloud
@@ -190,7 +189,6 @@ async def test_the_card_of_a_mail_stands_where_he_asked_for_it(talk, room, since
     from core.handlers.mail import _topic
     from tests.two_rooms import open_topic
 
-    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
     engine, owner, wakes = talk
     here, other = room("ses_main"), open_topic("ses_main", title="Elsewhere")
     said = _say(owner, here, "Write to Wu, please.", "ask")

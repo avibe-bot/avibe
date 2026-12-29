@@ -211,3 +211,44 @@ async fn historical_and_webview_entries_and_injected_headers_cannot_supply_a_cer
         assert!(jar.request(Method::POST, path, None).await.is_err());
     }
 }
+
+#[tokio::test]
+async fn direct_rendezvous_rejects_an_oversized_chunked_reply_without_waiting_for_eof() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        sync::oneshot,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let (release, released) = oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        assert!(head.starts_with(b"POST /api/direct/rendezvous HTTP/1.1\r\n"));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4001\r\n")
+            .await
+            .unwrap();
+        stream.write_all(&vec![b'x'; 16 * 1024 + 1]).await.unwrap();
+        stream.write_all(b"\r\n").await.unwrap();
+        let _ = released.await;
+    });
+    let mut session = NativeSession::new(origin, Arc::new(HttpTransport::new("fixture").unwrap()));
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        session.request(Method::POST, "/api/direct/rendezvous", Some(json!({}))),
+    )
+    .await;
+    let _ = release.send(());
+    peer.await.unwrap();
+    let error = result
+        .expect("must reject before the peer ends the response")
+        .err()
+        .expect("body limit");
+    assert_eq!(error.code, "response_too_large");
+}

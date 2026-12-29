@@ -31,6 +31,14 @@ VOICE_FAILURE_REASONS = {
 }
 
 
+class VoiceUpstreamFailure(ValueError):
+    """Keep the public reason stable; private diagnostics carry no upstream text."""
+
+    def __init__(self, detail: int | str):
+        super().__init__("voice_upstream_unavailable")
+        self.detail = detail
+
+
 def _failure(controller, code: str, key: str) -> dict:
     from vibe.i18n import t
 
@@ -256,7 +264,7 @@ async def cloud_audio(config, action: str, value: str) -> dict:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as client:
             async with client.post(url, headers=headers, allow_redirects=False, **kwargs) as response:
                 if response.status != 200:
-                    raise ValueError("voice_upstream_unavailable")
+                    raise VoiceUpstreamFailure(response.status)
                 data = bytearray()
                 first_audio_at_ns = None
                 async for chunk in response.content.iter_chunked(16384):
@@ -279,11 +287,13 @@ async def cloud_audio(config, action: str, value: str) -> dict:
                 # An empty transcript is an answer (nothing was said), not a failure: the device
                 # turn treats it as not heard and listens again.
                 return {"text": text.strip()}
-    except (aiohttp.ClientError, asyncio.TimeoutError):
-        raise ValueError("voice_upstream_unavailable") from None
+    except asyncio.TimeoutError:
+        raise VoiceUpstreamFailure("timeout") from None
+    except aiohttp.ClientError:
+        raise VoiceUpstreamFailure("network") from None
 
 
-async def handle_device_voice(controller, request: ControlRequest, *, run_sync=asyncio.to_thread, emit=None) -> dict:
+async def _handle_legacy_device_voice(controller, request: ControlRequest, *, run_sync=asyncio.to_thread, emit=None) -> dict:
     """Trusted private IPC; model execution is always the isolated chat-only path."""
     from core.handlers.device_chat import DeviceChat, ToolsForbidden, TargetBotError
     from vibe import cli
@@ -306,6 +316,7 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
         "chat": {"action", "conversation_id", "request_id", "text"},
         "chat_stream": {"action", "conversation_id", "request_id", "text"},
         "voice_turn": {"action", "conversation_id", "request_id", "audio"},
+        "device_control": {"action", "conversation_id", "request_id", "text", "output"},
         "playback": {"action", "conversation_id", "request_id", "segment_ids"},
         "history": {"action", "conversation_id"},
     }
@@ -355,7 +366,8 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
                 if not isinstance(device_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", device_id):
                     raise ValueError("invalid_device_id")
                 if action == "open":
-                    payload = {"conversation_id": await chat.open(device_id, args.get("bot", "main"))}
+                    payload = {"conversation_id": await chat.open(device_id, args.get("bot", "main")),
+                               "device_control": True}
                 else:
                     await chat.close_device(device_id)
                     payload = {}
@@ -370,6 +382,8 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
                 # on expiry; a slow consultation must not start another answer.
                 payload = await chat.voice_turn(
                     args["conversation_id"], args["request_id"], args["audio"], emit)
+            elif action == "device_control":
+                payload = await chat.device_control(args["conversation_id"], args["request_id"], args["text"], args["output"])
             elif action == "playback":
                 await chat.playback(args["conversation_id"], args["request_id"], args["segment_ids"])
                 payload = {}
@@ -405,4 +419,118 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
         reason = VOICE_FAILURE_REASONS.get(str(error)) if isinstance(error, ValueError) else None
         if reason:
             response["payload"]["reason"] = reason
+        if isinstance(error, VoiceUpstreamFailure) and action in {"voice_turn", "transcribe"}:
+            response["payload"]["failure_detail"] = error.detail
+        return response
+
+
+async def handle_device_voice(controller, request: ControlRequest, *, run_sync=asyncio.to_thread, emit=None, peer=None) -> dict:
+    """Only a Controller-managed kernel peer may enter the hardware Session path."""
+    from core.handlers.device_session import DeviceSessions, POLICY
+    from core.surface_v1 import SurfaceError
+    from vibe.voicebox_settings import VoiceboxError
+
+    from vibe import cli
+
+    authority = await run_sync(lambda: cli._cli_invocation_authority(request.caller_env))
+    if authority is not None:
+        return _failure(controller, "local_device_only", "localOnly")
+    args = request.arguments
+    action = args.get("action")
+    # Target diagnostics are used by Owner pairing management, before any listener exists.
+    if action == "target":
+        from core.bots import bot_display_name
+        from core.handlers.device_chat import DeviceChat, TargetBotError
+        from vibe.i18n import t
+
+        if request.expired:
+            return _failure(controller, "deadline_expired", "expired")
+        if set(args) != {"action", "bot"}:
+            return _failure(controller, "invalid_device_request", "invalidRequest")
+        try:
+            # Resolve the existing Bot without installing a legacy conversation
+            # owner on a Controller that only serves managed Sessions.
+            bot = await DeviceChat(controller).target(args["bot"])
+            return result({"ok": True, "kind": "device_voice", "bot": bot.handle,
+                           "display_name": bot_display_name(bot.agent, "en") or bot.handle})
+        except TargetBotError as error:
+            response = _failure(controller, error.code, error.code)
+            response["payload"]["hint"] = t("device.targetHint", getattr(controller.config, "language", "en"))
+            return response
+        except (ValueError, TypeError, OSError, asyncio.TimeoutError):
+            return _failure(controller, "device_voice_unavailable", "unavailable")
+    if request.expired:
+        return _failure(controller, "deadline_expired", "expired")
+    sessions = getattr(controller, "device_sessions", None)
+    if not isinstance(sessions, DeviceSessions):
+        return _failure(controller, "device_voice_unavailable", "unavailable")
+    try:
+        await run_sync(lambda: sessions.listeners.verify_peer(peer))
+        if action == "status" and set(args) == {"action"}:
+            from core.audio_asr import AudioAsrService
+
+            payload = {"execution_policy": POLICY,
+                       "asr_available": await run_sync(AudioAsrService(controller.config).is_available),
+                       "tts_available": "requires_cloud_capability"}
+        elif action == "open":
+            payload = await sessions.open(peer, args)
+        elif action == "close" and set(args) == {"action", "conversation_id"}:
+            await sessions.close(peer, args["conversation_id"])
+            payload = {}
+        elif action == "close_device" and set(args) == {"action", "device_id"}:
+            for cid, conversation in list(sessions.conversations.items()):
+                if conversation.binding.binding_id == args["device_id"]:
+                    await sessions.close(peer, cid)
+            payload = {}
+        elif (action == "transcribe"
+              and set(args) in ({"action", "audio", "conversation_id", "request_id"},
+                                {"action", "audio", "conversation_id", "request_id", "short_clip"})):
+            from core.handlers.device_chat import identifier
+
+            identifier(args["request_id"])
+            if type(args.get("short_clip", False)) is not bool:
+                raise ValueError("invalid_device_request")
+            conversation = sessions._conversation(args["conversation_id"])
+            await sessions.check(peer, conversation)
+            try:
+                payload = await cloud_audio(controller.config, "transcribe", args["audio"])
+            except ValueError as error:
+                if not args.get("short_clip", False) or str(error) != "voice_upstream_unavailable":
+                    raise
+                payload = {"text": "", "outcome": "not_heard"}
+                if isinstance(error, VoiceUpstreamFailure):
+                    payload["failure_detail"] = error.detail
+            await sessions.check(peer, conversation)
+            conversation.unheard_request = args["request_id"] if not re.sub(r"[\s。！？,.!?，、…]", "", payload["text"]) else None
+            if conversation.unheard_request:
+                payload = {**payload, "outcome": "not_heard"}
+        elif action == "speech" and set(args) == {"action", "text"}:
+            payload = await cloud_audio(controller.config, "speech", args["text"])
+        elif action == "device_control" and set(args) == {
+                "action", "conversation_id", "request_id", "text", "output"}:
+            payload = await sessions.device_control(
+                peer, args["conversation_id"], args["request_id"], args["text"], args["output"])
+        elif action == "chat_stream" and set(args) == {"action", "conversation_id", "request_id", "text"} and emit:
+            payload = await sessions.answer(peer, args["conversation_id"], args["request_id"], args["text"], emit, deadline=request.deadline)
+        elif (action == "playback"
+              and set(args) in ({"action", "conversation_id", "request_id", "segment_ids"},
+                                {"action", "conversation_id", "request_id", "segment_ids", "phase"})):
+            await sessions.playback(peer, args["conversation_id"], args["request_id"], args["segment_ids"],
+                                    phase=args.get("phase", "drained"))
+            payload = {}
+        elif action == "playback_unavailable" and set(args) == {
+                "action", "conversation_id", "request_id", "segment_ids", "reason"}:
+            await sessions.playback_unavailable(peer, args["conversation_id"], args["request_id"],
+                                                args["segment_ids"], args["reason"])
+            payload = {}
+        else:
+            raise ValueError("invalid_device_request")
+        return result({"ok": True, "kind": "device_voice", **payload})
+    except (ValueError, TypeError, OSError, asyncio.TimeoutError, VoiceboxError, SurfaceError) as error:
+        response = _failure(controller, "device_voice_unavailable", "unavailable")
+        reason = VOICE_FAILURE_REASONS.get(str(error)) if isinstance(error, ValueError) else None
+        if reason:
+            response["payload"]["reason"] = reason
+        if isinstance(error, VoiceUpstreamFailure) and action == "transcribe":
+            response["payload"]["failure_detail"] = error.detail
         return response

@@ -71,6 +71,8 @@ export interface PartnerMailboxesSnapshot {
   strangers?: boolean;
   /** Ordinary mail: it comes in; or the name was somebody else's before, and it stays with him; absent where it is not offered. */
   outside?: 'open' | 'taken';
+  /** Whether ordinary mail goes out too, as avibe.bot has said for this Avibe; absent while it has not said it, so before the first mailbox. */
+  sending?: boolean;
   registering?: boolean;
   bots: PartnerMailboxBot[];
 }
@@ -150,6 +152,7 @@ export function parsePartnerMailboxesSnapshot(raw: unknown): PartnerMailboxesSna
     avibe: nonEmptyStr(raw.avibe),
     ...(raw.strangers === true ? { strangers: true } : {}),
     ...(raw.outside === 'open' || raw.outside === 'taken' ? { outside: raw.outside } : {}),
+    ...(typeof raw.sending === 'boolean' ? { sending: raw.sending } : {}),
     ...(raw.registering === true ? { registering: true } : {}),
     bots: parseItems(raw.bots, parsePartnerMailboxBot),
   };
@@ -285,6 +288,12 @@ export function formatMailboxHeldUntil(iso: string, language: string): string {
   }
   return new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }).format(parsed);
 }
+
+export const AVIBE_MAIL_SUFFIX = '.avibe.email';
+
+/** What stands behind the @. Where ordinary mail comes in it is whole, for a mailbox elsewhere knows no other; another Avibe takes both. */
+export const addressHost = (snapshot: Pick<PartnerMailboxesSnapshot, 'avibe' | 'outside'> | null): string | null =>
+  snapshot?.avibe && snapshot.outside === 'open' ? `${snapshot.avibe}${AVIBE_MAIL_SUFFIX}` : (snapshot?.avibe ?? null);
 
 export const formatFullAddress = (name: string, avibe: string | null): string =>
   `${name}@${avibe || '…'}`;

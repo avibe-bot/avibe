@@ -117,7 +117,8 @@ def _unix_http_protocol():
                 return caller_for_pid(peer.pid)
 
             self.app_state = {**self.app_state, "avibe_earlier_caller": earlier_caller,
-                              "avibe_local_caller": local_caller}
+                              "avibe_local_caller": local_caller,
+                              "avibe_unix_peer": lambda: control_ipc.unix_peer_identity(sock)}
 
     return UnixHTTPProtocol
 
@@ -426,6 +427,16 @@ def create_app(
         # included -- for this private channel, not normalized by FastAPI.
         body = await request.body()
         payload = await asyncio.to_thread(_json_object, body)
+        peer = None
+        # Hardware voice and listener ensure decide authority from this server-owned
+        # kernel fact only; it is never read from the payload or a header.
+        if payload.get("operation") in {"device.voice", "device.voice.listener"}:
+            lookup = request.scope.get("state", {}).get("avibe_unix_peer")
+            if callable(lookup):
+                try:
+                    peer = await asyncio.to_thread(lookup)
+                except (OSError, ValueError):
+                    pass  # Missing kernel identity never grants hardware authority.
         arguments = payload.get("arguments")
         if (payload.get("operation") == "device.voice" and isinstance(arguments, dict)
                 and arguments.get("action") in {"chat_stream", "voice_turn"}):
@@ -436,7 +447,7 @@ def create_app(
 
                 async def produce():
                     response = await handle_control_request(
-                        controller, payload, run_sync=_run_store_step, device_emit=events.put)
+                        controller, payload, run_sync=_run_store_step, device_emit=events.put, peer=peer)
                     await events.put({"event": "result", "result": response})
 
                 operation = asyncio.create_task(produce())
@@ -468,7 +479,7 @@ def create_app(
             and arguments.get("action") in {"transcribe", "speech", "chat", "open"}
         )
         if not live_waiter:
-            response = await handle_control_request(controller, payload, run_sync=_run_store_step)
+            response = await handle_control_request(controller, payload, run_sync=_run_store_step, peer=peer)
             content = await asyncio.to_thread(_json_bytes, response)
             return Response(content=content, media_type="application/json")
 
@@ -479,7 +490,7 @@ def create_app(
         if (payload.get("operation") == "device.voice" and arguments.get("action") == "open"
                 and await request.is_disconnected()):
             return Response(status_code=499)
-        operation = asyncio.create_task(handle_control_request(controller, payload, run_sync=_run_store_step))
+        operation = asyncio.create_task(handle_control_request(controller, payload, run_sync=_run_store_step, peer=peer))
 
         async def disconnect():
             while not operation.done():
@@ -2700,6 +2711,11 @@ def create_app(
         from core.delivery_wakes import DeliveryWakes
 
         app.state.delivery_wakes = DeliveryWakes(_dispatch_persisted_payload)
+        from core.device_listener import ManagedListeners
+        from core.handlers.device_session import DeviceSessions
+
+        controller.device_listeners = ManagedListeners()
+        controller.device_sessions = DeviceSessions(controller, controller.device_listeners, app.state.delivery_wakes)
 
         async def wake_surface_delivery(payload):
             admitted = app.state.delivery_wakes.submit(
@@ -2785,10 +2801,11 @@ async def serve(
             ws_per_message_deflate=False,
         )
         server = _create_controller_loop_server(config)
-        server.listening = getattr(controller, "_internal_server_listening", None)
+        server.listening = getattr(controller, "_internal_server_listening", None) or asyncio.Event()
         unix = isinstance(host, control_ipc.PosixUnixSocketHost)
         bound = await host.start() if unix else host.bind()
         watchdog = getattr(controller, "_loop_watchdog", None)
+        restore_task = None
         try:
             if not unix:
                 host.publish(bound)
@@ -2799,13 +2816,46 @@ async def serve(
             # collection that triggers the freeze after two minutes of uptime.
             if watchdog is not None:
                 watchdog.arm_warm_freeze()
+            if unix:
+                from vibe.voicebox_settings import MODELS, VoiceboxError
+
+                async def restore_hardware():
+                    # Optional hardware never delays the ordinary IPC listener.
+                    await server.listening.wait()
+                    for model in MODELS:
+                        try:
+                            await controller.device_listeners.ensure_async(model, startup=True)
+                        except Exception as error:
+                            code = error.code if isinstance(error, VoiceboxError) else type(error).__name__
+                            logger.info("Voice hardware restore unavailable: %s", code)
+
+                restore_task = asyncio.create_task(restore_hardware(), name="device-listener-restore")
+                controller._device_listener_restore_task = restore_task
             await server.serve(sockets=[bound.listener])
         finally:
-            # Losing the rollback command in a live service must thaw the heap.
-            # At process shutdown it would only repopulate the last GC sweeps.
-            if watchdog is not None and not getattr(controller, "_shutdown_requested", False):
-                watchdog.rollback_warm_freeze()
-            host.cleanup(bound)
+            # Fence every attempt, including manual ensure, before any await.
+            if restore_task is not None:
+                controller.device_listeners.close()
+                restore_task.cancel()
+            # Optional hardware cannot hold the ordinary endpoint or status open.
+            try:
+                if watchdog is not None and not getattr(controller, "_shutdown_requested", False):
+                    watchdog.rollback_warm_freeze()
+            finally:
+                host.cleanup(bound)
+                _write_internal_server_status("stopped")
+            if restore_task is not None:
+                # Both paths have their own short grace and absorb cancellation
+                # only inside that grace. No default-executor work is rejoined.
+                await controller.device_listeners.aclose()
+                deadline = time.monotonic() + .3
+                while not restore_task.done() and time.monotonic() < deadline:
+                    try:
+                        await asyncio.wait({restore_task}, timeout=.02)
+                    except asyncio.CancelledError:
+                        restore_task.cancel()
+                if restore_task.done() and not restore_task.cancelled():
+                    restore_task.exception()
     finally:
         wakes = getattr(app.state, "delivery_wakes", None)
         if wakes is not None:

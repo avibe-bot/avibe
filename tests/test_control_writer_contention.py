@@ -221,6 +221,9 @@ async def test_busy_receipt_bounds_only_the_caller(managers, monkeypatch, person
             if person and accepted:
                 result = await manager.cancel(SID, person_stop=True)
                 assert result == {"ok": True, "session_id": SID, "status": "cancel_requested", "interrupt_accepted": True}
+            elif person:
+                result = await manager.cancel(SID, person_stop=True)
+                assert not result["ok"] and result["code"] == "stop_unknown"
             else:
                 with pytest.raises(OperationalError) as busy:
                     await manager.cancel(SID, person_stop=person)

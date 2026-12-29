@@ -16,7 +16,8 @@ import { ToastProvider } from '../../../context/ToastProvider';
 import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES } from '../../../lib/sessionInfo';
 import { InboxPage } from '../InboxPage';
 import { SearchPage } from '../SearchPage';
-import { writeInboxFilter } from '../../../lib/inboxFilterMemory';
+import { FINGER_HELD_ATTRIBUTE } from '../../../lib/fingerHold';
+import { keepInboxTab } from '../../../lib/inboxFilterMemory';
 import { TodoBarItems, TodoMarks, type TodoChatPlace } from './TodoMarks';
 import { KeptList, TodoTab } from './TodoTab';
 import { TodosContext, type TodosContextValue } from './TodosContext';
@@ -154,7 +155,7 @@ const sampleKeep = (overrides: Partial<KeepItem> = {}): KeepItem => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
-  writeInboxFilter('unread');
+  keepInboxTab('default', 'unread');
 });
 
 afterEach(() => {
@@ -350,7 +351,7 @@ describe('KeptList', () => {
 
 describe('InboxPage third tab and bar permissions', () => {
   it('shows the third tab with waiting count for managers, and hides it for viewers', () => {
-    writeInboxFilter('todo');
+    keepInboxTab('default', 'todo');
     const store = new TodoStore();
     store.seed({
       todos: [
@@ -382,7 +383,7 @@ describe('InboxPage third tab and bar permissions', () => {
     // Waiting count is 1 (pale row not counted).
     expect(document.querySelector('[data-todo-count]')?.textContent).toBe('1');
 
-    // Viewer: no third tab even when localStorage remembered 'todo'.
+    // Viewer: no third tab even when this visit was left on 'todo'.
     rerender(
       <I18nextProvider i18n={i18n}>
         <MemoryRouter initialEntries={['/inbox']}>
@@ -408,10 +409,51 @@ describe('InboxPage third tab and bar permissions', () => {
     expect(document.querySelector('[data-todo-tab]')).toBeNull();
   });
 
+  it('selects nothing on the page while a finger is held on any row of 待办, crossed ones and folds included', () => {
+    keepInboxTab('default', 'todo');
+    const store = new TodoStore();
+    store.seed({
+      todos: [
+        sampleTodo({ id: 't_wait:0', line: '等老板拍板', answered_at: null }),
+        sampleTodo({ id: 't_pale:0', line: '已回过的行', answered_at: new Date().toISOString() }),
+      ],
+      struckToday: [sampleStruck({ id: 't_struck:0', line: '今天划掉的那条' })],
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+    });
+    render(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <MemoryRouter initialEntries={['/inbox']}>
+          <InstanceAuthorizationContext.Provider
+            value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+          >
+            <BotsContext.Provider value={botsState}>
+              <TodosContext.Provider value={contextFor(store, { canManageTodos: true })}>
+                <InboxPage onOpenSearch={() => {}} />
+              </TodosContext.Provider>
+            </BotsContext.Provider>
+          </InstanceAuthorizationContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+    const fold = document.querySelector<HTMLElement>('[data-folded="crossed"] button')!;
+    fireEvent.click(fold);
+    const held = () => document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE);
+    const pointer = (pointerType: string) => ({ pointerType, pointerId: 5, button: 0, isPrimary: true });
+    for (const place of [screen.getByText('等老板拍板'), screen.getByText('已回过的行'), screen.getByText('今天划掉的那条'), fold]) {
+      fireEvent.pointerDown(place, pointer('touch'));
+      expect(held()).toBe(true);
+      fireEvent.touchEnd(place, { touches: [] });
+      expect(held()).toBe(false);
+      fireEvent.pointerDown(place, pointer('mouse'));
+      expect(held()).toBe(false);
+    }
+  });
+
   it('shows waiting to-dos under Unread when caught up, swaps immediately when idle, and holds only while a finger/pointer is pressing or pulling', async () => {
     vi.useFakeTimers();
     try {
-      writeInboxFilter('unread');
+      keepInboxTab('default', 'unread');
       const store = new TodoStore();
       store.seed({
         todos: [
@@ -599,7 +641,7 @@ describe('InboxPage third tab and bar permissions', () => {
   });
 
   it('lists under empty Unread the exact same rows counted in the To-do tab badge (including a lone ending proposal, never 2+ folded endings)', async () => {
-    writeInboxFilter('unread');
+    keepInboxTab('default', 'unread');
     inboxFeed.inboxSessions = [];
     inboxFeed.unreadBySession = {};
     inboxFeed.unreadSessions = 0;
@@ -1189,7 +1231,7 @@ describe('TodosProvider live SSE and Undo toast', () => {
   });
 
   it('gives Viewers with stored todo tab the Unread allClearTitle and compacts Mark all read on narrow English phones', async () => {
-    writeInboxFilter('todo');
+    keepInboxTab('default', 'todo');
     inboxFeed.inboxSessions = [];
     inboxFeed.unreadBySession = {};
     inboxFeed.unreadSessions = 0;
@@ -1222,7 +1264,7 @@ describe('TodosProvider live SSE and Undo toast', () => {
     unmount();
 
     // Narrow 360px English phone with 12 unread and 12 to-dos: Mark all read collapses to icon-only with aria-label.
-    writeInboxFilter('unread');
+    keepInboxTab('default', 'unread');
     inboxFeed.inboxSessions = [];
     inboxFeed.unreadSessions = 12;
     inboxFeed.totalUnread = 12;

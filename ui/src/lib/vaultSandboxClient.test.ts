@@ -1,10 +1,16 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import i18next from 'i18next';
 
 import { VaultSandboxClient, authorizationWindowFeatures, openVaultAuthorizationWindow, resetVaultSandboxClient } from './vaultSandboxClient';
 import { sandboxMessage, stubBlankPopup, stubReleaseFetch } from './__fixtures__/vaultSandboxTransport';
-import { VAULT_SANDBOX_EXPECTED_BUILD_HASH, VAULT_SANDBOX_ORIGIN, VAULT_SANDBOX_VERSION } from './vaultSandboxManifest';
+import {
+  VAULT_SANDBOX_EXPECTED_BUILD_HASH,
+  VAULT_SANDBOX_IFRAME_URL,
+  VAULT_SANDBOX_ORIGIN,
+  VAULT_SANDBOX_VERSION,
+} from './vaultSandboxManifest';
 import type { VaultConfirmSurface } from './vaultConfirmSurface';
 import type { PolicyDowngradeContext } from './vaultSigningPolicy';
 import vectors from './__fixtures__/policy-downgrade-wire-vectors.json';
@@ -1139,4 +1145,356 @@ describe('VaultSandboxClient authorizeStandardReveal', () => {
       },
     ]);
   });
+
+  it('forwards existingAaguid on passkeyRotate RPCs ONLY when defined and validates confirmUnverifiedStore as boolean', async () => {
+    const rotateOps = [
+      'status',
+      'authorizePasskeyRotate',
+      'createReplacementPasskey',
+      'verifyReplacementPasskey',
+      'cancelPasskeyRotate',
+    ];
+    const rotateContext = {
+      v: 1 as const,
+      purpose: 'vault-passkey-rotate-authorize' as const,
+      rotationId: 'rot_1',
+      challengeId: 'chg_1',
+      nonce: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      expiresAt: '2026-12-29T06:00:00.000Z',
+      rpId: 'sandbox.avibe.bot',
+      origin: 'https://sandbox.avibe.bot',
+      vaultHost: 'localhost',
+      protectedCount: 1,
+      oldRootSha256: '0'.repeat(64),
+      factors: [{ factorId: 'fac_1', credentialId: 'Y3JlZA==' }],
+    };
+    const validAuthz = {
+      rotationId: 'rot_1',
+      challengeId: 'chg_1',
+      assertion: validResult.assertion,
+    };
+    const validCreate = {
+      rotationId: 'rot_1',
+      newWrapMeta: '{"v":1,"copies":[]}',
+      registration: {
+        challenge_id: 'reg_1',
+        credential: { id: 'cred', rawId: 'Y3JlZA==', type: 'public-key' as const, response: {} },
+      },
+      tag1: 'a'.repeat(64),
+      confirmUnverifiedStore: true,
+    };
+
+    // 1. Legacy 1-key rotation (existingAaguid omitted): ZERO extra fields sent to pinned 06c70f76!
+    const legacyAuthz = client(rotateOps, validAuthz);
+    await legacyAuthz.instance.authorizePasskeyRotate({ context: rotateContext, wrapMeta: '{"v":1}' }, 'win-1');
+    expect(legacyAuthz.request.mock.calls[0]?.[1]).toEqual({ context: rotateContext, wrapMeta: '{"v":1}' });
+    expect(legacyAuthz.request.mock.calls[0]?.[1]).not.toHaveProperty('existingAaguid');
+
+    const legacyCreate = client(rotateOps, validCreate);
+    const created = await legacyCreate.instance.createReplacementPasskey({
+      rotationId: 'rot_1',
+      serverNonce: 'srv_1',
+      vaultUserHandle: 'vh_1',
+      authzRegistrationOptions: { challenge_id: 'reg_1' },
+    });
+    expect(created).toMatchObject({ confirmUnverifiedStore: true });
+    expect(legacyCreate.request.mock.calls[0]?.[1]).not.toHaveProperty('existingAaguid');
+
+    // 2. Explicit 2-key mode with uppercase/whitespace existingAaguid: normalized to lowercase canonical UUID.
+    const twoKeyAuthz = client(rotateOps, validAuthz);
+    await twoKeyAuthz.instance.authorizePasskeyRotate(
+      {
+        context: rotateContext,
+        wrapMeta: '{"v":1}',
+        existingProviderId: 'apple_passwords',
+        existingAaguid: '  FBFC3007-154E-4ECC-8C0B-6E020557D7BD ',
+      },
+      'win-2',
+    );
+    expect(twoKeyAuthz.request.mock.calls[0]?.[1]).toEqual({
+      context: rotateContext,
+      wrapMeta: '{"v":1}',
+      existingProviderId: 'apple_passwords',
+      existingAaguid: 'fbfc3007-154e-4ecc-8c0b-6e020557d7bd',
+    });
+
+    // 3. Null, empty, or malformed existingAaguid is omitted (never sent as null/garbage to sandbox).
+    for (const badAaguid of [null, '', '  ', 'not-a-uuid']) {
+      const sanitizedAuthz = client(rotateOps, validAuthz);
+      await sanitizedAuthz.instance.authorizePasskeyRotate(
+        {
+          context: rotateContext,
+          wrapMeta: '{"v":1}',
+          existingProviderId: null,
+          existingAaguid: badAaguid,
+        },
+        'win-3',
+      );
+      expect(sanitizedAuthz.request.mock.calls[0]?.[1]).toEqual({
+        context: rotateContext,
+        wrapMeta: '{"v":1}',
+        existingProviderId: null,
+      });
+      expect(sanitizedAuthz.request.mock.calls[0]?.[1]).not.toHaveProperty('existingAaguid');
+
+      const sanitizedCreate = client(rotateOps, validCreate);
+      await sanitizedCreate.instance.createReplacementPasskey({
+        rotationId: 'rot_1',
+        serverNonce: 'srv_1',
+        vaultUserHandle: 'vh_1',
+        authzRegistrationOptions: { challenge_id: 'reg_1' },
+        existingProviderId: null,
+        existingAaguid: badAaguid,
+      });
+      expect(sanitizedCreate.request.mock.calls[0]?.[1]).toEqual({
+        rotationId: 'rot_1',
+        serverNonce: 'srv_1',
+        vaultUserHandle: 'vh_1',
+        authzRegistrationOptions: { challenge_id: 'reg_1' },
+        existingProviderId: null,
+      });
+      expect(sanitizedCreate.request.mock.calls[0]?.[1]).not.toHaveProperty('existingAaguid');
+    }
+
+    // 4. Rejects non-boolean confirmUnverifiedStore from sandbox.
+    const badCreate = client(rotateOps, { ...validCreate, confirmUnverifiedStore: 'true' });
+    await expect(
+      badCreate.instance.createReplacementPasskey({
+        rotationId: 'rot_1',
+        serverNonce: 'srv_1',
+        vaultUserHandle: 'vh_1',
+        authzRegistrationOptions: { challenge_id: 'reg_1' },
+      }),
+    ).rejects.toMatchObject({ code: 'passkey_rotate_result_invalid' });
+  });
+});
+
+// Built vault-sandbox forbids any query string on its versioned document URL. Cold reloads reuse
+// the still-open popup by hopping through `about:blank` to unload Sandbox #1, then navigating to
+// the clean fragment-only sandbox URL for Sandbox #2.
+describe('VaultAuthorizationWindow cold reload via about:blank', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function setupSandbox2Client() {
+    const iframe = document.createElement('iframe');
+    document.body.appendChild(iframe);
+    const instance = Object.create(VaultSandboxClient.prototype) as TestVaultSandboxClient;
+    Object.assign(instance, {
+      iframe,
+      backdrop: null,
+      pending: new Map(),
+      readyPromise: Promise.resolve({}),
+      handshaken: true,
+      modalVisible: false,
+      interactiveRequests: new Set(),
+      surfaceRefreshTimer: null,
+    });
+    const postMessage = vi.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation(() => undefined);
+    return { instance, postMessage };
+  }
+
+  function makeCrossOriginPopup() {
+    let crossOrigin = false;
+    let currentHref = 'about:blank';
+    let blankReadyState: DocumentReadyState = 'complete';
+    const blankDoc = document.implementation.createHTMLDocument('');
+    Object.defineProperty(blankDoc, 'readyState', {
+      configurable: true,
+      get: () => blankReadyState,
+    });
+    const securityError = (): never => {
+      throw new DOMException('Blocked a frame with origin from accessing a cross-origin frame.', 'SecurityError');
+    };
+    const replace = vi.fn((nextUrl: string) => {
+      if (nextUrl.startsWith(VAULT_SANDBOX_ORIGIN)) {
+        crossOrigin = true;
+        currentHref = nextUrl;
+      }
+    });
+    const location = {
+      get href(): string {
+        if (crossOrigin) securityError();
+        return currentHref;
+      },
+      replace,
+    };
+    const popup = {
+      closed: false,
+      location,
+      get document(): Document {
+        if (crossOrigin) securityError();
+        return blankDoc;
+      },
+      close: vi.fn(function () { popup.closed = true; }),
+    };
+    vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window);
+    return {
+      popup,
+      blankDoc,
+      replace,
+      commitSameOriginAboutBlank(readyState: DocumentReadyState = 'complete') {
+        crossOrigin = false;
+        currentHref = 'about:blank';
+        blankReadyState = readyState;
+      },
+    };
+  }
+
+  function assertCleanSandboxUrl(rawUrl: string, expectedId: string): void {
+    const url = new URL(rawUrl);
+    expect(url.origin + url.pathname).toBe(VAULT_SANDBOX_IFRAME_URL);
+    expect(url.search).toBe('');
+    const hashParams = new URLSearchParams(url.hash.slice(1));
+    expect(hashParams.get('mode')).toBe('authorize');
+    expect(hashParams.get('id')).toBe(expectedId);
+  }
+
+  it('hops through about:blank on fast same-origin commit and navigates with fragment-only URL (no query string)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+    vi.spyOn(i18next, 't').mockReturnValue('Loading secure window...' as never);
+    stubReleaseFetch();
+    const { popup, blankDoc, replace, commitSameOriginAboutBlank } = makeCrossOriginPopup();
+
+    const firstWindow = openVaultAuthorizationWindow()!;
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+    assertCleanSandboxUrl(replace.mock.calls[0][0], firstWindow.id);
+    blankDoc.body.replaceChildren();
+    blankDoc.title = '';
+
+    const reloadSameWindow = firstWindow.detachForColdReload?.();
+    expect(reloadSameWindow).toBeTypeOf('function');
+    resetVaultSandboxClient();
+    expect(popup.closed).toBe(false);
+
+    replace.mockClear();
+    const reloaded = reloadSameWindow!()!;
+    expect(reloaded).not.toBeNull();
+    // Immediately hops to about:blank first; does not navigate to Sandbox #2 while still cross-origin.
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+
+    const { instance, postMessage } = setupSandbox2Client();
+    const pending = instance.request<{ verified: boolean }>(
+      'verifyReplacementPasskey',
+      {},
+      { interactive: true, authorizationWindow: reloaded.id },
+    );
+    await vi.advanceTimersByTimeAsync(15);
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // Same-origin about:blank while still loading does not resolve prematurely.
+    commitSameOriginAboutBlank('loading');
+    await vi.advanceTimersByTimeAsync(15);
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // Browser finishes committing same-origin about:blank well before the 250ms opaque fallback.
+    commitSameOriginAboutBlank('complete');
+    await vi.advanceTimersByTimeAsync(15);
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(2));
+
+    expect(blankDoc.body.querySelector('p')?.textContent).toBe('Loading secure window...');
+    expect(blankDoc.title).toBe('Loading secure window...');
+    expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+    assertCleanSandboxUrl(replace.mock.calls[1][0], reloaded.id);
+
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const [wire] = postMessage.mock.calls[0];
+    expect(wire).toMatchObject({ op: 'verifyReplacementPasskey', authorizationWindow: reloaded.id });
+    const req = instance.pending.get((wire as { id: string }).id)!;
+    window.clearTimeout(req.timer);
+    req.resolve({ verified: true });
+    await expect(pending).resolves.toEqual({ verified: true });
+    reloaded.close();
+  });
+
+  it('falls back after the bounded timer when about:blank stays opaque/cross-origin and still navigates without query params', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+    stubReleaseFetch();
+    const { replace } = makeCrossOriginPopup();
+
+    const firstWindow = openVaultAuthorizationWindow()!;
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+
+    const reloadSameWindow = firstWindow.detachForColdReload!()!;
+    resetVaultSandboxClient();
+    replace.mockClear();
+
+    const reloaded = reloadSameWindow()!;
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+
+    const { instance, postMessage } = setupSandbox2Client();
+    const pending = instance.request<{ verified: boolean }>(
+      'verifyReplacementPasskey',
+      {},
+      { interactive: true, authorizationWindow: reloaded.id },
+    );
+
+    // Still waiting before the 250ms opaque-origin fallback elapses.
+    await vi.advanceTimersByTimeAsync(200);
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // At 250ms the bounded fallback resolves and navigates to clean fragment-only sandbox URL.
+    await vi.advanceTimersByTimeAsync(60);
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(2));
+    expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+    assertCleanSandboxUrl(replace.mock.calls[1][0], reloaded.id);
+
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const [wire] = postMessage.mock.calls[0];
+    const req = instance.pending.get((wire as { id: string }).id)!;
+    window.clearTimeout(req.timer);
+    req.resolve({ verified: true });
+    await expect(pending).resolves.toEqual({ verified: true });
+    reloaded.close();
+  });
+
+  it.each(['reset', 'popup-close', 'handle-close'] as const)(
+    'rejects cleanly with sandbox_reset and never navigates to sandbox on %s during the about:blank hop',
+    async (mode) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+      stubReleaseFetch();
+      const { popup, replace } = makeCrossOriginPopup();
+
+      const firstWindow = openVaultAuthorizationWindow()!;
+      await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+
+      const reloadSameWindow = firstWindow.detachForColdReload!()!;
+      resetVaultSandboxClient();
+      replace.mockClear();
+
+      const reloaded = reloadSameWindow()!;
+      expect(replace).toHaveBeenCalledTimes(1);
+      expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+
+      const { instance, postMessage } = setupSandbox2Client();
+      const pending = instance.request(
+        'verifyReplacementPasskey',
+        {},
+        { interactive: true, authorizationWindow: reloaded.id },
+      );
+      const rejection = expect(pending).rejects.toMatchObject({ code: 'sandbox_reset' });
+
+      // Let send() attach to authorization.ready while about:blank unload is still polling.
+      await vi.advanceTimersByTimeAsync(15);
+      expect(replace).toHaveBeenCalledTimes(1);
+
+      if (mode === 'reset') resetVaultSandboxClient();
+      if (mode === 'popup-close') popup.closed = true;
+      if (mode === 'handle-close') reloaded.close();
+
+      await vi.advanceTimersByTimeAsync(300);
+      await rejection;
+
+      expect(replace).toHaveBeenCalledTimes(1);
+      expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+      expect(postMessage).not.toHaveBeenCalled();
+      expect(popup.closed).toBe(true);
+    },
+  );
 });

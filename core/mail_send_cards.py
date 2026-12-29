@@ -24,7 +24,8 @@ def _inert(line: str) -> str:
 
 
 async def post(engine, row, translate) -> bool:
-    """The letter's number names the message: a crash between the two never shows it twice."""
+    """The letter's number names the message: a crash between the two never shows it twice. A letter to another Avibe has no subject;
+    its first line stands there instead."""
     from core.bots import bot_session_id
     from core.message_mirror import persist_agent_message_async
     from modules.im.base import MessageContext
@@ -34,9 +35,8 @@ async def post(engine, row, translate) -> bool:
 
     def prepare() -> tuple[str, str]:
         with engine.connect() as conn:
-            called = mail_names._bots(conn).get(row.from_bot)
+            name = mail_names.called(conn, row.from_bot, translate("error.bots.mainBotDefaultName"))
             room = rooms.open_topic(conn, session, row.topic) or session  # He may have ended the topic since.
-        name = called or (translate("error.bots.mainBotDefaultName") if row.from_bot == "main" else row.from_bot)
         return room, _inert(translate("mail.notice.asksToSend", name=name, address=row.to_addr, subject=row.subject))
 
     (room, text), failures = await asyncio.to_thread(prepare), []

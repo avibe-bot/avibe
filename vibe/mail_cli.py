@@ -168,6 +168,12 @@ OUTCOME_SENTENCES: dict[str, str] = {
     "pairing_reset": "Not sent: this Avibe was unpaired before the letter went out.",
     "not_confirmed": "Not confirmed: the letter to {to_addr} may have been sent; avibe.bot's answer never came.",
     "failed": "Not sent: this Avibe could not complete the letter.",
+    "contact_blocked": "Not sent: your user has blocked {avibe}.",
+    "asks": "Not sent yet: your user sees it first and presses Send, or does not.",
+    "asks_stranger": "{avibe} is no friend of your user's, so they see this letter first and press Send, or do not. You are told if it does not go.",
+    "declined": "Not sent: your user decided against it. Ask them what should be different before you write it again.",
+    "undecided": "Not sent: your user has not decided within seven days.",
+    "label_changed": "Not sent: this Avibe has another name now. Write it again, and it goes out under the new one.",
     "missing_receipt": "It is not known whether the letter to {to_addr} was sent; its record is gone.",
     "missing_letter": "It is not known whether the letter to {to_addr} was sent; its record is gone.",
     # A state or reason of a version this one does not know.
@@ -321,7 +327,7 @@ def outgoing_outcome(outgoing: dict | None) -> str:
     if not isinstance(outgoing, dict):
         return "missing_receipt"
     state, reason = outgoing.get("state"), outgoing.get("reason")
-    if state == "waiting" and reason in ("asks_stranger", "asks_automatic", "asks_complained"):
+    if state in ("waiting", "asks") and reason in ("asks_stranger", "asks_automatic", "asks_complained"):
         return reason
     if state == "failed":
         if reason == "address_changed":

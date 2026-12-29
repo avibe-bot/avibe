@@ -193,7 +193,10 @@ _BLOCKED_PAIRING_BACKEND_HOSTS = {
     "metadata",
     "metadata.google.internal",
 }
-_PROXY_RESOLVED_PAIRING_BACKEND_HOSTS = {"avibe.bot"}
+# Our own control plane. A VPN like Clash or Surge answers every name with an address it has made up (198.18.x.x), and a proxy may be the only one
+# that can resolve a name at all. So for this host, on 443, the address decides nothing: its certificate does, checked for this very name before
+# the first byte goes out. Never so for a backend that somebody typed in.
+_OWN_BACKEND_HOSTS = {"avibe.bot"}
 _TUNNEL_CONNECTIVITY_HOSTS = (
     "region1.v2.argotunnel.com",
     "region2.v2.argotunnel.com",
@@ -5743,7 +5746,7 @@ def _validated_backend_proxy_url(url: str) -> str | None:
     if not proxy_url:
         return None
     parsed = urllib.parse.urlsplit(proxy_url)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+    if parsed.scheme.lower() not in {"http", "https", *_SOCKS_SCHEMES} or not parsed.hostname:
         raise RuntimeError("unsupported_https_proxy_scheme")
     return proxy_url
 
@@ -5764,6 +5767,15 @@ def _validated_backend_connection(
     if proxy_url:
         proxy = urllib.parse.urlsplit(proxy_url)
         proxy_scheme = proxy.scheme.lower()
+        if proxy_scheme in _SOCKS_SCHEMES and proxy.hostname:
+            return _PinnedHTTPSSocksConnection(
+                connect_host,
+                connection_target.port,
+                proxy_url=proxy._replace(scheme=_SOCKS_SCHEMES[proxy_scheme], netloc=proxy.netloc if proxy.port else f"{proxy.netloc}:1080").geturl(),
+                server_hostname=connection_target.hostname,
+                timeout=timeout,
+                context=context,
+            )
         if proxy_scheme not in {"http", "https"} or not proxy.hostname:
             raise RuntimeError("unsupported_https_proxy_scheme")
         return _PinnedHTTPSProxyConnection(
@@ -5803,6 +5815,26 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
     def connect(self) -> None:
         http.client.HTTPConnection.connect(self)
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=self._validated_server_hostname)
+
+
+#: As they are written in an environment, and as python-socks knows them. The proxy resolves a name in any case.
+_SOCKS_SCHEMES = {"socks4": "socks4", "socks4a": "socks4", "socks5": "socks5", "socks5h": "socks5"}
+
+
+class _PinnedHTTPSSocksConnection(http.client.HTTPSConnection):
+    def __init__(self, host: str, port: int, *, proxy_url: str, server_hostname: str, **kwargs: Any) -> None:
+        super().__init__(host, port=port, **kwargs)
+        self._proxy_url = proxy_url
+        self._validated_server_hostname = server_hostname
+
+    def connect(self) -> None:
+        from python_socks.sync import Proxy
+
+        try:
+            self.sock = Proxy.from_url(self._proxy_url, rdns=True).connect(self.host, self.port, timeout=self.timeout)
+        except Exception:
+            raise OSError("socks_proxy_unavailable") from None  # Its own words may hold who the proxy knows us as.
         self.sock = self._context.wrap_socket(self.sock, server_hostname=self._validated_server_hostname)
 
 
@@ -5907,6 +5939,21 @@ def _normalize_pairing_backend_url(raw_backend_url: str) -> tuple[_ValidatedPair
     path = parsed.path.rstrip("/")
     base_url = urllib.parse.urlunsplit(("https", netloc, path, "", "")).rstrip("/")
 
+    own = port == 443 and normalized_hostname in _OWN_BACKEND_HOSTS
+    if own and _pairing_backend_allows_proxy_name_resolution(base_url):
+        # A proxy gets the name, as from every browser. What is resolved here may be made up, or falsified on the way.
+        return (
+            _ValidatedPairingBackend(
+                base_url=base_url,
+                hostname=normalized_hostname,
+                port=port,
+                host_header=netloc,
+                connect_hosts=(normalized_hostname,),
+                requires_proxy=True,
+            ),
+            None,
+        )
+
     try:
         literal_address = ipaddress.ip_address(normalized_hostname)
     except ValueError:
@@ -5915,20 +5962,8 @@ def _normalize_pairing_backend_url(raw_backend_url: str) -> tuple[_ValidatedPair
         addresses = (literal_address,)
 
     if not addresses:
-        if _pairing_backend_allows_proxy_name_resolution(base_url, normalized_hostname):
-            return (
-                _ValidatedPairingBackend(
-                    base_url=base_url,
-                    hostname=normalized_hostname,
-                    port=port,
-                    host_header=netloc,
-                    connect_hosts=(normalized_hostname,),
-                    requires_proxy=True,
-                ),
-                None,
-            )
         return None, "pairing_backend_unresolvable"
-    if any(_pairing_backend_address_is_forbidden(address) for address in addresses):
+    if not own and any(_pairing_backend_address_is_forbidden(address) for address in addresses):
         return None, "pairing_backend_url_not_allowed"
 
     return (
@@ -5943,9 +5978,7 @@ def _normalize_pairing_backend_url(raw_backend_url: str) -> tuple[_ValidatedPair
     )
 
 
-def _pairing_backend_allows_proxy_name_resolution(base_url: str, hostname: str) -> bool:
-    if hostname not in _PROXY_RESOLVED_PAIRING_BACKEND_HOSTS:
-        return False
+def _pairing_backend_allows_proxy_name_resolution(base_url: str) -> bool:
     try:
         return _validated_backend_proxy_url(base_url) is not None
     except RuntimeError:

@@ -262,7 +262,13 @@ impl Passkeys for Quiet {
 impl ClientView for Quiet {
     fn changed(&self, _: &ClientState) {}
     fn invalidate(&self, _: u64) {}
-    async fn commit(&self, _: Epoch, _: ClientTarget, _: Vec<cookie::Cookie<'static>>) -> Result<()> {
+    async fn commit(
+        &self,
+        _: Epoch,
+        _: ClientTarget,
+        _: Vec<cookie::Cookie<'static>>,
+        _: crate::instance_client::transport::NativeRendezvous,
+    ) -> Result<()> {
         panic!("no instance view in an upgrade")
     }
     async fn restore(

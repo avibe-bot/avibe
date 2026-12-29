@@ -302,13 +302,13 @@ def record_open(link: Link) -> str:
         return display_name
 
 
-def current_display_name(conn, link: Link) -> str:
+def current_display_name(conn, link: Link, *, language: str = "en") -> str:
     """Resolve presentation without changing the stable routing identity."""
     from core.bots import bot_display_name
     from core.vibe_agents import VibeAgentStore
 
     agent = conn.execute(select(agents).where(agents.c.id == link.bot_agent_id)).mappings().one()
-    display_name = bot_display_name(VibeAgentStore._from_row(agent), "en")
+    display_name = bot_display_name(VibeAgentStore._from_row(agent), language)
     if not display_name:
         raise wire.SurfaceError("bot_unavailable", 409)
     return display_name

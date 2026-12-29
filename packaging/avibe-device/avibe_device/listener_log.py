@@ -18,7 +18,8 @@ def source(value: object) -> str:
     return value if isinstance(value, str) and value in SOURCES else "service"
 
 
-def event(root: Path, action: str, origin: str, *, pid: int | None = None, **fields) -> None:
+def event(root: Path, action: str, origin: str, *, pid: int | None = None,
+          nonblocking: bool = False, **fields) -> None:
     import fcntl  # Only a running POSIX listener uses this; importing the plugin must stay portable.
 
     # All call sites provide fixed labels and integers; no argv, URLs, exception strings or bodies.
@@ -30,7 +31,8 @@ def event(root: Path, action: str, origin: str, *, pid: int | None = None, **fie
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
                 return
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            # Managed lifecycle ownership must never wait for diagnostics.
+            fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
             data = (json.dumps(row, separators=(",", ":")) + "\n").encode()
             if os.fstat(fd).st_size + len(data) > FILE_LIMIT:
                 os.ftruncate(fd, 0)

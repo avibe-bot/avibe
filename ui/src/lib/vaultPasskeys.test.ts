@@ -10,6 +10,7 @@ import {
   deriveVaultKeyNoticeState,
   formatVaultPasskeyFact,
   formatVaultPasskeyName,
+  formatVaultPasskeyNameTag,
   formatVaultPasskeyShort,
   hasUnverifiedPasskeyIndependence,
   isPasskeyPlaceUnidentified,
@@ -64,6 +65,50 @@ describe('vaultPasskeys dynamic naming, facts, and notice derivation', () => {
     expect(nameA).toMatch(/\d{1,2}:\d{2}/);
     expect(formatVaultPasskeyShort(sameDayB, tZh, 'zh', sameDayA, now)).toMatch(/\d{1,2}:\d{2} 那把/);
     expect(formatVaultPasskeyShort(sameDayB, tEn, 'en', sameDayA, now)).toMatch(/\d{1,2}:\d{2} passkey/);
+  });
+
+  it('returns a normalized 4-hex name_tag only when both keys share a date-only name on the same local day', () => {
+    const tZh = makeT('zh');
+    const day1Morning = new Date(2026, 11, 29, 9, 15).toISOString();
+    const day1Afternoon = new Date(2026, 11, 29, 14, 20).toISOString();
+    const day0Morning = new Date(2026, 11, 28, 9, 15).toISOString();
+
+    const first = makeKey({ id: 'k1', provider_id: null, created_at: day1Morning, name_tag: '3f9c' });
+    const sameDaySecond = makeKey({ id: 'k2', provider_id: 'unknown', is_legacy: false, created_at: day1Afternoon, name_tag: ' A1B2 ' });
+    const otherDaySecond = makeKey({ id: 'k3', provider_id: null, created_at: day0Morning, name_tag: 'a1b2' });
+    const legacySameDay = makeKey({ id: 'k4', provider_id: null, created_at: day1Afternoon, name_tag: null });
+    const sameDayOnePw = makeKey({ id: 'k5', provider_id: '1password', is_legacy: false, created_at: day1Morning, name_tag: '3f9c' });
+    const sameDayApple = makeKey({ id: 'k6', provider_id: 'apple_passwords', is_legacy: false, created_at: day1Afternoon, name_tag: 'a1b2' });
+
+    // Single key (no sibling or self): never shown.
+    expect(formatVaultPasskeyNameTag(first, tZh)).toBeNull();
+    expect(formatVaultPasskeyNameTag(first, tZh, null)).toBeNull();
+    expect(formatVaultPasskeyNameTag(first, tZh, first)).toBeNull();
+
+    // Two keys on different local days: never shown.
+    expect(formatVaultPasskeyNameTag(first, tZh, otherDaySecond)).toBeNull();
+    expect(formatVaultPasskeyNameTag(otherDaySecond, tZh, first)).toBeNull();
+
+    // Same local day with known provider names (both named or one named beside one dated): never shown.
+    expect(formatVaultPasskeyNameTag(sameDayOnePw, tZh, sameDayApple)).toBeNull();
+    expect(formatVaultPasskeyNameTag(sameDayApple, tZh, sameDayOnePw)).toBeNull();
+    expect(formatVaultPasskeyNameTag(sameDayOnePw, tZh, sameDaySecond)).toBeNull();
+    expect(formatVaultPasskeyNameTag(sameDaySecond, tZh, sameDayOnePw)).toBeNull();
+
+    // Two date-named keys on the same local day: normalized lowercase 4-hex tag for each valid key.
+    expect(formatVaultPasskeyNameTag(first, tZh, sameDaySecond)).toBe('3f9c');
+    expect(formatVaultPasskeyNameTag(sameDaySecond, tZh, first)).toBe('a1b2');
+
+    // Legacy key without name_tag on the same day shows nothing; date-named sibling with valid tag still shows its tag.
+    expect(formatVaultPasskeyNameTag(first, tZh, legacySameDay)).toBe('3f9c');
+    expect(formatVaultPasskeyNameTag(legacySameDay, tZh, first)).toBeNull();
+    expect(formatVaultPasskeyNameTag(makeKey({ id: 'k7', provider_id: null, created_at: day1Afternoon, name_tag: undefined }), tZh, first)).toBeNull();
+
+    // Malformed name_tag or invalid timestamp is rejected.
+    for (const badTag of ['', '   ', '3f9', '3f9c0', 'zzzz', '3f9g', '3f-c']) {
+      expect(formatVaultPasskeyNameTag({ ...first, name_tag: badTag }, tZh, sameDaySecond)).toBeNull();
+    }
+    expect(formatVaultPasskeyNameTag({ ...first, created_at: 'not-a-date' }, tZh, sameDaySecond)).toBeNull();
   });
 
   it('uses known provider place names and flags unverified/unplaced keys honestly', () => {
@@ -275,7 +320,106 @@ describe('vaultPasskeys dynamic naming, facts, and notice derivation', () => {
       expect(vaultErrorMessage(tEn, { code: 'sandbox_request_timeout' }, 'fb', 'en')).toBe(
         'There was no answer in time. Please try again.',
       );
+
+      // 6. passkey_unknown_store_unconfirmed never leaks raw server English copy if it reaches vaultErrorMessage directly.
+      expect(
+        vaultErrorMessage(
+          tZh,
+          { code: 'passkey_unknown_store_unconfirmed', message: 'Raw server English message' },
+          zh.vaults.settings.passkey.changeDialog.errors.failed,
+        ),
+      ).toBe(zh.vaults.settings.passkey.changeDialog.errors.failed);
+      expect(
+        vaultErrorMessage(
+          tEn,
+          { code: 'passkey_unknown_store_unconfirmed', message: 'Raw server English message' },
+          en.vaults.settings.passkey.changeDialog.errors.failed,
+        ),
+      ).toBe(en.vaults.settings.passkey.changeDialog.errors.failed);
     } finally {
+      setActiveProtectedVaultRoot(null, 0);
+      clearCachedProtectedPasskeyKeys();
+    }
+  });
+
+  it('derives default language from i18next resolvedLanguage / language when vaultErrorMessage omits the 4th argument', () => {
+    const tZh = makeT('zh');
+    const tEn = makeT('en');
+    const twoCopyRoot = JSON.stringify({
+      v: 1,
+      copies: [
+        { kind: 'passkey', credential_id: 'cred-0' },
+        { kind: 'passkey', credential_id: 'cred-1' },
+      ],
+    });
+    const legacyKey0: VaultPasskeyKeySummary = {
+      id: 'vaf_0',
+      provider_id: null,
+      independence: 'unverified',
+      created_at: '2026-12-27T06:00:00.000Z',
+      last_verified_at: null,
+      status: 'active',
+      verified_browser_count: 1,
+      verified_device_count: 1,
+      is_legacy: true,
+    };
+    const key1: VaultPasskeyKeySummary = {
+      id: 'vaf_1',
+      provider_id: '1password',
+      independence: 'verified',
+      created_at: '2026-12-28T06:00:00.000Z',
+      last_verified_at: null,
+      status: 'active',
+      verified_browser_count: 1,
+      verified_device_count: 1,
+      is_legacy: false,
+    };
+    const singleFailed = Object.assign(new Error('mismatch'), {
+      code: 'passkey_prf_mismatch',
+      diagnostics: { factor_match: 'matched', copy_index: 0 },
+    });
+    const bothFailed = Object.assign(new Error('both failed'), {
+      code: 'passkey_prf_mismatch',
+      driftedCopyIndices: [0, 1],
+    });
+
+    const prevResolvedDesc = Object.getOwnPropertyDescriptor(i18next, 'resolvedLanguage');
+    const prevLanguageDesc = Object.getOwnPropertyDescriptor(i18next, 'language');
+    const setGlobalLang = (resolvedLanguage: string | undefined, language: string | undefined) => {
+      Object.defineProperty(i18next, 'resolvedLanguage', { value: resolvedLanguage, configurable: true, writable: true });
+      Object.defineProperty(i18next, 'language', { value: language, configurable: true, writable: true });
+    };
+
+    try {
+      setActiveProtectedVaultRoot(twoCopyRoot, 10);
+      setCachedProtectedPasskeyKeys([legacyKey0, key1]);
+
+      // Chinese via resolvedLanguage (date-named key + Chinese punctuation on both-failed).
+      setGlobalLang('zh', 'en');
+      expect(vaultErrorMessage(tZh, singleFailed, 'fallback')).toBe(
+        '「12 月 27 日建的通行密钥」已打不开保护档，现在用 1Password 打开。',
+      );
+      expect(vaultErrorMessage(tZh, bothFailed, 'fallback')).toBe(
+        '两把通行密钥都打不开保护档。条目都还在。换一台以前用过的设备再试：它可能还打得开。先别删任何一把通行密钥。',
+      );
+
+      // Chinese via language fallback when resolvedLanguage is undefined (e.g. zh-CN before resolution).
+      setGlobalLang(undefined, 'zh-CN');
+      expect(vaultErrorMessage(tZh, singleFailed, 'fallback')).toBe(
+        '「12 月 27 日建的通行密钥」已打不开保护档，现在用 1Password 打开。',
+      );
+
+      // English via resolvedLanguage.
+      setGlobalLang('en', 'en');
+      expect(vaultErrorMessage(tEn, singleFailed, 'fallback')).toContain('December 27');
+      expect(vaultErrorMessage(tEn, bothFailed, 'fallback')).toBe(
+        "Neither passkey can open Protected. Your entries are intact. Try again on another device that has opened the vault before. Don't delete any passkey yet.",
+      );
+    } finally {
+      if (prevResolvedDesc) Object.defineProperty(i18next, 'resolvedLanguage', prevResolvedDesc);
+      else delete (i18next as unknown as Record<string, unknown>).resolvedLanguage;
+      if (prevLanguageDesc) Object.defineProperty(i18next, 'language', prevLanguageDesc);
+      else delete (i18next as unknown as Record<string, unknown>).language;
       setActiveProtectedVaultRoot(null, 0);
       clearCachedProtectedPasskeyKeys();
     }

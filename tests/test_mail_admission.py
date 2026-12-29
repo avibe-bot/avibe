@@ -310,7 +310,7 @@ def test_legacy_material_never_becomes_a_submission_or_a_timeout(client, boundar
             with client.store.engine.begin() as conn:
                 conn.execute(mail_outbox.update().filter_by(letter_id=key).values({missing: None}))
             if boundary == "activation":
-                client.remember_address()
+                client.remember_address("epoch")
             elif boundary == "prepare":
                 assert client.prepare(key, BOB) is None
             else:

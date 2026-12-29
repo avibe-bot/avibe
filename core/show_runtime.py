@@ -184,6 +184,7 @@ _CAPABILITY_RETRY_MAX_SECONDS = 5.0
 _CAPABILITY_RETRYABLE_STATUS_CODES = {408, 429}
 _CAPABILITY_ENDPOINT_UNSUPPORTED = object()
 SHOW_RUNTIME_CLI_FALLBACK_DELAY_SECONDS = 30
+_PREVIOUS_LOG_BYTES = 1024 * 1024
 _STARTUP_READY_TIMEOUT_SECONDS = 10.0
 _STARTUP_POLL_INTERVAL_SECONDS = 0.05
 _STARTUP_URL_TIMEOUT_REASON = "runtime_start_url_timeout"
@@ -848,6 +849,23 @@ class _RuntimeTransport:
     key: str = field(repr=False)
 
 
+def _save_previous_runtime_logs(*logs: Path) -> None:
+    """Keep the last diagnostics without appending stale readiness lines to stdout."""
+    for path in logs:
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                continue
+            with path.open("rb") as source:
+                size = source.seek(0, os.SEEK_END)
+                source.seek(max(0, size - _PREVIOUS_LOG_BYTES))
+                tail = source.read(_PREVIOUS_LOG_BYTES)
+            write_atomic(path.with_name(path.name + ".1"), tail)
+        except FileNotFoundError:
+            continue  # First start.
+        except OSError:
+            logger.warning("Could not save previous Show Runtime %s", path.name, exc_info=True)
+
+
 @contextlib.contextmanager
 def _runtime_stdin(key: str) -> Iterator[IO[bytes]]:
     # Only the child inherits the read end. Pre-fill before spawning, including
@@ -1073,6 +1091,13 @@ class ShowRuntimeManager:
                     self._vault_snapshot = prepared.result()
                     if cancelled:
                         raise asyncio.CancelledError
+                    # Finish the snapshot under the start lock, even on cancellation.
+                    saved, cancelled = await land_step(
+                        asyncio.to_thread(_save_previous_runtime_logs, self.stdout_path, self.stderr_path)
+                    )
+                    if cancelled:
+                        answer_caught_cancellation(saved)
+                    saved.result()
                     child_env = {**os.environ, **self._vault_snapshot.environment()}
                     key = secrets.token_hex(32)
                     with (

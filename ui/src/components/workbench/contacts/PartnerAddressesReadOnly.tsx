@@ -7,6 +7,7 @@ import { Check, Copy, Share2 } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { PageSectionTitle } from '@/components/workbench/PageSectionTitle';
+import { AddressText } from '@/components/workbench/letters/AddressText';
 import { useCopyAddressFeedback } from '@/components/workbench/letters/usePartnerMailbox';
 import type { BotCardAddress } from '@/lib/apiClient/types';
 import { useIsMobile } from '@/lib/useIsMobile';
@@ -66,9 +67,9 @@ export function PartnerAddressesReadOnly({ addresses }: PartnerAddressesReadOnly
                     if (node) addressNodeRefs.current.set(item.address, node);
                     else addressNodeRefs.current.delete(item.address);
                   }}
-                  className="min-w-0 break-all font-mono text-sm font-semibold text-foreground"
+                  className="min-w-0 font-mono text-sm font-semibold text-foreground [overflow-wrap:anywhere]"
                 >
-                  {item.address}
+                  <AddressText value={item.address} />
                 </span>
                 {item.writes_from ? (
                   <span className="shrink-0 text-xs text-muted">

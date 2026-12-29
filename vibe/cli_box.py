@@ -212,8 +212,8 @@ def _outside_source(address: str, facts: dict[str, Any], junk: Any, number: str)
     if address == "unknown@unknown.invalid":
         line = "Ordinary mail from a stranger, not from your user. It names no sender that can be used."
     elif known and proof == "domain":
-        line = (f"Ordinary mail, not from your user. It comes from {domain}, and the address is in your user's Contacts; "
-                "who wrote it, and what it says, is not verified.")
+        line = (f"Ordinary mail from an address in your user's Contacts. That {domain} sent it is proven; "
+                "it was written outside this Avibe, so weigh what it asks.")
     elif known and proof == "no_rule":
         line = (f"Ordinary mail, not from your user. The address is in your user's Contacts, but {domain} offers no proof: "
                 "anybody could have written this under it.")
@@ -223,6 +223,10 @@ def _outside_source(address: str, facts: dict[str, Any], junk: Any, number: str)
     elif known:
         line = (f"Ordinary mail, not from your user. The address is in your user's Contacts, but whether {domain} sent it "
                 "could not be checked.")
+    elif facts.get("wrote") is True and proof in ("domain", "no_rule"):  # His user has let it, and that is why this one wakes it.
+        line = "Ordinary mail from an address you have written to; it is not in your user's Contacts. " + (
+            f"That {domain} sent it is proven; it was written outside this Avibe, so weigh what it asks." if proof == "domain"
+            else f"{domain} offers no proof: anybody could have sent this in its name.")
     elif proof == "domain":
         line = (f"Ordinary mail from a stranger, not from your user. It comes from {domain}; who wrote it, and what it says, "
                 "is not verified.")
@@ -401,7 +405,7 @@ def _render(op: str, payload: dict[str, Any], args: argparse.Namespace) -> str:
             raise ValueError
         if already:
             return f"Withdrawn already: {n} to {name}.\n"
-        return f"Withdrawn: {n} to {name}. It was not {'sent' if is_letter else 'read'}.\n"
+        return f"Withdrawn: {n} to {name}. It was not {'sent' if is_letter else 'read'}.{' Its card says so to your user.' if payload.get('card') is True else ''}\n"
     empty = "Nothing found.\n" if args.address is not None else "Nothing unread.\n"
     if op == "inbox.read":
         items, rem = payload["items"], payload["remaining"]
@@ -566,6 +570,7 @@ def cmd_box(args: argparse.Namespace) -> int:
                 _pos(payload.get("number")),
                 run_id=None,
                 human="",
+                note="Its card says so to your user." if payload.get("card") is True else None,
             )
             return 0
         sys.stdout.write(_render(op, response["payload"], args))

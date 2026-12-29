@@ -45,7 +45,7 @@ def response_wav():
 @pytest.mark.parametrize("transition", ["stop_enable", "disable", "revoke"])
 @pytest.mark.parametrize("boundary", [
     "handshake_before_101", "handshake_after_101", "hello_wake", "before_open",
-    "transcribe_chat", "chat_speech", "before_tts", "playback", "writer", "open_response",
+    "transcribe_chat", "control_read", "chat_speech", "before_tts", "playback", "writer", "open_response",
 ])
 async def test_scope_cuts_off_host_and_device_effects_at_async_boundaries(tmp_path, monkeypatch, boundary, transition, short_device_dir):
     tmp_path = short_device_dir
@@ -94,17 +94,20 @@ async def test_scope_cuts_off_host_and_device_effects_at_async_boundaries(tmp_pa
         action = args["action"]
         if action == "open":
             active = True
-            payload = {"conversation_id": own_id}
+            payload = {"conversation_id": own_id, "device_control": True}
         elif action in {"close", "close_device"}:
             active = False
             closed.set()
             payload = {}
         elif action == "transcribe":
             await barrier("transcribe_chat")
-            payload = {"text": "你好"}
-        elif action == "chat":
+            payload = {"text": "声音大一点" if boundary == "control_read" else "你好"}
+        elif action == "chat_stream":
             await barrier("chat_speech")
-            payload = {"text": "你好。", "request_id": args["request_id"]}
+            events = [{"event": "sentence", "text": "你好。", "at_ns": time.monotonic_ns()},
+                      {"event": "result", "result": result({"ok": True, "request_id": args["request_id"]})}]
+            return web.Response(text="".join(json.dumps(event) + "\n" for event in events),
+                                content_type="application/x-ndjson")
         elif action == "speech":
             await barrier("before_tts")
             payload = {"audio": response_wav()}
@@ -192,8 +195,10 @@ async def test_scope_cuts_off_host_and_device_effects_at_async_boundaries(tmp_pa
         async with client.ws_connect(f"http://127.0.0.1:{port}/device/ws", headers={
             "Device-Id": "board", "Authorization": "Bearer " + token,
         }) as ws:
-            await ws.send_json({"type": "hello", "version": 2, "audio_params": AUDIO,
-                                "features": {"avibe_voice": 1}})
+            features = {"avibe_voice": 1}
+            if boundary == "control_read":
+                features.update(mcp=True, avibe_voice_mcp=1)
+            await ws.send_json({"type": "hello", "version": 2, "audio_params": AUDIO, "features": features})
             first = await ws.receive(timeout=3)
             if first.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}:
                 return
@@ -224,6 +229,12 @@ async def test_scope_cuts_off_host_and_device_effects_at_async_boundaries(tmp_pa
                         for pcm in [voiced] * 3 + [b"\0" * 1920] * 14:
                             await ws.send_bytes(codec.encode(pcm))
                             await asyncio.sleep(0.003)
+                elif control["type"] == "mcp":
+                    assert control["payload"]["params"]["name"] == "self.get_device_status"
+                    await barrier("control_read")
+                    await ws.send_json({**control, "payload": {
+                        "jsonrpc": "2.0", "id": control["payload"]["id"], "result": {"isError": False,
+                            "content": [{"type": "text", "text": json.dumps({"audio_speaker": {"volume": 40}})}]}}})
                 elif control["type"] == "tts":
                     assert control["state"] == "start"
                     await ws.send_json({**control, "type": "playback", "state": "started"})
@@ -277,3 +288,57 @@ def test_production_host_writer_is_joined_before_lifecycle_publication():
     evidence = json.loads(result.stdout)
     assert evidence["writer_joined_before_return"]
     assert evidence["transcribe_requests_after_stop"] == 0
+
+
+@pytest.mark.asyncio
+async def test_control_abort_before_setter_ends_scope_without_recording_or_tts():
+    from types import SimpleNamespace
+    from avibe_device.server import ConnectionScope, Conversation, ScopeEnded
+
+    reads = []
+
+    async def incoming():
+        await status_sent.wait()
+        request, = reads
+        reply = {**request, "payload": {"jsonrpc": "2.0", "id": request["payload"]["id"], "result": {
+            "content": [{"type": "text", "text": json.dumps({"audio_speaker": {"volume": 25}})}], "isError": False}}}
+        for message in [reply, {"type": "abort"}]:
+            yield SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps(message))
+
+    async def send(request):
+        reads.append(request)
+        status_sent.set()
+
+    status_sent = asyncio.Event()
+    ws = SimpleNamespace(send_json=send)
+    pairing = SimpleNamespace(accepts=lambda *args, **kwargs: True)
+    scope = ConnectionScope(pairing, 1, "board", "test", ws, None)
+    conversation = Conversation(incoming(), scope)
+    conversation.controls.negotiate({"mcp": True, "avibe_voice_mcp": 1})
+    work = asyncio.create_task(conversation.controls.run("声音大一点"))
+    with pytest.raises(ValueError, match="device_aborted"):
+        await conversation.receive()
+    with pytest.raises(ScopeEnded):
+        await work
+    assert [frame["payload"]["params"]["name"] for frame in reads] == ["self.get_device_status"]
+
+
+@pytest.mark.asyncio
+async def test_pairing_check_cannot_send_a_setting_past_its_deadline():
+    from types import SimpleNamespace
+    from avibe_device.server import ConnectionScope
+
+    frames = []
+
+    def accepts(*args, **kwargs):
+        # Model a synchronous lock crossing the already running deadline.
+        time.sleep(0.025)
+        return True
+
+    async def send(frame):
+        frames.append(frame)
+
+    scope = ConnectionScope(SimpleNamespace(accepts=accepts), 1, "board", "test", SimpleNamespace(send_json=send), None)
+    with pytest.raises(asyncio.TimeoutError):
+        await scope.send_json({"type": "mcp"}, deadline=asyncio.get_running_loop().time() + 0.01)
+    assert not frames

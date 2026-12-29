@@ -41,14 +41,14 @@ _HELP_MAILBOX = _HELP.replace(
     "and run_id (null when no Run is created)", "run_id (null when no Run is created) and, for a letter, outcome: accepted, taken, waiting, waiting_for_your_user or not_certain",
 ).replace(
     "Send a message to a Bot or a Session of this Avibe.",
-    "Send a message to a Bot or a Session of this Avibe, or a letter to another one.",
+    "Send a message to a Bot or a Session of this Avibe, or a letter to another one. To one that is no friend it goes when your user presses Send.",
 ).replace(
     "bound to you), or product/50414",
     "bound to you), qa@harbor (on another Avibe), or product/50414",
 ).replace("the other has not read yet", "the other has not read yet, a letter only until it leaves this Avibe")
 
 _HELP_ORDINARY = _HELP_MAILBOX.replace(
-    "or a letter to another one.", "a letter to another one, or an ordinary mail. To an address that is not among your user's contacts it goes when they press Send.",
+    "or a letter to another one. To one that is no friend it goes when your user presses Send.", "a letter to another one, or an ordinary mail. To an address that is not among your user's contacts it goes when they press Send.",
 ).replace(
     "qa@harbor (on another Avibe), or product/50414", "qa@harbor (on another Avibe), li@acme.example (ordinary mail), or product/50414",
 ).replace(
@@ -161,10 +161,11 @@ def _ordinary_mail_goes_out() -> bool:
     try:
         from config import paths
         from core.mail_names import sending_released
+        from core.mail_sending import open_by_word
         from storage.db import get_cached_sqlite_engine
 
         with get_cached_sqlite_engine(paths.get_sqlite_state_path(), read_only=True).connect() as conn:
-            return sending_released(conn)
+            return sending_released(conn) and open_by_word(conn)
     except Exception:
         return False
 
@@ -229,11 +230,12 @@ def print_put_away(payload: Mapping[str, Any]) -> None:
         print(f"{archived_fact(topic)}.{way_back(topic)}")
 
 
-def _success(address: str, number: int, *, run_id: str | None = None, human: str, outcome: str | None = None) -> None:
-    """``outcome``: how far a letter to another Avibe has come. A number alone does not say that it has left."""
+def _success(address: str, number: int, *, run_id: str | None = None, human: str, outcome: str | None = None, note: str | None = None) -> None:
+    """``outcome``: how far a letter to another Avibe has come. A number alone does not say that it has left.
+    ``note``: what a partner has to know before it speaks to its user, in the words of the plain output."""
     if _JSON_OUTPUT.get():
         print(json.dumps(
-            {"address": address, "number": number, "run_id": run_id, **({"outcome": outcome} if outcome else {})},
+            {"address": address, "number": number, "run_id": run_id, **({"outcome": outcome} if outcome else {}), **({"note": note} if note else {})},
             ensure_ascii=False,
             separators=(",", ":"),
         ))
@@ -554,13 +556,14 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
         "outside_address": "ordinary mail comes in here, but none can be sent yet.",
         "only_ordinary": "--subject and --file are for ordinary mail; a letter to another Avibe has only its text.",
         "no_subject": "an ordinary mail needs a subject: --subject 'What it is about'.",
-        "too_many_waiting": f"{payload.get('limit')} mails of yours already wait for your user to press Send. Let them look at those first.",
+        "too_many_waiting": f"{payload.get('limit')} letters and mails of yours already wait for your user to press Send. Let them look at those first.",
         "unproven_answer": f"nothing proves that {shown} wrote that mail, so it cannot be answered. To write to them anew: `vibe send {shown} --subject 'What it is about'`.",
         "too_many_files": f"at most {payload.get('limit')} files go with one mail.",
         "files_too_large": "the files are larger than 3 MB together.",
         "no_such_file": f"the file {_quote_subject(str(payload.get('name')))} cannot be read.",
         "not_a_bot": "only a Bot can have a mailbox.",
         "no_own_mailbox": "you have no mailbox. Your user can open one on your card.",
+        "office_name": f"no mail goes out under the name {_quote_subject(str(payload.get('name')))}. Your user can add another name on your page in Contacts and switch on “Writes from this” (写信用这个) for it.",
         "not_a_friend": f'{avibe} is not a friend of this Avibe. `vibe who add {shown} --say "why"` proposes it to your user.',
         "asked": f"{avibe} has not agreed to be friends yet.",
         "too_large": "the text is longer than 32 KiB.",
@@ -650,14 +653,20 @@ def _send_letter(args: argparse.Namespace) -> int:
     answering = f", answering {answers}" if type(answers) is int and answers > 0 else ""
     if outcome not in {"accepted", "taken", "waiting", "not_confirmed", "unknown", "asks"}:
         return _uncertain()
-    if _JSON_OUTPUT.get():
-        uncertain = outcome in {"not_confirmed", "unknown"} or outcome == "waiting" and payload.get("attempted_at")
-        _success(shown, number, run_id=None, human="", outcome="not_certain" if uncertain else "waiting_for_your_user" if outcome == "asks" else outcome)
-        return 0
     if outcome == "asks":
         stands = payload.get("stands_in")
-        line = f"Kept as {shown}/{number}{answering}. {outcome_sentence(str(payload.get('why')), shown)}{f' The card stands in {_shown_addr(stands)}.' if stands else ''}"
-    elif payload.get("ordinary") and outcome in ("accepted", "waiting"):
+        # Before the reason: a partner that reads only the first line would tell its user the whole mail once more.
+        kind, parts = ("mail", "receiver, subject, the whole text and the files") if payload.get("ordinary") else ("letter", "receiver and the whole text")
+        line = (f"Your user gets this {kind} on a card in Avibe{f', in {_shown_addr(stands)}' if stands else ''}: {parts} stand there, so do not repeat them. "
+                "Only if they asked in a chat app, say that it waits in Avibe. "
+                f"{outcome_sentence(str(payload.get('why')), shown)} For your commands only, not for your user, its number: {shown}/{number}{answering}.")
+        _success(shown, number, run_id=None, human=line, outcome="waiting_for_your_user", note=line)
+        return 0
+    if _JSON_OUTPUT.get():
+        uncertain = outcome in {"not_confirmed", "unknown"} or outcome == "waiting" and payload.get("attempted_at")
+        _success(shown, number, run_id=None, human="", outcome="not_certain" if uncertain else outcome)
+        return 0
+    if payload.get("ordinary") and outcome in ("accepted", "waiting"):
         kept = outcome == "waiting" and not payload.get("attempted_at")
         head = f"Kept as {shown}/{number}{answering}." if kept else format_sent_echo(shown, number, answers=answers)
         said = outcome_sentence(outcome, shown, attempted_at=payload.get("attempted_at"))
@@ -942,7 +951,14 @@ def _change(args: argparse.Namespace) -> int:
 
     refused = "Not withdrawn" if args.withdraw else "Not changed"
     ref = args.address.strip()
-    name, _, number = ref.partition("/")
+    house = max(ref.rfind("@", 0, ref.rfind("/") + 1), 0)  # In front of it a slash is part of the address, as in a/b@acme.example/7.
+    name, _, number = ref[house:].partition("/")
+    name = ref[:house] + name
+    if args.edit and number and "::" not in name and not _is_own_room(name):  # First: with a subject or a file it is no more possible.
+        if "@" in name:
+            return _error(f"{refused}: a letter or a mail cannot be changed. Until it leaves, vibe send --withdraw {_safe(ref)} takes it back; then write it anew.")
+        return _error(f"{refused}: a message to a Bot or a Session cannot be changed. "
+                      f"While it is unread, vibe send --withdraw {_safe(ref)} takes it back.")
     if args.extra or args.no_reply or args.when != "now" or args.subject or args.files or (args.withdraw and args.text_file):
         return _error(f"{refused}: give the message alone, as ADDRESS/NUMBER.")
     if not number:  # ``vibe outbox`` took a bare number, so that is what an older memory gives.
@@ -951,21 +967,18 @@ def _change(args: argparse.Namespace) -> int:
     if "::" in name:
         return _error(f"{refused}: {_UNCHANGED['in_chat_app']}" + (" Say it in a new message." if args.edit else ""))
     if not _is_own_room(name):
-        if args.withdraw:
-            from vibe.cli_box import cmd_box, parse_withdraw_target
+        from vibe.cli_box import cmd_box, parse_withdraw_target
 
-            try:
-                address, message = parse_withdraw_target(ref)
-            except argparse.ArgumentTypeError as exc:
-                return _error(f"{refused}: {exc}.")
-            return cmd_box(argparse.Namespace(
-                box_op="outbox.withdraw",
-                address=address,
-                number=message,
-                json=_JSON_OUTPUT.get(),
-            ))
-        return _error(f"{refused}: a message to a Bot or a Session cannot be changed. "
-                      f"While it is unread, vibe send --withdraw {_safe(ref)} takes it back.")
+        try:
+            address, message = parse_withdraw_target(ref)
+        except argparse.ArgumentTypeError as exc:
+            return _error(f"{refused}: {exc}.")
+        return cmd_box(argparse.Namespace(
+            box_op="outbox.withdraw",
+            address=address,
+            number=message,
+            json=_JSON_OUTPUT.get(),
+        ))
     operation = "room.withdraw" if args.withdraw else "room.rewrite"
     arguments = {"command": "room", "room_command": operation.partition(".")[2], "ref": ref}
     text: str | None = None

@@ -1,24 +1,30 @@
 """Mailbox ownership and the release gate. PERMISSIONS-013."""
 
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 import sqlite3
+from time import monotonic
+from types import SimpleNamespace
 
 from alembic import command
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from config.v2_config import V2Config
 from core import mail_lines, mail_names
 from core.bots import BotError, BotService, bot_directory
+from core.mail_relay import Failure, Relay, RelayError
 from storage import migrations, models
 from storage.db import create_sqlite_engine, get_cached_sqlite_engine
 from storage.migration_policy import classify_migration_source, startup_migration_problem
 from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
 from storage.state_switches import enabled_switches
+from tests.mail_relay_double import stopped
 from tests.test_member_management_parity import management_http  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import mailboxes, ui_server
+from vibe.mail_custody import MailCustodyError
 from vibe.authorization import (
     AuthorizationContext, InstanceAuthorizationError, can_receive_workbench_event, instance_owner_context, invocation_authority,
 )
@@ -148,6 +154,19 @@ def test_closed_name_reservation_is_per_bot_and_does_not_transfer_the_note(manag
             assert not result["open"] and all(n["closed_at"] for n in result["names"])
 
 
+def test_the_name_it_goes_by_here_is_proposed_and_its_sounds_only_where_that_may_not_be(management_http):
+    """On his Mac 运营官, whom everybody calls `coo`, was proposed as `yunyingguan`."""
+    with BotService() as bots:
+        bots.ensure_main_bot()
+        bots.update_bot("main", display_name="歪比")
+        for handle, display in (("coo", "运营官"), ("admin", "Ann"), ("webmaster", "Root")):
+            bots.create_bot(display_name=display, handle=handle)
+        with bots.engine.begin() as conn:
+            assert [mail_names.suggest(conn, bot) for bot in ("coo", "main", "admin", "webmaster")] == ["coo", "waibi", "ann", "mail"]
+            mail_names.edit(conn, "open", {"bot": "main", "name": "coo"})
+            assert mail_names.suggest(conn, "coo") == "coo-2"
+
+
 def test_handle_stays_reserved_when_only_a_closed_mailbox_remains(management_http, tmp_path):
     with BotService() as bots:
         gone = bots.create_bot(display_name="Gone")
@@ -205,6 +224,15 @@ def test_names_have_one_exact_spelling_and_no_implicit_handles():
         mail_names.check_name(name)
 
 
+def test_what_the_page_takes_can_write():
+    """avibe.bot holds the same table, byte for byte (its tests/fixtures/mail_outgoing.json): on 12-29 the first mail of all was refused there, for `bot`."""
+    table = json.loads((Path(__file__).parent / "fixtures/mail_outgoing.json").read_text())["names"]
+    assert mail_names._RESERVED == set(table["words"]) and table["part"] == "avibe"
+    for name in table["writes"] + table["never"]:
+        mail_names.check_name(name)
+        assert mail_names.reserved(name) == (name in table["never"])
+
+
 def test_service_names_and_avibe_cannot_be_claimed_but_a_name_somebody_has_keeps_working(management_http):
     now, data = datetime.now(timezone.utc), dict(bot="main", note="")
     for name in ("postmaster", "hostmaster", "webmaster", "abuse", "mailer", "mailer-daemon", "noreply", "no-reply",
@@ -214,7 +242,7 @@ def test_service_names_and_avibe_cannot_be_claimed_but_a_name_somebody_has_keeps
         with pytest.raises(mail_names.Refused, match="name_reserved"):
             mail_names._claim(None, "main", name, None, True, now)
     # The part behind the @ says whose they are.
-    assert not any(map(mail_names.reserved, ("support", "security", "billing", "rooty", "mailers")))
+    assert not any(map(mail_names.reserved, ("support", "billing", "rooty", "mailers")))
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_kind = "personal"
     config.save()
@@ -230,17 +258,34 @@ def test_service_names_and_avibe_cannot_be_claimed_but_a_name_somebody_has_keeps
         assert mail_names.writer(conn, "main") == "desk"
 
 
-def test_owner_mailbox_endpoints_refuse_without_preview_and_preserve_open_names(management_http):
+@pytest.fixture
+def asked(monkeypatch):
+    """avibe.bot, asked by the page before a mailbox opens. ``says``: None, or what comes instead of an answer."""
+    seen = SimpleNamespace(times=0, says=None)
+
+    def get(relay):
+        assert relay.deadline - monotonic() <= 5
+        seen.times += 1
+        if seen.says:
+            raise seen.says
+
+    monkeypatch.setattr(Relay, "get", get)
+    return seen
+
+
+def _personal():
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_kind = "personal"
     config.save()
     with BotService() as bots:
         bots.ensure_main_bot()
     client = ui_server.app.test_client()
-    headers = csrf_headers(client)
-    engine = get_cached_sqlite_engine()
-    setting = models.state_meta
-    key = "letters.preview"
+    return client, csrf_headers(client)
+
+
+def test_everybody_may_open_a_mailbox_and_one_row_stops_letters_at_once(management_http, asked):
+    client, headers = _personal()
+    engine, setting = get_cached_sqlite_engine(), models.state_meta
 
     def unavailable():
         assert "letters" not in client.get("/api/session").get_json()
@@ -249,25 +294,75 @@ def test_owner_mailbox_endpoints_refuse_without_preview_and_preserve_open_names(
             response = client.request("POST", ROOT + "/" + action, json={"bot": "main", "name": "desk"}, headers=headers)
             assert response.status_code == 409 and response.get_json() == {"error": "not_offered"}
 
-    unavailable()
-    with engine.begin() as conn:
-        assert not conn.scalar(select(setting.c.key).filter_by(key=key))
-        assert not conn.scalar(select(models.mail_names.c.name))
-        conn.execute(setting.insert().values(key=key, value_json='{"enabled":true}', updated_at="t"))
-    unavailable()
-    with engine.begin() as conn:
-        conn.execute(setting.update().filter_by(key=key).values(value_json="true"))
+    def released():
+        with engine.connect() as conn:
+            return [f(conn) for f in (mail_names.letters_released, mail_names.strangers_released, mail_names.outside_released, mail_names.sending_released)]
+
+    with engine.connect() as conn:
+        assert not conn.scalar(select(setting.c.key).where(setting.c.key.like("letters.%")))
+    assert released() == [True] * 4  # Whether ordinary mail goes out is avibe.bot's word beside it: tests/test_mail_sending.py.
     assert client.get("/api/session").get_json()["letters"]
+    stopped(engine, "letters.preview")
+    unavailable()
+    assert not asked.times and released() == [False] * 4
+    for anything in ("true", '{"enabled":true}', "0", "null", '"false"'):  # Also what an earlier version was switched on with.
+        with engine.begin() as conn:
+            conn.execute(setting.update().values(value_json=anything).filter_by(key="letters.preview"))
+        assert released() == [True] * 4
     result = client.request("POST", ROOT + "/open", json={"bot": "main", "name": "desk"}, headers=headers)
-    assert result.status_code == 200 and result.get_json()["open"]
-    with engine.begin() as conn:
-        conn.execute(setting.delete().filter_by(key=key))
+    assert result.status_code == 200 and result.get_json()["open"] and asked.times == 1
+    with engine.connect() as conn:
+        assert mail_names.advertises_mail(conn, "main")
+    stopped(engine, "letters.preview")
     unavailable()
     with engine.connect() as conn:
-        assert mail_names.writer(conn, "main") == "desk"
+        assert mail_names.writer(conn, "main") == "desk" and not mail_names.advertises_mail(conn, "main")
+    stopped(engine, "letters.strangers")
+    assert released() == [True, False, False, False]
+    stopped(engine, "letters.outside")
+    assert released() == [True, True, False, False]
 
 
-def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
+def test_nothing_opens_where_avibe_bot_carries_no_letters_for_this_avibe(management_http, asked):
+    """Its address would lead nowhere, and its card would say for ever that it is being registered."""
+    client, headers = _personal()
+
+    def press(name="desk"):
+        response = client.request("POST", ROOT + "/open", json={"bot": "main", "name": name}, headers=headers)
+        return response.status_code, response.get_json().get("error")
+
+    def there():
+        with get_cached_sqlite_engine().connect() as conn:
+            return conn.scalar(select(func.count()).select_from(models.mail_names)), conn.scalar(select(func.count()).select_from(models.mail_friend_work))
+
+    asked.says = RelayError(Failure.ABSENT)
+    assert press() == (409, "not_offered") and asked.times == 1 and there() == (0, 0)
+    asked.says = None  # Taken onto the list meanwhile: the next press asks again.
+    assert press() == (200, None) and asked.times == 2 and there()[0] == 1
+    asked.says = RelayError(Failure.ABSENT)  # Off it again. A closed one stays closed.
+    assert client.request("POST", ROOT + "/close", json={"bot": "main"}, headers=headers).status_code == 200
+    assert press() == (409, "not_offered")
+    with get_cached_sqlite_engine().connect() as conn:
+        assert mail_names.open_generation(conn) is None
+
+
+@pytest.mark.parametrize("says", [RelayError(each) for each in Failure if each != Failure.ABSENT] + [ValueError("no address of avibe.bot"), MailCustodyError()], ids=str)
+def test_only_a_clear_no_keeps_a_mailbox_from_opening(management_http, asked, says):
+    """Offline, busy, or another trouble that the exchange has its own words for: it opens as ever and is registered later."""
+    client, headers = _personal()
+    asked.says = says
+    assert client.request("POST", ROOT + "/open", json={"bot": "main", "name": "desk"}, headers=headers).status_code == 200 and asked.times == 1
+
+
+def test_an_organizations_avibe_gets_its_no_without_anybody_being_asked(management_http, asked):
+    client = ui_server.app.test_client()
+    headers = csrf_headers(client)
+    assert client.get(ROOT).get_json()["reason"] == "not_offered"
+    response = client.request("POST", ROOT + "/open", json={"bot": "main", "name": "desk"}, headers=headers)
+    assert (response.status_code, response.get_json()) == (409, {"error": "not_offered"}) and not asked.times
+
+
+def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch, asked):
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_kind = "personal"
     config.save()
@@ -279,10 +374,6 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
     def call(method, path, *, payload=None):
         return client.request(method, path, json=payload, headers=headers)
 
-    assert not call("GET", "/api/session").get_json().get("letters")
-    assert call("GET", ROOT).get_json() == {"available": False, "reason": "not_offered", "avibe": None, "bots": []}
-    assert call("POST", ROOT + "/open", payload={"bot": "main", "name": "desk"}).status_code == 409
-    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
     assert call("GET", "/api/session").get_json()["letters"]
     assert call("GET", ROOT).get_json()["bots"] == [{"bot": "main", "open": False, "names": [], "sent_open": 0}]
     assert call("GET", ROOT + "/suggest?bot=main").get_json()["name"] != "main"
@@ -336,8 +427,8 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
         work = mail_lines.work
         lines = [json.loads(raw) for raw in conn.scalars(select(work.c.payload_json).filter_by(
             backend_origin="", local_instance_id="main", kind="notice").order_by(work.c.due_at))]
-    assert lines == [f"You have a mailbox now: second-2@{label}.",
-                     f'You have another address now: desk@{label} (note: "first").']
+    assert lines == [f"You have a mailbox now: second-2@{label}.avibe.email.",
+                     f'You have another address now: desk@{label}.avibe.email (note: "first").']
     post("add", 422, name="another", writes_from=1)
     post("close", 403, session_id="ses_main")
     assert call("GET", ROOT + "?session=ses_main").status_code == 403
@@ -345,7 +436,6 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
 
 
 def test_released_session_flag_needs_ownership_not_pairing(management_http, monkeypatch):
-    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_secret = ""
     config.save()
@@ -355,7 +445,6 @@ def test_released_session_flag_needs_ownership_not_pairing(management_http, monk
 
 
 def test_authorization_precedes_release_and_validation(management_http, monkeypatch):
-    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
     for role, source in (("member", None), ("viewer", None), ("owner", "organization_group")):
         call = management_http(role, access_source=source)
         assert not call("GET", "/api/session").get_json().get("letters")
@@ -386,7 +475,6 @@ def test_owner_is_checked_before_parsing_the_body(management_http):
 
 
 def test_remote_organization_policy_wins_over_a_legacy_config(management_http, monkeypatch):
-    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
     config = V2Config.load()
     cloud = config.remote_access.vibe_cloud
     cloud.instance_kind = ""
@@ -400,7 +488,6 @@ def test_settings_require_a_readable_config(management_http, monkeypatch, failur
     def fail(**kwargs):
         raise failure
 
-    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
     monkeypatch.setattr(V2Config, "load", fail)
     owner = instance_owner_context()
     assert mailboxes.request_mailbox(get_cached_sqlite_engine, owner, "list", {}) == (

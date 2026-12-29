@@ -719,6 +719,7 @@ scenarios:
       - tests/test_opencode_owner_wait.py::test_disable_is_explicit_release_while_refresh_keeps_waiting
       - tests/test_opencode_owner_wait.py::test_explicit_archive_and_owned_run_cancel_release_wait
       - tests/test_opencode_owner_wait.py::test_persisted_person_stop_precedes_passive_observation
+      - tests/test_opencode_owner_wait.py::test_first_stop_in_owner_wait_reaches_history_and_next_turn
       - tests/test_opencode_owner_wait.py::test_isolation_notice_explains_lost_native_context
   - id: MESSAGE-DELIVERY-355
     name: After a Runtime restart during model output, a surviving OpenCode generation continues the same Turn by polling its original native work; the prompt is not submitted again and recovery sends no chat notice
@@ -727,5 +728,17 @@ scenarios:
     layer: integration
     test:
       - tests/test_opencode_v2_recovery_f3_f6.py::test_surviving_generation_resumes_same_turn_at_all_cut_points[model-output]
+  - id: MESSAGE-DELIVERY-356
+    name: A surviving OpenCode Turn whose model requests go to the Model Hub gateway of an Avibe that crashed finishes its running command and then ends once as interrupted, without the connection error; the present gateway, an unknown address and an own provider keep OpenCode's retries
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_opencode_v2_recovery_f3_f6.py::test_a_survivor_that_asks_a_dead_gateway_ends_at_its_first_failed_attempt
+  - id: MESSAGE-DELIVERY-357
+    name: After a crash, a person's Stop on a Turn that outlived its Avibe ends it once as stopped, leaves the history mark and sends the waiting message
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_stop_after_restart.py::test_stop_ends_a_turn_that_outlived_its_avibe_and_the_next_message_goes
 next_priority:
   - MESSAGE-DELIVERY-342

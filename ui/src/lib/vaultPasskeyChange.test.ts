@@ -749,6 +749,30 @@ describe('vaultPasskeyChangeWire parsers and root comparator', () => {
     ).not.toBeNull();
     expect(
       parsePasskeyRotateCreateResult(
+        {
+          rotationId: AUTHZ_CONTEXT.rotationId,
+          newWrapMeta: NEW_WRAP_META,
+          registration: REGISTRATION,
+          tag1: TAG1,
+          confirmUnverifiedStore: true,
+        },
+        AUTHZ_CONTEXT.rotationId,
+      ),
+    ).toMatchObject({ confirmUnverifiedStore: true });
+    expect(
+      parsePasskeyRotateCreateResult(
+        {
+          rotationId: AUTHZ_CONTEXT.rotationId,
+          newWrapMeta: NEW_WRAP_META,
+          registration: REGISTRATION,
+          tag1: TAG1,
+          confirmUnverifiedStore: 'yes',
+        },
+        AUTHZ_CONTEXT.rotationId,
+      ),
+    ).toBeNull();
+    expect(
+      parsePasskeyRotateCreateResult(
         { rotationId: AUTHZ_CONTEXT.rotationId, newWrapMeta: NEW_WRAP_META, registration: REGISTRATION, tag1: 'not-hex' },
         AUTHZ_CONTEXT.rotationId,
       ),
@@ -1368,6 +1392,175 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
     expect(resetSandbox).toHaveBeenCalledTimes(1);
   });
 
+  it('runTwoPasskeysSingleWindowFlow forwards authorize sample_record to revokePasskeyRotate for non-empty vaults', async () => {
+    const revokeSampleRecord = { record_key: 'rec_1', ...SAMPLE_RECORD };
+    const revokePayload = {
+      rotation_id: 'rot_sw_rev_sample',
+      new_wrap_meta: NEW_WRAP_META,
+      rewrapped_records: REWRAPPED,
+      rewrapped_digest: REWRAPPED_DIGEST,
+      rollback_clear_commitment: COMMITMENT,
+      rollback_root_meta: ROLLBACK_ROOT_META,
+    };
+    const api: PasskeyChangeApi = {
+      beginVaultPasskeyChange: vi.fn().mockResolvedValue({
+        ok: true,
+        rotation_id: 'rot_sw_rev_sample',
+        mode: 'replace',
+        target_factor_id: 'vaf_old',
+        authorizing_factor_id: 'vaf_other',
+        surviving_provider_id: '1password',
+        context: { ...AUTHZ_CONTEXT, rotationId: 'rot_sw_rev_sample', mode: 'replace' },
+        wrap_meta: OLD_WRAP_META,
+      }),
+      authorizeVaultPasskeyChange: vi.fn().mockResolvedValue({
+        ok: true,
+        rotation_id: 'rot_sw_rev_sample',
+        server_nonce: 'srv_rev',
+        vault_user_handle: 'h_rev',
+        authz_registration_options: { challenge_id: 'reg_rev', webauthn: {} },
+        records: [{ ...REWRAPPED[0], record_meta: null }],
+        sample_record: revokeSampleRecord,
+      }),
+      stageVaultPasskeyChange: vi.fn(),
+      commitVaultPasskeyChange: vi.fn(),
+      revokeVaultPasskeyChange: vi.fn().mockResolvedValue({
+        ok: true,
+        changed: true,
+        wrap_meta: NEW_WRAP_META,
+        passkey: PASSKEY_AFTER,
+      }),
+      cancelVaultPasskeyChange: vi.fn(),
+      getVaultVmk: vi.fn(),
+      getVaultSettings: vi.fn(),
+    };
+    const sandbox: PasskeyChangeSandbox = {
+      authorizePasskeyRotate: vi.fn().mockResolvedValue({
+        rotationId: 'rot_sw_rev_sample',
+        challengeId: AUTHZ_CONTEXT.challengeId,
+        assertion: ASSERTION,
+      }),
+      createReplacementPasskey: vi.fn().mockResolvedValue({ kind: 'revoke-chosen', rotationId: 'rot_sw_rev_sample' }),
+      verifyReplacementPasskey: vi.fn(),
+      revokePasskeyRotate: vi.fn().mockResolvedValue(revokePayload),
+      cancelPasskeyRotate: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const outcome = await runTwoPasskeysSingleWindowFlow(
+      {
+        api,
+        getSandbox: async () => sandbox,
+        resetSandbox: vi.fn(),
+        openAuthWindow: () => ({ id: 'win_rev_sample', close: vi.fn() }),
+      },
+      { mode: 'replace', targetFactorId: 'vaf_old' },
+    );
+
+    expect(outcome).toEqual({
+      ok: true,
+      action: 'revoked',
+      wrapMeta: NEW_WRAP_META,
+      passkey: PASSKEY_AFTER,
+    });
+    expect(sandbox.revokePasskeyRotate).toHaveBeenCalledWith({
+      rotationId: 'rot_sw_rev_sample',
+      records: [{ ...REWRAPPED[0], record_meta: null }],
+      sampleRecord: revokeSampleRecord,
+      vaultUserHandle: 'h_rev',
+    });
+  });
+
+  it('runTwoPasskeysSingleWindowFlow forwards sampleRecord: null for 0-item vaults and omits it when absent', async () => {
+    const revokePayload = {
+      rotation_id: 'rot_sw_rev_empty',
+      new_wrap_meta: NEW_WRAP_META,
+      rewrapped_records: [],
+      rewrapped_digest: REWRAPPED_DIGEST,
+      rollback_clear_commitment: COMMITMENT,
+      rollback_root_meta: ROLLBACK_ROOT_META,
+    };
+
+    for (const sampleRecordField of [null, undefined] as const) {
+      const api: PasskeyChangeApi = {
+        beginVaultPasskeyChange: vi.fn().mockResolvedValue({
+          ok: true,
+          rotation_id: 'rot_sw_rev_empty',
+          mode: 'replace',
+          target_factor_id: 'vaf_old',
+          authorizing_factor_id: 'vaf_other',
+          surviving_provider_id: '1password',
+          context: { ...AUTHZ_CONTEXT, rotationId: 'rot_sw_rev_empty', mode: 'replace', protectedCount: 0 },
+          wrap_meta: OLD_WRAP_META,
+        }),
+        authorizeVaultPasskeyChange: vi.fn().mockResolvedValue({
+          ok: true,
+          rotation_id: 'rot_sw_rev_empty',
+          server_nonce: 'srv_rev',
+          vault_user_handle: 'h_rev',
+          authz_registration_options: { challenge_id: 'reg_rev', webauthn: {} },
+          records: [],
+          ...(sampleRecordField !== undefined ? { sample_record: sampleRecordField } : {}),
+        }),
+        stageVaultPasskeyChange: vi.fn(),
+        commitVaultPasskeyChange: vi.fn(),
+        revokeVaultPasskeyChange: vi.fn().mockResolvedValue({
+          ok: true,
+          changed: true,
+          wrap_meta: NEW_WRAP_META,
+          passkey: PASSKEY_AFTER,
+        }),
+        cancelVaultPasskeyChange: vi.fn(),
+        getVaultVmk: vi.fn(),
+        getVaultSettings: vi.fn(),
+      };
+      const revokePasskeyRotate = vi.fn().mockResolvedValue(revokePayload);
+      const sandbox: PasskeyChangeSandbox = {
+        authorizePasskeyRotate: vi.fn().mockResolvedValue({
+          rotationId: 'rot_sw_rev_empty',
+          challengeId: AUTHZ_CONTEXT.challengeId,
+          assertion: ASSERTION,
+        }),
+        createReplacementPasskey: vi.fn().mockResolvedValue({ kind: 'revoke-chosen', rotationId: 'rot_sw_rev_empty' }),
+        verifyReplacementPasskey: vi.fn(),
+        revokePasskeyRotate,
+        cancelPasskeyRotate: vi.fn().mockResolvedValue(undefined),
+      };
+
+      const outcome = await runTwoPasskeysSingleWindowFlow(
+        {
+          api,
+          getSandbox: async () => sandbox,
+          resetSandbox: vi.fn(),
+          openAuthWindow: () => ({ id: 'win_rev_empty', close: vi.fn() }),
+        },
+        { mode: 'replace', targetFactorId: 'vaf_old' },
+      );
+
+      expect(outcome).toEqual({
+        ok: true,
+        action: 'revoked',
+        wrapMeta: NEW_WRAP_META,
+        passkey: PASSKEY_AFTER,
+      });
+      const sentPayload = revokePasskeyRotate.mock.calls[0]?.[0];
+      if (sampleRecordField === null) {
+        expect(sentPayload).toEqual({
+          rotationId: 'rot_sw_rev_empty',
+          records: [],
+          sampleRecord: null,
+          vaultUserHandle: 'h_rev',
+        });
+      } else {
+        expect(sentPayload).toEqual({
+          rotationId: 'rot_sw_rev_empty',
+          records: [],
+          vaultUserHandle: 'h_rev',
+        });
+        expect(sentPayload).not.toHaveProperty('sampleRecord');
+      }
+    }
+  });
+
   it('reports stage after-create when Step 2 expires with madePasskey=true and before-create when false', async () => {
     for (const madePasskey of [true, false] as const) {
       const resolvePasskeyRotateExpired = vi.fn().mockResolvedValue(undefined);
@@ -1427,6 +1620,333 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
         flow: 'add',
       });
       expect(close).not.toHaveBeenCalled();
+    }
+  });
+
+  it('forwards existing_aaguid / surviving_aaguid and confirmUnverifiedStore strictly on 2-key modes, omits them on legacy 1-key replace, and maps passkey_unknown_store_unconfirmed without leaking raw English', async () => {
+    const EXISTING_AAGUID = 'fbfc3007-154e-4ecc-8c0b-6e020557d7bd';
+    const SURVIVING_AAGUID = 'd548826e-79b4-db40-a3d8-11116f7e8349';
+
+    // 1. Explicit mode: "add" -> uppercase/whitespace existing_aaguid normalizes to lowercase canonical UUID;
+    //    confirmUnverifiedStore: true -> confirm_unverified_store: true
+    const addApi: PasskeyChangeApi = {
+      beginVaultPasskeyChange: vi.fn().mockResolvedValue({
+        ok: true,
+        rotation_id: 'rot_l23_add',
+        mode: 'add',
+        existing_provider_id: 'apple_passwords',
+        existing_aaguid: `  ${EXISTING_AAGUID.toUpperCase()} `,
+        context: { ...AUTHZ_CONTEXT, rotationId: 'rot_l23_add', mode: 'add', protectedCount: 0 },
+        wrap_meta: OLD_WRAP_META,
+      }),
+      authorizeVaultPasskeyChange: vi.fn().mockResolvedValue({
+        ok: true,
+        rotation_id: 'rot_l23_add',
+        server_nonce: 'srv_l23_add',
+        vault_user_handle: 'h_l23_add',
+        authz_registration_options: { challenge_id: 'reg_l23_add', webauthn: {} },
+      }),
+      stageVaultPasskeyChange: vi.fn().mockResolvedValue({
+        ok: true,
+        rotation_id: 'rot_l23_add',
+        verify_context: { ...VERIFY_CONTEXT, rotationId: 'rot_l23_add', mode: 'add', protectedCount: 0 },
+        staged_new_wrap_meta: NEW_WRAP_META,
+        sample_record: null,
+      }),
+      commitVaultPasskeyChange: vi.fn(),
+      cancelVaultPasskeyChange: vi.fn().mockResolvedValue({ ok: true }),
+      getVaultVmk: vi.fn(),
+      getVaultSettings: vi.fn(),
+    };
+    const addSandbox: PasskeyChangeSandbox = {
+      authorizePasskeyRotate: vi.fn().mockResolvedValue({
+        rotationId: 'rot_l23_add',
+        challengeId: AUTHZ_CONTEXT.challengeId,
+        assertion: ASSERTION,
+      }),
+      createReplacementPasskey: vi.fn().mockResolvedValue({
+        rotationId: 'rot_l23_add',
+        newWrapMeta: NEW_WRAP_META,
+        registration: REGISTRATION,
+        tag1: TAG1,
+        confirmUnverifiedStore: true,
+        providerId: 'unknown',
+        independence: 'unverified',
+      }),
+      verifyReplacementPasskey: vi.fn(),
+      cancelPasskeyRotate: vi.fn().mockResolvedValue(undefined),
+    };
+    const addOutcome = await runPasskeyChangeStep1(
+      {
+        api: addApi,
+        getSandbox: async () => addSandbox,
+        resetSandbox: vi.fn(),
+        openAuthWindow: () => ({ id: 'win_l23_add', close: vi.fn() }),
+      },
+      { mode: 'add' },
+    );
+    expect(addOutcome.ok).toBe(true);
+    expect(addSandbox.authorizePasskeyRotate).toHaveBeenCalledWith(
+      expect.objectContaining({ existingProviderId: 'apple_passwords', existingAaguid: EXISTING_AAGUID }),
+      'win_l23_add',
+    );
+    expect(addSandbox.createReplacementPasskey).toHaveBeenCalledWith(
+      expect.objectContaining({ existingProviderId: 'apple_passwords', existingAaguid: EXISTING_AAGUID }),
+    );
+    expect(addSandbox.createReplacementPasskey).toHaveBeenCalledWith(
+      expect.not.objectContaining({ confirmUnverifiedStore: expect.anything(), confirm_unverified_store: expect.anything() }),
+    );
+    expect(addApi.stageVaultPasskeyChange).toHaveBeenCalledWith({
+      rotation_id: 'rot_l23_add',
+      new_wrap_meta: NEW_WRAP_META,
+      registration: REGISTRATION,
+      tag1: TAG1,
+      confirm_unverified_store: true,
+    });
+
+    // 2. Explicit 2-key single-window mode: "replace" -> surviving_aaguid -> existingAaguid, confirmUnverifiedStore: true -> confirm_unverified_store: true
+    const replaceApi: PasskeyChangeApi = {
+      beginVaultPasskeyChange: vi.fn().mockResolvedValue({
+        ok: true,
+        rotation_id: 'rot_l23_rep',
+        mode: 'replace',
+        target_factor_id: 'vaf_old',
+        authorizing_factor_id: 'vaf_keep',
+        surviving_provider_id: '1password',
+        surviving_aaguid: SURVIVING_AAGUID,
+        context: { ...AUTHZ_CONTEXT, rotationId: 'rot_l23_rep', mode: 'replace' },
+        wrap_meta: OLD_WRAP_META,
+      }),
+      authorizeVaultPasskeyChange: vi.fn().mockResolvedValue({
+        ok: true,
+        rotation_id: 'rot_l23_rep',
+        server_nonce: 'srv_l23_rep',
+        vault_user_handle: 'h_l23_rep',
+        authz_registration_options: { challenge_id: 'reg_l23_rep', webauthn: {} },
+      }),
+      stageVaultPasskeyChange: vi.fn().mockResolvedValue({
+        ok: true,
+        rotation_id: 'rot_l23_rep',
+        verify_context: { ...VERIFY_CONTEXT, rotationId: 'rot_l23_rep', mode: 'replace' },
+        staged_new_wrap_meta: NEW_WRAP_META,
+        sample_record: SAMPLE_RECORD,
+      }),
+      commitVaultPasskeyChange: vi.fn().mockResolvedValue({
+        ok: true,
+        changed: true,
+        wrap_meta: NEW_WRAP_META,
+        passkey: PASSKEY_AFTER,
+      }),
+      cancelVaultPasskeyChange: vi.fn().mockResolvedValue({ ok: true }),
+      getVaultVmk: vi.fn(),
+      getVaultSettings: vi.fn(),
+    };
+    const replaceSandbox1: PasskeyChangeSandbox = {
+      authorizePasskeyRotate: vi.fn().mockResolvedValue({
+        rotationId: 'rot_l23_rep',
+        challengeId: AUTHZ_CONTEXT.challengeId,
+        assertion: ASSERTION,
+      }),
+      createReplacementPasskey: vi.fn().mockResolvedValue({
+        rotationId: 'rot_l23_rep',
+        newWrapMeta: NEW_WRAP_META,
+        registration: REGISTRATION,
+        tag1: TAG1,
+        confirmUnverifiedStore: true,
+        providerId: 'unknown',
+      }),
+      verifyReplacementPasskey: vi.fn(),
+      cancelPasskeyRotate: vi.fn().mockResolvedValue(undefined),
+    };
+    const replaceSandbox2: PasskeyChangeSandbox = {
+      authorizePasskeyRotate: vi.fn(),
+      createReplacementPasskey: vi.fn(),
+      verifyReplacementPasskey: vi.fn().mockResolvedValue({
+        rotationId: 'rot_l23_rep',
+        challengeId: VERIFY_CONTEXT.challengeId,
+        assertion: ASSERTION,
+        tag2: TAG2,
+      }),
+      cancelPasskeyRotate: vi.fn().mockResolvedValue(undefined),
+    };
+    let sCount = 0;
+    const replaceOutcome = await runTwoPasskeysSingleWindowFlow(
+      {
+        api: replaceApi,
+        getSandbox: async () => (sCount++ === 0 ? replaceSandbox1 : replaceSandbox2),
+        resetSandbox: vi.fn(),
+        openAuthWindow: () => ({
+          id: 'win_l23_rep_1',
+          close: vi.fn(),
+          detachForColdReload: () => () => ({ id: 'win_l23_rep_2', close: vi.fn() }),
+        }),
+      },
+      { mode: 'replace', targetFactorId: 'vaf_old' },
+    );
+    expect(replaceOutcome).toEqual({
+      ok: true,
+      action: 'replaced',
+      wrapMeta: NEW_WRAP_META,
+      passkey: PASSKEY_AFTER,
+    });
+    expect(replaceSandbox1.authorizePasskeyRotate).toHaveBeenCalledWith(
+      expect.objectContaining({ existingProviderId: '1password', existingAaguid: SURVIVING_AAGUID }),
+      'win_l23_rep_1',
+    );
+    expect(replaceSandbox1.createReplacementPasskey).toHaveBeenCalledWith(
+      expect.objectContaining({ existingProviderId: '1password', existingAaguid: SURVIVING_AAGUID }),
+    );
+    expect(replaceApi.stageVaultPasskeyChange).toHaveBeenCalledWith({
+      rotation_id: 'rot_l23_rep',
+      new_wrap_meta: NEW_WRAP_META,
+      registration: REGISTRATION,
+      tag1: TAG1,
+      confirm_unverified_store: true,
+    });
+
+    // 3. Legacy 1-key replace (no mode / switch OFF) MUST send ZERO existingAaguid / confirm_unverified_store fields!
+    const legacyApi = makeApi();
+    const legacySandbox = makeSandbox();
+    vi.mocked(legacyApi.beginVaultPasskeyChange).mockResolvedValue({
+      ok: true,
+      rotation_id: AUTHZ_CONTEXT.rotationId,
+      existing_aaguid: EXISTING_AAGUID,
+      surviving_aaguid: SURVIVING_AAGUID,
+      context: AUTHZ_CONTEXT,
+      wrap_meta: OLD_WRAP_META,
+    });
+    vi.mocked(legacySandbox.authorizePasskeyRotate).mockResolvedValue({
+      rotationId: AUTHZ_CONTEXT.rotationId,
+      challengeId: AUTHZ_CONTEXT.challengeId,
+      assertion: ASSERTION,
+    });
+    vi.mocked(legacyApi.authorizeVaultPasskeyChange).mockResolvedValue({
+      ok: true,
+      rotation_id: AUTHZ_CONTEXT.rotationId,
+      server_nonce: VERIFY_CONTEXT.serverNonce,
+      vault_user_handle: 'bmV3LWhhbmRsZQ==',
+      authz_registration_options: AUTHZ_REG_OPTIONS,
+    });
+    vi.mocked(legacySandbox.createReplacementPasskey).mockResolvedValue({
+      rotationId: AUTHZ_CONTEXT.rotationId,
+      newWrapMeta: NEW_WRAP_META,
+      registration: REGISTRATION,
+      tag1: TAG1,
+      confirmUnverifiedStore: false,
+    });
+    vi.mocked(legacyApi.stageVaultPasskeyChange).mockResolvedValue({
+      ok: true,
+      rotation_id: AUTHZ_CONTEXT.rotationId,
+      verify_context: VERIFY_CONTEXT,
+      staged_new_wrap_meta: NEW_WRAP_META,
+      sample_record: SAMPLE_RECORD,
+    });
+    const legacyOutcome = await runPasskeyChangeStep1({
+      api: legacyApi,
+      getSandbox: async () => legacySandbox,
+      resetSandbox: vi.fn(),
+      openAuthWindow: () => ({ id: 'win_legacy_1k', close: vi.fn() }),
+    });
+    expect(legacyOutcome.ok).toBe(true);
+    const authzCall = vi.mocked(legacySandbox.authorizePasskeyRotate).mock.calls[0]?.[0];
+    expect(authzCall).toEqual({ context: AUTHZ_CONTEXT, wrapMeta: OLD_WRAP_META });
+    expect(authzCall).not.toHaveProperty('existingAaguid');
+    expect(authzCall).not.toHaveProperty('existingProviderId');
+    const createCall = vi.mocked(legacySandbox.createReplacementPasskey).mock.calls[0]?.[0];
+    expect(createCall).not.toHaveProperty('existingAaguid');
+    expect(createCall).not.toHaveProperty('existingProviderId');
+    const stageCall = vi.mocked(legacyApi.stageVaultPasskeyChange).mock.calls[0]?.[0];
+    expect(stageCall).toEqual({
+      rotation_id: AUTHZ_CONTEXT.rotationId,
+      new_wrap_meta: NEW_WRAP_META,
+      registration: REGISTRATION,
+      tag1: TAG1,
+    });
+    expect(stageCall).not.toHaveProperty('confirm_unverified_store');
+
+    // 4. passkey_unknown_store_unconfirmed maps to unknown_store_unconfirmed and never leaks raw English copy
+    vi.mocked(addApi.stageVaultPasskeyChange).mockResolvedValueOnce({
+      ok: false,
+      code: 'passkey_unknown_store_unconfirmed',
+      message: 'Raw English server message that must not leak',
+    });
+    const serverUnconfirmed = await runPasskeyChangeStep1(
+      {
+        api: addApi,
+        getSandbox: async () => addSandbox,
+        resetSandbox: vi.fn(),
+        openAuthWindow: () => ({ id: 'win_unconfirmed', close: vi.fn() }),
+      },
+      { mode: 'add' },
+    );
+    expect(serverUnconfirmed).toMatchObject({
+      ok: false,
+      stage: 'after-create',
+      reason: 'unknown_store_unconfirmed',
+      code: 'passkey_unknown_store_unconfirmed',
+    });
+    const tMock = ((key: string) => (key === 'vaults.settings.passkey.changeDialog.errors.failed' ? '本地化失败提示' : key)) as unknown as Parameters<
+      typeof passkeyChangeFailureMessage
+    >[0];
+    if (!serverUnconfirmed.ok) {
+      expect(passkeyChangeFailureMessage(tMock, serverUnconfirmed)).toBe('本地化失败提示');
+    }
+
+    vi.mocked(addSandbox.createReplacementPasskey).mockRejectedValueOnce(
+      Object.assign(new Error('Raw sandbox English'), { code: 'passkey_unknown_store_unconfirmed' }),
+    );
+    const sandboxUnconfirmed = await runPasskeyChangeStep1(
+      {
+        api: addApi,
+        getSandbox: async () => addSandbox,
+        resetSandbox: vi.fn(),
+        openAuthWindow: () => ({ id: 'win_unconfirmed_sbx', close: vi.fn() }),
+      },
+      { mode: 'add' },
+    );
+    expect(sandboxUnconfirmed).toMatchObject({
+      ok: false,
+      stage: 'before-create',
+      reason: 'unknown_store_unconfirmed',
+      code: 'passkey_unknown_store_unconfirmed',
+    });
+
+    // 5. Null, empty, or malformed existing_aaguid / surviving_aaguid MUST be omitted (never coalesced to null).
+    for (const badAaguid of [undefined, null, '', '   ', 'not-a-uuid', 'zzzzzzzz-154e-4ecc-8c0b-6e020557d7bd']) {
+      vi.mocked(addApi.beginVaultPasskeyChange).mockResolvedValueOnce({
+        ok: true,
+        rotation_id: 'rot_bad_aaguid',
+        mode: 'add',
+        existing_provider_id: 'apple_passwords',
+        ...(badAaguid !== undefined ? { existing_aaguid: badAaguid } : {}),
+        context: { ...AUTHZ_CONTEXT, rotationId: 'rot_bad_aaguid', mode: 'add', protectedCount: 0 },
+        wrap_meta: OLD_WRAP_META,
+      });
+      vi.mocked(addSandbox.authorizePasskeyRotate).mockClear();
+      vi.mocked(addSandbox.createReplacementPasskey).mockClear();
+      vi.mocked(addSandbox.authorizePasskeyRotate).mockResolvedValueOnce({
+        rotationId: 'rot_bad_aaguid',
+        challengeId: AUTHZ_CONTEXT.challengeId,
+        assertion: ASSERTION,
+      });
+      vi.mocked(addSandbox.createReplacementPasskey).mockResolvedValueOnce({
+        rotationId: 'rot_bad_aaguid',
+        newWrapMeta: NEW_WRAP_META,
+        registration: REGISTRATION,
+        tag1: TAG1,
+      });
+      const res = await runPasskeyChangeStep1(
+        {
+          api: addApi,
+          getSandbox: async () => addSandbox,
+          resetSandbox: vi.fn(),
+          openAuthWindow: () => ({ id: 'win_bad_aaguid', close: vi.fn() }),
+        },
+        { mode: 'add' },
+      );
+      expect(res.ok).toBe(true);
+      expect(vi.mocked(addSandbox.authorizePasskeyRotate).mock.calls[0]?.[0]).not.toHaveProperty('existingAaguid');
+      expect(vi.mocked(addSandbox.createReplacementPasskey).mock.calls[0]?.[0]).not.toHaveProperty('existingAaguid');
     }
   });
 });

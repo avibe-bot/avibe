@@ -596,8 +596,9 @@ def test_controller_registers_https_identity_without_a_local_endpoint(paired_con
         monkeypatch.setattr(browser_loopback, "_bind", AsyncMock(return_value=None))
     else:
         monkeypatch.delenv(account_channel.EXTENSION_ORIGINS_ENV, raising=False)
-    calls = Queue()
+    calls, committed = Queue(), Queue()
     account = Account()
+    register = browser_loopback.register_browser_identity
 
     def request(config, method, body):
         result = account.request(config, method, body)
@@ -605,10 +606,20 @@ def test_controller_registers_https_identity_without_a_local_endpoint(paired_con
             calls.put(body)
         return result
 
+    def register_and_observe(**kwargs):
+        result = register(**kwargs)
+        committed.put(result)
+        return result
+
     monkeypatch.setattr(publication_recovery, "request", request)
+    monkeypatch.setattr(browser_loopback, "register_browser_identity", register_and_observe)
     with browser_loopback.serving_browser_loopback(controller=lifetime):
         sent = calls.get(timeout=4)
-    assert sent == {"public_key": identity.load_registered_browser_identity().public_key, "key_version": 1,
+        # An observed PUT is not a locally committed receipt. Keep the
+        # listener live until the publication finishes applying the reply.
+        registration = committed.get(timeout=4)
+    assert registration == identity.load_registered_browser_identity()
+    assert sent == {"public_key": registration.public_key, "key_version": 1,
                     "controller_generation": lifetime.number, "publish_sequence": 1}
 
 
@@ -1396,6 +1407,49 @@ def test_listener_withdraws_lan_while_an_unapplied_put_is_unknown(paired_config,
     assert attempts.empty()
     assert [m for m, _ in account.calls].count("POST") == 1
     assert all(not entry["lan_candidates"] for entry in account.lease_writes)
+
+
+async def test_listener_closes_every_bound_socket_when_withdrawal_fails(paired_config, monkeypatch):
+    _, controller, _ = _ordered_publication(monkeypatch)
+    monkeypatch.setenv(account_channel.EXTENSION_ORIGINS_ENV, _ORIGIN)
+    monkeypatch.setattr(browser_loopback, "_SCAN_SECONDS", 0.02)
+    monkeypatch.setattr(browser_loopback, "_configured_interfaces",
+                        Mock(side_effect=([IPv4Interface("127.0.0.1/8")], [])))
+    monkeypatch.setattr(identity, "private_ipv4", lambda host: host)
+    bind, close = browser_loopback._bind, browser_loopback._Listener.close
+    bound, closed = [], []
+
+    async def bind_and_record(*args):
+        listener = await bind(*args)
+        assert listener is not None
+        bound.append(listener)
+        return listener
+
+    async def close_and_record(listener):
+        await close(listener)
+        closed.append(listener)
+
+    state = browser_loopback._EndpointState(asyncio.get_running_loop())
+    replace_snapshot = state.replace
+
+    def fail_on_withdrawal(loopback, lans):
+        if state.read().lans and not lans:
+            raise LookupError("endpoint withdrawal failed")
+        replace_snapshot(loopback, lans)
+
+    monkeypatch.setattr(browser_loopback, "_bind", bind_and_record)
+    monkeypatch.setattr(browser_loopback._Listener, "close", close_and_record)
+    monkeypatch.setattr(state, "replace", fail_on_withdrawal)
+    try:
+        with pytest.raises(LookupError, match="endpoint withdrawal failed"):
+            await asyncio.wait_for(browser_loopback._serve(state, controller, local=True), 5)
+        assert len(bound) == len(closed) == 2
+        assert {id(listener) for listener in closed} == {id(listener) for listener in bound}
+        assert not state.read().accepting and not state.read().bindings()
+    finally:
+        for listener in bound:
+            if all(listener is not completed for completed in closed):
+                await close(listener)
 
 
 def test_listener_does_not_retry_an_endpoint_snapshot_withdrawn_during_get(paired_config, monkeypatch):
@@ -3385,6 +3439,35 @@ def test_snapshot_result_must_match_the_pending_operation(account_socket):
         assert second.result(timeout=4)["snapshot"] == "second"
 
 
+@pytest.mark.parametrize("change", ["end", "transfer"])
+def test_snapshot_upload_rejects_a_grant_changed_after_the_read(account_socket, change):
+    from core.browser_channel_contract import SnapshotResult
+    from storage import browser_handover_grants as grants
+
+    state = account_socket
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, client)
+        connection, = state.service._by_device.values()
+        task = state.client.portal.start_task_soon(_snapshot_call, state, caller, hold_id)
+        read = client.receive()
+        pending = connection.snapshot
+        assert read["type"] == "browser.read" and pending is not None
+        with settings_writer() as db:
+            row = grants.find(db, hold_id=hold_id)
+            if change == "end":
+                assert grants.end(db, row, "taken_back", int(time.time()))
+            else:
+                assert grants.transfer(db, row, "next-turn")
+        state.client.portal.call(state.service.snapshot_result, connection.id,
+                                 SnapshotResult(hold_id, read["operation_id"], "ok", "old page"))
+        # Inspect the future itself, before the caller can independently reject
+        # the data at return time.
+        assert pending.result.result() == "hold_inactive"
+        with pytest.raises(MobileError, match="hold_inactive"):
+            task.result(timeout=3)
+
+
 def test_retirement_ends_a_ready_stream_and_withholds_a_late_snapshot(account_socket):
     state = account_socket
     with _connect_http(state) as stream:
@@ -4997,13 +5080,16 @@ def test_registration_change_preserves_handover_only_with_authority(account_sock
         state.client.portal.call(state.service._run_account_refresh, connection, connection.admission.account)
         assert connection.closed.is_set()
         ended = browser_channel._read_grant(hold_id=hold_id)["ended_reason"]
-        if changed == "receipt-and-revocation":
-            assert ended == "device_removed"
-            return
         assert ended is None
     with _connect_http(state) as stream:
         peer = _NoiseClient(stream, state.key)
         peer.send({"type": "authenticate", "credential": credential})
+        if changed == "receipt-and-revocation":
+            # The failed old refresh cannot revoke. A denial under the new
+            # receipt can still retire the link and end its hold.
+            assert peer.receive() == {"type": "error", "code": "invalid_link"}
+            assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] == "device_removed"
+            return
         assert peer.receive() == {"type": "ready"}
         assert _recover(peer, hold_id=hold_id) == {
             "type": "hold.recovery", "code": "attached", "hold_id": hold_id, "waiting_for_user": False,

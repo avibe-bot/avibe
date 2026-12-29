@@ -13,11 +13,11 @@ from datetime import timedelta
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_files, mail_list, mail_names, mail_people, mail_quiet, mail_threads
+from core import mail, mail_asks, mail_files, mail_list, mail_names, mail_people, mail_quiet, mail_threads
 from core.mail import MailError
 from core.mail_list import _among
 from core.mail_outside import NOBODY
-from storage.models import mail_friend_work as work, mail_letters as letters, mail_outbox as outbox, mail_sending as sending, state_meta
+from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_outbox as outbox, mail_sending as sending, state_meta
 
 PAGE = 30
 SHOWN = 60  # Letters of an open thread at once.
@@ -39,20 +39,29 @@ def _count(facts, path):
     return func.coalesce(func.json_array_length(facts, path), 0)
 
 
-def _heads(conn, sources, keys) -> dict[str, list]:
+def _replaced(c):
+    """An ordinary mail, or a letter to an Avibe that is no friend, that its partner took back before it went. Its card in the chat says so;
+    「邮件」 has no row for what never was one."""
+    return select(outbox.c.row_id).outerjoin(sending, sending.c.row_id == outbox.c.row_id).where(
+        outbox.c.row_id == c.id, outbox.c.reason == "taken_back", or_(sending.c.row_id.is_not(None), outbox.c.stranger)).exists()
+
+
+def _heads(conn, sources, keys, *, asked=None) -> dict[str, list]:
     """The letters of these threads that may be read, oldest first, and no word of what they say. From the letters of these
-    threads alone to the conditions, never the other way: those begin at everything that ever went out or lies with the strangers."""
+    threads alone to the conditions, never the other way: those begin at everything that ever went out or lies with the strangers.
+    `asked`: the letter whose own place, its card, asks for it. That one is here, whatever became of it."""
     at, ours = letters.alias("at"), sending.alias("ours")
     c, facts = at.c, case((func.json_valid(at.c.outside), at.c.outside))
     sent = select(func.json_array_length(ours.c.files_json)).where(ours.c.row_id == c.id).scalar_subquery()
     stands = select(outbox.c.row_id).where(outbox.c.row_id == c.id, mail_threads.stands(outbox.c)).exists()
-    asks = select(outbox.c.row_id).join(ours, ours.c.row_id == outbox.c.row_id).where(outbox.c.row_id == c.id, outbox.c.state == "waiting", ours.c.state == "asks").exists()
+    asks = or_(select(outbox.c.row_id).where(outbox.c.row_id == c.id, outbox.c.state == "asks").exists(),
+               select(outbox.c.row_id).join(ours, ours.c.row_id == outbox.c.row_id).where(outbox.c.row_id == c.id, outbox.c.state == "waiting", ours.c.state == "asks").exists())
     rows = conn.execute(select(
         _key(c).label("key"), c.id, c.date, c.route, c.from_addr, c.to_addr, c.stranger, c.quiet, c.peer_instance_id,
         case((c.route == "outgoing", stands), else_=False).label("ours"),
         case((c.route == "outgoing", asks), else_=False).label("asks"),
         (_count(facts, "$.files") + _count(facts, "$.later.files") + _count(facts, "$.missing") + func.coalesce(sent, 0)).label("files"),
-    ).where(_among(c.thread_id, {json.loads(key)[0] for key in keys}), _among(_key(c), keys),
+    ).where(_among(c.thread_id, {json.loads(key)[0] for key in keys}), _among(_key(c), keys), or_(c.id == asked, ~_replaced(c)),
             or_(*(query.where(letters.c.id == c.id).exists() for _, query in sources)))).all()
     threads = {}
     for row in sorted(rows, key=lambda row: (row.date, row.id)):
@@ -115,6 +124,18 @@ def _alike(mine: str, there: str) -> int:
     return 1 if same_name and (borrowed or min(len(one), len(other)) > 3 and _slip(one, other)) else 0
 
 
+def _like_a_friend(conn, scope, address: str) -> dict | None:
+    """The same among Avibes: a friend's address that this one could be taken for. A name alone is nobody's, only the Avibe behind it is."""
+    mine, best = address.lower(), (0, None)
+    for entry in conn.execute(select(friends.c.name, friends.c.label, friends.c.nickname, friends.c.display_name).filter_by(**scope).where(
+            friends.c.state.in_(("friend", "stopped"))).order_by(friends.c.label)).all():
+        # As if each Avibe were a domain, which is how somebody reads it.
+        theirs = f"{entry.name or mine.partition('@')[0]}@{entry.label}"
+        if theirs != mine and (alike := _alike(mine + ".avibe", theirs + ".avibe")) > best[0]:
+            best = alike, dict(name=entry.nickname or entry.display_name or theirs, address=theirs)
+    return best[1]
+
+
 def _lookalike(conn, scope, address: str) -> dict | None:
     """Somebody in his Contacts whose address this could be taken for, and is not."""
     mine, best = address.lower(), (0, None)
@@ -131,6 +152,8 @@ def _question(conn, scope, row) -> dict:
     """What he has to know before he says yes to a mail of ours that waits. Asked anew each time: he may have added him since."""
     c, address = letters.c, row.to_addr
     before = conn.scalar(select(c.id).where(c.peer_instance_id == row.peer_instance_id, c.id != row.id).limit(1))
+    if row.digest is None:  # To an Avibe that is no friend. It has no subject, no files and no other reason.
+        return dict(asksWhy="stranger", first=not before, lookalike=_like_a_friend(conn, scope, address.removesuffix(mail._SUFFIX)), digest=mail_asks.digest(conn, scope, row.id))
     return dict(asksWhy=row.why, first=row.why == "stranger" and not before, lookalike=_lookalike(conn, scope, address) if row.why == "stranger" else None, digest=row.digest)
 
 
@@ -175,7 +198,7 @@ def page(conn, book, names, *, box="all", card=None, bot=None, pages=1, like=Non
     while len(threads) <= wanted:
         # Each letter is looked at once: on from the last one, past the threads that are here, in ever greater steps.
         found = mail_list._found(conn, scope, sources, who, bot, at, lambda c: [
-            ~_among(_key(c), passed), *(mail_list._saying(c, word, shown) for word in words)], size=size)
+            ~_among(_key(c), passed), ~_replaced(c), *(mail_list._saying(c, word, shown) for word in words)], size=size)
         keys = dict(conn.execute(select(letters.c.id, _key(letters.c)).where(_among(letters.c.id, {uid for _, uid in found}))).all())
         new = dict.fromkeys(keys[uid] for _, uid in found if uid in keys)  # One may have been deleted a moment ago.
         there = _heads(conn, whole, new) if new else {}
@@ -227,7 +250,9 @@ def _sent(row) -> dict:
     if not row["mine"]:
         return {}
     told = {key: row[key] for key in ("state", "reason", "uncertain")}
-    return dict(state=told["state"]) if row["ordinary"] else dict(delivery=told)
+    if row["ordinary"] or told["state"] == "asks":
+        return dict(state=told["state"])
+    return dict(state=told["reason"]) if told["reason"] in ("declined", "undecided", "taken_back", "label_changed") else dict(delivery=told)  # He was asked, and it ended there.
 
 
 def _find(conn, scope, uid, strangers) -> tuple[str, list]:
@@ -236,7 +261,7 @@ def _find(conn, scope, uid, strangers) -> tuple[str, list]:
     key = conn.execute(select(_key(c), c.quiet).where(c.id == uid)).first()
     if key:
         sources = list(mail_list._sources(scope, "junk" if key.quiet else "all", None, None, strangers))
-        rows = _heads(conn, sources, [key[0]]).get(key[0], [])
+        rows = _heads(conn, sources, [key[0]], asked=uid).get(key[0], [])
         if any(row.id == uid for row in rows):
             return key[0], rows
     raise MailError("changed")
@@ -257,7 +282,7 @@ def thread(conn, book, names, uid, *, before=None, alone=False, strangers=True) 
         some = [*conn.scalars(select(c.id).where(c.message_id == answered, _among(c.id, {row.id for row in rows}))), uid]
     full = {row["id"]: row for row in mail_list._rows(conn, scope, names, some)}
     result = []
-    for row in conn.execute(select(c.id, c.body, c.outside, c.subject, c.from_addr, c.to_addr, c.peer_instance_id, s.files_json, s.digest, s.reason.label("why"),
+    for row in conn.execute(select(c.id, c.body, c.outside, c.subject, c.from_addr, c.to_addr, c.peer_instance_id, s.files_json, s.digest, s.display, s.reason.label("why"),
                                    (s.approved_at.is_not(None)).label("approved")).outerjoin(
             sending, s.row_id == c.id).where(c.id.in_(some)).order_by(c.date, c.id)):
         if not (head := full.get(row.id)):
@@ -268,9 +293,11 @@ def thread(conn, book, names, uid, *, before=None, alone=False, strangers=True) 
             id=row.id, at=head["at"], mine=head["mine"], who=_party(head), text=row.body, files=files, later=facts.get("later", []),
             later_until=facts.get("later_until"), missing=facts.get("missing", []), more_missing=facts.get("more_missing", 0), cut=facts.get("cut", False), **_sent(head),
             **(_question(conn, scope, row) if head["state"] == "asks" else {}),
-            # Of ours, under which address and which subject it goes: neither need be that of the thread.
-            **({"from": row.from_addr.removesuffix(mail._SUFFIX), "subject": row.subject,
+            # Of ours, under which name, address and subject it goes: none need be that of the thread, nor what its partner is called by now.
+            **({"from": row.from_addr.removesuffix(mail._SUFFIX), "fromName": row.display or None, "subject": row.subject,
                 "otherSubject": mail_threads.matter(row.subject) != mail_threads.matter(summary[0]["subject"])} if head["mine"] else dict(reason=head["reason"], replyTo=json.loads(row.outside).get("reply_to") if row.outside else None))))
+        if head["state"] == "asks" and (entry := conn.execute(select(friends.c.entry_id).filter_by(**scope, instance_id=row.peer_instance_id).where(friends.c.state.in_(("friend", "stopped")))).first()):
+            result[-1]["who"].update(kind="friend", id=entry.entry_id)  # He has become one while it waited: nobody is told that he is not in Contacts.
     last = next((row for row in reversed(rows) if row.route == "incoming"), None)
     ordinary = bool(last) and "@" in (last.peer_instance_id or "")
     blockable = bool(last) and summary[0]["box"] == "strangers" and not (

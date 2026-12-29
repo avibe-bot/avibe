@@ -20,6 +20,11 @@ use std::{
 };
 use url::Url;
 
+pub const DIRECT_RENDEZVOUS_PATH: &str = "/api/direct/rendezvous";
+pub const DIRECT_RENDEZVOUS_LIMIT: usize = 16 * 1024;
+const CSRF_PATH: &str = "/api/csrf-token";
+const CSRF_COOKIE: &str = "vibe_csrf_token";
+
 pub struct Request {
     pub method: Method,
     pub url: Url,
@@ -93,6 +98,10 @@ impl Transport for HttpTransport {
         // installer finishes (about a minute). Give it a long, finite limit
         // rather than the 20 s every other request has.
         let long_install = request.method == Method::POST && request.url.path() == "/api/upgrade";
+        let limit = match (request.method.as_str(), request.url.path()) {
+            ("POST", DIRECT_RENDEZVOUS_PATH) | ("GET", CSRF_PATH) => DIRECT_RENDEZVOUS_LIMIT,
+            _ => 2_000_000,
+        };
         // Neither a one-use credential exchange nor a reviewed grant is replayable,
         // including reqwest's protocol-NACK retries. Other traffic keeps its pool.
         let client = if ceremony::one_shot(&request.method, &request.url) {
@@ -115,12 +124,12 @@ impl Transport for HttpTransport {
         let mut response = builder.send().await?;
         let status = response.status().as_u16();
         let headers = response.headers().clone();
-        if response.content_length().is_some_and(|n| n > 2_000_000) {
+        if response.content_length().is_some_and(|n| n > limit as u64) {
             return Err(ClientError::new("response_too_large"));
         }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await? {
-            if body.len() + chunk.len() > 2_000_000 {
+            if body.len() + chunk.len() > limit {
                 return Err(ClientError::new("response_too_large"));
             }
             body.extend_from_slice(&chunk);
@@ -154,6 +163,74 @@ pub struct NativeSession {
     transport: Arc<dyn Transport>,
     epoch: Option<Epoch>,
 }
+/// The selected instance's verified native session, for this opening only.
+/// The shell can ask one fixed route; it cannot read or export the jar.
+pub struct NativeRendezvous {
+    account: String,
+    session: NativeSession,
+}
+
+impl NativeRendezvous {
+    pub(super) fn new(account: String, session: NativeSession) -> Self {
+        Self { account, session }
+    }
+
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    pub fn origin(&self) -> &Url {
+        &self.session.origin
+    }
+
+    pub async fn ask(mut self, body: Value) -> Result<(u16, Vec<u8>), ClientError> {
+        let origin = &self.session.origin;
+        if origin.scheme() != "https" {
+            return Err(ClientError::new("invalid_instance_origin"));
+        }
+        self.session.check()?;
+        let url = origin.join(DIRECT_RENDEZVOUS_PATH).expect("fixed same-origin path");
+        if !self
+            .session
+            .cookies
+            .get_request_values(&url)
+            .any(|(name, _)| name == "__Host-vibe_remote_session")
+        {
+            return Err(ClientError::new("instance_session_missing"));
+        }
+        if self.csrf_for(&url).is_none() {
+            let response = self.session.request(Method::GET, CSRF_PATH, None).await?;
+            if response.status != 200 {
+                return Err(ClientError::new("direct_csrf_unavailable"));
+            }
+        }
+        let csrf = self
+            .csrf_for(&url)
+            .ok_or_else(|| ClientError::new("direct_csrf_unavailable"))?;
+        let mut headers = HeaderMap::new();
+        let mut token = HeaderValue::from_str(csrf).map_err(|_| ClientError::new("invalid_cookie"))?;
+        token.set_sensitive(true);
+        headers.insert("x-vibe-csrf-token", token);
+        let response = self
+            .session
+            .request_with_headers(Method::POST, DIRECT_RENDEZVOUS_PATH, Some(body), headers)
+            .await?;
+        if response.body.len() > DIRECT_RENDEZVOUS_LIMIT {
+            return Err(ClientError::new("response_too_large"));
+        }
+        Ok((response.status, response.body))
+    }
+
+    fn csrf_for<'a>(&'a self, url: &Url) -> Option<&'a str> {
+        self.session
+            .cookies
+            .get_request_values(url)
+            .find(|(name, _)| *name == CSRF_COOKIE)
+            .map(|(_, value)| value)
+            .filter(|value| !value.is_empty())
+    }
+}
+
 #[derive(Clone)]
 pub struct Epoch {
     current: Arc<AtomicU64>,

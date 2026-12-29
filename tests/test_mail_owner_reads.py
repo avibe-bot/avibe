@@ -9,6 +9,8 @@ from core import mail, mail_names
 from core.mail import Address
 from core.mail_exchange import Outcome
 from storage import models
+from storage.db import get_cached_sqlite_engine
+from tests.mail_relay_double import stopped
 from tests.test_member_management_parity import management_http  # noqa: F401
 from tests.test_mail import _read_letters, _unread
 from tests.test_mail_exchange import homes as homes
@@ -163,8 +165,9 @@ def test_only_the_direct_owner_in_his_own_browser(management_http, monkeypatch):
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_kind = "personal"
     config.save()
+    stopped(get_cached_sqlite_engine(), "letters.preview")
     assert client.get(READ + query).get_json() == dict(available=False, reason="not_offered")
-    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
+    stopped(get_cached_sqlite_engine())
     for wrong in ("", "?id=entry", "?bot=main", query + "&at=a&at=b", query + "&session=ses_main", query + "&id=other"):
         assert client.get(READ + wrong).status_code == 403
     assert client.request("GET", READ + query, headers={"X-Avibe-Session-Id": "ses_main"}).status_code == 403

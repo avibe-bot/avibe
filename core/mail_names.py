@@ -16,8 +16,10 @@ from core.bots import BOT_BACKEND, fallback_handle_base, is_valid_handle, list_b
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock
 from storage.models import mail_letters, mail_names as names, mail_outbox, state_meta
 
-_RESERVED = frozenset({"abuse", "donotreply", "hostmaster", "mailer", "mailerdaemon", "noreply", "postmaster", "root",
-                       "webmaster"})
+# What passes for an office of ours or of the mail itself. avibe.bot sends for no such name either (its lib/mail/name.ts), and for every other:
+# what the page takes has to be able to write. Both sides are held to tests/fixtures/mail_outgoing.json.
+_RESERVED = frozenset({"abuse", "admin", "administrator", "donotreply", "hostmaster", "mailer", "mailerdaemon", "noreply", "postmaster", "root",
+                       "security", "webmaster"})
 _KEEP = timedelta(days=30)
 
 
@@ -44,46 +46,40 @@ def check_name(name: str) -> None:
         raise Refused("name_invalid", 422, rule="hyphen")
 
 
-LETTERS_RELEASED = False
+#: Letters between friends, those of Avibes that are no friends, and ordinary mail coming in. They are there for everybody. A row in ``state_meta``
+#: with one of these names that says ``false`` stops it on this computer at once, and no page shows it: the way out when something goes wrong.
+#: No row, or one that says anything else, stops nothing. For whom avibe.bot carries letters it decides itself, and says so when one is asked for.
+LETTERS, STRANGERS, OUTSIDE = "letters.preview", "letters.strangers", "letters.outside"
 
 
-def _preview():
-    return select(state_meta.c.key).filter_by(key="letters.preview", value_json="true").exists()
+def _stopped(key: str):
+    return select(state_meta.c.key).filter_by(key=key, value_json="false").exists()
 
 
 def letters_released(conn: Connection) -> bool:
-    """Read only. Never create or import an instance override."""
-    return LETTERS_RELEASED or bool(conn.scalar(select(_preview())))
-
-
-STRANGERS_RELEASED = False
+    """Read only. Asked again before every step, so a stop holds from the next one on."""
+    return not conn.scalar(select(_stopped(LETTERS)))
 
 
 def strangers_released(conn: Connection) -> bool:
     """Letters from and to Avibes that are no friends. Only ever together with letters."""
-    return letters_released(conn) and (STRANGERS_RELEASED or bool(conn.scalar(select(
-        select(state_meta.c.key).filter_by(key="letters.strangers", value_json="true").exists()))))
-
-
-OUTSIDE_RELEASED = False
+    return letters_released(conn) and not conn.scalar(select(_stopped(STRANGERS)))
 
 
 def outside_released(conn: Connection) -> bool:
     """Ordinary mail. Only ever together with strangers' letters."""
-    return strangers_released(conn) and (OUTSIDE_RELEASED or bool(conn.scalar(select(
-        select(state_meta.c.key).filter_by(key="letters.outside", value_json="true").exists()))))
-
-
-SENDING_RELEASED = False
+    return strangers_released(conn) and not conn.scalar(select(_stopped(OUTSIDE)))
 
 
 def sending_released(conn: Connection, to: str | None = None) -> bool:
-    """Ordinary mail out of here. Only ever together with the mail that comes in, which it answers. While it is being tried, the row
-    names the only addresses that get one: nobody has to remember not to write to others."""
+    """Ordinary mail out of here, as far as this computer decides. Only ever together with the mail that comes in, which it answers. No row
+    stops nothing, as above. A row can also name the only addresses that get one, and what it says otherwise, or cannot be read, stops all.
+    Whether avibe.bot sends for this Avibe is its own word: `mail_sending.offered`."""
     if not outside_released(conn):
         return False
-    row = True if SENDING_RELEASED else _json(conn.scalar(select(state_meta.c.value_json).filter_by(key="letters.sending")))
-    return row is True or isinstance(row, list) and any(isinstance(one, str) and one and (to is None or one.lower() == to.lower()) for one in row)
+    raw = conn.scalar(select(state_meta.c.value_json).filter_by(key="letters.sending"))
+    row = _json(raw)
+    return raw is None or row is True or isinstance(row, list) and any(isinstance(one, str) and one and (to is None or one.lower() == to.lower()) for one in row)
 
 
 def _json(raw: str | None):
@@ -104,6 +100,14 @@ def outside_word(conn: Connection) -> str | None:
     return json.loads(word) if word else None
 
 
+def address_suffix(conn: Connection) -> str:
+    """What makes an address of here one for everybody. Without it only another Avibe finds the way, and where ordinary mail does not come in
+    nobody else shall try. Until avibe.bot has spoken it comes in, as on the page."""
+    from core.mail import _SUFFIX
+
+    return _SUFFIX if outside_released(conn) and outside_word(conn) in (None, "open") else ""
+
+
 def remember_outside(conn: Connection, word: str) -> None:
     values = dict(value_json=json.dumps(word), updated_at=datetime.now(timezone.utc).isoformat())
     conn.execute(insert(state_meta).values(key=OUTSIDE_WORD, **values).on_conflict_do_update(index_elements=["key"], set_=values))
@@ -111,11 +115,11 @@ def remember_outside(conn: Connection, word: str) -> None:
 
 def advertises_mail(conn: Connection, bot: str) -> bool:
     own = select(names.c.name).filter_by(bot=bot, closed_at=None, writes_from=True).exists()
-    return bool(conn.scalar(select(own if LETTERS_RELEASED else _preview() & own)))
+    return bool(conn.scalar(select(~_stopped(LETTERS) & own)))
 
 
 def has_open_mailbox() -> bool:
-    """Best-effort disclosure before reset, even during a preview pause. Never bootstrap or wait for SQLite."""
+    """Best-effort disclosure before reset, also while letters are stopped. Never bootstrap or wait for SQLite."""
     try:
         import sqlite3
         from contextlib import closing
@@ -152,6 +156,11 @@ def _until(closed: str) -> str:
 def _bots(conn: Connection) -> dict[str, str]:
     return {bot.handle: bot.display_name for bot in list_bots_in(conn)
             if bot.handle not in SYSTEM_BOT_HANDLES and bot.agent.enabled and bot.agent.backend == BOT_BACKEND}
+
+
+def called(conn: Connection, bot: str, main: str) -> str:
+    """How a partner is called wherever its user sees it. The main one may have no name of its own: then it is the page's word for it, `main`."""
+    return (_bots(conn).get(bot) or "").strip() or (main if bot == "main" else bot)
 
 
 def mailbox(conn: Connection, bot: str) -> dict:
@@ -191,12 +200,12 @@ def list_mailboxes(conn: Connection, origin: str, instance_id: str) -> list[dict
 
 
 def suggest(conn: Connection, bot: str) -> str:
+    """The name everybody here calls it by. Only where a mailbox may not bear that one, as `main`, the sounds of its display name."""
     display = _bots(conn).get(bot)
     if display is None:
         raise Refused("changed")
-    base = fallback_handle_base(display)[:32].rstrip("-")
-    if len(base) < 2 or reserved(base) or base == "main":
-        base = "mail"
+    sounds = fallback_handle_base(display)[:32].rstrip("-")
+    base = next((name for name in (bot, sounds) if len(name) >= 2 and name != "main" and not reserved(name)), "mail")
     taken = set(conn.scalars(select(names.c.name)))
     candidate = base
     number = 1
@@ -208,14 +217,14 @@ def suggest(conn: Connection, bot: str) -> str:
 
 
 def _withdraw(conn: Connection, bot: str, name: str | None = None) -> None:
-    from core.mail import outbox_end
+    from core.mail import NOT_GONE, outbox_end
 
     c = mail_outbox.c
     source = select(mail_letters.c.id).correlate(mail_outbox).where(
         mail_letters.c.id == c.row_id, mail_letters.c.route == "outgoing", mail_letters.c.from_bot == bot)
     if name is not None:
         source = source.where(mail_letters.c.from_addr.startswith(name + "@"))
-    outbox_end(conn, c.state.in_(("waiting", "held")) & source.exists(), "withdrawn")
+    outbox_end(conn, c.state.in_(NOT_GONE) & source.exists(), "withdrawn")
 
 
 def close_mailbox(conn: Connection, bot: str | None, now: datetime, *, removed=False) -> bool:

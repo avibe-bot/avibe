@@ -628,12 +628,11 @@ class Computer {
         const current = sanitizePublic(structured(result));
         if (current.refusal?.code && current.frame_id) {
           const status = current.refusal.dispatched === false ? "refused" : "unverifiable";
-          return {
-            status,
-            effect: status,
-            error: { code: current.refusal.code },
-            observation: current,
-          };
+          const error = { code: current.refusal.code };
+          if (typeof current.refusal.characters_sent === "number") {
+            error.characters_sent = current.refusal.characters_sent;
+          }
+          return { status, effect: status, error, observation: current };
         }
         return effectResult(result);
       }),

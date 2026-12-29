@@ -20,6 +20,7 @@ import { useInstanceAuthorization } from '../../context/InstanceAuthorizationCon
 import { useBots } from '../../context/BotsContext';
 import { useNotificationPreferences } from '../../context/NotificationPreferencesContext';
 import { useBotRoster } from '../../context/BotRosterContext';
+import { selectNothingWhileHeld } from '../../lib/fingerHold';
 import { inboxCategory, isCategoryLoud } from '../../lib/notificationPreferences';
 import type { InboxSession } from '../../context/ApiContext';
 import { formatInboxTabCount } from '../../lib/conversationRowSummary';
@@ -47,8 +48,8 @@ import { Skeleton } from '../ui/skeleton';
 import { useSkeletonHandover } from '../ui/skeleton-handover';
 import { FlipList } from '../ui/flip-list';
 import {
-  readInboxFilter,
-  writeInboxFilter,
+  inboxTabOf,
+  keepInboxTab,
   type InboxFilter as FilterMode,
 } from '../../lib/inboxFilterMemory';
 
@@ -513,21 +514,15 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   useChatPrefetch(inboxSessions, !loading);
 
   // The tab changes when a person taps it, and never otherwise (owner, 2026-12-27): with nothing
-  // unread, Unread stays open and says so.
-  const [filter, setFilterState] = useState<FilterMode>(readInboxFilter);
+  // unread, Unread stays open and says so. A visit opens on Unread, also one that comes to /inbox
+  // while it is open; going back to a visit finds its own tab (lib/inboxFilterMemory).
+  const entryKey = location.key;
+  const [chosen, setChosen] = useState(() => ({ entryKey, tab: inboxTabOf(entryKey) }));
+  const filter = chosen.entryKey === entryKey ? chosen.tab : inboxTabOf(entryKey);
   const setFilter = useCallback((next: FilterMode) => {
-    setFilterState(next);
-    writeInboxFilter(next);
-  }, []);
-
-  // Coming to /inbox while it is already open reads the tab again: the sidebar's list asks for
-  // Unread that way when a person presses its note about unread conversations further down.
-  const entryKeyRef = useRef(location.key);
-  useEffect(() => {
-    if (entryKeyRef.current === location.key) return;
-    entryKeyRef.current = location.key;
-    setFilterState(readInboxFilter());
-  }, [location.key]);
+    keepInboxTab(entryKey, next);
+    setChosen({ entryKey, tab: next });
+  }, [entryKey]);
 
   const { todos, todosStatus, todosLoadedOnce } = useTodos();
   const showTodoTab = Boolean(capabilities.can_manage_instance) && todosStatus !== 'forbidden';
@@ -543,7 +538,8 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     return inboxSessions.filter((s) => (unreadBySession[s.session_id] ?? 0) > 0);
   }, [activeFilter, inboxSessions, unreadBySession]);
 
-  const capturePosition = useInboxScrollRestoration(listRef, location.key, activeFilter, visible);
+  const drawnFrom = useMemo(() => ({ visible, todos }), [visible, todos]);
+  const capturePosition = useInboxScrollRestoration(listRef, entryKey, activeFilter, drawnFrom);
 
   const leavingRef = useRef<{ id: string; next: string[] } | null>(null);
   const onListClickCapture = (event: ReactMouseEvent<HTMLDivElement>) => {
@@ -735,7 +731,9 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
         onDeviceRequestNotPending={onDeviceRequestNotPending}
       />
 
-      <div className="flex flex-col gap-1.5">
+      {/* A finger held anywhere on the lists selects nothing: iOS would take the text beside a row that is
+          not selectable itself. Here for all of them, so no row has to remember it. */}
+      <div className="flex flex-col gap-1.5" onPointerDown={selectNothingWhileHeld}>
         <InboxControlsRow
           filter={activeFilter}
           unreadSessions={unreadSessions}
@@ -748,7 +746,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
         />
 
         {activeFilter === 'todo' ? (
-          <TodoTab finePointer={finePointer} />
+          <TodoTab finePointer={finePointer} onLeave={capturePosition} />
         ) : showWaitingUnderUnread ? (
           <section
             data-inbox-unread-waiting=""
@@ -764,7 +762,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
             <p data-inbox-empty="" className="px-4 pt-6 pb-3 text-center text-scope-lead leading-5 text-muted">
               {t('todo.unreadWaiting')}
             </p>
-            <TodoWaitingList finePointer={finePointer} />
+            <TodoWaitingList finePointer={finePointer} onLeave={capturePosition} />
           </section>
         ) : showSkeleton ? (
           <div className={PANEL_CLASS}>

@@ -131,7 +131,7 @@ async function shoot(frame, t) {
     if (frame.hover) {
       // Hover states open on a delay and may fetch; wait them out.
       await page.hover(frame.hover);
-      await page.waitForTimeout(800);
+      await page.waitForTimeout(Math.max(800, frame.hoverWait ?? 0));
       await page.evaluate(() => window.__DESIGN__.quiet());
     }
     if (frame.press) {

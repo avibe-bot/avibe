@@ -21,7 +21,7 @@ from sqlalchemy.engine import Engine
 from config.paths import get_state_dir
 from config.v2_config import V2Config
 from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
-from core import mail, mail_files, mail_handover, mail_key_notices, mail_notice, mail_own, mail_pins
+from core import mail, mail_asks, mail_files, mail_handover, mail_key_notices, mail_notice, mail_own, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
 from core.mail_friend_exchange import FriendExchange
@@ -82,6 +82,7 @@ class Outcome(str, Enum):
     FAILED = "failed"
     UNKNOWN = "unknown"
     UNAVAILABLE = "no_exchange"
+    ASKS = "asks"
 
 
 @dataclass(frozen=True)
@@ -130,7 +131,7 @@ def _outcome(store: PeerMailStore, session_id: str, letter_id: str) -> Result:
     status, to_addr = store.receipt(letter_id, session_id=session_id, answering=True)
     if not status:
         raise LookupError
-    if status.state in ("accepted", "taken", "waiting", "held"):
+    if status.state in ("accepted", "taken", *mail.NOT_GONE):
         outcome = Outcome(status.state)
     elif status.state == "failed":
         try:
@@ -275,6 +276,7 @@ class _Round:
         self.target: Address | None = None
         self.author: str | None = None
         self.stranger = False
+        self.topic: Callable[[], str | None] | None = None  # Where the card stands of a letter that his user has to see first.
         self.snapshot: identity.MailKeySnapshot | None = None
         with self.engine.connect() as conn:
             self.generation = open_generation(conn)
@@ -659,7 +661,9 @@ class _Round:
             raise MailError("not_found")
         self.target = Address(self.target.bot, peer.label)
         if self.stranger:
-            queued = self.commit(self.store.queue_stranger, session_id, peer, self.target.bot, subject, body, reply_to=reply_to)
+            topic = self.topic() if self.topic else None
+            queued = self.commit(self.store.queue_stranger, session_id, peer, self.target.bot, subject, body, reply_to=reply_to,
+                                 epoch=self.scope.pairing_epoch, topic=topic)
         else:
             queued = self.commit(self.store.queue, session_id, peer, self.target.bot, subject, body, reply_to=reply_to,
                                  from_pin=from_pin)
@@ -864,7 +868,7 @@ class _Round:
         if own.keys() != (slot.seal_key, slot.sign_key, slot.key_id) or own.label != self.label:
             raise RelayError(Failure.STATE)
         if service.label != self.label:
-            self.commit(self.store.remember_address)
+            self.commit(self.store.remember_address, self.scope.pairing_epoch)
             service.label = self.label
         if self.marker.registered_label != self.label:
             self.marker.registered_label = self.label
@@ -967,6 +971,7 @@ class MailExchange:
         self.list_key: bytes | None = None
         self.strangers: Hand | None = None
         self.polled_at: float | None = None
+        self.paused: tuple[State, str] | None = None  # What the log has been told last.
         self.lane_busy = False
         self._scope = None
 
@@ -980,7 +985,7 @@ class MailExchange:
         scope = self._scope[0]
         with self.engine.connect() as conn:
             binding = Binding(scope.backend_origin, scope.instance_id)
-            return revision(conn, binding).dirty or any(
+            return revision(conn, binding).dirty or mail_asks.answered(conn, asdict(binding)) or any(
                 not _future(self.own_rests.get(item, (0, ""))[0]) for item in mail_own.waits(conn, asdict(binding)))
 
     def key_notice(self):
@@ -994,7 +999,11 @@ class MailExchange:
             _unexpected("key notice", exc)
             return None
 
-    def _pause(self, state: State, retry: float = 0, *, network=False) -> None:
+    def _pause(self, state: State, retry: float = 0, *, network=False, why: str = "") -> None:
+        # Once for each reason. Without it a mailbox could stay unregistered for days, and nobody could find out why.
+        if (state, why) != self.paused and state not in (State.OFF, State.UNPAIRED):
+            logging.getLogger(__name__).warning("Mail exchange waits: %s%s", state.value, f" ({why})" if why else "")
+        self.paused = state, why
         self.network_pause = network and not retry
         self.state = state
         self.failures = min(6, self.failures + 1)
@@ -1052,7 +1061,7 @@ class MailExchange:
                     return round_.submission
             if exc.code in (Failure.STATE, Failure.PROTOCOL, Failure.NO_MAILBOX):
                 self.active = None
-            self._pause(state, exc.retry_after, network=exc.code == Failure.NETWORK)
+            self._pause(state, exc.retry_after, network=exc.code == Failure.NETWORK, why=exc.why)
         except _Pause as exc:
             self._pause(exc.state)
             if exc.state == State.ABSENT:
@@ -1072,6 +1081,7 @@ class MailExchange:
             self._pause(State.RETRY)
         else:
             self.state = round_.state
+            self.paused = None
             self.network_pause = False
             self.failures = self.retry_at = 0
             return result
@@ -1132,7 +1142,7 @@ class MailExchange:
                 self._receipt_waits.release()
         return sent  # The letter is stored: nothing above may turn that into a refusal.
 
-    def send(self, session_id: str, address: Address | None, subject: str, body: str, *, reply_to: str | None = None) -> Result:
+    def send(self, session_id: str, address: Address | None, subject: str, body: str, *, reply_to: str | None = None, topic: Callable[[], str | None] | None = None) -> Result:
         """Bot submission. No acceptance claim until the relay answers. Local validation uses MailError."""
         started = time.monotonic()
         end = started + _SUBMIT_BUDGET
@@ -1154,6 +1164,7 @@ class MailExchange:
                     try:
                         with MigrationFileLock(get_state_dir() / "mail-exchange.lock", timeout_seconds=min(.1, remaining)):
                             round_ = _Round(self, end)
+                            round_.topic = topic
                             result = self._cycle(round_, submit)
                             break
                     except MigrationLockTimeout:

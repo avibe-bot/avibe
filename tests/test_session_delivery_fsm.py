@@ -10106,11 +10106,13 @@ def test_browser_hold_adopted_by_agent_initiated_turn_ends_with_holder(managers,
     "account-channel-only",
 ])
 def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatch, case):
+    from dataclasses import replace
     from datetime import datetime, timedelta, timezone
 
     from core import device_channel_release
     from core.caller_context import CallerContext
-    from core.handlers import browser_channel
+    from core.handlers import browser_account_channel, browser_channel
+    from vibe.authorization import instance_owner_context
 
     manager, _other, engine, _writer, _starts = managers
 
@@ -10131,6 +10133,20 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
                 monkeypatch.setattr(browser_channel.receipts, "_owner_subject", lambda *_: "owner")
                 link = connection.admission.link
                 hold = connection.hold
+                account = browser_channel.AccountGrant(
+                    binding_id="binding", key_version=1, receipt_id="fixture-receipt", session_id="identity",
+                    authority=instance_owner_context(), checked_at=browser_channel.account_checked_at(),
+                    key_fingerprint="fixture-fingerprint",
+                )
+                connection.admission = replace(connection.admission, account=account)
+                channel._connections[connection.id] = connection
+
+                def require_fixture_admission(_db, *, admission, scope, **_evidence):
+                    # This delivery fixture starts after account authentication.
+                    # The browser continuity matrix exercises the real evidence.
+                    assert admission is connection.admission and scope == admission.scope
+
+                monkeypatch.setattr(browser_account_channel, "require_admission_current", require_fixture_admission)
                 with engine.begin() as conn:
                     browser_channel.grants.create(conn, {
                         "id": hold.id, "request_id": "fixture-request", "device_id": link.device_id,

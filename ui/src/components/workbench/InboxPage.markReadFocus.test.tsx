@@ -7,7 +7,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { InboxSession } from '../../context/ApiContext';
-import { writeInboxFilter } from '../../lib/inboxFilterMemory';
+import { keepInboxTab } from '../../lib/inboxFilterMemory';
 import { InboxPage } from './InboxPage';
 
 const harness = vi.hoisted(() => ({
@@ -105,7 +105,7 @@ function mountUnreadPage(ids: string[], finePointer = true) {
   });
   harness.sessions = ids.map(makeRow);
   harness.unreadBySession = Object.fromEntries(ids.map((id) => [id, 1]));
-  writeInboxFilter('unread');
+  keepInboxTab('default', 'unread');
   return render(
     <MemoryRouter initialEntries={['/inbox']}>
       <InboxPage onOpenSearch={() => {}} />

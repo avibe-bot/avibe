@@ -140,6 +140,7 @@ export type PasskeyRotateCreateResult = {
   rewrappedRecords?: PasskeyRotateRewrappedRecord[];
   rewrappedDigest?: string;
   confirmLegacyNotApple?: boolean;
+  confirmUnverifiedStore?: boolean;
   aaguid?: string | null;
   providerId?: string | null;
   independence?: 'verified' | 'unverified';
@@ -173,7 +174,15 @@ export type PasskeyRotateRevokeResult = {
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
+const CANONICAL_AAGUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const RECORD_ONLY_FIELDS = ['scheme', 'record_meta', 'dek_nonce', 'wrapped_dek'] as const;
+
+/** Normalize an optional AAGUID to lowercase canonical UUID; returns `undefined` for null, empty, or malformed values. */
+export function normalizeExistingAaguid(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toLowerCase();
+  return CANONICAL_AAGUID_RE.test(normalized) ? normalized : undefined;
+}
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -245,6 +254,7 @@ const CREATE_ALLOWED_KEYS = new Set([
   'rewrappedRecords',
   'rewrappedDigest',
   'confirmLegacyNotApple',
+  'confirmUnverifiedStore',
   'aaguid',
   'providerId',
   'independence',
@@ -270,6 +280,7 @@ export function parsePasskeyRotateCreateResult(
     if (typeof value.rewrappedDigest !== 'string' || !SHA256_HEX.test(value.rewrappedDigest)) return null;
   }
   if (value.confirmLegacyNotApple !== undefined && typeof value.confirmLegacyNotApple !== 'boolean') return null;
+  if (value.confirmUnverifiedStore !== undefined && typeof value.confirmUnverifiedStore !== 'boolean') return null;
   if (value.aaguid !== undefined && value.aaguid !== null && typeof value.aaguid !== 'string') return null;
   if (value.providerId !== undefined && value.providerId !== null && typeof value.providerId !== 'string') return null;
   if (value.independence !== undefined && value.independence !== 'verified' && value.independence !== 'unverified') {
