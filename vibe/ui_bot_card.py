@@ -87,7 +87,7 @@ def _running(conn, sid, agents):
 
 
 def _add_addresses(conn, card, context):
-    from core.mail_names import address_suffix, letters_released
+    from core.mail_names import address_suffix, letters_released, opening
 
     if not letters_released(conn):
         return
@@ -105,7 +105,7 @@ def _add_addresses(conn, card, context):
 
     try:
         config = V2Config.load(recover=False)
-        if availability(context, config) or not registered(conn, config):
+        if availability(context, config) or not registered(conn, config) or opening(conn, card["handle"]):
             return
     except (OSError, ValueError, InstanceAuthorizationError):
         return

@@ -79,7 +79,7 @@ def describe(conn, out, bot, *, own=False, group=None):
     query = select(c.name, c.writes_from).where(c.bot == bot, c.closed_at.is_(None), ~c.removed)
     query = query.add_columns(c.note) if own else query.where(c.writes_from)
     addresses = []
-    for row in conn.execute(query.order_by(c.writes_from.desc(), c.name)).all() if registered(conn, config) else ():  # Else nobody reaches it yet.
+    for row in conn.execute(query.order_by(c.writes_from.desc(), c.name)).all() if registered(conn, config) and not mail_names.opening(conn, bot) else ():  # Else nobody reaches it yet.
         item = dict(address=f"{row.name}@{label}", writes_from=row.writes_from)
         if own and row.note:
             item["note"] = row.note

@@ -1116,23 +1116,23 @@ class MailExchange:
 
     def _tell_why(self) -> None:
         """For the page: why a mailbox cannot be registered, or why nothing arrives in one that is."""
-        if self.state == State.READY and self._fetch_failed():
-            return
         why = None if self.state in (State.READY, State.OFF, State.UNPAIRED) else _WAITS.get(self.state, "later")
         try:
             # The service has seen a registration that nobody waits for any more: the one who pressed went away, or the page was started anew.
             opened = self.state == State.READY and mail_names.any_opening(self.engine)
             config = V2Config.load(recover=False, persist_migrations=False) if opened else None
-            if opened or why != mail_names.waiting(self.engine):  # Else nothing is written: so it is in nearly every round of nearly everybody.
+            said, _ = mail_names.waiting(self.engine)
+            says = why != said and not (self.state == State.READY and self._fetch_failed())  # Nothing new is known in a round that only waits.
+            if opened or says:  # Else nothing is written: so it is in nearly every round of nearly everybody.
                 with mail.transaction(self.engine) as conn:
                     reserve_write_lock(conn)
-                    changed = mail_names.remember_waits(conn, why)
+                    changed = says and mail_names.remember_waits(conn, why)
                     if opened and registered(conn, config):
                         changed = mail_names.all_opened(conn) or changed
                 if changed:
                     publish_mailboxes_updated()
             # The page has it only after a minute, and an open card asks by itself for nothing: so it is told once more by then.
-            shown = why and mail_names.waiting(self.engine, long=True)
+            _, shown = mail_names.waiting(self.engine)
             if shown and shown != self.shown:
                 publish_mailboxes_updated()
             self.shown = shown

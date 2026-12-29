@@ -510,6 +510,47 @@ def test_one_that_was_registered_is_never_closed_by_a_try(management_http, asked
     assert _press(client, headers) == (409, {"error": "changed"}) and _names() == was and _lines() == [_told()]
 
 
+def test_a_second_partners_address_stands_nowhere_before_it_works_and_the_first_ones_stays(management_http, asked):
+    """The Avibe has another name by now and avibe.bot is not reached: its key is known, and still this one is not open yet."""
+    client, headers = _personal()
+    with BotService() as bots:
+        bots.create_bot(display_name="Product", handle="product")
+    assert _press(client, headers, name="desk")[0] == 200
+    with get_cached_sqlite_engine().begin() as conn:
+        raw = json.loads(conn.scalar(select(models.state_meta.c.value_json).filter_by(key="mail.exchange")))
+        conn.execute(models.state_meta.update().filter_by(key="mail.exchange").values(value_json=json.dumps(dict(raw, registered_label="another-name"))))
+        mail_names.remember_waits(conn, "later")
+        conn.execute(models.state_meta.update().filter_by(key=mail_names.WAITS).values(value_json='{"why": "later", "since": "2026-01-01"}'))
+    asked.registers, seen = False, []
+
+    def meanwhile():
+        page, _ = mailboxes.request_mailbox(get_cached_sqlite_engine, instance_owner_context(), "list", {})
+        with get_cached_sqlite_engine().connect() as conn:
+            shown = [{}, {}]
+            for each, bot in zip(shown, ("main", "product")):
+                mail_box.describe(conn, each, bot, own=True)
+        seen.append((page["waits"], page["registering"], [bot["bot"] for bot in page["bots"] if bot.get("registering")], [len(each["letters"]["addresses"]) for each in shown]))
+
+    asked.during = meanwhile
+    answer = client.request("POST", ROOT + "/open", json={"bot": "product", "name": "sales"}, headers=headers)
+    assert answer.status_code == 409 and answer.get_json()["why"] == "later" and sum(asked.naps) >= mailboxes._WAIT  # The word of before does not end it.
+    assert {json.dumps(each) for each in seen} == {json.dumps(("later", False, ["product"], [1, 0]))} and [name[0] for name in _names()] == ["desk"]
+
+
+def test_a_press_on_one_of_two_half_open_ones_is_seen_by_the_service(management_http, asked):
+    client, headers = _personal()
+    with BotService() as bots:
+        bots.create_bot(display_name="Product", handle="product")
+    with get_cached_sqlite_engine().begin() as conn:
+        for bot, name in (("main", "desk"), ("product", "sales")):
+            mail_names.edit(conn, "open", {"bot": bot, "name": name}, label="home")
+    for bot in ("main", "product"):
+        with get_cached_sqlite_engine().connect() as conn:
+            before = mail_names.open_generation(conn)
+        with get_cached_sqlite_engine().begin() as conn:
+            assert mail_names.open_anew(conn, bot) and mail_names.open_generation(conn) != before
+
+
 def test_registered_at_the_last_moment_stays_open(management_http, asked, monkeypatch):
     client, headers = _personal()
 

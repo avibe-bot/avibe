@@ -728,7 +728,7 @@ def test_a_mailbox_that_is_not_registered_after_a_minute_says_why(homes, monkeyp
     assert told() == "later"  # Another reason, and still since then.
     del homes.relay.override["get"]
     homes.relay.advance(3700)
-    assert homes.tick("One") == State.READY and told() is None and not mail_names.waiting(engine)
+    assert homes.tick("One") == State.READY and told() is None and mail_names.waiting(engine) == (None, None)
     homes.relay.override["pull"] = 503, {"error": "unavailable"}
     homes.relay.advance(400), homes.tick("One")
     pulls = homes.relay.calls["pull"]
@@ -739,7 +739,7 @@ def test_a_mailbox_that_is_not_registered_after_a_minute_says_why(homes, monkeyp
     assert told() == "later"
     del homes.relay.override["pull"]
     homes.relay.advance(400)
-    assert homes.tick("One") == State.READY and told() is None and not mail_names.waiting(engine)
+    assert homes.tick("One") == State.READY and told() is None and mail_names.waiting(engine) == (None, None)
 
 
 def test_that_the_reason_cannot_be_written_stops_no_letter(homes, monkeypatch):

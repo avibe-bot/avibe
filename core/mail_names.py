@@ -107,12 +107,16 @@ def waits(conn: Connection, *, at_once: bool = False) -> str | None:
     from core.mail import _now
 
     said = _json(conn.scalar(select(state_meta.c.value_json).filter_by(key=WAITS))) or {}
-    return said.get("why") if at_once or said.get("since", "~") <= (_now() - timedelta(minutes=1)).isoformat() else None
+    if at_once:  # For whoever has just pressed: only what was found since.
+        return None if said.get("before") else said.get("why")
+    return said.get("why") if said.get("since", "~") <= (_now() - timedelta(minutes=1)).isoformat() else None
 
 
-def waiting(engine, *, long=False) -> str | None:
+def waiting(engine) -> tuple[str | None, str | None]:
+    """What the exchange has written down last, empty where it has to say it anew; and what the page shows of it."""
     with engine.connect() as conn:
-        return waits(conn, at_once=not long)
+        said = _json(conn.scalar(select(state_meta.c.value_json).filter_by(key=WAITS))) or {}
+        return "" if said.get("before") else said.get("why"), waits(conn)
 
 
 def remember_waits(conn: Connection, why: str | None) -> bool:
@@ -123,7 +127,7 @@ def remember_waits(conn: Connection, why: str | None) -> bool:
     if not why:
         return bool(conn.execute(state_meta.delete().filter_by(key=WAITS)).rowcount)
     said, now = _json(row.value_json) if row else None, _now().isoformat()
-    if said and said.get("why") == why:
+    if said and said.get("why") == why and not said.get("before"):
         return False
     values = dict(value_json=json.dumps(dict(why=why, since=(said or {}).get("since", now))), updated_at=now)
     conn.execute(insert(state_meta).values(key=WAITS, **values).on_conflict_do_update(index_elements=["key"], set_=values))
@@ -298,10 +302,12 @@ def _claim(conn: Connection, bot: str, name: str, note: str | None, writes_from:
 
 
 def open_anew(conn: Connection, bot: str) -> dict | None:
-    """An earlier version left a mailbox open that never was registered. A new generation, and the exchange tries at once. None: there is none open."""
+    """It is open here and avibe.bot does not know it. A new generation, and the exchange tries at once. None: this partner has none open."""
     reserve_write_lock(conn)
-    if not isinstance(bot, str) or not conn.execute(names.update().filter_by(bot=bot, closed_at=None).values(generation=uuid4().hex)).rowcount:
+    if not isinstance(bot, str) or not writer(conn, bot):
         return None
+    # Of every open name: the exchange looks at one, and the key is the same for all of them.
+    conn.execute(names.update().filter_by(closed_at=None).values(generation=uuid4().hex))
     return mailbox(conn, bot)
 
 
@@ -317,15 +323,18 @@ def names_before(conn: Connection, bot: str, name: str | None) -> list[dict]:
     return [dict(row) for row in conn.execute(select(names).where((names.c.bot == bot) | (names.c.name == name))).mappings()]
 
 
-def begin_opening(conn: Connection, bot: str, was: list[dict] | None, address: str) -> str:
+def begin_opening(conn: Connection, bot: str, was: list[dict] | None, address: str, *, taken: str | None = None) -> str:
     """Written down with the opening itself, so that whoever sees the registration first says it to the partner, once, also when the one who
-    pressed is gone by then. ``was``: the names before. None: an earlier version has left it half open, and has told the partner of it."""
+    pressed is gone by then. ``was``: the names before. None: an earlier version has left it half open, and has told the partner of it.
+    ``taken``: the name that it has taken with this very opening, from another partner perhaps."""
     from core.mail import _now
 
     token = uuid4().hex
-    values = dict(value_json=json.dumps(dict(token=token, was=was, address=address)), updated_at=_now().isoformat())
+    values = dict(value_json=json.dumps(dict(token=token, was=was, address=address, taken=taken)), updated_at=_now().isoformat())
     conn.execute(insert(state_meta).values(key=OPENING + bot, **values).on_conflict_do_update(index_elements=["key"], set_=values))
-    conn.execute(state_meta.delete().filter_by(key=WAITS))  # What stood in the way before is asked anew.
+    # What stood in the way before is asked anew. Since when stays, for others may have a mailbox that worked, and their cards say it.
+    if said := _json(conn.scalar(select(state_meta.c.value_json).filter_by(key=WAITS))):
+        conn.execute(state_meta.update().filter_by(key=WAITS).values(value_json=json.dumps(dict(said, before=token))))
     return token
 
 
@@ -360,15 +369,17 @@ def any_opening(engine) -> bool:
 
 def not_opened(conn: Connection, bot: str) -> None:
     """The opening never was: nobody reached that address, and nobody has been told of it. What an earlier version had told is taken back aloud."""
-    was = opening(conn, bot)["was"]
+    begun = opening(conn, bot)
+    was = begun["was"]
     if was is None:
         _end_opening(conn, bot)
         close_mailbox(conn, bot, datetime.now(timezone.utc))
         return
     _withdraw(conn, bot)  # What the partner wrote in these seconds.
-    conn.execute(names.delete().where((names.c.bot == bot) | names.c.name.in_([row["name"] for row in was])))
-    if was:
-        conn.execute(names.insert(), was)
+    conn.execute(names.delete().where((names.c.bot == bot) | (names.c.name == begun.get("taken"))))
+    there = set(conn.scalars(select(names.c.name)))  # An old one of his that somebody else has taken in these seconds stays theirs.
+    if back := [row for row in was if row["name"] not in there]:
+        conn.execute(names.insert(), back)
     _end_opening(conn, bot)
 
 

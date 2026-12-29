@@ -130,6 +130,9 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
                 if not credentials:
                     raise mail_names.Refused("not_paired")
                 bots = mail_names.list_mailboxes(conn, *credentials[:2])
+                for bot in bots:  # On an Avibe whose key is known another partner's may still be on its way, as after a new name.
+                    if bot["open"] and mail_names.opening(conn, bot["bot"]):
+                        bot["registering"] = True
                 label = instance_label(config)
                 strangers = dict(strangers=True) if mail_names.strangers_released(conn) else {}
                 # Before avibe.bot has spoken, and unless it says otherwise, it comes in. `closed` is our own rollout.
@@ -146,12 +149,12 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
             address = instance_label(config) + mail_names.address_suffix(conn)
             if action != "open":
                 return mail_names.edit(conn, action, data, label=address)
-            result, was = _again(conn, config, data)
+            result, was, taken = _again(conn, config, data)
             if result is None:
-                asked = [data.get(key) if isinstance(data, dict) and isinstance(data.get(key), str) else None for key in ("bot", "name")]
-                was = mail_names.names_before(conn, *asked)  # Whatever is wrong with the rest, `edit` says it.
+                bot, taken = (data.get(key) if isinstance(data, dict) and isinstance(data.get(key), str) else None for key in ("bot", "name"))
+                was = mail_names.names_before(conn, bot, taken)  # Whatever is wrong with the rest, `edit` says it.
                 result = mail_names.edit(conn, action, data, told=False)
-            token = mail_names.begin_opening(conn, data["bot"], was, address)
+            token = mail_names.begin_opening(conn, data["bot"], was, address, taken=taken)
             mail_handover.opened(conn, config)
             return result
 
@@ -194,16 +197,17 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
     return result, status
 
 
-def _again(conn, config, data) -> tuple[dict | None, list[dict] | None]:
+def _again(conn, config, data) -> tuple[dict | None, list[dict] | None, str | None]:
     """Pressed once more where it is open here and avibe.bot does not know it: another window waits for it, the page was started anew while he waited, or
     an earlier version has left it like that. This press goes on with it. One that avibe.bot had known never comes this way, for it would be closed
     where the try fails."""
     if not isinstance(data, dict) or data.keys() != {"bot"} or not isinstance(data["bot"], str):
-        return None, None
+        return None, None, None
     begun = mail_names.opening(conn, data["bot"])
     if not begun and registered(conn, config):
-        return None, None
-    return mail_names.open_anew(conn, data["bot"]), begun["was"] if begun else None
+        return None, None, None
+    begun = begun or {}
+    return mail_names.open_anew(conn, data["bot"]), begun.get("was"), begun.get("taken")
 
 
 def _wait(engine, context, bot: str, token: str) -> None:
