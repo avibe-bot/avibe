@@ -116,7 +116,7 @@ index bdcdd25..b659d77 100644
      observed: Option<&Window>,
      live: Option<&'a Window>,
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
-index 9e02d41..2c3fed0 100644
+index 9e02d41..3fc5ce0 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
 @@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
@@ -314,7 +314,7 @@ index 9e02d41..2c3fed0 100644
  fn dispatch(
      session: &str,
      frame: &Frame,
-@@ -603,19 +689,39 @@ fn dispatch(
+@@ -603,19 +689,44 @@ fn dispatch(
              keyboard::hotkey(target.pid, &key, &modifiers)
          }
          Action::Type { text } => {
@@ -332,7 +332,12 @@ index 9e02d41..2c3fed0 100644
 +            return type_checked(
 +                &text,
 +                target,
-+                || recheck(&points).map(|_| ()),
++                || {
++                    if frame.expires <= Instant::now() {
++                        return Err(Refusal::TargetChanged);
++                    }
++                    recheck(&points).map(|_| ())
++                },
 +                || {
 +                    if frame.expires <= Instant::now()
 +                        || DesktopPolicy::read(policy_path)? != frame.policy
@@ -362,7 +367,7 @@ index 9e02d41..2c3fed0 100644
      })
  }
 
-@@ -733,6 +839,173 @@ mod tests {
+@@ -733,6 +844,173 @@ mod tests {
          }
      }
 
@@ -564,7 +569,7 @@ index 4ab6ed1..8619146 100644
      pub(super) fn read() -> Result<Self> {
          let mut displays = CGDisplay::active_displays()
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/windows.rs b/libs/cua-driver/rust/crates/platform-macos/src/windows.rs
-index 2e9e15b..418299a 100644
+index 2e9e15b..09a91f9 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/windows.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/windows.rs
 @@ -46,6 +46,8 @@ const kCGWindowListExcludeDesktopElements: u32 = 16;
@@ -576,7 +581,7 @@ index 2e9e15b..418299a 100644
  const kCGNullWindowID: u32 = 0;
 
  // ── Internal CGWindowInfo parsing ─────────────────────────────────────────────
-@@ -123,14 +125,28 @@ fn enumerate_windows(options: u32, layers: LayerFilter) -> WindowEnumeration {
+@@ -123,14 +125,25 @@ fn enumerate_windows(options: u32, layers: LayerFilter) -> WindowEnumeration {
  /// The desktop inventory excludes desktop elements. Look up just the actual
  /// hit, without that filter; a missing/unreadable layer must not grant a drop.
  pub(crate) fn desktop_hit_layer(window_id: u32) -> Option<i32> {
@@ -594,16 +599,22 @@ index 2e9e15b..418299a 100644
 +    if window_id == kCGNullWindowID {
 +        return None;
 +    }
-+    window_list(
-+        kCGWindowListOptionIncludingWindow | kCGWindowListOptionOnScreenOnly,
-+        window_id,
-+        LayerFilter::AnyLayer,
-+    )
-+    .windows
-+    .into_iter()
-+    .find(|w| w.window_id == window_id && w.is_on_screen)
++    // OnScreenOnly would add every visible window to the requested ID.
++    window_list(kCGWindowListOptionIncludingWindow, window_id, LayerFilter::AnyLayer)
++        .windows
++        .into_iter()
++        .find(|w| w.window_id == window_id && w.is_on_screen)
 +}
 +
  fn window_list(options: u32, relative_to: u32, layers: LayerFilter) -> WindowEnumeration {
      use core_foundation::{
          array::CFArray,
+@@ -142,7 +155,7 @@ fn window_list(options: u32, relative_to: u32, layers: LayerFilter) -> WindowEnu
+     };
+     use std::os::raw::c_void;
+
+-    let space_query = (layers == LayerFilter::ZeroOnly)
++    let space_query = (relative_to == kCGNullWindowID && layers == LayerFilter::ZeroOnly)
+         .then(crate::input::skylight::SpaceQuery::new)
+         .flatten();
+     let current_space_id = space_query
