@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import logging
 from typing import Any, Iterable, Iterator, Mapping
@@ -348,12 +348,12 @@ def circles(conn: Connection, session_id: str, now: datetime) -> int:
     return found
 
 
-def session_ended(conn: Connection, session_id: str, now: datetime) -> None:
+def session_ended(conn: Connection, session_id: str) -> None:
     """A Session is put away: what it had in hand goes with it, whoever waited for it is told, and it waits for nothing itself."""
     for row in conn.execute(sql("DELETE FROM session_waits WHERE on_session = :sid RETURNING *"), {"sid": session_id}).mappings().all():
         if row["session_id"] != session_id:
             _tell(conn, row["session_id"], {"kind": "gone", "of": session_id, "matter": row["address"].partition("/")[2], "next": _own(row)},
-                  now.isoformat(timespec="milliseconds"))
+                  datetime.now(timezone.utc).isoformat(timespec="milliseconds"))
     for table in ("session_waits", "session_matters", "matter_news"):
         conn.execute(sql(f"DELETE FROM {table} WHERE session_id = :sid"), {"sid": session_id})
 

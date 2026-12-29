@@ -32,7 +32,7 @@ from modules.agents.catalog import AGENT_BACKENDS, display_name_for_backend
 from config.v2_config import V2Config
 from config.v2_sessions import ActivePollInfo, SessionState
 from config.v2_settings import _split_scoped_key
-from storage import assistant_history, loop_writers, message_revisions, opencode_owner
+from storage import assistant_history, loop_writers, matters, message_revisions, opencode_owner
 from storage import message_deliveries as delivery_store
 from storage.agent_session_rows import (
     SUPERSEDED_ANCHOR_INFIX,
@@ -3140,6 +3140,7 @@ def _delete_agent_session_rows(
         conn.execute(session_digest_runs.delete().where(session_digest_runs.c.session_id == session_id))
         conn.execute(session_status.delete().where(session_status.c.session_id == session_id))
         conn.execute(session_who_lines.delete().where(session_who_lines.c.session_id == session_id))
+        matters.session_ended(conn, session_id)
         deleted += 1
     return deleted
 

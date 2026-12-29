@@ -3082,6 +3082,10 @@ def archive_session(
         mode=RECLAIM_DELETE,
         reason=f"archive_session:{session_id}",
     )
+    # What it had in hand goes with it: whoever waits for that is told, and it waits for nothing itself.
+    from storage import matters
+
+    matters.session_ended(conn, session_id)
 
     # 3) Cancel not-yet-terminal runs for this session. Flag every active run as
     #    cancel-requested (the executor honors it for in-flight ones) and
