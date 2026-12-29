@@ -220,13 +220,15 @@ def shows_its_final_message(conn: Connection, session_id: str, turn_id: str) -> 
 
 
 def _has_spoken(conn: Connection, session_id: str) -> bool:
-    """Whether this Session ever said something in its own chat with ``vibe send``. By the pair of who wrote to whom, so its
-    letters to others, thousands of them, are not looked at. One to itself is not that, nor a final message with a number:
-    only what the command said carries its Turn."""
+    """Whether this Session ever said something in its own chat with ``vibe send``, or one it was forked from: it remembers that as
+    its own. By the pair of who wrote to whom, so its letters to others, thousands of them, are not looked at. One to itself is not
+    that, nor a final message with a number: only what the command said carries its Turn."""
+    from storage.agent_transcript import _ancestry
+
     a = agent_messages.c
-    return conn.scalar(select(a.number).where(
-        a.sender_session_id == session_id, a.receiver_session_id == session_id,
-        a.room_message_id.is_not(None), a.sender_turn_id.is_not(None)).limit(1)) is not None
+    return any(conn.scalar(select(a.number).where(
+        a.sender_session_id == member, a.receiver_session_id == member,
+        a.room_message_id.is_not(None), a.sender_turn_id.is_not(None)).limit(1)) is not None for member, _ in _ancestry(conn, session_id))
 
 
 def _said_in_a_topic(conn: Connection, delivery_ids: list[str]) -> bool:
