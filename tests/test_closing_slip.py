@@ -446,6 +446,46 @@ async def test_a_slip_beside_prose_still_counts(engine, slip, tmp_path):  # noqa
     assert [json.loads(row['metadata_json']).get(closing_slip.TAKEN) for row in harness.rows('assistant')].count({}) == 1
 
 
+async def test_what_ends_beside_a_command_wakes_whoever_waits_before_the_turn_is_over(engine, slip, tmp_path):  # noqa: F811
+    """A Turn can go on for an hour behind it."""
+    from storage import matters
+
+    now = datetime.now(timezone.utc)
+    with engine.begin() as conn:
+        _insert_session(conn, 'sesk8m4q2p7x', _SCOPES['avibe'])
+        matters.hold(conn, SID, 'none', {'machine': 'taken', 'quote': 'x'}, now)
+        matters.wait(conn, 'sesk8m4q2p7x', 'cards', {'after': f'{SID}/machine', 'message': 'push it'}, now)
+    held = _Held(Done(assistant('{"doing": {"machine": {"done": "free"}, "quote": "with him"}}')))  # And again at the end, by habit.
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('{"doing": {"machine": {"done": "free"}}}', calls=(ToolCallBlock('c1', 'read', {'path': '/nowhere'}),)))], held], session_id=SID)
+    running = asyncio.create_task(harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK)))
+    await asyncio.wait_for(held.begun.wait(), 10)
+
+    def state():
+        with engine.connect() as conn:
+            return ([json.loads(each)['words'] for each in conn.exec_driver_sql('SELECT facts_json FROM matter_news').scalars()],
+                    [(row['name'], row['line']) for row in matters.in_hand(conn, SID)], conn.exec_driver_sql('SELECT line FROM session_who_lines WHERE session_id=?', (SID,)).scalar())
+
+    for _ in range(100):  # The texts are looked at beside the work, never in its way.
+        if state()[0]:
+            break
+        await asyncio.sleep(.05)
+    assert not running.done() and state() == (['free'], [('quote', 'x')], 'quote: x')
+    held.go.set()
+    await asyncio.wait_for(running, 20)
+    assert state() == (['free'], [('quote', 'with him')], 'quote: with him')
+
+
+async def test_the_line_of_the_old_command_goes_with_the_first_slip(engine, slip, tmp_path):  # noqa: F811
+    from core.services import who
+
+    with engine.begin() as conn:
+        who.set_line(conn, SID, 'as of yesterday', datetime.now(timezone.utc))
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('{"next": {"x": null}}'))]], session_id=SID)
+    await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT count(*) FROM session_who_lines').scalar() == 0
+
+
 @pytest.mark.parametrize('broken', ['take', 'read', 'reached_nobody'])
 async def test_a_fault_of_ours_never_costs_the_turn_its_end(engine, slip, tmp_path, monkeypatch, broken):  # noqa: F811
     def fault(*args, **kwargs):
