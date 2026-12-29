@@ -94,12 +94,18 @@ def word(conn) -> dict:
     return json.loads(raw) if raw else {}
 
 
+def open_by_word(conn) -> bool:
+    """Only to tell what would become of a mail, in a read and under any lock: neither the settings nor the pairing's secret is opened for it.
+    Whoever writes one is asked by `offered`."""
+    return word(conn).get("open") is True
+
+
 def offered(conn, epoch: str | None = None) -> bool:
     """Asked before one is written, so that nobody writes, or presses Send, for nothing. It opens nothing by itself: avibe.bot looks at its
     list once more for each mail. No word yet, or one that was said to another pairing, is a no. After that its last clear word counts, for a
     question that was lost says neither. A mail that his user has let go does not ask this: each try hears it from avibe.bot, and waits."""
-    said = word(conn)
-    return said.get("open") is True and said.get("of") == (epoch or _epoch())
+    said, epoch = word(conn), epoch or _epoch()
+    return said.get("open") is True and bool(epoch) and said.get("of") == epoch
 
 
 def _epoch() -> str:
@@ -153,7 +159,7 @@ def _unproven(conn, scope: dict, address: str, facts: dict) -> bool:
 def answer(conn, scope: dict, bot: str, address: str, name: str, facts: dict) -> str | None:
     """What becomes of an answer to this mail, written now: it `goes`, his user `asks` to see it first, or it does not go, for the mail is
     `unproven`, or for whatever else. `draft` asks the same again when one is written."""
-    if not ordinary(address) or mail_names.reserved(name) or not offered(conn) or forbidden(conn, scope, bot, name, address):
+    if not ordinary(address) or mail_names.reserved(name) or not open_by_word(conn) or forbidden(conn, scope, bot, name, address):
         return None
     if _unproven(conn, scope, address, facts):
         return "unproven"

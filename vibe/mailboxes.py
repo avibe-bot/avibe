@@ -14,7 +14,7 @@ from core.mail_exchange_work import registration_known
 from core.mail_names import letters_released
 from storage.agent_session_rows import reserve_write_lock
 from storage.db import _is_sqlite_busy, retry_sqlite_write
-from vibe.account_session_revoke import pairing_epoch
+from vibe.account_session_revoke import pairing_epoch_for_identity
 from vibe.authorization import (
     AuthorizationContext, InstanceAuthorizationError, current_invocation_authority, require_room_owner,
 )
@@ -131,7 +131,7 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
                 word = mail_names.outside_word(conn) if mail_names.outside_released(conn) else "closed"
                 if word != "closed":
                     strangers["outside"] = word or "open"
-                    if mail_names.sending_released(conn) and mail_sending.offered(conn, pairing_epoch(config)):
+                    if mail_names.sending_released(conn) and mail_sending.offered(conn, pairing_epoch_for_identity(*credentials)):
                         strangers["sending"] = True
                 return dict(available=True, avibe=label, bots=bots, **strangers,
                             registering=any(bot["open"] for bot in bots) and not registration_known(conn, config, label))

@@ -835,6 +835,21 @@ def test_what_a_version_before_wrote_down_does_not_open_it(out):
     assert out.later(310) and out.send()[0] == 0
 
 
+def test_reading_mail_opens_no_secret(out, monkeypatch):
+    """What would become of an answer is told beside each mail, while the database is locked for writing."""
+    from vibe import system_secrets
+
+    for n in range(3):
+        out.post(message_id=f"<m{n}@acme.example>", subject=f"mail {n}", **{"from": LI})
+
+    def opened(*args, **kwargs):
+        raise OSError("the secret cannot be opened")
+
+    monkeypatch.setattr(system_secrets, "resolve_remote_access", opened)
+    code, said = out.shell("Two", "inbox", "read")
+    assert code == 0 and all(f"mail {n}" in said for n in range(3)) and "You can answer it" in said
+
+
 def test_an_avibe_without_a_mailbox_asks_nothing(out):
     out.homes.switch_off("Two")
     out.homes.tick("Two")
