@@ -189,7 +189,11 @@ describe('voice hardware settings', () => {
       },
     });
     await renderPage('owner');
-    fireEvent.click(await screen.findByRole('button', { name: 'Turn on' }));
+    const turnOn = await screen.findByRole('button', { name: 'Turn on' });
+    // Where the recording goes is said before the press.
+    expect(screen.getByText(/what you say to it is recorded and goes through avibe\.bot to a speech provider .* may include Health data you asked about/)
+      .compareDocumentPosition(turnOn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(turnOn);
     const first = await screen.findByLabelText('Digit 1 of 6');
     // Whose word the device carries is said before Bind is pressed, and stays said once it is paired.
     const speaks = 'What is said to the device goes straight into this partner’s chat, and the partner acts on it. Whoever speaks near the device is taken for you.';
