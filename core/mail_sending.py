@@ -88,14 +88,28 @@ def bound(config) -> tuple[Binding, str]:
 
 
 def word(conn) -> dict:
-    """What avibe.bot said last: `ask_until`, since somebody has complained his user decides about each mail until then; `after`, the number
-    up to which its outcomes are read."""
+    """What avibe.bot said last: `open`, whether it sends for this Avibe at all, said to the pairing `of`; `ask_until`, since somebody has complained his user decides
+    about each mail until then; `after`, the number up to which its outcomes are read."""
     raw = conn.scalar(select(state_meta.c.value_json).filter_by(key=mail_names.SENDING_WORD))
     return json.loads(raw) if raw else {}
 
 
-def remember(conn, until: str | None, after: int) -> None:
-    values = dict(value_json=json.dumps(dict(ask_until=until, after=after)), updated_at=mail._now().isoformat())
+def offered(conn, epoch: str | None = None) -> bool:
+    """Asked before one is written, so that nobody writes, or presses Send, for nothing. It opens nothing by itself: avibe.bot looks at its
+    list once more for each mail. No word yet, or one that was said to another pairing, is a no. After that its last clear word counts, for a
+    question that was lost says neither. A mail that his user has let go does not ask this: each try hears it from avibe.bot, and waits."""
+    said = word(conn)
+    return said.get("open") is True and said.get("of") == (epoch or _epoch())
+
+
+def _epoch() -> str:
+    from config.v2_config import V2Config
+
+    return pairing_epoch(V2Config.load())
+
+
+def remember(conn, until: str | None, after: int, *, open_: bool = True, of: str | None = None) -> None:
+    values = dict(value_json=json.dumps(dict(open=open_, of=of or _epoch(), ask_until=until, after=after)), updated_at=mail._now().isoformat())
     conn.execute(insert(state_meta).values(key=mail_names.SENDING_WORD, **values).on_conflict_do_update(index_elements=["key"], set_=values))
 
 
@@ -139,7 +153,7 @@ def _unproven(conn, scope: dict, address: str, facts: dict) -> bool:
 def answer(conn, scope: dict, bot: str, address: str, name: str, facts: dict) -> str | None:
     """What becomes of an answer to this mail, written now: it `goes`, his user `asks` to see it first, or it does not go, for the mail is
     `unproven`, or for whatever else. `draft` asks the same again when one is written."""
-    if not ordinary(address) or mail_names.reserved(name) or forbidden(conn, scope, bot, name, address):
+    if not ordinary(address) or mail_names.reserved(name) or not offered(conn) or forbidden(conn, scope, bot, name, address):
         return None
     if _unproven(conn, scope, address, facts):
         return "unproven"
@@ -152,9 +166,9 @@ def _clean(text: str, limit: int, without: str = "") -> str:
     return " ".join(_CONTROL.sub(" ", kept).split()).replace("=?", "= ?")[:limit].strip()
 
 
-def draft(conn, binding: Binding, label: str, session_id: str, address: str, body: str, subject: str | None, answers: int | None, language: str = "en") -> Draft:
+def draft(conn, binding: Binding, label: str, session_id: str, address: str, body: str, subject: str | None, answers: int | None, language: str = "en", epoch: str | None = None) -> Draft:
     scope = asdict(binding)
-    if not mail_names.sending_released(conn, address):
+    if not mail_names.sending_released(conn, address) or not offered(conn, epoch):
         raise MailError("outside_address")
     bot = mail._sender(conn, session_id)
     name = mail_names.writer(conn, bot)
@@ -264,7 +278,7 @@ def digest(letter_id: str, one: Draft, files: list[File]) -> str:
 def write(store: mail.MailStore, config, session_id: str, address: str, body: str, *, subject=None, files=(), answers=None, topic: str | None = None) -> str:
     """Off the controller's loop. The files are copied before any lock; if no mail comes of it, they go again."""
     binding, label = bound(config)
-    args = binding, label, session_id, address, body, subject, answers, getattr(config, "language", None) or "en"
+    args = binding, label, session_id, address, body, subject, answers, getattr(config, "language", None) or "en", pairing_epoch(config)
     with store._connection(history=True) as conn:
         draft(conn, *args)  # Whatever is refused anyway is refused before a file is read.
         called = _called(conn, files)

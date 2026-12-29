@@ -58,8 +58,11 @@ class OutgoingMail(Beside):
         return [RuntimeWorkItem("mail_sending", "mail_sending")], False
 
     def _outcomes_due(self, conn, scope: dict, now: datetime) -> bool:
+        """Also where nothing has left yet: the same answer says whether avibe.bot sends for this Avibe at all. Once an hour, sooner while
+        there is something to hear or it has never said."""
         days = store.told_until(conn, scope, now)
-        return days is not None and not 0 <= now.timestamp() - self.asked_at < (_OFTEN if days < 3 else _SELDOM)
+        soon = "open" not in store.word(conn) if days is None else days < 3
+        return not 0 <= now.timestamp() - self.asked_at < (_OFTEN if soon else _SELDOM)
 
     async def process(self, item: RuntimeWorkItem) -> None:
         await self._cards()
@@ -142,14 +145,14 @@ class OutgoingMail(Beside):
         letters = mail.MailStore(self.exchange.service.engine)
         with self.engine.connect() as conn:
             seen = conn.scalar(select(sending.c.approved_at).filter_by(row_id=uid))
-        unheard = None
+        unheard = None  # Or how long to wait for the word that is missing.
         if not seen:
             # His user has not pressed Send for this very mail. So avibe.bot is asked first, each time, whether somebody has reported one
             # meanwhile: then he sees this one before it goes. Without an answer it does not go, but everything else that ends it holds.
             try:
-                self._ask(binding)
+                unheard = None if self._ask(binding) else 3600.0
             except RelayError as exc:
-                unheard = 3600.0 if exc.code == Failure.ABSENT else float(exc.retry_after or 0)
+                unheard = float(exc.retry_after or 0)
         relay, turn = self._relay()
         mine = (binding, turn.scope.pairing_epoch, label, uid)
         leaves = turn.commit(store.leaving, letters, *mine, unheard=unheard)
@@ -182,7 +185,10 @@ class OutgoingMail(Beside):
             with letters._connection(write=True, history=True, durable=True) as conn:
                 store.settle(conn, uid, said.state, said.reason, said.message_id)
 
-    def _ask(self, binding: Binding) -> None:
+    def _ask(self, binding: Binding) -> bool:
+        """What avibe.bot knows about the mails of this Avibe. No: it sends none for it now, and that is remembered."""
+        from core.mail_relay import Failure, RelayError
+
         self.asked_at = mail._now().timestamp()  # Also when it fails: the next time is soon enough.
         letters, scope = mail.MailStore(self.exchange.service.engine), asdict(binding)
         with self.engine.connect() as conn:
@@ -194,14 +200,26 @@ class OutgoingMail(Beside):
                 for one in found:
                     if uid := conn.scalar(select(sending.c.row_id).filter_by(**scope, letter_id=one.letter_id)):
                         store.settle(conn, uid, one.state, one.reason, one.message_id, one.change)
-                store.remember(conn, until, after)
+                store.remember(conn, until, after, of=turn.scope.pairing_epoch)
+
+        def shut():
+            with letters._connection(write=True) as conn:
+                had = store.word(conn)
+                store.remember(conn, had.get("ask_until"), had.get("after") or 0, open_=False, of=turn.scope.pairing_epoch)
 
         for _ in range(20):
-            found, last, more, until = relay.outside_outcomes(after)
+            try:
+                found, last, more, until = relay.outside_outcomes(after)
+            except RelayError as exc:
+                if exc.code == Failure.ABSENT:  # Not for this Avibe, not now. Nothing it knows of earlier mails is forgotten.
+                    turn.commit(shut)
+                    return False
+                raise
             if last < after:  # avibe.bot has begun to count anew. A state never goes back, so all of it may come again.
                 after = 0
                 continue
             after = found[-1].change if more and found else last
             turn.commit(told, found, until, after)  # Unpaired meanwhile, it is a word for somebody else.
             if not more or not found:
-                return
+                break
+        return True

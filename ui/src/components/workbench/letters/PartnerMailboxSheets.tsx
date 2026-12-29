@@ -265,7 +265,7 @@ function OpenMailboxSheetBody({
       title={t('letters.mailbox.open.title', { partner: partnerName })}
       footer={
         snapshot?.outside && avibe
-          ? t(snapshot.outside === 'open' ? 'letters.mailbox.open.footerOutside' : 'letters.mailbox.open.footerTaken', { avibe })
+          ? t(snapshot.outside === 'taken' ? 'letters.mailbox.open.footerTaken' : snapshot.sending ? 'letters.mailbox.open.footerOutsideSends' : 'letters.mailbox.open.footerOutside', { avibe })
           : t('letters.mailbox.open.footer')
       }
       errorText={errorText}
