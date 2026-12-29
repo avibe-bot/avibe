@@ -11216,7 +11216,7 @@
         "submitting": "Adding…",
         "openExisting": "Open",
         "findChecking": "Checking…",
-        "findFound": "There is an Avibe named {{avibe}}. Whether {{local}} is on it, only its answer will tell.",
+        "findFound": "There is an Avibe named {{avibe}}.",
         "findOwn": "This is another Avibe of yours.",
         "findSelf": "This is this Avibe itself.",
         "findNotFound": "No mailbox was found at {{avibe}}. They have to open one for a Bot first.",

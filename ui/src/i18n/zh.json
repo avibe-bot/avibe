@@ -11216,7 +11216,7 @@
         "submitting": "正在加…",
         "openExisting": "打开它",
         "findChecking": "正在查…",
-        "findFound": "有 {{avibe}} 这台 Avibe。{{local}} 在不在，要它回信才知道。",
+        "findFound": "有 {{avibe}} 这台 Avibe。",
         "findOwn": "这是你的另一台 Avibe。",
         "findSelf": "这是这台 Avibe 自己。",
         "findNotFound": "没有找到 {{avibe}} 的邮箱。对方要先给一位伙伴开通邮箱，才能加。",

@@ -232,7 +232,7 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
         onAddPerson={async (address) => {
           let asks = false;
           const done = await act(async () => {
-            const wrote = thread.letters.filter((letter) => !letter.mine && letter.who.address === address).pop()?.id;
+            const wrote = thread.letters.filter((letter) => !letter.mine && letter.who.kind === 'stranger' && letter.who.address === address).pop()?.id; // By now somebody else may have that name.
             const res = await friends.addFriend({ address, ...(wrote ? { letter: wrote } : {}) });
             asks = !res.ok && res.refusal.error === 'confirm';
             return res.ok || asks ? { ok: true } : { ok: false, message: formatFriendsRefusal(res.refusal, t, { context: 'add', timedOut: res.timedOut }) };

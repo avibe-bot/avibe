@@ -29,7 +29,7 @@ describe('one address, one entry', () => {
     );
     expect(screen.queryByText(/它来信会叫醒伙伴/)).toBeNull(); // Not before there is somebody to add.
     fireEvent.change(screen.getByLabelText('对方给你的地址'), { target: { value: 'testt@rk' } });
-    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('有 rk 这台 Avibe。testt 在不在，要它回信才知道。'), { timeout: 3000 });
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('有 rk 这台 Avibe。'), { timeout: 3000 });
     expect(screen.getByText('加进来以后，它来信会叫醒伙伴，伙伴也能直接给它写信。')).toBeTruthy();
     expect(screen.getAllByRole('textbox')).toHaveLength(2); // The address, and how he calls it.
     fireEvent.click(screen.getByRole('button', { name: '加进通讯录' }));

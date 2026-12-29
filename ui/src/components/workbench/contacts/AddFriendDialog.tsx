@@ -285,10 +285,7 @@ export function AddFriendDialog({
       findLine = { text: t('contacts.mailFriends.add.findOwn'), tone: 'plain' };
     } else {
       findLine = {
-        text: t('contacts.mailFriends.add.findFound', {
-          avibe: currentFind.avibe,
-          local: halves?.local ?? '',
-        }),
+        text: t('contacts.mailFriends.add.findFound', { avibe: currentFind.avibe }),
         tone: 'ok',
       };
     }
