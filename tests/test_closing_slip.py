@@ -288,21 +288,28 @@ def test_whose_slips_are_a_habit(engine, speech_partner, how):  # noqa: F811
 
 async def test_the_record_is_asked_before_the_lock_is_taken(engine, session, tmp_path, monkeypatch):  # noqa: F811
     """It goes through all the Session ever wrote, and others wait for the lock."""
+    from contextvars import ContextVar
+    from sqlalchemy import event
+
+    # for_people opens a fresh reader, so check its callers' connections too.
+    # to_thread inherits this context; the background seen writer has its own.
+    connections = ContextVar('connections', default=())
     asked = []
 
+    @event.listens_for(engine, 'engine_connect')
+    def opened(conn):
+        connections.set(connections.get() + (conn,))
+
     def look(conn, session_id):
-        asked.append('locked')
-        with engine.connect() as other:
-            other.exec_driver_sql('PRAGMA busy_timeout = 0')
-            other.exec_driver_sql('BEGIN IMMEDIATE')
-            other.rollback()
-        asked[-1] = 'free'
+        active = [c for c in connections.get() if not c.closed]
+        assert conn in active
+        asked.append(any(c.connection.driver_connection.in_transaction for c in active))
         return True
 
     monkeypatch.setattr(closing_slip, '_writes_slips', look)
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(f'It is 42.\n{SLIP}'))]])
     await harness.agent.handle_message(harness.request('What is it?'))
-    assert asked == ['free', 'free']  # For the row, and for what is sent.
+    assert asked == [False, False]  # For the row, and for what is sent.
     assert [row['content_text'] for row in harness.rows('result')] == ['It is 42.']
 
 
