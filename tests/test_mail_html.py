@@ -16,7 +16,7 @@ CASES = json.loads((Path(__file__).parent / "fixtures/mail_html.json").read_text
 @pytest.mark.parametrize("case", CASES["shown"], ids=lambda case: case["name"])
 def test_a_text_is_shown_whole_or_not_at_all(case):
     text = mail_html.clean(case["text"])
-    page = mail_html.render(text, FILES(case))
+    page, _ = mail_html.render(text, FILES(case))
     assert page == case["html"]
     if page is not None:
         assert mail_html.check(page, FILES(case))
@@ -53,7 +53,7 @@ HEAVY = {
 @pytest.mark.parametrize("text", HEAVY.values(), ids=HEAVY)
 def test_no_text_holds_up_the_computer_it_is_written_on(text):
     began = time.perf_counter()
-    page = mail_html.render(mail_html.clean(text[:K]))
+    page, _ = mail_html.render(mail_html.clean(text[:K]))
     assert page is None or mail_html.check(page) and len(page) <= mail_html.SIZE
     assert time.perf_counter() - began < 5  # On this Mac the worst takes half a second.
 
@@ -62,5 +62,10 @@ def test_no_sign_that_turns_the_writing_is_kept():
     assert mail_html.clean("a\u202eb\u2066c\ufeff\x07\r\nd\re") == "abc\nd\ne" and mail_html.clean("👨\u200d👩\u200d👧") == "👨\u200d👩\u200d👧"
 
 
-def test_one_text_too_long_is_bare():
-    assert mail_html.render("é" * (K // 2)) and mail_html.render("é" * (K // 2 + 1)) is None
+def test_one_text_too_long_is_not_shown():
+    assert mail_html.render("é" * (K // 2))[0] and mail_html.render("é" * (K // 2 + 1)) == (None, None)
+
+
+@pytest.mark.parametrize("text, line", [("a\n\n01. x", 3), ("a\n\n\n![a](b.png 'c')", 4), ("| a |\n|---|\n| 1 |\n| 1 | 2 |", 4), ("> a\n>\n> [b](https://a.example 'c')", 3), ("a" * 40000, None)], ids=range(5))
+def test_what_cannot_be_shown_says_from_which_line_on(text, line):
+    assert mail_html.render(text) == (None, line)

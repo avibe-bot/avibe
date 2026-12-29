@@ -41,6 +41,15 @@ export type InstanceUpdateState = {
   };
   fetched_at: string | null;
 };
+export type InstanceSwitch = {
+  instance_id: string;
+  name: string | null;
+  phase: 'verifying' | 'connecting' | 'loading_workbench';
+  slow: boolean;
+  retryable: boolean;
+  retrying?: boolean;
+  error_code: string | null;
+};
 export type DesktopClientState = {
   version: 1; revision: number; generation: number;
   account: {
@@ -65,6 +74,7 @@ export type DesktopClientState = {
   desktop: { version: string; update: DesktopUpdateState };
   /** Null while the committed connection is local. Never in the Workbench projection. */
   instance_update: InstanceUpdateState | null;
+  instance_switch?: InstanceSwitch;
   consent: null | { instance_id: string; instance_name: string; host: string; scope: string };
   remote_auxiliary: 'local' | 'disabled_incomplete';
   /** avibe.bot's public sign-in switches as native last read them; absent from older shells. */
@@ -98,6 +108,7 @@ export type DesktopClientAction =
   /** 升级并重试 on this computer's row: what 版本与更新 does for Avibe on this computer. */
   | { type: 'upgrade_local_runtime' }
   | { type: 'select_instance'; instance_id: string }
+  | { type: 'retry_instance_switch' }
   | { type: 'decide_consent'; approve: boolean }
   | { type: 'cancel' }
   | { type: 'return_home' }

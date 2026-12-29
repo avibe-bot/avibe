@@ -1005,4 +1005,29 @@ describe('useFriends', () => {
       with: [{ bot: 'product', name: '产品伙伴', letters: 7, last: '2026-12-24T14:55:00Z' }],
     });
   });
+
+  it('keeps snapshotVersion strictly monotonic across enabled false -> true transitions', async () => {
+    const server = createFakeFriendsServer({ initial: FRIENDS_SCENE_FIXTURES.empty });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    const { result, rerender } = renderHook(({ enabled }: { enabled: boolean }) => useFriends({ enabled }), {
+      wrapper: createWrapper(),
+      initialProps: { enabled: true },
+    });
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(result.current.snapshotVersion).toBe(1);
+
+    // Switching off (e.g. navigating from a partner chat to an ordinary chat on one ChatPage) must never reset to 0.
+    rerender({ enabled: false });
+    expect(result.current.snapshotVersion).toBe(1);
+
+    // Switching back on advances to 2 (> 1) when the fresh read succeeds.
+    rerender({ enabled: true });
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(result.current.snapshotVersion).toBe(2);
+  });
 });

@@ -506,11 +506,12 @@ def _is_letter_address(raw: str) -> bool:
 
 #: Why the text of a mail cannot go as it is: one sentence for each reason, with all the places it is about.
 _MENTIONS = {
-    "nowhere": "{what}: no file of this mail. Add --file with its path and keep the same path in the text, or take the link out.",
+    "nowhere": "{what}: no file of this mail. Add --file with its path and keep the same path in the text, write an address of the web with https://, or take the link out.",
     "two": "{what}: two files have this name. Write the whole path in the text.",
-    "no_link": "{what}: this is no link. A path with spaces goes in < >, as in [plan](</tmp/my plan.pdf>).",
+    "no_link": "{what}: this is no link. Write [words](PATH), or ![words](PATH) for a picture, and a path with spaces in < >, as in [plan](</tmp/my plan.pdf>).",
     "folder": "{what}: a path of this computer. Leave it out, or write it as code.",
     "subject": "{what}: a path of this computer, in the subject. Leave it out.",
+    "room": "the text and its files are too large together. A smaller file or a shorter text may go.",
     "tangled": "a link stands inside the words of a picture. Write one after the other.",
 }
 
@@ -518,15 +519,18 @@ _MENTIONS = {
 def _mentions(places) -> str:
     found: dict[str, list[str]] = {}
     for place in places if isinstance(places, list) else ():
-        if isinstance(place, dict) and place.get("why") in _MENTIONS:
+        if isinstance(place, dict) and place.get("why") in (*_MENTIONS, "bare"):
             found.setdefault(place["why"], []).append(_safe(str(place.get("what") or ""))[:200])
+    if "bare" in found:
+        return (f"Not sent, and nothing is kept: this text cannot be shown formatted{f', from line {line} on' if (line := found['bare'][0]).isdecimal() else ''}. "
+                "The usual causes: a title on a picture or link, bold or code in the words of a picture, a table row with a cell too many, a list number like 01. What has to stand as it is goes into a block of code.")
     return "Not sent, and nothing is kept. " + " ".join(_MENTIONS[why].format(what=" | ".join(what)) for why, what in found.items())
 
 
 def _beside(payload: dict[str, Any]) -> str:
     """What a partner has to know of a mail that went, or waits, as it is."""
     pictures, code = ([_safe(str(each)) for each in payload.get(key) or ()] for key in ("no_pictures", "code_lines"))
-    said = f" {', '.join(pictures)} goes along as a file: only PNG, JPEG, GIF and WebP are shown in the text." if pictures else ""
+    said = f" {', '.join(pictures)} goes along as a file and is not shown in the text: only a readable PNG, JPEG, GIF or WebP of at most 50 megapixels is." if pictures else ""
     return said + (f" These lines go as they stand, with a path of this computer: {' | '.join(code)}" if code else "")
 
 
@@ -699,7 +703,7 @@ def _send_letter(args: argparse.Namespace) -> int:
         return 0
     if _JSON_OUTPUT.get():
         uncertain = outcome in {"not_confirmed", "unknown"} or outcome == "waiting" and payload.get("attempted_at")
-        _success(shown, number, run_id=None, human="", outcome="not_certain" if uncertain else outcome)
+        _success(shown, number, run_id=None, human="", outcome="not_certain" if uncertain else outcome, note=_beside(payload).strip() or None)
         return 0
     if payload.get("ordinary") and outcome in ("accepted", "waiting"):
         kept = outcome == "waiting" and not payload.get("attempted_at")

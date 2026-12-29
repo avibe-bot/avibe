@@ -431,6 +431,16 @@ rg 'vault_desktop_passkey_handoff ' ~/.avibe/logs/vibe_ui.log
 The event contains three enum fields (`operation`, `stage`, `code`), with
 unknown codes recorded as `other`. It carries no user data.
 
+Native Desktop requests to `https://avibe.bot` and HTTPS subdomains use the
+system's explicit HTTPS proxy on macOS and Windows, honoring bypass rules.
+Other destinations, including loopback, use direct connections. The proxy
+receives only the CONNECT authority before Desktop validates the site's TLS
+certificate. If the proxy TCP connection fails within the three-second dial
+budget, Desktop tries the site directly. Once connected, a failed tunnel,
+TLS handshake or request ends the attempt. When the resolver cannot select an
+explicit HTTPS proxy, including automatic proxy scripts or unsupported settings,
+Desktop uses the original direct route.
+
 Desktop account sign-in requests a credential from native
 AuthenticationServices for `webcredentials:avibe.bot`. Protected Vault uses
 WebAuthn in its WKWebView sandbox for `webcredentials:sandbox.avibe.bot` and

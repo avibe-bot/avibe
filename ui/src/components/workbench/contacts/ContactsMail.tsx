@@ -24,6 +24,8 @@ export interface ContactsMailProps {
   selection: MailSelection;
   /** Whose card Back leads to; `null`: the contacts. */
   home: 'card' | 'partner' | null;
+  /** Opened from the Inbox (or a stranger first-letter push): Back leads back to the Inbox. */
+  fromInbox?: boolean;
   now: number;
   isDesktop: boolean;
   botForHandle: (handle: string) => Bot | undefined | null;
@@ -63,7 +65,7 @@ function usePartner(botForHandle: ContactsMailProps['botForHandle'], resolveBotN
 
 /** Mount one per tab and narrowing (`key`). */
 export function ContactsMail(props: ContactsMailProps) {
-  const { selection, home, now, isDesktop, botForHandle, resolveBotName, friends, onGo, onLeave } = props;
+  const { selection, home, fromInbox = false, now, isDesktop, botForHandle, resolveBotName, friends, onGo, onLeave } = props;
   const { t } = useTranslation();
   const { tab, card, name = null, bot, like = null, open } = selection;
   const [search, setSearch] = useState('');
@@ -97,9 +99,9 @@ export function ContactsMail(props: ContactsMailProps) {
     <ThreadsPageView
       tab={tab}
       tabs={{ strangers: list.strangers }}
-      onTab={(next) => onGo({ ...selection, tab: next, like: null, open: null }, { replace: true })}
+      onTab={(next) => onGo({ ...selection, tab: next, like: null, open: null, from: null }, { replace: true })}
       narrowed={narrowedName ? { kind: bot && !other && !like ? 'partner' : 'person', name: narrowedName } : null}
-      onClearNarrowed={() => onGo({ ...selection, card: null, name: null, bot: null, like: null, open: null }, { replace: true })}
+      onClearNarrowed={() => onGo({ ...selection, card: null, name: null, bot: null, like: null, open: null, from: null }, { replace: true })}
       search={search}
       onSearch={setSearch}
       threads={list.threads.map((row) => ({ ...row, partner: partner(row.partner) }))}
@@ -111,18 +113,18 @@ export function ContactsMail(props: ContactsMailProps) {
       onRetry={list.reason ? undefined : () => void list.refresh()}
       now={now}
       onOpen={(row) => {
-        if (row.id !== open) onGo({ ...selection, open: row.id }, { from: `[data-thread="${row.id}"]` });
+        if (row.id !== open) onGo({ ...selection, open: row.id, from: null }, { from: `[data-thread="${row.id}"]` });
       }}
       selectedId={list.threads.find((row) => open === row.id || open === row.newest.id)?.id ?? open}
       detailId={open}
       detail={open ? <OpenThread key={open} {...props} letterId={open} /> : null}
       onBack={onLeave}
-      backLabel={isDesktop || !open ? (home === 'card' ? otherName : home === 'partner' ? partnerName : null) : null}
+      backLabel={fromInbox ? t('workbench.inbox.title') : (isDesktop || !open ? (home === 'card' ? otherName : home === 'partner' ? partnerName : null) : null)}
     />
   );
 }
 
-function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsListed, resolveBotName, friends, junk, onGo, onCloseLetter, onAskAgain, onTalk }:
+function OpenThread({ letterId, selection, fromInbox = false, now, isDesktop, botForHandle, botsListed, resolveBotName, friends, junk, onGo, onCloseLetter, onAskAgain, onTalk }:
   ContactsMailProps & { letterId: string }) {
   const { t } = useTranslation();
   const finePointer = useFinePointer();
@@ -134,7 +136,7 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
   const [failed, setFailed] = useState<{ message: string; box: MailThread['box'] } | null>(null);
   const busy = useRef(false);
   const onBack = isDesktop ? undefined : onCloseLetter;
-  const title = t('contacts.mail.title');
+  const title = fromInbox ? t('workbench.inbox.title') : t('contacts.mail.title');
 
   if (!read) {
     return (
@@ -190,9 +192,9 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
     const stays = isDesktop ? letterId : null;
     const his = thread.letters.find((letter) => !letter.mine && letter.who.address === who.address);
     if (who.id && who.kind !== 'stranger') {
-      onGo({ ...selection, card: who.id, name: who.own ? who.address.split('@')[0] : null, bot: null, like: null, tab: thread.box === 'junk' ? 'junk' : 'all', open: stays });
+      onGo({ ...selection, card: who.id, name: who.own ? who.address.split('@')[0] : null, bot: null, like: null, tab: thread.box === 'junk' ? 'junk' : 'all', open: stays, from: null });
     } else if (his && thread.box !== 'all') {
-      onGo({ ...selection, card: null, name: null, bot: null, like: his.id, tab: thread.box, open: stays });
+      onGo({ ...selection, card: null, name: null, bot: null, like: his.id, tab: thread.box, open: stays, from: null });
     }
   };
   const talk = (id: string) => {
@@ -247,7 +249,7 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
         changedLetterId={send.changedLetterId}
         onBlock={last && thread.blockable ? () => void act(async () => {
           const done = await friends.blockFriend(last);
-          if (done.ok) onCloseLetter(); // It lies in 垃圾箱 now, with all of his.
+          if (done.ok && !fromInbox) onCloseLetter(); // It lies in 垃圾箱 now, with all of his.
           return done.ok ? { ok: true } : { ok: false, message: formatFriendsRefusal(done.refusal, t, { context: 'block', timedOut: done.timedOut }) };
         }) : undefined}
         // To a partner who was removed nothing can be handed over; others of the same sender may be for somebody who is here.

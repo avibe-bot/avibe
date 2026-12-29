@@ -17,10 +17,11 @@ import stat
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from functools import partial
+from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import false, func, select
+from sqlalchemy import and_, false, func, select
 from sqlalchemy.dialects.sqlite import insert
 
 from core import mail, mail_asks, mail_box, mail_files, mail_friends, mail_html, mail_names, mail_paths, mail_threads
@@ -305,10 +306,16 @@ def digest(letter_id: str, one: Draft, files: list[File]) -> str:
     return whole.hexdigest()
 
 
+def _beside(uid: str):
+    """The whole key of its place in the work table. The mail itself knows under which pairing it was written."""
+    return and_(work.c.kind == mail.PAGE, work.c.slot == uid, *(
+        work.c[key] == select(sending.c[key]).where(sending.c.row_id == uid).scalar_subquery() for key in ("backend_origin", "local_instance_id")))
+
+
 def _page(conn, uid: str) -> dict:
     """The HTML that was made of this mail when it was written: `html`, and `seen` once his yes was for it too. It lies beside the mail, for an older version on
-    the same data knows only the text, shows that and sends that. Nothing here: bare text."""
-    return json.loads(conn.scalar(select(work.c.payload_json).filter_by(kind=mail.PAGE, slot=uid)) or "{}")
+    the same data knows only the text, shows that and sends that. Nothing here: one such version wrote it, and it goes as bare text."""
+    return json.loads(conn.scalar(select(work.c.payload_json).where(_beside(uid))) or "{}")
 
 
 def formatted(conn, uid: str, approved: bool) -> str | None:
@@ -322,11 +329,25 @@ def on_card(conn, uid: str, whole: str) -> str:
     return f"{whole}:{mail_html.digest(_page(conn, uid).get('html'))}"
 
 
-def _format(text: str, files: list[File]) -> str | None:
-    """None: as bare text. One call to avibe.bot holds it all, and what would not fit there is not shown first."""
-    page = mail_html.render(text, [mail_html.Shown(file.name, mail_html.picture(file.data[:12]) is not None) for file in files])
-    size = sum(len(json.dumps(said)) for said in (page or "", text)) + sum(4 * len(file.data) // 3 + 1000 for file in files)
-    return page if page and size + 30_000 <= CALL_BYTES else None
+def forget_page(conn, uid: str) -> None:
+    """What he takes back leaves no words behind."""
+    conn.execute(work.delete().where(_beside(uid)))
+
+
+def _shown(file: File) -> bool:
+    """It can stand in the text. One answer for the mail and for his card, which wants to know its size: avibe.bot asks for less."""
+    return mail_files.picture(BytesIO(file.data)) is not None
+
+
+def _format(text: str, files: list[File]) -> str:
+    """How it looks there. What cannot be shown whole does not go at all: with its marks as they stand it would be out before the partner hears of it.
+    One call to avibe.bot holds it all, and what would not fit there is not shown first."""
+    page, line = mail_html.render(text, [mail_html.Shown(file.name, _shown(file)) for file in files])
+    if page is None:
+        raise MailError("mentions", places=[dict(why="bare", what=str(line or ""))])
+    if sum(len(json.dumps(said)) for said in (page, text)) + sum(4 * len(file.data) // 3 + 1000 for file in files) + 30_000 > CALL_BYTES:
+        raise MailError("mentions", places=[dict(why="room", what="")])
+    return page
 
 
 def write(store: mail.MailStore, config, session_id: str, address: str, body: str, *, subject=None, files=(), answers=None, topic: str | None = None, sends_as: str | None = None, folder: str = "", told: dict | None = None) -> str:
@@ -342,13 +363,12 @@ def write(store: mail.MailStore, config, session_id: str, address: str, body: st
     enclosed = [mail_paths.Enclosed(file.name, _own_name(path, called), os.path.abspath(path)) for file, path in zip(found, files)]
     settled = mail_paths.settle(body, subject or "", enclosed, folder)
     args = binding, label, session_id, address, settled.text, *rest
+    page, shown = _format(settled.text, found), {file.name for file in found if _shown(file)}
     if told is not None:
-        shown = {file.name for file in found if mail_html.picture(file.data[:12])}
         told.update({key: value for key, value in dict(code_lines=list(settled.code), no_pictures=sorted(settled.drawn - shown)).items() if value})
     uid, letter_id = ulid(now), str(uuid4())
     try:
         kept, _ = mail_files.save(uid, found, "")
-        page = _format(settled.text, found)
         with store._connection(write=True, history=True, durable=True) as conn:
             one = draft(conn, *args)
             _keep(conn, binding, pairing_epoch(config), uid, letter_id, one, kept, digest(letter_id, one, found), now, topic, page)
@@ -358,7 +378,7 @@ def write(store: mail.MailStore, config, session_id: str, address: str, body: st
     return uid
 
 
-def _keep(conn, binding: Binding, epoch: str, uid: str, letter_id: str, one: Draft, files: list[dict], whole: str, now: datetime, topic: str | None, page: str | None = None) -> None:
+def _keep(conn, binding: Binding, epoch: str, uid: str, letter_id: str, one: Draft, files: list[dict], whole: str, now: datetime, topic: str | None, page: str) -> None:
     message_id, stamp = f"{uid}@{one.label}{mail._SUFFIX}", now.isoformat()
     envelope = Envelope(
         id=uid, message_id=message_id, in_reply_to=one.parent.message_id if one.parent else None, thread_id=one.parent.thread_id if one.parent else message_id,
@@ -372,8 +392,7 @@ def _keep(conn, binding: Binding, epoch: str, uid: str, letter_id: str, one: Dra
         row_id=uid, letter_id=letter_id, **asdict(binding), pairing_epoch=epoch, name=one.name, label=one.label, display=one.display, refs_json=json.dumps(one.refs),
         files_json=json.dumps(files, ensure_ascii=False), digest=whole, topic=topic, state="ready", tries=0, due_at=stamp,
         until=(now + TRIED_FOR).isoformat()))
-    if page is not None:
-        mail_friends._put(conn, asdict(binding), mail.PAGE, uid, dict(html=page), now)
+    mail_friends._put(conn, asdict(binding), mail.PAGE, uid, dict(html=page), now)
     if one.asks:
         ask(conn, uid, one.asks, now)
     mail_threads.keep_ours(conn, asdict(binding), thread=envelope.thread_id)
@@ -431,7 +450,7 @@ def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool, *, s
         return "not_sent"
     stamp = now.isoformat()
     if page := _page(conn, uid):
-        conn.execute(work.update().filter_by(kind=mail.PAGE, slot=uid).values(payload_json=json.dumps(dict(page, seen=mail_html.digest(page["html"])))))
+        conn.execute(work.update().where(_beside(uid)).values(payload_json=json.dumps(dict(page, seen=mail_html.digest(page["html"])))))
     if sends_as:
         conn.execute(letters.update().filter_by(id=uid).values(from_addr=str(Address(name, row.label))))
     conn.execute(sending.update().filter_by(row_id=uid).values(name=name, digest=whole, state="ready", reason=None, approved_at=stamp, tries=0, due_at=stamp, until=(now + TRIED_FOR).isoformat()))

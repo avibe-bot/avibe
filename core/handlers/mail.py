@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import logging
 from argparse import Namespace
 from dataclasses import asdict
 from time import monotonic as _monotonic
@@ -22,6 +23,8 @@ from core.mail import (
     MailStore,
     instance_label,
 )
+
+logger = logging.getLogger(__name__)
 
 # Headroom above _SUBMIT_BUDGET so an exchange send plus IPC response finishes inside the CLI timeout.
 _REMOTE_SEND_MARGIN_SECONDS = 10.0
@@ -218,7 +221,13 @@ def _execute(
     verb = args.mail_command
     if verb in ("propose", "retract"):
         from vibe.mail_friends import propose
-        return propose(store, session_id, args)
+        topic = None
+        if verb == "propose":
+            try:
+                topic = _topic(store, session_id, begun)[0]
+            except Exception as exc:  # The card then stands in the partner's main chat. The proposal is what counts.
+                logger.warning("The topic for a proposal: %s", type(exc).__name__)
+        return propose(store, session_id, args, topic=topic)
     if verb == "letter":
         try:
             config, bot = _admitted(store, session_id)

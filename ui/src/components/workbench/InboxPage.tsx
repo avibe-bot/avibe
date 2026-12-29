@@ -22,8 +22,10 @@ import { useNotificationPreferences } from '../../context/NotificationPreference
 import { useBotRoster } from '../../context/BotRosterContext';
 import { selectNothingWhileHeld } from '../../lib/fingerHold';
 import { inboxCategory, isCategoryLoud } from '../../lib/notificationPreferences';
-import type { InboxSession } from '../../context/ApiContext';
+import type { InboxFirstLetter, InboxSession } from '../../context/ApiContext';
 import { formatInboxTabCount } from '../../lib/conversationRowSummary';
+import { firstLetterFlipId, firstLetterHref, mergeInboxByTime } from '../../lib/inboxFirstLetter';
+import { FirstLetterRow } from './FirstLetterRow';
 import { InboxRow } from './InboxRow';
 import { TopicRowsSkeleton } from './topics/TopicRowsSkeleton';
 import { usePendingVaultRequestsList } from '../../context/PendingVaultRequestsContext';
@@ -46,6 +48,8 @@ import { listedTodoCount, listedWaitingTodos } from './todo/todoStore';
 import { useChatPrefetch } from './useChatPrefetch';
 import { Skeleton } from '../ui/skeleton';
 import { useSkeletonHandover } from '../ui/skeleton-handover';
+
+const EMPTY_FIRST_LETTERS: InboxFirstLetter[] = [];
 import { FlipList } from '../ui/flip-list';
 import {
   inboxTabOf,
@@ -493,6 +497,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   const { capabilities } = useInstanceAuthorization();
   const {
     inboxSessions,
+    firstLetters: rawFirstLetters,
     unreadBySession,
     categoryBySession,
     markedUnread,
@@ -509,6 +514,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     markUnread,
     markAllRead,
   } = useWorkbenchInbox();
+  const firstLetters = rawFirstLetters ?? EMPTY_FIRST_LETTERS;
   const countsKnown = unreadLoaded ?? feedStatus === 'loaded';
   // Warm the conversations the reader is most likely to open next.
   useChatPrefetch(inboxSessions, !loading);
@@ -538,7 +544,14 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     return inboxSessions.filter((s) => (unreadBySession[s.session_id] ?? 0) > 0);
   }, [activeFilter, inboxSessions, unreadBySession]);
 
-  const drawnFrom = useMemo(() => ({ visible, todos }), [visible, todos]);
+  // Stranger first letters stand in their time order under 「未读」 only, never under 「全部」.
+  const visibleLetters = activeFilter === 'unread' ? firstLetters : EMPTY_FIRST_LETTERS;
+  const visibleItems = useMemo(
+    () => (activeFilter === 'unread' ? mergeInboxByTime(visible, visibleLetters) : visible.map((session) => ({ kind: 'session' as const, session }))),
+    [activeFilter, visible, visibleLetters],
+  );
+
+  const drawnFrom = useMemo(() => ({ visible, visibleLetters, todos }), [visible, visibleLetters, todos]);
   const capturePosition = useInboxScrollRestoration(listRef, entryKey, activeFilter, drawnFrom);
 
   const leavingRef = useRef<{ id: string; next: string[] } | null>(null);
@@ -581,6 +594,13 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     if (!authorization) return;
     capturePosition();
     authorization.runNavigation(() => navigate(`/chat/${encodeURIComponent(s.session_id)}`));
+  }, [capturePosition, navigate, unsavedChanges]);
+
+  const openFirstLetter = useCallback((letter: InboxFirstLetter) => {
+    const authorization = unsavedChanges ? unsavedChanges.authorizeRouteAction() : { runNavigation: (go: () => void) => go() };
+    if (!authorization) return;
+    capturePosition();
+    authorization.runNavigation(() => navigate(firstLetterHref(letter.letter), { state: { fromInboxRow: true } }));
   }, [capturePosition, navigate, unsavedChanges]);
 
   const onMarkAllRead = useCallback(() => {
@@ -646,18 +666,18 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     void loadMore(activeFilter === 'unread' ? 'unread' : 'any');
   }, [activeFilter, loadMore]);
 
-  const flipIds = useMemo(() => [
-    ...visible.map((row) => row.session_id),
-  ], [visible]);
+  const flipIds = useMemo(() => visibleItems.map((item) =>
+    item.kind === 'letter' ? firstLetterFlipId(item.letter) : item.session.session_id,
+  ), [visibleItems]);
 
   // Rows from the device's snapshot can stand here before the counts, and the counts before the
   // rows they count: "all caught up" is said only when both have answered and agree.
-  const nothingKnown = inboxSessions.length === 0
-    || (activeFilter === 'unread' && visible.length === 0 && (!countsKnown || unreadSessions > 0));
+  const nothingKnown = (inboxSessions.length === 0 && firstLetters.length === 0)
+    || (activeFilter === 'unread' && visibleItems.length === 0 && (!countsKnown || unreadSessions > 0));
   const showSkeleton = nothingKnown && feedStatus === 'pending';
   const showFailed = nothingKnown && feedStatus === 'failed';
   const rowsHandover = useSkeletonHandover(showSkeleton);
-  const showEmpty = !showSkeleton && !showFailed && visible.length === 0 && !hasMore;
+  const showEmpty = !showSkeleton && !showFailed && visibleItems.length === 0 && !hasMore;
 
   // When Unread is caught up and waiting to-dos exist, show them right here. As soon as new
   // unread arrives, switch back to the normal Unread list — deferring only while a finger/pointer
@@ -787,14 +807,27 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
           </p>
         ) : (
           <div className="flex flex-col gap-3">
-            {visible.length === 0 ? (
+            {visibleItems.length === 0 ? (
               <div className="rounded-xl border border-dashed border-border bg-surface px-4 py-6 text-center text-[12.5px] text-muted">
                 {t('workbench.inbox.moreUnreadBeyond')}
               </div>
             ) : (
               <div className={PANEL_CLASS}>
                 <FlipList ids={flipIds} group={activeFilter} className={clsx('flex flex-col gap-0.5 px-2 py-2', rowsHandover)}>
-                  {visible.map((session) => {
+                  {visibleItems.map((item) => {
+                    if (item.kind === 'letter') {
+                      return (
+                        <FirstLetterRow
+                          key={firstLetterFlipId(item.letter)}
+                          letter={item.letter}
+                          surface="page"
+                          minute={minute}
+                          t={t}
+                          onOpen={openFirstLetter}
+                        />
+                      );
+                    }
+                    const session = item.session;
                     const bot = botForSession(session.session_id);
                     const category = session.category ?? inboxCategory(session.session_id, roster.sessionIds, categoryBySession);
                     return (

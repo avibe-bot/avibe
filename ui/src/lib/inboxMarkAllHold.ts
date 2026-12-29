@@ -27,6 +27,8 @@ export type HeldMarkAllEntry = {
 export type HeldMarkAll = {
   token: number;
   entries: ReadonlyMap<string, HeldMarkAllEntry>;
+  /** First-letter IDs (`letter`) held inside the same 6-second Mark-all-read hold. */
+  firstLetters?: ReadonlySet<string>;
 };
 
 export type HeldCommitItem = {
@@ -53,8 +55,11 @@ export function startOrJoinMarkAllHold(
   previewMessageIds: ReadonlyMap<string, string | undefined>,
   pendingReads?: ReadonlyMap<string, PendingUnreadProjection>,
   serverMarkedUnread?: ReadonlySet<string>,
+  serverFirstLetters?: readonly string[],
+  pendingSeenLetters?: ReadonlySet<string>,
 ): HeldMarkAll | null {
   const entries = new Map<string, HeldMarkAllEntry>(current ? current.entries : undefined);
+  const firstLetters = new Set<string>(current?.firstLetters);
   let addedOrRaised = false;
 
   for (const [sessionId, rawCount] of Object.entries(serverUnread)) {
@@ -113,8 +118,20 @@ export function startOrJoinMarkAllHold(
     }
   }
 
+  if (serverFirstLetters) {
+    for (const letterId of serverFirstLetters) {
+      if (!letterId || pendingSeenLetters?.has(letterId) || firstLetters.has(letterId)) continue;
+      firstLetters.add(letterId);
+      addedOrRaised = true;
+    }
+  }
+
   if (!addedOrRaised) return null;
-  return { token: nextToken, entries };
+  return {
+    token: nextToken,
+    entries,
+    ...(firstLetters.size > 0 ? { firstLetters } : {}),
+  };
 }
 
 /**
@@ -129,6 +146,7 @@ export function reconcileHoldWithServer(
   serverUnread: Readonly<Record<string, number>>,
   pendingReads?: ReadonlyMap<string, PendingUnreadProjection>,
   serverMarkedUnread?: ReadonlySet<string>,
+  serverFirstLetters?: readonly string[],
 ): HeldMarkAll | null {
   if (!hold) return null;
   let changed = false;
@@ -162,8 +180,28 @@ export function reconcileHoldWithServer(
     nextEntries.set(sessionId, entry);
   }
 
-  if (nextEntries.size === 0) return null;
-  return changed ? { token: hold.token, entries: nextEntries } : hold;
+  let nextFirstLetters: Set<string> | undefined;
+  if (hold.firstLetters && hold.firstLetters.size > 0) {
+    if (serverFirstLetters !== undefined) {
+      const liveSet = new Set(serverFirstLetters);
+      nextFirstLetters = new Set<string>();
+      for (const letterId of hold.firstLetters) {
+        if (liveSet.has(letterId)) nextFirstLetters.add(letterId);
+        else changed = true;
+      }
+      if (nextFirstLetters.size === 0) nextFirstLetters = undefined;
+    } else {
+      nextFirstLetters = new Set(hold.firstLetters);
+    }
+  }
+
+  if (nextEntries.size === 0 && (!nextFirstLetters || nextFirstLetters.size === 0)) return null;
+  if (!changed) return hold;
+  return {
+    token: hold.token,
+    entries: nextEntries,
+    ...(nextFirstLetters ? { firstLetters: nextFirstLetters } : {}),
+  };
 }
 
 /**
@@ -172,10 +210,31 @@ export function reconcileHoldWithServer(
  */
 export function dropFromHold(hold: HeldMarkAll | null, sessionId: string): HeldMarkAll | null {
   if (!hold || !hold.entries.has(sessionId)) return hold;
-  if (hold.entries.size === 1) return null;
+  const hasLetters = Boolean(hold.firstLetters && hold.firstLetters.size > 0);
+  if (hold.entries.size === 1 && !hasLetters) return null;
   const nextEntries = new Map(hold.entries);
   nextEntries.delete(sessionId);
-  return { token: hold.token, entries: nextEntries };
+  return {
+    token: hold.token,
+    entries: nextEntries,
+    ...(hasLetters ? { firstLetters: hold.firstLetters } : {}),
+  };
+}
+
+/** Filter server first-letter rows by an active mark-all hold and in-flight seen writes. */
+export function projectDisplayedFirstLetters<T extends { letter: string }>(
+  serverLetters: readonly T[],
+  hold: HeldMarkAll | null,
+  pendingSeenLetters?: ReadonlySet<string>,
+): T[] {
+  if (serverLetters.length === 0) return [];
+  const heldLetters = hold?.firstLetters;
+  if ((!heldLetters || heldLetters.size === 0) && (!pendingSeenLetters || pendingSeenLetters.size === 0)) {
+    return [...serverLetters];
+  }
+  return serverLetters.filter(
+    (item) => !heldLetters?.has(item.letter) && !pendingSeenLetters?.has(item.letter),
+  );
 }
 
 /**

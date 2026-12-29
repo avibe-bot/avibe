@@ -486,6 +486,11 @@ impl LaunchWatch {
         watch
     }
 
+    #[cfg(test)]
+    pub(crate) fn record_exit_for_test(&self, exit: LaunchExit) {
+        self.record(exit);
+    }
+
     fn record(&self, exit: LaunchExit) {
         let _ = self.0.exit.set(exit);
         if let Some(receipt) = self.0.receipt.lock().ok().and_then(|receipt| receipt.clone()) {

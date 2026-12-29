@@ -1681,12 +1681,21 @@ where
     true
 }
 pub(crate) fn close_all(app: &AppHandle) {
+    close_matching(app, |_| true);
+}
+
+pub(crate) fn close_before(app: &AppHandle, generation: u64) {
+    close_matching(app, |entry| entry.runtime.epoch.value < generation);
+}
+
+fn close_matching(app: &AppHandle, matches: impl Fn(&AppWindow) -> bool) {
     let entries = {
         let reg = registry(app);
         let mut reg = reg.0.lock().expect("app windows");
         let entries: Vec<_> = reg
             .windows
             .iter()
+            .filter(|(_, entry)| matches(entry))
             .map(|(label, entry)| (label.clone(), entry.clone()))
             .collect();
         // Register the entire batch before releasing the discovery lock. Even

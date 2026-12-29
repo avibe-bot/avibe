@@ -25,6 +25,7 @@ pub mod claims;
 mod kept;
 mod local_upgrade;
 mod show_intent;
+mod switching;
 mod updates;
 use super::instance_update::InstanceUpdate;
 use crate::LoopbackOrigin;
@@ -64,7 +65,7 @@ pub trait ClientView: Send + Sync {
     fn instance_cookies(&self, _epoch: &Epoch, _origin: &url::Url) -> Option<Vec<cookie::Cookie<'static>>> {
         None
     }
-    /// Immediately invalidate all pending window/cookie/download callbacks.
+    /// Retire callbacks from generations strictly before this cutoff.
     fn invalidate(&self, generation: u64);
     /// Local lifecycle invalidation may interrupt a physical store replacement.
     /// Restore that staged presentation without displacing a committed remote.
@@ -119,6 +120,8 @@ struct Inner {
     /// A claim step found this computer's Runtime without the claim protocol
     /// (`local_upgrade.rs`). Kept across descriptor refreshes, which cannot see it.
     claim_protocol_missing: bool,
+    switch_elapsed: std::time::Duration,
+    switch_active: bool,
 }
 
 /// An ordinary transaction publishes a working copy, so it excludes both descriptor
@@ -189,6 +192,7 @@ pub struct Coordinator {
     binding: Mutex<claim_binding::BindingSlot>,
     generation: Arc<AtomicU64>,
     action_generation: Arc<AtomicU64>,
+    switch_invalidated: tokio::sync::Notify,
     // Read/check may queue behind the descriptor monitor, never behind a grant as authority to retry it.
     descriptor_refresh: tokio::sync::Mutex<()>,
     operation: Operations,
@@ -256,11 +260,14 @@ impl Coordinator {
                 committed_view_generation: None,
                 display_account: None,
                 claim_protocol_missing: false,
+                switch_elapsed: std::time::Duration::ZERO,
+                switch_active: false,
             })),
             claims: Arc::new(Mutex::new(claims::Claims::default())),
             binding: Mutex::new(claim_binding::BindingSlot::default()),
             generation,
             action_generation,
+            switch_invalidated: tokio::sync::Notify::new(),
             descriptor_refresh: tokio::sync::Mutex::new(()),
             operation: Operations {
                 account: Default::default(),
@@ -495,6 +502,8 @@ impl Coordinator {
         }
         let value = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         inner.state.generation = value;
+        inner.clear_switch();
+        self.switch_invalidated.notify_waiters();
         self.claims.lock().expect("claim owner").retire();
         inner.selection = None;
         inner.state.consent = None;
@@ -583,6 +592,8 @@ impl Coordinator {
         }
         let value = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         inner.state.generation = value;
+        inner.clear_switch();
+        self.switch_invalidated.notify_waiters();
         self.claims.lock().expect("claim owner").retire();
         inner.state.revision += 1;
         self.action_generation.store(value, Ordering::SeqCst);
@@ -633,7 +644,7 @@ impl Coordinator {
         result
     }
 
-    async fn request_owned(&self, request: ClientRequest, restoring: bool) -> ClientReply {
+    async fn request_owned(&self, mut request: ClientRequest, restoring: bool) -> ClientReply {
         if request.version != 1 || request.request_id.is_empty() || request.request_id.len() > 128 {
             return self.reply(request.request_id, Err(ClientError::new("invalid_request")));
         }
@@ -686,16 +697,58 @@ impl Coordinator {
             let result = self.instance_action(request.expected_generation, request.action).await;
             return self.reply(request.request_id, result.map(|_| None));
         }
-        let _operation = if provider.is_some() {
-            // The person finished in the browser: wait for short work rather than refuse.
-            self.operation.lock().await
+        let retry = if matches!(request.action, ClientAction::RetryInstanceSwitch) {
+            match self.retry_switch(request.expected_generation) {
+                Ok((epoch, instance_id, clock)) => {
+                    request.expected_generation = epoch.value;
+                    request.action = ClientAction::SelectInstance { instance_id };
+                    Some((epoch, clock))
+                }
+                Err(error) => return self.reply(request.request_id, Err(error)),
+            }
         } else {
-            let Ok(operation) = self.operation.admit().await else {
-                return self.reply(request.request_id, Err(ClientError::new("busy")));
-            };
-            operation
+            None
         };
-        if request.action.is_desktop_update() {
+        let expected = provider
+            .as_ref()
+            .map_or(request.expected_generation, |(epoch, ..)| epoch.value);
+        let desktop_update = request.action.is_desktop_update();
+        let admission = async {
+            let operation = if provider.is_some() || retry.is_some() {
+                self.operation.lock().await
+            } else {
+                self.operation.admit().await.map_err(|_| ClientError::new("busy"))?
+            };
+            if !desktop_update {
+                self.prepare_request(expected, restoring).await?;
+            }
+            Ok(operation)
+        };
+        let admitted = if let Some((epoch, clock)) = &retry {
+            match self.watch_switch(Some(*clock), epoch, admission).await {
+                Ok(result) => {
+                    if let Err(error) = &result {
+                        self.switch_failed(epoch, error, true);
+                    }
+                    result
+                }
+                Err(()) => {
+                    // No work was staged by this retry. The previous owner is
+                    // still responsible for its own view or credential write.
+                    let result = self
+                        .expire_switch(epoch, ClientError::new(switching::TIMEOUT), false)
+                        .await;
+                    return self.reply(request.request_id, result);
+                }
+            }
+        } else {
+            admission.await
+        };
+        let _operation = match admitted {
+            Ok(operation) => operation,
+            Err(error) => return self.reply(request.request_id, Err(error)),
+        };
+        if desktop_update {
             let epoch = Epoch::new(self.generation.clone(), request.expected_generation);
             let result = epoch
                 .check()
@@ -706,42 +759,12 @@ impl Coordinator {
             // clone/persist here could overwrite progress or mutate credentials.
             return self.reply(request.request_id, result);
         }
-        // A provider attempt already advanced the generation. Do not let a
-        // stale request evict a live binding. An admitted ordinary transaction,
-        // however, retires it BEFORE waiting behind a blocking credential write;
-        // that writer must roll back rather than publish beneath this request.
-        let expected = provider
-            .as_ref()
-            .map_or(request.expected_generation, |(epoch, ..)| epoch.value);
-        {
-            let inner = self.inner.lock().expect("client state");
-            if inner.state.generation != expected || (restoring && !inner.restore_allowed) {
-                drop(inner);
-                return self.reply(request.request_id, Err(ClientError::new("stale_generation")));
-            }
-            self.supersede_binding();
-            // Also fence an already borrowed or delivered post-proof review,
-            // even if this waiter is later dropped behind credential I/O.
-            self.claims.lock().expect("claim owner").retire();
-        }
-        if let Some(error) = self.credential_io.lock().await.cleanup_error.clone() {
-            return self.reply(request.request_id, Err(error));
-        }
-        {
-            let mut inner = self.inner.lock().expect("client state");
-            if expected != inner.state.generation || (restoring && !inner.restore_allowed) {
-                drop(inner);
-                return self.reply(request.request_id, Err(ClientError::new("stale_generation")));
-            }
-            if !restoring {
-                inner.restore_allowed = false;
-            }
-        }
         let (epoch, mut provider) = match provider {
             Some((epoch, attempt, code)) => (Some(epoch), Some((attempt, code))),
             None => (None, None),
         };
-        let epoch = if let Some(epoch) = epoch {
+        let retry_clock = retry.as_ref().map(|(_, clock)| *clock);
+        let epoch = if let Some(epoch) = epoch.or(retry.map(|(epoch, _)| epoch)) {
             epoch
         } else if matches!(
             request.action,
@@ -777,9 +800,23 @@ impl Coordinator {
                 | ClientAction::SignInWithPasskey
         );
         let owner = self.presentation_owner();
-        let result = self
-            .execute(&mut working, request.action, &epoch, provider.as_mut())
-            .await;
+        let clock = retry_clock.or_else(|| self.start_switch(&request.action, &epoch, restoring));
+        let result = match self
+            .watch_switch(
+                clock,
+                &epoch,
+                self.execute(&mut working, request.action, &epoch, provider.as_mut()),
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(()) => {
+                let result = self
+                    .expire_switch(&epoch, ClientError::new(switching::TIMEOUT), true)
+                    .await;
+                return self.reply(request.request_id, result);
+            }
+        };
         if epoch.check().is_err() || (result.is_err() && self.view.terminal_commit(&epoch)) {
             let error = result.err().unwrap_or_else(|| ClientError::new("stale_generation"));
             self.recover_commit(&epoch, owner, &error).await;
@@ -801,13 +838,30 @@ impl Coordinator {
             return self.reply(request.request_id, cleanup.and(result));
         }
         if let Err(error) = &result {
+            if clock.is_some() {
+                self.switch_failed(&epoch, error, false);
+            }
             self.recover_commit(&epoch, owner, error).await;
             working.selection = None;
             working.state.consent = None;
             working.state.connection.pending = None;
             working.state.connection.status = committed_status(&working.state);
         }
-        let persistence = self.persist(working, &epoch).await;
+        if clock.is_some() {
+            self.project_switch_result(&mut working, &epoch, result.as_ref().err());
+        }
+        let persistence = self
+            .watch_switch(clock, &epoch, self.persist(working, &epoch, clock))
+            .await;
+        let persistence = match persistence {
+            Ok(result) if !switching::timed_out(&result) => result,
+            _ => {
+                let result = self
+                    .expire_switch(&epoch, ClientError::new(switching::TIMEOUT), true)
+                    .await;
+                return self.reply(request.request_id, result);
+            }
+        };
         if persistence.is_err() || epoch.check().is_err() {
             let error = persistence
                 .as_ref()
@@ -833,6 +887,31 @@ impl Coordinator {
             attempt.complete(&reply);
         }
         reply
+    }
+
+    async fn prepare_request(&self, expected: u64, restoring: bool) -> Result<(), ClientError> {
+        // A stale request cannot evict a live binding. An admitted request
+        // fences it before waiting on credential I/O, so the writer can roll
+        // back rather than publish underneath this request.
+        {
+            let inner = self.inner.lock().expect("client state");
+            if inner.state.generation != expected || (restoring && !inner.restore_allowed) {
+                return Err(ClientError::new("stale_generation"));
+            }
+            self.supersede_binding();
+            self.claims.lock().expect("claim owner").retire();
+        }
+        if let Some(error) = self.credential_io.lock().await.cleanup_error.clone() {
+            return Err(error);
+        }
+        let mut inner = self.inner.lock().expect("client state");
+        if inner.state.generation != expected || (restoring && !inner.restore_allowed) {
+            return Err(ClientError::new("stale_generation"));
+        }
+        if !restoring {
+            inner.restore_allowed = false;
+        }
+        Ok(())
     }
 
     async fn execute(
@@ -1024,6 +1103,7 @@ impl Coordinator {
             .identity
             .as_ref()
             .ok_or_else(|| ClientError::new("authentication_required"))?;
+        self.switch_phase(epoch, SwitchPhase::Connecting, Some(&selection.instance.name));
         let rendezvous = NativeRendezvous::new(account.id.clone(), selection.session.clone());
         self.view
             .commit(
@@ -1065,7 +1145,12 @@ impl Coordinator {
         Ok(())
     }
 
-    async fn persist(&self, mut working: Inner, epoch: &Epoch) -> Result<(), ClientError> {
+    async fn persist(
+        &self,
+        mut working: Inner,
+        epoch: &Epoch,
+        clock: Option<switching::SwitchClock>,
+    ) -> Result<(), ClientError> {
         let commit = AccountCommit {
             inner: self.inner.clone(),
             claims: self.claims.clone(),
@@ -1077,7 +1162,7 @@ impl Coordinator {
         let mut owned = self.credential_io.clone().lock_owned().await;
         // This is the handoff. Cancelling the wait below cannot unlock another
         // writer between snapshot, publication, rollback, and key retirement.
-        tokio::task::spawn_blocking(move || commit.finish(&mut working, &epoch, &mut owned))
+        tokio::task::spawn_blocking(move || commit.finish(&mut working, &epoch, &mut owned, clock))
             .await
             .map_err(|_| ClientError::new("credentials_unavailable"))?
     }
@@ -1097,7 +1182,13 @@ fn store_call<T>(f: impl FnOnce() -> Result<T, ClientError>) -> Result<T, Client
         .unwrap_or_else(|_| Err(ClientError::new("credentials_unavailable")))
 }
 impl AccountCommit {
-    fn finish(&self, working: &mut Inner, epoch: &Epoch, owned: &mut CredentialWrites) -> Result<(), ClientError> {
+    fn finish(
+        &self,
+        working: &mut Inner,
+        epoch: &Epoch,
+        owned: &mut CredentialWrites,
+        clock: Option<switching::SwitchClock>,
+    ) -> Result<(), ClientError> {
         epoch.check()?;
         if let Some(error) = &owned.cleanup_error {
             return Err(error.clone());
@@ -1174,6 +1265,14 @@ impl AccountCommit {
                 working.state.instance_update.clone_from(&current.state.instance_update);
                 working.update_session.clone_from(&current.update_session);
             }
+            let expired = clock.is_some_and(switching::SwitchClock::expired);
+            if let Some(clock) = clock.filter(|_| working.state.consent.is_some()) {
+                // Consent may be published even when the credential save fails.
+                working.switch_elapsed = clock.elapsed();
+            }
+            if expired {
+                saved = Err(ClientError::new(switching::TIMEOUT));
+            }
             if saved.is_ok() && epoch.check().is_ok() && opened {
                 saved = self.view.committed(epoch.clone());
             }
@@ -1186,7 +1285,7 @@ impl AccountCommit {
                 let record = current.record.clone();
                 // First-factor/one-time-result state stays readable on a
                 // storage error. A failed target selection never publishes.
-                if epoch.check().is_ok() && !opened {
+                if epoch.check().is_ok() && !opened && !expired {
                     working.state.enrollment.error_code = Some(error.code.clone());
                     working.record = record.clone();
                     working.state.sign_in = current.state.sign_in.clone();
@@ -1289,16 +1388,23 @@ impl Coordinator {
     async fn recover_commit(&self, epoch: &Epoch, owner: u64, error: &ClientError) {
         let terminal = self.view.terminal_commit(epoch);
         let cleanup = self.view.abort_commit(epoch.clone()).await;
-        if let Err(cleanup) = &cleanup {
-            self.credential_io.lock().await.cleanup_error = Some(cleanup.clone());
-        }
+        let remember_cleanup = async {
+            if let Err(cleanup) = cleanup {
+                self.credential_io.lock().await.cleanup_error = Some(cleanup);
+            }
+        };
         if !terminal || self.presentation_epoch(owner).is_err() {
+            remember_cleanup.await;
             return;
         }
-        let Ok((recovery_owner, recovery)) = self
-            .escape_outcome(ClientAction::ReturnLocal, Some(epoch.value), Some(owner), true)
-            .await
-        else {
+        // Queue an abort error before the recovery's storage work, without
+        // putting the local view behind the same credential lock.
+        let ((), recovery) = tokio::join!(
+            biased;
+            remember_cleanup,
+            self.escape_outcome(ClientAction::ReturnLocal, Some(epoch.value), Some(owner), true),
+        );
+        let Ok((recovery_owner, recovery)) = recovery else {
             return;
         };
         if self.presentation_epoch(recovery_owner).is_err() {
@@ -1453,54 +1559,77 @@ impl Coordinator {
         let state_owner = self.inner.clone();
         let action_epoch = Epoch::new(self.action_generation.clone(), epoch.value);
         tokio::spawn(async move {
-            let mut owned = io.clone().lock_owned().await;
-            let write_epoch = action_epoch.clone();
-            let (_signout_guard, cleanup) = tokio::task::spawn_blocking(move || {
-                // Clearing restoration metadata comes first: an erasure error must
-                // never allow restart to revive a signed-out credential.
-                // A later local escape may supersede selection but never cancel
-                // erasure. New sign-in is blocked until this cleanup finishes.
-                let saved = if signing_out || write_epoch.check().is_ok() {
-                    store_call(|| store.save(&record))
-                } else {
-                    Ok(())
-                };
-                let erased = if signing_out {
-                    let mut result = Ok(());
-                    for id in &owned.ids {
-                        if let Err(error) = store_call(|| credentials.erase(id)) {
-                            result = Err(error);
+            let store_escape = async {
+                let mut owned = io.clone().lock_owned().await;
+                let write_epoch = action_epoch.clone();
+                tokio::task::spawn_blocking(move || {
+                    // Clearing restoration metadata comes first: an erasure error must
+                    // never allow restart to revive a signed-out credential.
+                    // A later local escape may supersede selection but never cancel
+                    // erasure. New sign-in is blocked until this cleanup finishes.
+                    let saved = if signing_out || write_epoch.check().is_ok() {
+                        store_call(|| store.save(&record))
+                    } else {
+                        Ok(())
+                    };
+                    let erased = if signing_out {
+                        let mut result = Ok(());
+                        for id in &owned.ids {
+                            if let Err(error) = store_call(|| credentials.erase(id)) {
+                                result = Err(error);
+                            }
                         }
+                        result
+                    } else {
+                        owned.cleanup_error.clone().map_or(Ok(()), Err)
+                    };
+                    let cleanup = saved.and(erased);
+                    if signing_out {
+                        if cleanup.is_ok() {
+                            owned.ids.clear();
+                        }
+                        owned.cleanup_error = cleanup.as_ref().err().cloned();
                     }
-                    result
-                } else {
-                    owned.cleanup_error.clone().map_or(Ok(()), Err)
-                };
-                let cleanup = saved.and(erased);
-                if signing_out {
-                    if cleanup.is_ok() {
-                        owned.ids.clear();
-                    }
-                    owned.cleanup_error = cleanup.as_ref().err().cloned();
+                    (signout_guard, cleanup)
+                })
+                .await
+                .map_err(|_| ClientError::new("credentials_unavailable"))
+            };
+            // ReturnLocal already owns presentation of the trusted local
+            // view. Join it independently of disk work without changing
+            // credential serialization or sign-out's before-view ordering.
+            let restore_local = async {
+                if !matches!(action, ClientAction::ReturnLocal) {
+                    return None;
                 }
-                (signout_guard, cleanup)
-            })
-            .await
-            .map_err(|_| ClientError::new("credentials_unavailable"))?;
+                Some(match action_epoch.check() {
+                    Ok(()) => {
+                        view.restore(epoch.clone(), target.clone(), RestoreDestination::Local)
+                            .await
+                    }
+                    Err(error) => Err(error),
+                })
+            };
+            let (stored, local_view) = tokio::join!(store_escape, restore_local);
+            let (_signout_guard, cleanup) = stored?;
             let view_result = if signing_out {
                 view.signed_out(epoch.clone(), target, cleanup.is_err()).await
             } else {
                 action_epoch.check()?;
-                view.restore(
-                    epoch.clone(),
-                    target,
-                    match action {
-                        ClientAction::ReturnHome => RestoreDestination::Home,
-                        ClientAction::Cancel => RestoreDestination::Document,
-                        _ => RestoreDestination::Local,
-                    },
-                )
-                .await
+                match local_view {
+                    Some(result) => result,
+                    None => {
+                        view.restore(
+                            epoch.clone(),
+                            target,
+                            match action {
+                                ClientAction::ReturnHome => RestoreDestination::Home,
+                                _ => RestoreDestination::Document,
+                            },
+                        )
+                        .await
+                    }
+                }
             };
             if signing_out {
                 // Device-local best effort revocation never delays local erasure.
@@ -1619,7 +1748,7 @@ impl Coordinator {
                 .await?;
             return Err(ClientError::new("account_changed"));
         }
-        self.persist(working, &epoch).await?;
+        self.persist(working, &epoch, None).await?;
         self.view.changed(&self.state());
         drop(_operation);
         if let ClientTarget::Remote {

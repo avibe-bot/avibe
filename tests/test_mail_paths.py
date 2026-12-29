@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import struct
 from pathlib import Path
 import time
 
@@ -18,7 +19,9 @@ from tests.test_mail_sending import out as out
 from tests.test_mail_strangers import shell as shell
 from tests.test_mail_threads import WU
 
-PNG, GIF = b"\x89PNG\r\n\x1a\n" + b"\0" * 20, b"GIF89a" + b"\0" * 20
+PNG = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + struct.pack(">II", 4, 3) + b"\x08\x02\0\0\0" + b"\0" * 8
+HUGE = PNG.replace(struct.pack(">II", 4, 3), struct.pack(">II", 9000, 9000))
+GIF = b"GIF89a" + struct.pack("<HHBBB", 4, 3, 0, 0, 0) + b"," + struct.pack("<HHHH", 0, 0, 4, 3) + b"\0" * 12
 
 
 @pytest.fixture
@@ -48,11 +51,11 @@ GOES = {
     "in a quotation": ("> ![x\n> y]({W}/p.png)", "> ![x\n> y](p.png)"), "in a list": ("- a\n\n  - ![x]({W}/p.png)", "- a\n\n  - ![x](p.png)"), "over lines": ("[r](\n{W}/a.pdf\n)", "[r](\na.pdf\n)"), "a picture in a link": ("[![x]({W}/p.png)](https://a.example/)", "[![x](p.png)](https://a.example/)"),
     "in plain words": ("It is {W}/a.pdf, look.", "It is a.pdf, look."), "in plain words, at the end": ("It is {W}/a.pdf.", "It is a.pdf."), "in plain words, %20": ("It is {W}/my%20files/my%20plan.pdf", "It is my plan.pdf"), "between Chinese": ("文件在{W}/a.pdf的旁边", "文件在a.pdf的旁边"),
     "the words of a link": ("[{W}/a.pdf](a.pdf)", "[a.pdf](a.pdf)"), "in code": ("`{W}/secret.pdf`", "`{W}/secret.pdf`"), "in a block of code": ("```\n[x]({W}/secret.pdf)\n```", "```\n[x]({W}/secret.pdf)\n```"), "indented": ("    [x]({W}/a.pdf)", "    [x]({W}/a.pdf)"),
-    "the web": ("[x](https://a.example/) <https://a.example/b> <li@acme.example> [y](HTTPS://a.example) [z](mailto:li@acme.example)",) * 2, "a definition of the web": ("[x][r]\n\n[r]: https://a.example/",) * 2, "a footnote": ("x[^1]\n\n[^1]: Yes",) * 2, "a word of an address": ("https://gitlab.example/tmp/x and /etc/hosts",) * 2,
+    "the web": ("[x](https://a.example/) <https://a.example/b> <li@acme.example> [y](HTTPS://a.example) [z](mailto:li@acme.example)",) * 2, "a definition of the web": ("[x][r]\n\n[r]: https://a.example/",) * 2, "a footnote": ("x[^1]\n\n[^1]: Yes",) * 2, "a note": ("[重要]: 请在周五前回复\n[Note]: ~5 days, thanks!\n[1]: Smith 2020\n> [Alice]: hello",) * 2, "no words": ("![](docs/report.pdf) [](docs/report.pdf)", "![](report.pdf) [](report.pdf)"), "a word of an address": ("https://gitlab.example/tmp/x and /etc/hosts",) * 2,
 }
 REFUSED = {
     "not along": ("[r]({W}/secret.pdf)", "nowhere"), "a relative one": ("[r](docs/secret.pdf)", "nowhere"), "a name": ("[r](secret.pdf)", "nowhere"), "a space": ("[r]({W}/my files/my plan.pdf)", "no_link"), "a space in < >": ("[r](< {W}/secret.pdf>)", "nowhere"), "not closed": ("[r]({W}/secret.pdf", "no_link"),
-    "a reference": ("[x][r]\n\n[r]: {W}/secret.pdf", "nowhere"), "a shortcut": ("[r]\n\n[r]: {W}/secret.pdf", "nowhere"), "a footnote": ("x[^1]\n\n[^1]: {W}/secret.pdf", "nowhere"), "a link in a footnote": ("x[^1]\n\n[^1]: [y]({W}/secret.pdf)", "nowhere"), "< file:// >": ("<file://{W}/secret.pdf>", "nowhere"), "FILE://": ("[x](FILE://{W}/secret.pdf)", "nowhere"),
+    "a picture by a definition": ("![x][r]\n\n[r]: p.png", "no_link"), "a definition of ~": ("[x][r]\n\n[r]: ~/a.png", "nowhere"), "a reference": ("[x][r]\n\n[r]: {W}/secret.pdf", "nowhere"), "a shortcut": ("[r]\n\n[r]: {W}/secret.pdf", "nowhere"), "a footnote": ("x[^1]\n\n[^1]: {W}/secret.pdf", "nowhere"), "a link in a footnote": ("x[^1]\n\n[^1]: [y]({W}/secret.pdf)", "nowhere"), "< file:// >": ("<file://{W}/secret.pdf>", "nowhere"), "FILE://": ("[x](FILE://{W}/secret.pdf)", "nowhere"),
     "entity": ("[x](&#47;{V}/secret.pdf)", "nowhere"), "HTML": ('<a href="{W}/secret.pdf">x</a>', "folder"), "a picture of HTML": ('<img src="{W}/secret.pdf">', "folder"), "in HTML": ("<div>\n[x]({W}/secret.pdf)\n</div>", "nowhere"), "plain words": ("It lies in {W}/secret.pdf.", "folder"), "the folder alone": ("It lies in {W}.", "folder"),
     "another ending": ("{W}/a.pdf and {W}/a.pdf.bak", "folder"), "the words of a link": ("[{W}/secret.pdf](https://a.example)", "folder"), "a title": ('[x](https://a.example "{W}/secret.pdf")', "folder"), "vscode": ("[x](vscode://file{W}/secret.pdf)", "nowhere"), "a page here": ("[x](http://127.0.0.1:5100/f?p={W}/secret.pdf)", "folder"),
     "a page here, encoded": ("[x](http://127.0.0.1:5100/f?p={Q}secret.pdf)", "folder"), "a link in the words of a picture": ("![[x]({W}/secret.pdf)](https://a.example/i.png)", "tangled"), "his home": ("see {H}/notes.txt", "folder"), "his home, in capitals": ("see {HU}/notes.txt", "folder"), "javascript": ("[x](javascript:alert(1))", "nowhere"), "nothing": ("[x]()", "nowhere"),
@@ -82,6 +85,24 @@ def test_whatever_else_leads_to_this_computer_is_refused(desk, name):
     with pytest.raises(MailError) as refused:
         _settle(_written(said, desk), desk / "a.pdf", folder=desk)
     assert refused.value.code == "mentions" and why in {place["why"] for place in refused.value.details["places"]}, refused.value.details
+
+
+def test_nothing_of_this_computer_is_touched_that_no_file_names(desk, monkeypatch):
+    """A Mac can ask its user before a folder of his is looked into. And a folder that hangs is waited for once, not once for each place in the text."""
+    asked, same = [], os.path.samefile
+    monkeypatch.setattr(mail_paths.os.path, "samefile", lambda one, other: asked.append(one) or same(one, other))
+    with pytest.raises(MailError):
+        _settle("[a](/Volumes/away/secret.pdf) [b](~/Documents/b.pdf) [c](ln.pdf)", desk / "a.pdf", folder=desk)
+    assert asked == [f"{desk}/ln.pdf"]
+    reads = []
+    monkeypatch.setattr(mail_paths, "read_folder_sync", lambda folder, look: reads.append(str(folder)) or (_ for _ in ()).throw(TimeoutError()))
+    assert _settle(f"[r]({desk}/a.pdf) and [r]({desk}/docs/report.pdf)", desk / "a.pdf", desk / "docs/report.pdf", folder=desk).text == "[r](a.pdf) and [r](report.pdf)"
+    assert reads == [str(desk)]
+
+
+def test_a_name_that_is_no_text_stops_nothing(desk):
+    name = os.fsdecode(b"caf\xe9.pdf")
+    assert mail_paths.settle("Hello.", "", [mail_paths.Enclosed("caf_.pdf", "caf_.pdf", str(desk / name))], str(desk)).text == "Hello."
 
 
 def test_the_same_file_whichever_way_it_was_given(desk):
@@ -159,7 +180,7 @@ def test_it_is_written_with_paths_and_goes_out_with_names(out, desk):
 
 def test_a_refusal_keeps_nothing_and_says_how(out, desk):
     code, said = out.send(f"![Sunset]({desk}/p.png) and [plan]({desk}/my files/my plan.pdf)")
-    assert code == 1 and "Not sent, and nothing is kept." in said and "p.png: no file of this mail. Add --file with its path" in said and "goes in < >" in said
+    assert code == 1 and "Not sent, and nothing is kept." in said and "p.png: no file of this mail. Add --file with its path" in said and "a path with spaces in < >" in said
     with out.homes.use("Two").engine.connect() as conn:
         assert not conn.execute(models.mail_sending.select()).all()
     from core import mail_files
@@ -180,9 +201,36 @@ def test_two_files_of_one_name_and_a_kind_that_the_bytes_tell(out, desk):
 def test_what_goes_as_it_is_the_partner_is_told(out, desk):
     (desk / "photo.heic").write_bytes(b"\0\0\0\x18ftypheic" + b"\0" * 20)
     code, said = out.send(f"![Me]({desk}/photo.heic)\n\n```\ncat {desk}/secret.pdf\n```", "--file", "photo.heic")
-    assert code == 0 and "photo.heic goes along as a file: only PNG, JPEG, GIF and WebP" in said and f"These lines go as they stand, with a path of this computer: cat {desk}/secret.pdf" in said
+    assert code == 0 and "photo.heic goes along as a file and is not shown in the text: only a readable PNG" in said and f"These lines go as they stand, with a path of this computer: cat {desk}/secret.pdf" in said
     assert "<img" not in out.relay.amazon[0]["html"]
     assert "These lines go as they stand" in out.send(f"`{desk}/secret.pdf`", to=WU)[1]  # On a card too: the partner reads it now, and can write it anew.
+
+
+def test_a_picture_too_large_for_a_phone_is_a_file_for_both(out, cards, desk):
+    """Else he would have to say yes to raw HTML: his card and the mail ask the very same of a picture."""
+    (desk / "huge.png").write_bytes(HUGE)
+    code, said = out.send("![Me](huge.png) and ![b](p.png)", "--file", "huge.png", "--file", "p.png", to=WU)
+    letter, = _open(out.homes, cards[0][1])["letters"]
+    assert code == 0 and "huge.png goes along as a file" in said and "p.png goes" not in said
+    assert "cid:1" not in letter["html"] and 'cid:2" alt="p.png"' in letter["html"] and ["width" in file for file in letter["files"]] == [False, True]
+
+
+@pytest.mark.parametrize("text, line", [('![a](p.png "words")', 1), ("![a *b* c](p.png)", 1), ("Dear Li,\n\n01. one\n\n![a](p.png)", 3), ("| a |\n|---|\n| ![a](p.png) | 2 |", 3), ("| a |\n|---|\n| 1 | and I cancel |", 3)], ids=range(5))
+def test_what_cannot_be_shown_does_not_go(out, desk, text, line):
+    """To somebody in Contacts it would be out, with all its marks, before the partner hears of it."""
+    code, said = out.send(text, "--file", "p.png")
+    assert code == 1 and f"Not sent, and nothing is kept: this text cannot be shown formatted, from line {line} on. The usual causes:" in said and not out.relay.amazon
+    with out.homes.use("Two").engine.connect() as conn:
+        assert not conn.execute(models.mail_sending.select()).all()
+    from core import mail_files
+
+    assert not mail_files.root().exists() or not list(mail_files.root().iterdir())
+
+
+def test_a_script_hears_what_goes_otherwise_than_written(out, desk):
+    (desk / "photo.heic").write_bytes(b"\0\0\0\x18ftypheic" + b"\0" * 20)
+    assert json.loads(out.send("![Me](photo.heic)", "--file", "photo.heic", "--json")[1])["note"].startswith("photo.heic goes along as a file")
+    assert "note" not in json.loads(out.send("Hello.", "--json")[1])
 
 
 def test_his_yes_is_for_which_picture_stands_where(out, cards, desk):

@@ -1,5 +1,8 @@
 //! Native HTTP with explicit authority and independently owned cookie stores.
 mod ceremony;
+mod proxy;
+#[cfg(test)]
+mod proxy_tests;
 #[cfg(test)]
 mod tests;
 use super::{account::CONTROL_PLANE, protocol::ClientError};
@@ -67,17 +70,32 @@ pub trait Transport: Send + Sync {
 /// The longest a standalone install request may stay open.
 pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
 pub struct HttpTransport {
     client: reqwest::Client,
     user_agent: String,
+    diagnostics: crate::BootstrapLog,
+    last_route: std::sync::Mutex<Option<&'static str>>,
+    #[cfg(test)]
+    policy: avibe_system_proxy::Policy,
+    #[cfg(test)]
+    attempted: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    test_root: Option<tokio_rustls::rustls::pki_types::CertificateDer<'static>>,
 }
 impl HttpTransport {
+    pub fn with_diagnostics(mut self, diagnostics: crate::BootstrapLog) -> Self {
+        self.diagnostics = diagnostics;
+        self
+    }
+
     fn builder(user_agent: &str) -> reqwest::ClientBuilder {
         reqwest::Client::builder()
             .user_agent(user_agent)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(20))
+            .connect_timeout(CONNECT_TIMEOUT)
     }
     /// `app_version` is the Desktop app's package version. Every request,
     /// the instance's `/auth/callback` included, names the app as
@@ -88,6 +106,14 @@ impl HttpTransport {
         Ok(Self {
             client: Self::builder(&user_agent).build()?,
             user_agent,
+            diagnostics: crate::BootstrapLog::disabled(),
+            last_route: Default::default(),
+            #[cfg(test)]
+            policy: avibe_system_proxy::Policy::Direct,
+            #[cfg(test)]
+            attempted: Default::default(),
+            #[cfg(test)]
+            test_root: None,
         })
     }
 }
@@ -104,38 +130,49 @@ impl Transport for HttpTransport {
         };
         // Neither a one-use credential exchange nor a reviewed grant is replayable,
         // including reqwest's protocol-NACK retries. Other traffic keeps its pool.
-        let client = if ceremony::one_shot(&request.method, &request.url) {
-            Self::builder(&self.user_agent).retry(reqwest::retry::never()).build()?
+        let timeout = if long_install {
+            INSTALL_TIMEOUT
         } else {
-            self.client.clone()
+            Duration::from_secs(20)
         };
-        let builder = client
-            .request(request.method, request.url)
-            .headers(request.headers)
-            .timeout(if long_install {
-                INSTALL_TIMEOUT
+        tokio::time::timeout(timeout, async {
+            let tunnel = tokio::time::timeout(CONNECT_TIMEOUT, self.tunnel(&request.url))
+                .await
+                .map_err(|_| ClientError::new("network_unavailable"))??;
+            let client = if ceremony::one_shot(&request.method, &request.url) {
+                Self::builder(&self.user_agent).retry(reqwest::retry::never()).build()?
             } else {
-                Duration::from_secs(20)
-            });
-        let mut builder = builder;
-        if let Some(body) = request.body {
-            builder = builder.json(&body);
-        }
-        let mut response = builder.send().await?;
-        let status = response.status().as_u16();
-        let headers = response.headers().clone();
-        if response.content_length().is_some_and(|n| n > limit as u64) {
+                self.client.clone()
+            };
+            let mut builder = client.request(request.method, request.url).headers(request.headers);
+            if let Some(body) = request.body {
+                builder = builder.json(&body);
+            }
+            let request = builder.build()?;
+            match tunnel {
+                Some(stream) => self.exchange(stream, request, limit).await,
+                None => read_response(client.execute(request).await?, limit).await,
+            }
+        })
+        .await
+        .map_err(|_| ClientError::new("network_unavailable"))?
+    }
+}
+
+async fn read_response(mut response: reqwest::Response, limit: usize) -> Result<Response, ClientError> {
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(ClientError::new("response_too_large"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > limit {
             return Err(ClientError::new("response_too_large"));
         }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if body.len() + chunk.len() > limit {
-                return Err(ClientError::new("response_too_large"));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(Response { status, headers, body })
+        body.extend_from_slice(&chunk);
     }
+    Ok(Response { status, headers, body })
 }
 
 // A programmatic import/old decoder must not splice a second named cookie

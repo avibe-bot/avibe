@@ -2,7 +2,7 @@
 
 What his user sees on the card is this HTML, and it is what leaves, beside the text itself. The text is the plain part of the mail, whole. So nothing
 may stand in it that the HTML does not show: `render` holds the two against each other, character by character, and gives none where they differ. Then
-the letter is shown, and goes, as bare text.
+nothing is sent, and the partner writes it otherwise.
 """
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ def _address(url: str) -> str | None:
 
 
 class _No(Exception):
-    """It cannot be shown whole."""
+    """It cannot be shown whole. The line from which on, counted from 1, where that is known."""
 
 
 def reads(text: str) -> tuple[list[str], str] | None:
@@ -89,16 +89,18 @@ class Shown:
     picture: bool = False
 
 
-def render(text: str, files: Sequence[Shown] = ()) -> str | None:
-    """None: as bare text. ``text`` as `clean` gives it."""
+def render(text: str, files: Sequence[Shown] = ()) -> tuple[str, None] | tuple[None, int | None]:
+    """The page. Or None, and the line from which on it cannot be shown, if one is to blame. ``text`` as `clean` gives it."""
     if not _bounded(text):
-        return None
+        return None, None
     try:
         page, said, gone = _draw(text, _MD.parse(text), files)
-    except (_No, RecursionError, IndexError, ValueError):
-        return None
+    except _No as no:
+        return None, no.args[0]
+    except (RecursionError, IndexError, ValueError):
+        return None, None
     kept = "\n".join(line for n, line in enumerate(text.split("\n")) if n not in gone)
-    return page if _seen(said) == _seen(kept) and check(page, files) else None
+    return page if _seen(said) == _seen(kept) and check(page, files) else None, None
 
 
 def _seen(text: str) -> str:
@@ -107,16 +109,17 @@ def _seen(text: str) -> str:
 
 def _draw(text: str, tokens, files: Sequence[Shown] = ()) -> tuple[str, str, set[int]]:
     """The HTML; in their order the words that it shows; and the lines that are nothing but a mark: under a heading, under the head of a table."""
-    out, said, gone, cells, depth, columns, stand = [], [], set(), 0, 0, 0, {file.name: n for n, file in enumerate(files, 1) if file.picture}
+    out, said, gone, cells, depth, columns, line, stand = [], [], set(), 0, 0, 0, 1, {file.name: n for n, file in enumerate(files, 1) if file.picture}
     lines = text.split("\n")
     write = lambda words: (out.append(html.escape(words, quote=False).replace('"', "&quot;")), said.append(words))
     for token in tokens:
         depth += token.nesting
+        line = token.map[0] + 1 if token.map else line
         if depth > DEPTH * 2:
-            raise _No
+            raise _No(line)
         kind = token.type.rpartition("_")[0]
         if token.type == "inline":
-            _words(token.children, out, said, write, stand)
+            _words(token.children, out, said, write, stand, line)
         elif token.type in ("fence", "code_block"):
             if info := (token.info or "").strip():
                 out.append("<p>"), write(info), out.append("</p>")
@@ -130,7 +133,7 @@ def _draw(text: str, tokens, files: Sequence[Shown] = ()) -> tuple[str, str, set
         elif kind == "list_item":
             number = token.nesting == 1 and token.info
             if number and str(int(number)) != number:
-                raise _No  # 007 would be shown as 7.
+                raise _No(line)  # 007 would be shown as 7.
             out.append(f'<li value="{int(number)}">' if number else f"<{'/' * (token.nesting < 0)}li>")
             said.append(f"{number}{token.markup}" if number else "")
         elif kind in _PLAIN:
@@ -140,11 +143,11 @@ def _draw(text: str, tokens, files: Sequence[Shown] = ()) -> tuple[str, str, set
             elif kind == "tr" and token.nesting == 1:
                 cells += columns
                 if cells > CELLS or len(_cells(lines[token.map[0]])) > columns:
-                    raise _No  # A cell too many is shown nowhere.
+                    raise _No(line)  # A cell too many is shown nowhere.
             if not token.hidden:
                 out.append(f"<{'/' * (token.nesting < 0)}{_PLAIN[kind]}>")
         else:
-            raise _No
+            raise _No(line)
     return "".join(out), "".join(said), gone
 
 
@@ -153,7 +156,7 @@ def _cells(line: str) -> list[str]:
     return found[bool(found and not found[0].strip()):len(found) - bool(len(found) > 1 and not found[-1].strip())]
 
 
-def _words(children, out, said, write, stand: dict[str, int]) -> None:
+def _words(children, out, said, write, stand: dict[str, int], line: int) -> None:
     """``stand``: the pictures of this mail that stand nowhere yet, with their numbers."""
     link = None
     for token in children:
@@ -168,7 +171,7 @@ def _words(children, out, said, write, stand: dict[str, int]) -> None:
             out.append(f"<{'/' * (token.nesting < 0)}{_INLINE[kind]}>")
         elif token.type == "image":
             if token.attrs.get("title") or any(each.type not in ("text", "softbreak") for each in token.children or ()):
-                raise _No
+                raise _No(line)
             name = token.attrs["src"]
             if not link and (number := stand.pop(name, None)):
                 if token.content.strip() not in ("", name):
@@ -182,7 +185,7 @@ def _words(children, out, said, write, stand: dict[str, int]) -> None:
             _link(token.attrs["src"], token.content, html.escape(token.content, quote=False).replace('"', "&quot;"), out, said)
         elif token.type == "link_open":
             if token.attrs.get("title") or link:
-                raise _No
+                raise _No(line)
             link = token, len(out), len(said)
         elif token.type == "link_close":
             opened, at, heard = link
@@ -190,7 +193,7 @@ def _words(children, out, said, write, stand: dict[str, int]) -> None:
             del out[at:]
             _link(opened.attrs["href"], "".join(said[heard:]), words, out, said, itself=opened.markup == "autolink")
         else:
-            raise _No
+            raise _No(line)
 
 
 def _link(url: str, plain: str, words: str, out, said, *, itself=False) -> None:

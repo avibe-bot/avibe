@@ -688,6 +688,9 @@ def withdraw(conn, bot, number, *, address=None):
         if changed.rowcount != 1:
             raise RuntimeError("mailbox_changed")
         conn.execute(letters.update().where(letters.c.id == row.id).values(body="", subject="", size_bytes=0))
+        from core.mail_sending import forget_page
+
+        forget_page(conn, row.id)
         # Only where a card stands in the chat: it is put there a moment after the mail is written, and not any more once this is done.
         carded = conn.scalar(select(messages.c.id).where(
             messages.c.platform == "avibe", messages.c.scope_id.is_(None), messages.c.native_message_id == f"mail-send:{row.id}").limit(1))

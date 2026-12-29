@@ -40,12 +40,6 @@ def test_it_goes_out_as_text_and_as_html_and_stands_so_on_the_page(out):
     assert (letter["text"], letter["html"]) == (TEXT, PAGE)
 
 
-def test_what_cannot_be_shown_whole_goes_as_bare_text(out):
-    out.send("| a | b |\n|---|---|\n| 1 | 2 | and I cancel |")
-    call, = out.relay.amazon
-    assert "html" not in call and call["text"].endswith("I cancel |") and _kept(out) == []
-
-
 def test_what_nobody_can_see_is_in_neither(out):
     out.send("Hello \u202eevil\u202c, all\u200b is well")
     call, = out.relay.amazon
@@ -64,8 +58,10 @@ def test_his_yes_is_for_what_he_sees_of_both(out, cards):
     assert _open(out.homes, uid)["letters"][0]["html"] == PAGE
 
 
-def test_a_bare_one_says_so_in_its_digest(out, cards):
-    out.send("[a](<https://a.example/(>)", to=WU)
+def test_one_that_an_older_version_wrote_is_bare_and_says_so_in_its_digest(out, cards):
+    out.send(TEXT, to=WU)
+    with out.homes.use("Two").engine.begin() as conn:
+        conn.execute(WORK.delete().filter_by(kind="html"))
     letter, = _open(out.homes, cards[0][1])["letters"]
     assert "html" not in letter and letter["digest"].endswith(":none") and _ask(out, cards[0][1]) == dict(state="sending") and "html" not in out.relay.amazon[0]
 
@@ -114,12 +110,12 @@ def test_an_avibe_bot_that_does_not_take_it_ends_the_mail_and_never_sends_it_bar
     assert not out.relay.amazon and out.standing()[:2] == ("failed", "failed")
 
 
-def test_one_that_would_not_fit_with_its_files_goes_bare(out, tmp_path, monkeypatch):
+def test_one_that_would_not_fit_with_its_files_does_not_go(out, tmp_path, monkeypatch):
     file = tmp_path / "a.bin"
     file.write_bytes(b"x" * 2_900_000)
     monkeypatch.setattr(mail_sending, "CALL_BYTES", 3_890_000)
-    out.send(TEXT, "--file", str(file))
-    assert "html" not in out.relay.amazon[0]
+    code, said = out.send(TEXT, "--file", str(file))
+    assert code == 1 and "the text and its files are too large together" in said and not out.relay.amazon and _kept(out) == []
 
 
 @pytest.mark.parametrize("why, state, told", [("MessageTooLarge", "too_large_there", "the mail is too large for the server of"), ("AttachmentRejected", "file_refused_there", "takes no file of this kind"), ("MailboxFull", "not_taken", "The mailbox may be full"), (None, "not_taken", "The mailbox may be full")])
@@ -141,6 +137,26 @@ def test_the_list_shows_the_words_of_ours_without_their_marks_and_of_theirs_as_t
         conn.execute(models.mail_letters.update().filter_by(route="incoming").values(body="**not ours**"))
     first = {row["newest"]["mine"]: row["newest"]["text"] for row in _threads(out.homes)}
     assert "**" not in first[True] and first[True].startswith("Friday, 3 pm:") and first[False].startswith("**not ours**")
+
+
+def test_what_he_took_back_has_no_words_left(out, cards):
+    out.send(TEXT, to=WU)
+    assert _open(out.homes, cards[0][1])["letters"][0]["html"] == PAGE
+    assert out.shell("Two", "send", "--withdraw", f"{WU}/1")[0] == 0 and _kept(out) == []
+    # A version before left the page behind, and it is not shown.
+    with out.homes.use("Two").engine.begin() as conn:
+        row = conn.execute(models.mail_sending.select()).mappings().one()
+        conn.execute(WORK.insert().values(id="x", backend_origin=row["backend_origin"], local_instance_id=row["local_instance_id"], kind="html", slot=row["row_id"], created_at="", payload_json=json.dumps(dict(html=PAGE))))
+    letter, = _open(out.homes, cards[0][1])["letters"]
+    assert letter["text"] == "" and "html" not in letter
+
+
+def test_the_page_of_a_mail_is_sought_and_never_searched_for(out):
+    out.send(TEXT)
+    with out.homes.use("Two").engine.connect() as conn:
+        query = WORK.select().where(mail_sending._beside("x")).compile(conn, compile_kwargs={"literal_binds": True})
+        plan = [row[3] for row in conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {query}")]
+    assert plan and not [step for step in plan if step.startswith("SCAN")], plan
 
 
 def test_the_html_goes_with_its_mail(out):

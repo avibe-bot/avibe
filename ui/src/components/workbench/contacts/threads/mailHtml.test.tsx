@@ -50,8 +50,8 @@ describe('mailHtml E13 reader against shared tests/fixtures/mail_html.json', () 
     const elements = readMailHtml(html, letterFiles);
     expect(elements).not.toBeNull();
     const { container } = render(<div>{elements}</div>);
-    // Every link opens in a new tab with noopener noreferrer.
-    for (const anchor of container.querySelectorAll('a')) {
+    // Every link of the text opens in a new tab with noopener noreferrer. A picture brings one of its own, which saves its file.
+    for (const anchor of [...container.querySelectorAll('a')].filter((each) => !each.getAttribute('href')?.startsWith('/api/media/'))) {
       expect(anchor.getAttribute('target')).toBe('_blank');
       expect(anchor.getAttribute('rel')).toBe('noopener noreferrer');
     }
@@ -69,7 +69,8 @@ describe('mailHtml E13 reader against shared tests/fixtures/mail_html.json', () 
   it('refuses every entry in refused_with_files when present in the shared fixture table', () => {
     if (!fixtures.refused_with_files) return;
     const letterFiles = toLetterFiles(fixtures.refused_with_files.files);
-    for (const page of fixtures.refused_with_files.pages) {
+    // Here the page takes more than avibe.bot: what is no picture (any more) is a name in words, below.
+    for (const page of fixtures.refused_with_files.pages.filter((each) => !each.includes('"cid:2" alt="plan.pdf"'))) {
       expect(readMailHtml(page, letterFiles)).toBeNull();
       expect(plainMailHtml(page, letterFiles)).toBeNull();
     }
@@ -170,7 +171,6 @@ describe('mailHtml E13 reader against shared tests/fixtures/mail_html.json', () 
     }
 
     const refused = [
-      '<p><img src="cid:2" alt="plan.pdf"></p>',
       '<p><img src="cid:5" alt="x"></p>',
       '<p><img src="cid:0" alt="photo.png"></p>',
       '<p><img src="cid:01" alt="photo.png"></p>',
@@ -197,5 +197,20 @@ describe('mailHtml E13 reader against shared tests/fixtures/mail_html.json', () 
     for (const page of refused) {
       expect(readMailHtml(page, files)).toBeNull();
     }
+  });
+
+  it('shows a file that is gone or no picture as its name, and the rest of the mail as it went out', () => {
+    const files = [{ name: 'photo.png', size: 9 }, ...toLetterFiles([['plan.pdf', false]])] as LetterFile[];
+    const { container } = render(
+      <div>{readMailHtml('<p><strong>Look</strong> <img src="cid:1" alt="photo.png"> <img src="cid:2" alt="plan.pdf"></p>', files)}</div>,
+    );
+    expect(container.querySelector('img')).toBeNull();
+    expect(container.querySelector('strong')?.textContent).toBe('Look');
+    expect(container.textContent).toBe('Look photo.png plan.pdf');
+  });
+
+  it('leaves room for a long number of a list', () => {
+    const { container } = render(<div>{readMailHtml('<ol><li value="1986">x</li></ol><ol><li value="2">y</li></ol>')}</div>);
+    expect([...container.querySelectorAll('ol')].map((list) => list.getAttribute('style') ?? '')).toEqual([expect.stringContaining('4ch'), '']);
   });
 });

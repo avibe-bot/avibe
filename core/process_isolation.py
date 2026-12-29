@@ -48,6 +48,7 @@ class ProcessIdentity:
     marker_readable: bool = True
     other_home: bool = False
     home_readable: bool = True
+    other_user: bool = False  # Only checked on POSIX when the environment is unreadable.
 
 
 @dataclass(frozen=True)
@@ -78,16 +79,12 @@ def process_identity_subprocess_env(marker: str, base: Mapping[str, str] | None 
     return env
 
 
-def process_belongs_to_another_home(env: Mapping[str, str]) -> bool:
-    """Only two existing, distinct directories prove a copy, not a move or alias.
+def process_belongs_to_another_home(env: Mapping[str, str]) -> bool | None:
+    """True for a copy, False for local/moved/legacy, None for a failed comparison.
 
     The path travels with the live worker, never with the copied database. It
     can veto a signal, never authorize one. Older workers have no such path.
     """
-    return _other_home(env) is True
-
-
-def _other_home(env: Mapping[str, str]) -> bool | None:
     prior = env.get(PROCESS_HOME_ENV)
     if not isinstance(prior, str) or not os.path.isabs(prior):
         return False
@@ -105,7 +102,7 @@ def _other_home(env: Mapping[str, str]) -> bool | None:
     )
 
 
-def pid_belongs_to_another_home(pid: int) -> bool:
+def pid_belongs_to_another_home(pid: int) -> bool | None:
     """For recorded servers with their own identity proofs, apply just the live-home veto."""
     try:
         env = psutil.Process(pid).environ()
@@ -224,12 +221,17 @@ def process_identity_is_foreign(expected: PersistedProcessIdentity, live: Proces
 def process_identity_recycled(expected: PersistedProcessIdentity, live: ProcessIdentity) -> bool:
     """Whether the recorded pid now provably belongs to another process.
 
-    Only a different birth time AND a readable environment without the matching
-    marker says so; a marker match wins over a shifted birth time, and an
-    unreadable marker proves nothing either way.
+    A matching marker wins over a shifted birth time. With the environment
+    denied, only a different real UID or a distinct Windows creation stamp
+    proves reuse. POSIX wall-clock birth times can shift under a live worker.
     """
 
-    return live.marker_readable and live.create_time != expected.create_time and not _marker_matches(expected, live)
+    if not live.marker_readable:
+        return live.other_user or (
+            os.name == "nt" and math.isfinite(live.create_time) and live.create_time > 0
+            and abs(live.create_time - expected.create_time) > 1.0
+        )
+    return live.create_time != expected.create_time and not _marker_matches(expected, live)
 
 
 def _open_process_identity(pid: int) -> tuple[psutil.Process, ProcessIdentity]:
@@ -237,11 +239,11 @@ def _open_process_identity(pid: int) -> tuple[psutil.Process, ProcessIdentity]:
     create_time = float(process.create_time())
     worker_fingerprint = None
     marker_readable = True
-    other_home = False
+    other_user = False
     try:
         env = process.environ()
         marker = env.get(PROCESS_IDENTITY_ENV)
-        other_home = _other_home(env)
+        other_home = process_belongs_to_another_home(env)
     except (psutil.NoSuchProcess, ProcessLookupError):
         # A readable creation time does not prove the process is still alive:
         # Windows can retain its process object after the native handle wait.
@@ -251,6 +253,12 @@ def _open_process_identity(pid: int) -> tuple[psutil.Process, ProcessIdentity]:
     except (psutil.Error, OSError):
         marker = None
         marker_readable = False
+        other_home = None  # The same denied read hid the home stamp too.
+        if os.name != "nt":
+            try:
+                other_user = process.uids().real != os.getuid()
+            except (psutil.Error, OSError, AttributeError):
+                pass  # No readable owner is not evidence of a stranger.
     if isinstance(marker, str) and marker:
         worker_fingerprint = fingerprint_process_marker(marker)
     return process, ProcessIdentity(
@@ -260,17 +268,20 @@ def _open_process_identity(pid: int) -> tuple[psutil.Process, ProcessIdentity]:
         marker_readable=marker_readable,
         other_home=other_home is True,
         home_readable=other_home is not None,
+        other_user=other_user,
     )
 
 
 class _RecoveryReads:
     """One retry budget per tree, shared by discovery, TERM and KILL. Never cache proof."""
 
-    def __init__(self, logger: logging.Logger, label: str, expected: PersistedProcessIdentity) -> None:
+    def __init__(
+        self, logger: logging.Logger, label: str, expected: PersistedProcessIdentity, *, retry_reads: bool = True,
+    ) -> None:
         self.expected = expected
         self.logger = logger
         self.label = label
-        self.delays = iter((0.05, 0.2, 0.55))
+        self.delays = iter((0.05, 0.2, 0.55) if retry_reads else ())
         self.remaining = 1.0
 
     def retry(self) -> bool:
@@ -293,6 +304,8 @@ class _RecoveryReads:
         # No home lookup can turn a different marker into ours.
         if live.marker_readable and (live.home_readable or not _marker_matches(self.expected, live)):
             return process, live
+        if pid == self.expected.pid and process_identity_recycled(self.expected, live):
+            return process, live  # Only the leader can be compared with its recorded birth.
         return None
 
     def open(self, pid: int) -> tuple[psutil.Process, ProcessIdentity]:
@@ -304,7 +317,9 @@ class _RecoveryReads:
 
     def mismatch(self, live: ProcessIdentity) -> None:
         reason = "another marker" if live.worker_fingerprint else "missing marker"
-        if live.other_home and _marker_matches(self.expected, live):
+        if not live.marker_readable:
+            reason = "recycled pid"
+        elif live.other_home and _marker_matches(self.expected, live):
             reason = "another home"
         self.logger.warning("%s pid=%s: %s", self.label, live.pid, reason)
 
@@ -552,7 +567,10 @@ def process_group_identity_status(
     *,
     recovery: _RecoveryReads | None = None,
 ) -> str:
-    """Return match, foreign, mismatch, or unknown for a persisted process group."""
+    """Return match, foreign, home_unknown, mismatch, or unknown for a persisted group.
+
+    A marker with an unreadable home still proves activity, not authority to signal.
+    """
     if (
         os.name == "nt"
         or not isinstance(pgid, int)
@@ -567,6 +585,8 @@ def process_group_identity_status(
     try:
         for live_identity in _group_identities(pgid, recovery):
             if live_identity is not None and _marker_matches(expected_identity, live_identity):
+                if not live_identity.home_readable:
+                    return "home_unknown"
                 if recovery and live_identity.other_home:
                     recovery.mismatch(live_identity)
                 return "foreign" if live_identity.other_home else "match"
@@ -972,7 +992,8 @@ def orphaned_process_tree_presence(
     copy, but for different reasons and with different remedies -- one is a running
     process, the other is a pass that could not look -- and only ``gone`` is proof
     that the recorded tree has stopped, which is what lets a caller both proceed and
-    retire the record.
+    retire the record. On Windows there is no process group to consult: an
+    occupied pid with an unreadable marker is uncertain unless reuse is proved.
     """
 
     if not isinstance(expected_identity, PersistedProcessIdentity):
@@ -986,7 +1007,11 @@ def orphaned_process_tree_presence(
         return "unknown"
     if liveness == "alive":
         live_identity = inspect_process_identity(pid)
-        if live_identity is None:
+        if live_identity is not None and not live_identity.marker_readable:
+            # An isolated group's number cannot be reissued as a pid while
+            # the old group survives. A new occupant proves the tree is gone.
+            return "gone" if process_identity_recycled(expected_identity, live_identity) else "unknown"
+        if live_identity is None or not live_identity.home_readable:
             # Occupied, but unreadable: cannot show it is ours, cannot show it is not.
             return "unknown"
         if process_identity_matches(expected_identity, live_identity):
@@ -1010,6 +1035,7 @@ def reap_orphaned_process_tree(
     label: str,
     *,
     expected_identity: PersistedProcessIdentity,
+    retry_reads: bool = True,
 ) -> ProcessReapOutcome:
     """Kill whatever is left of a managed tree whose owner died, by identity.
 
@@ -1036,7 +1062,7 @@ def reap_orphaned_process_tree(
     if not isinstance(expected_identity, PersistedProcessIdentity):
         return "gone"
     pid = expected_identity.pid
-    recovery = _RecoveryReads(logger, label, expected_identity)
+    recovery = _RecoveryReads(logger, label, expected_identity, retry_reads=retry_reads)
     try:
         _, live = recovery.open(pid)
     except (psutil.NoSuchProcess, ProcessLookupError):
@@ -1157,8 +1183,14 @@ def processes_carrying_marker(
         except UnicodeError:
             continue
         if fingerprint is not None and hmac.compare_digest(fingerprint, worker_fingerprint):
-            if not local_only or not process_belongs_to_another_home(env):
-                found.append(process)
+            if local_only:
+                other_home = process_belongs_to_another_home(env)
+                if other_home is None:
+                    unknown = True  # Keep the receipt; absence was not proved.
+                    continue
+                if other_home:
+                    continue
+            found.append(process)
     if unknown:
         raise PermissionError("process marker absence is unconfirmed")
     return found

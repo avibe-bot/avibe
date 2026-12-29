@@ -304,7 +304,8 @@ def thread(conn, book, names, uid, *, before=None, alone=False, strangers=True) 
             later_until=facts.get("later_until"), missing=facts.get("missing", []), more_missing=facts.get("more_missing", 0), cut=facts.get("cut", False), **_sent(head),
             **(_question(conn, scope, row) if head["state"] == "asks" else {}),
             # An ordinary mail of ours as it goes, or went. The page builds its own elements of it by its list of tags; without it the text is all there is.
-            **(dict(html=page) if row.digest is not None and (page := mail_sending.formatted(conn, row.id, bool(row.approved))) else {}),
+            # And without a text there is none: he took it back, under a version that left the page behind.
+            **(dict(html=page) if row.digest is not None and row.body and (page := mail_sending.formatted(conn, row.id, bool(row.approved))) else {}),
             # Of ours, under which name, address and subject it goes: none need be that of the thread, nor what its partner is called by now.
             **({"from": row.from_addr.removesuffix(mail._SUFFIX), "fromName": row.display or None, "subject": row.subject,
                 "otherSubject": mail_threads.matter(row.subject) != mail_threads.matter(summary[0]["subject"])} if head["mine"] else dict(reason=head["reason"], replyTo=json.loads(row.outside).get("reply_to") if row.outside else None))))

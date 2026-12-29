@@ -48,7 +48,8 @@ def _check_label(conn, book, label, name=None):
         raise MailError("already_friend", avibe=label, state="blocked" if known.blocked_at else known.state)
 
 
-def propose(conn, book: Friends, session: str, address: str, note: str) -> dict:
+def propose(conn, book: Friends, session: str, address: str, note: str, *, topic: str | None = None) -> dict:
+    """``topic``: where its user spoke last in the Turn that proposes. The card stands there."""
     bot = mail._sender(conn, session)
     if not mail_names.writer(conn, bot):
         raise MailError("no_own_mailbox")
@@ -64,7 +65,7 @@ def propose(conn, book: Friends, session: str, address: str, note: str) -> dict:
     address = f"{name}@{label}"
     uid = grants._put(conn, book.scope, "proposal", label, dict(address=address, bot=bot, session=session, reason=note),
                       now, due=now + grants.LIFETIME)
-    mail_key_notices.ask(conn, book.scope, "propose:", label, uid, address, now, again=grants.LIFETIME, name=mail_names._bots(conn).get(bot) or (None if bot == "main" else bot))
+    mail_key_notices.proposed(conn, book.scope, label, uid, bot, address, topic, now)
     return {"to": address}
 
 

@@ -340,6 +340,10 @@ def test_the_message_names_the_letter_and_nothing_twice(out, monkeypatch):
     assert asyncio.run(mail_send_cards.post(out.homes.use("Two").engine, row, lambda key, **facts: json.dumps(dict(facts, key=key))))
     (session, kind, text, native, names), = said
     assert (session, kind, native, names) == ("ses_bob", "result", "mail-send:L1", {"mail_send": "L1"}) and json.loads(text) == dict(name="bob", address=WU, subject="A photo", key="mail.notice.asksToSend")
+    said.clear()  # The same road for somebody a partner proposes: the message says which address it was, the page whether it stands in Contacts by now.
+    assert asyncio.run(mail_send_cards.propose(out.homes.use("Two").engine, "P1", "bob", "vibey@rk", None, lambda key, **facts: json.dumps(dict(facts, key=key))))
+    (session, kind, text, native, names), = said
+    assert (session, kind, native, names) == ("ses_bob", "result", "mail-propose:P1", {"mail_proposal": "P1", "address": "vibey@rk"}) and json.loads(text) == dict(name="bob", address="vibey@rk", key="mail.notice.friendProposed")
 
 
 def test_no_partner_says_yes_to_itself(management_http, monkeypatch):  # noqa: F811

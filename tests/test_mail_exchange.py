@@ -70,7 +70,7 @@ class Homes:
             engine = get_cached_sqlite_engine()
             tables = [t for t in models.metadata.tables.values() if t.name.startswith("mail_")]
             models.metadata.create_all(engine, tables=[models.state_meta, models.agents, models.scopes, models.agent_sessions,
-                                                       models.runtime_records, models.agent_messages, *tables])
+                                                       models.runtime_records, models.agent_messages, *tables, models.session_turns, models.message_deliveries, models.messages])
             with engine.begin() as conn:
                 _seed(conn)
             self.services[name] = MailExchange(engine)

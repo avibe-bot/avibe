@@ -100,7 +100,10 @@ export function switcherViewProps(fixture: DesktopInstanceFixture): InstanceSwit
   if (fixture.state === 'loading') state.catalog.status = 'loading';
   if (fixture.state === 'list-error') state.catalog.status = 'error';
   const target = { kind: 'remote' as const, name: 'Studio', instance_id: 'studio', canonical_origin: 'https://studio-app.avibe.bot' };
-  if (fixture.state === 'switching') state.connection = { ...state.connection, status: 'switching', pending: target };
+  if (fixture.state === 'switching') {
+    state.connection = { ...state.connection, status: 'switching', pending: target };
+    state.instance_switch = { instance_id: 'studio', name: 'Studio', phase: 'loading_workbench', slow: true, retryable: true, error_code: null };
+  }
   if (fixture.state === 'offline') {
     state.connection = { status: 'remote_unreachable', committed: target, pending: null };
     state.current_instance = state.catalog.instances.find((item) => item.id === target.instance_id) ?? null;

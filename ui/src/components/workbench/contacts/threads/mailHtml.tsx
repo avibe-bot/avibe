@@ -141,7 +141,6 @@ function parseMailHtml(page: string, files: readonly LetterFile[] = []): ParsedM
         link
         || inlineFiles.has(n)
         || !file
-        || !file.picture
         || file.name !== unescapeEntities(imageAlt)
         || !allowed.has('')
         || parent === 'code'
@@ -219,6 +218,7 @@ function renderNodes(nodes: readonly MailHtmlNode[], prefix = ''): ReactNode[] {
     if (node.kind === 'void') return createElement(node.tag, { key });
     if (node.kind === 'img') {
       const cleanAlt = sanitizeDisplayText(node.alt);
+      // The file is gone, or no picture any more: its name in words. The rest of the mail is still as it went out.
       if (!node.file.id || !node.file.picture) {
         return <span key={key} className="text-muted">{cleanAlt}</span>;
       }
@@ -252,6 +252,11 @@ function renderNodes(nodes: readonly MailHtmlNode[], prefix = ''): ReactNode[] {
           <table>{children}</table>
         </div>
       );
+    }
+    if (node.tag === 'ol') {
+      // A long number (1986.) stands left of its words, and a card cuts off what is left of the list.
+      const digits = Math.max(1, ...node.children.map((item) => (typeof item !== 'string' && item.kind === 'el' && item.value !== undefined ? String(item.value).length : 1)));
+      return createElement('ol', { key, ...(digits > 1 ? { style: { paddingLeft: `calc(${digits}ch + 1em)` } } : {}) }, ...children);
     }
     if (node.tag === 'li' && node.value !== undefined) {
       return createElement('li', { key, value: node.value }, ...children);

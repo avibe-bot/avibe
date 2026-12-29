@@ -321,7 +321,8 @@ function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: {
           onClick={() => setWhole(true)}
           className="self-start text-xs font-medium text-mint-ink underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          {cutByLines ? t('contacts.mail.send.wholeText', { count: lines.length - SHOWN }) : t('contacts.mail.send.showAll')}
+          {/* How many lines follow is known of a bare text alone: this one is cut by its height. */}
+          {cutByLines && !hasHtml ? t('contacts.mail.send.wholeText', { count: lines.length - SHOWN }) : t('contacts.mail.send.showAll')}
         </button>
       ) : null}
       <LetterFiles

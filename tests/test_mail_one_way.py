@@ -23,6 +23,12 @@ from tests.test_mail_strangers import _open, _rows, _wakes
 WORK, OUT = models.mail_friend_work.c, models.mail_outbox.c
 
 
+@pytest.fixture(autouse=True)
+def since_ever(monkeypatch):
+    """The clock of these homes stands before the day from which on a letter can be new to him."""
+    monkeypatch.setattr("core.mail_pages.SINCE", "")
+
+
 class Cut(BaseException):
     """The power is gone. Nothing in between can catch it and go on."""
 
