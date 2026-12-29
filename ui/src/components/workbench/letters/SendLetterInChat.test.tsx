@@ -227,6 +227,27 @@ describe('a letter that waits, in the chat', () => {
       expect(screen.queryByRole('button', { name: '发送' })).toBeNull();
       expect(screen.queryByText('等你发送')).toBeNull();
     });
+
+    it('looks again by itself how far it got, until that is known', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      state.letter = { ...state.letter, state: undefined, asksWhy: undefined, delivery: { state: 'waiting', reason: null, uncertain: false } };
+      show();
+      await waitFor(() => expect(document.querySelector('[data-letter-delivery="waiting"]')).toBeTruthy());
+      state.letter = { ...state.letter, delivery: { state: 'failed', reason: 'rate_limited', uncertain: false } };
+      await act(async () => { await vi.advanceTimersByTimeAsync(61_000); });
+      // Nobody is told that it may have arrived: it surely did not go.
+      await waitFor(() => expect(document.querySelector('[data-letter-delivery="notSent"]')).toBeTruthy());
+      const asked = state.asked;
+      await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+      expect(state.asked).toBe(asked);
+    });
+
+    it('does not say that somebody is not in Contacts who has become a friend', async () => {
+      state.letter = waits({ who: { ...BOB, kind: 'friend', id: null } });
+      show();
+      expect(await screen.findByRole('button', { name: '发送' })).toBeTruthy();
+      expect(screen.queryByText(/不在通讯录里/)).toBeNull();
+    });
   });
 
   it('stands where the message that names it stands', () => {

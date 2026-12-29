@@ -41,14 +41,14 @@ _HELP_MAILBOX = _HELP.replace(
     "and run_id (null when no Run is created)", "run_id (null when no Run is created) and, for a letter, outcome: accepted, taken, waiting, waiting_for_your_user or not_certain",
 ).replace(
     "Send a message to a Bot or a Session of this Avibe.",
-    "Send a message to a Bot or a Session of this Avibe, or a letter to another one.",
+    "Send a message to a Bot or a Session of this Avibe, or a letter to another one. To one that is no friend it goes when your user presses Send.",
 ).replace(
     "bound to you), or product/50414",
     "bound to you), qa@harbor (on another Avibe), or product/50414",
 ).replace("the other has not read yet", "the other has not read yet, a letter only until it leaves this Avibe")
 
 _HELP_ORDINARY = _HELP_MAILBOX.replace(
-    "or a letter to another one.", "a letter to another one, or an ordinary mail. To an address that is not among your user's contacts it goes when they press Send.",
+    "or a letter to another one. To one that is no friend it goes when your user presses Send.", "a letter to another one, or an ordinary mail. To an address that is not among your user's contacts it goes when they press Send.",
 ).replace(
     "qa@harbor (on another Avibe), or product/50414", "qa@harbor (on another Avibe), li@acme.example (ordinary mail), or product/50414",
 ).replace(
@@ -555,7 +555,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
         "outside_address": "ordinary mail comes in here, but none can be sent yet.",
         "only_ordinary": "--subject and --file are for ordinary mail; a letter to another Avibe has only its text.",
         "no_subject": "an ordinary mail needs a subject: --subject 'What it is about'.",
-        "too_many_waiting": f"{payload.get('limit')} mails of yours already wait for your user to press Send. Let them look at those first.",
+        "too_many_waiting": f"{payload.get('limit')} letters and mails of yours already wait for your user to press Send. Let them look at those first.",
         "unproven_answer": f"nothing proves that {shown} wrote that mail, so it cannot be answered. To write to them anew: `vibe send {shown} --subject 'What it is about'`.",
         "too_many_files": f"at most {payload.get('limit')} files go with one mail.",
         "files_too_large": "the files are larger than 3 MB together.",

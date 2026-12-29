@@ -40,8 +40,10 @@ def _count(facts, path):
 
 
 def _replaced(c):
-    """An ordinary mail that its partner took back before it went. Its card in the chat says so; 「邮件」 has no row for what never was a mail."""
-    return select(outbox.c.row_id).join(sending, sending.c.row_id == outbox.c.row_id).where(outbox.c.row_id == c.id, outbox.c.reason == "taken_back").exists()
+    """An ordinary mail, or a letter to an Avibe that is no friend, that its partner took back before it went. Its card in the chat says so;
+    「邮件」 has no row for what never was one."""
+    return select(outbox.c.row_id).outerjoin(sending, sending.c.row_id == outbox.c.row_id).where(
+        outbox.c.row_id == c.id, outbox.c.reason == "taken_back", or_(sending.c.row_id.is_not(None), outbox.c.stranger)).exists()
 
 
 def _heads(conn, sources, keys, *, asked=None) -> dict[str, list]:
@@ -250,7 +252,7 @@ def _sent(row) -> dict:
     told = {key: row[key] for key in ("state", "reason", "uncertain")}
     if row["ordinary"] or told["state"] == "asks":
         return dict(state=told["state"])
-    return dict(state=told["reason"]) if told["reason"] in ("declined", "undecided", "label_changed") else dict(delivery=told)  # He was asked, and it ended there.
+    return dict(state=told["reason"]) if told["reason"] in ("declined", "undecided", "taken_back", "label_changed") else dict(delivery=told)  # He was asked, and it ended there.
 
 
 def _find(conn, scope, uid, strangers) -> tuple[str, list]:

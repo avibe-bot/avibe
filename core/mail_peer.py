@@ -586,6 +586,8 @@ class PeerMailStore:
             validate_peer(peer, self.binding, self.local_label)
             if blocked(conn, self.binding, peer.instance_id):
                 raise MailError(mail_holds.BLOCKED)
+            if mail_friends._entry(conn, asdict(self.binding), "blocked", peer.instance_id):
+                raise MailError("contact_blocked")
             friend = self._friend(conn, peer.instance_id)
             if not self._stranger(conn, friend):
                 self._require_friend(friend, peer.label)

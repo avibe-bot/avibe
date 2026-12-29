@@ -30,7 +30,7 @@ _REMOTE_SEND_MARGIN_SECONDS = 10.0
 _UNQUEUED = frozenset({
     "not_offered", "not_a_bot", "no_own_mailbox", "invalid_address", "outside_address", "not_a_friend", "asked", "no_text",
     "too_large", "reply_name_closed", "unproven_answer", "unread_answer", "hop_limit", "rate_limited", "blocked", "key_changed",
-    "no_mailbox", "mailbox_full", "no_exchange", "not_paired", "pair_again", "later", "instance_access_forbidden",
+    "no_mailbox", "mailbox_full", "no_exchange", "not_paired", "pair_again", "later", "instance_access_forbidden", "too_many_waiting", "contact_blocked",
 })
 
 
@@ -188,7 +188,7 @@ def _send_numbered(exchange, store, sid, target, body, parent, answer, place=(No
     if code not in ("accepted", "taken", "waiting", "asks", "not_confirmed", "unknown"):
         if answer and code == "unread_answer":
             return dict(ok=False, code=code, address=address, number=answer)
-        for key in ("hops", "max_hops", "retry_after", "name", "stranger"):
+        for key in ("hops", "max_hops", "retry_after", "name", "stranger", "limit"):
             if key in reply:
                 fields[key] = reply[key]
         return dict(ok=False, code=code, avibe=target.label, **fields)

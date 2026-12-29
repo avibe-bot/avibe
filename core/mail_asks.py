@@ -123,9 +123,8 @@ def _forbidden(conn, scope: dict, row, label: str) -> str | None:
         return "label_changed"  # He has seen it under the name that this Avibe had then.
     if blocked(conn, Binding(**scope), row.target_id):
         return "blocked"
-    friend = grants._friend(conn, scope, row.target_id)
-    # A friend by now: another way, with a receipt and other limits. The partner writes again, and nobody has to be asked.
-    return "address_changed" if friend and friend.state in grants._ACTIVE else None
+    # A friend by now, or asked to be one: it goes all the same, and is a friend's letter there. He has said yes to it.
+    return "contact_blocked" if grants._entry(conn, scope, "blocked", row.target_id) else None
 
 
 def answered(conn, scope: dict) -> bool:
@@ -183,7 +182,13 @@ def undecided(store: mail.MailStore, uid: str, *, scope: dict) -> None:
 
 def lost(conn, scope: dict, epoch: str) -> bool:
     """Whether there is one of those that `orphans` ends. Asked with every look of the lane, on the index of the states."""
-    return bool(conn.scalar(select(outbox.c.row_id).where(outbox.c.state == "asks", ~_asked(scope, epoch)).limit(1)))
+    return bool(conn.scalar(select(outbox.c.row_id).where(outbox.c.state == "asks", ~_asked(scope, epoch) | _shut_out(scope)).limit(1)))
+
+
+def _shut_out(scope: dict):
+    """He has blocked that Avibe since, wherever he did it: its thread is gone from his page, so he cannot answer this any more."""
+    shut = work.alias("shut")
+    return select(shut.c.id).where(shut.c.kind == "blocked", shut.c.slot == outbox.c.target_id, *(shut.c[key] == value for key, value in scope.items())).exists()
 
 
 def _asked(scope: dict, epoch: str):
@@ -194,6 +199,7 @@ def orphans(conn, scope: dict, epoch: str) -> None:
     """Nobody answers these any more: written under another pairing or for another owner, or an earlier version has taken their question
     away with everything else and left the letter. Asked by what is missing, for such a receipt may name no pairing at all."""
     if lost(conn, scope, epoch):
+        mail.outbox_end(conn, (outbox.c.state == "asks") & _shut_out(scope), "contact_blocked")
         mail.outbox_end(conn, (outbox.c.state == "asks") & ~_asked(scope, epoch), "pairing_reset")
         conn.execution_options(mail_friends_changed=True)
     # And a question whose letter has ended some other way: taken back, its mailbox closed, its receiver blocked. Until then it lies

@@ -1,19 +1,21 @@
 """A letter to an Avibe that is no friend waits for its user. The one promise: nothing reaches avibe.bot without his yes to that very text."""
 import json
 import random
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import pytest
 from sqlalchemy import select
 
-from core import mail, mail_asks, mail_exchange, mail_names
+from core import mail, mail_asks, mail_exchange, mail_friends, mail_names
 from core.mail import Address, MailError
 from core.mail_exchange import Outcome, State
+from core.mail_peer import PeerMailStore
 from storage import models
 from tests.mail_relay_double import stopped
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_friend_settings import _api
-from tests.test_mail_strangers import _open, _pair, _pull, _rows, _send, _wakes, _yes
+from tests.test_mail_peer import _owner
+from tests.test_mail_strangers import _open, _pair, _pull, _rows, _send, _wakes, _yes, shell as shell
 
 outbox, work = models.mail_outbox, models.mail_friend_work
 
@@ -156,16 +158,16 @@ def _shut(homes, what):
         stopped(engine, "letters.strangers")
     elif what == "mailbox closed":
         homes.switch_off("One")
-    elif what == "a friend by now":
-        _api(homes, "One", "add", address="bob@two", confirmed=True)
     with engine.begin() as conn:
         if what == "blocked":
             conn.execute(models.mail_changes.insert().values(**asdict(homes.store("One").binding), instance_id="Two", state="blocked", key_id="k", change_json="{}", overflow=0, created_at="t"))
+        elif what == "blocked by him":
+            mail_friends._put(conn, asdict(homes.store("One").binding), "blocked", "Two", dict(label="two", address="bob", name=None), mail._now())
         elif what == "the partner is off":
             conn.execute(models.agents.update().values(enabled=0))
 
 
-@pytest.mark.parametrize("what", ["off", "mailbox closed", "the partner is off", "a friend by now"])
+@pytest.mark.parametrize("what", ["off", "mailbox closed", "the partner is off", "blocked", "blocked by him"])
 def test_what_forbids_it_by_now_forbids_it_after_his_yes_too(homes, what):
     _open(homes)
     uid = _send(homes, asked=False).row_id
@@ -183,9 +185,51 @@ def test_what_forbids_it_by_now_forbids_it_after_his_yes_too(homes, what):
     assert not homes.relay.strangers and _states(homes)[0][0] == "failed" or what == "off" and not homes.relay.strangers
 
 
-def test_another_key_by_the_time_it_leaves_ends_it(homes):
-    from dataclasses import replace
+@pytest.mark.parametrize("by_now", ["asked", "friend"])
+def test_who_becomes_a_friend_meanwhile_gets_it_all_the_same(homes, by_now):
+    """He reads a stranger's letter, adds him, and then presses Send on the answer: nobody means that it shall not go."""
+    _open(homes)
+    uid = _send(homes, asked=False).row_id
+    if by_now == "asked":
+        _api(homes, "One", "add", address="bob@two", confirmed=True)
+    else:
+        homes.make_friends()
+    assert _yes(homes, "One", uid) == "sending"
+    homes.tick("One")
+    _pull(homes)
+    assert [row.body for row in _rows(homes, "Two")] == ["hello"] and _states(homes)[0][0] in ("accepted", "taken")
 
+
+def test_whom_he_blocks_is_not_written_to_and_what_waits_ends(homes, shell):
+    _open(homes)
+    _send(homes, asked=False)
+    engine, scope = homes.services["One"].engine, asdict(homes.store("One").binding)
+    epoch = homes.services["One"]._scope[0].pairing_epoch
+    with engine.begin() as conn:
+        assert not mail_asks.lost(conn, scope, epoch)
+        mail_friends._put(conn, scope, "blocked", "Two", dict(label="two", address="bob", name=None), mail._now())
+        assert mail_asks.lost(conn, scope, epoch)
+        mail_asks.orphans(conn, scope, epoch)
+    assert _states(homes) == [("failed", "contact_blocked")] and _questions(homes) == []
+    assert shell("One", "send", "bob@two", text="x") == (1, "Not sent: your user has blocked two.\n")
+
+
+def test_the_sixth_is_refused_with_the_reason(homes, shell):
+    _open(homes)
+    for n in range(5):
+        assert shell("One", "send", "bob@two", text=f"letter {n}")[0] == 0
+    code, said = shell("One", "send", "bob@two", text="one more")
+    assert code == 1 and "5 letters and mails of yours already wait for your user to press Send" in said
+
+
+def test_what_the_partner_took_back_stands_nowhere_but_on_its_card(homes, shell):
+    _open(homes)
+    uid = _send(homes, asked=False).row_id
+    assert shell("One", "send", "--withdraw", "bob@two/1")[0] == 0
+    assert _card(homes, uid)["state"] == "taken_back" and _api(homes, "One", "threads")["threads"] == []
+
+
+def test_another_key_by_the_time_it_leaves_ends_it(homes):
     _open(homes)
     uid = _send(homes, asked=False).row_id
     _yes(homes, "One", uid)
@@ -241,14 +285,26 @@ def test_the_next_owner_neither_sends_nor_keeps_what_the_one_before_him_wrote(ho
     assert _states(homes) == [("failed", "pairing_reset")] and _questions(homes) == []
 
 
-def test_nothing_that_ends_what_waits_forgets_what_asks():
-    """The states stand in one place. Whoever writes two of them out again would leave a letter behind that nobody ends."""
-    from pathlib import Path
-
-    root = Path(mail.__file__).resolve().parents[1]
-    wrong = [str(path.relative_to(root)) for folder in ("core", "vibe", "storage") for path in (root / folder).rglob("*.py")
-             if any(pair in path.read_text(encoding="utf-8") for pair in ('("waiting", "held")', '("held", "waiting")', "('waiting', 'held')"))]
-    assert wrong == [] and mail.NOT_GONE == ("waiting", "held", "asks")
+@pytest.mark.parametrize("how", ["its mailbox closes", "its name closes", "another pairing", "a new key that he blocks"])
+def test_whatever_ends_what_waits_ends_what_asks_too(homes, how):
+    """Each of them goes by the states. One that did not know this one would leave a letter that nobody ends. The reset and a new owner
+    have theirs where they are tested."""
+    _open(homes)
+    _send(homes, asked=False)
+    store = homes.store("One")
+    with store.store.engine.begin() as conn:
+        if how == "its mailbox closes":
+            mail_names.close_mailbox(conn, "alice", mail._now())
+        elif how == "its name closes":
+            mail_names.edit(conn, "add", dict(bot="alice", name="desk", writes_from=True))
+            mail_names.edit(conn, "close", dict(bot="alice", name="alice"))
+        elif how == "a new key that he blocks":
+            conn.execute(models.mail_changes.insert().values(**asdict(store.binding), instance_id="Two", state="pending", key_id="k", change_json="{}", overflow=0, created_at="t"))
+    if how == "another pairing":
+        PeerMailStore(store.store, replace(store.binding, local_instance_id="Other"), "one").remember_address("its epoch")
+    elif how == "a new key that he blocks":
+        _owner(store).block("Two")
+    assert _states(homes)[0][0] == "failed"
 
 
 @pytest.mark.parametrize("seed", range(12))
