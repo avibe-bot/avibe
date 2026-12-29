@@ -1,6 +1,7 @@
 import base64
 import asyncio
 import errno
+import contextvars
 import functools
 import gzip
 import hashlib
@@ -6869,6 +6870,10 @@ def _letter_to_quote(session_id: str, quote) -> dict | None:
     return quotable(_projects_engine, context, message_quotes.letter_named(quote), bot_handle_for_session_id(person)) if person else None
 
 
+# He waits until avibe.bot knows it, up to 20 seconds. The pool that every page shares has six threads on a small computer.
+_MAILBOX_OPENINGS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mailbox-opening")
+
+
 @app.get("/api/mail/letters", include_in_schema=False)
 @app.post("/api/mail/letters/fetch", include_in_schema=False)
 @app.get("/api/mail/threads", include_in_schema=False)
@@ -6936,8 +6941,11 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 from vibe.mail_friends import request_friends
                 result, status = await asyncio.to_thread(request_friends, _projects_engine, context, action, data)
             else:
-                result, status = await asyncio.to_thread(request_mailbox, _projects_engine, context, action, data,
-                                                         ring=app.mail_ring)
+                ask = functools.partial(request_mailbox, _projects_engine, context, action, data, ring=app.mail_ring)
+                if action == "open":
+                    result, status = await asyncio.get_running_loop().run_in_executor(_MAILBOX_OPENINGS, contextvars.copy_context().run, ask)
+                else:
+                    result, status = await asyncio.to_thread(ask)
             if road and status == 200:
                 # No address: the entry has it, and its number leads there.
                 logger.info("Mail: %s, %s, entry %s", path, road, result.get("id") or data.get("id") or data.get("bot"))
