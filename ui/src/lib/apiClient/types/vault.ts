@@ -4,6 +4,7 @@ import type {
   PasskeyRotateMode,
   PasskeyRotateRecordInput,
   PasskeyRotateRegistration,
+  PasskeyRotateRevokeSampleRecord,
   PasskeyRotateRewrappedRecord,
   PasskeyRotateRollbackRootMeta,
   PasskeyRotateSampleRecord,
@@ -434,6 +435,7 @@ export interface VaultPasskeyChangeAuthorizeResult {
   vault_user_handle?: string;
   authz_registration_options?: VaultWebAuthnRegistrationOptions;
   records?: PasskeyRotateRecordInput[];
+  sample_record?: PasskeyRotateRevokeSampleRecord | null;
   code?: string;
   message?: string;
 }

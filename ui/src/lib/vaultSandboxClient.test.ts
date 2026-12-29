@@ -1,10 +1,16 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import i18next from 'i18next';
 
 import { VaultSandboxClient, authorizationWindowFeatures, openVaultAuthorizationWindow, resetVaultSandboxClient } from './vaultSandboxClient';
 import { sandboxMessage, stubBlankPopup, stubReleaseFetch } from './__fixtures__/vaultSandboxTransport';
-import { VAULT_SANDBOX_EXPECTED_BUILD_HASH, VAULT_SANDBOX_ORIGIN, VAULT_SANDBOX_VERSION } from './vaultSandboxManifest';
+import {
+  VAULT_SANDBOX_EXPECTED_BUILD_HASH,
+  VAULT_SANDBOX_IFRAME_URL,
+  VAULT_SANDBOX_ORIGIN,
+  VAULT_SANDBOX_VERSION,
+} from './vaultSandboxManifest';
 import type { VaultConfirmSurface } from './vaultConfirmSurface';
 import type { PolicyDowngradeContext } from './vaultSigningPolicy';
 import vectors from './__fixtures__/policy-downgrade-wire-vectors.json';
@@ -1261,4 +1267,234 @@ describe('VaultSandboxClient authorizeStandardReveal', () => {
       }),
     ).rejects.toMatchObject({ code: 'passkey_rotate_result_invalid' });
   });
+});
+
+// Built vault-sandbox forbids any query string on its versioned document URL. Cold reloads reuse
+// the still-open popup by hopping through `about:blank` to unload Sandbox #1, then navigating to
+// the clean fragment-only sandbox URL for Sandbox #2.
+describe('VaultAuthorizationWindow cold reload via about:blank', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function setupSandbox2Client() {
+    const iframe = document.createElement('iframe');
+    document.body.appendChild(iframe);
+    const instance = Object.create(VaultSandboxClient.prototype) as TestVaultSandboxClient;
+    Object.assign(instance, {
+      iframe,
+      backdrop: null,
+      pending: new Map(),
+      readyPromise: Promise.resolve({}),
+      handshaken: true,
+      modalVisible: false,
+      interactiveRequests: new Set(),
+      surfaceRefreshTimer: null,
+    });
+    const postMessage = vi.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation(() => undefined);
+    return { instance, postMessage };
+  }
+
+  function makeCrossOriginPopup() {
+    let crossOrigin = false;
+    let currentHref = 'about:blank';
+    let blankReadyState: DocumentReadyState = 'complete';
+    const blankDoc = document.implementation.createHTMLDocument('');
+    Object.defineProperty(blankDoc, 'readyState', {
+      configurable: true,
+      get: () => blankReadyState,
+    });
+    const securityError = (): never => {
+      throw new DOMException('Blocked a frame with origin from accessing a cross-origin frame.', 'SecurityError');
+    };
+    const replace = vi.fn((nextUrl: string) => {
+      if (nextUrl.startsWith(VAULT_SANDBOX_ORIGIN)) {
+        crossOrigin = true;
+        currentHref = nextUrl;
+      }
+    });
+    const location = {
+      get href(): string {
+        if (crossOrigin) securityError();
+        return currentHref;
+      },
+      replace,
+    };
+    const popup = {
+      closed: false,
+      location,
+      get document(): Document {
+        if (crossOrigin) securityError();
+        return blankDoc;
+      },
+      close: vi.fn(function () { popup.closed = true; }),
+    };
+    vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window);
+    return {
+      popup,
+      blankDoc,
+      replace,
+      commitSameOriginAboutBlank(readyState: DocumentReadyState = 'complete') {
+        crossOrigin = false;
+        currentHref = 'about:blank';
+        blankReadyState = readyState;
+      },
+    };
+  }
+
+  function assertCleanSandboxUrl(rawUrl: string, expectedId: string): void {
+    const url = new URL(rawUrl);
+    expect(url.origin + url.pathname).toBe(VAULT_SANDBOX_IFRAME_URL);
+    expect(url.search).toBe('');
+    const hashParams = new URLSearchParams(url.hash.slice(1));
+    expect(hashParams.get('mode')).toBe('authorize');
+    expect(hashParams.get('id')).toBe(expectedId);
+  }
+
+  it('hops through about:blank on fast same-origin commit and navigates with fragment-only URL (no query string)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+    vi.spyOn(i18next, 't').mockReturnValue('Loading secure window...' as never);
+    stubReleaseFetch();
+    const { popup, blankDoc, replace, commitSameOriginAboutBlank } = makeCrossOriginPopup();
+
+    const firstWindow = openVaultAuthorizationWindow()!;
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+    assertCleanSandboxUrl(replace.mock.calls[0][0], firstWindow.id);
+    blankDoc.body.replaceChildren();
+    blankDoc.title = '';
+
+    const reloadSameWindow = firstWindow.detachForColdReload?.();
+    expect(reloadSameWindow).toBeTypeOf('function');
+    resetVaultSandboxClient();
+    expect(popup.closed).toBe(false);
+
+    replace.mockClear();
+    const reloaded = reloadSameWindow!()!;
+    expect(reloaded).not.toBeNull();
+    // Immediately hops to about:blank first; does not navigate to Sandbox #2 while still cross-origin.
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+
+    const { instance, postMessage } = setupSandbox2Client();
+    const pending = instance.request<{ verified: boolean }>(
+      'verifyReplacementPasskey',
+      {},
+      { interactive: true, authorizationWindow: reloaded.id },
+    );
+    await vi.advanceTimersByTimeAsync(15);
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // Same-origin about:blank while still loading does not resolve prematurely.
+    commitSameOriginAboutBlank('loading');
+    await vi.advanceTimersByTimeAsync(15);
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // Browser finishes committing same-origin about:blank well before the 250ms opaque fallback.
+    commitSameOriginAboutBlank('complete');
+    await vi.advanceTimersByTimeAsync(15);
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(2));
+
+    expect(blankDoc.body.querySelector('p')?.textContent).toBe('Loading secure window...');
+    expect(blankDoc.title).toBe('Loading secure window...');
+    expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+    assertCleanSandboxUrl(replace.mock.calls[1][0], reloaded.id);
+
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const [wire] = postMessage.mock.calls[0];
+    expect(wire).toMatchObject({ op: 'verifyReplacementPasskey', authorizationWindow: reloaded.id });
+    const req = instance.pending.get((wire as { id: string }).id)!;
+    window.clearTimeout(req.timer);
+    req.resolve({ verified: true });
+    await expect(pending).resolves.toEqual({ verified: true });
+    reloaded.close();
+  });
+
+  it('falls back after the bounded timer when about:blank stays opaque/cross-origin and still navigates without query params', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+    stubReleaseFetch();
+    const { replace } = makeCrossOriginPopup();
+
+    const firstWindow = openVaultAuthorizationWindow()!;
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+
+    const reloadSameWindow = firstWindow.detachForColdReload!()!;
+    resetVaultSandboxClient();
+    replace.mockClear();
+
+    const reloaded = reloadSameWindow()!;
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+
+    const { instance, postMessage } = setupSandbox2Client();
+    const pending = instance.request<{ verified: boolean }>(
+      'verifyReplacementPasskey',
+      {},
+      { interactive: true, authorizationWindow: reloaded.id },
+    );
+
+    // Still waiting before the 250ms opaque-origin fallback elapses.
+    await vi.advanceTimersByTimeAsync(200);
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // At 250ms the bounded fallback resolves and navigates to clean fragment-only sandbox URL.
+    await vi.advanceTimersByTimeAsync(60);
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(2));
+    expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+    assertCleanSandboxUrl(replace.mock.calls[1][0], reloaded.id);
+
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const [wire] = postMessage.mock.calls[0];
+    const req = instance.pending.get((wire as { id: string }).id)!;
+    window.clearTimeout(req.timer);
+    req.resolve({ verified: true });
+    await expect(pending).resolves.toEqual({ verified: true });
+    reloaded.close();
+  });
+
+  it.each(['reset', 'popup-close', 'handle-close'] as const)(
+    'rejects cleanly with sandbox_reset and never navigates to sandbox on %s during the about:blank hop',
+    async (mode) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+      stubReleaseFetch();
+      const { popup, replace } = makeCrossOriginPopup();
+
+      const firstWindow = openVaultAuthorizationWindow()!;
+      await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+
+      const reloadSameWindow = firstWindow.detachForColdReload!()!;
+      resetVaultSandboxClient();
+      replace.mockClear();
+
+      const reloaded = reloadSameWindow()!;
+      expect(replace).toHaveBeenCalledTimes(1);
+      expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+
+      const { instance, postMessage } = setupSandbox2Client();
+      const pending = instance.request(
+        'verifyReplacementPasskey',
+        {},
+        { interactive: true, authorizationWindow: reloaded.id },
+      );
+      const rejection = expect(pending).rejects.toMatchObject({ code: 'sandbox_reset' });
+
+      // Let send() attach to authorization.ready while about:blank unload is still polling.
+      await vi.advanceTimersByTimeAsync(15);
+      expect(replace).toHaveBeenCalledTimes(1);
+
+      if (mode === 'reset') resetVaultSandboxClient();
+      if (mode === 'popup-close') popup.closed = true;
+      if (mode === 'handle-close') reloaded.close();
+
+      await vi.advanceTimersByTimeAsync(300);
+      await rejection;
+
+      expect(replace).toHaveBeenCalledTimes(1);
+      expect(replace).toHaveBeenNthCalledWith(1, 'about:blank');
+      expect(postMessage).not.toHaveBeenCalled();
+      expect(popup.closed).toBe(true);
+    },
+  );
 });
