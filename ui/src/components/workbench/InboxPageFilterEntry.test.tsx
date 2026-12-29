@@ -1,10 +1,10 @@
 /* @vitest-environment jsdom */
 
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import type { InboxSession } from '../../context/ApiContext';
-import { readInboxFilter, writeInboxFilter } from '../../lib/inboxFilterMemory';
+import { keepInboxTab } from '../../lib/inboxFilterMemory';
 import { InboxPage } from './InboxPage';
 
 const feed = vi.hoisted(() => ({
@@ -41,13 +41,11 @@ const row = (id: number): InboxSession => ({
   preview_at: null, unread_count: 0, unread: false,
 });
 
-// Stands in for any caller that records the tab it wants and then navigates to
-// /inbox — the sidebar peek's "unread is outside this preview" link does exactly
-// this. Rendered beside the page so the navigation lands on the route the page
-// is already mounted on, which is the case a fresh mount never exercises.
+// Stands in for the sidebar's ways to the Inbox. Rendered beside the page so the navigation lands on
+// the route the page is already mounted on, which is the case a fresh mount never exercises.
 function ReEnter() {
   const navigate = useNavigate();
-  return <button onClick={() => { writeInboxFilter('unread'); navigate('/inbox'); }}>Re-enter</button>;
+  return <button onClick={() => navigate('/inbox')}>Re-enter</button>;
 }
 
 const visibleRows = () => document.querySelectorAll('[data-inbox-session-id]').length;
@@ -64,21 +62,22 @@ function mount() {
 
 afterEach(() => {
   cleanup();
+  keepInboxTab('default', 'unread');
   window.localStorage.clear();
 });
 
-it('honours a tab recorded just before navigating to the inbox it is already on', () => {
+it('opens Unread for whoever comes to the inbox it is already on', () => {
   feed.inboxSessions = [0, 1, 2].map(row);
   feed.unreadBySession = { 'session-1': 1 };
   feed.unreadLoaded = true;
   feed.feedStatus = 'loaded';
-  writeInboxFilter('all');
+  keepInboxTab('default', 'all');
   mount();
   expect(visibleRows()).toBe(3);
 
   fireEvent.click(screen.getByText('Re-enter'));
-  // Same route, so React Router keeps this page mounted and the mount-time
-  // resolve never runs again. Re-entering still has to mean what entering means.
+  // Same route, so React Router keeps this page mounted. Re-entering still has to mean what
+  // entering means.
   expect(visibleRows()).toBe(1);
 });
 
@@ -116,15 +115,14 @@ it('stays on Unread when the last unread conversation is read', () => {
   expect(screen.getByText('workbench.inbox.allClearTitle')).toBeTruthy();
 });
 
-it.each(['unread', 'all'] as const)('keeps a chosen %s after hours away, in the background or on another page', (chosen) => {
+it.each(['unread', 'all'] as const)('keeps a chosen %s after hours in the background', (chosen) => {
   feed.inboxSessions = [0, 1, 2].map(row);
   feed.unreadBySession = {};
   feed.unreadLoaded = true;
   feed.feedStatus = 'loaded';
-  // As an older version left it, hours ago.
-  window.localStorage.setItem('vibe-remote:inbox-filter', JSON.stringify({ tab: chosen, leftAt: Date.now() - 5 * 3_600_000 }));
   const selected = chosen === 'all' ? 'filterAll' : 'filterUnread';
-  const view = render(page());
+  render(page());
+  fireEvent.click(screen.getByRole('tab', { name: new RegExp(`workbench.inbox.${selected}`) }));
   expect(tab(selected)).toBe('true');
 
   const visibility = vi.spyOn(document, 'visibilityState', 'get');
@@ -134,9 +132,6 @@ it.each(['unread', 'all'] as const)('keeps a chosen %s after hours away, in the 
   now.mockReturnValue(new Date().getTime() + 5 * 3_600_000);
   visibility.mockReturnValue('visible');
   fireEvent(document, new Event('visibilitychange'));
-  expect(tab(selected)).toBe('true');
-  view.unmount();
-  render(page());
   expect(tab(selected)).toBe('true');
   now.mockRestore();
   visibility.mockRestore();
@@ -171,7 +166,7 @@ it('does not move while the counts load: neither with nothing unread nor when th
   // The other tab still shows what is there.
   fireEvent.click(screen.getByRole('tab', { name: /workbench.inbox.filterAll/ }));
   expect(visibleRows()).toBe(3);
-  expect(readInboxFilter()).toBe('all');
+  expect(tab('filterAll')).toBe('true');
 });
 
 it('never says all caught up beside an unread count whose conversation is not here yet', () => {
@@ -201,7 +196,7 @@ it('supports arrow-key navigation and roving tabindex on the two-word tablist', 
   feed.unreadBySession = { 'session-1': 1 };
   feed.unreadLoaded = true;
   feed.feedStatus = 'loaded';
-  writeInboxFilter('unread');
+  keepInboxTab('default', 'unread');
   mount();
   const unreadTab = screen.getByRole('tab', { name: /workbench.inbox.filterUnread/ });
   const allTab = screen.getByRole('tab', { name: 'workbench.inbox.filterAll' });
@@ -218,4 +213,52 @@ it('supports arrow-key navigation and roving tabindex on the two-word tablist', 
   fireEvent.keyDown(allTab, { key: 'ArrowLeft' });
   expect(unreadTab.getAttribute('aria-selected')).toBe('true');
   expect(document.activeElement).toBe(unreadTab);
+});
+
+describe('the tab belongs to the visit', () => {
+  function Elsewhere() {
+    const navigate = useNavigate();
+    return <>
+      <button onClick={() => navigate('/chat/b')}>Another chat</button>
+      <button onClick={() => navigate('/projects')}>Workbench</button>
+      <button onClick={() => navigate('/inbox')}>Inbox</button>
+      <button onClick={() => navigate(-1)}>Back</button>
+    </>;
+  }
+  const press = (name: string) => fireEvent.click(screen.getByText(name));
+  const start = () => {
+    feed.inboxSessions = [0, 1, 2].map(row);
+    feed.unreadBySession = { 'session-1': 1 };
+    feed.unreadLoaded = true;
+    feed.feedStatus = 'loaded';
+    render(
+      <MemoryRouter initialEntries={['/projects']}>
+        <Routes>
+          <Route path="/inbox" element={<InboxPage onOpenSearch={() => {}} />} />
+          <Route path="*" element={null} />
+        </Routes>
+        <Elsewhere />
+      </MemoryRouter>,
+    );
+    press('Inbox');
+    expect(tab('filterUnread')).toBe('true');
+    fireEvent.click(screen.getByRole('tab', { name: 'workbench.inbox.filterAll' }));
+  };
+
+  it('is kept on the way back from a conversation, also over a second one', () => {
+    start();
+    fireEvent.click(document.querySelector('[data-inbox-session-id="session-2"]')!);
+    press('Another chat');
+    press('Back');
+    press('Back');
+    expect(tab('filterAll')).toBe('true');
+  });
+
+  it('is Unread again for whoever comes from another page, and nothing is left in the browser', () => {
+    start();
+    press('Workbench');
+    press('Inbox');
+    expect(tab('filterUnread')).toBe('true');
+    expect(window.localStorage.length).toBe(0);
+  });
 });

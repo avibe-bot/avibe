@@ -8,7 +8,7 @@ import { BotsContext, type BotsState } from '../../context/BotsContext';
 import { BotRosterContext } from '../../context/BotRosterContext';
 import { NotificationPreferencesContext } from '../../context/NotificationPreferencesContext';
 import type { Bot } from '../../lib/bots';
-import { writeInboxFilter } from '../../lib/inboxFilterMemory';
+import { keepInboxTab } from '../../lib/inboxFilterMemory';
 import { type NotificationPreferences } from '../../lib/notificationPreferences';
 import { InboxPage } from './InboxPage';
 
@@ -73,7 +73,7 @@ function mount(preferences: NotificationPreferences = { enabled: true, bots: tru
 }
 
 beforeEach(() => {
-  writeInboxFilter('all');
+  keepInboxTab('default', 'all');
   feed.inboxSessions = [row('sesa1', 'Fix cache'), row('ses_cso', null), row('sesb2', 'Audit'), row('sesc3', 'Billing')];
   feed.unreadBySession = { ses_cso: 2, sesa1: 1, sesb2: 3 };
   feed.markRead.mockClear();

@@ -16,9 +16,11 @@ let saved: Snapshot | null = null;
 /** An older position is no longer where the reader was: the list starts at its top. */
 export const POSITION_KEPT_MS = 60 * 60 * 1000;
 
-/** The cards on the page: not the copies the list's motion draws of a card while it leaves or moves
+/** The cards on the page, conversations and to-dos: not the copies the list's motion draws of a card while it leaves or moves
  *  (`FlipList`), which are pictures of a whole row, its card included. */
-const CARDS = '[data-inbox-session-id]:not([data-flip-ghost] *)';
+const CARDS = ['data-inbox-session-id', 'data-todo', 'data-crossed']
+  .map((id) => `[${id}]:not([data-flip-ghost] *)`).join(', ');
+const cardId = ({ dataset }: HTMLElement) => dataset.inboxSessionId ?? dataset.todo ?? dataset.crossed;
 
 function scrollOwner(root: HTMLElement): HTMLElement | null {
   const shell = root.closest<HTMLElement>(`#${APP_SHELL_SCROLL_ID}`);
@@ -54,7 +56,7 @@ export function useInboxScrollRestoration(
     const restore = () => {
       if (pending.current !== snapshot) return;
       const rows = new Map(Array.from(root.querySelectorAll<HTMLElement>(CARDS))
-        .map((row) => [row.dataset.inboxSessionId, row]));
+        .map((row) => [cardId(row), row]));
       // A returning route may paint before its cached/reconciled rows arrive.
       // Do not consume the position while the content is still empty.
       if (rows.size === 0) return;
@@ -100,7 +102,7 @@ export function useInboxScrollRestoration(
       const offset = rect.top - top;
       const bottom = rect.bottom - top;
       return {
-        id: row.dataset.inboxSessionId!,
+        id: cardId(row)!,
         top: bottom > 0 && offset < height
           ? offset
           : Math.max(0, Math.min(offset, height - rect.height)),

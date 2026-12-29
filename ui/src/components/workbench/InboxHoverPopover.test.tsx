@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { Popover } from '../ui/popover';
 import type { InboxSession } from '../../context/ApiContext';
-import { readInboxFilter } from '../../lib/inboxFilterMemory';
 import { InboxHoverPopover } from './WorkbenchSidebar';
 import { BotsContext, type BotsState } from '../../context/BotsContext';
 import { BotRosterContext } from '../../context/BotRosterContext';
@@ -102,9 +101,6 @@ it('says so when an unread session sits outside the loaded pages', () => {
   const notice = screen.getByRole('button', { name: 'workbench.inbox.moreUnreadInFull' });
   fireEvent.click(notice);
   expect(screen.getByText('Full inbox')).toBeTruthy();
-  // The full inbox resolves its tab from this store on entry, so the click has to
-  // land the user on Unread rather than whichever tab they last left behind.
-  expect(readInboxFilter()).toBe('unread');
 });
 
 it('stays quiet when the loaded rows already hold every unread session', () => {

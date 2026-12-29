@@ -19,6 +19,7 @@ import { installFixedClock } from './shell/clock';
 import { apiResponses } from './shell/fixtures';
 import { designNetwork, installDesignNetwork } from './shell/network';
 import { setDeviceChannelRestartHint } from '@/lib/deviceLink';
+import { keepInboxTab } from '@/lib/inboxFilterMemory';
 import { setLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import { loadDeferredParts } from '@/components/deferredParts';
 
@@ -64,6 +65,8 @@ async function boot() {
   designNetwork.setSockets(shown?.fixtures?.sockets);
   designNetwork.setStream(shown?.fixtures?.stream);
   designStorage.seed(shown?.fixtures?.storage);
+  // A frame's router starts at the history entry `default`.
+  if (shown?.fixtures?.inboxTab) keepInboxTab('default', shown.fixtures.inboxTab);
   // Named before the page renders, as the app's authorization boundary names it before a chat opens.
   if (shown?.fixtures?.localSnapshotReader) setLocalSnapshotPrincipal(shown.fixtures.localSnapshotReader);
   // The desktop app marks its own window before any page script runs (`isDesktopShell()`).

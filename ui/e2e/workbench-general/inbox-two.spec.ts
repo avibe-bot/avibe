@@ -353,11 +353,6 @@ test('Mark all read holds writes for Undo, shows a mid-hold reply, restores on U
 test('the tab changes only when a person taps it: with the last one read, Unread stays open and says so', async ({ page }) => {
   const { denied } = await serveInboxTwo(page, { lang: 'zh', unreadBySession: { ses_pm: 1 } });
   await page.setViewportSize(DESKTOP);
-  // What an older version kept: chosen long ago, with the time the Inbox was left.
-  await page.addInitScript(() => {
-    if (!sessionStorage.getItem('seeded')) window.localStorage.setItem('vibe-remote:inbox-filter', JSON.stringify({ tab: 'unread', leftAt: 1 }));
-    sessionStorage.setItem('seeded', '1');
-  });
   await open(page, '/inbox', { lang: 'zh', theme: 'light' });
   const unreadTab = page.getByRole('tab', { name: new RegExp(`^${zh.workbench.inbox.filterUnread}`) });
   const allTab = page.getByRole('tab', { name: zh.workbench.inbox.filterAll, exact: true });
@@ -378,14 +373,59 @@ test('the tab changes only when a person taps it: with the last one read, Unread
   await expect(page.locator('[data-inbox-empty]')).toBeVisible();
   await expect(unreadTab).toHaveAttribute('aria-selected', 'true');
 
-  // His own choice of All stays in the same way.
+  // All lasts as long as this visit: a fresh load stands on Unread again.
   await allTab.click();
   await expect(page.locator('[data-inbox-session-id]')).toHaveCount(4);
   await page.reload();
-  await expect(page.locator('[data-inbox-session-id]')).toHaveCount(4);
-  await expect(allTab).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('[data-inbox-empty]')).toBeVisible();
+  await expect(unreadTab).toHaveAttribute('aria-selected', 'true');
   expect(denied).toEqual([]);
 });
+
+// Owner, 2026-12-29: whoever comes to the Inbox stands on Unread; going back finds the tab and the place.
+for (const device of ['desktop', 'phone'] as const) {
+  test(`to-dos are worked through one by one: back finds the tab and the place, coming anew opens Unread (${device})`, async ({ page }) => {
+    const { denied } = await serveInboxTwo(page, { lang: 'zh', unreadBySession: { ses_pm: 1 } });
+    const todos = Array.from({ length: 40 }, (_, index) => ({
+      id: `td-${index}`, kind: 'message', session_id: 'ses_pm', message_id: `msg_td_${index}`, n: index + 1,
+      line: `待办第 ${index} 条`, words: null, hurry: null, partner: null, topic: '发布清单', title: '产品经理',
+      by: { kind: 'me' }, at: ago(5 + index), answered_at: null, answered_by: null,
+    }));
+    await page.route('**/api/todos', (route) => route.fulfill({ json: { todos, struck_today: [], server_time: new Date().toISOString() } }));
+    await page.setViewportSize(device === 'phone' ? { width: 390, height: 844 } : DESKTOP);
+    await open(page, '/inbox', { lang: 'zh', theme: 'light' });
+    const chosen = (tab: string) => expect(page.locator(`[data-inbox-filter="${tab}"]`)).toHaveAttribute('aria-selected', 'true');
+    await chosen('unread');
+    await page.locator('[data-inbox-filter="todo"]').click();
+    const row = page.locator('[data-todo="td-25"]');
+    const top = () => row.evaluate((node) => node.getBoundingClientRect().top);
+
+    for (const way of ['history', 'arrow'] as const) {
+      await row.evaluate((node) => node.scrollIntoView({ block: 'center' }));
+      const before = await top();
+      await row.getByRole('link').click();
+      await expect(page).toHaveURL(/\/chat\/ses_pm/);
+      if (way === 'arrow' && device === 'phone') await page.locator('[data-chat-header] button').first().click();
+      else await page.goBack();
+      await expect(page).toHaveURL(/\/inbox$/);
+      await chosen('todo');
+      await expect.poll(async () => Math.abs((await top()) - before)).toBeLessThan(2);
+    }
+
+    // From another page, and after a fresh start, it is Unread.
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.locator('a[href="/projects"]:visible, aside a[href="/"]:visible').first().click();
+    await expect(page).not.toHaveURL(/\/inbox$/);
+    await page.locator('a[href="/inbox"]:visible').first().click();
+    await expect(page).toHaveURL(/\/inbox$/);
+    await chosen('unread');
+    await page.locator('[data-inbox-filter="todo"]').click();
+    await chosen('todo');
+    await page.reload();
+    await chosen('unread');
+    expect(denied).toEqual([]);
+  });
+}
 
 test('375 px English phone with 99+ unread and muted sessions has no overflow and shows muted styling', async ({ page }) => {
   const manyUnread: Record<string, number> = {
