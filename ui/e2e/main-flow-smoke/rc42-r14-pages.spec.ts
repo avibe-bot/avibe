@@ -447,12 +447,15 @@ test('rc42 Row 14 (#6942, #6944, #6949, #6952, #6938): Page changes + Stranger A
         el.dispatchEvent(down);
         const heldWhileDown = document.documentElement.hasAttribute('data-finger-held');
         const st = getComputedStyle(el);
-        const userSelectWhileDown = st.userSelect || (st as unknown as Record<string, string>).webkitUserSelect || '';
+        const userSelect = st.userSelect || '';
+        const webkitUserSelect = st.getPropertyValue('-webkit-user-select') || (st as unknown as Record<string, string>).webkitUserSelect || '';
+        const rootWebkitUserSelect = getComputedStyle(document.documentElement).getPropertyValue('-webkit-user-select') || '';
+        const effectiveNone = userSelect === 'none' || webkitUserSelect === 'none';
         const selectedWhileDown = window.getSelection()?.toString() ?? '';
         const up = new PointerEvent('pointerup', { bubbles: true, cancelable: true, pointerType: 'touch', pointerId: 7, isPrimary: true });
         window.dispatchEvent(up);
         const heldAfterUp = document.documentElement.hasAttribute('data-finger-held');
-        return { heldWhileDown, userSelectWhileDown, selectedWhileDown, heldAfterUp };
+        return { heldWhileDown, userSelect, webkitUserSelect, rootWebkitUserSelect, effectiveNone, selectedWhileDown, heldAfterUp };
       }, rowSelector);
     };
 
@@ -461,7 +464,7 @@ test('rc42 Row 14 (#6942, #6944, #6949, #6952, #6938): Page changes + Stranger A
     const holdTodo = await testFingerHoldOn('todo', '[data-todo]');
     observations['pr6942_phone_finger_hold'] = { unread: holdUnread, all: holdAll, todo: holdTodo };
     for (const [tab, r] of [['unread', holdUnread], ['all', holdAll], ['todo', holdTodo]] as const) {
-      if (!r.heldWhileDown || r.userSelectWhileDown !== 'none' || r.selectedWhileDown !== '' || r.heldAfterUp) {
+      if (!r.heldWhileDown || !r.effectiveNone || r.selectedWhileDown !== '' || r.heldAfterUp) {
         faults.push(`#6942 (Phone ${tab}) FAILED: ${JSON.stringify(r)}`);
       }
     }
