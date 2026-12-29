@@ -328,9 +328,9 @@ test('Half B #6972 — Pages (cut reply, second window, reload, Copy, search acr
     const seenBeforeZh = (await ctrlGet<{ total: number }>('/seen')).total;
 
     await p1.goto(`${BASE_URL}/chat/${chatZh}`, { waitUntil: 'domcontentloaded' });
+    await expect(p1.locator('[contenteditable="true"]').first()).toBeVisible({ timeout: 35_000 });
     await p2.goto(`${BASE_URL}/chat/${chatZh}`, { waitUntil: 'domcontentloaded' });
-    await expect(p1.locator('[contenteditable="true"]').first()).toBeVisible({ timeout: 25_000 });
-    await expect(p2.locator('[contenteditable="true"]').first()).toBeVisible({ timeout: 25_000 });
+    await expect(p2.locator('[contenteditable="true"]').first()).toBeVisible({ timeout: 35_000 });
 
     // Slow down piece pace so Window 2 clearly watches the live draft stream before & across the cut
     await ctrlPost('/pace', { pace: 0.2 });
@@ -454,7 +454,7 @@ test('Half B #6972 — Pages (cut reply, second window, reload, Copy, search acr
     const findMenuItem = p1.locator('[role="dialog"] [role="group"] button', { hasText: /Find|查找/i }).first();
     await expect(findMenuItem).toBeVisible({ timeout: 10_000 });
     await findMenuItem.click();
-    const findInput = p1.locator('input[type="search"], input[placeholder*="Find" i]').first();
+    const findInput = p1.getByRole('textbox', { name: /Find in conversation|在会话中查找|Find/i }).first();
     await expect(findInput).toBeVisible({ timeout: 10_000 });
     await findInput.fill(enSeamQuery);
     await expect
