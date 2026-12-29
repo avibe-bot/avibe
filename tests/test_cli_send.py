@@ -853,6 +853,9 @@ def test_a_change_that_got_no_answer_may_be_asked_again(invoke):
     (("--edit", "topk7m2x9qf4c/7"), " ", "Not changed: there is no text. Give it on standard input or with --text-file."),
     (("--edit", "sesr3l8q5w2n7/7"), "x", "Not changed: a message to a Bot or a Session cannot be changed. "
                                          "While it is unread, vibe send --withdraw sesr3l8q5w2n7/7 takes it back."),
+    (("--edit", "li@acme.example/7", "--subject", "Four"), "x", "Not changed: a letter or a mail cannot be changed. "
+                                                               "Until it leaves, vibe send --withdraw li@acme.example/7 takes it back; then write it anew."),
+    (("--edit", "topk7m2x9qf4c/7", "--no-reply"), "x", "Not changed: give the message alone, as ADDRESS/NUMBER."),
     (("--withdraw", "topk7m2x9qf4c/7", "--no-reply"), "", "Not withdrawn: give the message alone, as ADDRESS/NUMBER."),
     (("--withdraw", "50415"), "", "Not withdrawn: say which message, as in ADDRESS/50415."),
     (("--withdraw", "sesr3l8q5w2n7/x"), "", "Not withdrawn: invalid message number: 'sesr3l8q5w2n7/x'."),
