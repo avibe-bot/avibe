@@ -10899,6 +10899,7 @@
         "addressCopied": "Address copied",
         "selectToCopy": "Address selected—copy it manually.",
         "closeMailbox": "Close mailbox",
+        "shortIsEnough": "Inside Avibe, this short one is enough",
         "copyAddressAria": "Copy {{address}}",
         "copiedAddressAria": "Copied {{address}}",
         "loadFailed": "Could not load mailbox status.",

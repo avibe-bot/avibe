@@ -23,6 +23,7 @@ import { cn } from '@/lib/utils';
 
 import { notOpenedText } from './mailboxWaits';
 import { AddressText } from './AddressText';
+import { ShortAddressLine } from './ShortAddressLine';
 import {
   activeMailboxNames,
   addressHost,
@@ -755,6 +756,7 @@ function NameDetailSheetBody({
       className="max-w-md"
     >
       <DialogHeader><DialogTitle className="font-mono [overflow-wrap:anywhere]"><span ref={titleNodeRef}><AddressText value={fullAddress} /></span></DialogTitle></DialogHeader>
+        <ShortAddressLine address={fullAddress} feedback={copyFeedback} className="-mt-2" />
       <div className="divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
         <div className="flex flex-col gap-2 px-3.5 py-2.5">
           {editingNote ? (

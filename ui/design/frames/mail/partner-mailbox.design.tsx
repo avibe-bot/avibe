@@ -181,6 +181,33 @@ const specs: FrameSpec[] = [
     fixtures: mailFixtures(MAILBOX_SCENE_FIXTURES.multiNames),
     render: () => cardWrap('product'),
   },
+  ...([['card-both', '手机', 390], ['card-both-desktop', '桌面宽度', 768]] as const).map(([name, place, width]): FrameSpec => ({
+    name,
+    title: `名片：普通邮箱也写得进来，长短两个地址都在（${place}）`,
+    width,
+    height: 400,
+    status: 'shipped',
+    fixtures: mailFixtures({ ...MAILBOX_SCENE_FIXTURES.firstOpened, outside: 'open', strangers: true }),
+    render: () => cardWrap('main'),
+  })),
+  {
+    name: 'open-refused',
+    title: '开通：没有开通，和为什么',
+    width: 390,
+    height: 760,
+    status: 'shipped',
+    fixtures: mailFixtures(MAILBOX_SCENE_FIXTURES.empty, {
+      api: {
+        '/api/mail/mailboxes/open': new Response(JSON.stringify({ error: 'not_registered', why: 'later' }), {
+          status: 409,
+          headers: { 'content-type': 'application/json' },
+        }),
+      },
+    }),
+    click: ['role=button[name="{t:letters.mailbox.empty.openAction}"]', 'role=button[name="{t:letters.mailbox.open.submit}"]'],
+    wait: 300,
+    render: () => cardWrap('main'),
+  },
   {
     name: 'add-name',
     title: '加一个名字',

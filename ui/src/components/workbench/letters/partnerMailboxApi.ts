@@ -305,6 +305,10 @@ export const AVIBE_MAIL_SUFFIX = '.avibe.email';
 export const addressHost = (snapshot: Pick<PartnerMailboxesSnapshot, 'avibe' | 'outside'> | null): string | null =>
   snapshot?.avibe && snapshot.outside === 'open' ? `${snapshot.avibe}${AVIBE_MAIL_SUFFIX}` : (snapshot?.avibe ?? null);
 
+/** The same address as another Avibe needs it. Null where it is short already. */
+export const shortAddress = (address: string): string | null =>
+  address.endsWith(AVIBE_MAIL_SUFFIX) ? address.slice(0, -AVIBE_MAIL_SUFFIX.length) : null;
+
 export const formatFullAddress = (name: string, avibe: string | null): string =>
   `${name}@${avibe || '…'}`;
 

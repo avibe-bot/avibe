@@ -10899,6 +10899,7 @@
         "addressCopied": "已复制地址",
         "selectToCopy": "已选中地址，按复制即可。",
         "closeMailbox": "关掉邮箱",
+        "shortIsEnough": "在 Avibe 里，用这个短的就行",
         "copyAddressAria": "复制 {{address}}",
         "copiedAddressAria": "已复制 {{address}}",
         "loadFailed": "没读到邮箱状态。",

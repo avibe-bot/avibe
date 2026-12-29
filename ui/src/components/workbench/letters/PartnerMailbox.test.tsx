@@ -378,7 +378,12 @@ describe('PartnerMailbox (Cut 1)', () => {
     // Gmail knows no other address, so it is whole wherever it stands and whenever it is copied.
     const row = screen.getByText('helper@studio.avibe.email');
     expect(row.innerHTML).toBe('helper<wbr>@studio<wbr>.avibe<wbr>.email');
-    expect(screen.queryByText('helper@studio')).toBeNull();
+    // Between Avibes the short one is enough. It stands under it, and is copied by a button of its own.
+    const short = document.querySelector('[data-short-address="helper@studio"]')!;
+    expect(short.textContent).toContain('在 Avibe 里，用这个短的就行');
+    fireEvent.click(screen.getByRole('button', { name: '复制 helper@studio' }));
+    await waitFor(() => expect(clipboardWriteStub).toHaveBeenLastCalledWith('helper@studio'));
+    clipboardWriteStub.mockClear();
     fireEvent.click(screen.getByRole('button', { name: '复制 helper@studio.avibe.email' }));
     await waitFor(() => expect(clipboardWriteStub).toHaveBeenLastCalledWith('helper@studio.avibe.email'));
     fireEvent.click(screen.getByRole('button', { name: '分享地址' }));
@@ -386,6 +391,7 @@ describe('PartnerMailbox (Cut 1)', () => {
     expect(clipboardWriteStub).toHaveBeenLastCalledWith('helper@studio.avibe.email');
     fireEvent.click(row);
     expect((await screen.findByRole('dialog', { name: 'helper@studio.avibe.email' })).textContent).toContain('helper@studio.avibe.email');
+    expect(within(screen.getByRole('dialog')).getByRole('button', { name: '复制 helper@studio' })).toBeTruthy();
     fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     fireEvent.click(screen.getByRole('button', { name: '关掉邮箱' }));

@@ -22,6 +22,7 @@ import {
   recoverableMailboxNames,
 } from './partnerMailboxApi';
 import { AddressText } from './AddressText';
+import { ShortAddressLine } from './ShortAddressLine';
 import { AddNameSheet, CloseMailboxSheet, NameDetailSheet, OpenMailboxSheet } from './PartnerMailboxSheets';
 import { notOpenedText, unreachedText } from './mailboxWaits';
 import { useMountedRef } from './useLettersResource';
@@ -295,38 +296,41 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
           const fullAddress = formatFullAddress(item.name, avibe);
           const isCopied = copyFeedback.copiedKey === item.name;
           return (
-            <div key={item.name} className="flex items-center gap-2 pr-2">
-              <button
-                type="button"
-                onClick={() => setActiveSheet({ kind: 'detail', name: item.name })}
-                className="flex min-w-0 flex-1 items-center rounded-tl-[inherit] px-3.5 py-2.5 text-left transition-colors hover:bg-surface-wash active:bg-surface-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              >
-                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-                    <span
-                      ref={(node) => {
-                        if (node) addressNodeRefs.current.set(item.name, node);
-                        else addressNodeRefs.current.delete(item.name);
-                      }}
-                      className="min-w-0 font-mono text-sm font-semibold text-foreground [overflow-wrap:anywhere]"
-                    >
-                      <AddressText value={fullAddress} />
+            <div key={item.name}>
+              <div className="flex items-center gap-2 pr-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveSheet({ kind: 'detail', name: item.name })}
+                  className="flex min-w-0 flex-1 items-center rounded-tl-[inherit] px-3.5 py-2.5 text-left transition-colors hover:bg-surface-wash active:bg-surface-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                >
+                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span
+                        ref={(node) => {
+                          if (node) addressNodeRefs.current.set(item.name, node);
+                          else addressNodeRefs.current.delete(item.name);
+                        }}
+                        className="min-w-0 font-mono text-sm font-semibold text-foreground [overflow-wrap:anywhere]"
+                      >
+                        <AddressText value={fullAddress} />
+                      </span>
+                      {item.writes_from ? <span className="shrink-0 text-xs text-muted">{t('letters.mailbox.card.writesFrom')}</span> : null}
                     </span>
-                    {item.writes_from ? <span className="shrink-0 text-xs text-muted">{t('letters.mailbox.card.writesFrom')}</span> : null}
+                    {item.note ? <span className="break-words text-xs text-muted">{item.note}</span> : null}
                   </span>
-                  {item.note ? <span className="break-words text-xs text-muted">{item.note}</span> : null}
-                </span>
-              </button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className={cn('size-8 shrink-0 text-muted hover:text-foreground', isCopied && 'text-mint-ink')}
-                aria-label={isCopied ? t('letters.mailbox.card.copiedAddressAria', { address: fullAddress }) : t('letters.mailbox.card.copyAddressAria', { address: fullAddress })}
-                onClick={() => void copyFeedback.copy(fullAddress, item.name, addressNodeRefs.current.get(item.name) ?? null)}
-              >
-                {isCopied ? <Check aria-hidden="true" className="size-4" /> : <Copy aria-hidden="true" className="size-4" />}
-              </Button>
+                </button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className={cn('size-8 shrink-0 text-muted hover:text-foreground', isCopied && 'text-mint-ink')}
+                  aria-label={isCopied ? t('letters.mailbox.card.copiedAddressAria', { address: fullAddress }) : t('letters.mailbox.card.copyAddressAria', { address: fullAddress })}
+                  onClick={() => void copyFeedback.copy(fullAddress, item.name, addressNodeRefs.current.get(item.name) ?? null)}
+                >
+                  {isCopied ? <Check aria-hidden="true" className="size-4" /> : <Copy aria-hidden="true" className="size-4" />}
+                </Button>
+              </div>
+              <ShortAddressLine address={fullAddress} feedback={copyFeedback} className="-mt-1 pb-1.5 pl-3.5 pr-2" />
             </div>
           );
         })}
