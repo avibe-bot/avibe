@@ -4,7 +4,7 @@ import json
 import pytest
 
 from core import mail_box, mail_friends as grants, mail_lines
-from core.mail import Address
+from core.mail import Address, MailError
 from core.mail_exchange import Outcome, State
 from storage import models
 from tests.mail_relay_double import stopped  # noqa: F401
@@ -408,3 +408,32 @@ def test_a_reserved_name_is_nobodys_also_on_the_friends_way(homes):  # noqa: F81
     frame = {**HEADER, "from": "admin", "from_avibe": "one", "to": "bob"}
     said = store.receive(opened, _frame(frame), relay_row_id="row")
     assert (said.action, said.reason) == ("refused", "refused") and not _rows(homes, "Two")
+
+
+def _blocked(homes):  # noqa: F811
+    _friends(homes)
+    _api(homes, "Two", "add", address="carol@one")
+    _api(homes, "Two", "block", id=_uid(homes, "carol@one"))
+
+
+def test_what_the_blocked_one_writes_by_the_strangers_way_stays_unseen(homes):  # noqa: F811
+    from tests.test_mail_strangers import _yes
+
+    _blocked(homes)
+    _api(homes, "One", "remove", id=_uid(homes, "bob@two", "One"))  # From now on One writes as a stranger.
+    _goes(homes)
+    sent = _send(homes, "it is me", by="carol")
+    assert sent.outcome == Outcome.ASKS
+    _yes(homes, "One", sent.row_id)
+    _goes(homes)
+    row = _rows(homes, "Two")[-1]
+    assert (row.body, row.quiet) == ("it is me", "blocked") and _boxes(homes)[0]["count"] == 0 and _wakes(homes, "Two") == []
+
+
+def test_nobody_here_writes_to_the_blocked_one(homes):  # noqa: F811
+    _blocked(homes)
+    try:
+        said = _send(homes, "hello", name="Two", by="bob", to="carol").outcome
+    except MailError as exc:
+        said = exc.code
+    assert str(getattr(said, "value", said)) == "contact_blocked"

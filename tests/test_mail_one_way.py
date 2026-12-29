@@ -418,3 +418,18 @@ def _writes_with_his_yes(homes):
     from tests.test_mail_strangers import _send
 
     return _send(homes)
+
+
+def test_a_request_of_this_version_beside_an_older_one_keeps_waiting_for_its_yes(homes):  # noqa: F811
+    book = _left_by_an_older_version(homes)
+    book.expire()  # Both are letters now, and their rows are of this version.
+    first = {body for body, _ in _came(homes)}
+    now = homes.relay.now
+    with book.store.engine.begin() as conn:  # One more comes from an older version, after a while there.
+        peer = dict(asdict(homes.relay.keys["One"]), instance_id="Later", label="later")
+        grants._put(conn, book.scope, "incoming", "Later", {"peer": peer, "from": "desk", "to": "bob", "bot": "bob", "subject": "Desk", "note": "from Later", "same_owner": False,
+                                                          "request": str(uuid4())}, now, due=now + grants.LIFETIME)
+    book.expire()
+    bodies = sorted(body for body, _ in _came(homes))
+    assert bodies == sorted([*first, "from Later"])  # Nobody's letter twice.
+    assert {row.slot for row in _pending(book)} == {"First", "Second", "Later"}  # Each still waits for the yes.
