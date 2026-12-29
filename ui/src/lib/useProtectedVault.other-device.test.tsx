@@ -267,4 +267,106 @@ describe('a page that stayed open while the key was changed elsewhere', () => {
     expect(sandbox.seal).toHaveBeenCalledTimes(1);
     expect(sandbox.seal).toHaveBeenCalledWith(expect.objectContaining({ wrapMeta: NEW_WRAP_META }));
   });
+
+  it('re-binds the live sandbox via lock() + status(newRoot) before cross-device reveal, approve, and sign without resetting the client', async () => {
+    const proof = 'a'.repeat(64);
+    const rootSha = 'b'.repeat(64);
+
+    const runOp = async (kind: 'reveal' | 'approve' | 'sign') => {
+      vi.resetModules();
+      sandbox.resetCount = 0;
+      sandbox.lock.mockClear();
+      sandbox.status.mockReset();
+      sandbox.reveal.mockReset();
+      sandbox.approveRelease.mockReset();
+      sandbox.sign.mockReset();
+      api.getVaultVmk.mockReset().mockResolvedValue({ ok: true, exists: true, wrap_meta: WRAP_META });
+      api.getVaultSettings.mockReset().mockResolvedValue(settingsResponse(true));
+      api.recordVaultPasskeyVerified.mockReset().mockResolvedValue({ ok: true });
+
+      const { useProtectedVault } = await import('./useProtectedVault');
+      const { result } = renderHook(() => useProtectedVault());
+      sandbox.status.mockResolvedValue({ ok: true, state: 'unlocked', expiresAt: Date.now() + 60_000 });
+      await act(async () => {
+        await result.current.refresh();
+      });
+
+      // Now track the exact RPC sequence once Device B has rotated to NEW_WRAP_META.
+      const order: string[] = [];
+      api.getVaultVmk.mockResolvedValue({ ok: true, exists: true, wrap_meta: NEW_WRAP_META });
+      sandbox.lock.mockImplementation(async () => {
+        order.push('lock');
+        return { ok: true, state: 'locked' };
+      });
+      sandbox.status.mockImplementation(async (meta: string) => {
+        order.push(`status:${meta === NEW_WRAP_META ? 'new' : 'other'}`);
+        return { ok: true, state: 'locked' };
+      });
+
+      if (kind === 'reveal') {
+        sandbox.reveal.mockImplementation(async () => {
+          order.push('reveal');
+          return { completed: true, copyIndex: 0, rootUnlockProof: proof, rootSha256: rootSha };
+        });
+        await act(async () => {
+          await result.current.revealProtectedSecret(revealItem(NEW_WRAP_META), 'Secret', 'auth-win');
+        });
+      } else if (kind === 'approve') {
+        sandbox.approveRelease.mockImplementation(async () => {
+          order.push('approve');
+          return {
+            blindBoxes: [{ ciphertext: 'bb', nonce: 'n', ephemeralPublicKey: 'pk' }],
+            copyIndex: 0,
+            rootUnlockProof: proof,
+            rootSha256: rootSha,
+          };
+        });
+        await act(async () => {
+          await result.current.approveProtectedRelease(revealItem(NEW_WRAP_META), 'auth-win');
+        });
+      } else {
+        sandbox.sign.mockImplementation(async () => {
+          order.push('sign');
+          return { signature: '0xsig', recovery_id: 1, copyIndex: 0, rootUnlockProof: proof, rootSha256: rootSha };
+        });
+        await act(async () => {
+          await result.current.signProtectedRequest(
+            { name: 'SIGN_KEY', envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: NEW_WRAP_META } },
+            {},
+            'secp256k1',
+            {} as never,
+            'auth-win',
+          );
+        });
+      }
+
+      // lock() -> status(NEW_WRAP_META) MUST precede the op, and resetVaultSandboxClient MUST NOT run
+      // (so any pre-opened authorizationWindow stays alive).
+      expect(order.slice(0, 3)).toEqual(['lock', 'status:new', kind]);
+      expect(sandbox.resetCount).toBe(0);
+      expect(api.recordVaultPasskeyVerified).toHaveBeenCalledTimes(1);
+    };
+
+    await runOp('reveal');
+    await runOp('approve');
+    await runOp('sign');
+  });
+
+  it('does not call sandbox.lock() on same-root reveal so a cached unlocked VMK stays intact', async () => {
+    const { useProtectedVault } = await import('./useProtectedVault');
+    api.getVaultSettings.mockResolvedValue(settingsResponse(false));
+    const { result } = renderHook(() => useProtectedVault());
+    await act(async () => {
+      await result.current.refresh();
+    });
+    sandbox.lock.mockClear();
+    sandbox.reveal.mockResolvedValueOnce({ completed: true });
+
+    await act(async () => {
+      await result.current.revealProtectedSecret(revealItem(WRAP_META), 'Secret');
+    });
+
+    expect(sandbox.lock).not.toHaveBeenCalled();
+    expect(sandbox.resetCount).toBe(0);
+  });
 });

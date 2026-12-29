@@ -107,6 +107,31 @@ function sandboxClientFor(root: string) {
   return getVaultSandboxClient();
 }
 
+/**
+ * When an already-open tab still holds a previous root (e.g., passkey replaced/revoked on another
+ * device with no cross-tab BroadcastChannel), clear the iframe's cached VMK and re-bind its root
+ * via `lock()` + `status(attemptedRoot)` before calling `reveal`/`approveRelease`/`sign`.
+ * Never calls `resetVaultSandboxClient()`, which would close pre-opened `authorizationWindow`s.
+ */
+async function prepareSandboxForRoot(
+  sandbox: Pick<Awaited<ReturnType<typeof getVaultSandboxClient>>, 'lock' | 'status'>,
+  attemptedRoot: string | null,
+  epochAt: number,
+): Promise<void> {
+  if (!attemptedRoot || sessionVault.durableSetupPending || rootEpoch !== epochAt) return;
+  const knownDifferent =
+    (sandboxRoot !== null && !sameRoot(sandboxRoot, attemptedRoot))
+    || (sessionVault.wrapMeta !== null && !sameRoot(sessionVault.wrapMeta, attemptedRoot));
+  if (!knownDifferent) return;
+  if (typeof sandbox.lock === 'function' && typeof sandbox.status === 'function') {
+    await sandbox.lock();
+    if (rootEpoch !== epochAt) return;
+    await sandbox.status(attemptedRoot);
+    if (rootEpoch !== epochAt) return;
+    sandboxRoot = null;
+  }
+}
+
 function bumpRootEpoch(): number {
   rootEpoch += 1;
   setActiveProtectedVaultRoot(sessionVault.wrapMeta, rootEpoch);
@@ -384,6 +409,7 @@ function resolveOpVerifiedRootEpoch(
     && !sameRoot(sessionVault.wrapMeta, attemptedRoot)
   ) {
     writeRoot(attemptedRoot);
+    sandboxRoot = sessionVault.wrapMeta;
     return rootEpoch;
   }
   return epochAt;
@@ -1089,6 +1115,7 @@ export function useProtectedVault() {
       const sandbox = await getVaultSandboxClient();
       const passkeyKeys = getFailoverPasskeyKeys(attemptedRoot);
       try {
+        await prepareSandboxForRoot(sandbox, attemptedRoot, epochAt);
         // Approval cards include display metadata (kind/field); the sign RPC accepts
         // only the record identity and ciphertext envelope, not that UI metadata.
         const signed = await sandbox.sign({
@@ -1135,6 +1162,7 @@ export function useProtectedVault() {
       const sandbox = await getVaultSandboxClient();
       const passkeyKeys = getFailoverPasskeyKeys(attemptedRoot);
       try {
+        await prepareSandboxForRoot(sandbox, attemptedRoot, epochAt);
         const result = await sandbox.approveRelease(
           { items, ...(passkeyKeys ? { passkeyKeys } : {}) },
           authorizationWindow,
@@ -1172,6 +1200,7 @@ export function useProtectedVault() {
       const sandbox = await getVaultSandboxClient();
       const passkeyKeys = getFailoverPasskeyKeys(attemptedRoot);
       try {
+        await prepareSandboxForRoot(sandbox, attemptedRoot, epochAt);
         const revealed = await sandbox.reveal(
           items.length === 1
             ? { ...items[0], ...(passkeyKeys ? { passkeyKeys } : {}) }
