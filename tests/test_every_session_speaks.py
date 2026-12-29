@@ -495,6 +495,39 @@ async def test_a_turn_that_has_begun_is_answered_whatever_the_switch_says_by_now
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('before', ['spoke', 'wrote a letter', 'nothing'])
+async def test_who_has_learnt_to_speak_is_told_when_its_final_message_is_shown_again(chat, monkeypatch, before):
+    """The switch is turned back, and the chat goes on as it remembers. As a letter its words would come back to itself, and
+    he would never see them. Who never spoke that way writes itself a letter, as ever."""
+    from core.speech_route import send_room
+    from tests.test_agent_messages import _send
+    from tests.test_speech_route import _request
+
+    engine, owner, wakes, sid = chat
+    send(owner, sid, 'What is left?', key='one')
+    tid = await begin(engine, wakes[-1])
+    if before == 'spoke':
+        await step(engine, tid, 'a', address=sid, words='Two things.', person=sid)
+    elif before == 'wrote a letter':
+        letter = _send(engine, 'out', sender=sid, receiver='ses_main')
+        with engine.begin() as conn:
+            assert conn.exec_driver_sql('UPDATE agent_messages SET sender_turn_id=? WHERE sender_session_id=?', (tid, sid)).rowcount == 1, letter
+    assert end(engine, tid, text='Answered.')
+    with engine.begin() as conn:
+        turn_speech.set_every_session(conn, False)
+    monkeypatch.setenv('AVIBE_SESSION_ID', sid)
+    assert send_room(None, _request(sid)) is None  # Nothing runs: a script of its own wakes it.
+    send(owner, sid, 'And now?', key='two')
+    await begin(engine, wakes[-1], 'turn_after')
+    refused = dict(ok=False, code='room_final_is_read', handle=sid)
+    assert send_room(None, _request(sid)) == send_room(None, _request(f'{sid}/1')) == (refused if before == 'spoke' else None)
+    # What it plainly means for itself stays a letter, and so does the word of its Watch.
+    assert send_room(None, _request(sid, queue=True)) is send_room(None, _request(sid, later=True)) is None
+    monkeypatch.setenv('AVIBE_CALLER_SOURCE', 'watch')
+    assert send_room(None, _request(sid)) is None
+
+
+@pytest.mark.asyncio
 async def test_it_can_put_an_emoji_on_his_message(chat):
     engine, owner, wakes, sid = chat
     send(owner, sid, 'Good work')
