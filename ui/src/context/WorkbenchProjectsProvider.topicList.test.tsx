@@ -1224,4 +1224,26 @@ describe('the switch', () => {
     expect(page.list.projectsError).toBeTruthy();
     expect(page.list.group(null).error).toBe(true);
   });
+
+  it('surfaces a 500 on initial readTopicPage in place without a toast, while cursor pagination still toasts', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const showToast = vi.fn();
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => new Response(JSON.stringify({ error: 'internal' }), { status: 500 }));
+    const topicApi = createTopicListApi(
+      createApiTransport({ showToast, tRef: { current: ((key: string) => key) as never } }),
+    );
+    const server = topicServer({ projects: ['a'] });
+    const page = open(server, { more: { readTopicPage: topicApi.readTopicPage } });
+    await pass(SETTLED);
+
+    // Expanding a closed project triggers an initial readTopicPage (!cursor) -> inline error, 0 toasts.
+    act(() => page.list.toggle('a'));
+    await pass(SETTLED);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0][0])).toContain('/api/topic-list/page?place=a');
+    expect(page.list.group('a').error).toBe(true);
+    expect(showToast).not.toHaveBeenCalled();
+  });
 });
