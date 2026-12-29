@@ -20,7 +20,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from core import mail, mail_friends, mail_holds, mail_key_notices, mail_names, mail_own, mail_quiet, mail_threads
+from core import mail, mail_asks, mail_friends, mail_holds, mail_key_notices, mail_names, mail_own, mail_quiet, mail_threads
 from core.mail import Address, Envelope, MailError, MailStore, Outgoing
 from core.mail_content import _CONTROL, Content, build_content, parse_content
 from core.mail_pins import Binding, Peer, _pin, blocked, remember_local, validate_peer
@@ -93,7 +93,7 @@ class Dispatch:
 class Queued:
     letter_id: str
     envelope: Envelope
-    state: Literal["waiting", "held"]
+    state: Literal["waiting", "held", "asks"]
 
 
 def _ref_scope(binding: Binding, peer_id: str) -> dict[str, str]:
@@ -156,12 +156,12 @@ class PeerMailStore:
         self.binding = binding
         self.local_label = local_label
 
-    def remember_address(self) -> None:
+    def remember_address(self, epoch: str) -> None:
         """On fenced activation and rename, including after reset by a pre-exchange binary."""
         with self.store._connection(write=True) as conn:
             c = outbox.c
             other = (c.backend_origin != self.binding.backend_origin) | (c.local_instance_id != self.binding.local_instance_id)
-            mail.outbox_end(conn, c.state.in_(("held", "waiting")) & other, "pairing_reset",
+            mail.outbox_end(conn, c.state.in_(mail.NOT_GONE) & other, "pairing_reset",
                             backend_origin=None, local_instance_id=None, peer_json=None, target_id=None,
                             wire_parent=None, wire_thread=None, request=None, receipt=None)
             # Ordinary mail has neither of the two, and its pairing beside it.
@@ -169,7 +169,8 @@ class PeerMailStore:
 
             mail.outbox_end(conn, (c.state == "waiting") & c.row_id.in_(of_another(self.binding)), "pairing_reset")
             legacy = (c.receipt.is_(None) | c.request.is_(None)) & c.row_id.not_in(select(sending.c.row_id))
-            mail.outbox_end(conn, c.state.in_(("held", "waiting")) & legacy, "failed")
+            mail.outbox_end(conn, c.state.in_(mail.NOT_GONE) & legacy, "failed")
+            mail_asks.orphans(conn, asdict(self.binding), epoch)
             remember_local(conn, self.binding, self.local_label)
 
     def _open_budget(self, conn: Connection, now: datetime) -> Wait | None:
@@ -436,6 +437,8 @@ class PeerMailStore:
             stranger = self._stranger(conn, friend)
             if not stranger:
                 self._require_friend(friend, address.label)
+            if stranger:
+                mail_asks.crowded(conn, asdict(self.binding), envelope.from_bot)
             # Last, for only here it is known that he may write there at all, and mostly who that is, before anybody is asked.
             self._limits(conn, envelope.from_bot, address, author if stranger else friend.instance_id)
             return address, author if stranger else friend.instance_id, stranger
@@ -577,12 +580,14 @@ class PeerMailStore:
         raise MailError("key_changed")
 
     def queue_stranger(self, session_id: str, peer: Peer, to_bot: str, subject: str, body: str,
-                       *, reply_to: str | None = None) -> Queued:
-        """To an Avibe that is no friend. The pair of this moment is the one it is for."""
+                       *, reply_to: str | None = None, epoch: str, topic: str | None = None) -> Queued:
+        """To an Avibe that is no friend, first letter or answer: it waits for his user. The pair of this moment is the one it is for."""
         with self._telling(), self.store._connection(write=True, history=True) as conn:
             validate_peer(peer, self.binding, self.local_label)
             if blocked(conn, self.binding, peer.instance_id):
                 raise MailError(mail_holds.BLOCKED)
+            if mail_friends._entry(conn, asdict(self.binding), "blocked", peer.instance_id):
+                raise MailError("contact_blocked")
             friend = self._friend(conn, peer.instance_id)
             if not self._stranger(conn, friend):
                 self._require_friend(friend, peer.label)
@@ -591,12 +596,11 @@ class PeerMailStore:
                 raise MailError("key_changed", stranger=True)
             envelope, qualified, wire_parent, wire_thread = self._draft(
                 conn, session_id, Address(to_bot, peer.label), subject, body, reply_to, peer.instance_id)
+            mail_asks.crowded(conn, asdict(self.binding), envelope.from_bot)
             queued = self._queue(conn, peer, None, envelope, qualified, wire_parent, wire_thread, body)
-            conn.execute(insert(known).values(**asdict(self.binding), bot=envelope.from_bot, who=peer.instance_id,
-                         key_id=peer.key_id, since=envelope.date).on_conflict_do_update(set_=dict(
-                             key_id=peer.key_id, since=envelope.date), where=known.c.key_id != peer.key_id))
+            mail_asks.hold(conn, asdict(self.binding), queued.envelope.id, epoch=epoch, topic=topic, now=mail._now())
             mail_threads.keep_ours(conn, asdict(self.binding), thread=envelope.thread_id)
-            return queued
+            return replace(queued, state="asks")
 
     # An answer is for whoever wrote, not for whoever has that Avibe and another key by now.
     def _under_another_key(self, conn: Connection, row_id: str, peer: Peer) -> bool:
@@ -784,6 +788,9 @@ class PeerMailStore:
             target = outbox.c.letter_id == letter_id
             if not row.receipt or not row.request:
                 mail.outbox_end(conn, target, "failed")
+                return None
+            if mail_friends._entry(conn, scope, "blocked", row.target_id):  # His no is newer than his yes.
+                mail.outbox_end(conn, target, "contact_blocked")
                 return None
             letter = conn.execute(select(letters.c.from_addr, letters.c.from_bot).filter_by(id=row.row_id)).first()
             peer = peer or Peer(**json.loads(row.peer_json))

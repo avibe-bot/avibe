@@ -4455,6 +4455,7 @@ class _NetworkCloud(NamedTuple):
     instance_secret_generation: str | None = None
     tunnel_token_generation: str | None = None
     session_secret_generation: str | None = None
+    cloudflared_path: str = ""
     has_credential = VibeCloudRemoteAccessConfig.has_credential
     has_any_credential = VibeCloudRemoteAccessConfig.has_any_credential
     has_sealed_credentials = VibeCloudRemoteAccessConfig.has_sealed_credentials
@@ -4512,6 +4513,7 @@ class NetworkConfigSnapshot(NamedTuple):
                 cloud.instance_secret, cloud.session_secret, cloud.tunnel_token, cloud.client_id,
                 cloud._plaintext_credentials(), cloud.instance_secret_ref, cloud.tunnel_token_ref, cloud.session_secret_ref,
                 cloud.instance_secret_generation, cloud.tunnel_token_generation, cloud.session_secret_generation,
+                cloud.cloudflared_path,
             )),
             config.load_warnings, config._recovery_guard,
         )

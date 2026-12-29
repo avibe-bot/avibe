@@ -9,7 +9,7 @@ from time import monotonic
 from weakref import WeakKeyDictionary
 
 from config.v2_config import V2Config
-from core import mail, mail_friend_settings as settings, mail_list, mail_names, mail_pages, mail_quiet, mail_sending
+from core import mail, mail_asks, mail_friend_settings as settings, mail_list, mail_names, mail_pages, mail_quiet, mail_sending
 from core.mail import MailError, MailStore
 from core.mail_friends import Friends, another
 from core.mail_peer import PeerMailStore
@@ -165,7 +165,8 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
 
     def decide():
         with admitted(write=True) as (conn, book, _, epoch):
-            state = mail_sending.decide(conn, book.scope, epoch, data["id"], data["digest"], data["answer"] == "send")
+            asked = book.scope, epoch, data["id"], data["digest"], data["answer"] == "send"
+            state = mail_asks.decide(conn, *asked, label=book.label) or mail_sending.decide(conn, *asked)
             return dict(state=state)
 
     def run():

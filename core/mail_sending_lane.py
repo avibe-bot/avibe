@@ -1,4 +1,5 @@
-"""The lane of ordinary mail that goes out: one mail at a time, and what became of the earlier ones.
+"""The lane of ordinary mail that goes out: one mail at a time, and what became of the earlier ones. And of the cards of all that waits for
+its user, letters to Avibes that are no friends among them: those leave by the exchange, and only their question is handled here.
 
 avibe.bot notes each mail before it asks Amazon, by our number for it. So the same call may be made again until there is an
 answer: from its note it says what became of the first one, and never sends a second.
@@ -7,13 +8,14 @@ from __future__ import annotations
 
 import logging
 import time
+import traceback
 from dataclasses import asdict
 from datetime import datetime
 from functools import partial
 
 from sqlalchemy import select
 
-from core import mail, mail_names, mail_send_cards, mail_sending as store
+from core import mail, mail_asks, mail_names, mail_send_cards, mail_sending as store
 from core.mail_fetch import Beside
 from core.mail_pins import Binding
 from core.runtime_work import RuntimeWorkItem, RuntimeWorkLane
@@ -40,14 +42,18 @@ class OutgoingMail(Beside):
         scope = self.exchange.service._scope if self._ready() else None
         return (Binding(scope[0].backend_origin, scope[0].instance_id), scope[2]) if scope else None
 
+    def _epoch(self) -> str:
+        return self.exchange.service._scope[0].pairing_epoch
+
     def scan(self, *, limit: int, occupied: frozenset[str], cursor: str | None) -> tuple[list[RuntimeWorkItem], bool]:
         if occupied or time.monotonic() < self.rest_until or not (here := self._here()):
             return [], False
         with self.engine.connect() as conn:
-            if not mail_names.sending_released(conn):
-                return [], False
             now, scope = mail._now(), asdict(here[0])
-            if not (store.due(conn, scope, now) or time.monotonic() >= self.cards_rest_until and store.carding(conn, scope, now) or self._outcomes_due(conn, scope, now) or store.unsettled(conn, scope, now)):
+            asks = time.monotonic() >= self.cards_rest_until and (mail_asks.lost(conn, scope, self._epoch()) or mail_asks.carding(conn, scope, now))
+            if not asks and not mail_names.sending_released(conn):
+                return [], False
+            if not (asks or store.due(conn, scope, now) or time.monotonic() >= self.cards_rest_until and store.carding(conn, scope, now) or self._outcomes_due(conn, scope, now) or store.unsettled(conn, scope, now)):
                 return [], False
         return [RuntimeWorkItem("mail_sending", "mail_sending")], False
 
@@ -67,23 +73,32 @@ class OutgoingMail(Beside):
             return
         run, letters = self.exchange.supervisor.run_sync, mail.MailStore(self.exchange.service.engine)
         try:
-            for row in await run(self._owed):
+            for row, undecided, carded in await run(self._owed):
                 if row.until <= mail._now().isoformat():
-                    await run(partial(store.undecided, letters, row.row_id))
+                    await run(partial(undecided, letters, row.row_id))
                 elif self.exchange._translate and await mail_send_cards.post(letters.engine, row, self.exchange._translate):
-                    await run(partial(store.carded, letters, row.row_id))
+                    await run(partial(carded, letters, row.row_id))
                 else:
                     self.cards_rest_until = time.monotonic() + _REST  # Still owed, and so are the others. A later round tries again.
                     return
         except Exception as exc:
-            logger.warning("A mail waits for its user, and its card could not be shown: %s", type(exc).__name__)
+            at = traceback.extract_tb(exc.__traceback__)[-1]  # Where, never what: the words of an exception may be those of a mail.
+            logger.warning("A mail waits for its user, and its card could not be shown: %s at %s:%s", type(exc).__name__, at.name, at.lineno)
             self.cards_rest_until = time.monotonic() + _REST
 
     def _owed(self) -> list:
+        """Each with the two ways to go on: its days are over, or its card stands."""
         if not (here := self._here()):
             return []
+        scope, epoch = asdict(here[0]), self._epoch()
         with self.engine.connect() as conn:
-            return store.carding(conn, asdict(here[0]), mail._now()) if mail_names.sending_released(conn) else []
+            lost, cards = mail_asks.lost(conn, scope, epoch), mail_asks.carding(conn, scope, mail._now())
+            mails = store.carding(conn, scope, mail._now()) if mail_names.sending_released(conn) else []
+        if lost:
+            with mail.MailStore(self.engine)._connection(write=True, history=True) as conn:
+                mail_asks.orphans(conn, scope, epoch)
+        return [(row, store.undecided, store.carded) for row in mails] + [
+            (row, partial(mail_asks.undecided, scope=scope), partial(mail_asks.carded, scope=scope)) for row in cards]
 
     def step(self) -> float | None:
         """One mail, or the outcomes. When the next try is due, if there is one."""
@@ -92,6 +107,8 @@ class OutgoingMail(Beside):
         scope = asdict(here[0])
         try:
             with self.engine.connect() as conn:
+                if not mail_names.sending_released(conn):
+                    return self._next(conn, scope, mails=False)
                 old = store.unsettled(conn, scope, mail._now())
             if old:  # Needs nobody else's word.
                 store.give_up(mail.MailStore(self.exchange.service.engine), scope)
@@ -106,14 +123,17 @@ class OutgoingMail(Beside):
             logger.warning("Ordinary mail waits: %s", type(exc).__name__)
             self.rest_until = time.monotonic() + _REST
             return _REST
+        with self.engine.connect() as conn:
+            return self._next(conn, scope, mails=True)
+
+    def _next(self, conn, scope: dict, *, mails: bool) -> float | None:
         def until(at: str) -> float:
             return max(0.0, (datetime.fromisoformat(at) - mail._now()).total_seconds())
 
-        with self.engine.connect() as conn:
-            mails, cards = store.next_at(conn, scope, "ready", "sending"), store.next_at(conn, scope, "asks")
-        waits = [until(mails)] if mails else []
-        if cards:  # Woken before its rest is over, the lane would find nothing to do and wake nobody again.
-            waits.append(max(until(cards), self.cards_rest_until - time.monotonic()))
+        waits = [until(at)] if mails and (at := store.next_at(conn, scope, "ready", "sending")) else []
+        for at in (mail_asks.next_at(conn, scope), store.next_at(conn, scope, "asks") if mails else None):
+            if at:  # Woken before its rest is over, the lane would find nothing to do and wake nobody again.
+                waits.append(max(until(at), self.cards_rest_until - time.monotonic()))
         return min(3600.0, *waits) if waits else None
 
     def _send(self, binding: Binding, label: str, uid: str) -> None:
@@ -151,7 +171,7 @@ class OutgoingMail(Beside):
                 store.after_no(letters, uid, never=never, wait=max(no.retry_after, 3600 if no.word == "not_offered" else 60))
         except RelayError as exc:
             if exc.code == Failure.INVALID:
-                logger.warning("avibe.bot does not take an ordinary mail as it is written")
+                logger.warning("avibe.bot does not take an ordinary mail as it is written: %s", uid)
                 store.after_no(letters, uid, never=not earlier, reason="failed")
             elif exc.code.uncertain_after_write:
                 store.later(letters, uid, wait)

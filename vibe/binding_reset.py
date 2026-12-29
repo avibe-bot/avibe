@@ -343,7 +343,7 @@ def _advance(record, *, open_source=None):
             # key, binding or retry payload. A replay of reset is idempotent.
             if mail_names.close_mailbox(conn, None, mail._now()):
                 conn.execution_options(mailboxes_changed=True)
-            mail.outbox_end(conn, mail_outbox.c.state.in_(("waiting", "held")), "pairing_reset")
+            mail.outbox_end(conn, mail_outbox.c.state.in_(mail.NOT_GONE), "pairing_reset")
             conn.execute(mail_outbox.update().where(mail_outbox.c.backend_origin.is_not(None)).values(
                 backend_origin=None, local_instance_id=None, peer_json=None, target_id=None,
                 wire_parent=None, wire_thread=None, request=None, receipt=None))

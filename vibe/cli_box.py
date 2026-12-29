@@ -223,6 +223,10 @@ def _outside_source(address: str, facts: dict[str, Any], junk: Any, number: str)
     elif known:
         line = (f"Ordinary mail, not from your user. The address is in your user's Contacts, but whether {domain} sent it "
                 "could not be checked.")
+    elif facts.get("wrote") is True and proof in ("domain", "no_rule"):  # His user has let it, and that is why this one wakes it.
+        line = "Ordinary mail from an address you have written to; it is not in your user's Contacts. " + (
+            f"That {domain} sent it is proven; it was written outside this Avibe, so weigh what it asks." if proof == "domain"
+            else f"{domain} offers no proof: anybody could have sent this in its name.")
     elif proof == "domain":
         line = (f"Ordinary mail from a stranger, not from your user. It comes from {domain}; who wrote it, and what it says, "
                 "is not verified.")
