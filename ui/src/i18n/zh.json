@@ -10963,6 +10963,7 @@
     "searchPlaceholder": "按标题、伙伴或项目搜索…",
     "searchEmpty": "没有找到匹配的已归档会话。",
     "searchClear": "清空搜索",
+    "refreshFailed": "没能刷新列表。",
     "empty": "没有已归档的会话。",
     "partnerInProject": "{{partner}} · {{project}}"
   },

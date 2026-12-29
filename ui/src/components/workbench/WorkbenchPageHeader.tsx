@@ -23,6 +23,8 @@ export interface WorkbenchPageHeaderProps {
   stackActionsOnMobile?: boolean;
   /** Optional ref on the `<h1>` heading for programmatic focus restoration. */
   headingRef?: Ref<HTMLHeadingElement>;
+  /** Optional ARIA role on the subtitle line (for example `"status"` for live result counts). */
+  subtitleRole?: 'status';
 }
 
 /**
@@ -39,6 +41,7 @@ export function WorkbenchPageHeader({
   actions,
   stackActionsOnMobile = false,
   headingRef,
+  subtitleRole,
 }: WorkbenchPageHeaderProps) {
   return (
     <div className={clsx('flex items-center gap-4', stackActionsOnMobile && 'flex-wrap')}>
@@ -53,7 +56,11 @@ export function WorkbenchPageHeader({
       </div>
       <div className="flex min-w-0 flex-1 flex-col">
         <h1 ref={headingRef} tabIndex={headingRef ? -1 : undefined} className="text-[24px] font-bold text-foreground outline-none">{title}</h1>
-        {subtitle ? <p className="text-[12px] leading-snug text-muted">{subtitle}</p> : null}
+        {subtitle || subtitleRole ? (
+          <p role={subtitleRole} className="min-h-[1.05rem] text-[12px] leading-snug text-muted tabular-nums">
+            {subtitle ?? ''}
+          </p>
+        ) : null}
       </div>
       {actions ? (
         <div

@@ -67,6 +67,7 @@ const archivedRows: ArchivedChatRow[] = [
     restorable: true,
     code: null,
     partner: 'retired_bot',
+    partner_name: '调研伙伴',
   },
   {
     id: 'sesarch0003',
@@ -95,12 +96,14 @@ const archivedPageFixtures = workbenchFixtures(
     '/api/archived-chats?limit=0': { total: 90, rows: [], next: null },
     '/api/archived-chats?limit=30': { total: 90, rows: archivedRows, next: null },
   },
+  { topicList: true },
 );
 
 const listWithArchivedFixtures = workbenchFixtures(
   {
     '/api/archived-chats?limit=0': { total: 90, rows: [], next: null },
   },
+  { topicList: true },
 );
 
 const designFrames = frames([
@@ -202,6 +205,16 @@ const designFrames = frames([
     status: 'shipped',
     width: 1440,
     height: 820,
+    route: '/archived',
+    fixtures: archivedPageFixtures,
+    render: () => <DesktopScreen page={<ArchivedChatsPage />} />,
+  },
+  {
+    name: 'archived-page-narrow',
+    title: 'Archived page (/archived) — narrow desktop / tablet (834)',
+    status: 'shipped',
+    width: 834,
+    height: 740,
     route: '/archived',
     fixtures: archivedPageFixtures,
     render: () => <DesktopScreen page={<ArchivedChatsPage />} />,

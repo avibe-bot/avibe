@@ -39,6 +39,7 @@ import {
   writeScrollSurfaceTop,
 } from '@/lib/mobileProjectsListMemory';
 import { formatLocalDateTime, formatRelativeTime } from '@/lib/relativeTime';
+import { useRouteSurfaceWindowEvent } from '@/lib/routeSurfaceActivity';
 import { useIsDesktop } from '@/lib/useIsDesktop';
 
 import { BotFace } from './bots/BotFace';
@@ -50,31 +51,34 @@ const RELOAD_BATCH_LIMIT = 200;
 const SEARCH_DEBOUNCE_MS = 200;
 const SSE_RELOAD_COALESCE_MS = 250;
 // Fixed row strides (outer row height including vertical breathing room) so
-// spacer offsets stay pixel-exact on both desktop (1-line) and phone (2-line).
-const DESKTOP_ROW_STRIDE = 50;
-const PHONE_ROW_STRIDE = 58;
+// spacer offsets stay pixel-exact on both wide (1-line) and compact (2-line) rows.
+const WIDE_ROW_STRIDE = 50;
+const COMPACT_ROW_STRIDE = 58;
+// Minimum content width (px) before folding from two-line compact rows into the
+// four-column single-line desktop layout so titles always keep real room.
+const WIDE_ROW_MIN_WIDTH = 680;
 const WINDOW_THRESHOLD = 48;
 const WINDOW_OVERSCAN = 12;
 
 const TITLE_WIDTHS = ['w-[68%]', 'w-[54%]', 'w-[62%]', 'w-[46%]', 'w-[58%]'];
 const PROJECT_WIDTHS = ['w-[34%]', 'w-[28%]', 'w-[40%]', 'w-[24%]', 'w-[32%]'];
 
-function ArchivedRowsSkeleton({ rows, isDesktop }: { rows: number; isDesktop: boolean }) {
+function ArchivedRowsSkeleton({ rows, wideRows }: { rows: number; wideRows: boolean }) {
   const { t } = useTranslation();
   return (
     <SkeletonShimmer label={t('common.loading')} className="flex flex-col rounded-lg">
       {Array.from({ length: rows }, (_, index) =>
-        isDesktop ? (
+        wideRows ? (
           <div key={index} className="flex h-[50px] items-center gap-4 px-3 py-2">
             <TextLine
               textClass="flex-1 text-scope-row leading-5"
               barClass={clsx('h-2.5', TITLE_WIDTHS[index % TITLE_WIDTHS.length])}
             />
             <TextLine
-              textClass="w-56 shrink-0 text-scope-body leading-4 lg:w-64"
+              textClass="w-40 shrink-0 text-scope-body leading-4 lg:w-64"
               barClass={clsx('h-2', PROJECT_WIDTHS[index % PROJECT_WIDTHS.length])}
             />
-            <TextLine textClass="w-24 shrink-0 text-scope-meta leading-4 lg:w-28" barClass="ml-auto h-2 w-12" />
+            <TextLine textClass="w-22 shrink-0 text-scope-meta leading-4 lg:w-28" barClass="ml-auto h-2 w-12" />
             <span className="mr-2 w-[5.5rem] shrink-0" aria-hidden="true" />
           </div>
         ) : (
@@ -111,13 +115,51 @@ function mergeArchivedRows(existing: ArchivedChatRow[], incoming: ArchivedChatRo
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   if (target.isContentEditable) return true;
-  const tag = target.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  if (target.closest('[contenteditable]:not([contenteditable="false"])')) return true;
+  return target.matches('input, textarea, select');
+}
+
+function rowIdFromTarget(target: EventTarget | null): string | null {
+  if (!(target instanceof Element)) return null;
+  const link = target.closest<HTMLElement>('[data-archived-row]');
+  if (link?.dataset.archivedRow) return link.dataset.archivedRow;
+  const restore = target.closest<HTMLElement>('[data-archived-restore]');
+  if (restore?.dataset.archivedRestore) return restore.dataset.archivedRestore;
+  return null;
+}
+
+/** Decide single-line 4-column rows from the actual content container width rather
+ *  than the 768px viewport breakpoint, so narrow desktop and tablet windows with the
+ *  sidebar open keep two-line rows instead of crushing titles to zero. */
+function useWideArchivedRows(
+  containerRef: React.RefObject<HTMLDivElement | null>,
+  isDesktop: boolean,
+): boolean {
+  const [measuredWidth, setMeasuredWidth] = useState<number | null>(null);
+
+  useLayoutEffect(() => {
+    const node = containerRef.current;
+    if (!node) return;
+    const readWidth = () => {
+      const width = node.clientWidth;
+      setMeasuredWidth(width > 0 ? width : null);
+    };
+    readWidth();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(readWidth);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [containerRef, isDesktop]);
+
+  if (measuredWidth !== null) {
+    return measuredWidth >= WIDE_ROW_MIN_WIDTH;
+  }
+  return isDesktop;
 }
 
 interface ArchivedRowProps {
   row: ArchivedChatRow;
-  isDesktop: boolean;
+  wideRows: boolean;
   idPrefix: string;
   partnerBot: Bot | undefined;
   partnerName: string | null;
@@ -131,7 +173,7 @@ interface ArchivedRowProps {
 
 const ArchivedRow = memo(function ArchivedRow({
   row,
-  isDesktop,
+  wideRows,
   idPrefix,
   partnerBot,
   partnerName,
@@ -146,14 +188,17 @@ const ArchivedRow = memo(function ArchivedRow({
   const projectName = row.project_name?.trim() || null;
   const partnerHandle = row.partner?.trim() || null;
   // For a partner's topic whose partner is still in the roster, show its face +
-  // partner name (with Project behind it). If the roster is not known yet
-  // (`!botsListed`), keep the Project as the small word rather than treating
-  // unknown as removed; once `botsListed` confirms the partner is gone, render
-  // title alone with nothing invented.
-  const secondary = partnerName
+  // partner name (with Project behind it). If the partner was removed but its
+  // display name is still known (`row.partner_name`), show that quiet name
+  // without a face rather than leaving a hole; never invent a raw handle.
+  const formerPartnerName = !partnerName && partnerHandle && botsListed
+    ? (row.partner_name?.trim() || null)
+    : null;
+  const shownPartnerName = partnerName ?? formerPartnerName;
+  const secondary = shownPartnerName
     ? projectName
-      ? t('archived.partnerInProject', { partner: partnerName, project: projectName })
-      : partnerName
+      ? t('archived.partnerInProject', { partner: shownPartnerName, project: projectName })
+      : shownPartnerName
     : partnerHandle && botsListed
       ? null
       : projectName;
@@ -169,7 +214,7 @@ const ArchivedRow = memo(function ArchivedRow({
     onRestore(row);
   }, [onRestore, row]);
 
-  if (isDesktop) {
+  if (wideRows) {
     return (
       <div className="h-[50px] py-[1px]">
         <div className="flex h-12 min-w-0 items-center gap-2 rounded-lg transition-colors hover:bg-wash">
@@ -179,7 +224,7 @@ const ArchivedRow = memo(function ArchivedRow({
             data-archived-row={row.id}
             aria-label={ariaLabel}
             onClick={onOpen}
-            className="press press-surface grid h-full min-w-0 flex-1 grid-cols-[minmax(0,1fr)_14rem_6rem] items-center gap-4 rounded-lg px-3 text-left active:bg-wash-press lg:grid-cols-[minmax(0,1fr)_16rem_7rem]"
+            className="press press-surface grid h-full min-w-0 flex-1 grid-cols-[minmax(0,1fr)_minmax(8rem,12rem)_5.5rem] items-center gap-4 rounded-lg px-3 text-left active:bg-wash-press lg:grid-cols-[minmax(0,1fr)_minmax(10rem,16rem)_6.5rem]"
           >
             <span id={titleId} className="min-w-0 truncate text-scope-row font-medium leading-5 text-foreground">
               {displayTitle}
@@ -279,17 +324,19 @@ const ArchivedRow = memo(function ArchivedRow({
 
 /** Lightweight fixed-stride windowing for `/archived` once loaded rows grow past
  *  `WINDOW_THRESHOLD`, keeping mounted DOM nodes bounded on both desktop (`window`
- *  scrolling) and phone (`#app-shell-scroll`). */
+ *  scrolling) and phone (`#app-shell-scroll`) without unmounting rows on activation. */
 function useArchivedRowWindow(
   listRef: React.RefObject<HTMLDivElement | null>,
   totalRows: number,
   stride: number,
   active: boolean,
-): { start: number; end: number; topPad: number; bottomPad: number } {
+): { start: number; end: number } {
   const windowed = active && totalRows > WINDOW_THRESHOLD;
+  // Initialize to a full non-empty window so transitioning from 30 -> 60 rows
+  // keeps rows 0..WINDOW_THRESHOLD mounted in the same render (preserving focus).
   const [range, setRange] = useState<{ start: number; end: number }>({
     start: 0,
-    end: Math.min(totalRows, WINDOW_THRESHOLD),
+    end: WINDOW_THRESHOLD,
   });
 
   const computeRange = useCallback((): { start: number; end: number } => {
@@ -340,23 +387,71 @@ function useArchivedRowWindow(
   }, [computeRange, windowed]);
 
   if (!windowed) {
-    return { start: 0, end: totalRows, topPad: 0, bottomPad: 0 };
+    return { start: 0, end: totalRows };
   }
   const start = Math.min(range.start, totalRows);
-  const end = Math.min(Math.max(range.end, start), totalRows);
-  return {
-    start,
-    end,
-    topPad: start * stride,
-    bottomPad: Math.max(0, totalRows - end) * stride,
-  };
+  const rawEnd = range.end > range.start ? range.end : Math.min(totalRows, start + WINDOW_THRESHOLD);
+  const end = Math.min(Math.max(rawEnd, start), totalRows);
+  return { start, end };
+}
+
+type RenderSegment =
+  | { kind: 'spacer'; key: string; height: number; position: 'top' | 'bottom' | 'mid' }
+  | { kind: 'row'; row: ArchivedChatRow };
+
+function buildWindowSegments(
+  listRows: readonly ArchivedChatRow[],
+  start: number,
+  end: number,
+  stride: number,
+  focusedRowId: string | null,
+): RenderSegment[] {
+  const total = listRows.length;
+  if (total === 0) return [];
+  const focusedIdx = focusedRowId ? listRows.findIndex((item) => item.id === focusedRowId) : -1;
+  const keepFocusedAbove = focusedIdx >= 0 && focusedIdx < start;
+  const keepFocusedBelow = focusedIdx >= end && focusedIdx < total;
+
+  const segments: RenderSegment[] = [];
+  if (keepFocusedAbove) {
+    if (focusedIdx > 0) {
+      segments.push({ kind: 'spacer', key: 'top-before-focus', height: focusedIdx * stride, position: 'top' });
+    }
+    segments.push({ kind: 'row', row: listRows[focusedIdx] });
+    const gap = start - focusedIdx - 1;
+    if (gap > 0) {
+      segments.push({ kind: 'spacer', key: 'top-after-focus', height: gap * stride, position: 'mid' });
+    }
+  } else if (start > 0) {
+    segments.push({ kind: 'spacer', key: 'top', height: start * stride, position: 'top' });
+  }
+
+  for (let i = start; i < end; i += 1) {
+    segments.push({ kind: 'row', row: listRows[i] });
+  }
+
+  if (keepFocusedBelow) {
+    const gap = focusedIdx - end;
+    if (gap > 0) {
+      segments.push({ kind: 'spacer', key: 'bottom-before-focus', height: gap * stride, position: 'mid' });
+    }
+    segments.push({ kind: 'row', row: listRows[focusedIdx] });
+    const tail = total - focusedIdx - 1;
+    if (tail > 0) {
+      segments.push({ kind: 'spacer', key: 'bottom-after-focus', height: tail * stride, position: 'bottom' });
+    }
+  } else if (end < total) {
+    segments.push({ kind: 'spacer', key: 'bottom', height: (total - end) * stride, position: 'bottom' });
+  }
+
+  return segments;
 }
 
 /**
- * The `/archived` page: newest archived chats first, wide columnar desktop frame
+ * The `/archived` page: newest ended/archived sessions first, wide desktop frame
  * (`max-w-[1200px]`, matching Vaults & Skills) with server-paged search over title,
- * partner, and Project; folds into the compact two-line phone layout below `md`.
- * Fixed-height windowing keeps mounted DOM nodes bounded as pages load.
+ * partner, and Project; folds into compact two-line rows when content width is
+ * narrow or on phone. Fixed-stride windowing keeps mounted DOM nodes bounded.
  */
 export function ArchivedChatsPage() {
   const { t, i18n } = useTranslation();
@@ -367,10 +462,15 @@ export function ArchivedChatsPage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const isDesktop = useIsDesktop();
+  const pageRef = useRef<HTMLDivElement>(null);
+  const wideRows = useWideArchivedRows(pageRef, isDesktop);
 
   const initialQuery = searchParams.get('q') ?? readArchivedSearchQuery();
   const [query, setQuery] = useState(initialQuery);
   const [appliedQuery, setAppliedQuery] = useState(() => initialQuery.trim());
+  // Tracks which query the currently rendered `rows` & `total` actually belong to,
+  // so count wording never drifts while a newer search request is in flight.
+  const [resultsQuery, setResultsQuery] = useState(() => initialQuery.trim());
   const [rows, setRows] = useState<ArchivedChatRow[] | null>(null);
   const [total, setTotal] = useState<number | null>(null);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -380,12 +480,17 @@ export function ArchivedChatsPage() {
   const [error, setError] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState(false);
   const [restoringIds, setRestoringIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [focusedRowId, setFocusedRowId] = useState<string | null>(null);
   const [focusTick, setFocusTick] = useState(0);
 
   const restoringIdsRef = useRef(new Set<string>());
   const rowsRef = useRef<ArchivedChatRow[]>([]);
   const queryRef = useRef(query);
   const appliedQueryRef = useRef(appliedQuery);
+  const resultsQueryRef = useRef(resultsQuery);
+  const urlQueryParam = (searchParams.get('q') ?? '').trim();
+  const prevUrlQueryRef = useRef(urlQueryParam);
+  const pendingSelfUrlQRef = useRef<string | null>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const listBodyRef = useRef<HTMLDivElement>(null);
@@ -393,9 +498,9 @@ export function ArchivedChatsPage() {
 
   useLayoutEffect(() => {
     rowsRef.current = rows ?? [];
-    queryRef.current = query;
     appliedQueryRef.current = appliedQuery;
-  }, [rows, query, appliedQuery]);
+    resultsQueryRef.current = resultsQuery;
+  }, [rows, appliedQuery, resultsQuery]);
 
   const generationRef = useRef(0);
   const loadMoreGenRef = useRef(0);
@@ -406,7 +511,6 @@ export function ArchivedChatsPage() {
   const loadedCountRef = useRef(0);
   const readSeqRef = useRef(0);
   const restoredAtSeqRef = useRef(new Map<string, number>());
-  const hasConnectedOnceRef = useRef(false);
   const sseReloadTimerRef = useRef<number | null>(null);
   const searchDebounceRef = useRef<number | null>(null);
 
@@ -422,8 +526,9 @@ export function ArchivedChatsPage() {
       const trimmed = nextRaw.trim();
       setSearchParams(
         (prev) => {
-          const current = prev.get('q') ?? '';
+          const current = (prev.get('q') ?? '').trim();
           if (current === trimmed) return prev;
+          pendingSelfUrlQRef.current = trimmed;
           const params = new URLSearchParams(prev);
           if (trimmed) params.set('q', trimmed);
           else params.delete('q');
@@ -452,6 +557,16 @@ export function ArchivedChatsPage() {
       incoming.filter((row) => (restoredAtSeqRef.current.get(row.id) ?? 0) < startedAtSeq),
     [],
   );
+
+  const removeRowLocally = useCallback((sessionId: string) => {
+    if (!rowsRef.current.some((item) => item.id === sessionId)) return;
+    const next = rowsRef.current.filter((item) => item.id !== sessionId);
+    rowsRef.current = next;
+    loadedCountRef.current = next.length;
+    rememberArchivedLoadedCount(next.length);
+    setRows(next);
+    setTotal((prev) => (prev !== null ? Math.max(0, prev - 1) : prev));
+  }, []);
 
   // Read one page on initial load (``minRows <= 0``), or enough pages to cover
   // ``minRows`` on live refreshes and chat returns (using up to 200 rows/request
@@ -502,10 +617,13 @@ export function ArchivedChatsPage() {
         if (generation !== generationRef.current) return;
         loadMoreGenRef.current += 1;
         reloadingRef.current = false;
+        rowsRef.current = collected;
         loadedCountRef.current = collected.length;
         rememberArchivedLoadedCount(collected.length);
+        resultsQueryRef.current = trimmedQuery;
         setRows(collected);
         setTotal(Math.max(collected.length, reportedTotal));
+        setResultsQuery(trimmedQuery);
         setNextCursor(cursor);
         setLoading(false);
         setReloading(false);
@@ -517,7 +635,9 @@ export function ArchivedChatsPage() {
       void run().catch(() => {
         if (generation !== generationRef.current) return;
         reloadingRef.current = false;
-        if (options?.resetOnError) {
+        const shouldReset = options?.resetOnError || resultsQueryRef.current !== trimmedQuery;
+        if (shouldReset) {
+          rowsRef.current = [];
           loadedCountRef.current = 0;
           rememberArchivedLoadedCount(0);
           setRows(null);
@@ -537,7 +657,9 @@ export function ArchivedChatsPage() {
     (minRows: number, searchQuery: string = appliedQueryRef.current, options?: { resetOnError?: boolean }) => {
       setReloading(true);
       setLoadingMore(false);
-      requestPages(minRows, searchQuery, options);
+      requestPages(minRows, searchQuery, {
+        resetOnError: options?.resetOnError ?? resultsQueryRef.current !== searchQuery.trim(),
+      });
     },
     [requestPages],
   );
@@ -559,14 +681,16 @@ export function ArchivedChatsPage() {
   }, [reloadPages]);
 
   const commitSearch = useCallback(
-    (nextRaw: string) => {
+    (nextRaw: string, options?: { syncUrl?: boolean }) => {
       if (searchDebounceRef.current !== null) {
         window.clearTimeout(searchDebounceRef.current);
         searchDebounceRef.current = null;
       }
       const trimmed = nextRaw.trim();
       rememberArchivedSearchQuery(trimmed);
-      syncQueryToUrl(trimmed);
+      if (options?.syncUrl !== false) {
+        syncQueryToUrl(trimmed);
+      }
       if (trimmed === appliedQueryRef.current) return;
       appliedQueryRef.current = trimmed;
       setAppliedQuery(trimmed);
@@ -583,8 +707,27 @@ export function ArchivedChatsPage() {
     [requestPages, syncQueryToUrl],
   );
 
+  // Clicking the sidebar's Archived link from `/archived?q=x` drops `?q=` from the
+  // URL; sync external URL query changes back into the field and list without
+  // reacting to our own `syncQueryToUrl` updates.
+  useEffect(() => {
+    if (urlQueryParam === prevUrlQueryRef.current) return;
+    prevUrlQueryRef.current = urlQueryParam;
+    if (pendingSelfUrlQRef.current === urlQueryParam) {
+      pendingSelfUrlQRef.current = null;
+      return;
+    }
+    pendingSelfUrlQRef.current = null;
+    queryRef.current = urlQueryParam;
+    setQuery(urlQueryParam);
+    commitSearch(urlQueryParam, { syncUrl: false });
+  }, [commitSearch, urlQueryParam]);
+
   const handleQueryChange = useCallback(
     (nextRaw: string) => {
+      // Update ref synchronously so a same-event blur after IME composition end
+      // never commits the stale previous query.
+      queryRef.current = nextRaw;
       setQuery(nextRaw);
       rememberArchivedSearchQuery(nextRaw.trim());
       if (searchDebounceRef.current !== null) {
@@ -604,6 +747,7 @@ export function ArchivedChatsPage() {
   );
 
   const handleClearSearch = useCallback(() => {
+    queryRef.current = '';
     setQuery('');
     commitSearch('');
     searchInputRef.current?.focus();
@@ -620,20 +764,20 @@ export function ArchivedChatsPage() {
     [clearScheduledSseReload],
   );
 
-  // Desktop `/` shortcut focuses the search box (matching VaultsPage).
-  useEffect(() => {
-    if (!isDesktop) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== '/' || event.metaKey || event.ctrlKey || event.altKey) return;
-      if (isEditableElement(event.target)) return;
-      if (document.querySelector('[role="dialog"]')) return;
+  // Desktop `/` shortcut focuses the search box (matching VaultsPage: withdraws
+  // while hidden behind Settings and ignores modal dialogs, not non-modal AppWindows).
+  useRouteSurfaceWindowEvent(
+    'keydown',
+    (event) => {
+      if (event.key !== '/' || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (isEditableElement(document.activeElement) || isEditableElement(event.target)) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       event.preventDefault();
       searchInputRef.current?.focus();
       searchInputRef.current?.select();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isDesktop]);
+    },
+    isDesktop,
+  );
 
   const loadMore = useCallback(
     (source: 'auto' | 'manual') => {
@@ -670,14 +814,13 @@ export function ArchivedChatsPage() {
             return;
           }
           const incoming = filterRestoredBeforeRead(page.rows, startedAtSeq);
-          setRows((prev) => {
-            const merged = mergeArchivedRows(prev ?? [], incoming);
-            loadedCountRef.current = merged.length;
-            rememberArchivedLoadedCount(merged.length);
-            return merged;
-          });
+          const merged = mergeArchivedRows(rowsRef.current, incoming);
+          rowsRef.current = merged;
+          loadedCountRef.current = merged.length;
+          rememberArchivedLoadedCount(merged.length);
+          setRows(merged);
           if (typeof page.total === 'number' && Number.isFinite(page.total)) {
-            setTotal(Math.max(0, page.total));
+            setTotal(Math.max(merged.length, page.total));
           }
           const next = typeof page.next === 'string' && page.next ? page.next : null;
           setNextCursor(next);
@@ -707,16 +850,25 @@ export function ArchivedChatsPage() {
   );
 
   // Initial load (honouring remembered row count + search query when returning
-  // from a chat) + live updates via SSE. Skip the initial SSE open `onConnected`
-  // so opening `/archived` never fires a duplicate page fetch.
+  // from a chat) + live updates via SSE. Suppress only the initial cold-load
+  // `onConnected` (when the shared stream was still connecting on mount); if
+  // the stream was already connected, the next `onConnected` is a real gap.
   useEffect(() => {
-    hasConnectedOnceRef.current = false;
+    let seenConnectionState = false;
+    let suppressFirstConnect = false;
     requestPages(readArchivedLoadedCount(), appliedQueryRef.current);
     if (typeof api.connectWorkbenchEvents !== 'function') return;
     const disconnect = api.connectWorkbenchEvents({
+      onConnectionState: (state) => {
+        if (!seenConnectionState) {
+          seenConnectionState = true;
+          suppressFirstConnect = state !== 'connected';
+        }
+      },
       onAuthorizationChanged: () => {
         generationRef.current += 1;
         loadMoreGenRef.current += 1;
+        rowsRef.current = [];
         loadedCountRef.current = 0;
         rememberArchivedLoadedCount(0);
         restoredAtSeqRef.current.clear();
@@ -731,27 +883,15 @@ export function ArchivedChatsPage() {
       onSessionActivity: (data) => {
         if (data.event === 'restored') {
           restoredAtSeqRef.current.set(data.session_id, readSeqRef.current);
-          let removed = false;
-          setRows((prev) => {
-            if (!prev) return prev;
-            const next = prev.filter((row) => row.id !== data.session_id);
-            if (next.length === prev.length) return prev;
-            removed = true;
-            loadedCountRef.current = next.length;
-            rememberArchivedLoadedCount(next.length);
-            return next;
-          });
-          if (removed) {
-            setTotal((prev) => (prev !== null ? Math.max(0, prev - 1) : prev));
-          }
+          removeRowLocally(data.session_id);
         } else if (data.event === 'archived') {
           restoredAtSeqRef.current.delete(data.session_id);
           scheduleSseReload();
         }
       },
       onConnected: () => {
-        if (!hasConnectedOnceRef.current) {
-          hasConnectedOnceRef.current = true;
+        if (suppressFirstConnect) {
+          suppressFirstConnect = false;
           return;
         }
         reloadPages(loadedCountRef.current, appliedQueryRef.current);
@@ -764,7 +904,7 @@ export function ArchivedChatsPage() {
       clearScheduledSseReload();
       disconnect();
     };
-  }, [api, clearScheduledSseReload, reloadPages, requestPages, retryFirstPage, scheduleSseReload]);
+  }, [api, clearScheduledSseReload, reloadPages, removeRowLocally, requestPages, retryFirstPage, scheduleSseReload]);
 
   // Restore scroll position ONLY after rows have landed (not while skeleton rows
   // clamp the scroller to 0 and overwrite the saved offset). Tracks whichever
@@ -853,19 +993,7 @@ export function ArchivedChatsPage() {
         await api.restoreSession(row.id);
         restoredAtSeqRef.current.set(row.id, readSeqRef.current);
         pendingFocusRef.current = { rowId: row.id, candidates };
-        let removed = false;
-        setRows((prev) => {
-          if (!prev) return prev;
-          const next = prev.filter((item) => item.id !== row.id);
-          if (next.length === prev.length) return prev;
-          removed = true;
-          loadedCountRef.current = next.length;
-          rememberArchivedLoadedCount(next.length);
-          return next;
-        });
-        if (removed) {
-          setTotal((prev) => (prev !== null ? Math.max(0, prev - 1) : prev));
-        }
+        removeRowLocally(row.id);
         setFocusTick((n) => n + 1);
       } catch (err) {
         const code = (err as { code?: unknown } | null | undefined)?.code;
@@ -897,7 +1025,7 @@ export function ArchivedChatsPage() {
         setRestoringIds(new Set(restoringIdsRef.current));
       }
     },
-    [api, reloadPages, t, toast],
+    [api, reloadPages, removeRowLocally, t, toast],
   );
 
   // Move keyboard focus smoothly after a user-initiated row restore unmounts its
@@ -925,13 +1053,13 @@ export function ArchivedChatsPage() {
   }, [rows, focusTick]);
 
   const listRows = rows ?? [];
-  const showSkeleton = loading && listRows.length === 0;
-  const hasQuery = appliedQuery.length > 0;
-  const stride = isDesktop ? DESKTOP_ROW_STRIDE : PHONE_ROW_STRIDE;
+  const showSkeleton = (loading || reloading) && listRows.length === 0;
+  const resultsHaveQuery = resultsQuery.length > 0;
+  const stride = wideRows ? WIDE_ROW_STRIDE : COMPACT_ROW_STRIDE;
   const windowSlice = useArchivedRowWindow(listBodyRef, listRows.length, stride, hasLoadedRows && !showSkeleton);
-  const visibleRows = useMemo(
-    () => listRows.slice(windowSlice.start, windowSlice.end),
-    [listRows, windowSlice.start, windowSlice.end],
+  const renderSegments = useMemo(
+    () => buildWindowSegments(listRows, windowSlice.start, windowSlice.end, stride, focusedRowId),
+    [listRows, windowSlice.start, windowSlice.end, stride, focusedRowId],
   );
 
   const locale = i18n?.resolvedLanguage ?? i18n?.language ?? 'en';
@@ -940,22 +1068,24 @@ export function ArchivedChatsPage() {
     [locale],
   );
 
-  const headerSubtitle =
+  const settledCountText =
     total === null || (error && listRows.length === 0)
       ? undefined
-      : hasQuery
+      : resultsHaveQuery
         ? t('archived.searchCount', { count: total })
         : t('archived.headerCount', { count: total });
 
-  const searchBusy = reloading && (hasLoadedRows || hasQuery);
+  const searchBusy = reloading && (hasLoadedRows || appliedQuery.length > 0);
+  const showEmptyState = rows !== null && listRows.length === 0 && !loading && !reloading && !error;
 
   return (
-    <div data-archived-page="" className="mx-auto flex w-full max-w-[1200px] flex-col gap-3 md:gap-5 md:py-2">
+    <div ref={pageRef} data-archived-page="" className="mx-auto flex w-full max-w-[1200px] flex-col gap-3 md:gap-5 md:py-2">
       {isDesktop ? (
         <WorkbenchPageHeader
           icon={<Archive className="size-5" />}
           title={t('archived.title')}
-          subtitle={headerSubtitle}
+          subtitle={settledCountText}
+          subtitleRole="status"
           headingRef={headingRef}
         />
       ) : (
@@ -971,6 +1101,9 @@ export function ArchivedChatsPage() {
           <h2 ref={headingRef} tabIndex={-1} className="min-w-0 truncate text-sm font-semibold text-foreground outline-none">
             {t('archived.title')}
           </h2>
+          <span role="status" className="ml-auto shrink-0 text-xs text-muted tabular-nums">
+            {settledCountText ?? ''}
+          </span>
         </div>
       )}
 
@@ -979,12 +1112,14 @@ export function ArchivedChatsPage() {
         value={query}
         onValueChange={handleQueryChange}
         onClear={handleClearSearch}
-        onBlur={() => {
-          if (searchDebounceRef.current !== null) commitSearch(queryRef.current);
+        onBlur={(event) => {
+          if (searchDebounceRef.current !== null) {
+            commitSearch(event.currentTarget.value);
+          }
         }}
         onKeyDown={(event) => {
           if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
-            commitSearch(queryRef.current);
+            commitSearch(event.currentTarget.value);
           }
         }}
         clearOnEscape
@@ -1000,7 +1135,7 @@ export function ArchivedChatsPage() {
           role="alert"
           className="flex items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-xs text-destructive-ink"
         >
-          <span>{t('projects.loadFailed')}</span>
+          <span>{t('archived.refreshFailed')}</span>
           <Button type="button" variant="ghost" size="xs" onClick={retryFirstPage} className="h-6 px-2 text-xs">
             <RotateCw className="size-3" />
             {t('common.retry')}
@@ -1012,9 +1147,18 @@ export function ArchivedChatsPage() {
         <div
           ref={listBodyRef}
           data-archived-loaded={listRows.length}
+          data-archived-layout={wideRows ? 'wide' : 'compact'}
+          onFocusCapture={(event) => {
+            const id = rowIdFromTarget(event.target);
+            if (id) setFocusedRowId(id);
+          }}
+          onBlurCapture={(event) => {
+            const nextId = rowIdFromTarget(event.relatedTarget);
+            setFocusedRowId(nextId);
+          }}
           className="flex flex-col px-2 py-2"
         >
-          {showSkeleton && <ArchivedRowsSkeleton rows={6} isDesktop={isDesktop} />}
+          {showSkeleton && <ArchivedRowsSkeleton rows={6} wideRows={wideRows} />}
 
           {error && listRows.length === 0 && !showSkeleton && (
             <button
@@ -1027,10 +1171,10 @@ export function ArchivedChatsPage() {
             </button>
           )}
 
-          {rows !== null && listRows.length === 0 && !loading && !error && (
+          {showEmptyState && (
             <div className="flex flex-col items-center gap-2 px-3 py-8 text-center text-[13px] text-muted">
-              <span>{hasQuery ? t('archived.searchEmpty') : t('archived.empty')}</span>
-              {hasQuery ? (
+              <span>{resultsHaveQuery ? t('archived.searchEmpty') : t('archived.empty')}</span>
+              {resultsHaveQuery ? (
                 <Button type="button" variant="ghost" size="xs" onClick={handleClearSearch}>
                   {t('archived.searchClear')}
                 </Button>
@@ -1038,11 +1182,18 @@ export function ArchivedChatsPage() {
             </div>
           )}
 
-          {windowSlice.topPad > 0 ? (
-            <div aria-hidden="true" data-archived-spacer="top" style={{ height: windowSlice.topPad }} />
-          ) : null}
-
-          {visibleRows.map((row) => {
+          {renderSegments.map((segment) => {
+            if (segment.kind === 'spacer') {
+              return (
+                <div
+                  key={segment.key}
+                  aria-hidden="true"
+                  data-archived-spacer={segment.position}
+                  style={{ height: segment.height }}
+                />
+              );
+            }
+            const row = segment.row;
             const partnerHandle = row.partner?.trim() || null;
             const partnerBot = partnerHandle ? botForHandle(partnerHandle) : undefined;
             const partnerName = partnerBot ? displayName(partnerBot) : null;
@@ -1050,7 +1201,7 @@ export function ArchivedChatsPage() {
               <ArchivedRow
                 key={row.id}
                 row={row}
-                isDesktop={isDesktop}
+                wideRows={wideRows}
                 idPrefix={idPrefix}
                 partnerBot={partnerBot}
                 partnerName={partnerName}
@@ -1064,11 +1215,7 @@ export function ArchivedChatsPage() {
             );
           })}
 
-          {windowSlice.bottomPad > 0 ? (
-            <div aria-hidden="true" data-archived-spacer="bottom" style={{ height: windowSlice.bottomPad }} />
-          ) : null}
-
-          {nextCursor && loadingMore && <ArchivedRowsSkeleton rows={2} isDesktop={isDesktop} />}
+          {nextCursor && loadingMore && <ArchivedRowsSkeleton rows={2} wideRows={wideRows} />}
 
           {nextCursor && !loadingMore && (
             <div ref={sentinelRef} className="flex flex-col items-center gap-1">

@@ -18,7 +18,7 @@ from storage.agent_session_rows import (
     WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_partner_topic, reserve_write_lock, visible_bot_session_agent_id,
 )
 from storage.db import escape_sql_like
-from storage.models import agent_sessions, remote_access_authorizations, scopes, scope_settings
+from storage.models import agent_sessions, agents, remote_access_authorizations, scopes, scope_settings
 from storage.revision_display import Projection
 from storage.rooms import person_of
 from vibe.authorization import AuthorizationContext
@@ -362,16 +362,28 @@ def search(
     }
 
 
+def _ensure_unicode_casefold(conn: Connection) -> None:
+    raw = getattr(conn.connection, "dbapi_connection", conn.connection)
+    raw.create_function(
+        "unicode_casefold",
+        1,
+        lambda val: "" if val is None else str(val).casefold(),
+        deterministic=True,
+    )
+
+
 def _archived_search_filters(conn: Connection, query: str) -> list:
-    """Case-insensitive multi-term predicates over title, live partner (handle/name), and Project."""
+    """Unicode case-insensitive multi-term predicates over title, partner, and shown Project name."""
     terms = query[:200].split()[:12]
     if not terms:
         return []
     from core.bots import list_visible_bots_in
 
+    _ensure_unicode_casefold(conn)
     c = agent_sessions.c
     live_bots = list_visible_bots_in(conn)
-    bot_haystacks = [
+    live_agent_ids = {bot.agent.id for bot in live_bots}
+    bot_haystacks: list[tuple[str, str | None, str]] = [
         (
             bot.agent.id,
             bot.handle,
@@ -380,43 +392,57 @@ def _archived_search_filters(conn: Connection, query: str) -> list:
                 for part in (
                     bot.handle,
                     bot.display_name,
-                    "vibey" if bot.builtin and not bot.display_name else "",
+                    "vibey 歪比" if bot.builtin and not bot.display_name else "",
                 )
                 if part
             ).casefold(),
         )
         for bot in live_bots
     ]
+    # Removed partners whose display name is still known in `agents` render that quiet name
+    # on their archived rows (without face) and stay findable by that known display name.
+    valid_agent_meta = case((func.json_valid(agents.c.metadata_json), agents.c.metadata_json))
+    for agent_id, display_name in conn.execute(
+        select(
+            agents.c.id,
+            func.json_extract(valid_agent_meta, "$.bot.display_name"),
+        ).where(
+            func.json_extract(valid_agent_meta, "$.bot.removed_at").is_not(None),
+            func.json_extract(valid_agent_meta, "$.bot.display_name").is_not(None),
+        )
+    ):
+        if agent_id in live_agent_ids:
+            continue
+        cleaned = str(display_name or "").strip()
+        if cleaned:
+            bot_haystacks.append((agent_id, None, cleaned.casefold()))
+
     valid_meta = case((func.json_valid(c.metadata_json), c.metadata_json))
     partner_agent_col = func.json_extract(valid_meta, "$.partner_agent_id")
     partner_handle_col = func.json_extract(valid_meta, "$.partner")
+    shown_project = func.coalesce(func.nullif(func.trim(scopes.c.display_name), ""), scopes.c.native_id)
 
     predicates = []
     for term in terms:
         needle = term.casefold()
         like_pat = f"%{escape_sql_like(needle)}%"
         arms = [
-            func.lower(func.coalesce(c.title, "")).like(like_pat, escape="\\"),
+            func.unicode_casefold(func.coalesce(c.title, "")).like(like_pat, escape="\\"),
             and_(
                 scopes.c.native_id.is_not(None),
-                or_(
-                    func.lower(func.coalesce(scopes.c.display_name, "")).like(like_pat, escape="\\"),
-                    func.lower(scopes.c.native_id).like(like_pat, escape="\\"),
-                ),
+                func.unicode_casefold(shown_project).like(like_pat, escape="\\"),
             ),
         ]
         matched_ids = [agent_id for agent_id, _handle, hay in bot_haystacks if needle in hay]
-        matched_handles = [handle for _agent_id, handle, hay in bot_haystacks if needle in hay]
+        matched_handles = [handle for _agent_id, handle, hay in bot_haystacks if handle and needle in hay]
         if matched_ids:
-            arms.append(
-                and_(
-                    c.visibility == "topic",
-                    or_(
-                        partner_agent_col.in_(matched_ids),
-                        and_(partner_agent_col.is_(None), partner_handle_col.in_(matched_handles)),
-                    ),
+            partner_match = partner_agent_col.in_(matched_ids)
+            if matched_handles:
+                partner_match = or_(
+                    partner_match,
+                    and_(partner_agent_col.is_(None), partner_handle_col.in_(matched_handles)),
                 )
-            )
+            arms.append(and_(c.visibility == "topic", partner_match))
         predicates.append(or_(*arms))
     return predicates
 
@@ -491,9 +517,25 @@ def archived_chats(
                             project_name=row.display_name or row.native_id, restorable=code is None, code=code, partner=None)
         if row.topic_metadata:
             partners[row.id] = sessions._load_metadata(row.topic_metadata)
-    handles = sessions.partner_handles(conn, {meta.get("partner_agent_id") for meta in partners.values()})
+    partner_ids = {meta.get("partner_agent_id") for meta in partners.values() if meta.get("partner_agent_id")}
+    agent_info: dict[str, tuple[str | None, str | None]] = {}
+    if partner_ids:
+        valid_agent_meta = case((func.json_valid(agents.c.metadata_json), agents.c.metadata_json))
+        agent_info = {
+            row.id: (row.handle, row.display_name)
+            for row in conn.execute(
+                select(
+                    agents.c.id,
+                    func.json_extract(valid_agent_meta, "$.bot.handle").label("handle"),
+                    func.json_extract(valid_agent_meta, "$.bot.display_name").label("display_name"),
+                ).where(agents.c.id.in_(partner_ids))
+            )
+        }
     for sid, meta in partners.items():
-        rows[sid]["partner"] = handles.get(meta.get("partner_agent_id")) or meta.get("partner")
+        handle, known_name = agent_info.get(meta.get("partner_agent_id"), (None, None))
+        rows[sid]["partner"] = handle or meta.get("partner")
+        if isinstance(known_name, str) and known_name.strip():
+            rows[sid]["partner_name"] = known_name.strip()
     return {"total": total, "rows": [rows[sid] for sid in winner_ids], "next": next_cursor}
 
 
