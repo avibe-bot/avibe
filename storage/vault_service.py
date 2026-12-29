@@ -8018,6 +8018,8 @@ def _stage_rotation(conn: Connection, state: dict, payload: dict, count: int, ol
             )
         except ValueError as exc:
             raise VaultPasskeyChangeError(str(exc)) from exc
+    elif "confirm_legacy_not_apple" in payload or "confirm_unverified_store" in payload:
+        raise VaultPasskeyChangeError("invalid_request", 400)
     rewraps = _rotation_rewraps(conn, state, payload)
     if not state["legacy_wire"] and state["mode"] == "replace":
         state.update(rewrapped_records=rewraps, rewrapped_digest=rotation.records_digest(rewraps))

@@ -276,6 +276,20 @@ def test_non_backup_security_key_needs_no_confirmation_even_for_matching_model(e
     assert second["provider_id"] == "security_key" and second["independence"] == "verified"
 
 
+@pytest.mark.parametrize("legacy_wire", [False, True])
+def test_single_replace_rejects_store_confirmation_fields(legacy_wire):
+    flow = Custody()
+    if legacy_wire:
+        payload = flow.authorize(flow.begin())
+    else:
+        flow.start("replace")
+        payload = flow.candidate(UNLISTED)
+    for flag in ("confirm_legacy_not_apple", "confirm_unverified_store"):
+        for value in (False, True):
+            assert flow.post("stage", {**payload, flag: value}, 400)["code"] == "invalid_request"
+    flow.post("stage", payload)
+
+
 def test_single_replace_skips_store_checks_and_legacy_begin_shape_is_unchanged():
     flow = Custody(aaguid=UNLISTED.bytes)
     assert set(flow.post("begin", {})) == {"ok", "rotation_id", "context", "wrap_meta"}
@@ -1010,6 +1024,14 @@ def test_closed_provider_vectors_and_hardware_exception(aaguid, provider):
 
     assert classify(True, ["usb"]) == classify(False, ["internal", "usb"]) == provider
     assert classify(False, ["nfc"]) == ("security_key" if provider == "unknown" else provider)
+
+
+def test_store_classification_ignores_transport_and_aaguid_case():
+    apple = vault_webauthn.VerifiedRegistration("id", "key", -7, 1, str(APPLE).upper(), False)
+    unlisted = vault_webauthn.VerifiedRegistration("id", "key", -7, 1, str(UNLISTED), False)
+    assert vault_webauthn.passkey_provider(apple, ["usb"]) == "apple_passwords"
+    assert vault_webauthn.passkey_provider(unlisted, ["INTERNAL", "usb"]) == "unknown"
+    assert vault_webauthn.passkey_provider(unlisted, ["USB"]) == "security_key"
 
 
 def test_rotation_response_uses_checked_owner_not_ambient_principal():

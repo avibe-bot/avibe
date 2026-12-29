@@ -80,9 +80,12 @@ _SYNCED = {"apple_passwords", "1password", "bitwarden", "dashlane", "proton_pass
 
 
 def passkey_provider(registration: VerifiedRegistration, transports: list[str]) -> str:
-    if registration.aaguid in _PROVIDERS:
-        return _PROVIDERS[registration.aaguid]
-    if not registration.backup_eligible and "internal" not in transports and {"usb", "nfc", "ble"}.intersection(transports):
+    provider = _PROVIDERS.get(registration.aaguid.lower())
+    if provider is not None:
+        return provider
+    normalized_transports = {t.lower() for t in transports}
+    if (not registration.backup_eligible and "internal" not in normalized_transports
+            and {"usb", "nfc", "ble"}.intersection(normalized_transports)):
         return "security_key"
     return "unknown"
 
