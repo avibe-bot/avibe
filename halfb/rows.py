@@ -75,6 +75,8 @@ def one(s, case, more=""):
     must(steps(since) == planned(case), f"{case}: asked to go on, never from the start {steps(since) if steps(since) != planned(case) else ''}")
     have = shown(L)
     must([r["text"] for r in have] == [want], f"{case}: ONE answer, the expected text, {len(want)} characters" + ("" if [r["text"] for r in have] == [want] else f"\n      WANT {want!r}\n      HAVE {[(r['type'], r['text']) for r in have]!r}"))
+    line = [x for x in L["inbox"]["sessions"] if x["session_id"] == chat]
+    must([(x["preview_text"], x["unread_count"]) for x in line] == [(want, 1)], f"{case}: one line in the inbox, the whole answer, unread once" + ("" if [(x["preview_text"], x["unread_count"]) for x in line] == [(want, 1)] else f" {[(x['preview_text'][:80], x['unread_count']) for x in line]}"))
     if case.startswith("TOOL"):
         must(lines() - before == 1, f"{case}: the command ran once ({lines() - before})")
     common(case, L, chat)
@@ -169,12 +171,12 @@ def slack(s):
         since, calls = len(tape.SEEN), len(slackd.CALLS)
         slackd.LIVE.clear()
         tape.PACE[0] = 0.4 if case.startswith("TWEEN") else 0.03
-        slackd.dm(f"CASE-{case}, go on.")
+        first = slackd.dm(f"CASE-{case}, go on.")
         if case.startswith("TWEEN"):
             both = tape.BETWEEN[case[-2:]]
             s.until(lambda: len(tape.SEEN) > since, 60, "the first part begins")
             time.sleep(1.2)
-            slackd.dm(both["his"])
+            slackd.dm(both["his"], first)
             time.sleep(0.4)
             tape.PACE[0] = 0.03 if case == "TWEEN-ZH" else 0.2
             s.until(lambda: "his message in between" in steps(since), 90, f"{case}: his message is read {steps(since)}")

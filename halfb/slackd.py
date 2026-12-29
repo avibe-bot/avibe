@@ -102,11 +102,11 @@ def connected():
     return _ws[0] is not None and not _ws[0].closed
 
 
-def dm(words):
-    """One direct message of his. -> its ts"""
+def dm(words, thread=None):
+    """One direct message of his, or his answer in the thread of an earlier one. -> its ts"""
     _n[0] += 1
     ts = f"{int(time.time())}.{_n[0]:06d}"
-    event = dict(type="message", user=USER, channel=CHANNEL, channel_type="im", team=TEAM, ts=ts, event_ts=ts, text=words)
+    event = dict(type="message", user=USER, channel=CHANNEL, channel_type="im", team=TEAM, ts=ts, event_ts=ts, text=words, **({"thread_ts": thread} if thread else {}))
     payload = dict(type="event_callback", team_id=TEAM, api_app_id="A00006972", event=event, event_id=f"Ev{_n[0]:08d}", event_time=int(time.time()),
                    authorizations=[dict(team_id=TEAM, user_id=BOT_USER, is_bot=True, is_enterprise_install=False)])
     asyncio.run_coroutine_threadsafe(_ws[0].send_json(dict(type="events_api", envelope_id=f"env-{_n[0]}", accepts_response_payload=False, payload=payload)), _loop[0]).result(20)

@@ -20,14 +20,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { lane: page, wheel: new }
-          - { lane: every, wheel: new }
-          - { lane: concise, wheel: new }
-          - { lane: "off", wheel: new }
-          - { lane: tools, wheel: new }
-          - { lane: tools, wheel: old }
-    name: ${{ matrix.lane }}, ${{ matrix.wheel }}
+        round: [1, 2]
+        what: ["page new", "every new", "concise new", "off new", "tools new", "tools old"]
+    name: ${{ matrix.what }} ${{ matrix.round }}
+    env:
+      WHAT: ${{ matrix.what }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,12 +33,12 @@ jobs:
         with:
           version: "0.13.7"
           enable-cache: false
-      - run: halfb/wheel.sh ${{ matrix.wheel }}
-      - run: PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/${{ matrix.wheel }}/bin/python" halfb/rows.py ${{ matrix.lane }} "$RUNNER_TEMP/work" "$RUNNER_TEMP/${{ matrix.wheel }}"
+      - run: halfb/wheel.sh "${WHAT#* }"
+      - run: PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/${WHAT#* }/bin/python" halfb/rows.py "${WHAT% *}" "$RUNNER_TEMP/work" "$RUNNER_TEMP/${WHAT#* }"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rows-${{ matrix.lane }}-${{ matrix.wheel }}
+          name: rows-${{ matrix.what }}-${{ matrix.round }}
           path: |
             ${{ runner.temp }}/work/out.json
             ${{ runner.temp }}/work/replay.jsonl
