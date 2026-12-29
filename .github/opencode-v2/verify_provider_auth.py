@@ -246,9 +246,9 @@ print(json.dumps({
 
 
 def _create_native_v2_credential(venv: Path, env: dict[str, str], provider_id: str, synthetic_key: str) -> dict[str, Any]:
-    """Create a synthetic native V2 credential via OpenCode 2's own HTTP API (POST /api/integration/<id>/connect/key).
+    """Create a synthetic native V2 credential via OpenCode 2's supported global HTTP API (POST /api/credential).
 
-    Zero raw SQLite DB writes. Key is passed via stdin to avoid process argv exposure.
+    Zero raw SQLite DB writes and zero external egress. Key is passed via stdin to avoid process argv exposure.
     """
     code = r'''
 import asyncio, json, sys
@@ -274,21 +274,28 @@ async def run():
         generation_id=gen_id or None,
     )
     try:
-        try:
-            await client.set_api_key_auth(provider_id, api_key)
-        except Exception as exc:
-            resp = await client._request_json("GET", "/api/integration")
-            items = resp.get("data") if isinstance(resp, dict) else []
-            meta = [
-                {
-                    "id": i.get("id"),
-                    "methods": [m.get("type") or m.get("id") for m in (i.get("methods") or []) if isinstance(m, dict)],
-                }
-                for i in (items if isinstance(items, list) else [])
-                if isinstance(i, dict) and (i.get("id") in (provider_id, "anthropic", "openai") or len(items) <= 10)
-            ]
-            raise RuntimeError(f"set_api_key_auth_err={type(exc).__name__}:{exc} | integrations_sample={meta}") from None
-        return {"ok": True, "server_pid": int(pid), "protocol": "v2", "provider_id": provider_id}
+        resp = await client._request_json(
+            "POST",
+            "/api/credential",
+            json_body={
+                "integrationID": provider_id,
+                "label": "synthetic-local",
+                "value": {"type": "key", "key": api_key},
+                "activate": True,
+            },
+        )
+        data = resp.get("data") if isinstance(resp, dict) else None
+        if not isinstance(data, dict) or not data.get("id") or data.get("integrationID") != provider_id or data.get("active") is not True:
+            raise RuntimeError("credential_create_unexpected_response")
+        return {
+            "ok": True,
+            "api": "POST /api/credential",
+            "server_pid": int(pid),
+            "protocol": "v2",
+            "provider_id": provider_id,
+            "credential_id_prefix": str(data["id"])[:8],
+            "active": True,
+        }
     finally:
         await client.close_http_session()
 
