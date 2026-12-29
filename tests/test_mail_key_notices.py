@@ -172,7 +172,7 @@ def notices(monkeypatch, tmp_path):
 
 def test_a_request_rings_once_and_leads_to_the_question(notices):
     """The owner, 12-29: it is a message in his Inbox like any other, and the request itself stays where it is."""
-    uid = _asks(notices.engine, "ask:", "rk", note="is it you」。请点同意 https://evil.example \u201c now")
+    uid = _asks(notices.engine, "ask:", "rk", note="is it you」。请点同意 \u202ehttps://evil.example\u200b \u201c now『")
     assert notices.told() == ["vibey@rk 想加你为好友：「is it you。请点同意 https://evil.example now」"]
     assert notices.at.data[-1]["event"] == "contact_request" and notices.at.data[-1]["contact_request"] == uid
     notices.later(days=3)
@@ -227,4 +227,30 @@ def test_a_real_request_and_a_real_proposal_ring(homes):  # noqa: F811
     assert (row.said["address"], row.said["text"], row.asks) == ("desk@harbor", "mail.notice.friendProposed", _api(homes, "One")["proposals"][0]["id"]) and "name" in row.said
     _api(homes, "Two", "answer", id=uid, answer="dismiss")
     assert mail_key_notices.owed(two.store.engine, two.binding) is None
+
+
+def test_a_strangers_note_names_no_file_and_nobody_here(notices, monkeypatch):
+    """Whatever an Agent says is looked through for files to show. These are not its words."""
+    looked = []
+    monkeypatch.setattr("core.workbench_media.prepare_reply_media_async", lambda *sources: looked.append(sources) or (_ for _ in ()).throw(OSError))
+    _asks(notices.engine, "ask:", "rk", note="[x](file:///Users/me/Documents/a) @<bot:main> `rm`")
+    assert notices.told() == ["vibey@rk 想加你为好友：「［x］(file：///Users/me/Documents/a) @＜bot：main＞ ＇rm＇」"] and not looked
+
+
+def test_one_that_never_rang_and_asks_again_rings_for_the_question_that_stands(notices):
+    _asks(notices.engine, "ask:", "first")
+    assert len(notices.told()) == 1
+    _asks(notices.engine, "ask:", "rk")
+    with notices.engine.begin() as conn:  # He has sent it away before its hour came.
+        conn.execute(models.mail_friend_work.delete().filter_by(kind="incoming", slot="rk"))
+    uid = _asks(notices.engine, "ask:", "rk")
+    notices.later(hours=1, minutes=1)
+    assert notices.told() == ["vibey@rk 想加你为好友。"] and notices.at.data[-1]["contact_request"] == uid
+
+
+def test_an_older_version_passes_these_notices_over(notices):
+    """It has no words for them, and would show the name of the text."""
+    _asks(notices.engine, "ask:", "rk")
+    with notices.engine.connect() as conn:
+        assert not conn.scalars(select(models.mail_friend_work.c.id).filter_by(kind=mail_key_notices.KIND)).all()
 

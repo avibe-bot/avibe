@@ -840,6 +840,16 @@ def test_he_gives_the_partners_of_his_other_avibes_names_of_his_own(his):
         assert not conn.scalars(select(W.c.slot).filter_by(kind=mail_own.CALLED)).all()
 
 
+def test_not_mine_of_a_friend_he_had_made_ends_his_names_for_its_partners_too(homes, his):  # noqa: F811
+    _friends_of_old(his, homes)
+    his.rounds(5)
+    entry = _api(his, "Two")["own"][0]
+    _api(his, "Two", "edit", id=entry["id"], partner="alice", name="Office")
+    assert (mail_own.CALLED, "One alice") in _kinds(his, "Two")
+    assert _api(his, "Two", "own", id=entry["id"], answer="not_mine")["name"] == "Harbor"
+    assert not {kind for kind, _ in _kinds(his, "Two")} & {mail_own.CALLED}
+
+
 def _tells(his, *names):
     with his.use("Two").engine.begin() as conn:
         conn.execute(W.update().filter_by(kind="own_names", slot="One").values(payload_json=json.dumps(dict(names=names))))

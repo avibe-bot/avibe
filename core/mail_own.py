@@ -315,6 +315,7 @@ class OwnAvibes:
         if row.added_by == OWN:
             self._friend_again(conn, row)
         _drop(conn, self.scope, row.instance_id, ASK)
+        _drop_each(conn, self.scope, row.instance_id, CALLED)
         grants._put(conn, self.scope, NO, row.instance_id, dict(label=row.label, wary=True), now)
         mail_key_notices.settle(conn, self.scope, "own:" + row.instance_id)
         self._tell_others(conn, row.instance_id, now)
