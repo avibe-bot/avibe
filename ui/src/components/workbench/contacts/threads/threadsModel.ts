@@ -103,6 +103,8 @@ export interface MailLetter {
   /** The other side of THIS letter: its writer, or whom ours is written to. */
   who: MailParty;
   text: string;
+  /** First words for the folded row, with Markdown already removed by the server when formatted. */
+  preview?: string;
   files: LetterFile[];
   /** Files too large for the letter: they wait until somebody wants them, as on a single letter today. */
   later?: LargeFile[];
@@ -205,7 +207,7 @@ export function threadPeople(thread: MailThread): MailParty[] {
   return [...seen.values()];
 }
 
-export const firstWords = (letter: { text: string }) => oneLine(letter.text);
+export const firstWords = (letter: { text: string; preview?: string }) => oneLine(letter.preview ?? letter.text);
 
 /** Names one after another, joined as the reader's language joins them. */
 export const nameList = (names: readonly string[], language: string) => new Intl.ListFormat(language, { style: 'narrow', type: 'conjunction' }).format(names);

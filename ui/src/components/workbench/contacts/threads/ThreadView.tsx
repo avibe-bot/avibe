@@ -265,6 +265,7 @@ function LetterHeadRow({
   onOpenPerson,
   headRef,
   inCard = false,
+  chosenFrom = null,
 }: {
   letter: MailLetter;
   partner: Partner;
@@ -280,6 +281,8 @@ function LetterHeadRow({
   onOpenPerson?: (who: MailParty) => void;
   headRef?: (el: HTMLDivElement | null) => void;
   inCard?: boolean;
+  /** Sender address currently selected in `SentFrom` while a waiting letter asks. */
+  chosenFrom?: string | null;
 }) {
   const { t } = useTranslation();
   // A mail without a usable sender: there is no name and no address to show, the thread's head says why.
@@ -381,7 +384,7 @@ function LetterHeadRow({
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs leading-4 text-muted">
               {letter.mine ? (
                 <>
-                  <bdi className="break-all font-mono">{letter.from ?? partner.address}</bdi>
+                  <bdi data-letter-from="" className="break-all font-mono">{chosenFrom ?? letter.from ?? partner.address}</bdi>
                   {/* To whom, whole and never cut, as text: while it waits, that is what he checks, so it is ink. */}
                   <span
                     data-letter-recipient=""
@@ -527,6 +530,11 @@ function Delivery({ of }: { of: NonNullable<MailLetter['delivery']> }) {
 }
 
 /** What he can do about a letter of ours that waits, and how it ended. One tap decides one thing. */
+function resolvedSendFrom(letter: MailLetter, chosen: string | null): string | undefined {
+  const froms = letter.froms ?? [];
+  return froms.find((item) => item === chosen) ?? froms[0];
+}
+
 function SendDecision({
   letter,
   partner,
@@ -535,6 +543,8 @@ function SendDecision({
   addsHere,
   deciding,
   changed,
+  from,
+  onChooseFrom,
   onAddPerson,
   onDecide,
 }: {
@@ -547,14 +557,14 @@ function SendDecision({
   addsHere: boolean;
   deciding: 'send' | 'decline' | null;
   changed: boolean;
+  from?: string;
+  onChooseFrom?: (address: string) => void;
   onAddPerson?: (address: string) => void;
   onDecide?: SendAnswer;
 }) {
   const { t } = useTranslation();
   const state = letter.state ?? 'asks';
-  const [chosen, setChosen] = useState<string | null>(null);
   const froms = letter.froms ?? [];
-  const from = froms.find((item) => item === chosen) ?? froms[0];
   const warning = letter.lookalike ?? null;
   // Somebody at an Avibe becomes a friend by asking there, and the other side has to agree: a press here could not do that.
   const outside = letter.who.kind === 'address' || letter.who.kind === 'person';
@@ -580,7 +590,7 @@ function SendDecision({
       ) : null}
       {/* With one address the letter's head says it. */}
       {from && froms.length > 1 ? (
-        <SentFrom address={from} value={from} options={froms.map((item) => ({ value: item, label: item }))} disabled={deciding !== null} onChoose={setChosen} />
+        <SentFrom address={from} value={from} options={froms.map((item) => ({ value: item, label: item }))} disabled={deciding !== null} onChoose={onChooseFrom} />
       ) : null}
       <div className="flex flex-wrap items-center gap-2">
         {/* A page that warns pushes no answer: under a warning both answers are plain. */}
@@ -681,10 +691,12 @@ function ThreadLetter({
 }) {
   const { t } = useTranslation();
   const bodyId = useId();
+  const [chosenFrom, setChosenFrom] = useState<string | null>(null);
   // Once it is decided the letter says itself how it went, whoever decided it and wherever.
   const state = letter.mine ? letter.state ?? null : null;
   // Only a letter that asks waits for him. One that is being sent is a letter like the others, with its line.
   const waits = state === 'asks';
+  const activeFrom = waits ? resolvedSendFrom(letter, chosenFrom) : undefined;
   const tone = stateTone(letter);
   return (
     <li
@@ -701,6 +713,7 @@ function ThreadLetter({
         now={now}
         expanded={expanded}
         bodyId={bodyId}
+        chosenFrom={activeFrom}
         onToggle={onToggle}
         onOpenCard={onOpenCard}
         onOpenPartner={onOpenPartner}
@@ -733,6 +746,8 @@ function ThreadLetter({
               addsHere={addsHere}
               deciding={deciding}
               changed={changed}
+              from={activeFrom}
+              onChooseFrom={setChosenFrom}
               onAddPerson={onAddPerson}
               onDecide={onDecide}
             />
@@ -1139,13 +1154,15 @@ export interface SendLetterCardProps {
  *  the card names the subject and which letter it answers. */
 export function SendLetterCard({ letter, partner, subject: rawSubject, answers = null, now, inContacts, deciding = null, changed = false, onAddPerson, onDecide, onOpenThread }: SendLetterCardProps) {
   const { t } = useTranslation();
+  const [chosenFrom, setChosenFrom] = useState<string | null>(null);
   // Once it is decided the letter says itself how it went, whoever decided it and wherever.
   const state = letter.delivery ? null : letter.state ?? 'asks';
+  const activeFrom = state === 'asks' ? resolvedSendFrom(letter, chosenFrom) : undefined;
   const subject = sanitizeDisplayText(rawSubject).trim();
   return (
     <div data-send-card={letter.id} className="flex w-full min-w-0 max-w-xl flex-col gap-3 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0">
       {state === 'asks' ? <p data-letter-asks="" className="text-xs font-semibold text-mint-ink">{t(SEND_STATE_KEYS.asks)}</p> : null}
-      <LetterHeadRow letter={letter} partner={partner} now={now} inCard />
+      <LetterHeadRow letter={letter} partner={partner} now={now} inCard chosenFrom={activeFrom} />
       {state === 'asks' ? <AsksWhy letter={letter} partner={partner.name} inContacts={inContacts} /> : null}
       {subject ? (
         <h3 className="break-words text-base font-semibold leading-snug text-foreground">
@@ -1173,6 +1190,8 @@ export function SendLetterCard({ letter, partner, subject: rawSubject, answers =
           addsHere
           deciding={deciding}
           changed={changed}
+          from={activeFrom}
+          onChooseFrom={setChosenFrom}
           onAddPerson={onAddPerson}
           onDecide={onDecide}
         />

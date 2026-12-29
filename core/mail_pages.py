@@ -300,7 +300,7 @@ def thread(conn, book, names, uid, *, before=None, alone=False, strangers=True) 
         facts = mail_quiet._facts(conn, row)
         files = facts.get("files") or [mail_files.shown(row.id, n, file) for n, file in enumerate(json.loads(row.files_json or "[]"))]
         result.append(dict(
-            id=row.id, at=head["at"], mine=head["mine"], who=_party(head), text=row.body, files=files, later=facts.get("later", []),
+            id=row.id, at=head["at"], mine=head["mine"], who=_party(head), text=row.body, preview=head["first"], files=files, later=facts.get("later", []),
             later_until=facts.get("later_until"), missing=facts.get("missing", []), more_missing=facts.get("more_missing", 0), cut=facts.get("cut", False), **_sent(head),
             **(_question(conn, scope, row) if head["state"] == "asks" else {}),
             # Of ours, under which name, address and subject it goes: none need be that of the thread, nor what its partner is called by now.

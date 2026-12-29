@@ -242,13 +242,30 @@ describe('a mail thread, open', () => {
     expect(document.querySelector('select')).toBeNull();  // One address: the letter's head says it.
   });
 
-  it('lets him send it from another address of the partner', () => {
+  it('lets him send it from another address of the partner and updates the head', () => {
     const onDecide = vi.fn();
-    const waiting = letter(true, zhou, { state: 'asks', froms: ['pm@alex', 'jobs@alex'] });
+    const waiting = letter(true, zhou, { state: 'asks', from: 'pm@alex', froms: ['pm@alex', 'jobs@alex'] });
     render(view(strange([letter(false, zhou), waiting]), { onDecide }));
+    expect(document.querySelector('[data-letter-from]')?.textContent).toBe('pm@alex');
     fireEvent.change(document.querySelector('select')!, { target: { value: 'jobs@alex' } });
+    expect(document.querySelector('[data-letter-from]')?.textContent).toBe('jobs@alex');
     fireEvent.click(document.querySelector<HTMLElement>('[data-send="send"]')!);
     expect(onDecide).toHaveBeenCalledWith(waiting.id, 'send', 'jobs@alex');
+
+    cleanup();
+    render(
+      <SendLetterCard
+        letter={waiting}
+        partner={partner}
+        subject="跟进"
+        now={NOW}
+        inContacts={false}
+        onDecide={onDecide}
+      />,
+    );
+    expect(document.querySelector('[data-letter-from]')?.textContent).toBe('pm@alex');
+    fireEvent.change(document.querySelector('select')!, { target: { value: 'jobs@alex' } });
+    expect(document.querySelector('[data-letter-from]')?.textContent).toBe('jobs@alex');
   });
 
   it('offers talking to the partner about a letter of ours too, but not about one that still waits for his answer', () => {
@@ -451,5 +468,25 @@ describe('a mail thread, open', () => {
     second.unmount();
     expect(hue1).toBe(hue2);
     expect(contactAddressHue(chen.address)).not.toBe(contactAddressHue(otherChen.address));
+  });
+
+  it('shows plain preview text without Markdown marks when a letter is folded, and full Markdown when opened', () => {
+    const first = letter(false, island, {
+      id: 'md-folded',
+      text: '## `#6925`\n\n**定了**，明早十点见。',
+      preview: '#6925 定了，明早十点见。',
+    });
+    const newest = letter(true, island, { id: 'md-newest', text: '收到。' });
+    const thread = strange([first, newest], { box: 'all', reason: null, deleteOn: null });
+    const { rerender } = render(view(thread, { open: new Set([newest.id]) }));
+    const head = document.querySelector<HTMLElement>(`[data-letter-head="${first.id}"]`)!;
+    expect(head.textContent).toContain('#6925 定了，明早十点见。');
+    expect(head.textContent).not.toContain('**');
+    expect(head.textContent).not.toContain('`#6925`');
+
+    rerender(view(thread, { open: new Set([first.id, newest.id]) }));
+    const body = document.querySelector<HTMLElement>(`[data-letter="${first.id}"] [data-letter-body]`)!;
+    expect(body.querySelector('strong')?.textContent).toBe('定了');
+    expect(body.querySelector('code')?.textContent).toBe('#6925');
   });
 });
