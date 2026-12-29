@@ -607,8 +607,8 @@ def _windows_process_tree(process: psutil.Process) -> list[psutil.Process]:
 
 
 def _in_foreground_job() -> bool:
-    # All three standard descriptors may be redirected. Only our controlling
-    # terminal knows whether its line discipline signalled this job.
+    # Foreground membership is a job-control policy, not proof of who sent
+    # SIGINT. All standard streams may be redirected, so use /dev/tty.
     try:
         fd = os.open("/dev/tty", os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
         try:
@@ -619,7 +619,9 @@ def _in_foreground_job() -> bool:
         return False
 
 
-def interrupt_foreground_process(process: subprocess.Popen, sig: int) -> None:
+def interrupt_foreground_process(
+    process: subprocess.Popen, sig: int, *, terminate_requested: Callable[[], bool],
+) -> None:
     """Stop only this child's tree, never the caller's (possibly shared) job.
 
     Keep psutil's PID/birth handles across reparenting. Don't look up the
@@ -634,8 +636,9 @@ def interrupt_foreground_process(process: subprocess.Popen, sig: int) -> None:
     except (psutil.Error, OSError):
         descendants = []
     if os.name != "nt" and sig == signal.SIGINT and _in_foreground_job():
-        # Ctrl-C went to the whole job. Relaying it could turn one graceful
-        # interrupt into a forced abort. Leave escalation to the terminal.
+        # Treat every foreground INT as terminal-owned: Python's handler
+        # cannot tell a PID-directed INT from Ctrl-C. Never risk a second
+        # interrupt. Supervisors use TERM, including during this wait.
         if process.stdin is not None and not process.stdin.closed:
             # Stop a pending write without flushing buffered input into an
             # interrupted command. The other end must see EOF before wait.
@@ -643,9 +646,16 @@ def interrupt_foreground_process(process: subprocess.Popen, sig: int) -> None:
                 getattr(process.stdin, "raw", process.stdin).close()
             except OSError:
                 pass
-        process.wait()
-        psutil.wait_procs(descendants)
-        return
+        while not terminate_requested():
+            try:
+                process.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                continue
+            _, descendants = psutil.wait_procs(descendants, timeout=0.1)
+            if not descendants:
+                return
+        sig = signal.SIGTERM
+        started = time.monotonic()
     if os.name != "nt":
         for child in descendants:
             try:

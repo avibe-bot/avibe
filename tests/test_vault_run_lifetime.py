@@ -85,6 +85,15 @@ def _alive(process):
         return False
 
 
+def _assert_settled(grant, expected):
+    assert _secret_meta('ASK_KEY')['use_count'] == expected
+    with cli._open_vault_engine().connect() as conn:
+        status = conn.execute(vault_grants.select().where(vault_grants.c.id == grant['id'])).mappings().one()['status']
+        assert status == 'expired'
+        audit = vault_service.list_audit(conn, secret_name='ASK_KEY')
+        assert [row['event'] for row in audit].count('delivered') == expected
+
+
 @pytest.mark.parametrize('action', ['term', 'int', 'kill_group', 'spawn', 'late', 'helper_signal'])
 def test_standalone_job_lifetime(tmp_path: Path, action: str):
     grant = _set_always_ask_standard_grant('ASK_KEY', session_id='ses_cli')
@@ -129,23 +138,17 @@ def test_standalone_job_lifetime(tmp_path: Path, action: str):
                 pass
             else:
                 assert not _alive(late_child)
-        expected = 0 if action == 'late' else 1
-        assert _secret_meta('ASK_KEY')['use_count'] == expected
-        with cli._open_vault_engine().connect() as conn:
-            status = conn.execute(vault_grants.select().where(vault_grants.c.id == grant['id'])).mappings().one()['status']
-            assert status == 'expired'
-            audit = vault_service.list_audit(conn, secret_name='ASK_KEY')
-            assert [row['event'] for row in audit].count('delivered') == expected
+        _assert_settled(grant, 0 if action == 'late' else 1)
     assert not any(map(_alive, workers))
 
 
-@pytest.mark.parametrize("slow_helper", [False, True])
-def test_foreground_ctrl_c_allows_orderly_exit(tmp_path, slow_helper):
+@pytest.mark.parametrize('mode', ['immediate', 'slow', 'direct_int_then_term'])
+def test_foreground_interrupt(tmp_path, mode):
     import pty
 
-    _set_always_ask_standard_grant("ASK_KEY", session_id="ses_cli")
+    grant = _set_always_ask_standard_grant("ASK_KEY", session_id="ses_cli")
     helper, command, events = (tmp_path / name for name in ("helper.py", "command.py", "events"))
-    helper.write_text(_STAND_IN.replace("signal.SIG_DFL", "lambda *_: None") if slow_helper else _STAND_IN)
+    helper.write_text(_STAND_IN.replace("signal.SIG_DFL", "lambda *_: None") if mode == 'slow' else _STAND_IN)
     command.write_text('''
 import signal, sys, threading, time
 requested = threading.Event()
@@ -153,6 +156,10 @@ with open(sys.argv[1], 'w', buffering=1) as log:
     def interrupted(*args):
         print('INT', file=log)
         requested.set()
+    def terminated(*args):
+        print('TERM', file=log)
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, terminated)
     signal.signal(signal.SIGINT, interrupted)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     print('ready', file=log)
@@ -173,9 +180,18 @@ with open(sys.argv[1], 'w', buffering=1) as log:
         while not events.exists() or not events.read_text():
             assert outer.poll() is None and time.monotonic() < deadline
             time.sleep(0.02)
+        if mode == 'direct_int_then_term':
+            outer.send_signal(signal.SIGINT)
+            with pytest.raises(subprocess.TimeoutExpired):
+                outer.wait(timeout=0.3)
+            outer.terminate()
+            assert outer.wait(timeout=3) == 130
+            assert events.read_text().splitlines() == ['ready', 'TERM']
+            _assert_settled(grant, 1)
+            return
         os.write(master, b'\x03')
         assert outer.wait(timeout=10) == 130
-        if slow_helper:
+        if mode == 'slow':
             assert 'finished' in events.read_text()
         while 'finished' not in events.read_text() and time.monotonic() < deadline:
             time.sleep(0.02)

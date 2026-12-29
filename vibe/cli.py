@@ -8767,6 +8767,7 @@ class _VaultRunSignalGuard:
         self._saved: list[tuple[int, Any]] = []
         self._critical_depth = 0
         self.interrupted_code: int | None = None
+        self.termination_requested = False
 
     def __enter__(self) -> "_VaultRunSignalGuard":
         if threading.current_thread() is not threading.main_thread():
@@ -8778,6 +8779,10 @@ class _VaultRunSignalGuard:
             code = 130 if sigint is not None and signum == sigint else 143
             if self.interrupted_code is None:
                 self.interrupted_code = code
+            if signum == sigterm:
+                # Escalate a foreground wait without unwinding settlement or
+                # replacing the status of the first interrupt.
+                self.termination_requested = True
             if self._critical_depth > 0:
                 return
             # Latch and suppress any subsequent interrupts immediately from the
@@ -8844,7 +8849,7 @@ def cmd_vault_run(args):
 
         # Don't let a cleanup failure derail settlement or expose argv.
         with contextlib.suppress(Exception):
-            interrupt_foreground_process(proc, sig)
+            interrupt_foreground_process(proc, sig, terminate_requested=lambda: signal_guard.termination_requested)
         if proc.returncode is not None and proc.stdin is not None:
             with contextlib.suppress(OSError):
                 proc.stdin.close()
