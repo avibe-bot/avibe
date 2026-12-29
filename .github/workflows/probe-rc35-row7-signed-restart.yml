@@ -20,7 +20,7 @@ env:
 
 jobs:
   row7-signed-restart-macos:
-    name: Row 8 signed macOS App restart-prewarm gate (rc39 vs rc40 + OpenCode)
+    name: Row B.13 signed macOS App restart-prewarm gate (rc40 vs rc41 + OpenCode)
     if: github.repository == 'avibe-bot/avibe'
     runs-on: macos-26
     timeout-minutes: 45
@@ -44,13 +44,13 @@ jobs:
           which opencode
           opencode --version
 
-      - name: Run signed-App Row 8 restart gate (rc39 baseline vs rc40 candidate + OpenCode)
+      - name: Run signed-App Row B.13 restart gate (rc40 baseline vs rc41 candidate + OpenCode)
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
-          ROW7_BASELINE_TAG: gh-v3.2.15rc39
+          ROW7_BASELINE_TAG: gh-v3.2.15rc40
           ROW7_BASELINE_EXPECT_PREWARM: "1"
-          ROW7_CANDIDATE_TAG: gh-v3.2.15rc40
+          ROW7_CANDIDATE_TAG: gh-v3.2.15rc41
           ROW7_WITH_OPENCODE: "1"
           ROW7_RUNS: "10"
           ROW7_DRAIN_SECONDS: "62"
