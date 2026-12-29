@@ -135,7 +135,7 @@ function OpenThread({ letterId, selection, fromInbox = false, now, isDesktop, bo
   const { thread: read, gone, loadError, refreshError, reason, loadingEarlier, earlier, look, refresh } = useThread(letterId);
   const send = useSendDecision(refresh);
   const partner = usePartner(botForHandle, resolveBotName);
-  const [toggled, setToggled] = useState<ReadonlySet<string>>(new Set());
+  const [overrides, setOverrides] = useState<ReadonlyMap<string, boolean>>(new Map());
   const [unfolded, setUnfolded] = useState(false);
   const [failed, setFailed] = useState<{ message: string; box: MailThread['box'] } | null>(null);
   const busy = useRef(false);
@@ -212,7 +212,7 @@ function OpenThread({ letterId, selection, fromInbox = false, now, isDesktop, bo
   const newestId = thread.letters[thread.letters.length - 1]?.id;
   const open = new Set(
     thread.letters
-      .filter((item) => (item.id === letterId || item.id === newestId) !== toggled.has(item.id))
+      .filter((item) => overrides.get(item.id) ?? (item.id === letterId || item.id === newestId))
       .map((item) => item.id),
   );
   const talk = (id: string) => {
@@ -235,9 +235,9 @@ function OpenThread({ letterId, selection, fromInbox = false, now, isDesktop, bo
         now={now}
         finePointer={finePointer}
         open={open}
-        onToggle={(id) => setToggled((was) => {
-          const next = new Set(was);
-          if (!next.delete(id)) next.add(id);
+        onToggle={(id) => setOverrides((was) => {
+          const next = new Map(was);
+          next.set(id, !open.has(id));
           return next;
         })}
         unfolded={unfolded || named}

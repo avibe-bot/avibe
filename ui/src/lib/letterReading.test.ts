@@ -2,10 +2,39 @@ import { describe, expect, it } from 'vitest';
 
 import cases from './letterReading.cases.json';
 import {
-  collectVisibleLetterText,
   readLetter,
   type LetterMdastNode,
 } from './letterReading';
+
+/** Flatten all visible text inside a repaired `LetterMdastNode` tree (including code info, image alt/title, link URLs). */
+function collectVisibleLetterText(node: LetterMdastNode): string {
+  const parts: string[] = [];
+  const stack: LetterMdastNode[] = [node];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    const hProps = cur.data?.hProperties;
+    if (typeof hProps?.['data-code-info'] === 'string' && hProps['data-code-info']) {
+      parts.push(hProps['data-code-info']);
+    }
+    if (cur.type === 'image' || cur.type === 'imageReference') {
+      if (typeof cur.alt === 'string' && cur.alt) parts.push(cur.alt);
+      if (typeof cur.title === 'string' && cur.title) parts.push(cur.title);
+      else if (typeof hProps?.['data-image-title'] === 'string' && hProps['data-image-title']) {
+        parts.push(hProps['data-image-title']);
+      }
+    }
+    if (typeof cur.value === 'string' && cur.value) {
+      parts.push(cur.value);
+    }
+    const children = cur.children;
+    if (children) {
+      for (let i = children.length - 1; i >= 0; i -= 1) {
+        stack.push(children[i]);
+      }
+    }
+  }
+  return parts.join(' ');
+}
 
 interface LetterCase {
   name: string;
@@ -87,6 +116,20 @@ describe('letterReading bounds against pathological 32 KiB inputs (gate deputy b
     const result = readLetter(input);
     const elapsed = performance.now() - start;
     expect(result.mode).toBe(expectedMode);
+    expect(elapsed).toBeLessThan(1000);
+  });
+
+  it('bounds expanded table cells before padding rows when a narrow header has one wide body row', () => {
+    // Header has 1 column, one body row has 1,000 cells, and 100 body rows have 1 cell:
+    // header-width count is 102, but padding every row to 1,000 columns would allocate 102,000 cells.
+    const narrowWide = `| a |\n|---|\n|${'x|'.repeat(1000)}\n${'|1|\n'.repeat(100)}`;
+    const start = performance.now();
+    const result = readLetter(narrowWide);
+    const elapsed = performance.now() - start;
+    expect(result.mode).toBe('plain');
+    if (result.mode === 'plain') {
+      expect(result.reason).toBe('table-cells');
+    }
     expect(elapsed).toBeLessThan(1000);
   });
 });

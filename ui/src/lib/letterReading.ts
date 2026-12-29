@@ -14,9 +14,11 @@ import remarkGfm from 'remark-gfm';
 import remarkBreaks from 'remark-breaks';
 import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly';
 
-import { exceededMarkdownBound, type MarkdownBoundReason } from './markdownBounds';
+import { exceededMarkdownBound, MARKDOWN_BOUNDS, type MarkdownBoundReason } from './markdownBounds';
 
 export type LetterBoundReason = MarkdownBoundReason | 'parse';
+
+class ExpandedTableBoundError extends Error {}
 
 // Bidi overrides/isolates/marks and zero-width characters that can visually disguise text or URLs.
 export const INVISIBLE_SIGN_RE = /[\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
@@ -129,6 +131,8 @@ export function remarkRevealLetterContent() {
       }
     }
 
+    let expandedTableCells = 0;
+
     // Pass 2: clean definition nodes themselves so `mdast-util-to-hast` gets sanitized URLs/titles
     // when resolving `linkReference` / `imageReference`.
     const transformChildren = (parent: LetterMdastNode): void => {
@@ -195,13 +199,19 @@ export function remarkRevealLetterContent() {
           continue;
         }
 
-        // 5. Tables: pad `align` and rows to the widest row so cells beyond the header row never vanish.
+        // 5. Tables: pad `align` and rows to the widest row so cells beyond the header row never vanish,
+        //    checking the expanded rows × maxCols cell budget first so a narrow header with one wide row
+        //    cannot multiply into millions of padded cells.
         if (node.type === 'table') {
           const rows = node.children ?? [];
           let maxCols = node.align?.length ?? 0;
           for (const row of rows) {
             const len = row.children?.length ?? 0;
             if (len > maxCols) maxCols = len;
+          }
+          expandedTableCells += rows.length * Math.max(maxCols, 1);
+          if (expandedTableCells > MARKDOWN_BOUNDS.maxTableCells) {
+            throw new ExpandedTableBoundError();
           }
           if (maxCols > (node.align?.length ?? 0)) {
             const nextAlign = [...(node.align ?? [])];
@@ -327,37 +337,11 @@ export function readLetter(rawText: string): LetterReadResult {
     const parsed = letterParser.parse(rawText) as unknown as LetterMdastNode;
     const transformed = letterParser.runSync(parsed as never, { value: rawText } as never) as unknown as LetterMdastNode;
     return { mode: 'markdown', tree: transformed };
-  } catch {
-    return { mode: 'plain', reason: 'parse', text: stripInvisibleSigns(rawText) };
+  } catch (err) {
+    return {
+      mode: 'plain',
+      reason: err instanceof ExpandedTableBoundError ? 'table-cells' : 'parse',
+      text: stripInvisibleSigns(rawText),
+    };
   }
-}
-
-/** Flatten all visible text inside a repaired `LetterMdastNode` tree (including code info, image alt/title, link URLs). */
-export function collectVisibleLetterText(node: LetterMdastNode): string {
-  const parts: string[] = [];
-  const stack: LetterMdastNode[] = [node];
-  while (stack.length > 0) {
-    const cur = stack.pop()!;
-    const hProps = cur.data?.hProperties;
-    if (typeof hProps?.['data-code-info'] === 'string' && hProps['data-code-info']) {
-      parts.push(hProps['data-code-info']);
-    }
-    if (cur.type === 'image' || cur.type === 'imageReference') {
-      if (typeof cur.alt === 'string' && cur.alt) parts.push(cur.alt);
-      if (typeof cur.title === 'string' && cur.title) parts.push(cur.title);
-      else if (typeof hProps?.['data-image-title'] === 'string' && hProps['data-image-title']) {
-        parts.push(hProps['data-image-title']);
-      }
-    }
-    if (typeof cur.value === 'string' && cur.value) {
-      parts.push(cur.value);
-    }
-    const children = cur.children;
-    if (children) {
-      for (let i = children.length - 1; i >= 0; i -= 1) {
-        stack.push(children[i]);
-      }
-    }
-  }
-  return parts.join(' ');
 }

@@ -697,6 +697,31 @@ describe('「邮件」 in 通讯录', () => {
       window.history.replaceState(prevState, '');
     }
   });
+
+  it('keeps an explicitly folded newest letter folded when a newer letter arrives on refresh', async () => {
+    const base = row('l1');
+    const makeLetter = (id: string, at: string) => ({
+      id, at, mine: false, who: LETTER, text: `whole text of ${id}`, files: [], later: [], missing: [], more_missing: 0, cut: false,
+    });
+    const l1 = makeLetter('l1', '2026-12-26T01:00:00Z');
+    const l2 = makeLetter('l2', '2026-12-26T02:00:00Z');
+    const l3 = makeLetter('l3', '2026-12-26T03:00:00Z');
+    state.threads['l1'] = { ...base, count: 2, letters: [l1, l2], earlier: null, last: 'l2', blockable: false };
+
+    open('/contacts?view=mail&open=l1');
+    await element('[data-letter="l2"][data-letter-open]');
+
+    // Fold the current newest letter (l2) explicitly.
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-letter-toggle="l2"]')!);
+    expect(document.querySelector('[data-letter="l2"][data-letter-open]')).toBeNull();
+
+    // A newer letter (l3) arrives on refresh; l2 must remain folded while l3 opens.
+    state.threads['l1'] = { ...base, count: 3, letters: [l1, l2, l3], earlier: null, last: 'l3', blockable: false };
+    document.dispatchEvent(new Event('visibilitychange'));
+    await element('[data-letter="l3"][data-letter-open]');
+    expect(document.querySelector('[data-letter="l2"][data-letter-open]')).toBeNull();
+    expect(document.querySelector('[data-letter="l1"][data-letter-open]')).not.toBeNull();
+  });
 });
 
 describe('addresses of 「邮件」', () => {
