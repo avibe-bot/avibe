@@ -8,6 +8,7 @@ import pytest
 
 from storage import matters, message_deliveries as store, turn_speech
 from storage.background_turn_runs import run_update_event_transaction
+from tests.test_a_button_quotes import _press
 from tests.test_partner_topic_talk import accept, end, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_quotes_both_ways import _read, _say
@@ -59,6 +60,18 @@ async def test_his_quote_brings_them_and_other_words_do_not(talk, here, turn):  
         assert not matters.waits(conn, PERSON)
     _say(owner, here, 'And this', 'more', quote={'message_id': row['id']})
     assert (await takes(engine, wakes[-1], 'turn_more'))[0] == []
+
+
+async def test_his_press_brings_them_once(talk, here, turn):  # noqa: F811
+    """A press quotes its message and answers it: two facts, one end."""
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    waits(engine, ref)
+    _press(owner, here, row, text='A')
+    own, read = await takes(engine, wakes[-1], 'turn_press')
+    assert own == ['I let the designer merge it'] and read[-1] == 'A'
+    with engine.connect() as conn:
+        assert not matters.waits(conn, PERSON) and conn.exec_driver_sql('SELECT count(*) FROM matter_news').scalar() == 0
 
 
 @pytest.mark.parametrize('role,with_it', [('owner', True), ('member', False), (None, False)])
