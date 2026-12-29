@@ -43,6 +43,7 @@ DMG_SHA256 = os.environ.get(
     "98ef116c73af146254f88ae000450c7caf186fdb830fc1e490ff698e89d6aa3e",
 )
 EXPECTED_VERSION = os.environ.get("RC43_VERSION", "3.2.15rc43")
+EXPECTED_BUNDLE_VERSION = os.environ.get("RC43_BUNDLE_VERSION", "3.2.15-rc.43")
 PORT = 5123
 
 SWIFT_WINDOW_INFO = r"""
@@ -580,7 +581,7 @@ def main() -> int:
         binary = app / "Contents/MacOS" / executable
         evidence["bundle_version"] = info.get("CFBundleShortVersionString")
         evidence["binary_archs"] = run_cmd(["/usr/bin/lipo", "-archs", str(binary)]).stdout.strip()
-        assert info.get("CFBundleShortVersionString") == EXPECTED_VERSION, info
+        assert info.get("CFBundleShortVersionString") == EXPECTED_BUNDLE_VERSION, info
 
         # 2. Isolated HOME + AVIBE_HOME with setup_completed=true and English UI
         home = root / "home"
