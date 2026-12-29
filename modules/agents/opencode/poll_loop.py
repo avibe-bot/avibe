@@ -20,12 +20,12 @@ from core.reply_enhancer import process_reply
 from storage import turn_speech
 from storage.db import get_cached_sqlite_engine
 from modules.agents.base import AgentRequest
-from modules.agents.model_hub import ModelSupplyRefusal, bind_persisted_launch, launch_for_context
+from modules.agents.model_hub import ModelSupplyRefusal, bind_persisted_launch, gateway_left_behind, launch_for_context
 from modules.im import MessageContext
 from vibe.i18n import t as i18n_t
 
 from .message_processor import is_empty_terminal_opencode_message
-from .restart_resume import checkpoint as project_resume_checkpoint
+from .restart_resume import checkpoint as project_resume_checkpoint, logical_turn_id
 from .server import OpenCodeGeneration, list_session_messages
 
 logger = logging.getLogger(__name__)
@@ -87,6 +87,12 @@ def _model_hub_supply_refusal(context: MessageContext, error: object) -> ModelSu
     if detail.get("code") != "mapping_target_unavailable" or not isinstance(message, str) or not message:
         return None
     return ModelSupplyRefusal(message, fixed_in_models=True)
+
+
+def _was_never_answered(error: object) -> bool:
+    """A model request that got no answer at all: OpenCode names no HTTP status for it."""
+    data = error.get("data") if isinstance(error, dict) and error.get("name") == "APIError" else None
+    return isinstance(data, dict) and data.get("statusCode") is None
 
 
 def _message_info(message: Dict[str, Any]) -> Dict[str, Any]:
@@ -417,6 +423,41 @@ class OpenCodePollLoop:
             request=request,
         )
 
+    async def _waits_for_its_model(
+        self, server: OpenCodeGeneration, session_id: str, directory: str, messages: list[Dict[str, Any]],
+    ) -> bool:
+        """Whether the last model request failed and OpenCode waits to repeat it, so that no command of the Turn runs.
+
+        A subagent asks in a session of its own while its parent's tool call goes on; it counts once nothing else runs.
+        """
+        running = [
+            part for message in messages for part in message.get("parts") or []
+            if part.get("type") == "tool" and (part.get("state") or {}).get("status") in {"pending", "running"}
+        ]
+        children = [((part.get("state") or {}).get("metadata") or {}).get("sessionId") for part in running]
+        try:
+            for waiting in children or [session_id]:
+                status = await server.get_session_status(waiting, directory) if waiting else None
+                if not isinstance(status, dict) or status.get("type") != "retry":
+                    return False
+        except Exception as err:
+            logger.debug("OpenCode session status unavailable for %s: %s", session_id, err)
+            return False
+        return True
+
+    async def _settle_lost_gateway(
+        self, request: AgentRequest, server: OpenCodeGeneration, session_id: str, working_path: str, poll_info: Any,
+    ) -> None:
+        logger.warning("OpenCode session %s asks the Model Hub gateway of an earlier start; ending its turn", session_id)
+        try:
+            await asyncio.wait_for(server.abort_session(session_id, working_path), timeout=_TIMEOUT_ABORT_GRACE_SECONDS)
+        except Exception as err:
+            logger.warning("Failed to abort OpenCode session %s: %s", session_id, err)
+        await self._agent.controller.session_turns.fail_restored_backend_turn_async(
+            logical_turn_id(poll_info), backend="opencode", reason="gateway_left_behind", notify_interrupted=True,
+        )
+        await self.remove_restored_ack(poll_info)
+
     def _build_restored_handle(self, poll_info):
         return restored_request_from_poll_info(self._agent, poll_info).processing_indicator
 
@@ -620,6 +661,9 @@ class OpenCodePollLoop:
         context = request.context
         poll_iter = 0
         poll_failures = 0
+        # Taken over from an Avibe that is gone, and asking for its model there: no answer can come any more.
+        gateway_lost = restored and bool(logical_turn_id(poll_info)) and gateway_left_behind(
+            self._agent.controller, launch_for_context(context))
 
         while True:
             poll_iter += 1
@@ -810,8 +854,17 @@ class OpenCodePollLoop:
                     and (last_info.get("time") or {}).get("completed")
                     and (last_info.get("error") or last_info.get("finish") != "tool-calls")
                 ):
+                    if gateway_lost and _was_never_answered(last_info.get("error")):
+                        await self._settle_lost_gateway(request, server, session_id, working_path, poll_info)
+                        return None, []
                     return last_message, messages
 
+            if gateway_lost and await self._waits_for_its_model(
+                server, session_id, working_path,
+                [message for message in messages if _message_info(message).get("id") not in baseline_message_ids],
+            ):
+                await self._settle_lost_gateway(request, server, session_id, working_path, poll_info)
+                return None, []
             await asyncio.sleep(_POLL_INTERVAL_SECONDS)
 
     async def _emit_terminal_message_error(

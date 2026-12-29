@@ -777,6 +777,11 @@ class ModelHubTurnGateway:
         assert self._base_url is not None
         return f"{self._base_url}/{backend}", token
 
+    @property
+    def base_url(self) -> str | None:
+        """Where this gateway listens, once something has started it."""
+        return self._base_url
+
     @asynccontextmanager
     async def hook_gateway_env(self) -> AsyncIterator[dict[str, str]]:
         """A source filter hook's gateway address and a key that lives only while the hook runs.

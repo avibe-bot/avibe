@@ -16,6 +16,7 @@ from config.v2_sessions import ActivePollInfo
 from core.agent_output import ToolActivity, TurnEnd, TurnOutcome
 from core.processing_indicator import ProcessingIndicatorService
 from modules.agents.base import AgentRequest
+from modules.agents.model_hub import ModelHubLaunch, persisted_launch_identity
 from modules.agents.opencode import agent as agent_mod
 from modules.agents.opencode import poll_loop as poll_loop_mod
 from modules.agents.opencode.agent import (
@@ -85,6 +86,11 @@ async def _loopback_v2_client(
     finally:
         await client.close_http_session()
         await runner.cleanup()
+
+
+def _start_v1():
+    return {"info": {"id": ATTEMPT_MSG_ID, "role": "user", "time": {"created": 2000}},
+            "parts": [{"id": ATTEMPT_PART_ID, "type": "text", "text": "run task"}]}
 
 
 def _start_message(text):
@@ -742,6 +748,130 @@ async def test_surviving_generation_resumes_same_turn_at_all_cut_points(
         terminal = delivery_store.get_turn(conn, turn_id)
         assert terminal is not None and terminal["state"] == "terminal"
     assert SQLiteTurnResumeCheckpointStore(engine).get(turn_id) is None
+
+
+OLD_GATEWAY, NEW_GATEWAY = "http://127.0.0.1:41001", "http://127.0.0.1:41002"
+REFUSED = {"name": "APIError", "data": {"message": "Cannot connect to API: ECONNREFUSED", "isRetryable": True}}
+
+
+def _command(status, **info):
+    return {
+        "info": {"id": "msg_command", "role": "assistant", "time": {"created": 2001}, **info},
+        "parts": [{"id": "prt_command", "callID": "call_command", "type": "tool", "tool": "bash",
+                   "state": {"status": status, "input": {"command": "make"}, "output": "built"}}],
+    }
+
+
+def _hub_survivor(monkeypatch, messages, *, asks=OLD_GATEWAY, now=NEW_GATEWAY):
+    poll = _make_poll(opencode_session_id="oc_hub", generation_id="ocg_hub", logical_turn_id="turn_hub")
+    poll.processing_indicator["opencode_protocol"] = PROTOCOL_V1
+    if asks is not None:
+        poll.processing_indicator["model_hub_launch"] = persisted_launch_identity(ModelHubLaunch(
+            backend="opencode", channel="hub", requested_model="m", target_model="m", runtime_model="m", source_id="src_a",
+            gateway_base_url=None if asks == "not recorded" else f"{asks}/opencode", gateway_token="made-up"))
+    server = _FakeV1Server("ocg_hub", [_start_v1(), *messages], {"type": "busy"})
+    server.active_run_sessions.add("oc_hub")
+    h = _build_restore_harness({"oc_hub": poll}, server, monkeypatch)
+    h.agent.controller.model_hub_runtime = SimpleNamespace(turn_gateway=SimpleNamespace(base_url=now))
+    h.agent.record_model_hub_native_failure = AsyncMock()
+    return poll, server, h
+
+
+@pytest.mark.parametrize("asks, now, ended", [
+    pytest.param(OLD_GATEWAY, NEW_GATEWAY, True, id="gateway-of-the-dead-avibe"),
+    pytest.param(OLD_GATEWAY, None, True, id="no-gateway-started-yet"),
+    pytest.param(NEW_GATEWAY, NEW_GATEWAY, False, id="the-present-gateway"),
+    pytest.param("not recorded", NEW_GATEWAY, False, id="record-of-an-older-release"),
+    pytest.param(None, NEW_GATEWAY, False, id="own-provider"),
+])
+@pytest.mark.parametrize("gave_up", [False, True], ids=["first-failed-attempt", "gave-up-while-avibe-was-down"])
+def test_a_survivor_that_asks_a_dead_gateway_ends_at_its_first_failed_attempt(monkeypatch, asks, now, ended, gave_up):
+    """MESSAGE-DELIVERY-356."""
+
+    async def _run() -> None:
+        poll, server, h = _hub_survivor(monkeypatch, [_command("running")], asks=asks, now=now)
+        assert "made-up" not in str(poll.processing_indicator)
+        assert await h.agent.restore_active_polls() == 1
+        (task,) = h.agent._active_requests.values()
+
+        await asyncio.sleep(0.1)  # The command goes on, whatever became of the gateway.
+        assert not (task.done() or server.aborted or h.fail_turn_calls)
+
+        done = _command("completed", time={"created": 2001, "completed": 2002}, finish="tool-calls")
+        failed = {"info": {"id": "msg_model", "role": "assistant", "time": {"created": 2003}}, "parts": []}
+        if gave_up:
+            failed["info"] |= {"time": {"created": 2003, "completed": 2004}, "error": REFUSED}
+            server.status = None
+        else:
+            server.status = {"type": "retry", "attempt": 1, "message": "Cannot connect to API", "next": 1}
+        server.messages = [_start_v1(), done, failed]
+        await asyncio.sleep(0.15)
+        if ended:
+            await asyncio.wait_for(task, timeout=2)
+            assert h.fail_turn_calls == [(("turn_hub",), {
+                "backend": "opencode", "reason": "gateway_left_behind", "notify_interrupted": True})]
+            assert (server.aborted, h.removed, h.failures_emitted, h.results_emitted) == (["oc_hub"], ["oc_hub"], [], [])
+            return
+        assert not (h.fail_turn_calls or server.aborted)
+        if gave_up:  # Another fault: told in its own words, as before.
+            await asyncio.wait_for(task, timeout=2)
+            assert "ECONNREFUSED" in str(h.failures_emitted)
+            return
+        assert not task.done()  # A short fault of the network keeps its attempts.
+        server.messages[-1] = {"info": {"id": "msg_model", "role": "assistant", "finish": "stop", "time": {"created": 2003, "completed": 2004}},
+                               "parts": [{"id": "prt_text", "type": "text", "text": "Built."}]}
+        server.status = {"type": "idle"}
+        await asyncio.wait_for(task, timeout=2)
+        assert [text for text, _kwargs in h.results_emitted] == ["Built."]
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("beside, child, ended", [
+    pytest.param(None, "retry", True, id="the-subagent-waits"),
+    pytest.param(None, "busy", False, id="the-subagent-works"),
+    pytest.param("bash", "retry", False, id="a-command-runs-beside-it"),
+    pytest.param("task", "retry", False, id="another-subagent-works"),
+])
+def test_a_survivor_whose_subagent_asks_a_dead_gateway_ends_once_nothing_else_runs(monkeypatch, beside, child, ended):
+    async def _run() -> None:
+        poll, server, h = _hub_survivor(monkeypatch, [])
+        message = _command("running")
+        message["parts"] = [{"id": "prt_task", "callID": "call_task", "type": "tool", "tool": "task",
+                             "state": {"status": "running", "input": {}, "metadata": {"sessionId": "oc_child"}}}]
+        if beside:
+            message["parts"].append({"id": "prt_beside", "callID": "call_beside", "type": "tool", "tool": beside, "state": {
+                "status": "running", "input": {}, **({"metadata": {"sessionId": "oc_other"}} if beside == "task" else {})}})
+        server.messages = [_start_v1(), message]
+        states = {"oc_hub": "busy", "oc_child": child, "oc_other": "busy"}
+        server.get_session_status = AsyncMock(side_effect=lambda sid, _dir: {"type": states[sid]})
+        assert await h.agent.restore_active_polls() == 1
+        (task,) = h.agent._active_requests.values()
+        await asyncio.sleep(0.15)
+        assert (len(h.fail_turn_calls), server.aborted) == ((1, ["oc_hub"]) if ended else (0, []))
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(_run())
+
+
+def test_a_stop_pressed_while_the_dead_gateway_turn_ends_wins(monkeypatch):
+    async def _run() -> None:
+        poll, server, h = _hub_survivor(monkeypatch, [_command("completed", finish="tool-calls")])
+        server.status = {"type": "retry", "attempt": 1}
+
+        async def stopped(sid, _dir):  # The person's Stop cancels the poll while OpenCode is told to end.
+            h.agent._active_requests["ses_wb"].cancel()
+            await asyncio.sleep(1)
+
+        server.abort_session = stopped
+        assert await h.agent.restore_active_polls() == 1
+        (task,) = h.agent._active_requests.values()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2)
+        assert (h.fail_turn_calls, h.failures_emitted) == ([], [])  # Its own ending is the only one.
+
+    asyncio.run(_run())
 
 
 def test_adopted_live_v2_idle_unfinished_reconciles_boundedly_without_hang(monkeypatch):
