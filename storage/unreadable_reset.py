@@ -24,7 +24,7 @@ from storage.carry_projection import read_projection
 from storage.context_boundary import latest as latest_return
 from storage.delivery_states import DELIVERY_STATE_MATRIX
 from storage.models import MESSAGE_TURN_ID_SQL, agent_events, agent_sessions, message_deliveries, messages, session_turns
-from storage.payload_blobs import PayloadBlobError
+from storage.payload_blobs import BLOB_REF_KEY, PayloadBlobError
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 
 logger = logging.getLogger(__name__)
@@ -142,6 +142,8 @@ def _consistent(raw: str, *, result: bool, expected: list[tuple[str, str]]) -> b
     """A surviving identity can veto a cut, never supply the proof for it."""
     try:
         data = json.loads(raw)
+        if result and BLOB_REF_KEY in data:  # Its body is lost with its blob. What is left beside it names the call.
+            return [data['message']['tool_call_id']] == [call_id for call_id, _ in expected]
         message = message_from_dict((data if result else data['model'])['message'])
     except json.JSONDecodeError:
         return True
