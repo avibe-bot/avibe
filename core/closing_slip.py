@@ -1,7 +1,8 @@
 """What becomes of the last text of a Turn, which nobody reads in a Session that speaks with ``vibe send``.
 
-THE NET, always there: where a person wrote and was told nothing, and the last text has words, they come back once. A Turn
-that a letter, a Watch or a Task began by itself may end in silence, and so may one that chose it.
+THE NET, always there: where a person wrote and was told nothing, and the last text has words, they come back once. So they
+do where a Watch, a Task or an answer woke the Session for something he had asked for, if they are long enough for a report.
+Any other Turn that he did not begin may end in silence, and so may one that chose it.
 THE SLIP, behind a switch of its own (owner, 2026-12-27): that text is one JSON object, what the Session has in hand, what
 this Turn did, what it means to do next.
 """
@@ -339,11 +340,59 @@ def _open_question(conn: Connection, turn_id: str) -> tuple[list[str], Mapping[s
     return [], None
 
 
+#: From so many characters on the last words of a Turn that he did not begin are a report; fewer say that there is none.
+REPORT = 200
+#: So many Turns back his question is looked for.
+_BACK = 50
+
+
+def _made_in(conn: Connection, turn_id: str) -> list[str]:
+    """The Turns in which the Session made what came into this one: a Watch, a Task, a job, or a letter that is answered here.
+
+    Nothing records the Turn itself. But a Session has one at a time, so it is the one that ran at that moment. One of another
+    Session is not looked for: whoever asked there hears of it there.
+    """
+    made = conn.execute(sql(
+        "SELECT t.session_id, coalesce(o.created_at, made.created_at), o.sender_turn_id FROM session_turns t "
+        "JOIN message_deliveries d ON d.turn_id = t.id AND d.state = 'accepted' JOIN agent_runs r ON r.delivery_id = d.id "
+        "LEFT JOIN run_definitions made ON made.id = r.definition_id AND made.session_id = t.session_id "
+        " AND coalesce(json_extract(made.metadata_json, '$.created_by.caller.session_id'), t.session_id) = t.session_id "
+        "LEFT JOIN agent_messages a ON a.run_id = r.id LEFT JOIN agent_messages o ON o.number = a.answers AND o.sender_session_id = t.session_id "
+        "WHERE t.id = :turn AND coalesce(o.created_at, made.created_at) IS NOT NULL"), {"turn": turn_id}).all()
+    # To the second: the two are not written in one format.
+    return [turn for session_id, moment, known in made if (turn := known or conn.execute(sql(
+        "SELECT id FROM session_turns WHERE session_id = :sid AND created_at < :until ORDER BY created_at DESC, id DESC LIMIT 1"),
+        {"sid": session_id, "until": f"{moment[:19]}~"}).scalar())]
+
+
+def _asked_for(conn: Connection, turn_id: str) -> tuple[bool, Mapping[str, Any] | None]:
+    """Whether a person asked for what a Turn is about that no words of his began, and what he said last there: he wants
+    something that takes long, the Session says it has begun, and a Watch or an answer wakes it when it is done."""
+    from storage.message_revisions import work_of
+
+    waiting, seen = [turn_id], set()
+    while waiting and len(seen) < _BACK:
+        turn = waiting.pop(0)
+        turns, heard = _open_question(conn, turn)
+        if turns:
+            return True, heard
+        for each in work_of(conn, turn):
+            if each not in seen:
+                seen.add(each)
+                waiting += _made_in(conn, each)
+    return False, None
+
+
 def lost(conn: Connection, turn_id: str, length: int | bool) -> tuple[bool, Mapping[str, Any] | None]:
     """Whether the last words of this Turn, so many characters, are lost on a person who waits for them; and what he said last.
 
     An emoji on what he said is an answer where it says as much as they do (``_an_emoji_says_it``)."""
+    from storage.message_revisions import work_of
+
     turns, heard = _open_question(conn, turn_id)
+    if not turns and length >= REPORT and reached_nobody(conn, *work_of(conn, turn_id)):
+        asked, heard = _asked_for(conn, turn_id)
+        return asked and (not (heard and heard["im_room"]) or reached_nobody(conn, turn_id, app_room=heard["im_room"])), heard
     if not turns or not reached_nobody(conn, *turns, app_room=heard and heard["im_room"], since=heard and heard["heard_at"]):
         return False, heard
     return not (heard and _an_emoji_says_it(conn, turns[-1], heard["message_id"], length)), heard

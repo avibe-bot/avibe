@@ -558,6 +558,55 @@ async def test_the_line_names_where_he_spoke_last(engine, slip, tmp_path, monkey
     assert _inputs(harness)[-1] == unheard_line('top7k2m9/51') and asked == ['dlv_steer_What_is_']
 
 
+REPORT = 'The build is green, and this is what it says. '.ljust(closing_slip.REPORT, '.')
+
+
+def _woken_by(engine, request, what, asked_in, *, session=SID):  # noqa: F811
+    """What came in with this request is the word of a Watch, or an answer to a letter, made while that Turn ran."""
+    with engine.begin() as conn:
+        moment = conn.exec_driver_sql('SELECT created_at FROM session_turns WHERE id=?', (asked_in,)).scalar()
+        did = conn.exec_driver_sql('SELECT initial_delivery_id FROM session_turns WHERE id=?', (_turn(request.context),)).scalar()
+        run, made = f'run_{did}', f'watch_{did}' if what.startswith('watch') else None
+        if made:
+            by = {'watch of a job': {'watch_target': {'kind': 'job'}}}.get(what) or {
+                'created_by': {'kind': 'caller_context', 'caller': {'session_id': 'sesk8m4q2p7x' if 'another' in what else session}}}
+            conn.exec_driver_sql("INSERT INTO run_definitions (id, definition_type, session_id, enabled, created_at, updated_at, metadata_json) "
+                                 "VALUES (?, 'watch', ?, 0, ?, ?, ?)", (made, session, moment, moment, json.dumps(by)))
+        conn.exec_driver_sql("INSERT INTO agent_runs (id, definition_id, run_type, status, source_kind, session_id, delivery_id, created_at, updated_at, metadata_json) "
+                             "VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, '{}')",
+                             (run, made, *(('watch', 'watch') if made else ('agent_run', 'agent')), session, did, moment, moment))
+        if not made:
+            letter = "INSERT INTO agent_messages (run_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, answers) VALUES (?, ?, ?, 'now', 'taken', 1, ?, ?)"
+            first = conn.exec_driver_sql(letter, (None, 'sesanybody01' if 'somebody' in what else session, 'sesk8m4q2p7x', moment, None)).lastrowid
+            conn.exec_driver_sql(letter, (run, 'sesk8m4q2p7x', session, moment, None if what == 'letter' else first))
+
+
+@pytest.mark.parametrize('how,what,said,final,comes_back', [
+    # He asks for something that takes long, hears that it has begun, and what comes of it wakes the Session.
+    (ASKED, 'watch', None, REPORT, True), (ASKED, 'watch of a job', None, REPORT, True), (ASKED, 'answer', None, REPORT, True),
+    (ASKED, 'watch', 'letter', REPORT, True), (ASKED, 'watch', 'room', REPORT, False),
+    (ASKED, 'watch', None, REPORT[:-1], False), (ASKED, 'watch', None, f'<silent>{REPORT}</silent>', False),
+    # Nobody asked for it, or he asked somebody else.
+    (FROM_A_TASK, 'watch', None, REPORT, False), (ASKED, 'letter', None, REPORT, False),
+    (ASKED, 'watch of another', None, REPORT, False), (ASKED, 'answer to somebody', None, REPORT, False),
+])
+async def test_what_he_asked_for_and_was_never_told_comes_back_once(engine, slip, tmp_path, how, what, said, final, comes_back):  # noqa: F811
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('<silent></silent>'))], [Done(assistant(final))], [Done(assistant(''))]], session_id=SID)
+    first = harness.request('Build it', **how)
+    _sent(engine, _turn(first.context), room=True)  # "It has begun."
+    await harness.agent.handle_message(first)
+    assert len(harness.provider.requests) == 1
+    request = harness.request('exit code 0', **FROM_A_TASK)
+    _woken_by(engine, request, what, _turn(first.context))
+    if said:
+        _sent(engine, _turn(request.context), room=said == 'room')
+    await harness.agent.handle_message(request)
+    assert len(harness.provider.requests) == (3 if comes_back else 2)
+    if comes_back:
+        assert _is_the_line(_inputs(harness)[-1])
+    assert not harness.controller.terminals[-1]['is_error'] and not harness.rows('result')
+
+
 def _in_a_room(role, room='telegram::channel::-100123', number=50433):
     """What somebody wrote in a room of a chat app: it comes as a Harness input that names the room, and who it was."""
     origin = {'platform': 'telegram', 'room': room, 'sender_id': '7', 'role': role, 'number': number}
