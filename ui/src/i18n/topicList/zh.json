@@ -336,6 +336,12 @@
   "archived": {
     "title": "已结束",
     "entry": "已结束 · {{count}}",
+    "headerCount_one": "共 {{count}} 条已结束",
+    "headerCount_other": "共 {{count}} 条已结束",
+    "searchCount_one": "找到 {{count}} 条已结束",
+    "searchCount_other": "找到 {{count}} 条已结束",
+    "searchLabel": "搜索已结束的话题",
+    "searchEmpty": "没有找到匹配的已结束话题。",
     "empty": "没有已结束的话题。"
   },
   "waits": {

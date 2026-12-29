@@ -16,6 +16,7 @@ import { ToastProvider } from '../../../context/ToastProvider';
 import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES } from '../../../lib/sessionInfo';
 import { InboxPage } from '../InboxPage';
 import { SearchPage } from '../SearchPage';
+import { FINGER_HELD_ATTRIBUTE } from '../../../lib/fingerHold';
 import { keepInboxTab } from '../../../lib/inboxFilterMemory';
 import { TodoBarItems, TodoMarks, type TodoChatPlace } from './TodoMarks';
 import { KeptList, TodoTab } from './TodoTab';
@@ -406,6 +407,47 @@ describe('InboxPage third tab and bar permissions', () => {
 
     expect(document.querySelector('[data-inbox-filter="todo"]')).toBeNull();
     expect(document.querySelector('[data-todo-tab]')).toBeNull();
+  });
+
+  it('selects nothing on the page while a finger is held on any row of 待办, crossed ones and folds included', () => {
+    keepInboxTab('default', 'todo');
+    const store = new TodoStore();
+    store.seed({
+      todos: [
+        sampleTodo({ id: 't_wait:0', line: '等老板拍板', answered_at: null }),
+        sampleTodo({ id: 't_pale:0', line: '已回过的行', answered_at: new Date().toISOString() }),
+      ],
+      struckToday: [sampleStruck({ id: 't_struck:0', line: '今天划掉的那条' })],
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+    });
+    render(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <MemoryRouter initialEntries={['/inbox']}>
+          <InstanceAuthorizationContext.Provider
+            value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+          >
+            <BotsContext.Provider value={botsState}>
+              <TodosContext.Provider value={contextFor(store, { canManageTodos: true })}>
+                <InboxPage onOpenSearch={() => {}} />
+              </TodosContext.Provider>
+            </BotsContext.Provider>
+          </InstanceAuthorizationContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+    const fold = document.querySelector<HTMLElement>('[data-folded="crossed"] button')!;
+    fireEvent.click(fold);
+    const held = () => document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE);
+    const pointer = (pointerType: string) => ({ pointerType, pointerId: 5, button: 0, isPrimary: true });
+    for (const place of [screen.getByText('等老板拍板'), screen.getByText('已回过的行'), screen.getByText('今天划掉的那条'), fold]) {
+      fireEvent.pointerDown(place, pointer('touch'));
+      expect(held()).toBe(true);
+      fireEvent.touchEnd(place, { touches: [] });
+      expect(held()).toBe(false);
+      fireEvent.pointerDown(place, pointer('mouse'));
+      expect(held()).toBe(false);
+    }
   });
 
   it('shows waiting to-dos under Unread when caught up, swaps immediately when idle, and holds only while a finger/pointer is pressing or pulling', async () => {
