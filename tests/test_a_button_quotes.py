@@ -187,3 +187,20 @@ async def test_a_press_in_a_chat_app_says_the_same(there, published, said_by):  
     # Of a message this instance does not know, its button's words are said alone.
     lines = await _pressed_there(there.h, there.engine, SID, "im-99", "Stop")
     assert not any("quotes" in line for line in lines) and lines[-1] == "Stop"
+
+
+def test_the_look_for_it_reads_answers_alone_and_bears_a_broken_row(there):
+    """It is done while everybody who writes waits: a long Turn has thousands of other rows, and one can be damaged."""
+    from tests.test_chat_apps_speak import SID
+    from tests.test_inbox_perf import _capture_plans
+
+    add = """INSERT INTO messages(id, session_id, scope_id, platform, author, type, source, content_text, content_json, metadata_json, created_at, updated_at)
+        VALUES (?, ?, ?, 'telegram', 'agent', ?, 'agent', 'Two things.', '{}', ?, ?, ?)"""
+    with there.engine.begin() as conn:
+        for n, (kind, metadata) in enumerate((("result", '{"carried_ids":["im-7"]}'), ("output", '{"carried_ids":["im-8"]}'), ("result", "broken"))):
+            conn.exec_driver_sql(add, (f"msg_{n}", SID, there.scope, kind, metadata, f"2026-12-2{n}T00:00:00Z", f"2026-12-2{n}T00:00:00Z"))
+    for app_message, mid in (("im-7", "msg_0"), ("im-8", "msg_1"), ("im-9", None)):
+        quote, plans = _capture_plans(there.engine, lambda conn: message_quotes.pressed_in_app(conn, SID, "telegram", app_message))
+        assert (quote or {}).get("message_id") == mid
+        reads = [step for step in plans[0][1] if "messages" in step]
+        assert len(reads) == 2 and all("ix_messages_session_type_created_id (session_id=? AND type=?)" in step for step in reads), plans[0]

@@ -241,9 +241,11 @@ _ANSWERS = 200
 def pressed_in_app(conn, sid, app, app_message):
     """The same in a chat app. That names its own message, whose id was kept with ours when it went out (``carried_ids``)."""
     with _optional(conn):
-        mid = conn.exec_driver_sql('''SELECT id FROM (SELECT id, metadata_json FROM messages
-                WHERE platform=? AND session_id=? AND author='agent' AND type IN ('result','output') ORDER BY created_at DESC LIMIT ?)
-            WHERE EXISTS (SELECT 1 FROM json_each(metadata_json,'$.carried_ids') WHERE value=?) LIMIT 1''', (app, sid, _ANSWERS, app_message)).scalar()
+        # One look for each kind keeps to the index by kind, and the unary plus out of the others: the writer's lock is held.
+        answers = ' UNION ALL '.join(f'''SELECT * FROM (SELECT id, metadata_json FROM messages WHERE session_id=? AND type='{kind}'
+            AND +platform=? AND +author='agent' ORDER BY created_at DESC LIMIT {_ANSWERS})''' for kind in ('result', 'output'))
+        mid = conn.exec_driver_sql(f'''SELECT id FROM ({answers}) WHERE CASE WHEN json_valid(metadata_json) THEN
+            EXISTS (SELECT 1 FROM json_each(metadata_json,'$.carried_ids') WHERE value=?) END LIMIT 1''', (sid, app, sid, app, app_message)).scalar()
         return pressed(conn, sid, mid) if mid else None
     return None
 
