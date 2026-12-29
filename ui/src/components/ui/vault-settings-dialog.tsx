@@ -18,6 +18,7 @@ import {
 } from '@/lib/vaultBrowserHandoff';
 import { vaultEntryIssue } from '@/lib/vaultEntry';
 import { vaultErrorMessage } from '@/lib/vaultErrors';
+import { friendlyProtectedUnlockError } from '@/lib/vaultProtectedUnlockError';
 import {
   passkeyChangeFailureMessage,
   reconcilePasskeyChangeCommit,
@@ -596,13 +597,25 @@ export const VaultSettingsDialog: React.FC<{
     setUnlocking(true);
     setError(null);
     try {
-      if (!vault.hasPasskey()) await vault.refresh();
+      if (!vault.hasPasskey()) {
+        await vault.refresh();
+        if (!vault.hasPasskey()) {
+          if (openRef.current) setError(t('vaults.protectedUnlock.errors.discoveryFailed'));
+          return;
+        }
+      }
       await vault.unlockPasskey();
       if (openRef.current) await refreshSettingsSilently({ passkeyOnly: true });
     } catch (err: unknown) {
       if (!openRef.current) return;
       if (isVaultPasskeyFallback(err) || isUnlockCancelledError(err)) return;
-      setError(vaultErrorMessage(t, err, t('vaults.settings.loadFailed'), i18n?.language));
+      const code = typeof err === 'object' && err !== null && 'code' in err
+        ? (err as { code?: unknown }).code
+        : null;
+      const raw = code === 'passkey_prf_unavailable'
+        ? 'passkey-prf-unavailable'
+        : vaultErrorMessage(t, err, t('vaults.protectedUnlock.errors.wrongFactor'), i18n?.language);
+      setError(friendlyProtectedUnlockError(t, raw, false));
     } finally {
       if (mountedRef.current) setUnlocking(false);
     }
@@ -902,7 +915,8 @@ export const VaultSettingsDialog: React.FC<{
             twoPasskeysEnabled={twoPasskeysEnabled}
             needsBrowserForAdd={needsBrowserForChange}
             entryIssue={nonDesktopEntryIssue}
-            actionBusy={changing || unlocking}
+            actionBusy={changing}
+            unlocking={unlocking}
             onUnlockWindowChange={onUnlockWindowChange}
             onStrictChange={onStrictChange}
             onStartChange={onClickStartChange}

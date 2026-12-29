@@ -214,6 +214,7 @@ export function VaultPasskeySettingsView({
   needsBrowserForAdd = false,
   entryIssue = null,
   actionBusy = false,
+  unlocking = false,
   onUnlockWindowChange,
   onStrictChange,
   onStartChange,
@@ -235,6 +236,7 @@ export function VaultPasskeySettingsView({
   needsBrowserForAdd?: boolean;
   entryIssue?: Exclude<VaultEntryIssue, 'desktop'> | null;
   actionBusy?: boolean;
+  unlocking?: boolean;
   onUnlockWindowChange: (next: VaultUnlockWindowChoice) => void;
   onStrictChange: (next: boolean) => void;
   onStartChange: () => void;
@@ -313,6 +315,7 @@ export function VaultPasskeySettingsView({
     : t('vaults.settings.passkey.addSecond');
 
   const blockedByEntry = Boolean(entryIssue) && !needsBrowserForAdd;
+  const anyActionBusy = actionBusy || unlocking;
 
   return (
     <>
@@ -412,7 +415,7 @@ export function VaultPasskeySettingsView({
                       variant="outline"
                       size="sm"
                       className="shrink-0 max-md:h-10"
-                      disabled={actionBusy}
+                      disabled={anyActionBusy}
                       onClick={onStartReset}
                     >
                       {t('vaults.settings.passkey.reset')}
@@ -435,7 +438,7 @@ export function VaultPasskeySettingsView({
                           isLaterKey={isLaterPasskey(key, beside, index > 0)}
                           badge={badge}
                           isJustAddedOrReplaced={isJustAddedOrReplaced}
-                          canChange={passkey.can_change !== false && !blockedByEntry}
+                          canChange={passkey.can_change !== false && !blockedByEntry && !unlocking}
                           busy={actionBusy}
                           showAction={allowTwoKeyManagement}
                           onChange={() => {
@@ -481,10 +484,12 @@ export function VaultPasskeySettingsView({
                         {allowTwoKeyManagement && !blockedByEntry && !needsBrowserForAdd && onUnlockNow ? (
                           <button
                             type="button"
-                            disabled={actionBusy}
+                            disabled={anyActionBusy}
+                            aria-busy={unlocking || undefined}
                             onClick={onUnlockNow}
-                            className="ml-1.5 inline cursor-pointer whitespace-nowrap font-medium text-cyan-ink hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+                            className="relative ml-1.5 inline-flex cursor-pointer items-center gap-1 whitespace-nowrap align-baseline font-medium text-cyan-ink hover:underline disabled:cursor-not-allowed disabled:opacity-50 max-md:after:absolute max-md:after:-inset-x-2 max-md:after:-inset-y-2.5 max-md:after:content-['']"
                           >
+                            {unlocking ? <Loader2 aria-hidden className="size-3 animate-spin" /> : null}
                             {t('vaults.settings.passkey.openNow')}
                           </button>
                         ) : null}
@@ -509,7 +514,7 @@ export function VaultPasskeySettingsView({
                         variant="outline"
                         size="sm"
                         className="mb-1.5 max-md:h-10"
-                        disabled={passkey.can_add === false || blockedByEntry || actionBusy}
+                        disabled={passkey.can_add === false || blockedByEntry || anyActionBusy}
                         onClick={onStartAdd}
                       >
                         {actionBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Plus />}

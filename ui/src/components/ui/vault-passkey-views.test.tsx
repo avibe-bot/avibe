@@ -44,6 +44,7 @@ function renderSettings(
     needsBrowserForAdd?: boolean;
     entryIssue?: 'address' | 'browser' | null;
     actionBusy?: boolean;
+    unlocking?: boolean;
     onUnlockNow?: () => void;
   } = {},
 ) {
@@ -75,6 +76,7 @@ function renderSettings(
           needsBrowserForAdd={opts.needsBrowserForAdd}
           entryIssue={opts.entryIssue}
           actionBusy={opts.actionBusy}
+          unlocking={opts.unlocking}
           onUnlockWindowChange={vi.fn()}
           onStrictChange={vi.fn()}
           onStartChange={vi.fn()}
@@ -324,14 +326,36 @@ describe('VaultPasskeySettingsView same-day passkey name_tag', () => {
     expect(onUnlockNow).toHaveBeenCalledTimes(1);
     actionable.unmount();
 
-    // Disabled while actionBusy is true.
+    // Disabled without spinning Open it now while actionBusy (another action) is true.
     const busyView = renderSettings(keys, 'en', {
       passkeyOverrides: { revoke_rollback_pending: true, can_add: false, can_change: false },
       actionBusy: true,
       onUnlockNow,
     });
-    expect((busyView.getByRole('button', { name: en.vaults.settings.passkey.openNow }) as HTMLButtonElement).disabled).toBe(true);
+    const busyOpenBtn = busyView.getByRole('button', { name: en.vaults.settings.passkey.openNow }) as HTMLButtonElement;
+    expect(busyOpenBtn.disabled).toBe(true);
+    expect(busyOpenBtn.getAttribute('aria-busy')).toBeNull();
+    expect(busyOpenBtn.querySelector('.animate-spin')).toBeNull();
     busyView.unmount();
+
+    // When unlocking is true: spinner + aria-busy ONLY on Open it now; Change & Add are disabled without spinners.
+    const unlockingView = renderSettings(keys, 'zh', {
+      passkeyOverrides: { revoke_rollback_pending: true, can_add: false, can_change: false },
+      unlocking: true,
+      onUnlockNow,
+    });
+    const unlockBtn = unlockingView.getByRole('button', { name: zh.vaults.settings.passkey.openNow }) as HTMLButtonElement;
+    const changeBtn = unlockingView.getByRole('button', { name: zh.vaults.settings.passkey.change }) as HTMLButtonElement;
+    const addBtn = unlockingView.getByRole('button', { name: zh.vaults.settings.passkey.addSecond }) as HTMLButtonElement;
+    expect(unlockBtn.disabled).toBe(true);
+    expect(unlockBtn.getAttribute('aria-busy')).toBe('true');
+    expect(unlockBtn.querySelector('.animate-spin')).not.toBeNull();
+    expect(unlockBtn.className).toContain("max-md:after:content-['']");
+    expect(changeBtn.disabled).toBe(true);
+    expect(changeBtn.querySelector('.animate-spin')).toBeNull();
+    expect(addBtn.disabled).toBe(true);
+    expect(addBtn.querySelector('.animate-spin')).toBeNull();
+    unlockingView.unmount();
 
     // Hidden when needsBrowserForAdd or entryIssue is set.
     const browserView = renderSettings(keys, 'zh', {

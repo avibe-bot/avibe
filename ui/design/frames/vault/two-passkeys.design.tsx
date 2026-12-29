@@ -129,6 +129,45 @@ const sameDayTagged: VaultPasskeyStatus = {
   is_owner: true,
   legacy: false,
 };
+const addedUnplaced: VaultPasskeyStatus = {
+  configured: true,
+  protected_count: N,
+  key_count: 2,
+  max_keys: 2,
+  keys: [
+    {
+      id: 'vaf_added_unplaced_1',
+      provider_id: null,
+      independence: 'unverified',
+      created_at: first.createdAt,
+      last_verified_at: first.last.at,
+      status: 'active',
+      verified_browser_count: 1,
+      verified_device_count: 1,
+      is_legacy: true,
+    },
+    {
+      id: 'vaf_added_unplaced_2',
+      provider_id: null,
+      independence: 'unverified',
+      created_at: secondUnplaced.createdAt,
+      last_verified_at: secondUnplaced.last.at,
+      status: 'active',
+      verified_browser_count: 1,
+      verified_device_count: 1,
+      is_legacy: false,
+    },
+  ],
+  can_add: false,
+  add_blocked_reason: 'max_keys',
+  can_reset: false,
+  reset_blocked_reason: 'protected_items_exist',
+  can_change: true,
+  change_blocked_reason: null,
+  staged_change_state: null,
+  is_owner: true,
+  legacy: false,
+};
 const revokeRollbackPending: VaultPasskeyStatus = {
   configured: true,
   protected_count: N,
@@ -139,8 +178,8 @@ const revokeRollbackPending: VaultPasskeyStatus = {
       id: 'vaf_remaining_after_revoke',
       provider_id: '1password',
       independence: 'verified',
-      created_at: secondInUse.createdAt,
-      last_verified_at: new Date(DESIGN_NOW).toISOString(),
+      created_at: second.createdAt,
+      last_verified_at: second.last.at,
       status: 'active',
       verified_browser_count: 1,
       verified_device_count: 1,
@@ -234,12 +273,25 @@ const designFrames = frames([
       note={{ done: '两把通行密钥都已可用，平时用哪一把都可以打开保险库。' }}
     />,
   ))),
-  ...both('settings-added-unplaced', '保护档设置 · 浏览器没说第二把存在哪里：用创建日期称呼它', quiet, page(null, settings(
-    <VaultKeysSection
-      keys={[first, secondUnplaced]} protectedCount={N} badge={{ keyId: 'second', text: '已添加' }}
-      note={{ done: '两把通行密钥都已可用，平时用哪一把都可以打开保险库。' }}
+  ...both('settings-added-unplaced', '保护档设置 · 浏览器没说第二把存在哪里：用创建日期称呼它', quiet, page(null, dialog(
+    <VaultPasskeySettingsView
+      loading={false}
+      saving={false}
+      unlockWindow="600"
+      strict={false}
+      passkey={addedUnplaced}
+      rowNote="added"
+      highlightedKeyId="vaf_added_unplaced_2"
+      error={null}
+      twoPasskeysEnabled
+      onUnlockWindowChange={noop}
+      onStrictChange={noop}
+      onStartChange={noop}
+      onStartAdd={noop}
+      onStartReset={noop}
+      onOpenLost={noop}
     />,
-  ))),
+  )), { status: 'shipped' }),
   ...both('settings-added-unrecorded', '保护档设置 · 他说第一把不在苹果「密码」里，第二把就存在那里', quiet, page(null, settings(
     <VaultKeysSection
       keys={[first, secondInApple]} protectedCount={N} badge={{ keyId: 'second', text: '已添加' }}
@@ -328,7 +380,7 @@ const designFrames = frames([
       rowNote="revoked"
       error={null}
       twoPasskeysEnabled
-      actionBusy
+      unlocking
       onUnlockWindowChange={noop}
       onStrictChange={noop}
       onStartChange={noop}

@@ -1262,9 +1262,11 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     };
 
     const callOrder: string[] = [];
-    vault.hasPasskey.mockReturnValue(false);
+    let loaded = false;
+    vault.hasPasskey.mockImplementation(() => loaded);
     vault.refresh.mockImplementation(async () => {
       callOrder.push('refresh');
+      loaded = true;
     });
     vault.unlockPasskey.mockImplementation(async () => {
       callOrder.push('unlockPasskey');
@@ -1307,6 +1309,98 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
 
     fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.openNow }));
     expect(await screen.findByRole('alert')).toBeTruthy();
+  });
+
+  it('shows friendly discoveryFailed (without calling unlockPasskey) when refresh fails to load a root, and friendly prfUnavailableUnlock on passkey_prf_unavailable', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    const pendingPasskey: VaultPasskeyStatus = {
+      configured: true,
+      protected_count: 1,
+      key_count: 1,
+      max_keys: 2,
+      keys: [KEY_ONEPW],
+      revoke_rollback_pending: true,
+      can_add: false,
+      add_blocked_reason: 'revoke_rollback_pending',
+      can_change: false,
+      change_blocked_reason: 'revoke_rollback_pending',
+      can_reset: false,
+      is_owner: true,
+      legacy: false,
+    };
+
+    // (a) refresh() resolves without discovering a root (offline / sandbox unreachable) ->
+    //     shows discoveryFailed, never raw "vault-not-setup", and never calls unlockPasskey().
+    vault.hasPasskey.mockReturnValue(false);
+    vault.refresh.mockResolvedValue(undefined);
+    api.getVaultSettings.mockResolvedValue(settingsResponse(pendingPasskey));
+
+    await renderDialog('en');
+    fireEvent.click(await screen.findByRole('button', { name: en.vaults.settings.passkey.openNow }));
+    const discoveryAlert = await screen.findByRole('alert');
+    expect(discoveryAlert.textContent).toBe(en.vaults.protectedUnlock.errors.discoveryFailed);
+    expect(discoveryAlert.textContent).not.toContain('vault-not-setup');
+    expect(vault.refresh).toHaveBeenCalledTimes(1);
+    expect(vault.unlockPasskey).not.toHaveBeenCalled();
+    cleanup();
+
+    // (b) unlockPasskey() rejects with passkey_prf_unavailable -> shows friendly prfUnavailableUnlock copy.
+    vault.hasPasskey.mockReturnValue(true);
+    vault.unlockPasskey.mockRejectedValueOnce(
+      Object.assign(new Error('passkey-prf-unavailable'), { code: 'passkey_prf_unavailable' }),
+    );
+    api.getVaultSettings.mockResolvedValue(settingsResponse(pendingPasskey));
+
+    await renderDialog('zh');
+    fireEvent.click(await screen.findByRole('button', { name: zh.vaults.settings.passkey.openNow }));
+    const prfAlert = await screen.findByRole('alert');
+    expect(prfAlert.textContent).toBe(zh.vaults.protectedUnlock.errors.prfUnavailableUnlock);
+    expect(prfAlert.textContent).not.toContain('passkey-prf-unavailable');
+    expect(prfAlert.textContent).not.toBe(zh.vaults.settings.loadFailed);
+  });
+
+  it('shows spinner and aria-busy only on Open it now while unlocking, keeping Change and Add disabled without spinners', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    const pendingPasskey: VaultPasskeyStatus = {
+      configured: true,
+      protected_count: 1,
+      key_count: 1,
+      max_keys: 2,
+      keys: [KEY_ONEPW],
+      revoke_rollback_pending: true,
+      can_add: false,
+      add_blocked_reason: 'revoke_rollback_pending',
+      can_change: false,
+      change_blocked_reason: 'revoke_rollback_pending',
+      can_reset: false,
+      is_owner: true,
+      legacy: false,
+    };
+
+    let resolveUnlock!: () => void;
+    vault.hasPasskey.mockReturnValue(true);
+    vault.unlockPasskey.mockReturnValueOnce(new Promise<void>((resolve) => { resolveUnlock = resolve; }));
+    api.getVaultSettings.mockResolvedValue(settingsResponse(pendingPasskey));
+
+    await renderDialog('zh');
+    const openNowBtn = (await screen.findByRole('button', { name: zh.vaults.settings.passkey.openNow })) as HTMLButtonElement;
+    const changeBtn = screen.getByRole('button', { name: zh.vaults.settings.passkey.change }) as HTMLButtonElement;
+    const addBtn = screen.getByRole('button', { name: zh.vaults.settings.passkey.addSecond }) as HTMLButtonElement;
+
+    fireEvent.click(openNowBtn);
+
+    await waitFor(() => {
+      expect(openNowBtn.disabled).toBe(true);
+      expect(openNowBtn.getAttribute('aria-busy')).toBe('true');
+      expect(openNowBtn.querySelector('.animate-spin')).not.toBeNull();
+    });
+    expect(changeBtn.disabled).toBe(true);
+    expect(changeBtn.querySelector('.animate-spin')).toBeNull();
+    expect(addBtn.disabled).toBe(true);
+    expect(addBtn.querySelector('.animate-spin')).toBeNull();
+
+    resolveUnlock();
+    await waitFor(() => expect(openNowBtn.getAttribute('aria-busy')).toBeNull());
   });
 
   it('hides inline Open it now when revoke_rollback_pending is false, in desktop browser-handoff mode, or when blocked by entry issue', async () => {
