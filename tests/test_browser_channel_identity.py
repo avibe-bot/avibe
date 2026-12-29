@@ -4453,7 +4453,8 @@ def test_queued_withdrawal_spares_later_snapshot(account_socket, monkeypatch):
         _assert_attached_then_snapshot(peer, hold_id, call)
 
 
-def test_queued_withdrawal_reprojects_without_another_proof(account_socket, monkeypatch):
+@pytest.mark.parametrize("refresh_in_flight", [False, True], ids=["H2-no-proof", "I-refresh-writer"])
+def test_queued_withdrawal_reprojects_without_another_proof(account_socket, monkeypatch, refresh_in_flight):
     """Probe H2: the new read outlives withdrawal without a second proof."""
     state = account_socket
     with _connect_http(state) as stream:
@@ -4500,6 +4501,8 @@ def test_queued_withdrawal_reprojects_without_another_proof(account_socket, monk
             portal.call(state.live_turns.add, owner)
             call = portal.start_task_soon(_snapshot_call, state, caller, hold_id)
             assert admitted.wait(3)
+            if refresh_in_flight:
+                _park_during_refresh_writer(state, connection, release, monkeypatch)
         finally:
             portal.call(release.set)
         assert peer.receive(timeout=3) == {"type": "hold.recovery", "code": "pending", "hold_id": hold_id}
@@ -4507,6 +4510,38 @@ def test_queued_withdrawal_reprojects_without_another_proof(account_socket, monk
         assert len(operations) == 2 and operations[0] == operations[1]
         with pytest.raises(asyncio.TimeoutError):
             peer.receive(timeout=0.2)
+
+
+def _park_during_refresh_writer(state, connection, release, monkeypatch):
+    """Probe I: a normal refresh has selected no hold when its SQLite writer blocks."""
+    portal = state.client.portal
+    writing = threading.Event()
+    parked = threading.Event()
+    snapshot_frame = state.service.snapshot_frame
+
+    def observe_writer(conn, cursor, statement, parameters, context, executemany):
+        if statement == "BEGIN IMMEDIATE":
+            writing.set()
+
+    async def observe_read(*args):
+        frame = await snapshot_frame(*args)
+        assert frame is None
+        parked.set()
+        return frame
+
+    with settings_writer() as db:
+        # Observe the second transaction only after this one owns the writer.
+        event.listen(db.engine, "before_cursor_execute", observe_writer)
+        try:
+            refresh = portal.start_task_soon(state.service._refresh_account, connection, connection.admission.account)
+            assert writing.wait(3)
+            monkeypatch.setattr(state.service, "snapshot_frame", observe_read)
+            portal.call(release.set)
+            assert parked.wait(3)
+        finally:
+            event.remove(db.engine, "before_cursor_execute", observe_writer)
+    refresh.result(timeout=5)
+    monkeypatch.setattr(state.service, "snapshot_frame", snapshot_frame)
 
 
 def test_offer_survives_sqlite_writer_timeout_before_stream_delivery(account_socket, monkeypatch):
