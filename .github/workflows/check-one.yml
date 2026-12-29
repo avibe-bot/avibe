@@ -1,0 +1,26 @@
+name: One check of wide-net-4
+on:
+  push:
+    branches: [check/wide-net-4]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.7"
+      - run: uv sync --locked --no-install-project --python 3.12
+      - run: |
+          mkdir out
+          printf '%s\n' tests/test_closing_slip.py | awk 'NR%1==${{ matrix.shard }}' | xargs -P 4 -I{} bash check_one_file.sh {}
+          [ ! -f failed ] || { for f in $(cat failed); do echo "##### $f"; tail -300 out/$(echo $f | tr / _).txt; done; exit 1; }
