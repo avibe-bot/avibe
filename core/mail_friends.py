@@ -291,6 +291,8 @@ class Friends:
             conn.execute(work.delete().filter_by(**self.scope, kind=ASKS_AS, slot=peer.instance_id))
         elif before := _entry(conn, self.scope, ASKS_AS, peer.instance_id):
             asks_as = json.loads(before.payload_json)["bot"]
+            if not mail_names.writer(conn, asks_as):  # Never as somebody else than he has chosen.
+                raise MailError("no_own_mailbox")
         bot = _schedule(conn, self.scope, peer, request, name, now, proposer=asks_as or proposer, note=note,
                         addressed=incoming and incoming["to"])
         if incoming:

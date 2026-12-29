@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import asdict
 from datetime import datetime, timedelta
+import hashlib
 import json
 import logging
 import re
@@ -135,7 +136,8 @@ def _paid(engine, row: Owed) -> None:
 
 
 async def deliver(engine, row, translate) -> None:
-    """The row's ID names the message: a crash between the two never tells it twice."""
+    """The row's ID names the message: a crash between the two never tells it twice. One that counts several is named by all of them: had somebody
+    come in between, he would be struck off with a message that never spoke of him."""
     from core.message_mirror import persist_agent_message_async
     from core.storage_notices import _workspace_session
     from modules.im.base import MessageContext
@@ -155,7 +157,8 @@ async def deliver(engine, row, translate) -> None:
                                  platform_specific={"agent_session_id": session})
         failures: list = []
         more = {} if row.asks is None else dict(metadata=dict(event=EVENT, contact_request=row.asks))
-        await persist_agent_message_async(context, "notify", text, native_message_id=f"mail-key-changed:{row.id}", error_sink=failures, **more)
+        name = row.id if len(row.ids) < 2 else hashlib.sha256(" ".join(sorted(row.ids)).encode()).hexdigest()[:32]
+        await persist_agent_message_async(context, "notify", text, native_message_id=f"mail-key-changed:{name}", error_sink=failures, **more)
         if not failures:
             await asyncio.to_thread(_paid, engine, row)
     except Exception as exc:

@@ -254,3 +254,15 @@ def test_an_older_version_passes_these_notices_over(notices):
     with notices.engine.connect() as conn:
         assert not conn.scalars(select(models.mail_friend_work.c.id).filter_by(kind=mail_key_notices.KIND)).all()
 
+
+def test_who_comes_between_a_message_and_its_receipt_is_told_of_too(notices, monkeypatch):
+    """The message stands in his Inbox and the service ends before it is written off."""
+    _asks(notices.engine, "ask:", "a0")
+    with monkeypatch.context() as patch:
+        patch.setattr(mail_key_notices, "_paid", lambda *args: (_ for _ in ()).throw(OSError("made up")))
+        row = mail_key_notices.owed(notices.engine, BINDING)
+        asyncio.run(mail_key_notices.deliver(notices.engine, row, lambda key, **values: t(key, "zh", **values)))
+    _asks(notices.engine, "ask:", "a1")
+    assert notices.told() == ["vibey@a0 想加你为好友。", "2 位想加你为好友。"]
+    notices.later(hours=2)
+    assert notices.told() == []

@@ -708,6 +708,11 @@ def test_he_chooses_who_asks_and_the_second_try_asks_as_the_same(homes):
         conn.execute(models.mail_friend_work.delete().filter_by(kind="request"))
     _api(homes, "Two", "again", id=sent["id"])
     assert asks() == other["address"]
+    with two.store.engine.begin() as conn:  # That partner's mailbox is closed: nobody else asks in its place.
+        conn.execute(models.mail_friends.update().values(state="no_answer"))
+        conn.execute(models.mail_friend_work.delete().filter_by(kind="request"))
+        conn.execute(models.mail_names.update().filter_by(bot=other["bot"]).values(closed_at="now"))
+    assert _api(homes, "Two", "again", 409, id=sent["id"]) == {"error": "no_own_mailbox"} and not _rows(two, "request")
     _api(homes, "Two", "withdraw", id=sent["id"])
     assert _rows(two, "asks_as") == []
     _api(homes, "Two", "add", address="alice@one")
