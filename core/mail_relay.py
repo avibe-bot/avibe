@@ -7,6 +7,7 @@ import http.client
 import json
 import re
 import socket
+import ssl
 import threading
 import time
 from concurrent.futures import CancelledError, Future, InvalidStateError, TimeoutError as FutureTimeoutError
@@ -86,12 +87,13 @@ class Outcome:
 
 
 class RelayError(Exception):
-    def __init__(self, code: Failure, *, retry_after: int = 0, record: Record | None = None, friends_state: str | None = None):
+    def __init__(self, code: Failure, *, retry_after: int = 0, record: Record | None = None, friends_state: str | None = None, why: str = ""):
         super().__init__(code.value)
         self.code = code
         self.retry_after = retry_after
         self.record = record
         self.friends_state = friends_state
+        self.why = why  # Why avibe.bot was not even reached, for the log: one of a few words, never an address or what somebody else said.
 
 
 @dataclass(frozen=True, order=True)
@@ -363,13 +365,13 @@ def _connect(origin: str, deadline: float, handoff: Future, slots) -> None:
         if handoff.cancelled():
             return
         conn, host = _dial(origin, deadline, handoff)
-    except Exception:
-        conn = None
+    except Exception as exc:
+        conn, why = None, exc.why if isinstance(exc, RelayError) else _why_not(exc)
     finally:
         slots.release()
     try:
         if conn is None:
-            handoff.set_exception(RelayError(Failure.NETWORK))
+            handoff.set_exception(RelayError(Failure.NETWORK, why=why))
         else:
             handoff.set_result((conn, host))
     except InvalidStateError:  # Timeout already cancelled the handoff.
@@ -377,11 +379,19 @@ def _connect(origin: str, deadline: float, handoff: Future, slots) -> None:
             conn.close()
 
 
+def _why_not(exc: BaseException | None) -> str:
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return "the certificate is not avibe.bot's"
+    if str(exc) in ("unsupported_https_proxy_scheme", "socks_proxy_unavailable"):
+        return str(exc)
+    return "no answer in time" if exc is None or isinstance(exc, TimeoutError) else type(exc).__name__
+
+
 def _dial(origin: str, deadline: float, handoff: Future):
-    target, _ = remote_access._normalize_pairing_backend_url(origin)
-    proxy = remote_access._validated_backend_proxy_url(origin)
+    target, refused = remote_access._normalize_pairing_backend_url(origin)
+    proxy, last = remote_access._validated_backend_proxy_url(origin), None
     if not target or target.base_url != origin or (target.requires_proxy and not proxy):
-        raise RelayError(Failure.NETWORK)
+        raise RelayError(Failure.NETWORK, why=refused or "pairing_backend_proxy_required")
     for conn in remote_access._validated_backend_connections(target, 5.0, proxy):
         if handoff.cancelled() or time.monotonic() >= deadline:
             conn.close()
@@ -390,11 +400,12 @@ def _dial(origin: str, deadline: float, handoff: Future):
         handoff.add_done_callback(lambda future, c=conn: _interrupt(c.sock) if future.cancelled() and c.sock else None)
         try:
             conn.connect()
-        except (OSError, http.client.HTTPException):
+        except (OSError, http.client.HTTPException) as exc:
             conn.close()
+            last = exc
             continue  # No request bytes sent yet.
         return conn, target.host_header
-    raise RelayError(Failure.NETWORK)
+    raise RelayError(Failure.NETWORK, why=_why_not(last))
 
 
 def _connection(origin: str, deadline: float, stop: RelayStop, *, slots=_CONNECTING):
@@ -414,7 +425,7 @@ def _connection(origin: str, deadline: float, stop: RelayStop, *, slots=_CONNECT
     except FutureTimeoutError:
         if not handoff.cancel():
             handoff.result()[0].close()
-        raise RelayError(Failure.NETWORK) from None
+        raise RelayError(Failure.NETWORK, why=_why_not(None)) from None
 
 
 def _interrupt(sock) -> None:
