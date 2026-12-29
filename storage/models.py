@@ -308,6 +308,7 @@ session_matters = Table(
     Column("set_turn", String),
     Column("begun_at", String, nullable=False),
     Column("begun_by", String),
+    Column("letter", String),
     Column("asked_at", String),
     Column("told", Integer, nullable=False, server_default="0"),
     Column("told_with", String),

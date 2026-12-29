@@ -306,6 +306,8 @@ def pending_return_queries(sender: str, recipient: str, run_id: str | None = Non
 
 def eligible_pair(conn: Connection, observation: dict[str, Any]) -> dict[str, Any] | None:
     """A debt whose Session does nothing any more and waits for nothing: rechecked under the caller's writer lock."""
+    from storage import matters
+
     pair = conn.execute(select(session_delegations).where(
         session_delegations.c.sender_session_id == observation["sender_session_id"],
         session_delegations.c.recipient_session_id == observation["recipient_session_id"],
@@ -342,7 +344,7 @@ def eligible_pair(conn: Connection, observation: dict[str, Any]) -> dict[str, An
         return None
     if any(_has_rows(conn, query) for query in pending_return_queries(
         pair["sender_session_id"], recipient, str(pair["run_id"]),
-    )):
+    )) or matters.has_news(conn, pair["sender_session_id"]):  # Which can be the very word back.
         return None
     if run["cancel_requested"] or run["status"] in _CANCELED_RUN_STATUSES:
         # The dispatcher called it off; its failure notice, not a receipt, answers it.

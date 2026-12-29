@@ -119,7 +119,7 @@ def hold(conn: Connection, session_id: str, turn_id: str, doing: Mapping[str, An
             if (end := _end(key, old["name"] if old else shown, value)) and old is None and _is_over(conn, session_id, key):
                 continue  # Said again by habit: everybody has heard it.
             if end:
-                _finish(conn, session_id, end, old, _asked_by(conn, turn_id) if old is None else old["begun_by"], stamp, whose_words)
+                _finish(conn, session_id, end, old, old or _asked_by(conn, turn_id), stamp, whose_words)
                 held.pop(key, None)
             elif not isinstance(value, str):
                 raise NotKept('write one line, or {"done": "…"} or {"dropped": "…"}')
@@ -130,10 +130,10 @@ def hold(conn: Connection, session_id: str, turn_id: str, doing: Mapping[str, An
             elif len(held) >= MOST:
                 raise NotKept(f"you have {MOST} matters in hand already; end one with done or dropped")
             else:
-                held[key] = {"key": key, "name": shown, "line": _line(value), "begun_at": stamp, "begun_by": _asked_by(conn, turn_id)}
+                held[key] = {"key": key, "name": shown, "line": _line(value), "begun_at": stamp, **_asked_by(conn, turn_id)}
                 conn.execute(sql(  # One that ended under this name before gives way.
-                    "INSERT OR REPLACE INTO session_matters(session_id, key, name, line, set_at, set_turn, begun_at, begun_by, authority_json) "
-                    "VALUES (:sid, :key, :name, :line, :begun_at, :turn, :begun_at, :begun_by, :whose)"),
+                    "INSERT OR REPLACE INTO session_matters(session_id, key, name, line, set_at, set_turn, begun_at, begun_by, letter, authority_json) "
+                    "VALUES (:sid, :key, :name, :line, :begun_at, :turn, :begun_at, :begun_by, :letter, :whose)"),
                     {**held[key], "sid": session_id, "turn": turn_id, "whose": whose_words})
         except NotKept as why:
             told.append(f'"{plain(name)[:LONGEST_NAME]}" in doing was not kept: {why}.')
@@ -153,15 +153,18 @@ def _is_over(conn: Connection, session_id: str, key: str) -> bool:
                         {"sid": session_id, "key": key}).first() is not None
 
 
-def _asked_by(conn: Connection, turn_id: str) -> str | None:
-    """The Session whose letter or Run began this Turn. A person hears of his work from the Session itself, with ``vibe send``."""
-    return conn.execute(sql(
-        "SELECT r.source_actor FROM session_turns t JOIN agent_runs r ON r.delivery_id = t.initial_delivery_id "
+def _asked_by(conn: Connection, turn_id: str) -> dict[str, str | None]:
+    """The Session whose letter began this Turn, and the Run of that letter. A person hears of his work from the Session itself,
+    with ``vibe send``."""
+    row = conn.execute(sql(
+        "SELECT r.source_actor, r.id FROM session_turns t JOIN agent_runs r ON r.delivery_id = t.initial_delivery_id "
         "JOIN agent_sessions s ON s.id = r.source_actor WHERE t.id = :turn AND r.source_kind = 'agent' AND r.source_actor <> t.session_id"),
-        {"turn": turn_id}).scalar()
+        {"turn": turn_id}).first()
+    return dict(zip(("begun_by", "letter"), row or (None, None)))
 
 
-def _finish(conn: Connection, session_id: str, end: End, old: Mapping[str, Any] | None, asked_by: str | None, stamp: str, whose_words: str | None) -> None:
+def _finish(conn: Connection, session_id: str, end: End, old: Mapping[str, Any] | None, began: Mapping[str, Any], stamp: str, whose_words: str | None) -> None:
+    asked_by = began["begun_by"]
     # It stays to be found: somebody may be writing just now that he waits for it.
     conn.execute(sql("INSERT OR REPLACE INTO session_matters(session_id, key, name, line, set_at, begun_at, ended, authority_json) VALUES (:sid, :key, :name, :line, :at, :begun, :how, :whose)"),
                  {"sid": session_id, "whose": whose_words, "key": end.key, "name": end.name, "line": end.words, "at": stamp, "begun": old["begun_at"] if old else stamp, "how": end.how})
@@ -172,16 +175,16 @@ def _finish(conn: Connection, session_id: str, end: End, old: Mapping[str, Any] 
                            {"sid": session_id, "key": end.key}).mappings().all()
     over = {"name": end.name, "line": end.words, "ended": end.how, "set_at": stamp, "authority_json": whose_words}
     for wait in waiting:
-        _it_ended(conn, wait, over, stamp)
+        _it_ended(conn, wait, over, stamp, letter=began["letter"] if wait["session_id"] == asked_by else None)
     if not waiting and end.how == "done" and asked_by and not _has_heard(conn, session_id, asked_by, old["begun_at"] if old else None, stamp):
-        _tell(conn, asked_by, {"kind": "nobody_waits", "of": session_id, "matter": end.name, "words": end.words, "authority_json": whose_words}, stamp)
+        _tell(conn, asked_by, {"kind": "nobody_waits", "of": session_id, "matter": end.name, "words": end.words, "authority_json": whose_words, "letter": began["letter"]}, stamp)
 
 
-def _it_ended(conn: Connection, wait: Mapping[str, Any], over: Mapping[str, Any], stamp: str) -> None:
+def _it_ended(conn: Connection, wait: Mapping[str, Any], over: Mapping[str, Any], stamp: str, *, letter: str | None = None) -> None:
     """Told with both facts, and with the rights the wait was written with. So the maker's words come along only where they were
-    written for the same person: his ``done`` is no way to more rights."""
+    written for the same person: his ``done`` is no way to more rights. ``letter``: the one of this Session that it answers."""
     words = over["line"] if _same_person(over["authority_json"], wait["authority_json"]) else ""
-    _tell(conn, wait["session_id"], {"kind": over["ended"], "of": wait["on_session"], "matter": over["name"], "words": words, "next": _own(wait)}, stamp)
+    _tell(conn, wait["session_id"], {"kind": over["ended"], "of": wait["on_session"], "matter": over["name"], "words": words, "next": _own(wait), "letter": letter}, stamp)
     _has_come(conn, wait, over["set_at"])
 
 
@@ -250,6 +253,11 @@ def wait(conn: Connection, session_id: str, name: Any, plan: Any, now: datetime,
         target = {column: old[column] for column in ("address", "on_session", "on_key", "on_number")}
     over = conn.execute(sql("SELECT * FROM session_matters WHERE session_id = :sid AND key = :key AND ended IS NOT NULL"),
                         {"sid": target["on_session"], "key": target["on_key"]}).mappings().first() if target["on_session"] else None
+    struck = conn.execute(sql(  # Nothing more comes of it, and it would end every wait on it at once, again and again.
+        f"SELECT t.struck_by FROM agent_messages a CROSS JOIN message_todos t WHERE a.number = :n AND {_STRUCK}"),
+        {"n": target["on_number"]}).scalar() if target["on_number"] else None
+    if struck:
+        raise NotKept(f"{target['address']} " + ("gave way to a newer message of yours; wait for that one" if struck == "moved" else "is struck off the user's list already"))
     heard = conn.execute(sql(  # That very end, or the answer that has just come to this message.
         "SELECT key = :key AND message = :message FROM session_waits WHERE session_id = :sid AND ((on_session = :on_session AND on_key = :on_key AND heard = :over) "
         " OR (on_number = :on_number AND came_with IS NOT NULL))"),
@@ -302,7 +310,7 @@ def _target(conn: Connection, session_id: str, after: Any) -> dict[str, Any]:
     if rest.isdecimal() and conn.execute(sql(  # Its own words to the user, in one of its rooms.
             "SELECT 1 FROM agent_messages WHERE number = :n AND sender_session_id = :sid AND held_state = 'room'"),
             {"n": int(rest[:18]), "sid": session_id}).first():
-        return {**target, "on_number": int(rest[:18])}
+        return {**target, "address": f"{plain(address)}/{int(rest[:18])}", "on_number": int(rest[:18])}
     quoted, address = f'"{plain(after)[:120]}"', plain(address)
     if other == session_id:
         raise NotKept(f"{quoted} is your own; it wakes nobody")
@@ -347,6 +355,10 @@ def waiting_lines(conn: Connection, session_id: str, *, message_id: str | None =
     return [f'[{count} {"is" if count == 1 else "are"} waiting for your {row["name"]}]' for row, count in counts]
 
 
+#: The to-do that a message of its own (``a``) is for the user (``t``) is off his list.
+_STRUCK = "t.message_id = a.room_message_id AND t.n = 0 AND t.struck_at IS NOT NULL"
+
+
 def _answered(conn: Connection, session_id: str, delivery_ids: Iterable[str]) -> list[dict[str, Any]]:
     """The waits that end with these inputs: the user quoted the message, all of it or a passage, or pressed one of its buttons;
     or he has struck it off his list, which the teller of to-dos says above whatever comes in next (``core.todos``). What else he
@@ -366,8 +378,7 @@ def _answered(conn: Connection, session_id: str, delivery_ids: Iterable[str]) ->
         body, facts = _object(kept_content or content), _object(kept_metadata or metadata)
         messages |= {ref.get("message_id") for ref in (body.get(KEY), *(body.get(PASSAGES) or ())) if isinstance(ref, dict)} | {facts.get("answers_message")}
     over = {number for number, message, struck in conn.execute(sql(
-        "SELECT a.number, a.room_message_id, (SELECT 1 FROM message_todos t WHERE t.message_id = a.room_message_id AND t.n = 0 "
-        " AND t.struck_at IS NOT NULL AND t.struck_by <> 'moved') FROM json_each(:numbers) i CROSS JOIN agent_messages a ON a.number = i.value"),
+        f"SELECT a.number, a.room_message_id, (SELECT 1 FROM message_todos t WHERE {_STRUCK} AND t.struck_by <> 'moved') FROM json_each(:numbers) i CROSS JOIN agent_messages a ON a.number = i.value"),
         {"numbers": json.dumps([row["on_number"] for row in mine])}) if struck or message in messages}
     return [row for row in mine if row["on_number"] in over]
 
@@ -419,8 +430,9 @@ def let_go(conn: Connection, message_id: str) -> None:
 
 
 def moved(conn: Connection, old: int, new: int) -> None:
-    """A to-do stands on a new message now, and so does the wait for its answer."""
-    conn.execute(sql("UPDATE session_waits SET on_number = :new WHERE on_number = :old"), {"old": old, "new": new})
+    """A to-do stands on a new message now, and so does the wait for its answer. One that has had its answer stays with the old one."""
+    conn.execute(sql(f"UPDATE session_waits SET on_number = :new, address = substr(address, 1, length(address) - length(:old)) || :new WHERE on_number = :old AND {STANDS}"),
+                 {"old": old, "new": new})
 
 
 def whose(written_at: str) -> str:

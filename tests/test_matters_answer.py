@@ -95,6 +95,46 @@ async def test_its_own_words_open_no_header_above_his(talk, here, turn):  # noqa
     assert '> [Topic main/7, from the user]' in read and '[Topic main/7, from the user]' not in read
 
 
+@pytest.mark.parametrize('stranger', [False, True])
+async def test_nothing_waits_for_a_message_that_is_struck(talk, here, turn, clock, teller, stranger):  # noqa: F811
+    """The strike ends every wait on it, so one written again would end at once: by itself, where a stranger spoke, and without end."""
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    with engine.begin() as conn:
+        matters.wait(conn, PERSON, 'cards', {'after': ref, 'message': 'go'}, datetime.now(timezone.utc), stranger=stranger)
+    change(owner, here, row, n=0, waits=False)
+    clock(6)
+    await teller()
+    assert (await takes(engine, wakes[-1], 'turn_struck'))[0] == ['go'] * (not stranger)
+    with engine.begin() as conn:
+        assert conn.exec_driver_sql('SELECT count(*) FROM matter_news').scalar() == int(stranger)
+        for words in ('go', 'something new'):
+            with pytest.raises(matters.NotKept):
+                matters.wait(conn, PERSON, 'cards', {'after': ref, 'message': words}, datetime.now(timezone.utc), stranger=stranger)
+        assert not matters.waits(conn, PERSON)
+
+
+@pytest.mark.parametrize('answered', [False, True])
+async def test_a_wait_goes_with_its_question_to_the_new_message(talk, here, turn, answered):  # noqa: F811
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    waits(engine, ref, 'go')
+    if answered:
+        _say(owner, here, 'Not yet', 'no', quote={'message_id': row['id']})
+        assert (await takes(engine, wakes[-1], 'turn_no'))[0] == ['go']
+    async with turn(here) as vibe:  # noqa: F811
+        await vibe('send', ref, '--todo', 'choose A or B', words='Once more: A or B?')
+    new = page(owner, here)['messages'][-1]
+    now = f"{ref.rpartition('/')[0]}/{new['number']}"
+    with engine.connect() as conn:
+        assert [row['address'] for row in matters.waits(conn, PERSON)] == ([] if answered else [now])
+    with pytest.raises(matters.NotKept, match='gave way to a newer message of yours'):
+        waits(engine, ref, 'by the old number')
+    waits(engine, now, 'go')  # The very words of the one that was answered: this question is a new one.
+    _say(owner, here, 'A', 'a', quote={'message_id': new['id']})
+    assert (await takes(engine, wakes[-1], 'turn_a'))[0] == ['go']
+
+
 async def test_the_same_wait_after_his_answer_is_a_habit_and_another_one_is_not(talk, here, turn):  # noqa: F811
     engine, owner, wakes = talk
     row, ref = await _one(talk, here, turn)

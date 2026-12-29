@@ -16,7 +16,7 @@ def upgrade() -> None:
         sa.Column("session_id", sa.String(), primary_key=True), sa.Column("key", sa.Text(), primary_key=True),
         sa.Column("name", sa.Text(), nullable=False), sa.Column("line", sa.Text(), nullable=False),
         sa.Column("set_at", sa.String(), nullable=False), sa.Column("set_turn", sa.String()),
-        sa.Column("begun_at", sa.String(), nullable=False), sa.Column("begun_by", sa.String()),
+        sa.Column("begun_at", sa.String(), nullable=False), sa.Column("begun_by", sa.String()), sa.Column("letter", sa.String()),
         sa.Column("asked_at", sa.String()), sa.Column("told", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("told_with", sa.String()), sa.Column("ended", sa.String()), sa.Column("authority_json", sa.Text()),
         if_not_exists=True,

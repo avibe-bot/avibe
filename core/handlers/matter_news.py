@@ -91,7 +91,7 @@ class MatterNews:
             if raw is None or target is None:
                 return False  # Told by now, or there is nobody any more to tell.
             facts = json.loads(raw)
-            own = facts.pop("next", None)
+            own, letter = facts.pop("next", None), facts.pop("letter", None)
             # With the rights the words were written with: its own, or the maker's.
             authority = own["authority_json"] if own else facts.pop("authority_json", None)
             who = {sid: sender_address(conn, sid) for sid in {facts.get("of"), *(each.partition("/")[0] for each in facts.get("ring", ()))} if sid}
@@ -102,9 +102,11 @@ class MatterNews:
             metadata: dict[str, Any] = {"matter": news, "delivery_intent": delivery_intent_for_trigger("callback")}
             if authority is not None:
                 metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = json.loads(authority)
+            if letter:  # It is the word back to that one (``session_delegations.record_accepted_exchange``).
+                metadata["source_session_id"] = facts["of"]
             now = datetime.now(timezone.utc).isoformat()
             enqueue_run_in_connection(conn, {
-                "id": uuid4().hex[:12], "run_type": "agent_run", "status": "queued", "source_kind": "callback", "source_actor": ACTOR,
+                "id": uuid4().hex[:12], "run_type": "agent_run", "status": "queued", "source_kind": "callback", "source_actor": ACTOR, "parent_run_id": letter,
                 "session_policy": "existing", "session_id": target.session_id, "legacy_session_key": target.session_key.to_key(),
                 "agent_id": target.agent_id, "agent_name": target.agent_name, "agent_backend": target.agent_backend,
                 "model": target.model, "reasoning_effort": target.reasoning_effort,
