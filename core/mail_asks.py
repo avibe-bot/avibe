@@ -196,5 +196,6 @@ def orphans(conn, scope: dict, epoch: str) -> None:
     if lost(conn, scope, epoch):
         mail.outbox_end(conn, (outbox.c.state == "asks") & ~_asked(scope, epoch), "pairing_reset")
         conn.execution_options(mail_friends_changed=True)
-    # And a question whose letter has ended some other way: taken back, its mailbox closed, its receiver blocked.
+    # And a question whose letter has ended some other way: taken back, its mailbox closed, its receiver blocked. Until then it lies
+    # here seen by nobody, for every reader asks for a letter in that state beside it.
     conn.execute(work.delete().where(work.c.kind == KIND, ~select(outbox.c.row_id).where(outbox.c.row_id == work.c.slot, outbox.c.state == "asks").exists()))

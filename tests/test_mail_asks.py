@@ -205,20 +205,24 @@ def _older(homes, monkeypatch, *acts):
             act()
 
 
+def _reset(engine):
+    """As vibe/binding_reset.py does it in the version before: all that waits ends, no receipt names a pairing any more, no question is left."""
+    with engine.begin() as conn:
+        mail_names.close_mailbox(conn, None, mail._now())
+        mail.outbox_end(conn, outbox.c.state.in_(mail.NOT_GONE), "pairing_reset")
+        conn.execute(outbox.update().values(backend_origin=None, local_instance_id=None, peer_json=None, target_id=None, request=None, receipt=None))
+        conn.execute(work.delete().where(work.c.kind != "quiet"))
+        for table in (models.mail_known, models.mail_friends, models.mail_peer_refs):
+            conn.execute(table.delete())
+
+
 def test_no_older_version_sends_it_and_what_it_leaves_behind_ends(homes, monkeypatch):
     _open(homes)
     uid = _send(homes, asked=False).row_id
     engine, store = homes.services["One"].engine, homes.store("One")
     _older(homes, monkeypatch, lambda: _rounds(homes, n=5), store.expire_waiting)
     assert not homes.relay.strangers and store.pending() == [] and _states(homes) == [("asks", "asks_stranger")]
-
-    def reset():
-        with engine.begin() as conn:  # As vibe/binding_reset.py did it.
-            mail.outbox_end(conn, outbox.c.state.in_(mail.NOT_GONE), "pairing_reset")
-            conn.execute(outbox.update().values(backend_origin=None, local_instance_id=None, peer_json=None, target_id=None, request=None, receipt=None))
-            conn.execute(work.delete().where(work.c.kind != "quiet"))
-
-    _older(homes, monkeypatch, reset)
+    _older(homes, monkeypatch, lambda: _reset(engine))
     assert _states(homes) == [("asks", "asks_stranger")]
     scope = asdict(store.binding)
     with engine.connect() as conn:
@@ -251,8 +255,8 @@ def test_nothing_that_ends_what_waits_forgets_what_asks():
 
 @pytest.mark.parametrize("seed", range(12))
 def test_an_opponent_who_does_whatever_he_likes(homes, monkeypatch, seed):
-    """At random: letters and answers, a yes and a no, a yes to other words, taking back, closing, blocking, days that pass, another
-    name, an older version in between. Whatever arrives at the other side is what he has said yes to, word for word."""
+    """At random: letters, a yes and a no, a yes to other words, taking back, closing, a reset, another owner, days that pass, a start,
+    and each of them now and then in the version before. Whatever arrives at the other side is what he has said yes to, word for word."""
     dice, yes, said = random.Random(seed), set(), []
     _open(homes)
 
@@ -295,12 +299,22 @@ def test_an_opponent_who_does_whatever_he_likes(homes, monkeypatch, seed):
             mail_names.close_mailbox(conn, "alice", mail._now())
             conn.execute(models.mail_names.update().filter_by(bot="alice").values(closed_at=None))
 
-    def rename():
-        homes.services["One"].label = None
-        with homes.services["One"].engine.begin() as conn:
-            mail_asks.orphans(conn, asdict(homes.store("One").binding), homes.services["One"]._scope[0].pairing_epoch)
+    def start():
+        homes.tick("One", restart=True)
 
-    acts = [write, write, write, lambda: press("send"), lambda: press("send"), lambda: press("decline"), take_back, close_and_open, rename,
+    def reset():
+        _reset(homes.services["One"].engine)
+        with homes.services["One"].engine.begin() as conn:
+            conn.execute(models.mail_names.update().filter_by(bot="alice").values(closed_at=None))
+        start()
+
+    def another_owner():
+        """Whatever still asked is of the one before him, and no yes of his is for it."""
+        with homes.services["One"].engine.begin() as conn:
+            mail_asks.orphans(conn, asdict(homes.store("One").binding), "of another owner")
+        assert standing() == []
+
+    acts = [write, write, write, lambda: press("send"), lambda: press("send"), lambda: press("decline"), take_back, close_and_open, start, reset, another_owner,
             lambda: homes.relay.advance(dice.choice((60, 4000, 90_000, 400_000))), lambda: homes.tick("One"), lambda: homes.tick("Two")]
     for _ in range(60):
         act = dice.choice(acts)
