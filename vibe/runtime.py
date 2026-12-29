@@ -5032,6 +5032,40 @@ def _stop_desktop_processes(processes: list[psutil.Process], timeout: float = 5)
     logger.error("Desktop Runtime processes did not exit: %s", [process.pid for process in alive])
 
 
+def _settle_desktop_roles(
+    found: list[_ScannedDesktopProcess], left: list[_ScannedDesktopProcess]
+) -> list[_ScannedDesktopProcess]:
+    """Wait only on survivors, without another machine-wide scan or signal."""
+
+    survivors = {entry.report.pid: entry for entry in left}
+    # Losing access to a command line during shutdown must not turn a known
+    # service or UI into an unknown. The original handle checks pid reuse.
+    for entry in found:
+        if entry.report.role in ("service", "ui") and not _desktop_process_gone(entry.process):
+            survivors[entry.report.pid] = entry
+
+    deadline = time.monotonic() + 2.0
+    while any(entry.report.role is not None for entry in survivors.values()):
+        delay = deadline - time.monotonic()
+        if delay <= 0:
+            break
+        time.sleep(min(0.1, delay))
+        for pid, entry in list(survivors.items()):
+            if entry.report.role is None:
+                continue
+            if _desktop_process_gone(entry.process):
+                del survivors[pid]
+            elif entry.report.role == _UNKNOWN_DESKTOP_ROLE:
+                try:
+                    role = _desktop_process_role(entry.process)
+                except psutil.NoSuchProcess:
+                    del survivors[pid]
+                else:
+                    report = DesktopRuntimeProcess(pid, role, entry.report.name)
+                    survivors[pid] = _ScannedDesktopProcess(entry.process, report, entry.lineage)
+    return list(survivors.values())
+
+
 def stop_desktop_runtime(runtime_id: str) -> DesktopRuntimeStopResult:
     """Stop only what the desktop Runtime ``runtime_id`` started.
 
@@ -5041,8 +5075,8 @@ def stop_desktop_runtime(runtime_id: str) -> DesktopRuntimeStopResult:
     never signalled. Service processes stop first, then the UI, each through
     the handle the scan returned; then every backend installer tree of this
     Runtime whose owning UI has exited; then its OpenCode server. A rescan
-    decides the outcome. Installer staging and records stay for the next
-    claim of their backend root.
+    decides the outcome after a short grace period for surviving roles.
+    Installer staging and records stay for the next claim of their backend root.
 
     Other programs carrying the id, such as agent CLIs and the tunnel
     connector, are reported and left running. With no role process carrying
@@ -5086,7 +5120,7 @@ def stop_desktop_runtime(runtime_id: str) -> DesktopRuntimeStopResult:
     opencode = targets("opencode")
     _stop_desktop_processes(opencode)
 
-    left = _scan_desktop_runtime(fingerprint, lineage)
+    left = _settle_desktop_roles(found, _scan_desktop_runtime(fingerprint, lineage))
     return DesktopRuntimeStopResult(
         remaining=tuple(entry.report for entry in left if entry.report.role is not None),
         left_running=tuple(entry.report for entry in left if entry.report.role is None and not entry.lineage),

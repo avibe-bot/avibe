@@ -13409,7 +13409,7 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
     That is another desktop Runtime, or this caller's own left in a login
     session other than the user's desktop session. Returns 0 to go on starting,
     3 when this start does not take the home over, and 2 when the superseded
-    Runtime may be left partly running.
+    Runtime has not released the service or UI.
     """
     from vibe import runtime
 
@@ -13448,11 +13448,21 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
     if result.refusal is not None:
         print(f"Refused to stop the {superseded}: {result.refusal}", file=sys.stderr)
         return 3
-    if result.failure is not None:
-        print(f"Failed to stop the {superseded}: {result.failure}", file=sys.stderr)
-        return 2
-    # Anything still running is not the superseded Runtime's; the start claims
-    # only what carries this Runtime's id.
+    if result.remaining:
+        # A scoped stop still reports every survivor. Only handover can
+        # proceed beside one: installers have a per-root lock and OpenCode
+        # adoption is scoped to a Runtime. For an unreadable child, rely
+        # on the service lock and UI record rather than guessing its role.
+        for item in result.remaining:
+            print(f"Desktop handover survivor: pid={item.pid} role={item.role} name={item.name!r}", file=sys.stderr)
+        if (
+            any(item.role not in ("installer", "opencode", "unknown") for item in result.remaining)
+            or runtime.desktop_service_lock_presence() is not runtime.DesktopRuntimePresence.ABSENT
+            or not runtime.recorded_ui_is_gone()
+        ):
+            print(f"Failed to stop the {superseded}: {result.failure}", file=sys.stderr)
+            return 2
+    # Normal startup still claims the service and UI before reusing either.
     return 0
 
 

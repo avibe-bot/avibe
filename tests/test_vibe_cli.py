@@ -1941,25 +1941,102 @@ def test_a_start_not_asked_to_hand_over_leaves_the_superseded_controller_running
     assert calls == []
 
 
-def _left(role):
-    return (vibe.runtime.DesktopRuntimeProcess(pid=4242, role=role, name="python"),)
+@pytest.mark.parametrize(
+    ("roles", "presence", "ui_gone", "status"),
+    [
+        (("service",), "ABSENT", True, 2),
+        (("unknown", "ui"), "ABSENT", True, 2),
+        (("installer",), "ABSENT", True, 0),
+        (("opencode",), "ABSENT", True, 0),
+        (("unknown",), "ABSENT", True, 0),
+        (("unknown",), "MISMATCH", True, 2),
+        (("unknown",), "UNKNOWN", True, 2),
+        (("unknown",), "ABSENT", False, 2),
+    ],
+)
+def test_desktop_handover_with_survivors(monkeypatch, capsys, roles, presence, ui_gone, status):
+    remaining = tuple(runtime.DesktopRuntimeProcess(pid=4242 + i, role=role, name="python") for i, role in enumerate(roles))
+    result = runtime.DesktopRuntimeStopResult(remaining=remaining)
+    _superseded_controller(monkeypatch, result)
+    monkeypatch.setattr(runtime, "desktop_service_lock_presence", lambda: runtime.DesktopRuntimePresence[presence])
+    monkeypatch.setattr(runtime, "recorded_ui_is_gone", lambda: ui_gone)
+
+    assert cli._handover_superseded_desktop_runtime(allowed=True) == status
+    assert result.outcome is runtime.DesktopRuntimeStopOutcome.FAILED  # A scoped stop is still strict.
+    if status == 0:
+        diagnostic = capsys.readouterr().err
+        assert "4242" in diagnostic and "python" in diagnostic and roles[0] in diagnostic
+
+
+def test_desktop_start_does_not_take_over_on_a_stop_refusal(monkeypatch):
+    _superseded_controller(monkeypatch, runtime.DesktopRuntimeStopResult(refusal="service_runtime_id_mismatch"))
+    assert cli._handover_superseded_desktop_runtime(allowed=True) == 3
 
 
 @pytest.mark.parametrize(
-    ("result", "status"),
-    [
-        (vibe.runtime.DesktopRuntimeStopResult(refusal="service_runtime_id_mismatch"), 3),
-        (vibe.runtime.DesktopRuntimeStopResult(remaining=_left("service")), 2),
-        (vibe.runtime.DesktopRuntimeStopResult(remaining=_left("installer")), 2),
-        (vibe.runtime.DesktopRuntimeStopResult(remaining=_left("opencode")), 2),
-        (vibe.runtime.DesktopRuntimeStopResult(remaining=_left("unknown")), 2),
-    ],
+    ("lifetime", "readable_at", "failure"),
+    [(0, None, None), (0.5, None, None), (1, None, None), (10, None, "unknown"), (10, 0.5, "service")],
 )
-def test_desktop_start_fails_when_the_superseded_controller_is_not_stopped(monkeypatch, result, status):
-    _superseded_controller(monkeypatch, result)
+def test_desktop_stop_waits_only_for_surviving_handles(monkeypatch, lifetime, readable_at, failure):
+    from vibe import desktop_backends
 
-    # 3: this start does not take the home over; 2: part of it may still run.
-    assert cli._handover_superseded_desktop_runtime(allowed=True) == status
+    elapsed = 0.0
+    scans = 0
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+        assert elapsed <= 2.01
+
+    def cmdline():
+        if readable_at is None or elapsed < readable_at:
+            raise runtime.psutil.AccessDenied()
+        return ["python", "/old/vibe/service_main.py"]
+
+    child = SimpleNamespace(
+        pid=fake_pid(), environ=lambda: {}, name=lambda: "python", cmdline=cmdline, cwd=lambda: "/old",
+        is_running=lambda: elapsed < lifetime, status=lambda: runtime.psutil.STATUS_RUNNING,
+    )
+
+    def scan(*args, **kwargs):
+        nonlocal scans
+        scans += 1
+        return [child] if child.is_running() else []
+
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+    monkeypatch.setattr(runtime, "processes_carrying_marker", scan)
+    monkeypatch.setattr(runtime, "desktop_service_lock_presence", lambda: runtime.DesktopRuntimePresence.ABSENT)
+    monkeypatch.setattr(desktop_backends, "reap_abandoned_desktop_backend_installs", lambda _: True)
+    result = runtime.stop_desktop_runtime("a" * 64)
+    assert result.failure == failure
+    if lifetime == 0:
+        assert elapsed == 0
+    else:
+        assert min(lifetime, 2) <= elapsed <= min(lifetime + 0.11, 2)
+    assert scans == 2  # Poll the handles, not the machine.
+
+
+@pytest.mark.parametrize("role", ["service", "ui"])
+def test_handover_does_not_downgrade_a_known_survivor_to_unknown(monkeypatch, role):
+    from vibe import desktop_backends
+
+    argv = ["python", "/old/vibe/service_main.py"] if role == "service" else runtime.ui_server_argv("python", "localhost", 5123)
+    child = SimpleNamespace(
+        pid=fake_pid(), environ=lambda: {}, name=lambda: "python", cwd=lambda: "/old", cmdline=lambda: argv,
+        is_running=lambda: True, status=lambda: runtime.psutil.STATUS_RUNNING,
+    )
+
+    def stop(targets):
+        if targets:
+            assert targets == [child]
+            child.cmdline = lambda: []
+
+    monkeypatch.setattr(runtime, "processes_carrying_marker", lambda *a, **kw: [child])
+    monkeypatch.setattr(runtime, "_stop_desktop_processes", stop)
+    monkeypatch.setattr(desktop_backends, "reap_abandoned_desktop_backend_installs", lambda _: True)
+    clock = iter(range(100))
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None))
+    assert runtime.stop_desktop_runtime("a" * 64).failure == role
 
 
 @pytest.mark.parametrize("controller_runtime_id", [None, "b" * 64])
