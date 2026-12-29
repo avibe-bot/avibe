@@ -1,7 +1,7 @@
 """From which of its own addresses a partner writes: its default, the one that was written to, or the one that it or its user names."""
 import pytest
 
-from core import mail_names
+from core import mail_files, mail_names
 from core.mail_exchange import Outcome
 from storage import models
 from tests.test_mail_exchange import homes as homes
@@ -111,6 +111,22 @@ def test_he_changes_it_on_the_card_of_an_ordinary_mail(out, cards, tmp_path):  #
     call, = out.relay.amazon
     assert (call["name"], call["text"], len(call["files"])) == ("hiring", "Dear Wu", 1) and out.standing()[0] == "accepted"
     assert _from(_rows(out.homes, "Two", "outgoing")[-1]) == "hiring"
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_a_kept_file_that_is_another_by_now_does_not_go_under_his_yes(out, cards, tmp_path, lost):  # noqa: F811
+    """The gate deputy: what he saw is what goes, also where he picks another address on the card."""
+    file = tmp_path / "notes.txt"
+    file.write_text("made up")
+    out.send("Dear Wu", "--file", str(file), to="wu@other.example")
+    _another(out.homes)
+    uid = cards[0][1]
+    assert _api(out.homes, "Two", "thread", id=uid)["letters"][0]["froms"] == ["bob@two", "hiring@two"]
+    kept, = [each for each in (mail_files.root() / uid).rglob("*") if each.is_file() and each.read_bytes() == b"made up"]
+    kept.chmod(0o600)
+    kept.unlink() if lost else kept.write_text("what he never saw")
+    assert _ask(out, uid, status=409, **{"from": "hiring@two"})["error"] == "changed"
+    assert not out.relay.amazon
 
 
 def test_no_ordinary_mail_goes_out_under_a_reserved_name_by_the_card_either(out, cards, monkeypatch):  # noqa: F811
