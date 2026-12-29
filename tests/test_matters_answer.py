@@ -2,6 +2,7 @@
 words back, with that very input and once. The real routes, the one teller, and what is really read."""
 import asyncio
 from datetime import datetime, timezone
+import json
 
 import pytest
 
@@ -58,6 +59,21 @@ async def test_his_quote_brings_them_and_other_words_do_not(talk, here, turn):  
         assert not matters.waits(conn, PERSON)
     _say(owner, here, 'And this', 'more', quote={'message_id': row['id']})
     assert (await takes(engine, wakes[-1], 'turn_more'))[0] == []
+
+
+@pytest.mark.parametrize('role,with_it', [('owner', True), ('member', False), (None, False)])
+async def test_what_a_member_let_it_wait_for_comes_by_itself_with_his_rights(talk, here, turn, role, with_it):  # noqa: F811
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    authority = {'sub': 'u7', **({'vibe_instance_role': role} if role else {})}
+    with engine.begin() as conn:
+        matters.wait(conn, PERSON, 'cards', {'after': ref, 'message': 'I send the money'}, datetime.now(timezone.utc), authority=authority)
+    _say(owner, here, 'Yes, do it', 'yes', quote={'message_id': row['id']})
+    assert (await takes(engine, wakes[-1], 'turn_yes'))[0] == ['I send the money'] * with_it
+    with engine.connect() as conn:
+        news = [json.loads(each) for each in conn.exec_driver_sql('SELECT facts_json FROM matter_news').scalars()]
+        assert not matters.waits(conn, PERSON)
+    assert [(each['kind'], each['matter'], json.loads(each['next']['authority_json'])) for each in news] == [('answered', ref, authority)] * (not with_it)
 
 
 async def test_a_strike_brings_them_with_the_line_that_tells_it_and_one_taken_back_does_not(talk, here, turn, clock, teller):  # noqa: F811

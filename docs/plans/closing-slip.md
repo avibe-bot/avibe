@@ -5,9 +5,8 @@ system: one JSON object, every key optional, left out means unchanged.
 
 | Key | Meaning | Where it goes |
 | --- | --- | --- |
-| `doing` | what the Session has in hand, one line | its line in `vibe who`, cut to the length of that line; empty or `null` takes the line away |
-| `did` | what this Turn did | the metadata of the Turn's last answer (`closing.did`); nobody is shown it |
-| `next` | plans by name: `{"at", "after", "message"}`; named again = changed, `null` = dropped | the Session's own one-time Tasks (`core/session_plans.py`) |
+| `doing` | what the Session has in hand, by name: a line each, or `{"done": "..."}`, `{"dropped": "..."}` | `session_matters`; its line in `vibe who` is made of them |
+| `next` | what it waits for, by name: `{"after", "message"}`; named again = changed, `null` = dropped | `session_waits` |
 
 Internal and off by default: `vibe bot speaking +slip on`, for every partner at once. The setting is read when a Turn
 starts and kept with it (`slip` beside `speaks_by_send`). It holds for a Turn only if the prompt of that very Turn asks
@@ -21,8 +20,9 @@ opens with another key, or a list, is an answer with all that stands in it. A fe
 shown nor taken, and the next input says so. Behind a bracket that stays open it may be part of an answer: it stays in
 the words, and is not taken either. Words behind it are kept, where its end can be found. The time to read a text grows
 with its length and with nothing else. All slips of a Turn count in their order, a later key over an earlier one, and
-are taken when the Turn ends: the plans first, then the rest with the mark that it was done, in one transaction. A
-process that dies in between sets the same plans again by name, and nothing twice.
+are taken when the Turn ends, with the mark that it was done, in one transaction. What a text beside a command says of
+`doing` is taken at once, with a mark of its own: a Turn can go on for an hour, and somebody waits. `did` is asked for no
+more; a slip from an older memory that has it is still a slip.
 
 ## Words that reached nobody
 
@@ -40,43 +40,38 @@ somebody had pressed Stop.
 This holds only while the line is the last thing that came in. A message that joins the Turn later is new work: it is
 asked for with all the usual tries, its failure is told, and its answer can come back once as well.
 
-## Plans
+## Who waits for whom
 
-A plan is set and dropped through `vibe task add --at` and `vibe task remove`, as the Session could do it itself: the
-same reader of times, the same rights, judged again when it starts. It comes back as
-`[Next, written by you 12-27 10:30, not by the user]`, its Session's own word and nobody's consent. The line of every
-other Task says the same (`storage/harness_delivery.py:whose_note`), with the Session that wrote it.
+Owner, 2026-12-29. `storage/matters.py` acts on written facts alone. It never guesses from words that somebody waits, and
+there is no clock in it.
 
-- Named again, a plan stays the same Task (`vibe task update`) and keeps what is not said anew. `null` for `at` or
-  `after` takes that one away. One that came within the last day is a new Task by then, and still keeps its message: he puts a
-  reminder off when it has just come.
-- `after` names a message this Session sent. It is answered by the letter that answers its number, or by what a person
-  says in that room after it. The plan's words stand before the answer. Preparing an input only reads; the transaction
-  in which a Turn accepts it ends the Task and binds the words to the accepted message, which still has them when a
-  restart reads it again. A fault in that step is undone and logged, and the input is accepted all the same. A steer that
-  is refused, a withdrawal or a Stop leaves the plan standing, and while an answer is on its way the clock waits. An
-  answer that has not moved for a day waits for a person and holds nothing. Without a time of its own a plan comes back after seven days, and its header says `no answer came`.
-- A plan carries the Turn that wrote it: one that ends again after a restart sets nothing twice.
-- A plan from the Turn of somebody with less rights than the owner is not told in another person's Turn. When its answer
-  comes, it comes too, as its own Task with its own rights (`the answer came`).
-- A machine that slept through the time of a plan runs it late, unlike other one-time Tasks.
-- What cannot be kept (no message, no time, a time that has passed, a message it never sent, more than 20 plans, more
-  than 4,000 characters, or a refusal of the command itself) starts nothing and is told in the next input, once.
-  Where a time is given beside a message it never sent, the time is kept, the message left out, and that is told.
-- The names and times of its plans stand in the environment block (`plans:`), so that a Session still knows them after
-  a checkpoint.
-- Five Turns in a row may begin from its own plans with nothing from outside between them; those that wait to begin
-  count too. From then on one an hour, until something comes from outside. It is decided in the transaction that would
-  queue the plan. The plan that was put off says so. Nothing is dropped.
+- **A name** is found without regard to capitals and spaces. `after` is `SESSION/NAME`, as `vibe who` shows it, or the
+  address of a message the Session sent the user. What is not there comes back in the same Turn, once, with the list of
+  what that Session has in hand (`wrong_names`): nobody would ever wake a Session that sleeps on a wrong name.
+- **An end** (`done`, `dropped`, or `null`) takes the matter out of hand and wakes everybody who waits for it, once, with
+  the maker's words and the waiter's own `message`. The last twenty ends stay to be found: who names one meanwhile is woken
+  at once. An end that is said again tells nobody.
+- **`done` and nobody waits** is told to the Session whose letter began the Turn in which the name first stood, unless the
+  maker has written to it since.
+- **The maker** reads `[8 are waiting for your rc36]` above an input when the number has grown. He is asked once for each
+  matter that somebody waits for: when he does nothing any more and waits for nothing himself, or after ten of his Turns
+  in which the words stayed the same. A lead always has a Watch, so he is never idle.
+- **The user's answer** to a message is a quote of it, a button on it, or a strike on his list. The Session's own words
+  then stand before that very input. Preparing an input only reads; the transaction in which a Turn accepts it binds them
+  to the message, which has them also when a restart reads it again. Anything else he says there ends no wait.
+- **A circle** is told to everybody in it, and only where it is certain: a matter waits for another one if its Session wrote
+  a wait of the same name. **A Session that is put away** takes its matters with it, and whoever waited is told.
+- What the system has to tell stands in `matter_news` from the transaction that found it until the one that queues the
+  input (`core/handlers/matter_news.py`), so a restart neither loses it nor tells it twice.
+- What a Session told itself comes back as `[Next, written by you 12-29 16:30, not by the user]`: its own word, nobody's
+  consent. Written in the Turn of somebody with less rights than the owner, it comes as an input of its own, with those rights.
+- The names stand in the environment block (`matters:`, `waits:`), so that a Session knows them after a checkpoint.
 
 ## Limits
 
 - An answer written into the slip itself stays lost.
 - Words that his next message overtook, before the Turn ended, do not come back: no text is held back for that check.
 - A process that dies between the line and its answer ends the Turn there: those words stay lost.
-- A plan that has already come cannot be taken back with `null`.
-- After a letter or a read receipt a sentence of prose above a slip comes back too, and may become a message nobody
-  needed (2 of 64 such Turns in the trial). Leaving it alone was built and taken out: the letter can be the answer he is
-  waiting for, and a plan that comes with its answer looks like that letter.
-- Switched off again, plans that stand still come at their time, under their own header. That header is quoted in other
-  people's words also while the key is off; nothing else differs.
+- A matter that its Session never ends is asked about once. After that whoever waits for it goes on waiting.
+- Claude Code, Codex, OpenCode and Antigravity write no slip yet: nobody can wait for a matter of theirs by name.
+- Switched off again, what stands stays as it is, and what has ended is still told.

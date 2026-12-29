@@ -292,10 +292,17 @@ def _object(raw: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _for_any_turn(row: Mapping[str, Any]) -> bool:
+    """What the Turn of somebody with less rights than the owner wrote is not told in another's Turn: it comes by itself, with its
+    own rights."""
+    authority = _object(row["authority_json"])
+    return not row["authority_json"] or authority.get("vibe_instance_role") == "owner"
+
+
 def before(conn: Connection, session_id: str, delivery_ids: Iterable[str], *, message_id: str | None = None) -> list[str]:
     """The Session's own words that stand before an input of the user which they waited for. Only a look: ``take_over`` decides.
     What an accepted message has taken over it has also when it is read again after a restart."""
-    rows = _answered(conn, session_id, delivery_ids) if message_id is None else conn.execute(sql(
+    rows = [row for row in _answered(conn, session_id, delivery_ids) if _for_any_turn(row)] if message_id is None else conn.execute(sql(
         "SELECT * FROM session_waits WHERE session_id = :sid AND came_with = :message ORDER BY key"), {"sid": session_id, "message": message_id}).mappings().all()
     return [f"{own_words(_own(row))}\n" for row in rows]
 
@@ -303,7 +310,13 @@ def before(conn: Connection, session_id: str, delivery_ids: Iterable[str], *, me
 def take_over(conn: Connection, session_id: str, delivery_ids: Iterable[str], message_id: str) -> None:
     """In the very transaction that accepts these inputs as one message: what waited for them has come, and what the maker was
     told of those who wait for him he has heard."""
-    answered = [row["key"] for row in _answered(conn, session_id, delivery_ids)]
+    answered = []
+    for row in _answered(conn, session_id, delivery_ids):
+        if _for_any_turn(row):
+            answered.append(row["key"])
+            continue
+        conn.execute(sql("DELETE FROM session_waits WHERE session_id = :sid AND key = :key"), {"sid": session_id, "key": row["key"]})
+        _tell(conn, session_id, {"kind": "answered", "matter": row["address"], "next": _own(row)}, datetime.now(timezone.utc).isoformat(timespec="milliseconds"))
     conn.execute(sql("DELETE FROM session_waits WHERE session_id = :sid AND came_with IS NOT NULL AND came_with <> :message"), {"sid": session_id, "message": message_id})
     conn.execute(sql("UPDATE session_waits SET came_with = :message WHERE session_id = :sid AND key IN (SELECT value FROM json_each(:keys))"),
                  {"message": message_id, "sid": session_id, "keys": json.dumps(answered)})
