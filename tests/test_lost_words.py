@@ -146,3 +146,44 @@ async def test_of_two_questions_behind_one_wait_the_last_one_counts(talk, ids, t
             {**json.loads(one['delivery_history_json']), 'events': [{'kind': quota.KIND, 'cut_turn_id': turn} for turn in ids]}), one['id']))
         one = store.get_delivery(conn, one['id'])
     assert _comes_back(engine, await begin(engine, one, 'turn_later')) == (None if told else _his_address(owner, PERSON))
+
+
+@pytest.mark.parametrize('asked, mail, length, comes', [
+    ('Write to Li, please.', dict(), 60, False),
+    ('Write to Li, please.', dict(approved=True), 60, False),  # He has pressed [send] already.
+    ('Write to Li, please.', dict(asks=None), 60, True),  # To somebody he has let it write to: gone at once, and no card.
+    ('Write to Li, please.', dict(ago=1), 60, True),  # The card of an earlier question.
+    ('Write to Li, please.', dict(bot='research'), 60, True),
+    ('Write to Li, please.', dict(), 201, True),  # More than such a card needs.
+    ('Write to Li, please. How is the weather?', dict(), 60, True)])
+async def test_a_mail_on_its_card_is_told(talk, here, asked, mail, length, comes):  # noqa: F811
+    """Owner's walk, 2026-12-29: receiver and whole text stand on the card. The partner has nothing to add, and says so to nobody."""
+    engine, owner, wakes = talk
+    turn, _ = await _asked(engine, owner, wakes, here, asked)
+    _writes_a_mail(engine, here, **mail)
+    with engine.connect() as conn:
+        assert closing_slip.lost(conn, turn, length)[0] is comes
+
+
+async def test_who_asked_in_a_chat_app_does_not_see_the_card(talk, monkeypatch):  # noqa: F811
+    engine, owner, wakes = talk
+    turn, _ = await _asked(engine, owner, wakes, PERSON, 'Write to Li, please.')
+    _writes_a_mail(engine, PERSON)
+    heard = closing_slip._heard_last
+    monkeypatch.setattr(closing_slip, '_heard_last', lambda *a: {**heard(*a), 'im_room': 'slack::channel::C'})
+    with engine.connect() as conn:
+        assert closing_slip.lost(conn, turn, 60)[0]
+
+
+def _writes_a_mail(engine, room, *, bot='main', asks='stranger', ago=0, approved=False):
+    from datetime import datetime, timedelta, timezone
+
+    from core import mail_sending
+    from core.mail_pins import Binding
+
+    now = datetime.now(timezone.utc) - timedelta(hours=ago)
+    one = mail_sending.Draft(bot, 'pip', 'here', 'Pip', 'li@example.com', 'Thursday', 'At three on Thursday?', None, (), asks)
+    with run_update_event_transaction(engine) as conn:
+        mail_sending._keep(conn, Binding('https://avibe.test', 'here'), 'epoch', 'mail_1', 'letter_1', one, [], 'digest', now, None if room == PERSON else room)
+        if approved:
+            conn.exec_driver_sql("UPDATE mail_sending SET state='ready', approved_at=?", (now.isoformat(),))

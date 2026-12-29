@@ -348,11 +348,11 @@ def _open_question(conn: Connection, turn_id: str) -> tuple[list[str], Mapping[s
 def lost(conn: Connection, turn_id: str, length: int | bool) -> tuple[bool, Mapping[str, Any] | None]:
     """Whether the last words of this Turn, so many characters, are lost on a person who waits for them; and what he said last.
 
-    An emoji on what he said is an answer where it says as much as they do (``_an_emoji_says_it``)."""
+    An emoji on what he said, or a mail on its card, is an answer where it says as much as they do (``_he_sees_it``)."""
     turns, heard = _open_question(conn, turn_id)
     if not turns or not reached_nobody(conn, *turns, app_room=heard and heard["im_room"], since=heard and heard["heard_at"]):
         return False, heard
-    return not (heard and _an_emoji_says_it(conn, turns[-1], heard["message_id"], length)), heard
+    return not (heard and _he_sees_it(conn, turns[-1], heard, length)), heard
 
 
 def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bool = True) -> tuple[str, str] | None:
@@ -380,7 +380,7 @@ def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bo
 
 #: In the evidence of an end: another program than Vibey has left words in its final message.
 LAST_WORDS = "last_words"
-#: A last message of so many characters says no more than the emoji the Session has put on his. Tried on 2026-12-28 with Claude Code
+#: A last message of so many characters says no more than the emoji the Session has put on his, or the card with his mail. Tried on 2026-12-28 with Claude Code
 #: (Opus 5.6, Sonnet 5.5) and Codex (GPT-6.3), 475 Turns: behind an emoji it had 71 at most, and the line, 27 times, brought no
 #: word; the long answers that were lost had 350 and more.
 EMOJI_SAYS_IT = 200
@@ -421,20 +421,36 @@ def _asked(conn: Connection, turn: Mapping[str, Any]) -> tuple[Mapping[str, Any]
     return None, None
 
 
-def _an_emoji_says_it(conn: Connection, turn_id: str, message_id: str, length: int | bool) -> bool:
-    """Whether the emoji of the Session on the one thing he said in this Turn is its answer, and nothing is lost.
+#: A mail that waits for his [send], or has had it: receiver and whole text stand on its card in his chat, which a lane puts there a
+#: moment later. One that goes out at once has no card.
+MAIL_ON_A_CARD = (
+    "SELECT 1 FROM mail_letters l JOIN mail_sending s ON s.row_id = l.id WHERE l.from_bot = :bot AND l.date > :since "
+    "AND (s.state = 'asks' OR s.approved_at IS NOT NULL) LIMIT 1")
+
+
+def _he_sees_it(conn: Connection, turn_id: str, heard: Mapping[str, Any], length: int | bool) -> bool:
+    """Whether what he wrote, the one thing in this Turn, has its answer before his eyes, and nothing is lost: the emoji of the
+    Session on it, or the card with the mail he asked for. Not for who wrote in a chat app: the card is not there.
 
     Where that is not certain it is asked: once too often costs a silent request, once too little an answer. So not where
     nobody knows how long the last message was, where more came in than this, and where he has asked a question.
     """
+    from core.bots import bot_handle_for_session_id
     from storage import message_reactions, rooms
 
+    message_id = heard["message_id"]
     if type(length) is not int or length > EMOJI_SAYS_IT:
         return False
     came_in, words = conn.execute(sql(
         "SELECT (SELECT count(*) FROM message_deliveries WHERE turn_id = :turn AND state = 'accepted'), content_text FROM messages WHERE id = :id"),
         {"turn": turn_id, "id": message_id}).one()
-    return came_in == 1 and not {"?", "？"} & set(words or "") and bool(message_reactions.held(conn, rooms.shown_id(message_id), message_reactions.AGENT).get("emoji"))
+    if came_in != 1 or {"?", "？"} & set(words or ""):
+        return False
+    if message_reactions.held(conn, rooms.shown_id(message_id), message_reactions.AGENT).get("emoji"):
+        return True
+    bot = bot_handle_for_session_id(heard["session_id"])
+    return bool(bot and heard["heard_at"] and not heard["im_room"]
+                and conn.execute(sql(MAIL_ON_A_CARD), {"bot": bot, "since": heard["heard_at"]}).first())
 
 
 def ask_again(conn: Connection, turn: Mapping[str, Any], length: int | bool) -> None:
@@ -447,7 +463,7 @@ def ask_again(conn: Connection, turn: Mapping[str, Any], length: int | bool) -> 
     asked, heard = _asked(conn, turn)
     if asked is None or not reached_nobody(conn, turn["id"], app_room=heard and heard["im_room"]):
         return
-    if heard and asked["id"] == turn["id"] and _an_emoji_says_it(conn, turn["id"], heard["message_id"], length):
+    if heard and asked["id"] == turn["id"] and _he_sees_it(conn, turn["id"], heard, length):
         return
     his = conn.execute(sql(
         "SELECT m.scope_id, m.platform, m.metadata_json FROM message_deliveries d JOIN messages m ON m.id = d.message_id "
