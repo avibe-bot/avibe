@@ -135,12 +135,14 @@ describe.each([
     expect(screen.queryByRole('button', { name: label })).toBeNull();
   });
 
-  it('does the same for the topics without a Project, from five on', () => {
-    mount(surface(), { root: loaded(null, 5, 12) });
-    expect(shown(null)).toHaveLength(5);
+  it('does the same for the topics without a Project, from eight on', () => {
+    mount(surface(), { root: loaded(null, 8, 20) });
+    expect(shown(null)).toHaveLength(8);
     fireEvent.click(button());
-    answer(null, 12);
-    expect(shown(null)).toHaveLength(12);
+    answer(null, 20);
+    expect(shown(null)).toHaveLength(16);
+    fireEvent.click(button());
+    expect(shown(null)).toHaveLength(20);
     expect(screen.queryByRole('button', { name: label })).toBeNull();
     expect(probe.path).toBe('/projects');
   });
