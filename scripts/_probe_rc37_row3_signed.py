@@ -80,6 +80,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts import run_macos_desktop_live_gate as gate  # noqa: E402
+from scripts import _opencode_cut_helper as oc_helper  # noqa: E402
 
 intel_smoke = gate.intel_smoke
 rc8 = gate.rc8
@@ -98,6 +99,7 @@ TEAM_ID = os.environ.get("ROW3_TEAM_ID", "68B2SQ6YK3")
 EXPECT_DB_SUBSTR = os.environ.get("ROW3_EXPECT_DB_SUBSTR", "").strip()
 REQUIRE_BUTTON = os.environ.get("ROW3_REQUIRE_BUTTON", "0") == "1"
 T1_ONLY = os.environ.get("ROW3_T1_ONLY", "0") == "1"
+WITH_OPENCODE = os.environ.get("ROW3_WITH_OPENCODE", "0") == "1"
 EXPECTED_BACK_SH_SHA256 = os.environ.get(
     "ROW3_BACK_SH_SHA256",
     "510faf29972c43a997571e198346cd6fae49da043fe7f87ad55767044fc18300",
@@ -356,13 +358,14 @@ class TokenPlan:
     completed: threading.Event = field(default_factory=threading.Event)
 
 
-class MultiTurnMockUpstream:
+class MultiTurnMockUpstream(oc_helper.OpenCodeMockMixin):
     """Thread-safe loopback Anthropic SSE upstream supporting held Turns across transitions."""
 
     def __init__(self, *, dummy_key: str) -> None:
         self.dummy_key = dummy_key
         self.lock = threading.Lock()
         self.plans: dict[str, TokenPlan] = {}
+        self.init_opencode_plans()
         self.failed = False
         self.failure_reasons: list[str] = []
         self.total_post_messages = 0
@@ -474,8 +477,16 @@ class MultiTurnMockUpstream:
                 if "count_tokens" in parsed_path:
                     self._reply_json({"input_tokens": 128})
                     return
-                if parsed_path != "/v1/messages" or not body.get("stream"):
+                if parsed_path != "/v1/messages":
                     upstream.record_failure(f"unexpected_post:{parsed_path}")
+                    self._reply_json({"error": "unexpected"}, status=400)
+                    return
+
+                if oc_helper.handle_opencode_post(self, upstream, body, default_model=MID):
+                    return
+
+                if not body.get("stream"):
+                    upstream.record_failure(f"unexpected_non_stream_post:{parsed_path}")
                     self._reply_json({"error": "unexpected"}, status=400)
                     return
 
@@ -2000,6 +2011,12 @@ def main() -> int:
     _seed_isolated_avault_machine_key(avibe_home)
     desktop_env["AVIBE_PORT"] = str(PORT)
 
+    oc_wrapper: Path | None = None
+    oc_version: str | None = None
+    if WITH_OPENCODE:
+        oc_wrapper, oc_version = oc_helper.seed_opencode_wrapper_and_permission(home)
+        _log(f"Seeded OpenCode wrapper={oc_wrapper} version={oc_version}")
+
     trampoline_meta = _seed_taken_over_cli_state(home, avibe_home)
     _log(
         f"Seeded taken-over ~/.local/bin/vibe sha256={trampoline_meta['initial_sha256']} "
@@ -2084,6 +2101,22 @@ def main() -> int:
             driver_children=driver_children,
         )
         configure_loopback_route(api, upstream_port=upstream_port, dummy_key=dummy_key)
+
+        oc_sid: str | None = None
+        oc_work_dir = case_root / "oc_work"
+        if WITH_OPENCODE and oc_wrapper is not None:
+            src_id = (api.call("GET", "/api/models/sources").get("sources") or [])[0]["id"]
+            oc_sid = oc_helper.configure_opencode_hub_session(
+                api=api,
+                opencode_wrapper=oc_wrapper,
+                source_id=src_id,
+                stored_model=MID,
+                project_dir=oc_work_dir,
+                agent_name="row3-opencode",
+            )
+            verdict["opencode_cli_version"] = oc_version
+            verdict["opencode_session_id"] = oc_sid
+            _log(f"Station 1: Configured OpenCode hub session {oc_sid} (version={oc_version})")
 
         # Ensure main partner (`ses_main`), pin model, enable Topics if toggle still exists (rc34), create topic.
         main_resp = api.call("GET", "/api/sessions/main")
@@ -2248,6 +2281,20 @@ def main() -> int:
             home=home,
             project_id=project_id,
         )
+        oc1 = (
+            oc_helper.stage_opencode_mid_command(
+                label="t1_upgrade",
+                api=api,
+                upstream=upstream,
+                avibe_home=avibe_home,
+                work_dir=oc_work_dir,
+                oc_sid=oc_sid,
+                expect_checkpoint=False,
+                start_timeout=120.0,
+            )
+            if oc_sid
+            else None
+        )
         t_upd0 = time.monotonic()
         mon_upd = PageAwayMonitor(api, expected_pkg_ver=v2_spec.package_version).start()
         t1_extra: dict[str, Any] = {}
@@ -2301,6 +2348,17 @@ def main() -> int:
         wk1_res = verify_watch_and_command_task_after_transition(
             workers=wk1, api=api, upstream=upstream, avibe_home=avibe_home, home=home
         )
+        oc1_res = (
+            oc_helper.verify_opencode_after_cut(
+                stage=oc1,
+                api=api,
+                upstream=upstream,
+                avibe_home=avibe_home,
+                expect_checkpoint_cleaned=True,
+            )
+            if oc1 is not None
+            else None
+        )
         s2_topics = verify_topics_readable(
             stage="station2_v2_after_upgrade",
             api=api,
@@ -2320,6 +2378,7 @@ def main() -> int:
             **upd_away,
             "workload": wl1_res,
             "workers": wk1_res,
+            **({"opencode": oc1_res} if oc1_res is not None else {}),
         }
         verdict["stations"]["station2_v2_after_upgrade"] = {
             "processes": s2_proc,
@@ -2377,6 +2436,20 @@ def main() -> int:
             home=home,
             project_id=project_id,
         )
+        oc2 = (
+            oc_helper.stage_opencode_mid_command(
+                label="t2_back_to_v1",
+                api=api,
+                upstream=upstream,
+                avibe_home=avibe_home,
+                work_dir=oc_work_dir,
+                oc_sid=oc_sid,
+                expect_checkpoint=True,
+                start_timeout=90.0,
+            )
+            if oc_sid
+            else None
+        )
         old_rt_v2 = _live_runtime_id(s2_proc["service_pid"])
         off1 = log_file.stat().st_size if log_file.is_file() else 0
         _log(f"Transition 2: Running back.sh {V2_LABEL} {V1_LABEL} from Agent-like shell...")
@@ -2408,6 +2481,17 @@ def main() -> int:
         wk2_res = verify_watch_and_command_task_after_transition(
             workers=wk2, api=api, upstream=upstream, avibe_home=avibe_home, home=home
         )
+        oc2_res = (
+            oc_helper.verify_opencode_after_cut(
+                stage=oc2,
+                api=api,
+                upstream=upstream,
+                avibe_home=avibe_home,
+                expect_checkpoint_cleaned=False,
+            )
+            if oc2 is not None
+            else None
+        )
         s3_topics = verify_topics_readable(
             stage="station3_v1_after_back",
             api=api,
@@ -2429,6 +2513,7 @@ def main() -> int:
             **back_away,
             "workload": wl2_res,
             "workers": wk2_res,
+            **({"opencode": oc2_res} if oc2_res is not None else {}),
         }
         verdict["stations"]["station3_v1_after_back"] = {
             "processes": s3_proc,
@@ -2458,6 +2543,20 @@ def main() -> int:
             avibe_home=avibe_home,
             home=home,
             project_id=project_id,
+        )
+        oc3 = (
+            oc_helper.stage_opencode_mid_command(
+                label="t3_back_to_v2",
+                api=api,
+                upstream=upstream,
+                avibe_home=avibe_home,
+                work_dir=oc_work_dir,
+                oc_sid=oc_sid,
+                expect_checkpoint=False,
+                start_timeout=90.0,
+            )
+            if oc_sid
+            else None
         )
         old_rt_v1 = _live_runtime_id(s3_proc["service_pid"])
         off2 = log_file.stat().st_size
@@ -2489,6 +2588,17 @@ def main() -> int:
         )
         wk3_res = verify_watch_and_command_task_after_transition(
             workers=wk3, api=api, upstream=upstream, avibe_home=avibe_home, home=home
+        )
+        oc3_res = (
+            oc_helper.verify_opencode_after_cut(
+                stage=oc3,
+                api=api,
+                upstream=upstream,
+                avibe_home=avibe_home,
+                expect_checkpoint_cleaned=True,
+            )
+            if oc3 is not None
+            else None
         )
         s4_topics = verify_topics_readable(
             stage="station4_v2_after_return",
@@ -2538,6 +2648,7 @@ def main() -> int:
             **up_away,
             "workload": wl3_res,
             "workers": wk3_res,
+            **({"opencode": oc3_res} if oc3_res is not None else {}),
         }
         verdict["stations"]["station4_v2_after_return"] = {
             "processes": s4_proc,

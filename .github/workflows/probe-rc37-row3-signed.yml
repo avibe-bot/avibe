@@ -34,7 +34,17 @@ jobs:
           version: "0.13.7"
           python-version: "3.12"
 
-      - name: Run Row 3 signed macOS App press gate (REAL rc39 <-> rc40 + Watch & Command Task)
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "22.23.4"
+
+      - name: Install OpenCode CLI
+        run: |
+          npm install -g --no-audit --no-fund opencode-ai
+          which opencode
+          opencode --version
+
+      - name: Run Row 3 signed macOS App press gate (REAL rc39 <-> rc40 + Watch, Command Task, OpenCode 3-way cut)
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
@@ -48,7 +58,8 @@ jobs:
           ROW3_V2_SHA256: d5f5c5b551a01916a9e90854c3f0c067ef638e247828d609f26c6dddb9dc164d
           ROW3_EXPECT_DB_SUBSTR: "0159"
           ROW3_REQUIRE_BUTTON: "1"
-          ROW3_T1_ONLY: "1"
+          ROW3_T1_ONLY: "0"
+          ROW3_WITH_OPENCODE: "1"
           ROW3_BACK_SH_SHA256: 510faf29972c43a997571e198346cd6fae49da043fe7f87ad55767044fc18300
           ROW3_EVIDENCE_DIR: ${{ runner.temp }}/row3-evidence
         run: |
