@@ -532,6 +532,7 @@ def _build_probe_js(probe_base_url: str) -> str:
   if (window.__AVIBE_WK_PROBE__) return;
   const PROBE_URL = __PROBE_URL__;
 
+  const PROBE_ID = 'wk_' + Math.random().toString(36).slice(2, 10);
   // 1. Intercept window.fetch from t=0 to prove exact API call counts (e.g. double-fetch).
   const fetchLog = [];
   const origFetch = window.fetch.bind(window);
@@ -678,7 +679,9 @@ def _build_probe_js(probe_base_url: str) -> str:
     const main = document.getElementById('app-shell-scroll');
     const ms = main ? getComputedStyle(main) : null;
     const se = document.scrollingElement || document.documentElement;
-    const archCard = document.querySelector('[data-archived-page] .shadow-elevation-0');
+    const archLoaded = document.querySelector('[data-archived-loaded]');
+    const archCard = (archLoaded && archLoaded.parentElement) ||
+      document.querySelector('[data-archived-page] .rounded-xl.shadow-elevation-0');
     const inboxRow = document.querySelector('[data-inbox-session-id]');
     const inboxCard = inboxRow ? inboxRow.closest('div.rounded-xl') || inboxRow.parentElement?.parentElement : null;
     const card = archCard || inboxCard;
@@ -775,8 +778,8 @@ def _build_probe_js(probe_base_url: str) -> str:
       mode === 'backdrop_plus_cv_noshadow'
     ) {
       cssParts.push(`
-        [data-archived-page] .shadow-elevation-0,
-        .shadow-elevation-0 {
+        [data-archived-page] .rounded-xl.shadow-elevation-0,
+        main .rounded-xl.shadow-elevation-0 {
           overflow: visible !important;
           box-shadow: none !important;
           border-radius: 0 !important;
@@ -786,7 +789,7 @@ def _build_probe_js(probe_base_url: str) -> str:
 
     if (mode === 'backdrop_plus_cv_noshadow') {
       cssParts.push(`
-        [data-archived-page] .shadow-elevation-0 > div > div,
+        [data-archived-page] .rounded-xl.shadow-elevation-0 > div > div,
         [data-inbox-session-id] {
           content-visibility: auto !important;
           contain-intrinsic-size: auto 58px !important;
@@ -1166,12 +1169,15 @@ def _build_probe_js(probe_base_url: str) -> str:
       return;
     }
     await sleep(600);
-    await postJson('/ready', { ua: navigator.userAgent, page: pageMetrics() });
+    const readyResp = await postJson('/ready', { probe_id: PROBE_ID, ua: navigator.userAgent, page: pageMetrics() });
+    if (!readyResp || !readyResp.accepted) {
+      return;
+    }
 
     while (true) {
       let cmd;
       try {
-        const resp = await origFetch(PROBE_URL + '/command');
+        const resp = await origFetch(PROBE_URL + '/command?probe_id=' + encodeURIComponent(PROBE_ID));
         cmd = await resp.json();
       } catch (e) {
         await sleep(300);
@@ -1182,14 +1188,15 @@ def _build_probe_js(probe_base_url: str) -> str:
         continue;
       }
       if (cmd.action === 'done') {
-        await postJson('/result', { id: cmd.id, ok: true, result: { done: true } });
+        await postJson('/result', { probe_id: PROBE_ID, id: cmd.id, ok: true, result: { done: true } });
         return;
       }
       try {
         const result = await handleCommand(cmd);
-        await postJson('/result', { id: cmd.id, ok: true, result });
+        await postJson('/result', { probe_id: PROBE_ID, id: cmd.id, ok: true, result });
       } catch (err) {
         await postJson('/result', {
+          probe_id: PROBE_ID,
           id: cmd.id,
           ok: false,
           error: String(err && err.stack ? err.stack : err),
@@ -1407,6 +1414,8 @@ class ProbeControllerServer:
         self.get_tracked_pids = get_tracked_pids
         self.ready_event = threading.Event()
         self.ready_payload: dict[str, Any] = {}
+        self._owner_lock = threading.Lock()
+        self.owner_probe_id: str | None = None
         self._cmd_q: queue.Queue[dict[str, Any]] = queue.Queue()
         self._res_lock = threading.Lock()
         self._res_events: dict[str, threading.Event] = {}
@@ -1452,10 +1461,18 @@ class ProbeControllerServer:
                 self.end_headers()
 
             def do_GET(self) -> None:  # noqa: N802
-                if self.path == "/ping":
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/ping":
                     self._send({"ok": True})
                     return
-                if self.path == "/command":
+                if parsed.path == "/command":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    pid_tok = (qs.get("probe_id") or [""])[0]
+                    with ctrl._owner_lock:
+                        owner = ctrl.owner_probe_id
+                    if not owner or pid_tok != owner:
+                        self._send({"action": "done"})
+                        return
                     try:
                         cmd = ctrl._cmd_q.get(timeout=0.5)
                     except queue.Empty:
@@ -1480,9 +1497,22 @@ class ProbeControllerServer:
                     return
 
                 if self.path == "/ready":
-                    ctrl.ready_payload = body
-                    ctrl.ready_event.set()
-                    self._send({"ok": True})
+                    pid_tok = str(body.get("probe_id") or "")
+                    vp = (body.get("page") or {}).get("viewport") or {}
+                    # Only accept a full desktop main window WebView (ignore secondary/hidden panes).
+                    if int(vp.get("width") or 0) < 800:
+                        self._send({"ok": True, "accepted": False})
+                        return
+                    with ctrl._owner_lock:
+                        if ctrl.owner_probe_id is None:
+                            ctrl.owner_probe_id = pid_tok
+                            ctrl.ready_payload = body
+                            ctrl.ready_event.set()
+                            accepted = True
+                        else:
+                            accepted = (ctrl.owner_probe_id == pid_tok)
+                    _log(f"WKWebView /ready probe_id={pid_tok} accepted={accepted} vp={vp}")
+                    self._send({"ok": True, "accepted": accepted})
                     return
 
                 if self.path == "/result":
@@ -1521,7 +1551,13 @@ class ProbeControllerServer:
                 for role in ("webcontent", "gpu"):
                     role_pids = pids.get(role) or []
                     if role_pids:
-                        target_pid = role_pids[0]
+                        # Pick the heaviest process by RSS (active main-window WebContent, not idle auxiliary).
+                        def _rss_of(p: int) -> int:
+                            try:
+                                return int(psutil.Process(p).memory_info().rss)
+                            except Exception:
+                                return 0
+                        target_pid = max(role_pids, key=_rss_of)
                         out_path = self.evidence_dir / f"sample-{tag}-{role}.txt"
                         try:
                             p = subprocess.Popen(
@@ -1971,6 +2007,7 @@ def main() -> int:
         sample_tags = {
             "archived_light_baseline",
             "archived_light_fixed_backdrop",
+            "archived_light_no_giant_card_clip_shadow",
             "archived_dark_baseline",
             "archived_dark_fixed_backdrop",
             "inbox_light_baseline",
@@ -2135,13 +2172,13 @@ def main() -> int:
                 tag = f"archived_{theme}_{arm}"
                 abl_meta = ctrl.run_cmd("apply_ablation", mode=arm)
                 raf_res = ctrl.run_cmd("scroll_raf", duration_ms=3500, step_px=48, tag=tag)
-                wheel_res = ctrl.run_cmd(
-                    "scroll_wheel", duration_ms=3000, tag=f"{tag}_wheel"
+                fast_res = ctrl.run_cmd(
+                    "scroll_raf", duration_ms=3500, step_px=160, tag=f"{tag}_fast"
                 )
                 theme_res[arm] = {
                     "page": abl_meta["page"],
                     "raf": raf_res,
-                    "wheel": wheel_res,
+                    "raf_fast": fast_res,
                 }
                 wc_cpu = (
                     raf_res.get("host_metrics", {})
@@ -2155,13 +2192,19 @@ def main() -> int:
                     .get("gpu", {})
                     .get("cpu_pct")
                 )
+                fwc_cpu = (
+                    fast_res.get("host_metrics", {})
+                    .get("cpu_rss", {})
+                    .get("webcontent", {})
+                    .get("cpu_pct")
+                )
                 _log(
-                    f"[archived {theme} {arm}] rAF: fps={raf_res.get('fps')} "
+                    f"[archived {theme} {arm}] smooth(48px): fps={raf_res.get('fps')} "
                     f"p50={raf_res.get('dt_p50_ms')}ms p95={raf_res.get('dt_p95_ms')}ms "
-                    f"max={raf_res.get('dt_max_ms')}ms (>20ms={raf_res.get('gt_20ms')}, >33ms={raf_res.get('gt_33ms')}) "
-                    f"WebContent={wc_cpu}% GPU={gpu_cpu}% | "
-                    f"wheel: moved={wheel_res.get('wheel_moved')} span={wheel_res.get('scroll_y_span')}px "
-                    f"fps={wheel_res.get('fps')} p95={wheel_res.get('dt_p95_ms')}ms"
+                    f"max={raf_res.get('dt_max_ms')}ms (>20={raf_res.get('gt_20ms')},>33={raf_res.get('gt_33ms')}) "
+                    f"WC={wc_cpu}% GPU={gpu_cpu}% | "
+                    f"fast(160px): fps={fast_res.get('fps')} p95={fast_res.get('dt_p95_ms')}ms "
+                    f"max={fast_res.get('dt_max_ms')}ms (>33={fast_res.get('gt_33ms')}) WC={fwc_cpu}%"
                 )
             archived_matrix[theme] = theme_res
         ctrl.run_cmd("apply_ablation", mode="baseline")
@@ -2186,13 +2229,13 @@ def main() -> int:
                 tag = f"inbox_{theme}_{arm}"
                 abl_meta = ctrl.run_cmd("apply_ablation", mode=arm)
                 raf_res = ctrl.run_cmd("scroll_raf", duration_ms=3500, step_px=48, tag=tag)
-                wheel_res = ctrl.run_cmd(
-                    "scroll_wheel", duration_ms=3000, tag=f"{tag}_wheel"
+                fast_res = ctrl.run_cmd(
+                    "scroll_raf", duration_ms=3500, step_px=160, tag=f"{tag}_fast"
                 )
                 theme_res[arm] = {
                     "page": abl_meta["page"],
                     "raf": raf_res,
-                    "wheel": wheel_res,
+                    "raf_fast": fast_res,
                 }
                 wc_cpu = (
                     raf_res.get("host_metrics", {})
@@ -2206,13 +2249,19 @@ def main() -> int:
                     .get("gpu", {})
                     .get("cpu_pct")
                 )
+                fwc_cpu = (
+                    fast_res.get("host_metrics", {})
+                    .get("cpu_rss", {})
+                    .get("webcontent", {})
+                    .get("cpu_pct")
+                )
                 _log(
-                    f"[inbox {theme} {arm}] rAF: fps={raf_res.get('fps')} "
+                    f"[inbox {theme} {arm}] smooth(48px): fps={raf_res.get('fps')} "
                     f"p50={raf_res.get('dt_p50_ms')}ms p95={raf_res.get('dt_p95_ms')}ms "
-                    f"max={raf_res.get('dt_max_ms')}ms (>20ms={raf_res.get('gt_20ms')}, >33ms={raf_res.get('gt_33ms')}) "
-                    f"WebContent={wc_cpu}% GPU={gpu_cpu}% | "
-                    f"wheel: moved={wheel_res.get('wheel_moved')} span={wheel_res.get('scroll_y_span')}px "
-                    f"fps={wheel_res.get('fps')} p95={wheel_res.get('dt_p95_ms')}ms"
+                    f"max={raf_res.get('dt_max_ms')}ms (>20={raf_res.get('gt_20ms')},>33={raf_res.get('gt_33ms')}) "
+                    f"WC={wc_cpu}% GPU={gpu_cpu}% | "
+                    f"fast(160px): fps={fast_res.get('fps')} p95={fast_res.get('dt_p95_ms')}ms "
+                    f"max={fast_res.get('dt_max_ms')}ms (>33={fast_res.get('gt_33ms')}) WC={fwc_cpu}%"
                 )
             inbox_matrix[theme] = theme_res
         ctrl.run_cmd("apply_ablation", mode="baseline")
@@ -2240,6 +2289,8 @@ def main() -> int:
             relaunch_pid_holder["app"] = None
             ctrl.ready_event.clear()
             ctrl.ready_payload = {}
+            with ctrl._owner_lock:
+                ctrl.owner_probe_id = None
 
             cand_swap = _patch_src_tree_for_probe(
                 src_root=CANDIDATE_UI_SRC_DIR,
@@ -2305,13 +2356,13 @@ def main() -> int:
                     tag = f"cand_archived_{theme}_{arm}"
                     abl_meta = ctrl.run_cmd("apply_ablation", mode=arm)
                     raf_res = ctrl.run_cmd("scroll_raf", duration_ms=3500, step_px=48, tag=tag)
-                    wheel_res = ctrl.run_cmd(
-                        "scroll_wheel", duration_ms=3000, tag=f"{tag}_wheel"
+                    fast_res = ctrl.run_cmd(
+                        "scroll_raf", duration_ms=3500, step_px=160, tag=f"{tag}_fast"
                     )
                     theme_res[arm] = {
                         "page": abl_meta["page"],
                         "raf": raf_res,
-                        "wheel": wheel_res,
+                        "raf_fast": fast_res,
                     }
                     wc_cpu = (
                         raf_res.get("host_metrics", {})
@@ -2325,13 +2376,19 @@ def main() -> int:
                         .get("gpu", {})
                         .get("cpu_pct")
                     )
+                    fwc_cpu = (
+                        fast_res.get("host_metrics", {})
+                        .get("cpu_rss", {})
+                        .get("webcontent", {})
+                        .get("cpu_pct")
+                    )
                     _log(
-                        f"[candidate archived {theme} {arm}] rAF: fps={raf_res.get('fps')} "
+                        f"[candidate archived {theme} {arm}] smooth(48px): fps={raf_res.get('fps')} "
                         f"p50={raf_res.get('dt_p50_ms')}ms p95={raf_res.get('dt_p95_ms')}ms "
-                        f"max={raf_res.get('dt_max_ms')}ms (>20ms={raf_res.get('gt_20ms')}, >33ms={raf_res.get('gt_33ms')}) "
-                        f"WebContent={wc_cpu}% GPU={gpu_cpu}% | "
-                        f"wheel: moved={wheel_res.get('wheel_moved')} span={wheel_res.get('scroll_y_span')}px "
-                        f"fps={wheel_res.get('fps')} p95={wheel_res.get('dt_p95_ms')}ms"
+                        f"max={raf_res.get('dt_max_ms')}ms (>20={raf_res.get('gt_20ms')},>33={raf_res.get('gt_33ms')}) "
+                        f"WC={wc_cpu}% GPU={gpu_cpu}% | "
+                        f"fast(160px): fps={fast_res.get('fps')} p95={fast_res.get('dt_p95_ms')}ms "
+                        f"max={fast_res.get('dt_max_ms')}ms (>33={fast_res.get('gt_33ms')}) WC={fwc_cpu}%"
                     )
                 cand_matrix[theme] = theme_res
             ctrl.run_cmd("apply_ablation", mode="baseline")
