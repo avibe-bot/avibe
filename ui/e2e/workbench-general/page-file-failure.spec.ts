@@ -110,6 +110,26 @@ test('a file that is gone ends in the card without a loop, and its button loads 
   await expect(composer(page)).toBeVisible();
 });
 
+test('a reload while files are still on their way asks for none of them from the page it leaves', async ({ page }) => {
+  await serveChat(page);
+  const errors: string[] = [];
+  // WebKit reports a fetch the reload cancelled as a page error; the app's own reads may be among them.
+  page.on('pageerror', (error) => { if (error.message.includes('/assets/')) errors.push(error.message); });
+  let hold = true;
+  let held = 0;
+  await page.route(CHAT, async (route) => {
+    held += 1;
+    if (hold) await new Promise((resolve) => { setTimeout(resolve, 3_000); });
+    await route.fallback().catch(() => undefined);
+  });
+  await page.goto(`/chat/${SESSION}`, { waitUntil: 'commit' });
+  await expect.poll(() => held).toBeGreaterThan(0);
+  hold = false;
+  await page.reload();
+  await expect(composer(page)).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test('Settings over a page opens again after its file failed once', async ({ page }) => {
   await serveChat(page);
   await noPrefetch(page);
