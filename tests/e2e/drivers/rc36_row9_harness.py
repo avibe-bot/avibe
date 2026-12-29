@@ -508,8 +508,8 @@ with engine.begin() as conn:
         svc.append(conn, scope_id=smoke_scope_id, session_id=sid, platform="avibe", author="user", message_type="user", text=f"归档提问 {{idx:02d}}")
         svc.append(conn, scope_id=smoke_scope_id, session_id=sid, platform="avibe", author="agent", message_type="result", text=f"归档回答 {{idx:02d}}")
         conn.exec_driver_sql(
-            "UPDATE agent_sessions SET status = 'archived', archived_at = ?, updated_at = ?, created_at = ? WHERE id = ?",
-            (ts, ts, ts, sid),
+            "UPDATE agent_sessions SET status = 'archived', updated_at = ?, created_at = ? WHERE id = ?",
+            (ts, ts, sid),
         )
         svc.mark_session_read(conn, sid)
         archived_ids.append(sid)
