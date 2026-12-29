@@ -365,7 +365,7 @@ describe('chat selection action gesture lifetime', () => {
     fireEvent.pointerUp(button, press);
     // iOS processes the native tap after pointerup. Pointerdown.preventDefault
     // suppresses compatibility mouse events, not this touchend default action.
-    const end = new Event('touchend', { bubbles: true, cancelable: true });
+    const end = Object.assign(new Event('touchend', { bubbles: true, cancelable: true }), { touches: [] });
     fireEvent(button, end);
     expect(end.defaultPrevented).toBe(true);
     settle();
@@ -383,7 +383,7 @@ describe('chat selection action gesture lifetime', () => {
     const button = screen.getByRole('button', { name: 'chat.selection.quote' });
     fireEvent.pointerDown(button, press);
     fireEvent.pointerUp(button, { ...press, clientX: 500 });
-    const end = new Event('touchend', { bubbles: true, cancelable: true });
+    const end = Object.assign(new Event('touchend', { bubbles: true, cancelable: true }), { touches: [] });
     fireEvent(button, end);
     expect(end.defaultPrevented).toBe(false);
     expect(quote).not.toHaveBeenCalled();
