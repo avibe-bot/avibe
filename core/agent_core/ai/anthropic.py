@@ -23,6 +23,7 @@ from core.agent_core.ai import message_threads as threads
 from core.agent_core.ai.claude_thinking import (
     is_claude_model, legacy_thinking_budget, rejects_assistant_prefill, uses_adaptive_thinking,
 )
+from core.agent_core.ai.errors import is_input_overflow
 from core.agent_core.ai.hosted import anthropic_hosted_block, citation, reported_counts
 from core.agent_core.ai.image_limits import LoadedImage
 from core.agent_core.ai._common import (
@@ -1175,6 +1176,8 @@ class AnthropicAdapter(ProviderAdapter):
                                 speculative
                                 and not replacement
                                 and not repair_payload
+                                # An input-only rejection needs a shorter prompt, not the same history in full.
+                                and (explicit_thread_refusal or not is_input_overflow(event))
                                 and not event.silence_exhausted
                                 and not cancel.cancelled
                                 and not (visible or assembler.streamed)

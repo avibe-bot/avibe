@@ -97,7 +97,7 @@ from modules.agents.catalog import (
     NATIVE_CLI_BACKENDS,
     display_name_for_backend,
 )
-from vibe import direct_path_use
+from vibe import direct_path_use, ui_liveness
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe.ui_surface_routes import is_surface_websocket, refuse_nonlocal_surface, register_surface_routes
 from vibe import declared_proxy, local_origin, ui_network_access
@@ -4026,7 +4026,7 @@ class _InstanceAddressRoleMiddleware:
         if not managed:
             await self.app(scope, receive, send)
             return
-        decision = await asyncio.to_thread(instance_address.decide, host, forwarded)
+        decision = await ui_liveness.offload(instance_address.decide, host, forwarded)
         if decision == "pass":
             task = asyncio.current_task()
             for name in managed:
@@ -4273,7 +4273,11 @@ class _SetupNetworkMiddleware:
             and ((peer is not None and peer.is_loopback) or _websocket_client_host(conn) == "testclient")
             and await local_origin.check(scope)
         ):
-            await self.app(scope, receive, send)
+            token = ui_liveness.loopback.set(ui_liveness.active())
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                ui_liveness.loopback.reset(token)
             return
         # Keep Uvicorn's secure transport semantics for a same-host tunnel or
         # an explicitly trusted proxy. Never rewrite the actual socket peer or
@@ -4288,9 +4292,12 @@ class _SetupNetworkMiddleware:
             and scope.get("method") == "GET"
             and scope.get("path") == "/api/vault/agent/status"
         )
-        config, state = await asyncio.to_thread(
-            lambda: position_snapshot(recover=not non_recovering_status_read)
-        )
+        if ui_liveness.active():
+            config, state = await ui_liveness.position(position_snapshot)
+        else:
+            config, state = await asyncio.to_thread(
+                lambda: position_snapshot(recover=not non_recovering_status_read)
+            )
         name = _websocket_normalized_host(conn)
         if state is not BindingState.UNBOUND and config is not None and _remote_access_host_allowed(config, name):
             # The signed route handles its own role, expiry and revocation.
@@ -4299,8 +4306,8 @@ class _SetupNetworkMiddleware:
         if state is not BindingState.UNAVAILABLE and _websocket_is_trusted_docker_loopback_request(conn):
             await self.app(scope, receive, send)
             return
-        if (await asyncio.to_thread(_declared_proxy_admits, config, conn.headers, peer, direct_ingress=False,
-                                    websocket=scope['type'] == 'websocket')
+        if (await ui_liveness.offload(_declared_proxy_admits, config, conn.headers, peer, direct_ingress=False,
+                                      websocket=scope['type'] == 'websocket')
                 and (not peer.is_loopback or await local_origin.check(scope))):
             # The lease belongs to this pair even across binding publication. A
             # subsequent withdrawal must not fall through to another old grant.
@@ -4336,9 +4343,9 @@ class _SetupNetworkMiddleware:
             state is BindingState.BOUND
             and path == "/health"
             and scope["method"] == "GET"
-            and await asyncio.to_thread(_websocket_is_setup_host_request, conn, config)
+            and await ui_liveness.offload(_websocket_is_setup_host_request, conn, config)
         ):
-            response = JSONResponse(await asyncio.to_thread(_health_payload), headers={"Cache-Control": "no-store"})
+            response = JSONResponse(await ui_liveness.payload(), headers={"Cache-Control": "no-store"})
         elif state is BindingState.BOUND and _is_retired_setup_document(conn, config, name):
             response = _retired_setup_notice(conn)
         else:
@@ -4450,7 +4457,7 @@ class _DirectIngressLiveHostMiddleware:
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] in {"http", "websocket"} and scope.get(DIRECT_INGRESS_SCOPE_KEY) is not None:
             host = next((value for key, value in scope.get("headers") or () if key == b"host"), b"")
-            if not await asyncio.to_thread(_direct_ingress_host_is_current, host.decode("latin-1")):
+            if not await ui_liveness.offload(_direct_ingress_host_is_current, host.decode("latin-1")):
                 if scope["type"] == "websocket":
                     await send({"type": "websocket.close", "code": 1008})
                     return
@@ -4466,6 +4473,7 @@ class _DirectIngressLiveHostMiddleware:
 
 
 app.add_middleware(_DirectIngressLiveHostMiddleware)
+app.add_middleware(ui_liveness.HealthBudget)
 
 
 class _ShowOpeningLog:
@@ -4829,24 +4837,26 @@ async def api_health():
     return jsonify({'ok': True, 'system_credentials': summary})
 
 
-def _health_payload() -> dict[str, str]:
-    """Public liveness: only the phase, never the progress or runtime identity."""
-    from vibe import runtime
-
-    if runtime.database_migration_in_progress():
-        return {"status": "ok", "phase": "database_migrating"}
-    return {"status": "ok"}
-
-
 @app.route("/health")
 async def health():
-    result = jsonify(await asyncio.to_thread(_health_payload))
+    result = jsonify(await ui_liveness.payload())
     result.headers["Cache-Control"] = "no-store"
     if _DEVICE_LISTENER is not None and _is_direct_loopback_connection():
         from vibe.device_listener_readiness import CHALLENGE, _valid, acknowledgement
         challenge = request.headers.get(CHALLENGE)
-        if _valid(challenge) and await local_origin.check(request._request.scope, challenge=True):
-            result.headers.update(await acknowledgement(_DEVICE_LISTENER, challenge))
+
+        async def proof():
+            if not await local_origin.check(request._request.scope, challenge=True):
+                return {}
+            return await acknowledgement(_DEVICE_LISTENER, challenge)
+
+        if _valid(challenge):
+            try:
+                # Only a challenged listener needs Controller IPC. Give it most
+                # of the ticket client's one second, leaving room for the reply.
+                result.headers.update(await asyncio.wait_for(proof(), .75))
+            except Exception:
+                pass  # No fresh proof: omit it without losing public liveness.
     return result
 
 

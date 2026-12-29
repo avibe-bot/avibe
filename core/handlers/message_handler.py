@@ -2029,13 +2029,7 @@ class MessageHandler(BaseHandler):
             if not self.session_handler:
                 raise RuntimeError("Session handler not initialized")
 
-            base_getter = getattr(self.session_handler, "get_base_session_id", None)
-            working_path: Optional[str] = None
-            composite_key: Optional[str] = None
-            if callable(base_getter):
-                base_session_id = base_getter(context)
-            else:
-                base_session_id, working_path, composite_key = self.session_handler.get_session_info(context)
+            base_session_id = self.session_handler.get_base_session_id(context)
             session_key = self._get_session_key(context)
             manager = getattr(self.controller, "session_turns", None)
             cancel = getattr(manager, "cancel", None)
@@ -2106,21 +2100,12 @@ class MessageHandler(BaseHandler):
                 except Exception as send_error:
                     logger.error(f"Failed to send inline stop error message: {send_error}", exc_info=True)
                 return True
-            if working_path is None:
-                resolve_target = getattr(self.controller, "resolve_agent_run_target", None)
-                working_path_getter = getattr(self.session_handler, "get_working_path", None)
-                if callable(resolve_target):
-                    working_path = resolve_target(
-                        context,
-                        base_session_id=base_session_id,
-                        create_session=False,
-                    ).workdir
-                    composite_key = f"{base_session_id}:{working_path}"
-                elif callable(working_path_getter):
-                    working_path = working_path_getter(context)
-                    composite_key = f"{base_session_id}:{working_path}"
-                else:
-                    base_session_id, working_path, composite_key = self.session_handler.get_session_info(context)
+            working_path = self.controller.resolve_agent_run_target(
+                context,
+                base_session_id=base_session_id,
+                create_session=False,
+            ).workdir
+            composite_key = f"{base_session_id}:{working_path}"
             agent_name = self.controller.resolve_agent_for_context(context)
             from dataclasses import replace
 

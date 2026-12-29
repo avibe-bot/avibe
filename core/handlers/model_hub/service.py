@@ -9237,6 +9237,31 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 ):
                     raise _InvocationPlanChanged
                 attempt_request = request
+                short_first_byte = (
+                    backend == "vibey"
+                    and stream
+                    and not exact_retry
+                    and isinstance(request, ModelHubRequest)
+                    and source.kind == "subscription"
+                    and source.vendor == "gemini"
+                    and source.protocol == "google"
+                )
+                if short_first_byte:
+                    position = candidates.index(candidate)
+                    short_first_byte = any(
+                        hop.source is not None
+                        and hop.source_id != source.id
+                        and hop.model_id == model_id
+                        and not self._effort_refused(hop.source, hop.model_id, request)
+                        and _google_admission_skip_reason(
+                            getattr(request, "protocol", None),
+                            hop.source.protocol,
+                            hop.model_id,
+                            stream,
+                            engine=self.hosted_evidence().engine,
+                        ) is None
+                        for hop in candidates[position + 1:]
+                    )
                 identity = identity_digest(source)
                 if backend == "vibey":
                     reason = _google_admission_skip_reason(
@@ -9314,6 +9339,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     fast_body = fast_catalog.body_for(source, model_id, getattr(request, "protocol", None))
                     if fast_body is not None:
                         attempt_request = _with_body_fields(attempt_request, fast_body)
+                if short_first_byte and isinstance(attempt_request, ModelHubRequest):
+                    attempt_request = attempt_request.with_payload(dict(attempt_request), short_first_byte=True)
                 if recovery_request is not None and getattr(request, "buffer_responses", False):
                     if recovery_request.resending:
                         if not await asyncio.to_thread(operator.eq, attempt_request, recovery_request.buffered_body):

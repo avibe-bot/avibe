@@ -486,6 +486,7 @@ async def test_claude_stop_during_signal(managers, monkeypatch, case):
     def claude_context(sid):
         context = _context(sid)
         context.platform_specific["agent_session_target"]["agent_backend"] = "claude"
+        context.platform_specific["backend_composite_session_id"] = sid
         return context
 
     manager.controller.resolve_agent_for_context = lambda _: "claude"
