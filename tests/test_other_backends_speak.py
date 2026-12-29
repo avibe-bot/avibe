@@ -427,6 +427,26 @@ def test_what_its_program_found_by_itself_is_his_where_he_had_asked_for_it(chat)
     assert heard['metadata']['resource_user_context'] == {'user_key': 'u7'} and heard['platform'] == 'telegram'
 
 
+@pytest.mark.parametrize('words, comes', [(200, True), (199, False), (True, False)])
+def test_what_a_watch_brings_that_he_asked_for_comes_back_too(chat, words, comes):
+    first = begin(chat, 'Tell me when the tests are through', 'turn_first')
+    assert end(chat.engine, first)
+    tid = by_itself(chat, 'turn_watch')
+    with chat.engine.begin() as conn:
+        now = conn.exec_driver_sql('SELECT created_at FROM session_turns WHERE id=?', (first,)).scalar()
+        conn.exec_driver_sql("INSERT INTO run_definitions (id, definition_type, session_id, enabled, created_at, updated_at, metadata_json) "
+                             "VALUES ('w', 'watch', ?, 0, ?, ?, '{}')", (chat.sid, now, now))
+        conn.exec_driver_sql("INSERT INTO agent_runs (id, definition_id, run_type, status, source_kind, session_id, delivery_id, created_at, updated_at, metadata_json) "
+                             "VALUES ('w', 'w', 'watch', 'running', 'watch', ?, ?, ?, ?, '{}')", (chat.sid, 'dlv_' + tid, now, now))
+    lines = ends_with_words(chat, tid, words=words)
+    assert [bool(re.search(rf'vibe send {chat.sid}(/\d+)?\]$', line['dispatch_text'])) for line in lines] == [True] * comes
+    if comes:  # Once: what the line alone began is not asked again.
+        with chat.engine.begin() as conn:
+            store.claim_start_batch(conn, turn_id='turn_back', session_id=chat.sid, backend=chat.backend, deliveries=lines, dispatch_text=lines[0]['dispatch_text'])
+            assert accept(conn, 'turn_back')
+        assert ends_with_words(chat, 'turn_back') == []
+
+
 @pytest.mark.parametrize('about', ['a watch', 'nobody knows what', 'an emoji'])
 def test_what_nobody_asked_for_does_not_come_back(chat, about):
     asked = {}

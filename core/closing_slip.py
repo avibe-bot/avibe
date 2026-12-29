@@ -359,15 +359,15 @@ def _made_in(conn: Connection, turn_id: str) -> list[str]:
         " AND coalesce(json_extract(made.metadata_json, '$.created_by.caller.session_id'), t.session_id) = t.session_id "
         "LEFT JOIN agent_messages a ON a.run_id = r.id LEFT JOIN agent_messages o ON o.number = a.answers AND o.sender_session_id = t.session_id "
         "WHERE t.id = :turn AND coalesce(o.created_at, made.created_at) IS NOT NULL"), {"turn": turn_id}).all()
-    # To the second: the two are not written in one format.
+    # Without the zone at the end: the two do not write it alike.
     return [turn for session_id, moment, known in made if (turn := known or conn.execute(sql(
         "SELECT id FROM session_turns WHERE session_id = :sid AND created_at < :until ORDER BY created_at DESC, id DESC LIMIT 1"),
-        {"sid": session_id, "until": f"{moment[:19]}~"}).scalar())]
+        {"sid": session_id, "until": f"{moment[:26]}~"}).scalar())]
 
 
-def _asked_for(conn: Connection, turn_id: str) -> tuple[bool, Mapping[str, Any] | None]:
-    """Whether a person asked for what a Turn is about that no words of his began, and what he said last there: he wants
-    something that takes long, the Session says it has begun, and a Watch or an answer wakes it when it is done."""
+def _asked_for(conn: Connection, turn_id: str) -> tuple[str | None, Mapping[str, Any] | None]:
+    """The Turn in which a person asked for what this one is about, that no words of his began, and what he said last there: he
+    wants something that takes long, the Session says it has begun, and a Watch or an answer wakes it when it is done."""
     from storage.message_revisions import work_of
 
     waiting, seen = [turn_id], set()
@@ -375,12 +375,12 @@ def _asked_for(conn: Connection, turn_id: str) -> tuple[bool, Mapping[str, Any] 
         turn = waiting.pop(0)
         turns, heard = _open_question(conn, turn)
         if turns:
-            return True, heard
+            return turns[-1], heard
         for each in work_of(conn, turn):
             if each not in seen:
                 seen.add(each)
                 waiting += _made_in(conn, each)
-    return False, None
+    return None, None
 
 
 def lost(conn: Connection, turn_id: str, length: int | bool) -> tuple[bool, Mapping[str, Any] | None]:
@@ -392,7 +392,7 @@ def lost(conn: Connection, turn_id: str, length: int | bool) -> tuple[bool, Mapp
     turns, heard = _open_question(conn, turn_id)
     if not turns and length >= REPORT and reached_nobody(conn, *work_of(conn, turn_id)):
         asked, heard = _asked_for(conn, turn_id)
-        return asked and (not (heard and heard["im_room"]) or reached_nobody(conn, turn_id, app_room=heard["im_room"])), heard
+        return bool(asked) and (not (heard and heard["im_room"]) or reached_nobody(conn, turn_id, app_room=heard["im_room"])), heard
     if not turns or not reached_nobody(conn, *turns, app_room=heard and heard["im_room"], since=heard and heard["heard_at"]):
         return False, heard
     return not (heard and _an_emoji_says_it(conn, turns[-1], heard["message_id"], length)), heard
@@ -440,7 +440,7 @@ def said_at_last(text: str | None, activities: Iterable[Any]) -> dict[str, Any]:
 
 def _asked(conn: Connection, turn: Mapping[str, Any]) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None]:
     """The Turn in which a person asked for what this one is about, and what he said last there: this one, or that in which the
-    work was started, over as many as went on from it. A Watch, a letter or an emoji asks for no word."""
+    work was started, over as many as went on from it. An emoji asks for no word, and a Watch or a letter by itself neither."""
     from storage import message_deliveries as store
     from storage.session_delegations import turn_took_person_input
 
@@ -488,6 +488,9 @@ def ask_again(conn: Connection, turn: Mapping[str, Any], length: int | bool) -> 
 
     session_id = turn["session_id"]
     asked, heard = _asked(conn, turn)
+    if asked is None and type(length) is int and length >= REPORT:
+        origin, heard = _asked_for(conn, turn["id"])
+        asked = store.get_turn(conn, origin) if origin else None
     if asked is None or not reached_nobody(conn, turn["id"], app_room=heard and heard["im_room"]):
         return
     if heard and asked["id"] == turn["id"] and _an_emoji_says_it(conn, turn["id"], heard["message_id"], length):
