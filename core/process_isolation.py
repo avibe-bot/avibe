@@ -233,7 +233,6 @@ def _open_process_identity(pid: int) -> tuple[psutil.Process, ProcessIdentity]:
     create_time = float(process.create_time())
     worker_fingerprint = None
     marker_readable = True
-    other_home = False
     try:
         env = process.environ()
         marker = env.get(PROCESS_IDENTITY_ENV)
@@ -247,6 +246,7 @@ def _open_process_identity(pid: int) -> tuple[psutil.Process, ProcessIdentity]:
     except (psutil.Error, OSError):
         marker = None
         marker_readable = False
+        other_home = None  # The same denied read hid the home stamp too.
     if isinstance(marker, str) and marker:
         worker_fingerprint = fingerprint_process_marker(marker)
     return process, ProcessIdentity(

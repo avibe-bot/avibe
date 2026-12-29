@@ -211,7 +211,7 @@ def test_identity_keeps_an_unreadable_environment_distinct_from_an_exit(
 
     assert probe_process_liveness(12345) == "alive"
     assert inspect_process_identity(12345) == ProcessIdentity(
-        pid=12345, create_time=123.0, worker_fingerprint=None, marker_readable=False,
+        pid=12345, create_time=123.0, worker_fingerprint=None, marker_readable=False, home_readable=False,
     )
 
 
