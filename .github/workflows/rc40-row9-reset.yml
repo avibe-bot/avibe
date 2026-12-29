@@ -1,0 +1,264 @@
+name: rc40 Row 9 Partner Reset QA
+
+on:
+  push:
+    branches:
+      - scratch/rc40-row9-reset
+
+permissions:
+  contents: read
+
+env:
+  BASE_SHA: "6735d0850a74144f98bcfef52d7bbf3f7e3b7b6c"
+  # Rehearsal uses frozen checkout source ("source"); final RC uses published wheel ("wheel").
+  RUN_MODE: "source"
+  WHEEL_RELEASE_BASE_URL: "https://github.com/avibe-bot/avibe/releases/download"
+  # Pinned wheels (SHA-256 + exact byte size) in one place; OLD_WHEEL_FILE and NEW_WHEEL_FILE export to the driver.
+  OLD_WHEEL_TAG: "gh-v3.2.15rc39"
+  OLD_WHEEL_FILE: "avibe_os-3.2.15rc39-py3-none-any.whl"
+  OLD_WHEEL_SHA256: "39252b0eef7efd60e8ffb025fe309e8890900ae93667ed8dc6ed7720c16cc1f7"
+  OLD_WHEEL_BYTES: "24736036"
+  # Populate NEW_WHEEL_SHA256 and NEW_WHEEL_BYTES and set RUN_MODE to "wheel" after rc40 press.
+  NEW_WHEEL_TAG: "gh-v3.2.15rc40"
+  NEW_WHEEL_FILE: "avibe_os-3.2.15rc40-py3-none-any.whl"
+  NEW_WHEEL_SHA256: ""
+  NEW_WHEEL_BYTES: ""
+
+jobs:
+  rc40-row9-reset:
+    name: Synthetic unreadable partner reset
+    if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/rc40-row9-reset'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout scratch branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify base commit, allowed additions, and wheel pins
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+
+          def git(*args: str) -> str:
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          base_sha = os.environ["BASE_SHA"]
+          run_mode = os.environ["RUN_MODE"]
+          assert run_mode in {"source", "wheel"}, f"unexpected RUN_MODE: {run_mode!r}"
+          assert git("rev-parse", "--verify", f"{base_sha}^{{commit}}") == base_sha
+          subprocess.run(["git", "merge-base", "--is-ancestor", base_sha, "HEAD"], check=True)
+
+          allowed = {
+              ".github/workflows/rc40-row9-reset.yml",
+              "tests/e2e/drivers/verify_partner_reset_ui.py",
+              "tests/e2e/drivers/partner_reset.py",
+          }
+          diff_lines = [
+              line for line in git("diff", "--name-status", f"{base_sha}..HEAD").splitlines() if line.strip()
+          ]
+          assert diff_lines, "expected QA scratch additions on top of BASE_SHA"
+          for line in diff_lines:
+              parts = line.split("\t")
+              assert len(parts) == 2 and parts[0] == "A" and parts[1] in allowed, (
+                  f"disallowed change relative to BASE_SHA: {line!r}"
+              )
+
+          hex64 = re.compile(r"^[0-9a-f]{64}$")
+          assert hex64.match(os.environ["OLD_WHEEL_SHA256"]), "invalid OLD_WHEEL_SHA256"
+          assert int(os.environ["OLD_WHEEL_BYTES"]) > 0, "invalid OLD_WHEEL_BYTES"
+          if run_mode == "wheel":
+              assert os.environ["NEW_WHEEL_TAG"].strip(), "NEW_WHEEL_TAG required in wheel mode"
+              assert os.environ["NEW_WHEEL_FILE"].strip(), "NEW_WHEEL_FILE required in wheel mode"
+              assert hex64.match(os.environ["NEW_WHEEL_SHA256"]), "NEW_WHEEL_SHA256 required in wheel mode"
+              assert int(os.environ["NEW_WHEEL_BYTES"]) > 0, "NEW_WHEEL_BYTES required in wheel mode"
+
+          print(f"verified base={base_sha} head={git('rev-parse', 'HEAD')} mode={run_mode}")
+          PY
+
+      - name: Set up Node.js (source rehearsal)
+        if: env.RUN_MODE == 'source'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          prune-cache: true
+
+      - name: Build packaged UI assets (source rehearsal)
+        if: env.RUN_MODE == 'source'
+        working-directory: ui
+        env:
+          CI: "true"
+        run: |
+          npm ci --silent --no-audit --no-fund
+          npm run build --silent
+          test -f dist/index.html
+
+      - name: Prepare isolated rc39 and current Python 3.12 environments
+        run: |
+          set -euo pipefail
+          unset PYTHONPATH
+          export PYTHONNOUSERSITE=1
+
+          uv python install 3.12 >/dev/null
+          HOST_PY="$(uv python find 3.12)"
+          WHEEL_DIR="${RUNNER_TEMP}/wheels"
+          VENV_DIR="${RUNNER_TEMP}/venvs"
+          EMPTY_CWD="${RUNNER_TEMP}/empty-cwd"
+          mkdir -p "$WHEEL_DIR" "$VENV_DIR" "$EMPTY_CWD"
+
+          download_and_verify() {
+            local tag="$1"
+            local filename="$2"
+            local expected_sha="$3"
+            local expected_bytes="$4"
+            local dest="${WHEEL_DIR}/${filename}"
+            local url="${WHEEL_RELEASE_BASE_URL}/${tag}/${filename}"
+            curl -fsSL --retry 3 --retry-delay 2 -o "$dest" "$url"
+            "$HOST_PY" - "$dest" "$expected_sha" "$expected_bytes" <<'PY'
+          import hashlib
+          import pathlib
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          expected_sha = sys.argv[2]
+          expected_bytes = int(sys.argv[3])
+          actual_bytes = path.stat().st_size
+          assert actual_bytes == expected_bytes, f"{path.name}: size {actual_bytes} != {expected_bytes}"
+          h = hashlib.sha256()
+          with path.open("rb") as fh:
+              for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                  h.update(chunk)
+          actual_sha = h.hexdigest()
+          assert actual_sha == expected_sha, f"{path.name}: sha256 {actual_sha} != {expected_sha}"
+          PY
+          }
+
+          # 1. Always install pinned rc39 wheel in its own isolated venv outside checkout.
+          download_and_verify "$OLD_WHEEL_TAG" "$OLD_WHEEL_FILE" "$OLD_WHEEL_SHA256" "$OLD_WHEEL_BYTES"
+          OLD_VENV="${VENV_DIR}/rc39"
+          OLD_PYTHON="${OLD_VENV}/bin/python"
+          uv venv --python 3.12 "$OLD_VENV" >/dev/null
+          uv pip install --python "$OLD_PYTHON" "${WHEEL_DIR}/${OLD_WHEEL_FILE}" psutil >/dev/null
+
+          # 2. Prepare current environment: frozen checkout source (rehearsal) or pinned rc40 wheel (final).
+          if [ "$RUN_MODE" = "wheel" ]; then
+            download_and_verify "$NEW_WHEEL_TAG" "$NEW_WHEEL_FILE" "$NEW_WHEEL_SHA256" "$NEW_WHEEL_BYTES"
+            CURRENT_VENV="${VENV_DIR}/rc40"
+            CURRENT_PYTHON="${CURRENT_VENV}/bin/python"
+            uv venv --python 3.12 "$CURRENT_VENV" >/dev/null
+            uv pip install --python "$CURRENT_PYTHON" "${WHEEL_DIR}/${NEW_WHEEL_FILE}" psutil playwright >/dev/null
+          else
+            uv sync --python 3.12 --locked --no-install-project --group dev >/dev/null
+            CURRENT_VENV="${GITHUB_WORKSPACE}/.venv"
+            CURRENT_PYTHON="${CURRENT_VENV}/bin/python"
+            uv pip install --python "$CURRENT_PYTHON" psutil playwright >/dev/null
+          fi
+
+          # 3. Install headless Chromium and Linux runtime dependencies for Playwright.
+          "$CURRENT_PYTHON" -m playwright install --with-deps chromium >/dev/null
+
+          # 4. Verify wheel isolation from an empty cwd outside checkout and print version/SHA receipt.
+          cd "$EMPTY_CWD"
+          "$HOST_PY" - "$OLD_PYTHON" "$OLD_VENV" "$CURRENT_PYTHON" "$CURRENT_VENV" "$GITHUB_WORKSPACE" "$RUN_MODE" <<'PY'
+          from __future__ import annotations
+
+          import json
+          import os
+          import subprocess
+          import sys
+
+          old_py, old_venv, cur_py, cur_venv, workspace, mode = sys.argv[1:7]
+          ws_real = os.path.realpath(workspace)
+
+          def probe(py_exe: str, check_vibe_venv: str | None) -> dict[str, object]:
+              code = (
+                  "import importlib.metadata, json, os, platform, psutil;"
+                  "out = {'python': platform.python_version(), 'psutil': psutil.__version__};"
+                  "import sys\n"
+                  "try:\n"
+                  "  import playwright; out['playwright'] = importlib.metadata.version('playwright')\n"
+                  "except Exception:\n"
+                  "  out['playwright'] = None\n"
+                  "if os.environ.get('CHECK_VIBE_VENV'):\n"
+                  "  import vibe\n"
+                  "  out['vibe_file'] = os.path.realpath(vibe.__file__)\n"
+                  "  out['avibe_os_version'] = importlib.metadata.version('avibe-os')\n"
+                  "print(json.dumps(out, sort_keys=True))"
+              )
+              env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+              env["PYTHONNOUSERSITE"] = "1"
+              if check_vibe_venv is not None:
+                  env["CHECK_VIBE_VENV"] = check_vibe_venv
+              raw = subprocess.check_output([py_exe, "-c", code], text=True, env=env)
+              info = json.loads(raw)
+              if check_vibe_venv is not None:
+                  venv_real = os.path.realpath(check_vibe_venv)
+                  vibe_file = str(info["vibe_file"])
+                  assert vibe_file.startswith(venv_real + os.sep), f"vibe imported outside venv: {vibe_file}"
+                  assert not vibe_file.startswith(ws_real + os.sep), f"wheel imported from checkout: {vibe_file}"
+              return info
+
+          old_info = probe(old_py, old_venv)
+          cur_info = probe(cur_py, cur_venv if mode == "wheel" else None)
+          assert cur_info["playwright"], "playwright missing from CURRENT_PYTHON"
+
+          head_sha = subprocess.check_output(["git", "-C", workspace, "rev-parse", "HEAD"], text=True).strip()
+          receipt = {
+              "mode": mode,
+              "base_sha": os.environ["BASE_SHA"],
+              "head_sha": head_sha,
+              "old": {
+                  "tag": os.environ["OLD_WHEEL_TAG"],
+                  "wheel": os.environ["OLD_WHEEL_FILE"],
+                  "sha256": os.environ["OLD_WHEEL_SHA256"],
+                  "bytes": int(os.environ["OLD_WHEEL_BYTES"]),
+                  "python": old_info["python"],
+                  "avibe_os_version": old_info["avibe_os_version"],
+                  "isolated_from_checkout": True,
+              },
+              "current": {
+                  "tag": os.environ["NEW_WHEEL_TAG"] if mode == "wheel" else None,
+                  "wheel": os.environ["NEW_WHEEL_FILE"] if mode == "wheel" else None,
+                  "sha256": os.environ["NEW_WHEEL_SHA256"] if mode == "wheel" else None,
+                  "bytes": int(os.environ["NEW_WHEEL_BYTES"]) if mode == "wheel" else None,
+                  "python": cur_info["python"],
+                  "avibe_os_version": cur_info.get("avibe_os_version"),
+                  "playwright": cur_info["playwright"],
+                  "psutil": cur_info["psutil"],
+                  "isolated_from_checkout": mode == "wheel",
+              },
+          }
+          print(json.dumps(receipt, indent=2, sort_keys=True))
+          PY
+
+          echo "OLD_PYTHON=${OLD_PYTHON}" >> "$GITHUB_ENV"
+          echo "CURRENT_PYTHON=${CURRENT_PYTHON}" >> "$GITHUB_ENV"
+          echo "EMPTY_CWD=${EMPTY_CWD}" >> "$GITHUB_ENV"
+
+      - name: Run synthetic unreadable partner reset driver
+        env:
+          PYTHONNOUSERSITE: "1"
+        run: |
+          set -euo pipefail
+          unset PYTHONPATH
+          cd "$EMPTY_CWD"
+          "$CURRENT_PYTHON" "${GITHUB_WORKSPACE}/tests/e2e/drivers/partner_reset.py" \
+            --old-python "$OLD_PYTHON" \
+            --mode "$RUN_MODE"
