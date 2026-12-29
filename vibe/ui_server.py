@@ -16111,6 +16111,15 @@ async def sessions_messages_create(session_id: str):
     if isinstance(content, dict):
         for private in (message_quotes.KEY, message_quotes.PASSAGES, 'quote', 'passages'):
             content.pop(private, None)
+        if isinstance(content.get("references"), list):
+            # Never persist private contact nicknames in delivery/message snapshots;
+            # read-time enrichment resolves live names solely for the personal owner.
+            content["references"] = [
+                {k: v for k, v in ref.items() if k != "display_name"}
+                if isinstance(ref, dict) and ref.get("kind") == "mail"
+                else ref
+                for ref in content["references"]
+            ]
     quote, passages = (payload.get('quote'), payload.get('passages')) if not retry_for else (None, None)
     if text is None and not content:
         return jsonify({"error": "text or content is required"}), 400

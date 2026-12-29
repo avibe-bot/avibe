@@ -683,10 +683,11 @@ def resolve_mentions_in_conn(
     resolved_mail: dict[str, ResolvedMailContact] = {}
     if unique_mail:
         owner_names: dict[str, str | None] = {}
-        # Private friend/contact names belong strictly to the personal instance owner.
+        # Private friend/contact names belong strictly to the personal instance owner
+        # (never a delegated maintenance admin with an email grant or an org owner).
         if (
             ctx is not None
-            and ctx.is_instance_owner
+            and ctx.owns_instance
             and ctx.instance_kind != "organization"
         ):
             try:

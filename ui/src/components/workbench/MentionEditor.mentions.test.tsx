@@ -508,4 +508,37 @@ describe('MentionEditor typed mentions', () => {
     });
     expect(document.querySelectorAll('[data-mention-picker] [role="presentation"]')).toHaveLength(0);
   });
+
+  it('keeps # session results capped at 12 even with the wider @ menu limit', async () => {
+    const ref = createRef<MentionEditorHandle>();
+    render(
+      <InstanceAuthorizationContext.Provider value={authValue(false)}>
+        <I18nextProvider i18n={i18n}>
+          <MentionEditor
+            ref={ref}
+            placeholder="HashCap"
+            onChange={vi.fn()}
+            onSubmit={vi.fn()}
+            onSearchAgents={async () => []}
+            onSearchSessions={async () =>
+              Array.from({ length: 18 }, (_, i) => ({
+                session_id: `sescap${String(i).padStart(6, '0')}`,
+                title: `Session ${i + 1}`,
+              }))
+            }
+          />
+        </I18nextProvider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    const editor = screen.getByLabelText('HashCap');
+    await waitFor(() => expect(ref.current).not.toBeNull());
+    act(() => {
+      ref.current?.focus();
+      fireEvent.focus(editor);
+      ref.current?.setText('#');
+    });
+    await waitFor(() => {
+      expect(document.querySelectorAll('[data-mention-picker] [role="menuitem"]')).toHaveLength(12);
+    });
+  });
 });

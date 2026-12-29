@@ -287,6 +287,13 @@ def test_shared_project_member_and_viewer_see_address_alone_never_private_name(m
     viewer_ctx = AuthorizationContext(
         instance_role="viewer", is_remote=True, instance_kind="personal", instance_id="inst_local"
     )
+    delegated_email_owner_ctx = AuthorizationContext(
+        instance_role="owner",
+        is_remote=True,
+        instance_access_source="email",
+        instance_kind="personal",
+        instance_id="inst_local",
+    )
     org_owner_ctx = AuthorizationContext(
         instance_role="owner", is_remote=True, instance_kind="organization", instance_id="inst_local"
     )
@@ -321,8 +328,8 @@ def test_shared_project_member_and_viewer_see_address_alone_never_private_name(m
             {"kind": "mail", "address": "alice@example.com", "display_name": "max"},
         ]
 
-        # Member, Viewer, and Organization owner NEVER receive display_name (stored sidecar is stripped!).
-        for ctx in (member_ctx, viewer_ctx, org_owner_ctx):
+        # Member, Viewer, delegated email admin, and Organization owner NEVER receive display_name.
+        for ctx in (member_ctx, viewer_ctx, delegated_email_owner_ctx, org_owner_ctx):
             rows = [stored_user_row(), stored_agent_row()]
             enrich_message_rows_in_conn(conn, rows, authorization_context=ctx)
             assert rows[0]["content"]["references"] == [
@@ -338,6 +345,7 @@ def test_shared_project_member_and_viewer_see_address_alone_never_private_name(m
         sample = "Ping @<mail:pm@littlemax> and @<mail:wai@test>"
         assert render_plain_mentions_in_conn(conn, sample, authorization_context=owner_ctx) == "Ping @max and @歪比 · test"
         assert render_plain_mentions_in_conn(conn, sample, authorization_context=member_ctx) == "Ping @pm@littlemax and @wai@test"
+        assert render_plain_mentions_in_conn(conn, sample, authorization_context=delegated_email_owner_ctx) == "Ping @pm@littlemax and @wai@test"
         assert render_plain_mentions_in_conn(conn, sample, authorization_context=None) == "Ping @pm@littlemax and @wai@test"
 
         owner_known = topic_summary.resolve_names(conn, [[("text", sample)]], owner_ctx)
@@ -365,9 +373,19 @@ def test_input_mentions_and_facts_line_resolve_contact_names_for_owner_only(monk
             MentionedEntry(address="pm@littlemax", title="max"),
             MentionedEntry(address="wai@test", title="歪比 · test"),
         )
-        # Non-owner cannot extract owner's private friend nicknames into the facts header.
+        # Non-owner (and delegated email admin) cannot extract private friend nicknames into the facts header.
         assert resolve_input_mentions(
             conn, text, authorization_context=member_ctx, receiver_session_id="ses_main"
+        ) == ()
+        delegated_ctx = AuthorizationContext(
+            instance_role="owner",
+            is_remote=True,
+            instance_access_source="email",
+            instance_kind="personal",
+            instance_id="inst_local",
+        )
+        assert resolve_input_mentions(
+            conn, text, authorization_context=delegated_ctx, receiver_session_id="ses_main"
         ) == ()
 
         composed = AgentInputMetadata(
@@ -397,6 +415,257 @@ def test_find_and_quote_helpers_handle_mail_mentions():
     # Quote standing treats @<mail:pm@littlemax> as one mention unit matching letters.ts.
     standing = message_quotes.standing("Ask @<mail:pm@littlemax> today")
     assert standing("@<mail:pm@littlemax>") == [(4, 24)]
+
+
+def test_waiting_and_claimed_delivery_rows_hide_private_contact_name_from_non_owners(monkeypatch):
+    from storage import message_deliveries
+
+    engine = _memory_conn()
+    _patch_mail_env(monkeypatch, letters_on=True, outside_on=True)
+    owner_ctx = instance_owner_context()
+    member_ctx = AuthorizationContext(
+        instance_role="member", is_remote=True, instance_kind="personal", instance_id="inst_local"
+    )
+    viewer_ctx = AuthorizationContext(
+        instance_role="viewer", is_remote=True, instance_kind="personal", instance_id="inst_local"
+    )
+    delegated_ctx = AuthorizationContext(
+        instance_role="owner",
+        is_remote=True,
+        instance_access_source="email",
+        instance_kind="personal",
+        instance_id="inst_local",
+    )
+
+    def _delivery_row(state: str, *, stored_display_name: str | None) -> dict:
+        ref = {"kind": "mail", "address": "pm@littlemax"}
+        if stored_display_name is not None:
+            ref["display_name"] = stored_display_name
+        return {
+            "id": f"dlv_{state}",
+            "session_id": "ses_main",
+            "room_id": "topk7m2x9qf4c",
+            "state": state,
+            "snapshot_json": json.dumps(
+                {
+                    "author": "user",
+                    "type": "user",
+                    "source": "user",
+                    "platform": "avibe",
+                    "content_text": "Ask @<mail:pm@littlemax> now",
+                    "content_json": json.dumps({"text": "Ask @<mail:pm@littlemax> now", "references": [ref]}),
+                    "metadata_json": "{}",
+                }
+            ),
+        }
+
+    with engine.begin() as conn:
+        _seed_contacts(conn, "https://avibe.bot", "inst_local")
+        # Both clean (ingress-stripped) and legacy (stored display_name) waiting/claimed rows:
+        for state, stored_name in (("queued", None), ("claimed", "Stale Private Name")):
+            row = _delivery_row(state, stored_display_name=stored_name)
+            owner_out = message_deliveries.public_delivery_payloads([row], conn, owner_ctx)[0]
+            assert owner_out["content"]["references"] == [
+                {"kind": "mail", "address": "pm@littlemax", "display_name": "max"}
+            ]
+            for reader in (member_ctx, viewer_ctx, delegated_ctx):
+                other_out = message_deliveries.public_delivery_payloads([row], conn, reader)[0]
+                assert other_out["content"]["references"] == [
+                    {"kind": "mail", "address": "pm@littlemax"}
+                ]
+
+
+def test_http_message_create_strips_mail_display_name_before_delivery_snapshot(
+    tmp_path, monkeypatch
+):
+    """Owner sends @<mail:pm@littlemax> into a shared topic on a personal instance:
+    stored snapshot holds no private display_name; Member queue read, Viewer active-input
+    read, and delegated email admin read never see display_name; owner sees live display_name."""
+    from sqlalchemy import select, update
+
+    from config.v2_settings import SettingsStore
+    from core.bots import BotService
+    from core.vibe_agents import VibeAgentStore
+    from storage import projects_service, topic_list_setting, workbench_sessions_service as sessions
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from storage.models import message_deliveries as deliveries_table
+    from tests.ui_server_test_helpers import (
+        _save_config,
+        csrf_headers,
+        remote_peer,
+        remote_session_cookie,
+    )
+    from vibe import internal_client, local_caller, remote_access, ui_server
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    config = _save_config(tmp_path, paired=True, instance_kind="personal")
+    ensure_sqlite_state()
+    SettingsStore.reset_instance()
+
+    async def _reconciled(*_args, **_kwargs):
+        return {"status_code": 200, "body": {"ok": True}}
+
+    async def _dispatch_ok(*_args, **_kwargs):
+        return {"status_code": 202, "body": {"ok": True}}
+
+    monkeypatch.setattr(internal_client, "reconcile_platforms", _reconciled)
+    monkeypatch.setattr(internal_client, "reconcile_agent_backends", _reconciled)
+    monkeypatch.setattr(internal_client, "dispatch_async", _dispatch_ok)
+    monkeypatch.setattr(ui_server, "_ensure_remote_access_monitoring", lambda *_a: None)
+    monkeypatch.setattr("vibe.local_caller.local_caller", lambda *_a: local_caller.Caller("browser"))
+    monkeypatch.setattr(mail_box.mail_names, "letters_released", lambda _c: True)
+    monkeypatch.setattr(mail_box.mail_names, "outside_released", lambda _c: True)
+
+    base_url = "https://alex.avibe.bot"
+
+    def _connect(role: str, *, access_source: str):
+        client = ui_server.app.test_client()
+        client.set_cookie(
+            remote_access.SESSION_COOKIE_NAME,
+            remote_session_cookie(
+                config,
+                f"{role}@example.com",
+                f"{role}-{access_source}",
+                role=role,
+                access_source=access_source,
+            ),
+            domain="alex.avibe.bot",
+        )
+        headers = csrf_headers(client, base_url=base_url)
+
+        def _req(method: str, route: str, *, payload=None):
+            return client.request(
+                method,
+                route,
+                json=payload,
+                headers=headers,
+                base_url=base_url,
+                environ_base=remote_peer(),
+            )
+
+        return _req
+
+    store = VibeAgentStore()
+    try:
+        store.ensure_builtin_default_agents([])
+        with BotService(store) as bots:
+            main_bot = bots.ensure_main_bot()
+            main_agent_id = main_bot.agent.id
+
+        db = get_cached_sqlite_engine()
+        origin, local = config.remote_access.vibe_cloud.runtime_credentials()[:2]
+        with db.begin() as conn:
+            _seed_contacts(conn, origin, local)
+            topic_list_setting.update_settings(conn, {"enabled": True})
+            proj = projects_service.create_project(conn, str(tmp_path / "shared_proj"))
+            topic_id = sessions.create_partner_topic(
+                conn,
+                agent_id=main_agent_id,
+                title="Shared",
+                project_id=proj["id"],
+                opened_from=None,
+            )
+
+        owner_req = _connect("owner", access_source="owner")
+        delegated_req = _connect("owner", access_source="email")
+        member_req = _connect("member", access_source="email")
+        viewer_req = _connect("viewer", access_source="email")
+
+        resp = owner_req(
+            "POST",
+            f"/api/sessions/{topic_id}/messages",
+            payload={
+                "text": "Ask @<mail:pm@littlemax>",
+                "content": {
+                    "text": "Ask @<mail:pm@littlemax>",
+                    "references": [
+                        {"kind": "mail", "address": "pm@littlemax", "display_name": "max"},
+                    ],
+                },
+            },
+        )
+        assert resp.status_code in (200, 202), resp.get_data(as_text=True)
+
+        # Stored delivery snapshot must NOT retain the private display_name.
+        with db.connect() as conn:
+            snaps = conn.scalars(
+                select(deliveries_table.c.snapshot_json).where(
+                    deliveries_table.c.room_id == topic_id
+                )
+            ).all()
+            assert snaps
+            assert all('"display_name"' not in snap for snap in snaps)
+
+        def _mail_refs(rows):
+            return [
+                ref
+                for row in rows or ()
+                for ref in ((row.get("content") or {}).get("references") or ())
+                if isinstance(ref, dict) and ref.get("kind") == "mail"
+            ]
+
+        # 1. Queued delivery read via /queue: Member never sees display_name; owner does.
+        with db.begin() as conn:
+            conn.execute(
+                update(deliveries_table)
+                .where(deliveries_table.c.room_id == topic_id)
+                .values(state="queued")
+            )
+        owner_queue = owner_req("GET", f"/api/sessions/{topic_id}/queue").get_json()
+        member_queue = member_req("GET", f"/api/sessions/{topic_id}/queue").get_json()
+        delegated_queue = delegated_req("GET", f"/api/sessions/{topic_id}/queue").get_json()
+        assert _mail_refs(owner_queue.get("queued")) == [
+            {"kind": "mail", "address": "pm@littlemax", "display_name": "max"}
+        ]
+        assert _mail_refs(member_queue.get("queued")) == [
+            {"kind": "mail", "address": "pm@littlemax"}
+        ]
+        assert _mail_refs(delegated_queue.get("queued")) == [
+            {"kind": "mail", "address": "pm@littlemax"}
+        ]
+
+        # 2. Claimed unmaterialized input via /bootstrap: Viewer & delegated admin never see display_name; owner does.
+        from storage.models import session_turns
+
+        now_iso = datetime(2026, 12, 29, 12, 5, tzinfo=timezone.utc).isoformat()
+        with db.begin() as conn:
+            dlv_id = conn.scalar(
+                select(deliveries_table.c.id).where(deliveries_table.c.room_id == topic_id)
+            )
+            assert dlv_id
+            turn_id = "turn_mail_mention_test"
+            conn.execute(
+                insert(session_turns).values(
+                    id=turn_id,
+                    session_id="ses_main",
+                    initial_delivery_id=dlv_id,
+                    state="active",
+                    backend="vibey",
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                )
+            )
+            conn.execute(
+                update(deliveries_table)
+                .where(deliveries_table.c.id == dlv_id)
+                .values(state="claimed", turn_id=turn_id, turn_role="initial", turn_position=0)
+            )
+        owner_boot = owner_req("GET", f"/api/sessions/{topic_id}/bootstrap").get_json()
+        viewer_boot = viewer_req("GET", f"/api/sessions/{topic_id}/bootstrap").get_json()
+        delegated_boot = delegated_req("GET", f"/api/sessions/{topic_id}/bootstrap").get_json()
+        assert _mail_refs(owner_boot.get("messages")) == [
+            {"kind": "mail", "address": "pm@littlemax", "display_name": "max"}
+        ]
+        assert _mail_refs(viewer_boot.get("messages")) == [
+            {"kind": "mail", "address": "pm@littlemax"}
+        ]
+        assert _mail_refs(delegated_boot.get("messages")) == [
+            {"kind": "mail", "address": "pm@littlemax"}
+        ]
+    finally:
+        store.close()
+        SettingsStore.reset_instance()
 
 
 def test_system_prompt_mentions_sentence_matches_product_spec_and_scopes_to_mail_bots(tmp_path: Path):

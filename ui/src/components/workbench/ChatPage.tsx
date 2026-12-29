@@ -4077,17 +4077,19 @@ export const ChatPage: React.FC = () => {
       const botResults: MentionSearchResult[] = bots
         .filter((bot) => !q || botDisplayName(bot).toLowerCase().includes(q) || bot.handle.includes(q))
         .map((bot) => ({ kind: 'bot', handle: bot.handle, display_name: botDisplayName(bot), avatar: bot.avatar }));
-      const contactResults: MentionSearchResult[] = contactMentionEntries
-        .filter(
-          (entry) =>
-            !q || entry.display_name.toLowerCase().includes(q) || entry.address.toLowerCase().includes(q),
-        )
-        .map((entry) => ({
-          kind: 'mail',
-          address: entry.address,
-          display_name: entry.display_name,
-          has_name: entry.has_name,
-        }));
+      const matchingContacts = contactMentionEntries.filter(
+        (entry) =>
+          !q || entry.display_name.toLowerCase().includes(q) || entry.address.toLowerCase().includes(q),
+      );
+      // Keep Agents below reachable in the unfiltered `@` list even when Contacts is large;
+      // typing any filter searches every Contact without capping.
+      const shownContacts = q ? matchingContacts : matchingContacts.slice(0, 8);
+      const contactResults: MentionSearchResult[] = shownContacts.map((entry) => ({
+        kind: 'mail',
+        address: entry.address,
+        display_name: entry.display_name,
+        has_name: entry.has_name,
+      }));
       const agentResults: MentionSearchResult[] = agents
         .filter((a) => isSelectableAgent(a, botAgents))
         // Names with the marker terminator (`>`) or a newline can't round-trip

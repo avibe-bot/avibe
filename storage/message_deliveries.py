@@ -1052,7 +1052,12 @@ def public_delivery_payload(row: dict[str, Any], conn=None, context=None) -> dic
 
 
 def public_delivery_payloads(rows, conn, context):
-    return message_quotes.project(conn, [_public_delivery(row) for row in rows], context, editable=True)
+    projected = message_quotes.project(conn, [_public_delivery(row) for row in rows], context, editable=True)
+    if conn is not None and projected:
+        from core.mention_resolution import enrich_message_rows_in_conn
+
+        enrich_message_rows_in_conn(conn, projected, authorization_context=context)
+    return projected
 
 
 def _public_delivery(row):

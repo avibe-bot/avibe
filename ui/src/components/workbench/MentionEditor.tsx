@@ -1246,7 +1246,7 @@ export const MentionEditor = memo(forwardRef<MentionEditorHandle, MentionEditorP
         }
         if (trigger === '#') {
           const sessions = await onSearchSessionsRef.current(query);
-          return sessions.map((s): BeautifulMentionsItem => {
+          return sessions.slice(0, 12).map((s): BeautifulMentionsItem => {
             const title = s.title?.trim() ?? '';
             const face = {
               partner: s.partner ?? null,

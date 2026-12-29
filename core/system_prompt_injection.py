@@ -392,11 +392,6 @@ def _with_mentions(block: RenderedPromptBlock, *, topics: bool, contacts: bool) 
     return RenderedPromptBlock(block.module_id, block.text.replace(_MENTIONS, target))
 
 
-def _with_topic_mentions(block: RenderedPromptBlock) -> RenderedPromptBlock:
-    """Where there are topics, anybody can name one so that it is a link."""
-    return _with_mentions(block, topics=True, contacts=False)
-
-
 _OWN_STATUS = ", and keep your own status current with `vibe who set '<line>'`"
 
 
@@ -435,7 +430,6 @@ def build_system_prompt_blocks(
     speaks_by_send: bool = False,
     topics: bool = False,
     names_topics: bool = False,
-    names_contacts: bool | None = None,
     slip: bool = False,
 ) -> list[RenderedPromptBlock]:
     """The production composition, also exported by the debug command.
@@ -474,9 +468,6 @@ def build_system_prompt_blocks(
     )
     letters_skill_available = bool(speaks_as) and any(
         skill.name == "use-letters" for skill in advertisable_skills
-    )
-    include_contact_mentions = (
-        letters_skill_available if names_contacts is None else bool(names_contacts)
     )
 
     blocks = [
@@ -522,7 +513,7 @@ def build_system_prompt_blocks(
                 _with_mentions(
                     block,
                     topics=names_topics,
-                    contacts=include_contact_mentions,
+                    contacts=letters_skill_available,
                 )
             )
         if bot is not None and projects is not None:
