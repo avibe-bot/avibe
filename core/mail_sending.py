@@ -23,7 +23,7 @@ from uuid import uuid4
 from sqlalchemy import false, func, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_asks, mail_box, mail_files, mail_friends, mail_names, mail_threads
+from core import mail, mail_asks, mail_box, mail_files, mail_friends, mail_html, mail_names, mail_threads
 from core.folder_health import read_folder_sync
 from core.mail import Address, Envelope, MailError
 from core.mail_content import _CONTROL
@@ -35,12 +35,13 @@ from core.mail_threads import ANSWER
 from core.ulid import ulid
 from storage.agent_messages import reserve_number
 from storage.agent_session_rows import reserve_write_lock
-from storage.models import media_objects, mail_known as known, mail_letters as letters, mail_numbers, mail_outbox as outbox, mail_peer_refs as came, mail_sending as sending, state_meta
+from storage.models import mail_friend_work as work, media_objects, mail_known as known, mail_letters as letters, mail_numbers, mail_outbox as outbox, mail_peer_refs as came, mail_sending as sending, state_meta
 from vibe.account_session_revoke import pairing_epoch
 from vibe.i18n import t
 
 logger = logging.getLogger(__name__)
 FILES, FILES_BYTES = 10, 3_000_000
+CALL_BYTES = 4_340_000  # Of one call. avibe.bot takes ten thousand more (`requestBytes`).
 TRIED_FOR = timedelta(hours=24)  # As a letter to a friend: whatever has not gone by then does not go by itself.
 SETTLED_IN = timedelta(days=14)
 IN_HAND = timedelta(seconds=180)
@@ -288,27 +289,53 @@ def digest(letter_id: str, one: Draft, files: list[File]) -> str:
     return whole.hexdigest()
 
 
+def _page(conn, uid: str) -> dict:
+    """The HTML that was made of this mail when it was written: `html`, and `seen` once his yes was for it too. It lies beside the mail, for an older version on
+    the same data knows only the text, shows that and sends that. Nothing here: bare text."""
+    return json.loads(conn.scalar(select(work.c.payload_json).filter_by(kind=mail.PAGE, slot=uid)) or "{}")
+
+
+def formatted(conn, uid: str, approved: bool) -> str | None:
+    """How it goes, and so how it is shown. A yes under an older version was for the text alone."""
+    page = _page(conn, uid)
+    return page.get("html") if page.get("seen") or not approved else None
+
+
+def on_card(conn, uid: str, whole: str) -> str:
+    """What he says yes to, as the page hands it back: the mail itself, and beside it the HTML in which he sees it."""
+    return f"{whole}:{mail_html.digest(_page(conn, uid).get('html'))}"
+
+
+def _format(one: Draft, files: list[File]) -> str | None:
+    """None: as bare text. One call to avibe.bot holds it all, and what would not fit there is not shown first."""
+    page = mail_html.render(one.body)
+    size = sum(len(json.dumps(text)) for text in (page or "", one.body)) + sum(4 * len(file.data) // 3 + 1000 for file in files)
+    return page if page and size + 30_000 <= CALL_BYTES else None
+
+
 def write(store: mail.MailStore, config, session_id: str, address: str, body: str, *, subject=None, files=(), answers=None, topic: str | None = None, sends_as: str | None = None) -> str:
     """Off the controller's loop. The files are copied before any lock; if no mail comes of it, they go again."""
     binding, label = bound(config)
+    body = mail_html.clean(body)  # Before anything of it is kept or looked at: what cannot be seen on his card does not go out.
     args = binding, label, session_id, address, body, subject, answers, getattr(config, "language", None) or "en", pairing_epoch(config), sends_as
     with store._connection(history=True) as conn:
-        draft(conn, *args)  # Whatever is refused anyway is refused before a file is read.
+        one = draft(conn, *args)  # Whatever is refused anyway is refused before a file is read.
         called = _called(conn, files)
     found, now = read_files(files, called), mail._now()
     uid, letter_id = ulid(now), str(uuid4())
     try:
         kept, _ = mail_files.save(uid, found, "")
+        page = _format(one, found)
         with store._connection(write=True, history=True, durable=True) as conn:
             one = draft(conn, *args)
-            _keep(conn, binding, pairing_epoch(config), uid, letter_id, one, kept, digest(letter_id, one, found), now, topic)
+            _keep(conn, binding, pairing_epoch(config), uid, letter_id, one, kept, digest(letter_id, one, found), now, topic, page)
     except BaseException:
         shutil.rmtree(mail_files.root() / uid, ignore_errors=True)
         raise
     return uid
 
 
-def _keep(conn, binding: Binding, epoch: str, uid: str, letter_id: str, one: Draft, files: list[dict], whole: str, now: datetime, topic: str | None) -> None:
+def _keep(conn, binding: Binding, epoch: str, uid: str, letter_id: str, one: Draft, files: list[dict], whole: str, now: datetime, topic: str | None, page: str | None = None) -> None:
     message_id, stamp = f"{uid}@{one.label}{mail._SUFFIX}", now.isoformat()
     envelope = Envelope(
         id=uid, message_id=message_id, in_reply_to=one.parent.message_id if one.parent else None, thread_id=one.parent.thread_id if one.parent else message_id,
@@ -322,6 +349,8 @@ def _keep(conn, binding: Binding, epoch: str, uid: str, letter_id: str, one: Dra
         row_id=uid, letter_id=letter_id, **asdict(binding), pairing_epoch=epoch, name=one.name, label=one.label, display=one.display, refs_json=json.dumps(one.refs),
         files_json=json.dumps(files, ensure_ascii=False), digest=whole, topic=topic, state="ready", tries=0, due_at=stamp,
         until=(now + TRIED_FOR).isoformat()))
+    if page is not None:
+        mail_friends._put(conn, asdict(binding), mail.PAGE, uid, dict(html=page), now)
     if one.asks:
         ask(conn, uid, one.asks, now)
     mail_threads.keep_ours(conn, asdict(binding), thread=envelope.thread_id)
@@ -365,7 +394,7 @@ def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool, *, s
     now = mail._now()
     row = conn.execute(select(sending, letters.c.to_addr, letters.c.from_bot).join(letters, letters.c.id == sending.c.row_id).where(
         sending.c.row_id.in_(_open(scope, "asks").where(sending.c.row_id == uid)))).first()
-    if not row or row.digest != whole or row.until <= now.isoformat():
+    if not row or on_card(conn, uid, row.digest) != whole or row.until <= now.isoformat():
         raise MailError("changed")
     if row.pairing_epoch != epoch:
         end(conn, uid, "pairing_reset")
@@ -373,11 +402,13 @@ def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool, *, s
     if not send:
         end(conn, uid, "declined")
         return "declined"
-    name, whole = sends_as or (row.name, whole)
+    name, whole = sends_as or (row.name, row.digest)
     if refused := forbidden(conn, scope, row.from_bot, name, row.to_addr):
         end(conn, uid, refused)
         return "not_sent"
     stamp = now.isoformat()
+    if page := _page(conn, uid):
+        conn.execute(work.update().filter_by(kind=mail.PAGE, slot=uid).values(payload_json=json.dumps(dict(page, seen=mail_html.digest(page["html"])))))
     if sends_as:
         conn.execute(letters.update().filter_by(id=uid).values(from_addr=str(Address(name, row.label))))
     conn.execute(sending.update().filter_by(row_id=uid).values(name=name, digest=whole, state="ready", reason=None, approved_at=stamp, tries=0, due_at=stamp, until=(now + TRIED_FOR).isoformat()))
@@ -531,16 +562,18 @@ def leaving(store: mail.MailStore, binding: Binding, epoch: str, label: str, uid
         if unheard is not None and not row.approved_at:
             conn.execute(sending.update().filter_by(row_id=uid).values(tries=tries, due_at=(now + timedelta(seconds=max(unheard, min(3600, 15 * 2 ** (tries - 1))))).isoformat()))
             return None
+        page = _page(conn, uid)
         # In hand: longer than the call can take. No other service takes it up meanwhile, and if this one dies it is soon tried again.
         conn.execute(sending.update().filter_by(row_id=uid).values(tries=tries, due_at=(now + IN_HAND).isoformat()))
     one, files = _written(row, uid)
-    if files is None or digest(row.letter_id, one, files) != row.digest:
+    html = page.get("html") if page.get("seen") or not row.approved_at else None
+    if files is None or digest(row.letter_id, one, files) != row.digest or page.get("seen", mail_html.digest(html)) != mail_html.digest(html):
         with store._connection(write=True, history=True) as conn:
             end(conn, uid, "failed")  # Something here is not what was written any more.
         return None
     return dict(letter_id=row.letter_id, name=one.name, label=one.label, display=one.display, to=one.to, subject=one.subject, text=one.body,
                 files=[dict(name=f.name, type=f.type, data=base64.b64encode(f.data).decode()) for f in files],
-                in_reply_to=one.refs[-1] if one.refs else None, references=list(one.refs)), tries, bool(row.attempted_at)
+                in_reply_to=one.refs[-1] if one.refs else None, references=list(one.refs), **(dict(html=html) if html else {})), tries, bool(row.attempted_at)
 
 
 def parted(store: mail.MailStore, binding: Binding, epoch: str, label: str, uid: str) -> None:

@@ -22,7 +22,7 @@ from core import mail_failures, mail_names
 from core.bots import BOT_BACKEND, bot_handle_for_session_id, is_valid_handle, list_bots_in
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock, visible_bot_session_agent_id
 from storage.db import _is_sqlite_busy
-from storage.models import mail_letters as letters, mail_numbers, mail_open_limits, mail_outbox, mail_peer_refs, mail_sending, runtime_records, session_turns
+from storage.models import mail_friend_work, mail_letters as letters, mail_numbers, mail_open_limits, mail_outbox, mail_peer_refs, mail_sending, runtime_records, session_turns
 
 MAX_BODY_BYTES = 32 * 1024
 MAX_SUBJECT_CHARS = 200
@@ -129,6 +129,7 @@ UNCERTAIN = frozenset({"not_confirmed", "expired", "unknown", "missing_receipt"}
 
 #: What has not left: it waits for its turn, for a friend's new key, or for its user. Whatever ends one of these ends all of them.
 NOT_GONE = ("waiting", "held", "asks")
+PAGE = "html"  # Beside an ordinary mail of ours, in the work table under the pairing: what it looks like to his user and to whoever gets it.
 
 
 def outbox_end(conn: Connection, where, reason: str | None, *, taken: bool = False, ends=None, **values) -> None:
@@ -459,5 +460,7 @@ class MailStore:
                 conn.execute(mail_numbers.delete().where(mail_numbers.c.row_id.in_(deletable)))
                 conn.execute(mail_peer_refs.delete().where(mail_peer_refs.c.row_id.in_(deletable)))
                 conn.execute(mail_sending.delete().where(mail_sending.c.row_id.in_(deletable)))
+                left = select(mail_sending.c.row_id).where(mail_sending.c.row_id == mail_friend_work.c.slot).exists()  # Also what an older version has left behind.
+                conn.execute(mail_friend_work.delete().where(mail_friend_work.c.kind == PAGE, ~left))
                 conn.execute(mail_outbox.delete().where(mail_outbox.c.row_id.in_(deletable)))
             return conn.execute(letters.delete().where(expired)).rowcount

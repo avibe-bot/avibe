@@ -6,6 +6,7 @@ the letter is shown, and goes, as bare text.
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import re
 import unicodedata
@@ -33,6 +34,11 @@ _MD.validateLink = lambda url: True  # And says what is none.
 def clean(text: str) -> str:
     """Before anything of it is kept: line ends as they should be, and no sign that turns the writing or that nobody can see."""
     return _UNSEEN.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def digest(page: str | None) -> str:
+    """What his yes is for beside the text. `none` is no digest of anything."""
+    return "none" if page is None else hashlib.sha256(b"avibe-mail:outgoing-html:v1\0" + page.encode()).hexdigest()
 
 
 def _bounded(text: str) -> bool:

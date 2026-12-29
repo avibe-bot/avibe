@@ -1,0 +1,135 @@
+"""An ordinary mail is written in Markdown and goes out formatted: made once at home, shown on the card as it will look, and sent beside the text."""
+import json
+
+import pytest
+
+from core import mail_html, mail_sending
+from storage import models
+from tests.test_mail_exchange import homes as homes
+from tests.test_mail_friend_settings import _api
+from tests.test_mail_from import _another
+from tests.test_mail_outside import post as post
+from tests.test_mail_pages import _open
+from tests.test_mail_send_cards import _ask, cards as cards
+from tests.test_mail_sending import out as out
+from tests.test_mail_strangers import shell as shell
+from tests.test_mail_threads import WU
+
+TEXT = "**Friday**, 3 pm:\n\n1. the plan\n2. the money"
+PAGE = '<p><strong>Friday</strong>, 3 pm:</p><ol><li value="1">the plan</li><li value="2">the money</li></ol>'
+WORK = models.mail_friend_work
+
+
+def _kept(out):
+    with out.homes.use("Two").engine.connect() as conn:
+        return [json.loads(row) for row in conn.scalars(WORK.select().with_only_columns(WORK.c.payload_json).filter_by(kind="html"))]
+
+
+def _change(out, **payload):
+    with out.homes.use("Two").engine.begin() as conn:
+        conn.execute(WORK.update().filter_by(kind="html").values(payload_json=json.dumps(payload)))
+
+
+def test_it_goes_out_as_text_and_as_html_and_stands_so_on_the_page(out):
+    assert out.send(TEXT)[0] == 0
+    call, = out.relay.amazon
+    assert (call["text"], call["html"]) == (TEXT, PAGE)
+    with out.homes.use("Two").engine.connect() as conn:
+        uid = conn.scalar(models.mail_letters.select().with_only_columns(models.mail_letters.c.id).filter_by(route="outgoing"))
+    letter, = _open(out.homes, uid)["letters"]
+    assert (letter["text"], letter["html"]) == (TEXT, PAGE)
+
+
+def test_what_cannot_be_shown_whole_goes_as_bare_text(out):
+    out.send("| a | b |\n|---|---|\n| 1 | 2 | and I cancel |")
+    call, = out.relay.amazon
+    assert "html" not in call and call["text"].endswith("I cancel |") and _kept(out) == []
+
+
+def test_what_nobody_can_see_is_in_neither(out):
+    out.send("Hello \u202eevil\u202c, all\u200b is well")
+    call, = out.relay.amazon
+    assert (call["text"], call["html"]) == ("Hello evil, all is well", "<p>Hello evil, all is well</p>")
+
+
+def test_his_yes_is_for_what_he_sees_of_both(out, cards):
+    out.send(TEXT, to=WU)
+    uid = cards[0][1]
+    letter, = _open(out.homes, uid)["letters"]
+    assert letter["html"] == PAGE and letter["digest"].endswith(":" + mail_html.digest(PAGE))
+    whole, _, page = letter["digest"].partition(":")
+    for other in (whole, whole + ":none", whole + ":" + mail_html.digest("<p>x</p>"), "0" * 64 + ":" + page):
+        assert _ask(out, uid, status=409, digest=other)["error"] == "changed" and not out.relay.amazon
+    assert _ask(out, uid) == dict(state="sending") and out.relay.amazon[0]["html"] == PAGE
+    assert _open(out.homes, uid)["letters"][0]["html"] == PAGE
+
+
+def test_a_bare_one_says_so_in_its_digest(out, cards):
+    out.send("[a](<https://a.example/(>)", to=WU)
+    letter, = _open(out.homes, cards[0][1])["letters"]
+    assert "html" not in letter and letter["digest"].endswith(":none") and _ask(out, cards[0][1]) == dict(state="sending") and "html" not in out.relay.amazon[0]
+
+
+@pytest.mark.parametrize("when", ["before his yes", "after it"])
+def test_nothing_goes_that_was_changed_beside_him(out, cards, when):
+    out.send(TEXT, to=WU)
+    uid = cards[0][1]
+    digest = _open(out.homes, uid)["letters"][0]["digest"]
+    if when == "before his yes":
+        _change(out, html="<p>something else</p>")
+        assert _api(out.homes, "Two", "decide", 409, id=uid, answer="send", digest=digest)["error"] == "changed"
+        out.run()
+    else:
+        _api(out.homes, "Two", "decide", id=uid, answer="send", digest=digest)
+        _change(out, html="<p>something else</p>", seen=mail_html.digest(PAGE))
+        out.run()
+        assert out.standing()[:2] == ("failed", "failed")
+    assert not out.relay.amazon
+
+
+def test_a_yes_under_an_older_version_was_for_the_text_alone(out, cards):
+    """It knows nothing of the row beside it: it shows the text, and compares the digest it always had."""
+    out.send(TEXT, to=WU)
+    uid, sending = cards[0][1], models.mail_sending
+    with out.homes.use("Two").engine.begin() as conn:
+        stamp = out.relay.now.isoformat()
+        conn.execute(sending.update().filter_by(row_id=uid).values(state="ready", approved_at=stamp, due_at=stamp))
+        conn.execute(models.mail_outbox.update().filter_by(row_id=uid).values(reason=None))
+    assert "html" not in _open(out.homes, uid)["letters"][0]
+    out.run()
+    assert "html" not in out.relay.amazon[0] and out.relay.amazon[0]["text"] == TEXT
+
+
+def test_another_address_changes_nothing_of_how_it_looks(out, cards):
+    _another(out.homes)
+    out.send(TEXT, to=WU)
+    assert _ask(out, cards[0][1], **{"from": "hiring@two"}) == dict(state="sending")
+    assert (out.relay.amazon[0]["name"], out.relay.amazon[0]["html"]) == ("hiring", PAGE)
+
+
+def test_an_avibe_bot_that_does_not_take_it_ends_the_mail_and_never_sends_it_bare(out, cards):
+    out.relay.takes_html = False
+    out.send(TEXT)
+    out.later(3600)
+    assert not out.relay.amazon and out.standing()[:2] == ("failed", "failed")
+
+
+def test_one_that_would_not_fit_with_its_files_goes_bare(out, tmp_path, monkeypatch):
+    file = tmp_path / "a.bin"
+    file.write_bytes(b"x" * 2_900_000)
+    monkeypatch.setattr(mail_sending, "CALL_BYTES", 3_890_000)
+    out.send(TEXT, "--file", str(file))
+    assert "html" not in out.relay.amazon[0]
+
+
+def test_the_html_goes_with_its_mail(out):
+    from core.mail import MailStore
+
+    out.send(TEXT)
+    assert _kept(out) == [dict(html=PAGE)]
+    engine = out.homes.use("Two").engine
+    with engine.begin() as conn:
+        conn.execute(models.mail_letters.update().values(date="2020-01-01T00:00:00+00:00"))
+        conn.execute(models.mail_outbox.update().values(accepted_at="2020-01-01T00:00:00+00:00"))
+    MailStore(engine).purge(30)
+    assert _kept(out) == []

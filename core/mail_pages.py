@@ -13,7 +13,7 @@ from datetime import timedelta
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_asks, mail_files, mail_friends as grants, mail_list, mail_names, mail_people, mail_quiet, mail_threads
+from core import mail, mail_asks, mail_files, mail_friends as grants, mail_list, mail_names, mail_people, mail_quiet, mail_sending, mail_threads
 from core.mail import MailError
 from core.mail_list import _among
 from core.mail_outside import NOBODY
@@ -163,7 +163,7 @@ def _question(conn, scope, row) -> dict:
     froms = dict(froms=[f"{name}@{here.removesuffix(mail._SUFFIX)}" for name in own]) if len(own) > 1 else {}
     if row.digest is None:  # To an Avibe that is no friend. It has no subject, no files and no other reason.
         return dict(froms, asksWhy="stranger", first=not before, lookalike=_like_a_friend(conn, scope, address.removesuffix(mail._SUFFIX)), digest=mail_asks.digest(conn, scope, row.id))
-    return dict(froms, asksWhy=row.why, first=row.why == "stranger" and not before, lookalike=_lookalike(conn, scope, address) if row.why == "stranger" else None, digest=row.digest)
+    return dict(froms, asksWhy=row.why, first=row.why == "stranger" and not before, lookalike=_lookalike(conn, scope, address) if row.why == "stranger" else None, digest=mail_sending.on_card(conn, row.id, row.digest))
 
 
 def _box(rows) -> str:
@@ -303,6 +303,8 @@ def thread(conn, book, names, uid, *, before=None, alone=False, strangers=True) 
             id=row.id, at=head["at"], mine=head["mine"], who=_party(head), text=row.body, files=files, later=facts.get("later", []),
             later_until=facts.get("later_until"), missing=facts.get("missing", []), more_missing=facts.get("more_missing", 0), cut=facts.get("cut", False), **_sent(head),
             **(_question(conn, scope, row) if head["state"] == "asks" else {}),
+            # An ordinary mail of ours as it goes, or went. The page builds its own elements of it by its list of tags; without it the text is all there is.
+            **(dict(html=page) if row.digest is not None and (page := mail_sending.formatted(conn, row.id, bool(row.approved))) else {}),
             # Of ours, under which name, address and subject it goes: none need be that of the thread, nor what its partner is called by now.
             **({"from": row.from_addr.removesuffix(mail._SUFFIX), "fromName": row.display or None, "subject": row.subject,
                 "otherSubject": mail_threads.matter(row.subject) != mail_threads.matter(summary[0]["subject"])} if head["mine"] else dict(reason=head["reason"], replyTo=json.loads(row.outside).get("reply_to") if row.outside else None))))
