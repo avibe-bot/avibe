@@ -59,7 +59,9 @@ def test_it_is_said_once_and_after_the_reset_the_partner_answers(engine, session
     chat = _Chat(engine, tmp_path, _vibey_service(tmp_path, [source]), session_id=person)
     chat.service.adapter.live_handles.append(LiveInvokeHandle(
         _outcome(RawOutcomeKind.SUCCESS, status=200, source_id=source.id), (_USES_A_TOOL,)))
-    for _ in range(2):
+    # A partner's answer stands in its final message alone here, so it is asked for it once more; an ordinary chat shows it.
+    a_turn = 1 if room == "ordinary chat" else 2
+    for _ in range(2 * a_turn):
         _answers(chat.service, source)
     asked = chat.service.adapter.requests
 
@@ -69,7 +71,7 @@ def test_it_is_said_once_and_after_the_reset_the_partner_answers(engine, session
 
     async def scenario():
         await say("hello")
-        assert len(asked) == 2
+        assert len(asked) == 1 + a_turn
         _damage(engine, person, *ROWS[damaged])
         for count, words in enumerate(("first", "second"), start=1):
             await say(words)
@@ -81,14 +83,14 @@ def test_it_is_said_once_and_after_the_reset_the_partner_answers(engine, session
             queued = (await asyncio.to_thread(page, owner, here, "queue"))["queued"]
             assert [(row["text"], row["unsent"]) for row in queued] == [("first", True), ("second", True)][:count]
             assert len(chat.starts) == 1 + count and not chat.held()
-        assert len(asked) == 2
+        assert len(asked) == 1 + a_turn
         if room == "ordinary chat":
             return
         before = {sid: _shown(engine, sid) for sid in {person, here}}
         agent = chat.controller.agent_service.agents["vibey"]
         assert (await agent.reset_conversation(person, notice="Conversation reset"))["ok"]
         await say("the next one")
-        assert len(asked) == 3 and "the next one" in str(asked[-1]) and len(chat.starts) == 4
+        assert len(asked) == 1 + 2 * a_turn and "the next one" in str(asked[-1]) and len(chat.starts) == 4
         # As the sentence says: the messages stay, also those of a topic.
         for sid, rows in before.items():
             assert [row["id"] for row in _shown(engine, sid)][: len(rows)] == [row["id"] for row in rows]
@@ -123,7 +125,7 @@ async def test_a_partner_whose_chat_is_too_long_reads_as_before(engine, session,
     with engine.begin() as conn:
         _insert_session(conn, "ses_main", _SCOPES["avibe"])
     too_long = [ProviderError("overflow", "prompt is too long", False, status=400)]
-    talk = _Harness(engine, tmp_path, "avibe", [[Done(assistant("hi"))], *[too_long] * 4], session_id="ses_main")
+    talk = _Harness(engine, tmp_path, "avibe", [[Done(assistant("hi"))], [Done(assistant(""))], *[too_long] * 6], session_id="ses_main")
     await talk.agent.handle_message(talk.request("hello"))
     await talk.agent.handle_message(talk.request("and now?"))
     assert _shown(engine, "ses_main")[-1]["text"] == f"❌ {t('vibeyAgent.error.contextExhausted', 'en')}"

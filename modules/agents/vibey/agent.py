@@ -1548,17 +1548,20 @@ class VibeyAgent(BaseAgent):
 
         return await asyncio.to_thread(for_people, self._engine, session_id, body, message, final=final) if "{" in body else body
 
-    def _bring_back(self, session_id: str, turn_id: str, message: AssistantMessage) -> tuple[str, str] | None:
+    def _bring_back(self, session_id: str, turn_id: str, message: AssistantMessage, *, slip: bool) -> tuple[str, str] | None:
         """``core.closing_slip``: the line for words that reached nobody. A fault here never costs the Turn its end."""
         from core import closing_slip
         from storage.agent_transcript import render_text
 
         try:
-            if not closing_slip.read(render_text(message)).prose:
+            if not (words := closing_slip.last_words(render_text(message), slip=slip)):
                 return None
+            with self._engine.connect() as conn:  # Nearly always it was told: no Turn takes the writer's lock for that.
+                if not closing_slip.lost(conn, turn_id, len(words))[0]:
+                    return None
             with self._engine.begin() as conn:
                 reserve_write_lock(conn)
-                return closing_slip.bring_back(conn, session_id, turn_id)
+                return closing_slip.bring_back(conn, session_id, turn_id, len(words))
         except Exception:
             logger.warning("The closing net of Turn=%s was left out", turn_id, exc_info=True)
             return None
@@ -1586,9 +1589,9 @@ class VibeyAgent(BaseAgent):
 
         async def closing(message: AssistantMessage) -> Optional[AgentInput]:
             run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
-            if run is None or not run.slip or run.stop_requested or message.stop_reason not in {"stop", "tool_use"}:
+            if run is None or run.stop_requested or message.stop_reason not in {"stop", "tool_use"}:
                 return None
-            line = await asyncio.to_thread(self._bring_back, session_id, run.turn_id, message)
+            line = await asyncio.to_thread(self._bring_back, session_id, run.turn_id, message, slip=run.slip)
             if line is None:
                 return None
             return AgentInput(line[0], UserMessage(content=(TextBlock(line[1]),)))

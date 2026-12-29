@@ -37,7 +37,7 @@ from modules.agents.base import AgentRequest
 from modules.agents.vibey.errors import RESET_HELPS, error_key, error_text
 from storage import message_deliveries as store, messages_service
 from storage.models import messages
-from tests.agent_core.fakes import ORIGIN, assistant
+from tests.agent_core.fakes import ORIGIN, assistant, quiet_ends  # noqa: F401
 from tests.test_partner_topic_talk import create, end, history, send, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_vibey_agent import (
@@ -223,7 +223,7 @@ async def test_overflow_after_text_display_follows_overflow_relieved_and_preserv
 @pytest.mark.parametrize("language", ["en", "zh"])
 @pytest.mark.parametrize("relieved", [False, True], ids=["unrelieved", "relieved"])
 async def test_partner_main_and_topic_overflow_display_preserves_permissions_and_notifications(
-    talk, partner, management_http, tmp_path, published, monkeypatch, room_kind: str, language: str, relieved: bool  # noqa: F811
+    quiet_ends, talk, partner, management_http, tmp_path, published, monkeypatch, room_kind: str, language: str, relieved: bool  # noqa: F811
 ) -> None:
     db_engine, owner, wakes = talk
     bot, bots = partner
@@ -302,7 +302,7 @@ async def test_partner_main_and_topic_overflow_display_preserves_permissions_and
 @pytest.mark.parametrize("language", ["en", "zh"])
 @pytest.mark.parametrize("relieved", [False, True], ids=["unrelieved", "relieved"])
 async def test_one_shot_refusal_replacement_overflow_preserves_refusal_notice_and_follows_relief(
-    talk, partner, tmp_path, published, language: str, relieved: bool  # noqa: F811
+    quiet_ends, talk, partner, tmp_path, published, language: str, relieved: bool  # noqa: F811
 ) -> None:
     db_engine, owner, wakes = talk
     bot, bots = partner

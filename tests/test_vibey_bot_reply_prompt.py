@@ -10,9 +10,11 @@ from core.agent_core.ai.provider import Done
 from core.bots import BotService
 from modules.agents.vibey import prompt
 from storage.models import state_meta
-from tests.agent_core.fakes import assistant
+from tests.agent_core.fakes import assistant, quiet_ends  # noqa: F401
 from tests.test_app_rooms import bind
 from tests.test_vibey_agent import _Harness, _agent_store, _as_agent, engine, published, session  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("quiet_ends")
 
 
 @pytest.mark.parametrize("shell, digest", [

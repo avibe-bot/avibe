@@ -143,9 +143,10 @@ async def test_ordinary_workbench_message_uses_member_and_separate_effort(
             req.vibe_agent_inherited_reasoning_effort = agent.reasoning_effort
             await harness.agent.handle_message(req)
             assert captured, harness.controller.terminals
-            [(path, body)] = captured
-            assert path.endswith(f"/v1beta/models/{prefix}/{exact}:streamGenerateContent")
-            thinking = body["generationConfig"].get("thinkingConfig", {})
+            # Its answer stood in the final message alone, so it is asked for it once more, by the same member and effort.
+            assert len(captured) == 2
+            assert all(path.endswith(f"/v1beta/models/{prefix}/{exact}:streamGenerateContent") for path, _ in captured)
+            levels = {body["generationConfig"].get("thinkingConfig", {}).get("thinkingLevel") for _, body in captured}
             cold = SessionsStore(sessions_path=sessions.sessions_path)
             try:
                 stored = cold.get_agent_session_by_id(sid)
@@ -155,7 +156,7 @@ async def test_ordinary_workbench_message_uses_member_and_separate_effort(
                     stored["reasoning_effort"],
                     msg.vibe_agent_reasoning_effort,
                 ) == (exact, selected, selected)
-                assert thinking.get("thinkingLevel") == selected
+                assert levels == {selected}
             finally:
                 cold.close()
     finally:

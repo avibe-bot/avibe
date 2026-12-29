@@ -225,7 +225,24 @@ def web_only(conn: Connection, sid: str, turn: str, *, require_input: bool = Fal
         return False
 
 
-def _input_parents(did, history, spec, facts):
+def goes_on_from(conn: Connection, turn: str) -> set[str]:
+    """The Turns whose work this one carries on: after a wait for the quota, a Retry, or a failure it was told to go on from.
+    Not the Turn in which a letter was only left unread, by a Stop for instance: that letter begins work of its own."""
+    from storage import message_deliveries as store
+
+    found = set()
+    for row in conn.exec_driver_sql('''
+            SELECT d.id, d.state, d.turn_id, m.metadata_json, d.snapshot_json, d.delivery_history_json
+            FROM message_deliveries d LEFT JOIN messages m ON m.id=d.message_id AND m.session_id=d.session_id
+            WHERE d.turn_id=? OR d.current_target_turn_id=?''', (turn, turn)).mappings():
+        snapshot = row['snapshot_json']
+        facts = json.loads((json.loads(snapshot)['metadata_json'] if snapshot is not None else row['metadata_json']) or '{}')
+        found |= _input_parents(row['id'], row['delivery_history_json'], _input_route(facts)[0], facts,
+                                carried=store.continues_context(row))
+    return found
+
+
+def _input_parents(did, history, spec, facts, *, carried=True):
     from storage import message_deliveries as store
 
     quota = 'quota_continuation'
@@ -244,7 +261,7 @@ def _input_parents(did, history, spec, facts):
                 if event.get('quota_leader'):
                     parents.add(event['source_turn_id'])
                     expected = False
-                elif event.get('source_turn_id'):
+                elif carried and event.get('source_turn_id'):
                     parents.add(event['source_turn_id'])
             elif kind == store.FAILURE_RETRY_HISTORY_KIND:
                 parents.add(event['source_turn_id'])

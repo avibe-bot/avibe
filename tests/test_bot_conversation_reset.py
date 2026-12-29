@@ -28,7 +28,7 @@ from modules.agents.vibey.tools import ToolSuite
 from storage import agent_events_service, message_deliveries, messages_service, tool_activity_service
 from storage.background import SQLiteBackgroundTaskStore
 from storage.models import agent_sessions
-from tests.agent_core.fakes import SELECTION, FakeJobHost, FakeModelRouter, ScriptedProvider, assistant
+from tests.agent_core.fakes import SELECTION, FakeJobHost, FakeModelRouter, ScriptedProvider, assistant, quiet_ends  # noqa: F401
 from tests.test_vibey_agent import (  # noqa: F401 (fixtures)
     _SCOPES,
     _Harness,
@@ -41,6 +41,9 @@ from tests.test_vibey_agent import (  # noqa: F401 (fixtures)
 from tests.test_session_delivery_fsm import _Controller as TurnController
 from tests.test_session_delivery_fsm import _context
 from tests.ui_server_test_helpers import csrf_headers, remote_peer, remote_session_cookie, save_config
+
+
+pytestmark = pytest.mark.usefixtures("quiet_ends")
 
 
 def _wire_bytes(request):
@@ -222,7 +225,7 @@ def _refused_as(caplog, why, row):
 @pytest.mark.parametrize(('risk', 'why'), [
     ('busy', 'open_work'), ('lineage', 'fork_or_return'), ('returned', 'fork_or_return'),
     ('unsettled', 'missing_completion_facts'), ('several', 'several_damaged_rows'),
-    ('open', 'missing_completion_facts'), ('slot', 'missing_completion_facts'), ('race', 'lost_race'), ('replace', 'lost_race'),
+    ('open', 'open_work'), ('slot', 'missing_completion_facts'), ('race', 'lost_race'), ('replace', 'lost_race'),
     ('read_fault', None), ('accepted', 'open_work'), ('lock', 'database_busy'),
     ('unknown_call', 'missing_completion_facts'),
 ])
@@ -428,7 +431,7 @@ async def test_tool_damage_requires_independent_settlement(engine, session, tmp_
     with engine.connect() as conn:
         table, seq = ('messages', 2) if risk == 'extra_call' else ('agent_events', 3)
         row = conn.exec_driver_sql(f'SELECT id FROM {table} WHERE session_id=? AND context_seq=?', (sid, seq)).scalar_one()
-    _refused_as(caplog, 'lost_race' if risk == 'changed_answer' else 'missing_completion_facts', row)
+    _refused_as(caplog, {'changed_answer': 'lost_race', 'other_open': 'open_work'}.get(risk, 'missing_completion_facts'), row)
 
 
 @pytest.mark.parametrize('change', ['elsewhere', 'same_row', 'turn'])
