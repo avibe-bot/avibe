@@ -6,7 +6,7 @@ use avibe_runtime_host::instance_client::{
     coordinator::{ClientView, Coordinator},
     protocol::*,
     storage::{ConnectionStore, Credentials},
-    transport::{Epoch, Request, Response, Transport},
+    transport::{Epoch, NativeRendezvous, Request, Response, Transport, DIRECT_RENDEZVOUS_PATH},
 };
 use reqwest::header::{HeaderMap, LOCATION, SET_COOKIE};
 use serde_json::{json, Value};
@@ -69,6 +69,18 @@ impl Transport for Http {
                 _ => json!({"enabled":true}),
             };
             assert_eq!(request.body.as_ref(), Some(&expected));
+        }
+        if path == DIRECT_RENDEZVOUS_PATH {
+            assert_eq!(request.method, reqwest::Method::POST);
+            assert_eq!(request.url.as_str(), "https://one.avibe.bot/api/direct/rendezvous");
+            assert_eq!(request.headers["origin"], "https://one.avibe.bot");
+            assert!(request.headers["x-vibe-csrf-token"].is_sensitive());
+            assert!(request.headers["x-vibe-csrf-token"] == "csrf-before-navigation");
+            assert!(request.headers["cookie"]
+                .to_str()
+                .unwrap()
+                .contains("__Host-vibe_remote_session=instance-only"));
+            assert!(!request.headers["cookie"].to_str().unwrap().contains("private-account"));
         }
         if request.method == reqwest::Method::DELETE {
             return Ok(response(200, json!({}), None));
@@ -180,6 +192,7 @@ struct View {
     /// The instance's view cannot be shown, after the one before it was
     /// already retired: the opening fails past the point of going back.
     open_failure: AtomicBool,
+    probe_before_commit: AtomicBool,
     /// What the page does on a change, as it runs; `true` once it has acted.
     on_changed: Mutex<Option<ChangeHandler>>,
 }
@@ -245,8 +258,16 @@ impl ClientView for View {
         epoch: Epoch,
         target: ClientTarget,
         _: Vec<cookie::Cookie<'static>>,
+        rendezvous: NativeRendezvous,
     ) -> Result<(), ClientError> {
         epoch.check()?;
+        if self.probe_before_commit.load(Ordering::SeqCst) {
+            assert_eq!(rendezvous.account(), "account-a");
+            let (status, _) = rendezvous
+                .ask(json!({"version":1,"client_endpoint_id":"a".repeat(64)}))
+                .await?;
+            assert_eq!(status, 200);
+        }
         if self.open_failure.load(Ordering::SeqCst) {
             return Err(ClientError::new("window_unavailable"));
         }
@@ -2003,6 +2024,36 @@ fn ready(account: &str, id: &str) -> Response {
 }
 async fn select(f: &Fixture, id: &str) -> ClientReply {
     action(&f.client, ClientAction::SelectInstance { instance_id: id.into() }).await
+}
+
+#[tokio::test]
+async fn only_verified_instance_sessions_can_ask_before_workbench_commit() {
+    for (verified, csrf_in_jar) in [(false, false), (true, false), (true, true)] {
+        let f = fixture(vec![]);
+        let catalog = catalog("account-a", &["one"]);
+        sign_in(&f, catalog.clone()).await;
+        f.view.probe_before_commit.store(true, Ordering::SeqCst);
+        let mut session = ready(if verified { "account-a" } else { "different-account" }, "one");
+        let csrf_cookie = "vibe_csrf_token=csrf-before-navigation; Secure; Path=/";
+        if csrf_in_jar {
+            session.headers.append(SET_COOKIE, csrf_cookie.parse().unwrap());
+        }
+        let mut answers = selection(&catalog, "one", Reply::Ready(session));
+        if verified {
+            if !csrf_in_jar {
+                answers.push((
+                    "/api/csrf-token",
+                    Reply::Ready(response(200, json!({}), Some(csrf_cookie))),
+                ));
+            }
+            answers.push((DIRECT_RENDEZVOUS_PATH, ok(json!({"status":"ready"}))));
+        }
+        f.http.replies.lock().unwrap().extend(answers);
+        let opened = select(&f, "one").await;
+        assert_eq!(opened.ok, verified);
+        assert_eq!(f.view.committed.lock().unwrap().len(), usize::from(verified));
+        assert!(f.http.replies.lock().unwrap().is_empty());
+    }
 }
 
 async fn selected_for_update() -> Fixture {

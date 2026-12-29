@@ -8,10 +8,10 @@
 //! a same-origin `POST`, so the request carries that WebView's signed-in
 //! session and meets the instance's usual Origin and CSRF checks.
 
-/// The instance's rendezvous route (docs/plans/remote-direct-phase1.md).
-pub const PATH: &str = "/api/direct/rendezvous";
 /// The most bytes of an answer that are read; the contract's own bound.
-pub const MAX_ANSWER_BYTES: usize = 16 * 1024;
+pub use avibe_runtime_host::instance_client::transport::DIRECT_RENDEZVOUS_LIMIT as MAX_ANSWER_BYTES;
+/// The instance's rendezvous route (docs/plans/remote-direct-phase1.md).
+pub use avibe_runtime_host::instance_client::transport::DIRECT_RENDEZVOUS_PATH as PATH;
 /// The script gives up after this long. `Client::refresh` allows five
 /// seconds for the whole fetch, so the script's own refusal comes first.
 pub const DEADLINE_MILLISECONDS: u32 = 4_000;
@@ -82,6 +82,10 @@ impl Request {
             url: format!("{origin}{PATH}"),
             body: body.to_string(),
         })
+    }
+
+    pub(super) fn native_body(&self) -> Option<serde_json::Value> {
+        serde_json::from_str(&self.body).ok()
     }
 
     pub fn origin(&self) -> &str {

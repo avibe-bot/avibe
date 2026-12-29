@@ -435,6 +435,23 @@ jobs:
         timeout-minutes: 5
         run: cargo test --locked --workspace --all-features --lib direct::interop::desktop_direct_real_sidecar -- --ignored --exact
 
+      - name: Verify LAN opening and late promotion on a native interface
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix=direct::opening_tests::
+          log="$RUNNER_TEMP/direct-opening-tests.log"
+          cargo test --locked -p avibe-desktop --all-features --lib "$prefix" -- \
+            --ignored --test-threads=1 | tee "$log"
+          for case in cold_lan_first_navigation route_deadline_and_late_direct \
+                      unchanged_renewal_keeps_the_lan_link_and_its_relay_grant; do
+            if ! grep -Fxq "test $prefix$case ... ok" "$log"; then
+              echo "::error::The native LAN test did not run and pass: $case"
+              exit 1
+            fi
+          done
+
       # A real WebView with no window (WKWebView on macOS, WebView2 on
       # Windows) on loopback pages: the rendezvous is the instance's own and
       # out of page script's reach, a service worker and a redirect are

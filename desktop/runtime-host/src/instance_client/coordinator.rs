@@ -17,7 +17,7 @@ use super::{
     protocol::*,
     selection::{Recheck, Selection},
     storage::{ConnectionRecord, ConnectionStore, Credentials, InstanceRecency},
-    transport::{Epoch, NativeSession, Transport},
+    transport::{Epoch, NativeRendezvous, NativeSession, Transport},
 };
 mod claim_binding;
 pub use claim_binding::{AccountRecoveryRequest, RecoveryDelivery, RecoveryWork};
@@ -87,6 +87,7 @@ pub trait ClientView: Send + Sync {
         epoch: Epoch,
         target: ClientTarget,
         cookies: Vec<cookie::Cookie<'static>>,
+        rendezvous: NativeRendezvous,
     ) -> Result<(), ClientError>;
     /// Cancel presentation and restore the last committed route, without auth.
     async fn restore(
@@ -1017,8 +1018,20 @@ impl Coordinator {
             .as_mut()
             .ok_or_else(|| ClientError::new("invalid_action"))?;
         let target = selection.target()?;
+        let account = working
+            .state
+            .account
+            .identity
+            .as_ref()
+            .ok_or_else(|| ClientError::new("authentication_required"))?;
+        let rendezvous = NativeRendezvous::new(account.id.clone(), selection.session.clone());
         self.view
-            .commit(epoch.clone(), target.clone(), selection.session.runtime_cookies()?)
+            .commit(
+                epoch.clone(),
+                target.clone(),
+                selection.session.runtime_cookies()?,
+                rendezvous,
+            )
             .await?;
         epoch.check()?;
         working.state.connection = ConnectionState {

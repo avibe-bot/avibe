@@ -86,6 +86,21 @@ impl Offer {
         addr
     }
 
+    pub(super) fn lan_bootstrap(&self) -> Option<EndpointAddr> {
+        let mut addresses = self.candidates.iter().copied().filter(|address| lan(*address));
+        let first = addresses.next()?;
+        let mut endpoint = addresses.fold(EndpointAddr::new(self.id).with_ip_addr(first), |endpoint, address| {
+            endpoint.with_ip_addr(address)
+        });
+        // iroh needs the peer's relay address as well as a configured relay
+        // transport to add a backup path to this connection. An unchanged
+        // grant will renew it in place after opening.
+        if let Some(relay) = &self.relay {
+            endpoint = endpoint.with_relay_url(relay.home());
+        }
+        Some(endpoint)
+    }
+
     /// Judges an authenticated connection by its selected path alone: iroh
     /// sends application data on that one. A path that is open and not
     /// selected, whatever its address, neither ends the link nor names it.

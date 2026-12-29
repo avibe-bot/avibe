@@ -15,7 +15,10 @@ use super::{
     Client, RefreshOutcome,
 };
 use crate::instance_client;
-use avibe_runtime_host::instance_client::protocol::{ClientAction, ClientRequest, ClientTarget};
+use avibe_runtime_host::instance_client::{
+    protocol::{ClientAction, ClientRequest, ClientTarget},
+    transport::{Epoch, NativeRendezvous},
+};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, OnceLock},
@@ -38,6 +41,8 @@ const MENU_CONNECTION: &str = "direct-connection";
 
 /// How often a session looks at the clock, to notice that the computer slept.
 const GLANCE: Duration = Duration::from_secs(30);
+pub(crate) const OPENING_BUDGET: Duration = Duration::from_secs(3);
+const PREPARE_LIMIT: Duration = Duration::from_secs(12);
 /// How often open windows are looked at while any session exists.
 const LOOK: Duration = Duration::from_secs(5);
 /// How often the app is looked at while another computer's instance is on
@@ -355,7 +360,12 @@ async fn look(app: &AppHandle, state: &Arc<Direct>) {
 /// ends, so the work handed over here asks `still` there, at its turn: if
 /// the session has ended it does nothing, and if it has not, the taking-off
 /// that may follow is queued behind it.
-fn route_window(app: &AppHandle, state: &Arc<Direct>, effect: Effect) -> Option<Effect> {
+fn route_window(
+    app: &AppHandle,
+    state: &Arc<Direct>,
+    effect: Effect,
+    ack: Option<oneshot::Sender<bool>>,
+) -> Option<Effect> {
     let still = |session: u64, window: &str| {
         let (state, window) = (state.clone(), window.to_owned());
         move || lock(&state.wiring).routes(session, &window)
@@ -369,7 +379,7 @@ fn route_window(app: &AppHandle, state: &Arc<Direct>, effect: Effect) -> Option<
                 route(state, session).zip(pages::register(state, session, &window))
             {
                 let still = still(session, &window);
-                let taken = route_taken(app, state, session, &window);
+                let taken = route_taken(app, state, session, &window, ack);
                 native::install(app, window, host, material, registration, still, taken);
             }
             None
@@ -379,7 +389,8 @@ fn route_window(app: &AppHandle, state: &Arc<Direct>, effect: Effect) -> Option<
                 route(state, session).zip(pages::register(state, session, &window))
             {
                 let still = still(session, &window);
-                native::answer(app, window, material, registration, still);
+                let taken = route_taken(app, state, session, &window, ack);
+                native::answer(app, window, material, registration, still, taken);
             }
             None
         }
@@ -405,20 +416,28 @@ fn route_window(app: &AppHandle, state: &Arc<Direct>, effect: Effect) -> Option<
 /// session routes: its page is told the tunnel, which is what it is on, and
 /// what it was registered as with the listener is revoked (`pages::refresh`).
 /// The session's next answer tries it again (`Wiring::probed`).
-fn route_taken(app: &AppHandle, state: &Arc<Direct>, session: u64, window: &str) -> impl FnOnce(bool) + Send + 'static {
+fn route_taken(
+    app: &AppHandle,
+    state: &Arc<Direct>,
+    session: u64,
+    window: &str,
+    ack: Option<oneshot::Sender<bool>>,
+) -> impl FnOnce(bool) + Send + 'static {
     let (app, state, window) = (app.clone(), state.clone(), window.to_owned());
     move |taken| {
-        if taken {
-            return;
+        if !taken {
+            lock(&state.wiring).route_refused(session, &window);
+            eprintln!("desktop direct: a window did not take its route");
+            pages::refresh(&app, &state, false);
         }
-        lock(&state.wiring).route_refused(session, &window);
-        eprintln!("desktop direct: a window did not take its route");
-        pages::refresh(&app, &state, false);
+        if let Some(ack) = ack {
+            let _ = ack.send(taken);
+        }
     }
 }
 
 async fn perform(app: &AppHandle, state: &Arc<Direct>, effect: Effect) {
-    let Some(effect) = route_window(app, state, effect) else {
+    let Some(effect) = route_window(app, state, effect, None) else {
         return;
     };
     match effect {
@@ -432,7 +451,7 @@ async fn perform(app: &AppHandle, state: &Arc<Direct>, effect: Effect) {
             // the client is: it closes the listener and everything through
             // it, and both routes then fail over to the tunnel.
             for window in detach {
-                native::detach(app, window).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), native::detach(app, window)).await;
             }
             if let Some(stop) = lock(&state.stops).remove(&session) {
                 let _ = stop.send(());
@@ -695,17 +714,23 @@ async fn open(app: &AppHandle, state: &Arc<Direct>, runtime: &str) {
         return;
     };
     let session = lock(&state.wiring).open(shown.target, material, Some(runtime), Instant::now());
-    start(app, state, session, client);
+    start(app, state, session, client, None);
 }
 
-fn start(app: &AppHandle, state: &Arc<Direct>, session: u64, client: Client) {
+struct OpeningAsk {
+    auth: NativeRendezvous,
+    settled: oneshot::Sender<()>,
+    published: oneshot::Receiver<()>,
+}
+
+fn start(app: &AppHandle, state: &Arc<Direct>, session: u64, client: Client, opening: Option<OpeningAsk>) {
     let (stop, stopped) = oneshot::channel();
     lock(&state.stops).insert(session, stop);
     let ask = Arc::new(Notify::new());
     lock(&state.asks).insert(session, ask.clone());
     pages::session_started(app, state, session, &client);
     eprintln!("desktop direct: a session started");
-    tauri::async_runtime::spawn(run(app.clone(), state.clone(), session, client, stopped, ask));
+    tauri::async_runtime::spawn(run(app.clone(), state.clone(), session, client, stopped, ask, opening));
 }
 
 /// What a rendezvous request says about the tunnel, whatever came of it:
@@ -732,6 +757,7 @@ async fn run(
     mut client: Client,
     mut stopped: oneshot::Receiver<()>,
     ask_now: Arc<Notify>,
+    opening: Option<OpeningAsk>,
 ) {
     let mut lifetime = client.listener_lifetime();
     // The local listener deliberately survives the loss of a QUIC connection.
@@ -739,7 +765,39 @@ async fn run(
     let mut pace = Pace::default();
     let mut due = Instant::now();
     let mut glanced = (Instant::now(), SystemTime::now());
+    let mut cancelled = false;
+    if let Some(OpeningAsk {
+        auth,
+        settled,
+        published,
+    }) = opening
+    {
+        let probing = client.prepare_lan(|endpoint| async move {
+            let origin = origin_of(auth.origin().as_str())?;
+            let request = Request::new(&origin, &endpoint)?;
+            let (status, bytes) = auth.ask(request.native_body()?).await.ok()?;
+            (status == 200).then(|| String::from_utf8(bytes).ok()).flatten()
+        });
+        let result = tokio::select! {
+            biased;
+            _ = &mut stopped => { cancelled = true; false },
+            _ = published => false, // The published page owns subsequent requests.
+            result = tokio::time::timeout(PREPARE_LIMIT, probing) => result.unwrap_or(false),
+        };
+        let effects = lock(&state.wiring).probed(session, result);
+        for effect in effects {
+            perform(&app, &state, effect).await;
+        }
+        pages::refresh(&app, &state, false);
+        let _ = settled.send(());
+        if result {
+            due = pace.next(&RefreshOutcome::Renewed, Instant::now());
+        }
+    }
     let ended = loop {
+        if cancelled {
+            break false;
+        }
         tokio::select! {
             biased;
             _ = &mut stopped => break false,
@@ -906,82 +964,160 @@ pub(crate) struct AtCreation {
     pub arguments: Option<String>,
 }
 
-/// The main window's instance view for `destination` is about to be created,
-/// on the main thread. When its instance gets a route before its first load
-/// (`Wiring::starts_at_creation`: where a window is routed live, every
-/// instance that may have a session; where a route is given at creation,
-/// one that has answered a rendezvous before or whose choice is "the direct
-/// path and the relay only"), this starts its client and returns the route,
-/// which `window_created` puts in place before the view's first load. Until
-/// a direct link is up, the client's listener carries the view on the
-/// tunnel.
-///
-/// Otherwise `None`, and the view is created as it always was: also when
-/// the instance is not in the account's list yet, when no client can be
-/// started (no loopback port), or from a thread that runs the async
-/// runtime. Such a view is asked from once it is open (`Effect::Open`) and
-/// routed with the first answer. (A direct-only instance whose view is made
-/// without a route is opened again, or has its choice set back, at the next
-/// look: `Wiring::reconcile`.)
-pub(crate) fn instance_view_route(app: &AppHandle, destination: &url::Url) -> Option<AtCreation> {
+/// Route registration must finish before we send the WebView anywhere. Once
+/// it is installed, missing the LAN budget keeps that same listener on the
+/// public leg while its single worker finishes the probe.
+pub(crate) async fn wait_for_opening_route(
+    deadline: Instant,
+    attached: oneshot::Receiver<bool>,
+    settled: oneshot::Receiver<()>,
+) -> bool {
+    if !matches!(tokio::time::timeout_at(deadline, attached).await, Ok(Ok(true))) {
+        return false;
+    }
+    let _ = tokio::time::timeout_at(deadline, settled).await;
+    true
+}
+
+/// The route belongs to a hidden candidate until its native commit. Dropping
+/// the candidate fences queued platform callbacks and stops its one Client.
+pub(crate) struct PreparedRoute {
+    app: AppHandle,
+    state: Arc<Direct>,
+    session: u64,
+    arguments: Option<String>,
+    settled: Option<oneshot::Receiver<()>>,
+    published: Option<oneshot::Sender<()>>,
+}
+
+impl PreparedRoute {
+    pub fn route(&self) -> AtCreation {
+        AtCreation {
+            session: Some(self.session),
+            arguments: self.arguments.clone(),
+        }
+    }
+
+    pub fn allows(&self, window: &str) -> bool {
+        lock(&self.state.wiring).routes(self.session, window)
+    }
+
+    pub fn settled(&mut self) -> oneshot::Receiver<()> {
+        self.settled.take().expect("opening only waits once")
+    }
+
+    pub fn published(mut self) {
+        lock(&self.state.wiring).finish_preflight(self.session);
+        if let Some(published) = self.published.take() {
+            let _ = published.send(());
+        }
+        pages::published(&self.app, &self.state, self.session);
+        self.state.wake.notify_one();
+    }
+}
+
+impl Drop for PreparedRoute {
+    fn drop(&mut self) {
+        if self.published.is_some() {
+            let effects = lock(&self.state.wiring).cancel_preflight(self.session);
+            cancel_candidates(&self.app, &self.state, effects);
+        }
+    }
+}
+
+/// The committing generation is invalidated before waiting for the window lock.
+pub(crate) fn invalidate_opening(app: &AppHandle) {
+    if let Some(state) = direct(app) {
+        let effects = lock(&state.wiring).cancel_stale_preflights();
+        cancel_candidates(app, &state, effects);
+    }
+}
+
+fn cancel_candidates(app: &AppHandle, state: &Arc<Direct>, effects: Vec<Effect>) {
+    for effect in effects {
+        let Effect::Retire { session, .. } = &effect else {
+            continue;
+        };
+        // The hidden candidate is being discarded. Fence admission now, even
+        // if a platform detach or a credential callback has not returned.
+        pages::session_ending(state, *session);
+        if let Some(stop) = lock(&state.stops).remove(session) {
+            let _ = stop.send(());
+        }
+        let (app, state) = (app.clone(), state.clone());
+        tauri::async_runtime::spawn(async move { perform(&app, &state, effect).await });
+    }
+}
+
+pub(crate) async fn prepare_opening(
+    app: &AppHandle,
+    instance: String,
+    auth: NativeRendezvous,
+    epoch: Epoch,
+    deadline: Instant,
+) -> Option<PreparedRoute> {
     let state = direct(app).filter(|state| state.available)?;
-    let target = target_at(app, destination)?;
+    let target = Target {
+        account: auth.account().to_owned(),
+        origin: origin_of(auth.origin().as_str())?,
+        instance,
+    };
     let host = target.host()?.to_owned();
-    // The system's settings are read, and the listener is bound, here and
-    // now, so the route is there before the view asks for anything. Never
-    // from a thread that is running the async runtime.
-    if tokio::runtime::Handle::try_current().is_ok() {
+    if !lock(&state.wiring).starts_at_creation(&target) {
         return None;
     }
-    {
-        let rules_out = tauri::async_runtime::block_on(system_proxy_rules_out(&host));
+    let client = tokio::time::timeout_at(deadline, async {
+        if system_proxy_rules_out(&host).await {
+            return None;
+        }
+        Some(Client::new(&host, target.instance.clone()).await?.built_as(&build(app)))
+    })
+    .await
+    .ok()
+    .flatten()?;
+    let (session, arguments) = {
         let mut wiring = lock(&state.wiring);
-        wiring.system_proxy(rules_out);
+        epoch.check().ok()?;
         if !wiring.starts_at_creation(&target) {
             return None;
         }
-    }
-    let exclusive = lock(&state.wiring).only(&target);
-    let client = tauri::async_runtime::block_on(Client::new(&host, target.instance.clone()))?.built_as(&build(app));
-    let material = material(&client, exclusive)?;
-    // Where the route is the window's arguments, there is none without them.
-    let arguments = native::arguments(&host, &material);
-    if arguments.is_none() && lock(&state.wiring).routes_at_creation() {
+        let material = material(&client, wiring.only(&target))?;
+        let arguments = native::arguments(&host, &material);
+        if arguments.is_none() && wiring.routes_at_creation() {
+            return None;
+        }
+        let session = wiring.preflight(target, material, epoch.clone(), Instant::now());
+        (session, arguments)
+    };
+    let (settled_tx, settled) = oneshot::channel();
+    let (published, published_rx) = oneshot::channel();
+    start(
+        app,
+        &state,
+        session,
+        client,
+        Some(OpeningAsk {
+            auth,
+            settled: settled_tx,
+            published: published_rx,
+        }),
+    );
+    if epoch.check().is_err() || lock(&state.wiring).route(session).is_none() {
+        invalidate_opening(app);
+        // Invalidation may have removed the wiring before start added the sender.
+        if let Some(stop) = lock(&state.stops).remove(&session) {
+            let _ = stop.send(());
+        }
         return None;
     }
-    let session = lock(&state.wiring).open(target, material, None, Instant::now());
-    start(app, &state, session, client);
     state.wake.notify_one();
-    Some(AtCreation {
-        session: Some(session),
+    Some(PreparedRoute {
+        app: app.clone(),
+        state,
+        session,
         arguments,
-    })
-}
-
-/// The signed-in instance whose document `destination` is, by its origin.
-fn target_at(app: &AppHandle, destination: &url::Url) -> Option<Target> {
-    let origin = origin_of(destination.as_str())?;
-    let client = app.try_state::<instance_client::Client>()?;
-    let state = client.coordinator.state();
-    let account = state.account.identity?.id;
-    let listed = state
-        .catalog
-        .instances
-        .iter()
-        .find(|instance| origin_of(&instance.url).as_deref() == Some(origin.as_str()))
-        .map(|instance| instance.id.clone());
-    let committed = match state.connection.committed {
-        ClientTarget::Remote {
-            instance_id,
-            canonical_origin,
-            ..
-        } if canonical_origin == origin => Some(instance_id),
-        _ => None,
-    };
-    Some(Target {
-        account,
-        origin,
-        instance: listed.or(committed)?,
+        settled: Some(settled),
+        published: Some(published),
     })
 }
 
@@ -1055,11 +1191,15 @@ async fn shared_route(state: &Arc<Direct>, account: &str, origin: &str) -> Optio
 
 /// The window `route` was made for now exists. Called before the window is
 /// sent to its instance, so its route is in place for its first request.
-pub(crate) fn window_created(app: &AppHandle, window: &str, route: AtCreation) {
+pub(crate) fn window_created(app: &AppHandle, window: &str, route: AtCreation, ack: oneshot::Sender<bool>) {
     let Some(state) = direct(app) else { return };
     let Some(session) = route.session else { return };
     let effects = lock(&state.wiring).window_created(session, window);
-    route_windows(app, &state, effects);
+    let mut ack = Some(ack);
+    for effect in effects {
+        let _ = route_window(app, &state, effect, ack.take());
+    }
+    pages::refresh(app, &state, false);
 }
 
 /// An app window opened from the instance view at `origin` now exists, with
@@ -1084,7 +1224,7 @@ pub(crate) fn app_window_created(app: &AppHandle, window: &str, origin: &url::Ur
 /// A new window is only ever routed; nothing else follows from it.
 fn route_windows(app: &AppHandle, state: &Arc<Direct>, effects: Vec<Effect>) {
     for effect in effects {
-        let _ = route_window(app, state, effect);
+        let _ = route_window(app, state, effect, None);
     }
     pages::refresh(app, state, false);
 }
