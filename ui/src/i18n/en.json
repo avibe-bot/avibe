@@ -10957,6 +10957,15 @@
   "archived": {
     "title": "Archived",
     "entry": "Archived · {{count}}",
+    "headerCount_one": "{{count}} archived",
+    "headerCount_other": "{{count}} archived",
+    "searchCount_one": "{{count}} matching",
+    "searchCount_other": "{{count}} matching",
+    "searchLabel": "Search archived sessions",
+    "searchPlaceholder": "Search by title, partner, or project…",
+    "searchEmpty": "No matching archived sessions.",
+    "searchClear": "Clear search",
+    "refreshFailed": "Couldn't refresh the list.",
     "empty": "No archived sessions.",
     "partnerInProject": "{{partner}} · {{project}}"
   },
