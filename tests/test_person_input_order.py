@@ -1,6 +1,7 @@
 """MESSAGE-DELIVERY-358: a partner hears ordinary inputs in reservation order."""
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import event
@@ -8,13 +9,37 @@ from sqlalchemy import event
 from core.im_input import admit_room_input
 from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
 from core.services.agent_steering import SteerOutcome, result
-from storage import message_deliveries as store
+from core.session_turns import DeliveryRequest, _InFlightTerminalize, _PendingNativeStart
+from storage import message_deliveries as store, rooms, topic_list_setting
+from storage.models import agent_sessions, agents
+from storage.workbench_sessions_service import create_partner_topic
 from tests.test_session_delivery_fsm import _activate, _context, _fsm_schema_template, _row, managers  # noqa: F401
 
 SID = "ses_fsm"
 
 
-def _reserve(engine, word, source="web_composer", *, later=False):
+@pytest.fixture(params=["main", "topic"])
+def room(managers, request):  # noqa: F811
+    """Resolve a real topic and its main chat on the managers' isolated database."""
+    manager, _, engine, _, _ = managers
+    # Vibey starts carry typed room entries, not the Codex fixture's JSON bag.
+    manager._run = AsyncMock(return_value=None)
+    with engine.begin() as conn:
+        conn.execute(agents.insert().values(
+            id="partner", name="FSM", normalized_name="fsm", backend="vibey", enabled=1, source="custom",
+            metadata_json='{"bot":{"handle":"fsm"}}', created_at="2026-01-01", updated_at="2026-01-01",
+        ))
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(
+            agent_id="partner", agent_backend="vibey", metadata_json='{"kind":"bot"}',
+        ))
+        if request.param == "main":
+            return SID
+        if not topic_list_setting.enabled(conn):
+            topic_list_setting.update_settings(conn, {"enabled": True})
+        return create_partner_topic(conn, agent_id="partner", title="Orders", project_id=None, opened_from=None)
+
+
+def _reserve(engine, word, source="web_composer", *, later=False, room=SID):
     with engine.begin() as conn:
         # Neither a client identifier nor the alphabet says which came first.
         did = "msg_z" if word == "Alpha" else "msg_a" + word
@@ -22,10 +47,12 @@ def _reserve(engine, word, source="web_composer", *, later=False):
             origin = {"platform": "slack", "sender_id": "member", "room": "channel", "message_id": "external",
                       "role": "admin", "is_reply": False, "body_chars": len(word)}
             return admit_room_input(conn, SID, origin, "external", word, did).delivery
+        where = rooms.place(conn, room)
+        assert where.person == SID
         return admit_input(conn, InputEnvelope(
-            session_id=SID, scope_id=None, sender=InputSender("user", id=source), kind="user",
+            session_id=where.person, room_id=where.topic, scope_id=None, sender=InputSender("user", id=source), kind="user",
             provenance=InputProvenance(source=source), dispatch_text=word, text=word, to_bot=True, next_turn=later,
-        ), delivery_id=did).delivery
+        ), delivery_id=rooms.heard_id(room, did)).delivery
 
 
 def _send(manager, row):
@@ -44,12 +71,13 @@ def _listen(manager, heard):
     ("surface", "web_composer"), ("web_composer", "surface"), ("web_composer", "web_composer"),
     ("slack", "web_composer"), ("web_composer", "slack"),
 ])
-async def test_lookup_finishes_out_of_order(managers, first, second):  # noqa: F811
+async def test_lookup_finishes_out_of_order(managers, room, first, second):  # noqa: F811
     manager, _, engine, _, _ = managers
-    await _activate(manager)
+    tid, _ = await _activate(manager)
+    _mark_speech(engine, tid)
     heard = []
     _listen(manager, heard)
-    older, newer = _reserve(engine, "Alpha", first), _reserve(engine, "Beta", second)
+    older, newer = _reserve(engine, "Alpha", first, room=room), _reserve(engine, "Beta", second, room=room)
 
     async def delayed_wake():
         await asyncio.sleep(.4)
@@ -58,6 +86,116 @@ async def test_lookup_finishes_out_of_order(managers, first, second):  # noqa: F
     await asyncio.wait_for(asyncio.gather(delayed_wake(), _send(manager, newer)), 3)
     assert heard == [older["dispatch_text"], newer["dispatch_text"]]
     assert [_row(engine, r["id"])["state"] for r in (older, newer)] == ["accepted", "accepted"]
+
+
+def _mark_speech(engine, tid):
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE session_turns SET terminal_evidence_json=? WHERE id=?",
+                             ('{"speaks_by_send":true}', tid))
+
+
+async def test_unmarked_turn_leaves_topic_for_next_turn(managers, room):  # noqa: F811
+    manager, _, engine, _, _ = managers
+    tid, _ = await _activate(manager)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE session_turns SET terminal_evidence_json='{}' WHERE id=?", (tid,))
+    heard = []
+    _listen(manager, heard)
+    older = _reserve(engine, "Alpha", room=room)
+    await _send(manager, older)
+    await asyncio.wait_for(_send(manager, _reserve(engine, "Beta")), 2)
+    assert heard == (["Alpha", "Beta"] if room == SID else ["Beta"])
+    assert _row(engine, older["id"])["state"] == ("accepted" if room == SID else "queued")
+
+
+@pytest.mark.parametrize("path", ["pending", "runtime", "restart"])
+async def test_serial_consumer_uses_insertion_not_clock(managers, room, path):  # noqa: F811
+    """Only one worker per Session: the predecessor can be beyond its first page."""
+    manager, _, engine, _, _ = managers
+    if path == "pending":
+        context = _context()
+        tid = (await manager.deliver(DeliveryRequest(SID, "p3", "start"), context=context)).turn_id
+        manager._active_identity = lambda *args: None
+    else:
+        tid, context = await _activate(manager)
+    _mark_speech(engine, tid)
+    heard = []
+    _listen(manager, heard)
+    rows = [_reserve(engine, "Alpha", "slack"), _reserve(engine, "Beta", room=room), _reserve(engine, "C", room=room)]
+    with engine.begin() as conn:
+        for row, suffix in zip(rows, ["Z", ".700000Z", ".800000Z"]):
+            conn.exec_driver_sql("UPDATE message_deliveries SET submitted_at=? WHERE id=?",
+                                 ("2026-12-12T10:00:05" + suffix, row["id"]))
+    if path == "pending":
+        for row in rows:
+            assert (await asyncio.wait_for(_send(manager, row), 1)).state == "pending_steer"
+        with engine.begin() as conn:
+            turn = store.get_turn(conn, tid)
+            assert turn["state"] == "starting"
+            assert store.bind_native_start(conn, tid, expected_version=turn["version"], runtime_key="runtime",
+                                           runtime_turn_id="active", native_turn_id="native")
+        # Recovery can try to drain while the native-start handler prepares
+        # the first steer outside the writer. Only that handler may advance.
+        reached, release = asyncio.Event(), asyncio.Event()
+
+        async def prepare(batch):
+            if batch[0]["id"] == rows[0]["id"]:
+                reached.set()
+                await release.wait()
+
+        manager._steer_input_metadata = prepare
+        drain = asyncio.create_task(manager._run_pending_steers(SID, tid, context))
+        try:
+            await asyncio.wait_for(reached.wait(), 2)
+            await asyncio.wait_for(manager._run_pending_steers(SID, tid, context), 1)
+            assert not heard
+        finally:
+            release.set()
+            await asyncio.wait_for(drain, 2)
+    elif path == "runtime":
+        for expected in rows:
+            [observation], _ = manager.scan_runtime_delivery_recovery(limit=1, occupied=frozenset())
+            assert observation.delivery_id == expected["id"]
+            assert await manager.recover_runtime_delivery_observation(observation)
+    else:
+        await asyncio.wait_for(manager.recover_durable_delivery_state(SID), 2)
+    assert heard == [r["dispatch_text"] for r in rows]
+
+
+@pytest.mark.parametrize("barrier", ["native", "terminal", "reset"])
+async def test_wait_rejoins_turn_lifecycle(managers, barrier):  # noqa: F811
+    manager, _, engine, _, _ = managers
+    tid, _ = await _activate(manager)
+    heard = []
+    _listen(manager, heard)
+    older, newer = _reserve(engine, "Alpha"), _reserve(engine, "Beta")
+
+    async def waiting():
+        while older["id"] not in manager._input_waiters:
+            await asyncio.sleep(.01)
+
+    b = asyncio.create_task(_send(manager, newer))
+    release = asyncio.Event()
+    try:
+        await asyncio.wait_for(waiting(), 2)
+        if barrier == "native":
+            manager._pending_native_starts[tid] = _PendingNativeStart(
+                SID, tid, "runtime", asyncio.create_task(release.wait()), asyncio.Event(),
+            )
+        elif barrier == "terminal":
+            manager._inflight_terminals[tid] = _InFlightTerminalize(tid, SID, None, done=release)
+        else:
+            manager._resetting_conversations.add(SID)
+        with engine.begin() as conn:
+            assert store.retire_reserved(conn, SID, older["id"], reason="withdrawn")
+        if barrier != "reset":
+            await asyncio.sleep(.25)
+            assert not heard and not b.done()
+    finally:
+        release.set()
+        outcome = await asyncio.wait_for(b, 2)
+    assert outcome.state == ("queued" if barrier == "reset" else "accepted")
+    assert heard == ([] if barrier == "reset" else ["Beta"])
 
 
 @pytest.mark.parametrize("source", ["surface", "web_composer"])

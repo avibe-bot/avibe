@@ -719,6 +719,19 @@ def _partner_words(row: Mapping[str, Any]) -> bool:
     )
 
 
+def first_partner_slot(conn: Connection, candidates: Select[Any], first: dict[str, Any]) -> dict[str, Any]:
+    """Only replace a partner P1 slot, among live candidates for this Session or Turn."""
+    delivery = get_delivery(conn, first["delivery_id"]) if "delivery_id" in first else first
+    if not delivery or delivery["priority"] != "p1" or not _partner_words(delivery):
+        return first
+    query = candidates.order_by(None).where(message_deliveries.c.priority == "p1").add_columns(
+        literal_column("message_deliveries.rowid").label("seq")
+    )
+    rows = conn.execute(query).mappings()
+    earliest = min((r for r in rows if _partner_words(r)), key=lambda r: r["seq"], default=None)
+    return {k: earliest[k] for k in first} if earliest else first
+
+
 def earlier_partner_input(conn: Connection, row: dict[str, Any], turn_id: str | None) -> str | None:
     """Nearest still-unclaimed input, including a steer still preparing or awaiting its receipt.
 
@@ -4774,14 +4787,12 @@ def turn_has_unresolved_steer(conn: Connection, turn_id: str) -> bool:
 
 
 def pending_steer_for_turn(conn: Connection, turn_id: str) -> dict[str, Any] | None:
-    return _one(
-        conn,
-        select(message_deliveries)
-        .where(message_deliveries.c.current_target_turn_id == turn_id)
-        .where(message_deliveries.c.state == "pending_steer")
-        .order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
-        .limit(1),
+    candidates = select(message_deliveries).where(
+        message_deliveries.c.current_target_turn_id == turn_id,
+        message_deliveries.c.state == "pending_steer",
     )
+    first = _one(conn, candidates.order_by(message_deliveries.c.submitted_at, message_deliveries.c.id).limit(1))
+    return first_partner_slot(conn, candidates, first) if first else None
 
 
 def topic_only(conn, turn_id, *, read=False):

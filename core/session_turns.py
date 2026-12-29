@@ -1035,6 +1035,7 @@ class SessionTurnManager:
         self._inflight_terminals: dict[str, _InFlightTerminalize] = {}
         self._inflight_admissions: dict[str, _InFlightAdmission] = {}
         self._dispatching_steers: set[str] = set()
+        self._draining_pending: set[str] = set()
         self._input_waiters: weakref.WeakValueDictionary[str, asyncio.Event] = weakref.WeakValueDictionary()
         self._dispatching_interrupts: dict[str, object] = {}
         # Proof of a signal awaiting its receipt, not proof of who sent it.
@@ -5231,7 +5232,7 @@ class SessionTurnManager:
         while not event.is_set() and time.monotonic() < deadline:
             if not await self._run_off_loop(still_waiting):
                 break
-            with suppress(TimeoutError):
+            with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(event.wait(), min(0.1, deadline - time.monotonic()))
 
     async def _admit_p1(
@@ -5247,16 +5248,18 @@ class SessionTurnManager:
                 if isinstance(result, DeliveryResult):
                     return result
                 await self._wait_for_input(result, deadline)
+                # The previous native Turn may have ended or reset while we waited.
+                await self._join_session_native_start(request.session_id)
+                await self._join_session_terminal(request.session_id)
+                backend, context = self._delivery_backend(request.session_id, context)
+                if request.session_id in self._resetting_conversations:
+                    return await self._admit_p3(replace(request, priority="p3"), backend, context)
         finally:
             if request.delivery_id:
                 self._wake_next_input(request.delivery_id)
 
     async def _claim_p1(
-        self,
-        request: DeliveryRequest,
-        backend: str,
-        context: "MessageContext",
-        deadline: float,
+        self, request: DeliveryRequest, backend: str, context: "MessageContext", deadline: float,
     ) -> DeliveryResult | str:
         """Claim this input or return the earlier Delivery id to wait for."""
         if request.content is None:
@@ -5414,7 +5417,7 @@ class SessionTurnManager:
                                 raise RuntimeError("Topic input lost after writer reservation")
                             tx_delivery = waits
                         elif time.monotonic() < deadline and (previous := delivery_store.earlier_partner_input(
-                            conn, tx_delivery, current["id"] if current else None,
+                            conn, tx_delivery, observed_id if same_active else None,
                         )):
                             return previous
                         elif same_active:
@@ -11318,6 +11321,18 @@ class SessionTurnManager:
                 logger.debug("Failed to report admission receipt: %s", err)
 
     async def _run_pending_steers(
+        self, session_id: str, logical_turn_id: str, context: "MessageContext",
+    ) -> bool | None:
+        # Native start and recovery can both reach the same pending batch.
+        if logical_turn_id in self._draining_pending:
+            return False
+        self._draining_pending.add(logical_turn_id)
+        try:
+            return await self._drain_pending_steers(session_id, logical_turn_id, context)
+        finally:
+            self._draining_pending.discard(logical_turn_id)
+
+    async def _drain_pending_steers(
         self,
         session_id: str,
         logical_turn_id: str,
@@ -12153,6 +12168,17 @@ class SessionTurnManager:
             fence_rows = [
                 dict(row) for row in conn.execute(fence_candidates).mappings()
             ]
+            # The indexed page can end in the middle of a Session. Its one
+            # worker must not wait on an older input beyond that page.
+            for i, row in enumerate(fence_rows):
+                if i and row["session_id"] == fence_rows[i - 1]["session_id"]:
+                    continue
+                if row["delivery_state"] in ("reserved", "pending_steer", "steering"):
+                    candidates = fence_candidates.limit(None).add_columns(delivery_rows.c.delivery_history_json).where(
+                        delivery_rows.c.session_id == row["session_id"],
+                        delivery_rows.c.state.in_(("reserved", "pending_steer", "steering")),
+                    )
+                    fence_rows[i] = delivery_store.first_partner_slot(conn, candidates, row)
 
         by_session: dict[str, dict[str, Any]] = {}
         for row in turn_rows + fence_rows + open_rows:
