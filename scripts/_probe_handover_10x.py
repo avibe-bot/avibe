@@ -367,13 +367,22 @@ def main() -> int:
             "/api/sessions",
             {"project_id": project_id, "agent_backend": "vibey", "agent_name": "vibey", "model": row3.MID, "title": "h10x-sender"},
         )["id"]
-        # Warm main partner + OpenCode session
-        api.call("GET", "/api/sessions/main")
+        # Warm main partner (`ses_main`), pin model, wait until idle
+        main_resp = api.call("GET", "/api/sessions/main")
+        main_sess = main_resp.get("session") if isinstance(main_resp.get("session"), dict) else main_resp
+        if main_sess.get("id") != "ses_main":
+            raise RuntimeError(f"unexpected_main_session:{main_resp}")
+        api.call("PATCH", "/api/sessions/ses_main", {"model": row3.MID})
         warm_tok = f"h10x_warm_{uuid.uuid4().hex[:8]}"
         warm_plan = upstream.register(warm_tok, hold_on_first_hit=False)
-        api.call("POST", "/api/sessions/main/messages", {"text": f"Warmup ROW6_TOKEN:{warm_tok}"})
+        api.call("POST", "/api/sessions/ses_main/messages", {"text": f"Warmup ROW6_TOKEN:{warm_tok}"})
         if not warm_plan.completed.wait(timeout=60.0):
             raise RuntimeError("warmup_timeout")
+        row3.wait_until(
+            lambda: api.call("GET", "/api/sessions/ses_main/turn-state").get("foreground") == "idle",
+            timeout=30.0,
+            label="main_warmup_idle",
+        )
 
         src_id = (api.call("GET", "/api/models/sources").get("sources") or [])[0]["id"]
         oc_work_dir = case_root / "oc_work"
@@ -578,6 +587,16 @@ def main() -> int:
                 )
                 report["hops"].append(hop_rec)
                 raise RuntimeError(f"hop{hop}_timeout_neither_ready_nor_handover_failed")
+
+            # Read desktop-handover.json after every hop (both good and failed, per #6982)
+            handover_json_path = avibe_home / "runtime" / "desktop-handover.json"
+            if handover_json_path.is_file():
+                try:
+                    hop_rec["desktop_handover_json"] = json.loads(handover_json_path.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    hop_rec["desktop_handover_json_error"] = repr(exc)
+            else:
+                hop_rec["desktop_handover_json"] = None
 
             # Verify staged workload & OpenCode finished once after V2 is up!
             row3.verify_partner_workload_completed_once(
