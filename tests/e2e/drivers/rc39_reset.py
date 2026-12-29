@@ -26,6 +26,10 @@ FAILED = 'question-while-unreadable-611'
 AFTER = 'question-after-cut-612'
 BACK = 'question-after-rollback-613'
 FIXTURE = 'synthetic-file-result-614'
+READ_ID = 'toolu_read_fixture'
+SEED_ANSWER = 'seed-reply-615'
+TAGS = {OLD: 'old', FAILED: 'failed', AFTER: 'fresh', BACK: 'back', FIXTURE: 'file',
+        READ_ID: 'call', SEED_ANSWER: 'old-reply'}
 
 
 def mark(stage, **facts):
@@ -63,22 +67,41 @@ class Model(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        if self.path.split('?')[0].endswith('/count_tokens'):
+        path = self.path.split('?')[0]
+        count = path.endswith('/count_tokens')
+        messages = body.get('messages') or []
+        transcript = json.dumps(messages)
+        wire = json.dumps(body)
+        seen = {x for x in TAGS if x in transcript}
+        offered = any(t.get('name') == 'read' for t in body.get('tools') or [])
+        results = [b for m in messages if m.get('role') == 'user' and isinstance(m.get('content'), list)
+                   for b in m['content'] if b.get('type') == 'tool_result']
+        paired = (len(results) == 1 and results[0].get('tool_use_id') == READ_ID
+                  and not results[0].get('is_error') and FIXTURE in json.dumps(results[0].get('content')))
+        with self.server.lock:
+            phase = self.server.phase
+            seq = len(self.server.posts) + 1
+            send = path.endswith('/messages')
+            labels = [label for value, label in TAGS.items() if value in wire]
+            self.server.posts.append((phase, labels))
+            # Setup probes and title requests must never spend the scripted read.
+            chat = send and offered and bool(seen)
+            tool = chat and phase == 'seed' and seen == {OLD} and not results and not self.server.seen
+            if chat:
+                self.server.seen.append((seen, bool(tool), paired))
+            mark('wire', phase=phase, post=seq, send=send, count=count, tags=labels, read_offered=offered,
+                 issue_read=tool, results=len(results), paired=paired, stream=bool(body.get('stream')))
+        if count:
             return self.emit({'input_tokens': 20})
-        if not self.path.split('?')[0].endswith('/messages'):
+        if not send:
             return self.send_error(404)
-        transcript = json.dumps(body['messages'])
-        seen = {x for x in (OLD, FAILED, AFTER, BACK, FIXTURE) if x in transcript}
-        self.server.seen.append(seen)
-        seq = len(self.server.seen)
-        tool = OLD in seen and seq == 1
         reason = 'tool_use' if tool else 'end_turn'
         if tool:
-            block = dict(type='tool_use', id='toolu_read_fixture', name='read', input={})
+            block = dict(type='tool_use', id=READ_ID, name='read', input={})
             delta = dict(type='input_json_delta', partial_json=json.dumps({'path': str(self.server.fixture)}))
         else:
             block = dict(type='text', text='')
-            delta = dict(type='text_delta', text=f'fixture-answer-{seq}')
+            delta = dict(type='text_delta', text=SEED_ANSWER if chat and paired else f'fixture-answer-{seq}')
         message = dict(id=f'msg_fixture_{seq}', type='message', role='assistant', model=MODEL, content=[],
                        stop_reason=None, stop_sequence=None, usage=dict(input_tokens=20, output_tokens=1))
         if not body.get('stream'):
@@ -151,7 +174,7 @@ import asyncio, importlib.metadata
 from storage.db import get_cached_sqlite_engine
 from storage.agent_transcript import SQLiteTranscriptStore
 from core.agent_core.harness.projection import is_conversation_reset
-assert importlib.metadata.version('avibe-os') == '3.2.15rc36'
+assert importlib.metadata.version('avibe-os') == '3.2.15rc38'
 snapshot = asyncio.run(SQLiteTranscriptStore(get_cached_sqlite_engine()).load_for_run('ses_main'))
 assert sum(is_conversation_reset(row) for row in snapshot.entries) == 1
 assert 'question-after-cut-612' in repr([r.message for r in snapshot.entries])
@@ -200,7 +223,18 @@ def run(args, home, model):
     sandbox.idp.start()
     base_env = inst._child_env
 
-    def boot(python, source, initial):
+    def stop_for_hop():
+        processes = tuple(inst._processes)
+        inst.stop()
+        assert len(processes) == 2 and all(p.poll() is not None for p in processes)
+        # Require the new controller to create its own dispatch socket in the same synthetic home.
+        inst._sock_dir = tempfile.TemporaryDirectory(prefix='r10-hop-')
+        inst.dispatch_socket_path = Path(inst._sock_dir.name) / 'd.sock'
+
+    def boot(hop):
+        current = hop == 'upgrade'
+        python = sys.executable if current else args.old_python
+        source = current and args.mode == 'source'
         smoke.REPO_ROOT = ROOT if source else home
 
         def env(tag):
@@ -225,14 +259,14 @@ def run(args, home, model):
                 raise RuntimeError(stage)
 
         if not source:
-            version = '3.2.15rc39' if initial else '3.2.15rc36'
+            version = '3.2.15rc39' if current else '3.2.15rc38'
             child('wheel-origin', 'import core, storage, vibe, importlib.metadata, sys, pathlib\n'
                   f'assert importlib.metadata.version("avibe-os") == {version!r}\n'
                   'assert all(pathlib.Path(m.__file__).is_relative_to(sys.prefix) for m in (core, storage, vibe))')
-        if initial:
+        if hop == 'start':
             child('stage-engine', 'from vibe.model_hub_runtime.installer import EngineRuntimeManager; EngineRuntimeManager().ensure()', stage_engine=True)
             child('seed-partner', f'MODEL={MODEL!r}\n' + SEED)
-        mark('start-services', source=source, initial=initial)
+        mark('start-services', source=source, hop=hop, version='source' if source else version)
         inst._spawn([python, str(ROOT / 'main.py')] if source else [python, '-m', 'vibe.service_main'], 'controller')
         inst._spawn([python, '-c', f'from vibe.ui_server import run_ui_server; run_ui_server("127.0.0.1", {inst.ui_port})'], 'ui_server')
         api = Local(inst.ui_port)
@@ -246,29 +280,54 @@ def run(args, home, model):
             except urllib.error.URLError:
                 return False
         wait('service readiness', ready, 60)
-        if not initial:
-            child('cold-rc36-reader', CHECK_OLD)
-        else:
+        if hop == 'rollback':
+            child('cold-rc38-reader', CHECK_OLD)
+        elif hop == 'start':
             mark('configure-standin')
             api.configure(endpoint)
         return api
 
+    def advance(phase, expected):
+        with model.lock:
+            mark('requests', phase=model.phase, posts=len(model.posts), chat=len(model.seen),
+                 context_rows=len(history(db)), completed=completed(db))
+            assert model.seen == expected
+            for at, labels in model.posts:
+                assert 'failed' not in labels
+                if at == 'unreadable':
+                    assert not labels
+                if at in ('fresh', 'rollback', 'done'):
+                    assert set(labels) <= {'fresh', 'back'}
+            model.phase = phase
+
     try:
-        api = boot(sys.executable, args.mode == 'source', True)
+        api = boot('start')
+        advance('seed', [])
         mark('seed-settled-tool')
         api.send(OLD)
         wait('first completed Turn', lambda: completed(db) == 1)
-        assert model.seen == [{OLD}, {OLD, FIXTURE}], 'one real file read and one answer expected'
+        expected = [({OLD}, True, False), ({OLD, READ_ID, FIXTURE}, False, True)]
+        advance('unreadable', expected)
+        assert [r['text'] for r in api.rows() if r.get('text') == SEED_ANSWER] == [SEED_ANSWER]
+        assert len(history(db)) == 4
+        seed_ids = [r['id'] for r in api.rows()]
+        stop_for_hop()
+        mark('damage-settled-result-offline')
         with closing(sqlite3.connect(db)) as conn, conn:
             # Change only the fixture's result version, after its independent completion facts are durable.
             assert conn.execute("UPDATE agent_events SET content_json=json_set(content_json,'$.version',999) "
                 "WHERE session_id=? AND event_type='tool_result' AND context_seq IS NOT NULL", (SID,)).rowcount == 1
         before = history(db)
+        api = boot('upgrade')
+        assert [r['id'] for r in api.rows()][:len(seed_ids)] == seed_ids
+        assert before == history(db) and not api.notices('backend_failure')
         mark('fail-one-turn')
         api.send(FAILED)
         wait('failure notice', lambda: api.notices('backend_failure'))
         wait('failure settled', lambda: not rows(db, "SELECT id FROM session_turns WHERE session_id=? AND state!='terminal'"))
-        assert len(api.notices('backend_failure')) == 1 and len(model.seen) == 2
+        notices = api.notices('backend_failure')
+        assert len(notices) == 1 and notices[0]['metadata']['error_kind'] == 'TranscriptError'
+        advance('unreadable', expected)
         assert before == history(db) and not api.notices('conversation_reset')
         mark('browser-confirm')
         result = subprocess.run([sys.executable, str(Path(__file__).with_name('verify_partner_reset_ui.py')),
@@ -280,27 +339,28 @@ def run(args, home, model):
         assert proof['ok'] and proof['clipboard_isolated'] and not proof['screenshots_saved']
         mark('browser-passed', failure_rows=proof['api_transcript_error_rows'], dividers=proof['api_reset_divider_rows'],
              clipboard=proof['clipboard_stubbed_paths'], captures=0)
-        assert len(model.seen) == 2 and before <= history(db)
+        advance('fresh', expected)
+        assert before <= history(db)
         assert len(rows(db, "SELECT id FROM agent_events WHERE session_id=? AND event_type='context_compaction'")) == 1
         mark('fresh-request')
         api.send(AFTER)
         wait('post-reset answer', lambda: completed(db) == 2)
-        assert model.seen[2:] == [{AFTER}] and before <= history(db)
+        expected.append(({AFTER}, False, False))
+        advance('rollback', expected)
+        assert before <= history(db)
         original_ids = [r['id'] for r in api.rows()]
-        inst.stop()
-        # Stop removes the old private dispatch directory. Give the second service a fresh socket,
-        # keeping the same database and home, and require that it (not the first service) accepts work.
-        inst._sock_dir = tempfile.TemporaryDirectory(prefix='r10-back-')
-        inst.dispatch_socket_path = Path(inst._sock_dir.name) / 'd.sock'
+        stop_for_hop()
         mark('rollback-same-home')
-        api = boot(args.old_python, False, False)
+        api = boot('rollback')
         assert [r['id'] for r in api.rows()][:len(original_ids)] == original_ids
         assert len(api.notices('conversation_reset')) == 1 and len(api.notices('backend_failure')) == 1
         assert before <= history(db)
         mark('rollback-send')
         api.send(BACK)
         wait('rollback answer', lambda: completed(db) == 3)
-        assert model.seen[3:] == [{AFTER, BACK}] and before <= history(db)
+        expected.append(({AFTER, BACK}, False, False))
+        advance('done', expected)
+        assert before <= history(db)
         assert len(api.notices('backend_failure')) == 1
         mark('rollback-answered', unchanged_old_rows=len(before), requests=len(model.seen), old_rows_preserved=True)
     except BaseException:
@@ -317,6 +377,7 @@ def run(args, home, model):
         raise
     finally:
         sandbox.stop()
+    advance('done', expected)
     assert not sandbox.read_egress_audit(), 'unexpected outbound connection'
 
 
@@ -337,6 +398,9 @@ if __name__ == '__main__':
     args = parser.parse_args()
     assert os.environ.get('GITHUB_ACTIONS') == 'true' and sys.platform == 'linux' and __debug__
     with tempfile.TemporaryDirectory(prefix='r10-') as folder, ThreadingHTTPServer(('127.0.0.1', 0), Model) as server:
+        server.lock = threading.Lock()
+        server.phase = 'setup'
+        server.posts = []
         server.seen = []
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -350,4 +414,4 @@ if __name__ == '__main__':
         finally:
             server.shutdown()
             thread.join()
-    mark('passed', mode=args.mode, rollback='3.2.15rc36', clipboard='native and fallback stubbed', masking='no captures')
+    mark('passed', mode=args.mode, start='3.2.15rc38', rollback='3.2.15rc38', clipboard='native and fallback stubbed', masking='no captures')

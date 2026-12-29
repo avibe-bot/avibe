@@ -14,10 +14,10 @@ env:
   RUN_MODE: "source"
   WHEEL_RELEASE_BASE_URL: "https://github.com/avibe-bot/avibe/releases/download"
   # Pinned wheels (SHA-256 + exact byte size) in one place.
-  OLD_WHEEL_TAG: "gh-v3.2.15rc36"
-  OLD_WHEEL_FILE: "avibe_os-3.2.15rc36-py3-none-any.whl"
-  OLD_WHEEL_SHA256: "ddf74cad49e31c0e5daf4b28ff62e95351441d1f3080f5e9c58ae5c0396016e0"
-  OLD_WHEEL_BYTES: "24609011"
+  OLD_WHEEL_TAG: "gh-v3.2.15rc38"
+  OLD_WHEEL_FILE: "avibe_os-3.2.15rc38-py3-none-any.whl"
+  OLD_WHEEL_SHA256: "983f0644fc5a3bff3b37ec082a34a57784bf975344da40cd78ee5e2cd6a85656"
+  OLD_WHEEL_BYTES: "24691368"
   # Populate NEW_WHEEL_SHA256 and NEW_WHEEL_BYTES and set RUN_MODE to "wheel" after rc39 press.
   NEW_WHEEL_TAG: "gh-v3.2.15rc39"
   NEW_WHEEL_FILE: "avibe_os-3.2.15rc39-py3-none-any.whl"
@@ -110,7 +110,7 @@ jobs:
           npm run build --silent
           test -f dist/index.html
 
-      - name: Prepare isolated rc36 and current Python 3.12 environments
+      - name: Prepare isolated rc38 and current Python 3.12 environments
         run: |
           set -euo pipefail
           unset PYTHONPATH
@@ -150,9 +150,9 @@ jobs:
           PY
           }
 
-          # 1. Always install pinned rc36 wheel in its own isolated venv outside checkout.
+          # 1. Always install pinned rc38 wheel in its own isolated venv outside checkout.
           download_and_verify "$OLD_WHEEL_TAG" "$OLD_WHEEL_FILE" "$OLD_WHEEL_SHA256" "$OLD_WHEEL_BYTES"
-          OLD_VENV="${VENV_DIR}/rc36"
+          OLD_VENV="${VENV_DIR}/rc38"
           OLD_PYTHON="${OLD_VENV}/bin/python"
           uv venv --python 3.12 "$OLD_VENV" >/dev/null
           uv pip install --python "$OLD_PYTHON" "${WHEEL_DIR}/${OLD_WHEEL_FILE}" psutil >/dev/null
