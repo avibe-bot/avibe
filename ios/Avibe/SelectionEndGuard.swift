@@ -82,8 +82,6 @@ enum SelectionEndGuard {
         return FollowRequest(seq: seq, mode: mode)
     }
 
-    static func parseFollowSequence(_ body: Any) -> Int? { parseFollowRequest(body)?.seq }
-
     final class FollowHandler: NSObject, WKScriptMessageHandler {
         private let instanceOrigin: WebOrigin
         private let onFollow: @MainActor (WKWebView, Int, FollowMode) -> Void
@@ -241,13 +239,19 @@ enum SelectionEndGuard {
                 return
             }
             if isDown, activeWebView === webView, let down = downPoint, let cur = currentPoint {
-                // A second "follow" for the same touch does nothing.
-                if following { return }
+                // Ignore duplicate or stale follow; a newer seq replaces an older one on this touch.
+                if following {
+                    guard let activeSeq = activeFollowSeq, seq > activeSeq else { return }
+                }
                 // A coarse selection cannot come from a touch younger than 150 ms;
                 // a handle drag can start immediately on touch-down.
                 if mode == .coarse, now() - downTime < minTouchAgeSeconds {
                     sendImmediate(Self.jsCancelCall(seq: seq), to: webView)
                     return
+                }
+                if following {
+                    generation &+= 1
+                    inFlight = false
                 }
                 following = true
                 followMode = mode

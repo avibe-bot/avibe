@@ -39,18 +39,17 @@ final class SelectionEndGuardTests: XCTestCase {
         XCTAssertFalse(SelectionEndGuard.allowsFollowOrigin(isMainFrame: true, scheme: "https", host: "evil.example.test", port: 0, instanceOrigin: origin))
 
         XCTAssertEqual(SelectionEndGuard.parseFollowRequest(["seq": 1]), .init(seq: 1, mode: .coarse))
+        XCTAssertEqual(SelectionEndGuard.parseFollowRequest(["seq": 42]), .init(seq: 42, mode: .coarse))
         XCTAssertEqual(SelectionEndGuard.parseFollowRequest(["seq": 2, "mode": "coarse"]), .init(seq: 2, mode: .coarse))
         XCTAssertEqual(SelectionEndGuard.parseFollowRequest(["seq": 3, "mode": "handle"]), .init(seq: 3, mode: .handle))
         XCTAssertNil(SelectionEndGuard.parseFollowRequest(["seq": 3, "mode": "other"]))
         XCTAssertNil(SelectionEndGuard.parseFollowRequest(["seq": 3, "mode": 1]))
-        XCTAssertEqual(SelectionEndGuard.parseFollowSequence(["seq": 1]), 1)
-        XCTAssertEqual(SelectionEndGuard.parseFollowSequence(["seq": 42]), 42)
-        XCTAssertNil(SelectionEndGuard.parseFollowSequence(["seq": 0]))
-        XCTAssertNil(SelectionEndGuard.parseFollowSequence(["seq": -3]))
-        XCTAssertNil(SelectionEndGuard.parseFollowSequence(["seq": true]))
-        XCTAssertNil(SelectionEndGuard.parseFollowSequence(["seq": 1.5]))
-        XCTAssertNil(SelectionEndGuard.parseFollowSequence(["seq": "1"]))
-        XCTAssertNil(SelectionEndGuard.parseFollowSequence([:]))
+        XCTAssertNil(SelectionEndGuard.parseFollowRequest(["seq": 0]))
+        XCTAssertNil(SelectionEndGuard.parseFollowRequest(["seq": -3]))
+        XCTAssertNil(SelectionEndGuard.parseFollowRequest(["seq": true]))
+        XCTAssertNil(SelectionEndGuard.parseFollowRequest(["seq": 1.5]))
+        XCTAssertNil(SelectionEndGuard.parseFollowRequest(["seq": "1"]))
+        XCTAssertNil(SelectionEndGuard.parseFollowRequest([:]))
     }
 
     func testTouchForwarderIsSilentWithoutFollow() {
@@ -153,14 +152,18 @@ final class SelectionEndGuardTests: XCTestCase {
         forwarder.handle(.moved, at: CGPoint(x: 50, y: 200), in: webView)
         XCTAssertEqual(calls.count, 2)
 
-        // Once hold is not active, first valid follow attaches; second follow for the same touch does nothing.
+        // Once hold is not active, first valid follow attaches; duplicate/older seq does nothing,
+        // while a newer seq replaces it cleanly.
         holdFollowing = false
         forwarder.follow(seq: 5, in: webView)
         XCTAssertEqual(calls.count, 3)
         XCTAssertTrue(calls[2].contains("(5, \"start\", 50.0, 200.0, 30.0, 200.0)"))
         forwarder.follow(seq: 5, in: webView)
-        forwarder.follow(seq: 6, in: webView)
+        forwarder.follow(seq: 4, in: webView)
         XCTAssertEqual(calls.count, 3)
+        forwarder.follow(seq: 6, in: webView)
+        XCTAssertEqual(calls.count, 4)
+        XCTAssertTrue(calls[3].contains("(6, \"start\", 50.0, 200.0, 30.0, 200.0)"))
     }
 
     func testTouchForwarderFollowAfterLiftWithin150msAfterExpiryAndReset() {
@@ -417,6 +420,19 @@ final class SelectionEndGuardTests: XCTestCase {
         forwarder.reset(for: webView)
         forwarder.handle(.ended, at: CGPoint(x: 140, y: 220), in: webView)
         XCTAssertEqual(calls.count, 2)
+
+        // Late stale handle follow on a new touch is replaced when the touch's newer coarse follow arrives.
+        forwarder.handle(.began, at: CGPoint(x: 40, y: 220), in: webView)
+        now += 0.020
+        forwarder.follow(seq: 14, mode: .handle, in: webView)
+        XCTAssertEqual(calls.count, 2)
+        now += 0.250
+        forwarder.follow(seq: 15, mode: .coarse, in: webView)
+        XCTAssertEqual(calls.count, 3)
+        XCTAssertTrue(calls[2].contains("(15, \"start\", 40.0, 220.0, 40.0, 220.0)"))
+        forwarder.handle(.moved, at: CGPoint(x: 80, y: 220), in: webView)
+        XCTAssertEqual(calls.count, 4)
+        XCTAssertTrue(calls[3].contains("(15, \"move\", 80.0, 220.0)"))
     }
 }
 

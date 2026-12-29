@@ -24,6 +24,11 @@
     typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
       ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
       : null;
+  const wordSeg =
+    typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+      ? new Intl.Segmenter(undefined, { granularity: "word" })
+      : null;
+  const isOneWord = (text) => (wordSeg ? Array.from(wordSeg.segment(text)).length === 1 : false);
 
   // Measured on iOS 27.2 WebKit across 5 axes (start top/mid/bot, 14/17/20 px,
   // straight vs right-then-down, downward vs upward, top vs bottom of screen;
@@ -86,19 +91,20 @@
    * backwards/upwards):
    * 1. wordRect and edgeRect share a visual line; same-line RTL is skipped.
    * 2. x: within 1 mark width on the mark's outer side, and not past wordRect's
-   *    midpoint when mark and word share a line (no outer-edge limit on the
-   *    mark's own line at a wrap).
-   * 3. y (unified for single-word and multi-word):
-   *    - side === "end":
-   *      - same line: fingerY in [markRect.top - tol, markRect.bottom + (DOWNWARD_PROBE_OFFSET_PT - 2)]
-   *      - wrapped (mark at line end, word on next line): fingerY >= markRect.top - tol and
-   *        fingerY <= seamY + (DOWNWARD_PROBE_OFFSET_PT - 2) where seamY = (markRect.bottom + wordRect.top) * 0.5.
-   *    - side === "start":
-   *      - probeY = fingerY + UPWARD_PROBE_OFFSET_PT >= markRect.top and fingerY <= markRect.bottom + tol.
+   *    midpoint when mark and word share a line.
+   * 3. y / wrapped / single-border:
+   *    - side === "end", same line: !crossedBorder and fingerY in [markRect.top - tol, markRect.bottom + 36].
+   *    - side === "end", later line (wordRect.top > markRect.top):
+   *      - If more text follows on word's line, wordText is one word, and fingerX > edgeRect.right + charW,
+   *        take the mark at any height (fingerY >= markRect.top - tol).
+   *      - Across a border (crossedBorder), always require farRight and no extra text on word's line when
+   *        falling back to the seam limit; on a plain wrap, keep the seam limit beside the new rule.
+   *    - side === "start": !crossedBorder, probeY = fingerY + UPWARD_PROBE_OFFSET_PT >= markRect.top and
+   *      fingerY <= markRect.bottom + tol.
    */
   function shouldTakeCandidateByRects({
     side, markRect, wordRect, edgeRect, fingerX, fingerY,
-    hasMoreOnWordLine = false, crossedBorder = false,
+    hasMoreOnWordLine = false, crossedBorder = false, oneWord = true,
   }) {
     if (!markRect || !wordRect || !edgeRect) return false;
     if (typeof fingerX !== "number" || !Number.isFinite(fingerX)) return false;
@@ -121,10 +127,9 @@
       if (wordRect.top <= markRect.top) return false;
       if (fingerX < markRect.left - markW) return false;
       if (fingerY < markRect.top - tol) return false;
-      if (hasMoreOnWordLine) {
-        const charW = Math.max(edgeRect.width, wordRect.width, 8);
-        return fingerX > edgeRect.right + charW;
-      }
+      const farRight = fingerX > edgeRect.right + Math.max(edgeRect.width, wordRect.width, 8);
+      if (hasMoreOnWordLine && oneWord && farRight) return true;
+      if (crossedBorder && (hasMoreOnWordLine || !farRight)) return false;
       const seamY = (markRect.bottom + wordRect.top) * 0.5;
       return fingerY <= seamY + (DOWNWARD_PROBE_OFFSET_PT - 2);
     }
@@ -209,6 +214,7 @@
     for (let cur; (cur = dir < 0 ? walker.previousNode() : walker.nextNode()); ) {
       if (cur.nodeType === 1) {
         const tag = String(cur.tagName || "").toUpperCase();
+        if (tag === "CODE" && !crossed) { allowCross = false; continue; }
         if (NO_CROSS_TAGS.has(tag)) return null;
         if (tag === "BR") { if (!allowCross || crossed) return null; crossed = true; continue; }
         if (isWalkStopElement(cur)) return null;
@@ -225,6 +231,8 @@
             hasForbiddenCrossAncestor(cur, bubble)) return null;
         return { node: cur, crossed: true };
       }
+      // react-markdown writes a hard break as <br> followed by its own "\n" text node.
+      if (allowCross && !crossed && cur.data === "\n" && cur.previousSibling && String(cur.previousSibling.tagName || "").toUpperCase() === "BR") continue;
       if (crossed && !cur.data.trim()) continue;
       if (crossed && hasForbiddenCrossAncestor(cur, bubble)) return null;
       return { node: cur, crossed };
@@ -443,7 +451,7 @@
           : false;
       if (!shouldTakeCandidateByRects({
         side, markRect, wordRect, edgeRect, fingerX, fingerY,
-        hasMoreOnWordLine, crossedBorder: cand.crossedBorder,
+        hasMoreOnWordLine, crossedBorder: cand.crossedBorder, oneWord: isOneWord(cand.wordText),
       })) {
         return null;
       }
@@ -621,9 +629,7 @@
         if (phase === "ended") {
           if (handleDragging && gestureClass === "handle_drag") {
             clearDragState();
-            if (typeof document !== "undefined" && typeof document.dispatchEvent === "function") {
-              document.dispatchEvent(typeof Event === "function" ? new Event(HANDLE_LIFT_EVENT) : { type: HANDLE_LIFT_EVENT });
-            }
+            document.dispatchEvent(new Event(HANDLE_LIFT_EVENT));
             return;
           }
           const anchor = initialAnchor;
