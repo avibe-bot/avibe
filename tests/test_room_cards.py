@@ -93,9 +93,12 @@ async def test_a_card_says_whether_its_turn_began_in_the_room_it_stands_in(talk,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('again', ['quota', 'retry'])
+@pytest.mark.parametrize('again', ['quota', 'retry', 'emoji', 'damaged'])
 async def test_after_a_cut_a_card_stands_where_he_had_asked(talk, ask, again):  # noqa: F811
-    """The Turn that goes on has no words of his. The card went to the main chat, and in his topic he waited beside nothing."""
+    """The Turn that goes on has no words of his. The card went to the main chat, and in his topic he waited beside nothing.
+
+    An emoji he puts on something in the main chat meanwhile does not move it. Where nobody can tell what the Turn carries
+    on, he is asked all the same, in the main chat."""
     from storage import message_deliveries as store, messages_service
     from storage.background_turn_runs import run_update_event_transaction
     from storage.models import agent_sessions
@@ -124,8 +127,31 @@ async def test_after_a_cut_a_card_stands_where_he_had_asked(talk, ask, again):  
                 metadata={'backend': 'vibey', 'event': 'backend_failure', 'turn_id': turn, 'failure_id': 'turn:' + turn})
         assert owner('POST', f'/api/sessions/{PERSON}/messages', payload={'retry_for': notice['id']}).status_code in (200, 202)
         await begin(engine, wakes[-1], 'turn_again')
+        if again == 'emoji':
+            _an_emoji_joins(engine, 'turn_again')
+        if again == 'damaged':
+            with engine.begin() as conn:
+                assert conn.exec_driver_sql("UPDATE message_deliveries SET delivery_history_json=json_remove(delivery_history_json, "
+                                            "'$.events[0].source_turn_id') WHERE turn_id='turn_again' AND "
+                                            "json_extract(delivery_history_json, '$.events[0].source_turn_id') IS NOT NULL").rowcount == 1
     assert ask('LATER_KEY') == 0
-    assert set(cards(owner, here)) == {'LATER_KEY'} and not cards(owner, PERSON)
+    asked, other = (PERSON, here) if again == 'damaged' else (here, PERSON)
+    assert set(cards(owner, asked)) == {'LATER_KEY'} and not cards(owner, other)
+
+
+def _an_emoji_joins(engine, turn):
+    from storage import message_deliveries as store
+    from storage.background_turn_runs import run_update_event_transaction
+
+    with run_update_event_transaction(engine) as conn:
+        row = store.insert_delivery(
+            conn, delivery_id='emoji', session_id=PERSON, priority='p3', state='queued', dispatch_text='He put an emoji there.',
+            snapshot=store.message_snapshot(scope_id=None, session_id=PERSON, platform='avibe', author='user', source='user', message_type='user',
+                                            text='He put an emoji there.', metadata={'reaction': True}))
+        assert store.open_steer_attempt(conn, row['id'], expected_version=row['version'], turn_id=turn, attempt_id='att_emoji',
+                                        expected_native_turn_id='native')
+        assert store.materialize_steer_acceptance(conn, leader_delivery_id=row['id'], expected_attempt_id='att_emoji', turn_id=turn,
+                                                  evidence={'kind': 'accepted'})
 
 
 @pytest.mark.asyncio

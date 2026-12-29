@@ -147,12 +147,12 @@ def card_topic_unnamed(conn: Connection, reader, person: str | None, begun: str 
         turn = (active_turn(conn, person) or {}).get("id")
     if not turn:
         return None
-    said = next((rows for one in work_of(conn, turn) if (rows := conn.execute(
+    said = [row for one in work_of(conn, turn) for row in conn.execute(
         select(d.id, d.room_id, d.dedupe_key, m.metadata_json).join(messages, m.id == d.message_id)
         .where(d.turn_id == one, d.state == "accepted",
                (m.author == "user") | ((m.author == "harness") & m.author_name.in_(SHOW_TRIGGER_KIND.values())))
         .order_by(d.turn_position.desc())
-    ).mappings().all())), [])
+    ).mappings()]
     for row, said_by in sorted(((row, json.loads(row["metadata_json"] or "{}")) for row in said),
                                key=lambda each: each[1].get("reaction") is True):
         # Without a snapshot it was said at this machine. One that no longer holds is somebody unknown.

@@ -244,7 +244,8 @@ def goes_on_from(conn: Connection, turn: str) -> set[str]:
 
 
 def work_of(conn: Connection, turn: str) -> Iterator[str]:
-    """This Turn and those whose work it carries on, the newest first: where more than one was cut, what he said last counts."""
+    """This Turn and those whose work it carries on, the newest first: where more than one was cut, what he said last counts.
+    A record that cannot be read ends the walk: who asks is looking for a room or a question, and has work of its own to do."""
     seen, waiting = [], {turn}
     while waiting and len(seen) < 50:
         turn = conn.exec_driver_sql(
@@ -254,7 +255,11 @@ def work_of(conn: Connection, turn: str) -> Iterator[str]:
             return
         yield turn
         seen.append(turn)
-        waiting = (waiting | goes_on_from(conn, turn)) - set(seen)
+        try:
+            waiting = (waiting | goes_on_from(conn, turn)) - set(seen)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            logging.getLogger(__name__).warning('Cannot tell what Turn=%s carries on: %s', turn, type(exc).__name__)
+            return
 
 
 def _input_parents(did, history, spec, facts, *, carried=True):
