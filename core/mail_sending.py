@@ -286,6 +286,7 @@ def ask(conn, uid: str, why: str, now: datetime) -> None:
     """It waits for his user. The lane puts the card into the partner's chat, and ends it when nobody has decided."""
     conn.execute(sending.update().filter_by(row_id=uid).values(state="asks", reason=why, due_at=now.isoformat(), until=(now + ASKED_FOR).isoformat()))
     conn.execute(outbox.update().where(outbox.c.row_id == uid, outbox.c.state == "waiting").values(reason=ASKS[why]))
+    conn.execution_options(mail_friends_changed=True)
 
 
 def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool) -> str:
@@ -434,9 +435,9 @@ def _asks_after_all(conn, scope: dict, row, now: datetime) -> bool:
     return bool(why)
 
 
-def leaving(store: mail.MailStore, binding: Binding, epoch: str, label: str, uid: str) -> tuple[dict, int, bool] | None:
-    """The call for one mail, which try it is, and whether an earlier one may have arrived. None: it has ended. In this transaction everything
-    that allowed it is asked again."""
+def leaving(store: mail.MailStore, binding: Binding, epoch: str, label: str, uid: str, *, unheard: float | None = None) -> tuple[dict, int, bool] | None:
+    """The call for one mail, which try it is, and whether an earlier one may have arrived. None: it has ended, or waits. In this transaction
+    everything that allowed it is asked again. `unheard`: avibe.bot has not said whether somebody has complained, and is asked again after so long."""
     scope, now = asdict(binding), mail._now()
     with store._connection(write=True, history=True) as conn:
         row, refused = _asked(conn, scope, epoch, label, uid)
@@ -453,6 +454,9 @@ def leaving(store: mail.MailStore, binding: Binding, epoch: str, label: str, uid
         if _asks_after_all(conn, scope, row, now):
             return None
         tries = min(row.tries + 1, 20)
+        if unheard is not None and not row.approved_at:
+            conn.execute(sending.update().filter_by(row_id=uid).values(tries=tries, due_at=(now + timedelta(seconds=max(unheard, min(3600, 15 * 2 ** (tries - 1))))).isoformat()))
+            return None
         # In hand: longer than the call can take. No other service takes it up meanwhile, and if this one dies it is soon tried again.
         conn.execute(sending.update().filter_by(row_id=uid).values(tries=tries, due_at=(now + IN_HAND).isoformat()))
     files = []

@@ -2208,6 +2208,7 @@
       "internal": "{backend} stopped because of an internal error. Try again; if it happens again, the service log names the cause.",
       "modelHubRoute": "Model Hub could not route this step of {backend} to a model. Try again; if it happens again, the service log names the cause.",
       "historyUnreadable": "This chat's history can't be loaded, so {backend} can't continue it. Start a new chat (in a chat app, send /new).",
+      "historyUnreadablePartner": "This chat's history can't be loaded. Reset it, and it can go on chatting with you: it lets go of what you are talking about now; long-term memory, topics and messages stay.",
       "generic": "{backend}'s run failed."
     },
     "refusalNotice": {

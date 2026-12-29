@@ -487,3 +487,67 @@ def test_the_service_knows_with_which_message_the_turn_began(monkeypatch):
     cli._mail_operation(Namespace(), SimpleNamespace(caller_env=CallerContext(session_id="ses_bob", message_id="M1").to_env(), stores=stores))
     cli._mail_operation(Namespace(), SimpleNamespace(caller_env=CallerContext(session_id="ses_bob").to_env(), stores=stores))
     assert heard == [("ses_bob", "M1", {}), ("ses_bob", None, {})]  # Beside the arguments: some commands take exactly theirs.
+
+
+@pytest.mark.parametrize("days", [0, 20])
+def test_a_report_that_avibe_bot_knows_already_holds_the_next_mail(out, cards, days):
+    """This Avibe asks for what became of its mails only now and then, and after a fortnight not at all. So it asks before each mail
+    that nobody has pressed Send for, however shortly after the last look: else this one would leave for his Contacts unseen."""
+    out.send("The first."), out.later(days * 86400)
+    out.relay.becomes(out.relay.amazon[0]["letter_id"], "complained")
+    out.relay.ask_until = (out.relay.now + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    out.send("The second.")
+    assert len(out.relay.amazon) == 1 and out.standing()[:2] == ("waiting", "asks_complained") and len(cards) == 1
+    asked = out.relay.calls["outside/outcomes"]
+    _ask(out, cards[0][1])
+    assert [call["text"] for call in out.relay.amazon] == ["The first.", "The second."] and out.relay.calls["outside/outcomes"] <= asked + 1  # He has seen it.
+
+
+def test_without_that_answer_a_mail_nobody_has_seen_waits(out, cards):
+    out.send("The first."), out.relay.advance(600)
+    out.relay.losses["outside/outcomes"] = "before"
+    out.send("The second.")
+    assert len(out.relay.amazon) == 1 and out.standing()[:3] == ("waiting", None, False)
+    out.later(20)
+    assert [call["text"] for call in out.relay.amazon] == ["The first.", "The second."] and not cards
+
+
+@pytest.mark.parametrize("no", ["no connection", "not on the list"])
+@pytest.mark.parametrize("ends", ["a day", "blocked", "closed", "asked for"])
+def test_whatever_ends_a_mail_ends_it_also_while_avibe_bot_says_nothing(out, cards, no, ends):
+    """The question comes first, but it must not stand in the way of all that needs nobody else's word."""
+    from core import mail_names
+
+    if no == "no connection":
+        out.relay.losses["outside/outcomes"] = ["before"] * 500
+    else:
+        out.relay.outgoing = None
+    out.send()
+    for hour in range(20):
+        out.later(3600)
+    asked = out.relay.calls["outside/outcomes"]
+    assert out.standing()[:3] == ("waiting", None, False) and asked <= 30 and not out.relay.calls["outside/send"]  # Ever more seldom.
+    with out.homes.use("Two").engine.begin() as conn:
+        if ends == "blocked":
+            mail_friends._put(conn, SCOPE, "blocked", LI, dict(label="acme.example", address="li", name=None), mail._now())
+        elif ends == "closed":
+            mail_names.close_mailbox(conn, "bob", mail._now())
+        elif ends == "asked for":
+            conn.execute(models.mail_friend_work.delete().filter_by(kind="outside"))
+    out.later(4 * 3600 + 1 if ends == "a day" else 3601)
+    assert out.standing()[:2] == {"a day": ("failed", "not_out"), "blocked": ("failed", "contact_blocked"), "closed": ("failed", "withdrawn"), "asked for": ("waiting", "asks_stranger")}[ends]
+    asked = out.relay.calls["outside/outcomes"]
+    out.later(86400)
+    assert not out.relay.amazon and out.relay.calls["outside/outcomes"] == asked  # Nobody is asked about it any more.
+
+
+def test_one_that_may_have_gone_stays_uncertain_also_without_an_answer(out):
+    out.relay.losses.update({"outside/send": "after", "outside/outcomes": [None, *["before"] * 500]})
+    out.send()
+    assert out.standing()[:3] == ("waiting", None, True)
+    for hour in range(25):
+        out.later(3600)
+    assert out.standing()[:4] == ("waiting", None, True, "uncertain")
+    out.relay.losses.pop("outside/outcomes")
+    out.later(3600)
+    assert out.standing()[0] == "accepted" and len(out.relay.amazon) == 1
