@@ -208,6 +208,45 @@ def test_attested_store_not_caller_provider_controls_independence(existing, new,
     assert flow.post("stage", flow.candidate(new), 409)["code"] == error
 
 
+def test_rotation_retries_display_tag_collisions_and_preserves_the_begin_label(monkeypatch):
+    """AUTH-SETUP-960: both retained and outgoing keys reserve their display tags."""
+    flow = Custody(aaguid=APPLE.bytes)
+    original_tag = flow.old_user["name"][-4:]
+    assert flow.status()["keys"][0]["name_tag"] == original_tag
+    config = api.V2Config.default()
+    cloud = config.remote_access.vibe_cloud
+    cloud.enabled, cloud.public_url = True, "https://test-app.avibe.bot"
+    monkeypatch.setattr(api.V2Config, "load", lambda: config)
+
+    # Force a short-tag collision between distinct handles, not a repeated user id.
+    fresh = vs.rotation.fresh_handle
+    tag = vs._webauthn_name_tag
+    collisions = {}
+
+    def collide_once(*args):
+        handle = fresh(*args)
+        if pending:
+            collisions[handle] = pending.pop()
+        return handle
+
+    monkeypatch.setattr(vs.rotation, "fresh_handle", collide_once)
+    monkeypatch.setattr(vs, "_webauthn_name_tag", lambda h: collisions.get(h, tag(h)))
+    pending = [original_tag]
+    first, second = flow.add()
+    assert first["name_tag"] == original_tag != second["name_tag"]
+    assert second["name_tag"] == flow.options["webauthn"]["user"]["name"][-4:]
+    assert flow.options["webauthn"]["user"]["displayName"] == "Avibe Test · test-app"
+    pending = [original_tag, second["name_tag"]]
+    flow.mode = "replace"
+    start = flow.post("begin", {"mode": "replace", "target_factor_id": second["id"]})
+    flow.rotation_id = start["rotation_id"]
+    cloud.public_url = "https://different.example"
+    auth = flow.post("authorize", flow.assertion(start["context"], verify=False, count=4))
+    user = auth["authz_registration_options"]["webauthn"]["user"]
+    assert user["name"].startswith("avibe-test-app-")
+    assert not pending and user["name"][-4:] not in (original_tag, second["name_tag"])
+
+
 def test_first_setup_persists_registered_store_handle_and_verification_time():
     flow = Custody(aaguid=MANAGED.bytes)
     first, = rows(vault_auth_factors)
@@ -854,14 +893,17 @@ def test_legacy_timestamp_private_verified_counts_and_bounded_surface_enum():
     flow = Custody()
     assert flow.status()["single_key_notice_dismissed"] is True
     with api._vault_engine().begin() as conn:
+        conn.execute(vault_auth_factors.update().values(user_handle="malformed"))
+    assert flow.status()["keys"][0]["name_tag"] is None
+    with api._vault_engine().begin() as conn:
         conn.execute(state_meta.delete().where(state_meta.c.key == "vault.settings.v1"))
-        conn.execute(vault_auth_factors.update().values(aaguid=None, provider_id=None, status=None,
+        conn.execute(vault_auth_factors.update().values(aaguid=None, provider_id=None, status=None, user_handle=None,
                                                          last_verified_at=None, created_at=PAST))
     assert flow.status()["single_key_notice_dismissed"] is False
     key, = flow.status()["keys"]
     assert key == {"id": key["id"], "provider_id": None, "independence": "unverified", "created_at": PAST,
                    "last_verified_at": None, "drifted_at": None, "status": "active", "verified_device_count": 0,
-                   "verified_browser_count": 0, "is_legacy": True}
+                   "verified_browser_count": 0, "is_legacy": True, "name_tag": None}
     verified = "/api/vault/passkey/verified"
     drifted = "/api/vault/passkey/drifted"
     factor = {"factor_id": key["id"]}

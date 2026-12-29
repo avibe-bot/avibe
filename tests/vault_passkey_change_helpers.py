@@ -144,7 +144,7 @@ class PasskeyChange:
         options = auth["authz_registration_options"]
         user = options["webauthn"]["user"]
         assert user["id"] == self.handle != self.old_user["id"] and len(base64.b64decode(self.handle)) == 32
-        assert user["name"].startswith("avibe-vault-") and user["name"] != self.old_user["name"]
+        assert user["name"].startswith(("avibe-vault-", "avibe-test-")) and user["name"] != self.old_user["name"]
         assert "excludeCredentials" not in options["webauthn"]
         self.replacement = {**self.new.wrap_meta(2), "vault_user_handle": self.handle}
         if not self.legacy:
