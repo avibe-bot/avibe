@@ -31,6 +31,7 @@ from typing import Any, AsyncIterator, Optional
 import httpx
 
 from core import control_ipc, unix_control
+from vibe import ui_liveness
 from core.mobile_health_contract import MobileError
 from vibe.health_refusal_log import log_device_cause
 
@@ -219,7 +220,7 @@ async def _unary_get(path: str, socket_path: Optional[Path], timeout: httpx.Time
     """Only health and turn-state GETs share transport. Revalidate on every attempt."""
     loop = asyncio.get_running_loop()
     for attempt in range(2):
-        key = await asyncio.to_thread(_resolve_generation, socket_path)
+        key = await ui_liveness.offload(_resolve_generation, socket_path)
         endpoint, _ = key
         holder = _unary_clients.get(id(loop))
         previous = None
