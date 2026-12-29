@@ -6,6 +6,7 @@ import errno
 from functools import partial
 import hashlib
 import json
+import math
 import os
 import socket
 import stat
@@ -4123,6 +4124,16 @@ def _advance_account_clock(monkeypatch, offset):
     monkeypatch.setattr(browser_channel, "time", SimpleNamespace(time=time.time, monotonic=lambda: now))
 
 
+def _expire_account_check(monkeypatch, connection):
+    checked_at = connection.admission.account.checked_at
+    max_age = browser_channel.ACCOUNT_ACTIVE_MAX_AGE
+    expired_at = checked_at + max_age
+    # Crossing a power of two can round the sum down, leaving the observed age just below max_age.
+    if expired_at - checked_at < max_age:
+        expired_at = math.nextafter(expired_at, math.inf)
+    monkeypatch.setattr(browser_account_channel, "account_checked_at", lambda: expired_at)
+
+
 @pytest.mark.parametrize("action", ["park", "resume", "resume-writer-timeout"])
 def test_committed_hold_is_projected_after_fresh_account_check(account_socket, monkeypatch, action):
     state = account_socket
@@ -4144,8 +4155,7 @@ def test_committed_hold_is_projected_after_fresh_account_check(account_socket, m
         try:
             assert state.refresh_started.wait(2)
             with monkeypatch.context() as expired:
-                expired_at = connection.admission.account.checked_at + browser_channel.ACCOUNT_ACTIVE_MAX_AGE
-                expired.setattr(browser_account_channel, "account_checked_at", lambda: expired_at)
+                _expire_account_check(expired, connection)
                 if action == "park":
                     state.client.portal.call(state.service.wait_for_user, caller, hold_id)
                 else:
@@ -4223,8 +4233,7 @@ def test_park_retry_does_not_repeat_a_revision_replayed_to_the_stream(account_so
         caller, hold_id = _activate_snapshot_hold(state, client)
         connection, = state.service._by_device.values()
         with monkeypatch.context() as expired:
-            expired_at = connection.admission.account.checked_at + browser_channel.ACCOUNT_ACTIVE_MAX_AGE
-            expired.setattr(browser_account_channel, "account_checked_at", lambda: expired_at)
+            _expire_account_check(expired, connection)
             state.client.portal.call(state.service.wait_for_user, caller, hold_id)
             with pytest.raises(asyncio.TimeoutError):
                 client.receive(timeout=0.05)
