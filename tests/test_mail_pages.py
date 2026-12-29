@@ -92,6 +92,19 @@ def _narrowed(homes):  # noqa: F811
         assert [_api(homes, "Two", action, 409, id=uid)["error"] for action in ("thread", "seen")] == ["changed"] * 2
 
 
+def test_the_marks_of_a_letter_are_taken_out_and_those_of_a_mail_stand_as_it_goes(homes, post):  # noqa: F811
+    """A partner writes Markdown to a partner. An ordinary mail is plain text: whoever gets it sees the marks, so his page shows them too."""
+    _mixed(homes, post)
+    body = "## Hello\n\n- I am `pm@alex`, **the first** one\n- see [the page](https://acme.example/x)\n\n```sh\nls *.md\n```\n2 * 3"
+    _write(homes, models.mail_letters.update().values(body=body))
+    rows = _all(homes) + _all(homes, box="junk")
+    assert {row["ordinary"] for row in rows} == {True, False}
+    for row in rows:
+        assert row["first"] == (" ".join(body.split()) if row["ordinary"] else "Hello I am pm@alex, the first one see the page ls *.md 2 * 3")
+        assert {letter["text"] for letter in _open(homes, row["id"])["letters"]} == {body}  # Opened, each stands as it was written.
+    assert {row["newest"]["text"] for row in _threads(homes)} == {row["first"] for row in _all(homes)}
+
+
 def test_whatever_the_list_has_stands_in_one_thread(out, post, monkeypatch):
     homes = out.homes  # noqa: F811
     _mixed(homes, post)
