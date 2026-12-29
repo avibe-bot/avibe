@@ -77,6 +77,7 @@ class ModelHubRequest(dict[str, Any]):
         thread_calls: frozenset[tuple[str,str]] = frozenset(),
         plain_thread_recovery: bool = False,
         vibey_stream: VibeyStream | None = None,
+        short_first_byte: bool = False,
     ) -> None:
         super().__init__(payload)
         self.vibey_stream = vibey_stream
@@ -102,8 +103,16 @@ class ModelHubRequest(dict[str, Any]):
         self.routing_effort = routing_effort
         self.thread_calls = thread_calls
         self.plain_thread_recovery = plain_thread_recovery
+        # Set by the resolver for one Google subscription hop that still has
+        # another runnable Source of the same model behind it.
+        self.short_first_byte = short_first_byte
 
-    def with_payload(self, payload: Mapping[str, Any]) -> "ModelHubRequest":
+    def with_payload(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        short_first_byte: bool | None = None,
+    ) -> "ModelHubRequest":
         """The same request metadata over another body."""
 
         return ModelHubRequest(
@@ -113,6 +122,7 @@ class ModelHubRequest(dict[str, Any]):
             pin_identity_claim=self.pin_identity_claim, speed=self.speed, thread_calls=self.thread_calls,
             buffer_responses=self.buffer_responses, source_probe=self.source_probe,
             plain_thread_recovery=self.plain_thread_recovery, vibey_stream=self.vibey_stream,
+            short_first_byte=self.short_first_byte if short_first_byte is None else short_first_byte,
         )
 
 
