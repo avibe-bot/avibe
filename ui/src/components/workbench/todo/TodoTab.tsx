@@ -18,6 +18,7 @@ import { Dialog, DialogContent, DialogTitle } from '../../ui/dialog';
 import { FlipList } from '../../ui/flip-list';
 import { Popover, PopoverContent, PopoverTrigger } from '../../ui/popover';
 import { ConversationRowBody } from '../ConversationRowContent';
+import { selectNothingWhileHeld } from '../../../lib/fingerHold';
 import { swallowClickAfterLongPress } from '../topics/longPressGuard';
 import { TopicFace } from '../topics/TopicFace';
 import { TopicRowsSkeleton } from '../topics/TopicRowsSkeleton';
@@ -1065,7 +1066,7 @@ export function KeptList({
   };
 
   return (
-    <section ref={sectionRef} data-kept-list="" className="flex flex-col gap-1.5 pt-2">
+    <section ref={sectionRef} data-kept-list="" onPointerDown={selectNothingWhileHeld} className="flex flex-col gap-1.5 pt-2">
       <h2 className="px-2.5 text-[12px] font-semibold text-muted">{t('todo.keptHeading')}</h2>
       {keepsRefreshFailed ? <ListLoadError message={t('todo.keepLoadError')} onRetry={refreshKeeps} /> : null}
       {keeps.length > 0 ? (
