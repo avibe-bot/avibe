@@ -16,7 +16,7 @@ from storage import models
 from tests.test_mail import _read_letters
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_friend_settings import _api
-from tests.test_mail_strangers import _open, _wakes
+from tests.test_mail_strangers import _open, _send, _wakes
 from vibe import cli_box
 from vibe.who_output import _friends_section
 
@@ -931,7 +931,7 @@ def test_what_one_that_is_missing_leaves_as_a_stranger_wakes_nobody_until_it_is_
     assert _group(his, "Two") == ([], [])
     with his.use("Two").engine.begin() as conn:  # bob wrote to it once, when it was a stranger.
         conn.execute(models.mail_known.insert().values(**grants.Friends(his.store("Two")).scope, bot="bob", who="One", key_id=his.relay.keys["One"].key_id, since="now"))
-    assert his.use("One").send("ses_alice", Address("bob", "two"), "subject", "while it is missing").outcome == Outcome.ACCEPTED
+    assert _send(his, "while it is missing").outcome == Outcome.ACCEPTED
     looked = his.relay.calls["strangers/lookup"]
     his.rounds(1, "Two")
     with his.use("Two").engine.connect() as conn:

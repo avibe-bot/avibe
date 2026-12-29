@@ -218,14 +218,14 @@ def suggest(conn: Connection, bot: str) -> str:
 
 
 def _withdraw(conn: Connection, bot: str, name: str | None = None) -> None:
-    from core.mail import outbox_end
+    from core.mail import NOT_GONE, outbox_end
 
     c = mail_outbox.c
     source = select(mail_letters.c.id).correlate(mail_outbox).where(
         mail_letters.c.id == c.row_id, mail_letters.c.route == "outgoing", mail_letters.c.from_bot == bot)
     if name is not None:
         source = source.where(mail_letters.c.from_addr.startswith(name + "@"))
-    outbox_end(conn, c.state.in_(("waiting", "held")) & source.exists(), "withdrawn")
+    outbox_end(conn, c.state.in_(NOT_GONE) & source.exists(), "withdrawn")
 
 
 def close_mailbox(conn: Connection, bot: str | None, now: datetime, *, removed=False) -> bool:
