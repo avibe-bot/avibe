@@ -44,7 +44,7 @@ jobs:
           which opencode
           opencode --version
 
-      - name: Run Row A.6 signed macOS App press gate (REAL rc41 <-> rc42 + Watch, Command Task, #6930 /health & UI PID)
+      - name: Run Row A.6 BUTTON + B.12 OpenCode 3-way cut (REAL rc41 <-> rc42 + Watch, Command Task, OpenCode, #6930)
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
@@ -57,9 +57,9 @@ jobs:
           ROW3_V2_DMG: Avibe_3.2.15-rc.42_aarch64-apple-darwin.dmg
           ROW3_V2_SHA256: eb0eb9a05a14e480e9949860e5ebf5b99a23fe6a31b595fcecab0af30bd83eed
           ROW3_EXPECT_DB_SUBSTR: "0159"
-          ROW3_REQUIRE_BUTTON: "0"
+          ROW3_REQUIRE_BUTTON: "1"
           ROW3_T1_ONLY: "0"
-          ROW3_WITH_OPENCODE: "0"
+          ROW3_WITH_OPENCODE: "1"
           ROW3_BACK_SH_SHA256: 510faf29972c43a997571e198346cd6fae49da043fe7f87ad55767044fc18300
           ROW3_EVIDENCE_DIR: ${{ runner.temp }}/row3-evidence
         run: |
