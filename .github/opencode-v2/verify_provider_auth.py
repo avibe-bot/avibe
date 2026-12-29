@@ -273,8 +273,24 @@ async def run():
         auth_secret=secret,
         generation_id=gen_id or None,
     )
-    await client.set_api_key_auth(provider_id, api_key)
-    return {"ok": True, "server_pid": int(pid), "protocol": "v2", "provider_id": provider_id}
+    try:
+        try:
+            await client.set_api_key_auth(provider_id, api_key)
+        except Exception as exc:
+            resp = await client._request_json("GET", "/api/integration")
+            items = resp.get("data") if isinstance(resp, dict) else []
+            meta = [
+                {
+                    "id": i.get("id"),
+                    "methods": [m.get("type") or m.get("id") for m in (i.get("methods") or []) if isinstance(m, dict)],
+                }
+                for i in (items if isinstance(items, list) else [])
+                if isinstance(i, dict) and (i.get("id") in (provider_id, "anthropic", "openai") or len(items) <= 10)
+            ]
+            raise RuntimeError(f"set_api_key_auth_err={type(exc).__name__}:{exc} | integrations_sample={meta}") from None
+        return {"ok": True, "server_pid": int(pid), "protocol": "v2", "provider_id": provider_id}
+    finally:
+        await client.close_http_session()
 
 print(json.dumps(asyncio.run(run()), sort_keys=True))
 '''
@@ -287,7 +303,7 @@ print(json.dumps(asyncio.run(run()), sort_keys=True))
         timeout=45.0,
     )
     if p.returncode != 0:
-        raise RuntimeError(f"native_v2_connect_failed:rc={p.returncode}:stderr={_scrub(p.stderr[-300:])}")
+        raise RuntimeError(f"native_v2_connect_failed:rc={p.returncode}:stderr={_scrub(p.stderr[-800:])}")
     return json.loads(p.stdout.strip())
 
 
