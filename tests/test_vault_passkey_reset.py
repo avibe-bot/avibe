@@ -162,7 +162,7 @@ def test_last_delete_then_explicit_reset_forgets_only_enrollment_and_rotates_han
     refused(http, "vault_passkey_not_configured")
     assert published == [("setup", False)]
     new_user, _ = enroll(http, b"second")
-    assert user["id"] != new_user["id"] and user["name"] != new_user["name"]
+    assert user["id"] != new_user["id"]  # A short display tag can recur after reset.
     assert status(http) == READY
 
 

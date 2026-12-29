@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import hashlib
 import json
 import re
 import threading
@@ -1588,7 +1589,30 @@ def test_webauthn_factor_registration_stores_public_key(vault):
     assert json.loads(row["transports"]) == ["internal"]
 
 
-def test_webauthn_registration_user_handle_is_instance_scoped_and_persistent(tmp_path):
+@pytest.mark.parametrize("raw,label,prefix,is_test", [
+    ("--É_AbC.--123__X!", "abc-123-x", "avibe-vault-abc-123-x", False),
+    ("A" * 30, "a" * 24, "avibe-vault-" + "a" * 24, False),
+    ("-!_", "local", "avibe-vault-local", False),
+    ("TEST", "test", "avibe-test", True),
+    ("foo--TEST", "foo-test", "avibe-test-foo-test", True),
+    ("a" * 26 + "-test", "a" * 24, "avibe-test-" + "a" * 24, True),
+    ("office", "office", "avibe-test-office", True),
+])
+def test_webauthn_registration_label(vault, monkeypatch, raw, label, prefix, is_test):
+    monkeypatch.setenv("AVIBE_VAULT_TEST_INSTANCE", "1" if raw == "office" else "0")
+    credential = WebAuthnTestCredential()
+    with vault.begin() as conn:
+        options = vs.create_webauthn_registration_options(
+            conn, rp_id=credential.rp_id, origin=credential.origin, instance_label=raw,
+        )
+    user = options["webauthn"]["user"]
+    assert re.fullmatch(prefix + r"-[0-9]{8}-[0-9a-f]{4}", user["name"])
+    assert user["displayName"] == ("Avibe Test · " if is_test else "Avibe Vault · ") + label
+
+
+def test_webauthn_registration_user_handle_is_instance_scoped_and_persistent(tmp_path, monkeypatch):
+    monkeypatch.delenv("AVIBE_VAULT_TEST_INSTANCE", raising=False)
+
     def registration_options(path):
         engine = create_sqlite_engine(path)
         metadata.create_all(engine)
@@ -1615,14 +1639,14 @@ def test_webauthn_registration_user_handle_is_instance_scoped_and_persistent(tmp
     assert first_handle != second_handle
     assert first["webauthn"]["user"]["id"] == vault_webauthn.b64encode(first_handle)
     assert second["webauthn"]["user"]["id"] == vault_webauthn.b64encode(second_handle)
-    assert re.fullmatch(r"avibe-vault-[0-9a-f]{8}", first_name)
-    assert re.fullmatch(r"avibe-vault-[0-9a-f]{8}", second_name)
-    assert first_name != second_name
+    for handle, name in ((first_handle, first_name), (second_handle, second_name)):
+        tag = hashlib.sha256(b"avibe:vault:webauthn-user-name:v1:" + handle).hexdigest()[:4]
+        assert re.fullmatch(r"avibe-vault-local-[0-9]{8}-" + tag, name)
     assert len(first_name.encode("utf-8")) <= 64
 
     restarted = registration_options(tmp_path / "instance-a.sqlite")
     assert restarted["webauthn"]["user"]["id"] == first["webauthn"]["user"]["id"]
-    assert restarted["webauthn"]["user"]["name"] == first_name
+    assert restarted["webauthn"]["user"]["name"][-4:] == first_name[-4:]
 
     engine = create_sqlite_engine(tmp_path / "instance-a.sqlite")
     try:
@@ -1662,8 +1686,8 @@ def test_webauthn_registration_user_handle_initialization_is_atomic_under_concur
     handles = {result["webauthn"]["user"]["id"] for result in results}
     names = {result["webauthn"]["user"]["name"] for result in results}
     assert len(handles) == 1
-    assert len(names) == 1
-    assert re.fullmatch(r"avibe-vault-[0-9a-f]{8}", next(iter(names)))
+    assert all(re.fullmatch(r"avibe-(vault|test)-local-[0-9]{8}-[0-9a-f]{4}", name) for name in names)
+    assert len({name[-4:] for name in names}) == 1
     assert len(vault_webauthn.decode_user_handle(next(iter(handles)))) == vs.WEBAUTHN_USER_HANDLE_BYTES
 
 
