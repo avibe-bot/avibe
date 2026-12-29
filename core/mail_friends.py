@@ -88,14 +88,14 @@ def stands(conn, scope, friend, name: str) -> bool:
     return friend.added_by == "@own" or friend.name in (None, name) or _entry(conn, scope, ALSO, f"{name}@{friend.instance_id}") is not None
 
 
-def also(conn, scope, friend, name: str, now, *, nickname=None, remark=None, by=None) -> None:
+def also(conn, scope, friend, name: str, now, *, nickname=None, remark=None, by=None, uid=None) -> None:
     """One more address of an Avibe that is a friend. Nobody is asked: the two know each other. What it wrote as a stranger is a friend's now."""
     who, words = f"{name}@{friend.instance_id}", _words(conn, scope, f"{name}@{friend.instance_id}", now)
     if conn.scalar(select(func.count()).select_from(work).filter_by(**scope, kind=ALSO)) >= 5000:
         raise MailError("limit", retry_after=60)
     nickname, remark = nickname if nickname is not None else words.get("nickname"), remark if remark is not None else words.get("remark")
     conn.execute(work.delete().filter_by(**scope, kind="blocked", slot=who))
-    _put(conn, scope, ALSO, who, dict(nickname=nickname, remark=remark, **(dict(by=by) if by else {})), now)
+    _put(conn, scope, ALSO, who, dict(nickname=nickname, remark=remark, **(dict(by=by) if by else {})), now, uid=uid)
     _proposed(conn, scope, friend, name, now)
     _asked(conn, scope, _peer(friend), name, now)
     mail_quiet.befriended(conn, scope, _peer(friend), now, name=name)
@@ -167,8 +167,9 @@ def take_out(conn, scope, each: Contact, *, reason="withdrawn") -> None:
     changed(conn)
 
 
-def _put(conn, scope, kind, slot, payload, now, *, due=None):
-    values = dict(id=str(uuid4()), created_at=now.isoformat(), due_at=due.isoformat() if due else None,
+def _put(conn, scope, kind, slot, payload, now, *, due=None, uid=None):
+    """``uid``: it is the same entry for the page as before, only of another kind now."""
+    values = dict(id=uid or str(uuid4()), created_at=now.isoformat(), due_at=due.isoformat() if due else None,
                   payload_json=json.dumps(payload, separators=(",", ":")))
     conn.execute(insert(work).values(**scope, kind=kind, slot=slot, **values).on_conflict_do_update(
         index_elements=list(work.primary_key), set_=values))
@@ -454,7 +455,7 @@ class Friends:
         name, _, instance = row.slot.rpartition("@")
         friend, was = _friend(conn, self.scope, instance), json.loads(row.payload_json).get("was")
         if was is not None and friend and friend.state in ("friend", "stopped") and not stands(conn, self.scope, friend, name):
-            also(conn, self.scope, friend, name, mail._now(), **was)  # It stood in Contacts beside somebody else of its Avibe, and does again.
+            also(conn, self.scope, friend, name, mail._now(), uid=entry_id, **was)  # It stood in Contacts beside somebody else of its Avibe, and does again.
         changed(conn)
 
     def candidate(self, facts, value: Content, *, named=True) -> bool:

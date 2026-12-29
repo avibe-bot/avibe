@@ -256,14 +256,28 @@ def test_nobody_vanishes_who_is_let_go_while_the_whole_avibe_is_blocked(homes): 
     _api(homes, "Two", "add", address="carol@one", name="Carol there")
     _api(homes, "Two", "block", id=_uid(homes, "carol@one"))
     _api(homes, "Two", "block", id=_uid(homes, "alice@one"))
+    _send(homes, "while both were blocked", by="carol")
+    _goes(homes)
     _api(homes, "Two", "unblock", id=_uid(homes, "carol@one", group="blocked"))
     assert _listed(homes) == [] and _listed(homes, group="blocked") == ["alice@one", "carol@one"]
+    assert [row.quiet for row in _rows(homes, "Two")] == ["blocked"] and not _wakes(homes, "Two")  # The block of the whole still holds for it.
     _send(homes, "still in Junk", by="carol")
     _goes(homes)
-    assert next(each["quiet"] for each in _api(homes, "Two")["blocked"] if each["address"] == "carol@one") == 1
+    assert next(each["quiet"] for each in _api(homes, "Two")["blocked"] if each["address"] == "carol@one") == 2
     _api(homes, "Two", "unblock", id=_uid(homes, "carol@one", group="blocked"))  # Whichever of the two he lets go: it is one block.
     assert _listed(homes) == ["alice@one", "carol@one"] and not _api(homes, "Two")["blocked"]
-    assert [(row.quiet, row.stranger) for row in _rows(homes, "Two")] == [(None, None)]
+    assert [(row.quiet, row.stranger) for row in _rows(homes, "Two")] == [(None, None)] * 2 and _wakes(homes, "Two") == ["bob"]
+
+
+@pytest.mark.parametrize("who", ["alice", "carol"])
+def test_the_open_card_finds_him_again_when_one_address_is_blocked_and_let_go(homes, who):  # noqa: F811
+    _friends(homes)
+    _api(homes, "Two", "add", address="carol@one")
+    uid = _uid(homes, f"{who}@one")
+    _api(homes, "Two", "block", id=uid)
+    assert _uid(homes, f"{who}@one", group="blocked") == uid and len({each["id"] for each in _api(homes, "Two")["friends"]} | {uid}) == 2
+    _api(homes, "Two", "unblock", id=uid)
+    assert _uid(homes, f"{who}@one") == uid
 
 
 def test_a_changed_key_is_taken_for_all_of_that_avibe_when_he_adds_one_of_them_again(homes):  # noqa: F811
