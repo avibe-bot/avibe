@@ -1162,7 +1162,7 @@ class AgentAuthService:
                     self._t("command.setup.hubOwned", backend=resolved_backend),
                 )
                 return
-            logger.error("Agent auth setup failed to start for %s: %s", resolved_backend, err, exc_info=True)
+            logger.error("Agent auth setup failed to start for %s: %s", resolved_backend, login_error_summary(err))
             await self._send_setup_start_failure(context, resolved_backend, str(err))
             return
 
@@ -2298,7 +2298,7 @@ class AgentAuthService:
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001
-            logger.error("Agent auth flow failed for %s: %s", flow.backend, err, exc_info=True)
+            logger.error("Agent auth flow failed for %s: %s", flow.backend, login_error_summary(err))
             await self._send_message_with_button(
                 flow.context,
                 f"❌ {self._t('command.setup.failed', backend=flow.backend, detail=str(err))}",
@@ -2354,7 +2354,7 @@ class AgentAuthService:
             raise
         except Exception as err:  # noqa: BLE001
             await self._finish_claude_oauth_attempt(flow.claude_oauth_attempt, succeeded=False)
-            logger.error("Claude auth flow failed: %s", err, exc_info=True)
+            logger.error("Claude auth flow failed (%s)", login_error_summary(err))
             await self._send_message_with_button(
                 flow.context,
                 f"❌ {self._t('command.setup.failed', backend=flow.backend, detail=str(err))}",
