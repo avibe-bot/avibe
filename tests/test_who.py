@@ -899,6 +899,20 @@ def test_text_names_the_decided_sections_and_overflow():
     assert "+3 more Watches/Tasks" in full_text and "+2 more Sessions" in full_text
 
 
+def test_what_is_in_hand_stands_under_the_name_another_session_can_wait_for():
+    from vibe.who_output import render
+
+    own = dict(text="as of yesterday", set_at="x", age_seconds=9, turns_since=0, more_turns=False, possibly_stale=False)
+    row = dict(session_id="sesaaaaaaaaaa", ref="#<sesaaaaaaaaaa>", title="T", state="idle", state_age_seconds=60, **{"from": None}, own_line=own, doing="as of yesterday",
+               doing_source="own_line", last="Something said", project=None, started_at=None, last_active_at=None, waits=[],
+               in_hand=[dict(name=f"rc3{n}", line="signing", waiting=n) for n in range(4)])
+    card = render({"session": row})
+    assert """  in hand: sesaaaaaaaaaa/rc30: "signing"\n  in hand: sesaaaaaaaaaa/rc31: "signing" (1 waiting)\n""" in card
+    assert "doing" not in card and "last asked" not in card and "as of yesterday" not in card  # Once, and by name.
+    roster = render({"bots": [], "sessions": {"yours": [], "live": [row], "recent": []}, "remaining": 0, "remaining_is_lower_bound": False, "hours": 24})
+    assert "in hand: rc30: \"signing\", rc31: \"signing\" (1 waiting), rc32: \"signing\" (2 waiting) and 1 more" in roster
+
+
 def test_a_running_bot_reads_working():
     from vibe.who_output import render
 

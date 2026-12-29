@@ -83,7 +83,7 @@ def _session(row, *, full=False, show_waits=True):
         if full and row["last"]:
             lines.append(f"  last: {_quote(row['last'])}")
     else:
-        if row.get("doing_source") != "none" and row.get("doing"):
+        if row.get("doing_source") != "none" and row.get("doing") and not row.get("in_hand"):
             lines.append(f"  last asked: {_say(row['doing'])}")
         if row["last"]:
             lines.append(f"  last: {_quote(row['last'])}")
