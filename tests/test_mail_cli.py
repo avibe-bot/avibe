@@ -464,7 +464,7 @@ def test_unusual_characters_in_address_or_subject_cannot_break_a_line(capsys):
 
 def test_a_blocked_senders_letter_is_never_called_unread_in_owner_log(capsys):
     quiet = (
-        "You have blocked harbor; harbor is not told. "
+        "You have blocked mia@harbor, which is not told. "
         "This letter came without a notice and is deleted 30 days after it came."
     )
     letter = dict(

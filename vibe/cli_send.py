@@ -734,7 +734,7 @@ def _send_letter(args: argparse.Namespace) -> int:
         line = f"Not certain: {shown}/{number} may have been sent. `vibe outbox` shows what is known."
     print(line)
     if payload.get("answers_quiet") is True:
-        print(ANSWERS_QUIET.format(avibe=shown.rpartition("@")[2]))
+        print(ANSWERS_QUIET.format(to_addr=shown))
     return 0
 
 

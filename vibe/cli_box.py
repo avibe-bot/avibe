@@ -380,7 +380,7 @@ def _render_read_block(item: dict[str, Any]) -> str:
             return "\n".join([*lines, *_outside_tail(outside, item["text"], _pos(item["number"]))]) + "\n"
         lines = [head, source]
         if item.get("blocked") is True:
-            lines.append(QUIET.format(avibe=addr.rpartition("@")[2]))
+            lines.append(QUIET.format(to_addr=addr))
         if isinstance(item.get("subject"), str) and item["subject"]:
             lines.append(f"subject: {_quote_subject(item['subject'])}")
         lines.append(_quote_letter(item["text"]))
