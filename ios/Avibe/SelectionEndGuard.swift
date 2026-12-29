@@ -61,24 +61,34 @@ enum SelectionEndGuard {
         return origin == instanceOrigin
     }
 
-    static func parseFollowSequence(_ body: Any) -> Int? {
+    enum FollowMode: Equatable { case coarse, handle }
+    struct FollowRequest: Equatable { let seq: Int; let mode: FollowMode }
+
+    static func parseFollowRequest(_ body: Any) -> FollowRequest? {
         guard
             let dict = body as? [String: Any],
             let seqNumber = dict["seq"] as? NSNumber,
             CFGetTypeID(seqNumber) != CFBooleanGetTypeID(),
             let seq = Int(exactly: seqNumber.doubleValue),
             seq > 0
-        else {
-            return nil
+        else { return nil }
+        let mode: FollowMode
+        if let rawMode = dict["mode"] {
+            guard let s = rawMode as? String, s == "coarse" || s == "handle" else { return nil }
+            mode = s == "handle" ? .handle : .coarse
+        } else {
+            mode = .coarse
         }
-        return seq
+        return FollowRequest(seq: seq, mode: mode)
     }
+
+    static func parseFollowSequence(_ body: Any) -> Int? { parseFollowRequest(body)?.seq }
 
     final class FollowHandler: NSObject, WKScriptMessageHandler {
         private let instanceOrigin: WebOrigin
-        private let onFollow: @MainActor (WKWebView, Int) -> Void
+        private let onFollow: @MainActor (WKWebView, Int, FollowMode) -> Void
 
-        init(instanceOrigin: WebOrigin, onFollow: @escaping @MainActor (WKWebView, Int) -> Void) {
+        init(instanceOrigin: WebOrigin, onFollow: @escaping @MainActor (WKWebView, Int, FollowMode) -> Void) {
             self.instanceOrigin = instanceOrigin
             self.onFollow = onFollow
         }
@@ -97,12 +107,12 @@ enum SelectionEndGuard {
                     port: message.frameInfo.securityOrigin.port,
                     instanceOrigin: instanceOrigin
                 ),
-                let seq = SelectionEndGuard.parseFollowSequence(message.body)
+                let req = SelectionEndGuard.parseFollowRequest(message.body)
             else {
                 return
             }
             MainActor.assumeIsolated {
-                onFollow(webView, seq)
+                onFollow(webView, req.seq, req.mode)
             }
         }
     }
@@ -128,6 +138,7 @@ enum SelectionEndGuard {
         private var downPoint: CGPoint?
         private var currentPoint: CGPoint?
         private var following = false
+        private var followMode: FollowMode = .coarse
         private var activeFollowSeq: Int?
 
         private var lastEndedWebViewID: ObjectIdentifier?
@@ -183,6 +194,7 @@ enum SelectionEndGuard {
                 downPoint = point
                 currentPoint = point
                 following = false
+                followMode = .coarse
                 activeFollowSeq = nil
                 inFlight = false
                 pendingMove = nil
@@ -190,7 +202,7 @@ enum SelectionEndGuard {
             case .moved:
                 guard isDown, activeWebView === webView, point.x.isFinite, point.y.isFinite else { return }
                 currentPoint = point
-                guard following, let seq = activeFollowSeq else { return }
+                guard following, followMode == .coarse, let seq = activeFollowSeq else { return }
                 if inFlight {
                     pendingMove = point
                     return
@@ -222,7 +234,7 @@ enum SelectionEndGuard {
             }
         }
 
-        func follow(seq: Int, in webView: WKWebView) {
+        func follow(seq: Int, mode: FollowMode = .coarse, in webView: WKWebView) {
             guard seq > 0 else { return }
             if isHoldFollowingPress() {
                 sendImmediate(Self.jsCancelCall(seq: seq), to: webView)
@@ -231,16 +243,19 @@ enum SelectionEndGuard {
             if isDown, activeWebView === webView, let down = downPoint, let cur = currentPoint {
                 // A second "follow" for the same touch does nothing.
                 if following { return }
-                // A touch younger than 150 ms cannot have produced this coarse selection:
-                // the "follow" belongs to the previous touch.
-                if now() - downTime < minTouchAgeSeconds {
+                // A coarse selection cannot come from a touch younger than 150 ms;
+                // a handle drag can start immediately on touch-down.
+                if mode == .coarse, now() - downTime < minTouchAgeSeconds {
                     sendImmediate(Self.jsCancelCall(seq: seq), to: webView)
                     return
                 }
                 following = true
+                followMode = mode
                 activeFollowSeq = seq
                 pendingMove = nil
-                dispatchMove(Self.jsCall("start", seq: seq, point: cur, down: down), to: webView)
+                if mode == .coarse {
+                    dispatchMove(Self.jsCall("start", seq: seq, point: cur, down: down), to: webView)
+                }
                 return
             }
             if
@@ -263,6 +278,7 @@ enum SelectionEndGuard {
             downPoint = nil
             currentPoint = nil
             following = false
+            followMode = .coarse
             activeFollowSeq = nil
             pendingMove = nil
         }
