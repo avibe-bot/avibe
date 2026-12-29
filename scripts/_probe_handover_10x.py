@@ -1214,24 +1214,20 @@ def main() -> int:
 
             # ---- Scenario C: Ordinary failed launch (no update, lock held) -> click Try again heals! ----
             row3._log("[h10x] ===== FORCED FAULT C: Ordinary failed launch -> click Try again heals =====")
-            # Stop current V2 runtime + App cleanly, hold service.lock, then launch App ordinarily.
+            # Stop current V2 App + service + ui cleanly so ordinary launch hits held external lock
             census_c = row3.inspect_case_processes(case_root, tracker=tracker)
-            for pid in census_c.app_pids:
+            for pid in (*census_c.app_pids, *census_c.service_pids, *census_c.ui_pids):
                 try:
                     os.kill(pid, 15)
                 except OSError:
                     pass
             row3.wait_until(
-                lambda: len(row3.inspect_case_processes(case_root, tracker=tracker).app_pids) == 0,
-                timeout=20.0,
-                interval=0.2,
-                label="ff_c_app_exit",
-            )
-            # Stop service+ui via vibe stop so launch hits held external lock cleanly
-            row3.run_trampoline_vibe(["stop"], home=home, timeout=30.0)
-            row3.wait_until(
-                lambda: not row3.inspect_service_lock(avibe_home).get("locked"),
-                timeout=20.0,
+                lambda: (
+                    len(row3.inspect_case_processes(case_root, tracker=tracker).app_pids) == 0
+                    and len(row3.inspect_case_processes(case_root, tracker=tracker).service_pids) == 0
+                    and not row3.inspect_service_lock(avibe_home).get("locked")
+                ),
+                timeout=25.0,
                 interval=0.2,
                 label="ff_c_lock_free",
             )
