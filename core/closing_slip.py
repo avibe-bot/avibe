@@ -301,7 +301,7 @@ def _heard_last(conn: Connection, turn_id: str) -> Mapping[str, Any] | None:
     place where others read it. There only an administrator counts. Whoever else writes in it is owed nothing: a partner may
     leave him without an answer. Only Vibey counts its context: elsewhere the place in the Turn says who came last."""
     return conn.execute(sql(
-        "SELECT d.*, m.delivered_at AS heard_at, json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.room') AS im_room, "
+        "SELECT d.*, m.delivered_at AS heard_at, m.platform AS heard_on, json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.room') AS im_room, "
         "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.number') AS im_number "
         "FROM message_deliveries d JOIN messages m ON m.id = d.message_id WHERE d.turn_id = :turn AND d.state = 'accepted' "
         "AND json_extract(m.metadata_json, '$.reaction') IS NOT 1 AND (m.author = 'user' OR json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.role') = 'admin') "
@@ -416,9 +416,11 @@ def _asked(conn: Connection, turn: Mapping[str, Any]) -> tuple[Mapping[str, Any]
 
 
 #: A mail that waits for his [send], or has had it: receiver and whole text stand on its card in his chat, which a lane puts there a
-#: moment later. One that goes out at once has no card, and of one that was taken back he has to be told.
+#: moment later. One that goes out at once has no card, and of one that was taken back he has to be told. In another topic he does
+#: not see it.
 MAIL_ON_A_CARD = (
     "SELECT 1 FROM mail_letters l JOIN mail_sending s ON s.row_id = l.id JOIN mail_outbox o ON o.row_id = l.id WHERE l.from_bot = :bot AND l.date > :since "
+    "AND s.topic IS :room "
     "AND (s.state = 'asks' AND o.state = 'waiting' OR s.approved_at IS NOT NULL AND o.reason IS NOT 'taken_back') LIMIT 1")
 
 
@@ -443,8 +445,8 @@ def _he_sees_it(conn: Connection, turn_id: str, heard: Mapping[str, Any], length
     if message_reactions.held(conn, rooms.shown_id(message_id), message_reactions.AGENT).get("emoji"):
         return True
     bot = bot_handle_for_session_id(heard["session_id"])
-    return bool(bot and heard["heard_at"] and not heard["im_room"]
-                and conn.execute(sql(MAIL_ON_A_CARD), {"bot": bot, "since": heard["heard_at"]}).first())
+    return bool(bot and heard["heard_at"] and heard["heard_on"] == "avibe" and not heard["im_room"]
+                and conn.execute(sql(MAIL_ON_A_CARD), {"bot": bot, "since": heard["heard_at"], "room": heard["room_id"]}).first())
 
 
 def ask_again(conn: Connection, turn: Mapping[str, Any], length: int | bool) -> None:
