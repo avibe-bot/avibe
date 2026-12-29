@@ -40,7 +40,7 @@ jobs:
           RC43_VERSION: 3.2.15rc43
           GLOW_EVIDENCE_DIR: ${{ runner.temp }}/rc43-macos-glow-6980
         run: |
-          uv run --no-project --python 3.12 --with pillow \
+          uv run --no-project --python 3.12 --with pillow --with psutil --with pyyaml \
             python scripts/probe_rc43_macos_glow.py
 
       - name: Upload macOS WKWebView glow screenshots and evidence
