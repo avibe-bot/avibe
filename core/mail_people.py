@@ -6,6 +6,7 @@ the name a stranger gave himself, which he saw when he added him.
 from __future__ import annotations
 
 import json
+import re
 
 from sqlalchemy import func, select
 
@@ -22,7 +23,8 @@ def ordinary(address: object) -> str | None:
     """The address as he may have typed it, if it is an ordinary one."""
     text = address.strip() if isinstance(address, str) else ""
     # "=?" begins an encoded word: some programs would read another address in it than stands here.
-    return text if text.isascii() and "=?" not in text and domain_address(text) and person(text) != NOBODY else None
+    # No domain ends in a number: `x@1.2.3.4` is a machine, and nobody takes a mail for one.
+    return text if text.isascii() and "=?" not in text and domain_address(text) and re.search("[A-Za-z]", text.rpartition(".")[2]) and person(text) != NOBODY else None
 
 
 def _sound(scope, address: str):

@@ -9,6 +9,7 @@ import logging
 import time
 from dataclasses import asdict
 from datetime import datetime
+from functools import partial
 
 from sqlalchemy import select
 
@@ -68,9 +69,9 @@ class OutgoingMail(Beside):
         try:
             for row in await run(self._owed):
                 if row.until <= mail._now().isoformat():
-                    await run(store.undecided, letters, row.row_id)
+                    await run(partial(store.undecided, letters, row.row_id))
                 elif self.exchange._translate and await mail_send_cards.post(letters.engine, row, self.exchange._translate):
-                    await run(store.carded, letters, row.row_id)
+                    await run(partial(store.carded, letters, row.row_id))
                 else:
                     self.cards_rest_until = time.monotonic() + _REST  # Still owed, and so are the others. A later round tries again.
                     return

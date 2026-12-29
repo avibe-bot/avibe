@@ -417,6 +417,8 @@ export interface VaultPasskeyChangeBeginResult {
   authorizing_factor_id?: string;
   existing_provider_id?: VaultPasskeyProviderId | null;
   surviving_provider_id?: VaultPasskeyProviderId | null;
+  existing_aaguid?: string | null;
+  surviving_aaguid?: string | null;
   context?: PasskeyRotateAuthorizeContext;
   wrap_meta?: string;
   code?: string;

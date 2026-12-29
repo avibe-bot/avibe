@@ -37,6 +37,7 @@ from storage.agent_messages import reserve_number
 from storage.agent_session_rows import reserve_write_lock
 from storage.models import media_objects, mail_known as known, mail_letters as letters, mail_numbers, mail_outbox as outbox, mail_peer_refs as came, mail_sending as sending, state_meta
 from vibe.account_session_revoke import pairing_epoch
+from vibe.i18n import t
 
 logger = logging.getLogger(__name__)
 FILES, FILES_BYTES = 10, 3_000_000
@@ -132,7 +133,7 @@ def _unproven(conn, scope: dict, address: str, facts: dict) -> bool:
 def answer(conn, scope: dict, bot: str, address: str, name: str, facts: dict) -> str | None:
     """What becomes of an answer to this mail, written now: it `goes`, his user `asks` to see it first, or it does not go, for the mail is
     `unproven`, or for whatever else. `draft` asks the same again when one is written."""
-    if not ordinary(address) or forbidden(conn, scope, bot, name, address):
+    if not ordinary(address) or mail_names.reserved(name) or forbidden(conn, scope, bot, name, address):
         return None
     if _unproven(conn, scope, address, facts):
         return "unproven"
@@ -145,7 +146,7 @@ def _clean(text: str, limit: int, without: str = "") -> str:
     return " ".join(_CONTROL.sub(" ", kept).split()).replace("=?", "= ?")[:limit].strip()
 
 
-def draft(conn, binding: Binding, label: str, session_id: str, address: str, body: str, subject: str | None, answers: int | None) -> Draft:
+def draft(conn, binding: Binding, label: str, session_id: str, address: str, body: str, subject: str | None, answers: int | None, language: str = "en") -> Draft:
     scope = asdict(binding)
     if not mail_names.sending_released(conn, address):
         raise MailError("outside_address")
@@ -162,6 +163,8 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
         if mail_names.recipient(conn, name) != bot:
             raise MailError("reply_name_closed", name=name)
         facts = json.loads(parent.outside or "{}")
+    if mail_names.reserved(name):  # From a time when it could still be opened.
+        raise MailError("office_name", name=name)
     if refused := forbidden(conn, scope, bot, name, address):
         raise MailError(refused)
     if parent is not None and _unproven(conn, scope, address, facts):
@@ -172,8 +175,10 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
         raise MailError("too_many_waiting", limit=ASKING)
     if not body.strip() or "\0" in body:
         raise MailError("no_text")
-    called = mail_names._bots(conn).get(bot) or ""
-    display = "" if "=?" in called else _clean(called, 100, "<>\"\\,;:@")
+    # As its user sees it, or the receiver would get a mail from nobody but an address. A name of which nothing may go out is none.
+    usual = t("error.bots.mainBotDefaultName", language) if bot == "main" else bot
+    called = mail_names.called(conn, bot, usual)
+    display = ("" if "=?" in called else _clean(called, 100, "<>\"\\,;:@")) or usual
     if len(body.encode(errors="replace")) > mail.MAX_BODY_BYTES:
         raise MailError("too_large")
     subject = _clean(subject or "", mail.MAX_SUBJECT_CHARS)
@@ -254,7 +259,7 @@ def digest(letter_id: str, one: Draft, files: list[File]) -> str:
 def write(store: mail.MailStore, config, session_id: str, address: str, body: str, *, subject=None, files=(), answers=None, topic: str | None = None) -> str:
     """Off the controller's loop. The files are copied before any lock; if no mail comes of it, they go again."""
     binding, label = bound(config)
-    args = binding, label, session_id, address, body, subject, answers
+    args = binding, label, session_id, address, body, subject, answers, getattr(config, "language", None) or "en"
     with store._connection(history=True) as conn:
         draft(conn, *args)  # Whatever is refused anyway is refused before a file is read.
         called = _called(conn, files)

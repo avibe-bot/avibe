@@ -153,6 +153,23 @@
     }
   },
   "device": {
+    "control": {
+      "unknown": "No valid confirmation arrived. Please check the device status.",
+      "unsupportedStatus": "This device cannot report its status.",
+      "unsupportedBrightness": "This device cannot adjust brightness.",
+      "unsupportedVolume": "This device cannot adjust the volume.",
+      "timeout": "The device timed out before it could confirm the result.",
+      "theme": "This device cannot switch between light and dark modes.",
+      "maximum": "The maximum setting is 100.",
+      "minimum": "The minimum brightness is 10%.",
+      "battery": "The battery is at {level}%.",
+      "status": "Battery is at {level}%, volume is {volume}, and brightness is {brightness}%.",
+      "volumeFailed": "The device could not change the volume.",
+      "volume": "Volume is now {target}.",
+      "mute": "Muted.",
+      "brightnessFailed": "The device could not change the brightness.",
+      "brightness": "Brightness is now {target}%."
+    },
     "consultVibey": "I'll ask Vibey.",
     "chatOnly": "I can chat and offer suggestions here. To have work performed, send the specific task in signed-in Avibe Web.",
     "pluginMissing": "The optional avibe-device package is not installed in this Avibe environment.",

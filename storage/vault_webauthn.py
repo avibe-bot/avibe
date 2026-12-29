@@ -62,6 +62,8 @@ class VerifiedRegistration:
     backup_eligible: bool
 
 
+ZERO_AAGUID = "00000000-0000-0000-0000-000000000000"
+
 # Attestation with fmt=none is a provider hint, not authenticated provenance.
 _PROVIDERS = {
     "fbfc3007-154e-4ecc-8c0b-6e020557d7bd": "apple_passwords",
@@ -78,20 +80,37 @@ _SYNCED = {"apple_passwords", "1password", "bitwarden", "dashlane", "proton_pass
 
 
 def passkey_provider(registration: VerifiedRegistration, transports: list[str]) -> str:
-    if registration.aaguid in _PROVIDERS:
-        return _PROVIDERS[registration.aaguid]
-    if not registration.backup_eligible and "internal" not in transports and {"usb", "nfc", "ble"}.intersection(transports):
+    provider = _PROVIDERS.get(registration.aaguid.lower())
+    if provider is not None:
+        return provider
+    normalized_transports = {t.lower() for t in transports}
+    if (not registration.backup_eligible and "internal" not in normalized_transports
+            and {"usb", "nfc", "ble"}.intersection(normalized_transports)):
         return "security_key"
     return "unknown"
 
 
 def assert_independent_passkey_provider(
-    existing: str | None, new: str, *, confirm_legacy_not_apple: bool = False,
+    existing: str | None,
+    new: str,
+    *,
+    existing_aaguid: str | None = None,
+    new_aaguid: str | None = None,
+    new_backup_eligible: bool = False,
+    confirm_legacy_not_apple: bool = False,
+    confirm_unverified_store: bool = False,
 ) -> None:
-    if existing is None and new == "apple_passwords" and confirm_legacy_not_apple is not True:
-        raise ValueError("passkey_legacy_apple_unconfirmed")
     if existing == new and new in _SYNCED:
         raise ValueError("passkey_same_store_apple" if new == "apple_passwords" else "passkey_same_store")
+    # An unlisted store can still match. Device-bound keys of one model can share an AAGUID.
+    existing_norm = (existing_aaguid or "").strip().lower()
+    new_norm = (new_aaguid or "").strip().lower()
+    if new_backup_eligible is True and new_norm not in ("", ZERO_AAGUID) and existing_norm == new_norm:
+        raise ValueError("passkey_same_store")
+    if existing in (None, "unknown") and new == "apple_passwords" and confirm_legacy_not_apple is not True:
+        raise ValueError("passkey_legacy_apple_unconfirmed")
+    if new == "unknown" and confirm_unverified_store is not True:
+        raise ValueError("passkey_unknown_store_unconfirmed")
 
 
 @dataclass(frozen=True)

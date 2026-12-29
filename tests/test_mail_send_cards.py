@@ -202,6 +202,17 @@ def test_the_partner_takes_back_what_waits(out, cards):
     assert [_open(out.homes, cards[0][1], **more)["letters"][0]["state"] for more in (dict(alone="1"), {})] == ["taken_back"] * 2
 
 
+def test_a_card_is_put_into_the_chat_once_and_the_next_one_too(out, monkeypatch):
+    """With the real road into the chat, and a run_sync as narrow as the real one. On test-app each card was tried again every thirty seconds, for nobody noted that it stood."""
+    out.lane.exchange._translate = lambda key, **said: key
+    for n in (1, 2):
+        out.send(f"Letter {n}", to=WU)
+        with out.homes.use("Two").engine.connect() as conn:
+            assert conn.scalar(select(func.count()).select_from(models.messages).where(models.messages.c.native_message_id.like("mail-send:%"))) == n
+            assert not mail_sending.carding(conn, SCOPE, mail._now())  # Noted: due again only when his time is over.
+    assert out.lane.cards_rest_until == 0.0
+
+
 def test_who_reads_only_the_json_hears_the_same(out, cards):
     """A small model writes its mails with --json. It said the whole mail once more, for nothing told it of the card."""
     said = json.loads(out.send("At three.", "--json", to=WU)[1])
@@ -367,7 +378,7 @@ def test_a_strangers_subject_opens_nothing_on_this_computer(out, monkeypatch, su
 
     monkeypatch.setattr(message_mirror, "persist_agent_message_async", persist)
     row = SimpleNamespace(row_id="L1", from_bot="bob", to_addr=WU, subject=subject, topic=None)
-    asyncio.run(mail_send_cards.post(out.homes.use("Two").engine, row, lambda key, **facts: "{name}: {address}: {subject}".format(**facts)))
+    asyncio.run(mail_send_cards.post(out.homes.use("Two").engine, row, lambda key, **facts: "{name}: {address}: {subject}".format(**facts) if facts else key))
     (context, kind, text), = said
     assert message_mirror._media_sources(context, kind, text, None) is None and not set("[]<>`") & set(text) and WU in text
 
@@ -463,7 +474,7 @@ def test_while_it_is_tried_only_who_is_on_the_list_is_offered_an_answer(out, com
     assert "You can answer it: `vibe send " in said["From Li"] and "No answer can go out to this address from here." in said["From Wu"]
 
 
-@pytest.mark.parametrize("what", ["proven", "failed", "none", "blocked", "closed", "before this pairing", "a stranger's failed"])
+@pytest.mark.parametrize("what", ["proven", "failed", "none", "blocked", "closed", "before this pairing", "a stranger's failed", "to an old office name"])
 def test_what_it_reads_about_an_answer_is_what_happens_when_it_writes_one(out, cards, come, what):
     """Both ask the same rule. A forger who uses Li's address must not get a letter to Li about a matter of his own choosing."""
     sender = WU if what.startswith("a stranger") else LI
@@ -476,6 +487,9 @@ def test_what_it_reads_about_an_answer_is_what_happens_when_it_writes_one(out, c
             conn.execute(models.mail_peer_refs.delete())  # As a reset leaves it.
         if what == "closed":
             conn.execute(models.mail_names.update().values(closed_at=mail._now().isoformat()))
+        if what == "to an old office name":
+            conn.execute(models.mail_names.update().filter_by(bot="bob").values(name="admin"))
+            conn.execute(models.mail_letters.update().values(to_addr="admin@two.avibe.email"))
     said = out.shell("Two", "inbox", "read", f"{sender}/{number}")[1]
     code, answered = out.send(to=f"{sender}/{number}", subject=None)
     offered = "You can answer it" in said

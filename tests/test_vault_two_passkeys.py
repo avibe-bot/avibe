@@ -33,6 +33,7 @@ APPLE = UUID("fbfc3007-154e-4ecc-8c0b-6e020557d7bd")
 MANAGED = UUID("dd4ec289-e01d-41c9-bb89-70fa845d4bf2")
 ONE_PASSWORD = UUID("bada5566-a7aa-401f-bd96-45619a55120d")
 UNKNOWN = UUID(int=0)
+UNLISTED = UUID("44239731-2b6f-4229-8ef1-a478f71f6e58")
 
 
 def digest(items):
@@ -106,7 +107,7 @@ class Custody(PasskeyChange):
             self.digest = digest(self.wraps)
         return start
 
-    def candidate(self, provider=ONE_PASSWORD, *, revoke=False):
+    def candidate(self, provider=ONE_PASSWORD, *, revoke=False, backup_eligible=False):
         adding = self.mode == "add"
         old = self.base["copies"]
         salt = old[0]["prf_salt"] if adding or len(old) == 2 else b64(b"s" * 32)
@@ -131,6 +132,7 @@ class Custody(PasskeyChange):
             return {**payload, "rewrapped_digest": self.digest,
                     "rollback_clear_commitment": hashlib.sha256(clear_token(b"x" * 32, self.replacement)).hexdigest()}
         registration = self.new.registration_payload(challenge_id=self.options["challenge_id"], aaguid=provider.bytes,
+                                                      backup_eligible=backup_eligible,
                                                       challenge_b64=self.options["webauthn"]["challenge"])
         return {**payload, "registration": registration, "tag1": self.proof()}
 
@@ -193,19 +195,147 @@ def test_add_preserves_old_copy_and_database_alone_restores_both(tmp_path, size)
     assert list(copy.parent.iterdir()) == [copy]
 
 
-@pytest.mark.parametrize("existing,new,error", [(APPLE, MANAGED, "passkey_same_store_apple"),
-                                                 (ONE_PASSWORD, ONE_PASSWORD, "passkey_same_store")])
-def test_attested_store_not_caller_provider_controls_independence(existing, new, error):
+@pytest.mark.parametrize("existing,new,backup,error", [
+    (APPLE, MANAGED, False, "passkey_same_store_apple"), (APPLE, APPLE, True, "passkey_same_store_apple"),
+    (ONE_PASSWORD, ONE_PASSWORD, False, "passkey_same_store"), (UNLISTED, UNLISTED, True, "passkey_same_store"),
+])
+def test_attested_store_not_caller_provider_controls_independence(existing, new, backup, error):
     flow = Custody(aaguid=existing.bytes)
-    flow.start("add")
-    assert flow.post("stage", flow.candidate(new), 409)["code"] == error
-    assert flow.post("stage", {**flow.candidate(new), "confirm_legacy_not_apple": True}, 409)["code"] == error
-    keys = flow.post("commit", flow.verify_candidate(flow.candidate(UNKNOWN)))["passkey"]["keys"]
-    assert keys[1]["provider_id"] == "unknown" and keys[1]["independence"] == "unverified"
+    start = flow.start("add")
+    blocked = flow.candidate(new, backup_eligible=backup)
+    assert flow.post("stage", blocked, 409)["code"] == error
+    confirmations = {"confirm_legacy_not_apple": True, "confirm_unverified_store": True}
+    assert flow.post("stage", {**blocked, **confirmations}, 409)["code"] == error
+    assert start["existing_aaguid"] == str(existing)
+    candidate = {**flow.candidate(UNKNOWN), "confirm_unverified_store": True}
+    keys = flow.post("commit", flow.verify_candidate(candidate))["passkey"]["keys"]
     flow.base = flow.replacement
     flow.new = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"third")
-    flow.start("replace", keys[1]["id"])
-    assert flow.post("stage", flow.candidate(new), 409)["code"] == error
+    assert flow.start("replace", keys[1]["id"])["surviving_aaguid"] == str(existing)
+    blocked = flow.candidate(new, backup_eligible=backup)
+    assert flow.post("stage", {**blocked, **confirmations}, 409)["code"] == error
+
+
+def test_raw_store_match_ignores_case_whitespace_and_empty_hints():
+    check = vault_webauthn.assert_independent_passkey_provider
+    with pytest.raises(ValueError, match="passkey_same_store"):
+        check("unknown", "unknown", existing_aaguid=f" {str(UNLISTED).upper()} ", new_aaguid=f" {UNLISTED}",
+              new_backup_eligible=True, confirm_unverified_store=True)
+    check("unknown", "unknown", existing_aaguid=" ", new_aaguid=" ", new_backup_eligible=True, confirm_unverified_store=True)
+
+
+def test_unknown_survivor_needs_apple_confirmation_only_for_apple():
+    check = vault_webauthn.assert_independent_passkey_provider
+    with pytest.raises(ValueError, match="passkey_legacy_apple_unconfirmed"):
+        check("unknown", "apple_passwords", confirm_unverified_store=True)
+    check("unknown", "apple_passwords", confirm_legacy_not_apple=True)
+    check("unknown", "1password")
+
+
+@pytest.mark.parametrize("existing,new,backup", [
+    (APPLE, UNLISTED, True), (None, UNLISTED, True), (UNKNOWN, UNLISTED, True), (ONE_PASSWORD, UNLISTED, True),
+    (UNKNOWN, UNKNOWN, True), (UNLISTED, UNLISTED, False),
+])
+def test_unknown_store_requires_its_own_confirmation_and_persists_raw_aaguid(existing, new, backup):
+    """AUTH-SETUP-960: refused registration can be confirmed without losing the challenge."""
+    flow = Custody(aaguid=existing.bytes if existing is not None else UNKNOWN.bytes)
+    if existing is None:
+        with api._vault_engine().begin() as conn:
+            conn.execute(vault_auth_factors.update().values(aaguid=None, provider_id=None))
+    flow.start("add")
+    payload = flow.candidate(new, backup_eligible=backup)
+    for extra in ({}, {"confirm_unverified_store": False}, {"confirm_legacy_not_apple": True}):
+        assert flow.post("stage", {**payload, **extra}, 409)["code"] == "passkey_unknown_store_unconfirmed"
+    commit = flow.verify_candidate({**payload, "confirm_unverified_store": True})
+    second = flow.post("commit", commit)["passkey"]["keys"][1]
+    assert second["provider_id"] == "unknown" and second["independence"] == "unverified"
+    saved = next(row for row in rows(vault_auth_factors) if row["id"] == second["id"])
+    assert (saved["aaguid"], saved["provider_id"]) == (str(new), "unknown")
+
+
+def test_two_key_replace_requires_boolean_confirmation_for_unknown_store():
+    flow = Custody(aaguid=APPLE.bytes)
+    _, target = flow.add()
+    flow.new = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"third")
+    flow.start("replace", target["id"])
+    payload = flow.candidate(UNLISTED, backup_eligible=True)
+    for invalid in (1, "true", None):
+        flow.post("stage", {**payload, "confirm_unverified_store": invalid}, 400)
+    assert flow.post("stage", payload, 409)["code"] == "passkey_unknown_store_unconfirmed"
+    commit = flow.verify_candidate({**payload, "confirm_unverified_store": True})
+    assert flow.post("commit", commit)["passkey"]["keys"][1]["provider_id"] == "unknown"
+
+
+@pytest.mark.parametrize("existing", [APPLE, UNLISTED])
+def test_non_backup_security_key_needs_no_confirmation_even_for_matching_model(existing):
+    flow = Custody(aaguid=existing.bytes)
+    flow.start("add")
+    payload = flow.candidate(UNLISTED)
+    payload["registration"]["credential"]["response"]["transports"] = ["usb"]
+    second = flow.post("commit", flow.verify_candidate(payload))["passkey"]["keys"][1]
+    assert second["provider_id"] == "security_key" and second["independence"] == "verified"
+
+
+@pytest.mark.parametrize("legacy_wire", [False, True])
+def test_single_replace_rejects_store_confirmation_fields(legacy_wire):
+    flow = Custody()
+    if legacy_wire:
+        payload = flow.authorize(flow.begin())
+    else:
+        flow.start("replace")
+        payload = flow.candidate(UNLISTED)
+    for flag in ("confirm_legacy_not_apple", "confirm_unverified_store"):
+        for value in (False, True):
+            assert flow.post("stage", {**payload, flag: value}, 400)["code"] == "invalid_request"
+    flow.post("stage", payload)
+
+
+def test_single_replace_skips_store_checks_and_legacy_begin_shape_is_unchanged():
+    flow = Custody(aaguid=UNLISTED.bytes)
+    assert set(flow.post("begin", {})) == {"ok", "rotation_id", "context", "wrap_meta"}
+    assert flow.start("replace")["surviving_aaguid"] is None
+    flow.post("commit", flow.verify_candidate(flow.candidate(UNLISTED, backup_eligible=True)))
+    only, = rows(vault_auth_factors)
+    assert (only["aaguid"], only["provider_id"]) == (str(UNLISTED), "unknown")
+
+
+def test_rotation_retries_display_tag_collisions_and_preserves_the_begin_label(monkeypatch):
+    """AUTH-SETUP-960: both retained and outgoing keys reserve their display tags."""
+    flow = Custody(aaguid=APPLE.bytes)
+    original_tag = flow.old_user["name"][-4:]
+    assert flow.status()["keys"][0]["name_tag"] == original_tag
+    config = api.V2Config.default()
+    cloud = config.remote_access.vibe_cloud
+    cloud.enabled, cloud.public_url = True, "https://test-app.avibe.bot"
+    monkeypatch.setattr(api.V2Config, "load", lambda: config)
+
+    # Force a short-tag collision between distinct handles, not a repeated user id.
+    fresh = vs.rotation.fresh_handle
+    tag = vs._webauthn_name_tag
+    collisions = {}
+
+    def collide_once(*args):
+        handle = fresh(*args)
+        if pending:
+            collisions[handle] = pending.pop()
+        return handle
+
+    monkeypatch.setattr(vs.rotation, "fresh_handle", collide_once)
+    monkeypatch.setattr(vs, "_webauthn_name_tag", lambda h: collisions.get(h, tag(h)))
+    pending = [original_tag]
+    first, second = flow.add()
+    assert first["name_tag"] == original_tag != second["name_tag"]
+    assert second["name_tag"] == flow.options["webauthn"]["user"]["name"][-4:]
+    assert flow.options["webauthn"]["user"]["displayName"] == "Avibe Test · test-app"
+    pending = [original_tag, second["name_tag"]]
+    flow.mode = "replace"
+    start = flow.post("begin", {"mode": "replace", "target_factor_id": second["id"]})
+    flow.rotation_id = start["rotation_id"]
+    cloud.public_url = "https://different.example"
+    auth = flow.post("authorize", flow.assertion(start["context"], verify=False, count=4))
+    user = auth["authz_registration_options"]["webauthn"]["user"]
+    assert user["name"].startswith("avibe-test-app-")
+    assert not pending and user["name"][-4:] not in (original_tag, second["name_tag"])
 
 
 def test_first_setup_persists_registered_store_handle_and_verification_time():
@@ -223,9 +353,11 @@ def test_legacy_survivor_requires_explicit_confirmation_before_adding_apple(mode
     if mode == "replace":
         _, target = flow.add()
         flow.new = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"third")
-        assert flow.start(mode, target["id"])["surviving_provider_id"] is None
+        begin = flow.start(mode, target["id"])
+        assert begin["surviving_provider_id"] is begin["surviving_aaguid"] is None
     else:
-        assert flow.start(mode)["existing_provider_id"] is None
+        begin = flow.start(mode)
+        assert begin["existing_provider_id"] is begin["existing_aaguid"] is None
     payload = flow.candidate(APPLE)
     for invalid in (1, "true", None):
         flow.post("stage", {**payload, "confirm_legacy_not_apple": invalid}, 400)
@@ -854,14 +986,17 @@ def test_legacy_timestamp_private_verified_counts_and_bounded_surface_enum():
     flow = Custody()
     assert flow.status()["single_key_notice_dismissed"] is True
     with api._vault_engine().begin() as conn:
+        conn.execute(vault_auth_factors.update().values(user_handle="malformed"))
+    assert flow.status()["keys"][0]["name_tag"] is None
+    with api._vault_engine().begin() as conn:
         conn.execute(state_meta.delete().where(state_meta.c.key == "vault.settings.v1"))
-        conn.execute(vault_auth_factors.update().values(aaguid=None, provider_id=None, status=None,
+        conn.execute(vault_auth_factors.update().values(aaguid=None, provider_id=None, status=None, user_handle=None,
                                                          last_verified_at=None, created_at=PAST))
     assert flow.status()["single_key_notice_dismissed"] is False
     key, = flow.status()["keys"]
     assert key == {"id": key["id"], "provider_id": None, "independence": "unverified", "created_at": PAST,
                    "last_verified_at": None, "drifted_at": None, "status": "active", "verified_device_count": 0,
-                   "verified_browser_count": 0, "is_legacy": True}
+                   "verified_browser_count": 0, "is_legacy": True, "name_tag": None}
     verified = "/api/vault/passkey/verified"
     drifted = "/api/vault/passkey/drifted"
     factor = {"factor_id": key["id"]}
@@ -922,7 +1057,7 @@ def test_no_nonowner_can_read_custody_details_or_mutate_even_with_owner_session_
     ("d548826e-79b4-db40-a3d8-11116f7e8349", "bitwarden"), ("531126d6-e717-415c-9320-3d9aa6981239", "dashlane"),
     ("50726f74-6f6e-5061-7373-50726f746f6e", "proton_pass"), ("fdb141b2-5d84-443e-8a35-4698c205a502", "keepassxc"),
     ("ea9b8d66-4d01-1d21-3ce4-b6b48cb575d4", "google_password_manager"), ("adce0002-35bc-c60a-648b-0b25f1f05503", "chrome_mac"),
-    ("44239731-2b6f-4229-8ef1-a478f71f6e58", "unknown"),
+    (str(UNLISTED), "unknown"),
 ])
 def test_closed_provider_vectors_and_hardware_exception(aaguid, provider):
     def classify(backup, transports):
@@ -931,6 +1066,14 @@ def test_closed_provider_vectors_and_hardware_exception(aaguid, provider):
 
     assert classify(True, ["usb"]) == classify(False, ["internal", "usb"]) == provider
     assert classify(False, ["nfc"]) == ("security_key" if provider == "unknown" else provider)
+
+
+def test_store_classification_ignores_transport_and_aaguid_case():
+    apple = vault_webauthn.VerifiedRegistration("id", "key", -7, 1, str(APPLE).upper(), False)
+    unlisted = vault_webauthn.VerifiedRegistration("id", "key", -7, 1, str(UNLISTED), False)
+    assert vault_webauthn.passkey_provider(apple, ["usb"]) == "apple_passwords"
+    assert vault_webauthn.passkey_provider(unlisted, ["INTERNAL", "usb"]) == "unknown"
+    assert vault_webauthn.passkey_provider(unlisted, ["USB"]) == "security_key"
 
 
 def test_rotation_response_uses_checked_owner_not_ambient_principal():

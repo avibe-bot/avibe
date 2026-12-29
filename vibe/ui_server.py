@@ -7470,6 +7470,7 @@ def vault_authz_webauthn_options_post():
         return jsonify(
             api.create_vault_authz_webauthn_options(
                 origin=_vault_sandbox_webauthn_origin(),
+                vault_host=_effective_normalized_host(),
                 user_context=context,
             )
         )

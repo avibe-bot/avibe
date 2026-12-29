@@ -586,25 +586,27 @@ function Folded({ name, label, count, children }: { name: string; label: string;
   );
 }
 
-function useOpenTodoItem() {
+/** `onLeave` runs before the page is left, so the Inbox can note the place a person comes back to. */
+function useOpenTodoItem(onLeave?: () => void) {
   const navigate = useNavigate();
   return (item: Pick<TodoItem, 'session_id' | 'message_id' | 'words'>) => {
     if (item.words && item.words.stands !== false && item.message_id) {
       lightWhenThere(item.message_id, item.words.text, { text: item.words.text, nth: item.words.nth });
     }
+    onLeave?.();
     void navigate(hrefOf(item.session_id, item.message_id));
   };
 }
 
 /** Counted waiting rows (waiting message to-dos + a lone topic-ending proposal; no pale rows,
  *  no folded 2+ endings, no crossed-off fold), reused under Unread when caught up. */
-export function TodoWaitingList({ finePointer }: { finePointer: boolean }) {
+export function TodoWaitingList({ finePointer, onLeave }: { finePointer: boolean; onLeave?: () => void }) {
   const { todos } = useTodos();
   const { strikeTodo, answerEnding } = useTodosContext();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const leavingTodoRef = useRef<{ id: string; next: string[] } | null>(null);
   const rows = useMemo(() => listedWaitingTodos(todos), [todos]);
-  const open = useOpenTodoItem();
+  const open = useOpenTodoItem(onLeave);
   const flipIds = useMemo(() => rows.map((each) => each.id), [rows]);
 
   useLayoutEffect(() => {
@@ -673,7 +675,7 @@ export function TodoWaitingList({ finePointer }: { finePointer: boolean }) {
   );
 }
 
-export function TodoTab({ finePointer }: { finePointer: boolean }) {
+export function TodoTab({ finePointer, onLeave }: { finePointer: boolean; onLeave?: () => void }) {
   const { t } = useTranslation();
   const { todos, struckToday, todosStatus, todosLoadedOnce, todosRefreshFailed } = useTodos();
   const { refreshTodos, strikeTodo, putBackTodo, answerEnding } = useTodosContext();
@@ -686,7 +688,7 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
   const pale = useMemo(() => answeredTodos(todos), [todos]);
   const proposals = useMemo(() => endingTodos(todos), [todos]);
   const single = proposals.length === 1 ? proposals[0] : null;
-  const open = useOpenTodoItem();
+  const open = useOpenTodoItem(onLeave);
 
   const flipIds = useMemo(
     () => [...rows.map((each) => each.id), ...(single ? [single.id] : []), ...pale.map((each) => each.id)],

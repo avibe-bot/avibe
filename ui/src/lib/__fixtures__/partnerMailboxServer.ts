@@ -14,7 +14,7 @@ import {
 import { createLettersFakeRuntime, parseRequestJsonBody } from './lettersFakeServer';
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
-const SERVER_RESERVED = new Set(['abuse', 'donotreply', 'hostmaster', 'mailer', 'mailerdaemon', 'noreply', 'postmaster', 'root', 'webmaster']);
+const SERVER_RESERVED = new Set(['abuse', 'admin', 'administrator', 'donotreply', 'hostmaster', 'mailer', 'mailerdaemon', 'noreply', 'postmaster', 'root', 'security', 'webmaster']);
 
 export type FakeMailboxAction = 'list' | 'suggest' | 'open' | 'add' | 'change' | 'close';
 

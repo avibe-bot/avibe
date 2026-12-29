@@ -48,10 +48,8 @@ const serve = async (page: Page, count: number, unread: number[]) => {
   return control;
 };
 const open = async (page: Page, tab: 'unread' | 'all') => {
-  await page.addInitScript((value) => {
-    localStorage.setItem('vibe-remote:inbox-filter', JSON.stringify({ tab: value }));
-  }, tab);
   await page.goto('/e2e/inbox-return/load-more.html#/inbox');
+  if (tab === 'all') await page.getByRole('tab', { name: copy('workbench.inbox.filterAll'), exact: true }).click();
 };
 const cards = (page: Page) => page.locator('[data-inbox-session-id]');
 const loadMore = (page: Page) => page.getByRole('button', { name: copy('workbench.inbox.loadMore'), exact: true });
