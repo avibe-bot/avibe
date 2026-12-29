@@ -281,6 +281,7 @@ class _Round:
         self.target: Address | None = None
         self.author: str | None = None
         self.stranger = False
+        self.sends_as: str | None = None  # Another of its own names than the default, if the partner said so.
         self.topic: Callable[[], str | None] | None = None  # Where the card stands of a letter that his user has to see first.
         self.snapshot: identity.MailKeySnapshot | None = None
         with self.engine.connect() as conn:
@@ -659,7 +660,7 @@ class _Round:
 
     def preflight(self, session_id, address, subject, body, reply_to) -> None:
         self.target, self.author, self.stranger = self.commit(
-            self.store.preflight, session_id, address, subject, body, reply_to=reply_to)
+            self.store.preflight, session_id, address, subject, body, reply_to=reply_to, sends_as=self.sends_as)
 
     def unqueued(self, outcome: Outcome, *, stranger: bool = False) -> Result:
         return Result(outcome, to_addr=str(self.target) if self.target else None, stranger=self.stranger or stranger)
@@ -671,10 +672,10 @@ class _Round:
         if self.stranger:
             topic = self.topic() if self.topic else None
             queued = self.commit(self.store.queue_stranger, session_id, peer, self.target.bot, subject, body, reply_to=reply_to,
-                                 epoch=self.scope.pairing_epoch, topic=topic)
+                                 epoch=self.scope.pairing_epoch, topic=topic, sends_as=self.sends_as)
         else:
             queued = self.commit(self.store.queue, session_id, peer, self.target.bot, subject, body, reply_to=reply_to,
-                                 from_pin=from_pin)
+                                 from_pin=from_pin, sends_as=self.sends_as)
         # Once queued, even a lost first answer must return the handle.
         self.submission = Result(Outcome(queued.state), queued.letter_id, queued.envelope.id, queued.envelope.to_addr)
         return self.submission
@@ -1193,7 +1194,8 @@ class MailExchange:
                 self._receipt_waits.release()
         return sent  # The letter is stored: nothing above may turn that into a refusal.
 
-    def send(self, session_id: str, address: Address | None, subject: str, body: str, *, reply_to: str | None = None, topic: Callable[[], str | None] | None = None) -> Result:
+    def send(self, session_id: str, address: Address | None, subject: str, body: str, *, reply_to: str | None = None, topic: Callable[[], str | None] | None = None,
+             sends_as: str | None = None) -> Result:
         """Bot submission. No acceptance claim until the relay answers. Local validation uses MailError."""
         started = time.monotonic()
         end = started + _SUBMIT_BUDGET
@@ -1210,12 +1212,13 @@ class MailExchange:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         round_ = _Round(self, end)
+                        round_.sends_as = sends_as
                         result = round_.from_pin(*submit)
                         break
                     try:
                         with MigrationFileLock(get_state_dir() / "mail-exchange.lock", timeout_seconds=min(.1, remaining)):
                             round_ = _Round(self, end)
-                            round_.topic = topic
+                            round_.topic, round_.sends_as = topic, sends_as
                             result = self._cycle(round_, submit)
                             break
                     except MigrationLockTimeout:

@@ -177,7 +177,7 @@ def _clean(text: str, limit: int, without: str = "") -> str:
     return " ".join(_CONTROL.sub(" ", kept).split()).replace("=?", "= ?")[:limit].strip()
 
 
-def draft(conn, binding: Binding, label: str, session_id: str, address: str, body: str, subject: str | None, answers: int | None, language: str = "en", epoch: str | None = None) -> Draft:
+def draft(conn, binding: Binding, label: str, session_id: str, address: str, body: str, subject: str | None, answers: int | None, language: str = "en", epoch: str | None = None, sends_as: str | None = None) -> Draft:
     scope = asdict(binding)
     if not mail_names.sending_released(conn, address) or not offered(conn, epoch):
         raise MailError("outside_address")
@@ -191,9 +191,11 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
         if not conn.scalar(select(came.c.row_id).filter_by(**scope, row_id=parent.id)):
             raise MailError("wrong_answer", number=answers)  # From before this pairing: its matter is not this owner's any more.
         name = parent.to_addr.partition("@")[0]
-        if mail_names.recipient(conn, name) != bot:
+        if not sends_as and mail_names.recipient(conn, name) != bot:
             raise MailError("reply_name_closed", name=name)
         facts = json.loads(parent.outside or "{}")
+    if sends_as:
+        name = mail_names.sends_as(conn, bot, sends_as, label)
     if mail_names.reserved(name):  # From a time when it could still be opened.
         raise MailError("office_name", name=name)
     if refused := forbidden(conn, scope, bot, name, address):
@@ -286,10 +288,10 @@ def digest(letter_id: str, one: Draft, files: list[File]) -> str:
     return whole.hexdigest()
 
 
-def write(store: mail.MailStore, config, session_id: str, address: str, body: str, *, subject=None, files=(), answers=None, topic: str | None = None) -> str:
+def write(store: mail.MailStore, config, session_id: str, address: str, body: str, *, subject=None, files=(), answers=None, topic: str | None = None, sends_as: str | None = None) -> str:
     """Off the controller's loop. The files are copied before any lock; if no mail comes of it, they go again."""
     binding, label = bound(config)
-    args = binding, label, session_id, address, body, subject, answers, getattr(config, "language", None) or "en", pairing_epoch(config)
+    args = binding, label, session_id, address, body, subject, answers, getattr(config, "language", None) or "en", pairing_epoch(config), sends_as
     with store._connection(history=True) as conn:
         draft(conn, *args)  # Whatever is refused anyway is refused before a file is read.
         called = _called(conn, files)

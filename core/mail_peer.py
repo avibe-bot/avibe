@@ -416,7 +416,7 @@ class PeerMailStore:
             return result
 
     def preflight(self, session_id: str, address: Address | None, subject: str, body: str,
-                  *, reply_to: str | None = None) -> tuple[Address, str | None, bool]:
+                  *, reply_to: str | None = None, sends_as: str | None = None) -> tuple[Address, str | None, bool]:
         """Fix the friend's instance before any directory call. An answer follows its author.
 
         The last value says that it goes as a stranger's letter. Then the instance of a
@@ -439,7 +439,7 @@ class PeerMailStore:
                 address = original
             if address is None:
                 raise MailError("not_found")
-            envelope, *_ = self._draft(conn, session_id, address, subject, body, reply_to, author, limited=False)
+            envelope, *_ = self._draft(conn, session_id, address, subject, body, reply_to, author, limited=False, sends_as=sends_as)
             if author:
                 if blocked(conn, self.binding, author):
                     raise MailError(mail_holds.BLOCKED)
@@ -504,7 +504,7 @@ class PeerMailStore:
             raise
 
     def _draft(self, conn: Connection, session_id: str, target: Address, subject: str, body: str,
-               reply_to: str | None, instance_id: str | None, *, limited: bool = True) -> tuple[Envelope, str, str | None, str | None]:
+               reply_to: str | None, instance_id: str | None, *, limited: bool = True, sends_as: str | None = None) -> tuple[Envelope, str, str | None, str | None]:
         sender = mail._sender(conn, session_id)
         if not body.strip():
             raise MailError("no_text")
@@ -542,7 +542,7 @@ class PeerMailStore:
             if parent.read_at is None:
                 raise MailError("unread_answer")
             name = parent.to_addr.partition("@")[0]
-            if mail_names.recipient(conn, name) != sender:
+            if not sends_as and mail_names.recipient(conn, name) != sender:
                 raise MailError("reply_name_closed", name=name)
             hops = parent.hops + 1
             if self._own(conn, instance_id):  # Two of his own Avibes at work. For them the day has an end, not the thread.
@@ -551,6 +551,8 @@ class PeerMailStore:
             thread_id = parent.thread_id
             root = select(letters.c.id).where(letters.c.message_id == thread_id).scalar_subquery()
             wire_thread = conn.scalar(select(refs.c.wire_id).filter_by(**scope).where(refs.c.row_id == root))
+        if sends_as:
+            name = mail_names.sends_as(conn, sender, sends_as, self.local_label)
         if hops > mail.MAX_HOPS:
             raise MailError("hop_limit", hops=hops)
         qualified = f"{to_bot}@{instance_id}" if instance_id else ""
@@ -570,7 +572,7 @@ class PeerMailStore:
         return envelope, qualified, wire_parent, wire_thread
 
     def queue(self, session_id: str, peer: Peer, to_bot: str, subject: str, body: str,
-              *, reply_to: str | None = None, from_pin: bool = False) -> Queued:
+              *, reply_to: str | None = None, from_pin: bool = False, sends_as: str | None = None) -> Queued:
         """A changed pair commits the stop but never a new letter."""
         with self._telling(), self.store._connection(write=True, history=True) as conn:
             validate_peer(peer, self.binding, self.local_label)
@@ -582,7 +584,7 @@ class PeerMailStore:
             if reply_to and self._under_another_key(conn, reply_to, peer):
                 raise MailError("key_changed", stranger=True)
             envelope, qualified, wire_parent, wire_thread = self._draft(
-                conn, session_id, Address(to_bot, peer.label), subject, body, reply_to, peer.instance_id,
+                conn, session_id, Address(to_bot, peer.label), subject, body, reply_to, peer.instance_id, sends_as=sends_as,
             )
             if from_pin and (friend.state != "friend" or peer.keys() != (friend.seal_key, friend.sign_key, friend.key_id)):
                 raise MailError("directory_unusable")
@@ -593,7 +595,7 @@ class PeerMailStore:
         raise MailError("key_changed")
 
     def queue_stranger(self, session_id: str, peer: Peer, to_bot: str, subject: str, body: str,
-                       *, reply_to: str | None = None, epoch: str, topic: str | None = None) -> Queued:
+                       *, reply_to: str | None = None, epoch: str, topic: str | None = None, sends_as: str | None = None) -> Queued:
         """To an Avibe that is no friend, first letter or answer: it waits for his user. The pair of this moment is the one it is for."""
         with self._telling(), self.store._connection(write=True, history=True) as conn:
             validate_peer(peer, self.binding, self.local_label)
@@ -608,7 +610,7 @@ class PeerMailStore:
             if reply_to and (self._under_another_key(conn, reply_to, peer) or self._was_friend_under_another(conn, reply_to, peer)):
                 raise MailError("key_changed", stranger=True)
             envelope, qualified, wire_parent, wire_thread = self._draft(
-                conn, session_id, Address(to_bot, peer.label), subject, body, reply_to, peer.instance_id)
+                conn, session_id, Address(to_bot, peer.label), subject, body, reply_to, peer.instance_id, sends_as=sends_as)
             mail_asks.crowded(conn, asdict(self.binding), envelope.from_bot)
             queued = self._queue(conn, peer, None, envelope, qualified, wire_parent, wire_thread, body)
             mail_asks.hold(conn, asdict(self.binding), queued.envelope.id, epoch=epoch, topic=topic, now=mail._now())

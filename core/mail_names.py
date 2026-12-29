@@ -179,6 +179,17 @@ def writer(conn: Connection, bot: str) -> str | None:
     return conn.scalar(select(names.c.name).filter_by(bot=bot, closed_at=None, writes_from=True).limit(1))
 
 
+def sends_as(conn: Connection, bot: str, wanted: str, label: str) -> str:
+    """The name that a partner wants to write from this once: one of its own that are open. Its default is what `writer` says."""
+    from core.mail import _SUFFIX, MailError
+
+    name, at, host = wanted.strip().lower().partition("@")
+    own = conn.scalars(select(names.c.name).filter_by(bot=bot, closed_at=None, removed=False).order_by(names.c.writes_from.desc(), names.c.name)).all()
+    if name not in own or at and host.removesuffix(_SUFFIX) != label:
+        raise MailError("not_your_address", names=own)
+    return name
+
+
 def recipient(conn: Connection, name: str) -> str | None:
     return conn.scalar(select(names.c.bot).filter_by(name=name, closed_at=None))
 
