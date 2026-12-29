@@ -177,7 +177,8 @@ const designFrames = frames([
     width: 248,
     height: 460,
     status: 'shipped',
-    fixtures: { ...team, bots: manyBots },
+    // Unread in the first row still shown: its counts stand just under the soft upper edge.
+    fixtures: { ...team, bots: manyBots, unreadBySession: { ses_designer: 3, ses_legal: 12 } },
     route: '/chat/ses_growth',
     render: sidebar,
   },
