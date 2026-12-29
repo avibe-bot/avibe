@@ -496,7 +496,7 @@ async def test_a_turn_that_has_begun_is_answered_whatever_the_switch_says_by_now
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('before', ['spoke', 'wrote a letter', 'answered a script', 'nothing'])
+@pytest.mark.parametrize('before', ['spoke', 'its source spoke', 'its source did not', 'wrote a letter', 'answered a script', 'nothing'])
 async def test_who_has_learnt_to_speak_is_told_when_its_final_message_is_shown_again(chat, monkeypatch, before):
     """The switch is turned back, and the chat goes on as it remembers. As a letter its words would come back to itself, and
     he would never see them. Who never spoke that way writes itself a letter, as ever."""
@@ -505,6 +505,12 @@ async def test_who_has_learnt_to_speak_is_told_when_its_final_message_is_shown_a
     from tests.test_speech_route import _request
 
     engine, owner, wakes, sid = chat
+    if before.startswith('its source'):  # What one it was forked from has done stands in its memory as its own.
+        with engine.begin() as conn:
+            if before == 'its source spoke':
+                conn.exec_driver_sql("INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, sender_turn_id) "
+                                     "VALUES ('msg_there', 'sesk8m4q2p7x', 'sesk8m4q2p7x', 'room', 'room', 0, 'n', 'turn_there')")
+            conn.exec_driver_sql("""UPDATE agent_sessions SET metadata_json = json_set(metadata_json, '$.fork_source_session_id', 'sesk8m4q2p7x', '$.fork_source_context_seq', 1) WHERE id = ?""", (sid,))
     if before == 'answered a script':  # Its final message was shown while the switch was on, and has a number.
         await answer_a_script(engine, owner, wakes, sid)
         with engine.connect() as conn:
@@ -526,7 +532,7 @@ async def test_who_has_learnt_to_speak_is_told_when_its_final_message_is_shown_a
     send(owner, sid, 'And now?', key='two')
     await begin(engine, wakes[-1], 'turn_after')
     refused = dict(ok=False, code='room_final_is_read', handle=sid)
-    assert send_room(None, _request(sid)) == send_room(None, _request(f'{sid}/1')) == (refused if before == 'spoke' else None)
+    assert send_room(None, _request(sid)) == send_room(None, _request(f'{sid}/1')) == (refused if before in ('spoke', 'its source spoke') else None)
     # What it plainly means for itself stays a letter, and so does the word of its Watch.
     assert send_room(None, _request(sid, queue=True)) is send_room(None, _request(sid, later=True)) is None
     monkeypatch.setenv('AVIBE_CALLER_SOURCE', 'watch')
@@ -540,9 +546,9 @@ def test_whether_it_has_spoken_is_looked_up_by_the_pair(chat):
     with engine.connect() as conn:
         event.listen(conn, 'before_cursor_execute', lambda _c, _cur, statement, values, *_: seen.append((statement, values)))
         assert turn_speech._has_spoken(conn, sid) is False
-        (statement, values), = seen
-        plan = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, values)]
-    assert plan == ['SEARCH agent_messages USING INDEX ix_agent_messages_pair (sender_session_id=? AND receiver_session_id=?)']
+        plans = [[row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, values)] for statement, values in list(seen)]
+    assert plans == [['SEARCH agent_sessions USING INDEX sqlite_autoindex_agent_sessions_1 (id=?)'],  # Whom it was forked from.
+                     ['SEARCH agent_messages USING INDEX ix_agent_messages_pair (sender_session_id=? AND receiver_session_id=?)']]
 
 
 @pytest.mark.asyncio
