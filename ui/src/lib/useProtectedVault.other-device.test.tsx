@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { webcrypto } from 'node:crypto';
-import { act, renderHook } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const WRAP_META = JSON.stringify({
@@ -29,12 +29,18 @@ const api = vi.hoisted(() => ({
   completeVaultSetup: vi.fn(),
   getVaultSettings: vi.fn(),
   recordVaultPasskeyVerified: vi.fn(),
+  listDependencies: vi.fn(),
+  listVaultSecrets: vi.fn(),
+  listSkills: vi.fn(),
+  createVaultSecret: vi.fn(),
+  connectWorkbenchEvents: vi.fn(),
 }));
 
 const sandbox = vi.hoisted(() => ({
   active: true,
   lock: vi.fn(async () => ({ ok: true, state: 'locked' })),
   status: vi.fn(async () => ({ ok: true, state: 'unlocked', expiresAt: Date.now() + 60_000 })),
+  supports: vi.fn(async () => false),
   setup: vi.fn(),
   unlock: vi.fn(),
   seal: vi.fn(),
@@ -45,12 +51,16 @@ const sandbox = vi.hoisted(() => ({
 }));
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
-vi.mock('@/context/ApiContext', () => ({ useApi: () => api }));
+vi.mock('@/context/ApiContext', async (original) => ({
+  ...await original<typeof import('@/context/ApiContext')>(),
+  useApi: () => api,
+}));
 vi.mock('./vaultSandboxClient', async (original) => ({
   ...await original<typeof import('./vaultSandboxClient')>(),
   getActiveVaultSandboxClient: () => (sandbox.active ? { lock: sandbox.lock } : null),
   getVaultSandboxClient: async () => ({
     status: sandbox.status,
+    supports: sandbox.supports,
     lock: sandbox.lock,
     setup: sandbox.setup,
     unlock: sandbox.unlock,
@@ -138,10 +148,16 @@ beforeEach(() => {
   api.completeVaultSetup.mockReset();
   api.getVaultSettings.mockReset();
   api.recordVaultPasskeyVerified.mockReset();
+  api.listDependencies.mockReset().mockResolvedValue({ ok: true, deps: [{ id: 'avault', status: 'ready', version: '0.1.6' }] });
+  api.listVaultSecrets.mockReset().mockResolvedValue({ secrets: [] });
+  api.listSkills.mockReset().mockResolvedValue({ skills: [] });
+  api.createVaultSecret.mockReset();
+  api.connectWorkbenchEvents.mockReset().mockReturnValue(() => {});
   sandbox.active = true;
   sandbox.resetCount = 0;
   sandbox.lock.mockClear();
   sandbox.status.mockReset().mockResolvedValue({ ok: true, state: 'unlocked', expiresAt: Date.now() + 60_000 });
+  sandbox.supports.mockReset().mockResolvedValue(false);
   sandbox.setup.mockReset();
   sandbox.unlock.mockReset();
   sandbox.seal.mockReset();
@@ -151,6 +167,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  cleanup();
   vi.unstubAllGlobals();
 });
 
@@ -422,8 +439,10 @@ describe('a page that stayed open while the key was changed elsewhere', () => {
     ).rejects.toThrow('offline');
   });
 
-  it('recovers cleanly when an already-open stale card reverts the tab to an old root and the next save hits 409 vault_already_initialized', async () => {
+  it('recovers cleanly through VaultSecretForm when an already-open stale card reverts the tab to an old root and the next save hits 409 vault_already_initialized', async () => {
     const { getProtectedVaultWrapMeta, useProtectedVault } = await import('./useProtectedVault');
+    const { VaultSecretForm } = await import('@/components/ui/vault-secret-form');
+
     api.getVaultVmk.mockResolvedValue({ ok: true, exists: true, wrap_meta: NEW_WRAP_META });
     api.getVaultSettings.mockResolvedValue(settingsResponse(false));
     api.recordVaultPasskeyVerified.mockResolvedValue({ ok: true });
@@ -450,39 +469,51 @@ describe('a page that stayed open while the key was changed elsewhere', () => {
     expect(api.recordVaultPasskeyVerified).not.toHaveBeenCalled();
     expect(getProtectedVaultWrapMeta()).toBe(WRAP_META);
 
-    // 3. Next Protected save seals under WRAP_META; server refuses once with 409 vault_already_initialized.
-    const saveProtectedSecret = vi.fn(async (sealedWrapMeta: string) => {
-      if (sealedWrapMeta !== NEW_WRAP_META) {
-        return { ok: false as const, status: 409, code: 'vault_already_initialized' as const };
-      }
-      return { ok: true as const, status: 200 };
-    });
+    // 3. Render the REAL production VaultSecretForm wired to the real useProtectedVault hook.
+    //    First POST returns 409 vault_already_initialized; second POST succeeds.
+    api.createVaultSecret
+      .mockResolvedValueOnce({ ok: false, code: 'vault_already_initialized' })
+      .mockResolvedValueOnce({ ok: true });
     sandbox.seal.mockImplementation(async (req: { wrapMeta: string }) => ({
-      ciphertext: 'ct',
-      nonce: 'n',
-      wrap_meta: req.wrapMeta,
+      envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: req.wrapMeta },
+      establishingVmk: false,
     }));
-
-    let firstSealed!: { wrap_meta: string };
-    await act(async () => {
-      firstSealed = await result.current.sealValue('RECOVERED_KEY', 'static', {
-        valueRef: { current: 'secret-1' },
-        clear: () => {},
-      });
-    });
-    expect(firstSealed.wrap_meta).toBe(WRAP_META);
-    const firstAttempt = await saveProtectedSecret(firstSealed.wrap_meta);
-    expect(firstAttempt).toEqual({ ok: false, status: 409, code: 'vault_already_initialized' });
-
-    // 4. Caller handles 409 via discardAndRefresh(rejectedRoot), which fetches live NEW_WRAP_META and adopts it.
+    // When VaultSecretForm's 409 handler invokes discardAndRefresh, discovery queries status on NEW_WRAP_META.
     sandbox.status.mockResolvedValueOnce({ ok: true, state: 'locked' });
-    await act(async () => {
-      await result.current.discardAndRefresh(firstSealed.wrap_meta);
-    });
-    expect(getProtectedVaultWrapMeta()).toBe(NEW_WRAP_META);
-    expect(result.current.status).toBe('locked');
 
-    // 5. User unlocks under NEW_WRAP_META and retries the save -> seals under NEW_WRAP_META and succeeds.
+    const onCreated = vi.fn();
+    render(
+      <VaultSecretForm
+        fixedName="RECOVERED_KEY"
+        defaultProtection="protected"
+        onCancel={vi.fn()}
+        onCreated={onCreated}
+      />,
+    );
+
+    const valueInput = screen.getByPlaceholderText('vaults.dialog.valuePlaceholder');
+    fireEvent.change(valueInput, { target: { value: 'secret-1' } });
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.request.saveAndWake' }));
+
+    // 4. Production VaultSecretForm seals under WRAP_META, receives vault_already_initialized,
+    //    runs discardAndRefresh(sealed.wrap_meta), adopts live NEW_WRAP_META (locked), and surfaces alreadyInitialized.
+    await waitFor(() => {
+      expect(api.createVaultSecret).toHaveBeenCalledTimes(1);
+      expect(getProtectedVaultWrapMeta()).toBe(NEW_WRAP_META);
+      expect(result.current.status).toBe('locked');
+    });
+    expect(api.createVaultSecret).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        name: 'RECOVERED_KEY',
+        sealed: expect.objectContaining({ wrap_meta: WRAP_META }),
+      }),
+      { handleError: false },
+    );
+    expect(screen.getByText('vaults.protectedUnlock.errors.alreadyInitialized')).toBeTruthy();
+    expect(onCreated).not.toHaveBeenCalled();
+
+    // 5. User unlocks under NEW_WRAP_META and retries submit -> seals under NEW_WRAP_META and succeeds.
     sandbox.unlock.mockResolvedValueOnce({
       state: 'unlocked',
       wrapMeta: NEW_WRAP_META,
@@ -494,15 +525,21 @@ describe('a page that stayed open while the key was changed elsewhere', () => {
     });
     expect(sandbox.unlock).toHaveBeenCalledWith(expect.objectContaining({ wrapMeta: NEW_WRAP_META }));
 
-    let retrySealed!: { wrap_meta: string };
-    await act(async () => {
-      retrySealed = await result.current.sealValue('RECOVERED_KEY', 'static', {
-        valueRef: { current: 'secret-1' },
-        clear: () => {},
-      });
+    const retryInput = screen.getByPlaceholderText('vaults.dialog.valuePlaceholder');
+    fireEvent.change(retryInput, { target: { value: 'secret-1' } });
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.request.saveAndWake' }));
+
+    await waitFor(() => {
+      expect(api.createVaultSecret).toHaveBeenCalledTimes(2);
+      expect(onCreated).toHaveBeenCalledWith('RECOVERED_KEY', 'created');
     });
-    expect(retrySealed.wrap_meta).toBe(NEW_WRAP_META);
-    const retryAttempt = await saveProtectedSecret(retrySealed.wrap_meta);
-    expect(retryAttempt).toEqual({ ok: true, status: 200 });
+    expect(api.createVaultSecret).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        name: 'RECOVERED_KEY',
+        sealed: expect.objectContaining({ wrap_meta: NEW_WRAP_META }),
+      }),
+      { handleError: false },
+    );
   });
 });
