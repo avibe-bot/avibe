@@ -269,6 +269,7 @@ test('Half B #6972 — Pages (cut reply, second window, reload, Copy, search acr
       if (
         t.includes('device_access_forbidden') ||
         t.includes('/api/devices/requests/pending') ||
+        t.includes('Viewport argument key "interactive-widget"') ||
         /^Failed to load resource: the server responded with a status of (403|404) \(/.test(t)
       ) {
         return;
@@ -448,7 +449,7 @@ test('Half B #6972 — Pages (cut reply, second window, reload, Copy, search acr
     const zhSeamQuery = wantZh.slice(zhCutPos - 6, zhCutPos + 6).trim();
 
     // 2a. In-chat Find across the English cut seam
-    const moreBtnEn = p1.locator('[data-chat-header] button[aria-label="Session actions"]:visible').first();
+    const moreBtnEn = p1.locator('[data-chat-header]').getByRole('button', { name: /Session actions|会话操作/i }).first();
     await moreBtnEn.click();
     const findMenuItem = p1.locator('[role="dialog"] [role="group"] button', { hasText: /Find|查找/i }).first();
     await expect(findMenuItem).toBeVisible({ timeout: 10_000 });
@@ -569,7 +570,7 @@ test('Half B #6972 — Pages (cut reply, second window, reload, Copy, search acr
     await p1.waitForTimeout(800);
 
     // Click real UI Stop now via header More actions menu
-    const moreBtnStop = p1.locator('[data-chat-header] button[aria-label="Session actions"]:visible').first();
+    const moreBtnStop = p1.locator('[data-chat-header]').getByRole('button', { name: /Session actions|会话操作/i }).first();
     await moreBtnStop.click();
     const stopItem = p1.locator('[role="dialog"] [role="group"] button', { hasText: /Stop now|立即停止/i }).first();
     await expect(stopItem).toBeVisible({ timeout: 10_000 });
