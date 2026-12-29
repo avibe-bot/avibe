@@ -388,10 +388,29 @@ for (const device of ['desktop', 'phone'] as const) {
     const { denied } = await serveInboxTwo(page, { lang: 'zh', unreadBySession: { ses_pm: 1 } });
     const todos = Array.from({ length: 40 }, (_, index) => ({
       id: `td-${index}`, kind: 'message', session_id: 'ses_pm', message_id: `msg_td_${index}`, n: index + 1,
-      line: `待办第 ${index} 条`, words: null, hurry: null, partner: null, topic: '发布清单', title: '产品经理',
+      line: `待办第 ${index} 条`, words: null, hurry: null, partner: 'main', topic: '发布清单',
       by: { kind: 'me' }, at: ago(5 + index), answered_at: null, answered_by: null,
     }));
     await page.route('**/api/todos', (route) => route.fulfill({ json: { todos, struck_today: [], server_time: new Date().toISOString() } }));
+    // The conversation the to-dos stand in.
+    const session = {
+      id: 'ses_pm', scope_id: null, project_id: null, title: 'Product Lead', agent_id: 'agt-codex', agent_name: 'codex', agent_backend: 'codex',
+      model: null, reasoning_effort: null, status: 'active', agent_status: 'idle', pinned: false, workdir: '/fixture', native_session_id: null,
+      metadata: {}, created_at: ago(90), updated_at: ago(5),
+    };
+    const turn_state = {
+      in_flight: false, foreground: 'idle', native_turn_started: false, pending_input_count: 0,
+      background_activities: [], pending_activity_output_count: 0, connection: 'connected',
+    };
+    await page.route('**/api/sessions/ses_pm', (route) => route.fulfill({ json: session }));
+    await page.route('**/api/sessions/ses_pm/bootstrap**', (route) => route.fulfill({ json: {
+      session, capabilities: { can_chat: true }, agents: [], default_agent_name: 'codex', config: { ui: {} }, messages: [], queued: [],
+      next_after_id: null, next_before_id: null, draft: { text: '', updated_at: null }, turn_state,
+    } }));
+    await page.route('**/api/sessions/ses_pm/messages**', (route) => route.fulfill({ json: { messages: [], next_after_id: null, next_before_id: null } }));
+    await page.route('**/api/sessions/ses_pm/queue', (route) => route.fulfill({ json: { queued: [] } }));
+    await page.route('**/api/sessions/ses_pm/turn-state', (route) => route.fulfill({ json: turn_state }));
+    await page.route('**/api/sessions/ses_pm/activity**', (route) => route.fulfill({ json: { groups: [] } }));
     await page.setViewportSize(device === 'phone' ? { width: 390, height: 844 } : DESKTOP);
     await open(page, '/inbox', { lang: 'zh', theme: 'light' });
     const chosen = (tab: string) => expect(page.locator(`[data-inbox-filter="${tab}"]`)).toHaveAttribute('aria-selected', 'true');
@@ -405,9 +424,10 @@ for (const device of ['desktop', 'phone'] as const) {
       const before = await top();
       await row.getByRole('link').click();
       await expect(page).toHaveURL(/\/chat\/ses_pm/);
+      await expect(page.locator('[data-chat-header]')).toBeVisible();
       if (way === 'arrow' && device === 'phone') await page.locator('[data-chat-header] button').first().click();
       else await page.goBack();
-      await expect(page).toHaveURL(/\/inbox$/);
+      await expect(page).toHaveURL(/\/inbox(\?|$)/);
       await chosen('todo');
       await expect.poll(async () => Math.abs((await top()) - before)).toBeLessThan(2);
     }
@@ -415,10 +435,11 @@ for (const device of ['desktop', 'phone'] as const) {
     // From another page, and after a fresh start, it is Unread.
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.locator('a[href="/projects"]:visible, aside a[href="/"]:visible').first().click();
-    await expect(page).not.toHaveURL(/\/inbox$/);
+    await expect(page).not.toHaveURL(/\/inbox(\?|$)/);
     await page.locator('a[href="/inbox"]:visible').first().click();
-    await expect(page).toHaveURL(/\/inbox$/);
+    await expect(page).toHaveURL(/\/inbox(\?|$)/);
     await chosen('unread');
+    await page.mouse.move(900, 700); // Off the sidebar's icon, whose list would open over the page.
     await page.locator('[data-inbox-filter="todo"]').click();
     await chosen('todo');
     await page.reload();
