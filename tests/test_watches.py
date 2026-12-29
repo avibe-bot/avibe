@@ -1674,8 +1674,8 @@ def test_managed_watch_service_once_retries_until_first_success(
 @pytest.mark.parametrize(
     ("mode", "code", "expected_first_line"),
     [
-        ("once", 75, "Watch 'Bounded wait' ended without its event: it reached its lifetime of 0 s."),
-        ("forever", 126, "Watch 'Bounded wait' ended without a new event: it reached its lifetime of 0 s."),
+        ("once", 75, "Watch 'Bounded wait' ended without reporting its event: it reached its lifetime of 0 s."),
+        ("forever", 126, "Watch 'Bounded wait' ended without reporting a new event: it reached its lifetime of 0 s."),
     ],
 )
 def test_retrying_once_watch_lifetime_bounds_a_long_retry_delay(
@@ -6918,14 +6918,14 @@ async def test_stateless_poll_wait_eight_second_look_issues_zero_sqlite_commits_
             "cycle_timeout",
             _CycleResult(exit_code=124, stdout="dropped", stderr="ignored", timed_out=True),
             259200.0,
-            "Watch '#493 anomaly' ended without its event: the waiter ran out of time after 259200 s.",
+            "Watch '#493 anomaly' ended without reporting its event: the waiter ran out of time after 259200 s.",
             None,
         ),
         (
             "exit_124_without_supervisor_timeout",
             _CycleResult(exit_code=124, stdout="", stderr="inner timeout 30s", timed_out=False),
             0.0,
-            "Watch '#493 anomaly' ended without its event: the waiter exited with timeout code 124.",
+            "Watch '#493 anomaly' ended without reporting its event: the waiter exited with timeout code 124.",
             "Error: inner timeout 30s",
         ),
         (
@@ -7124,10 +7124,89 @@ def test_lifetime_timeout_puts_reason_first_and_marks_event_message_last(
     pending = request_store.list_pending()
     assert len(pending) == 1
     prompt = pending[0].prompt
-    expected_phrase = "without a new event" if mode == "forever" else "without its event"
+    expected_phrase = "without reporting a new event" if mode == "forever" else "without reporting its event"
     assert prompt.splitlines()[0] == (
         f"Watch 'PR 493' ended {expected_phrase}: it reached its lifetime of 259200 s."
     )
+    assert prompt.endswith(f"\n\nIts message, written for when it fires:\n{event_message}")
+
+
+@pytest.mark.parametrize(
+    ("timeout_seconds", "timed_out", "expected_first_line"),
+    [
+        (
+            0.0,
+            True,
+            "Watch 'PR 493' ended without reporting its event: it reached its lifetime of 259200 s.",
+        ),
+        (
+            21600.0,
+            True,
+            "Watch 'PR 493' ended without reporting its event: it reached its lifetime of 259200 s.",
+        ),
+        (
+            0.0,
+            False,
+            "Watch 'PR 493' ended without reporting its event: the waiter exited with timeout code 124.",
+        ),
+    ],
+    ids=["timeout_zero_mid_cycle_lifetime", "cycle_timeout_capped_by_lifetime", "self_exit_124_before_lifetime"],
+)
+def test_once_watch_lifetime_expiry_mid_cycle_reports_full_lifetime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timeout_seconds: float,
+    timed_out: bool,
+    expected_first_line: str,
+) -> None:
+    """A once Watch whose remaining lifetime caps a cycle must report its full lifetime, not the few seconds left."""
+
+    event_message = "#493 moved (line below), or 72 hours passed without one; then one line to Product and stop."
+    store = ManagedWatchStore(tmp_path / "watches.json")
+    request_store = TaskExecutionStore(tmp_path / "task_requests")
+    watch = store.add_watch(
+        name="PR 493",
+        session_key="slack::channel::C123",
+        command=[sys.executable, "wait.py"],
+        shell_command=None,
+        prefix=None,
+        message=event_message,
+        cwd=None,
+        mode="once",
+        timeout_seconds=timeout_seconds,
+        lifetime_timeout_seconds=259200.0,
+        retry_exit_codes=[75],
+        retry_delay_seconds=10,
+        post_to=None,
+        deliver_key=None,
+    )
+    # Activation stamp 259197 s in the past: only ~3 s of the 72 h lifetime remain.
+    watch.metadata[LIFETIME_STARTED_AT_METADATA_KEY] = (
+        datetime.now(timezone.utc) - timedelta(seconds=259197)
+    ).isoformat()
+    store.upsert_watch(watch)
+
+    service = ManagedWatchService(
+        controller=SimpleNamespace(),
+        store=store,
+        request_store=request_store,
+        runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
+    )
+
+    async def fake_run_cycle(_watch, *, timeout_seconds: float):
+        assert 0 < timeout_seconds < 10
+        return _CycleResult(exit_code=124, stdout="", stderr="", timed_out=timed_out)
+
+    monkeypatch.setattr(service, "_run_cycle", fake_run_cycle)
+    service._running = True
+    service._requires_service_lease = False
+    asyncio.run(service._run_watch(watch.id))
+
+    pending = request_store.list_pending()
+    assert len(pending) == 1
+    prompt = pending[0].prompt
+    assert prompt.splitlines()[0] == expected_first_line
+    assert "after 3 s" not in prompt
     assert prompt.endswith(f"\n\nIts message, written for when it fires:\n{event_message}")
 
 

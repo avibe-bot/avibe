@@ -3001,6 +3001,7 @@ class ManagedWatchService:
                 )
                 return
 
+            lifetime_bounded_cycle = False
             if watch.lifetime_timeout_seconds > 0:
                 elapsed = asyncio.get_running_loop().time() - lifetime_started
                 remaining_lifetime = watch.lifetime_timeout_seconds - elapsed
@@ -3010,10 +3011,9 @@ class ManagedWatchService:
                     )
                     return
                 cycle_timeout = watch.timeout_seconds
-                if cycle_timeout <= 0:
+                if cycle_timeout <= 0 or remaining_lifetime <= cycle_timeout:
                     cycle_timeout = remaining_lifetime
-                else:
-                    cycle_timeout = min(cycle_timeout, remaining_lifetime)
+                    lifetime_bounded_cycle = True
             else:
                 cycle_timeout = watch.timeout_seconds
 
@@ -3210,12 +3210,16 @@ class ManagedWatchService:
                     exit_code=124,
                     error=error_text,
                     disable=True,
-                    body=_failure_hook_body(
-                        watch,
-                        exit_code=124,
-                        error_text="" if result.timed_out else _squash_error(result.stderr),
-                        timed_out=result.timed_out,
-                        timeout_seconds=cycle_timeout if result.timed_out else None,
+                    body=(
+                        _lifetime_timeout_hook_body(watch)
+                        if result.timed_out and lifetime_bounded_cycle
+                        else _failure_hook_body(
+                            watch,
+                            exit_code=124,
+                            error_text="" if result.timed_out else _squash_error(result.stderr),
+                            timed_out=result.timed_out,
+                            timeout_seconds=cycle_timeout if result.timed_out else None,
+                        )
                     ),
                 )
                 return
@@ -4124,7 +4128,7 @@ def _append_watch_message(body: str, watch: ManagedWatch) -> str:
 def _lifetime_timeout_hook_body(watch: ManagedWatch) -> str:
     watch_label = watch.name or watch.id
     seconds = _format_timeout_seconds(watch.lifetime_timeout_seconds)
-    phrase = "without a new event" if watch.mode == "forever" else "without its event"
+    phrase = "without reporting a new event" if watch.mode == "forever" else "without reporting its event"
     body = (
         f"Watch '{watch_label}' ended {phrase}: it reached its lifetime of {seconds} s.\n"
         "To go on watching, create it again, with more time if needed."
@@ -4150,7 +4154,7 @@ def _failure_hook_body(
             reason = f"the waiter ran out of time after {_format_timeout_seconds(timeout_seconds)} s."
         else:
             reason = "the waiter exited with timeout code 124."
-        lines = [f"Watch '{watch_label}' ended without its event: {reason}"]
+        lines = [f"Watch '{watch_label}' ended without reporting its event: {reason}"]
         if not timed_out and detail:
             lines.append(f"Error: {detail}")
         lines.append("To go on watching, create it again, with more time if needed.")
