@@ -479,7 +479,7 @@ def test_a_mail_that_came_says_how_it_can_be_answered(out, cards, come):
 
 def test_while_it_is_tried_only_who_is_on_the_list_is_offered_an_answer(out, come):
     with out.homes.use("Two").engine.begin() as conn:
-        conn.execute(models.state_meta.update().filter_by(key="letters.sending").values(value_json=json.dumps([LI])))
+        conn.execute(models.state_meta.insert().values(key="letters.sending", value_json=json.dumps([LI]), updated_at="now"))
     come(1, subject="From Li"), come(2, sender=WU, subject="From Wu")
     said = _read_all(out)
     assert "You can answer it: `vibe send " in said["From Li"] and "No answer can go out to this address from here." in said["From Wu"]
@@ -614,7 +614,7 @@ def test_whatever_ends_a_mail_ends_it_also_while_avibe_bot_says_nothing(out, car
     assert out.standing()[:2] == {"a day": ("failed", "not_out"), "blocked": ("failed", "contact_blocked"), "closed": ("failed", "withdrawn"), "asked for": ("waiting", "asks_stranger")}[ends]
     asked = out.relay.calls["outside/outcomes"]
     out.later(86400)
-    assert not out.relay.amazon and out.relay.calls["outside/outcomes"] == asked  # Nobody is asked about it any more.
+    assert not out.relay.amazon and out.relay.calls["outside/outcomes"] <= asked + 1  # Not about it any more: only whether mail goes out at all.
 
 
 def test_one_that_may_have_gone_stays_uncertain_also_without_an_answer(out):

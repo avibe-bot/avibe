@@ -287,7 +287,7 @@ def test_everybody_may_open_a_mailbox_and_one_row_stops_letters_at_once(manageme
 
     with engine.connect() as conn:
         assert not conn.scalar(select(setting.c.key).where(setting.c.key.like("letters.%")))
-    assert released() == [True, True, True, False]  # Ordinary mail out of here keeps its own row.
+    assert released() == [True] * 4  # Whether ordinary mail goes out is avibe.bot's word beside it: tests/test_mail_sending.py.
     assert client.get("/api/session").get_json()["letters"]
     stopped(engine, "letters.preview")
     unavailable()
@@ -295,7 +295,7 @@ def test_everybody_may_open_a_mailbox_and_one_row_stops_letters_at_once(manageme
     for anything in ("true", '{"enabled":true}', "0", "null", '"false"'):  # Also what an earlier version was switched on with.
         with engine.begin() as conn:
             conn.execute(setting.update().values(value_json=anything).filter_by(key="letters.preview"))
-        assert released() == [True, True, True, False]
+        assert released() == [True] * 4
     result = client.request("POST", ROOT + "/open", json={"bot": "main", "name": "desk"}, headers=headers)
     assert result.status_code == 200 and result.get_json()["open"] and asked.times == 1
     with engine.connect() as conn:

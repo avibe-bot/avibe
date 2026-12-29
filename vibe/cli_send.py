@@ -161,10 +161,11 @@ def _ordinary_mail_goes_out() -> bool:
     try:
         from config import paths
         from core.mail_names import sending_released
+        from core.mail_sending import open_by_word
         from storage.db import get_cached_sqlite_engine
 
         with get_cached_sqlite_engine(paths.get_sqlite_state_path(), read_only=True).connect() as conn:
-            return sending_released(conn)
+            return sending_released(conn) and open_by_word(conn)
     except Exception:
         return False
 

@@ -737,6 +737,9 @@ class PeerMailStore:
             if blocked(conn, self.binding, directory.instance_id):
                 mail.outbox_end(conn, target, mail_holds.BLOCKED)
                 return None
+            if mail_friends._entry(conn, asdict(self.binding), "blocked", directory.instance_id):
+                mail.outbox_end(conn, target, "contact_blocked")  # Before anything is sealed for it. `attempting` asks once more.
+                return None
             pair = self._sending_pair(conn, row, letter, directory)
             if pair is None:
                 mail.outbox_end(conn, target, "withdrawn")

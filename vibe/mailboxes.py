@@ -7,13 +7,14 @@ from threading import BoundedSemaphore
 from time import monotonic
 
 from config.v2_config import V2Config
-from core import mail, mail_handover, mail_names
+from core import mail, mail_handover, mail_names, mail_sending
 from core.inbox_events import publish_mailboxes_updated
 from core.mail import instance_label
 from core.mail_exchange_work import registration_known
 from core.mail_names import letters_released
 from storage.agent_session_rows import reserve_write_lock
 from storage.db import _is_sqlite_busy, retry_sqlite_write
+from vibe.account_session_revoke import pairing_epoch_for_identity
 from vibe.authorization import (
     AuthorizationContext, InstanceAuthorizationError, current_invocation_authority, require_room_owner,
 )
@@ -130,6 +131,9 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
                 word = mail_names.outside_word(conn) if mail_names.outside_released(conn) else "closed"
                 if word != "closed":
                     strangers["outside"] = word or "open"
+                    sends = mail_names.sending_released(conn) and mail_sending.told(conn, pairing_epoch_for_identity(*credentials))
+                    if sends is not None:  # Not said yet is no "no": the page then says neither.
+                        strangers["sending"] = sends
                 return dict(available=True, avibe=label, bots=bots, **strangers,
                             registering=any(bot["open"] for bot in bots) and not registration_known(conn, config, label))
             result = mail_names.edit(conn, action, data, label=instance_label(config) + mail_names.address_suffix(conn))
