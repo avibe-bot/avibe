@@ -211,6 +211,11 @@ describe('friendsModel', () => {
     expect(resolveContactsHeaderState(3, false, t)).toBeUndefined();
   });
 
+  it('never says that an Avibe does not exist: one without a mailbox gets the same answer', () => {
+    expect(formatFriendsRefusal({ error: 'unknown_avibe' }, t, { avibe: 'rk' })).toBe('没有找到 rk 的邮箱。对方要先给一位伙伴开通邮箱，才能加。');
+    expect(formatFriendsRefusal({ error: 'unknown_avibe' }, t)).toBe('没有找到这台 Avibe 的邮箱。对方要先开通邮箱。');
+  });
+
   it('formats action-specific refusals, lookup rate limits, and timeout uncertainty (#8)', () => {
     expect(formatFriendsRefusal({ error: 'limit', retry_after: 120 }, t, { context: 'find' })).toBe(
       '查得太频繁了，请约 2 分钟后再试。',
