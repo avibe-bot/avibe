@@ -26,6 +26,7 @@ export interface FakePartnerMailboxServerOptions {
   outside?: 'open' | 'taken';
   sending?: boolean;
   registering?: boolean;
+  waits?: PartnerMailboxesSnapshot['waits'];
   bots?: PartnerMailboxBot[];
   suggestions?: Record<string, string>;
   now?: () => number;
@@ -42,6 +43,7 @@ const cloneSnapshot = (s: PartnerMailboxesSnapshot): PartnerMailboxesSnapshot =>
   ...(s.outside ? { outside: s.outside } : {}),
   ...(s.sending === undefined ? {} : { sending: s.sending }),
   ...(s.registering ? { registering: true } : {}),
+  ...(s.waits ? { waits: s.waits } : {}),
   bots: s.bots.map((b) => ({ ...b, names: b.names.map((n) => ({ ...n })) })),
 });
 
@@ -94,6 +96,7 @@ export function createFakePartnerMailboxServer(options: FakePartnerMailboxServer
     ...(options.outside ? { outside: options.outside } : {}),
     ...(options.sending === undefined ? {} : { sending: options.sending }),
     ...(options.registering ? { registering: true } : {}),
+    ...(options.waits ? { waits: options.waits } : {}),
     bots: !available ? [] : (options.bots ?? []),
   });
 

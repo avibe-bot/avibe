@@ -31,7 +31,8 @@ FAKE = ("198.18.0.23",), ("198.18.0.23", "fdfe:dcba:9876::17"), ("fdfe:dcba:9876
 class Server:
     """Whatever is dialled ends here. ``heard``: what came after a handshake that the other side was content with."""
 
-    def __init__(self, tmp_path, name="avibe.bot", trusted=True):
+    def __init__(self, tmp_path, name="avibe.bot", trusted=True, silent=False):
+        self.silent = silent
         key, subject, now = ec.generate_private_key(ec.SECP256R1()), x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)]), datetime.datetime.now(datetime.timezone.utc)
         cert = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject).public_key(key.public_key()).serial_number(x509.random_serial_number())
                 .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=1))
@@ -77,11 +78,13 @@ class Server:
                 head = b""
                 while b"\r\n\r\n" not in head and (more := tls.recv(4096)):
                     head += more
-                # To the end: whoever closes on words he has not read breaks the connection, and the first pairing tries its next address.
+                # To the end: whoever closes on words he has not read breaks the connection.
                 asked = re.search(rb"content-length: (\d+)", head, re.I)
                 while asked and len(head.partition(b"\r\n\r\n")[2]) < int(asked[1]) and (more := tls.recv(4096)):
                     head += more
                 self.heard.append(head)
+                if self.silent:
+                    return
                 tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
         except (OSError, ssl.SSLError):
             self.refused += 1
@@ -157,6 +160,14 @@ def test_everybody_reaches_it_whatever_address_the_name_has(world, who, addresse
     server = world.serve(addresses)
     _call(who)
     assert len(server.heard) == 1 and CALLERS[who][1].encode() in server.heard[0].split(b"\r\n")[0] and world.dialled == [addresses[0]]
+
+
+@pytest.mark.parametrize("who", CALLERS)
+def test_what_was_heard_is_never_said_again_at_the_next_address(world, who):
+    """Its answer is lost, so it may have been done: a pairing key is used up by the first time, and the second would be told that it is invalid."""
+    server = world.serve(FAKE[1], silent=True)
+    _call(who)
+    assert len(server.heard) == 1 and world.dialled == [FAKE[1][0]]
 
 
 @pytest.mark.parametrize("proxy", ["http://127.0.0.1:7890", "socks5://127.0.0.1:7890", "socks5h://127.0.0.1"])
@@ -238,3 +249,18 @@ def test_a_mailbox_that_cannot_be_registered_says_once_why(homes, monkeypatch, c
     assert said == ["Mail exchange waits: retrying (pairing_backend_url_not_allowed)"] and not homes.relay.calls
     monkeypatch.setattr(remote_access, "_OWN_BACKEND_HOSTS", {"backend.test"})
     assert homes.tick("One") == State.READY
+
+
+def test_a_registered_mailbox_that_loses_its_way_says_so_once_too(homes, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=mail_exchange.__name__)
+    assert homes.tick("One") == State.READY
+    said = lambda: [line for line in caplog.messages if line.startswith("Mail exchange waits")]
+    dial = mail_relay._dial
+    monkeypatch.setattr(mail_relay, "_dial", lambda *a: (_ for _ in ()).throw(mail_relay.RelayError(mail_relay.Failure.NETWORK, why="ConnectionRefusedError")))
+    for _ in range(4):
+        homes.relay.advance(100)
+        homes.tick("One")
+    assert said() == ["Mail exchange waits: retrying (ConnectionRefusedError)"]
+    monkeypatch.setattr(mail_relay, "_dial", dial)
+    homes.relay.advance(3000)
+    assert homes.tick("One") == State.READY and len(said()) == 1

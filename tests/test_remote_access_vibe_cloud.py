@@ -1387,6 +1387,9 @@ def test_validated_backend_request_connects_to_pinned_ip_without_hostname_dns(mo
             captured["timeout"] = timeout
             captured["context"] = context
 
+        def connect(self):
+            pass
+
         def request(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None):
             captured["method"] = method
             captured["path"] = path
@@ -1438,9 +1441,12 @@ def test_validated_backend_request_retries_next_pinned_address(monkeypatch) -> N
             self.host = host
             attempts.append(host)
 
-        def request(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None):
+        def connect(self):
             if self.host == "93.184.216.34":
                 raise OSError("first address unavailable")
+
+        def request(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None):
+            pass
 
         def getresponse(self):
             return FakeResponse()
@@ -1502,6 +1508,9 @@ def test_validated_backend_request_uses_https_proxy_connect_to_pinned_ip(monkeyp
             captured["proxy_headers"] = proxy_headers
             captured["timeout"] = timeout
             captured["context"] = context
+
+        def connect(self):
+            pass
 
         def request(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None):
             captured["method"] = method

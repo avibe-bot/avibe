@@ -150,7 +150,8 @@ describe('partnerMailboxApi parsing and validation', () => {
     expect(parseMailboxRefusal(409, { error: 'not_paired' })).toEqual({ error: 'not_paired' });
     expect(parseMailboxRefusal(409, { error: 'not_offered' })).toEqual({ error: 'not_offered' });
     expect(parseMailboxRefusal(409, { error: 'pair_again' })).toEqual({ error: 'pair_again' });
-    expect(parseMailboxRefusal(409, { error: 'allow' })).toEqual({ error: 'allow' });
+    expect(parseMailboxRefusal(409, { error: 'not_registered', why: 'allow' })).toEqual({ error: 'not_registered', why: 'allow' });
+    expect(parseMailboxRefusal(409, { error: 'not_registered', why: 'a word of later' })).toEqual({ error: 'not_registered', why: 'later' });
     expect(parseMailboxRefusal(409, { error: 'later' })).toEqual({ error: 'later' });
     expect(parseMailboxRefusal(500, { error: 'unrecognized_future_code' })).toEqual({ error: 'unknown' });
   });

@@ -5715,6 +5715,12 @@ def _json_request_to_validated_backend(
     last_network_error: Exception | None = None
     for connection in _validated_backend_connections(connection_target, timeout, proxy_url):
         try:
+            connection.connect()
+        except (OSError, http.client.HTTPException) as exc:
+            connection.close()
+            last_network_error = exc
+            continue  # Nothing has gone out yet, so the next address may be asked.
+        try:
             connection.request("POST", request_path, body=body, headers=request_headers)
             response = connection.getresponse()
             response_body = response.read()
@@ -5729,10 +5735,9 @@ def _json_request_to_validated_backend(
             if not isinstance(parsed_response, dict):
                 raise _CompletedInvalidBackendReply("backend returned non-object JSON")
             return parsed_response
-        except BackendRequestError:
-            raise
-        except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
-            last_network_error = exc
+        except (OSError, http.client.HTTPException) as exc:
+            # It may have been heard, and done: a pairing key is used up by the first time. Nobody is asked a second time.
+            raise RuntimeError(str(exc)) from exc
         finally:
             connection.close()
     if last_network_error is not None:

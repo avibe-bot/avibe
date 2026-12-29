@@ -17,6 +17,7 @@ from tests.mail_relay_double import uid
 from tests.test_mail_exchange import homes as homes
 from vibe import mail_identity as identity
 from vibe.authorization import instance_owner_context
+from vibe import mailboxes
 from vibe.mailboxes import request_mailbox
 
 W, O = models.mail_friend_work, models.mail_outbox
@@ -439,8 +440,14 @@ def test_a_registration_does_not_wait_for_the_owners_name(homes, monkeypatch):  
 
 
 def _open(homes, bot="bob", action="open"):
-    """As the page does it."""
+    """As the page does it. While he waits, the service works."""
     engine = homes.use("Two").engine
+
+    def works(_):
+        homes.relay.advance(130)
+        homes.tick("Two")
+
+    homes.patch.setattr(mailboxes, "sleep", works)
     return request_mailbox(lambda: engine, instance_owner_context(), action, {"bot": bot})
 
 

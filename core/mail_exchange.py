@@ -21,14 +21,14 @@ from sqlalchemy.engine import Engine
 from config.paths import get_state_dir
 from config.v2_config import V2Config
 from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
-from core import mail, mail_asks, mail_files, mail_handover, mail_key_notices, mail_notice, mail_own, mail_pins
+from core import mail, mail_asks, mail_files, mail_handover, mail_key_notices, mail_names, mail_notice, mail_own, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
 from core.mail_friend_exchange import FriendExchange
 from core.mail_key_exchange import KeyListExchange
 from core.mail_own_exchange import OwnExchange
 from core.mail_stranger_exchange import Hand, StrangerExchange
-from core.mail_exchange_work import binding_tag, read_marker
+from core.mail_exchange_work import binding_tag, read_marker, registered
 from core.mail_peer import Decision, Opened, PeerMailStore, Sealed, Wait, retry_deadline
 from core.mail_pins import Binding, Peer
 from core.mail_relay import BATCH, PULL_BYTES, Failure, Receipt, Relay, RelayError, RelayStop, Returned, Row
@@ -121,6 +121,10 @@ def _now() -> float:
 def _unexpected(place: str, exc: Exception) -> None:
     # Never attach the exception, message, request or traceback to the record.
     logging.getLogger(__name__).warning("Mail exchange %s: %s", place, type(exc).__name__)
+
+
+#: What a user can do about it, or has to know. Everything else is that avibe.bot is not reached, and ends by itself.
+_WAITS = {State.KEYCHAIN: "allow", State.REBIND: "pair_again", State.AUTH: "pair_again", State.OWNER: "other_computer", State.CUSTODY: "no_key"}
 
 
 def _future(stamp: float) -> bool:
@@ -264,6 +268,7 @@ class _Round:
         self.store = PeerMailStore(MailStore(self.engine, self.config), self.binding, self.label)
         self.marker, self.stale_marker = _Marker.read(self.engine, self.binding)
         self.network_failed = False
+        self.unreached: str | None = None  # Why nothing could be fetched, of a mailbox that is registered.
         self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=exchange.stop)
         self.relay.deadline = deadline
         self.friends = FriendExchange(self)
@@ -339,6 +344,8 @@ class _Round:
             if exc.code == Failure.NETWORK:
                 self.network_failed = True
                 network = not exc.retry_after
+            if kind == "pull" or exc.code == Failure.NETWORK:
+                self.unreached = exc.why
             if exc.code == Failure.STATE:
                 self.exchange.active = None
             retry = exc.retry_after
@@ -488,6 +495,7 @@ class _Round:
         token = hashlib.sha256(record.state.encode()).hexdigest()
         if record.on or not self.marker.deleting or self.marker.deleting == token:
             self.marker.deleting = token
+            self.marker.registered_label = ""  # Opened again meanwhile, it has to be registered anew.
             self.commit(self.marker.save, self.engine)
             self.relay.delete(record.state)
         self._remember(withdraw=False)
@@ -972,6 +980,7 @@ class MailExchange:
         self.strangers: Hand | None = None
         self.polled_at: float | None = None
         self.paused: tuple[State, str] | None = None  # What the log has been told last.
+        self.shown: str | None = None  # And the page, of what lasts.
         self.lane_busy = False
         self._scope = None
 
@@ -999,11 +1008,14 @@ class MailExchange:
             _unexpected("key notice", exc)
             return None
 
-    def _pause(self, state: State, retry: float = 0, *, network=False, why: str = "") -> None:
+    def _say(self, state: State, why: str) -> None:
         # Once for each reason. Without it a mailbox could stay unregistered for days, and nobody could find out why.
         if (state, why) != self.paused and state not in (State.OFF, State.UNPAIRED):
             logging.getLogger(__name__).warning("Mail exchange waits: %s%s", state.value, f" ({why})" if why else "")
         self.paused = state, why
+
+    def _pause(self, state: State, retry: float = 0, *, network=False, why: str = "") -> None:
+        self._say(state, why)
         self.network_pause = network and not retry
         self.state = state
         self.failures = min(6, self.failures + 1)
@@ -1081,7 +1093,10 @@ class MailExchange:
             self._pause(State.RETRY)
         else:
             self.state = round_.state
-            self.paused = None
+            if round_.unreached is not None:
+                self._say(self.state, round_.unreached)
+            elif not self._fetch_failed():
+                self.paused = None
             self.network_pause = False
             self.failures = self.retry_at = 0
             return result
@@ -1094,6 +1109,35 @@ class MailExchange:
             except Exception as secondary:
                 _unexpected("expiry", secondary)
         return round_.submission or (round_.unqueued(Outcome.UNAVAILABLE) if submit else None)
+
+    def _fetch_failed(self) -> bool:
+        """Also in a round that only leaves the next try for later."""
+        return ("pull", "") in self.delays
+
+    def _tell_why(self) -> None:
+        """For the page: why a mailbox cannot be registered, or why nothing arrives in one that is."""
+        why = None if self.state in (State.READY, State.OFF, State.UNPAIRED) else _WAITS.get(self.state, "later")
+        try:
+            # The service has seen a registration that nobody waits for any more: the one who pressed went away, or the page was started anew.
+            opened = self.state == State.READY and mail_names.any_opening(self.engine)
+            config = V2Config.load(recover=False, persist_migrations=False) if opened else None
+            said, _ = mail_names.waiting(self.engine)
+            says = why != said and not (self.state == State.READY and self._fetch_failed())  # Nothing new is known in a round that only waits.
+            if opened or says:  # Else nothing is written: so it is in nearly every round of nearly everybody.
+                with mail.transaction(self.engine) as conn:
+                    reserve_write_lock(conn)
+                    changed = says and mail_names.remember_waits(conn, why)
+                    if opened and registered(conn, config):
+                        changed = mail_names.all_opened(conn) or changed
+                if changed:
+                    publish_mailboxes_updated()
+            # The page has it only after a minute, and an open card asks by itself for nothing: so it is told once more by then.
+            _, shown = mail_names.waiting(self.engine)
+            if shown and shown != self.shown:
+                publish_mailboxes_updated()
+            self.shown = shown
+        except Exception as exc:
+            _unexpected("reason", exc)  # A round never fails over it. The next one tells it.
 
     def tick(self, *, wake: bool = False, links_back: bool = False) -> float:
         """Run on the supervisor's worker; never let data-bearing exceptions reach its logger."""
@@ -1113,6 +1157,7 @@ class MailExchange:
         except Exception as exc:
             _unexpected("tick", exc)
             self._pause(State.RETRY)
+        self._tell_why()
         if _future(self.retry_at):
             return max(1, self.retry_at - _now())
         due = self.delays.get(("pull", ""), _Delay(self.next_pull)).until

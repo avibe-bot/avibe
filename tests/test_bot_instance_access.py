@@ -271,6 +271,7 @@ def test_card_projects_only_open_addresses_for_visible_partners(installed_state,
     from core import mail_names
     from storage.db import get_cached_sqlite_engine
     from storage.models import state_meta
+    from tests.test_mail_names import _registers
     from tests.ui_server_test_helpers import _save_config
 
     monkeypatch.setattr(internal_client, "list_running_agents", AsyncMock(return_value={}))
@@ -289,6 +290,9 @@ def test_card_projects_only_open_addresses_for_visible_partners(installed_state,
 
     assert "addresses" not in card(signed_client(installed_state, role))  # unpaired
     client = signed_client(_save_config(tmp_path, paired=True, instance_kind="personal"), role)
+    assert "addresses" not in card(client)  # avibe.bot has no key of it yet: nobody reaches it there.
+    with engine.begin() as conn:
+        _registers(conn)
     assert card(client)["addresses"] == [dict(address="writer@alex.avibe.email", writes_from=True),
                                           dict(address="alias@alex.avibe.email", writes_from=False)]
     stopped(engine, "letters.outside")  # Without ordinary mail only another Avibe can write there, and the short one is enough for it.
