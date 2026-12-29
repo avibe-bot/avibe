@@ -1,0 +1,53 @@
+name: rc43 macOS WKWebView Glow 6980
+
+on:
+  push:
+    branches:
+      - scratch/rc43-macos-glow-6980
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rc43-macos-glow-6980
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  rc43-macos-glow-6980:
+    name: rc43 Signed App macOS WKWebView Glow (PR 6980, Console+Settings, Dark+Light scrolling)
+    if: github.repository == 'avibe-bot/avibe'
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+
+      - name: Run signed rc43 Avibe.app WKWebView scroll glow capture (macOS 26)
+        env:
+          PYTHONUNBUFFERED: "1"
+          RC43_TAG: gh-v3.2.15rc43
+          RC43_DMG: Avibe_3.2.15-rc.43_aarch64-apple-darwin.dmg
+          RC43_DMG_SHA256: 98ef116c73af146254f88ae000450c7caf186fdb830fc1e490ff698e89d6aa3e
+          RC43_VERSION: 3.2.15rc43
+          GLOW_EVIDENCE_DIR: ${{ runner.temp }}/rc43-macos-glow-6980
+        run: |
+          uv run --no-project --python 3.12 --with pillow \
+            python scripts/probe_rc43_macos_glow.py
+
+      - name: Upload macOS WKWebView glow screenshots and evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: rc43-macos-glow-6980-${{ github.run_id }}
+          path: ${{ runner.temp }}/rc43-macos-glow-6980
+          if-no-files-found: warn
+          retention-days: 7
