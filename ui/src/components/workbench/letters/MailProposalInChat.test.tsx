@@ -530,4 +530,77 @@ describe('MailProposalInChat', () => {
     expect(screen.getByText('产品伙伴想把 fail@example 加进通讯录。')).toBeTruthy();
     expect(document.body.textContent).not.toContain('fail@example 不在通讯录里。');
   });
+
+  it('does not flash the plain message line after declining a proposal card that mounted on an already-loaded shared list', async () => {
+    let getCount = 0;
+    let resolvePostRefresh: (() => void) | null = null;
+
+    apiFetchMock.mockImplementation(async (path) => {
+      if (path === '/api/mail/friends') {
+        getCount += 1;
+        if (getCount === 1) {
+          return jsonResp({ cannot_check: false, friends: [], proposals: [PROPOSAL], blocked: [], own: [], own_asks: [] });
+        }
+        // Hold the post-decline refresh open so we observe the immediate state right after 「不加」.
+        await new Promise<void>((resolve) => { resolvePostRefresh = resolve; });
+        return jsonResp({ cannot_check: false, friends: [], proposals: [], blocked: [], own: [], own_asks: [] });
+      }
+      if (path === '/api/mail/friends/answer') {
+        return jsonResp({ ok: true });
+      }
+      return jsonResp({ ok: true });
+    });
+
+    function SharedDeclineHost({ showCard }: { showCard: boolean }) {
+      const shared = useFriends();
+      return (
+        <ChatMailFriendsContext.Provider value={shared}>
+          <span data-testid="loaded">{shared.loaded ? 'yes' : 'no'}</span>
+          {showCard ? <MailProposalInChat proposalId="prop_1" address="vibey@rk" line={LINE} /> : null}
+        </ChatMailFriendsContext.Provider>
+      );
+    }
+
+    const api = { connectWorkbenchEvents: vi.fn(() => () => undefined) } as unknown as ApiContextType;
+    const bots = {
+      bots: [PM_BOT],
+      loaded: true,
+      listed: true,
+      rosterReadOrder: 1,
+      limit: { count: 1, max: 10 },
+      mainBotUnavailable: null,
+      botForHandle: (h?: string | null) => (h === 'pm' ? PM_BOT : undefined),
+      botForSession: () => undefined,
+      displayName: (b: Bot) => b.display_name,
+      holdOrder: () => () => {},
+      refresh: vi.fn(async () => undefined),
+    } as unknown as BotsState;
+
+    const wrap = (showCard: boolean) => (
+      <ToastProvider>
+        <MemoryRouter initialEntries={['/chat/ses_pm']}>
+          <RouteSurfaceActiveContext.Provider value>
+            <ApiContext.Provider value={api}>
+              <InstanceAuthorizationContext.Provider value={{ capabilities: OWNER_INSTANCE_CAPABILITIES, letters: true } as never}>
+                <BotsContext.Provider value={bots}>
+                  <SharedDeclineHost showCard={showCard} />
+                </BotsContext.Provider>
+              </InstanceAuthorizationContext.Provider>
+            </ApiContext.Provider>
+          </RouteSurfaceActiveContext.Provider>
+        </MemoryRouter>
+      </ToastProvider>
+    );
+
+    const view = render(wrap(false));
+    await waitFor(() => expect(screen.getByTestId('loaded').textContent).toBe('yes'));
+    // Card mounts AFTER the shared list was already loaded (mountedAtVersion === 1).
+    view.rerender(wrap(true));
+    fireEvent.click(await screen.findByRole('button', { name: '不加' }));
+
+    // Immediately settles to "不在通讯录里。" while post-decline refresh is still in flight — never flashes the plain line.
+    await waitFor(() => expect(document.querySelector('[data-mail-proposal-settled="out"]')).not.toBeNull());
+    expect(screen.queryByText(LINE)).toBeNull();
+    await act(async () => { resolvePostRefresh?.(); });
+  });
 });

@@ -111,13 +111,15 @@ function MailProposalLive({
   const localFriends = useFriends({ enabled: sharedFriends === null });
   const friends = sharedFriends ?? localFriends;
   const [mountedAtVersion] = useState(() => friends.snapshotVersion);
+  const [sawProposal, setSawProposal] = useState(false);
   const requestedRef = useRef(false);
 
   const listReady = friends.enabled && friends.loaded && friends.available && !friends.loadError;
   const proposal = listReady ? friends.proposals.find((item) => item.id === proposalId) : undefined;
+  if (proposal && !sawProposal) setSawProposal(true);
   const cardHref = listReady && !proposal ? findContactCardHref(address, friends.friends, friends.own) : null;
   const answeredAfterMount = friends.snapshotVersion > mountedAtVersion;
-  const needsFreshRead = listReady && !proposal && !cardHref && !answeredAfterMount;
+  const needsFreshRead = listReady && !proposal && !cardHref && !sawProposal && !answeredAfterMount;
 
   useEffect(() => {
     if (needsFreshRead && !requestedRef.current) {

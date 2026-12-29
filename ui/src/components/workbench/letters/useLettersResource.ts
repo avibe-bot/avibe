@@ -310,7 +310,6 @@ export function useLettersResource<
       lifecycleRef.current += 1;
       generationRef.current += 1;
       failedRetriesRef.current = 0;
-      snapshotVersionRef.current = 0;
       freshReadRef.current = null;
       abortRef.current?.abort();
       abortRef.current = null;
@@ -441,7 +440,7 @@ export function useLettersResource<
     available: enabled && (snapshot?.available ?? true),
     reason: enabled ? reason : null,
     snapshot: enabled ? snapshot : null,
-    snapshotVersion: enabled ? rawSnapshotVersion : 0,
+    snapshotVersion: rawSnapshotVersion,
     loaded: enabled && snapshot !== null,
     loading,
     loadError,
