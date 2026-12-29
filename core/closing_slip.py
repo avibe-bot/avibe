@@ -37,6 +37,8 @@ _JSON = json.JSONDecoder(strict=False)
 _FENCE = re.compile(r'(?:(?<=\n)|(?<![\s\S]))[ \t]*```[A-Za-z]*\Z')
 #: The end of a sentence, in bold or in brackets too. Words that end otherwise point at what follows: "like this:", "### Example".
 _SENTENCE = re.compile(r"""[.!?。！？][*_~)\]}）】》」』"'”’]*\Z""")
+#: The empty slip and one without a plan, in a fence too. Shown to somebody it may be an answer; nothing is lost with it.
+_SAYS_NOTHING = re.compile(r'\s*(?:```[A-Za-z]*\s*)?\{\s*(?:"next"\s*:\s*(?:null|\{\s*(?:"[^"]*"\s*:\s*null\s*,?\s*)*\})\s*)?\}\s*(?:```\s*)?')
 _FENCED_END = re.compile(r"\s*```[ \t]*(?=\n|\Z)")
 #: Never fails on what it starts, so that a text without an end is walked once: an open string ends with the text.
 _BRACKETS = re.compile(r'"(?:[^"\\]+|\\.?)*(?:"|\Z)|[\[\]{}]', re.DOTALL)
@@ -254,25 +256,27 @@ def last_words(said: str, *, slip: bool) -> str:
     if slip:
         return read(said).prose
     habit = by_habit(said)
-    return (habit[0] if habit else said).strip()
+    return (habit[0] if habit else "" if _SAYS_NOTHING.fullmatch(said) else said).strip()
 
 
-def reached_nobody(conn: Connection, turn_id: str, *, app_room: str | None = None) -> bool:
-    """Whether a person who asked in this Turn was told nothing. A letter to another Session tells him nothing.
+def reached_nobody(conn: Connection, *turns: str, app_room: str | None = None, since: str | None = None) -> bool:
+    """Whether a person who asked was told nothing in these Turns, the one he asked in last. A letter to another Session tells
+    him nothing, and what was said before his last words came in (``since``) does not answer them.
 
     What was said in a room of a chat app is an answer to nobody but who asked there (``app_room``).
     """
     from core.speech import spoken
 
-    if any(word.kind == "room" or (word.kind == "app" and word.ref.rpartition("/")[0] == app_room) for word in spoken(conn, turn_id)):
+    if any(word.kind == "room" or (word.kind == "app" and word.ref.rpartition("/")[0] == app_room)
+           for turn in turns for word in spoken(conn, turn, since)):
         return False
     # An answer on a Show Page stands where he asked; a note it put there itself (``vibe show mark``) answers nobody. It keeps
-    # no Turn: it is one this Session has given since this one began, on its own page or on that of a topic.
+    # no Turn: it is one this Session has given since he asked, on its own page or on that of a topic.
     from storage import rooms
 
-    session_id, begun = conn.execute(sql("SELECT session_id, created_at FROM session_turns WHERE id = :turn"), {"turn": turn_id}).one()
+    session_id, begun = conn.execute(sql("SELECT session_id, created_at FROM session_turns WHERE id = :turn"), {"turn": turns[-1]}).one()
     pages = json.dumps([session_id, *rooms.topic_pages(conn, session_id)])
-    return conn.execute(sql(PAGE_ANSWER), {"pages": pages, "begun": begun}).first() is None
+    return conn.execute(sql(PAGE_ANSWER), {"pages": pages, "begun": max(begun, since or "")}).first() is None
 
 
 def came_back(conn: Connection, session_id: str, turn_id: str) -> int | None:
@@ -297,7 +301,7 @@ def _heard_last(conn: Connection, turn_id: str) -> Mapping[str, Any] | None:
     place where others read it. There only an administrator counts. Whoever else writes in it is owed nothing: a partner may
     leave him without an answer. Only Vibey counts its context: elsewhere the place in the Turn says who came last."""
     return conn.execute(sql(
-        "SELECT d.*, json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.room') AS im_room, "
+        "SELECT d.*, m.delivered_at AS heard_at, json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.room') AS im_room, "
         "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.number') AS im_number "
         "FROM message_deliveries d JOIN messages m ON m.id = d.message_id WHERE d.turn_id = :turn AND d.state = 'accepted' "
         "AND json_extract(m.metadata_json, '$.reaction') IS NOT 1 AND (m.author = 'user' OR json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.role') = 'admin') "
@@ -316,16 +320,36 @@ def _line(conn: Connection, session_id: str, heard: Mapping[str, Any] | None) ->
     return unheard_line(f"{room.address}/{room.number}" if room and room.number else room.address if room else rooms.address_of(session_id))
 
 
-def lost(conn: Connection, turn_id: str, length: int | bool) -> tuple[bool, Mapping[str, Any] | None]:
-    """Whether the last words of this Turn, so many characters, are lost on a person who wrote in it; and what he said last.
+def _open_question(conn: Connection, turn_id: str) -> tuple[list[str], Mapping[str, Any] | None]:
+    """The Turns since a person asked for what this one is about, that one last, and what he said last there. None of them
+    where nobody asked.
 
-    An emoji on what he said is an answer where it says as much as they do (``_an_emoji_says_it``)."""
+    A Turn that goes on after a wait for the quota, a Retry or a failure has no words of his: they stand in the Turn it
+    carries on, and so may the answer.
+    """
+    from storage.message_revisions import goes_on_from
     from storage.session_delegations import turn_took_person_input
 
-    heard = _heard_last(conn, turn_id)
-    if heard is None and not turn_took_person_input(conn, turn_id) or not reached_nobody(conn, turn_id, app_room=heard and heard["im_room"]):
+    turns, waiting = [], [turn_id]
+    while waiting and len(turns) < 50:
+        if (turn := waiting.pop(0)) in turns:
+            continue
+        turns.append(turn)
+        heard = _heard_last(conn, turn)
+        if heard or turn_took_person_input(conn, turn, own=True):
+            return turns, heard
+        waiting += sorted(goes_on_from(conn, turn))
+    return [], None
+
+
+def lost(conn: Connection, turn_id: str, length: int | bool) -> tuple[bool, Mapping[str, Any] | None]:
+    """Whether the last words of this Turn, so many characters, are lost on a person who waits for them; and what he said last.
+
+    An emoji on what he said is an answer where it says as much as they do (``_an_emoji_says_it``)."""
+    turns, heard = _open_question(conn, turn_id)
+    if not turns or not reached_nobody(conn, *turns, app_room=heard and heard["im_room"], since=heard and heard["heard_at"]):
         return False, heard
-    return not (heard and _an_emoji_says_it(conn, turn_id, heard["message_id"], length)), heard
+    return not (heard and _an_emoji_says_it(conn, turns[-1], heard["message_id"], length)), heard
 
 
 def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bool = True) -> tuple[str, str] | None:

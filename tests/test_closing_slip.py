@@ -107,7 +107,7 @@ def _sent(engine, turn_id, *, room):  # noqa: F811
     with engine.begin() as conn:
         conn.exec_driver_sql(
             "INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, sender_turn_id)"
-            " VALUES (?, ?, ?, 'room', 'room', 0, '2026-12-27T00:00:00Z', ?)", ('msg_said' if room else None, SID, SID if room else 'sesk8m4q2p7x', turn_id))
+            " VALUES (?, ?, ?, 'room', 'room', 0, ?, ?)", ('msg_said' if room else None, SID, SID if room else 'sesk8m4q2p7x', '9999-12-27T00:00:00Z', turn_id))
 
 
 def _is_the_line(text):
@@ -157,7 +157,7 @@ async def test_words_that_reached_nobody_come_back_once(engine, slip, tmp_path, 
             conn.exec_driver_sql("INSERT INTO show_session_events (id, session_id, event_type, actor, scope, anchor_json, payload_json, created_at) "
                                  "VALUES ('evt', ?, 'assistant.mark.created', 'assistant', 'default', '{}', ?, ?)",
                                  (SID, json.dumps({'body': '42', **({} if said.startswith('note') else {'replyTo': 'show_evt_1'})}),
-                                  '2026-12-01T00:00:00Z' if said.startswith('older') else message_deliveries.turn_now_iso()))
+                                  '2026-12-01T00:00:00Z' if said.startswith('older') else '9999-12-27T00:00:00Z'))
     elif said:
         _sent(engine, tid, room=said == 'room')
     await harness.agent.handle_message(request)
@@ -329,7 +329,8 @@ async def test_with_the_switch_off_again_no_slip_stands_before_a_person(engine, 
         assert harness.controller.im_client.sent[-1].startswith(seen[:20])
 
 
-@pytest.mark.parametrize('final,comes_back', [('{"next": "/page/2"}', True), ('{"doing": "build", "status": "green"}', True), (SLIP, False)])
+@pytest.mark.parametrize('final,comes_back', [('{"next": "/page/2"}', True), ('{"doing": "build", "status": "green"}', True), (SLIP, False),
+                                               ('{}', False), ('```json\n{}\n```', False), ('{"next": null}', False), ('{"next": {"a": null, "b": null}}', False)])
 async def test_without_the_switch_other_json_is_an_answer(engine, speech_partner, tmp_path, final, comes_back):  # noqa: F811
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(final))], [Done(assistant(''))]], session_id=SID)
     await harness.agent.handle_message(harness.request('What is it?', **ASKED))
@@ -565,11 +566,11 @@ def _said_there(engine, request, where, became):  # noqa: F811
     """What the partner has said in this Turn in a room of a chat app, and what became of it."""
     with engine.begin() as conn:
         conn.exec_driver_sql(
-            "INSERT INTO messages (id, session_id, platform, author, type, source, content_text, content_json, metadata_json, created_at, updated_at) VALUES ('topic:r', ?, 'avibe', 'agent', 'assistant', 'agent', '', '{}', ?, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+            "INSERT INTO messages (id, session_id, platform, author, type, source, content_text, content_json, metadata_json, created_at, updated_at) VALUES ('topic:r', ?, 'avibe', 'agent', 'assistant', 'agent', '', '{}', ?, '9999-12-27T00:00:00Z', '9999-12-27T00:00:00Z')",
             (SID, json.dumps({'turn_id': _turn(request.context), 'app_room': where, 'carried': became})))
         conn.exec_driver_sql(
             "INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, sender_turn_id) "
-            "VALUES ('topic:r', ?, ?, 'room', 'room', 0, '2026-12-27T00:00:00Z', ?)", (SID, SID, _turn(request.context)))
+            "VALUES ('topic:r', ?, ?, 'room', 'room', 0, '9999-12-27T00:00:00Z', ?)", (SID, SID, _turn(request.context)))
 
 
 @pytest.mark.parametrize('became, where, replied', [

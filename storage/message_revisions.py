@@ -225,6 +225,18 @@ def web_only(conn: Connection, sid: str, turn: str, *, require_input: bool = Fal
         return False
 
 
+def goes_on_from(conn: Connection, turn: str) -> set[str]:
+    """The Turns whose work this one carries on: after a wait for the quota, a Retry, or a failure that left inputs."""
+    found = set()
+    for did, metadata, snapshot, history in conn.exec_driver_sql('''
+            SELECT d.id, m.metadata_json, d.snapshot_json, d.delivery_history_json
+            FROM message_deliveries d LEFT JOIN messages m ON m.id=d.message_id AND m.session_id=d.session_id
+            WHERE d.turn_id=? OR d.current_target_turn_id=?''', (turn, turn)):
+        facts = json.loads((json.loads(snapshot)['metadata_json'] if snapshot is not None else metadata) or '{}')
+        found |= _input_parents(did, history, _input_route(facts)[0], facts)
+    return found
+
+
 def _input_parents(did, history, spec, facts):
     from storage import message_deliveries as store
 
