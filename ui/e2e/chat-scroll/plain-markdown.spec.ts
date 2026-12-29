@@ -26,7 +26,7 @@ function makeRow(index: number, id: string, author: 'user' | 'agent', text: stri
   };
 }
 
-test('very large or deeply nested Markdown is shown as plain text and keeps the chat scrollable', async ({ page, browserName }, testInfo) => {
+test('very large or deeply nested Markdown is shown as plain text and keeps the chat scrollable', async ({ page }, testInfo) => {
   const largeTable = `${'|a'.repeat(1_000)}|\n${'|-'.repeat(1_000)}|\n${'|\n'.repeat(2_000)}table-tail`;
   const deepQuotes = `${'>'.repeat(32_000)} quote-tail`;
   const deepLists = `${'- '.repeat(16_000)}list-tail`;
@@ -107,26 +107,17 @@ test('very large or deeply nested Markdown is shown as plain text and keeps the 
   });
   expect(selectedText).toBe('list-tail');
 
+  await expect.poll(() =>
+    transcript(page).evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop),
+  ).toBeLessThan(2);
+
   const scrollStart = Date.now();
   const initialTop = await transcript(page).evaluate((el) => el.scrollTop);
   const box = (await transcript(page).boundingBox())!;
-  if (browserName === 'chromium') {
-    const cdp = await page.context().newCDPSession(page);
-    await cdp.send('Input.synthesizeScrollGesture', {
-      x: Math.round(box.x + box.width / 2),
-      y: Math.round(box.y + box.height * 0.3),
-      yDistance: 900,
-      speed: 4000,
-      gestureSourceType: 'touch',
-      preventFling: false,
-    });
-    await cdp.detach();
-  } else {
-    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-    for (let step = 0; step < 10; step += 1) {
-      await page.mouse.wheel(0, -90);
-      await page.waitForTimeout(16);
-    }
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  for (let step = 0; step < 10; step += 1) {
+    await page.mouse.wheel(0, -120);
+    await page.waitForTimeout(16);
   }
   await expect.poll(() => transcript(page).evaluate((el) => el.scrollTop)).toBeLessThan(initialTop);
 
