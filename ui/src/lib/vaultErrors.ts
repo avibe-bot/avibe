@@ -1,4 +1,4 @@
-import type { TFunction } from 'i18next';
+import i18n, { type TFunction } from 'i18next';
 import { errorMessage } from './errorMessage';
 import {
   formatVaultPasskeyInText,
@@ -43,7 +43,7 @@ export function vaultErrorMessage(
   if (code === 'passkey_prf_mismatch') {
     const failedIndices = extractFailedCopyIndices(error);
     const copies = getProtectedVaultCopies();
-    const lang = language ?? 'en';
+    const lang = language || i18n.resolvedLanguage || i18n.language || 'en';
     const zh = lang.toLowerCase().startsWith('zh');
     if (failedIndices.length >= 2 || (copies.length >= 2 && failedIndices.length >= copies.length)) {
       const title = t('vaults.protectedUnlock.noneOpenBothTitle');
@@ -66,6 +66,9 @@ export function vaultErrorMessage(
       const body = t('vaults.protectedUnlock.failoverBody');
       return zh ? `${title}。${body}` : `${title}. ${body}`;
     }
+  }
+  if (code === 'passkey_unknown_store_unconfirmed' || code === 'passkey_legacy_apple_unconfirmed') {
+    return t(`errors.${code}`, { defaultValue: fallback });
   }
   return typeof code === 'string' && code ? t(`errors.${code}`, { defaultValue: message }) : message;
 }

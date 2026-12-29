@@ -140,6 +140,7 @@ export type PasskeyRotateCreateResult = {
   rewrappedRecords?: PasskeyRotateRewrappedRecord[];
   rewrappedDigest?: string;
   confirmLegacyNotApple?: boolean;
+  confirmUnverifiedStore?: boolean;
   aaguid?: string | null;
   providerId?: string | null;
   independence?: 'verified' | 'unverified';
@@ -245,6 +246,7 @@ const CREATE_ALLOWED_KEYS = new Set([
   'rewrappedRecords',
   'rewrappedDigest',
   'confirmLegacyNotApple',
+  'confirmUnverifiedStore',
   'aaguid',
   'providerId',
   'independence',
@@ -270,6 +272,7 @@ export function parsePasskeyRotateCreateResult(
     if (typeof value.rewrappedDigest !== 'string' || !SHA256_HEX.test(value.rewrappedDigest)) return null;
   }
   if (value.confirmLegacyNotApple !== undefined && typeof value.confirmLegacyNotApple !== 'boolean') return null;
+  if (value.confirmUnverifiedStore !== undefined && typeof value.confirmUnverifiedStore !== 'boolean') return null;
   if (value.aaguid !== undefined && value.aaguid !== null && typeof value.aaguid !== 'string') return null;
   if (value.providerId !== undefined && value.providerId !== null && typeof value.providerId !== 'string') return null;
   if (value.independence !== undefined && value.independence !== 'verified' && value.independence !== 'unverified') {

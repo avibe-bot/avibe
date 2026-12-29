@@ -1756,6 +1756,7 @@ export class VaultSandboxClient {
       context: PasskeyRotateAuthorizeContext;
       wrapMeta: string;
       existingProviderId?: string | null;
+      existingAaguid?: string | null;
       uiContext?: PasskeyRotateUiContext;
     },
     authorizationWindow?: string,
@@ -1769,6 +1770,7 @@ export class VaultSandboxClient {
         context: payload.context,
         wrapMeta: payload.wrapMeta,
         ...(payload.existingProviderId !== undefined ? { existingProviderId: payload.existingProviderId } : {}),
+        ...(payload.existingAaguid !== undefined ? { existingAaguid: payload.existingAaguid } : {}),
         ...(payload.uiContext !== undefined ? { uiContext: payload.uiContext } : {}),
       },
       { timeoutMs: INTERACTIVE_TIMEOUT_MS, interactive: true, authorizationWindow },
@@ -1788,6 +1790,7 @@ export class VaultSandboxClient {
       authzRegistrationOptions: Record<string, unknown>;
       records?: PasskeyRotateRecordInput[];
       existingProviderId?: string | null;
+      existingAaguid?: string | null;
       uiContext?: PasskeyRotateUiContext;
     },
     authorizationWindow?: string,
@@ -1795,8 +1798,8 @@ export class VaultSandboxClient {
     if (!(await this.supportsPasskeyRotate())) {
       throw new VaultSandboxError('passkey_rotate_unavailable', 'This sandbox build cannot change the passkey');
     }
-    // NEVER forward any legacy-Apple override flag from the Avibe page: Step-2 retries,
-    // legacy-Apple confirmation, and halfway revoke happen strictly inside the top-level sandbox window.
+    // NEVER forward any legacy-Apple or unverified-store override flag from the Avibe page: Step-2 retries,
+    // store confirmations, and halfway revoke happen strictly inside the top-level sandbox window.
     const result = await this.request<unknown>(
       PASSKEY_ROTATE_CREATE_OP,
       {
@@ -1806,6 +1809,7 @@ export class VaultSandboxClient {
         authzRegistrationOptions: payload.authzRegistrationOptions,
         ...(payload.records !== undefined ? { records: payload.records } : {}),
         ...(payload.existingProviderId !== undefined ? { existingProviderId: payload.existingProviderId } : {}),
+        ...(payload.existingAaguid !== undefined ? { existingAaguid: payload.existingAaguid } : {}),
         ...(payload.uiContext !== undefined ? { uiContext: payload.uiContext } : {}),
       },
       { timeoutMs: INTERACTIVE_TIMEOUT_MS, interactive: true, authorizationWindow },
