@@ -89,7 +89,9 @@ hardware startup cannot keep the other Avibe connections from closing.
 
 ## Authority and privacy
 
-Pairing identifies the hardware, not the person speaking. Bystanders and
+Anyone within speaking range of the paired device can submit requests to the
+partner with the Owner's authority; pairing identifies the device, not the
+speaker. Bystanders and
 recordings can provide input, and people near the speaker can hear replies.
 The supported policy is `can_act`, with no extra category-specific voice
 confirmation. A clear answer to a specific question from the partner can

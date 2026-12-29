@@ -494,7 +494,8 @@ async def handle_control_request(
                 model = model_or_error(request.arguments["model"])
                 await controller.device_listeners.ensure_async(model)
             except VoiceboxError as error:
-                return failure(error.code, "Voice hardware listener is not running")
+                return failure(error.code, "Voice hardware listener startup was not confirmed"
+                               if error.code == "listener_unconfirmed" else "Voice hardware listener is not running")
             return result({"ok": True, "running": True})
         if request.operation == "device.voice":
             from core.handlers.device_voice import handle_device_voice

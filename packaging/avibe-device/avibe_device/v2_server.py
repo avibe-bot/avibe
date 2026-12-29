@@ -174,6 +174,11 @@ class ManagedStartup:
                             else:
                                 if not self.prepared.is_set():
                                     raise PairingError("listener_failed")
+                                # Accept before the deadline and publish the ACK
+                                # to the same channel before detaching. A closed
+                                # parent direction can never silently authorize.
+                                if self.socket.send(b"A") != 1:
+                                    raise PairingError("listener_failed")
                                 self.committed.set()
                         break
             self.socket.close()

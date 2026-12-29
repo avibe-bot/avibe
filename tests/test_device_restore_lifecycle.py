@@ -326,13 +326,15 @@ async def test_optional_intent_read_does_not_wait_out_sqlite_writer(hardware):
     from tests.test_device_listener import _intent
     from vibe.voicebox_settings import VoiceboxError
 
+    with hardware.engine.connect() as conn:
+        conn.exec_driver_sql("PRAGMA journal_mode=DELETE")
     writer = subprocess.Popen(
         [sys.executable, "-c", "import sqlite3,sys\n"
          "db=sqlite3.connect(sys.argv[1])\n"
          "db.execute('BEGIN EXCLUSIVE')\n"
          "print('locked', flush=True)\n"
          "sys.stdin.read()\n"
-         "db.rollback()\n", str(hardware.home / "intent.db")],
+         "db.rollback()\n", str(hardware.engine.url.database)],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     )
     try:
@@ -348,11 +350,15 @@ async def test_optional_intent_read_does_not_wait_out_sqlite_writer(hardware):
 
 
 @pytest.mark.asyncio
-async def test_close_revokes_authority_but_preserves_committed_detached_child(hardware, monkeypatch):
+@pytest.mark.parametrize("reuse", [False, True])
+async def test_close_preserves_confirmed_child_while_worker_return_is_delayed(hardware, monkeypatch, reuse):
     """Once commit detached a child, later shutdown only revokes host authority."""
     import threading
 
     manager = hardware.manager
+    if reuse:
+        await manager.ensure_async(hardware.model)
+        await until(lambda: manager._slot is None)
     registered, release = threading.Event(), threading.Event()
     original = manager._ensure
 
@@ -368,12 +374,13 @@ async def test_close_revokes_authority_but_preserves_committed_detached_child(ha
     try:
         await until(registered.is_set)
         assert manager._launches[hardware.model][0].pid == hardware.children[0].pid
+        assert (await asyncio.wait_for(task, .5)).pid == hardware.children[0].pid
         closed = asyncio.create_task(manager.aclose())
         await until(lambda: manager._active.cancelled.is_set())
+        await asyncio.wait_for(closed, .8)
+        assert manager._slot is not None
         release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        await asyncio.wait_for(closed, 2.5)
+        await until(lambda: manager._slot is None)
         assert hardware.children[0].poll() is None
         assert not manager._launches and manager._active is None
     finally:
@@ -413,8 +420,8 @@ async def test_lock_wait_and_real_child_readiness_share_one_total_budget(hardwar
 
 
 @pytest.mark.asyncio
-async def test_disabled_restore_does_not_checkout_full_pool_or_take_lifecycle_lock(device_home, monkeypatch):
-    """Disabled hardware cannot enter the lifecycle worker behind a saturated pool."""
+async def test_disabled_restore_behind_full_pool_cannot_delay_close_or_launch(device_home, monkeypatch):
+    """A full pool may hold the sole worker, never shutdown or a late launch."""
     from sqlalchemy import create_engine
     from storage.models import state_meta
     from storage import voice_hardware_setting as intent
@@ -442,9 +449,13 @@ async def test_disabled_restore_does_not_checkout_full_pool_or_take_lifecycle_lo
             task = asyncio.create_task(manager.ensure_async(DEFAULT_MODEL, startup=True))
             done, _ = await asyncio.wait({task}, timeout=.4)
             assert done, "voice-off restore waited for the shared pool"
-            with pytest.raises(VoiceboxError, match="voice_hardware_off"):
+            with pytest.raises(VoiceboxError, match="listener_failed"):
                 await task
+            assert manager._slot is not None
+            await asyncio.wait_for(manager.aclose(), .8)
             assert not entered
+        await until(lambda: manager._slot is None)
+        assert not entered and not manager._launches
     finally:
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
@@ -452,12 +463,13 @@ async def test_disabled_restore_does_not_checkout_full_pool_or_take_lifecycle_lo
         engine.dispose()
 
 
-def test_process_exits_with_permanently_stalled_optional_worker(device_home):
+@pytest.mark.parametrize("stall", ["lifecycle", "full_pool", "checked_out"])
+def test_process_exits_with_permanently_stalled_optional_worker(device_home, stall):
     """asyncio.run and interpreter shutdown must both finish with a stuck worker."""
     import textwrap
 
     code = textwrap.dedent('''
-        import asyncio, threading, json
+        import asyncio, threading, json, sys, time
         import httpx
         from config.paths import get_state_dir, get_internal_server_status_path
         from core import internal_server
@@ -470,29 +482,39 @@ def test_process_exits_with_permanently_stalled_optional_worker(device_home):
         def stalled(*args, **kwargs):
             entered.set()
             threading.Event().wait()
-        ManagedListeners._ensure = stalled
-        with get_cached_sqlite_engine().begin() as conn:
+        engine = get_cached_sqlite_engine()
+        with engine.begin() as conn:
             intent.set_enabled(conn, True)
             intent.set_desired_running(conn, DEFAULT_MODEL, True)
+        if sys.argv[1] == "lifecycle":
+            ManagedListeners._ensure = stalled
+        elif sys.argv[1] == "checked_out":
+            # The production read has already checked out a real connection.
+            intent.enabled = stalled
+        else:
+            held = [engine.connect() for _ in range(engine.pool.size() + engine.pool._max_overflow)]
         async def main():
             controller = controller_double()
             path = get_state_dir() / "exit.sock"
             request = asyncio.create_task(internal_server.serve(controller, socket_path=path))
-            while not entered.is_set():
+            while not (getattr(getattr(controller, "device_listeners", None), "_slot", None) is not None
+                       if sys.argv[1] == "full_pool" else entered.is_set()):
                 await asyncio.sleep(.005)
             async with httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=str(path)),
                                          base_url="http://localhost", timeout=1) as client:
                 assert (await client.get("/internal/health")).status_code == 200
+            started = time.monotonic()
             request.cancel()
             print("stalled", flush=True)
             await asyncio.gather(request, return_exceptions=True)
             assert not path.exists()
             assert json.loads(get_internal_server_status_path().read_text())["state"] == "stopped"
+            assert time.monotonic() - started < 1
             print("closed", flush=True)
         asyncio.run(main())
         print("exited", flush=True)
     ''')
-    child = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE,
+    child = subprocess.Popen([sys.executable, "-c", code, stall], stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True)
     try:
         try:
@@ -698,6 +720,8 @@ def test_gate_commit_then_eof_detaches_only_before_deadline(device_home, expired
             child.send_signal(signal.SIGCONT)
         else:
             parent.sendall(b"C")
+            parent.settimeout(2)
+            assert parent.recv(1) == b"A"
             parent.close()
         output, errors = child.communicate(timeout=3)
         if expired:
@@ -712,54 +736,35 @@ def test_gate_commit_then_eof_detaches_only_before_deadline(device_home, expired
             child.communicate(timeout=3)
 
 
-def test_readonly_probe_requires_live_owned_wal_sidecars(device_home):
-    """An uncheckpointed live WAL is current intent; absent sidecars stay absent."""
-    import sqlite3
-    from sqlalchemy import create_engine
+def test_shared_read_observes_live_intent_and_healthy_empty_wal(device_home):
+    """The two settings are readable before/after a real TRUNCATE or pool reopen."""
     from core.device_listener import ManagedListeners, _Attempt
     from storage import voice_hardware_setting as intent
-    from storage.models import state_meta
-    from vibe.voicebox_settings import DEFAULT_MODEL, VoiceboxError
+    from storage.db import get_cached_sqlite_engine
+    from vibe.voicebox_settings import DEFAULT_MODEL
 
-    path = device_home / "probe.db"
-    engine = create_engine(f"sqlite:///{path}")
-    state_meta.create(engine)
+    engine = get_cached_sqlite_engine()
     manager = ManagedListeners(engine=engine)
-    wal, shm = Path(str(path) + "-wal"), Path(str(path) + "-shm")
-
-    def durable_snapshot():
-        return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in (path, wal) if p.exists()}
-
+    path = Path(engine.url.database)
+    wal = Path(str(path) + "-wal")
     try:
-        with engine.connect() as keeper:
-            keeper.exec_driver_sql("PRAGMA journal_mode=WAL")
-            keeper.exec_driver_sql("PRAGMA wal_autocheckpoint=0")
-            keeper.commit()
-            for enabled in (True, False, True):
-                with keeper.begin():
-                    intent.set_enabled(keeper, enabled)
-                    intent.set_desired_running(keeper, DEFAULT_MODEL, enabled)
-                assert wal.stat().st_size > 0 and shm.stat().st_size > 0
-                before = durable_snapshot()
-                names = set(device_home.iterdir())
-                assert manager._read_intent(DEFAULT_MODEL, _Attempt(time.monotonic() + 1)) == (enabled, enabled)
-                assert durable_snapshot() == before
-                assert set(device_home.iterdir()) == names
+        for enabled in (True, False, True):
+            with engine.begin() as conn:
+                intent.set_enabled(conn, enabled)
+                intent.set_desired_running(conn, DEFAULT_MODEL, enabled)
+            for checkpoint in (False, True):
+                if checkpoint:
+                    with engine.connect() as conn:
+                        conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)")
+                    assert wal.stat().st_size == 0
+                before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (path, wal)}
+                assert manager._read_intent(DEFAULT_MODEL, _Attempt(time.monotonic() + 2)) == (enabled, enabled)
+                assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (path, wal)} == before
         engine.dispose()
-        assert not wal.exists() and not shm.exists()
-        before = durable_snapshot()
-        names = set(device_home.iterdir())
-        with pytest.raises(VoiceboxError, match="state_unavailable"):
-            manager._read_intent(DEFAULT_MODEL, _Attempt(time.monotonic() + 1))
-        assert durable_snapshot() == before
-        assert set(device_home.iterdir()) == names
-        # Opening a writer is exclusively test setup. Prove the DB was valid;
-        # absence of a service-owned live WAL, rather than corruption, refused it.
-        with sqlite3.connect(path) as db:
-            assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert manager._read_intent(DEFAULT_MODEL, _Attempt(time.monotonic() + 2)) == (True, True)
     finally:
         manager.close()
-        engine.dispose()
+
 
 
 @pytest.mark.asyncio
@@ -924,32 +929,6 @@ async def test_launch_rechecks_persisted_intent_after_plugin_preflight(hardware,
     await hardware.manager.aclose()
 
 
-def test_probe_refuses_wal_owned_only_by_another_process(device_home):
-    from sqlalchemy import create_engine
-    from core.device_listener import ManagedListeners, _Attempt
-    from vibe.voicebox_settings import DEFAULT_MODEL, VoiceboxError
-
-    path = device_home / "foreign.db"
-    child = subprocess.Popen(
-        [sys.executable, "-c", "import sqlite3,sys\n"
-         "db=sqlite3.connect(sys.argv[1])\n"
-         "db.execute('PRAGMA journal_mode=WAL')\n"
-         "db.execute('CREATE TABLE state_meta (key TEXT PRIMARY KEY,value TEXT)')\n"
-         "db.commit()\nprint('ready',flush=True)\nsys.stdin.read()\n", str(path)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    engine = create_engine(f"sqlite:///{path}")
-    manager = ManagedListeners(engine=engine)
-    try:
-        assert child.stdout.readline().strip() == "ready"
-        files = [path, Path(str(path) + "-wal"), Path(str(path) + "-shm")]
-        before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in files}
-        with pytest.raises(VoiceboxError, match="state_unavailable"):
-            manager._read_intent(DEFAULT_MODEL, _Attempt(time.monotonic() + 1))
-        assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in files} == before
-    finally:
-        child.communicate(timeout=3)
-        manager.close()
-        engine.dispose()
 
 
 @pytest.mark.asyncio

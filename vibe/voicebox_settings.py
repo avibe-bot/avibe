@@ -58,7 +58,8 @@ ERROR_STATUS = {
 ENSURE_REFUSALS = frozenset({
     "voice_hardware_off", "plugin_unsupported", "plugin_not_installed", "state_unavailable",
     "unsupported_platform", "no_lan_address", "listener_not_desired", "listener_already_running",
-    "listener_unverified", "listener_still_running", "listener_failed", "caller_unverified", "busy",
+    "listener_unverified", "listener_still_running", "listener_failed", "listener_unconfirmed",
+    "caller_unverified", "busy",
 })
 
 

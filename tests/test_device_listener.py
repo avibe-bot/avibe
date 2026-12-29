@@ -40,14 +40,15 @@ def hardware(listener_home, voice_codec, monkeypatch):
     from config import paths
     from core.device_listener import ManagedListeners
     from storage import voice_hardware_setting as intent
-    from storage.models import state_meta
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
     from vibe import voicebox_settings as settings
 
     # Prove the production path resolver and database live in this test before
     # the first representative intent write or child launch.
     assert paths.get_state_dir().is_relative_to(listener_home)
-    engine = create_engine(f"sqlite:///{listener_home / 'intent.db'}")
-    state_meta.create(engine)
+    ensure_sqlite_state()
+    engine = get_cached_sqlite_engine()
     with engine.begin() as conn:
         intent.set_enabled(conn, True)
         intent.set_desired_running(conn, settings.DEFAULT_MODEL, True)

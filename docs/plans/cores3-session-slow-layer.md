@@ -111,15 +111,25 @@ existing verified lease/control nonce. It waits for lease release before
 spawning. Unknown identity, failed cooperative stop or retained lease fails
 closed. No arbitrary-PID kill or adoption; normal ensure never takes over.
 
-Ordinary IPC serves before optional hardware restore. The startup probe uses
-an independent, read-only existing SQLite file, never shared-pool checkout,
-schema initialization or a write. Disabled, unavailable and busy probes do not
-create a lifecycle attempt or acquire its flock. The Controller owns one
-feature-local `DaemonPool` worker and reserves its single slot before
-scheduling; the slot remains occupied until the worker actually exits.
-Shutdown synchronously revokes authority and fences new and active attempts,
-performs ordinary IPC/socket cleanup, then allows a short hardware cleanup grace.
-Neither the default executor nor interpreter thread shutdown joins this worker.
+Ordinary IPC serves before optional hardware restore. The first enabled/desired
+read borrows the service's admitted shared engine before any change lock or
+plugin work. A blocked checkout occupies only one feature-owned daemon slot;
+checkout return is immediately fenced by cancellation and the startup deadline.
+Disabled, unavailable and busy reads do not enter plugin lifecycle work.
+Subsequent intent snapshots check out outside the instance change lock and try
+that lock without waiting: contention returns the connection before retrying.
+The connection is returned before plugin inspection, cooperative stop or spawn.
+This respects UI writers' change-lock-to-database ordering. The final snapshot
+observes an Off written between preflight and launch. Confirmed legacy migration
+uses the existing admitted writer; there is no independent SQLite open, temporary
+engine, physical-WAL proof or inventory exception.
+
+The Controller owns one feature-local `DaemonPool` worker and reserves its
+single slot before scheduling; the slot remains occupied until the worker
+actually exits. Shutdown synchronously revokes authority and fences new and
+active attempts, performs ordinary IPC/socket cleanup, then allows a short
+hardware cleanup grace. Neither the default executor nor interpreter thread
+shutdown joins this worker.
 
 Managed Store/instance-lock waits, cooperative stop and readiness share a
 monotonic deadline and cancellation fence. The temporary inherited FD is a
@@ -127,8 +137,16 @@ lifecycle dependency, not authentication or a registration RPC. The child
 cannot touch Codec/Store/listener preparation before the parent has its actual
 Popen and grants preparation. Until commit, parent loss, cancellation, invalid
 messages or expiry end the child; device requests remain closed. Only verified
-stable identity, active lease and actual readiness permit final registration
-and detach under the cancellation fence. Healthy committed detached children
+stable identity, active lease and actual readiness permit COMMIT on the same
+FD. The child validates COMMIT before its deadline and writes an acceptance ACK
+before detaching. The parent waits without holding the registry lock, then
+revalidates its own live child and lease before registering under the cancellation
+fence. A sent COMMIT with no confirmed result is `listener_unconfirmed` (504),
+with the existing status refresh and no retry. A registered result survives a
+late worker return. Cancellation wins atomically against registration; for an
+ACK-detached but still unregistered child, the same attempt sends one non-waiting
+termination signal outside the lock and its worker owns reap. Already registered
+or reused children are excluded from this cleanup. Healthy committed detached children
 retain the existing restart semantics. A delayed Popen may physically create
 its child after cancellation, but that child cannot start preparation, and the
 attempt still cleans only its own child. Managed diagnostic logging never waits
@@ -146,15 +164,11 @@ that the entire codec subprocess tree is joined. Normal cleanup remains the
 preferred path; the Controller does not wait for the verifier before retiring
 ordinary IPC. Shared codec verification and signature requirements are unchanged.
 
-Here read-only means no durable database, WAL or settings mutation, migration,
-recovery or creation of absent sidecars. SQLite's normal existing-SHM read locks
-and read marks are permitted (decision 1818); it is not a claim that every SHM
-byte or timestamp stays unchanged. A live WAL must be read consistently, never
-with `immutable=1`. Missing, empty or unproven live sidecars make the optional
-probe unavailable. Pre-stat alone cannot prove absence of a concurrent file
-retirement; restore relies on the service's existing admitted database lifetime
-and skips uncertain cases. Confirmed legacy intent migration is a separate
-authorized bounded write, not part of the probe.
+The intent read does not change settings or run migrations. Normal SQLite
+connection and WAL bookkeeping belongs to the existing storage owner; a healthy
+empty WAL after startup or TRUNCATE is not an unavailable database. The previous
+independent sidecar-probe contract (decision 1818) is superseded by decision 1917.
+Confirmed legacy intent migration remains a separate authorized bounded write.
 Windows retains its existing in-process cleanup lock for off/uninstall while
 managed listener launch remains unsupported there.
 
@@ -463,7 +477,7 @@ change, idle policy or installation.
 
 | Requirement | Owning decision |
 | --- | --- |
-| 1: optional restore and shutdown | Read-only preflight without shared checkout; one feature-owned daemon worker; bounded teardown after synchronous authority revocation; managed-only temporary FD startup/commit dependency with a real process-exit test. |
+| 1: optional restore and shutdown | At this historical head, independent read-only preflight (superseded below by decision 1917); one feature-owned daemon worker; bounded teardown after synchronous authority revocation; managed-only temporary FD startup/commit dependency with a real process-exit test. |
 | 2: clock-stable listener identity | Reuse `runtime.process_start_token` in lease/readiness and Controller Popen identity. Keep old fields for released readers; old-format cooperative upgrade is explicit and conservative. |
 | 3–4: completed steers and terminal truth | One outcome decision serves immediate speech, optional notices and recovery. Failed, canceled or retired work cannot advertise or speak a success result. Successful attributable complete output may speak even when addressed to a later capture; ongoing work alone gets a transition/steer acknowledgment. |
 | 5: quoted sentence endings | Host projection and plugin event validation share a pure complete-sentence predicate. Closing quotes retained by the splitter are accepted without changing the spoken text or sentence/character/audio limits. |
@@ -544,3 +558,71 @@ unrepresentable results can exhaust the optional-notice scan budget; and the
 caller-verification error's suggested page reload does not replace the UI
 server identity. These remain separate follow-up inventory, not merge-blocking
 requirements added to this closure.
+
+
+### cyh review of the fifth findings-bearing head
+
+Comment `8172089232` on `35fd2114f98d61f137c39b55313971f60bd0e21d`
+confirmed all six preceding requirements, but found two blocking regressions:
+healthy empty WAL files were refused, and successful COMMIT writes were confused
+with confirmed starts. The prior independent clean verdict and its nonblocking
+COMMIT-race classification are superseded. The orchestrator classified these as
+the recovery/retirement and startup-result-truth families and authorized only
+the two closures, the corresponding physical-open inventory and risk copy in
+decision 1917. Decision 1925 permits the same attempt to signal only its own
+ACK-detached, unregistered child on cancellation, without waiting or adding
+another executor, timer, handshake stage or cleanup owner.
+
+| Attempt observation | Reported result | Cleanup ownership |
+| --- | --- | --- |
+| No COMMIT sent; startup fails or expires | Existing typed failure | This attempt retires only its own uncommitted child. |
+| COMMIT sent; acceptance or final verification is not confirmed | `listener_unconfirmed` / 504, status refresh, no retry | This attempt revokes the FD and retires its own unregistered child; cancellation signals it without waiting, and the worker reaps it. |
+| ACK received, live identity/lease verified, registration wins cancellation fence | Confirmed `ManagedLaunch`, including when worker return is delayed | Controller shutdown revokes peer authority but preserves the registered detached child. |
+| Healthy registered child reused | Confirmed existing `ManagedLaunch` | The new attempt owns no child to terminate. |
+| Caller cancellation or Controller close wins | Cancellation, bounded grace | No late registration; the actual worker retains its slot until it exits. |
+
+The first six consuming regressions at the old head produced five semantic
+failures and one normal-start pass: parent return after commit reported failure;
+late COMMIT and lost ACK both falsely reported success; and real TRUNCATE made
+both Settings and startup intent unreadable. The old-head CI inventory failure
+also identified exactly the two independent physical opens removed here.
+No whitelist was added. The initial corrected regression plus unchanged
+physical-open inventory run passed eight cases.
+
+The intent tests now exercise live and empty WAL, reopening the normal shared
+pool, pool saturation, a worker blocked with a checked-out connection, whole
+process exit, UI lock/pool ordering, connection return before plugin calls, and
+Off between preflight and launch. The acceptance tests use real inherited FDs,
+real Popen children and held leases; the small handshake child substitutes for
+Codec/network serving, whose existing real-listener tests remain. They cover
+normal acceptance, late parent return, expired COMMIT, lost ACK and repeated
+cancellation while post-ACK lease verification is blocked. A separate real UDS
+UI exchange preserves the typed `listener_unconfirmed` refusal.
+
+The next human review explicitly retains restart under load and voice-off
+shutdown compared with master as pending acceptance work. Local isolated
+process tests do not replace that request. Native Windows, physical CoreS3,
+live providers, full UI boot and the existing codec-verifier cleanup limit
+remain unverified or limited as recorded above.
+
+Nonblocking observations stay outside this closure: high descriptors with
+`select.select`, the admitted writer's factory-lock error classification,
+straight single-quote sentence endings, and the prior four optional notes.
+Anyone within speaking range of the paired device can submit requests to the
+partner with the Owner's authority; pairing identifies the device, not the
+speaker. Existing system approval requirements still apply.
+
+Final local validation for this closure: 12 relevant listener, lifecycle,
+identity, control, settings, physical-open inventory, real Session E2E,
+compatibility, contention, pairing and custody files passed 260 cases with zero
+skips (182.36 seconds). The initial integration had 259 passes and one stale
+status-inventory assertion that allowed only `listener_failed` among 5xx
+refusals; it now also allows the existing `listener_unconfirmed` 504. That
+intermediate failure is not a flaky-test claim or an old-head CI rerun.
+
+The five real-FD start-result cases and three process-exit cases passed again
+in two fresh processes (8/8 each). The simulated unsupported-platform boundary
+passed alone in a cold process (1/1); this is not native Windows evidence.
+Changed Python files pass Ruff and the diff whitespace check passes. Real codec
+cases use the existing test-only PyAV libopus source override and normal isolated
+installer. UI and provider/device behavior were not rerun or broadened.

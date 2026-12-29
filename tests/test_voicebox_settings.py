@@ -655,6 +655,6 @@ def test_install_job_is_polled_through_the_owner_route(management_http, plugin, 
 
 def test_every_nameable_ensure_refusal_has_a_defined_status():
     assert voicebox_settings.ENSURE_REFUSALS <= voicebox_settings.ERROR_STATUS.keys()
-    assert all(voicebox_settings.ERROR_STATUS[code] < 500 or code == "listener_failed"
+    assert all(voicebox_settings.ERROR_STATUS[code] < 500 or code in {"listener_failed", "listener_unconfirmed"}
                for code in voicebox_settings.ENSURE_REFUSALS)
     assert voicebox_settings.ERROR_STATUS["listener_unconfirmed"] == 504

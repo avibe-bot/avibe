@@ -367,6 +367,19 @@ async def test_owner_start_from_the_recorded_ui_crosses_a_real_socket(controller
     assert controller_socket.device_listeners.ensured == [MODEL]
 
 
+async def test_unconfirmed_start_survives_the_real_ui_control_exchange(
+    controller_socket, registered_ui, monkeypatch,
+):
+    from vibe.voicebox_settings import VoiceboxError
+
+    async def uncertain(_model):
+        raise VoiceboxError("listener_unconfirmed")
+
+    monkeypatch.setattr(controller_socket.device_listeners, "ensure_async", uncertain)
+    ui = registered_ui()
+    assert await _ask(ui, "ensure") == {"ok": False, "code": "listener_unconfirmed"}
+
+
 async def test_other_local_callers_are_refused_over_a_real_socket(controller_socket, registered_ui, ui_home):
     ui = registered_ui()
     # A process the runtime never recorded, one that says it is an Agent, and the UI's own descendant.
