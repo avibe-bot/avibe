@@ -2,8 +2,8 @@
 
 THE NET, always there: where a person wrote and was told nothing, and the last text has words, they come back once. A Turn
 that a letter, a Watch or a Task began by itself may end in silence, and so may one that chose it.
-THE SLIP, behind a switch of its own (owner, 2026-12-27): that text is one JSON object, what the Session has in hand, what
-this Turn did, what it means to do next.
+THE SLIP, behind a switch of its own (owner, 2026-12-27): that text is one JSON object, what the Session has in hand, by
+name, and what it waits for (``storage.matters``; owner, 2026-12-29).
 """
 from __future__ import annotations
 
@@ -23,8 +23,8 @@ from storage.models import MESSAGE_TURN_ID_SQL
 
 logger = logging.getLogger(__name__)
 
+#: ``did`` is asked for no more. A Session that remembers the older words still writes it, and its text stays a slip.
 KEYS = ("doing", "did", "next")
-DID_LIMIT = 2000
 #: ``author_name`` of the line that comes back. Its row stands in the memory of the Session, not in a chat.
 NET = "closing_net"
 #: Something in brackets that may be JSON. It is a slip if it is an object that opens with one of the keys, or a line that is
@@ -123,6 +123,8 @@ def _known(value: dict) -> dict:
     facts: dict[str, Any] = {key: " ".join(value[key].split()) for key in ("doing", "did") if isinstance(value.get(key), str)}
     if "doing" in value and value["doing"] is None:
         facts["doing"] = ""  # Nothing in hand any more, as an empty one says.
+    elif isinstance(value.get("doing"), dict):
+        facts["matters"] = value["doing"]
     plans = value.get("next")
     if isinstance(plans, dict):
         facts["next"] = {" ".join(name.split()): plan for name, plan in plans.items() if name.strip() and (plan is None or isinstance(plan, dict))}
@@ -130,15 +132,15 @@ def _known(value: dict) -> dict:
 
 
 def joined(slips: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
-    """The slips of one Turn in their order: a later key counts over an earlier one, of ``next`` each plan for itself."""
+    """The slips of one Turn in their order: a later key counts over an earlier one, of ``next`` and of what is in hand each name
+    for itself."""
     facts: dict[str, Any] = {}
-    plans: dict[str, Any] = {}
+    named: dict[str, dict[str, Any]] = {"next": {}, "matters": {}}
     for slip in slips:
         facts.update(slip)
-        plans.update(slip.get("next", {}))
-    if plans:
-        facts["next"] = plans
-    return facts
+        for key, of in named.items():
+            of.update(slip.get(key, {}))
+    return {**facts, **{key: of for key, of in named.items() if of}}
 
 
 def _strictly(value: dict) -> bool:
@@ -148,10 +150,23 @@ def _strictly(value: dict) -> bool:
     def words(of: Mapping[str, Any], *keys: str) -> bool:
         return all(isinstance(of.get(key), (str, type(None))) for key in keys)
 
-    plans = {} if value.get("next") is None else value["next"]
-    return (set(value) <= set(KEYS) and words(value, "doing", "did") and isinstance(plans, dict)
+    plans, doing = {} if value.get("next") is None else value["next"], value.get("doing")
+    return (set(value) <= set(KEYS) and words(value, "did") and isinstance(plans, dict)
+            and (isinstance(doing, (str, type(None))) or isinstance(doing, dict) and all(map(_matter, doing.values())))
             and all(plan is None or isinstance(plan, dict) and set(plan) <= {"at", "after", "message"} and words(plan, *plan) for plan in plans.values())
             and ("doing" in value or "did" in value or any(plans.values())))
+
+
+def _matter(value: Any) -> bool:
+    return isinstance(value, (str, type(None))) or isinstance(value, dict) and len(value) == 1 and set(value) <= {"done", "dropped"} and all(
+        isinstance(words, (str, type(None))) for words in value.values())
+
+
+def in_words(facts: Mapping[str, Any]) -> str:
+    """What a slip says is in hand, for a person: he reads it where it stands alone in a final message that is shown."""
+    return facts.get("did") or facts.get("doing") or "\n".join(
+        f"{name}: {line}" for name, value in facts.get("matters", {}).items()
+        if (line := value if isinstance(value, str) else next(iter((value or {}).values()), None)))
 
 
 def by_habit(said: str) -> tuple[str, str, dict[str, Any]] | None:
@@ -215,7 +230,7 @@ def for_people(engine: Engine, session_id: str, said: str, message: Any, *, fina
         return said
     words, buttons, facts = found
     if not words and final and "<silent" not in render_text(message).lower():
-        words = facts.get("did") or facts.get("doing") or ""
+        words = in_words(facts)
     return words and words + buttons
 
 
@@ -231,17 +246,19 @@ def _writes_slips(conn: Connection, session_id: str) -> bool:
 
 
 def of_turn(conn: Connection, session_id: str, turn_id: str) -> tuple[dict[str, Any], bool]:
-    """Everything the slips of this Turn said, also beside a command and from before a restart, and whether one was broken."""
+    """Everything the slips of this Turn said, also beside a command and from before a restart, and whether one was broken. What a
+    text beside a command said of the matters in hand was taken when it was written (``beside``)."""
     from core.agent_core.messages import message_from_dict
     from storage.agent_transcript import render_text
 
-    raw = conn.execute(sql(
-        f"SELECT content_json FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND session_id = :sid AND author = 'agent' "
+    rows = conn.execute(sql(
+        f"SELECT content_json, json_extract(metadata_json, '$.{TAKEN}.beside') FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND session_id = :sid AND author = 'agent' "
         "AND context_seq IS NOT NULL AND (instr(content_json, 'doing') OR instr(content_json, 'did') OR instr(content_json, 'next') "
         " OR NOT instr(content_json, '\"tool_call\"')) "  # One that ends in the middle of its first key.
-        "ORDER BY context_seq"), {"turn": turn_id, "sid": session_id}).scalars().all()
-    slips = [read(render_text(message_from_dict(json.loads(row)["model"]["message"]))) for row in raw]
-    return joined(slip.facts for slip in slips), any(slip.broken for slip in slips)
+        "ORDER BY context_seq"), {"turn": turn_id, "sid": session_id}).all()
+    slips = [(read(render_text(message_from_dict(json.loads(row)["model"]["message"]))), heard) for row, heard in rows]
+    return (joined({key: value for key, value in slip.facts.items() if not (heard and key == "matters")} for slip, heard in slips),
+            any(slip.broken for slip, _ in slips))
 
 
 #: By the page and the time alone: it runs while the writer's lock is held, and what others write on theirs costs nothing.
@@ -354,22 +371,41 @@ def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bo
 
     It stands in the memory of the Session alone: the mark of its id keeps it out of every chat.
     """
-    from storage import messages_service
-
     gone, heard = lost(conn, turn_id, length)
     if not gone:
         return None
+    return ask_once(conn, session_id, turn_id, _line(conn, session_id, heard))
+
+
+def ask_once(conn: Connection, session_id: str, turn_id: str, line: str) -> tuple[str, str]:
+    from storage import messages_service
+
     # A process that died before the answer to it was written left one behind.
     left = conn.execute(sql(
         f"SELECT id, content_text FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND author_name = :net AND context_seq IS NULL LIMIT 1"),
         {"turn": turn_id, "net": NET}).first()
     if left:
         return left[0], left[1]
-    line = _line(conn, session_id, heard)
     row = messages_service.append(
         conn, scope_id=None, session_id=session_id, platform="avibe", author="harness", author_name=NET, source="harness",
         message_type="harness", text=line, metadata={"turn_id": turn_id}, private_topic=True, read_on_insert=True)
     return row["id"], line
+
+
+def wrong_names(conn: Connection, session_id: str, said: str) -> str | None:
+    """The line for what this last text waits for and is not there. It comes back in the same Turn: a Session that sleeps on a
+    wrong name is woken by nobody, and may never have another input to be told with (Product, 2026-12-29)."""
+    from storage import matters
+
+    wrong = []
+    for name, plan in read(said).facts.get("next", {}).items():
+        try:
+            matters.check(conn, session_id, name, plan)
+        except matters.WrongName as why:
+            wrong.append(f'"{name[:matters.LONGEST_NAME]}": {why}.')
+        except matters.NotKept:
+            pass  # Told with the next input, like all that is not kept.
+    return f"[Nothing would wake you for this in your next. {' '.join(wrong)} Write it again with what is there, or with null.]" if wrong else None
 
 
 #: In the evidence of an end: another program than Vibey has left words in its final message.
@@ -461,7 +497,7 @@ def ask_again(conn: Connection, turn: Mapping[str, Any], length: int | bool) -> 
             message_type="agent_initiated", metadata={key: known[key] for key in ("resource_user_context", "delegated_memory_owner") if key in known}))
 
 
-#: What a slip said, in the metadata of the answer it stood in: ``did``, and that the slip was taken.
+#: In the metadata of a text that held a slip: that it was taken, and what of it was not kept.
 TAKEN = "closing"
 
 
@@ -470,23 +506,59 @@ def taken(conn: Connection, row_id: str) -> bool:
                         {"row": row_id}).first() is not None
 
 
-def take(conn: Connection, session_id: str, row_id: str, facts: Mapping[str, Any], told: list[str], now: datetime) -> None:
-    """What the Session has in hand goes where ``vibe who`` reads it, what the Turn did stays with its answer.
-
-    ``told``: what of the slip was not kept, for the next input of this Session and for no other. The mark is written with
-    them, so a Turn that ends again after a restart finds it. The plans were set before: by name they are the same ones
-    the second time.
-    """
-    from core.services import who
-
-    kept = {"did": facts["did"][:DID_LIMIT]} if facts.get("did") else {}
+def _mark(conn: Connection, session_id: str, row_id: str, facts: Mapping[str, Any]) -> None:
     conn.execute(sql(
         f"UPDATE messages SET metadata_json = json_set(coalesce(metadata_json, '{{}}'), '$.{TAKEN}', json(:kept)) WHERE id = :row AND session_id = :sid"
-    ), {"kept": json.dumps({**kept, **({"told": told} if told else {})}), "row": row_id, "sid": session_id})
-    if "doing" in facts:
-        doing = "".join(c for c in facts["doing"] if c.isprintable()).strip()
-        with suppress(ValueError), conn.begin_nested():  # A line nobody may see takes nothing else with it.
-            who.set_line(conn, session_id, (doing if len(doing) <= who.LINE_LIMIT else doing[:who.LINE_LIMIT - 1] + "…") or None, now)
+    ), {"kept": json.dumps(facts, ensure_ascii=False), "row": row_id, "sid": session_id})
+
+
+def beside(conn: Connection, session_id: str, turn_id: str, row_id: str, facts: Mapping[str, Any], now: datetime) -> list[str]:
+    """What a text beside a command says of the matters in hand counts at once: a Turn can go on for an hour, and somebody waits."""
+    from storage import matters
+
+    if not facts.get("matters") or taken(conn, row_id):
+        return []
+    told = matters.hold(conn, session_id, turn_id, facts["matters"], now)
+    _mark(conn, session_id, row_id, {"beside": 1})
+    _who(conn, session_id, facts, now)
+    return told
+
+
+def take(conn: Connection, session_id: str, turn_id: str, row_id: str, facts: Mapping[str, Any], told: list[str], now: datetime,
+         *, authority: Mapping[str, Any] | None = None) -> None:
+    """What the Session has in hand and what it waits for are kept by name, and whoever waited is told, all in one transaction.
+
+    ``told``: what of the slip was not kept, for the next input of this Session and for no other. The mark is written with
+    them, so a Turn that ends again after a restart finds it.
+    """
+    from storage import matters
+
+    told = [*told, *matters.hold(conn, session_id, turn_id, facts.get("matters", {}), now)]
+    for name, plan in facts.get("next", {}).items():
+        try:
+            matters.wait(conn, session_id, name, plan, now, authority=authority)
+        except matters.NotKept as why:
+            told.append(f'Your next "{name[:matters.LONGEST_NAME]}" was not kept: {why}.')
+    if facts.get("next"):
+        matters.circles(conn, session_id, now)
+    _mark(conn, session_id, row_id, {"told": told} if told else {})
+    _who(conn, session_id, facts, now)
+
+
+def _who(conn: Connection, session_id: str, facts: Mapping[str, Any], now: datetime) -> None:
+    """The one line others see of this Session (``vibe who``, its card), out of what it has in hand."""
+    from core.services import who
+    from storage import matters
+
+    if "matters" in facts:
+        line = "; ".join(f'{row["name"]}: {row["line"]}' for row in matters.in_hand(conn, session_id))
+    elif "doing" in facts:
+        line = facts["doing"]
+    else:
+        return
+    line = "".join(c for c in line if c.isprintable()).strip()
+    with suppress(ValueError), conn.begin_nested():  # A line nobody may see takes nothing else with it.
+        who.set_line(conn, session_id, (line if len(line) <= who.LINE_LIMIT else line[:who.LINE_LIMIT - 1] + "…") or None, now)
 
 
 def untold(conn: Connection, session_id: str, message_id: str | None) -> list[str]:

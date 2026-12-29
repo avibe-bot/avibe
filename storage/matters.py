@@ -191,6 +191,12 @@ def wait(conn: Connection, session_id: str, name: Any, plan: Any, now: datetime,
               now.isoformat(timespec="milliseconds"))
 
 
+def check(conn: Connection, session_id: str, name: Any, plan: Any) -> None:
+    """Whether it could be kept as it is written. Only a look."""
+    if isinstance(plan, Mapping) and ("after" in plan or named(name)[0] not in {row["key"] for row in waits(conn, session_id)}):
+        _target(conn, session_id, plan.get("after"))
+
+
 def _target(conn: Connection, session_id: str, after: Any) -> dict[str, Any]:
     """What ``after`` names: a matter another Session has in hand, or a message of its own to the user."""
     if not isinstance(after, str) or not after.strip():

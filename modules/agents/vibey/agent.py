@@ -300,6 +300,8 @@ class _Run:
     stop_requested: bool = False
     #: The texts of this Turn are read for a slip (``turn_speech.keep_slip``).
     slip: bool = False
+    #: What of a slip beside a command was not kept: told with the rest at the end.
+    not_kept: list[str] = field(default_factory=list)
     #: Whether its prompt says who writes in a room of a chat app.
     app_rooms: bool = False
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -1489,31 +1491,6 @@ class VibeyAgent(BaseAgent):
         )
         turn.cwd = cwd
 
-    def _keep_plans(self, run: _Run, plans: Mapping[str, Any]) -> list[str]:
-        """Through the commands ``vibe task add`` and ``remove``, as this Session could run them itself in this Turn."""
-        from argparse import Namespace
-
-        from core import session_plans
-        from core.handlers.cli_requests import _command_schema, _warm_stores
-        from vibe import cli
-        from vibe.authorization import invocation_authority
-
-        env = self._turn_environment(run.request, run.cwd or None)
-        invocation = cli._ServiceInvocation(caller_env=env, cwd=run.cwd or "", stores=_warm_stores(self.controller))
-        zone = cli._default_timezone_name()
-
-        def command(path: tuple[str, str], **values: Any) -> Any:
-            words, _, defaults = _command_schema(path)
-            cli._require_command_path_admission(path)
-            return cli._SERVICE_COMMANDS[".".join(path)](Namespace(**{**defaults, **words, **values}), invocation)
-
-        with invocation_authority(cli._cli_invocation_authority(env)):
-            return session_plans.keep(
-                self._engine, run.session_id, run.turn_id, plans, read_time=lambda value: cli._normalize_run_at(value, zone),
-                add=lambda **plan: command(("task", "add"), timezone=zone, **plan),
-                change=lambda **plan: command(("task", "update"), timezone=zone, **plan),
-                remove=lambda task_id: command(("task", "remove"), task_id=task_id))
-
     def _reads_slips(self, turn_id: str, system: Any) -> bool:
         from core.speaking_texts import asks_for_a_slip
 
@@ -1523,24 +1500,30 @@ class VibeyAgent(BaseAgent):
     def _take_slip(self, run: _Run) -> None:
         """The slip is for the system; whatever is wrong with it, the Turn ends as it would have."""
         from core import closing_slip
+        from core.caller_context import caller_resource_user_context_from_env
 
         try:
             with self._engine.connect() as conn:
                 facts, broken = closing_slip.of_turn(conn, run.session_id, run.turn_id)
-                if not (facts or broken) or closing_slip.taken(conn, run.final_row):
+                if not (facts or broken or run.not_kept) or closing_slip.taken(conn, run.final_row):
                     return
-            told = ["Your last slip was not read: it is not valid JSON."] if broken else []
-            if plans := facts.get("next"):
-                try:
-                    told += self._keep_plans(run, plans)
-                except Exception:
-                    logger.warning("The plans of Turn=%s were not kept", run.turn_id, exc_info=True)
-                    told.append("Your plans were not kept: Avibe could not write them.")
+            told = [*run.not_kept, *(["Your last slip was not read: it is not valid JSON."] if broken else [])]
+            authority = caller_resource_user_context_from_env(self._turn_environment(run.request, run.cwd or None))
             with self._engine.begin() as conn:
                 reserve_write_lock(conn)
-                closing_slip.take(conn, run.session_id, run.final_row, facts, told, datetime.now(timezone.utc))
+                closing_slip.take(conn, run.session_id, run.turn_id, run.final_row, facts, told, datetime.now(timezone.utc), authority=authority)
         except Exception:
             logger.warning("The closing slip of Turn=%s was left out", run.turn_id, exc_info=True)
+
+    def _take_beside(self, run: _Run, row_id: str, facts: Mapping[str, Any]) -> None:
+        from core import closing_slip
+
+        try:
+            with self._engine.begin() as conn:
+                reserve_write_lock(conn)
+                run.not_kept += closing_slip.beside(conn, run.session_id, run.turn_id, row_id, facts, datetime.now(timezone.utc))
+        except Exception:
+            logger.warning("What Turn=%s has in hand was left for its end", run.turn_id, exc_info=True)
 
     async def _for_people(self, session_id: str, body: str, message: AssistantMessage, *, final: bool) -> str:
         """``core.closing_slip``: what is shown never ends with a slip. The row was written by the same rule."""
@@ -1554,14 +1537,16 @@ class VibeyAgent(BaseAgent):
         from storage.agent_transcript import render_text
 
         try:
-            if not (words := closing_slip.last_words(render_text(message), slip=slip)):
-                return None
+            said = render_text(message)
+            words = closing_slip.last_words(said, slip=slip)
             with self._engine.connect() as conn:  # Nearly always it was told: no Turn takes the writer's lock for that.
-                if not closing_slip.lost(conn, turn_id, len(words))[0]:
-                    return None
+                gone = bool(words) and closing_slip.lost(conn, turn_id, len(words))[0]
+                wrong = closing_slip.wrong_names(conn, session_id, said) if slip and not gone else None
+            if not (gone or wrong):
+                return None
             with self._engine.begin() as conn:
                 reserve_write_lock(conn)
-                return closing_slip.bring_back(conn, session_id, turn_id, len(words))
+                return closing_slip.bring_back(conn, session_id, turn_id, len(words)) if gone else closing_slip.ask_once(conn, session_id, turn_id, wrong)
         except Exception:
             logger.warning("The closing net of Turn=%s was left out", turn_id, exc_info=True)
             return None
@@ -2994,7 +2979,10 @@ class VibeyAgent(BaseAgent):
         if run.slip and body:
             from core.closing_slip import read
 
-            body = read(body).prose
+            slip = read(body)
+            if slip.facts.get("matters"):
+                await asyncio.to_thread(self._take_beside, run, row_id, slip.facts)
+            body = slip.prose
         elif body:
             body = await self._for_people(run.session_id, body, message, final=reply)
         if not body.strip():
