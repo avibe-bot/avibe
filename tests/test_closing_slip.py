@@ -109,7 +109,7 @@ def _sent(engine, turn_id, *, room):  # noqa: F811
     with engine.begin() as conn:
         conn.exec_driver_sql(
             "INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, sender_turn_id)"
-            " VALUES (?, ?, ?, 'room', 'room', 0, ?, ?)", ('msg_said' if room else None, SID, SID if room else 'sesk8m4q2p7x', '9999-12-27T00:00:00Z', turn_id))
+            " VALUES (?, ?, ?, 'room', 'room', 0, ?, ?)", (f'msg_said_{turn_id}' if room else None, SID, SID if room else 'sesk8m4q2p7x', '9999-12-27T00:00:00Z', turn_id))
 
 
 def _is_the_line(text):
@@ -577,17 +577,21 @@ def _woken_by(engine, request, what, asked_in, *, session=SID):  # noqa: F811
                              (run, made, *(('watch', 'watch') if made else ('agent_run', 'agent')), session, did, moment, moment))
         if not made:
             letter = "INSERT INTO agent_messages (run_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, answers) VALUES (?, ?, ?, 'now', 'taken', 1, ?, ?)"
-            first = conn.exec_driver_sql(letter, (None, 'sesanybody01' if 'somebody' in what else session, 'sesk8m4q2p7x', moment, None)).lastrowid
-            conn.exec_driver_sql(letter, (run, 'sesk8m4q2p7x', session, moment, None if what == 'letter' else first))
+            wrote = 'sesanybody01' if 'somebody' in what else session
+            first = None if what == 'first letter' else conn.exec_driver_sql(letter, (None, wrote, 'sesk8m4q2p7x', moment, None)).lastrowid
+            conn.exec_driver_sql(letter, (run, session if what == 'letter to itself' else 'sesk8m4q2p7x', session,
+                                          conn.exec_driver_sql('SELECT created_at FROM session_turns WHERE id=?', (_turn(request.context),)).scalar(),
+                                          first if what.startswith('answer') else None))
 
 
 @pytest.mark.parametrize('how,what,said,final,comes_back', [
     # He asks for something that takes long, hears that it has begun, and what comes of it wakes the Session.
     (ASKED, 'watch', None, REPORT, True), (ASKED, 'watch of a job', None, REPORT, True), (ASKED, 'answer', None, REPORT, True),
+    (ASKED, 'letter', None, REPORT, True), (ASKED, 'letter to itself', None, REPORT, True),  # It names nothing, and goes on from what was written before.
     (ASKED, 'watch', 'letter', REPORT, True), (ASKED, 'watch', 'room', REPORT, False),
     (ASKED, 'watch', None, REPORT[:-1], False), (ASKED, 'watch', None, f'<silent>{REPORT}</silent>', False),
     # Nobody asked for it, or he asked somebody else.
-    (FROM_A_TASK, 'watch', None, REPORT, False), (ASKED, 'letter', None, REPORT, False),
+    (FROM_A_TASK, 'watch', None, REPORT, False), (FROM_A_TASK, 'answer', None, REPORT, False), (ASKED, 'first letter', None, REPORT, False),
     (ASKED, 'watch of another', None, REPORT, False), (ASKED, 'answer to somebody', None, REPORT, False),
 ])
 async def test_what_he_asked_for_and_was_never_told_comes_back_once(engine, slip, tmp_path, how, what, said, final, comes_back):  # noqa: F811

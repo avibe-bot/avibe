@@ -347,20 +347,25 @@ _BACK = 50
 
 
 def _made_in(conn: Connection, turn_id: str) -> list[str]:
-    """The Turns in which the Session made what came into this one: a Watch, a Task, a job, or a letter that is answered here.
+    """The Turns in which the Session made what came into this one: a Watch, a Task, a job, or the letter that is answered here.
+    One that names no letter goes on from the last the Session wrote to its sender; who was never written to began by himself.
 
-    Nothing records the Turn itself. But a Session has one at a time, so it is the one that ran at that moment. One of another
-    Session is not looked for: whoever asked there hears of it there.
+    Nothing records the Turn itself. But a Session has one at a time, so it is the one that ran at that moment. A Watch that
+    another Session made is not looked for: whoever asked there hears of it there.
     """
     made = conn.execute(sql(
-        "SELECT t.session_id, coalesce(o.created_at, made.created_at), o.sender_turn_id FROM session_turns t "
+        "SELECT t.session_id, coalesce(made.created_at, mine.created_at), mine.sender_turn_id FROM session_turns t "
         "JOIN message_deliveries d ON d.turn_id = t.id AND d.state = 'accepted' JOIN agent_runs r ON r.delivery_id = d.id "
         "LEFT JOIN run_definitions made ON made.id = r.definition_id AND made.session_id = t.session_id "
         " AND coalesce(json_extract(made.metadata_json, '$.created_by.caller.session_id'), t.session_id) = t.session_id "
-        "LEFT JOIN agent_messages a ON a.run_id = r.id LEFT JOIN agent_messages o ON o.number = a.answers AND o.sender_session_id = t.session_id "
-        "WHERE t.id = :turn AND coalesce(o.created_at, made.created_at) IS NOT NULL"), {"turn": turn_id}).all()
+        "LEFT JOIN agent_messages came ON came.run_id = r.id "
+        "LEFT JOIN agent_messages mine ON mine.number = CASE WHEN came.sender_session_id = t.session_id THEN came.number ELSE coalesce("
+        " (SELECT number FROM agent_messages WHERE number = came.answers AND sender_session_id = t.session_id),"
+        " (SELECT number FROM agent_messages WHERE sender_session_id = t.session_id AND receiver_session_id = came.sender_session_id"
+        "  AND created_at < came.created_at ORDER BY created_at DESC LIMIT 1)) END "
+        "WHERE t.id = :turn ORDER BY d.turn_position"), {"turn": turn_id}).all()
     # Without the zone at the end: the two do not write it alike.
-    return [turn for session_id, moment, known in made if (turn := known or conn.execute(sql(
+    return [turn for session_id, moment, known in made if moment and (turn := known or conn.execute(sql(
         "SELECT id FROM session_turns WHERE session_id = :sid AND created_at < :until ORDER BY created_at DESC, id DESC LIMIT 1"),
         {"sid": session_id, "until": f"{moment[:26]}~"}).scalar())]
 
