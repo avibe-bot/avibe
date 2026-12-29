@@ -437,7 +437,7 @@ describe('mail contact mentions', () => {
     ]);
     expect(member.text).toContain('[@pm@littlemax](avibe-mention:mail:pm%40littlemax)');
     expect(member.text).toContain('[@wai@test](avibe-mention:mail:wai%40test)');
-    expect(member.text).not.toContain('max]');
+    expect(member.text).not.toContain('[@max]');
     expect(member.text).not.toContain('歪比');
 
     // Agent reply resolves mail contacts when present in references and round-trips hrefs.

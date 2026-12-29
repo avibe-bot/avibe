@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from sqlalchemy import create_engine, insert
 
 from core import mail_box, mail_own, mail_people
-from core.agent_input import AgentInputMetadata, MentionedEntry, title_in_sight
+from core.agent_input import AgentInputMetadata, MentionedEntry, RoomInputEntry, title_in_sight
 from core.managed_skills import ManagedSkill
 from core.mention_resolution import (
     enrich_message_rows_in_conn,
@@ -408,17 +408,16 @@ def test_input_mentions_and_facts_line_resolve_contact_names_for_owner_only(monk
             conn, text, authorization_context=delegated_ctx, receiver_session_id="ses_main"
         ) == ()
 
-        composed = AgentInputMetadata(
-            topic="ses_main",
-            topic_number=42,
+        rendered = AgentInputMetadata(
+            room=RoomInputEntry(address="ses_main", number=42),
             mentions=owner_entries,
-        ).compose(text)
-        first_line = composed.splitlines()[0]
+        ).render(text, SimpleNamespace(include_time_info=False, include_user_info=False))
+        first_line = rendered.splitlines()[0]
         assert first_line == '[Topic ses_main/42, mentions pm@littlemax "max", wai@test "歪比 · test"]'
         # Widened _MENTION_ITEM_RE lets title_in_sight recognize mail addresses for cross-turn dedupe.
-        assert title_in_sight([composed], "pm@littlemax", "max") is True
-        assert title_in_sight([composed], "wai@test", "歪比 · test") is True
-        assert title_in_sight([composed], "pm@littlemax", "renamed") is False
+        assert title_in_sight([first_line], "pm@littlemax", "max") is True
+        assert title_in_sight([first_line], "wai@test", "歪比 · test") is True
+        assert title_in_sight([first_line], "pm@littlemax", "renamed") is False
 
 
 def test_find_and_quote_helpers_handle_mail_mentions():
@@ -433,7 +432,7 @@ def test_find_and_quote_helpers_handle_mail_mentions():
     assert member_norm == "Check @pm@littlemax for status"
 
     # Quote standing treats @<mail:pm@littlemax> as one mention unit matching letters.ts.
-    standing = message_quotes.standing("Ask @<mail:pm@littlemax> today")
+    standing = message_quotes.places("Ask @<mail:pm@littlemax> today")
     assert standing("@<mail:pm@littlemax>") == [(4, 24)]
 
 
@@ -579,7 +578,9 @@ def test_http_message_create_strips_mail_display_name_before_delivery_snapshot(
         with db.begin() as conn:
             _seed_contacts(conn, origin, local)
             topic_list_setting.update_settings(conn, {"enabled": True})
-            proj = projects_service.create_project(conn, str(tmp_path / "shared_proj"))
+            shared_dir = tmp_path / "shared_proj"
+            shared_dir.mkdir()
+            proj = projects_service.create_project(conn, str(shared_dir))
             topic_id = sessions.create_partner_topic(
                 conn,
                 agent_id=main_agent_id,
