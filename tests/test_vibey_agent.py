@@ -6983,7 +6983,7 @@ async def test_responses_transport_cut_delivers_the_complete_im_reply_once(
 
 
 @pytest.mark.parametrize("surface", ["avibe", "telegram"])
-@pytest.mark.parametrize("end", ["stop", "exhausted", "suppressed", "private-exhausted"])
+@pytest.mark.parametrize("end", ["stop", "exhausted", "suppressed", "private-exhausted", "envelope-exhausted"])
 async def test_an_incomplete_reply_keeps_only_the_available_answer_text(
     engine, session, tmp_path, published, continuation_policy, end, surface,
 ):
@@ -6999,6 +6999,9 @@ async def test_an_incomplete_reply_keeps_only_the_available_answer_text(
     if end == "private-exhausted":
         prefixes = ["Hello <si"]
         raw_tail = "lent>private"
+    if end == "envelope-exhausted":
+        prefixes = ['Hello\n<envelope subject="hid']
+        raw_tail = "den"
     started = asyncio.Event()
 
     def cut(body, *, retry_after=None):
@@ -7032,7 +7035,7 @@ async def test_an_incomplete_reply_keeps_only_the_available_answer_text(
 
     assert len(harness.provider.requests) == len(prefixes) + 1
     body = "读取 build 42：检查  已完" if end == "stop" else "读取 build 42：检查  已完成，ready"
-    if end == "private-exhausted":
+    if end.endswith("-exhausted"):
         body = "Hello"
     if surface == "avibe":
         with engine.connect() as conn:
@@ -7063,14 +7066,59 @@ async def test_an_incomplete_reply_keeps_only_the_available_answer_text(
         block.text for message in wire if isinstance(message, AssistantMessage)
         for block in message.content if isinstance(block, TextBlock)
     ]
-    if end == "private-exhausted":
-        assert assistant_texts == ["Hello"]
+    if end.endswith("-exhausted"):
+        assert assistant_texts == (["Hello\n"] if end == "envelope-exhausted" else ["Hello"])
     else:
         assert assistant_texts == ([*prefixes, tail] if end == "exhausted" else prefixes)
 
 
 @pytest.mark.parametrize("platform", ["avibe", "telegram"])
 @pytest.mark.parametrize("prefix,suffix,kept,continued,shown", [
+    pytest.param(
+        'Use `<silent` <silent>secretword</silent> ok', ' and the rest of the answer.',
+        'Use `<silent`', ' and the rest of the answer.', 'Use `<silent` and the rest of the answer.',
+        id="inline-before-closed-silent",
+    ),
+    pytest.param(
+        'Hi <silent>x</silent> <envelope subject="hid', 'den" />\nWorld and more.',
+        'Hi', 'World and more.', 'HiWorld and more.', id="closed-before-envelope",
+    ),
+    pytest.param(
+        ('Hi <silent>x</silent> <envelope subject="hid', 'den'), '" />\nWorld and more.',
+        'Hi', 'World and more.', 'HiWorld and more.', id="closed-before-repeated-envelope",
+    ),
+    pytest.param(
+        ('Hi <silent>x</silent> <si', 'lent>secretword'), '</silent> world',
+        'Hi', ' world', 'Hi world', id="closed-before-repeated-silent",
+    ),
+    pytest.param(
+        ('Hello\n<envelope subject="hid', 'den'), '" />\nWorld', 'Hello\n', 'World', 'Hello\nWorld',
+        id="repeated-envelope-attribute",
+    ),
+    pytest.param(
+        ('Hello\n<envelope subject="hid', 'den'), 'World', 'Hello\n', 'World', 'Hello\nWorld',
+        id="repeated-envelope-fresh",
+    ),
+    pytest.param(
+        ('Hello\n<en', 've'), 'lope subject="hidden" />\nWorld', 'Hello\n', 'World', 'Hello\nWorld',
+        id="repeated-envelope-name",
+    ),
+    pytest.param(
+        ('Hello <si', 'lent subject="hid'), 'den">secret</silent> world', 'Hello', ' world', 'Hello world',
+        id="repeated-silent-attribute",
+    ),
+    pytest.param(
+        ('Hello <si', 'lent '), '>secret</silent> world', 'Hello', ' world', 'Hello world',
+        id="repeated-silent-space",
+    ),
+    pytest.param(
+        ('Use `<en', 've'), 'lope />` here.', ('Use `<en', 've'), 'lope />` here.', 'Use `<envelope />` here.',
+        id="repeated-envelope-inline",
+    ),
+    pytest.param(
+        ('```xml\n<en', 've'), 'lope />\n```', ('```xml\n<en', 've'), 'lope />\n```', '```xml\n<envelope />\n```',
+        id="repeated-envelope-fence",
+    ),
     pytest.param(
         ("Use `<si", "le"), "nt>literal</silent>` here.", ("Use `<si", "le"), "nt>literal</silent>` here.",
         "Use `<silent>literal</silent>` here.", id="silent-name-twice-inline",

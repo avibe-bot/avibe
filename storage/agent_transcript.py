@@ -810,7 +810,7 @@ class SQLiteTranscriptStore:
         self, session_id: str, turn_id: str, message: AssistantMessage, metadata: dict[str, Any],
     ) -> AssistantMessage:
         """Remove resumed private controls before the response enters the transcript."""
-        from core.reply_enhancer import resumed_envelope_length, resumed_silent_cut, split_cut_envelope
+        from core.reply_enhancer import resumed_control_cut
 
         inline = []
         for block in message.content:
@@ -864,11 +864,10 @@ class SQLiteTranscriptStore:
         # A control-only response has no new half. Its raw private words were
         # discarded before commit; only its Markdown-checked parser state remains.
         prior = original.control or render_text(previous)
-        length, control = resumed_silent_cut(prior, body)
+        length, control = resumed_control_cut(prior, body, interrupted=message.stop_reason == "error")
+        assert 0 <= length <= len(body)
         if control and message.stop_reason == "error":
             metadata["interrupted_control"] = control
-        if not length and (cut := split_cut_envelope(prior)):
-            length = resumed_envelope_length(cut[1], body)
         if not length:
             return message
         content = []

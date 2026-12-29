@@ -840,38 +840,60 @@ def _cut_reply_control(markdown_mask: str) -> re.Match[str] | None:
     return cut
 
 
-def resumed_silent_cut(previous: str, resumed: str) -> tuple[int, str]:
-    """Return the private span length and the control still open at its end.
-
-    Only the control name or an open-block marker survives another cut. Neither
-    its attributes nor its private prose belong in the continuation context.
-    """
-    if "<si" not in previous.lower():
+def resumed_control_cut(previous: str, resumed: str, *, interrupted: bool) -> tuple[int, str]:
+    """Return the private span length and a content-free parser checkpoint for another cut."""
+    if not any(name in previous.lower() for name in ("<si", "<en")):
         return 0, ""
-    ranges, mask = _reply_markdown_source(previous)
+    visible, mask, open_silent = _control_boundary(previous)
+    if open_silent:
+        end = _SILENT_CLOSE_RE.search(resumed)
+        # The request contains only visible prose. A fresh answer need not finish the
+        # hidden block. A new opener owns its own closer, never the previous cut's.
+        if not end or _SILENT_OPEN_PREFIX_RE.search(resumed, 0, end.start()):
+            return 0, ""
+        return end.end(), ""
     cut = _cut_reply_control(mask)
-    if cut and cut.group().lower().startswith("<si") and cut.end() == len(previous):
-        name = cut.group()
-        joined = name + resumed
-        if "<silent".startswith(joined.lower()):
-            return len(resumed), joined
-        if _SILENT_OPEN_PREFIX_RE.match(joined) and (angle := joined.find(">")) >= 0:
-            close = _SILENT_CLOSE_RE.search(joined, angle + 1)
-            if close:
-                return close.end() - len(name), ""
-            return len(resumed), "<silent>"
-    if not ranges or ranges[-1][1] != len(previous):
-        return 0, ""
-    start = ranges[-1][0]
-    opener_end = previous.find(">", start) + 1
-    if not opener_end or _SILENT_CLOSE_RE.search(previous, opener_end):
-        return 0, ""
-    end = _SILENT_CLOSE_RE.search(resumed)
-    # The request contains only visible prose. A fresh answer need not finish the
-    # hidden block. A new opener owns its own closer, never the previous cut's.
-    if not end or _SILENT_OPEN_PREFIX_RE.search(resumed, 0, end.start()):
-        return 0, ""
-    return end.end(), ""
+    if cut and cut.group().lower().startswith(("<si", "<en")):
+        fragment = visible[cut.start():]
+        joined = fragment + resumed
+        name = "<silent" if fragment.lower().startswith("<si") else "<envelope"
+        if name.startswith(joined.lower()):
+            return (len(resumed), joined.lower()) if interrupted else (0, "")
+        if name == "<envelope":
+            if end := resumed_envelope_length(fragment, resumed):
+                return end, ""
+            if interrupted and (state := _unfinished_envelope(joined)):
+                return len(resumed), state
+            return 0, ""
+        # Complete openers belong to the block parser above. Only a cut
+        # before the opening angle closes can consume text from this response.
+        if ">" in fragment or not _SILENT_OPEN_PREFIX_RE.match(joined):
+            return 0, ""
+        angle = joined.find(">")
+        if angle < 0:
+            return (len(resumed), "<silent ") if interrupted else (0, "")
+        if close := _SILENT_CLOSE_RE.search(joined, angle + 1):
+            return close.end() - len(fragment), ""
+        return len(resumed), "<silent>"
+    return 0, ""
+
+
+def _unfinished_envelope(joined: str) -> str:
+    """Represent an unfinished opener by an equivalent prefix without any user data."""
+    if not re.match(r"<envelope(?=[ \t/])", joined, re.I):
+        return ""
+    # Skip completed attributes, including quoted angles. Keep only the grammar
+    # position of the last token, never the original attribute name or value.
+    rest = joined[len("<envelope"):]
+    attrs = re.match(r'(?:[ \t]+[A-Za-z_][A-Za-z0-9_-]*="[^"\r\n]*")*[ \t]*', rest)
+    tail = rest[attrs.end():]
+    if tail in ("", "/"):
+        return "<envelope " + tail
+    if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]*(?:=(?:"[^"\r\n]*)?)?', tail):
+        if '"' in tail:
+            return '<envelope x="'
+        return "<envelope x=" if tail.endswith("=") else "<envelope x"
+    return ""
 
 
 def split_cut_envelope(text: str) -> tuple[str, str] | None:
@@ -896,13 +918,21 @@ def resumed_envelope_length(fragment: str, resumed: str) -> int:
 
 def _strip_silent_blocks_with_mask(text: str) -> Tuple[str, str]:
     """Remove controls and retain the original Markdown eligibility mask."""
+    visible, mask, _ = _control_boundary(text)
+    return visible, mask
+
+
+def _control_boundary(text: str) -> tuple[str, str, bool]:
+    """Remove silent spans from both sources before looking for a trailing control."""
     ranges, markdown_mask = _reply_markdown_source(text)
     if not ranges:
-        return text, markdown_mask
-
+        return text, markdown_mask, False
+    start, end = ranges[-1]
+    open_silent = end == len(text) and not _SILENT_CLOSE_RE.search(text, text.index(">", start) + 1)
     cleaned = _remove_ranges(text, ranges)
     cleaned_mask = _remove_ranges(markdown_mask, ranges)
-    return _trim_blank_boundary_lines_with_mask(cleaned, cleaned_mask)
+    visible, mask = _trim_blank_boundary_lines_with_mask(cleaned, cleaned_mask)
+    return visible, mask, open_silent
 
 
 def _reply_markdown_source(text: str) -> Tuple[List[Tuple[int, int]], str]:
