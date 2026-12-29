@@ -26,6 +26,11 @@ negation or outcome to make it fit. Replies that cannot fit safely remain
 available in Web. One playback envelope has a 30-second audio limit and a
 40-second playback deadline.
 
+An answer that exceeds the audio limit stays in Web and no longer blocks
+newer pending answers. Editing that answer makes the new version eligible
+again. Temporary provider failures or lost receipts keep the answer eligible
+for a later attempt.
+
 A fresh question takes precedence over an earlier answer. If there is room,
 the new reply includes a short notice that an earlier result is ready; that
 notice does not count as playing the result.
@@ -69,8 +74,10 @@ not restore replay eligibility. A connection separately permits at most 128
 captures.
 
 Avibe restores an enabled connection point with saved running intent at
-Controller startup. A failed start reports that it is not running while
-retaining the intent for a later explicit attempt or normal restart.
+Controller startup, without delaying the other Avibe connections. A confirmed
+failed start reports that it is not running while retaining the intent for a
+later explicit attempt or normal restart. If Settings cannot confirm the
+outcome, it refreshes the status; check that status before trying again.
 Unverified old listeners are never treated as ready for Session work.
 
 ## Authority and privacy
@@ -89,6 +96,11 @@ IPC credential, a supplied device identifier or a wakeword is insufficient;
 missing and stale bindings do not select a default partner. This is an
 application boundary, not isolation from a process able to inspect or replace
 the listener.
+
+Starting the connection point through Settings also requires the current
+UI process's recorded runtime identity. Other local callers cannot start it
+with a general IPC credential. This check does not isolate the runtime from
+a same-user process able to rewrite its files.
 
 Unpairing, changing the target or switching voice hardware off fences new
 input and pending playback. Accepted work still belongs to its original

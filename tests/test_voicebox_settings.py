@@ -515,6 +515,47 @@ def test_start_failure_preserves_owner_intent_and_reports_not_running(management
     assert plugin.running is None and desired_running() is True
 
 
+def _ensure_outcome(monkeypatch, outcome):
+    from core.control_requests import failure
+    from vibe import internal_client
+
+    def ensure(payload, **_kwargs):
+        if isinstance(outcome, type) and issubclass(outcome, Exception):
+            raise outcome("synthetic")
+        return failure(outcome, "Not running")
+
+    monkeypatch.setattr(internal_client, "control_request_sync", ensure)
+
+
+@pytest.mark.parametrize("outcome, code, status", [
+    # The Controller may have acted: the page re-reads status; the Owner's intent stays.
+    ("InternalServerTimeout", "listener_unconfirmed", 504),
+    ("InternalServerUnavailable", "listener_failed", 503),
+    ("ControlIpcDescriptorError", "listener_failed", 503),
+    ("busy", "busy", 409),
+    ("caller_unverified", "caller_unverified", 409),
+    ("listener_not_desired", "listener_not_desired", 409),
+    # Pre-handler refusals and codes this host does not define never become a 500.
+    ("service_unavailable", "listener_failed", 503),
+    ("deadline_expired", "listener_failed", 503),
+    ("failed", "listener_failed", 503),
+    ("some_future_code", "listener_failed", 503),
+])
+def test_ensure_outcomes_are_defined_and_keep_owner_intent(management_http, plugin, monkeypatch,  # noqa: F811
+                                                           outcome, code, status):
+    from core import control_ipc
+    from vibe import internal_client
+
+    errors = {"InternalServerTimeout": internal_client.InternalServerTimeout,
+              "InternalServerUnavailable": internal_client.InternalServerUnavailable,
+              "ControlIpcDescriptorError": control_ipc.ControlIpcDescriptorError}
+    _ensure_outcome(monkeypatch, errors.get(outcome, outcome))
+    response = management_http("owner")("POST", BASE + "/listener", payload={"action": "start"})
+    assert response.status_code == status
+    assert response.get_json() == {"ok": False, "error": code}
+    assert desired_running() is True and plugin.running is None
+
+
 def test_uninstall_waits_out_an_accepted_install_job(management_http, plugin, codec, monkeypatch):  # noqa: F811
     """An install job accepted before the uninstall, not yet holding the codec lock, would reinstall
     right after an uninstall reported success: the uninstall answers busy and removes nothing."""
@@ -610,3 +651,10 @@ def test_install_job_is_polled_through_the_owner_route(management_http, plugin, 
     assert polled["status"] == "succeeded" and polled["plugin"]["state"] == "installed"
     assert owner("GET", BASE + "/plugin/nope").status_code == 404
     assert owner("POST", "/api/dependencies/voice-hardware/install").status_code == 400  # Not the generic route.
+
+
+def test_every_nameable_ensure_refusal_has_a_defined_status():
+    assert voicebox_settings.ENSURE_REFUSALS <= voicebox_settings.ERROR_STATUS.keys()
+    assert all(voicebox_settings.ERROR_STATUS[code] < 500 or code == "listener_failed"
+               for code in voicebox_settings.ENSURE_REFUSALS)
+    assert voicebox_settings.ERROR_STATUS["listener_unconfirmed"] == 504

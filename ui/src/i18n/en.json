@@ -4365,7 +4365,12 @@
           "switchedOff": "Voice hardware is off. Turn it on in Experimental first.",
           "pluginNotInstalled": "Install the voice hardware plugin on this page first.",
           "busy": "Another voice hardware change is running. Try again in a moment.",
-          "listenerStillRunning": "The connection point did not stop, so nothing was changed. Try again; if it keeps happening, restart Avibe."
+          "listenerStillRunning": "The connection point did not stop, so nothing was changed. Try again; if it keeps happening, restart Avibe.",
+          "listenerUnconfirmed": "Avibe couldn’t confirm whether the connection point started. Check its status below before trying again.",
+          "callerUnverified": "Avibe couldn’t verify this settings connection. Reload the page and check its status before trying again.",
+          "listenerNotDesired": "Starting the connection point wasn’t requested, so nothing was started. Check its status before trying again.",
+          "listenerUnverified": "A connection point is already running, but Avibe can’t verify that it belongs to this Avibe, so it wasn’t used. Check its status before trying again.",
+          "listenerAlreadyRunning": "Another connection point is already running. Check its status before trying again."
         },
         "switch": {
           "label": "Turn on voice hardware",

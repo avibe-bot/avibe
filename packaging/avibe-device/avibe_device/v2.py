@@ -25,6 +25,7 @@ import os
 import re
 import secrets
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -245,8 +246,17 @@ class Store:
         self.path = root / "v2.json"
 
     @contextmanager
-    def _locked(self):
+    def _locked(self, *, deadline: float | None = None, cancelled: threading.Event | None = None):
+        """Optional bounded acquisition for Controller workers; legacy callers block."""
         import fcntl
+
+        def checkpoint():
+            if cancelled is not None and cancelled.is_set():
+                raise PairingError("listener_cancelled")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise PairingError("listener_failed")
+
+        checkpoint()
 
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.root.stat().st_uid != os.getuid():
@@ -254,7 +264,17 @@ class Store:
         os.chmod(self.root, 0o700)
         fd = os.open(self.root / "v2.lock", os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if deadline is None and cancelled is None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:
+                while True:
+                    checkpoint()
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        time.sleep(.02)
+            checkpoint()
             yield
         finally:
             os.close(fd)

@@ -351,11 +351,25 @@ def test_unsupported_platform_has_a_typed_boundary_before_posix_calls(monkeypatc
     from core.device_listener import ManagedListeners, voicebox_change_lock
     from vibe.voicebox_settings import VoiceboxError
 
+    import threading
+
     manager = ManagedListeners()
+    acquired = threading.Event()
+
+    def cleanup_mutation():
+        with voicebox_change_lock():
+            acquired.set()
+
     with monkeypatch.context() as patch:
         patch.setattr(os, "name", "nt")
+        # Cleanup remains usable on Windows; management and peer authority do not.
+        with voicebox_change_lock():
+            other = threading.Thread(target=cleanup_mutation)
+            other.start()
+            assert not acquired.wait(.05)
+        other.join(timeout=1)
+        assert acquired.is_set() and not other.is_alive()
         with pytest.raises(VoiceboxError, match="unsupported_platform"):
-            with voicebox_change_lock():
-                pytest.fail("unsupported platform acquired a listener lock")
+            manager.ensure("cores3")
         with pytest.raises(VoiceboxError, match="unsupported_platform"):
             manager.verify_peer(None)

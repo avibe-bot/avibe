@@ -428,7 +428,9 @@ def create_app(
         body = await request.body()
         payload = await asyncio.to_thread(_json_object, body)
         peer = None
-        if payload.get("operation") == "device.voice":
+        # Hardware voice and listener ensure decide authority from this server-owned
+        # kernel fact only; it is never read from the payload or a header.
+        if payload.get("operation") in {"device.voice", "device.voice.listener"}:
             lookup = request.scope.get("state", {}).get("avibe_unix_peer")
             if callable(lookup):
                 try:
@@ -2799,10 +2801,11 @@ async def serve(
             ws_per_message_deflate=False,
         )
         server = _create_controller_loop_server(config)
-        server.listening = getattr(controller, "_internal_server_listening", None)
+        server.listening = getattr(controller, "_internal_server_listening", None) or asyncio.Event()
         unix = isinstance(host, control_ipc.PosixUnixSocketHost)
         bound = await host.start() if unix else host.bind()
         watchdog = getattr(controller, "_loop_watchdog", None)
+        restore_task = None
         try:
             if not unix:
                 host.publish(bound)
@@ -2814,29 +2817,44 @@ async def serve(
             if watchdog is not None:
                 watchdog.arm_warm_freeze()
             if unix:
-                from core.runtime_work import land_step
                 from vibe.voicebox_settings import MODELS, VoiceboxError
 
-                # Only local Controller startup may migrate legacy desired intent
-                # or cooperatively replace a verified previous listener.
-                def restore_hardware():
+                async def restore_hardware():
+                    # Optional hardware never delays the ordinary IPC listener.
+                    await server.listening.wait()
                     for model in MODELS:
                         try:
-                            controller.device_listeners.ensure(model, startup=True)
+                            await controller.device_listeners.ensure_async(model, startup=True)
                         except Exception as error:
                             code = error.code if isinstance(error, VoiceboxError) else type(error).__name__
                             logger.info("Voice hardware restore unavailable: %s", code)
-                restored, cancelled = await land_step(asyncio.to_thread(restore_hardware))
-                restored.result()
-                if cancelled:
-                    raise asyncio.CancelledError
+
+                restore_task = asyncio.create_task(restore_hardware(), name="device-listener-restore")
+                controller._device_listener_restore_task = restore_task
             await server.serve(sockets=[bound.listener])
         finally:
-            # Losing the rollback command in a live service must thaw the heap.
-            # At process shutdown it would only repopulate the last GC sweeps.
-            if watchdog is not None and not getattr(controller, "_shutdown_requested", False):
-                watchdog.rollback_warm_freeze()
-            host.cleanup(bound)
+            teardown_cancelled = False
+            try:
+                if restore_task is not None:
+                    from core.runtime_work import land_step
+
+                    async def close_hardware():
+                        restore_task.cancel()
+                        # Fence starts and join the worker's actual exit.
+                        await controller.device_listeners.aclose()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await restore_task
+
+                    closed, teardown_cancelled = await land_step(close_hardware())
+                    closed.result()
+            finally:
+                # Losing the rollback command in a live service must thaw the heap.
+                # At process shutdown it would only repopulate the last GC sweeps.
+                if watchdog is not None and not getattr(controller, "_shutdown_requested", False):
+                    watchdog.rollback_warm_freeze()
+                host.cleanup(bound)
+            if teardown_cancelled:
+                raise asyncio.CancelledError
     finally:
         wakes = getattr(app.state, "delivery_wakes", None)
         if wakes is not None:

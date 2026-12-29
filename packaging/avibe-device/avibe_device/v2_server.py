@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import signal
+import threading
 import time
 
 from .v2 import BindingGate, Identity, PairingError, Store
@@ -298,18 +299,52 @@ def verified_listener(root) -> dict | None:
         return None
 
 
-def cooperative_stop_v2(root, *, source: str = "service", timeout: float = 8.0) -> None:
-    """Retire only an identified lease holder, with no signal escalation.
+def _lifecycle_checkpoint(deadline: float | None, cancelled: threading.Event | None) -> None:
+    if cancelled is not None and cancelled.is_set():
+        raise PairingError("listener_cancelled")
+    if deadline is not None and time.monotonic() >= deadline:
+        raise PairingError("listener_failed")
 
-    The caller holds the instance change lock. This lock serializes older plugin
-    lifecycle callers too; the listener never takes it to service control.
+
+@contextlib.contextmanager
+def _cooperative_lock(root, deadline, cancelled):
+    """Take the existing lifecycle lock without an unbounded worker wait."""
+    import fcntl
+
+    _lifecycle_checkpoint(deadline, cancelled)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if root.stat().st_uid != os.getuid():
+        raise PairingError("invalid_state_owner")
+    os.chmod(root, 0o700)
+    fd = os.open(root / "lifecycle.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        while True:
+            _lifecycle_checkpoint(deadline, cancelled)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(.02)
+        _lifecycle_checkpoint(deadline, cancelled)
+        yield
+    finally:
+        os.close(fd)
+
+
+def cooperative_stop_v2(root, *, source: str = "service", timeout: float = 8.0,
+                        deadline: float | None = None, cancelled: threading.Event | None = None) -> None:
+    """Retire only an identified holder, within the caller's total lifecycle budget.
+
+    No signal escalation. The caller holds the instance change lock; this also
+    serializes legacy lifecycle callers. Control service never takes this lock.
     """
     import socket
     from types import SimpleNamespace
     from . import lifecycle, listener_log
 
+    deadline = time.monotonic() + timeout if deadline is None else deadline
     lease = SimpleNamespace(root=root)
-    with lifecycle.locked(lease):
+    with _cooperative_lock(root, deadline, cancelled):
         lock = lifecycle.claim(lease)
         if lock is not None:
             os.close(lock)
@@ -317,34 +352,40 @@ def cooperative_stop_v2(root, *, source: str = "service", timeout: float = 8.0) 
         owner = verified_listener(root)
         if owner is None:
             raise PairingError("listener_unverified")
-        listener_log.event(root, "stop_requested", source, pid=owner["pid"])
-        deadline = time.monotonic() + timeout
+        _lifecycle_checkpoint(deadline, cancelled)
+        listener_log.event(root, "stop_requested", source, pid=owner["pid"], nonblocking=True)
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-                client.settimeout(timeout)
+                client.settimeout(min(.05, max(.001, deadline - time.monotonic())))
                 client.connect(str(root / "control.sock"))
+                _lifecycle_checkpoint(deadline, cancelled)
                 client.sendall(json.dumps({
                     "command": "stop", "nonce": owner["nonce"], "source": listener_log.source(source),
                 }).encode() + b"\n")
                 data = bytearray()
                 while b"\n" not in data and len(data) < 1024:
-                    client.settimeout(max(0.001, deadline - time.monotonic()))
-                    chunk = client.recv(1024)
+                    _lifecycle_checkpoint(deadline, cancelled)
+                    client.settimeout(min(.05, max(.001, deadline - time.monotonic())))
+                    try:
+                        chunk = client.recv(1024)
+                    except socket.timeout:
+                        continue
                     if not chunk:
                         break
                     data.extend(chunk)
                 if json.loads(data).get("ok") is not True:
                     raise PairingError("listener_still_running")
+        except PairingError:
+            raise
         except (OSError, ValueError, AttributeError):
             raise PairingError("listener_still_running") from None
         while True:
+            _lifecycle_checkpoint(deadline, cancelled)
             lock = lifecycle.claim(lease)
             if lock is not None:
                 os.close(lock)
                 return
-            if time.monotonic() >= deadline:
-                raise PairingError("listener_still_running")
-            time.sleep(0.02)
+            time.sleep(.02)
 
 
 def stop_v2(root, *, source: str = "cli") -> None:

@@ -211,6 +211,9 @@ async def device_runtime(device_codec, device_home, tmp_path, monkeypatch, publi
         await _until(lambda: controller._internal_server_listening.is_set() or server.done(), "UDS readiness")
         if server.done():
             server.result()
+        # IPC readiness intentionally precedes optional hardware restoration.
+        # This fixture's tests need the managed child, so await that distinct task.
+        await asyncio.wait_for(asyncio.shield(controller._device_listener_restore_task), 12)
         yield SimpleNamespace(controller=controller, harness=harness, engine=engine, entered=entered,
                               release=release, finished=finished, effect=effect, tool=tool, calls=calls,
                               published=published, home=device_home, session_id=bot.session_id, speech_receipts=speech_receipts)

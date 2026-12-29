@@ -326,9 +326,10 @@ async def test_managed_reply_plays_and_matching_wire_drain_settles_it(device_run
             assert rid not in sessions.pending[conversation.binding]
             assert spoken == [ANSWER]
             receipts = [(args, result) for _, args, _, result in observed["calls"] if args["action"] == "playback"]
-            assert len(receipts) == 1
-            assert receipts[0][0]["request_id"] == rid and receipts[0][0]["segment_ids"] == ["s1"]
-            assert receipts[0][1]["ok"]
+            assert len(receipts) == 2
+            assert [args.get("phase", "drained") for args, _ in receipts] == ["started", "drained"]
+            assert all(args["request_id"] == rid and args["segment_ids"] == ["s1"] and result["ok"]
+                       for args, result in receipts)
             await ws.close()
     await _until(lambda: not runtime.controller.device_sessions.conversations, "managed playback closed")
     assert len(runtime.tool.calls) == 1

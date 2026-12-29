@@ -979,7 +979,7 @@ async def test_real_host_disconnect_cancels_cloud_audio(monkeypatch, action):
     app = create_app(controller)
     payload = new_request("device.voice", {
         "action": action, "audio" if action == "transcribe" else "text": "synthetic",
-        **({"conversation_id": "test", "request_id": "test"} if action == "transcribe" else {}),
+        **({"conversation_id": "test", "request_id": str(uuid4())} if action == "transcribe" else {}),
     }).to_payload()
     first = True
 

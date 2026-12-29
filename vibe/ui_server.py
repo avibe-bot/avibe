@@ -6554,13 +6554,36 @@ def _record_voicebox_desired_running(models, value: bool) -> None:
             voice_hardware_setting.set_desired_running(conn, model, value)
 
 
+def _ensure_voicebox_listener(model: str) -> None:
+    """Ask the Controller, once, to ensure the listener the Owner's recorded intent names.
+
+    Only typed outcomes leave. A connection that never reached the Controller is a
+    failed start; an exchange that may have reached it is unconfirmed, so the page
+    re-reads status and the recorded intent stays (no replay: ensure is not retried).
+    """
+    from core import control_ipc
+    from core.control_requests import new_request
+    from vibe import internal_client
+    from vibe.voicebox_settings import ENSURE_REFUSALS, VoiceboxError
+
+    try:
+        response = internal_client.control_request_sync(new_request(
+            "device.voice.listener", {"action": "ensure", "model": model}).to_payload(), timeout=12)
+    except internal_client.InternalServerTimeout:
+        raise VoiceboxError("listener_unconfirmed") from None
+    except (internal_client.InternalServerUnavailable, control_ipc.ControlIpcDescriptorError):
+        raise VoiceboxError("listener_failed") from None
+    payload = response.get("payload") if isinstance(response, dict) else None
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        code = payload.get("code") if isinstance(payload, dict) else None
+        raise VoiceboxError(code if code in ENSURE_REFUSALS else "listener_failed")
+
+
 def _voicebox_change(operation, *args, model=None):
     """Owner writes intent under the shared lock; Controller alone ensures it."""
     if operation == "status":
         return _voicebox_settings(model).status()
     if operation == "start":
-        from core.control_requests import new_request
-        from vibe import internal_client
         from vibe.voicebox_settings import VoiceboxError
 
         with _voicebox_change_lock():
@@ -6568,13 +6591,7 @@ def _voicebox_change(operation, *args, model=None):
             settings._ready()
             _record_voicebox_desired_running((settings.model,), True)
         # Never hold the management lock across an IPC wait for its other owner.
-        try:
-            response = internal_client.control_request_sync(new_request(
-                "device.voice.listener", {"action": "ensure", "model": settings.model}).to_payload(), timeout=12)
-        except internal_client.InternalServerUnavailable:
-            raise VoiceboxError("listener_failed") from None
-        if not response["payload"].get("ok"):
-            raise VoiceboxError(response["payload"].get("code", "listener_failed"))
+        _ensure_voicebox_listener(settings.model)
         status = settings.status()
         if not status.get("running"):
             raise VoiceboxError("listener_failed")

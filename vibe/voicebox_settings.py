@@ -34,6 +34,8 @@ ERROR_STATUS = {
     "listener_already_running": 409,
     "listener_not_desired": 409,
     "listener_unverified": 409,
+    "listener_unconfirmed": 504,
+    "caller_unverified": 409,
     "no_lan_address": 409,
     "invalid_bot": 400,
     "invalid_request": 400,
@@ -51,6 +53,13 @@ ERROR_STATUS = {
     "failed": 500,
     "job_not_found": 404,
 }
+
+# Controller ensure refusals a page may name; any other code is a failed start, never a 500.
+ENSURE_REFUSALS = frozenset({
+    "voice_hardware_off", "plugin_unsupported", "plugin_not_installed", "state_unavailable",
+    "unsupported_platform", "no_lan_address", "listener_not_desired", "listener_already_running",
+    "listener_unverified", "listener_still_running", "listener_failed", "caller_unverified", "busy",
+})
 
 
 class VoiceboxError(Exception):

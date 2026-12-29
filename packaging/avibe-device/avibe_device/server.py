@@ -33,7 +33,7 @@ PLAYBACK_SECONDS = 40  # tts/start to playback/drained, both echoes included.
 MAX_PLAYBACK_FRAMES = int((PLAYBACK_SECONDS - 2 * ACK_SECONDS) * 1000 // FRAME_MS)  # 30 s of speech.
 # Fixed vocabularies for diagnostics: nothing else is ever written.
 PHASES = ("hello", "trigger", "open", "start", "capture", "stop", "realtime", "stt", "answer", "tts", "playback", "settle")
-OUTCOMES = ("ok", "no_trigger", "no_speech", "not_heard", "farewell", "timeout", "deadline", "failed", "rejected",
+OUTCOMES = ("ok", "no_trigger", "no_speech", "silent", "not_heard", "farewell", "timeout", "deadline", "failed", "rejected",
             "disconnected", "aborted", "ended", "cancelled")
 CODES = {"voice_capability_required", "invalid_wake", "control_mismatch", "invalid_drain_evidence",
          "unexpected_hello", "unexpected_detect", "unexpected_control", "unexpected_audio", "invalid_control",
@@ -60,6 +60,10 @@ class AudioSegment:
 
 class ScopeEnded(RuntimeError):
     """A device connection no longer owns permission to initiate work."""
+
+
+class _PlaybackUnavailable(ValueError):
+    """A complete, unstarted envelope is deterministically unplayable."""
 
 
 class ConnectionScope:
@@ -99,7 +103,7 @@ class ConnectionScope:
         return await self.spawn(invoke())
 
     async def call(self, action, **arguments):
-        if action not in {"status", "open", "transcribe", "speech", "playback", "chat_stream", "device_control"}:
+        if action not in {"status", "open", "transcribe", "speech", "playback", "playback_unavailable", "chat_stream", "device_control"}:
             raise ValueError("invalid_scope_operation")
 
         async def invoke():
@@ -397,8 +401,11 @@ class Conversation:
                     return  # Nobody spoke: the round ends quietly and the device returns to idle.
                 deadline = time.monotonic() + PROCESS_SECONDS
                 frames = await self._reply(utterance, deadline, enter, log)
-                if frames is None or frames == "silent":
+                if frames is None:
                     log["outcome"] = "farewell"
+                    return
+                if frames == "silent":
+                    log["outcome"] = "silent" if utterance.started else "no_speech"
                     return
                 if frames == "not_heard":
                     enter("settle")
@@ -452,18 +459,23 @@ class Conversation:
 
     async def _transcribe(self, utterance, deadline):
         short = utterance.voiced_frames < SHORT_CLIP_FRAMES
-        # Only realtime fallback already owns a pending transcript row.
-        context = {} if self.controls.enabled else {"conversation_id": self.conversation_id, "request_id": self.request_id}
+        session_mode = getattr(self, "session_mode", False)
+        # Managed transcription always verifies this capture before local controls.
+        context = ({"conversation_id": self.conversation_id, "request_id": self.request_id}
+                   if session_mode or not self.controls.enabled else {})
         try:
             transcript = await asyncio.wait_for(
-                self.host.call("transcribe", audio=base64.b64encode(utterance.wav()).decode("ascii"), **context),
+                self.host.call("transcribe", audio=base64.b64encode(utterance.wav()).decode("ascii"),
+                               **context, **({"short_clip": short} if session_mode else {})),
                 max(0.0, deadline - time.monotonic()))
         except ValueError as error:
             if isinstance(error, HostFailure) and error.detail is not None:
                 self.turn_log["stt_failure"] = error.detail
-            if short and getattr(error, "reason", None) == "voice_upstream_unavailable":
+            if not session_mode and short and getattr(error, "reason", None) == "voice_upstream_unavailable":
                 return "", "not_heard"
             raise
+        if session_mode and transcript.get("outcome") == "not_heard":
+            return "", "not_heard"
         text = transcript["text"]
         words = re.sub(r"[\s。！？,.!?，、…]", "", text)
         if not words:
@@ -508,21 +520,36 @@ class Conversation:
             max(0.0, deadline - 12 - time.monotonic()))
         if response.get("outcome") == "silent":
             return "silent"
+        outcome = "not_heard" if response.get("outcome") == "not_heard" else "played"
         if not chunks:
             raise ValueError("speech_withheld")
         self._timing("answer_complete")
         enter("tts")
         queue = asyncio.Queue()
-        async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
-            for chunk in chunks:
-                response = await self.host.call("speech", text=chunk["text"])
-                audio = base64.b64decode(response["audio"], validate=True)
-                future = asyncio.get_running_loop().create_future()
-                future.set_result(audio)
-                queue.put_nowait(AudioSegment(future, chunk["segment_id"]))
-            queue.put_nowait(None)
-        await self._play_complete(queue, deadline, enter, log)
-        return "played"
+        try:
+            async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+                for chunk in chunks:
+                    try:
+                        response = await self.host.call("speech", text=chunk["text"])
+                    except HostFailure as error:
+                        if error.reason == "invalid_speech":
+                            raise _PlaybackUnavailable("invalid_speech") from error
+                        raise
+                    audio = base64.b64decode(response["audio"], validate=True)
+                    future = asyncio.get_running_loop().create_future()
+                    future.set_result(audio)
+                    queue.put_nowait(AudioSegment(future, chunk["segment_id"]))
+                queue.put_nowait(None)
+            await self._play_complete(queue, deadline, enter, log)
+        except _PlaybackUnavailable as error:
+            # Only an acknowledged, pre-start deterministic failure can retire
+            # selected output. Provider/codec failures and lost drain remain retryable.
+            await asyncio.wait_for(self.host.call("playback_unavailable",
+                conversation_id=self.conversation_id, request_id=self.request_id,
+                segment_ids=[chunk["segment_id"] for chunk in chunks], reason=str(error)),
+                max(0.0, deadline - time.monotonic()))
+            return "silent"
+        return outcome
 
     async def _play_complete(self, sentences, deadline, enter, log):
         """Validate the whole Session envelope before playback's separate clock.
@@ -537,14 +564,20 @@ class Conversation:
                 raise ValueError("deadline")
             frames = self.codec.output_frames(await segment.audio, reset=count == 0)
             count += len(frames)
-            if count > MAX_PLAYBACK_FRAMES:
-                raise ValueError("invalid_audio")
             if time.monotonic() >= deadline:
                 raise ValueError("deadline")
             encoded.append((segment.id, frames))
         if not encoded:
             raise ValueError("invalid_audio")
+        if count > MAX_PLAYBACK_FRAMES:
+            raise _PlaybackUnavailable("audio_too_long")
         self._timing("first_audio_validated")
+        await asyncio.wait_for(self.host.call("playback",
+            conversation_id=self.conversation_id, request_id=self.request_id,
+            segment_ids=[segment_id for segment_id, _ in encoded], phase="started"),
+            max(0.0, deadline - time.monotonic()))
+        if time.monotonic() >= deadline:
+            raise ValueError("deadline")
         played = []
 
         async def frame_stream():

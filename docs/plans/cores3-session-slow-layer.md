@@ -64,7 +64,7 @@ versions are compatibility cases, not alternate trust mechanisms.
 | --- | --- | --- |
 | `v2_service.SESSION_BINDING_VERSION = 1` | Plugin / Controller | Independent of unchanged management `API_VERSION = 2`; management remains available without this capability. |
 | `v2_service.launch(root, bind, port, source)` | Controller / plugin | Fixed program and argv, returns the actual `Popen` child. Never returns another lease winner as its own child. Controller records PID and creation time, then verifies ready lease identity. |
-| `device.voice.listener`, `action="ensure"`, `model` | Owner UI / Controller | Only these selectors; no PID, root, program, Bot, intent or registration fields. Reads existing enabled/desired intent; idempotent for a healthy managed child. Does not take over another live listener. |
+| `device.voice.listener`, `action="ensure"`, `model` | Owner UI / Controller | Only these selectors; no PID, root, program, Bot, intent or registration fields. Requires the exact same-UID kernel peer to match this instance's token-backed UI runtime PID record and current process start token. Reads existing enabled/desired intent; idempotent for a healthy managed child. Does not take over another live listener. |
 | `handle_control_request(..., peer=...)` | Unix server / handler | Server-owned kernel UDS peer identity, never decoded from payload/header/caller_env. PID and creation time must match Controller's registered live child and active instance lease. |
 | `ManagedLaunch` | Controller only | `model`, `root`, `pid`, `created`, `lease_nonce`, `launch_id`; process-local registration from its own child, no registration RPC or bootstrap secret. |
 | `Binding` | Authenticated listener / Controller | `binding_id`, `generation`; Controller compares with current confirmed Store binding and resolves current Bot. No default Bot and no persistent target revision. |
@@ -73,6 +73,9 @@ versions are compatibility cases, not alternate trust mechanisms.
 | Session conversation | Controller only | Captures launch/binding/generation/current Bot and pinned Bot Agent identity. Every submit, projection and receipt revalidates these facts. `origin="voice_hardware"`, `policy="can_act"`; policy supplies no separate approval bypass. |
 | Durable request | Controller / shared admission | `(binding_id, request_id)` with exact payload conflict checking, current target and trusted hardware admission fact. Dispatch via shared Delivery owner, separately from cancellable wait. |
 | Playback eligibility | Controller only | Same live `launch_id`, binding ID, generation and current target. `wakeword_id` is never a target selector. Future target tables must be covered by this epoch. |
+| Session `transcribe` | Plugin / Controller | Adds optional boolean `short_clip` to `audio`, `conversation_id`, `request_id`. Only a verified listener uses it. The host records scoped `not_heard` for punctuation-only input or a short capture with the fixed `voice_upstream_unavailable` error, never an upstream body. Legacy mode retains its original fields. |
+| Session `playback` | Plugin / Controller | `conversation_id`, `request_id`, complete ordered `segment_ids`, optional `phase` (default `drained`). After whole-envelope validation, `started` freezes the prepared envelope before any firmware `tts/start`. It is not a heard receipt. Only `prepared→started→drained` is accepted; duplicate, late and mismatched transitions change nothing. |
+| Session `playback_unavailable` | Plugin / Controller | Same correlation fields plus `reason` in `audio_too_long` / `invalid_speech`. Only a prepared envelope can be retired, through the same playback owner. No caller-supplied output IDs. The host excludes its own selected output revisions without marking them drained or deleting Web. A package with an optional notice instead keeps the answer eligible and omits that notice on retry. |
 
 These names are the implementation contract for this lane. The storage adapter
 is selected below without changing the released firmware or general Delivery
@@ -87,8 +90,15 @@ There is no isolated fallback on new-host denial.
 Controller owns restore at its startup point. Remove the UI startup restore.
 Manual Start under the existing Owner gate holds one instance
 `voicebox-change.lock`, verifies prerequisites and persists desired intent,
-then releases the lock before sending `ensure`. General-bearer ensure cannot
-write intent. Failed startup reports not running, even when intent stays true;
+then releases the lock before sending `ensure`. Ensure accepts only the
+token-backed UI root process, not its children, an Agent, argv, caller fields
+or a general bearer. Runtime-record lock acquisition is bounded; one in-flight
+identity check and one in-flight launch prevent worker accumulation. Old
+numeric-only UI records fail closed. This uses existing instance files and
+does not protect against a same-user process rewriting those runtime files.
+An IPC timeout reports an unconfirmed outcome and refreshes status, retaining
+intent and avoiding automatic retries. A confirmed failed startup reports
+not running, even when intent stays true;
 there is no hidden restart loop. Stop/off/uninstall/target/reset use that same
 cross-process lock and report stopped only after actual stop. UI never waits
 for Controller IPC while holding the lock.
@@ -100,6 +110,16 @@ intent, may cooperatively stop an identified old lease holder using the
 existing verified lease/control nonce. It waits for lease release before
 spawning. Unknown identity, failed cooperative stop or retained lease fails
 closed. No arbitrary-PID kill or adoption; normal ensure never takes over.
+
+Ordinary IPC serves before optional hardware restore. Controller owns one
+restore task and joins it and its launch worker during teardown. Managed
+Store/instance-lock waits, cooperative stop and readiness share a monotonic
+deadline and cancellation fence. Expired attempts cannot spawn or register
+late children. Codec validation stays in the actual child, before listening;
+managed diagnostic logging never waits on a contested log lock. These bounds
+do not claim that all filesystem or OS calls have hard wall-clock limits.
+Windows retains its existing in-process cleanup lock for off/uninstall while
+managed listener launch remains unsupported there.
 
 Readiness is the conjunction of the actual child, matching process creation
 time and verified lease. A shim which forks away from Popen's PID fails closed.
@@ -131,10 +151,13 @@ host restart separately, instead of inheriting this transitional limitation.
 Use monotonic deadlines from the `listen/stop` echo:
 
 - STT plus durable submission ends by +24 seconds.
-- Quick answer wait ends at `min(submitted_at + 4 seconds, capture_stop + 28 seconds)`.
+- Quick answer wait ends at `min(submitted_at + 4 seconds, capture_stop + 28 seconds - 0.2 seconds)`.
+  The 200 ms margin is reserved for IPC and envelope delivery. Reads and optional
+  notices share this deadline; a slow read yields the current partner's transition.
 - A steer receives a short acknowledgment immediately; it does not wait for tools.
 - TTS/encoding retains at least 12 seconds before +40 seconds. No playable
   envelope by then closes audio; accepted Session work continues.
+  The host's `started` confirmation must also fit before +40.
 - Existing playback round is at most 40 seconds, audio at most 30 seconds,
   and a connection admits at most 128 capture requests.
 - Pure no-speech with no eligible old result ends silently. An unintelligible
@@ -145,8 +168,12 @@ Use monotonic deadlines from the `listen/stop` echo:
 ## Admission and playback ownership
 
 The binding check and request reservation share one commit boundary.
-`DeviceSessions._bound` holds the plugin Store lock through the existing
-SQLite settings writer. `surface_text.reserve_in` reuses the Surface request
+`DeviceSessions._bound` checks out and warms a FULL SQLite connection before
+taking the plugin Store lock. Inside that lock, `BEGIN IMMEDIATE` waits at most
+10 ms. Only SQLite writer contention retries, after releasing both resources,
+with a fresh binding check and a bounded admission deadline; other errors
+propagate. The connection's prior busy timeout is restored or the connection
+is discarded, without changing the global writer policy. `surface_text.reserve_in` reuses the Surface request
 table and normal admission without enrolling a bearer link or inheriting its
 idle expiry. The lock order is Store then SQLite; managed peer verification
 does not acquire the instance management lock. Unpair cannot pass between
@@ -281,7 +308,45 @@ remaining quick-answer budget; they never settle the earlier result.
 
 The plugin passes its existing control-request admission deadline as the
 absolute capture-stop +24 bound; the host checks it inside the binding/reserve
-transaction. The plugin separately bounds its answer wait at +28 and synthesis
+transaction, including before commit. The host derives its graceful quick-reply
+deadline from the same field. The plugin separately bounds its answer wait at +28 and synthesis
 plus encoding at +40. Cancellation joins the active Host IPC context. Server
 SQLite/projection executor reads can finish after a cancelled waiter; this is
 not a claim of globally joined executor threads.
+
+Audio exceeding the whole-envelope 30-second bound and local deterministic
+`invalid_speech` can remove the selected output revision from playback
+eligibility. Other provider failures, encoding errors, timeouts, disconnects
+and missing receipts retain replay eligibility. Edited output is considered
+again. If a `started` confirmation is lost or the device never starts, a new
+WSS conversation can replay the unsettled answer. Terminal copy distinguishes
+actual attributable Web output, failed/canceled/retired work and absent output;
+`completed` alone never implies a result exists.
+
+### First-review closure
+
+The first independently reviewed implementation head, `d01444c2eb`, had two
+P2 and seven P3 findings. Decisions 1615, 1623 and 1633 authorize the bounded
+closure below. The changed owners remain Controller lifecycle, DeviceSessions
+playback/admission, and the existing UI runtime identity; shared Delivery/Turn,
+firmware and idle behavior are unchanged.
+
+| Finding | Consuming regression evidence |
+| --- | --- |
+| F1 optional restore blocked IPC | `test_ipc_serves_while_restore_waits_and_shutdown_joins_worker`, `test_actual_ipc_restore_owns_codec_readiness_and_failure_cleanup`, `test_contested_diagnostic_log_cannot_hide_the_owned_child` |
+| F2 unplayable output blocked later recovery | `test_unavailable_output_revision_is_skipped_without_settlement_or_web_loss`, `test_unavailable_requires_prepared_exact_envelope`, `test_playback_preparation_is_not_a_receipt_and_cannot_be_repeated`, `test_audio_budget_with_optional_notice_keeps_the_answer_for_plain_recovery` |
+| F3 graceful response deadline | `test_absolute_quick_reply_deadline_bounds_slow_reads_after_admission`, `test_admission_expiring_inside_reservation_rolls_back_without_handoff`, `test_no_wire_start_before_host_marker_ack_or_after_processing_deadline` |
+| F4 terminal copy | `test_terminal_copy_depends_on_attributed_output_and_actual_outcome` |
+| F5 uncertain Start outcome | Parameterized ensure-result HTTP tests in `test_voicebox_settings.py` and the SettingsVoiceboxPage timeout/status-refresh component test |
+| F6 exact UI caller and bounded identity checking | `test_owner_start_from_the_recorded_ui_crosses_a_real_socket`, `test_other_local_callers_are_refused_over_a_real_socket`, `test_a_held_record_lock_is_bounded_and_never_identity`, `test_a_cancelled_caller_keeps_the_slot_until_its_check_thread_exits` |
+| F7 Store lock behind SQLite writer contention | `test_sqlite_contention_keeps_wss_responsive_and_unpair_prevents_late_admission` uses a real child, WSS PONG, pairing watch and SQLite writer; `test_sqlite_writer_contention_releases_pairing_lock_and_rechecks_unpair` covers the owner |
+| F8 Windows cleanup lock regression | `test_unsupported_platform_has_a_typed_boundary_before_posix_calls` simulates the platform branch and process-local cleanup exclusion; native Windows remains a gap |
+| F9 fixed error reason and host-owned retry decision | `test_short_upstream_failure_is_host_owned_and_retains_fixed_reason`, `test_not_heard_listens_again_only_after_the_matching_drained_receipt` |
+
+The F6 socket test uses a child invoking the production UI registration and
+IPC functions, not a complete `run_ui_server` boot. F7's historical comparison
+substitutes only the saved pre-fix DeviceSessions owner; its failure is a real
+WSS PONG timeout under writer contention, not a missing API. Provider and
+codec fault tests name their doubles. A fixed error allowlist never includes
+upstream response text, and ordinary provider failure is not permanent
+playback ineligibility.

@@ -86,7 +86,7 @@ class ReceiptHarness:
         self.states[rid] = state
         return rid
 
-    def complete(self, rid, body, *, mixed=False, addressed=False):
+    def complete(self, rid, body, *, mixed=False, addressed=False, outcome="completed"):
         """Seed a committed output using real Delivery writers; no execution is simulated."""
         tid = "trn_" + uuid4().hex
         with self.engine.begin() as conn:
@@ -112,7 +112,7 @@ class ReceiptHarness:
             row = messages_service.append(conn, scope_id=None, session_id="ses_main", platform="avibe",
                 author="agent", source="agent", message_type="result", text=body, content={"kind": "result"},
                 metadata={"turn_id": tid, **({"answer_to": parent} if addressed else {})})
-            assert deliveries.terminalize_turn(conn, tid, outcome="completed", settled_by="terminal_result",
+            assert deliveries.terminalize_turn(conn, tid, outcome=outcome, settled_by="terminal_result",
                                                evidence_kind="owner_fixture")["changed"]
         return row
 
@@ -131,6 +131,9 @@ class ReceiptHarness:
 
     async def drain(self, *, rid=None, segments=None):
         envelope = self.conversation.envelope
+        if getattr(envelope, "phase", "prepared") == "prepared":
+            await self.owner.playback(self.peer, self.conversation.id, rid or envelope.request_id,
+                                      envelope.segments if segments is None else segments, phase="started")
         await self.owner.playback(self.peer, self.conversation.id, rid or envelope.request_id,
                                   envelope.segments if segments is None else segments)
 
@@ -158,6 +161,201 @@ async def receipt_owner(tmp_path):
         yield harness
     finally:
         await harness.wakes.close()
+
+
+async def test_unavailable_output_revision_is_skipped_without_settlement_or_web_loss(receipt_owner):
+    h = receipt_owner
+    first = await h.reserve("First")
+    row = h.complete(first, "First result.")
+    second = await h.reserve("Second")
+    h.complete(second, "Second result.")
+    before = h.counts()
+    rid, _ = await h.answer()
+    envelope = h.conversation.envelope
+    args = {"action": "playback_unavailable", "conversation_id": h.conversation.id,
+            "request_id": rid, "segment_ids": envelope.segments, "reason": "audio_too_long"}
+    response = await handle_device_voice(h.controller, new_request("device.voice", args), peer=h.peer)
+    assert response["payload"]["ok"]
+    assert h.conversation.envelope is None
+    assert not h.owner.pending[h.conversation.binding][first].settled_outputs
+    await h.answer()
+    assert h.speech == ["Second result."]
+    await h.drain()
+    assert h.counts() == before
+    # Content revision, not a permanent request ban: an edited result is eligible.
+    with h.engine.begin() as conn:
+        conn.execute(messages.update().where(messages.c.id == row["id"]).values(content_text="Edited result."))
+    await h.answer()
+    assert h.speech == ["Edited result."]
+
+
+@pytest.mark.parametrize("invalid", ["wrong_request", "partial", "reversed", "unknown_reason", "after_start"])
+async def test_unavailable_requires_prepared_exact_envelope(receipt_owner, invalid):
+    h = receipt_owner
+    original = await h.reserve()
+    h.complete(original, "First sentence. Second sentence.")
+    rid, _ = await h.answer()
+    envelope = h.conversation.envelope
+    if invalid == "after_start":
+        await h.owner.playback(h.peer, h.conversation.id, rid, envelope.segments, phase="started")
+    args = {"action": "playback_unavailable", "conversation_id": h.conversation.id,
+            "request_id": str(uuid4()) if invalid == "wrong_request" else rid,
+            "segment_ids": (["s1"] if invalid == "partial" else
+                            ["s2", "s1"] if invalid == "reversed" else envelope.segments),
+            "reason": "timeout" if invalid == "unknown_reason" else "audio_too_long"}
+    response = await handle_device_voice(h.controller, new_request("device.voice", args), peer=h.peer)
+    assert not response["payload"]["ok"]
+    assert h.conversation.envelope is envelope
+    await h.owner.close(h.peer, h.conversation.id)
+    await h.open()
+    await h.answer()
+    assert h.speech == ["First sentence.", "Second sentence."]
+
+
+async def test_playback_preparation_is_not_a_receipt_and_cannot_be_repeated(receipt_owner):
+    h = receipt_owner
+    original = await h.reserve()
+    h.complete(original, "Answer.")
+    rid, _ = await h.answer()
+    envelope = h.conversation.envelope
+    with pytest.raises(ValueError, match="device_playback_mismatch"):
+        await h.owner.playback(h.peer, h.conversation.id, rid, envelope.segments)
+    await h.owner.playback(h.peer, h.conversation.id, rid, envelope.segments, phase="started")
+    with pytest.raises(ValueError, match="device_playback_mismatch"):
+        await h.owner.playback(h.peer, h.conversation.id, rid, envelope.segments, phase="started")
+    assert not h.owner.pending[h.conversation.binding][original].settled_outputs
+    await h.owner.close(h.peer, h.conversation.id)
+    await h.open()
+    await h.answer()
+    assert h.speech == ["Answer."]
+    await h.drain()
+
+
+async def test_audio_budget_with_optional_notice_keeps_the_answer_for_plain_recovery(receipt_owner):
+    h = receipt_owner
+    old = await h.reserve("Old")
+    h.complete(old, "Old answer.")
+    fresh = await h.reserve("Fresh")
+    h.complete(fresh, "Fresh answer.")
+    rid, _ = await h.answer("Fresh", rid=fresh)
+    assert h.speech == ["Fresh answer.", "An earlier result is ready."]
+    envelope = h.conversation.envelope
+    await h.owner.playback_unavailable(h.peer, h.conversation.id, rid, envelope.segments, "audio_too_long")
+    await h.answer("Fresh", rid=fresh)
+    assert h.speech == ["Fresh answer."]
+    assert not h.owner.pending[h.conversation.binding][old].settled_outputs
+    assert not h.owner.pending[h.conversation.binding][fresh].settled_outputs
+
+
+@pytest.mark.parametrize("short", [False, True])
+async def test_short_upstream_failure_is_host_owned_and_retains_fixed_reason(receipt_owner, monkeypatch, short):
+    h = receipt_owner
+    rid = str(uuid4())
+    async def unavailable(*args):
+        raise ValueError("voice_upstream_unavailable")
+    monkeypatch.setattr("core.handlers.device_voice.cloud_audio", unavailable)
+    response = await handle_device_voice(h.controller, new_request("device.voice", {
+        "action": "transcribe", "audio": "provider-fixture", "conversation_id": h.conversation.id,
+        "request_id": rid, "short_clip": short,
+    }), peer=h.peer)
+    if short:
+        assert response["payload"]["ok"] and response["payload"]["outcome"] == "not_heard"
+        _, answer = await h.answer(rid=rid)
+        assert answer["outcome"] == "not_heard" and len(h.speech) == 1
+        await h.drain()
+        _, answer = await h.answer(rid=rid)
+        assert answer["outcome"] == "silent"
+    else:
+        assert not response["payload"]["ok"]
+        assert response["payload"]["reason"] == "voice_upstream_unavailable"
+
+
+@pytest.mark.parametrize(("body", "outcome", "expected"), [
+    ("", "completed", "There is no spoken result. You can check the conversation in Avibe."),
+    ("", "failed", "This request did not finish. You can check its status in Avibe."),
+    ("", "canceled", "This request was cancelled. You can check its status in Avibe."),
+    ("```python\nprint(1)\n```", "completed", "Your result is ready in Avibe."),
+])
+async def test_terminal_copy_depends_on_attributed_output_and_actual_outcome(receipt_owner, body, outcome, expected):
+    h = receipt_owner
+    rid = await h.reserve()
+    h.complete(rid, body, outcome=outcome)
+    await h.answer("Original question", rid=rid)
+    assert h.speech == [expected]
+
+
+async def test_absolute_quick_reply_deadline_bounds_slow_reads_after_admission(receipt_owner, monkeypatch):
+    """A simulated slow commit leaves <300ms; a blocked read must yield a transition."""
+    import time
+    from core.handlers import device_session
+
+    h = receipt_owner
+    original_submit = h.owner.submit
+    clock = SimpleNamespace(time=time.time, monotonic=time.monotonic, monotonic_ns=time.monotonic_ns)
+    monkeypatch.setattr(device_session, "time", clock)
+    async def submit(*args, **kwargs):
+        state = await original_submit(*args, **kwargs)
+        clock.time = lambda: time.time() + 3.7
+        return state
+    cancelled = asyncio.Event()
+    async def blocked_read(*args):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+    monkeypatch.setattr(h.owner, "submit", submit)
+    monkeypatch.setattr(h.owner, "read", blocked_read)
+    await asyncio.wait_for(h.owner.answer(h.peer, h.conversation.id, str(uuid4()), "Question", h.emit,
+                                         deadline=time.time() + .1), .8)
+    assert cancelled.is_set()
+    assert len(h.speech) == 1 and "take care" in h.speech[0]
+
+
+async def test_sqlite_writer_contention_releases_pairing_lock_and_rechecks_unpair(receipt_owner):
+    """A busy writer must not block the pairing reader or admit after unpair."""
+    import time
+
+    h = receipt_owner
+    before = h.counts()
+    conn = h.engine.connect()
+    conn.exec_driver_sql("BEGIN IMMEDIATE")
+    submit = asyncio.create_task(h.owner.submit(h.peer, h.conversation, str(uuid4()), "Question",
+                                                deadline=time.time() + 2))
+    def unpair_between_attempts():
+        with h.store._locked(deadline=time.monotonic() + .3):
+            row = h.store._read()
+            row["binding"] = None
+            row["generation"] += 1
+            h.store._write(row)
+    try:
+        await asyncio.sleep(.05)
+        await asyncio.to_thread(unpair_between_attempts)
+    finally:
+        conn.rollback()
+        conn.close()
+        # Retrieve the failure even if the Store-lock observation itself fails.
+        result = (await asyncio.gather(submit, return_exceptions=True))[0]
+    assert isinstance(result, ValueError) and str(result) == "device_session_unavailable"
+    assert h.counts() == before
+
+
+async def test_admission_expiring_inside_reservation_rolls_back_without_handoff(receipt_owner, monkeypatch):
+    import time
+    from storage import surface_text
+
+    h = receipt_owner
+    before = h.counts()
+    reserve = surface_text.reserve_in
+    entered = []
+    def slow_reservation(*args, **kwargs):
+        result = reserve(*args, **kwargs)
+        entered.append(True)
+        time.sleep(.3)
+        return result
+    monkeypatch.setattr(surface_text, "reserve_in", slow_reservation)
+    with pytest.raises(ValueError, match="deadline_expired"):
+        await h.owner.submit(h.peer, h.conversation, str(uuid4()), "Question", deadline=time.time() + .2)
+    assert entered and h.counts() == before and h.dispatches == []
 
 
 @pytest.mark.parametrize("bad_receipt", ["original_request", "partial", "reordered", "duplicate"])
