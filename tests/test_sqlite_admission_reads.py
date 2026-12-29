@@ -277,13 +277,16 @@ def test_recovery_only_reads_runtime_watch_ids(store, tmp_path):
     mirror = ManagedWatchStore(tmp_path / "watches.json")
     mirror._sqlite = store
     state = {"watches": {key: {"running": False} for key in ids}}
-    service = SimpleNamespace(store=mirror, runtime_store=SimpleNamespace(load_for_recovery=lambda: state))
+    service = ManagedWatchService(
+        controller=SimpleNamespace(), store=mirror, request_store=SimpleNamespace(),
+        runtime_store=SimpleNamespace(load_for_recovery=lambda: state),
+    )
     with _reads(store.engine) as reads:
-        assert ManagedWatchService._inspect_stale_workers(service).recovered
+        assert service._inspect_stale_workers().recovered
         state["watches"] = {"bad": {}}
-        assert not ManagedWatchService._inspect_stale_workers(service).recovered
+        assert not service._inspect_stale_workers().recovered
         state["watches"] = {}
-        assert ManagedWatchService._inspect_stale_workers(service).recovered
+        assert service._inspect_stale_workers().recovered
     batches = [p for sql, p in reads if "FROM run_definitions" in sql]
     assert all(len(params) <= 201 for params in batches)
     assert [key for params in batches for key in params if key != "watch"] == ids
