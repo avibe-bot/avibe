@@ -154,6 +154,8 @@ async def test_of_two_questions_behind_one_wait_the_last_one_counts(talk, ids, t
     ('Write to Li, please.', dict(asks=None), 60, True),  # To somebody he has let it write to: gone at once, and no card.
     ('Write to Li, please.', dict(ago=1), 60, True),  # The card of an earlier question.
     ('Write to Li, please.', dict(bot='research'), 60, True),
+    ('Write to Li, please.', dict(taken_back=True), 60, True),  # Before the card came, or it says so now: not what he had asked for.
+    ('Write to Li, please.', dict(approved=True, taken_back=True), 60, True),
     ('Write to Li, please.', dict(), 201, True),  # More than such a card needs.
     ('Write to Li, please. How is the weather?', dict(), 60, True)])
 async def test_a_mail_on_its_card_is_told(talk, here, asked, mail, length, comes):  # noqa: F811
@@ -175,10 +177,10 @@ async def test_who_asked_in_a_chat_app_does_not_see_the_card(talk, monkeypatch):
         assert closing_slip.lost(conn, turn, 60)[0]
 
 
-def _writes_a_mail(engine, room, *, bot='main', asks='stranger', ago=0, approved=False):
+def _writes_a_mail(engine, room, *, bot='main', asks='stranger', ago=0, approved=False, taken_back=False):
     from datetime import datetime, timedelta, timezone
 
-    from core import mail_sending
+    from core import mail_box, mail_sending
     from core.mail_pins import Binding
 
     now = datetime.now(timezone.utc) - timedelta(hours=ago)
@@ -187,3 +189,6 @@ def _writes_a_mail(engine, room, *, bot='main', asks='stranger', ago=0, approved
         mail_sending._keep(conn, Binding('https://avibe.test', 'here'), 'epoch', 'mail_1', 'letter_1', one, [], 'digest', now, None if room == PERSON else room)
         if approved:
             conn.exec_driver_sql("UPDATE mail_sending SET state='ready', approved_at=?", (now.isoformat(),))
+        if taken_back:
+            [number] = conn.exec_driver_sql("SELECT number FROM mail_numbers WHERE row_id='mail_1'").scalars()
+            assert mail_box.withdraw(conn, bot, number)['ok']

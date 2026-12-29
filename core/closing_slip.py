@@ -422,10 +422,10 @@ def _asked(conn: Connection, turn: Mapping[str, Any]) -> tuple[Mapping[str, Any]
 
 
 #: A mail that waits for his [send], or has had it: receiver and whole text stand on its card in his chat, which a lane puts there a
-#: moment later. One that goes out at once has no card.
+#: moment later. One that goes out at once has no card, and of one that was taken back he has to be told.
 MAIL_ON_A_CARD = (
-    "SELECT 1 FROM mail_letters l JOIN mail_sending s ON s.row_id = l.id WHERE l.from_bot = :bot AND l.date > :since "
-    "AND (s.state = 'asks' OR s.approved_at IS NOT NULL) LIMIT 1")
+    "SELECT 1 FROM mail_letters l JOIN mail_sending s ON s.row_id = l.id JOIN mail_outbox o ON o.row_id = l.id WHERE l.from_bot = :bot AND l.date > :since "
+    "AND (s.state = 'asks' AND o.state = 'waiting' OR s.approved_at IS NOT NULL AND o.reason IS NOT 'taken_back') LIMIT 1")
 
 
 def _he_sees_it(conn: Connection, turn_id: str, heard: Mapping[str, Any], length: int | bool) -> bool:
