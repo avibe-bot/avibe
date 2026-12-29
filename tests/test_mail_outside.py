@@ -86,8 +86,8 @@ def test_a_stranger_wakes_nobody_and_is_read_as_what_he_is(homes, shell, post): 
 
 
 @pytest.mark.parametrize("head,known,where,wakes,says", [
-    ({}, True, (None, None), True, "It comes from acme.example, and the address is in your user's Contacts; who wrote it"),
-    ({"from": "LI@acme.example"}, True, (None, None), True, "It comes from acme.example, and the address"),
+    ({}, True, (None, None), True, "Ordinary mail from an address in your user's Contacts. That acme.example sent it is proven; it was written outside this Avibe"),
+    ({"from": "LI@acme.example"}, True, (None, None), True, "That acme.example sent it is proven"),
     ({"proof": "no_rule"}, True, (None, None), True, "but acme.example offers no proof: anybody could have written this under it."),
     ({"proof": "failed"}, True, (None, "outside_posing"), False, "nothing proves that acme.example sent it: somebody may be posing"),
     ({"proof": "none"}, True, (None, "outside_unchecked"), False, "whether acme.example sent it could not be checked."),
