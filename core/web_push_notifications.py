@@ -104,6 +104,7 @@ class OwnerAuthorizationDecision:
 class _PendingBadgeReconciliation:
     revision: int
     context: AuthorizationContext | None
+    expand_owner: bool
     retry_attempts: int = 0
     delay_seconds: float = BADGE_RECONCILIATION_DELAY_SECONDS
     wakeup: threading.Event = field(default_factory=threading.Event)
@@ -1074,20 +1075,12 @@ def _workspace_principal(route: dict[str, Any]) -> tuple[Any, str]:
     return config, f"remote:{subject}"
 
 
-def _workspace_owner_metadata(conn, principal) -> dict[str, Any]:
-    """Only local reads, including after waiting for another delivery or the issuer."""
+def _stored_remote_owner(conn, config, key: str) -> tuple[AuthorizationContext, str, int]:
+    """Current local evidence only, never the subscription or a previous request."""
     from storage import device_registry, remote_access_authorization_service as grants
     from vibe import remote_access
-    from vibe.network_position import BindingState, binding_state
 
-    config, key = principal
-    latest, _ = _load_notification_config()
-    state = binding_state(latest)
-    if key == "local" and state is BindingState.UNBOUND:
-        return {WEB_PUSH_USER_KEY_METADATA: key}
     cloud = config.remote_access.vibe_cloud
-    if key == "local" or state is not BindingState.BOUND or latest.remote_access.vibe_cloud != cloud:
-        raise _WorkspaceSkip("workspace_binding_changed")
     subject = key.removeprefix("remote:")
     binding = remote_access.device_binding(config)
     generation = grants.instance_binding_generation(
@@ -1104,6 +1097,22 @@ def _workspace_owner_metadata(conn, principal) -> dict[str, Any]:
     if not (context.is_remote and context.is_instance_owner
             and context.instance_access_source == "owner" and context.subject == subject):
         raise _WorkspaceSkip("workspace_not_owner")
+    return context, binding, generation
+
+
+def _workspace_owner_metadata(conn, principal) -> dict[str, Any]:
+    """Only local reads, including after waiting for another delivery or the issuer."""
+    from vibe.network_position import BindingState, binding_state
+
+    config, key = principal
+    latest, _ = _load_notification_config()
+    state = binding_state(latest)
+    if key == "local" and state is BindingState.UNBOUND:
+        return {WEB_PUSH_USER_KEY_METADATA: key}
+    cloud = config.remote_access.vibe_cloud
+    if key == "local" or state is not BindingState.BOUND or latest.remote_access.vibe_cloud != cloud:
+        raise _WorkspaceSkip("workspace_binding_changed")
+    context, binding, generation = _stored_remote_owner(conn, config, key)
     record = web_push_authorization_context_record(key, context)
     if not record:
         raise _WorkspaceSkip("workspace_incomplete_grant")
@@ -1417,12 +1426,48 @@ def _badge_retry_delay(exc: Exception) -> float | None:
     )
 
 
+def _other_owner_badges(reader: str) -> dict[str, AuthorizationContext | None]:
+    from core.web_push import is_native_relay_subscription
+    from storage.db import sqlite_engine_scope
+    from vibe.network_position import BindingState, binding_state
+
+    config, _ = _load_notification_config()
+    if (not _paired_instance_id(config) or binding_state(config) is not BindingState.BOUND
+            or not config.remote_access.vibe_cloud.has_credential("session_secret")):
+        return {}
+    targets: dict[str, AuthorizationContext | None] = {}
+    with sqlite_engine_scope() as engine, engine.connect() as conn:
+        conn.exec_driver_sql("BEGIN")
+        if reader != "local":
+            if not reader.startswith("remote:"):
+                return {}
+            try:
+                _stored_remote_owner(conn, config, reader)
+            except _WorkspaceSkip:
+                return {}
+        keys = {sub["user_key"] for sub in web_push_service.list_enabled(conn) if is_native_relay_subscription(sub)}
+        for key in keys - {reader}:
+            if key == "local":
+                targets[key] = None
+            elif key.startswith("remote:"):
+                try:
+                    targets[key] = _stored_remote_owner(conn, config, key)[0]
+                except _WorkspaceSkip:
+                    continue
+                except Exception:
+                    logger.warning("web push badge: could not verify a remote owner")
+    return targets
+
+
 def schedule_badge_reconciliation(
     user_key: str,
     context: AuthorizationContext | None,
 ) -> None:
     """Coalesce owner badge changes and reconcile them off the request path."""
+    _queue_badge_reconciliation(user_key, context, expand_owner=True)
 
+
+def _queue_badge_reconciliation(user_key: str, context: AuthorizationContext | None, *, expand_owner: bool) -> None:
     user_key = user_key.strip() if isinstance(user_key, str) else ""
     if not user_key:
         return
@@ -1433,11 +1478,13 @@ def schedule_badge_reconciliation(
             _BADGE_RECONCILIATIONS[user_key] = _PendingBadgeReconciliation(
                 revision=1,
                 context=context,
+                expand_owner=expand_owner,
             )
             start_worker = True
         else:
             pending.revision += 1
             pending.context = context
+            pending.expand_owner |= expand_owner
             pending.retry_attempts = 0
             pending.delay_seconds = BADGE_RECONCILIATION_DELAY_SECONDS
             pending.wakeup.set()
@@ -1475,6 +1522,15 @@ def _badge_reconciliation_worker(user_key: str) -> None:
             if pending.revision != revision:
                 continue
             context = pending.context
+            # Consume only the coalesced read. A retry or a sibling wake must not bounce back.
+            expand_owner = pending.expand_owner
+            pending.expand_owner = False
+        if expand_owner:
+            try:
+                for key, owner in _other_owner_badges(user_key).items():
+                    _queue_badge_reconciliation(key, owner, expand_owner=False)
+            except Exception:
+                logger.warning("web push badge: could not find other owner subscriptions")
         retry_after = None
         try:
             retry_after = _reconcile_badge_for_owner(user_key, context)

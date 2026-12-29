@@ -17162,11 +17162,16 @@ def sessions_mark_read(session_id: str):
     counts = dict(marked_unread=marked_unread, unread_counts=unread_counts, unread_by_session=unread_by_session,
                   category_by_session=category_by_session, unread_by_category=unread_by_category, badge_total=current_badge_total)
     if updated:
-        previous = dict(unread_by_session)
-        previous[session_id] = before_target.get(session_id, 0)
-        previous_badge_total = notification_badge_total(
-            split_unread_counts(previous, bot_session_ids=bots), preferences, letters,
-        )
+        # Another owner device may count this category even when the reader muted it.
+        # This is only a wake-up hint; the worker checks current grants before expanding.
+        if user_key == "local" or (authorization_context.is_instance_owner and authorization_context.instance_access_source == "owner"):
+            reconcile = before_target.get(session_id, 0) != unread_by_session.get(session_id, 0)
+        else:
+            previous = dict(unread_by_session)
+            previous[session_id] = before_target.get(session_id, 0)
+            reconcile = current_badge_total != notification_badge_total(
+                split_unread_counts(previous, bot_session_ids=bots), preferences, letters,
+            )
         broker.publish(
             "inbox.unread.changed",
             {
@@ -17176,7 +17181,7 @@ def sessions_mark_read(session_id: str):
                 **counts,
             },
         )
-        if previous_badge_total != current_badge_total:
+        if reconcile:
             try:
                 web_push_notifications.schedule_badge_reconciliation(
                     user_key,
