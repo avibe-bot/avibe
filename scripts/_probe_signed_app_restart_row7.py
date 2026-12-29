@@ -1269,6 +1269,7 @@ def run_signed_release(
         "restart_cycles": [],
         "supervisor_kill_while_parked": None,
         "long_drain_over_60s": None,
+        "opencode_hub_crash_lost_gateway": None,
         "timings_summary": {},
         "error": None,
     }
@@ -1682,6 +1683,191 @@ def run_signed_release(
             f"[{label}] long_drain_over_60s: PASS drain={drain_elapsed_s:.2f}s "
             f"parked_self_exit={parked_self_exit_s}s fallback_ready={cold_fallback_ready_s:.3f}s"
         )
+
+        # Scenario 4 (#6932): Service SIGKILL while OpenCode through Model Hub survives mid-command.
+        # On rc42, the restored poll detects the lost old Model Hub gateway on first failed retry,
+        # aborts and ends the old Turn without re-running its effect, and runs the waiting follow-up
+        # message to its last word through the new Model Hub gateway.
+        if label == "candidate" and with_opencode and oc_sid is not None:
+            crash_stage = oc_helper.stage_opencode_mid_command(
+                label=f"{label}_hubcrash",
+                api=api,
+                upstream=upstream,
+                avibe_home=avibe_home,
+                work_dir=oc_work_dir,
+                oc_sid=oc_sid,
+                expect_checkpoint=True,
+                start_timeout=90.0,
+            )
+            try:
+                log_path = avibe_home / "logs" / "vibe_remote.log"
+                log_off = log_path.stat().st_size if log_path.is_file() else 0
+                old_pid = int(current_state["service_pid"])
+                ui_pid_before = int(current_state["ui_pid"])
+                _log(
+                    f"[{label}] #6932 crash test: SIGKILL service pid={old_pid} "
+                    f"(opencode pids={crash_stage.pre_cut_server_pids}, ui_pid={ui_pid_before})"
+                )
+                os.kill(old_pid, signal.SIGKILL)
+                wait_until(
+                    lambda: not psutil.pid_exists(old_pid)
+                    or psutil.Process(old_pid).status() == psutil.STATUS_ZOMBIE,
+                    timeout=15.0,
+                    interval=0.05,
+                    label="service_exit_after_sigkill_hubcrash",
+                )
+                surviving_after_kill = [
+                    p
+                    for p in crash_stage.pre_cut_server_pids
+                    if psutil.pid_exists(p) and psutil.Process(p).status() != psutil.STATUS_ZOMBIE
+                ]
+                if not surviving_after_kill:
+                    raise Row7Error("hubcrash_opencode_did_not_survive_service_sigkill")
+
+                # Allow avibe-desktop up to 4s to auto-respawn; otherwise start cleanly via CLI.
+                auto_respawned = False
+                dl_auto = time.monotonic() + 4.0
+                while time.monotonic() < dl_auto:
+                    c_now = inspect_case_processes(case_root, tracker=tracker)
+                    if any(p != old_pid for p in c_now.service_pids):
+                        auto_respawned = True
+                        break
+                    time.sleep(0.2)
+                if not auto_respawned:
+                    cp_start = run_bundled_vibe(
+                        ["start"], bundled_python=bundled_python, cli_env=cli_env, timeout=120.0
+                    )
+                    if cp_start.returncode != 0:
+                        raise Row7Error(
+                            f"hubcrash_start_failed:{cp_start.returncode}:{cp_start.stderr.strip()[:200]}"
+                        )
+
+                current_state = verify_post_step_invariants(
+                    case_root=case_root,
+                    avibe_home=avibe_home,
+                    api=api,
+                    expected_app_pid=app_pid,
+                    expected_version=spec.package_version,
+                    expected_runtime_id=ref["runtime_id"],
+                    tracker=tracker,
+                    old_service_pid=old_pid,
+                )
+                owned_pids.update((int(current_state["service_pid"]), int(current_state["ui_pid"])))
+                ui_pid_after = int(current_state["ui_pid"])
+
+                # Wait briefly for restore_active_polls() to reattach, then let the surviving bash tool finish
+                # so OpenCode contacts the dead old Model Hub gateway port.
+                time.sleep(2.5)
+                t_rel = time.monotonic()
+                crash_stage.cut_release_file.write_text("released\n", encoding="utf-8")
+
+                if not crash_stage.queued_plan.completed.wait(timeout=120.0):
+                    st_dbg = api.call("GET", f"/api/sessions/{oc_sid}/turn-state")
+                    raise Row7Error(
+                        f"hubcrash_queued_timeout:state={st_dbg} "
+                        f"cut_hits={crash_stage.cut_plan.tool_call_hits}/{crash_stage.cut_plan.final_answer_hits} "
+                        f"q_hits={crash_stage.queued_plan.tool_call_hits}/{crash_stage.queued_plan.final_answer_hits}"
+                    )
+                settle_s = round(time.monotonic() - t_rel, 3)
+
+                def _oc_idle() -> bool:
+                    st = api.call("GET", f"/api/sessions/{oc_sid}/turn-state")
+                    return (
+                        st.get("foreground") == "idle"
+                        and st.get("in_flight") is False
+                        and st.get("pending_input_count") == 0
+                    )
+
+                wait_until(_oc_idle, timeout=60.0, interval=0.25, label="hubcrash_oc_idle")
+                if upstream.failed:
+                    raise Row7Error(f"hubcrash_upstream_failed:{upstream.failure_reasons[:4]}")
+
+                cut_eff = [
+                    ln
+                    for ln in crash_stage.cut_effect_file.read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+                q_eff = [
+                    ln
+                    for ln in crash_stage.queued_effect_file.read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+                if len(cut_eff) != 1 or crash_stage.cut_plan.tool_call_hits != 1 or crash_stage.cut_plan.final_answer_hits != 0:
+                    raise Row7Error(
+                        f"hubcrash_cut_mismatch:eff={len(cut_eff)} hits={crash_stage.cut_plan.tool_call_hits}/{crash_stage.cut_plan.final_answer_hits}"
+                    )
+                if len(q_eff) != 1 or crash_stage.queued_plan.tool_call_hits != 1 or crash_stage.queued_plan.final_answer_hits != 1:
+                    raise Row7Error(
+                        f"hubcrash_queued_mismatch:eff={len(q_eff)} hits={crash_stage.queued_plan.tool_call_hits}/{crash_stage.queued_plan.final_answer_hits}"
+                    )
+
+                with ro_sqlite(avibe_home) as conn:
+                    cut_row = conn.execute(
+                        "SELECT state, terminal_outcome FROM session_turns WHERE id = ?",
+                        (crash_stage.cut_turn_id,),
+                    ).fetchone()
+                    active_polls = int(
+                        conn.execute(
+                            "SELECT count(*) FROM runtime_records WHERE record_type = 'active_poll'"
+                        ).fetchone()[0]
+                    )
+                    rem_ckpt = int(
+                        conn.execute(
+                            "SELECT count(*) FROM runtime_records "
+                            "WHERE record_type = 'turn_resume_checkpoint' AND record_key = ?",
+                            (crash_stage.cut_turn_id,),
+                        ).fetchone()[0]
+                    )
+                    q_res = conn.execute(
+                        "SELECT content_text FROM messages "
+                        "WHERE session_id = ? AND type = 'result' AND content_text LIKE ?",
+                        (oc_sid, f"%{crash_stage.queued_plan.answer}%"),
+                    ).fetchall()
+                if cut_row is None or cut_row["state"] != "terminal":
+                    raise Row7Error(f"hubcrash_cut_not_terminal:{dict(cut_row) if cut_row else None}")
+                if active_polls != 0 or rem_ckpt != 0 or len(q_res) != 1:
+                    raise Row7Error(
+                        f"hubcrash_db_mismatch:active_polls={active_polls} rem_ckpt={rem_ckpt} q_res={len(q_res)}"
+                    )
+
+                new_log = ""
+                if log_path.is_file():
+                    with log_path.open("rb") as fh:
+                        fh.seek(min(log_off, log_path.stat().st_size))
+                        new_log = fh.read().decode("utf-8", errors="replace")
+                lost_gw_logged = "asks the Model Hub gateway of an earlier start; ending its turn" in new_log
+                if not lost_gw_logged:
+                    raise Row7Error("hubcrash_missing_lost_gateway_log")
+
+                evidence["opencode_hub_crash_lost_gateway"] = {
+                    "ok": True,
+                    "opencode_pids_survived_sigkill": surviving_after_kill,
+                    "auto_respawned_by_desktop": auto_respawned,
+                    "ui_pid_before": ui_pid_before,
+                    "ui_pid_after": ui_pid_after,
+                    "ui_pid_kept": ui_pid_before == ui_pid_after,
+                    "release_to_queued_complete_s": settle_s,
+                    "lost_gateway_logged": lost_gw_logged,
+                    "cut_turn_id": crash_stage.cut_turn_id,
+                    "cut_terminal_outcome": str(cut_row["terminal_outcome"]),
+                    "cut_effect_count": len(cut_eff),
+                    "cut_prompt_hits": crash_stage.cut_plan.tool_call_hits,
+                    "cut_final_hits": crash_stage.cut_plan.final_answer_hits,
+                    "queued_effect_count": len(q_eff),
+                    "queued_answer_count": len(q_res),
+                    "active_polls_after": active_polls,
+                    "checkpoint_remaining": rem_ckpt,
+                }
+                _log(
+                    f"[{label}] #6932 opencode_hub_crash_lost_gateway: PASS "
+                    f"survived_pids={surviving_after_kill} settle={settle_s:.3f}s "
+                    f"cut_outcome={cut_row['terminal_outcome']} ui_pid_kept={ui_pid_before == ui_pid_after}"
+                )
+            finally:
+                try:
+                    crash_stage.cut_release_file.write_text("released\n", encoding="utf-8")
+                except OSError:
+                    pass
 
         evidence["ok"] = True
         return evidence
