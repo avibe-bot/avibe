@@ -128,7 +128,11 @@ export interface LetterSentRequest {
 /** A partner on another Avibe of his, by the name it writes from. */
 export interface OwnPartner {
   name: string;
+  /** What it is called there. */
   display: string | null;
+  /** His own name and remark for it. Of this Avibe alone: that other one never hears of them. */
+  called?: string | null;
+  remark?: string | null;
   last: string | null;
   with: FriendDealing[];
 }
@@ -303,7 +307,7 @@ const parseKeyChanged = (raw: unknown): FriendKeyChanged | null => {
 const parseOwnPartner = (raw: unknown): OwnPartner | null => {
   const name = isRecord(raw) ? nonEmptyStr(raw.name) : null;
   if (!isRecord(raw) || !name) return null;
-  return { name, display: nonEmptyStr(raw.display), last: nullableStr(raw.last), with: parseItems(raw.with, parseFriendDealing) };
+  return { name, display: nonEmptyStr(raw.display), called: nonEmptyStr(raw.called), remark: nonEmptyStr(raw.remark), last: nullableStr(raw.last), with: parseItems(raw.with, parseFriendDealing) };
 };
 
 export function parseOwnAvibe(raw: unknown): OwnAvibe | null {
@@ -661,13 +665,15 @@ export function createFriendsClient() {
         const entry = parseLetterFriend(raw);
         return entry?.outside ? entry : null;
       }),
-    editFriend: ({ id, name, remark }: { id: string; name?: string; remark?: string }) =>
+    /** `partner`: of an Avibe of his own the one that he means, by the name it writes from. */
+    editFriend: ({ id, name, remark, partner }: { id: string; name?: string; remark?: string; partner?: string }) =>
       postParsed(
         '/api/mail/friends/edit',
         {
           id,
           ...(name !== undefined ? { name } : {}),
           ...(remark !== undefined ? { remark } : {}),
+          ...(partner !== undefined ? { partner } : {}),
         },
         parseFriendsEditOutcome,
       ),

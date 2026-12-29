@@ -225,7 +225,6 @@ describe('「我的实例」', () => {
     fireEvent.click(rows[1].closest('button')!);
     expect(at()).toBe('/contacts?friend=own-studio&name=main');
     expect(screen.getByText('你另一台 Avibe 上的伙伴 · studio')).toBeTruthy();
-    expect(screen.queryByText('改名字和备注')).toBeNull();
     expect(screen.queryByRole('button', { name: '更多操作' })).toBeNull();
 
     fireEvent.click(rows[0].closest('button')!);
@@ -233,6 +232,31 @@ describe('「我的实例」', () => {
     fireEvent.click(screen.getByText('发布负责人', { selector: '[data-contact-handle^="dealing"] *, [data-contacts-detail] *' }));
     await waitFor(() => expect(at()).toBe('/contacts?view=mail&friend=own-studio&name=ops&with=release'));
     await waitFor(() => expect(asked('/api/mail/threads?').at(-1)![0]).toBe('/api/mail/threads?box=all&card=own-studio&name=ops&bot=release'));
+  });
+
+  it('gets a name and a remark of his, each partner its own, and nothing else of that Avibe', async () => {
+    start({ own: [STUDIO] }, { initialEntry: '/contacts?friend=own-studio&name=main' });
+    fireEvent.click(await screen.findByRole('button', { name: '改名字和备注' }));
+    const [name, remark] = within(await screen.findByRole('dialog')).getAllByRole('textbox') as HTMLInputElement[];
+    expect([name.value, name.placeholder]).toEqual(['', '小助手']);
+    fireEvent.change(name, { target: { value: '公司那台' } });
+    fireEvent.change(remark, { target: { value: '大屏幕那台' } });
+    fireEvent.click(screen.getByRole('button', { name: '存' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(asked('/api/mail/friends/edit').map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ id: 'own-studio', partner: 'main', name: '公司那台', remark: '大屏幕那台' }]);
+    expect(screen.getByRole('heading', { name: '公司那台' })).toBeTruthy();
+    expect(screen.getByText('大屏幕那台')).toBeTruthy();
+    const rows = document.querySelector('[data-contacts-kind="own"]')!;
+    expect(rows.querySelector('[data-contact-handle="own-studio:main"]')!.textContent).toMatch(/公司那台.*studio/);
+    expect(rows.querySelector('[data-contact-handle="own-studio:ops"]')!.textContent).toMatch(/ops ?studio/);
+  });
+
+  it.each([
+    ['its own name and its Avibe, for many have the same one', undefined, '小助手 · studio'],
+    ['his name alone', '公司那台', '公司那台'],
+  ])('stands over its letters under %s', async (_, called, head) => {
+    start({ own: [{ ...STUDIO, names: [{ ...STUDIO.names[0], called }, STUDIO.names[1]] }] }, { initialEntry: '/contacts?view=mail&friend=own-studio&name=main' });
+    expect(await screen.findByText(head)).toBeTruthy();
   });
 
   it('stands on the card of the partner here that writes with one of them, and leads to those letters', async () => {

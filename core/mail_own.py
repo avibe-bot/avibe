@@ -26,9 +26,9 @@ OWN = "@own"
 #: What is kept of an Avibe by its number, in ``mail_friend_work``: a question for him, his "not mine" for good, the key of
 #: one that left, one that is missing just now, one without a mailbox, the names it told, what it was told, what it is owed,
 #: that he has heard of it, who of his has said "not mine" of whom ("sender named", for that counts once), and who had added it, of one that he had made a friend before. Such a one is never lost by what avibe.bot says: every way
-#: out of the group leads back to the friend it was.
-ASK, NO, LEFT, AWAY, NONE, NAMES, TOLD, OWED, SAID, WORD, HAND = (
-    "own_ask", "own_no", "own_left", "own_away", "own_none", "own_names", "own_told", "own_owed", "own_said", "own_word", "own_hand")
+#: out of the group leads back to the friend it was. CALLED: his own name and remark for one partner there ("number name"). What that Avibe tells anew never touches it, and it is never told to anybody.
+ASK, NO, LEFT, AWAY, NONE, NAMES, TOLD, OWED, SAID, WORD, HAND, CALLED = (
+    "own_ask", "own_no", "own_left", "own_away", "own_none", "own_names", "own_told", "own_owed", "own_said", "own_word", "own_hand", "own_called")
 MISSING = timedelta(hours=24)
 AGAIN = timedelta(hours=1)  # The names are told again to one that has not got them, but not more often.
 MOST = 100  # Entries and questions together, whatever avibe.bot names, and so many names of one Avibe.
@@ -83,8 +83,9 @@ def waits(conn, scope) -> list[str]:
     return _agreed(conn, scope) + [f"{to} {row.id}" for row in owed if (to := row.slot.split(" ")[0]) in there]
 
 
-def _drop_owed(conn, scope, instance) -> None:
-    conn.execute(work.delete().filter_by(**scope, kind=OWED).where(work.c.slot.startswith(instance + " ", autoescape=True)))
+def _drop_each(conn, scope, instance, *kinds) -> None:
+    """Of those that are kept by "number something"."""
+    conn.execute(work.delete().filter_by(**scope).where(work.c.kind.in_(kinds), work.c.slot.startswith(instance + " ", autoescape=True)))
 
 
 class OwnAvibes:
@@ -172,7 +173,7 @@ class OwnAvibes:
     def _forget(self, conn, row) -> None:
         self.book.remove_in(conn, row)
         _drop(conn, self.scope, row.instance_id, AWAY, NAMES, TOLD)
-        _drop_owed(conn, self.scope, row.instance_id)
+        _drop_each(conn, self.scope, row.instance_id, OWED)  # What he calls its partners stays, for it may come back.
         mail_key_notices.settle(conn, self.scope, "own:" + row.instance_id)
 
     def _move_in(self, conn, row, now, *, told: bool) -> None:
@@ -193,7 +194,7 @@ class OwnAvibes:
         conn.execute(friends.update().filter_by(**self.scope, instance_id=row.instance_id).values(
             added_by=before.get("added_by"), same_owner=False, name=row.name or before.get("name"), display_name=row.display_name or before.get("display_name")))
         _drop(conn, self.scope, row.instance_id, AWAY, NAMES, TOLD, HAND)
-        _drop_owed(conn, self.scope, row.instance_id)
+        _drop_each(conn, self.scope, row.instance_id, OWED)
         mail_key_notices.settle(conn, self.scope, "own:" + row.instance_id)
         grants.changed(conn)
 
@@ -345,6 +346,7 @@ class OwnAvibes:
                     mail_lines.enqueue(conn, bot, NOT_HIS.format(avibe=label))
             self._forget(conn, entry)
         _drop(conn, self.scope, instance, ASK, LEFT, NONE)
+        _drop_each(conn, self.scope, instance, CALLED)
         grants._put(conn, self.scope, NO, instance, dict(label=label, key_id=entry.key_id if entry else asked.get("key_id"), wary=True), now)
         grants._put(conn, self.scope, "blocked", instance, dict(label=label, address=names[0]["name"] if names else "main", name=None), now)
         mail_quiet._hush(conn, self.scope, instance)
@@ -362,7 +364,7 @@ class OwnAvibes:
             hand = grants._entry(conn, self.scope, HAND, row.instance_id) is not None
             self._friend_again(conn, row) if hand else self._forget(conn, row)
         conn.execute(work.delete().filter_by(**self.scope).where(work.c.kind.in_(
-            (ASK, NO, LEFT, AWAY, NONE, NAMES, TOLD, OWED, SAID, WORD, HAND))
+            (ASK, NO, LEFT, AWAY, NONE, NAMES, TOLD, OWED, SAID, WORD, HAND, CALLED))
             | (work.c.kind == mail_key_notices.KIND) & work.c.slot.startswith("own:", autoescape=True)))
         grants.changed(conn)
 
@@ -467,22 +469,54 @@ def _names(said) -> list[dict]:
     return list(found.values())
 
 
-def partners(conn, scope) -> list[tuple[str, str, str]]:
-    """(Avibe, name, what it is called there), of each partner in the group that is called something."""
+def _his(conn, scope) -> dict[tuple[str, str], dict]:
+    """(Avibe, name) -> what he calls that partner, and his remark."""
+    return {tuple(row.slot.split(" ", 1)): _data(row) for row in conn.execute(select(work).filter_by(**scope, kind=CALLED))}
+
+
+def _shown(conn, scope):
+    """(entry, partner, what it stands under where one line has to tell it from everybody): his name for it, else its own and its Avibe's,
+    for many a main partner has the same one."""
     names = {row.slot: _data(row)["names"] for row in conn.execute(select(work).filter_by(**scope, kind=NAMES))}
-    return [(row.instance_id, each["name"], each["display"]) for row in conn.execute(_own(scope)) for each in names.get(row.instance_id, []) if each["display"]]
+    his = _his(conn, scope)
+    for row in conn.execute(_own(scope)).all():
+        for each in names.get(row.instance_id, []):
+            own = his.get((row.instance_id, each["name"]), {}).get("name")
+            yield row, each["name"], own or (f"{each['display']} · {row.label}" if each["display"] else None)
+
+
+def partners(conn, scope) -> list[tuple[str, str, str]]:
+    """(Avibe, name, what a row calls it), of each partner in the group that is called something."""
+    return [(row.instance_id, name, shown) for row, name, shown in _shown(conn, scope) if shown]
 
 
 def called(conn, scope) -> dict[str, dict]:
-    """By the entry of each Avibe in the group: what its partners are called there. What he once called a friend was one of them, not all."""
-    names = {row.slot: _data(row)["names"] for row in conn.execute(select(work).filter_by(**scope, kind=NAMES))}
-    return {row.entry_id: {each["name"]: each["display"] for each in names.get(row.instance_id, [])} for row in conn.execute(_own(scope))}
+    """By the entry of each Avibe in the group: what its partners are called. What he once called a friend was one of them, not all."""
+    found = {entry: {} for entry in conn.scalars(_own(scope).with_only_columns(friends.c.entry_id))}
+    for row, name, shown in _shown(conn, scope):
+        found[row.entry_id][name] = shown
+    return found
+
+
+def call(conn, scope, row, name: str, data: dict) -> None:
+    """His name and remark for one partner there. Empty: its own name again."""
+    told = _data(grants._entry(conn, scope, NAMES, row.instance_id)).get("names", [])
+    slot = f"{row.instance_id} {name}"
+    before = _data(grants._entry(conn, scope, CALLED, slot))
+    if not before and name not in [each["name"] for each in told]:
+        raise MailError("changed")
+    now = dict(name=data.get("name", before.get("name")) or None, remark=data.get("remark", before.get("remark")) or None)
+    if any(now.values()):
+        grants._put(conn, scope, CALLED, slot, now, mail._now())
+    else:
+        _drop(conn, scope, slot, CALLED)
+    grants.changed(conn)
 
 
 def listed(conn, scope, dealings) -> tuple[list[dict], list[dict]]:
     """For the page: the group, and the questions. ``dealings``: with whom here each partner there has written."""
     rest, hand = resting(conn, scope), set(conn.scalars(select(work.c.slot).filter_by(**scope, kind=HAND)))
-    names = {row.slot: _data(row)["names"] for row in conn.execute(select(work).filter_by(**scope, kind=NAMES))}
+    names, his = {row.slot: _data(row)["names"] for row in conn.execute(select(work).filter_by(**scope, kind=NAMES))}, _his(conn, scope)
     group = []
     for row in conn.execute(_own(scope)).all():
         if row.instance_id in rest:
@@ -490,7 +524,8 @@ def listed(conn, scope, dealings) -> tuple[list[dict], list[dict]]:
         partners = []
         for each in names.get(row.instance_id, []):
             people = dealings.get((row.instance_id, each["name"]), [])
-            partners.append(dict(each, last=people[0]["last"] if people else None, **{"with": people}))
+            mine = his.get((row.instance_id, each["name"]), {})
+            partners.append(dict(each, called=mine.get("name"), remark=mine.get("remark"), last=people[0]["last"] if people else None, **{"with": people}))
         group.append(dict(id=row.entry_id, avibe=row.label, since=row.since, state=row.state, last=max((p["last"] or "" for p in partners), default="") or None,
                           friend=row.instance_id in hand,  # He had added it himself, and it stays that whatever he answers.
                           key_changed=dict(on=row.key_changed, ask_at=None) if row.key_changed else None,

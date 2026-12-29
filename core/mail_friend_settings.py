@@ -332,7 +332,7 @@ class Target:
 
 def validate(action, data):
     keys = {"add": {"address", "name", "note", "confirmed"}, "answer": {"id", "answer", "confirmed"},
-            "edit": {"id", "name", "remark"}, "find": {"address"}, "again": {"id", "confirmed"},
+            "edit": {"id", "name", "remark", "partner"}, "find": {"address"}, "again": {"id", "confirmed"},
             "read": {"id", "bot", "at"}, "hand_over": {"id", "all", "thread"}, "fetch": {"id", "n"}, "own": {"id", "answer"}, "letters": {"box", "card", "bot", "before", "like", "name", "q"},
             "threads": {"box", "card", "bot", "pages", "like", "name", "q"}, "thread": {"id", "before", "alone"}, "decide": {"id", "answer", "digest"}}.get(action, {"id"})
     listing = action in ("letters", "threads")
@@ -345,7 +345,7 @@ def validate(action, data):
                                          or "before" in data and not all(data["before"].partition("|"))
                                          or "pages" in data and not re.fullmatch("[1-9][0-9]{0,2}", data["pages"])))
             or (action in ("add", "find") and "address" not in data)
-            or (action == "edit" and not data.keys() & {"name", "remark"})
+            or (action == "edit" and (not data.keys() & {"name", "remark"} or not re.fullmatch("[a-z0-9-]{2,32}", data.get("partner", "main"))))
             or (action == "read" and not data.get("bot"))
             or (action == "fetch" and not re.fullmatch("[0-9]", data.get("n", "")))
             or ("name" in data and listing and ("card" not in data or not re.fullmatch("[a-z0-9-]{2,32}", data["name"])))
@@ -494,6 +494,11 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
         return mail_people.entry(mail_people.find(conn, book.scope, uid))
     elif action == "edit":
         row = _listed(conn, book, uid, (*grants._ACTIVE, "no_answer"))
+        if (row.added_by == mail_own.OWN) != ("partner" in data):  # A friend is one entry. Of his own Avibes each partner is.
+            raise MailError("invalid_request")
+        if "partner" in data:
+            mail_own.call(conn, book.scope, row, data["partner"], data)
+            return {}
         conn.execute(friends.update().filter_by(**book.scope, entry_id=uid).values(
             nickname=data.get("name", row.nickname) or None, remark=data.get("remark", row.remark) or None))
         grants.changed(conn)

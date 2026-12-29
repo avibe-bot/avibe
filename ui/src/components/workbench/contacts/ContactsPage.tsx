@@ -1065,7 +1065,7 @@ export function ContactsPage({
           botForHandle={botForHandle}
           onOpenLetters={(bot) => openMail({ card: targetId, name: partnerName, bot })}
           onOpenAllLetters={() => openMail({ card: targetId, name: partnerName })}
-          onEditFriend={friendsState.editFriend}
+          onEditFriend={!ownMatch ? friendsState.editFriend : partnerName ? (input) => friendsState.editFriend({ ...input, partner: partnerName }) : undefined}
           onRemoveFriend={handleRemoveFriend}
           onBlockFriend={friendsState.blockFriend}
           onBack={!isDesktop ? handleBackToList : undefined}

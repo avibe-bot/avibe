@@ -387,13 +387,23 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       rt.emitMutated();
       return { ...entry, by: { ...entry.by } };
     },
-    editFriend: async ({ id, name, remark }): Promise<FriendsEditOutcome> => {
+    editFriend: async ({ id, name, remark, partner }): Promise<FriendsEditOutcome> => {
       rt.checkRefusal('edit', makeError);
       if (name !== undefined && (Array.from(name).length > FRIEND_NAME_MAX_LENGTH || hasControlChar(name))) {
         throw makeError(422, { error: 'invalid_request' });
       }
       if (remark !== undefined && (Array.from(remark).length > FRIEND_REMARK_MAX_LENGTH || hasControlChar(remark))) {
         throw makeError(422, { error: 'invalid_request' });
+      }
+      const own = state.own?.find((o) => o.id === id);
+      if (own) {
+        // Of his own Avibes each partner is an entry; only a friend is one as a whole.
+        const each = own.names.find((n) => n.name === partner);
+        if (!each) throw partner === undefined ? makeError(422, { error: 'invalid_request' }) : makeError(409, { error: 'changed' });
+        if (name !== undefined) each.called = name.trim() || null;
+        if (remark !== undefined) each.remark = remark.trim() || null;
+        rt.emitMutated();
+        return { kind: 'empty' };
       }
       const friendIndex = state.friends.findIndex((f) => f.id === id);
       if (friendIndex !== -1) {
@@ -764,6 +774,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
             id: String(body.id ?? ''),
             ...(typeof body.name === 'string' ? { name: body.name } : {}),
             ...(typeof body.remark === 'string' ? { remark: body.remark } : {}),
+            ...(typeof body.partner === 'string' ? { partner: body.partner } : {}),
           });
           return outcome.kind === 'empty' ? {} : outcome.entry;
         });

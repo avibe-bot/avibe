@@ -367,8 +367,8 @@ def test_a_friend_he_had_added_moves_in_and_every_way_out_leads_back(homes, his)
     his.relay.owned["One"] = "he"
     his.rounds(5)
     assert _friend(his, "Two") == ([], own) and _api(his, "Two")["own"][0]["names"]  # Told again, though One had told them before.
-    # What he called his friend was one of them: each partner there stands under the name it has there.
-    told = {each["name"]: each["display"] for each in _api(his, "Two")["own"][0]["names"]}["alice"]
+    # What he called his friend was one of them: each partner there stands under the name it has there, and its Avibe's beside it.
+    told = {each["name"]: each["display"] and f"{each['display']} · one" for each in _api(his, "Two")["own"][0]["names"]}["alice"]
     assert called() == [(told, "alice@one")] and _api(his, "Two", "read", id="entry", bot="bob")["friend"]["name"] == told != "Harbor"
     # His own "not mine", said truly: the friend stays, its letters too, and nobody is told anything about it.
     again = _api(his, "Two", "own", id="entry", answer="not_mine")
@@ -794,6 +794,55 @@ def test_what_is_older_is_of_the_same_partner_there(his):
         conn.execute(L.update().filter_by(id=rows[1]["id"]).values(from_addr="alice@one-before.avibe.email"))
     assert _api(his, "Two", "read", id=entry["id"], bot="bob", at=rows[0]["id"])["more"] == 1
     assert _api(his, "Two", "read", id=entry["id"], bot="bob", at=rows[1]["id"])["more"] == 0
+
+
+def test_he_gives_the_partners_of_his_other_avibes_names_of_his_own(his):
+    """The owner, 12-29: every main partner is called the same, so with three Avibes he finds nobody."""
+    his.rounds(5)
+    _write(his, "One", "ses_alice", "bob", "two", "hello")
+    entry, _ = _group(his, "Two")[0][0], _tells(his, dict(name="alice", display="Vibey"), dict(name="bob", display="Vibey"), dict(name="dave", display=None))
+    names = lambda: {each["name"]: (each["called"], each["display"], each["remark"]) for each in _group(his, "Two")[0][0]["names"]}  # noqa: E731
+    shown = lambda: (_api(his, "Two", "letters")["letters"][0]["who"]["name"], _api(his, "Two", "read", id=entry["id"], bot="bob")["friend"]["name"])  # noqa: E731
+    call = lambda status=200, **more: _api(his, "Two", "edit", status, id=entry["id"], **more)  # noqa: E731
+    found = lambda word: len(_api(his, "Two", "letters", q=word)["letters"])  # noqa: E731
+    assert names() == dict(alice=(None, "Vibey", None), bob=(None, "Vibey", None), dave=(None, None, None)) and shown() == ("Vibey · one", "Vibey · one") and found("vibey") == 1
+    assert call(partner="alice", name="Office", remark="the big screen") == {} and call(partner="bob", name="Shop") == {} and call(partner="dave", remark="who is that") == {}
+    assert names() == dict(alice=("Office", "Vibey", "the big screen"), bob=("Shop", "Vibey", None), dave=(None, None, "who is that"))
+    assert shown() == ("Office", "Office") and (found("office"), found("vibey"), found("shop")) == (1, 0, 0)
+    # That Avibe tells its names anew, and his stay.
+    _tells(his, dict(name="alice", display="Vibey II"), dict(name="bob", display="Vibey"))
+    assert names() == dict(alice=("Office", "Vibey II", "the big screen"), bob=("Shop", "Vibey", None))
+    # The partners here know whom he means by it, and nothing of it leaves this Avibe.
+    with his.use("Two").engine.connect() as conn:
+        group, scope = {}, mail_own.OwnAvibes(grants.Friends(his.store("Two"))).scope
+        mail_box.describe(conn, {}, "bob", group=group)
+        assert mail_box.shown_names(conn, scope, ["alice@one", "alice@one.avibe.email", "dave@one", "nobody@one", "alice@three", "li@acme.example"]) == {
+            "alice@one": "Office", "alice@one.avibe.email": "Office", "dave@one": None, "nobody@one": None, "alice@three": None, "li@acme.example": None}
+        assert "Office" not in str(mail_own.OwnAvibes(grants.Friends(his.store("Two"))).due())
+    assert _friends_section(group["friends"]).splitlines()[1:] == ['  alice@one  your user calls it "Office"', '  bob@one  your user calls it "Shop"']
+    assert _friends_section(dict(items=[dict(address="qa@harbor", state="friend", called="Li")])).splitlines()[1] == '  qa@harbor  friend, your user calls it "Li"'
+    # Empty is its own name again. A partner that is not there, and an entry without one, change nothing.
+    assert call(partner="alice", name="") == {} and names()["alice"] == (None, "Vibey II", "the big screen") and shown()[0] == "Vibey II · one"
+    assert call(partner="alice", remark="") == {} and call(409, partner="nobody", name="x") and call(422, name="x") and call(422, partner="a b", name="x") and call(422, partner="alice")
+    with his.use("Two").engine.connect() as conn:
+        assert conn.scalars(select(W.c.slot).filter_by(kind=mail_own.CALLED)).all() == ["One bob"]
+    # It leaves and comes back: he has not to say it again. Once he has said that it is not his, or this Avibe is somebody else's, nothing of it is left.
+    his.relay.owned["One"] = "nobody"
+    his.rounds(1, "Two"), his.rounds(1, "Two", seconds=25 * 3600)
+    assert not _group(his, "Two")[0]
+    his.relay.owned["One"] = "he"
+    his.rounds(6)
+    assert [each["called"] for each in _group(his, "Two")[0][0]["names"] if each["name"] == "bob"] in ([], ["Shop"])
+    with his.use("Two").engine.connect() as conn:
+        assert conn.scalars(select(W.c.slot).filter_by(kind=mail_own.CALLED)).all() == ["One bob"]
+    _api(his, "Two", "own", id=_group(his, "Two")[0][0]["id"], answer="not_mine")
+    with his.use("Two").engine.connect() as conn:
+        assert not conn.scalars(select(W.c.slot).filter_by(kind=mail_own.CALLED)).all()
+
+
+def _tells(his, *names):
+    with his.use("Two").engine.begin() as conn:
+        conn.execute(W.update().filter_by(kind="own_names", slot="One").values(payload_json=json.dumps(dict(names=names))))
 
 
 def test_a_friend_that_moved_in_stands_once_in_the_partners_list(homes, his):  # noqa: F811
