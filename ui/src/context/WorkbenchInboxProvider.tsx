@@ -3,8 +3,9 @@ import type { ReactNode } from 'react';
 import i18n from 'i18next';
 
 import { ApiError, INBOX_READ_CACHE_TTL_MS, useApi } from './ApiContext';
-import type { InboxSession } from './ApiContext';
+import type { InboxFirstLetter, InboxSession } from './ApiContext';
 import { ToastContext } from './ToastContext';
+import { seenThread } from '../components/workbench/letters/threadsApi';
 import type { ShownRevisionEntry } from '../lib/messageRevision';
 import {
   WorkbenchInboxActionsContext,
@@ -36,6 +37,7 @@ import { inboxRowStale } from '../lib/inboxPreview';
 import {
   collectHeldCommits,
   dropFromHold,
+  projectDisplayedFirstLetters,
   projectDisplayedUnread,
   reconcileHoldWithServer,
   startOrJoinMarkAllHold,
@@ -65,7 +67,61 @@ type InboxSnapshot = {
   sessions: InboxSession[];
   unread: Record<string, number>;
   categories?: Record<string, InboxCategory>;
+  firstLetters?: InboxFirstLetter[];
 };
+
+function normalizeFirstLetters(raw: unknown): InboxFirstLetter[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: InboxFirstLetter[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const row = item as Partial<InboxFirstLetter>;
+    if (
+      typeof row.id !== 'string' || !row.id
+      || typeof row.letter !== 'string' || !row.letter
+      || typeof row.address !== 'string' || !row.address
+      || typeof row.partner !== 'string'
+      || typeof row.at !== 'string'
+      || typeof row.rang_at !== 'string'
+      || typeof row.text !== 'string'
+    ) {
+      continue;
+    }
+    out.push({
+      id: row.id,
+      letter: row.letter,
+      address: row.address,
+      partner: row.partner,
+      name: typeof row.name === 'string' && row.name ? row.name : null,
+      at: row.at,
+      rang_at: row.rang_at,
+      text: row.text,
+    });
+  }
+  return out;
+}
+
+function sameFirstLetters(a: readonly InboxFirstLetter[], b: readonly InboxFirstLetter[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id
+      || x.letter !== y.letter
+      || x.address !== y.address
+      || x.partner !== y.partner
+      || x.name !== y.name
+      || x.at !== y.at
+      || x.rang_at !== y.rang_at
+      || x.text !== y.text
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function sameCategoryMap(a: Record<string, InboxCategory>, b: Record<string, InboxCategory>): boolean {
   if (a === b) return true;
@@ -148,10 +204,12 @@ const parseInboxSnapshot = (value: unknown): InboxSnapshot | null => {
   const countsValid = Object.values(unread).every((count) => typeof count === 'number');
   if (!rowsValid || !countsValid) return null;
   const normalizedCategories = normalizeCategoryMap(categories);
+  const normalizedLetters = normalizeFirstLetters((value as Partial<InboxSnapshot>).firstLetters);
   return {
     sessions: sessions.slice(0, PAGE_SIZE),
     unread,
     ...(normalizedCategories ? { categories: normalizedCategories } : {}),
+    ...(normalizedLetters.length > 0 ? { firstLetters: normalizedLetters } : {}),
   };
 };
 
@@ -220,6 +278,8 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   const { active: feedActive, isActive: isFeedActive, activate: activateFeed } =
     useConsumerActivation();
   const [inboxSessions, setInboxSessions] = useState<InboxSession[]>([]);
+  const [firstLetters, setFirstLetters] = useState<InboxFirstLetter[]>([]);
+  const [appBadgeFirstLettersCount, setAppBadgeFirstLettersCount] = useState(0);
   const [unreadBySession, setUnreadBySession] = useState<Record<string, number>>({});
   const [markedUnread, setMarkedUnread] = useState<ReadonlySet<string>>(() => new Set());
   // Unread map for the OS app-icon badge (PWA setAppBadge / native badge):
@@ -234,6 +294,9 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   // Raw server unread counts (before pending single-session clears or the 6 s mark-all hold).
   const serverUnreadRef = useRef<Record<string, number>>({});
   const serverCategoriesRef = useRef<Record<string, InboxCategory>>({});
+  // Raw server first-letter rows (owner only) and in-flight `threads/seen` commits.
+  const serverFirstLettersRef = useRef<InboxFirstLetter[]>([]);
+  const pendingSeenLettersRef = useRef<Set<string>>(new Set());
   // Raw server marked_unread ids (before pending single-session writes or the 6 s mark-all hold).
   const serverMarkedUnreadRef = useRef<Set<string>>(new Set());
   const markedUnreadRef = useRef<ReadonlySet<string>>(markedUnread);
@@ -434,12 +497,24 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     if (heldAllRef.current) {
       for (const sessionId of heldAllRef.current.entries.keys()) nextMarked.delete(sessionId);
     }
+    const nextFirstLetters = projectDisplayedFirstLetters(
+      serverFirstLettersRef.current,
+      heldAllRef.current,
+      pendingSeenLettersRef.current,
+    );
+    const nextAppFirstLetters = projectDisplayedFirstLetters(
+      serverFirstLettersRef.current,
+      null,
+      pendingSeenLettersRef.current,
+    ).length;
     unreadBySessionRef.current = nextDisplayed;
     markedUnreadRef.current = nextMarked;
     setUnreadBySession((prev) => (sameUnreadMap(prev, nextDisplayed) ? prev : nextDisplayed));
     setMarkedUnread((prev) => (sameMarkedSet(prev, nextMarked) ? prev : nextMarked));
     setAppBadgeUnreadBySession((prev) => (sameUnreadMap(prev, nextApp) ? prev : nextApp));
     setAppBadgeMarkedUnread((prev) => (sameMarkedSet(prev, nextAppMarked) ? prev : nextAppMarked));
+    setFirstLetters((prev) => (sameFirstLetters(prev, nextFirstLetters) ? prev : nextFirstLetters));
+    setAppBadgeFirstLettersCount((prev) => (prev === nextAppFirstLetters ? prev : nextAppFirstLetters));
   }, [ownedPendingReads]);
   // Keep owned pending reads' restore counts synced with the newest server map.
   const syncPendingRestores = useCallback((map: Record<string, number>, markedList?: readonly string[]) => {
@@ -635,6 +710,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     options?: {
       categories?: Record<string, InboxCategory>;
       marked?: readonly string[];
+      firstLetters?: readonly InboxFirstLetter[];
     },
   ) => {
     const categories = options?.categories;
@@ -648,6 +724,9 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       if ((count || 0) > 0) normalized[sessionId] = count;
     }
     serverUnreadRef.current = normalized;
+    if (options?.firstLetters !== undefined) {
+      serverFirstLettersRef.current = normalizeFirstLetters(options.firstLetters);
+    }
     const normalizedCategories = normalizeCategoryMap(categories);
     if (normalizedCategories) {
       commitCategories({
@@ -672,6 +751,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       normalized,
       ownedPendingReads(),
       serverMarkedUnreadRef.current,
+      serverFirstLettersRef.current.map((item) => item.letter),
     );
     if (hadHold && heldAllRef.current === null) dismissHoldToast();
     syncProjectedUnread();
@@ -686,6 +766,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     options?: {
       categories?: Record<string, InboxCategory>;
       marked?: readonly string[];
+      firstLetters?: readonly InboxFirstLetter[];
     },
   ) => {
     committedWholeUnreadGenerationRef.current = Math.max(
@@ -817,6 +898,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         applyWholeUnreadRead(read, result.unread_by_session ?? {}, {
           categories: result.category_by_session,
           marked: result.marked_unread,
+          firstLetters: result.first_letters ?? [],
         });
       }
     } catch (err) {
@@ -1240,6 +1322,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     heldAllRef.current = null;
     dismissHoldToast();
     const items = collectHeldCommits(held);
+    const heldLetters = held.firstLetters ? Array.from(held.firstLetters) : [];
     // Register every commit's PendingRead synchronously before projecting once so
     // bounded commits transition seamlessly from held -> in-flight with zero flicker
     // to 0 or back up to the server count.
@@ -1247,9 +1330,23 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       item,
       pending: registerPendingRead(item.sessionId, item.untilMessageId ? item.cleared : undefined),
     }));
+    for (const letterId of heldLetters) {
+      pendingSeenLettersRef.current.add(letterId);
+    }
     syncProjectedUnread();
     for (const { item, pending } of registered) {
       void settlePendingRead(item.sessionId, pending, item.untilMessageId);
+    }
+    for (const letterId of heldLetters) {
+      void seenThread(letterId)
+        .then(() => {
+          serverFirstLettersRef.current = serverFirstLettersRef.current.filter((item) => item.letter !== letterId);
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          pendingSeenLettersRef.current.delete(letterId);
+          syncProjectedUnread();
+        });
     }
   }, [dismissHoldToast, registerPendingRead, settlePendingRead, syncProjectedUnread]);
 
@@ -1271,6 +1368,8 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       previewMessageIds,
       ownedPendingReads(),
       serverMarkedUnreadRef.current,
+      serverFirstLettersRef.current.map((item) => item.letter),
+      pendingSeenLettersRef.current,
     );
     if (!nextHold) return;
     holdTokenRef.current = nextToken;
@@ -1415,6 +1514,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         applyWholeUnreadRead(read, result.unread_by_session ?? {}, {
           categories: result.category_by_session,
           marked: result.marked_unread,
+          firstLetters: result.first_letters ?? [],
         });
       }
     } catch (err) {
@@ -1487,6 +1587,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
             applyWholeUnreadRead(read, result.unread_by_session, {
               categories: result.category_by_session,
               marked: result.marked_unread,
+              firstLetters: result.first_letters ?? [],
             });
           } else if (staleReadNeedsReread(read)) {
             unreadReadPendingRef.current = true;
@@ -1552,7 +1653,9 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     heldAllRef.current = null;
     dismissHoldToast();
     pendingReadsRef.current.clear();
+    pendingSeenLettersRef.current.clear();
     serverUnreadRef.current = {};
+    serverFirstLettersRef.current = [];
     serverMarkedUnreadRef.current = new Set();
     commitCategories({});
     syncProjectedUnread();
@@ -1786,6 +1889,10 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       onBotsChanged: () => {
         oweWholeUnread();
       },
+      // A stranger's first letter arrives, is seen, or is added/blocked -> refresh counts & rows.
+      onFriendsUpdated: () => {
+        oweWholeUnread();
+      },
       onInboxSessionUpdated: (row) => {
         targetedSnapshotsRef.current.delete(row.session_id);
         acceptSessionMutation(row.session_id);
@@ -1930,10 +2037,13 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       }
       if (seededUnread && !wholeUnreadAppliedRef.current) {
         serverUnreadRef.current = {};
+        serverFirstLettersRef.current = [];
         serverMarkedUnreadRef.current = new Set();
         markedUnreadRef.current = new Set();
         commitCategories({});
         setUnreadBySession({});
+        setFirstLetters([]);
+        setAppBadgeFirstLettersCount(0);
         setMarkedUnread(new Set());
         setAppBadgeUnreadBySession({});
         setAppBadgeMarkedUnread(new Set());
@@ -1954,14 +2064,17 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         mergeRowCategories(snapshot.sessions);
       }
       if (!wholeUnreadAppliedRef.current) {
-        if (Object.keys(serverUnreadRef.current).length === 0) {
+        if (Object.keys(serverUnreadRef.current).length === 0 && serverFirstLettersRef.current.length === 0) {
           serverUnreadRef.current = snapshot.unread;
+          serverFirstLettersRef.current = snapshot.firstLetters ?? [];
           if (snapshot.categories) {
             commitCategories({ ...serverCategoriesRef.current, ...snapshot.categories });
           }
           seededPrincipal = principal;
           seededUnread = true;
           setUnreadBySession(snapshot.unread);
+          setFirstLetters(serverFirstLettersRef.current);
+          setAppBadgeFirstLettersCount(serverFirstLettersRef.current.length);
           setAppBadgeUnreadBySession(snapshot.unread);
         }
       }
@@ -1997,6 +2110,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         sessions: inboxSessions.slice(0, PAGE_SIZE),
         unread: unreadBySession,
         categories: categoryBySession,
+        ...(firstLetters.length > 0 ? { firstLetters } : {}),
       } satisfies InboxSnapshot);
     };
     const timer = window.setTimeout(write, INBOX_SNAPSHOT_WRITE_DELAY_MS);
@@ -2008,15 +2122,15 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onHidden);
     };
-  }, [categoryBySession, inboxSessions, unreadBySession, unreadLoaded]);
+  }, [categoryBySession, firstLetters, inboxSessions, unreadBySession, unreadLoaded]);
 
   const totalUnread = useMemo(
-    () => Object.values(unreadBySession).reduce((sum, n) => sum + (n || 0), 0),
-    [unreadBySession],
+    () => Object.values(unreadBySession).reduce((sum, n) => sum + (n || 0), 0) + firstLetters.length,
+    [firstLetters.length, unreadBySession],
   );
   const unreadSessions = useMemo(
-    () => Object.values(unreadBySession).filter((n) => (n || 0) > 0).length,
-    [unreadBySession],
+    () => Object.values(unreadBySession).filter((n) => (n || 0) > 0).length + firstLetters.length,
+    [firstLetters.length, unreadBySession],
   );
   // The badges outside the app count only categories whose notifications are on.
   // They wait for the switches and the Bot list as they wait for the map: before
@@ -2029,13 +2143,16 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     () => ({ bot: unreadSplit.bot, session: unreadSplit.session }),
     [unreadSplit.bot, unreadSplit.session],
   );
-  const badgeTotal = useMemo(() => loudUnread(unreadByCategory, preferences), [unreadByCategory, preferences]);
+  const badgeTotal = useMemo(
+    () => loudUnread(unreadByCategory, preferences) + firstLetters.length,
+    [firstLetters.length, unreadByCategory, preferences],
+  );
   // OS app-icon badge (PWA setAppBadge / native badge / Android notifications) keeps
   // the server's number until held "Mark all read" writes actually go.
   const appBadgeUnreadSplit = splitUnread(appBadgeUnreadBySession, roster.sessionIds, categoryBySession);
   const appBadgeTotal = useMemo(
-    () => loudUnread({ bot: appBadgeUnreadSplit.bot, session: appBadgeUnreadSplit.session }, preferences),
-    [appBadgeUnreadSplit.bot, appBadgeUnreadSplit.session, preferences],
+    () => loudUnread({ bot: appBadgeUnreadSplit.bot, session: appBadgeUnreadSplit.session }, preferences) + appBadgeFirstLettersCount,
+    [appBadgeFirstLettersCount, appBadgeUnreadSplit.bot, appBadgeUnreadSplit.session, preferences],
   );
   const badgeKnown = unreadLoaded && preferencesLoaded && roster.known;
 
@@ -2149,6 +2266,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   const value = useMemo<InboxState>(
     () => ({
       inboxSessions,
+      firstLetters,
       unreadBySession,
       categoryBySession,
       markedUnread,
@@ -2165,6 +2283,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     [
       actionsValue,
       categoryBySession,
+      firstLetters,
       inboxSessions,
       unreadBySession,
       markedUnread,
@@ -2182,6 +2301,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   const [store] = useState(() =>
     createWorkbenchInboxTrackedStore({
       inboxSessions,
+      firstLetters,
       unreadBySession,
       categoryBySession,
       markedUnread,

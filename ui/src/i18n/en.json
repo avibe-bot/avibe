@@ -5272,6 +5272,7 @@
       "headerCount": "{{unread}} unread · {{total}} total",
       "markAllRead": "Mark all read",
       "allMarkedRead": "All marked read",
+      "firstLetterTitle": "{{address}} wrote to {{name}} for the first time",
       "markRead": "Mark read",
       "markUnread": "Mark unread",
       "swipeRead": "Read",

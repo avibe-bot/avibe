@@ -4,11 +4,12 @@ import { useNavigate } from 'react-router-dom';
 import { ArrowLeft, ArrowRight, CheckCheck, Inbox, RefreshCw } from 'lucide-react';
 import clsx from 'clsx';
 
-import type { InboxSession } from '../../context/ApiContext';
+import type { InboxFirstLetter, InboxSession } from '../../context/ApiContext';
 import type { InboxFeedStatus } from '../../context/WorkbenchInboxContext';
 import { useBots } from '../../context/BotsContext';
 import { useNotificationPreferences } from '../../context/NotificationPreferencesContext';
 import { useBotRoster } from '../../context/BotRosterContext';
+import { firstLetterFlipId, firstLetterHref, mergeInboxByTime, type InboxUnreadItem } from '../../lib/inboxFirstLetter';
 import { inboxCategory, isCategoryLoud, type InboxCategory } from '../../lib/notificationPreferences';
 import { useMinute } from '../../lib/useMinute';
 import { Badge } from '../ui/badge';
@@ -16,6 +17,7 @@ import { PopoverContent } from '../ui/popover';
 import { Presence } from '../ui/presence';
 import { FlipList } from '../ui/flip-list';
 import { useSkeletonHandover } from '../ui/skeleton-handover';
+import { FirstLetterRow } from './FirstLetterRow';
 import { InboxRow } from './InboxRow';
 import { NotificationMenu } from './NotificationMenu';
 import { TopicRowsSkeleton } from './topics/TopicRowsSkeleton';
@@ -29,8 +31,11 @@ const PEEK_ROWS = 5;
 // five conversations rendered with the shared `InboxRow`, and an "open full inbox"
 // link. The bell sits last in the header and swaps the body for the notification
 // switches in place, so the hover popover never hosts a second floating layer.
+const EMPTY_FIRST_LETTERS: InboxFirstLetter[] = [];
+
 export const InboxHoverPopover: React.FC<{
   sessions: InboxSession[];
+  firstLetters?: InboxFirstLetter[];
   unreadBySession: Record<string, number>;
   categoryBySession?: Record<string, InboxCategory>;
   markedUnread?: ReadonlySet<string>;
@@ -53,6 +58,7 @@ export const InboxHoverPopover: React.FC<{
   onClose?: () => void;
 }> = ({
   sessions,
+  firstLetters = EMPTY_FIRST_LETTERS,
   unreadBySession,
   categoryBySession,
   markedUnread,
@@ -80,9 +86,14 @@ export const InboxHoverPopover: React.FC<{
   const [view, setView] = useState<'inbox' | 'notifications'>('inbox');
   const unreadOf = (s: InboxSession) => unreadBySession[s.session_id] ?? 0;
 
-  const rows = sessions.slice(0, PEEK_ROWS);
+  const rows = mergeInboxByTime(sessions, firstLetters).slice(0, PEEK_ROWS);
 
   const openFullInbox = () => navigate('/inbox');
+
+  const handleOpenLetter = useCallback((letter: InboxFirstLetter) => {
+    onClose?.();
+    navigate(firstLetterHref(letter.letter));
+  }, [navigate, onClose]);
 
   const handleMarkSingle = useCallback((sessionId: string) => {
     onMarkRead?.(sessionId);
@@ -92,7 +103,20 @@ export const InboxHoverPopover: React.FC<{
     onMarkUnread?.(sessionId);
   }, [onMarkUnread]);
 
-  const renderRow = (s: InboxSession) => {
+  const renderRow = (item: InboxUnreadItem) => {
+    if (item.kind === 'letter') {
+      return (
+        <FirstLetterRow
+          key={firstLetterFlipId(item.letter)}
+          letter={item.letter}
+          surface="peek"
+          minute={minute}
+          t={t}
+          onOpen={handleOpenLetter}
+        />
+      );
+    }
+    const s = item.session;
     const bot = botForSession(s.session_id);
     const category = s.category ?? inboxCategory(s.session_id, roster.sessionIds, categoryBySession);
     return (
@@ -117,12 +141,15 @@ export const InboxHoverPopover: React.FC<{
   };
 
   const anyRows = rows.length > 0;
-  const unreadShown = rows.filter((s) => unreadOf(s) > 0).length;
+  const unreadShown = rows.filter((item) => item.kind === 'letter' || unreadOf(item.session) > 0).length;
   const unreadBeyondPeek = unreadShown < PEEK_ROWS && unreadSessions > unreadShown;
   const showSkeleton = !anyRows && feedStatus === 'pending';
   const showFailed = !anyRows && feedStatus === 'failed';
   const rowsHandover = useSkeletonHandover(showSkeleton);
-  const flipIds = [...rows.map((row) => row.session_id), 'beyond'];
+  const flipIds = [
+    ...rows.map((item) => (item.kind === 'letter' ? firstLetterFlipId(item.letter) : item.session.session_id)),
+    'beyond',
+  ];
   const bellHasWord = mode !== 'all';
 
   return (

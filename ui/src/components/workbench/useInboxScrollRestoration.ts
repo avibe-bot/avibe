@@ -18,12 +18,13 @@ export const POSITION_KEPT_MS = 60 * 60 * 1000;
 
 /** The cards on the page, conversations and to-dos: not the copies the list's motion draws of a card while it leaves or moves
  *  (`FlipList`), which are pictures of a whole row, its card included. */
-const CARDS = ['data-inbox-session-id', 'data-todo', 'data-crossed']
+const CARDS = ['data-inbox-session-id', 'data-inbox-first-letter', 'data-todo', 'data-crossed']
   .map((id) => `[${id}]:not([data-flip-ghost] *)`).join(', ');
 // A to-do keeps its id when it is answered or crossed off and moves to another part of the list, where
 // the place he left is not: it counts as the same card only in the same part.
 const cardId = ({ dataset }: HTMLElement) => {
   if (dataset.inboxSessionId) return `session ${dataset.inboxSessionId}`;
+  if (dataset.inboxFirstLetter) return `first-letter ${dataset.inboxFirstLetter}`;
   if (dataset.todo) return `${dataset.todoAnswered === undefined ? 'todo' : 'answered'} ${dataset.todo}`;
   return `crossed ${dataset.crossed}`;
 };
