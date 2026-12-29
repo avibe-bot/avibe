@@ -51,7 +51,12 @@ async def test_busy_default_pool(bound, monkeypatch, road):
         endpoint = ipc.control_ipc.ControlIpcClientEndpoint('unix')
         monkeypatch.setattr(ipc, '_resolve_generation', lambda path: (endpoint, None))
         identity = {'ok': True, 'service': 'vibe-remote-internal', 'version': 1, 'device_staged_generation': 'c' * 32}
-        transport = httpx.MockTransport(lambda request: httpx.Response(200, json=identity))
+        async def controller(request):
+            # A busy Controller can still answer well within the ticket deadline.
+            await asyncio.sleep(.2)
+            return httpx.Response(200, json=identity)
+
+        transport = httpx.MockTransport(controller)
         monkeypatch.setattr(ipc, '_async_transport', lambda endpoint: transport)
     loop = asyncio.get_running_loop()
     loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
@@ -109,7 +114,7 @@ async def test_stalled_proof_is_omitted(bound, monkeypatch):
     monkeypatch.setattr(proof.internal_client, '_resolve_generation', lambda path: release.wait(5))
     try:
         async with client() as http:
-            response = await asyncio.wait_for(http.get('/health', headers={proof.CHALLENGE: 'b' * 32}), .3)
+            response = await asyncio.wait_for(http.get('/health', headers={proof.CHALLENGE: 'b' * 32}), 1.2)
             assert response.json() == {'status': 'ok'} and proof.ACK not in response.headers
     finally:
         release.set()

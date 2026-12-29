@@ -4852,7 +4852,9 @@ async def health():
 
         if _valid(challenge):
             try:
-                result.headers.update(await asyncio.wait_for(proof(), .05))
+                # Only a challenged listener needs Controller IPC. Give it most
+                # of the ticket client's one second, leaving room for the reply.
+                result.headers.update(await asyncio.wait_for(proof(), .75))
             except Exception:
                 pass  # No fresh proof: omit it without losing public liveness.
     return result
