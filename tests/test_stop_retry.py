@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-import threading
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -89,7 +89,8 @@ async def test_next_press_reaches_the_program(managers, monkeypatch, backend, fi
     controller.im_client = SimpleNamespace(send_message=AsyncMock())
     controller.settings_manager = controller.sessions = controller.session_manager = SimpleNamespace()
     handler = controller.command_handler = CommandHandlers(controller)
-    sh = controller.session_handler = SimpleNamespace(get_base_session_id=lambda _: SID, get_working_path=lambda _: "/tmp")
+    sh = controller.session_handler = SimpleNamespace(get_base_session_id=lambda _: SID)
+    controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
     service = controller.agent_service = AgentService(controller)
     work = asyncio.create_task(asyncio.Event().wait())
     manager.in_flight[SID] = Turn(work, ctx, logical_turn_id=tid)
@@ -98,7 +99,7 @@ async def test_next_press_reaches_the_program(managers, monkeypatch, backend, fi
     try:
         with monkeypatch.context() as fault:
             if first in {"own_folder", "handoff"}:
-                fault.setattr(sh, "get_working_path", Mock(side_effect=TimeoutError()))
+                fault.setattr(controller, "resolve_agent_run_target", Mock(side_effect=TimeoutError()))
             elif first == "own_lock":
                 fault.setattr(sh, "get_base_session_id", Mock(side_effect=RuntimeError("database is locked")))
             elif first == "own_handler":
@@ -262,24 +263,22 @@ async def test_receipt_outlives_press_and_is_not_replayed(managers, monkeypatch,
         assert [text for _, text in starts] == (["primary"] if replacement == "agent" else ["primary", "next"])
 
 
-async def test_silent_folder_cannot_hold_the_signal_or_cancel_accepted_cleanup(managers):
-    manager, _, _, _, _ = managers
-    await _activate(manager)
+async def test_stop_defers_workdir_check_before_signaling_the_program(managers, monkeypatch):
+    from core.controller import Controller
     from tests.test_quota_continuation import _im_stop
 
-    release = threading.Event()
+    manager, _, engine, _, _ = managers
+    await _activate(manager)
     signal = AsyncMock(return_value=True)
     _im_stop(manager, signal)
-    sh = manager.controller.session_handler
-    sh.get_base_session_id = lambda _: SID
-    sh.get_working_path = lambda _: release.wait(6) and "/tmp"
-    try:
-        failed = await asyncio.wait_for(manager.cancel(SID, person_stop=True), 5)
-        assert not failed["ok"] and failed["code"] == "stop_unknown"
-        signal.assert_not_awaited()
-    finally:
-        release.set()
+    controller = manager.controller
+    controller.sqlite_engine = engine
+    controller.resolve_agent_run_target = partial(Controller.resolve_agent_run_target, controller)
+    # A silent volume must not hold up the interrupt, even without a cached target.
+    probe = Mock(side_effect=TimeoutError())
+    monkeypatch.setattr("core.services.agent_run_target.ensure_workdir", probe)
     assert (await manager.cancel(SID, person_stop=True))["ok"]
+    probe.assert_not_called()
     signal.assert_awaited_once()
 
 
