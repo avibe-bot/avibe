@@ -71,6 +71,13 @@ describe('a row of the mail list', () => {
     expect(rows()[0].querySelector('[data-thread-state="asks"]')?.textContent).toContain('等你发送');
   });
 
+  it('says that a mail of ours is on its way until it has gone, and then nothing more', () => {
+    const ours = (state: 'sending' | 'sent') => row({ newest: { ...row().newest, mine: true, state } });
+    show([ours('sending'), ours('sent')]);
+    expect(rows()[0].querySelector('[data-thread-state="sending"]')?.textContent).toContain('正在发送');
+    expect(rows()[1].querySelector('[data-thread-state]')).toBeNull();
+  });
+
   it('writes the word for a stranger on a row only where the list holds others too', () => {
     show([row({ box: 'strangers', reason: 'outside' }), row()]);
     expect(document.querySelectorAll('[data-thread-strange]')).toHaveLength(1);
