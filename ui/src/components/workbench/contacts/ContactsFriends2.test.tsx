@@ -691,7 +691,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     });
 
     expect(await screen.findByText('release@studio')).toBeTruthy();
-    expect(screen.getByText('默认')).toBeTruthy();
+    expect(screen.getByText('默认发件地址')).toBeTruthy();
     expect(screen.getByText('qa@studio')).toBeTruthy();
     expect(screen.getByRole('button', { name: '分享地址' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '开通邮箱' })).toBeNull();

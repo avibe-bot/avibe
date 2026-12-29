@@ -135,7 +135,7 @@ def test_an_old_office_name_hears_before_it_writes(out):
     with out.homes.use("Two").engine.begin() as conn:
         conn.execute(models.mail_names.update().filter_by(bot="bob").values(name="admin"))
     code, said = out.send()
-    assert code == 1 and 'under the name "admin"' in said and "Send from this one by default" in said and not out.relay.amazon
+    assert code == 1 and 'under the name "admin"' in said and "Default sending address" in said and not out.relay.amazon
     with out.homes.use("Two").engine.begin() as conn:
         conn.execute(models.mail_names.update().filter_by(bot="bob").values(name="bot"))
     assert out.send()[0] == 0 and out.relay.amazon[0]["name"] == "bot"
