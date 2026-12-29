@@ -417,7 +417,9 @@ for (const device of ['desktop', 'phone'] as const) {
     const chosen = (tab: string) => expect(page.locator(`[data-inbox-filter="${tab}"]`)).toHaveAttribute('aria-selected', 'true');
     await chosen('unread');
     await page.locator('[data-inbox-filter="todo"]').click();
-    const row = page.locator('[data-todo="td-25"]');
+    // Not the picture the list's motion draws of a row while it moves.
+    const todo = (id: string) => page.locator(`[data-todo="${id}"]:not([data-flip-ghost] *)`);
+    const row = todo('td-25');
     const top = () => row.evaluate((node) => node.getBoundingClientRect().top);
 
     for (const way of ['history', 'arrow'] as const) {
@@ -435,7 +437,7 @@ for (const device of ['desktop', 'phone'] as const) {
 
     // The topmost one in view is answered in its chat and moves down to the answered ones: he stays
     // where he was, with the next one to do, and does not follow it to the end of the list.
-    const next = page.locator('[data-todo="td-26"]');
+    const next = todo('td-26');
     const nextTop = () => next.evaluate((node) => node.getBoundingClientRect().top);
     await page.evaluate(() => {
       const shell = document.getElementById('app-shell-scroll')!;
@@ -447,14 +449,15 @@ for (const device of ['desktop', 'phone'] as const) {
     // Pressed where it stands: a driven click would first scroll a row at the very edge.
     await row.getByRole('link').evaluate((node: HTMLElement) => node.click());
     await expect(page.locator('[data-chat-header]')).toBeVisible();
-    todos = [...todos.filter((todo) => todo.id !== 'td-25'), { ...todos[25], answered_at: new Date().toISOString(), answered_by: { kind: 'me' } }];
+    todos = [...todos.filter((each) => each.id !== 'td-25'), { ...todos[25], answered_at: new Date().toISOString(), answered_by: { kind: 'me' } }];
     const reread = page.waitForResponse('**/api/todos');
     emit('todos.changed', { session_id: 'ses_pm' });
     await reread;
     await page.goBack();
     await chosen('todo');
     await expect(row).toHaveAttribute('data-todo-answered', '');
-    await expect.poll(async () => Math.abs((await nextTop()) - place)).toBeLessThan(2);
+    // The list may close up by the one row that left, when the answer is read only after he is back.
+    await expect.poll(async () => Math.abs((await nextTop()) - place)).toBeLessThanOrEqual(60);
 
     // From another page, and after a fresh start, it is Unread.
     await page.evaluate(() => window.scrollTo(0, 0));
