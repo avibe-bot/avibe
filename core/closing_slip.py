@@ -443,6 +443,28 @@ UNREAD = "Your last slip was not read: it is not valid JSON."
 LEFT_OUT = "Your last slip was not kept: a fault in Avibe. What it said of your matters and waits, say it again."
 
 
+#: Above the next input of a Session that was asked for a slip and ended with something else. What it remembers of a hundred
+#: Turns outweighs its prompt: of 31 Sessions 11 wrote none in the first hour, and did not come to it (owner's data, 2026-12-30).
+NEWS = "From now on your final message is your closing slip: one JSON object, nothing else."
+
+
+def ended_as_ever(conn: Connection, row_id: str) -> bool:
+    """Whether this last text says something and is no slip. The empty one is one."""
+    from core.agent_core.messages import message_from_dict
+    from storage.agent_transcript import render_text
+
+    raw = conn.execute(sql("SELECT content_json FROM messages WHERE id = :row"), {"row": row_id}).scalar()
+    said = render_text(message_from_dict(json.loads(raw)["model"]["message"])) if raw else ""
+    return bool(said.strip()) and not _SAYS_NOTHING.fullmatch(said)
+
+
+def tell_news(conn: Connection, session_id: str, row_id: str) -> None:
+    """Once in the life of a Session, whatever it does then: it is news, and no reminder (the owner, 2026-12-25)."""
+    if conn.execute(sql("UPDATE agent_sessions SET metadata_json = json_set(coalesce(metadata_json, '{}'), '$.slip_news', json('true')) "
+                        "WHERE id = :sid AND json_extract(coalesce(metadata_json, '{}'), '$.slip_news') IS NULL"), {"sid": session_id}).rowcount:
+        _mark(conn, session_id, row_id, {"told": [NEWS]})
+
+
 def left_out(conn: Connection, session_id: str, row_id: str) -> None:
     """For the next input, where a fault of ours has kept nothing of it."""
     _mark(conn, session_id, row_id, {"told": [LEFT_OUT]})

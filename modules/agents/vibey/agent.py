@@ -1512,8 +1512,14 @@ class VibeyAgent(BaseAgent):
         try:
             with self._engine.connect() as conn:
                 facts, broken = closing_slip.of_turn(conn, run.session_id, run.turn_id)
-                if not (facts or broken) or closing_slip.taken(conn, run.final_row):
+                as_ever = not (facts or broken) and closing_slip.ended_as_ever(conn, run.final_row)
+                if not (facts or broken or as_ever) or closing_slip.taken(conn, run.final_row):
                     return
+            if as_ever:
+                with self._engine.begin() as conn:
+                    reserve_write_lock(conn)
+                    closing_slip.tell_news(conn, run.session_id, run.final_row)
+                return
             told = [closing_slip.UNREAD] if broken else []
             with self._engine.begin() as conn:
                 reserve_write_lock(conn)

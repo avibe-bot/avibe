@@ -550,6 +550,34 @@ async def test_a_wrong_name_comes_back_in_the_same_turn_and_what_was_not_kept_is
     assert told('msg_1') == told() == []
 
 
+@pytest.mark.parametrize('final,told', [
+    ('The checks are green.', True), ('<silent>Noted.</silent>', True), ('{"green": 12}', True),  # As the models did it on 2026-12-30.
+    ('', False), ('{}', False), ('```json\n{}\n```', False), ('{"next": null}', False),  # Nothing to say is a slip too.
+    ('{"doing": {"rc45": "waits"}}', False), ('Green.\n{"doing": {"rc45": "waits"}}', False),
+])
+async def test_who_ends_a_turn_as_ever_is_told_of_the_slip_once_in_its_life(engine, slip, tmp_path, final, told):  # noqa: F811
+    """The habit of a long memory outweighs the prompt, and nobody can wait for what such a Session has in hand."""
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(final))], [Done(assistant('As ever.'))], [Done(assistant('And again.'))]], session_id=SID)
+    lines = []
+    for n in range(3):
+        await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
+        with engine.begin() as conn:
+            lines.append(closing_slip.untold(conn, SID, None))
+            closing_slip.told_with(conn, SID, f'msg_{n}')
+    news = [closing_slip.NEWS]
+    assert lines == ([news, [], []] if told else [[], news, []])
+    assert len(harness.provider.requests) == 3 and not any(t['is_error'] for t in harness.controller.terminals)  # It costs no step.
+
+
+async def test_the_news_comes_only_to_who_is_asked_for_a_slip(engine, slip, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(speaking_texts, 'asks_for_a_slip', lambda system: False)
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('As ever.'))]], session_id=SID)
+    await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
+    with engine.connect() as conn:
+        assert closing_slip.untold(conn, SID, None) == []
+        assert 'slip_news' not in (conn.exec_driver_sql('SELECT metadata_json FROM agent_sessions WHERE id=?', (SID,)).scalar() or '')
+
+
 def _next(**plans):
     return json.dumps({'next': plans})
 
