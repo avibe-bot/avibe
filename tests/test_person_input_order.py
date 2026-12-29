@@ -72,6 +72,7 @@ def _listen(manager, heard):
     ("slack", "web_composer"), ("web_composer", "slack"),
 ])
 async def test_lookup_finishes_out_of_order(managers, room, first, second):  # noqa: F811
+    """MESSAGE-DELIVERY-358: a delayed lookup cannot put a newer input first."""
     manager, _, engine, _, _ = managers
     tid, _ = await _activate(manager)
     _mark_speech(engine, tid)
@@ -321,5 +322,8 @@ async def test_one_input_adds_only_a_live_index_probe(managers):  # noqa: F811
     [(sql, params)] = probes
     with engine.connect() as conn:
         plan = [r[-1] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
-    assert any("SEARCH message_deliveries" in line and "session_id=? AND state=?" in line for line in plan), plan
-    assert not any("SCAN " in line or "TEMP B-TREE" in line for line in plan), plan
+    # SQLite may choose either composite index. Both keys must bound the same search.
+    assert any(
+        "SEARCH message_deliveries" in line and "session_id=?" in line and "state=?" in line for line in plan
+    ), plan
+    assert not any("SCAN " in line or "TEMP B-TREE" in line or "MULTI-INDEX OR" in line for line in plan), plan
