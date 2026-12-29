@@ -369,4 +369,56 @@ describe('a page that stayed open while the key was changed elsewhere', () => {
     expect(sandbox.lock).not.toHaveBeenCalled();
     expect(sandbox.resetCount).toBe(0);
   });
+
+  it('forced refresh rediscovers uncached root even while unlocked so Open it now unlocks the cross-device root and clears rollback', async () => {
+    const { useProtectedVault } = await import('./useProtectedVault');
+    const proof = 'c'.repeat(64);
+    const rootSha = 'd'.repeat(64);
+    api.getVaultSettings.mockResolvedValue(settingsResponse(true));
+    api.recordVaultPasskeyVerified.mockResolvedValue({ ok: true });
+
+    const { result } = renderHook(() => useProtectedVault());
+    // Tab starts already unlocked on the old root (WRAP_META).
+    await act(async () => {
+      await result.current.refresh();
+    });
+    expect(result.current.status).toBe('unlocked');
+
+    // Another device revokes to NEW_WRAP_META; forced refresh bypasses the unlocked short-circuit
+    // and fetches getVaultVmk({ cache: false }), drops the stale sandbox client, and adopts NEW_WRAP_META.
+    api.getVaultVmk.mockResolvedValue({ ok: true, exists: true, wrap_meta: NEW_WRAP_META });
+    sandbox.status.mockResolvedValueOnce({ ok: true, state: 'locked' });
+    sandbox.unlock.mockResolvedValueOnce({
+      state: 'unlocked',
+      wrapMeta: NEW_WRAP_META,
+      expiresAt: Date.now() + 60_000,
+      copyIndex: 0,
+      rootUnlockProof: proof,
+      rootSha256: rootSha,
+    });
+
+    await act(async () => {
+      await result.current.refresh({ force: true, throwOnError: true });
+      await result.current.unlockPasskey();
+    });
+
+    expect(api.getVaultVmk).toHaveBeenCalledWith({ cache: false });
+    expect(sandbox.resetCount).toBe(1);
+    expect(sandbox.unlock).toHaveBeenCalledWith(expect.objectContaining({ wrapMeta: NEW_WRAP_META }));
+    expect(api.recordVaultPasskeyVerified).toHaveBeenCalledTimes(1);
+    expect(api.recordVaultPasskeyVerified).toHaveBeenCalledWith(
+      expect.objectContaining({
+        factor_id: 'vaf_new',
+        rollback_clear_proof: proof,
+        root_sha256: rootSha,
+      }),
+    );
+
+    // If forced refresh fails even when a root was previously cached, throwOnError rejects instead
+    // of silently letting unlockPasskey run against a stale cached root.
+    api.getVaultVmk.mockRejectedValueOnce(new Error('offline'));
+    await expect(
+      result.current.refresh({ force: true, throwOnError: true }),
+    ).rejects.toThrow('offline');
+  });
 });

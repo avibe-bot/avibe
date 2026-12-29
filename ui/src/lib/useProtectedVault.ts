@@ -913,7 +913,7 @@ export function useProtectedVault() {
     });
   }, []);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (options?: { force?: boolean; throwOnError?: boolean }) => {
     const call = ++latestRefresh.current;
     // Even direct hook callers must stop before discovery/preparation, including
     // a stale mirrored unlocked state left by another surface.
@@ -922,9 +922,10 @@ export function useProtectedVault() {
     } catch (error) {
       setStatus('error');
       setError(vaultErrorMessage(t, error, t('errors.sandbox_entry_unavailable')));
+      if (options?.throwOnError) throw error;
       return;
     }
-    if (sessionVault.status === 'unlocked' && !sessionVault.durableSetupPending) {
+    if (!options?.force && sessionVault.status === 'unlocked' && !sessionVault.durableSetupPending) {
       // Already unlocked and kept honest by the event stream — don't flash a "checking" state or
       // re-query (a `status` call is silent but pointless here).
       setStatus('unlocked');
@@ -932,13 +933,14 @@ export function useProtectedVault() {
     }
     setStatus('checking');
     setError(null);
-    const discovery = await discoverVaultRoot(api);
+    const discovery = await discoverVaultRoot(api, options?.force ? { cache: false } : undefined);
     // A newer refresh of this hook settles it instead. A superseded one resolves quietly: rejecting
     // would surface an outdated error through its caller.
     if (call !== latestRefresh.current) return;
     if (discovery.outcome === 'failed') {
       setStatus('error');
       setError(vaultErrorMessage(t, discovery.error, 'vmk-discovery-failed'));
+      if (options?.throwOnError) throw discovery.error ?? new Error('vmk-discovery-failed');
       return;
     }
     setStatus(vaultStatusNow());

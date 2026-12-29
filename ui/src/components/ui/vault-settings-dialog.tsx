@@ -597,12 +597,31 @@ export const VaultSettingsDialog: React.FC<{
     setUnlocking(true);
     setError(null);
     try {
-      if (!vault.hasPasskey()) {
-        await vault.refresh();
-        if (!vault.hasPasskey()) {
-          if (openRef.current) setError(t('vaults.protectedUnlock.errors.discoveryFailed'));
-          return;
+      // Always rediscover the uncached durable root first (even if this tab cached/unlocked an
+      // older root before a passkey revoke/replace happened on another device).
+      try {
+        await vault.refresh({ force: true, throwOnError: true });
+      } catch (refreshErr: unknown) {
+        if (!openRef.current) return;
+        const code = typeof refreshErr === 'object' && refreshErr !== null && 'code' in refreshErr
+          ? (refreshErr as { code?: unknown }).code
+          : null;
+        if (typeof code === 'string' && code) {
+          setError(
+            friendlyProtectedUnlockError(
+              t,
+              vaultErrorMessage(t, refreshErr, t('vaults.protectedUnlock.errors.discoveryFailed'), i18n?.language),
+              false,
+            ),
+          );
+        } else {
+          setError(t('vaults.protectedUnlock.errors.discoveryFailed'));
         }
+        return;
+      }
+      if (!vault.hasPasskey()) {
+        if (openRef.current) setError(t('vaults.protectedUnlock.errors.discoveryFailed'));
+        return;
       }
       await vault.unlockPasskey();
       if (openRef.current) await refreshSettingsSilently({ passkeyOnly: true });

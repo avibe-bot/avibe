@@ -1304,7 +1304,7 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     const enBtn = await screen.findByRole('button', { name: en.vaults.settings.passkey.openNow });
     fireEvent.click(enBtn);
     await waitFor(() => expect(vault.unlockPasskey).toHaveBeenCalledTimes(1));
-    expect(vault.refresh).not.toHaveBeenCalled();
+    expect(vault.refresh).toHaveBeenCalledWith({ force: true, throwOnError: true });
     expect(screen.queryByRole('alert')).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.openNow }));
@@ -1340,12 +1340,26 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     const discoveryAlert = await screen.findByRole('alert');
     expect(discoveryAlert.textContent).toBe(en.vaults.protectedUnlock.errors.discoveryFailed);
     expect(discoveryAlert.textContent).not.toContain('vault-not-setup');
-    expect(vault.refresh).toHaveBeenCalledTimes(1);
+    expect(vault.refresh).toHaveBeenCalledWith({ force: true, throwOnError: true });
+    expect(vault.unlockPasskey).not.toHaveBeenCalled();
+    cleanup();
+
+    // (a2) refresh({ force: true, throwOnError: true }) rejects while an old root is still cached ->
+    //      shows discoveryFailed and never calls unlockPasskey() against the stale root.
+    vault.hasPasskey.mockReturnValue(true);
+    vault.refresh.mockRejectedValueOnce(new Error('vmk-discovery-failed'));
+    api.getVaultSettings.mockResolvedValue(settingsResponse(pendingPasskey));
+
+    await renderDialog('en');
+    fireEvent.click(await screen.findByRole('button', { name: en.vaults.settings.passkey.openNow }));
+    const forcedErrAlert = await screen.findByRole('alert');
+    expect(forcedErrAlert.textContent).toBe(en.vaults.protectedUnlock.errors.discoveryFailed);
     expect(vault.unlockPasskey).not.toHaveBeenCalled();
     cleanup();
 
     // (b) unlockPasskey() rejects with passkey_prf_unavailable -> shows friendly prfUnavailableUnlock copy.
     vault.hasPasskey.mockReturnValue(true);
+    vault.refresh.mockResolvedValue(undefined);
     vault.unlockPasskey.mockRejectedValueOnce(
       Object.assign(new Error('passkey-prf-unavailable'), { code: 'passkey_prf_unavailable' }),
     );
