@@ -264,7 +264,7 @@ def test_what_he_put_into_the_chat_goes_out_under_its_own_name(out, tmp_path):
     twice = str(folder / "in" / ".." / his.name)  # Another way to the same file.
     assert out.send("Here.", *(part for file in (his, twice, hers, back) for part in ("--file", str(file))))[0] == 0
     call, = out.relay.amazon
-    assert [file["name"] for file in call["files"]] == ["时间安排.txt", "时间安排.txt", "0ff1ce00-aaaa_.txt", "0badcafe_.txt"]
+    assert [file["name"] for file in call["files"]] == ["时间安排.txt", "时间安排 (2).txt", "0ff1ce00-aaaa_.txt", "0badcafe_.txt"]
     with out.homes.use("Two").engine.connect() as conn:
         assert mail_sending._called(conn, ["/no/\ud800"]) == mail_sending._called(conn, []) == {}
     assert "files of this kind" in out.send("Here.", "--file", str(gone))[1] and len(out.relay.amazon) == 1  # And what it was is what counts for its kind.

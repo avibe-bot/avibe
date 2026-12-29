@@ -23,7 +23,7 @@ from uuid import uuid4
 from sqlalchemy import false, func, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_asks, mail_box, mail_files, mail_friends, mail_html, mail_names, mail_threads
+from core import mail, mail_asks, mail_box, mail_files, mail_friends, mail_html, mail_names, mail_paths, mail_threads
 from core.folder_health import read_folder_sync
 from core.mail import Address, Envelope, MailError
 from core.mail_content import _CONTROL
@@ -255,13 +255,29 @@ def _called(conn, paths) -> dict[str, str]:
         c.local_path.in_(there), c.source == "user_upload", c.revoked_at.is_(None), c.file_name.is_not(None)).order_by(c.created_at)) if name.strip()} if there else {}
 
 
+def _own_name(path: str, called) -> str:
+    return mail_files.outgoing_name((called or {}).get(os.path.abspath(path)) or Path(path).name)
+
+
+def _apart(name: str, used: set[str]) -> str:
+    """Two files of one mail never have one name: in its text the name is the file."""
+    stem, dot, end = name.rpartition(".")
+    (stem, end), n = (stem, dot + end) if stem else (name, ""), 1
+    while name.casefold() in used:
+        n += 1
+        more = f" ({n}){end}"
+        name = stem.encode()[:100 - len(more.encode())].decode(errors="ignore").rstrip() + more
+    used.add(name.casefold())
+    return name
+
+
 def read_files(paths, called=None) -> list[File]:
     """Copied now: whatever becomes of the file later, this is what goes out."""
     if len(paths) > FILES:
         raise MailError("too_many_files", limit=FILES)
-    found, room = [], FILES_BYTES
+    found, room, used = [], FILES_BYTES, set()
     for path in map(Path, paths):
-        name = mail_files.outgoing_name((called or {}).get(os.path.abspath(path)) or path.name)
+        name = _apart(_own_name(str(path), called), used)
         if name.rpartition(".")[2].lower() in KINDS and "." in name:
             raise MailError("kind_refused", name=name)
         try:
@@ -272,7 +288,7 @@ def read_files(paths, called=None) -> list[File]:
         room -= len(data)
         if room < 0:
             raise MailError("files_too_large", limit=FILES_BYTES)
-        kind = (mimetypes.guess_type(name)[0] or "").lower()
+        kind = mail_html.picture(data[:12]) or (mimetypes.guess_type(name)[0] or "").lower()
         found.append(File(name, kind if _TYPE.match(kind) else "application/octet-stream", data))
     return found
 
@@ -306,26 +322,33 @@ def on_card(conn, uid: str, whole: str) -> str:
     return f"{whole}:{mail_html.digest(_page(conn, uid).get('html'))}"
 
 
-def _format(one: Draft, files: list[File]) -> str | None:
+def _format(text: str, files: list[File]) -> str | None:
     """None: as bare text. One call to avibe.bot holds it all, and what would not fit there is not shown first."""
-    page = mail_html.render(one.body)
-    size = sum(len(json.dumps(text)) for text in (page or "", one.body)) + sum(4 * len(file.data) // 3 + 1000 for file in files)
+    page = mail_html.render(text, [mail_html.Shown(file.name, mail_html.picture(file.data[:12]) is not None) for file in files])
+    size = sum(len(json.dumps(said)) for said in (page or "", text)) + sum(4 * len(file.data) // 3 + 1000 for file in files)
     return page if page and size + 30_000 <= CALL_BYTES else None
 
 
-def write(store: mail.MailStore, config, session_id: str, address: str, body: str, *, subject=None, files=(), answers=None, topic: str | None = None, sends_as: str | None = None) -> str:
-    """Off the controller's loop. The files are copied before any lock; if no mail comes of it, they go again."""
+def write(store: mail.MailStore, config, session_id: str, address: str, body: str, *, subject=None, files=(), answers=None, topic: str | None = None, sends_as: str | None = None, folder: str = "", told: dict | None = None) -> str:
+    """Off the controller's loop. The files are copied before any lock; if no mail comes of it, they go again. ``folder``: where the command was given.
+    ``told`` gets what the partner has to hear beside: `code`, lines that go with a path in them; `no_pictures`, files that a mail cannot show."""
     binding, label = bound(config)
     body = mail_html.clean(body)  # Before anything of it is kept or looked at: what cannot be seen on his card does not go out.
-    args = binding, label, session_id, address, body, subject, answers, getattr(config, "language", None) or "en", pairing_epoch(config), sends_as
+    rest = subject, answers, getattr(config, "language", None) or "en", pairing_epoch(config), sends_as
     with store._connection(history=True) as conn:
-        one = draft(conn, *args)  # Whatever is refused anyway is refused before a file is read.
+        draft(conn, binding, label, session_id, address, body, *rest)  # Whatever is refused anyway is refused before a file is read.
         called = _called(conn, files)
     found, now = read_files(files, called), mail._now()
+    enclosed = [mail_paths.Enclosed(file.name, _own_name(path, called), os.path.abspath(path)) for file, path in zip(found, files)]
+    settled = mail_paths.settle(body, subject or "", enclosed, folder)
+    args = binding, label, session_id, address, settled.text, *rest
+    if told is not None:
+        shown = {file.name for file in found if mail_html.picture(file.data[:12])}
+        told.update({key: value for key, value in dict(code_lines=list(settled.code), no_pictures=sorted(settled.drawn - shown)).items() if value})
     uid, letter_id = ulid(now), str(uuid4())
     try:
         kept, _ = mail_files.save(uid, found, "")
-        page = _format(one, found)
+        page = _format(settled.text, found)
         with store._connection(write=True, history=True, durable=True) as conn:
             one = draft(conn, *args)
             _keep(conn, binding, pairing_epoch(config), uid, letter_id, one, kept, digest(letter_id, one, found), now, topic, page)

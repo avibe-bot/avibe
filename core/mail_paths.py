@@ -1,0 +1,185 @@
+"""What the text of a mail says of files (mail contract, E15 and E16).
+
+A link or a picture leads to the web or to a file of this very mail, and to nothing else: whoever gets it has no other file. And no path of this computer
+leaves it outside code. So the partner writes its text as it writes in a chat, with paths; here each path of a file that goes along becomes the file's name, and
+whatever then still leads to this computer, or names a folder of it, is refused, all of it at once. Nothing has been kept by then.
+"""
+from __future__ import annotations
+
+import os
+import re
+import sys
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import quote, unquote
+
+from markdown_it.helpers import parseLinkDestination
+
+from config import paths
+from core import mail_html
+from core.folder_health import read_folder_sync
+from core.mail import MailError
+from core.reply_enhancer import markdown_link_units, mask_markdown_code
+
+WEB = re.compile(r"(?:https?|mailto):", re.I)
+_FILE = re.compile(r"file:(?://(?:localhost)?(?=/))?", re.I)
+#: A definition of a link. A footnote is one too, by its form: that counts only where it leads to a path.
+_DEFINITION = re.compile(r"^[ \t>]*\[(\^?)[^\]\n]+\]:[ \t]*<?([^\s>]+)", re.M)
+_LOCAL = re.compile(r"(?:file:|/|~|\.\.?/|\\\\|[a-z]:[\\/])", re.I)
+_ENDS = r"(?![A-Za-z0-9_\-/]|\.[A-Za-z0-9])"  # So /a/b.png is not found in /a/b.png.bak.
+_BEGINS = r"(?<![A-Za-z0-9_.\-/%~])"
+_MOST = 12  # Of the places that one refusal names.
+
+
+@dataclass(frozen=True)
+class Enclosed:
+    name: str  # What the mail calls it.
+    own: str  # The same before a second one of that name got a number.
+    path: str  # As it was given, from the root on.
+
+
+def _key(path: str) -> str:
+    path = unicodedata.normalize("NFC", os.path.normpath(path))
+    return path.casefold() if sys.platform in ("darwin", "win32") else path
+
+
+def _same(one: str, other: str) -> bool:
+    """The very same file under two names. A folder that does not answer holds nobody up."""
+    try:
+        return read_folder_sync(Path(one).parent, lambda: os.path.samefile(one, other))
+    except (OSError, ValueError):
+        return False
+
+
+def _leads(written: str, files: list[Enclosed], folder: str) -> int | str | None:
+    """The place of the file in the mail's list, `web`, `two` for a name that two of them have, or None: nowhere, for whoever gets it."""
+    said = [each for each in dict.fromkeys((written.strip(), unquote(written.strip()))) if each]
+    if any(WEB.match(each) for each in said):
+        return "web"
+    for each in said:
+        named = [n for n, file in enumerate(files) if unicodedata.normalize("NFC", each) in (file.own, unicodedata.normalize("NFC", os.path.basename(file.path)))]
+        if named:
+            return named[0] if len(named) == 1 else "two"
+    at = [os.path.join(folder or os.sep, os.path.expanduser(_FILE.sub("", each))) for each in said if "\0" not in each]
+    for path in at:
+        for n, file in enumerate(files):
+            if _key(path) in (_key(file.path), _key(os.path.realpath(file.path))):
+                return n
+    return next((n for path in at for n, file in enumerate(files) if _same(path, file.path)), None)
+
+
+def _places(text: str) -> list[tuple[int, int, str, str]] | None:
+    """Each destination of a link or a picture: from where to where, what it says to a reader of Markdown, and of what: `link`, `picture`, or `whole` where
+    there is nothing else, `<file:///a.png>`.
+    None: they lie across one another, or are cut out otherwise than they were found. Then nobody changes anything by them."""
+    found = []
+    for one in markdown_link_units(text):
+        if text[one.start] not in "![<" or text[one.end - 1] not in ")]>":
+            return None
+        if one.label_start < 0:
+            if text[one.start] == "<":
+                said = text[one.start + 1:one.end - 1]
+                found.append((one.start, one.end, said if ":" in said else f"mailto:{said}", "whole"))
+        elif text[one.label_end:one.label_end + 2] == "](":
+            at = one.label_end + 2
+            while at < one.end and text[at] in " \t\n":
+                at += 1
+            to = parseLinkDestination(text, at, one.end - 1)
+            empty = not to.ok and not text[at:one.end - 1].strip()
+            if not to.ok and not empty:
+                return None
+            found.append((at, at if empty else to.pos, text[one.start:one.end] if empty else to.str, "picture" if text[one.start] == "!" else "link"))
+    found.sort()
+    return found if all(before[1] <= after[0] for before, after in zip(found, found[1:])) else None
+
+
+def _forms(file: Enclosed) -> set[str]:
+    home, both = os.path.expanduser("~").rstrip(os.sep), {file.path, os.path.abspath(file.path), os.path.realpath(file.path)}
+    both |= {"~" + path[len(home):] for path in both if home and path.startswith(home + os.sep)}
+    both |= {unicodedata.normalize(form, path) for path in both for form in ("NFC", "NFD")}
+    both |= {quote(path) for path in both}
+    return both | {start + path for path in both if path.startswith("/") for start in ("file://", "file://localhost", "file:")}
+
+
+def _named(text: str, files: list[Enclosed]) -> str:
+    """Outside code each path of a file that goes along, in plain words too, becomes its name. The longest first: one may begin like another."""
+    names = {form: file.name for file in files for form in _forms(file)}
+    if not names:
+        return text
+    paths_ = re.compile(_BEGINS + "(?:" + "|".join(re.escape(form) for form in sorted(names, key=len, reverse=True)) + ")" + _ENDS)
+    parts, at = [], 0
+    for found in paths_.finditer(mask_markdown_code(text)):
+        parts += [text[at:found.start()], names[found[0]]]
+        at = found.end()
+    return "".join([*parts, text[at:]])
+
+
+def _plain(path: str) -> str:
+    return unicodedata.normalize("NFC", path).replace("\\", "/").casefold()
+
+
+def _folders(files: list[Enclosed], folder: str) -> list[re.Pattern]:
+    """Those that may stand nowhere: his home, Avibe's own, that of the command, those of the files. `/` is none. One of a single level could be a word in an
+    address of the web, so it counts only where a word begins."""
+    here = [os.path.expanduser("~"), str(paths.get_state_dir()), folder, *(os.path.dirname(file.path) for file in files)]
+    found = {_plain(form).rstrip("/") for each in here if each for form in (os.path.abspath(each), os.path.realpath(each))}
+    deep = {each: len([part for part in each.split("/") if part and not part.endswith(":")]) for each in found}
+    begins = r"(?:(?<![a-z0-9_.\-/%~])|(?<=file://))"
+    return [re.compile((begins if deep[each] == 1 else "") + re.escape(each) + r"(?![a-z0-9_\-]|\.[a-z0-9])") for each in sorted(found, key=len, reverse=True) if deep[each]]
+
+
+def _where(text: str, folders: list[re.Pattern]) -> list[str]:
+    """The words in which such a folder stands, as they were written: also with %20, and inside another address."""
+    stands = lambda said: any(folder.search(_plain(each)) for each in (said, unquote(said), unquote(unquote(said))) for folder in folders)
+    found = [word.strip("()[]<>\"'，。、；：,;") for word in re.findall(r"\S+", text) if stands(word)]
+    # A folder with a space in its name lies in more than one word.
+    return found or [line.strip() for line in text.split("\n") if stands(line)]
+
+
+@dataclass(frozen=True)
+class Settled:
+    text: str  # As it is kept, shown and sent.
+    drawn: frozenset[str] = frozenset()  # The files that it wants to show as pictures.
+    code: tuple[str, ...] = ()  # The lines of code in it that name a folder of this computer. They go as they stand, and the partner is told.
+
+
+def settle(text: str, subject: str, files: list[Enclosed], folder: str) -> Settled:
+    """``text``: `mail_html.clean` has had it. ``folder``: where the command was given."""
+    wrong: list[tuple[str, str]] = []
+    places = _places(text)
+    if places is None:
+        raise MailError("mentions", places=[dict(why="tangled", what="")])
+    parts, at, drawn = [], 0, set()
+    for start, end, said, what in places:
+        to = _leads(said, files, folder)
+        if to in (None, "two"):
+            wrong.append((to or "nowhere", said))
+        elif to != "web":
+            name = files[to].name
+            parts += [text[at:start], f"<{name}>" if re.search(r"[\s()]", name) and what != "whole" else name]
+            at = end
+            if what == "picture":
+                drawn.add(name)
+    text = _named("".join([*parts, text[at:]]), files)
+
+    bare = mask_markdown_code(text)
+    for mark, to in _DEFINITION.findall(bare):
+        if _LOCAL.match(to) if mark else _leads(to, files, folder) in (None, "two"):
+            wrong.append(("nowhere", to))
+    names, known = {file.name for file in files}, {said for _, said in wrong}
+    read = mail_html.reads(text)  # The reader that makes the page. None: too much for it, and there will be no page.
+    if read is None:
+        left = list(bare)
+        for unit in markdown_link_units(text):
+            left[unit.start:unit.end] = " " * (unit.end - unit.start)
+        read = [], "".join(left)
+    wrong += [("nowhere", each) for each in read[0] if each not in names and each not in known and not any(WEB.match(form.strip()) for form in (each, unquote(each)))]
+    if "](" in read[1]:
+        wrong += [("no_link", found[0].strip()) for found in re.finditer(r"!?\[[^\[\]\n]*\]\([^\n)]{0,180}\)?", read[1])] or [("no_link", "](")]
+    folders = _folders(files, folder)
+    wrong += [("folder", each) for each in _where(bare, folders) if not any(what and (what in each or each in what) for _, what in wrong)] + [("subject", each) for each in _where(subject, folders)]
+    if wrong:
+        raise MailError("mentions", places=[dict(why=why, what=what[:200]) for why, what in dict.fromkeys(wrong)][:_MOST])
+    code = [line.strip()[:200] for line, plain in zip(text.split("\n"), bare.split("\n")) if line != plain and _where(line, folders)]
+    return Settled(text, frozenset(drawn), tuple(code[:_MOST]))
