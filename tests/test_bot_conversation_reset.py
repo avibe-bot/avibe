@@ -43,6 +43,22 @@ from tests.test_session_delivery_fsm import _context
 from tests.ui_server_test_helpers import csrf_headers, remote_peer, remote_session_cookie, save_config
 
 
+@pytest.fixture(autouse=True)
+def _ends_quietly(monkeypatch):
+    """These partners say everything in final messages, and are told each time that nobody reads them."""
+    from scripts.restore_point_guest import ends_quietly_when_asked_again
+    from tests.agent_core import fakes
+
+    begun = fakes.ScriptedProvider.__init__
+
+    def begin(self, scripts):
+        begun(self, scripts)
+        ends_quietly_when_asked_again(self)
+
+    monkeypatch.setattr(fakes.ScriptedProvider, "__init__", begin)
+
+
+
 def _wire_bytes(request):
     return json.dumps(wire_request(request, request.messages, gateway=True).body, ensure_ascii=False).encode()
 
@@ -222,7 +238,7 @@ def _refused_as(caplog, why, row):
 @pytest.mark.parametrize(('risk', 'why'), [
     ('busy', 'open_work'), ('lineage', 'fork_or_return'), ('returned', 'fork_or_return'),
     ('unsettled', 'missing_completion_facts'), ('several', 'several_damaged_rows'),
-    ('open', 'missing_completion_facts'), ('slot', 'missing_completion_facts'), ('race', 'lost_race'), ('replace', 'lost_race'),
+    ('open', 'open_work'), ('slot', 'missing_completion_facts'), ('race', 'lost_race'), ('replace', 'lost_race'),
     ('read_fault', None), ('accepted', 'open_work'), ('lock', 'database_busy'),
     ('unknown_call', 'missing_completion_facts'),
 ])
@@ -428,7 +444,7 @@ async def test_tool_damage_requires_independent_settlement(engine, session, tmp_
     with engine.connect() as conn:
         table, seq = ('messages', 2) if risk == 'extra_call' else ('agent_events', 3)
         row = conn.exec_driver_sql(f'SELECT id FROM {table} WHERE session_id=? AND context_seq=?', (sid, seq)).scalar_one()
-    _refused_as(caplog, 'lost_race' if risk == 'changed_answer' else 'missing_completion_facts', row)
+    _refused_as(caplog, {'changed_answer': 'lost_race', 'other_open': 'open_work'}.get(risk, 'missing_completion_facts'), row)
 
 
 @pytest.mark.parametrize('change', ['elsewhere', 'same_row', 'turn'])

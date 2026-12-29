@@ -553,7 +553,7 @@ async def test_permanent_bot_next_request_after_return(engine, session, tmp_path
     with engine.begin() as conn:
         _insert_session(conn, sid, _SCOPES["avibe"])
         store.set_enabled(conn, True)
-    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant(s))] for s in ("kept", "lost", "new")], session_id=sid)
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant(s))] for s in ("kept", "", "lost", "", "new", "")], session_id=sid)
     controller = _Controller()
     controller.agent_service.agents["vibey"] = harness.agent
     turns = SessionTurnManager(controller, build_context=_context)
@@ -569,7 +569,7 @@ async def test_permanent_bot_next_request_after_return(engine, session, tmp_path
     await send("second turn")
     await service._return_to_point(turns, sid, pid, save_present=True)
     await send(AgentInputMetadata(harness_source=source).render("after return", harness.controller.config))
-    first, _, new = harness.provider.requests
+    first, _, _, _, new, *_ = harness.provider.requests  # Each answer nobody was told is asked for once more.
     assert new.system == first.system
     body = _wire_bytes(new)
     assert b"first turn" in body and source.encode() in body and b"after return" in body

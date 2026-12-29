@@ -3326,7 +3326,7 @@ async def test_running_bot_follows_agent_edit_including_cleared_effort(engine, s
             bots.store.update(bot.agent.name, model="other-model", reasoning_effort=None)
             return ToolResult((text("a.py"),))
 
-        harness = _Harness(engine, tmp_path, "avibe", _tool_turn(), tools=[FakeTool("echo", execute=edit)],
+        harness = _Harness(engine, tmp_path, "avibe", [*_tool_turn(), [Done(assistant(""))]], tools=[FakeTool("echo", execute=edit)],
                            session_id=bot.session_id)
         harness.controller.hub_limits.update(supports_reasoning=True, reasoning_efforts=("low", "high"))
         request = harness.request("list files")
@@ -3334,9 +3334,9 @@ async def test_running_bot_follows_agent_edit_including_cleared_effort(engine, s
         request.vibe_agent_reasoning_effort = request.vibe_agent_inherited_reasoning_effort = "low"
         await harness.agent.handle_message(request)
         assert [(r.endpoint.model_id, r.reasoning_effort) for r in harness.provider.requests] == [
-            ("test-model", "low"), ("other-model", None),
+            ("test-model", "low"), ("other-model", None), ("other-model", None),
         ]
-        assert harness.controller.hub_speeds == [None, None]
+        assert harness.controller.hub_speeds == [None, None, None]
 
 
 @pytest.mark.parametrize("case", list(_FOLLOWED))
