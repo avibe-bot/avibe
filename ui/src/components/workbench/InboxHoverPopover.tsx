@@ -9,7 +9,6 @@ import type { InboxFeedStatus } from '../../context/WorkbenchInboxContext';
 import { useBots } from '../../context/BotsContext';
 import { useNotificationPreferences } from '../../context/NotificationPreferencesContext';
 import { useBotRoster } from '../../context/BotRosterContext';
-import { writeInboxFilter } from '../../lib/inboxFilterMemory';
 import { inboxCategory, isCategoryLoud, type InboxCategory } from '../../lib/notificationPreferences';
 import { useMinute } from '../../lib/useMinute';
 import { Badge } from '../ui/badge';
@@ -83,10 +82,7 @@ export const InboxHoverPopover: React.FC<{
 
   const rows = sessions.slice(0, PEEK_ROWS);
 
-  const openFullInbox = (filter?: 'unread') => {
-    if (filter) writeInboxFilter(filter);
-    navigate('/inbox');
-  };
+  const openFullInbox = () => navigate('/inbox');
 
   const handleMarkSingle = useCallback((sessionId: string) => {
     onMarkRead?.(sessionId);
@@ -199,7 +195,7 @@ export const InboxHoverPopover: React.FC<{
           {pendingRequests > 0 && (
             <button
               type="button"
-              onClick={() => openFullInbox()}
+              onClick={openFullInbox}
               className="flex items-center gap-2 rounded-lg border border-gold/40 bg-gold/[0.06] px-3 py-2 text-left transition hover:bg-gold/[0.1]"
             >
               <Inbox className="size-3.5 shrink-0 text-gold-ink" />
@@ -238,7 +234,7 @@ export const InboxHoverPopover: React.FC<{
                 <button
                   type="button"
                   data-flip-id="beyond"
-                  onClick={() => openFullInbox('unread')}
+                  onClick={openFullInbox}
                   className="mx-1.5 mt-1 rounded-lg border border-dashed border-border px-3 py-2 text-left text-[11px] leading-relaxed text-muted transition hover:bg-wash hover:text-foreground"
                 >
                   {t('workbench.inbox.moreUnreadInFull')}
@@ -249,7 +245,7 @@ export const InboxHoverPopover: React.FC<{
 
           <button
             type="button"
-            onClick={() => openFullInbox()}
+            onClick={openFullInbox}
             className="flex items-center justify-center gap-1.5 rounded-md pt-1 text-[11px] font-medium text-cyan-ink hover:underline"
           >
             {t('workbench.inbox.viewAll')}

@@ -253,7 +253,7 @@ function inboxShellFixtures(
       projects: [],
       inboxSessions: SAMPLE_INBOX,
       unreadBySession: { ses_main: 1 },
-      storage: { 'vibe-remote:inbox-filter': JSON.stringify({ tab }) },
+      inboxTab: tab,
       todos,
       ...extra,
     },

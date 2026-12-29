@@ -8,7 +8,7 @@ import { MemoryRouter } from 'react-router-dom';
 import type { InboxSession, WorkbenchEventHandlers } from '../../context/ApiContext';
 import { WorkbenchInboxProvider } from '../../context/WorkbenchInboxProvider';
 import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
-import { writeInboxFilter } from '../../lib/inboxFilterMemory';
+import { keepInboxTab } from '../../lib/inboxFilterMemory';
 import { InboxPage } from './InboxPage';
 
 // "Load more" belongs to the view the reader is looking at. Owner report
@@ -104,7 +104,7 @@ const click = async () => {
 };
 
 beforeEach(() => {
-  writeInboxFilter('unread');
+  keepInboxTab('default', 'unread');
 });
 
 afterEach(() => {
@@ -137,7 +137,7 @@ describe('Inbox "Load more"', () => {
   });
 
   it('shows the next page on the All tab, and goes when the feed ends', async () => {
-    writeInboxFilter('all');
+    keepInboxTab('default', 'all');
     const server = fakeServer(31, {});
     await mount();
     expect(cards()).toHaveLength(30);
@@ -150,7 +150,7 @@ describe('Inbox "Load more"', () => {
   });
 
   it('answers a click at once while another read of the feed is out, then loads the page', async () => {
-    writeInboxFilter('all');
+    keepInboxTab('default', 'all');
     const server = fakeServer(45, {});
     await mount();
     server.hold = true;
@@ -174,7 +174,7 @@ describe('Inbox "Load more"', () => {
   });
 
   it('reads past a page that only brings conversations already shown', async () => {
-    writeInboxFilter('all');
+    keepInboxTab('default', 'all');
     const server = fakeServer(70, {});
     await mount();
     // Restored conversations further down are already on screen (a foreground
@@ -198,7 +198,7 @@ describe('Inbox "Load more"', () => {
   });
 
   it('does not leave the indicator behind when the reader leaves while a click waits', async () => {
-    writeInboxFilter('all');
+    keepInboxTab('default', 'all');
     const server = fakeServer(45, {});
     let leave: () => void = () => {};
     let indicator = false;
