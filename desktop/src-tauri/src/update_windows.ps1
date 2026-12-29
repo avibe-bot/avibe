@@ -297,10 +297,12 @@ function Invoke-AvibeRollback($requestData) {
     $ready = Join-Path $requestData.staging 'ready'
     $backup = [string]$requestData.backup
     $expectedRuntimeId = if ($requestData.PSObject.Properties['expectedRuntimeId']) { [string]$requestData.expectedRuntimeId } else { '' }
+    $serviceLock = if ($requestData.PSObject.Properties['serviceLock']) { [string]$requestData.serviceLock } else { '' }
     $parent = [IO.Path]::GetDirectoryName($requestData.directory)
     $exeName = [IO.Path]::GetFileName($requestData.executable)
     $started = $false
     $swapped = $false
+    $lockStream = $null
     try {
         if (-not (Test-AvibeRealDirectory $requestData.directory)) { throw 'Install directory is not a real directory' }
         if (-not (Test-AvibeRealDirectory $parent)) { throw 'Install parent directory is not real' }
@@ -314,6 +316,16 @@ function Invoke-AvibeRollback($requestData) {
         $probe = Join-Path $parent ('.avibe-rb-' + [Guid]::NewGuid().ToString() + '.probe')
         [IO.File]::WriteAllText($probe, '')
         Remove-Item -LiteralPath $probe
+        # Acquire the home service.lock exclusively BEFORE signaling ready so the
+        # parent can run its final DB/absence checks under this lock and no external
+        # start or migration can interleave before replacement completes.
+        if (-not [string]::IsNullOrEmpty($serviceLock)) {
+            $lockDir = [IO.Path]::GetDirectoryName($serviceLock)
+            if (-not [string]::IsNullOrEmpty($lockDir) -and -not [IO.Directory]::Exists($lockDir)) {
+                [IO.Directory]::CreateDirectory($lockDir) | Out-Null
+            }
+            $lockStream = [IO.File]::Open($serviceLock, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        }
         [IO.File]::WriteAllText($ready, 'ready')
         Wait-Process -Id $requestData.pid -ErrorAction SilentlyContinue
         $started = $true
@@ -327,9 +339,17 @@ function Invoke-AvibeRollback($requestData) {
         $swapped = $true
         # Check 3 (after swap, immediately before start): verify the installed restored tree before launching it.
         Test-AvibeRollbackTree $requestData.directory $exeName $requestData.version $expectedRuntimeId $requireDriver
+        if ($null -ne $lockStream) {
+            $lockStream.Dispose()
+            $lockStream = $null
+        }
         Start-Process -FilePath $requestData.executable
     } catch {
         $failure = $_
+        if ($null -ne $lockStream) {
+            try { $lockStream.Dispose() } catch { }
+            $lockStream = $null
+        }
         if ($started -and (-not $swapped) -and (Test-AvibeRealFile $requestData.executable)) {
             try {
                 Test-AvibeAuthenticode $requestData.executable
@@ -337,6 +357,10 @@ function Invoke-AvibeRollback($requestData) {
             } catch { }
         }
         throw $failure
+    } finally {
+        if ($null -ne $lockStream) {
+            try { $lockStream.Dispose() } catch { }
+        }
     }
 }
 
@@ -344,7 +368,7 @@ function Invoke-AvibeRollback($requestData) {
 # point, not the transaction, owns user dialogs and the temporary directory.
 if ($MyInvocation.InvocationName -eq '.') { return }
 $requestData = Get-Content -LiteralPath $Request -Raw -Encoding UTF8 | ConvertFrom-Json
-foreach ($name in @('directory', 'executable', 'installer', 'staging', 'backup', 'rollbackBackup')) {
+foreach ($name in @('directory', 'executable', 'installer', 'staging', 'backup', 'rollbackBackup', 'serviceLock')) {
     if ($requestData.PSObject.Properties[$name] -and -not [string]::IsNullOrEmpty([string]$requestData.$name)) {
         $requestData.$name = ConvertFrom-AvibeVerbatimPath ([string]$requestData.$name)
     }

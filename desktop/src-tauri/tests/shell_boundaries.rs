@@ -1693,6 +1693,52 @@ fn windows_remote_update_refuses_an_unwritable_install_before_shell_exit() {
 }
 
 #[test]
+fn windows_rollback_helper_fences_service_lock_before_ready_and_releases_before_restart() {
+    let installer = include_str!("../src/update_install.rs");
+    let helper = include_str!("../src/update_windows.ps1");
+    let rollback_fn = helper
+        .split("function Invoke-AvibeRollback")
+        .nth(1)
+        .expect("Invoke-AvibeRollback");
+    let open_lock = rollback_fn
+        .find("[IO.File]::Open($serviceLock")
+        .expect("helper opens serviceLock exclusively");
+    let ready = rollback_fn
+        .find("[IO.File]::WriteAllText($ready")
+        .expect("helper writes ready marker");
+    let swap = rollback_fn
+        .find("Invoke-AvibeSwapDirectory")
+        .expect("helper swaps directory");
+    let dispose = rollback_fn
+        .find("$lockStream.Dispose()")
+        .expect("helper releases serviceLock");
+    let restart = rollback_fn
+        .find("Start-Process -FilePath $requestData.executable")
+        .expect("helper launches restored app");
+    assert!(open_lock < ready, "service.lock must be held before signaling ready");
+    assert!(ready < swap && swap < dispose && dispose < restart);
+    assert!(
+        rollback_fn.contains("[IO.FileShare]::None"),
+        "service.lock must be opened exclusively (FileShare::None)"
+    );
+
+    let rollback_rust = installer
+        .split("pub(crate) fn rollback_and_restart")
+        .nth(1)
+        .expect("rollback_and_restart");
+    let wait_ready = rollback_rust
+        .find("while !staging.path().join(\"ready\").exists()")
+        .expect("waits for ready");
+    let before_restart = rollback_rust
+        .find("if let Err(error) = before_restart()")
+        .expect("rechecks under helper lock before exit");
+    let exit_shell = rollback_rust
+        .find("super::exit_shell(app);")
+        .expect("exits after final recheck");
+    assert!(wait_ready < before_restart && before_restart < exit_shell);
+}
+
+#[test]
 fn automatic_installs_recheck_the_controller_after_verification_and_platform_preparation() {
     let updater = shipping_source("src/updater.rs");
     let worker = updater

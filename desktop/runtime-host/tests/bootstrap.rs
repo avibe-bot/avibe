@@ -5275,7 +5275,9 @@ async fn fence_absent_home_and_post_pause_retry_state_block_concurrent_writers_a
         "dropping fence must release service.lock"
     );
 
-    // 2. If another service holds service.lock when fencing begins -> Occupied.
+    // 2. If another service holds service.lock when fencing begins:
+    //    - Absent / Foreign / Unknown / Migrating -> Occupied (never Fenced!).
+    //    - Verified ready Mine holding service.lock -> NewRuntimeReady (adoption only, never swap!).
     let external = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -5290,9 +5292,31 @@ async fn fence_absent_home_and_post_pause_retry_state_block_concurrent_writers_a
             .await,
         HomeFenceOutcome::Occupied
     ));
+    let foreign_holding_lock = runtime_host(
+        FakeProbe::serving([Served::Ready(Some(predecessor()))]),
+        FakeLauncher::bundled(),
+        fast_settings(),
+    );
+    assert!(matches!(
+        foreign_holding_lock
+            .fence_absent_home_for_rollback(Some(&orig), Some(&home))
+            .await,
+        HomeFenceOutcome::Occupied
+    ));
+    let late_ready_holding_lock = runtime_host(
+        FakeProbe::serving([Served::Ready(Some(bundle_id()))]),
+        FakeLauncher::bundled(),
+        fast_settings(),
+    );
+    assert!(matches!(
+        late_ready_holding_lock
+            .fence_absent_home_for_rollback(Some(&orig), Some(&home))
+            .await,
+        HomeFenceOutcome::NewRuntimeReady
+    ));
     drop(external);
 
-    // 3. If new runtime became ready before swap -> NewRuntimeReady; other listeners -> Occupied.
+    // 3. With service.lock free, ready Mine -> NewRuntimeReady; other listeners -> Occupied.
     let ready_host = runtime_host(
         FakeProbe::serving([Served::Ready(Some(bundle_id()))]),
         FakeLauncher::bundled(),
@@ -5317,19 +5341,129 @@ async fn fence_absent_home_and_post_pause_retry_state_block_concurrent_writers_a
         ));
     }
 
-    // 4. post_pause_retry_state revalidates after the 30 s pause:
-    //    Absent + free lock -> Proceed; Mine/Unmanaged ready -> AdoptReady;
-    //    Unknown / Foreign / Migrating / held lock -> Abstain.
+    // 4. Mixed sequence: Launch 1 fails with HandoverFailed (absent) -> RetryBeforeRollback;
+    //    Launch 2 fails with ordinary LauncherExited (home still absent) -> fenced rollback
+    //    WITHOUT dispatching stop_new_runtime!
+    {
+        use avibe_runtime_host::update_rollback::{
+            run_rollback_if_eligible, RollbackDecision, RollbackOps, SwapOutcome, UpdateRollbackRecord,
+            UpdateRollbackStore, UPDATE_ROLLBACK_FILE,
+        };
+        use avibe_runtime_host::{DatabaseRevisionCheck, RollbackStopOutcome};
+
+        let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
+        store
+            .write(&UpdateRollbackRecord::pending("3.2.15", "3.2.16", Some(predecessor())))
+            .unwrap();
+        let app_parent = root.path().join("Applications");
+        std::fs::create_dir_all(&app_parent).unwrap();
+
+        struct MixedOps<'a>(&'a RuntimeHost, &'a std::path::Path);
+        impl RollbackOps for MixedOps<'_> {
+            fn is_exiting(&self) -> bool {
+                false
+            }
+            fn has_uncollected_launch(&self) -> bool {
+                self.0.has_uncollected_launch()
+            }
+            fn confirm_service_absent(&self) -> bool {
+                true
+            }
+            fn fence_absent_home_for_swap(&self) -> HomeFenceOutcome {
+                match ServiceLockFence::try_acquire(self.1) {
+                    Ok(fence) => HomeFenceOutcome::Fenced(fence),
+                    Err(_) => HomeFenceOutcome::Occupied,
+                }
+            }
+            fn check_old_bundle_and_db(
+                &self,
+                _: &std::path::Path,
+                _: &str,
+                _: Option<&str>,
+            ) -> Option<DatabaseRevisionCheck> {
+                Some(DatabaseRevisionCheck::Compatible)
+            }
+            fn stop_new_runtime(&self, _: Option<&str>, _: &std::path::Path) -> RollbackStopOutcome {
+                panic!("mixed handover -> ordinary failure on absent home must not dispatch global stop")
+            }
+            fn persist_skipped_version(&self, _: &str) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn swap_and_launch_old(
+                &self,
+                _: &std::path::Path,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<SwapOutcome, String> {
+                Ok(SwapOutcome::Swapped)
+            }
+        }
+
+        let h1 = runtime_host(
+            FakeProbe::serving([Served::Nothing]),
+            FakeLauncher::bundled_exiting(LaunchExit::HandoverFailed),
+            fast_settings(),
+        );
+        let s1 = boot(&h1, Launch).await;
+        assert_eq!(s1.notice.code, BootstrapNoticeCode::RuntimeStopFailed);
+        assert_eq!(
+            run_rollback_if_eligible(&store, "3.2.16", Launch, &s1, Some(&app_parent), &MixedOps(&h1, &home)),
+            RollbackDecision::RetryBeforeRollback
+        );
+
+        let h2 = runtime_host(
+            FakeProbe::serving([Served::Nothing]),
+            FakeLauncher::bundled_exiting(LaunchExit::Failed),
+            fast_settings(),
+        );
+        let s2 = boot(&h2, Launch).await;
+        assert_eq!(s2.notice.code, BootstrapNoticeCode::LauncherExited);
+        assert_eq!(
+            run_rollback_if_eligible(&store, "3.2.16", Launch, &s2, Some(&app_parent), &MixedOps(&h2, &home)),
+            RollbackDecision::RolledBack
+        );
+    }
+
+    // 5. post_pause_retry_state + adopt_ready_without_launch:
+    //    Absent + free lock -> Proceed; Mine/Unmanaged ready -> AdoptReady (adopts with 0 launches);
+    //    if readiness disappears before adoption -> adopt_ready_without_launch returns None with 0 launches!
     assert_eq!(
         absent_host.post_pause_retry_state(Some(&orig), Some(&home)).await,
         PostPauseRetryState::Proceed
     );
     for served in [Served::Ready(Some(bundle_id())), Served::Ready(None)] {
-        let adopt_host = runtime_host(FakeProbe::serving([served]), FakeLauncher::bundled(), fast_settings());
+        let adopt_launcher = FakeLauncher::bundled();
+        let adopt_host = runtime_host(FakeProbe::serving([served]), adopt_launcher.clone(), fast_settings());
         assert_eq!(
             adopt_host.post_pause_retry_state(Some(&orig), Some(&home)).await,
             PostPauseRetryState::AdoptReady
         );
+        let adopted = adopt_host
+            .adopt_ready_without_launch(&avibe_runtime_host::DiscardStatus, &orig)
+            .await;
+        assert!(adopted.is_some_and(|s| s.phase == BootstrapPhase::Ready));
+        assert_eq!(adopt_launcher.calls(), 0, "adoption-only must never spawn a helper");
+    }
+    for disappeared in [
+        Served::Nothing,
+        Served::Starting,
+        Served::Migrating,
+        Served::Ready(Some(predecessor())),
+    ] {
+        let vanished_launcher = FakeLauncher::bundled();
+        let vanished_host = runtime_host(
+            FakeProbe::serving([disappeared]),
+            vanished_launcher.clone(),
+            fast_settings(),
+        );
+        assert!(
+            vanished_host
+                .adopt_ready_without_launch(&avibe_runtime_host::DiscardStatus, &orig)
+                .await
+                .is_none(),
+            "disappeared/unready listener must return None without launching"
+        );
+        assert_eq!(vanished_launcher.calls(), 0, "abstained adoption must never spawn");
     }
     for served in [
         Served::Starting,

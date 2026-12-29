@@ -2237,7 +2237,13 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
                             {
                                 PostPauseRetryState::Proceed => {}
                                 PostPauseRetryState::AdoptReady => {
-                                    break host.bootstrap(&sink, BootstrapTrigger::Recovery).await;
+                                    if let Some(origin) = parsed_origin.as_ref() {
+                                        if let Some(ready) = host.adopt_ready_without_launch(&sink, origin).await {
+                                            break ready;
+                                        }
+                                    }
+                                    sink.publish(status.clone());
+                                    break status;
                                 }
                                 PostPauseRetryState::Abstain => {
                                     sink.publish(status.clone());

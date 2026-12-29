@@ -868,6 +868,8 @@ pub(crate) async fn handle_launch_failure(
         data_dir: PathBuf,
         #[cfg(target_os = "macos")]
         swapped_bundle: Mutex<Option<PathBuf>>,
+        #[cfg(target_os = "windows")]
+        fenced_for_swap: std::sync::atomic::AtomicBool,
     }
     impl RollbackOps for DesktopRollbackOps {
         fn is_exiting(&self) -> bool {
@@ -900,10 +902,16 @@ pub(crate) async fn handle_launch_failure(
         }
         fn fence_absent_home_for_swap(&self) -> HomeFenceOutcome {
             let home = current_avibe_home();
-            tokio::runtime::Handle::current().block_on(
+            let outcome = tokio::runtime::Handle::current().block_on(
                 self.host
                     .fence_absent_home_for_rollback(self.origin.as_ref(), home.as_deref()),
-            )
+            );
+            #[cfg(target_os = "windows")]
+            self.fenced_for_swap.store(
+                matches!(outcome, HomeFenceOutcome::Fenced(_)),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            outcome
         }
         fn check_old_bundle_and_db(
             &self,
@@ -968,12 +976,39 @@ pub(crate) async fn handle_launch_failure(
             {
                 // On Windows the detached helper has not swapped yet, so Windows
                 // settles "rolled_back" only when the restored previous app reaches Ready.
+                // When the home is fenced absent, pass `<home>/runtime/service.lock` so
+                // the helper acquires it exclusively BEFORE writing `ready`, then
+                // re-verify absence & DB compatibility here under that live lock before
+                // permitting shell exit.
+                let fenced = self.fenced_for_swap.load(std::sync::atomic::Ordering::SeqCst);
+                let service_lock = fenced
+                    .then(current_avibe_home)
+                    .flatten()
+                    .map(|home| home.join("runtime").join("service.lock"));
                 super::update_install::rollback_and_restart(
                     &self.app,
                     backup,
                     version,
                     expected_bundle_runtime_id,
-                    || {},
+                    service_lock.as_deref(),
+                    || {
+                        if self.is_exiting() {
+                            return Err("exiting".into());
+                        }
+                        if fenced {
+                            if let Some(origin) = self.origin.as_ref() {
+                                let presence =
+                                    tokio::runtime::Handle::current().block_on(self.host.probe_origin_presence(origin));
+                                if presence != avibe_runtime_host::Presence::Absent {
+                                    return Err("endpoint occupied before windows rollback handoff".into());
+                                }
+                            }
+                        }
+                        match self.check_old_bundle_and_db(backup, version, expected_bundle_runtime_id) {
+                            Some(DatabaseRevisionCheck::Compatible) => Ok(()),
+                            _ => Err("database incompatible or unverifiable before windows rollback handoff".into()),
+                        }
+                    },
                 )
             }
         }
@@ -1000,6 +1035,8 @@ pub(crate) async fn handle_launch_failure(
         data_dir,
         #[cfg(target_os = "macos")]
         swapped_bundle: Mutex::new(None),
+        #[cfg(target_os = "windows")]
+        fenced_for_swap: std::sync::atomic::AtomicBool::new(false),
     };
     #[cfg(target_os = "macos")]
     let (decision, swapped_bundle) = tokio::task::spawn_blocking(move || {

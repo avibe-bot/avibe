@@ -719,7 +719,8 @@ pub(crate) fn rollback_and_restart(
     backup: &Path,
     version: &str,
     expected_bundle_runtime_id: Option<&str>,
-    before_restart: impl FnOnce(),
+    service_lock: Option<&Path>,
+    before_restart: impl FnOnce() -> Result<(), String>,
 ) -> Result<avibe_runtime_host::update_rollback::SwapOutcome, String> {
     use avibe_runtime_host::update_rollback::SwapOutcome;
     use std::time::{Duration, Instant};
@@ -740,6 +741,7 @@ pub(crate) fn rollback_and_restart(
         "action": "rollback",
         "pid": std::process::id(), "directory": directory, "executable": current,
         "backup": backup, "version": version, "expectedRuntimeId": expected_rt_id,
+        "serviceLock": service_lock,
         "staging": staging.path(),
         "errorTitle": catalog.title, "errorMessage": catalog.install_failed,
     });
@@ -760,7 +762,11 @@ pub(crate) fn rollback_and_restart(
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    before_restart();
+    if let Err(error) = before_restart() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
     let _ = staging.keep();
     super::exit_shell(app);
     Ok(SwapOutcome::HandedOff)

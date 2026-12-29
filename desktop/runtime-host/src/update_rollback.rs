@@ -3,7 +3,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
@@ -182,7 +181,9 @@ pub enum LockFenceError {
 /// across the final database compatibility check and bundle swap so no external
 /// `vibe start` or database migration can interleave.
 #[derive(Debug)]
-pub struct ServiceLockFence(Option<File>);
+pub struct ServiceLockFence {
+    _file: Option<File>,
+}
 
 impl ServiceLockFence {
     pub fn try_acquire(avibe_home: &Path) -> Result<Self, LockFenceError> {
@@ -209,7 +210,7 @@ impl ServiceLockFence {
             Err(_) => return Err(LockFenceError::Unavailable),
         };
         match file.try_lock() {
-            Ok(()) => Ok(Self(Some(file))),
+            Ok(()) => Ok(Self { _file: Some(file) }),
             Err(fs::TryLockError::WouldBlock) => Err(LockFenceError::Held),
             Err(_) => Err(LockFenceError::Unavailable),
         }
@@ -217,21 +218,7 @@ impl ServiceLockFence {
 
     #[cfg(test)]
     pub fn dummy_for_test() -> Self {
-        Self(None)
-    }
-
-    /// Retains the OS lock handle until process exit (used after Windows
-    /// `SwapOutcome::HandedOff`, where the detached helper waits for this PID
-    /// to exit before swapping and launching the restored app).
-    pub fn retain_until_exit(mut self) {
-        if let Some(file) = self.0.take() {
-            static RETAINED: OnceLock<Mutex<Vec<File>>> = OnceLock::new();
-            RETAINED
-                .get_or_init(|| Mutex::new(Vec::new()))
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(file);
-        }
+        Self { _file: None }
     }
 }
 
@@ -361,15 +348,30 @@ pub fn run_rollback_if_eligible(
     if let Some(refused) = verify_old_bundle_and_db() {
         return refused;
     }
-    if !handover_stop_failed_with_absent_service {
-        match ops.stop_new_runtime(rec.from_runtime_id.as_deref(), backup) {
-            Stop::Clear => {}
-            Stop::NewRuntimeReady => return D::NewRuntimeReady,
-            Stop::Occupied => return D::RefusedOccupied,
-            Stop::StopFailed => return D::RefusedStopFailed,
+    // Check whether the target home is already absent (exclusively fenced on
+    // `service.lock` with `/ready == Absent`) BEFORE ever considering a
+    // build-wide `stop_new_runtime`. That preserves absent-home protection
+    // across both consecutive handover failures AND mixed failure sequences
+    // (e.g. code 2 -> ordinary helper failure) so a live same-build service in
+    // another home is never terminated and `service.lock` stays fenced through
+    // the final DB preflight and swap.
+    let mut pre_swap_fence = match ops.fence_absent_home_for_swap() {
+        HomeFenceOutcome::Fenced(fence) => Some(fence),
+        HomeFenceOutcome::NewRuntimeReady => return D::NewRuntimeReady,
+        HomeFenceOutcome::Occupied if handover_stop_failed_with_absent_service => return D::RefusedOccupied,
+        HomeFenceOutcome::Unavailable if handover_stop_failed_with_absent_service => return D::RefusedStopFailed,
+        HomeFenceOutcome::Occupied | HomeFenceOutcome::Unavailable => {
+            match ops.stop_new_runtime(rec.from_runtime_id.as_deref(), backup) {
+                Stop::Clear => {}
+                Stop::NewRuntimeReady => return D::NewRuntimeReady,
+                Stop::Occupied => return D::RefusedOccupied,
+                Stop::StopFailed => return D::RefusedStopFailed,
+            }
+            None
         }
-    }
+    };
     ops.with_swap_lock(&mut || {
+        let home_fence = pre_swap_fence.take();
         if ops.is_exiting() {
             return D::Exiting;
         }
@@ -379,16 +381,6 @@ pub fn run_rollback_if_eligible(
         if !still_current {
             return D::NotPending;
         }
-        let home_fence = if handover_stop_failed_with_absent_service {
-            match ops.fence_absent_home_for_swap() {
-                HomeFenceOutcome::Fenced(fence) => Some(fence),
-                HomeFenceOutcome::NewRuntimeReady => return D::NewRuntimeReady,
-                HomeFenceOutcome::Occupied => return D::RefusedOccupied,
-                HomeFenceOutcome::Unavailable => return D::RefusedStopFailed,
-            }
-        } else {
-            None
-        };
         if let Some(refused) = verify_old_bundle_and_db() {
             return refused;
         }
@@ -402,20 +394,24 @@ pub fn run_rollback_if_eligible(
         if store.write(&swapping).is_err() {
             return D::FailedSwap;
         }
+        // On Windows, `swap_and_launch_old` hands ownership of `service.lock` to
+        // the detached rollback helper (which acquires it exclusively before
+        // signaling `ready`, lets the parent re-verify DB compatibility and
+        // absence under that lock, and holds it through the actual directory
+        // replacement). Drop the parent's fence here so the helper can take it.
+        #[cfg(target_os = "windows")]
+        drop(home_fence);
         match ops.swap_and_launch_old(backup, &rec.from_version, rec.from_bundle_runtime_id.as_deref()) {
             Ok(SwapOutcome::Swapped) => {
                 let _ = store.write(&swapping.transition(S::RolledBack));
+                #[cfg(not(target_os = "windows"))]
                 drop(home_fence);
                 D::RolledBack
             }
-            Ok(SwapOutcome::HandedOff) => {
-                if let Some(fence) = home_fence {
-                    fence.retain_until_exit();
-                }
-                D::RolledBack
-            }
+            Ok(SwapOutcome::HandedOff) => D::RolledBack,
             Err(_) => {
                 let _ = store.write(&swapping.transition(S::RollbackFailed));
+                #[cfg(not(target_os = "windows"))]
                 drop(home_fence);
                 D::FailedSwap
             }
@@ -558,7 +554,7 @@ mod tests {
                 exiting_after_recheck: false,
                 uncollected_launch: false,
                 service_absent: false,
-                fence_outcome: FakeFenceOutcome::Fenced,
+                fence_outcome: FakeFenceOutcome::Occupied,
                 stop_outcome: RollbackStopOutcome::Clear,
                 bundle_check: Some(DatabaseRevisionCheck::Compatible),
                 bundle_check_after_stop: None,
@@ -588,12 +584,27 @@ mod tests {
         }
 
         fn fence_absent_home_for_swap(&self) -> HomeFenceOutcome {
-            self.events.borrow_mut().push("fence_home".to_owned());
             match self.fence_outcome {
-                FakeFenceOutcome::Fenced => HomeFenceOutcome::Fenced(ServiceLockFence::dummy_for_test()),
-                FakeFenceOutcome::NewRuntimeReady => HomeFenceOutcome::NewRuntimeReady,
-                FakeFenceOutcome::Occupied => HomeFenceOutcome::Occupied,
-                FakeFenceOutcome::Unavailable => HomeFenceOutcome::Unavailable,
+                FakeFenceOutcome::Fenced => {
+                    self.events.borrow_mut().push("fence_home".to_owned());
+                    HomeFenceOutcome::Fenced(ServiceLockFence::dummy_for_test())
+                }
+                FakeFenceOutcome::NewRuntimeReady => {
+                    self.events.borrow_mut().push("fence_home".to_owned());
+                    HomeFenceOutcome::NewRuntimeReady
+                }
+                FakeFenceOutcome::Occupied => {
+                    if self.service_absent {
+                        self.events.borrow_mut().push("fence_home".to_owned());
+                    }
+                    HomeFenceOutcome::Occupied
+                }
+                FakeFenceOutcome::Unavailable => {
+                    if self.service_absent {
+                        self.events.borrow_mut().push("fence_home".to_owned());
+                    }
+                    HomeFenceOutcome::Unavailable
+                }
             }
         }
 
@@ -854,6 +865,7 @@ mod tests {
         // Once collected, first failed start records failed_starts = 1 and asks for one retry.
         let ops = FakeRollbackOps {
             service_absent: true,
+            fence_outcome: FakeFenceOutcome::Fenced,
             ..Default::default()
         };
         assert_eq!(
@@ -895,6 +907,49 @@ mod tests {
             ]
         );
         assert_eq!(store.read().unwrap().unwrap().state, UpdateRollbackState::RolledBack);
+
+        // Mixed sequence: code-2 handover failure (absent) -> failed_starts = 1 -> ordinary
+        // failure (RuntimeSpawnFailed) while home is STILL absent -> must still use home fence
+        // and NEVER dispatch build-wide stop_new_runtime!
+        seed_pending(&store, 0);
+        let mixed_ops = FakeRollbackOps {
+            service_absent: true,
+            fence_outcome: FakeFenceOutcome::Fenced,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::RuntimeStopFailed),
+                Some(&app_parent),
+                &mixed_ops,
+            ),
+            RollbackDecision::RetryBeforeRollback
+        );
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::RuntimeSpawnFailed),
+                Some(&app_parent),
+                &mixed_ops,
+            ),
+            RollbackDecision::RolledBack
+        );
+        assert_eq!(
+            *mixed_ops.events.borrow(),
+            vec![
+                "absent_check",
+                "check:3.2.15",
+                "fence_home",
+                "check:3.2.15",
+                "skip:3.2.16",
+                "swap:3.2.15",
+            ]
+        );
 
         // Neither version can loop into a second rollback.
         let after = FakeRollbackOps {
@@ -1078,6 +1133,7 @@ mod tests {
         let exiting_late = FakeRollbackOps {
             exiting_after_recheck: true,
             service_absent: true,
+            fence_outcome: FakeFenceOutcome::Fenced,
             ..Default::default()
         };
         assert_eq!(

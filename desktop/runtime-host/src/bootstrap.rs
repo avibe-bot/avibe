@@ -1368,7 +1368,21 @@ impl RuntimeHost {
         };
         let fence = match tokio::task::spawn_blocking(move || ServiceLockFence::try_acquire(&home)).await {
             Ok(Ok(fence)) => fence,
-            Ok(Err(LockFenceError::Held)) => return HomeFenceOutcome::Occupied,
+            Ok(Err(LockFenceError::Held)) => {
+                // A late-starting new Runtime that just became ready holds service.lock.
+                // Check for verified ready `Mine` for adoption only; never authorize swap on Held.
+                let presence = tokio::time::timeout(
+                    self.settings.probe_timeout,
+                    self.probe.presence(origin, expected_id.as_deref()),
+                )
+                .await
+                .ok();
+                return if matches!(presence, Some(Presence::Mine { ready: true })) {
+                    HomeFenceOutcome::NewRuntimeReady
+                } else {
+                    HomeFenceOutcome::Occupied
+                };
+            }
             Ok(Err(LockFenceError::Unavailable)) | Err(_) => return HomeFenceOutcome::Unavailable,
         };
         // With `service.lock` exclusively held by us, no new service can start on
@@ -1441,6 +1455,52 @@ impl RuntimeHost {
             }
             _ => PostPauseRetryState::Abstain,
         }
+    }
+
+    /// Adoption-only check for an already-ready Avibe service (`Mine { ready: true }`
+    /// or `Unmanaged`) at `origin`. Never prepares or spawns a launch helper and
+    /// never hands over; returns `None` if readiness no longer holds.
+    pub async fn adopt_ready_without_launch(
+        &self,
+        sink: &dyn StatusSink,
+        origin: &LoopbackOrigin,
+    ) -> Option<BootstrapStatus> {
+        let run = {
+            let mut state = self.launched_runtime();
+            if state.stopping {
+                return None;
+            }
+            state.begin_run()
+        };
+        let launcher_factory = self.launcher.clone();
+        let (resolved, home) = tokio::task::spawn_blocking(move || {
+            let resolved = launcher_factory.resolve().ok();
+            let home = resolved.as_ref().and_then(|r| r.runtime_home());
+            (resolved, home)
+        })
+        .await
+        .ok()?;
+        let presence = self.observe_presence(run, origin, resolved.as_ref()).await;
+        if !self.receipt_run_current(run) {
+            return None;
+        }
+        let notice = match presence {
+            Presence::Mine { ready: true } => BootstrapNoticeCode::Ready,
+            Presence::Unmanaged => BootstrapNoticeCode::Adopted,
+            _ => return None,
+        };
+        let status = self
+            .adopt(
+                sink,
+                origin,
+                (run, 1),
+                presence,
+                resolved.as_ref(),
+                home.as_deref(),
+                notice,
+            )
+            .await;
+        (status.phase == BootstrapPhase::Ready).then_some(status)
     }
 
     /// Stops this shell's Runtime, scoped to its identity, for Stop and Quit.
