@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useRef, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, ChevronRight, Globe, Laptop, Plus, RefreshCw, UsersRound } from 'lucide-react';
 import { Button } from '../components/ui/button';
@@ -16,6 +16,9 @@ export interface InstanceSwitcherViewProps {
   failure: { instanceId: string; message: string } | null;
   onSelect: (id: string) => void;
   onLocal: () => void;
+  onRetrySwitch?: () => void;
+  returningLocal?: boolean;
+  switchError?: string | null;
   onCancel: () => void;
   onRefresh: () => void;
   onConsent: (approve: boolean) => void;
@@ -30,14 +33,26 @@ export interface InstanceSwitcherViewProps {
 /** ui/design: desktop/instances/instances-*, switching-*, offline-*, consent-*; desktop/status-dots/*.
  * Native owns identity and recency. Keep catalog order; never infer identity from a URL or name. */
 export function InstanceSwitcherView({ state, localInstanceId, busy, pendingId, failure,
-  onSelect, onLocal, onCancel, onRefresh, onConsent, onSignOut, onAdd, consentError, thisComputer }: InstanceSwitcherViewProps) {
+  onSelect, onLocal, onRetrySwitch, returningLocal, switchError, onCancel, onRefresh, onConsent, onSignOut, onAdd, consentError, thisComputer }: InstanceSwitcherViewProps) {
   const { t } = useTranslation();
+  const backButton = useRef<HTMLButtonElement>(null);
   const current = state.connection.committed;
   const currentRemote = current.kind === 'remote';
   // Native validates account, ID and origin; a raw catalog match cannot replace that proof.
   const currentItem = currentRemote ? state.current_instance ?? null : null;
   const unreachable = state.connection.status === 'remote_unreachable';
   const blocked = busy || !!pendingId;
+  const progress = !state.consent ? state.instance_switch : null;
+  const name = progress?.name ?? t('desktopAccount.switchInstanceFallback');
+  const phaseText = progress ? t(`desktopAccount.switchPhase.${progress.phase}`, { name }) : null;
+  const switchFailed = !!progress?.error_code;
+  const retry = !!progress && (progress.slow || switchFailed) && progress.retryable;
+  const recovery = !!progress && (progress.slow || switchFailed || progress.retrying);
+  const switchMessage = switchFailed
+    ? progress.error_code === 'instance_switch_timeout' || progress.error_code === 'instance_navigation_timeout'
+      ? t('desktopAccount.switchTimedOut', { name })
+      : t('desktopAccount.switchFailed', { name })
+    : progress?.slow ? t('desktopAccount.switchSlow', { name }) : phaseText;
   const localItem = localInstanceId ? state.catalog.instances.find((item) => item.id === localInstanceId) : null;
   const others = state.catalog.instances.filter((item) => currentRemote ? item.id !== current.instance_id : item.id !== localInstanceId);
   // The current row's dot is the connection's, as the sidebar's bottom row shows it: connected,
@@ -64,14 +79,29 @@ export function InstanceSwitcherView({ state, localInstanceId, busy, pendingId, 
     const opening = pendingId === item.id;
     const offline = selected ? unreachable : !item.available;
     return <InstanceRow key={item.id} id={item.id} name={selected ? current.name : item.name} detail={detail({ ...item, available: !offline })} relationship={item.relationship} selected={selected}
-      offline={offline} opening={opening} dot={selected ? currentDot(opening) : catalogDot(opening, item.available)} disabled={blocked}
+      offline={offline} opening={opening} announceOpening={!progress} dot={selected ? currentDot(opening) : catalogDot(opening, item.available)} disabled={blocked}
       error={failure?.instanceId === item.id ? failure.message : null} onClick={() => selected && failure?.instanceId !== item.id ? onCancel() : onSelect(item.id)} />;
   };
   return <div data-instance-switcher className="mx-auto w-full max-w-2xl pt-6">
     <div className="mb-6 flex items-center justify-between gap-4"><h1 className="text-2xl font-semibold tracking-tight">{t('desktopAccount.instancesTitle')}</h1>
       <Button variant="ghost" size="icon" aria-label={t('desktopAccount.refreshInstances')} disabled={blocked} onClick={onRefresh}><RefreshCw className={cn('size-4', state.catalog.status === 'loading' && 'animate-spin')} /></Button>
     </div>
-    {unreachable && <div role="alert" className="mb-5 text-sm text-destructive-ink"><p className="break-words font-medium [overflow-wrap:anywhere]">{t('desktopAccount.unreachable', { name: current.name })}</p><p className="mt-2 text-muted">{t('desktopAccount.offlineInstructions')}</p><Button variant="outline" className="mt-3" disabled={pendingId === 'local'} onClick={onLocal}>{t('desktopAccount.backLocal')}</Button></div>}
+    {progress && <div className="mb-5 text-sm" data-instance-switch-progress>
+      {switchFailed ? <div role="alert">
+        <p className="break-words font-medium text-destructive-ink [overflow-wrap:anywhere]">{switchMessage}</p>
+        {switchError && <p className="mt-2 break-words text-muted [overflow-wrap:anywhere]">{switchError}</p>}
+      </div> : <p role="status" className="break-words font-medium text-foreground [overflow-wrap:anywhere]">{switchMessage}</p>}
+      {progress.slow && !switchFailed && <p className="mt-2 break-words text-muted [overflow-wrap:anywhere]">{phaseText}</p>}
+      {recovery && <div className="mt-3 flex flex-wrap gap-2">
+        {retry && <Button variant="outline" disabled={returningLocal} onClick={(event) => {
+          if (event.currentTarget === document.activeElement) backButton.current?.focus();
+          if (onRetrySwitch) onRetrySwitch();
+          else onSelect(progress.instance_id);
+        }}>{t('common.retry')}</Button>}
+        <Button ref={backButton} variant="outline" disabled={returningLocal} onClick={onLocal}>{t('desktopAccount.backLocal')}</Button>
+      </div>}
+    </div>}
+    {unreachable && !recovery && <div role="alert" className="mb-5 text-sm text-destructive-ink"><p className="break-words font-medium [overflow-wrap:anywhere]">{t('desktopAccount.unreachable', { name: current.name })}</p><p className="mt-2 text-muted">{t('desktopAccount.offlineInstructions')}</p><Button variant="outline" className="mt-3" disabled={pendingId === 'local'} onClick={onLocal}>{t('desktopAccount.backLocal')}</Button></div>}
     <div data-instance-list aria-busy={!!pendingId} className="relative space-y-6">
       <section aria-label={t('desktopAccount.currentlyUsing')}><h2 className="mb-2 text-sm font-medium text-muted">{t('desktopAccount.currentlyUsing')}</h2>
         <div className="overflow-hidden rounded-xl border border-mint/40 bg-surface">
@@ -118,8 +148,8 @@ type Dot = { tone: 'running' | 'stopped' | 'connecting'; label?: string };
 /** The name's type, which the dot's column shares so both start on the same baseline. */
 const NAME_TYPE = 'text-sm font-semibold';
 
-function InstanceRow({ id, name, detail, relationship, selected = false, offline = false, opening = false, dot, disabled, error, onClick }: {
-  id: string; name: string; detail: string; relationship?: 'owner' | 'shared'; selected?: boolean; offline?: boolean; opening?: boolean; dot: Dot | null; disabled: boolean; error?: string | null; onClick: () => void;
+function InstanceRow({ id, name, detail, relationship, selected = false, offline = false, opening = false, announceOpening = true, dot, disabled, error, onClick }: {
+  id: string; name: string; detail: string; relationship?: 'owner' | 'shared'; selected?: boolean; offline?: boolean; opening?: boolean; announceOpening?: boolean; dot: Dot | null; disabled: boolean; error?: string | null; onClick: () => void;
 }) {
   const { t } = useTranslation();
   const icon = relationship === 'shared' ? <UsersRound className="size-5" /> : relationship === 'owner' ? <Laptop className="size-5" /> : <Globe className="size-5" />;
@@ -128,7 +158,7 @@ function InstanceRow({ id, name, detail, relationship, selected = false, offline
       {/* A fixed column centred on the name's first line, kept when empty so names align. */}
       <LineGlyph text={name} className={cn('w-2', NAME_TYPE)}>{dot && <StatusDot tone={dot.tone} label={dot.label} />}</LineGlyph>
       <span className="min-w-0 flex-1"><span className={cn('block break-words [overflow-wrap:anywhere]', NAME_TYPE, offline && 'text-muted')}>{name}</span><span className="mt-1 block break-words text-xs font-normal leading-5 text-muted [overflow-wrap:anywhere]">{detail}</span>
-        {opening && <span role="status" className="mt-1 block text-xs text-gold-ink">{t('desktopAccount.opening')}</span>}
+        {opening && announceOpening && <span role="status" className="mt-1 block text-xs text-gold-ink">{t('desktopAccount.opening')}</span>}
         {error && <span role="alert" className="mt-2 block break-words text-sm font-normal leading-6 text-destructive-ink [overflow-wrap:anywhere]">{error}</span>}
       </span>
     </span></>;

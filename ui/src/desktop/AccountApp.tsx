@@ -175,6 +175,7 @@ const attemptedSignOutIntents = new Set<string>();
 function canAutoReturnHome(state: DesktopClientState): boolean {
   return state.account.status === 'signed_in'
     && !state.consent
+    && !state.instance_switch
     && !state.connection.pending
     && ['local', 'remote_connected'].includes(state.connection.status)
     && !['registering', 'conflict', 'failed'].includes(state.enrollment.status)
@@ -218,7 +219,8 @@ export function AccountApp() {
   const [enrollNotice, setEnrollNotice] = useState<{ generation: number } | null>(null);
   const epoch = useRef(0);
   const signOutTicket = useRef(0);
-  const requestBusy = useRef(false);
+  const requestBusy = useRef<number | null>(null);
+  const retryRequest = useRef<{ ticket: number; generation: number } | null>(null);
   // Synchronous eligibility spans the request and direct result before React
   // commits material. Native still owns authoritative invalidation/cleanup.
   const recoveryProtection = useRef<{ generation: number } | null>(null);
@@ -248,7 +250,7 @@ export function AccountApp() {
   useEffect(() => () => { epoch.current += 1; recoveryProtection.current = null; }, []);
   const resumeShowDeparture = useCallback(() => {
     const departure = showDeparture.current;
-    if (!departure || requestBusy.current || recoveryProtection.current || claimCodesShown.current) return false;
+    if (!departure || requestBusy.current !== null || recoveryProtection.current || claimCodesShown.current) return false;
     showDeparture.current = null;
     showDepartureSent.current = true;
     setCompletedSignIn(null);
@@ -293,9 +295,10 @@ export function AccountApp() {
     if (!busy && !awaitingRecoveryAcknowledgement) resumeShowDeparture();
   }, [busy, awaitingRecoveryAcknowledgement, resumeShowDeparture]);
   const act = useCallback(async (action: DesktopClientAction): Promise<boolean> => {
-    if (requestBusy.current) return false;
+    const retry = action.type === 'retry_instance_switch';
+    const generation = state?.generation ?? 0;
+    if (requestBusy.current !== null && (!retry || retryRequest.current?.generation === generation)) return false;
     setInstanceAction(action.type.startsWith('instance_update_') ? Date.now() : null);
-    requestBusy.current = true;
     setBusy(true);
     epoch.current += 1;
     setCompletedSignIn(null);
@@ -303,10 +306,12 @@ export function AccountApp() {
     setReturningLocal(false);
     setEnrollNotice(null);
     const ticket = epoch.current;
-    const generation = state?.generation ?? 0;
+    requestBusy.current = ticket;
+    if (retry) retryRequest.current = { ticket, generation };
     const finalization = action.type === 'finish_totp_enrollment' ? { generation } : null;
     if (finalization) recoveryProtection.current = finalization;
     const selectedId = action.type === 'select_instance' ? action.instance_id
+      : retry ? state?.instance_switch?.instance_id
       : action.type === 'decide_consent' && action.approve ? state?.consent?.instance_id : null;
     if (selectedId) setSelection({ id: selectedId, generation, error: null });
     if (action.type === 'refresh_instances') setSelection(null);
@@ -342,10 +347,13 @@ export function AccountApp() {
       return true;
     } finally {
       if (finalization && recoveryProtection.current === finalization) recoveryProtection.current = null;
-      requestBusy.current = false;
-      setBusy(false);
+      if (retryRequest.current?.ticket === ticket) retryRequest.current = null;
+      if (requestBusy.current === ticket) {
+        requestBusy.current = null;
+        setBusy(false);
+      }
     }
-  }, [send, state?.generation, state?.consent?.instance_id]);
+  }, [send, state?.generation, state?.consent?.instance_id, state?.instance_switch?.instance_id]);
   const leave = useCallback(async (type: 'cancel' | 'return_home' | 'return_local' | 'sign_out', recoveryAcknowledged = false) => {
     // Only the saved-codes action acknowledges; native invalidation remains independent.
     if ((recoveryProtection.current || claimCodesShown.current) && !recoveryAcknowledged) return null;
@@ -535,13 +543,18 @@ export function AccountApp() {
   const errorMessage = displayedError ? explainError(displayedError) : null;
   const enrollResetMessage = enrollNotice?.generation === state?.generation ? t('desktopAccount.errors.enrollReset') : null;
   const activeSelection = selection?.generation === state?.generation ? selection : null;
+  const nativeSwitch = state?.instance_switch;
   const failedPending = activeSelection?.error && activeSelection.id === state?.connection.pending?.instance_id;
+  const pendingRemote = nativeSwitch?.error_code ? null : nativeSwitch?.instance_id;
   // 升级并重试 on this computer's row, while Avibe on it is too old to say what it is bound to. When
   // native could still read its instance from the older status, the row shows its domain already.
   const thisComputer = (state?.local.runtime_too_old && !state.local.instance_id) || localUpgrade ? { line: <LocalTooOldLine phase={localUpgrade} onUpgrade={() => void upgradeLocal()} /> } : null;
   const switcher = state && <InstanceSwitcherView state={state} localInstanceId={state.local.instance_id ?? null} thisComputer={thisComputer}
-    busy={busy} pendingId={returningLocal ? 'local' : failedPending ? null : state.connection.status === 'switching' ? state.connection.pending?.instance_id ?? null : busy && activeSelection ? activeSelection.id : null}
-    failure={activeSelection?.error ? { instanceId: activeSelection.id, message: explainError(activeSelection.error) } : null}
+    busy={busy} pendingId={returningLocal ? 'local' : nativeSwitch ? pendingRemote ?? null : failedPending ? null : state.connection.status === 'switching' ? state.connection.pending?.instance_id ?? null : busy && activeSelection ? activeSelection.id : null}
+    failure={activeSelection?.error && !nativeSwitch ? { instanceId: activeSelection.id, message: explainError(activeSelection.error) } : null}
+    switchError={nativeSwitch?.error_code === 'instance_upgrade_required' ? explainError(nativeSwitch.error_code) : null}
+    onRetrySwitch={() => void act({ type: 'retry_instance_switch' })}
+    returningLocal={returningLocal}
     onSignOut={signOut} onAdd={() => setView('add')} onSelect={(instance_id) => void act({ type: 'select_instance', instance_id })}
     onLocal={returnLocal} onCancel={() => void leave('cancel')} onRefresh={() => void act({ type: 'refresh_instances' })}
     onConsent={(approve) => void act({ type: 'decide_consent', approve })} consentError={state.consent ? errorMessage : null} />;
@@ -635,9 +648,12 @@ export function AccountApp() {
   } else {
     content = switcher;
   }
+  // The instance list owns its busy state. Keep the live switch status
+  // outside every busy region so it can be announced before the request ends.
+  const announcingSwitch = content === switcher && !!nativeSwitch && !state?.consent;
   return <div className="flex h-dvh flex-col bg-background text-foreground">
     <div aria-hidden="true" className="h-[var(--shell-titlebar-inset)] shrink-0 bg-surface" />
     {!awaitingRecoveryAcknowledgement && <header className="flex shrink-0 items-center px-8 py-3" style={controlsLeft ? { paddingLeft: 'var(--shell-window-controls-left)' } : undefined}><Button variant="ghost" size="sm" onClick={exit}><ArrowLeft className="size-4" />{t('desktopAccount.backWorkbench')}</Button></header>}
-    <main className={cn('min-h-0 flex-1 overflow-y-auto px-10 pb-5', centerLogin && 'flex flex-col')} aria-busy={busy}>{content}</main>
+    <main className={cn('min-h-0 flex-1 overflow-y-auto px-10 pb-5', centerLogin && 'flex flex-col')} aria-busy={busy && !announcingSwitch}>{content}</main>
   </div>;
 }
