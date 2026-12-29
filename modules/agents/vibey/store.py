@@ -181,7 +181,8 @@ class AdapterTranscriptStore:
             agent_name=self._agents.get(session_id),
             turn_id=self._turns.get(session_id),
         )
-        self._on_response(session_id, entry.row_id, message, replied)
+        assert isinstance(entry.message, AssistantMessage)
+        self._on_response(session_id, entry.row_id, entry.message, replied)
         return entry
 
     async def _append_tool_result(

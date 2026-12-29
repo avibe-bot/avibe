@@ -824,9 +824,33 @@ def strip_cut_controls(text: str) -> str:
     harmless words lost than a private one shown.
     """
     visible, markdown_mask = _strip_silent_blocks_with_mask(text)
-    cut = next((control for control in _CONTROL_RE.finditer(markdown_mask) if not control["whole"]), None)
-    cut = cut or _CUT_CONTROL_NAME_RE.search(markdown_mask)
+    cut = _cut_reply_control(markdown_mask)
     return visible[:cut.start()].rstrip() if cut else visible
+
+
+def _cut_reply_control(markdown_mask: str) -> re.Match[str] | None:
+    cut = next((control for control in _CONTROL_RE.finditer(markdown_mask) if not control["whole"]), None)
+    return cut or _CUT_CONTROL_NAME_RE.search(markdown_mask)
+
+
+def split_cut_envelope(text: str) -> tuple[str, str] | None:
+    """Separate a trailing, interrupted envelope from the prose that preceded it."""
+    visible, markdown_mask = _strip_silent_blocks_with_mask(text)
+    cut = _cut_reply_control(markdown_mask)
+    if cut and cut.group().lower().startswith("<en"):
+        return visible[:cut.start()], visible[cut.start():]
+    return None
+
+
+def resumed_envelope_length(fragment: str, resumed: str) -> int:
+    """How much of a resumed reply belongs to the proven, previously cut envelope."""
+    match = _CONTROL_RE.match(fragment + resumed)
+    if match is None or not match["whole"] or match.end() <= len(fragment):
+        return 0
+    end = match.end() - len(fragment)
+    if after := re.match(r"[ \t]*(?:\r\n|\n)", resumed[end:]):
+        end += after.end()
+    return end
 
 
 def _strip_silent_blocks_with_mask(text: str) -> Tuple[str, str]:

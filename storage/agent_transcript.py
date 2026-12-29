@@ -79,7 +79,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal, Mapping, Optional, Sequence, TypeVar
 
-from sqlalchemy import and_, bindparam, func, literal, or_, select, text
+from sqlalchemy import and_, bindparam, func, literal, literal_column, or_, select, text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Engine
 
@@ -222,28 +222,65 @@ def join_continuation(prefix: str, rest: str) -> str:
 
 def continuation_prefix(conn: Connection, session_id: str, turn_id: str, *, before: int | None = None) -> str:
     """The kept prose since the last reply. Read only this Turn and its exact context-copy IDs."""
+    return _pending_prose(conn, session_id, turn_id, before)[1]
+
+
+def _answer_boundary(table):
+    """Only transcript inputs start a new answer. Stop and resume facts are private context."""
+    return and_(table.c.type.in_(INPUT_TYPES), messages_service.exclude_context_facts(table.c.id))
+
+
+def prefix_before_steer(conn: Connection, session_id: str, turn_id: str, inputs: tuple[str, ...]) -> tuple[str, str]:
+    """Find the original response a new input left unfinished, including after restart."""
+    first = conn.scalar(select(func.min(messages.c.context_seq)).where(
+        messages.c.id.in_(inputs), messages.c.session_id == session_id, _answer_boundary(messages),
+    ))
+    return _pending_prose(conn, session_id, turn_id, first) if first is not None else ("", "")
+
+
+def _pending_prose(conn: Connection, session_id: str, turn_id: str, before: int | None) -> tuple[str, str]:
     # Continue markers and their half copies are context, never display rows. A completed
     # answer (including a reply superseded by a steer) owns all earlier fragments.
-    rows = conn.execute(text(
-        "SELECT type, CASE WHEN type = 'assistant' AND EXISTS "
+    # Inputs are attributed by delivery, not by response metadata. Compute the
+    # input boundary once, not once per tool step in a long Turn.
+    incoming = messages.alias("incoming")
+    boundary = select(func.max(incoming.c.context_seq)).where(
+        incoming.c.session_id == session_id, incoming.c.context_seq.is_not(None), _answer_boundary(incoming),
+    )
+    if before is not None:
+        boundary = boundary.where(incoming.c.context_seq < before)
+    kept = literal_column(
+        "CASE WHEN type = 'assistant' AND EXISTS "
         "(SELECT 1 FROM messages AS fact WHERE fact.id = 'continue:' || messages.id) "
         "THEN (SELECT json_extract(copy.content_json, '$.model.message') FROM messages AS copy "
-        "WHERE copy.id = 'half:' || messages.id) END AS prefix "
-        "FROM messages INDEXED BY ix_messages_turn_id "
-        f"WHERE ({MESSAGE_TURN_ID_SQL}) = :turn_id AND session_id = :session_id AND context_seq IS NOT NULL "
-        "AND (:before IS NULL OR context_seq < :before) AND type IN ('assistant', 'result', 'error', 'output', 'interim') "
-        "ORDER BY context_seq DESC"
-    ), {"session_id": session_id, "turn_id": turn_id, "before": before})
+        "WHERE copy.id = 'half:' || messages.id) END"
+    )
+    continued = literal_column(
+        "type = 'assistant' AND trim(content_text, char(9,10,13,32)) <> '' AND "
+        "json_extract(content_json, '$.model.message.stop_reason') NOT IN ('error', 'aborted')"
+    )
+    # Prefer the Turn expression index to a Session-wide ordered scan. Older
+    # schemas without that index can still execute the same statement.
+    query = select(messages.c.id, messages.c.type, kept, continued).where(
+        literal_column(f"({MESSAGE_TURN_ID_SQL})") == turn_id, literal_column("+session_id") == session_id,
+        messages.c.context_seq > func.coalesce(boundary.scalar_subquery(), 0),
+        messages.c.type.in_((*RESPONSE_TYPES, "interim")),
+    )
+    if before is not None:
+        query = query.where(messages.c.context_seq < before)
+    rows = conn.execute(query.order_by(messages.c.context_seq.desc())).all()
     parts = []
-    for kind, data in rows:
-        if kind != "assistant":
+    last = ""
+    for row_id, kind, data, continued in rows:
+        if kind != "assistant" or continued:
             break
         if data:
+            last = last or row_id
             parts.append(render_text(message_from_dict(json.loads(data))))
     body = ""
     for part in reversed(parts):
         body = join_continuation(body, part)
-    return body
+    return last, body
 
 
 def text_parts(message: AssistantMessage) -> list[tuple[str, TextBlock]]:
@@ -642,6 +679,10 @@ class SQLiteTranscriptStore:
     ) -> ContextEntry:
         if not isinstance(message, AssistantMessage):
             raise TypeError("append_response takes an AssistantMessage")
+        if turn_id is not None and any(
+            isinstance(block, TextBlock) and block.text is not None and ">" in block.text for block in message.content
+        ):
+            message = await asyncio.to_thread(self._clean_resumed_envelope, session_id, turn_id, message)
         row_metadata = dict(metadata or {})
         if message.error_kind == "overflow":
             row_metadata["overflow_partial"] = True
@@ -699,7 +740,10 @@ class SQLiteTranscriptStore:
             if shown and not hidden:
                 # A slip beside a command is for the system too, not a step.
                 shown = read(shown).prose if spoken.get("slip") is True else for_a_person
-            if origin.turn_id and not hidden and not private and resolved_type == "result" and shown.strip():
+            if (
+                origin.turn_id and not hidden and not private and shown.strip()
+                and message.stop_reason not in _UNFINISHED_STOP_REASONS
+            ):
                 # Commit the whole display before publication or crash recovery. The model already
                 # has the earlier words in its private copies, so its payload stays suffix-only.
                 shown = join_continuation(continuation_prefix(conn, session_id, origin.turn_id, before=seq), shown)
@@ -742,6 +786,65 @@ class SQLiteTranscriptStore:
 
         return await self._write(session_id, work, images=(stored_message, prepared))
 
+    def _clean_resumed_envelope(
+        self, session_id: str, turn_id: str, message: AssistantMessage,
+    ) -> AssistantMessage:
+        """Remove a continued private envelope before the response enters the transcript."""
+        from core.reply_enhancer import resumed_envelope_length, split_cut_envelope
+
+        inline = []
+        for block in message.content:
+            if isinstance(block, TextBlock) and block.text is not None:
+                inline.append(block.text)
+            elif inline:
+                break
+        body = "".join(inline)
+        if ">" not in body.partition("\n")[0]:
+            return message
+
+        with self._engine.connect() as conn:
+            response = conn.execute(
+                select(messages.c.id, messages.c.context_seq)
+                .where(
+                    messages.c.session_id == session_id, messages.c.context_seq.is_not(None),
+                    messages.c.type.in_(RESPONSE_TYPES),
+                )
+                .order_by(messages.c.context_seq.desc()).limit(1)
+            ).first()
+            if response is None or not response.id.startswith("half:"):
+                return message
+            source_id = response.id.removeprefix("half:")
+            turn = literal_column(f"({MESSAGE_TURN_ID_SQL})")
+            original = conn.scalar(select(messages.c.content_json).where(
+                messages.c.id == source_id, messages.c.session_id == session_id, turn == turn_id,
+            ))
+            if original is None or conn.scalar(select(messages.c.id).where(messages.c.id == f"continue:{source_id}")) is None:
+                return message
+            if conn.scalar(select(messages.c.id).where(
+                messages.c.session_id == session_id, messages.c.context_seq > response.context_seq,
+                _answer_boundary(messages),
+            ).limit(1)) is not None:
+                return message
+
+        previous = message_from_dict(json.loads(original)["model"]["message"])
+        cut = split_cut_envelope(render_text(previous))
+        if cut is None or not (length := resumed_envelope_length(cut[1], body)):
+            return message
+        content = []
+        for block in message.content:
+            if length and isinstance(block, TextBlock) and block.text is not None:
+                if length >= len(block.text):
+                    length -= len(block.text)
+                    continue
+                citations = tuple(
+                    replace(item, start=item.start - length, end=item.end - length)
+                    for item in block.citations or () if item.start is not None and item.end is not None and item.start >= length
+                )
+                block = replace(block, text=block.text[length:], citations=citations or None)
+                length = 0
+            content.append(block)
+        return replace(message, content=tuple(content))
+
     async def append_stream_continuation(
         self, session_id: str, turn_id: str, row_id: str, origin: Origin, body: str,
     ) -> None:
@@ -765,6 +868,13 @@ class SQLiteTranscriptStore:
                 }}), metadata_json=json.dumps({"half_of_turn": turn_id}),
                 created_at=at, updated_at=at, read_at=at, context_seq=_next_context_seq(conn, session_id),
             ))
+
+        await self._write(session_id, work)
+
+    async def append_delivered_stream_tail(self, session_id: str, turn_id: str, origin: Origin, body: str) -> None:
+        """Keep the final fragment of an interrupted answer accepted by the IM transport."""
+        def work(conn: Connection) -> None:
+            _append_terminal_half(conn, session_id, turn_id, utc_now_iso_z(timespec="microseconds"), origin, body)
 
         await self._write(session_id, work)
 
@@ -1230,9 +1340,24 @@ def append_shown_half(conn: Connection, turn: Mapping[str, Any]) -> bool:
             break
     if origin is None:
         return False  # The bubble is an earlier Turn's.
-    _append_half_copy(conn, turn["session_id"], turn["id"], f"half:{turn['id']}", turn["terminal_at"], origin,
-                      shown.content_text)
+    body = shown.content_text
+    # Continuation already committed the earlier fragments. A stitched unfinished bubble
+    # carries the last response's ID so only the newly displayed suffix enters history.
+    prefix = continuation_prefix(conn, turn["session_id"], turn["id"]).lstrip()
+    if prefix:
+        if not body.startswith(prefix):
+            return False
+        body = body[len(prefix):]
+    if not body.strip():
+        return False
+    _append_terminal_half(conn, turn["session_id"], turn["id"], turn["terminal_at"], origin, body)
     return True
+
+
+def _append_terminal_half(conn: Connection, session_id: str, turn_id: str, at: str, origin: Origin, body: str) -> None:
+    row_id = f"half:{turn_id}"
+    if conn.scalar(select(messages.c.id).where(messages.c.id == row_id)) is None:
+        _append_half_copy(conn, session_id, turn_id, row_id, at, origin, body)
 
 
 def _append_half_copy(

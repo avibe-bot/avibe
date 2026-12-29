@@ -213,6 +213,28 @@ COMPACTION = {  # the current C-9 ``Compaction`` shape (transcript-rows.schema.j
 
 
 
+async def test_internal_stop_and_continue_facts_do_not_start_an_answer(engine):
+    from dataclasses import replace
+
+    from storage.agent_transcript import append_stop_fact, continuation_prefix, prefix_before_steer
+
+    sid, tid = "ses_cut", "turn_cut"
+    with engine.begin() as conn:
+        home = _scope(conn, "C-home")
+        _session(conn, sid, home)
+        first = _accepted_turn(conn, sid, home, "write", tid)
+    store = SQLiteTranscriptStore(engine)
+    await store.consume_input(sid, first, _user("write"))
+    cut = replace(_assistant("Once"), stop_reason="error", error_kind="interrupted")
+    entry = await store.append_response(sid, cut, final=False, turn_id=tid)
+    await store.append_stream_continuation(sid, tid, entry.row_id, ORIGIN, "Once")
+    with engine.begin() as conn:
+        turn = {"session_id": sid, "id": tid, "terminal_at": "2026-12-29T12:00:00Z"}
+        assert append_stop_fact(conn, turn, "stopped", tools_settled=True)
+        assert prefix_before_steer(conn, sid, tid, (f"continue:{entry.row_id}", f"stop:{tid}")) == ("", "")
+        assert continuation_prefix(conn, sid, tid) == "Once"
+
+
 async def test_stream_continuation_is_context_only(engine) -> None:
     from core.closing_slip import NET, came_back
     from storage.agent_transcript import _turn_origin, committed_final
@@ -1311,6 +1333,30 @@ async def test_the_restart_reads_of_a_turns_context_tail_stay_bounded(engine) ->
     assert any("ix_agent_events_turn_sequence_id" in step for _, plan in turn_queries for step in plan)
     assert any("ix_message_deliveries_turn" in step for _, plan in turn_queries for step in plan)
     assert all(not step.startswith("SCAN") for _, plan in turn_queries for step in plan)
+
+
+def test_continuation_reads_one_turn_without_requiring_the_index_on_old_databases(engine):
+    from sqlalchemy import event
+
+    from storage.agent_transcript import continuation_prefix
+
+    with engine.begin() as conn:
+        probes = []
+
+        def record(_conn, _cursor, sql, params, _context, _many):
+            probes.append((sql, params))
+
+        event.listen(conn, "before_cursor_execute", record)
+        assert continuation_prefix(conn, "ses_main", "turn_main", before=100) == ""
+        event.remove(conn, "before_cursor_execute", record)
+        [(sql, params)] = probes
+        plan = [row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()]
+        assert any("SEARCH" in step and "ix_messages_turn_id" in step for step in plan), plan
+        assert not any(step.startswith("SCAN") for step in plan), plan
+
+        # A predecessor can append replies before it has the current expression index.
+        conn.exec_driver_sql("DROP INDEX ix_messages_turn_id")
+        assert continuation_prefix(conn, "ses_main", "turn_main", before=100) == ""
 
 
 async def test_settlement_seeks_the_latest_call_in_the_visible_fork_suffix(engine) -> None:

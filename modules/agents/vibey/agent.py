@@ -151,6 +151,7 @@ from storage.agent_transcript import (
     call_instance_result,
     committed_final,
     continuation_prefix,
+    prefix_before_steer,
     join_continuation,
     final_outcome,
     render_text,
@@ -1819,6 +1820,9 @@ class VibeyAgent(BaseAgent):
         elif isinstance(event, InputsSent):
             if event.message_ids != run.sent_inputs:
                 run.sent_inputs = event.message_ids
+                flags = run.request.context.platform_specific or {}
+                if (run.kept_prefix or flags.get("vibey_resume")) and not flags.get("speaks_by_send"):
+                    await self._show_superseded_prefix(run, event.message_ids)
                 await inputs_went_out(self._engine, run.session_id, event.message_ids, event.at)
         elif isinstance(event, ToolStarted):
             started_iso = event.started_at or datetime.now(timezone.utc).isoformat()
@@ -2011,20 +2015,29 @@ class VibeyAgent(BaseAgent):
         lost = self._connection_broke(run, kind)
         prefix = await self._interrupted_prefix(run)
         if prefix:
-            partial = run.responses.get(run.half) if run.half else None
-            run.half = None
+            half_id, run.half = run.half, None
+            partial = run.responses.get(half_id) if half_id else None
+            tail = ""
             if partial is not None and not by_design and not run.stop_requested:
-                tail = self._interrupted_text(partial)
-                if tail:
-                    prefix = join_continuation(prefix, tail)
+                combined = join_continuation(prefix, self._interrupted_text(partial))
+                tail = combined[len(prefix):]
+                prefix = combined
             output = MessageOutput(
                 completes_turn=False, completes_run=False, idempotency_key=f"interrupted:{run.turn_id}",
             )
             try:
                 if routed_delivery_context(context).platform == "avibe":
+                    if tail.strip():
+                        # The Turn owner uses the actual interim row as proof of what the chat received.
+                        output = replace(output, persisted_row_id=half_id)
                     await emit_output(self.controller, context, Narration(prefix, unfinished=True, output=output))
                 else:
-                    await emit_output(self.controller, context, Reply(prefix, output=output))
+                    receipt = await emit_output(self.controller, context, Reply(prefix, output=output))
+                    if (receipt.delivered and not (context.platform_specific or {}).get("suppress_delivery")
+                            and partial is not None and tail.strip()):
+                        await self._transcript.append_delivered_stream_tail(
+                            run.session_id, run.turn_id, partial.origin, tail,
+                        )
             except Exception:
                 logger.exception("Vibey could not show the unfinished reply for Turn %s", run.turn_id)
         else:
@@ -3006,13 +3019,39 @@ class VibeyAgent(BaseAgent):
             or (run.request.context.platform_specific or {}).get("speaks_by_send")
         ):
             return
+        from core.reply_enhancer import split_cut_envelope
+
         body = self._interrupted_text(message)
+        cut = split_cut_envelope(render_text(message))
+        if cut is not None and cut[0].rstrip(" \t").endswith("\n") and not body.endswith("\n"):
+            body += "\n"
+        line_start = body.rfind("\n") + 1
+        if not body[line_start:].strip():
+            body = body[:line_start]
         if not body.strip():
             return
         # Keep the failed attempt private until the answer has a single delivery row.
         await self._transcript.append_stream_continuation(run.session_id, run.turn_id, row_id, message.origin, body)
         run.half = None
         run.kept_prefix = True
+
+    async def _show_superseded_prefix(self, run: _Run, inputs: tuple[str, ...]) -> None:
+        """A new input takes the next answer. Leave the earlier prose on its own response."""
+        def read() -> tuple[str, str]:
+            with self._engine.connect() as conn:
+                return prefix_before_steer(conn, run.session_id, run.turn_id, inputs)
+
+        row_id, body = await asyncio.to_thread(read)
+        if not body:
+            return
+        output = MessageOutput(
+            completes_turn=False, completes_run=False, persisted_row_id=row_id, idempotency_key=row_id,
+        )
+        context = run.request.context
+        if routed_delivery_context(context).platform == "avibe":
+            await emit_output(self.controller, context, Narration(body, unfinished=True, output=output))
+        else:
+            await emit_output(self.controller, context, Reply(body, output=output))
 
     async def _interrupted_prefix(self, run: _Run, reply_id: str | None = None) -> str:
         """The exact same prefix the transcript committed, including on restart before dispatch."""
@@ -3068,7 +3107,9 @@ class VibeyAgent(BaseAgent):
             body = read(body).prose
         elif body:
             body = await self._for_people(run.session_id, body, message, final=reply)
-        if reply and (prefix := await self._interrupted_prefix(run, row_id)):
+        if (reply or (not process_only and not unfinished and body.strip())) and (
+            prefix := await self._interrupted_prefix(run, row_id)
+        ):
             body = join_continuation(prefix, body) if body.strip() else prefix
         if not body.strip():
             return
