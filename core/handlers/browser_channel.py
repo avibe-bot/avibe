@@ -223,7 +223,7 @@ class BrowserChannel:
                 ),
                 timeout=ACCOUNT_REFRESH_TIMEOUT,
             )
-        except (MobileError, OSError, SQLAlchemyError, SQLiteError, ValueError):
+        except (asyncio.TimeoutError, MobileError, OSError, SQLAlchemyError, SQLiteError, ValueError):
             # An unavailable read cannot revoke. The final check may still
             # prove a local revocation or a replacement registration.
             result_received, authority = False, None
