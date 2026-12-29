@@ -1,7 +1,11 @@
 // Friends pages hook built directly on the shared `useLettersResource`.
 // Code-only: returns refusal codes (with optional `timedOut` flag on deadline abort), never user-facing sentences.
-import { useCallback, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 
+import {
+  buildContactMentionEntries,
+  type ContactMentionEntry,
+} from '@/components/workbench/contacts/friendsModel';
 import { LettersApiError } from './lettersWire';
 
 import {
@@ -78,11 +82,12 @@ function mergeEditedFriend(prevList: LetterFriend[], updated: LetterFriend): Let
   return upsertById(prevList, merged);
 }
 
-export function useFriends() {
+export function useFriends(options?: { enabled?: boolean }) {
   const resource = useLettersResource<FriendsSnapshot, FriendsRefusal>({
     read: defaultFriendsClient.getFriends,
     event: 'friends',
     shouldRefetchOnRefusal: (refusal) => REFETCH_REFUSALS.has(refusal.error),
+    enabled: options?.enabled,
   });
   const { act, enabled, pendingMarks, snapshot } = resource;
   // Remember the exact blocked-entry object (not its id) while restoring a blocked friend:
@@ -323,3 +328,14 @@ export function useFriends() {
 }
 
 export type UseFriendsState = ReturnType<typeof useFriends>;
+
+const EMPTY_CONTACT_MENTIONS: readonly ContactMentionEntry[] = [];
+
+/** Contacts offered in the `@` picker of partner chats, loaded only while `enabled` is true. */
+export function useContactMentionEntries(enabled: boolean): readonly ContactMentionEntry[] {
+  const { friends, own } = useFriends({ enabled });
+  return useMemo(
+    () => (enabled ? buildContactMentionEntries(friends, own) : EMPTY_CONTACT_MENTIONS),
+    [enabled, friends, own],
+  );
+}

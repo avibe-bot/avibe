@@ -1046,6 +1046,7 @@ def _replace_find_mentions(text: str, references: list[Mapping[str, Any]]) -> st
         return text
     bot_names: dict[str, str] = {}
     agent_names: dict[str, str] = {}
+    mail_names_map: dict[str, str] = {}
     session_titles: dict[str, str] = {}
     for ref in references:
         kind = ref.get("kind")
@@ -1060,6 +1061,10 @@ def _replace_find_mentions(text: str, references: list[Mapping[str, Any]]) -> st
             name = ref["name"]
             agent_names[name] = name
             agent_names[name.lower()] = name
+        elif kind == "mail" and isinstance(ref.get("address"), str) and ref["address"]:
+            addr = ref["address"]
+            shown = ref.get("display_name")
+            mail_names_map[addr] = shown if isinstance(shown, str) and shown else addr
         elif (
             kind == "session"
             and isinstance(ref.get("session_id"), str)
@@ -1077,6 +1082,10 @@ def _replace_find_mentions(text: str, references: list[Mapping[str, Any]]) -> st
             handle = raw_inner[4:].strip()
             name = bot_names.get(handle)
             return f"@{name}" if name else match.group(0)
+        if raw_inner.startswith("mail:"):
+            addr = raw_inner[5:].strip()
+            shown = mail_names_map.get(addr)
+            return f"@{shown}" if shown else match.group(0)
         if raw_inner.startswith("agent:"):
             raw_agent = raw_inner[6:].strip()
             name = agent_names.get(raw_agent) or agent_names.get(raw_agent.lower())

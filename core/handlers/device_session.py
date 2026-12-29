@@ -263,7 +263,8 @@ class DeviceSessions:
                 status = surface_text._status(conn, binding, rid)
                 page = surface_text._output_page(conn, binding, status, 0)
                 name = self._display_name(conn, binding)
-                return status, page, name
+                contacts = surface_text.mail_names_in(conn, page["outputs"])
+                return status, page, name, contacts
         result = await asyncio.to_thread(read)
         if conversation.closed:
             raise ValueError("device_session_unavailable")
@@ -278,7 +279,7 @@ class DeviceSessions:
     def _copy(self, key, **values):
         return t("device." + key, self._language(), **values)
 
-    def _project(self, conversation, rid, state, page, name):
+    def _project(self, conversation, rid, state, page, name, mail_names=None):
         # An attributable row cannot make an active, failed or cancelled Turn successful.
         if state.get("state") == "retired" or not state["completed"] or state.get("outcome") != "completed":
             return None
@@ -290,7 +291,11 @@ class DeviceSessions:
             return None
         parts, outputs = [], []
         for output in page["outputs"]:
-            prose = spoken_text(output["text"], name, conversation.binding.bot)
+            prose = (
+                spoken_text(output["text"], name, conversation.binding.bot, mail_names)
+                if mail_names
+                else spoken_text(output["text"], name, conversation.binding.bot)
+            )
             # Presentation names may change while an envelope is playing.
             # A receipt identifies the committed content, not that rendering.
             revision = hashlib.sha256(output["text"].encode("utf-8")).hexdigest()
@@ -349,8 +354,8 @@ class DeviceSessions:
     async def recover(self, peer, conversation, rid, emit, *, explicit=False):
         outcome = None
         for original in tuple(self.pending[conversation.binding]):
-            state, page, name = await self.read(peer, conversation, original)
-            projection = self._project(conversation, original, state, page, name)
+            state, page, name, mail_names = await self.read(peer, conversation, original)
+            projection = self._project(conversation, original, state, page, name, mail_names)
             if projection:
                 parts, outputs = projection
                 envelope = Envelope(rid, original, outputs, parts)
@@ -399,8 +404,8 @@ class DeviceSessions:
                 pending.settled_outputs.update(envelope.outputs)
         conversation.envelope = None
         if envelope.source_request_id:
-            state, page, name = await self.read(peer, conversation, envelope.source_request_id)
+            state, page, name, mail_names = await self.read(peer, conversation, envelope.source_request_id)
             pending = self.pending[conversation.binding].get(envelope.source_request_id)
             if (state["completed"] and pending and not pending.unavailable_outputs
-                    and self._project(conversation, envelope.source_request_id, state, page, name) is None):
+                    and self._project(conversation, envelope.source_request_id, state, page, name, mail_names) is None):
                 self.pending[conversation.binding].pop(envelope.source_request_id, None)

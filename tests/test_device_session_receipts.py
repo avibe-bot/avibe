@@ -403,7 +403,7 @@ async def test_steered_capture_uses_terminal_truth_and_its_own_addressed_output(
     rid = await h.reserve("Update")
     row = h.complete(rid, body, steered_from=old, addressed=True, outcome=outcome)
     before = h.counts()
-    state, page, _ = await h.owner.read(h.peer, h.conversation, rid)
+    state, page, *_ = await h.owner.read(h.peer, h.conversation, rid)
     assert state["stream_request_id"] == old and page["outputs"][0]["output_id"] == row["id"]
     await h.answer()
     playable = outcome == "completed" and body == "Update result."
@@ -766,7 +766,7 @@ async def test_shared_output_attribution_controls_recovery(receipt_owner, mixed,
     h = receipt_owner
     rid = await h.reserve()
     h.complete(rid, "Attributed answer.", mixed=mixed, addressed=addressed)
-    status, page, _ = await h.owner.read(h.peer, h.conversation, rid)
+    status, page, *_ = await h.owner.read(h.peer, h.conversation, rid)
     assert status["completed"] and bool(page["outputs"]) is audible
     await h.answer()
     assert h.speech == (["Attributed answer."] if audible else [])

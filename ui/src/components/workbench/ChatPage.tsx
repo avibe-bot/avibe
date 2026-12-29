@@ -124,6 +124,7 @@ import {
 import { useLatestRef } from '../../lib/useLatestRef';
 import { readVoiceTakesOrNull } from '../../lib/voiceTakeStore';
 import type { MentionSearchResult } from './MentionEditor';
+import { useContactMentionEntries } from './letters/useFriends';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
 import { ChatFindBar, ChatFindLoadingPill } from './ChatFindBar';
 import { loadRestoredLatestWindow, useChatFind, type ReloadLatestWindowOptions, type WindowSliceSnapshot } from './useChatFind';
@@ -621,6 +622,8 @@ export const ChatPage: React.FC = () => {
   const archivedPartnerTopicRef = useLatestRef(partnerTopic && readOnlyReason === 'archived');
   const topicPartner = partnerTopic ? session.partner ?? null : null;
   const botConversation = mainChat || partnerTopic;
+  // Contacts in the `@` picker belong solely to a partner's rooms (only partners can write letters).
+  const contactMentionEntries = useContactMentionEntries(botConversation && !closed);
   const answers = useConversationBot(botsState, { sessionId, mainChat, topic: partnerTopic, partner: topicPartner });
   const { detailsHidden, served: servedHidden, lastDetailAt, noteServed, noteDetail } = answers;
   const metadataWritable = sessionCanChat && !readOnly;
@@ -4061,9 +4064,10 @@ export const ChatPage: React.FC = () => {
     ],
   );
 
-  // @ mention source (docs/plans/bots.md D3): the Owner's Bots first, then every
-  // enabled Agent, filtered client-side (both sets are small and already loaded).
-  // An Agent that is a Bot appears once, as the Bot.
+  // @ mention source (docs/plans/bots.md D3): the Owner's Bots first, then
+  // Contacts (partner chats only: Avibe friends, partners of his other Avibes,
+  // and ordinary mail addresses), then every enabled Agent — all filtered
+  // client-side from already-loaded state. An Agent that is a Bot appears once.
   const searchAgents = useCallback(
     async (query: string): Promise<MentionSearchResult[]> => {
       const q = query.trim().toLowerCase();
@@ -4073,6 +4077,19 @@ export const ChatPage: React.FC = () => {
       const botResults: MentionSearchResult[] = bots
         .filter((bot) => !q || botDisplayName(bot).toLowerCase().includes(q) || bot.handle.includes(q))
         .map((bot) => ({ kind: 'bot', handle: bot.handle, display_name: botDisplayName(bot), avatar: bot.avatar }));
+      const matchingContacts = contactMentionEntries.filter(
+        (entry) =>
+          !q || entry.display_name.toLowerCase().includes(q) || entry.address.toLowerCase().includes(q),
+      );
+      // Keep Agents below reachable in the unfiltered `@` list even when Contacts is large;
+      // typing any filter searches every Contact without capping.
+      const shownContacts = q ? matchingContacts : matchingContacts.slice(0, 8);
+      const contactResults: MentionSearchResult[] = shownContacts.map((entry) => ({
+        kind: 'mail',
+        address: entry.address,
+        display_name: entry.display_name,
+        has_name: entry.has_name,
+      }));
       const agentResults: MentionSearchResult[] = agents
         .filter((a) => isSelectableAgent(a, botAgents))
         // Names with the marker terminator (`>`) or a newline can't round-trip
@@ -4080,9 +4097,9 @@ export const ChatPage: React.FC = () => {
         .filter((a) => !/[>\n]/.test(a.name))
         .filter((a) => !q || a.name.toLowerCase().includes(q))
         .map((a) => ({ kind: 'agent', name: a.name, agent_id: a.id, backend: a.backend, description: a.description }));
-      return [...botResults, ...agentResults];
+      return [...botResults, ...contactResults, ...agentResults];
     },
-    [agents, bots, botsListed, canManageBots, botDisplayName],
+    [agents, bots, botsListed, canManageBots, botDisplayName, contactMentionEntries],
   );
 
   // # reference source: when the topic list is on, search the reader's topic

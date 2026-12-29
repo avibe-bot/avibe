@@ -16117,6 +16117,15 @@ async def sessions_messages_create(session_id: str):
     if isinstance(content, dict):
         for private in (message_quotes.KEY, message_quotes.PASSAGES, 'quote', 'passages'):
             content.pop(private, None)
+        if isinstance(content.get("references"), list):
+            # Never persist private contact nicknames in delivery/message snapshots;
+            # read-time enrichment resolves live names solely for the personal owner.
+            content["references"] = [
+                {k: v for k, v in ref.items() if k != "display_name"}
+                if isinstance(ref, dict) and ref.get("kind") == "mail"
+                else ref
+                for ref in content["references"]
+            ]
     quote, passages = (payload.get('quote'), payload.get('passages')) if not retry_for else (None, None)
     if text is None and not content:
         return jsonify({"error": "text or content is required"}), 400
@@ -17614,6 +17623,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
     if event_type in _BOT_MESSAGE_EVENTS:
         from core.mention_resolution import (
             enrich_message_rows_in_conn,
+            extract_mail_mention_addresses,
             extract_mention_candidates,
         )
         from storage.message_deliveries import public_message_metadata
@@ -17673,12 +17683,15 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
         needs_resolve = (
             author in {"agent", "harness"}
             and isinstance(text, str)
-            and any(
-                extract_mention_candidates(
-                    text, include_bare_sessions=True, unwrap_mention_code_spans=True
+            and (
+                any(
+                    extract_mention_candidates(
+                        text, include_bare_sessions=True, unwrap_mention_code_spans=True
+                    )
                 )
+                or bool(extract_mail_mention_addresses(text, unwrap_mention_code_spans=True))
             )
-        ) or has_refs
+        ) or has_refs or (isinstance(text, str) and "@<mail:" in text)
         event_name = (data.get("metadata") or {}).get("event") if isinstance(data.get("metadata"), dict) else None
         is_topic_lifecycle = author == "system" and data.get("type") == "notify" and event_name in TOPIC_LIFECYCLE_EVENTS
         if needs_resolve or is_topic_lifecycle:
