@@ -25,7 +25,7 @@ from storage.agent_transcript import SQLiteTranscriptStore
 from storage.context_versions import PointError
 from storage.models import agent_sessions
 from tests.agent_core.fakes import assistant
-from tests.test_restore_points import _capture, _input, _save
+from tests.test_restore_points import _assert_remote_list_off_loop, _capture, _input, _save
 from tests.test_session_request_preview import commit_input, preview_host, deny_effects  # noqa: F401
 from tests.test_source_filter_log import _client
 from tests.test_vibey_agent import _owner_settled, engine, session  # noqa: F401
@@ -398,34 +398,7 @@ async def test_target_and_snapshot_race(editor, engine, session, monkeypatch):
 
 
 async def test_remote_manager_context_rewrite_guard_stays_off_controller_event_loop(editor, session, monkeypatch):
-    import threading
-
-    import storage.resource_access_service as ras
-    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
+    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance
 
     _pair_instance()
-    caller = {"kind": "remote", "resource_user_context": _snapshot("member")}
-    loop = asyncio.get_running_loop()
-    controller_thread = threading.get_ident()
-    real_state = ras._configured_resource_state
-    entered = threading.Event()
-
-    def checked_state(*args, **kwargs):
-        if threading.get_ident() == controller_thread:
-            pytest.fail("credential lookup ran on the controller loop")
-        # The lookup cannot finish until the controller runs its callback. This
-        # also catches a controller that synchronously waits for a worker.
-        release = threading.Event()
-        loop.call_soon_threadsafe(release.set)
-        if not release.wait(timeout=10):
-            pytest.fail("controller loop did not run during credential lookup")
-        entered.set()
-        return real_state(*args, **kwargs)
-
-    monkeypatch.setattr(ras, "_configured_resource_state", checked_state)
-    result = await api.handle(
-        editor.controller.session_turns,
-        {"caller": caller, "session_id": session, "action": "list", "payload": {}, "language": "en"},
-    )
-    assert entered.is_set()
-    assert result["ok"] is True, result
+    await _assert_remote_list_off_loop(monkeypatch, api.handle, editor.controller.session_turns, session)
