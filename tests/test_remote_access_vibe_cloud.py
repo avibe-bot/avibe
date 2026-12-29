@@ -4114,6 +4114,13 @@ def test_copied_connector_stop_forgets_but_does_not_stop_the_original(tmp_path, 
             assert remote_access._is_cloudflared_pid(process.pid)
             with monkeypatch.context() as m:
                 m.setenv("AVIBE_HOME", str(shutil.copytree(home, tmp_path / "copy")))
+                from tests.process_helpers import deny_stamped_home
+
+                with m.context() as denied:
+                    deny_stamped_home(denied, home)
+                    result = remote_access._stop_connector(config)
+                    assert result["error"] == "cloudflared_process_unknown"
+                    assert remote_access._read_pid() == process.pid and process.poll() is None
                 result = remote_access._stop_connector(config)
                 assert process.returncode is None
                 assert not result["stopped"] and not remote_access._pid_path().exists()

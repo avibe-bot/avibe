@@ -3685,6 +3685,47 @@ def test_blocked_watch_recovery_does_not_hold_other_cycles_out_of_the_store(tmp_
     assert locks == [False, False]
 
 
+async def test_blocked_watch_recheck_does_not_sleep_before_starting_a_new_watch(tmp_path, monkeypatch):
+    store = ManagedWatchStore(tmp_path / "watches.json")
+    service = ManagedWatchService(
+        controller=SimpleNamespace(), store=store,
+        runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
+        request_store=TaskExecutionStore(tmp_path / "task_requests"),
+    )
+    service._recovery_pending = False
+    pids = [fake_pid(i) for i in range(1, 5)]
+    for pid in pids:
+        service._block_watch_after_failed_recovery(str(pid), {
+            "pid": pid, "running": True,
+            "process_identity": process_isolation.serialize_process_identity(_persisted_identity(pid=pid)),
+        })
+    reads, waits, new, started = [], [], [], []
+
+    def denied(pid):
+        reads.append(pid)
+        if not new:
+            new.append(_add_recovery_watch(store, command=[sys.executable, "wait.py"]).id)
+        raise PermissionError
+
+    async def run(watch_id):
+        started.append(watch_id)
+        await asyncio.Future()
+
+    monkeypatch.setattr(process_isolation, "_open_process_identity", denied)
+    monkeypatch.setattr(process_isolation, "time", SimpleNamespace(sleep=waits.append, monotonic=time.monotonic))
+    monkeypatch.setattr(service, "_run_watch", run)
+    handler = _ManagedWatchRuntimeWorkHandler(service)
+    try:
+        items, _ = await asyncio.to_thread(handler.scan, limit=1, occupied=frozenset(), cursor=None)
+        await handler.process(items[0])
+        await asyncio.sleep(0)
+        assert new and started == new
+        assert service._recovery_blocked_watch_ids == {str(pid) for pid in pids}
+        assert not waits and reads == pids
+    finally:
+        await service.stop()
+
+
 def test_hfr_179_blocked_watch_recovery_arms_generation_scoped_recheck(
     tmp_path: Path,
 ) -> None:

@@ -7,7 +7,10 @@ marker was readable again.
 - Retry only unreadable evidence, using one small budget for the recorded tree.
   Reopen the process each time. Never retry a negative answer or a signal.
 - Use the same proof on a Watch recheck as at startup, including the surviving
-  group when the supervisor exited. Keep unconfirmed records blocked.
+  group when the supervisor exited. Keep unconfirmed records blocked. The next
+  scan is itself the retry; never sleep between reads during a later scan.
+- Treat denial of a stamped home lookup as uncertain, not as a move. Neither
+  a recorded server, a job wrapper nor a marker sweep may signal on it.
 - A Task fire is not restart recovery. It must defer behind possible survivors
   (SCT-040), not kill the previous run. Keep the existing next-start retry and
   attempt cap (SCT-029); a long-lived survivor can delay fires until restart.

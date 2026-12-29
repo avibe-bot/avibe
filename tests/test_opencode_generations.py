@@ -358,6 +358,14 @@ async def test_copied_generation_is_neither_adopted_nor_stopped(opencode_home, t
         with monkeypatch.context() as m:
             m.setenv("AVIBE_HOME", str(shutil.copytree(original, tmp_path / "copy")))
             if operation == "stop":
+                from tests.process_helpers import deny_stamped_home
+
+                with m.context() as denied:
+                    deny_stamped_home(denied, original)
+                    results = await asyncio.to_thread(opencode_server.stop_recorded_servers_sync)
+                    assert results == [opencode_server.StopOutcome.FAILED]
+                    assert (opencode_server.generation_records_dir() / path.name).exists()
+                    assert child.returncode is None
                 await asyncio.to_thread(opencode_server.stop_recorded_servers_sync)
             else:
                 probe = AsyncMock(return_value=True)
