@@ -20,6 +20,7 @@ from tests.test_opencode_v2_recovery_f3_f6 import (
     _build_restore_harness,
     _claim_start,
     _human_message,
+    _insert_steer,
     _loopback_v2_client,
     _make_poll,
 )
@@ -57,7 +58,7 @@ def chat(managers, tmp_path, monkeypatch, request):
         )
         _claim_start(conn, turns, SID, TID, "initial", "old request", workdir=str(tmp_path))
         turn = deliveries.get_turn(conn, TID)
-        if "unaccepted" not in request.fixturenames:
+        if "unaccepted" not in request.fixturenames and getattr(request, "param", None) != "claimed":
             deliveries.bind_native_start(
                 conn,
                 TID,
@@ -121,6 +122,7 @@ def chat(managers, tmp_path, monkeypatch, request):
             notices=notices,
             attach=attach,
             engine=engine,
+            control=getattr(request, "param", None),
         )
     finally:
         store.close()
@@ -670,13 +672,14 @@ async def test_proven_exit_reads_shared_v2_inbox_without_starting_a_server(chat,
     agent._runtime.ensure_adopted.assert_not_called()
 
 
-@pytest.mark.parametrize("control", ["archive", "run", "unrelated"])
-async def test_explicit_archive_and_owned_run_cancel_release_wait(chat, control):
+@pytest.mark.parametrize("chat", ["archive", "run", "claimed", "steer", "unrelated"], indirect=True)
+async def test_explicit_archive_and_owned_run_cancel_release_wait(chat):
     """MESSAGE-DELIVERY-354."""
     from sqlalchemy import select
     from storage.models import agent_runs
     from tests.test_runtime_ownership import _run
 
+    control = chat.control
     server = SimpleNamespace(
         generation_id="observed", protocol="v2", active_run_sessions=set(),
         get_session_status=AsyncMock(return_value={"type": "busy"}),
@@ -686,7 +689,14 @@ async def test_explicit_archive_and_owned_run_cancel_release_wait(chat, control)
         if control == "archive":
             conn.execute(update(agent_sessions).where(agent_sessions.c.id == SID).values(status="archived"))
         else:
-            _run(conn, "run-old", status="running", backend="opencode", session_id=SID, delivery_id="initial")
+            delivery_id = "next" if control == "unrelated" else "initial"
+            if control == "steer":
+                delivery_id = "steer"
+                _insert_steer(
+                    conn, SID, TID, delivery_id, "steer", attempt_id=deliveries.new_attempt_id(),
+                    native_turn=f"opencode:{OLD}:expected", state="reconciling_steer",
+                )
+            _run(conn, "run-old", status="running", backend="opencode", session_id=SID, delivery_id=delivery_id)
             conn.execute(update(agent_runs).where(agent_runs.c.id == "run-old").values(
                 callback_session_id="ses_parent", callback_status="pending",
             ))
@@ -705,10 +715,11 @@ async def test_explicit_archive_and_owned_run_cancel_release_wait(chat, control)
             result = await chat.turns.cancel(SID, reset_turn_id=TID)
         else:
             result = await chat.turns.cancel(
-                SID, agent_run_id="run-old" if control == "run" else "other", suppress_callback=True,
+                SID, agent_run_id="run-old", suppress_callback=True,
                 stopped_by="ses_parent",
             )
-        if control == "run":
+        if control in {"run", "claimed", "steer"}:
+            assert [text for _, text in chat.starts] == ["new request"]
             server.abort_session.assert_awaited_once()
             assert at_abort == [(1, "skipped")]
         assert chat.sessions.is_abandoned_opencode_session(OLD) is (control != "unrelated")
@@ -716,7 +727,7 @@ async def test_explicit_archive_and_owned_run_cancel_release_wait(chat, control)
             assert result["ok"]
             with chat.engine.connect() as conn:
                 assert deliveries.get_turn(conn, TID)["state"] == "terminal"
-        if control != "run":
+        if control in {"archive", "unrelated"}:
             assert not chat.starts
         if control == "unrelated":
             from storage.opencode_owner import waiting

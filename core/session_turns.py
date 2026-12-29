@@ -13582,8 +13582,9 @@ class SessionTurnManager:
                 def cancel_run():
                     with self._sqlite_engine().begin() as conn:
                         reserve_write_lock(conn)
-                        if run_id not in delivery_store.accepted_agent_run_ids_for_turn(conn, tid):
-                            return "run_not_found"
+                        reached, reason = delivery_store.agent_run_input_reached_turn(conn, run_id=run_id, turn_id=tid)
+                        if not reached:
+                            return reason
                         return apply_live_agent_run_cancellation_in_connection(
                             conn, run_id, session_id=turn["session_id"], detach=False,
                             suppress_callback=suppress_callback, stopped_by=stopped_by,
@@ -16295,8 +16296,13 @@ class SessionTurnManager:
             if person_stop or reset_turn_id == owner["id"]:
                 return await self._stop_opencode_owner(owner)
             if normalized_agent_run_id:
-                runs = await asyncio.to_thread(self.accepted_agent_run_ids_for_turn, owner["id"])
-                if normalized_agent_run_id in runs:
+                def reached_owner():
+                    with self._sqlite_engine().connect() as conn:
+                        return delivery_store.agent_run_input_reached_turn(
+                            conn, run_id=normalized_agent_run_id, turn_id=owner["id"],
+                        )[0]
+
+                if await asyncio.to_thread(reached_owner):
                     return await self._stop_opencode_owner(
                         owner, run_id=normalized_agent_run_id, suppress_callback=suppress_callback, stopped_by=stopped_by,
                     )
