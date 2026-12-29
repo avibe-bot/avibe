@@ -21,7 +21,7 @@ final class SelectionEndGuardTests: XCTestCase {
             instanceOrigin: origin,
             websiteDataStore: .nonPersistent(),
             setOuterScrollLocked: { _, _ in true },
-            onSelectionFollow: { _, _ in }
+            onSelectionFollow: { _, _, _ in }
         )
         let matchingScripts = config.userContentController.userScripts.filter {
             $0.source.contains("__AVIBE_INSTANCE_ORIGIN")
@@ -38,14 +38,18 @@ final class SelectionEndGuardTests: XCTestCase {
         XCTAssertFalse(SelectionEndGuard.allowsFollowOrigin(isMainFrame: true, scheme: "http", host: "app.example.test", port: 0, instanceOrigin: origin))
         XCTAssertFalse(SelectionEndGuard.allowsFollowOrigin(isMainFrame: true, scheme: "https", host: "evil.example.test", port: 0, instanceOrigin: origin))
 
-        XCTAssertEqual(SelectionEndGuard.parseFollowSequence(["seq": 1]), 1)
-        XCTAssertEqual(SelectionEndGuard.parseFollowSequence(["seq": 42]), 42)
-        XCTAssertNil(SelectionEndGuard.parseFollowSequence(["seq": 0]))
-        XCTAssertNil(SelectionEndGuard.parseFollowSequence(["seq": -3]))
-        XCTAssertNil(SelectionEndGuard.parseFollowSequence(["seq": true]))
-        XCTAssertNil(SelectionEndGuard.parseFollowSequence(["seq": 1.5]))
-        XCTAssertNil(SelectionEndGuard.parseFollowSequence(["seq": "1"]))
-        XCTAssertNil(SelectionEndGuard.parseFollowSequence([:]))
+        XCTAssertEqual(SelectionEndGuard.parseFollowRequest(["seq": 1]), .init(seq: 1, mode: .coarse))
+        XCTAssertEqual(SelectionEndGuard.parseFollowRequest(["seq": 42]), .init(seq: 42, mode: .coarse))
+        XCTAssertEqual(SelectionEndGuard.parseFollowRequest(["seq": 2, "mode": "coarse"]), .init(seq: 2, mode: .coarse))
+        XCTAssertEqual(SelectionEndGuard.parseFollowRequest(["seq": 3, "mode": "handle"]), .init(seq: 3, mode: .handle))
+        XCTAssertNil(SelectionEndGuard.parseFollowRequest(["seq": 3, "mode": "other"]))
+        XCTAssertNil(SelectionEndGuard.parseFollowRequest(["seq": 3, "mode": 1]))
+        XCTAssertNil(SelectionEndGuard.parseFollowRequest(["seq": 0]))
+        XCTAssertNil(SelectionEndGuard.parseFollowRequest(["seq": -3]))
+        XCTAssertNil(SelectionEndGuard.parseFollowRequest(["seq": true]))
+        XCTAssertNil(SelectionEndGuard.parseFollowRequest(["seq": 1.5]))
+        XCTAssertNil(SelectionEndGuard.parseFollowRequest(["seq": "1"]))
+        XCTAssertNil(SelectionEndGuard.parseFollowRequest([:]))
     }
 
     func testTouchForwarderIsSilentWithoutFollow() {
@@ -148,14 +152,18 @@ final class SelectionEndGuardTests: XCTestCase {
         forwarder.handle(.moved, at: CGPoint(x: 50, y: 200), in: webView)
         XCTAssertEqual(calls.count, 2)
 
-        // Once hold is not active, first valid follow attaches; second follow for the same touch does nothing.
+        // Once hold is not active, first valid follow attaches; duplicate/older seq does nothing,
+        // while a newer seq replaces it cleanly.
         holdFollowing = false
         forwarder.follow(seq: 5, in: webView)
         XCTAssertEqual(calls.count, 3)
         XCTAssertTrue(calls[2].contains("(5, \"start\", 50.0, 200.0, 30.0, 200.0)"))
         forwarder.follow(seq: 5, in: webView)
-        forwarder.follow(seq: 6, in: webView)
+        forwarder.follow(seq: 4, in: webView)
         XCTAssertEqual(calls.count, 3)
+        forwarder.follow(seq: 6, in: webView)
+        XCTAssertEqual(calls.count, 4)
+        XCTAssertTrue(calls[3].contains("(6, \"start\", 50.0, 200.0, 30.0, 200.0)"))
     }
 
     func testTouchForwarderFollowAfterLiftWithin150msAfterExpiryAndReset() {
@@ -369,6 +377,62 @@ final class SelectionEndGuardTests: XCTestCase {
         )
         wait(for: [received], timeout: 10.0)
         XCTAssertTrue(calls.contains { $0.contains("(7, \"start\", 30.0, 200.0, 30.0, 200.0)") })
+    }
+
+    func testTouchForwarderHandleModeSendsNoMovesAndOnlyRealEnded() {
+        var now: TimeInterval = 100.0
+        var calls: [String] = []
+        let forwarder = SelectionEndGuard.TouchForwarder(
+            minTouchAgeSeconds: 0.150,
+            postLiftGraceSeconds: 0.150,
+            now: { now },
+            isHoldFollowingPress: { false },
+            evaluate: { _, js, done in calls.append(js); done() }
+        )
+        let webView = WKWebView(frame: .zero)
+
+        // Handle drag starts immediately (< 150 ms) -> accepted, sends NO start and NO moves, ONLY ended.
+        forwarder.handle(.began, at: CGPoint(x: 90, y: 220), in: webView)
+        now += 0.030
+        forwarder.follow(seq: 11, mode: .handle, in: webView)
+        XCTAssertTrue(calls.isEmpty, "handle mode must send no start call")
+
+        forwarder.handle(.moved, at: CGPoint(x: 110, y: 220), in: webView)
+        forwarder.handle(.moved, at: CGPoint(x: 130, y: 220), in: webView)
+        XCTAssertTrue(calls.isEmpty, "handle mode must send zero move calls")
+
+        forwarder.handle(.ended, at: CGPoint(x: 135, y: 220), in: webView)
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertTrue(calls[0].contains("(11, \"ended\", 135.0, 220.0)"))
+
+        // Cancelled handle drag sends cancelled (never ended).
+        forwarder.handle(.began, at: CGPoint(x: 90, y: 220), in: webView)
+        now += 0.020
+        forwarder.follow(seq: 12, mode: .handle, in: webView)
+        forwarder.handle(.cancelled, at: .zero, in: webView)
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertTrue(calls[1].contains("(12, \"cancelled\", 0, 0)"))
+
+        // Reset during active handle drag sends nothing.
+        forwarder.handle(.began, at: CGPoint(x: 90, y: 220), in: webView)
+        now += 0.020
+        forwarder.follow(seq: 13, mode: .handle, in: webView)
+        forwarder.reset(for: webView)
+        forwarder.handle(.ended, at: CGPoint(x: 140, y: 220), in: webView)
+        XCTAssertEqual(calls.count, 2)
+
+        // Late stale handle follow on a new touch is replaced when the touch's newer coarse follow arrives.
+        forwarder.handle(.began, at: CGPoint(x: 40, y: 220), in: webView)
+        now += 0.020
+        forwarder.follow(seq: 14, mode: .handle, in: webView)
+        XCTAssertEqual(calls.count, 2)
+        now += 0.250
+        forwarder.follow(seq: 15, mode: .coarse, in: webView)
+        XCTAssertEqual(calls.count, 3)
+        XCTAssertTrue(calls[2].contains("(15, \"start\", 40.0, 220.0, 40.0, 220.0)"))
+        forwarder.handle(.moved, at: CGPoint(x: 80, y: 220), in: webView)
+        XCTAssertEqual(calls.count, 4)
+        XCTAssertTrue(calls[3].contains("(15, \"move\", 80.0, 220.0)"))
     }
 }
 
