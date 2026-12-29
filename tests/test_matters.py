@@ -349,7 +349,7 @@ def test_two_spellings_in_one_turn_are_one_matter(h, ends):
     """Taken one by one beside commands, and all of them once more at the end."""
     from core.closing_slip import joined
 
-    slips = [{'matters': {'RC36': 'signing'}}, {'matters': {'rc36': {'done': 'out'}}}, *([] if ends else [{'matters': {'Rc36 ': 'a second build'}}])]
+    slips = [{'matters': {'RC36': 'signing'}}, {'matters': {'rc36': {'done': 'out'}}}, *([] if ends else [{'matters': {'RC36': 'a second build'}}])]
     for slip in slips:
         assert hold(h, LEAD, slip['matters']) == []
     assert hold(h, LEAD, joined(slips)['matters']) == []

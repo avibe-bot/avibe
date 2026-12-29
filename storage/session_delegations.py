@@ -257,7 +257,7 @@ def _goes_on(conn: Connection, session_id: str, since: str) -> bool:
             agent_sessions.c.status != "archived",
         )).all()
         others = [(*each, True) for each in others] + [
-            (wait["on_session"], wait["written_at"], not matters.was_asked(conn, wait["on_session"], wait["on_key"])) for wait in waits]
+            (wait["on_session"], wait["written_at"], not matters.was_asked(conn, wait["on_session"], wait["on_key"])) for wait in waits if wait["on_session"]]
         if not others and heard_of:
             return True
         todo.extend(others)
