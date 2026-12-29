@@ -888,7 +888,7 @@ class SQLiteTranscriptStore:
                 existing = _idle_reset_divider(conn, session_id, reset_event_id=view.reset.row_id)
                 if existing is not None:
                     return {"ok": True, "changed": False, "message": existing, "topics": _divide_topics(conn, session_id, notice)}
-            from storage import message_revisions, person_stop, quota_continuations, quota_episode
+            from storage import matters, message_revisions, person_stop, quota_continuations, quota_episode
 
             # A reset must not admit a prompt about the discarded conversation.
             wait = quota_continuations.pending(conn, session_id)
@@ -900,6 +900,10 @@ class SQLiteTranscriptStore:
             # A pending Stop pointer must not leak across a reset.
             person_stop.clear(conn, session_id)
             message_revisions.clear_head(conn, session_id)
+            with matters.aside(conn, session_id):
+                if matters.in_hand(conn, session_id):  # The line others see of it was made of that (``core.closing_slip``).
+                    conn.exec_driver_sql("DELETE FROM session_who_lines WHERE session_id = ?", (session_id,))
+                matters.session_ended(conn, session_id, how="reset")
             payload = compaction_payload(
                 view, len(view.units), mode="dropped", reason="overflow", checkpoint="", state=(),
                 earlier_record=None, tokens_before=tokens_before, threshold=0, window=0,
