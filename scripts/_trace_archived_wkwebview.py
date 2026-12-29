@@ -62,6 +62,9 @@ APP_SHA256 = os.environ.get(
 ).strip()
 UI_DIST_DIR = Path(os.environ["TRACE_UI_DIST_DIR"]).resolve()
 UI_REF = os.environ.get("TRACE_UI_REF", "unknown")
+CANDIDATE_UI_DIST_RAW = os.environ.get("TRACE_CANDIDATE_UI_DIST_DIR", "").strip()
+CANDIDATE_UI_DIST_DIR = Path(CANDIDATE_UI_DIST_RAW).resolve() if CANDIDATE_UI_DIST_RAW else None
+CANDIDATE_UI_REF = os.environ.get("TRACE_CANDIDATE_UI_REF", "").strip()
 ARCHIVED_COUNT = int(os.environ.get("TRACE_ARCHIVED_COUNT", "400"))
 INBOX_COUNT = int(os.environ.get("TRACE_INBOX_COUNT", "200"))
 EVIDENCE_DIR = Path(
@@ -623,12 +626,30 @@ def _build_probe_js(probe_base_url: str) -> str:
     return Math.max(0, se.scrollHeight - window.innerHeight);
   }
 
+  function archivedLoadedCount() {
+    const body = document.querySelector('[data-archived-loaded]');
+    if (body) {
+      const n = Number(body.getAttribute('data-archived-loaded') || '0');
+      if (Number.isFinite(n) && n >= 0) return n;
+    }
+    return document.querySelectorAll('[data-archived-row]').length;
+  }
+
+  function findArchivedLoadMoreButton() {
+    return Array.from(document.querySelectorAll('[data-archived-page] button')).find(
+      (b) =>
+        !b.dataset.archivedRestore &&
+        !b.getAttribute('aria-label') &&
+        !b.disabled &&
+        (b.className || '').includes('text-cyan-ink')
+    );
+  }
+
   function pageMetrics() {
     const main = document.getElementById('app-shell-scroll');
     const ms = main ? getComputedStyle(main) : null;
     const se = document.scrollingElement || document.documentElement;
-    const archCard = document.querySelector('[data-archived-page] .shadow-elevation-0') ||
-      document.querySelector('[data-archived-page] > div:nth-child(2)');
+    const archCard = document.querySelector('[data-archived-page] .shadow-elevation-0');
     const inboxRow = document.querySelector('[data-inbox-session-id]');
     const inboxCard = inboxRow ? inboxRow.closest('div.rounded-xl') || inboxRow.parentElement?.parentElement : null;
     const card = archCard || inboxCard;
@@ -666,7 +687,8 @@ def _build_probe_js(probe_base_url: str) -> str:
         borderRadius: cardStyle.borderRadius,
         boxShadow: cardStyle.boxShadow,
       } : null,
-      archived_rows: document.querySelectorAll('[data-archived-row]').length,
+      archived_rows_mounted: document.querySelectorAll('[data-archived-row]').length,
+      archived_rows: archivedLoadedCount(),
       inbox_rows: document.querySelectorAll('[data-inbox-session-id]').length,
       dom_nodes: document.querySelectorAll('*').length,
       svg_nodes: document.querySelectorAll('svg').length,
@@ -688,7 +710,11 @@ def _build_probe_js(probe_base_url: str) -> str:
     style.id = '__perf_ablation_style';
     const cssParts = [];
 
-    if (mode === 'fixed_backdrop' || mode === 'backdrop_plus_cv_noshadow') {
+    if (
+      mode === 'fixed_backdrop' ||
+      mode === 'fixed_backdrop_noshadow' ||
+      mode === 'backdrop_plus_cv_noshadow'
+    ) {
       const bd = document.createElement('div');
       bd.id = '__perf_backdrop';
       bd.setAttribute('aria-hidden', 'true');
@@ -714,9 +740,12 @@ def _build_probe_js(probe_base_url: str) -> str:
       `);
     }
 
-    if (mode === 'no_giant_card_clip_shadow' || mode === 'backdrop_plus_cv_noshadow') {
+    if (
+      mode === 'no_giant_card_clip_shadow' ||
+      mode === 'fixed_backdrop_noshadow' ||
+      mode === 'backdrop_plus_cv_noshadow'
+    ) {
       cssParts.push(`
-        [data-archived-page] > div:nth-child(2),
         [data-archived-page] .shadow-elevation-0,
         .shadow-elevation-0 {
           overflow: visible !important;
@@ -728,7 +757,7 @@ def _build_probe_js(probe_base_url: str) -> str:
 
     if (mode === 'backdrop_plus_cv_noshadow') {
       cssParts.push(`
-        [data-archived-page] > div:nth-child(2) > div > div,
+        [data-archived-page] .shadow-elevation-0 > div > div,
         [data-inbox-session-id] {
           content-visibility: auto !important;
           contain-intrinsic-size: auto 58px !important;
@@ -908,7 +937,7 @@ def _build_probe_js(probe_base_url: str) -> str:
       const ltStart = longTasks.length;
       const t0 = performance.now();
       entry.click();
-      await waitFor(() => document.querySelectorAll('[data-archived-row]').length >= 30, 15000, 16);
+      await waitFor(() => archivedLoadedCount() >= 30, 15000, 16);
       await nextFrame();
       const firstRowMs = Math.round((performance.now() - t0) * 10) / 10;
       await sleep(1200);
@@ -931,23 +960,17 @@ def _build_probe_js(probe_base_url: str) -> str:
       const pageLoads = [];
       const owner = getScrollOwner();
       for (let step = 0; step < 30; step++) {
-        const curCount = document.querySelectorAll('[data-archived-row]').length;
+        const curCount = archivedLoadedCount();
         if (curCount >= target) break;
-        // Find load-more button inside [data-archived-page]
-        const btn = Array.from(document.querySelectorAll('[data-archived-page] button')).find(
-          (b) => !b.dataset.archivedRestore && !b.getAttribute('aria-label') && !b.disabled
-        );
+        const btn = findArchivedLoadMoreButton();
         if (!btn) {
-          // Scroll to bottom to trigger IntersectionObserver if loading spinner is active
           writeScrollY(owner, maxScrollY(owner));
           await sleep(250);
-          const cur2 = document.querySelectorAll('[data-archived-row]').length;
+          const cur2 = archivedLoadedCount();
           if (cur2 >= target) break;
           if (cur2 === curCount) {
-            await sleep(400);
-            const btnRetry = Array.from(document.querySelectorAll('[data-archived-page] button')).find(
-              (b) => !b.dataset.archivedRestore && !b.getAttribute('aria-label') && !b.disabled
-            );
+            await sleep(450);
+            const btnRetry = findArchivedLoadMoreButton();
             if (!btnRetry) break;
             btnRetry.click();
           }
@@ -966,16 +989,17 @@ def _build_probe_js(probe_base_url: str) -> str:
         requestAnimationFrame(rafWatch);
         btn.click();
         await waitFor(
-          () => document.querySelectorAll('[data-archived-row]').length > curCount,
+          () => archivedLoadedCount() > curCount,
           10000,
           20
         );
         await nextFrame();
         done = true;
-        const newCount = document.querySelectorAll('[data-archived-row]').length;
+        const newCount = archivedLoadedCount();
         pageLoads.push({
           step: step + 1,
           rows_after: newCount,
+          mounted_after: document.querySelectorAll('[data-archived-row]').length,
           elapsed_ms: Math.round((performance.now() - t0) * 10) / 10,
           max_raf_gap_ms: Math.round(maxGap * 10) / 10,
         });
@@ -1536,6 +1560,7 @@ def _swap_ui_dist_and_inject_probe(
     home: Path,
     ui_dist_src: Path,
     probe_base_url: str,
+    ui_ref: str = UI_REF,
 ) -> dict[str, Any]:
     pointer_path = (
         home / "Library" / "Application Support" / "bot.avibe.desktop" / "current-runtime.json"
@@ -1558,9 +1583,10 @@ def _swap_ui_dist_and_inject_probe(
         raise TraceError(f"missing_source_ui_dist:{ui_dist_src}")
 
     backup_dist = target_dist.with_name("dist.orig")
-    if backup_dist.exists():
-        shutil.rmtree(backup_dist)
-    shutil.move(str(target_dist), str(backup_dist))
+    if not backup_dist.exists():
+        shutil.move(str(target_dist), str(backup_dist))
+    else:
+        shutil.rmtree(target_dist)
     shutil.copytree(ui_dist_src, target_dist)
 
     # Remove any precompressed index.html.br so ui_server serves our modified index.html.
@@ -1573,7 +1599,7 @@ def _swap_ui_dist_and_inject_probe(
 
     index_path = target_dist / "index.html"
     html = index_path.read_text(encoding="utf-8")
-    tag = '<script src="/__perf_probe.js"></script>'
+    tag = f'<script src="/__perf_probe.js?ref={ui_ref[:10]}"></script>'
     if "<head>" in html:
         html = html.replace("<head>", f"<head>\n    {tag}", 1)
     elif "</head>" in html:
@@ -1586,7 +1612,7 @@ def _swap_ui_dist_and_inject_probe(
         "runtime_python": str(python_bin),
         "target_ui_dist": str(target_dist),
         "source_ui_dist": str(ui_dist_src),
-        "ui_ref": UI_REF,
+        "ui_ref": ui_ref,
     }
 
 
@@ -1735,6 +1761,10 @@ def main() -> int:
             "archived_dark_fixed_backdrop",
             "inbox_light_baseline",
             "inbox_light_fixed_backdrop",
+            "cand_archived_light_baseline",
+            "cand_archived_light_fixed_backdrop",
+            "cand_archived_dark_baseline",
+            "cand_archived_dark_fixed_backdrop",
         }
         pre_webkit = _list_webkit_pids()
         relaunch_pid_holder: dict[str, int | None] = {"app": None}
@@ -1984,6 +2014,137 @@ def main() -> int:
             ctrl.run_cmd("done", timeout=10.0)
         except Exception:
             pass
+
+        # ---------------- PHASE 5 (OPTIONAL): Same-VM Candidate UI (e.g. PR #6949) ----------------
+        if CANDIDATE_UI_DIST_DIR is not None and CANDIDATE_UI_DIST_DIR.is_dir():
+            _log(
+                f"Phase 5: Stopping Avibe.app cleanly to swap ui/dist to candidate {CANDIDATE_UI_REF}..."
+            )
+            _stop_app_and_runtime(case_root, relaunch_proc.pid, owned_pids)
+            owned_pids.clear()
+            relaunch_proc = None
+            relaunch_pid_holder["app"] = None
+            ctrl.ready_event.clear()
+            ctrl.ready_payload = {}
+
+            cand_swap = _swap_ui_dist_and_inject_probe(
+                home=home,
+                ui_dist_src=CANDIDATE_UI_DIST_DIR,
+                probe_base_url=f"http://127.0.0.1:{probe_port}",
+                ui_ref=CANDIDATE_UI_REF or "candidate",
+            )
+            _log(
+                f"Phase 5: Swapped ui/dist to candidate {CANDIDATE_UI_REF}; relaunching Avibe.app..."
+            )
+            pre_webkit = _list_webkit_pids()
+            relaunch_proc = subprocess.Popen(
+                [str(app_ref["binary"])],
+                cwd=case_root,
+                env=desktop_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            relaunch_pid_holder["app"] = relaunch_proc.pid
+            owned_pids.add(relaunch_proc.pid)
+
+            deadline = time.monotonic() + 120.0
+            while time.monotonic() < deadline:
+                if relaunch_proc.poll() is not None:
+                    raise TraceError(
+                        f"candidate_relaunch_exited_early rc={relaunch_proc.returncode}"
+                    )
+                try:
+                    st, body = api.get_raw("/ready", timeout=2.0)
+                    if st == 200 and body.get("ready") is True:
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.5)
+            else:
+                raise TraceError("candidate_relaunch_ready_timeout")
+
+            subprocess.run(
+                ["/usr/bin/osascript", "-e", 'tell application id "bot.avibe.desktop" to activate'],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if not ctrl.ready_event.wait(timeout=60.0):
+                raise TraceError("candidate_wkwebview_probe_never_connected")
+
+            ctrl.run_cmd("set_theme", theme="light")
+            cand_open = ctrl.run_cmd("open_archived")
+            _log(
+                f"[candidate] /archived open: first_row={cand_open['open_to_first_row_ms']}ms "
+                f"settled={cand_open['open_to_settled_ms']}ms "
+                f"fetches={cand_open['archived_fetch_count']} "
+                f"loaded={cand_open['page']['archived_rows']} "
+                f"mounted={cand_open['page']['archived_rows_mounted']}"
+            )
+            cand_load_400 = ctrl.run_cmd("load_all_archived", target=ARCHIVED_COUNT, timeout=180.0)
+            _log(
+                f"[candidate] /archived loaded: loaded={cand_load_400['page']['archived_rows']} "
+                f"mounted={cand_load_400['page']['archived_rows_mounted']} "
+                f"dom={cand_load_400['page']['dom_nodes']} svg={cand_load_400['page']['svg_nodes']} "
+                f"scrollH={cand_load_400['page']['doc_scroll_height']}px"
+            )
+
+            cand_matrix: dict[str, Any] = {}
+            cand_arms = ("baseline", "fixed_backdrop", "fixed_backdrop_noshadow")
+            for theme in ("light", "dark"):
+                ctrl.run_cmd("set_theme", theme=theme)
+                theme_res = {}
+                for arm in cand_arms:
+                    tag = f"cand_archived_{theme}_{arm}"
+                    abl_meta = ctrl.run_cmd("apply_ablation", mode=arm)
+                    raf_res = ctrl.run_cmd("scroll_raf", duration_ms=3500, step_px=48, tag=tag)
+                    wheel_res = ctrl.run_cmd(
+                        "scroll_wheel", duration_ms=3000, tag=f"{tag}_wheel"
+                    )
+                    theme_res[arm] = {
+                        "page": abl_meta["page"],
+                        "raf": raf_res,
+                        "wheel": wheel_res,
+                    }
+                    wc_cpu = (
+                        raf_res.get("host_metrics", {})
+                        .get("cpu_rss", {})
+                        .get("webcontent", {})
+                        .get("cpu_pct")
+                    )
+                    gpu_cpu = (
+                        raf_res.get("host_metrics", {})
+                        .get("cpu_rss", {})
+                        .get("gpu", {})
+                        .get("cpu_pct")
+                    )
+                    _log(
+                        f"[candidate archived {theme} {arm}] rAF: fps={raf_res.get('fps')} "
+                        f"p50={raf_res.get('dt_p50_ms')}ms p95={raf_res.get('dt_p95_ms')}ms "
+                        f"max={raf_res.get('dt_max_ms')}ms (>20ms={raf_res.get('gt_20ms')}, >33ms={raf_res.get('gt_33ms')}) "
+                        f"WebContent={wc_cpu}% GPU={gpu_cpu}% | "
+                        f"wheel: moved={wheel_res.get('wheel_moved')} span={wheel_res.get('scroll_y_span')}px "
+                        f"fps={wheel_res.get('fps')} p95={wheel_res.get('dt_p95_ms')}ms"
+                    )
+                cand_matrix[theme] = theme_res
+            ctrl.run_cmd("apply_ablation", mode="baseline")
+            report["candidate"] = {
+                "ui_ref": CANDIDATE_UI_REF,
+                "ui_swap": cand_swap,
+                "webview_ready": ctrl.ready_payload,
+                "tracked_pids": _get_tracked_pids(),
+                "archived_open": cand_open,
+                "archived_load_400": cand_load_400,
+                "archived_400_matrix": cand_matrix,
+            }
+            try:
+                ctrl.run_cmd("done", timeout=10.0)
+            except Exception:
+                pass
+
         report["ok"] = True
         return 0
     except Exception as exc:
