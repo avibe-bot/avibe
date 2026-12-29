@@ -490,6 +490,8 @@ def test_who_waits_for_something_that_can_come_is_not_called_idle(h, waits_for, 
         if waits_for == 'the user':
             conn.exec_driver_sql("INSERT INTO agent_messages (number, room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at) "
                                  "VALUES (77, 'msg', ?, ?, 'room', 'room', 0, 'n')", (DESIGN, DESIGN))
+            conn.exec_driver_sql("INSERT INTO messages (id, session_id, platform, author, type, content_json, metadata_json, created_at, updated_at) "
+                                 "VALUES ('msg', ?, 'avibe', 'agent', 'result', '{}', '{}', 'n', 'n')", (DESIGN,))
         if waits_for:
             matters.wait(conn, DESIGN, 'cards', {'after': 'sesB/77' if waits_for == 'the user' else waits_for, 'message': 'go'}, NOW)
         if asked:
@@ -523,3 +525,59 @@ def test_asked_again_in_the_turn_of_his_answer_the_question_is_a_new_one(h):
         matters.moved(conn, 77, 88)
         matters.wait(conn, DESIGN, 'cards', {'after': 'sesB/88', 'message': 'go'}, NOW)
         assert [row['address'] for row in matters.waits(conn, DESIGN)] == ['sesB/88']
+
+
+def _broken(*_, **__):
+    raise RuntimeError('a fault of ours')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('how', ['archive', '/new'])
+async def test_a_fault_in_here_costs_no_archive_and_whoever_waits_is_told_later(h, monkeypatch, how):
+    """Also with the switch off: what goes along in somebody else's act may never fail it (the deputy, #6956)."""
+    from sqlalchemy import select
+
+    from storage.models import agent_sessions
+    from storage.sessions_service import _delete_agent_session_rows
+    from storage.workbench_sessions_service import archive_session
+
+    hold(h, LEAD, {'rc36': 'signing'})
+    wait(h, DESIGN, 'cards', 'sesA/rc36')
+    with monkeypatch.context() as broken, h.engine.begin() as conn:
+        broken.setattr(matters, 'session_ended', _broken)
+        if how == 'archive':
+            archive_session(conn, LEAD)
+        else:
+            turn(conn, LEAD, 'history')
+            _delete_agent_session_rows(conn, select(agent_sessions.c.id).where(agent_sessions.c.id == LEAD), reclaim_mode='pause', reclaim_reason=None)
+    with h.engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT status FROM agent_sessions WHERE id = ?', (LEAD,)).scalar() == 'archived'
+    assert [(sid, above) for sid, above, _ in await told(h)] == [(DESIGN, 'sesA is put away, and rc36 with it')]
+
+
+def _plan(h, ask):
+    """The last statement this asks, and how SQLite goes about it."""
+    from sqlalchemy import event
+
+    asked = []
+
+    def note(_conn, _cursor, statement, parameters, *_):
+        asked.append((statement, parameters))
+
+    event.listen(h.engine, 'before_cursor_execute', note)
+    with h.engine.connect() as conn:
+        ask(conn)
+    event.remove(h.engine, 'before_cursor_execute', note)
+    statement, parameters = asked[-1]
+    with h.engine.connect() as conn:
+        return statement, ' '.join(str(row[3]) for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, parameters))
+
+
+def test_what_is_looked_up_in_a_long_session_is_a_short_look(h):
+    """Through all of one the first took 13 to 15 seconds on the owner's data, with the writer's lock in hand."""
+    from core import closing_slip
+
+    statement, plan = _plan(h, lambda conn: closing_slip._writes_before(conn, LEAD))
+    assert 'uq_messages_session_context_seq' in plan and 'LIMIT 400' in statement
+    _, plan = _plan(h, lambda conn: matters.user_is_awaited(conn, [{'on_number': 77}]))
+    assert 'ix_messages_session_type_created_id (session_id=? AND type=? AND created_at>?)' in plan and 'SCAN his' not in plan and 'SCAN said' not in plan, plan

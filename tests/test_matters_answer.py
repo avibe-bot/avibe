@@ -9,7 +9,7 @@ import pytest
 from storage import matters, message_deliveries as store, turn_speech
 from storage.background_turn_runs import run_update_event_transaction
 from tests.test_a_button_quotes import _press
-from tests.test_partner_topic_talk import accept, end, start, talk  # noqa: F401
+from tests.test_partner_topic_talk import accept, create, end, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_quotes_both_ways import _read, _say
 from tests.test_reactions import clock, teller  # noqa: F401
@@ -72,6 +72,29 @@ async def test_his_press_brings_them_once(talk, here, turn):  # noqa: F811
     assert own == ['I let the designer merge it'] and read[-1] == 'A'
     with engine.connect() as conn:
         assert not matters.waits(conn, PERSON) and conn.exec_driver_sql('SELECT count(*) FROM matter_news').scalar() == 0
+
+
+@pytest.mark.parametrize('how', ['quoted', 'plain', 'elsewhere'])
+async def test_a_wait_for_him_that_he_has_answered_in_plain_words_keeps_nobody_waiting(talk, here, turn, how):  # noqa: F811
+    """It stands until the Session drops it, and a Session forgets. Whoever waits for ITS answer must still hear that it rests."""
+    from storage.session_delegations import does_nothing
+
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+
+    def rests():
+        with engine.connect() as conn:
+            return does_nothing(conn, PERSON, '2020-01-01T00:00:00Z')
+
+    assert rests()
+    waits(engine, ref)
+    assert not rests()
+    elsewhere = create(owner) if how == 'elsewhere' else here
+    _say(owner, elsewhere, 'Yes, do it', 'yes', **({'quote': {'message_id': row['id']}} if how == 'quoted' else {}))
+    await takes(engine, wakes[-1], 'turn_yes')
+    assert rests() is (how != 'elsewhere')
+    with engine.connect() as conn:
+        assert bool(matters.waits(conn, PERSON)) is (how != 'quoted')
 
 
 async def test_what_was_written_while_a_stranger_spoke_never_stands_above_his_yes(talk, here, turn):  # noqa: F811

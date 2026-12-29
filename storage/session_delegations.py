@@ -248,7 +248,7 @@ def _goes_on(conn: Connection, session_id: str, since: str) -> bool:
         if any(_has_rows(conn, query) for query in own_work_queries(current, since)) or matters.has_news(conn, current):
             return True
         waits = matters.waits(conn, current) if by_name else ()
-        if any(wait["on_number"] for wait in waits):
+        if matters.user_is_awaited(conn, waits):
             return True
         others = conn.execute(select(session_delegations.c.recipient_session_id, session_delegations.c.updated_at).select_from(session_delegations.join(
             agent_sessions, agent_sessions.c.id == session_delegations.c.recipient_session_id,

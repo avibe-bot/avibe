@@ -579,8 +579,10 @@ def take(conn: Connection, session_id: str, turn_id: str, row_id: str, facts: Ma
 
 
 def _writes_before(conn: Connection, session_id: str) -> bool:
-    return conn.execute(sql(f"SELECT 1 FROM messages WHERE session_id = :sid AND json_extract(metadata_json, '$.{TAKEN}') IS NOT NULL LIMIT 1 OFFSET 1"),
-                        {"sid": session_id}).first() is not None
+    # Under the writer's lock, so only its newest answers: through all of a long Session this took 3 to 15 s (owner's data, 2026-12-29).
+    return conn.execute(sql(
+        "SELECT 1 FROM (SELECT metadata_json FROM messages WHERE session_id = :sid AND author = 'agent' AND context_seq IS NOT NULL ORDER BY context_seq DESC LIMIT 400) "
+        f"WHERE json_extract(metadata_json, '$.{TAKEN}') IS NOT NULL LIMIT 1 OFFSET 1"), {"sid": session_id}).first() is not None
 
 
 def _who(conn: Connection, session_id: str, facts: Mapping[str, Any], now: datetime) -> None:

@@ -490,6 +490,16 @@ SOMEBODY_WAITS = (
     "CROSS JOIN session_matters m ON m.session_id = w.on_session AND m.key = w.on_key WHERE m.ended IS NULL AND m.asked_at IS NULL")
 
 
+def user_is_awaited(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> bool:
+    """Whether one of these waits for an answer of the user that can still come. Once he has written in that room after the message,
+    it does not count: the wait stands, but he may have said it in plain words, and the Session forgot to drop it. Then nobody
+    would ever be told again that it rests."""
+    return conn.execute(sql(
+        "SELECT 1 FROM json_each(:numbers) n CROSS JOIN agent_messages a ON a.number = n.value CROSS JOIN messages said ON said.id = a.room_message_id "
+        "WHERE NOT EXISTS (SELECT 1 FROM messages his WHERE his.session_id = said.session_id AND his.type = 'user' AND his.created_at > said.created_at) LIMIT 1"),
+        {"numbers": json.dumps([wait["on_number"] for wait in waits if wait["on_number"]])}).first() is not None
+
+
 def makers(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> list[tuple[str, str, bool]]:
     """Whom these waits wait for: each with the time his matter began, for what he has made for it counts from then, and whether he
     can still be asked where it stands."""

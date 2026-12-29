@@ -1531,7 +1531,14 @@ class VibeyAgent(BaseAgent):
         if callable(notify := getattr(getattr(self.controller, "runtime_work_supervisor", None), "notify", None)):
             notify(RuntimeWorkLane.MATTER_NEWS)
 
-    def _take_beside(self, run: _Run, facts: Mapping[str, Any]) -> None:
+    async def _take_beside(self, run: _Run, message: AssistantMessage) -> None:
+        """What the slip in a text that does not end the Turn says of the matters in hand counts at once."""
+        from core.closing_slip import read
+
+        if (facts := read(self._display_with_citations(message, final=False)[0]).facts).get("matters"):
+            await asyncio.to_thread(self._hold_beside, run, facts)
+
+    def _hold_beside(self, run: _Run, facts: Mapping[str, Any]) -> None:
         from core import closing_slip
 
         try:
@@ -1807,12 +1814,12 @@ class VibeyAgent(BaseAgent):
             elif event.superseded:
                 if not run.request.context.platform_specific.get('speaks_by_send'):
                     await self._emit_reply(run, event.message_id)
-                elif run.slip and message is not None:
-                    await self._without_slip(run, self._display_with_citations(message, final=False)[0])
             elif broke_off:
                 run.half = event.message_id if half else run.half
             else:
                 await self._emit_narration(run, event.message_id)
+            if run.slip and message is not None and not event.final and not broke_off:
+                await self._take_beside(run, message)  # Once it is shown: what he reads does not wait for a busy database.
         elif isinstance(event, InputsSent):
             if event.message_ids != run.sent_inputs:
                 run.sent_inputs = event.message_ids
@@ -2992,22 +2999,15 @@ class VibeyAgent(BaseAgent):
         """
         await self._emit_non_final(run, row_id, reply=True)
 
-    async def _without_slip(self, run: _Run, body: str) -> str:
-        """The words of a text that does not end the Turn. What its slip says of the matters in hand counts at once."""
-        from core.closing_slip import read
-
-        slip = read(body)
-        if slip.facts.get("matters"):
-            await asyncio.to_thread(self._take_beside, run, slip.facts)
-        return slip.prose
-
     async def _emit_non_final(
         self, run: _Run, row_id: str, *, reply: bool, process_only: bool = False, unfinished: bool = False
     ) -> None:
         message = run.responses.get(row_id)
         body, citations = self._display_with_citations(message, final=False) if message is not None else ("", None)
         if run.slip and body:
-            body = await self._without_slip(run, body)
+            from core.closing_slip import read
+
+            body = read(body).prose
         elif body:
             body = await self._for_people(run.session_id, body, message, final=reply)
         if not body.strip():

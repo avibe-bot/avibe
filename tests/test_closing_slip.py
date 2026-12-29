@@ -475,6 +475,27 @@ async def test_what_ends_beside_a_command_wakes_whoever_waits_before_the_turn_is
     assert state() == (['free'], [('quote', 'with him')], 'quote: with him')
 
 
+async def test_a_text_is_shown_before_its_slip_is_taken(engine, slip, tmp_path, monkeypatch):  # noqa: F811
+    """What he reads does not wait for a busy database."""
+    from modules.agents.vibey import agent
+
+    order, show, keep = [], agent.emit_output, agent.VibeyAgent._hold_beside
+
+    async def shown(controller, context, event, **more):
+        order.append(getattr(event, 'text', None) or getattr(event, 'body', None))
+        return await show(controller, context, event, **more)
+
+    def held(self, run, facts):
+        order.append(facts['matters'])
+        return keep(self, run, facts)
+
+    monkeypatch.setattr(agent, 'emit_output', shown)
+    monkeypatch.setattr(agent.VibeyAgent, '_hold_beside', held)
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('I look.\n{"doing": {"a": "x"}}', calls=BESIDE_ONE))], [Done(assistant('{}'))]], session_id=SID)
+    await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
+    assert order[:2] == ['I look.', {'a': 'x'}]
+
+
 async def test_the_line_of_the_old_command_goes_with_the_first_slip(engine, slip, tmp_path):  # noqa: F811
     from core.services import who
 

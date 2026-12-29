@@ -3085,7 +3085,8 @@ def archive_session(
     # What it had in hand goes with it: whoever waits for that is told, and it waits for nothing itself.
     from storage import matters
 
-    matters.session_ended(conn, session_id)
+    with matters.aside(conn, session_id):  # The lane finds whoever waits for it later too (``matters.away``).
+        matters.session_ended(conn, session_id)
 
     # 3) Cancel not-yet-terminal runs for this session. Flag every active run as
     #    cancel-requested (the executor honors it for in-flight ones) and

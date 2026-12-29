@@ -85,7 +85,8 @@ def strike(conn, message_id, n, *, by, why=None) -> bool:
     from storage import matters, message_reactions
 
     if not n and by == message_reactions.AGENT:
-        matters.let_go(conn, message_id)
+        with matters.aside(conn, message_id):
+            matters.let_go(conn, message_id)
     return bool(conn.execute(message_todos.update().where(_key(message_id, n), message_todos.c.struck_at.is_(None))
                 .values(struck_at=_now().isoformat(), struck_by=by, why=why)).rowcount)
 

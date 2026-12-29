@@ -106,7 +106,8 @@ def put_with(conn: Connection, room: str, row: dict, parent: str | None, todo: d
     reactions.forget(conn, room, parent, todo_telling.key(0))
     number = number_for(conn, room, parent)
     if number and (now := number_for(conn, room, message_id)):
-        matters.moved(conn, number, now)
+        with matters.aside(conn, room):
+            matters.moved(conn, number, now)
     return number
 
 

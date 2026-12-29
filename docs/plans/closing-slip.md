@@ -60,7 +60,8 @@ time in it is the half hour a maker rests before he is asked.
   in which the words stayed the same. A lead always has a Watch, so he is never idle.
 - **The user's answer** to a message is a quote of it, a button on it, or a strike on his list. The Session's own words
   then stand before that very input. Preparing an input only reads; the transaction in which a Turn accepts it binds them
-  to the message, which has them also when a restart reads it again. Anything else he says there ends no wait.
+  to the message, which has them also when a restart reads it again. Anything else he says there ends no wait; but from then
+  on the wait no longer keeps others from being told that the Session rests.
 - **A circle** is told to everybody in it, and only where it is certain: a matter waits for another one if its Session wrote
   a wait of the same name. **A Session that is put away** takes its matters with it, and whoever waited is told.
 - What the system has to tell stands in `matter_news` from the transaction that found it until the one that queues the
@@ -83,5 +84,6 @@ time in it is the half hour a maker rests before he is asked.
 - A process that dies between the line and its answer ends the Turn there: those words stay lost.
 - A matter that its Session never ends is asked about once. After that whoever waits for it goes on waiting.
 - Claude Code, Codex, OpenCode and Antigravity write no slip yet: nobody can wait for a matter of theirs by name.
+- A letter is answered by the first matter it began whose end its sender is told of, also when others are still in hand.
 - Switched off again, what stands stays as it is, and what has ended is still told. Nobody is asked any more, and an answer the
   user gives in that time ends no wait.
