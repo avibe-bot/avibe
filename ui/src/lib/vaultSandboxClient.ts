@@ -575,7 +575,8 @@ function showWindowLoading(popup: Window): void {
 }
 
 const COLD_BLANK_UNLOAD_POLL_MS = 15;
-const COLD_BLANK_UNLOAD_FALLBACK_MS = 250;
+const COLD_BLANK_UNLOAD_FALLBACK_MS = 2_000;
+const COLD_BLANK_UNLOAD_LOADING_MAX_MS = 5_000;
 
 function isPopupClosed(popup: Window): boolean {
   try {
@@ -588,6 +589,14 @@ function isPopupClosed(popup: Window): boolean {
 function isSameOriginAboutBlankCommitted(popup: Window): boolean {
   try {
     return popup.location.href === 'about:blank' && popup.document.readyState === 'complete';
+  } catch {
+    return false;
+  }
+}
+
+function isSameOriginAboutBlankLoading(popup: Window): boolean {
+  try {
+    return popup.location.href === 'about:blank' && popup.document.readyState !== 'complete';
   } catch {
     return false;
   }
@@ -611,6 +620,7 @@ async function waitForColdBlankUnload(popup: Window, signal: AbortSignal): Promi
 
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  let loadingMaxTimer: ReturnType<typeof setTimeout> | null = null;
   let onAbort: (() => void) | null = null;
   const cleanup = (): void => {
     if (pollTimer !== null) {
@@ -620,6 +630,10 @@ async function waitForColdBlankUnload(popup: Window, signal: AbortSignal): Promi
     if (fallbackTimer !== null) {
       clearTimeout(fallbackTimer);
       fallbackTimer = null;
+    }
+    if (loadingMaxTimer !== null) {
+      clearTimeout(loadingMaxTimer);
+      loadingMaxTimer = null;
     }
     if (onAbort !== null) {
       signal.removeEventListener('abort', onAbort);
@@ -667,9 +681,25 @@ async function waitForColdBlankUnload(popup: Window, signal: AbortSignal): Promi
         }
         if (isSameOriginAboutBlankCommitted(popup)) {
           showWindowLoading(popup);
+          finishResolve();
+          return;
+        }
+        if (isSameOriginAboutBlankLoading(popup)) {
+          return;
         }
         finishResolve();
       }, COLD_BLANK_UNLOAD_FALLBACK_MS);
+
+      loadingMaxTimer = setTimeout(() => {
+        if (signal.aborted || isPopupClosed(popup)) {
+          finishReject();
+          return;
+        }
+        if (isSameOriginAboutBlankCommitted(popup)) {
+          showWindowLoading(popup);
+        }
+        finishResolve();
+      }, COLD_BLANK_UNLOAD_LOADING_MAX_MS);
     });
   } finally {
     cleanup();
