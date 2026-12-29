@@ -39,6 +39,7 @@ API_AREA_PREFIXES: tuple[tuple[str, str], ...] = (
     ("/api/remote", "api_remote"),
     ("/api/devices", "api_remote"),
     ("/api/mail", "api_mail"),
+    ("/api/show-pages", "api_show"),
     ("/api/show", "api_show"),
     ("/api/push", "api_push"),
     ("/api/notifications", "api_push"),
@@ -89,6 +90,8 @@ def _classify_console_error(text: str) -> str:
         return "ce_auth"
     if "[inbox]" in text:
         return "ce_inbox"
+    if "[API Error]" in text:
+        return "ce_api_error"
     if "[API]" in text:
         return "ce_api"
     if "Failed to check version" in text or "Failed to load config" in text or "desktop update" in text:
@@ -205,6 +208,18 @@ def run_check(
 
     chat_url = f"{base}/chat/{quote(session_id, safe='')}"
     reset_path = f"/api/sessions/{quote(session_id, safe='')}/reset"
+    encoded_sid = quote(session_id, safe="")
+    # Strictly attributed expected responses on an unpaired headless loopback fixture:
+    # - GET /api/show-pages/<sid> -> 404 (session has no Show Page)
+    # - GET /api/sessions/<sid>/browser-handovers -> 404 (browser-channel extension disabled)
+    # - GET /api/devices/requests/pending -> 403 (unpaired local fixture has no paired device viewer)
+    expected_http_responses: set[tuple[str, str, int]] = {
+        ("GET", f"/api/show-pages/{encoded_sid}", 404),
+        ("GET", f"/api/sessions/{encoded_sid}/browser-handovers", 404),
+        ("GET", "/api/devices/requests/pending", 403),
+    }
+    expected_http_seen: Counter[int] = Counter()
+    expected_device_api_errors = 0
     console_buckets: Counter[str] = Counter()
     http_error_buckets: Counter[str] = Counter()
     net_error_buckets: Counter[str] = Counter()
@@ -238,13 +253,24 @@ def run_check(
         page.set_default_timeout(timeout_ms)
 
         def _on_console(msg) -> None:
-            if msg.type == "error":
-                console_buckets[_classify_console_error(msg.text)] += 1
+            nonlocal expected_device_api_errors
+            if msg.type != "error":
+                return
+            if msg.text.startswith("[API Error] /api/devices/requests/pending"):
+                expected_device_api_errors += 1
+                return
+            console_buckets[_classify_console_error(msg.text)] += 1
 
         def _on_response(resp) -> None:
-            if resp.status >= 400:
-                area = _classify_http_area(resp.url)
-                http_error_buckets[f"http_{area}_{resp.status}"] += 1
+            if resp.status < 400:
+                return
+            path = urlparse(resp.url).path or "/"
+            key = (resp.request.method.upper(), path, resp.status)
+            if key in expected_http_responses:
+                expected_http_seen[resp.status] += 1
+                return
+            area = _classify_http_area(resp.url)
+            http_error_buckets[f"http_{area}_{resp.status}"] += 1
 
         def _on_request_failed(req) -> None:
             err = str(req.failure or "")
@@ -386,10 +412,32 @@ def run_check(
                 f"api_reset_divider_rows_after:{len(reset_rows_after)}",
             )
             stage = "check_browser_errors"
-            console_error_total = sum(console_buckets.values())
+            # Reconcile Chromium console errors 1-to-1 against exact attributed expected HTTP responses.
+            unattributed_console: Counter[str] = Counter(console_buckets)
+            attributed_404 = min(unattributed_console.get("ce_http_404", 0), expected_http_seen.get(404, 0))
+            if attributed_404:
+                unattributed_console["ce_http_404"] -= attributed_404
+                if unattributed_console["ce_http_404"] == 0:
+                    del unattributed_console["ce_http_404"]
+            attributed_403 = min(unattributed_console.get("ce_http_403", 0), expected_http_seen.get(403, 0))
+            if attributed_403:
+                unattributed_console["ce_http_403"] -= attributed_403
+                if unattributed_console["ce_http_403"] == 0:
+                    del unattributed_console["ce_http_403"]
+            excess_device_api = max(0, expected_device_api_errors - expected_http_seen.get(403, 0))
+            if excess_device_api:
+                unattributed_console["ce_api_error"] += excess_device_api
+            attributed_device_api = expected_device_api_errors - excess_device_api
+
+            unattributed_net: Counter[str] = Counter(
+                {k: v for k, v in net_error_buckets.items() if k != "net_aborted"}
+            )
+            unattributed_console_total = sum(unattributed_console.values())
+            unattributed_http_total = sum(http_error_buckets.values())
+            unattributed_net_total = sum(unattributed_net.values())
             _assert(
-                console_error_total == 0,
-                _format_browser_error_state(console_buckets, http_error_buckets, net_error_buckets),
+                unattributed_console_total == 0 and unattributed_http_total == 0 and unattributed_net_total == 0,
+                _format_browser_error_state(unattributed_console, http_error_buckets, unattributed_net),
             )
             _assert(not page_errors, f"page_error_count:{len(page_errors)}")
 
@@ -407,7 +455,14 @@ def run_check(
                 "reset_at": reset_body["reset_at"],
                 "divider_visible_after_reload": True,
                 "reset_button_gone_after_reset": True,
-                "console_error_count": console_error_total,
+                "unattributed_console_error_count": unattributed_console_total,
+                "unattributed_http_error_count": unattributed_http_total,
+                "unattributed_net_error_count": unattributed_net_total,
+                "attributed_expected_errors": {
+                    "http_404_absent_feature": attributed_404,
+                    "http_403_unpaired_devices": attributed_403,
+                    "console_api_error_unpaired_devices": attributed_device_api,
+                },
                 "page_error_count": len(page_errors),
                 "clipboard_isolated": True,
                 "clipboard_stubbed_paths": ["navigator.clipboard", "document.execCommand"],
