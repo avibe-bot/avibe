@@ -83,6 +83,12 @@ _JUNK = {
     "scam": "a model took it for a scam, and can be wrong",
     "blocked": "your user has blocked this address, which is not told",
 }
+
+
+def junk_sentence(why: str) -> str:
+    return f"It lies in Junk and came without a notice: {_JUNK.get(why, 'it was taken for junk')}. It is deleted 30 days after it came."
+
+
 _UNCONFIRMED_REASON = "It may have left. This Avibe keeps asking for up to 24 hours."
 _KEEP_CF = frozenset({"\u200c", "\u200d"})
 
@@ -240,8 +246,7 @@ def _outside_source(address: str, facts: dict[str, Any], junk: Any, number: str)
                       "unproven": f"It cannot be answered, because nothing proves who wrote it. To write to that person: `vibe send {address} --subject 'What it is about'`."}.get(
             str(facts.get("answer")), "No answer can go out to this address from here."))
     if junk:
-        lines.append(f"It lies in Junk and came without a notice: {_JUNK.get(junk, 'it was taken for junk')}. "
-                     "It is deleted 30 days after it came.")
+        lines.append(junk_sentence(junk))
     return lines
 
 

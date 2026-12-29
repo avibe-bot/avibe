@@ -377,6 +377,8 @@ def render_response(args: Any, payload: dict) -> bool:
     """Populate owner mail error text, render human output, or return False for ``--json``."""
     import sys
 
+    from vibe.cli_box import junk_sentence
+
     verb = args.mail_command
     if verb == "log" and payload.get("ok"):
         letters = []
@@ -394,8 +396,10 @@ def render_response(args: Any, payload: dict) -> bool:
                 })
             elif letter.get("quiet") == "no_name":
                 letters.append({**letter, "status": _NO_NAME})
-            elif letter.get("quiet"):
+            elif letter.get("quiet") == "blocked":
                 letters.append({**letter, "status": _quiet_sentence(_OWNER_QUIET, letter["from_addr"])})
+            elif letter.get("quiet"):  # Junk: nobody has blocked its sender.
+                letters.append({**letter, "status": junk_sentence(letter["quiet"])})
             else:
                 letters.append(letter)
         payload["letters"] = letters

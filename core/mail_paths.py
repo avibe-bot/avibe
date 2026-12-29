@@ -46,6 +46,11 @@ def _seen(words: str) -> str:
     return mail_html.clean(unicodedata.normalize("NFC", words))
 
 
+def _unjoined(words: str) -> str:
+    """As the mail calls a file: its name has lost the joiners of an emoji too, 👩\u200d💻.png is two of them there."""
+    return "".join(ch for ch in _seen(words) if unicodedata.category(ch) != "Cf")
+
+
 def _key(path: str) -> str:
     path = _seen(os.path.normpath(path))
     return path.casefold() if sys.platform in ("darwin", "win32") else path
@@ -80,7 +85,7 @@ def _leads(written: str, files: list[Enclosed], folder: str) -> int | str | None
     if any(WEB.match(each) for each in said):
         return "web"
     for each in said:
-        named = [n for n, file in enumerate(files) if _seen(each) in (file.own, _seen(os.path.basename(file.path)))]
+        named = [n for n, file in enumerate(files) if file.own in (_seen(each), _unjoined(each)) or _seen(each) == _seen(os.path.basename(file.path))]
         if named:
             return named[0] if len(named) == 1 else "two"
     at = [os.path.join(folder or os.sep, _path(each)) for each in said if "\0" not in each]

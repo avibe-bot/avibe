@@ -141,6 +141,13 @@ def test_a_title_is_named_together_with_what_else_is_wrong(desk, text):
         assert _settle(fine, folder=desk).text == fine
 
 
+def test_a_file_is_meant_by_its_name_with_the_emoji_joined_or_not(desk):
+    """What its user has put into the chat lies here under another name, and the mail calls it without the joiner."""
+    files = [mail_paths.Enclosed("👩💻.png", "👩💻.png", str(desk / "7f3a.png"))]
+    for said in ("👩\u200d💻.png", "👩💻.png"):
+        assert mail_paths.settle(f"![x]({said})", "", files, str(desk)).text == "![x](👩💻.png)"
+
+
 def test_a_title_and_a_missing_file_stand_in_one_refusal(out, desk):
     code, said = out.send('![x](p.png "Our plan")')
     assert code == 1 and '"Our plan": a title of a link or a picture is not shown.' in said and "p.png: no file of this mail. Add --file" in said and not out.relay.amazon
