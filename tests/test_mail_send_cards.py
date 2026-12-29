@@ -474,7 +474,7 @@ def test_while_it_is_tried_only_who_is_on_the_list_is_offered_an_answer(out, com
     assert "You can answer it: `vibe send " in said["From Li"] and "No answer can go out to this address from here." in said["From Wu"]
 
 
-@pytest.mark.parametrize("what", ["proven", "failed", "none", "blocked", "closed", "before this pairing", "a stranger's failed"])
+@pytest.mark.parametrize("what", ["proven", "failed", "none", "blocked", "closed", "before this pairing", "a stranger's failed", "to an old office name"])
 def test_what_it_reads_about_an_answer_is_what_happens_when_it_writes_one(out, cards, come, what):
     """Both ask the same rule. A forger who uses Li's address must not get a letter to Li about a matter of his own choosing."""
     sender = WU if what.startswith("a stranger") else LI
@@ -487,6 +487,9 @@ def test_what_it_reads_about_an_answer_is_what_happens_when_it_writes_one(out, c
             conn.execute(models.mail_peer_refs.delete())  # As a reset leaves it.
         if what == "closed":
             conn.execute(models.mail_names.update().values(closed_at=mail._now().isoformat()))
+        if what == "to an old office name":
+            conn.execute(models.mail_names.update().filter_by(bot="bob").values(name="admin"))
+            conn.execute(models.mail_letters.update().values(to_addr="admin@two.avibe.email"))
     said = out.shell("Two", "inbox", "read", f"{sender}/{number}")[1]
     code, answered = out.send(to=f"{sender}/{number}", subject=None)
     offered = "You can answer it" in said
