@@ -133,7 +133,7 @@ def _unproven(conn, scope: dict, address: str, facts: dict) -> bool:
 def answer(conn, scope: dict, bot: str, address: str, name: str, facts: dict) -> str | None:
     """What becomes of an answer to this mail, written now: it `goes`, his user `asks` to see it first, or it does not go, for the mail is
     `unproven`, or for whatever else. `draft` asks the same again when one is written."""
-    if not ordinary(address) or forbidden(conn, scope, bot, name, address):
+    if not ordinary(address) or mail_names.reserved(name) or forbidden(conn, scope, bot, name, address):
         return None
     if _unproven(conn, scope, address, facts):
         return "unproven"
@@ -163,6 +163,8 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
         if mail_names.recipient(conn, name) != bot:
             raise MailError("reply_name_closed", name=name)
         facts = json.loads(parent.outside or "{}")
+    if mail_names.reserved(name):  # From a time when it could still be opened.
+        raise MailError("office_name", name=name)
     if refused := forbidden(conn, scope, bot, name, address):
         raise MailError(refused)
     if parent is not None and _unproven(conn, scope, address, facts):
