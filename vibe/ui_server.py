@@ -12838,7 +12838,13 @@ async def archived_chats_read(starlette_request: FastAPIRequest):
 
         def read(conn):
             conn.exec_driver_sql("BEGIN")  # pin roles, count, keys and blockers together
-            return topic_list.archived_chats(conn, context, limit=args.get("limit", "30"), cursor=args.get("cursor"))
+            return topic_list.archived_chats(
+                conn,
+                context,
+                limit=args.get("limit", "30"),
+                cursor=args.get("cursor"),
+                q=args.get("q"),
+            )
 
         try:
             return jsonify(await _session_db(lambda: _projects_engine().connect(), read))

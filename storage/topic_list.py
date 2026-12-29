@@ -362,10 +362,77 @@ def search(
     }
 
 
-def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30", cursor=None) -> dict:
+def _archived_search_filters(conn: Connection, query: str) -> list:
+    """Case-insensitive multi-term predicates over title, live partner (handle/name), and Project."""
+    terms = query[:200].split()[:12]
+    if not terms:
+        return []
+    from core.bots import list_visible_bots_in
+
+    c = agent_sessions.c
+    live_bots = list_visible_bots_in(conn)
+    bot_haystacks = [
+        (
+            bot.agent.id,
+            bot.handle,
+            " ".join(
+                part
+                for part in (
+                    bot.handle,
+                    bot.display_name,
+                    "vibey" if bot.builtin and not bot.display_name else "",
+                )
+                if part
+            ).casefold(),
+        )
+        for bot in live_bots
+    ]
+    valid_meta = case((func.json_valid(c.metadata_json), c.metadata_json))
+    partner_agent_col = func.json_extract(valid_meta, "$.partner_agent_id")
+    partner_handle_col = func.json_extract(valid_meta, "$.partner")
+
+    predicates = []
+    for term in terms:
+        needle = term.casefold()
+        like_pat = f"%{escape_sql_like(needle)}%"
+        arms = [
+            func.lower(func.coalesce(c.title, "")).like(like_pat, escape="\\"),
+            and_(
+                scopes.c.native_id.is_not(None),
+                or_(
+                    func.lower(func.coalesce(scopes.c.display_name, "")).like(like_pat, escape="\\"),
+                    func.lower(scopes.c.native_id).like(like_pat, escape="\\"),
+                ),
+            ),
+        ]
+        matched_ids = [agent_id for agent_id, _handle, hay in bot_haystacks if needle in hay]
+        matched_handles = [handle for _agent_id, handle, hay in bot_haystacks if needle in hay]
+        if matched_ids:
+            arms.append(
+                and_(
+                    c.visibility == "topic",
+                    or_(
+                        partner_agent_col.in_(matched_ids),
+                        and_(partner_agent_col.is_(None), partner_handle_col.in_(matched_handles)),
+                    ),
+                )
+            )
+        predicates.append(or_(*arms))
+    return predicates
+
+
+def archived_chats(
+    conn: Connection,
+    context: AuthorizationContext,
+    *,
+    limit="30",
+    cursor=None,
+    q: str | None = None,
+) -> dict:
     """Ordinary chats with either navigation setting; partner topics only for their Owner with topics on."""
     size = 0 if limit == "0" else _limit(limit)
     boundary = _cursor("archive", cursor or None)
+    query = (q or "").strip()
     c = agent_sessions.c
     # Archive has no timestamp of its own. updated_at is the archive write's
     # stamp unless a later write has touched the archived row. Break ties by id.
@@ -381,11 +448,35 @@ def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30
         ))
         roles = access.active_project_roles(conn, context, project_ids)
         filters.append(_places(context, [pid for pid, role in roles.items() if access.role_allows(role, "viewer")]))
-    if not size:
-        total = conn.scalar(select(func.count()).select_from(agent_sessions).where(*filters))
+    search_filters = _archived_search_filters(conn, query) if query else []
+    from_clause = agent_sessions.outerjoin(scopes, scopes.c.id == c.scope_id) if search_filters else agent_sessions
+    all_filters = [*filters, *search_filters]
+    total = int(conn.scalar(select(func.count()).select_from(from_clause).where(*all_filters)) or 0)
+    if not size or total == 0:
         return {"total": total, "rows": [], "next": None}
-    keys = [(0, at, sid) for sid, at in conn.execute(select(c.id, c.updated_at).where(*filters))]
-    page = _page(keys, {}, "archive", size, boundary)
+    page_filters = list(all_filters)
+    if boundary is not None:
+        boundary_pin, boundary_at, boundary_sid = boundary
+        if boundary_pin == 0:
+            page_filters.append(
+                or_(c.updated_at < boundary_at, and_(c.updated_at == boundary_at, c.id < boundary_sid))
+            )
+    page_keys = list(conn.execute(
+        select(c.id, c.updated_at)
+        .select_from(from_clause)
+        .where(*page_filters)
+        .order_by(c.updated_at.desc(), c.id.desc())
+        .limit(size + 1)
+    ))
+    has_next = len(page_keys) > size
+    winners = page_keys[:size]
+    winner_ids = [row.id for row in winners]
+    if not winner_ids:
+        return {"total": total, "rows": [], "next": None}
+    next_cursor = None
+    if has_next:
+        last = winners[-1]
+        next_cursor = base64.urlsafe_b64encode(json.dumps(["archive", 0, last.updated_at, last.id]).encode()).decode()
     rows, partners = {}, {}
     for row in conn.execute(
         select(c.id, c.title, c.updated_at, scopes.c.native_id, scopes.c.display_name, scope_settings.c.enabled,
@@ -393,7 +484,7 @@ def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30
                sessions.archive_unfinished().label("unfinished"))
         .select_from(agent_sessions.outerjoin(scopes, scopes.c.id == c.scope_id)
                      .outerjoin(scope_settings, scope_settings.c.scope_id == scopes.c.id))
-        .where(c.id.in_(page["rows"]))
+        .where(c.id.in_(winner_ids))
     ):
         code = sessions.restore_blocker(conn, context, row.id, project_archived=row.enabled == 0, unfinished=row.unfinished)
         rows[row.id] = dict(id=row.id, title=row.title, archived_at=row.updated_at, project_id=row.native_id,
@@ -403,7 +494,7 @@ def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30
     handles = sessions.partner_handles(conn, {meta.get("partner_agent_id") for meta in partners.values()})
     for sid, meta in partners.items():
         rows[sid]["partner"] = handles.get(meta.get("partner_agent_id")) or meta.get("partner")
-    return {"total": len(keys), "rows": [rows[sid] for sid in page["rows"]], "next": page["next"]}
+    return {"total": total, "rows": [rows[sid] for sid in winner_ids], "next": next_cursor}
 
 
 def _live_placement(context=None, *, include_archived=False):

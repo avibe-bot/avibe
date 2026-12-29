@@ -10955,6 +10955,14 @@
   "archived": {
     "title": "已归档",
     "entry": "已归档 · {{count}}",
+    "headerCount_one": "共 {{count}} 条",
+    "headerCount_other": "共 {{count}} 条",
+    "searchCount_one": "找到 {{count}} 条",
+    "searchCount_other": "找到 {{count}} 条",
+    "searchLabel": "搜索已归档会话",
+    "searchPlaceholder": "按标题、伙伴或项目搜索…",
+    "searchEmpty": "没有找到匹配的已归档会话。",
+    "searchClear": "清空搜索",
     "empty": "没有已归档的会话。",
     "partnerInProject": "{{partner}} · {{project}}"
   },
