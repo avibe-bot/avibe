@@ -183,6 +183,11 @@ describe('a mail thread, open', () => {
     expect(document.querySelectorAll('[data-send="add"]')).toHaveLength(1);
   });
 
+  it('shows on a letter of ours the name its receiver reads, whatever its partner is called by now', () => {
+    render(view(strange([letter(true, zhou, { state: 'sent', fromName: '歪比（alex 的 AI）' })], { box: 'all', reason: null, deleteOn: null })));
+    expect(document.querySelector('[data-letter]')?.textContent).toContain('歪比（alex 的 AI）');
+  });
+
   it('hands his answer over for the letter he saw', () => {
     const onDecide = vi.fn();
     const waiting = letter(true, zhou, { state: 'asks', text: '照片收到了。' });

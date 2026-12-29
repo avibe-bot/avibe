@@ -90,6 +90,41 @@ def test_a_mail_goes_out_once_with_everything_that_was_written(out, tmp_path):
     assert (row.to_addr, row.peer_instance_id, row.from_addr) == ("Li@acme.example", LI, "bob@two.avibe.email") and row.peer_message_id.endswith("@ap-southeast-1.amazonses.com>")
 
 
+def test_nobody_gets_a_mail_from_an_address_alone(out, monkeypatch):
+    """The main partner has no name of its own until its user gives it one, and is called 歪比 on his page. On test-app its mails would have left without any."""
+    from core import mail_names
+    from tests.test_mail_pages import _open, _threads
+
+    monkeypatch.setattr(mail_names, "_bots", lambda conn: {"main": "", "bob": "", "coo": "运营官"})
+    assert [mail_names.called(None, bot, "歪比") for bot in ("main", "bob", "coo")] == ["歪比", "bob", "运营官"]
+    out.send()
+    assert out.relay.amazon[0]["display"] == "bob"
+    monkeypatch.setattr(mail_names, "_bots", lambda conn: {"bob": name})
+    for name in ("<>:@", "\u202e", "=?UTF-8?B?YQ==?=", "  "):  # Nothing of these may go out. And no other name than his page shows him.
+        out.send(go=False)
+    assert {letter["fromName"] for row in _threads(out.homes) for letter in _open(out.homes, row["id"])["letters"]} == {"bob"}
+    # The page's word for the main one, in the language of this Avibe.
+    monkeypatch.setattr(mail_names, "_bots", lambda conn: {"main": ""})
+    monkeypatch.setattr(mail_names, "writer", lambda conn, bot: "bot")
+    monkeypatch.setattr(mail, "_sender", lambda conn, session: "main")
+    monkeypatch.setattr(mail_sending, "forbidden", lambda *who: None)
+    with out.homes.use("Two").engine.connect() as conn:
+        said = [mail_sending.draft(conn, mail_sending.Binding(**SCOPE), "two", "ses_main", LI, "Hello.", "x", None, *more).display for more in ((), ("zh",))]
+    assert said == ["Vibey", "歪比"]
+
+
+def test_the_page_shows_the_name_that_went_out(out, monkeypatch):
+    from core import mail_names
+    from tests.test_mail_pages import _open, _threads
+
+    monkeypatch.setattr(mail_names, "_bots", lambda conn: {"bob": "歪比（alex 的 AI）"})
+    out.send()
+    monkeypatch.setattr(mail_names, "_bots", lambda conn: {"bob": "Somebody else"})  # Called anew since.
+    call, = out.relay.amazon
+    letter, = _open(out.homes, _threads(out.homes)[0]["id"])["letters"]
+    assert call["display"] == letter["fromName"] == "歪比（alex 的 AI）"
+
+
 def test_the_command_does_not_wait_for_what_nobody_knows(out, monkeypatch):
     monkeypatch.setattr(handler, "_ORDINARY_WAIT", 60)
     waits = []
