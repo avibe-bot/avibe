@@ -154,6 +154,15 @@ const designFrames = frames([
     render: sidebar,
   },
   {
+    name: 'scrolls-to-add',
+    title: '伙伴 · 8 位伙伴：「添加」一个人在第三行',
+    width: 248,
+    height: 460,
+    status: 'shipped',
+    fixtures: { ...team, bots: fullTeam.slice(0, 8) },
+    render: sidebar,
+  },
+  {
     name: 'scrolls',
     title: '伙伴 · 超过两行：上下滑动，下边缘淡出',
     width: 248,

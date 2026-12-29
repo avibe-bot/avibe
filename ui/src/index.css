@@ -2390,7 +2390,8 @@ html[data-dragging] * {
   --bot-strip-above: 18px;
 }
 .bot-strip-scroller.bot-strip-more-below {
-  --bot-strip-below: 14px;
+  /* Late, so the tops of the next row's avatars stand at full strength before they fade, also in Light. */
+  --bot-strip-below: 6px;
 }
 /* Mobile capability pill strip: soft edge fade while tabs overflow horizontally. */
 .capability-tabs-fade-right {
