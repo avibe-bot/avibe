@@ -1,10 +1,21 @@
 import type { AskTurnOffState } from '@/lib/useAskTurnOff';
 import type { TranslationKey } from '@/i18n/types';
-import type { InboxSession, InstanceCapabilities, WorkbenchMessage, WorkbenchProject, WorkbenchSession } from '@/context/ApiContext';
+import type {
+  InboxSession,
+  InstanceCapabilities,
+  KeepItem,
+  StruckTodoItem,
+  TodoItem,
+  WorkbenchMessage,
+  WorkbenchProject,
+  WorkbenchSession,
+} from '@/context/ApiContext';
+import type { ListStatus, TodosStatus } from '@/components/workbench/todo/todoStore';
 import type { BotRuntimeStatus } from '@/context/BotsContext';
 import type { RuntimeStatus } from '@/context/StatusContext';
 import type { ServiceReadiness } from '@/lib/useServiceReadiness';
 import type { Bot, BotAvatar, BotLimit, MainBotUnavailableCode } from '@/lib/bots';
+import type { InboxFilter } from '@/lib/inboxFilterMemory';
 import type { NotificationPreferences } from '@/lib/notificationPreferences';
 import type { TopicPlace, TopicRowData } from '@/lib/topicList/types';
 import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES, type InstanceKind, type InstanceRole } from '@/lib/sessionInfo';
@@ -30,8 +41,23 @@ export interface TopicListFixture {
   sharedProjects?: string[];
 }
 
+/** Fixture data for `TodosContext` in `DesignShell` (no network calls unless explicitly exercised). */
+export interface TodosFixture {
+  todos?: TodoItem[];
+  struckToday?: StruckTodoItem[];
+  todosStatus?: TodosStatus;
+  todosLoadedOnce?: boolean;
+  todosRefreshFailed?: boolean;
+  keeps?: KeepItem[];
+  keepsStatus?: ListStatus;
+  keepsLoadedOnce?: boolean;
+  keepsRefreshFailed?: boolean;
+}
+
 /** What a frame can set. Everything is optional; omitted parts are empty, not loading. */
 export interface WorkbenchFixtures {
+  /** Shared to-dos and private saved items served to `TodosContext` in `DesignShell`. */
+  todos?: TodosFixture;
   /** Design-only microphone preview; no capture or persisted preference. */
   microphone?: {
     platform: 'desktop' | 'ios';
@@ -135,6 +161,8 @@ export interface WorkbenchFixtures {
   /** What the phone app's `direct.status()` answers (with the `direct` capability): the status, and
    *  what the shell adds for diagnosis (`path`, `connections`). */
   nativeDirectStatus?: Record<string, unknown>;
+  /** The Inbox tab the frame's visit was left on; a visit otherwise opens on Unread. */
+  inboxTab?: InboxFilter;
   /** Web Storage entries the frame starts with (a remembered preference, such as a collapsed section). */
   storage?: Record<string, string>;
   /** API responses by path plus query (`/api/inbox?session=ses_pm&limit=1`) or by path, for anything else a frame fetches.

@@ -6,6 +6,13 @@ capability:
     - tests/test_model_hub_api.py
     - tests/test_model_hub_balance.py
     - tests/test_model_hub_vibey_consumer.py
+    - tests/test_model_hub_needs_person_launch.py
+    - tests/test_codex_provider_change.py
+    - tests/test_codex_chat_stays_on_hub.py
+    - tests/test_model_hub_compacted_past.py
+    - tests/e2e/test_model_hub_foreign_history.py
+    - tests/test_model_hub_sign_in_cooling.py
+    - tests/test_model_hub_final_refusal.py
     - tests/test_model_hub_hosted_pinning.py
     - tests/test_model_hub_hosted_tools_resolution.py
     - tests/test_model_hub_hosted_tools_config.py
@@ -56,6 +63,7 @@ capability:
     - tests/test_model_hub_hosted_executor.py
     - tests/test_model_hub_keenable.py
     - tests/test_model_hub_youcom.py
+    - tests/test_model_hub_searchapi.py
     - tests/test_model_hub_parallel.py
     - tests/test_model_hub_keyless_catalog.py
     - tests/test_model_hub_search_chain.py
@@ -122,6 +130,7 @@ capability:
     - tests/e2e/test_model_hub_migration_persisted.py
     - tests/e2e/test_model_hub_mock_upstream.py
     - tests/e2e/test_model_hub_routing.py
+    - tests/e2e/test_model_hub_refused_key.py
     - tests/e2e/test_model_hub_backend_settings.py
     - tests/e2e/test_model_hub_catalog_consumer.py
     - tests/e2e/test_codex_request_metadata.py
@@ -716,6 +725,39 @@ scenarios:
     test: tests/test_model_hub_vibey_consumer.py::test_sequential_vibey_retry_replaces_route_and_retains_served_provenance
     related_tests:
       - tests/test_model_hub_vibey_consumer.py::test_vibey_route_replacement_refuses_overlap_without_poisoning_current_request
+  - id: MH-REFUSED-KEY-001
+    name: A refusal of the Model Hub is its own sentence with the step to Models and never offers a program's sign-in
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_model_hub_failure_presentation.py::test_the_name_of_an_account_never_offers_the_sign_in_of_a_program
+    related_tests:
+      - tests/test_opencode_model_hub_retry.py::test_a_refusal_of_the_gateway_is_its_sentence_alone_with_the_step_to_models
+  - id: MH-REFUSED-KEY-003
+    name: A refusal that leaves only the person to help is answered once and keeps the provider's own words for the Turn
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_model_hub_final_refusal.py::test_the_answer_that_finds_the_refusal_out_is_final_and_keeps_the_providers_words
+    related_tests:
+      - tests/test_model_hub_final_refusal.py::test_a_route_that_may_serve_again_without_the_person_still_asks_to_come_again
+      - tests/test_model_hub_final_refusal.py::test_a_turn_keeps_the_providers_words_for_a_later_request_refused_for_the_same_account
+  - id: MH-REFUSED-KEY-002
+    name: With one Source whose key is refused each real program says it once and soon, and answers once the key is right
+    status: covered
+    kind: recovery
+    layer: e2e
+    test: tests/e2e/test_model_hub_refused_key.py::test_a_refused_key_is_said_once_and_soon_and_the_chat_goes_on
+  - id: MH-VIBEY-013
+    name: A chat whose only providers need the person hears it once per message and stays free for the next one
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_model_hub_needs_person_launch.py::test_a_chat_whose_only_provider_needs_the_person_hears_it_once_and_stays_free
+    related_tests:
+      - tests/test_model_hub_needs_person_launch.py::test_a_topic_gives_the_message_back_after_one_try
+      - tests/test_model_hub_needs_person_launch.py::test_work_nobody_watches_fails_once_for_its_sender
+      - tests/test_model_hub_needs_person_launch.py::test_every_client_starts_and_gets_the_sentence_with_a_status_it_does_not_replay
   - id: MH-VIBEY-011
     name: A Vibey Turn that follows its Session to another model is routed and recorded under the model it asked for last
     status: covered
@@ -1281,6 +1323,48 @@ scenarios:
     test: tests/e2e/test_model_hub_catalog_consumer.py::test_claude_hub_launch_applies_user_settings_but_not_their_connection
     related_tests:
       - tests/test_claude_cli_path.py::test_session_handler_pins_hub_connection_in_launch_settings
+  - id: MH-CODEX-MOVE-001
+    name: A Codex chat goes on in a copy of its thread when its provider changes, and a refused copy holds nothing
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_codex_provider_change.py::test_the_chat_goes_on_in_a_copy_and_makes_another_only_for_another_change
+    related_tests:
+      - tests/test_codex_provider_change.py::test_a_refused_copy_is_said_once_and_the_message_goes_back_as_not_sent
+      - tests/test_codex_provider_change.py::test_a_cut_before_the_binding_keeps_the_chat_on_its_old_thread
+  - id: MH-CODEX-MOVE-002
+    name: A history condensed by one account goes only where it may be readable, and its place names the gap
+    status: covered
+    kind: routing
+    layer: contract
+    test: tests/test_model_hub_compacted_past.py::test_a_provider_that_cannot_read_it_gets_the_line_in_its_place
+    related_tests:
+      - tests/test_model_hub_compacted_past.py::test_another_accounts_block_is_refused_once_and_never_sent_again
+      - tests/test_model_hub_compacted_past.py::test_a_fall_over_inside_the_hub_from_the_account_that_wrote_it_names_the_gap
+  - id: MH-CODEX-MOVE-004
+    name: A ChatGPT subscription in the Hub is asked with the condensed history, and its refusal heals the chat
+    status: covered
+    kind: recovery
+    layer: e2e
+    test: tests/e2e/test_model_hub_foreign_history.py::test_a_subscription_in_the_hub_is_asked_and_its_refusal_heals_the_chat
+  - id: MH-OWN-SIGN-IN-COOLING-001
+    name: A message sent while a program's own sign-in cools waits as a running Turn, and is told once if it stays away
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_model_hub_sign_in_cooling.py::test_messages_sent_while_the_own_sign_in_cools_wait_in_order_and_start_by_themselves
+    related_tests:
+      - tests/test_model_hub_sign_in_cooling.py::test_after_three_rounds_it_is_told_once_and_the_chat_is_free
+      - tests/test_model_hub_sign_in_cooling.py::test_his_stop_ends_the_wait_at_once
+  - id: MH-CODEX-MOVE-003
+    name: A Codex chat its own sign-in refuses to read goes on through the Hub, and no other chat does
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_codex_chat_stays_on_hub.py::test_after_one_refusal_the_chat_goes_on_through_the_hub_and_stays
+    related_tests:
+      - tests/test_codex_chat_stays_on_hub.py::test_a_person_who_chose_the_own_sign_in_is_not_overruled
+      - tests/test_codex_chat_stays_on_hub.py::test_the_hub_is_preferred_only_where_a_source_of_the_route_can_serve
   - id: MH-CODEX-LAUNCH-001
     name: Native Codex provider settings preserve the configured Hub Source and upstream model
     status: covered
@@ -3305,6 +3389,9 @@ scenarios:
       - tests/test_model_hub_youcom.py::test_youcom_free_is_opt_in_and_dispatches_through_the_shared_mcp_client
       - tests/test_model_hub_youcom.py::test_youcom_keyed_adapter_posts_json_with_x_api_key
       - tests/test_model_hub_youcom.py::test_youcom_free_persisted_collision_blocks_dispatch
+      - tests/test_model_hub_searchapi.py::test_searchapi_is_absent_until_added_then_answers_through_the_chain
+      - tests/test_model_hub_searchapi.py::test_searchapi_adapter_sends_one_get_with_a_bearer_key
+      - tests/test_model_hub_searchapi.py::test_searchapi_unfinished_search_asks_the_next_service_and_logs_no_provider_words
       - tests/test_model_hub_parallel.py::test_parallel_opt_in_dispatch_headers_and_teardown
       - tests/test_model_hub_parallel.py::test_parallel_persisted_collision_blocks_registered_dispatch
       - tests/test_model_hub_parallel.py::test_parallel_ignores_environment_https_proxy

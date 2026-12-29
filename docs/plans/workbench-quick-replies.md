@@ -50,6 +50,10 @@ Interaction (per product):
   `metadata = { quick_reply_for: <agentMessageId> }`. The send endpoint:
   - rejects early (`{already_answered}`, no turn) if that message already has a
     `quick_reply_chosen` (idempotent against a stale second tab / missed event);
+  - makes a quote of that whole message out of it (`message_quotes.pressed`), in
+    the version the user had before them: a press is that quote and the label
+    (owner, 2026-12-29). No surface sends one. A choice that does not count (the
+    label of a button that is gone) quotes nothing;
   - skips `clear_draft` for a quick-reply send (a side action shouldn't wipe the
     user's unsent composer draft);
   - records the choice via `messages_service.set_quick_reply_chosen` **only after

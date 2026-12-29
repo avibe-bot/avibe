@@ -22,6 +22,8 @@ from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_revision_owner import _post, queue  # noqa: F401
 from tests.test_room_revisions import _reserve_show, _row
 from tests.test_vibey_agent import published  # noqa: F401
+from tests.test_todos_partner import turn  # noqa: F401
+from tests.test_topic_commands import vibe  # noqa: F401
 from tests.two_rooms import begin, step
 from vibe import cli, internal_client
 
@@ -148,15 +150,15 @@ async def test_number_is_neither_authority_nor_a_foreign_row_oracle(talk, comman
     assert refused['line'].startswith('Not changed: a message to a Bot or a Session cannot be changed.')
     assert (await command(ref + '@1', 'bad'))['code'] == 'invalid_request'
     _pair_instance()
-    for role in ('member', 'owner'):
+    for role in ('viewer', 'member', 'owner'):
         snapshot = _snapshot(role)
         if role == 'owner':
             snapshot['vibe_instance_access_source'] = 'owner'
         caller = CallerContext(session_id='ses_main', is_remote=True, resource_user_context=snapshot)
         for key, value in caller.to_env().items():
             monkeypatch.setenv(key, value)
-        result = await command(ref, 'updated')
-        if role == 'member':
+        result = await command(ref, f'by the {role}')
+        if role == 'viewer':
             assert result['code'] == 'not_owner'
             assert _row(engine, word['id'])['content_text'] == 'original'
         else:
@@ -191,3 +193,29 @@ async def test_pending_person_or_stop_closes_main_word_before_acceptance(talk, c
         assert result['changed']
     else:
         assert result['code'] == ('stopped' if kind == 'stopped' else 'frozen')
+
+
+@pytest.mark.parametrize('role', ['member', 'viewer'])
+async def test_a_turn_of_a_member_changes_what_it_said_as_it_says_it(talk, vibe, turn, monkeypatch, role):  # noqa: F811
+    """Whoever's Turn may say a word may put an emoji on theirs, change its own and take it back."""
+    from tests.test_todos_partner import said
+
+    engine, owner, _ = talk
+    async with turn('ses_main') as vibe:  # noqa: F811
+        for words in ('One', 'Two'):
+            await vibe('send', 'main', words=words)
+        one, two = said(owner, 'ses_main')[-2:]
+        his = [row for row in owner('GET', '/api/sessions/ses_main/messages').get_json()['messages'] if row['author'] == 'user'][-1]
+        _pair_instance()
+        for key, value in CallerContext(session_id='ses_main', is_remote=True, resource_user_context={
+                **_snapshot(role), 'vibe_instance_access_source': 'email'}).to_env().items():
+            monkeypatch.setenv(key, value)
+        answers = [await vibe('send', '--react', '👍', f"main/{his['number']}"), await vibe('send', '--edit', f"main/{one['number']}", words='One, corrected'),
+                   await vibe('send', '--withdraw', f"main/{two['number']}")]
+    after = [_row(engine, row['id']) for row in (one, two)]
+    if role == 'member':
+        assert [answer.split()[0] for answer in answers] == ['👍', 'Changed', 'Withdrawn:'], answers
+        assert after[0]['content_text'] == 'One, corrected' and after[1]['content']['withdrawn']
+    else:
+        assert all(answer.endswith('this Turn runs for somebody who is neither the owner nor a Member of this Avibe.') for answer in answers), answers
+        assert [row['content_text'] for row in after] == ['One', 'Two']

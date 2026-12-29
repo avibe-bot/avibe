@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections import defaultdict
+from collections.abc import Collection
 import json
 from pathlib import Path
 import re
@@ -11,13 +12,13 @@ from sqlalchemy import and_, case, func, literal, or_, select
 from sqlalchemy.engine import Connection
 
 from core.first_prompt import first_prompt_title
-from storage import messages_service, project_access_service as access, projects_service, topic_list_setting
+from storage import empty_topic, messages_service, project_access_service as access, projects_service, topic_list_setting
 from storage import workbench_sessions_service as sessions
 from storage.agent_session_rows import (
     WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_partner_topic, reserve_write_lock, visible_bot_session_agent_id,
 )
 from storage.db import escape_sql_like
-from storage.models import agent_sessions, remote_access_authorizations, scopes, scope_settings
+from storage.models import agent_sessions, agents, remote_access_authorizations, scopes, scope_settings
 from storage.revision_display import Projection
 from storage.rooms import person_of
 from vibe.authorization import AuthorizationContext
@@ -35,7 +36,16 @@ def require_enabled(conn: Connection) -> None:
         raise ListError(409, "topic_list_disabled")
 
 
-def create(conn: Connection, context, handle: str, project_id: str | None) -> dict:
+def create(
+    conn: Connection,
+    context,
+    handle: str,
+    project_id: str | None,
+    *,
+    opened_empty: bool = False,
+    reuse_empty: bool = False,
+    exclude_ids: Collection[str] = (),
+) -> dict:
     """An empty topic with a partner. The first words said in it name it."""
     from core.bots import bot_session_id, is_valid_handle
 
@@ -48,8 +58,28 @@ def create(conn: Connection, context, handle: str, project_id: str | None) -> di
     if not agent:
         known = partner and conn.scalar(select(agent_sessions.c.id).where(agent_sessions.c.id == partner))
         raise ListError(409, "bot_unavailable" if known else "unknown_bot")
-    sid = sessions.create_partner_topic(conn, agent_id=agent, title="", project_id=project_id, opened_from=None)
-    return sessions.get_session(conn, sid, authorization_context=context)
+    if project_id is not None and not access.is_active_project(conn, project_id):
+        raise LookupError("project_not_found")
+    scope_id = access.project_scope_id(project_id) if project_id is not None else None
+    if reuse_empty:
+        reused = empty_topic.find_reusable(
+            conn, context, scope_id=scope_id, partner_agent_id=agent,
+            exclude_ids=exclude_ids, now_iso=sessions._utc_now_iso(),
+        )
+        if reused is not None:
+            return sessions.get_session(conn, reused, authorization_context=context)
+    sid = sessions.create_partner_topic(
+        conn,
+        agent_id=agent,
+        title="",
+        project_id=project_id,
+        opened_from=None,
+        opened_empty_by=empty_topic.creator_key(context) if (opened_empty or reuse_empty) else None,
+    )
+    session = sessions.get_session(conn, sid, authorization_context=context)
+    if opened_empty or reuse_empty:
+        empty_topic.record_opened_empty(conn, context, session, partner_agent_id=agent)
+    return session
 
 
 #: A file named by a camera, a scanner or a screenshot says nothing about the subject.
@@ -175,8 +205,8 @@ def _rows(conn: Connection, ids: list[str], counts: dict, context: Authorization
 
 def _eligible(conn, context=None):
     c = agent_sessions.c
-    return (c.status == "active", access.history_visibility(context), c.id != WORKSPACE_NOTICE_SESSION_ID,
-            sessions._not_bot_session(conn))
+    return (c.status == "active", access.chat_visibility_sql(context, archived=False),
+            c.id != WORKSPACE_NOTICE_SESSION_ID, sessions._not_bot_session(conn))
 
 
 def _places(context, project_ids):
@@ -188,7 +218,7 @@ def _places(context, project_ids):
 
 
 def listed_topics(conn: Connection, context: AuthorizationContext):
-    """Partner rooms in the same places as the topic list, before a CLI page is cut."""
+    """Active partner rooms visible on this reader's topic list, before pagination."""
     if not topic_list_setting.enabled(conn):
         return False
     projects = projects_service.list_projects(conn, authorization_context=context)
@@ -245,6 +275,35 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
     return {"root": root, "projects": projects, "open": pages, "unread_projects": unread_projects}
 
 
+def partner_page(conn: Connection, context: AuthorizationContext, handle: str, *, limit="3", cursor=None) -> dict:
+    """One partner's newest readable topics, across places. Pins belong to the places."""
+    from core.bots import bot_session_id, is_valid_handle
+
+    require_enabled(conn)
+    size = _limit(limit)
+    place = f"partner:{handle}"
+    boundary = _cursor(place, cursor)
+    agent = visible_bot_session_agent_id(conn, bot_session_id(handle)) if is_valid_handle(handle) else None
+    if not agent:
+        return {"rows": [], "next": None}
+
+    c = agent_sessions.c
+    partner = case((func.json_valid(c.metadata_json), func.json_extract(c.metadata_json, "$.partner_agent_id")))
+    query = select(c.id, _sorted_at()).where(listed_topics(conn, context), partner == agent)
+    stamps = {sid: at for sid, at in conn.execute(query)}
+    if not stamps:
+        return {"rows": [], "next": None}
+
+    keys = [(0, at, sid) for sid, at in stamps.items()]
+    page = _page(keys, {}, place, size, boundary)
+    ids = page["rows"]
+    counts = messages_service.unread_counts_by_session(
+        conn, platform="avibe", include_marks=True, topics=access.manages(context), session_ids=ids,
+    )
+    rows = _rows(conn, ids, counts, context, stamps)
+    return {"rows": [rows[sid] for sid in ids], "next": page["next"], "total": len(stamps)}
+
+
 def search(
     conn: Connection,
     context: AuthorizationContext,
@@ -268,28 +327,144 @@ def search(
         like = escape_sql_like(query_text)
         if like:
             filters.append(c.title.ilike(f"%{like}%", escape="\\"))
-    rows = conn.execute(select(c.id, c.title, c.pinned, _sorted_at()).where(*filters)).all()
+    rows = conn.execute(
+        select(c.id, c.title, c.pinned, _sorted_at(), c.visibility, c.agent_backend).where(*filters)
+    ).all()
     ranked = sorted(rows, key=lambda row: (int(row.pinned or 0), row.sorted_at or "", row.id), reverse=True)[:size]
+    topic_ids = [row.id for row in ranked if row.visibility == "topic"]
+    partners: dict[str, str | None] = {}
+    if topic_ids:
+        metas = {
+            sid: sessions._load_metadata(raw)
+            for sid, raw in conn.execute(select(c.id, c.metadata_json).where(c.id.in_(topic_ids))).all()
+        }
+        handles = sessions.partner_handles(
+            conn,
+            {aid for meta in metas.values() if isinstance((aid := meta.get("partner_agent_id")), str) and aid},
+        )
+        for sid, meta in metas.items():
+            aid = meta.get("partner_agent_id")
+            live = handles.get(aid) if isinstance(aid, str) and aid else None
+            fallback = meta.get("partner")
+            partners[sid] = live or (fallback if isinstance(fallback, str) and fallback else None)
     return {
         "rows": [
-            {"id": row.id, "title": row.title, "pinned": bool(row.pinned), "sorted_at": row.sorted_at}
+            {
+                "id": row.id,
+                "title": row.title,
+                "pinned": bool(row.pinned),
+                "sorted_at": row.sorted_at,
+                "partner": partners.get(row.id) if row.visibility == "topic" else None,
+                "agent_backend": None if row.visibility == "topic" else row.agent_backend,
+            }
             for row in ranked
         ]
     }
 
 
-def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30", cursor=None) -> dict:
+def _ensure_unicode_casefold(conn: Connection) -> None:
+    raw = getattr(conn.connection, "dbapi_connection", conn.connection)
+    raw.create_function(
+        "unicode_casefold",
+        1,
+        lambda val: "" if val is None else str(val).casefold(),
+        deterministic=True,
+    )
+
+
+def _archived_search_filters(conn: Connection, query: str) -> list:
+    """Unicode case-insensitive multi-term predicates over title, partner, and shown Project name."""
+    terms = query[:200].split()[:12]
+    if not terms:
+        return []
+    from core.bots import list_visible_bots_in
+
+    _ensure_unicode_casefold(conn)
+    c = agent_sessions.c
+    live_bots = list_visible_bots_in(conn)
+    live_agent_ids = {bot.agent.id for bot in live_bots}
+    bot_haystacks: list[tuple[str, str | None, str]] = [
+        (
+            bot.agent.id,
+            bot.handle,
+            " ".join(
+                part
+                for part in (
+                    bot.handle,
+                    bot.display_name,
+                    "vibey 歪比" if bot.builtin and not bot.display_name else "",
+                )
+                if part
+            ).casefold(),
+        )
+        for bot in live_bots
+    ]
+    # Removed partners whose display name is still known in `agents` render that quiet name
+    # on their archived rows (without face) and stay findable by that known display name.
+    valid_agent_meta = case((func.json_valid(agents.c.metadata_json), agents.c.metadata_json))
+    for agent_id, display_name in conn.execute(
+        select(
+            agents.c.id,
+            func.json_extract(valid_agent_meta, "$.bot.display_name"),
+        ).where(
+            func.json_extract(valid_agent_meta, "$.bot.removed_at").is_not(None),
+            func.json_extract(valid_agent_meta, "$.bot.display_name").is_not(None),
+        )
+    ):
+        if agent_id in live_agent_ids:
+            continue
+        cleaned = str(display_name or "").strip()
+        if cleaned:
+            bot_haystacks.append((agent_id, None, cleaned.casefold()))
+
+    valid_meta = case((func.json_valid(c.metadata_json), c.metadata_json))
+    partner_agent_col = func.json_extract(valid_meta, "$.partner_agent_id")
+    partner_handle_col = func.json_extract(valid_meta, "$.partner")
+    shown_project = func.coalesce(func.nullif(func.trim(scopes.c.display_name), ""), scopes.c.native_id)
+
+    predicates = []
+    for term in terms:
+        needle = term.casefold()
+        like_pat = f"%{escape_sql_like(needle)}%"
+        arms = [
+            func.unicode_casefold(func.coalesce(c.title, "")).like(like_pat, escape="\\"),
+            and_(
+                scopes.c.native_id.is_not(None),
+                func.unicode_casefold(shown_project).like(like_pat, escape="\\"),
+            ),
+        ]
+        matched_ids = [agent_id for agent_id, _handle, hay in bot_haystacks if needle in hay]
+        matched_handles = [handle for _agent_id, handle, hay in bot_haystacks if handle and needle in hay]
+        if matched_ids:
+            partner_match = partner_agent_col.in_(matched_ids)
+            if matched_handles:
+                partner_match = or_(
+                    partner_match,
+                    and_(partner_agent_col.is_(None), partner_handle_col.in_(matched_handles)),
+                )
+            arms.append(and_(c.visibility == "topic", partner_match))
+        predicates.append(or_(*arms))
+    return predicates
+
+
+def archived_chats(
+    conn: Connection,
+    context: AuthorizationContext,
+    *,
+    limit="30",
+    cursor=None,
+    q: str | None = None,
+) -> dict:
     """Ordinary chats with either navigation setting; partner topics only for their Owner with topics on."""
     size = 0 if limit == "0" else _limit(limit)
     boundary = _cursor("archive", cursor or None)
+    query = (q or "").strip()
     c = agent_sessions.c
     # Archive has no timestamp of its own. updated_at is the archive write's
     # stamp unless a later write has touched the archived row. Break ties by id.
     # Project read access to a live topic does not grant access to its archive.
-    topics = access.can_read_partner_topic(conn, context)
-    visible = c.visibility.in_(("foreground", "topic")) if topics else c.visibility == "foreground"
-    filters = [c.status == "archived", visible, c.id != WORKSPACE_NOTICE_SESSION_ID,
-               sessions._not_bot_session(conn)]
+    filters = [c.status == "archived", access.chat_visibility_sql(context, archived=True),
+               c.id != WORKSPACE_NOTICE_SESSION_ID, sessions._not_bot_session(conn)]
     if context.can_manage_instance:
         filters.append(or_(c.scope_id.is_(None), c.scope_id.startswith(access.PROJECT_SCOPE_PREFIX)))
     else:
@@ -299,11 +474,35 @@ def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30
         ))
         roles = access.active_project_roles(conn, context, project_ids)
         filters.append(_places(context, [pid for pid, role in roles.items() if access.role_allows(role, "viewer")]))
-    if not size:
-        total = conn.scalar(select(func.count()).select_from(agent_sessions).where(*filters))
+    search_filters = _archived_search_filters(conn, query) if query else []
+    from_clause = agent_sessions.outerjoin(scopes, scopes.c.id == c.scope_id) if search_filters else agent_sessions
+    all_filters = [*filters, *search_filters]
+    total = int(conn.scalar(select(func.count()).select_from(from_clause).where(*all_filters)) or 0)
+    if not size or total == 0:
         return {"total": total, "rows": [], "next": None}
-    keys = [(0, at, sid) for sid, at in conn.execute(select(c.id, c.updated_at).where(*filters))]
-    page = _page(keys, {}, "archive", size, boundary)
+    page_filters = list(all_filters)
+    if boundary is not None:
+        boundary_pin, boundary_at, boundary_sid = boundary
+        if boundary_pin == 0:
+            page_filters.append(
+                or_(c.updated_at < boundary_at, and_(c.updated_at == boundary_at, c.id < boundary_sid))
+            )
+    page_keys = list(conn.execute(
+        select(c.id, c.updated_at)
+        .select_from(from_clause)
+        .where(*page_filters)
+        .order_by(c.updated_at.desc(), c.id.desc())
+        .limit(size + 1)
+    ))
+    has_next = len(page_keys) > size
+    winners = page_keys[:size]
+    winner_ids = [row.id for row in winners]
+    if not winner_ids:
+        return {"total": total, "rows": [], "next": None}
+    next_cursor = None
+    if has_next:
+        last = winners[-1]
+        next_cursor = base64.urlsafe_b64encode(json.dumps(["archive", 0, last.updated_at, last.id]).encode()).decode()
     rows, partners = {}, {}
     for row in conn.execute(
         select(c.id, c.title, c.updated_at, scopes.c.native_id, scopes.c.display_name, scope_settings.c.enabled,
@@ -311,17 +510,33 @@ def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30
                sessions.archive_unfinished().label("unfinished"))
         .select_from(agent_sessions.outerjoin(scopes, scopes.c.id == c.scope_id)
                      .outerjoin(scope_settings, scope_settings.c.scope_id == scopes.c.id))
-        .where(c.id.in_(page["rows"]))
+        .where(c.id.in_(winner_ids))
     ):
         code = sessions.restore_blocker(conn, context, row.id, project_archived=row.enabled == 0, unfinished=row.unfinished)
         rows[row.id] = dict(id=row.id, title=row.title, archived_at=row.updated_at, project_id=row.native_id,
                             project_name=row.display_name or row.native_id, restorable=code is None, code=code, partner=None)
         if row.topic_metadata:
             partners[row.id] = sessions._load_metadata(row.topic_metadata)
-    handles = sessions.partner_handles(conn, {meta.get("partner_agent_id") for meta in partners.values()})
+    partner_ids = {meta.get("partner_agent_id") for meta in partners.values() if meta.get("partner_agent_id")}
+    agent_info: dict[str, tuple[str | None, str | None]] = {}
+    if partner_ids:
+        valid_agent_meta = case((func.json_valid(agents.c.metadata_json), agents.c.metadata_json))
+        agent_info = {
+            row.id: (row.handle, row.display_name)
+            for row in conn.execute(
+                select(
+                    agents.c.id,
+                    func.json_extract(valid_agent_meta, "$.bot.handle").label("handle"),
+                    func.json_extract(valid_agent_meta, "$.bot.display_name").label("display_name"),
+                ).where(agents.c.id.in_(partner_ids))
+            )
+        }
     for sid, meta in partners.items():
-        rows[sid]["partner"] = handles.get(meta.get("partner_agent_id")) or meta.get("partner")
-    return {"total": len(keys), "rows": [rows[sid] for sid in page["rows"]], "next": page["next"]}
+        handle, known_name = agent_info.get(meta.get("partner_agent_id"), (None, None))
+        rows[sid]["partner"] = handle or meta.get("partner")
+        if isinstance(known_name, str) and known_name.strip():
+            rows[sid]["partner_name"] = known_name.strip()
+    return {"total": total, "rows": [rows[sid] for sid in winner_ids], "next": next_cursor}
 
 
 def _live_placement(context=None, *, include_archived=False):
@@ -329,7 +544,7 @@ def _live_placement(context=None, *, include_archived=False):
     query = select(c.id, c.scope_id, scopes.c.native_id).select_from(
         agent_sessions.outerjoin(scopes, scopes.c.id == c.scope_id)
         .outerjoin(scope_settings, scope_settings.c.scope_id == c.scope_id)
-    ).where(access.history_visibility(context), c.id != WORKSPACE_NOTICE_SESSION_ID, or_(c.scope_id.is_(None),
+    ).where(access.chat_visibility_sql(context, archived=False), c.id != WORKSPACE_NOTICE_SESSION_ID, or_(c.scope_id.is_(None),
         (scopes.c.platform == "avibe") & (scopes.c.scope_type == "project") & (func.coalesce(scope_settings.c.enabled, 1) == 1)
     ))
     return query if include_archived else query.where(c.status == "active")

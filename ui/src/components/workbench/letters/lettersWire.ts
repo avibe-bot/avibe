@@ -176,11 +176,42 @@ export const postLettersJson = <TRefusal extends { error: string }>(
     ),
   );
 
-/** Files of an ordinary mail by name and size. Their place on that computer is never told. */
+/** A file of an ordinary mail. Its place on that computer is never told. */
+export interface LetterFile {
+  name: string;
+  size: number;
+  /** Its name under `/api/media/`. Null when the file is no longer there. */
+  id: string | null;
+  /** Set only for a picture, by its own bytes: its size in points. */
+  picture: { width: number; height: number } | null;
+}
+
+/** A file too large for the letter. It waits at avibe.bot until somebody wants it. */
+export interface LargeFile {
+  n: number;
+  name: string;
+  size: number;
+  state: 'waits' | 'coming' | 'gone';
+  /** On its way: how many bytes are here already. */
+  here?: number;
+}
+
+export function parseLargeFiles(raw: unknown): LargeFile[] {
+  return parseItems(raw, (item): LargeFile | null => {
+    const n = isRecord(item) ? wholeNonNegInt(item.n) : null, name = isRecord(item) ? nonEmptyStr(item.name) : null;
+    if (!isRecord(item) || n === null || !name) return null;
+    // A word we do not know promises nothing and offers nothing.
+    return { n, name, size: wholeNonNegInt(item.size) ?? 0, state: item.state === 'waits' || item.state === 'coming' ? item.state : 'gone', here: wholeNonNegInt(item.here) ?? 0 };
+  });
+}
+
 export interface LetterAttachments {
   /** There was more than came along. With no text and no file: the mail could not be read. */
   cut: boolean;
-  files: { name: string; size: number }[];
+  files: LetterFile[];
+  /** Larger files that are not here, and until when they can be had. */
+  later: LargeFile[];
+  laterUntil: string | null;
   missing: { name: string; size: number | null }[];
   /** How many files beyond `missing` stayed behind. */
   moreMissing: number;
@@ -193,7 +224,15 @@ export function parseLetterAttachments(raw: Record<string, unknown>): LetterAtta
   };
   return {
     cut: raw.cut === true,
-    files: parseItems(raw.files, file).map((item) => ({ name: item.name, size: item.size ?? 0 })),
+    files: parseItems(raw.files, (item): LetterFile | null => {
+      const known = file(item);
+      if (!known || !isRecord(item)) return null;
+      const id = typeof item.id === 'string' && /^letter_[0-9A-Z]{26}_[0-9]{1,2}$/.test(item.id) ? item.id : null;
+      const width = wholeNonNegInt(item.width), height = wholeNonNegInt(item.height);
+      return { name: known.name, size: known.size ?? 0, id, picture: id && width && height ? { width, height } : null };
+    }),
+    later: parseLargeFiles(raw.later),
+    laterUntil: nonEmptyStr(raw.later_until),
     missing: parseItems(raw.missing, file),
     moreMissing: wholeNonNegInt(raw.more_missing) ?? 0,
   };

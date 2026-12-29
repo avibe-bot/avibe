@@ -2,7 +2,7 @@
 // from the approved kit (`ui/design/kit/abilities.tsx` & `kit/contacts.tsx`) without
 // walk-through helpers.
 import type { MouseEvent, ReactNode } from 'react';
-import { ChevronRight } from 'lucide-react';
+import { ChevronRight, type LucideIcon } from 'lucide-react';
 import clsx from 'clsx';
 
 import { Skeleton, SkeletonShimmer } from '@/components/ui/skeleton';
@@ -80,6 +80,9 @@ const ROW_FOCUS = 'focus-visible:outline-none focus-visible:ring-2 focus-visible
 
 /** The buttons of a card: beside the list (md and up) in the small size of 智能's panel. */
 export const CARD_BUTTON = 'md:h-8 md:px-3 md:text-[12px]';
+
+/** A row of the menu behind a card's ⋯, in the form the menus of a chat's head and of a Project's row have. */
+export const CARD_MENU_ITEM = 'h-auto w-full justify-start gap-2 rounded px-2 py-2 text-left text-[13px] font-normal';
 
 /** A row in the Contacts list (`Row` in kit/abilities.tsx): supports partners (link) and friends/sent/blocked (button). */
 export function ContactsRow({
@@ -204,6 +207,7 @@ export function ContactsRow({
 
 /** A navigation door row: label on the left, the count on the right (`ValueRow` in kit/abilities.tsx). */
 export function ContactsValueRow({
+  icon: Icon,
   label,
   value,
   loading = false,
@@ -213,6 +217,8 @@ export function ContactsValueRow({
   onNavigate,
   dataDoor,
 }: {
+  /** The sign of a door that stands above the list: on the axis of the faces below it, its word on the names'. */
+  icon?: LucideIcon;
   label: string;
   value?: string;
   loading?: boolean;
@@ -229,6 +235,11 @@ export function ContactsValueRow({
   );
   const inner = (
     <>
+      {Icon ? (
+        <span aria-hidden="true" className="grid w-10 shrink-0 place-items-center text-mint-ink">
+          <Icon className="size-5" />
+        </span>
+      ) : null}
       <span className="min-w-0 flex-1 text-sm text-foreground">{label}</span>
       {loading ? (
         <Skeleton className="h-3.5 w-8 shrink-0 rounded" />

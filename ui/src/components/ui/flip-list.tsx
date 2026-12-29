@@ -68,9 +68,29 @@ const boxOf = (element: Element): Box => {
 
 const sameOrder = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((id, index) => id === b[index]);
 
+/** Gives the copy what a running animation shows inside the row. A clone takes only what is written on an
+ *  element, and under an animation that is another pose: a swiped row springing shut is still written open.
+ *  The row's own motion is not copied: its box and its opacity are read where it leaves. */
+function copyRunningPoses(element: HTMLElement, copy: HTMLElement) {
+  const running = element.getAnimations?.({ subtree: true }) ?? [];
+  if (running.length === 0) return;
+  const inside = [...element.querySelectorAll<HTMLElement>('*')];
+  const copied = copy.querySelectorAll<HTMLElement>('*');
+  for (const animation of running) {
+    const effect = animation.effect as KeyframeEffect | null;
+    if (!effect?.target || effect.pseudoElement) continue;
+    const node = copied[inside.indexOf(effect.target as HTMLElement)];
+    if (!node) continue;
+    const { transform, opacity } = getComputedStyle(effect.target);
+    node.style.transform = transform;
+    node.style.opacity = opacity;
+  }
+}
+
 /** A copy that is only a picture of the row: no ids, no handles, out of the tab order and the accessibility tree. */
 function stillCopy(element: HTMLElement): HTMLElement {
   const copy = element.cloneNode(true) as HTMLElement;
+  copyRunningPoses(element, copy);
   for (const name of copy.getAttributeNames()) if (name.startsWith('data-') || name === 'id') copy.removeAttribute(name);
   copy.querySelectorAll('[id]').forEach((node) => node.removeAttribute('id'));
   copy.setAttribute('data-flip-ghost', '');

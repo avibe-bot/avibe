@@ -48,7 +48,7 @@ def envelope(base, kind="static"):
 
 
 class PasskeyChange:
-    def __init__(self, *, legacy=False):
+    def __init__(self, *, legacy=False, aaguid=bytes(16)):
         self.client = ui_server.app.test_client()
         self.headers = csrf_headers(self.client, base_url="http://localhost:8181")
         self.old = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"original")
@@ -60,7 +60,9 @@ class PasskeyChange:
         self.base = self.old.wrap_meta()
         if not legacy:
             self.base.update(root_meta=box(b"e"), vault_user_handle=self.old_user["id"])
-        self.post("/api/vault/setup", {"wrap_meta": self.base, "authz_factor_registration": registration(self.old, options)})
+        first = self.old.registration_payload(challenge_id=options["challenge_id"],
+                                              challenge_b64=options["webauthn"]["challenge"], aaguid=aaguid)
+        self.post("/api/vault/setup", {"wrap_meta": self.base, "authz_factor_registration": first})
         self.post("/api/vault/secrets", {"name": "ACCOUNT", "protection": "protected", "sealed": envelope(self.base)})
         if legacy:
             with api._vault_engine().begin() as conn:
@@ -90,15 +92,21 @@ class PasskeyChange:
             )
         else:
             assert "daemonSignature" not in context
+        if getattr(self, "mode", None):
+            assert unsigned["mode"] == self.mode
+            if verify and self.mode == "replace":
+                assert unsigned["rewrappedDigest"] == self.digest
         assert unsigned.keys() == {
             "v", "rotationId", "challengeId", "nonce", "expiresAt", "purpose", "rpId", "origin", "vaultHost",
             "protectedCount", "oldRootSha256",
-        } | ({"serverNonce", "newRootSha256", "factor"} if verify else {"factors"})
+        } | ({"serverNonce", "newRootSha256", "factor"} if verify else {"factors"}) | (
+            ({"mode", "rewrappedDigest"} if verify and self.mode == "replace" else {"mode"}) if getattr(self, "mode", None) else set()
+        )
         assert context["purpose"] == "vault-passkey-rotate-" + ("verify" if verify else "authorize")
         assert context["v"] == 1 and context["rotationId"] == self.rotation_id
         assert context["origin"] == ORIGIN and context["rpId"] == RP and context["vaultHost"] == "localhost"
         assert context["oldRootSha256"] == hashlib.sha256(canonical(self.base)).hexdigest()
-        assert context["protectedCount"] == self.status()["protected_count"] > 0
+        assert context["protectedCount"] == self.status()["protected_count"] >= (0 if getattr(self, "mode", None) else 1)
         expires = datetime.fromisoformat(context["expiresAt"].replace("Z", "+00:00"))
         assert context["expiresAt"] == expires.isoformat(timespec="milliseconds").replace("+00:00", "Z")
         assert timedelta(minutes=4) < expires - datetime.now(timezone.utc) <= timedelta(minutes=5)
@@ -136,7 +144,7 @@ class PasskeyChange:
         options = auth["authz_registration_options"]
         user = options["webauthn"]["user"]
         assert user["id"] == self.handle != self.old_user["id"] and len(base64.b64decode(self.handle)) == 32
-        assert user["name"].startswith("avibe-vault-") and user["name"] != self.old_user["name"]
+        assert user["name"].startswith(("avibe-vault-", "avibe-test-")) and user["name"] != self.old_user["name"]
         assert "excludeCredentials" not in options["webauthn"]
         self.replacement = {**self.new.wrap_meta(2), "vault_user_handle": self.handle}
         if not self.legacy:

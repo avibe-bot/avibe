@@ -372,6 +372,7 @@ final class WebViewFactory {
     private var keyboardViewportLayoutControllers: [
         ObjectIdentifier: KeyboardViewportLayoutController
     ] = [:]
+    let selectionTouchForwarder: SelectionEndGuard.TouchForwarder
     private lazy var nativeConfiguration = NativeBridgeConfiguration.make(
         instanceOrigin: instanceOrigin,
         websiteDataStore: websiteDataStore,
@@ -448,7 +449,10 @@ final class WebViewFactory {
         deviceLinkAdmission: { [weak self] webView, origin in
             self?.deviceLinkAdmission(webView, origin)
         },
-        deviceLinkEnabled: deviceLinkEnabled
+        deviceLinkEnabled: deviceLinkEnabled,
+        onSelectionFollow: { [weak self] webView, seq in
+            self?.selectionTouchForwarder.follow(seq: seq, in: webView)
+        }
     )
 
     init(
@@ -492,7 +496,8 @@ final class WebViewFactory {
         ) async -> [String: Any]? = { _, _, _ in nil },
         deviceLinkAdmission: @escaping (WKWebView, WebOrigin) -> DeviceLinkAdmission? = { _, _ in nil },
         deviceLinkEnabled: Bool = DeviceChannelRelease.shipsV1,
-        pushCoordinator: NativePushCoordinator? = nil
+        pushCoordinator: NativePushCoordinator? = nil,
+        selectionTouchForwarder: SelectionEndGuard.TouchForwarder? = nil
     ) {
         self.instanceOrigin = instanceOrigin
         self.websiteDataStore = websiteDataStore
@@ -524,6 +529,7 @@ final class WebViewFactory {
         self.deviceLinkAdmission = deviceLinkAdmission
         self.deviceLinkEnabled = deviceLinkEnabled
         self.pushCoordinator = pushCoordinator
+        self.selectionTouchForwarder = selectionTouchForwarder ?? SelectionEndGuard.TouchForwarder()
     }
 
     func makeWebView<Delegate: WKNavigationDelegate & WKUIDelegate>(
@@ -597,6 +603,7 @@ final class WebViewFactory {
 
     func resetForNavigationCommit(in webView: WKWebView) {
         showShare.cancel(in: webView)
+        selectionTouchForwarder.reset(for: webView)
         outerScrollLockControllers[
             ObjectIdentifier(webView)
         ]?.resetForNavigationCommit()
@@ -622,6 +629,7 @@ final class WebViewFactory {
 
     func unregister(_ webView: WKWebView) {
         showShare.cancel(in: webView)
+        selectionTouchForwarder.reset(for: webView)
         outerScrollLockControllers.removeValue(forKey: ObjectIdentifier(webView))
         keyboardViewportLayoutControllers.removeValue(
             forKey: ObjectIdentifier(webView)
@@ -1088,7 +1096,12 @@ final class WebViewController: UIViewController {
         retainedWebView = created
         created.tintColor = Self.resolvedWebViewTintColor(for: pageColorScheme)
         observePrimaryNavigationState(created)
-        created.addGestureRecognizer(NativeHoldTouchObserver())
+        let selectionForwarder = makeWebViewFactory().selectionTouchForwarder
+        created.addGestureRecognizer(
+            NativeHoldTouchObserver { [weak selectionForwarder] webView, phase, point in
+                selectionForwarder?.handle(phase, at: point, in: webView)
+            }
+        )
         NativeHoldCapture.shared.watch(created)
         return created
     }
@@ -2001,7 +2014,7 @@ final class WebViewController: UIViewController {
     }
 
     private func observePrimaryNavigationState(_ webView: WKWebView) {
-        webView.allowsBackForwardNavigationGestures = false
+        setBackNavigationGestureEnabled(false, in: webView)
         primaryURLObservation = webView.observe(
             \.url,
             options: [.initial, .new]
@@ -2031,6 +2044,31 @@ final class WebViewController: UIViewController {
         }
     }
 
+    /// Sets WebKit's back/forward navigation gesture property on `webView` and
+    /// disables every right-edge `UIScreenEdgePanGestureRecognizer` attached to
+    /// `webView`, leaving only the left-edge Back gesture active.
+    ///
+    /// WebKit may recreate its navigation gesture recognizers each time
+    /// `allowsBackForwardNavigationGestures` transitions from `false` to `true`,
+    /// so every assignment goes through this helper. If WebKit no longer attaches
+    /// a right-edge recognizer directly on `webView`, Back continues to work
+    /// without crashing.
+    private func setBackNavigationGestureEnabled(
+        _ enabled: Bool,
+        in webView: WKWebView
+    ) {
+        webView.allowsBackForwardNavigationGestures = enabled
+        for recognizer in webView.gestureRecognizers ?? [] {
+            guard
+                let edgePan = recognizer as? UIScreenEdgePanGestureRecognizer,
+                edgePan.edges == .right
+            else {
+                continue
+            }
+            edgePan.isEnabled = false
+        }
+    }
+
     private func updateBackNavigationGesture(in webView: WKWebView) {
         guard isPrimaryWebView(webView) else {
             return
@@ -2052,13 +2090,15 @@ final class WebViewController: UIViewController {
                 currentItemOrigin == instanceOrigin,
                 backOrigin == instanceOrigin
             else {
-                webView.allowsBackForwardNavigationGestures = false
+                setBackNavigationGestureEnabled(false, in: webView)
                 return
             }
             self.blockedBackForwardNavigation = false
         }
-        webView.allowsBackForwardNavigationGestures =
-            backOrigin == instanceOrigin
+        setBackNavigationGestureEnabled(
+            backOrigin == instanceOrigin,
+            in: webView
+        )
     }
 
     private func historyDidChange(in webView: WKWebView) -> Bool {
@@ -3090,7 +3130,7 @@ extension WebViewController: WKNavigationDelegate {
             )
         {
             blockedBackForwardNavigation = true
-            webView.allowsBackForwardNavigationGestures = false
+            setBackNavigationGestureEnabled(false, in: webView)
             reportPrimaryNavigationSettlement(
                 RuntimeNavigationEvent(
                     stage: .cancelled,
@@ -3526,6 +3566,7 @@ extension WebViewController: WKNavigationDelegate {
         }
         // The page that held the take is gone: nothing can stop it but us.
         NativeHoldCapture.shared.stop(webView: webView)
+        retainedWebViewFactory?.selectionTouchForwarder.reset(for: webView)
         cancelPendingDialogs(for: webView)
         if isPrimaryWebView(webView) {
             primaryDocumentVerifiedEpoch = nil
@@ -3561,6 +3602,7 @@ extension WebViewController: WKNavigationDelegate {
             )
             navigationLoadReasons.removeAll()
             nextLoadReason = nil
+            updateBackNavigationGesture(in: webView)
             loadConfiguredInstance(reason: .processEnded)
         } else {
             closePopup(webView)

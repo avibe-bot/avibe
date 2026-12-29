@@ -39,8 +39,41 @@ def claim(pairing):
     return fd
 
 
+def start_token(pid):
+    """The host's one process identity (``vibe.runtime.process_start_token``), or None.
+
+    A host release without it, a standalone plugin, or an unreadable start is None:
+    every managed check treats that as unverifiable. No second algorithm lives here.
+    """
+    try:
+        from vibe.runtime import process_start_token
+    except ImportError:
+        return None
+    try:
+        token = process_start_token(pid)
+    except Exception:  # noqa: BLE001 - an unreadable identity is only "unverifiable".
+        return None
+    return token if isinstance(token, str) and token else None
+
+
+def same_execution(process, owner) -> bool:
+    """Whether ``process`` is the one ``owner`` recorded.
+
+    A record that carries ``start_token`` (in any form) is judged by it alone and
+    fails closed when it cannot be proven. Only a released record without that field
+    keeps its exact wall-clock creation time comparison, with no tolerance.
+    """
+    if "start_token" in owner:
+        token = owner["start_token"]
+        return isinstance(token, str) and bool(token) and start_token(process.pid) == token
+    return process.create_time() == owner.get("created")
+
+
 def register(fd):
     owner = {"pid": os.getpid(), "created": psutil.Process().create_time(), "nonce": secrets.token_hex(16)}
+    token = start_token(owner["pid"])
+    if token is not None:  # Released readers ignore it; they still read pid/created/nonce.
+        owner["start_token"] = token
     os.ftruncate(fd, 0)
     os.write(fd, json.dumps(owner).encode())
     os.fsync(fd)
@@ -64,7 +97,7 @@ def _terminate(pairing, owner):
         raise ValueError("invalid_listener_owner")
     try:
         process = psutil.Process(pid)
-        if process.create_time() != owner.get("created") or process.uids().real != os.getuid():
+        if not same_execution(process, owner) or process.uids().real != os.getuid():
             raise ValueError("listener_identity_changed")
         process.terminate()
         try:

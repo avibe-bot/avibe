@@ -203,3 +203,26 @@ def test_head_repair_adds_missing_fields_column_without_dropping_rows(tmp_path: 
             "select name, ciphertext, fields from vault_secrets where id = ?",
             ("vlt_repair",),
         ).fetchone() == ("REPAIR_SECRET", "ct-repair", None)
+
+
+def test_custody_expansion_preserves_predecessor_factors_and_named_writes(tmp_path):
+    """The empty-registry test cannot prove a previous binary can still write."""
+    from alembic.script import ScriptDirectory
+    from storage.migration_policy import classify_migration, startup_migration_problem
+
+    path = tmp_path / "vault.sqlite"
+    script = ScriptDirectory.from_config(migrations.alembic_config(path))
+    revision = script.get_revision("20261228_0155")
+    assert classify_migration(revision.path).permitted == "additive"
+    assert startup_migration_problem(Path(revision.path).read_text()) is None
+    migrations.run_migrations(path, revision=revision.down_revision)
+    insert = ("insert into vault_auth_factors (id, kind, rp_id, credential_id, public_key, alg, created_at, updated_at) "
+              "values (?, 'webauthn', 'sandbox.avibe.bot', ?, 'fixture', -7, 'then', 'then')")
+    with sqlite3.connect(path) as db:
+        db.execute(insert, ("vaf_old", "first"))
+        old = db.execute("select * from vault_auth_factors").fetchone()
+    migrations.run_migrations(path, revision=revision.revision)
+    with sqlite3.connect(path) as db:
+        assert db.execute("select * from vault_auth_factors").fetchone() == (*old, *([None] * 8))
+        db.execute(insert, ("vaf_later", "second"))
+        assert db.execute("select count(*) from vault_auth_factors where user_handle is null").fetchone() == (2,)

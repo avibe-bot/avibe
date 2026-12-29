@@ -18,6 +18,7 @@ from starlette.exceptions import HTTPException
 from starlette.datastructures import Headers, QueryParams, URL
 
 from core.json_response import JSONResponse
+from vibe import ui_liveness
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe.ui_request_context import _request_var, has_request_context
 
@@ -227,6 +228,8 @@ def _is_async_callable(obj: Any) -> bool:
 async def run_maybe_async(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     if _is_async_callable(func):
         result = await func(*args, **kwargs)
+    elif ui_liveness.active():
+        result = await ui_liveness.run_hook(func, *args, **kwargs)
     else:
         result = await run_in_threadpool(func, *args, **kwargs)
     if inspect.isawaitable(result):

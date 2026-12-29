@@ -8,12 +8,12 @@ from sqlalchemy.engine import Connection
 
 from modules.agents.catalog import NATIVE_CLI_BACKENDS
 from storage.agent_session_rows import is_bot_session, is_partner_topic
-from storage.models import agent_messages, agent_sessions, message_deliveries, messages, session_turns, state_meta
+from storage.models import agent_messages, agent_sessions, message_deliveries, messages, runtime_records, session_turns, state_meta
 from storage.state_switches import enabled_switches
 
 
-#: The final message is a slip for the system, and lost words come back once (``core.closing_slip``). Internal, read
-#: with the rest when a Turn starts; off, the prompt and the end of a Turn are what they were.
+#: The final message is a slip for the system (``core.closing_slip``). Internal, read with the rest when a Turn starts; off,
+#: the prompt is what it was. That lost words come back once does not hang on it.
 _SLIP = 'experimental.closing_slip'
 #: Holds back the Sessions that are no partner until their words are proven. It goes out together with the old way.
 _EVERY_SESSION = 'experimental.speaks_by_send.every_session'
@@ -21,6 +21,8 @@ _EVERY_SESSION = 'experimental.speaks_by_send.every_session'
 #: no shell of ours, or takes its prompt only once, and keeps its final message.
 OTHER_BACKENDS = NATIVE_CLI_BACKENDS
 _BACKEND = 'experimental.speaks_by_send.backend.'
+#: A Session whose chat is in a chat app says its words there. A key of its own until that has been tried with a real app.
+_CHAT_APPS = 'experimental.speaks_by_send.chat_apps'
 
 
 def _ready() -> bool:
@@ -40,7 +42,7 @@ def slip_enabled(conn: Connection) -> bool:
 
 
 def set_slip(conn: Connection, enabled: bool) -> None:
-    """Internal switch of the closing slip and its net, for all at once."""
+    """Internal switch of the closing slip, for all at once."""
     from storage.message_deliveries import turn_now_iso
 
     if type(enabled) is not bool:
@@ -61,6 +63,20 @@ def set_backend(conn: Connection, backend: str, enabled: bool) -> None:
         raise ValueError('invalid speech setting')
     values = dict(value_json=json.dumps({'enabled': enabled}), updated_at=turn_now_iso())
     conn.execute(insert(state_meta).values(key=_BACKEND + backend, **values).on_conflict_do_update(index_elements=['key'], set_=values))
+
+
+def chat_apps(conn: Connection) -> bool:
+    return bool(enabled_switches(conn, {_CHAT_APPS}))
+
+
+def set_chat_apps(conn: Connection, enabled: bool) -> None:
+    """Internal: whether Sessions of a chat app speak like those of the Web."""
+    from storage.message_deliveries import turn_now_iso
+
+    if type(enabled) is not bool or (enabled and not _ready()):
+        raise ValueError('invalid speech setting')
+    values = dict(value_json=json.dumps({'enabled': enabled}), updated_at=turn_now_iso())
+    conn.execute(insert(state_meta).values(key=_CHAT_APPS, **values).on_conflict_do_update(index_elements=['key'], set_=values))
 
 
 def set_every_session(conn: Connection, enabled: bool) -> None:
@@ -90,10 +106,24 @@ def held_back(conn: Connection, session_id: str) -> bool:
 
 
 def in_web_chat(conn, session_id) -> bool:
-    """A Session of the Web, seen or in the background. The words of a chat app still go out with its final message."""
+    """A Session of the Web, seen or in the background."""
     s = agent_sessions.c
     row = conn.execute(select(s.scope_id, s.visibility).where(s.id == session_id)).first()
     return bool(row and row.visibility in ('foreground', 'background') and (row.scope_id is None or row.scope_id.startswith('avibe::')))
+
+
+def chat_app(conn, session_id) -> str | None:
+    """The chat app a Session has its chat in. One in the background has nobody there."""
+    from core.input_source import IM_PLATFORMS
+
+    s = agent_sessions.c
+    row = conn.execute(select(s.scope_id, s.visibility).where(s.id == session_id)).first()
+    platform = (row.scope_id or '').partition('::')[0] if row and row.visibility == 'foreground' else ''
+    return platform if platform in IM_PLATFORMS else None
+
+
+def _has_a_chat(conn, session_id) -> bool:
+    return in_web_chat(conn, session_id) or (chat_apps(conn) and chat_app(conn, session_id) is not None)
 
 
 def _learnt_the_old_way(conn, session_id) -> str | None:
@@ -144,10 +174,59 @@ _NOBODY_WAITS = frozenset({'callback', 'harness_failure_report', 'scheduler', 'v
 
 def all_reachable(conn: Connection, delivery_ids: list[str]) -> bool:
     """Whether ``vibe send`` reaches everybody who waits for the answer to these inputs: by facts, never by a name."""
+    return not _without_address(conn, delivery_ids, 'delivery_id')
+
+
+def reads_the_final_message(conn: Connection, run_ids: list[str]) -> list[str]:
+    """Those of these Runs whose asker has nothing else to read: a script on the command line has no address. It can come into
+    a Turn that speaks only where a program is still at work in the background (``_as_before``)."""
+    return _without_address(conn, run_ids, 'id')
+
+
+def posted(conn: Connection, run_ids: list[str]) -> bool:
+    """Whether one of these Runs was told to post its result (``post_to``, ``deliver_key``). Every Run has a place it would go to."""
+    return conn.exec_driver_sql("SELECT 1 FROM json_each(?) d CROSS JOIN agent_runs r ON r.id = d.value "
+                                "WHERE coalesce(r.post_to, '') || coalesce(r.deliver_key, '') <> '' LIMIT 1", (json.dumps(run_ids),)).scalar() is not None
+
+
+def _without_address(conn: Connection, ids: list[str], column: str) -> list[str]:
     runs = conn.exec_driver_sql(
-        "SELECT r.source_kind, r.source_actor, coalesce(r.post_to, '') || coalesce(r.deliver_key, '') FROM json_each(?) d "
-        "CROSS JOIN agent_runs r ON r.delivery_id = d.value", (json.dumps(delivery_ids),)).all()
-    return all(not posted and (kind in _NOBODY_WAITS or (kind == 'agent' and actor)) for kind, actor, posted in runs)
+        "SELECT r.id, r.source_kind, r.source_actor, coalesce(r.post_to, '') || coalesce(r.deliver_key, '') FROM json_each(?) d "
+        f"CROSS JOIN agent_runs r ON r.{column} = d.value", (json.dumps(ids),)).all()
+    return [run for run, kind, actor, posted in runs if posted or not (kind in _NOBODY_WAITS or (kind == 'agent' and actor))]
+
+
+def final_is_read(conn: Connection, session_id: str, sources: list[dict]) -> dict[str, str]:
+    """The fact for the line of an input that has no address, in a Session that otherwise speaks with ``vibe send``: its Turn has
+    the old way, and the Session remembers the other one."""
+    from core.speaking_texts import FINAL_IS_ITS_ANSWER, FINAL_IS_SEEN
+
+    asked = {str(spec.get('task_execution_id')): spec.get('source_kind') == 'cli' and spec.get('no_reply') is not True for spec in sources}
+    without = reads_the_final_message(conn, list(asked)) if asked else []
+    if not without or posted(conn, without) or not speaks_otherwise(conn, session_id):
+        return {}
+    return {run: FINAL_IS_ITS_ANSWER if asked[run] else FINAL_IS_SEEN for run in without}
+
+
+def shows_its_final_message(conn: Connection, session_id: str, turn_id: str) -> bool:
+    """Whether the user reads the final message of this unmarked Turn, in a Session that otherwise speaks with ``vibe send`` or
+    did so before a switch was turned back: it goes on as it remembers. The result of a Run can be posted somewhere else instead."""
+    from storage import message_deliveries as store
+
+    without = _without_address(conn, [row['id'] for row in store.deliveries_for_turn(conn, turn_id)], 'delivery_id')
+    # Of a Turn that has heard only a topic nobody is shown the final message, whatever holds its way.
+    return ((speaks_otherwise(conn, session_id) or _has_spoken(conn, session_id))
+            and not (without and posted(conn, without)) and not store.topic_only(conn, turn_id))
+
+
+def _has_spoken(conn: Connection, session_id: str) -> bool:
+    """Whether this Session ever said something in its own chat with ``vibe send``. By the pair of who wrote to whom, so its
+    letters to others, thousands of them, are not looked at. One to itself is not that, nor a final message with a number:
+    only what the command said carries its Turn."""
+    a = agent_messages.c
+    return conn.scalar(select(a.number).where(
+        a.sender_session_id == session_id, a.receiver_session_id == session_id,
+        a.room_message_id.is_not(None), a.sender_turn_id.is_not(None)).limit(1)) is not None
 
 
 def _said_in_a_topic(conn: Connection, delivery_ids: list[str]) -> bool:
@@ -176,10 +255,9 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, delivery_ids: l
 
     ``topic``: the Turn opens with words that waited in one while topics were switched off. They are answered there.
     """
-    from storage import topic_list_setting
-
-    if (not backend_speaks(conn, backend) or not (topic or topic_list_setting.enabled(conn)) or held_back(conn, session_id)
-            or not in_web_chat(conn, session_id) or not _ready()
+    if backend != 'vibey' and _runs_on(conn, session_id):
+        return _as_before(conn, session_id)
+    if (not _speaks(conn, session_id, backend, topic=topic)
             or not (all_reachable(conn, list(delivery_ids)) or _said_in_a_topic(conn, delivery_ids))):
         return '{}'
     facts = {'speaks_by_send': True}
@@ -190,10 +268,52 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, delivery_ids: l
     return json.dumps(facts, separators=(',', ':'))
 
 
+def _speaks(conn: Connection, session_id: str, backend: str, *, topic: bool = False) -> bool:
+    from storage import topic_list_setting
+
+    return bool(backend_speaks(conn, backend) and (topic or topic_list_setting.enabled(conn)) and not held_back(conn, session_id)
+                and _has_a_chat(conn, session_id) and _ready())
+
+
+def begun_by_its_program(conn: Connection, turn_id: str) -> bool:
+    """Nobody asked for this Turn: something its program had in the background is done, or it had set itself an alarm."""
+    return conn.exec_driver_sql("""SELECT m.type FROM session_turns t JOIN message_deliveries d ON d.id=t.initial_delivery_id
+        JOIN messages m ON m.id=d.message_id WHERE t.id=?""", (turn_id,)).scalar() == 'agent_initiated'
+
+
+def _runs_on(conn: Connection, session_id: str) -> bool:
+    """Whether something the program of this Session has started in the background still runs. Such a program is not started
+    anew for the next Turn: that would end the work. So it keeps the prompt and the shell it has."""
+    from storage.session_activities import ACTIVITY_RECORD_TYPE
+
+    rows = conn.execute(select(runtime_records.c.record_type, runtime_records.c.payload_json).where(
+        runtime_records.c.scope_id.is_(None), runtime_records.c.session_anchor == session_id)).all()
+    return any(row.record_type == ACTIVITY_RECORD_TYPE and json.loads(row.payload_json or '{}').get('phase') == 'active' for row in rows)
+
+
+#: One step back in ix_session_turns_session_created: it runs while the writer's lock is held, and a chat has thousands of Turns.
+LAST_TURN = ("SELECT id FROM session_turns WHERE session_id=? AND +state IN ('active','terminal') AND +started_at IS NOT NULL "
+             "ORDER BY created_at DESC, id DESC LIMIT 1")
+
+
+def _as_before(conn: Connection, session_id: str) -> str:
+    """The way of the Turn before, whatever the switch says and whoever asks. It takes effect once that work is over."""
+    last = conn.exec_driver_sql(LAST_TURN, (session_id,)).scalar()
+    return json.dumps({'speaks_by_send': True}, separators=(',', ':')) if last and marked(conn, last) else '{}'
+
+
 def speaks(conn: Connection, session_id: str) -> bool:
     """What the next Turn will do. A live Turn keeps the policy it started with (``marked``)."""
-    backend = conn.scalar(select(agent_sessions.c.agent_backend).where(agent_sessions.c.id == session_id))
-    return snapshot(conn, session_id, backend or 'vibey') != '{}'
+    return snapshot(conn, session_id, _backend(conn, session_id)) != '{}'
+
+
+def speaks_otherwise(conn: Connection, session_id: str) -> bool:
+    """What this Session does as a rule: also while work of its program in the background holds the way of the Turn before."""
+    return _speaks(conn, session_id, _backend(conn, session_id))
+
+
+def _backend(conn: Connection, session_id: str) -> str:
+    return conn.scalar(select(agent_sessions.c.agent_backend).where(agent_sessions.c.id == session_id)) or 'vibey'
 
 
 def take_transition(conn: Connection, turn: dict) -> dict:

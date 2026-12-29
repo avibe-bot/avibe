@@ -1,3 +1,4 @@
+import errno
 import os
 import sys
 from pathlib import Path
@@ -7,6 +8,7 @@ AVIBE_HOME_ENV = "AVIBE_HOME"
 AVIBE_HOME_DIRNAME = ".avibe"
 LEGACY_HOME_DIRNAME = ".vibe_remote"
 HOME_MIGRATION_NOTICE_PATH = "state/home_migration_notice"
+_service_home = None
 
 
 def _expand_path(value: str | Path) -> Path:
@@ -42,8 +44,25 @@ def _is_symlink_to(path: Path, target: Path) -> bool:
         return False
     try:
         return path.resolve() == target.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return False
+
+
+def _resolve_legacy_symlink(legacy_dir: Path, avibe_dir: Path, *, resolved: bool = False) -> Path:
+    if _is_symlink_to(legacy_dir, avibe_dir):
+        return avibe_dir
+    if legacy_dir.exists():
+        return legacy_dir.resolve() if resolved else legacy_dir
+    try:
+        target = os.readlink(legacy_dir)
+    except OSError:
+        target = "<unreadable>"
+    raise FileNotFoundError(
+        errno.ENOENT,
+        f"Legacy Avibe home symlink {legacy_dir} points to missing target {target!r}; "
+        "mount or restore the target, remove the symlink, or set AVIBE_HOME",
+        os.fspath(legacy_dir),
+    )
 
 
 def _safe_symlink_legacy_home(target: Path, legacy: Path) -> bool:
@@ -69,7 +88,23 @@ def _write_migration_notice(root: Path, message: str) -> bool:
     return True
 
 
+def _home_key():
+    return os.getpid(), os.environ.get(AVIBE_HOME_ENV), os.environ.get('HOME'), os.environ.get('USERPROFILE')
+
+
+def pin_service_home(root: Path | None) -> None:
+    global _service_home
+    _service_home = (_home_key(), root) if root is not None else None
+
+
+def pinned_service_home() -> Path | None:
+    pinned = _service_home
+    return pinned[1] if pinned is not None and pinned[0] == _home_key() else None
+
+
 def get_vibe_remote_dir() -> Path:
+    if (root := pinned_service_home()) is not None:
+        return root
     custom = os.environ.get(AVIBE_HOME_ENV)
     if custom:
         return _expand_path(custom)
@@ -78,7 +113,9 @@ def get_vibe_remote_dir() -> Path:
     legacy_dir = _legacy_vibe_remote_dir()
     if avibe_dir.exists() or avibe_dir.is_symlink():
         return avibe_dir
-    if legacy_dir.exists() or legacy_dir.is_symlink():
+    if legacy_dir.is_symlink():
+        return _resolve_legacy_symlink(legacy_dir, avibe_dir)
+    if legacy_dir.exists():
         return legacy_dir
     return avibe_dir
 
@@ -117,7 +154,7 @@ def migrate_default_home() -> Path:
         return avibe_dir
 
     if legacy_dir.is_symlink():
-        return legacy_dir.resolve()
+        return _resolve_legacy_symlink(legacy_dir, avibe_dir, resolved=True)
 
     return avibe_dir
 

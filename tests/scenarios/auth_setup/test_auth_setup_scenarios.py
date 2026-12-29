@@ -4,10 +4,12 @@ from datetime import datetime, timedelta, timezone
 import ipaddress
 import json
 import os
+import queue
 import re
 import socket
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.parse
@@ -23,6 +25,7 @@ import pytest
 import yaml
 from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric import rsa
+from tests import hang_guard
 from tests.codex_generation_support import init_generation_state, install_codex_transport
 from tests.test_browser_channel import browser as browser_channel_origin  # noqa: F401
 from tests.test_browser_channel_identity import account_socket, link_assertion, paired_config, synthetic_custody  # noqa: F401
@@ -57,11 +60,14 @@ from core.show_pages import ShowPageStore
 from modules.agents.codex.agent import CodexAgent
 from tests.scenario_harness.auth_setup import AuthSetupScenarioHarness, CliCommandObservations, FakeProcess, save_direct_auth_config
 from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
+from tests.fake_pid_helpers import PID_LIMIT
 from tests.scenario_harness.core import ScenarioExpect, ScenarioRunner, ScenarioStep
 from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_session_cookie
 from tests.test_desktop_local_instance import desktop_host as desktop_host
 from tests.test_personal_claims import claim_peer as claim_peer, owner_browser as owner_browser, service_adoptions as service_adoptions
 from tests.test_pairing_recovery import pairing_host as pairing_host
+from tests.test_pairing_recovery import _response as pairing_redeem_response
+from tests.test_cloudflared_runtime import _pin_test_cloudflared
 from tests.test_claim_wire_rebind import issuer as issuer
 from tests.test_device_health_consent import phones as phones
 from tests.test_device_health_cleanup import install as install
@@ -1869,6 +1875,140 @@ def test_cloud_pairing_recovery_closed_loop(monkeypatch, tmp_path, capsys, consu
             "verify_durable_identity_and_binding",
         ],
     )
+
+
+@pytest.mark.parametrize("outcome", ["background", "closed-output", "stopped", "foreground-failure"])
+def test_cli_pairing_reports_binding_while_connector_download_is_blocked(
+    monkeypatch, tmp_path, capfd, outcome,
+):
+    """AUTH-SETUP-959: observe the binding while cloudflared has only partial bytes."""
+    from core import cloudflared_runtime, managed_runtime
+
+    V2Config.default().save()
+    redeem = pairing_redeem_response()
+    monkeypatch.setattr(remote_access, "_resolve_pairing_backend_addresses",
+                        lambda *args: (ipaddress.ip_address("93.184.216.34"),))
+    monkeypatch.setattr(remote_access, "_json_request", lambda *args, **kwargs: redeem)
+    monkeypatch.setattr(remote_access, "_report_runtime_status_async", lambda *args, **kwargs: None)
+    # Use the real PID-file admission with a simulated UI process.
+    ui_running = outcome != "foreground-failure"
+    ui_pid = os.getpid()
+    connector_pid = PID_LIMIT + 1
+    if ui_running:
+        runtime._write_runtime_pid(paths.get_runtime_ui_pid_path(), ui_pid)
+        commands = {
+            ui_pid: "python -c from vibe.ui_server import run_ui_server; run_ui_server()",
+            connector_pid: "cloudflared tunnel run",
+        }
+        monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid in commands)
+        monkeypatch.setattr(runtime, "get_process_command", commands.get)
+        monkeypatch.setattr(remote_access, "live_direct_status", lambda *args: None)
+
+    version = "2026.10.0"
+    binary = _pin_test_cloudflared(tmp_path, monkeypatch, version=version).read_bytes()
+    monkeypatch.setattr(cloudflared_runtime, "_probe_cloudflared_version", lambda path: version)
+    events = queue.SimpleQueue()
+    release = threading.Event()
+
+    def slow_download(url, target, **kwargs):
+        target.write_bytes(binary[:16])
+        events.put("download")
+        hang_guard.wait(release, "the test to release the download")
+        if not ui_running:
+            raise OSError("simulated network loss")
+        target.write_bytes(binary)
+
+    monkeypatch.setattr(managed_runtime, "fetch_to_path", slow_download)
+
+    def spawn_connector(command, pid_path, *args, **kwargs):
+        runtime._write_runtime_pid(pid_path, connector_pid)
+        return connector_pid
+
+    spawn = Mock(side_effect=spawn_connector)
+    monkeypatch.setattr(runtime, "spawn_background", spawn)
+
+    def exit_code():
+        with pytest.raises(SystemExit) as stopped:
+            cli.main()
+        return stopped.value.code
+
+    def pair():
+        try:
+            events.put(exit_code())
+        except BaseException as exc:
+            events.put(exc)
+
+    pair_argv = ["vibe", "remote", "pair", "fixture-key", "--backend-url", "https://backend.test"]
+    if outcome != "background":
+        pair_argv.append("--json")
+    monkeypatch.setattr(sys, "argv", pair_argv)
+    command = threading.Thread(target=pair, daemon=True)
+    worker = None
+    try:
+        with monkeypatch.context() as terminal:
+            if outcome == "closed-output":
+                stream = Mock(wraps=sys.stderr)
+                stream.write.side_effect = BrokenPipeError("terminal closed at the binding notice")
+                terminal.setattr(sys, "stderr", stream)
+            command.start()
+            observed = hang_guard.get(events, "pairing return or download start")
+            if outcome == "closed-output":
+                assert isinstance(observed, BrokenPipeError)
+                assert "Binding saved" in stream.write.call_args.args[0]
+            else:
+                assert observed == (0 if ui_running else "download")
+        bound = V2Config.load().remote_access.vibe_cloud
+        assert bound.instance_id == redeem["instance_id"]
+        assert remote_access_authorization_service.load_instance_binding_state(ensure=False)["instance_id"] == bound.instance_id
+        output = capfd.readouterr()
+        if outcome != "closed-output":
+            assert "Binding saved" in (output.out if outcome == "background" else output.err)
+        if ui_running:
+            assert remote_access.connector_requested()
+            if outcome == "background":
+                assert "prepare and start the tunnel in the background" in output.out
+                assert redeem["public_url"] in output.out
+            elif outcome == "stopped":
+                pairing = json.loads(output.out)
+                assert pairing["ok"] and pairing["pairing"]["ok"]
+                assert pairing["start"]["pending"] and not pairing["start"]["started"]
+                assert not pairing["running"]
+
+            def monitor():
+                # Run the production UI monitor's retry step under its real request
+                # and lifecycle locks. Advance the retry clock without a wall-clock sleep.
+                current = V2Config.load()
+                schedule = remote_access._ConnectorRestartSchedule()
+                remote_access._restart_exited_connector(current, schedule, 0)
+                remote_access._restart_exited_connector(current, schedule, schedule.delay_seconds)
+
+            worker = threading.Thread(target=monitor, daemon=True)
+            worker.start()
+            assert hang_guard.get(events, "the UI monitor to start the download") == "download"
+        else:
+            assert not output.out
+
+        monkeypatch.setattr(sys, "argv", ["vibe", "remote", "status"])
+        assert exit_code() == 0
+        assert f"downloading cloudflared (16 of {len(binary)} bytes)" in capfd.readouterr().out
+        if outcome == "stopped":
+            monkeypatch.setattr(sys, "argv", ["vibe", "remote", "stop"])
+            assert exit_code() == 0
+            assert not remote_access.connector_requested()
+    finally:
+        release.set()
+        hang_guard.join_all([command, worker] if worker else [command], "download and pairing to finish")
+    if outcome in {"background", "closed-output"}:
+        spawn.assert_called_once()
+        assert exit_code() == 0
+        assert "Tunnel: running" in capfd.readouterr().out
+    else:
+        spawn.assert_not_called()
+    if outcome == "foreground-failure":
+        assert hang_guard.get(events, "foreground failure") == 1
+        result = json.loads(capfd.readouterr().out)
+        assert result["ok"] is False and result["pairing"]["ok"] is True
+        assert result["error"] == "cloudflared_install_failed"
 
 
 def test_remote_web_oauth_cold_launch_retry_is_single_owner(monkeypatch, tmp_path):
@@ -6017,6 +6157,177 @@ def test_hub_oauth_loopback_callback_signs_in_without_a_paste(monkeypatch, tmp_p
     ScenarioExpect.step_history(runner, [name for name, _ in steps])
 
 
+@pytest.mark.parametrize("offers_models", [True, False], ids=["offers_models", "offers_no_model"])
+def test_hub_sign_in_beside_a_broken_record_refuses_its_account_and_takes_another(monkeypatch, tmp_path, offers_models):
+    """Scenario: AUTH-SETUP-958, a new Source beside the broken one, which may not even be projected."""
+    _broken_hub_credential_scenario(monkeypatch, tmp_path, ending=None, offers_models=offers_models)
+
+
+@pytest.mark.parametrize("saved", [True, False], ids=["saved", "cannot_be_saved"])
+def test_hub_reauth_over_a_broken_credential_record_reaches_an_honest_terminal(monkeypatch, tmp_path, saved):
+    """Scenario: AUTH-SETUP-958, the owner of the broken record signs in again."""
+    _broken_hub_credential_scenario(monkeypatch, tmp_path, ending="saved" if saved else "cannot_be_saved")
+
+
+def _broken_hub_credential_scenario(monkeypatch, tmp_path, *, ending, offers_models=True):
+    """Both AUTH-SETUP-958 tests.
+
+    The stored record of one subscription has broken contents; another subscription
+    is intact. The broken one's account cannot be taken by a new Source, while any
+    other account can sign in. Its owner signs in to it again with the same account, so the engine rewrites the
+    same grant file. A saved replacement retires the broken record. One that cannot
+    be saved leaves the Source, the broken record and the grant file as they were.
+    """
+    from config.v2_config import ModelHubModelConfig, ModelHubSourceConfig, ModelHubSourceStateConfig
+    from core.handlers.model_hub.service import ModelHubError
+    from tests.test_model_hub_api import _refresh_fixture_routes, _service
+    from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
+    from vibe.model_hub_runtime.state import EngineCredentialStorageError, EngineStateStore
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    state_store = EngineStateStore(tmp_path / "engine-state")
+    saved = ending == "saved"
+    grants = {"src_brokenplan1": "codex-alice.json", "src_intactplan1": "codex-bob.json"}
+    accounts = [*grants.values(), "codex-carol.json"]
+    engine = SimpleNamespace(states=0, signed_in=set(), revision={}, deleted=[])
+
+    def grant_file(name):
+        return state_store.auth_dir / name
+
+    def management_request(method, path, *, query=None, payload=None, **_kwargs):
+        if (method, path) == ("GET", "/auth-files"):
+            return {"files": [
+                {
+                    "id": name, "auth_index": f"index-{name}", "name": name, "provider": "codex",
+                    "account": f"{name}@example.test", "id_token": {"chatgpt_account_id": f"account-{name}"},
+                    "last_refresh": engine.revision.get(name, 0),
+                }
+                for name in accounts if grant_file(name).exists()
+            ]}
+        if path == "/codex-auth-url":
+            engine.states += 1
+            state = f"browser-state-{engine.states}"
+            return {"state": state, "url": f"https://auth.openai.com/oauth/authorize?state={state}"}
+        if path == "/get-auth-status":
+            return {"status": "ok" if query["state"] in engine.signed_in else "wait"}
+        if (method, path) == ("PATCH", "/auth-files/fields"):
+            current = json.loads(grant_file(payload["name"]).read_text())
+            state_store._secure_write_json(grant_file(payload["name"]), {**current, "prefix": payload["prefix"]})
+            return {"status": "ok"}
+        if (method, path) == ("DELETE", "/auth-files"):
+            engine.deleted.append(query["name"])
+            return {"status": "ok"}
+        raise AssertionError((method, path))
+
+    def signs_in(name):
+        # CLIProxyAPI saves a repeated login over the account's file and keeps its other fields.
+        engine.revision[name] = engine.revision.get(name, 0) + 1
+        current = json.loads(grant_file(name).read_text()) if grant_file(name).exists() else {"type": "codex"}
+        state_store._secure_write_json(grant_file(name), {**current, "access_token": f"test-{engine.revision[name]}"})
+        engine.signed_in.add(f"browser-state-{engine.states}")
+
+    client = Mock()
+    client.management_request.side_effect = management_request
+    supervisor = Mock(lifecycle=None, _published_release=None)
+    supervisor.client.return_value = client
+    supervisor.with_engine_excluded.side_effect = lambda operation: operation(client)
+    transport = CLIProxyEngineAdapter(supervisor=supervisor, state_store=state_store)
+    service, store, adapter = _service(tmp_path)
+    for method in (
+        "start_oauth", "oauth_status", "submit_oauth", "cancel_oauth", "revoke_credential",
+        "cleanup_orphaned_oauth_material",
+    ):
+        monkeypatch.setattr(adapter, method, getattr(transport, method))
+    refused = set()
+
+    async def sync_sources(bindings):
+        if any(binding.credential_ref in refused for binding in bindings):
+            raise EngineCredentialStorageError("credential_storage_unavailable")
+        await asyncio.to_thread(state_store.sync_sources, bindings)
+
+    monkeypatch.setattr(adapter, "sync_sources", sync_sources)
+    refs = {}
+    for source_id, name in grants.items():
+        refs[source_id] = state_store.bind_oauth_credential(source_id, "openai", name)
+        state_store.write_oauth_auth_file(name, {
+            "type": "codex", "prefix": state_store.credential_metadata(refs[source_id])["prefix"],
+        })
+        store.config.sources.append(ModelHubSourceConfig(
+            id=source_id, kind="subscription", vendor="openai", display_name=name, protocol="openai_responses",
+            supply_channel="hub", billing="monthly", state=ModelHubSourceStateConfig(status="standby"),
+            models=(
+                [ModelHubModelConfig(id="gpt-5.6-sol", provenance="discovered")]
+                if offers_models or source_id != "src_brokenplan1" else []
+            ),
+            credential_ref=refs[source_id],
+        ))
+    _refresh_fixture_routes(store.config)
+    asyncio.run(service._sync_sources(store.config))
+    assert (state_store.get_source("src_brokenplan1") is not None) is offers_models
+    broken = state_store.root / "credentials" / f"{refs['src_brokenplan1']}.json"
+    intact = state_store.root / "credentials" / f"{refs['src_intactplan1']}.json"
+    untouched = intact.read_bytes(), grant_file("codex-bob.json").read_bytes()
+    broken.write_text("{not-json")
+    runner = ScenarioRunner(SimpleNamespace())
+
+    async def account_of_the_broken_record_is_still_taken(h):
+        started = await service.oauth_start({"vendor": "openai", "channel": "hub"})
+        signs_in("codex-alice.json")
+        flow = (await service.oauth_status(started["flow"]["flow_id"]))["flow"]
+        assert (flow["state"], flow["error_key"]) == ("failed", "models.oauth.account_already_added")
+        assert [source.id for source in store.config.sources] == list(grants)
+        assert broken.exists() and grant_file("codex-alice.json").exists()
+
+    async def another_account_signs_in(h):
+        started = await service.oauth_start({"vendor": "openai", "channel": "hub"})
+        signs_in("codex-carol.json")
+        terminal = await service.oauth_status(started["flow"]["flow_id"])
+        assert terminal["flow"]["state"] == "success"
+        assert terminal["source"]["credential_ref"] == state_store.oauth_credential_ref("codex-carol.json")
+        assert [source.id for source in store.config.sources][:2] == list(grants)
+        assert broken.read_text() == "{not-json"
+
+    async def owner_signs_in_again(h):
+        started = await service.reauth_source("src_brokenplan1", {"acknowledge_irreversible": True})
+        h.flow_id = started["flow"]["flow_id"]
+        signs_in("codex-alice.json")
+
+    async def terminal_is_honest(h):
+        if not saved:
+            bind = state_store.bind_oauth_credential
+
+            def bind_unsavable(*args):
+                refused.add(bind(*args))
+                return bind(*args)
+
+            monkeypatch.setattr(state_store, "bind_oauth_credential", bind_unsavable)
+            with pytest.raises(ModelHubError):
+                await service.oauth_status(h.flow_id)
+            assert store.config.sources[0].credential_ref == refs["src_brokenplan1"]
+            assert broken.read_text() == "{not-json"
+            assert not any((broken.parent / f"{ref}.json").exists() for ref in refused)
+        else:
+            terminal = await service.oauth_status(h.flow_id)
+            replacement = terminal["source"]["credential_ref"]
+            assert terminal["flow"]["state"] == "success" and terminal["source"]["id"] == "src_brokenplan1"
+            assert replacement == state_store.oauth_credential_ref("codex-alice.json") != refs["src_brokenplan1"]
+            assert not broken.exists()
+
+    async def every_grant_is_still_there(h):
+        assert engine.deleted == [] and service.revocations.list() == []
+        assert grant_file("codex-alice.json").exists()
+        assert (intact.read_bytes(), grant_file("codex-bob.json").read_bytes()) == untouched
+
+    steps = [
+        ("account_of_the_broken_record_is_still_taken", account_of_the_broken_record_is_still_taken),
+        ("another_account_signs_in", another_account_signs_in),
+        *([("owner_signs_in_again", owner_signs_in_again), ("terminal_is_honest", terminal_is_honest)] if ending else []),
+        ("every_grant_is_still_there", every_grant_is_still_there),
+    ]
+    asyncio.run(runner.run(*(ScenarioStep(name, action) for name, action in steps)))
+    ScenarioExpect.step_history(runner, [name for name, _ in steps])
+
+
 def test_hub_oauth_mispaste_stays_recoverable_and_schemeless_address_signs_in(monkeypatch, tmp_path):
     """Scenario: AUTH-SETUP-127
 
@@ -7279,16 +7590,19 @@ def test_vault_shared_setup_reload_policy_confirmation_and_last_delete_close_loo
         assert factor["disabled_at"] is None and factor["sign_count"] == 3
 
 
-def test_vault_passkey_change_replaces_live_policy_authority():
-    """AUTH-SETUP-960: a fresh policy challenge accepts only the new credential after live rotation."""
+@pytest.mark.parametrize("operation", ["legacy", "single", "add", "replace", "revoke"])
+def test_vault_passkey_change_replaces_live_policy_authority(operation):
+    """AUTH-SETUP-960: fresh policy challenges accept every retained/new key, not a removed one."""
     import base64
 
     from storage import vault_policy, vault_service
     from storage.vault_crypto import Sealed
-    from tests.vault_passkey_change_helpers import PasskeyChange
+    from tests.test_vault_two_passkeys import Custody
+    from tests.vault_passkey_change_helpers import ORIGIN, RP
+    from tests.vault_webauthn_helpers import WebAuthnTestCredential
     from vibe import api
 
-    flow = PasskeyChange()
+    flow = Custody()
     with api._vault_engine().begin() as conn:
         vault_service.create_secret(
             conn, name="CONFIRM_KEY", kind="keypair", signer_kind="local", policy={"always_ask": True},
@@ -7296,23 +7610,75 @@ def test_vault_passkey_change_replaces_live_policy_authority():
                 "curve": "secp256k1", "public_key": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
             }},
         )
-    flow.post("commit", flow.stage(flow.authorize(flow.begin())))
-    assert flow.status()["protected_count"] == 1
+    first = (flow.old, flow.old_user["id"])
     path = "/api/vault/secrets/CONFIRM_KEY/signing-policy"
-    context = flow.post(path + "/challenge", {"always_ask": False})["context"]
-    factor, = context["factors"]
-    assert factor["credentialId"] == flow.new.credential_id_b64
+    enrollment = "/api/vault/authz/factors/webauthn"
+    extra = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"authorization-only")
+    options = flow.post(enrollment + "/options", {})
+    auth = options["authorization"]
+    registration = extra.registration_payload(challenge_id=options["challenge_id"], challenge_b64=options["webauthn"]["challenge"])
+    registration["authz"] = flow.old.assertion_authz(
+        challenge_id=auth["challenge_id"], factor_id=flow.status()["keys"][0]["id"],
+        challenge_b64=auth["webauthn"]["challenge"], user_handle=first[1], sign_count=2,
+    )
+    extra_id = flow.post(enrollment, registration)["factor"]["id"]
+    prior = flow.post(path + "/challenge", {"always_ask": False})["context"]
+    assert {"factorId": extra_id, "credentialId": extra.credential_id_b64} in prior["factors"]
+    removed = None
+    if operation in ("legacy", "single"):
+        if operation == "legacy":
+            flow.post("commit", flow.stage(flow.authorize(flow.begin(count=3))))
+        else:
+            flow.start("replace")
+            flow.post("commit", flow.verify_candidate(flow.candidate()))
+        removed = first
+        active = [(flow.new, flow.handle)]
+    else:
+        _, second_key = flow.add()
+        second = (flow.new, flow.handle)
+        active = [first, second]
+        if operation == "add":
+            active.append((extra, first[1]))
+        else:
+            # A challenge issued immediately before removal includes the outgoing key.
+            prior = flow.post(path + "/challenge", {"always_ask": False})["context"]
+            removed = second
+            active = [first]
+            flow.start("replace", second_key["id"])
+            if operation == "revoke":
+                flow.post("revoke", flow.candidate(revoke=True))
+            else:
+                flow.new = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"replacement-2")
+                flow.post("commit", flow.verify_candidate(flow.candidate()))
+                active.append((flow.new, flow.handle))
+    assert flow.status()["protected_count"] == 1
+    assert flow.status()["extra_authz_factor_count"] == int(operation == "add")
 
-    def lower(credential, status):
+    def lower(context, factor_id, signer, status):
+        credential, handle = signer
         authorization = credential.assertion_authz(
-            challenge_id=context["challengeId"], factor_id=factor["factorId"], sign_count=3,
+            challenge_id=context["challengeId"], factor_id=factor_id, sign_count=5,
             challenge_b64=base64.b64encode(vault_policy.challenge_bytes(context)).decode(),
-            user_handle=flow.handle,
+            user_handle=handle,
         )
         return flow.post(path, {"context": context, "authorization": authorization}, status)
 
-    assert lower(flow.old, 403)["code"] == "vault_policy_authz_invalid"
-    assert lower(flow.new, 200)["secret"]["policy"]["always_ask"] is False
+    if removed:
+        previous = {f["credentialId"]: f["factorId"] for f in prior["factors"]}
+        assert lower(prior, previous[removed[0].credential_id_b64], removed, 403)["code"] == "vault_policy_authz_invalid"
+        assert lower(prior, extra_id, (extra, first[1]), 403)["code"] == "vault_policy_authz_invalid"
+    for index, signer in enumerate(active):
+        if index:
+            assert flow.client.patch("/api/vault/secrets/CONFIRM_KEY", json={"always_ask": True}, headers=flow.headers).status_code == 200
+        context = flow.post(path + "/challenge", {"always_ask": False})["context"]
+        factors = {f["credentialId"]: f["factorId"] for f in context["factors"]}
+        assert set(factors) == {credential.credential_id_b64 for credential, _ in active}
+        factor_id = factors[signer[0].credential_id_b64]
+        if removed:
+            assert lower(context, factor_id, removed, 403)["code"] == "vault_policy_authz_invalid"
+        assert lower(context, factor_id, signer, 200)["secret"]["policy"]["always_ask"] is False
+    if operation == "revoke":
+        assert flow.status()["revoke_rollback_pending"] is True  # Policy UV never proves the new VMK opened.
 
 
 def test_vault_passkey_reset_reenrollment_restores_signing_policy(monkeypatch, tmp_path):
@@ -7373,7 +7739,7 @@ def test_vault_passkey_reset_reenrollment_restores_signing_policy(monkeypatch, t
     blocked = client.post(path + "/challenge", json={"always_ask": False}, headers=headers)
     assert blocked.status_code == 409 and blocked.get_json()["code"] == "vault_policy_setup_required"
     replacement, new_user, _ = enroll(b"replacement")
-    assert new_user["id"] != old_user["id"] and new_user["name"] != old_user["name"]
+    assert new_user["id"] != old_user["id"]  # Display tags are not identifiers across resets.
     context = client.post(path + "/challenge", json={"always_ask": False}, headers=headers).get_json()["context"]
     factor, = context["factors"]
     authorization = replacement.assertion_authz(

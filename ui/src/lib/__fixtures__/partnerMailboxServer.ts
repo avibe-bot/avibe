@@ -14,7 +14,7 @@ import {
 import { createLettersFakeRuntime, parseRequestJsonBody } from './lettersFakeServer';
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
-const SERVER_RESERVED = new Set(['abuse', 'donotreply', 'hostmaster', 'mailer', 'mailerdaemon', 'noreply', 'postmaster', 'root', 'webmaster']);
+const SERVER_RESERVED = new Set(['abuse', 'admin', 'administrator', 'donotreply', 'hostmaster', 'mailer', 'mailerdaemon', 'noreply', 'postmaster', 'root', 'security', 'webmaster']);
 
 export type FakeMailboxAction = 'list' | 'suggest' | 'open' | 'add' | 'change' | 'close';
 
@@ -24,6 +24,7 @@ export interface FakePartnerMailboxServerOptions {
   avibe?: string | null;
   strangers?: boolean;
   outside?: 'open' | 'taken';
+  sending?: boolean;
   registering?: boolean;
   bots?: PartnerMailboxBot[];
   suggestions?: Record<string, string>;
@@ -39,6 +40,7 @@ const cloneSnapshot = (s: PartnerMailboxesSnapshot): PartnerMailboxesSnapshot =>
   avibe: s.avibe,
   ...(s.strangers ? { strangers: true } : {}),
   ...(s.outside ? { outside: s.outside } : {}),
+  ...(s.sending === undefined ? {} : { sending: s.sending }),
   ...(s.registering ? { registering: true } : {}),
   bots: s.bots.map((b) => ({ ...b, names: b.names.map((n) => ({ ...n })) })),
 });
@@ -90,6 +92,7 @@ export function createFakePartnerMailboxServer(options: FakePartnerMailboxServer
     avibe: !available ? null : (options.avibe === undefined ? 'studio' : options.avibe),
     ...(options.strangers ? { strangers: true } : {}),
     ...(options.outside ? { outside: options.outside } : {}),
+    ...(options.sending === undefined ? {} : { sending: options.sending }),
     ...(options.registering ? { registering: true } : {}),
     bots: !available ? [] : (options.bots ?? []),
   });

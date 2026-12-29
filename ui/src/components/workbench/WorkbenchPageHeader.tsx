@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import type { ReactNode, Ref } from 'react';
 import clsx from 'clsx';
 
 type Accent = 'mint' | 'cyan' | 'violet' | 'gold';
@@ -21,6 +21,10 @@ export interface WorkbenchPageHeaderProps {
   actions?: ReactNode;
   /** Move a dense action group below the title on narrow mobile screens. */
   stackActionsOnMobile?: boolean;
+  /** Optional ref on the `<h1>` heading for programmatic focus restoration. */
+  headingRef?: Ref<HTMLHeadingElement>;
+  /** Optional ARIA role on the subtitle line (for example `"status"` for live result counts). */
+  subtitleRole?: 'status';
 }
 
 /**
@@ -36,6 +40,8 @@ export function WorkbenchPageHeader({
   accent = 'mint',
   actions,
   stackActionsOnMobile = false,
+  headingRef,
+  subtitleRole,
 }: WorkbenchPageHeaderProps) {
   return (
     <div className={clsx('flex items-center gap-4', stackActionsOnMobile && 'flex-wrap')}>
@@ -49,8 +55,12 @@ export function WorkbenchPageHeader({
         {icon}
       </div>
       <div className="flex min-w-0 flex-1 flex-col">
-        <h1 className="text-[24px] font-bold text-foreground">{title}</h1>
-        {subtitle ? <p className="text-[12px] leading-snug text-muted">{subtitle}</p> : null}
+        <h1 ref={headingRef} tabIndex={headingRef ? -1 : undefined} className="text-[24px] font-bold text-foreground outline-none">{title}</h1>
+        {subtitle || subtitleRole ? (
+          <p role={subtitleRole} className="min-h-[1.05rem] text-[12px] leading-snug text-muted tabular-nums">
+            {subtitle ?? ''}
+          </p>
+        ) : null}
       </div>
       {actions ? (
         <div

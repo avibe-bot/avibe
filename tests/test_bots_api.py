@@ -47,11 +47,9 @@ def test_readers_see_the_roster_and_managers_change_it():
 
 
 def test_chat_and_agent_writes_share_settings_and_notify_both_readers(client, monkeypatch):
-    from core import inbox_events
     from vibe import internal_client
     from vibe.sse_broker import broker
 
-    monkeypatch.setattr(inbox_events, "is_controller_process", lambda: False)
     monkeypatch.setattr(internal_client, "publish_event_sync", lambda *a, **kw: None)
     client.get("/api/bots")
     created = client.post("/api/bots", json={"display_name": "Other", "model": "other"}, headers=csrf_headers(client))
@@ -96,12 +94,10 @@ def test_chat_and_agent_writes_share_settings_and_notify_both_readers(client, mo
 
 
 def test_bot_before_chat_keeps_model_and_can_save_only_agent_settings(client, monkeypatch):
-    from core import inbox_events
     from core.vibe_agents import VibeAgentStore
     from vibe import internal_client
     from vibe.sse_broker import broker
 
-    monkeypatch.setattr(inbox_events, "is_controller_process", lambda: False)
     monkeypatch.setattr(internal_client, "publish_event_sync", lambda *a, **kw: None)
     store = VibeAgentStore()
     try:

@@ -204,6 +204,87 @@ async def test_effective_copy_round_trips_exact_dry_wire_and_survives_online_sli
     assert replay.wire.body == baseline.wire.body
 
 
+@pytest.mark.parametrize("legacy_answered", [False, True])
+async def test_refused_input_after_upgrade_restart_older_writer_and_return(engine, session, tmp_path, legacy_answered):
+    from core.agent_core.ai.provider import Done
+    from storage.context_return import switch
+    from tests.agent_core.fakes import input_row
+
+    transcript = SQLiteTranscriptStore(engine)
+    original = UserMessage((text("the old message"),))
+    mid = _input(engine, session, "the old message")
+    await transcript.consume_input(session, mid, original)
+    await transcript.append_response(session, assistant("", stop_reason="refusal"), final=True)
+    if legacy_answered:
+        await transcript.append_response(session, assistant("answer under old version"), final=True)
+    provider = ScriptedProvider([[Done(assistant("new answer"))]])
+    agent = Agent(session_id=session, models=FakeModelRouter(provider), tools=(), hooks=(), store=transcript,
+                  jobs=FakeJobHost(), cwd=str(tmp_path))
+    question = input_row(_input(engine, session, "next question"), "next question")
+    events = [event async for event in agent.run(question, turn_id="fresh")]
+    assert events[-1].reason == "completed"
+    expected = original if legacy_answered else UserMessage((text(
+        "[A message was left out here: the provider refused to answer it.]"),))
+    assert provider.requests[0].messages[0] == expected
+    with engine.begin() as conn:
+        store.set_enabled(conn, True)
+        content = conn.scalars(select(messages.c.content_json).where(messages.c.session_id == session)).all()
+        assert "refusal_omitted" not in "".join(content)
+    engine.dispose()
+    restarted = SQLiteTranscriptStore(engine)
+    assert context_view((await restarted.load_for_run(session)).entries).messages[0] == expected
+    # A writer with no knowledge of the new response annotation leaves the prior one intact.
+    await restarted.append_response(session, assistant("answer after downgrade"), final=True)
+    version = _capture(engine, session)
+    _, entries = decode(version.id, version.body)
+    assert entries[0].message == original
+    assert context_view(entries).messages[0] == expected
+    pid = _save(engine, session, version=version)
+    await restarted.consume_input(session, _input(engine, session, "later"), UserMessage((text("later"),)))
+    switch(engine, session, pid, save_present=False)
+    restored = (await SQLiteTranscriptStore(engine).load_for_run(session)).entries
+    assert context_view(restored).messages[0] == expected
+    assert context_view(restored, originals=True).messages[0] == original
+
+
+@pytest.mark.parametrize("phase", ["pending", "after_tool", "new_turn"])
+async def test_refusal_recovery_survives_a_cold_same_turn_resume(engine, session, tmp_path, phase):
+    """A cold adapter must neither replay the unchanged retry nor earn another substitution."""
+    from core.agent_core.ai.provider import Done, ProviderError
+    from tests.agent_core.fakes import input_row
+
+    def run_with(provider):
+        return Agent(session_id=session, models=FakeModelRouter(provider), tools=(), hooks=(),
+                     store=SQLiteTranscriptStore(engine), jobs=FakeJobHost(), cwd=str(tmp_path))
+
+    store = SQLiteTranscriptStore(engine)
+    await store.consume_input(session, _input(engine, session, "known"), UserMessage((text("known"),)))
+    await store.append_response(session, assistant(calls=[ToolCallBlock("a", "echo")]), final=False)
+    await store.append_tool_result(session, ToolResultMessage("a", "echo", (text("first batch"),)), details={})
+    question = input_row(_input(engine, session, "my question"), "my question")
+    refused = [Done(assistant("", stop_reason="refusal"))]
+    tool = [Done(assistant(calls=[ToolCallBlock("b", "echo")]))]
+    # A cut with no committed reply, either on the substitution or on the next tool's result.
+    cut = [ProviderError("server", "shutdown", False, continuable=True, pending_input_retry=True)]
+    first = ScriptedProvider([refused, refused, *([tool] if phase == "after_tool" else []), cut])
+    events = [event async for event in run_with(first).run(question, turn_id="original")]
+    assert events[-1].reason == "error"
+    events_before = events[-1].cause
+    assert len(first.requests) == (4 if phase == "after_tool" else 3)
+    engine.dispose()
+    provider = ScriptedProvider([refused, refused, [Done(assistant("unexpected recovery"))]])
+    turn_id = "fresh" if phase == "new_turn" else "original"
+    events = [event async for event in run_with(provider).resume(question, turn_id=turn_id)]
+    assert len(provider.requests) == {"pending": 1, "after_tool": 2, "new_turn": 3}[phase]
+    assert provider.requests[0].messages == first.requests[-1].messages
+    assert events[-1].reason == ("completed" if phase == "new_turn" else "error")
+    if phase == "pending":
+        assert not any((events_before.continuable, events_before.pending_input_retry))
+        rows = (await SQLiteTranscriptStore(engine).load_for_run(session)).entries
+        assert rows[-1].message.refusal_omitted == (question.message_id,)
+        assert "my question" not in repr(context_view(rows).messages)
+
+
 async def test_legacy_hosted_omission_preserves_signed_successor_wire(engine, session):
     from core.agent_core.ai.preview import preview_wire_request
     from core.agent_core.ai.provider import ModelEndpoint, ModelRequest

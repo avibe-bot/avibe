@@ -7,10 +7,12 @@ import http.client
 import json
 import re
 import socket
+import ssl
 import threading
 import time
 from concurrent.futures import CancelledError, Future, InvalidStateError, TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from enum import Enum
 from typing import Callable, Literal
 
@@ -22,9 +24,13 @@ PULL_BYTES = 1_572_864
 BATCH = 64
 _DEADLINE = 20
 _PULL_DEADLINE = 100
+_FILES_DEADLINE = 120  # Three megabytes going up, and Amazon's answer.
 _CONNECTING = threading.BoundedSemaphore(1)
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 Refusal = Literal["refused", "unreadable"]
+#: Why avibe.bot did not hand an ordinary mail to Amazon. Each of them: it is not there.
+UNSENT = frozenset({"kind_refused", "label_changed", "not_yours", "stopped", "too_many_avibes", "different_letter", "not_offered",
+                    "day_full", "address_full", "rate_limited", "all_full", "again"})
 
 
 class Failure(str, Enum):
@@ -46,6 +52,7 @@ class Failure(str, Enum):
     UNAVAILABLE = "unavailable"
     NETWORK = "unreachable"
     PROTOCOL = "malformed"
+    GONE = "gone"
 
     @property
     def uncertain_after_write(self) -> bool:
@@ -59,15 +66,34 @@ class Record:
     key_id: str | None
     on: bool
     state: str
+    list_key: bytes | None = field(default=None, repr=False)
+
+
+class Unsent(Exception):
+    """A clear no to one ordinary mail, with avibe.bot's own word."""
+
+    def __init__(self, word: str, *, why: str | None = None, retry_after: int = 0):
+        super().__init__(word)
+        self.word, self.why, self.retry_after = word, why, retry_after
+
+
+@dataclass(frozen=True)
+class Outcome:
+    letter_id: str
+    state: str
+    reason: str | None
+    message_id: str | None
+    change: int = 0
 
 
 class RelayError(Exception):
-    def __init__(self, code: Failure, *, retry_after: int = 0, record: Record | None = None, friends_state: str | None = None):
+    def __init__(self, code: Failure, *, retry_after: int = 0, record: Record | None = None, friends_state: str | None = None, why: str = ""):
         super().__init__(code.value)
         self.code = code
         self.retry_after = retry_after
         self.record = record
         self.friends_state = friends_state
+        self.why = why  # Why avibe.bot was not even reached, for the log: one of a few words, never an address or what somebody else said.
 
 
 @dataclass(frozen=True, order=True)
@@ -102,6 +128,13 @@ class Stranger:
 class Pull:
     letters: tuple[Row, ...]
     poll_after_seconds: int
+
+
+@dataclass(frozen=True)
+class KeyPage:
+    lines: tuple[bytes, ...] = field(repr=False)
+    heads: tuple
+    more: bool
 
 
 @dataclass(frozen=True)
@@ -155,7 +188,9 @@ def _uuid(value) -> str:
 
 
 def _record(obj, *, changed=False) -> Record:
-    _exact(obj, "key_id", "on", "state", *(["error"] if changed else []))
+    # The key that names stand under in the public list comes along where avibe.bot has that list.
+    listed = "list_key" in obj if isinstance(obj, dict) and not changed else False
+    _exact(obj, "key_id", "on", "state", *(["error"] if changed else []), *(["list_key"] if listed else []))
     key, on, state = obj["key_id"], obj["on"], obj["state"]
     _require(type(on) is bool and type(state) is str and (not on or key is not None))
     _require((state == "none" and key is None) or re.fullmatch("[0-9a-f]{32}", state))
@@ -164,7 +199,10 @@ def _record(obj, *, changed=False) -> Record:
             custody.decode_field(key, 32)
         except ValueError:
             raise RelayError(Failure.PROTOCOL) from None
-    return Record(key, on, state)
+    try:
+        return Record(key, on, state, custody.decode_field(obj["list_key"], 32) if listed else None)
+    except ValueError:
+        raise RelayError(Failure.PROTOCOL) from None
 
 
 def _friends_state(value: object) -> str:
@@ -220,12 +258,30 @@ def _batch(obj, key):
     return values
 
 
+def _why(value) -> str | None:
+    _require(value is None or isinstance(value, str) and re.fullmatch(r"[A-Za-z_]{1,40}", value))
+    return value
+
+
+def _said(obj, letter_id: str, change: int = 0) -> Outcome:
+    """What became of one ordinary mail. A state of a later avibe.bot is none this version can act on."""
+    from core.mail_sending import STATES
+
+    message_id = obj["message_id"]
+    _require(obj["state"] in STATES and (message_id is None or isinstance(message_id, str) and re.fullmatch(r"<[\x21-\x7e]{1,253}>", message_id)))
+    return Outcome(letter_id, obj["state"], _why(obj["reason"]), message_id, change)
+
+
 def _error(status, obj, action, retry):
+    if action == "outside/send" and status in (409, 429) and obj.get("error") in UNSENT and not obj.repeated:
+        return Unsent(obj["error"], why=_why(obj.get("reason")), retry_after=retry)
     # A pre-relay backend can return an HTML 404. Only an exact negative
     # directory answer may ever cause a refusal or a permanent send failure.
     if status == 404:
         if action.removeprefix("strangers/") in ("send", "lookup") and obj == {"error": "no_mailbox"} and not obj.repeated:
             return RelayError(Failure.NO_MAILBOX)
+        if action == "strangers/piece" and obj == {"error": "gone"} and not obj.repeated:
+            return RelayError(Failure.GONE)
         return RelayError(Failure.ABSENT)
     known = {400: [Failure.INVALID], 401: [Failure.UNAUTHORIZED], 403: [Failure.FORBIDDEN],
              405: [Failure.METHOD], 415: [Failure.MEDIA], 429: [Failure.LIMIT], 503: [Failure.UNAVAILABLE]}
@@ -237,7 +293,7 @@ def _error(status, obj, action, retry):
             _exact(obj, "error", "friends_state")
             return RelayError(Failure.FRIENDS, friends_state=_friends_state(obj["friends_state"]))
     conflicts = [Failure.REBIND]
-    action = action.removeprefix("strangers/")
+    action = action.removeprefix("strangers/").removeprefix("outside/")
     if action in ("put", "delete", "pull", "send", "ack", "refuse"):
         conflicts.append(Failure.STATE)
     if action == "put":
@@ -309,13 +365,13 @@ def _connect(origin: str, deadline: float, handoff: Future, slots) -> None:
         if handoff.cancelled():
             return
         conn, host = _dial(origin, deadline, handoff)
-    except Exception:
-        conn = None
+    except Exception as exc:
+        conn, why = None, exc.why if isinstance(exc, RelayError) else _why_not(exc)
     finally:
         slots.release()
     try:
         if conn is None:
-            handoff.set_exception(RelayError(Failure.NETWORK))
+            handoff.set_exception(RelayError(Failure.NETWORK, why=why))
         else:
             handoff.set_result((conn, host))
     except InvalidStateError:  # Timeout already cancelled the handoff.
@@ -323,11 +379,19 @@ def _connect(origin: str, deadline: float, handoff: Future, slots) -> None:
             conn.close()
 
 
+def _why_not(exc: BaseException | None) -> str:
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return "the certificate is not avibe.bot's"
+    if str(exc) in ("unsupported_https_proxy_scheme", "socks_proxy_unavailable"):
+        return str(exc)
+    return "no answer in time" if exc is None or isinstance(exc, TimeoutError) else type(exc).__name__
+
+
 def _dial(origin: str, deadline: float, handoff: Future):
-    target, _ = remote_access._normalize_pairing_backend_url(origin)
-    proxy = remote_access._validated_backend_proxy_url(origin)
+    target, refused = remote_access._normalize_pairing_backend_url(origin)
+    proxy, last = remote_access._validated_backend_proxy_url(origin), None
     if not target or target.base_url != origin or (target.requires_proxy and not proxy):
-        raise RelayError(Failure.NETWORK)
+        raise RelayError(Failure.NETWORK, why=refused or "pairing_backend_proxy_required")
     for conn in remote_access._validated_backend_connections(target, 5.0, proxy):
         if handoff.cancelled() or time.monotonic() >= deadline:
             conn.close()
@@ -336,11 +400,12 @@ def _dial(origin: str, deadline: float, handoff: Future):
         handoff.add_done_callback(lambda future, c=conn: _interrupt(c.sock) if future.cancelled() and c.sock else None)
         try:
             conn.connect()
-        except (OSError, http.client.HTTPException):
+        except (OSError, http.client.HTTPException) as exc:
             conn.close()
+            last = exc
             continue  # No request bytes sent yet.
         return conn, target.host_header
-    raise RelayError(Failure.NETWORK)
+    raise RelayError(Failure.NETWORK, why=_why_not(last))
 
 
 def _connection(origin: str, deadline: float, stop: RelayStop, *, slots=_CONNECTING):
@@ -360,7 +425,7 @@ def _connection(origin: str, deadline: float, stop: RelayStop, *, slots=_CONNECT
     except FutureTimeoutError:
         if not handoff.cancel():
             handoff.result()[0].close()
-        raise RelayError(Failure.NETWORK) from None
+        raise RelayError(Failure.NETWORK, why=_why_not(None)) from None
 
 
 def _interrupt(sock) -> None:
@@ -433,15 +498,17 @@ class Relay:
             self.stop.on_stop(None)
 
     def _request(self, action: str, payload, before_write):
-        method = action.upper() if action in ("get", "put", "delete") else "POST"
-        path = self.prefix + ("key" if method != "POST" else action)
+        method = action.upper() if action in ("get", "put", "delete") else "GET" if action == "own" else "POST"
+        path = self.prefix + ("key" if action in ("get", "put", "delete") else action)
+        if action == "list":  # Public. Who asks for it is nobody's business, so no secret goes along.
+            method, path, payload = "GET", f"/api/v1/mail/list?from={payload}", None
         if action == "friends":
             method = "PUT"
         data = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("ascii")
-        cap = {"friends": PULL_BYTES, "send": 98_304, "notes": 16_384, "ack": 16_384, "refuse": 16_384}.get(
+        cap = {"friends": PULL_BYTES, "send": 98_304, "outside/send": 4_190_000, "notes": 16_384, "ack": 16_384, "refuse": 16_384}.get(
             action.removeprefix("strangers/"), 2048)
         _require(not data or len(data) <= cap)
-        deadline = time.monotonic() + (_PULL_DEADLINE if action.endswith("pull") else _DEADLINE)
+        deadline = time.monotonic() + (_PULL_DEADLINE if action.endswith("pull") else _FILES_DEADLINE if action == "outside/send" else _DEADLINE)
         if self.deadline is not None:
             deadline = min(deadline, self.deadline)
         self.check()
@@ -453,8 +520,9 @@ class Relay:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise RelayError(Failure.NETWORK)
-            headers = {"Host": host, "X-Vibe-Device-Secret": self.secret, "Connection": "close",
-                       "X-Avibe-Mail-Client": "3"}
+            headers = {"Host": host, "Connection": "close"}
+            if action != "list":
+                headers |= {"X-Vibe-Device-Secret": self.secret, "X-Avibe-Mail-Client": "3"}
             if data is not None:
                 headers["Content-Type"] = "application/json"
             watchdog = threading.Timer(remaining, _interrupt, args=(conn.sock,))
@@ -472,7 +540,7 @@ class Relay:
                     status = response.status
                     try:
                         # NOTES carries up to two full, independently capped batches.
-                        limit = {"pull": PULL_BYTES, "friends": PULL_BYTES, "notes": 32_768}.get(
+                        limit = {"pull": PULL_BYTES, "friends": PULL_BYTES, "piece": PULL_BYTES, "list": PULL_BYTES, "notes": 32_768, "outside/outcomes": 65_536}.get(
                             action.removeprefix("strangers/"), 16_384)
                         obj = _read(response, limit, deadline)
                     except (RelayError, OSError, http.client.HTTPException):
@@ -495,6 +563,25 @@ class Relay:
 
     def get(self) -> Record:
         return _record(self._call("get")[1])
+
+    def key_list(self, start: int) -> KeyPage:
+        """The lines of the public list after this one, and what was signed about them."""
+        from core.mail_key_file import Signed
+        from core.mail_key_list import Head
+
+        _, obj = self._call("list", start)
+        _exact(obj, "lines", "heads", "more")
+        lines, heads = obj["lines"], obj["heads"]
+        _require(type(obj["more"]) is bool and type(lines) is list and type(heads) is list and len(lines) <= 2048 and len(heads) <= 4096)
+        signed = []
+        try:
+            for each in heads:
+                _exact(each, "n", "head", "time", "key", "sig")
+                _require(all(type(each[k]) is int and 0 <= each[k] < 1 << 53 for k in ("n", "time", "key")))
+                signed.append(Signed(Head(each["n"], custody.decode_field(each["head"], 32), each["time"]), each["key"], custody.decode_field(each["sig"], 64)))
+            return KeyPage(tuple(custody.decode_field(line, len(line) * 3 // 4) for line in lines), tuple(signed), obj["more"])
+        except (ValueError, TypeError):
+            raise RelayError(Failure.PROTOCOL) from None
 
     def put(self, state: str, slot: custody.MailSlot, proof: str) -> Record:
         result = _record(self._call("put", dict(state=state, seal_key=slot.seal_key, sign_key=slot.sign_key,
@@ -532,6 +619,17 @@ class Relay:
             raise RelayError(Failure.PROTOCOL) from None
         _require(x != a and hashlib.sha256(b"avibe-mail:key:v1\0" + x + a).digest() == key)
         return Peer(**obj), claim
+
+    def own(self) -> set[str]:
+        """The other Avibes of the same person that have letters on. Their numbers: a key comes by the look-up alone."""
+        _, obj = self._call("own")
+        _exact(obj, "avibes")
+        ids = obj["avibes"]
+        _require(isinstance(ids, list) and all(type(each) is str for each in ids) and len(ids) == len(set(ids)))
+        try:
+            return {custody.validate_instance_id(each) for each in ids}
+        except ValueError:
+            raise RelayError(Failure.PROTOCOL) from None
 
     def lookup_stranger(self, *, label: str | None = None, instance_id: str | None = None) -> Peer:
         """On a budget of its own: checking strangers must not use up what writing to friends needs."""
@@ -588,6 +686,45 @@ class Relay:
         rows = tuple(_stranger(value, key_id, state == "open") for value in _batch(obj, "letters"))
         _require(len(rows) == len({row.id for row in rows}))
         return rows, delay, state
+
+    def piece(self, key_id: str, place: str, letter_id: str) -> dict:
+        """One sealed piece of a large file. `Failure.GONE`: it lies there no longer."""
+        _, obj = self._call("strangers/piece", dict(key_id=key_id, place=place, letter_id=letter_id))
+        _exact(obj, "letter_id", "key_id", "sealed")
+        letter = custody.filter_untrusted_letter({k: obj[k] for k in ("letter_id", "sealed")})
+        _require(obj["key_id"] == key_id and letter is not None and letter["letter_id"] == letter_id)
+        return letter
+
+    def drop_pieces(self, key_id: str, place: str, letter_ids: list[str]) -> None:
+        _require(1 <= len(letter_ids) <= BATCH)
+        self._call("strangers/pieces/done", dict(key_id=key_id, place=place, letter_ids=letter_ids))
+
+    def send_outside(self, key_id: str, call: dict, *, before_write) -> Outcome:
+        """One ordinary mail, for Amazon. `Unsent`: a clear no. Everything else that goes wrong after `before_write` may have reached it;
+        the same number again is answered from avibe.bot's own note and never sent twice."""
+        _, obj = self._call("outside/send", dict(call, key_id=key_id), before_write=before_write)
+        _exact(obj, "state", "reason", "message_id")
+        return _said(obj, call["letter_id"])
+
+    def outside_outcomes(self, after: int) -> tuple[list[Outcome], int, bool, str | None]:
+        """What changed since that number; the last number there is; whether there is more; until when his user is asked."""
+        _, obj = self._call("outside/outcomes", {"after": after})
+        _exact(obj, "outcomes", "last", "more", "stopped", "ask_until")
+        _require(type(obj["last"]) is int and 0 <= obj["last"] < 2**53 and type(obj["more"]) is bool and isinstance(obj["outcomes"], list) and len(obj["outcomes"]) <= 100)
+        found = []
+        for item in obj["outcomes"]:
+            _exact(item, "letter_id", "state", "reason", "message_id", "change")
+            _require(type(item["change"]) is int and after < item["change"] <= obj["last"])
+            found.append(_said(item, _uuid(item["letter_id"]), item["change"]))
+        until = obj["ask_until"]
+        _require(until is None or isinstance(until, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z", until))
+        if until:
+            try:  # Never longer than it can be: a word that is wrong must not close the way for good.
+                until = min(datetime.fromisoformat(until[:19] + "+00:00"), mail._now() + timedelta(days=31)).isoformat()
+            except ValueError:
+                raise RelayError(Failure.PROTOCOL) from None
+        _why(obj["stopped"])  # Each mail hears of a stop itself.
+        return found, obj["last"], obj["more"], until
 
     def ack_strangers(self, key_id: str, rows: list[Stranger]) -> None:
         """A row handed out again in the meantime comes back, and its decision is on record."""

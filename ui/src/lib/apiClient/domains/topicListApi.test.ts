@@ -27,17 +27,43 @@ describe('the reads', () => {
     const { api } = client();
     answers(200, {});
     answers(200, {});
-    answers(200, { rows: [{ id: 'topk7m2x9qf4c', title: 'Voice', pinned: false, sorted_at: '2026-12-27T00:00:00Z' }] });
+    answers(200, { rows: [], next: null });
+    answers(200, {
+      rows: [
+        {
+          id: 'topk7m2x9qf4c',
+          title: 'Voice',
+          pinned: false,
+          sorted_at: '2026-12-27T00:00:00Z',
+          partner: 'main',
+          agent_backend: null,
+        },
+      ],
+    });
     answers(200, { row: { id: 's 1' } });
     await api.readTopicList([{ place: null, length: 5 }, { place: 'proj_a', length: 48 }]);
     await api.readTopicPage({ place: null, cursor: 'WyJyb290Il0=', limit: 30 });
+    expect(await api.readPartnerTopicsPage({ partner: 'research', cursor: 'Y3Vy', limit: 3 })).toEqual({
+      rows: [],
+      next: null,
+    });
     expect(await api.searchTopicList({ q: 'Voice', limit: 12, exclude: 'ses_cur' })).toEqual({
-      rows: [{ id: 'topk7m2x9qf4c', title: 'Voice', pinned: false, sorted_at: '2026-12-27T00:00:00Z' }],
+      rows: [
+        {
+          id: 'topk7m2x9qf4c',
+          title: 'Voice',
+          pinned: false,
+          sorted_at: '2026-12-27T00:00:00Z',
+          partner: 'main',
+          agent_backend: null,
+        },
+      ],
     });
     expect(await api.readTopicRow('s 1')).toEqual({ id: 's 1' });
     expect(sent().map(([path]) => path)).toEqual([
       '/api/topic-list?open=root:5&open=proj_a:48',
       '/api/topic-list/page?place=root&cursor=WyJyb290Il0=&limit=30',
+      '/api/topic-list/page?partner=research&cursor=Y3Vy&limit=3',
       '/api/topic-list/search?q=Voice&limit=12&exclude=ses_cur',
       '/api/topic-list/row/s 1',
     ]);
@@ -50,6 +76,11 @@ describe('the reads', () => {
     expect(await api.readTopicRow('gone')).toBeNull();
     answers(409, { code: 'topic_list_disabled' });
     await expect(api.readTopicList([])).rejects.toMatchObject({ code: 'topic_list_disabled' });
+    answers(409, { code: 'topic_list_disabled' });
+    await expect(api.readPartnerTopicsPage({ partner: 'main' })).rejects.toMatchObject({
+      code: 'topic_list_disabled',
+      status: 409,
+    });
     answers(409, { code: 'topic_list_disabled' });
     await expect(api.searchTopicList({ q: 'a' })).rejects.toMatchObject({ code: 'topic_list_disabled', status: 409 });
     answers(409, { code: 'topic_list_disabled' });

@@ -7,9 +7,9 @@ import { systemFixtures } from './fixtures';
 import { Section, Sheet, Specimen } from './sheet';
 
 const families = [
-  ['font-sans', 'Inter：界面文字'],
-  ['font-mono', 'JetBrains Mono：路径、模型名、密钥、眉标'],
-  ['font-display', 'Inter：h1–h6 标题'],
+  ['font-sans', '系统字体：界面文字'],
+  ['font-mono', '系统等宽字体：路径、模型名、密钥、眉标'],
+  ['font-display', '系统字体：h1–h6 标题'],
 ] as const;
 
 const familyClass: Record<(typeof families)[number][0], string> = {

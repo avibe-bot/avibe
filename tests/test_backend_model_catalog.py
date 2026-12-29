@@ -199,6 +199,7 @@ def test_bundled_client_presets_name_codex_ultra_without_leaving_its_menu():
     efforts = backend_model_catalog.bundled_catalog_reasoning_efforts_by_model()
 
     assert dict(presets) == {
+        "gpt-6.3-astra": ("ultra",),
         "gpt-6.2-sol": ("ultra",),
         "gpt-6.2-astra": ("ultra",),
         "gpt-6-astra": ("ultra",),
@@ -891,26 +892,20 @@ def test_claude_snapshot_ignores_native_default_models(monkeypatch, tmp_path):
         assert [option["value"] for option in snapshot["reasoning_options"][model]] == [
             "__default__", "low", "medium", "high", "xhigh", "max",
         ]
-    assert snapshot["models"][3] == "claude-opus-5-5"
-    assert snapshot["model_labels"]["claude-opus-5-5"] == "claude-opus-5-5 [1M]"
-    assert [option["value"] for option in snapshot["reasoning_options"]["claude-opus-5-5"]] == [
-        "__default__",
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max",
-    ]
+    for model in ("claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5"):
+        assert snapshot["model_labels"][model] == f"{model} [1M]"
+        assert [option["value"] for option in snapshot["reasoning_options"][model]] == [
+            "__default__",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+        ]
+    assert snapshot["models"][3] == "claude-opus-5-6"
+    assert snapshot["models"][4] == "claude-opus-5-5"
+    assert snapshot["models"].index("claude-sonnet-5-6") < snapshot["models"].index("claude-sonnet-5-5")
     assert snapshot["models"].index("claude-sonnet-5-5") < snapshot["models"].index("claude-sonnet-5")
-    assert snapshot["model_labels"]["claude-sonnet-5-5"] == "claude-sonnet-5-5 [1M]"
-    assert [option["value"] for option in snapshot["reasoning_options"]["claude-sonnet-5-5"]] == [
-        "__default__",
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max",
-    ]
     assert snapshot["model_labels"]["claude-opus-5"] == "claude-opus-5 [1M]"
     assert snapshot["model_labels"]["claude-opus-4-6"] == "claude-opus-4-6 [1M]"
 
@@ -969,9 +964,11 @@ def test_gpt_6_models_keep_existing_priorities_when_adding_terra():
     }
     ordered = sorted(codex.values(), key=lambda entry: entry["priority"])
 
-    assert [entry["id"] for entry in ordered[2:7]] == [
-        "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra",
+    assert [entry["id"] for entry in ordered[:8]] == [
+        "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra",
+        "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra",
     ]
+    assert codex["gpt-6.3-astra"]["priority"] == 1
     assert codex["gpt-6.1-terra"]["reasoning_efforts"] == ["none", "low", "medium", "high", "xhigh", "max"]
     for model in ("gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra"):
         assert codex[model]["visibility"] == "list"
@@ -1395,10 +1392,11 @@ def test_fetch_remote_catalog_ignores_unknown_backends(monkeypatch):
 @pytest.mark.parametrize(
     ("position", "model", "label", "expected_efforts"),
     [
-        (0, "gpt-6.2-sol", "GPT-6.2-Sol", ["low", "medium", "high", "xhigh", "max", "ultra"]),
-        (1, "gpt-6.2-astra", "GPT-6.2-Astra", ["low", "medium", "high", "xhigh", "max", "ultra"]),
-        (2, "gpt-6-astra", "GPT-6-Astra", ["low", "medium", "high", "xhigh", "max", "ultra"]),
-        (3, "gpt-6.1-sol", "GPT-6.1-Sol", ["low", "medium", "high", "xhigh", "max"]),
+        (0, "gpt-6.3-astra", "GPT-6.3-Astra", ["low", "medium", "high", "xhigh", "max", "ultra"]),
+        (1, "gpt-6.2-sol", "GPT-6.2-Sol", ["low", "medium", "high", "xhigh", "max", "ultra"]),
+        (2, "gpt-6.2-astra", "GPT-6.2-Astra", ["low", "medium", "high", "xhigh", "max", "ultra"]),
+        (3, "gpt-6-astra", "GPT-6-Astra", ["low", "medium", "high", "xhigh", "max", "ultra"]),
+        (4, "gpt-6.1-sol", "GPT-6.1-Sol", ["low", "medium", "high", "xhigh", "max"]),
     ],
 )
 def test_bundled_codex_leading_models_have_declared_reasoning_efforts(position, model, label, expected_efforts):

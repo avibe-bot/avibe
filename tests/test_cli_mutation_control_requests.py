@@ -92,8 +92,8 @@ def test_every_named_mutation_is_covered():
     # The file-consuming commands have their own client contracts in
     # test_cli_control_requests and test_cli_send; test_room_revisions, test_reactions and test_topic_commands go
     # through the real controller, including its closed schema.
-    assert set(_ARGV) | {"agent.run", "message.send", "room.react", "room.rewrite", "room.withdraw", "inbox.list",
-                         "inbox.read", "inbox.wait", "outbox.list", "outbox.withdraw", "letter.send", "letter.retract",
+    assert set(_ARGV) | {"agent.run", "message.send", "room.react", "room.rewrite", "room.withdraw", "room.strike", "room.line", "inbox.list",
+                         "inbox.read", "inbox.wait", "inbox.fetch", "outbox.list", "outbox.withdraw", "letter.send", "letter.retract",
                          "mail.propose", "bot.speaking", *TOPIC_OPERATIONS} == set(OPERATIONS)
 
 

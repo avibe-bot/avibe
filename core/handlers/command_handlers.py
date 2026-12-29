@@ -5,7 +5,7 @@ import logging
 import os
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, Optional, TypeVar
 from config.platform_registry import get_platform_descriptor
 from core.bind_security import BindAttemptLimiter
@@ -14,6 +14,7 @@ from core.message_context import (
     requires_typed_user_session_key,
     resolve_context_thread_id,
 )
+from core.processing_indicator import STOPPED_REACTION_EMOJI
 from modules.agents.native_sessions.types import NativeResumeSession
 from modules.agents.base import AgentRequest
 from modules.im import MessageContext, InlineKeyboard, InlineButton
@@ -21,6 +22,7 @@ from modules.im import MessageContext, InlineKeyboard, InlineButton
 from .base import BaseHandler, _ROOM_STOP_STATE, agent_room_command
 
 logger = logging.getLogger(__name__)
+_STOP_REACTION_SECONDS = 5.0
 
 
 _NewSessionResult = TypeVar("_NewSessionResult")
@@ -29,6 +31,12 @@ _NewSessionResult = TypeVar("_NewSessionResult")
 def _is_slack_slash_command(context: MessageContext) -> bool:
     payload = context.platform_specific or {}
     return bool(context.platform == "slack" and context.message_id and context.message_id == payload.get("trigger_id"))
+
+
+@dataclass
+class _PartnerStop:
+    sid: str
+    outcome: str = "not_confirmed"
 
 
 class CommandHandlers(BaseHandler):
@@ -42,6 +50,10 @@ class CommandHandlers(BaseHandler):
         self._resume_snapshot_ttl_seconds = 600.0
         self._wechat_resume_page_size = 5
         self._bind_attempt_limiter = BindAttemptLimiter()
+
+    def _command_error_reason(self) -> str:
+        """Keep unexpected exception details in the log, not the room."""
+        return self._t("doctor.value.unknownError")
 
     def _get_channel_context(self, context: MessageContext) -> MessageContext:
         """Get context for channel messages (no thread)"""
@@ -644,7 +656,7 @@ class CommandHandlers(BaseHandler):
             logger.error(f"Error starting new session: {e}", exc_info=True)
             try:
                 channel_context = self._get_channel_context(context)
-                error_message = self._t("error.clearSession", error=str(e))
+                error_message = self._t("error.clearSession", error=self._command_error_reason())
                 await im_client.send_message(channel_context, f"❌ {error_message}")
             except Exception as send_error:
                 logger.error(f"Failed to send error message: {send_error}", exc_info=True)
@@ -683,9 +695,9 @@ class CommandHandlers(BaseHandler):
             channel_context = self._get_channel_context(context)
             await im_client.send_message(channel_context, response_text)
         except Exception as e:
-            logger.error(f"Error getting cwd: {e}")
+            logger.error(f"Error getting cwd: {e}", exc_info=True)
             channel_context = self._get_channel_context(context)
-            await im_client.send_message(channel_context, f"❌ {self._t('error.cwdGetFailed', error=str(e))}")
+            await im_client.send_message(channel_context, f"❌ {self._t('error.cwdGetFailed', error=self._command_error_reason())}")
 
     @agent_room_command
     async def handle_set_cwd(self, context: MessageContext, args: str):
@@ -710,10 +722,11 @@ class CommandHandlers(BaseHandler):
                 try:
                     os.makedirs(absolute_path, exist_ok=True)
                     logger.info(f"Created directory: {absolute_path}")
-                except Exception as e:
+                except Exception:
+                    logger.error("Error creating working directory", exc_info=True)
                     channel_context = self._get_channel_context(context)
                     await im_client.send_message(
-                        channel_context, f"❌ {self._t('error.cwdCreateFailed', error=str(e))}"
+                        channel_context, f"❌ {self._t('error.cwdCreateFailed', error=self._command_error_reason())}"
                     )
                     return
 
@@ -738,9 +751,10 @@ class CommandHandlers(BaseHandler):
             await im_client.send_message(channel_context, response_text)
 
         except Exception as e:
-            logger.error(f"Error setting cwd: {e}")
+            logger.error(f"Error setting cwd: {e}", exc_info=True)
             channel_context = self._get_channel_context(context)
-            await im_client.send_message(channel_context, f"❌ {self._t('error.cwdSetFailed', error=self._settings_error_text(e))}")
+            reason = self._settings_error_text(e, fallback=self._command_error_reason())
+            await im_client.send_message(channel_context, f"❌ {self._t('error.cwdSetFailed', error=reason)}")
 
     async def handle_change_cwd_submission(
         self,
@@ -760,7 +774,7 @@ class CommandHandlers(BaseHandler):
             )
             await self.handle_set_cwd(context, new_cwd.strip())
         except Exception as e:
-            logger.error(f"Error changing working directory: {e}")
+            logger.error(f"Error changing working directory: {e}", exc_info=True)
             context = MessageContext(
                 user_id=user_id,
                 channel_id=channel_id if channel_id else user_id,
@@ -769,7 +783,7 @@ class CommandHandlers(BaseHandler):
             )
             await self._get_im_client(context).send_message(
                 context,
-                f"❌ {self._t('error.cwdSetFailed', error=str(e))}",
+                f"❌ {self._t('error.cwdSetFailed', error=self._command_error_reason())}",
             )
 
     @agent_room_command
@@ -1097,20 +1111,92 @@ class CommandHandlers(BaseHandler):
             logger.error(f"Error handling bind command: {e}", exc_info=True)
             try:
                 channel_context = self._get_channel_context(context)
-                await im_client.send_message(channel_context, self._t("bind.error", error=str(e)))
+                await im_client.send_message(channel_context, self._t("bind.error", error=self._command_error_reason()))
             except Exception as send_error:
                 logger.error(f"Failed to send bind error message: {send_error}", exc_info=True)
 
-    @agent_room_command
     async def handle_im_stop(self, context: MessageContext, args: str = ""):
         """Only an incoming room command is subject to the current room route."""
+        handle = await self._skip_bot_room(context)
+        if handle:
+            return await self.handle_partner_stop(context, handle)
         return await self._run_bounded_room_stop(context, self._handle_im_stop_inner(context, args))
 
-    async def _handle_im_stop_inner(self, context: MessageContext, args: str) -> bool:
+    async def _deny_partner_stop(self, context: MessageContext) -> bool:
+        from core.auth import log_partner_stop
+
+        log_partner_stop(context.platform, (context.platform_specific or {}).get("is_dm"), "denied")
+        await self._get_im_client(context).send_message(context, self._t("command.stop.partnerAdminOnly"))
+        return False
+
+    def _partner_admin(self, context: MessageContext) -> bool:
+        try:
+            store = self._get_settings_manager(context).get_store()
+            store.maybe_reload()
+            return bool(
+                context.platform and context.user_id and context.user_id.strip() not in {"", "None"}
+                and context.is_original_human_text is True
+                and (context.platform != "slack" or context.platform_specific.get("verified_sender_team") is True)
+                and (context.platform != "telegram" or not context.platform_specific["raw_message"].get("sender_chat"))
+                and (context.platform != "lark" or context.platform_specific["event"]["sender"]["sender_type"] == "user")
+                and store.is_enabled_user(context.user_id, platform=context.platform) is True
+                and store.is_admin(context.user_id, platform=context.platform) is True
+            )
+        except Exception:
+            return False
+
+    async def handle_partner_stop(self, context: MessageContext, handle: str) -> bool:
+        from core.auth import log_partner_stop
+        from core.bots import bot_session_id
+        from .im_delivery import partner_stop_target, RemovedBotNotice
+
+        if not context.message_id or context.message_id == "None":
+            return await self._deny_partner_stop(context)
+        messages = self.controller.message_handler
+        if not await asyncio.to_thread(messages._claim_native_human_event, context):
+            return False
+        if not await asyncio.to_thread(self._partner_admin, context):
+            return await self._deny_partner_stop(context)
+        press = _PartnerStop(bot_session_id(handle))
+        try:
+            target = await asyncio.to_thread(partner_stop_target, context, handle)
+            if isinstance(target, RemovedBotNotice):
+                press.outcome = "removed"
+                await messages._send_removed_bot_notice(context, target.name)
+                return False
+            if not target:
+                await self._say_stop_failed(context)
+                return False
+            return await self._run_bounded_room_stop(context, self._handle_im_stop_inner(context, "", partner=press))
+        finally:
+            log_partner_stop(context.platform, (context.platform_specific or {}).get("is_dm"), press.outcome)
+
+    async def _confirm_partner_stop(self, context: MessageContext) -> None:
+        """Mark the command itself: the stopped work may have begun on the page or in another room."""
+        state = _ROOM_STOP_STATE.get()
+        if state is not None:
+            state.closed = True  # It did stop, so a slow app must not make the timeout say "couldn't confirm".
+        try:
+            # Slack's native slash leaves no message to mark.
+            if not _is_slack_slash_command(context) and await asyncio.wait_for(
+                self._get_im_client(context).add_reaction(context, context.message_id, STOPPED_REACTION_EMOJI),
+                _STOP_REACTION_SECONDS,
+            ):
+                return
+        except Exception:
+            logger.debug("Could not mark a partner Stop command", exc_info=True)
+        if state is not None:
+            state.closed = False
+        try:
+            await self._say_stop(context, self._t("command.stop.partnerStopped"))
+        except Exception:
+            logger.warning("Failed to confirm a partner Stop", exc_info=True)
+
+    async def _handle_im_stop_inner(self, context: MessageContext, args: str, *, partner: _PartnerStop | None = None) -> bool:
         payload = context.platform_specific or {}
-        sid = payload.get("agent_session_id")
+        sid = partner.sid if partner else payload.get("agent_session_id")
         gate = getattr(self.controller, "session_turns", None)
-        owned = False
+        owned = bool(partner)
         wait_may_exist = False
         lookup_failed = False
         if not sid and gate is not None:
@@ -1134,7 +1220,7 @@ class CommandHandlers(BaseHandler):
                 logger.warning("Turn lookup failed during IM Stop")
                 wait_may_exist = True
                 lookup_failed = True
-        if sid and gate is not None:
+        if not partner and sid and gate is not None:
             try:
                 has_wait = bool(await gate.has_quota_wait(sid))
             except Exception:
@@ -1162,8 +1248,18 @@ class CommandHandlers(BaseHandler):
                 except Exception:
                     logger.warning("Durable turn cancel failed during IM Stop", exc_info=True)
                     cancel_error = True
+            # A partner has no channel-local Agent to fall back to, or /new.
+            if partner and (not isinstance(result, dict) or not result.get("ok") or result.get("joined_existing_interrupt")):
+                if isinstance(result, dict) and result.get("code") == "not_in_flight":
+                    partner.outcome = "idle"
+                    await self._say_stop(context, self._t("command.stop.partnerIdle"))
+                else:
+                    await self._say_stop_failed(context)
+                return False
             if not cancel_error:
                 if isinstance(result, dict) and result.get("ok"):
+                    if partner:
+                        partner.outcome = "stopped"
                     if result.get("joined_existing_interrupt") is True:
                         logger.warning("IM Stop joined an unconfirmed interrupt for session=%s", sid)
                         if not (context.platform_specific or {}).get("suppress_stop_no_active_notice"):
@@ -1173,10 +1269,13 @@ class CommandHandlers(BaseHandler):
                                 logger.warning("Failed to send IM joined-interrupt stop notice", exc_info=True)
                     elif "successor_running" in result:
                         # Never the status alone: a Stop that worked can answer "stale_released" too.
+                        if partner:
+                            partner.outcome = "late"
                         await self._say_stop_came_late(
                             context, successor_running=result["successor_running"] is True,
-                            idle_context=self._get_channel_context(context),
-                            idle_key=("command.stop.noActiveSessionSlackSlash" if _is_slack_slash_command(context)
+                            idle_context=context if partner else self._get_channel_context(context),
+                            idle_key=("command.stop.partnerIdle" if partner else
+                                      "command.stop.noActiveSessionSlackSlash" if _is_slack_slash_command(context)
                                       else "command.stop.noActiveSession"),
                         )
                         return False
@@ -1186,9 +1285,13 @@ class CommandHandlers(BaseHandler):
                         and not (context.platform_specific or {}).get("suppress_stop_no_active_notice")
                     ):
                         try:
-                            await self._say_stop(self._get_channel_context(context), self._t("command.stop.waitCanceled"))
+                            if partner:
+                                partner.outcome = "wait_ended"
+                            await self._say_stop(context if partner else self._get_channel_context(context), self._t("command.stop.waitCanceled"))
                         except Exception:
                             logger.warning("Failed to send IM wait-stop confirmation", exc_info=True)
+                    if partner and partner.outcome == "stopped" and not self._room_stop_closed():
+                        await self._confirm_partner_stop(context)
                     return True
                 code = result.get("code") if isinstance(result, dict) else None
                 reason = result.get("reason") if isinstance(result, dict) else None
@@ -1260,25 +1363,13 @@ class CommandHandlers(BaseHandler):
         in_room_stop = _ROOM_STOP_STATE.get() is not None
         suppress_notice = bool((context.platform_specific or {}).get("suppress_stop_no_active_notice"))
         try:
-            im_client = self._get_im_client(context)
-            session_handler = self.controller.session_handler
-            base_getter = getattr(session_handler, "get_base_session_id", None)
-            resolve_target = getattr(self.controller, "resolve_agent_run_target", None)
-            working_path_getter = getattr(session_handler, "get_working_path", None)
-            if callable(base_getter) and callable(resolve_target):
-                base_session_id = base_getter(context)
-                working_path = resolve_target(
-                    context,
-                    base_session_id=base_session_id,
-                    create_session=False,
-                ).workdir
-                composite_key = f"{base_session_id}:{working_path}"
-            elif callable(base_getter) and callable(working_path_getter):
-                base_session_id = base_getter(context)
-                working_path = working_path_getter(context)
-                composite_key = f"{base_session_id}:{working_path}"
-            else:
-                base_session_id, working_path, composite_key = session_handler.get_session_info(context)
+            base_session_id = self.controller.session_handler.get_base_session_id(context)
+            working_path = self.controller.resolve_agent_run_target(
+                context,
+                base_session_id=base_session_id,
+                create_session=False,
+            ).workdir
+            composite_key = f"{base_session_id}:{working_path}"
             payload = context.platform_specific or {}
             backend_base_session_id = str(payload.get("backend_base_session_id") or "").strip()
             backend_composite_session_id = str(payload.get("backend_composite_session_id") or "").strip()

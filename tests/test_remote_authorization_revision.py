@@ -347,7 +347,9 @@ def test_session_endpoint_only_adds_fields_to_its_released_shape(
 
     assert _session_set_cookie(response) is None
     if state == "current":
-        assert body.pop("revise_latest") is False
+        assert body.pop("topic_list") is True
+        assert body.pop("letters") is True
+        assert body.pop("revise_latest") is True
         assert body.pop("event_stream_transport") == "websocket-sse-v1"
         assert body.pop("instance_id") == "inst_123"
         assert body.pop("session_expires_at") == _cookie_payload(cookie)["exp"]
@@ -360,7 +362,9 @@ def test_session_endpoint_only_adds_fields_to_its_released_shape(
         base_url="https://alex.avibe.bot",
     ).get_json() == {"remote": True, "authenticated": False}
     local = app.test_client().get("/api/session", base_url="http://localhost").get_json()
-    assert local.pop("revise_latest") is False
+    assert local.pop("topic_list") is True
+    assert local.pop("letters") is True
+    assert local.pop("revise_latest") is True
     assert local.pop("event_stream_transport") == "websocket-sse-v1"
     assert set(local) == {"remote", "instance_kind", "instance_role", "capabilities", "author_id"}
 
@@ -887,6 +891,132 @@ def _personal_cookie(config, *, role, source):
             "vibe_instance_authorization_revision": 41,
         },
     )
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_revoked_sign_in_stays_revoked_when_binding_changes(monkeypatch, tmp_path, historical):
+    config = _paired_config(tmp_path)
+    cookie = _personal_cookie(config, role="owner", source="owner")
+    identity = remote_access.parse_session_identity(config, cookie)
+    assert remote_access.binding_is_ready(config)
+
+    def record():
+        return remote_access_authorization_service.load_reference_record(
+            reference=identity["authorization_ref"], instance_id="inst_123", subject="user-1", now=int(time.time()),
+        )
+
+    def deny(*args, **kwargs):
+        raise remote_access.BackendRequestError(403, {"error": "access_denied"})
+
+    monkeypatch.setattr(remote_access, "_device_json_request", deny)
+    assert remote_access.resolve_current_authorization(config, identity, require_live=True).state == "revoked"
+    assert record()["claims"]["_authorization_checked_revision"] == 41
+    if historical:
+        # Released on-disk shape.
+        from storage.db import get_cached_sqlite_engine
+        with get_cached_sqlite_engine().begin() as conn:
+            conn.exec_driver_sql("UPDATE remote_access_authorizations SET authorization_state='stale'")
+    else:
+        for kind in ("organization", "personal"):
+            assert remote_access._transition_instance_binding(instance_id="inst_123", instance_kind=kind)["ready"]
+        assert record()["authorization_state"] == "revoked"
+    assert remote_access.resolve_current_authorization(config, identity, allow_refresh=False).state == "revoked"
+    fresh = _personal_cookie(config, role="owner", source="owner")
+    assert remote_access.resolve_current_authorization(config, remote_access.parse_session_identity(config, fresh)).current
+    assert record()["authorization_state"] == "current"
+    assert "_authorization_checked_revision" not in record()["claims"]
+
+
+@pytest.mark.parametrize("outcome", ["current", "revoked", "unavailable"])
+def test_personal_owner_keeps_working_during_stale_grant_refresh(monkeypatch, tmp_path, outcome):
+    config = _paired_config(tmp_path)
+    cookie = _personal_cookie(config, role="owner", source="owner")
+    identity = remote_access.parse_session_identity(config, cookie)
+    assert remote_access._transition_instance_binding(instance_id="inst_123", instance_kind="personal")["ready"]
+    entered, release = threading.Event(), threading.Event()
+    workers = []
+
+    def refresh(_config, method, suffix, payload, **kwargs):
+        workers.append(threading.current_thread())
+        entered.set()
+        assert release.wait(timeout=5)
+        if outcome == "revoked":
+            raise remote_access.BackendRequestError(403, {"error": "access_denied"})
+        if outcome == "unavailable":
+            raise remote_access.BackendRequestError(503, {})
+        return {**payload, "instance_kind": "personal", "vibe_instance_id": "inst_123", "vibe_instance_role": "owner",
+                "vibe_instance_access_source": "owner", "vibe_instance_authorization_revision": 41}
+
+    monkeypatch.setattr(remote_access, "_device_json_request", refresh)
+    try:
+        answer = remote_access.resolve_current_authorization(config, identity)
+        assert answer.current and answer.refresh_pending and entered.wait(timeout=2)
+        assert remote_access.resolve_current_authorization(config, identity).current
+        assert len(workers) == 1 and workers[0] != threading.current_thread()
+    finally:
+        release.set()
+        for worker in workers:
+            if worker != threading.current_thread():
+                worker.join(timeout=3)
+    assert not workers[0].is_alive()
+    record = remote_access_authorization_service.load_reference_record(
+        reference=identity["authorization_ref"], instance_id="inst_123", subject="user-1", now=int(time.time()),
+    )
+    assert record["authorization_state"] == ("stale" if outcome == "unavailable" else outcome)
+    result = remote_access.resolve_current_authorization(config, identity, allow_refresh=False)
+    assert result.state == ("revoked" if outcome == "revoked" else "current")
+    if outcome == "current":
+        assert "_authorization_checked_revision" not in record["claims"]
+        assert remote_access.accepted_link_account_context(config, record, binding_gate=True).can_chat
+
+
+@pytest.mark.parametrize("kind,role,source", [("personal", "owner", "email"), ("personal", "member", "email"),
+                                             ("organization", "owner", "owner"), (None, "member", "email")])
+def test_stale_grants_need_confirmation_before_grace(monkeypatch, tmp_path, kind, role, source):
+    config = _paired_config(tmp_path)
+    config.remote_access.vibe_cloud.instance_kind = kind
+    config.save()
+    cookie = remote_access.make_session_cookie(config, "user@example.com", "user-1", session_claims={
+        "vibe_instance_id": "inst_123", "vibe_instance_role": role, "vibe_instance_access_source": source,
+        "vibe_instance_authorization_revision": 41,
+    })
+    identity = remote_access.parse_session_identity(config, cookie)
+    remote_access._transition_instance_binding(instance_id="inst_123", instance_kind=kind)
+    calls = []
+
+    def unavailable(_config, method, suffix, payload, *, timeout):
+        calls.append((method, suffix, timeout))
+        raise remote_access.BackendRequestError(503, {})
+
+    monkeypatch.setattr(remote_access, "_device_json_request", unavailable)
+    assert remote_access.resolve_current_authorization(config, identity, allow_refresh=False).state == "unavailable"
+    assert not calls
+    assert remote_access.resolve_current_authorization(config, identity).state == "unavailable"
+    assert calls == [("POST", "authorization-context", 8.0)]
+
+
+def test_one_check_per_signed_in_person_after_binding_change(monkeypatch, tmp_path):
+    config = _paired_config(tmp_path)
+    people = [remote_access.parse_session_identity(config, _organization_cookie(config, subject=f"u{i}")) for i in range(3)]
+    assert remote_access.binding_is_ready(config)
+    for kind in ("personal", "organization"):
+        assert remote_access._transition_instance_binding(instance_id="inst_123", instance_kind=kind)["ready"]
+    calls = []
+
+    def refresh(_config, method, suffix, payload, *, timeout):
+        calls.append(payload["sub"])
+        return _authorization_context_response(config, payload, revision=41)
+
+    monkeypatch.setattr(remote_access, "_device_json_request", refresh)
+
+    async def check():
+        answers = await asyncio.gather(*(remote_access.resolve_current_authorization_async(config, person)
+                                         for person in [people[0]] * 20 + people[1:]))
+        assert all(answer.current for answer in answers)
+
+    asyncio.run(check())
+    assert sorted(calls) == ["u0", "u1", "u2"]
+    assert all(remote_access.resolve_current_authorization(config, person, allow_refresh=False).current for person in people)
 
 
 @pytest.mark.parametrize("entry", ["http", "terminal"])
@@ -2565,6 +2695,32 @@ def test_known_kind_without_binding_row_bootstraps_a_durable_transition(tmp_path
     assert state["instance_id"] == "inst_123"
     assert state["instance_kind"] == "personal"
     assert state["generation"] >= 1
+
+
+def test_first_binding_keeps_only_matching_grants_and_the_original_clock(monkeypatch, tmp_path):
+    config = _paired_config(tmp_path)
+    auth = remote_access_authorization_service
+    now = int(time.time())
+    cookie = _organization_cookie(config)
+    identity = remote_access.parse_session_identity(config, cookie)
+    for subject, kind in (("unknown", None), ("other", "personal")):
+        claims = _organization_claims(config)
+        if kind:
+            claims["vibe_instance_kind"] = kind
+        auth.upsert_scoped(reference=None, instance_id="inst_123", subject=subject, email=f"{subject}@example.com",
+                           scope_kind="instance", scope_ref="inst_123", authorization_state="current", claims=claims,
+                           last_checked_at=now, updated_at=now)
+
+    def record(subject):
+        return auth.load_scoped(instance_id="inst_123", subject=subject, scope_kind="instance", scope_ref="inst_123")
+
+    before = record("user-1")
+    assert auth.load_instance_binding_state() is None
+    monkeypatch.setattr(time, "time", lambda: now + 60)
+    assert remote_access.binding_is_ready(config)
+    assert record("user-1") == before
+    assert record("unknown")["authorization_state"] == record("other")["authorization_state"] == "stale"
+    assert remote_access.resolve_current_authorization(config, identity, allow_refresh=False).current
 
 
 def test_personal_to_organization_reclassification_rejects_stale_personal_row(

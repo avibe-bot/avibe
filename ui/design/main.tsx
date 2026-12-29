@@ -19,6 +19,7 @@ import { installFixedClock } from './shell/clock';
 import { apiResponses } from './shell/fixtures';
 import { designNetwork, installDesignNetwork } from './shell/network';
 import { setDeviceChannelRestartHint } from '@/lib/deviceLink';
+import { keepInboxTab } from '@/lib/inboxFilterMemory';
 import { setLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import { loadDeferredParts } from '@/components/deferredParts';
 
@@ -28,6 +29,14 @@ installDesignNetwork();
 const params = new URLSearchParams(window.location.search);
 const lang = (params.get('lang') === 'en' ? 'en' : 'zh') as DesignLang;
 void i18n.changeLanguage(lang);
+
+// Linux has no system face like a Mac's or an iPhone's: the hosted renderer installs Inter for it.
+if (/^Linux/.test(navigator.platform)) {
+  for (const font of ['--font-sans', '--font-display']) {
+    const stack = getComputedStyle(document.documentElement).getPropertyValue(font);
+    document.documentElement.style.setProperty(font, `Inter, ${stack}`);
+  }
+}
 
 declare global {
   interface Window {
@@ -56,6 +65,8 @@ async function boot() {
   designNetwork.setSockets(shown?.fixtures?.sockets);
   designNetwork.setStream(shown?.fixtures?.stream);
   designStorage.seed(shown?.fixtures?.storage);
+  // A frame's router starts at the history entry `default`.
+  if (shown?.fixtures?.inboxTab) keepInboxTab('default', shown.fixtures.inboxTab);
   // Named before the page renders, as the app's authorization boundary names it before a chat opens.
   if (shown?.fixtures?.localSnapshotReader) setLocalSnapshotPrincipal(shown.fixtures.localSnapshotReader);
   // The desktop app marks its own window before any page script runs (`isDesktopShell()`).
@@ -117,7 +128,7 @@ async function boot() {
   // The shell's notice bar after the phone link failed through every back-off on a restart-needed home.
   if (shown?.fixtures?.deviceChannelRestartHint) setDeviceChannelRestartHint(shown.fixtures.deviceChannelRestartHint);
   window.__DESIGN__ = {
-    frames: frames.map((f) => ({ id: f.id, file: f.file, title: f.title, status: f.status, width: f.width, height: f.height, themes: f.themes ?? ['light', 'dark'], hover: f.hover, click: f.click, wait: f.wait, press: f.press, drag: f.drag, keyHold: f.keyHold, reducedMotion: f.reducedMotion, browserColorScheme: f.browserColorScheme, safeArea: f.safeArea })),
+    frames: frames.map((f) => ({ id: f.id, file: f.file, title: f.title, status: f.status, width: f.width, height: f.height, themes: f.themes ?? ['light', 'dark'], hover: f.hover, hoverWait: f.hoverWait, click: f.click, wait: f.wait, press: f.press, drag: f.drag, keyHold: f.keyHold, reducedMotion: f.reducedMotion, browserColorScheme: f.browserColorScheme, safeArea: f.safeArea })),
     unfixtured: () => designNetwork.unfixtured(),
     quiet: () => designNetwork.quiet(),
     // Click selectors name copy by key (`{t:<key>}`); the page resolves it in the frame's language.

@@ -61,6 +61,17 @@ def parse_address(value: str) -> SendAddress:
     return SendAddress(name, int(suffix))
 
 
+def parse_todo(value: str) -> tuple[SendAddress, int]:
+    """product/50414 names the partner's to-do there, product/50414-1 the first one the user put on that message."""
+    ref, dash, n = value.strip().rpartition("-")
+    if not (dash and re.fullmatch(r"[1-9][0-9]{0,8}", n) and re.search(r"/[1-9][0-9]*$", ref)):
+        ref, n = value, "0"
+    address = parse_address(ref)
+    if type(address.answers) is not int:
+        raise AddressError("wrong_answer", address.name)
+    return address, int(n)
+
+
 def unknown_address(conn: Connection, *, authorization_context=None) -> dict:
     """Same refusal for a missing or inaccessible target. Only expose public roster handles."""
     from core.bots import list_visible_bots_in
@@ -99,6 +110,17 @@ def sender_address(conn: Connection, session_id: str) -> str:
     return session_id
 
 
+#: ``vibe agent run --bot X`` and ``--session-id X``, with ``--queue`` or without: a script can call them once a year, on the day
+#: something is on fire. Through 3.2.15 and 3.2.16 their words arrive by ``vibe send``, and who reads them is told. Then this
+#: goes out, and they are refused like the other old forms (Product, 2026-12-28).
+OLD_SEND_GONE_FROM = "3.2.17"
+
+
+def old_send_fact(command: str) -> str:
+    """What stands in the line above words that came by an old command. Mostly its reader owns the script, and can mend it."""
+    return f"sent with an old command, gone from {OLD_SEND_GONE_FROM}: {command}"
+
+
 def send_arguments(arguments: dict) -> tuple[str, dict]:
     """Strict IPC shape before filling the shared Agent Run defaults.
 
@@ -111,6 +133,12 @@ def send_arguments(arguments: dict) -> tuple[str, dict]:
         arguments = {k: v for k, v in arguments.items() if k != 'later'} | {'queue': False}
     if arguments.get('reopen') is True and 'speech_call' in arguments:
         arguments = {k: v for k, v in arguments.items() if k != 'reopen'}
+    if 'todo' in arguments:  # Only words said in a room of its own can be one (``speech_route``).
+        todo = arguments['todo']
+        if (not isinstance(todo, dict) or todo.keys() != {'line', 'hurry'} or not isinstance(todo['line'], str)
+                or todo['hurry'] not in (None, 'urgent', 'later')):
+            raise ValueError('Invalid Agent Run arguments')
+        arguments = {k: v for k, v in arguments.items() if k != 'todo'}
     if 'speech_call' in arguments or 'operation_key' in arguments:
         key, call = arguments.get('operation_key'), arguments.get('speech_call')
         if (not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key)

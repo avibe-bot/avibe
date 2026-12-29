@@ -194,8 +194,6 @@ async def test_stalled_probe_does_not_block_menu_or_relabel_its_reply(tmp_path, 
 
 @pytest.mark.asyncio
 async def test_claude_preserves_aliases_even_when_they_resolve_to_one_id(monkeypatch, tmp_path):
-    import claude_agent_sdk
-
     monkeypatch.setenv("HOME", str(tmp_path))
 
     class Client:
@@ -219,7 +217,7 @@ async def test_claude_preserves_aliases_even_when_they_resolve_to_one_id(monkeyp
                 ],
             }
 
-    monkeypatch.setattr(claude_agent_sdk, "ClaudeSDKClient", Client)
+    monkeypatch.setattr("modules.claude_sdk_compat.ClaudeSDKClient", Client, raising=False)
     settings = SimpleNamespace(cli_path="/fixture/claude")
     controller = SimpleNamespace(agent_auth_service=SimpleNamespace(_disconnect_claude_probe_client=AsyncMock()))
     rows = await discover(

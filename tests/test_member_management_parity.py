@@ -22,7 +22,7 @@ from config.v2_settings import BindCode, ChannelSettings, GuildSettings, Setting
 from storage.importer import ensure_sqlite_state
 from tests.vault_record_helpers import create_fixture_secret
 from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_peer, remote_session_cookie
-from vibe import api, internal_client, remote_access, ui_server
+from vibe import api, internal_client, local_caller, remote_access, ui_server
 from vibe.authorization import (
     AuthorizationContext,
     InstanceAuthorizationError,
@@ -57,6 +57,8 @@ def management_http(tmp_path, monkeypatch):
     monkeypatch.setattr(internal_client, "reconcile_platforms", reconciled)
     monkeypatch.setattr(internal_client, "reconcile_agent_backends", reconciled)
     monkeypatch.setattr(ui_server, "_ensure_remote_access_monitoring", lambda *args: None)
+    # No socket here, so nobody to look at: the user's own browser. Who else it could be is asked in tests/test_local_caller.py.
+    monkeypatch.setattr("vibe.local_caller.local_caller", lambda *args: local_caller.Caller("browser"))
 
     def connect(role="member", *, organization_role="member", authenticated=True, access_source=None):
         client = ui_server.app.test_client()
@@ -113,11 +115,14 @@ def test_vault_passkey_reset_requires_owner_before_dispatch(management_http):
     assert settings.status_code == 200
     passkey = settings.get_json()["passkey"]
     assert passkey["is_owner"] is False and passkey["can_reset"] is False
-    assert passkey["reset_blocked_reason"] == "not_owner"
-    for request in (member, management_http("viewer")):
-        denied = request("POST", "/api/vault/passkey/reset", payload={})
-        assert denied.status_code == 403 and denied.get_json()["required_role"] == "owner"
-        assert denied.headers["Cache-Control"] == "no-store"
+    assert "keys" not in passkey and "single_key_notice_dismissed" not in passkey
+    for request in (member, management_http("viewer"), management_http("editor")):
+        for suffix in ("reset", "verified", "drifted", "change/begin", "change/authorize", "change/stage",
+                       "change/commit", "change/revoke", "change/cancel"):
+            denied = request("POST", "/api/vault/passkey/" + suffix, payload={})
+            assert denied.status_code == 403 and denied.get_json()["required_role"] == "owner"
+            assert denied.headers["Cache-Control"] == "no-store"
+        assert request("PATCH", "/api/vault/settings", payload={"single_key_notice_dismissed": True}).status_code == 403
     assert management_http("owner")("POST", "/api/vault/passkey/reset", payload={}).status_code == 200
 
 
@@ -348,7 +353,20 @@ def test_complete_registered_api_management_inventory():
     # + 1 Viewer message versions read, gated by the projected transcript row.
     # + 1 Owner-only Vault passkey unlock diagnostic ingress (POST /api/vault/passkey-diagnostics).
     # + 1 Member reaction on a message of a chat he may write in.
-    assert len(endpoints) == 531
+    # + 1 list of the letters he may read (Owner in his own browser; the same check and the same letters as the pages that open them).
+    # + 1 owner's wish for a large file of a letter, under the same check.
+    # + 1 the owner's word whether an Avibe in his account is his, under the check of the friends.
+    # + 1 Scoped empty-topic silent discard (DELETE /api/sessions/{session_id}/empty).
+    # Three Owner-only custody actions: revoke, verified, drifted.
+    # - 2 Retired experimental.topic-list toggle (GET/PUT /api/settings/experimental/topic-list; Step 1a always ON).
+    # + 4 shared to-do and private keep reads and writes.
+    # + 3 his mail by threads: the list, one open thread, and up to where he has seen it.
+    # + 1 his answer to a mail that waits for 「发送」.
+    assert len(endpoints) == 544
+    assert ("GET", "/api/settings/experimental/topic-list") not in endpoints
+    assert ("PUT", "/api/settings/experimental/topic-list") not in endpoints
+    assert ("DELETE", "/api/sessions/{session_id}/empty") in endpoints
+    assert http_authorization_policy("DELETE", "/api/sessions/ses_test/empty").minimum_role == "member"
     assert ("GET", "/api/topic-list/search") in endpoints
     assert http_authorization_policy("GET", "/api/topic-list/search").minimum_role == "viewer"
     assert ("GET", "/api/sessions/{session_id}/messages/{message_id}/versions") in endpoints
@@ -478,6 +496,9 @@ def test_complete_registered_api_management_inventory():
         ("POST", "/api/vault/passkey/change/stage"),
         ("POST", "/api/vault/passkey/change/commit"),
         ("POST", "/api/vault/passkey/change/cancel"),
+        ("POST", "/api/vault/passkey/change/revoke"),
+        ("POST", "/api/vault/passkey/verified"),
+        ("POST", "/api/vault/passkey/drifted"),
         ("POST", "/api/vault/authz/factors/webauthn/options"),
         ("POST", "/api/vault/authz/factors/webauthn"),
         ("POST", "/api/vault/secrets/{name}/upgrade-protection/challenge"),
@@ -539,6 +560,10 @@ def test_complete_registered_api_management_inventory():
         "GET /api/topic-list/page": "viewer",
         "GET /api/topic-list/search": "viewer",
         "GET /api/topic-list/row/example": "viewer",
+        "GET /api/todos": "member",
+        "PUT /api/sessions/example/messages/example/todo": "member",
+        "GET /api/keeps": "viewer",
+        "PUT /api/sessions/example/messages/example/keep": "viewer",
         "GET /api/sessions/example/messages/find": "viewer",
         "GET /api/sessions/example/messages/example/versions": "viewer",
         "GET /api/media/example/thumb": "viewer",

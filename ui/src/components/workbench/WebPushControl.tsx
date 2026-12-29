@@ -15,9 +15,10 @@ import {
   type WebPushReconcileStatus,
   type WebPushSupportState,
 } from '@/lib/webPush';
-import { hasNativeCapability, nativePushStatus } from '@/lib/native';
+import { hasNativeCapability, isAndroidNativeShell, nativePushStatus } from '@/lib/native';
 import { onPageReactivated } from '@/lib/pageActivity';
 import { normalBlockedKey } from './webPushNormalBlocked';
+import { AndroidNotificationControl } from './AndroidNotificationControl';
 
 type Status = 'checking' | WebPushReconcileStatus;
 type DisableFeedback = 'not_saved';
@@ -45,7 +46,7 @@ async function permissionWasRefused(error: unknown): Promise<boolean> {
   return typeof Notification !== 'undefined' && Notification.permission === 'denied';
 }
 
-export const WebPushControl: React.FC = () => {
+const BrowserOrIosPushControl: React.FC = () => {
   const { t } = useTranslation();
   const api = useApi();
   const { capabilities } = useInstanceAuthorization();
@@ -329,3 +330,7 @@ export const WebPushControl: React.FC = () => {
     </div>
   );
 };
+
+export const WebPushControl: React.FC = () => (
+  isAndroidNativeShell() ? <AndroidNotificationControl /> : <BrowserOrIosPushControl />
+);

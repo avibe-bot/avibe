@@ -776,7 +776,9 @@ IM 频道或话题，请用 `--create-session`（或 `--create-session-per-run`�
 
 新建周期命令不需要传失败处理参数。第一次失败只记入运行历史；同一错误连续出现第二次，Avibe 会交给创建任务的会话，也可以用 `--session-id` 指定维护会话。没有维护会话或交接失败时，改发失败通知。之后同错不重复报告；运行成功后清除记录，换一种错误则重新计数。一次性命令失败立即通知。
 
-显式指定 `--on-failure none` 仍然每次失败都发通知；`--on-failure agent` 仍然每次都启动 Agent。已有任务保留原策略：旧版本没有区分省略参数和显式指定 `none`。
+Agent 定时任务错过时间超过五分钟（Avibe 停着、电脑睡眠或触发丢失），会在 Avibe 恢复后补跑一次；错过多少次都只补一次，并告诉 Agent 原定时间和错过的次数。停得久了，补跑会分批开始。命令超过五分钟不补跑：周期命令每次中断记一次失败，按失败处理设置报告；一次性命令记为失败并发通知。Watch 不受影响。
+
+显式指定 `--on-failure none` 只把失败记入运行历史，不发任何通知；`--on-failure agent` 仍然每次都启动 Agent。已有任务保留原策略：旧版本没有区分省略参数和显式指定 `none`。
 
 `vibe task update` 可以修改命令任务的
 `--shell`、argv、`--timeout` 或 `--cwd`，但在 message 形态与 command 形态之间切换、
@@ -824,6 +826,12 @@ vibe send --withdraw product/50415
 vibe send --edit topk7m2x9qf4c/50441 <<'MSG_END'
 The second draft is ready.
 MSG_END
+vibe send product --todo '选 A 还是 B' <<'MSG_END'
+A 便宜，B 明天就能到。选哪个？
+MSG_END
+vibe send --done product/50414 <<'MSG_END'
+你选了 A。
+MSG_END
 ```
 
 - `ADDRESS` 可以是伙伴的 handle（`product`）、Session id（`sesr3l8q5w2n7`），或
@@ -850,18 +858,31 @@ MSG_END
 - 伙伴也用这条命令对用户说话：在主对话（`product`）或自己的某个[话题](#vibe-topic)里。
   这时 `ADDRESS/NUMBER` 表示引用那条消息。Watch 或 Task 自带的命令不会对用户说话：它用 handle
   或 id 发给所属 Session 的内容会唤醒那个 Session。
+- 伙伴也用它在绑定给自己的聊天软件房间里说话：Slack、Discord、Telegram、飞书或微信的群、话题串或私聊。地址写在来自那里的输入
+  第一行，`[Topic discord::channel::840512723741966396/50433, IM discord channel="tea" sender="Alex"<7> role=member, not your user, ...]`，
+  带着那条消息的编号。编号属于它的房间：配上另一个房间的地址，什么都不发。Telegram 会引用那条消息，Slack 和飞书在它的话题串里
+  回答。文件和图片（`[名称](file:///路径)`、`![名称](file:///路径)`）跟在文字后面发出，软件有图片方式的就按图片发；大小上限以各软件
+  自己的为准。软件不收的会连同原因一起点名；软件没有明确答复时，不会再发第二遍。每发一部分之前都会重新检查绑定。发到那里的内容
+  不能从这里修改或撤回。
 - 用户已经结束的话题先不收：命令打印是谁在什么时候结束的，什么都不发。用户问过的事，回答仍然属于那个话题：
   加 `--reopen` 再发一次，话题带着回答回到用户的列表里，显示为未读。
 - `--edit ADDRESS/NUMBER` 用标准输入里的文字就地替换伙伴对用户说的最新一条消息，编号不变，不通知
   任何人。用户在它下面写了新消息之后就不能再改；带文件、图片或卡片的消息不能改。发给伙伴或 Session
   的消息不能改。改掉的旧内容仍能从消息下面的「改过」里看到，要去掉就用 `--withdraw`。
+- `--todo LINE` 把这条消息放进用户的待办，直到事情办完；`LINE` 用一行说清用户要做什么，最多 200 个字符。用在
+  用户让伙伴记下的事，和只有用户能做、能定，而伙伴没有它就走不下去的事上；已经有卡片在等用户的，不再放一条。带按钮的
+  消息本身不算待办，通报一律不算。`--urgent` 表示今天不办会出问题，`--no-rush` 表示放一周也没关系。只有伙伴自己在
+  页面上的对话里的消息能进待办。写成 `ADDRESS/NUMBER`，而这个编号是伙伴自己一条还没划掉的待办时，新的一条顶替旧的。
+- `--done ADDRESS/NUMBER` 把一条待办划掉，理由从标准输入给，用户能看到。用户回答了并不会自动划掉。用户自己放进待办的，
+  编号是 `ADDRESS/NUMBER-1`、`-2`，依次往后：伙伴可以划掉，也可以用 `--edit ADDRESS/NUMBER-1 --todo LINE`
+  给它一行更清楚的话，消息本身不变。`vibe topic` 列出还没划掉的。
 - `--withdraw ADDRESS/NUMBER` 撤回一条消息：在话题里是伙伴自己的最新一条，条件同上；在别处是对方
   尚未收到的一条，并清除其正文。重复撤回会提示已经撤回，无法撤回时会区分对方已收到、正在投递中或投递结果
   不明确三种情况。信件只能在离开本机 Avibe 前撤回。
 
 ### `vibe topic`
 
-伙伴与用户的话题：有标题、有各自消息的房间。需要正在运行的服务，并且已打开话题。伙伴可以新建和修改自己的
+伙伴与用户的话题：有标题、有各自消息的房间。需要正在运行的服务。伙伴可以新建和修改自己的
 话题，也可以阅读用户的其他伙伴的话题。为只能查看这台 Avibe 的人运行的 Turn 会被拒绝。
 
 ```bash
@@ -877,7 +898,9 @@ vibe topic title topk7m2x9qf4c 'Voice cards'
 vibe topic title topk7m2x9qf4c 'Voice cards' --if-untitled
 vibe topic move topk7m2x9qf4c --project avibe
 vibe topic move topk7m2x9qf4c --no-project
-vibe topic archive topk7m2x9qf4c
+vibe topic end topk7m2x9qf4c <<'MSG_END'
+两份草稿都合并了。
+MSG_END
 vibe topic restore topk7m2x9qf4c
 ```
 
@@ -890,7 +913,10 @@ vibe topic restore topk7m2x9qf4c
   其他人能阅读的项目，他们也能读到这个话题，回答里会说明。
 - `title` 给伙伴自己的话题起名。加上 `--if-untitled` 时，只在用户和伙伴都尚未起名时写入；
   否则报告未修改并显示保留的原标题。
-- `archive` 结束一个话题：它离开列表，消息都保留；`restore` 把它放回来。伙伴往已结束的话题里写消息，或在消息里链接到它时，
+- `end` 问用户这个话题能不能结束：用户在话题里或待办里按按钮决定，并看到从标准输入给的那一句理由。只有用户能结束话题。
+  话题里还有没划掉的待办时不能问；用户选了「还要聊」之后，要等用户在那里又写了新的话才能再问。第二次问会顶替第一次。
+  两个按钮都不会让伙伴开工，伙伴在用户下一次说话时读到结果。以前用来结束话题的 `archive` 现在只提示这条新命令，什么都不做。
+- 结束的话题离开列表，消息都保留；`restore` 把它放回来。伙伴往已结束的话题里写消息，或在消息里链接到它时，
   命令会说明是谁在什么时候结束的。
 - 消息里的 `#<topk7m2x9qf4c>` 会显示为通往这个话题的链接。
 - 伙伴请求密钥、审批或浏览器标签页时，卡片出现在用户在当前 Turn 里最后对它说话的地方；用户没有说话时在主聊天。
@@ -1001,10 +1027,16 @@ Session 或 fork）设置模型，该 Session 之后的轮次会沿用它。
 才建的后台工作、Watch 或一次性 Task，就不算闲着。周期性的 Task 和更早的 Watch 不算。三个或更多 Session
 围成一圈、只在等下一个时，每一个都算闲着。本身就是回答的消息不开新事。
 
-下面这些写法已经去掉。每一个都会输出一行现在该用的命令，退出码为 2，什么都不启动：
-`--bot`、`--session-id` 和 `--queue`（现在是 `vibe send`，`--queue` 对应 `--when next`）、
-`--sync` 和 `--wait-timeout`、`--callback`、`--callback-session-id` 和 `--no-callback`。
-`vibe vault` 的 `--no-callback` 是另一个参数，保持不变。
+下面这些是旧写法：
+
+- `--bot` 和 `--session-id`，带不带 `--queue`、`--no-reply` 都一样：现在是 `vibe send`
+  （`--queue` 对应 `--when next`）。到 3.2.16 为止话仍然会送到，走的是同一条路；标准错误里会
+  写出现在该用的命令，收到的一方也会看到这是用旧命令发来的。从 3.2.17 起会被拒绝。
+- `--sync` 和 `--wait-timeout`：什么都没发出之前就拒绝，输出现在该用的命令，退出码为 2，
+  因为回答会以消息的形式送来。
+- `--callback`、`--callback-session-id` 和 `--no-callback`，以及新 Session 上的 `--queue`、
+  `--no-reply`：已经不起作用，标准错误里会有一行说明。`vibe vault` 的 `--no-callback` 是
+  另一个参数，保持不变。
 
 如果希望 Run 结束后释放新 Session 的 Agent runtime，同时保留 Session、transcript 和 Run
 记录，可以使用 `--close-after`。

@@ -84,6 +84,11 @@ function LocationSpy() {
   );
 }
 
+/** A friend's rare acts stand behind ⋯ at the right end of the card's head. */
+function openCardMenu() {
+  fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
+}
+
 function renderContacts(options: {
   initialEntry?: string;
   letters?: boolean;
@@ -589,13 +594,15 @@ describe('ContactsPage Friends slice', () => {
     // #14: First-day invite hint stays visible when only own second Avibes are friends!
     expect(screen.getByText(/把一位伙伴的地址告诉朋友或同事/)).toBeTruthy();
 
-    // Ordinary own second Avibe: NO 「不再是好友」 button.
+    // Ordinary own second Avibe: NO 「不再是好友」, so nothing stands behind a ⋯ and there is none.
     fireEvent.click(screen.getByRole('button', { name: /歪比/ }));
     expect(screen.getByText('你另一台 Avibe 上的伙伴 · 我的另一台')).toBeTruthy();
-    expect(screen.queryByRole('button', { name: '不再是好友' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '更多操作' })).toBeNull();
 
-    // Stopped own second Avibe: HAS 「不再是好友」 button, removing works, and `find` then returns `found`!
+    // Stopped own second Avibe: HAS 「不再是好友」, with the notice that asks for it (so not behind a ⋯);
+    // removing works, and `find` then returns `found`!
     fireEvent.click(screen.getByRole('button', { name: /旧测试机/ }));
+    expect(screen.queryByRole('button', { name: '更多操作' })).toBeNull();
     const removeBtn = screen.getByRole('button', { name: '不再是好友' });
     expect(removeBtn).toBeTruthy();
     await act(async () => {
@@ -920,14 +927,19 @@ describe('ContactsPage Friends slice', () => {
       },
     });
     apiFetchMock.mockImplementation(async (path, init) => {
+      const thread = {
+        id: 'l1', subject: '', partner: { bot: 'product', name: '产品伙伴', address: 'product@studio' }, box: 'all', reason: null, deleteOn: null, unread: false,
+        people: [{ kind: 'friend', id: 'fr_a', name: 'Friend A', address: 'qa@harbor', proven: true, known: null }], count: 1, files: false, asks: null,
+        newest: { id: 'l1', at: '2026-12-24T14:00:00Z', mine: false, text: 'A letter' },
+      };
+      if (path.startsWith('/api/mail/threads?')) {
+        return Response.json({ more: null, tabs: { strangers: false }, threads: path.includes('card=fr_a') ? [thread] : [] });
+      }
+      if (path === '/api/mail/threads/thread?id=l1') {
+        return Response.json({ ...thread, earlier: null, last: 'l1', blockable: false, letters: [{ ...thread.newest, who: thread.people[0], files: [], missing: [], more_missing: 0 }] });
+      }
       const res = await server.handleRequest(path, init);
       if (res) return res;
-      if (path === '/api/mail/friends/read?id=fr_a&bot=product') {
-        return Response.json({
-          id: 'l1', mine: false, partner: { bot: 'product', name: null }, friend: { address: 'qa@harbor', name: 'Friend A' },
-          address: 'qa@harbor', at: '2026-12-24T14:00:00Z', subject: '', text: 'A letter', state: null, older: null, more: 0,
-        });
-      }
       if (path === "/api/mail/mailboxes") {
         return new Response(JSON.stringify({ available: true, avibe: "studio", bots: [] }), {
           status: 200,
@@ -981,7 +993,7 @@ describe('ContactsPage Friends slice', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
     // 4. #12 Phone history navigation:
-    // list (key L) -> partner card (depth 1) -> their letters (2) -> the friend's card (3) -> `< 通讯录` jumps back 3 steps to key L!
+    // list (key L) -> partner card (depth 1) -> their letters (2) -> one of them (3) -> back to them, to the card, and to key L.
     cleanup();
     renderContacts({ initialEntry: '/contacts', letters: true, isDesktop: false });
     await waitFor(() => expect(screen.getByText('产品伙伴')).toBeTruthy());
@@ -989,13 +1001,15 @@ describe('ContactsPage Friends slice', () => {
     fireEvent.click(screen.getByRole('link', { name: /产品伙伴/ }));
     await waitFor(() => expect(screen.getByText('在和谁来往')).toBeTruthy());
     fireEvent.click(document.querySelector('[data-contact-handle="partner-dealing:fr_a"]')!.closest('button')!);
-    expect(await screen.findByText('A letter')).toBeTruthy();
-    expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?friend=fr_a&with=product');
-    fireEvent.click(screen.getByRole('button', { name: 'qa@harbor' }));
-    expect(screen.getByRole('heading', { name: 'Friend A' })).toBeTruthy();
-    expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?friend=fr_a');
+    await waitFor(() => expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?view=mail&friend=fr_a&with=product'));
+    fireEvent.click(await waitFor(() => screen.getByText('A letter').closest('button')!));
+    expect(await screen.findByRole('button', { name: 'Friend A' })).toBeTruthy(); // The letter's head names the friend.
+    fireEvent.click(screen.getByRole('button', { name: '邮件' }));
+    await waitFor(() => expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?view=mail&friend=fr_a&with=product'));
+    fireEvent.click(await screen.findByRole('button', { name: '产品伙伴' })); // The list's way back names the card it came from.
+    await waitFor(() => expect(screen.getByRole('heading', { name: '产品伙伴' })).toBeTruthy());
 
-    // Clicking `< 通讯录` jumps straight back over BOTH cards to the original list entry (same key, no duplicate list!).
+    // Clicking `< 通讯录` leads to the original list entry (same key, no duplicate list!).
     fireEvent.click(screen.getByRole('button', { name: '通讯录' }));
     expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts');
     expect(screen.getByTestId('location-spy').getAttribute('data-key')).toBe(originalListKey);
@@ -1003,6 +1017,7 @@ describe('ContactsPage Friends slice', () => {
     // Phone removal leaves NO duplicate list in history (pops back to originalListKey!).
     fireEvent.click(screen.getByRole('button', { name: /Friend A/ }));
     expect(screen.getByRole('heading', { name: 'Friend A' })).toBeTruthy();
+    openCardMenu();
     fireEvent.click(screen.getByRole('button', { name: '不再是好友' }));
     await waitFor(() => expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts'));
     expect(screen.getByTestId('location-spy').getAttribute('data-key')).toBe(originalListKey);
@@ -1068,6 +1083,7 @@ describe('ContactsPage Friends slice', () => {
     // releasing A's removal must NOT close B's card or unmount B's edit dialog!
     const heldRemove1 = server.pauseNext('remove');
     fireEvent.click(screen.getByRole('button', { name: /Friend A/ }));
+    openCardMenu();
     fireEvent.click(screen.getByRole('button', { name: '不再是好友' }));
     await heldRemove1.entered;
 
@@ -1091,6 +1107,7 @@ describe('ContactsPage Friends slice', () => {
     // A2: Start removing Friend B (paused), navigate to `/chat/ses_main` (unmounting ContactsPage),
     // then release removal: user MUST stay on `/chat/ses_main` (never pulled back to `/contacts`)!
     const heldRemove2 = server.pauseNext('remove');
+    openCardMenu();
     fireEvent.click(screen.getByRole('button', { name: '不再是好友' }));
     await heldRemove2.entered;
 
@@ -1263,7 +1280,8 @@ describe('ContactsPage Friends slice', () => {
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(screen.getByRole('button', { name: '不再是好友' })).toBeTruthy();
+    // A friend's card now: its ⋯ (不再是好友 stands behind it) and 改名字和备注.
+    expect(screen.getByRole('button', { name: '更多操作' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '改名字和备注' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '撤回申请' })).toBeNull();
 

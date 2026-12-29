@@ -14,6 +14,7 @@ from core.audio_asr import (
 )
 from core.agent_input import AgentInputMetadata, OwnerReply, harness_hints, harness_label, harness_members, is_voice_input, is_workbench_owner
 from core.input_source import IM_PLATFORMS, source_label
+from core.closing_slip import NET
 from core.backend_failure import (
     CONTINUE_ON_VIBEY_NEXT_STEP,
     emit_backend_failure,
@@ -224,13 +225,18 @@ class MessageHandler(BaseHandler):
             ):
                 return None
 
+            active_thread_id = resolve_context_thread_id(context) or context.thread_id
+            inline_stop = is_human and not durable_delivery_owned and active_thread_id and control_message.strip().lower() in {"stop", "/stop"}
             if (not durable_delivery_owned and (is_human or implicit_scheduled_agent(context))
                     and resolve_context_platform(context) not in {"", "avibe"}):
                 handle = await asyncio.to_thread(bound_bot_handle, context, self._get_settings_manager(context))
                 if handle:
+                    if inline_stop:
+                        await self.controller.command_handler.handle_partner_stop(context, handle)
+                        return None
                     if not durable_ingress_enabled or not context.message_id:
                         raise BotRoute("bot_route")
-                    if control_message.strip().lower() in {"stop", "/stop"} or (not message.strip() and not context.files):
+                    if not message.strip() and not context.files:
                         return None
                     try:
                         await self._deliver_bot_input(context, handle, message)
@@ -277,14 +283,7 @@ class MessageHandler(BaseHandler):
 
             # Skip automatic cleanup; receiver tasks are retained until shutdown
 
-            # Allow "stop" shortcut inside Slack threads
-            active_thread_id = resolve_context_thread_id(context) or context.thread_id
-            if (
-                is_human
-                and not durable_delivery_owned
-                and active_thread_id
-                and control_message.strip().lower() in ["stop", "/stop"]
-            ):
+            if inline_stop:
                 if durable_ingress_enabled and not self._claim_native_human_event(
                     context
                 ):
@@ -1238,7 +1237,7 @@ class MessageHandler(BaseHandler):
             admit_input,
         )
         from core.session_turns import DeliveryRequest
-        from storage import message_deliveries, messages_service
+        from storage import message_deliveries, message_quotes, messages_service
         from storage.agent_session_rows import reserve_write_lock
         from storage.db import get_cached_sqlite_engine
         from core.im_input import im_address, im_origin
@@ -1299,6 +1298,9 @@ class MessageHandler(BaseHandler):
                     content = {"text": display_text}
                     if attachment_refs:
                         content["attachments"] = attachment_refs
+                    button_of = (context.platform_specific or {}).get("button_of")
+                    if button_of and (quoted := message_quotes.pressed_in_app(conn, session_id, platform, button_of)):
+                        content[message_quotes.KEY] = quoted
                     envelope = InputEnvelope(
                         session_id=session_id,
                         scope_id=scope_id,
@@ -1754,6 +1756,7 @@ class MessageHandler(BaseHandler):
             # Every input no person typed names its sender, from its dispatch provenance.
             spec = context.platform_specific or {}
             return AgentInputMetadata(harness_source=harness_label(spec), harness_hints=harness_hints(spec), harness_members=harness_members(spec),
+                                      harness_late_warning=spec.get('harness_late_warning') is True,
                                       speaks_by_send=spec.get('speaks_by_send') is True,
                                       plans=tuple(spec.get('plan_lines') or ()), place=spec.get('topic_place'),
                                       system_authored=spec.get('system_authored_input') is True)
@@ -1761,12 +1764,18 @@ class MessageHandler(BaseHandler):
         metadata = spec.get("message_metadata")
         admission = spec.get("delivery_admission_context") or {}
         origin = admission.get("im_origin") if context.platform in IM_PLATFORMS else None
+        surface = admission.get("surface_request") if context.platform == "avibe" else None
+        surface = ((surface["kind"], surface["display_name"])
+                   if isinstance(surface, dict) and isinstance(surface.get("kind"), str)
+                   and isinstance(surface.get("display_name"), str) else None)
         return AgentInputMetadata(
             im_origin=origin,
-            user_id=context.user_id,
+            # The line for words that are lost is from nobody. A comment on a page names its kind here (``show_annotation``).
+            user_id=None if spec.get("delivery_source") == "harness" and spec.get("author_name") == NET else context.user_id,
             user_name=await self._input_user_name(context),
             workbench_owner=is_workbench_owner(context.platform, context.user_id, metadata),
             voice=is_voice_input(metadata),
+            surface=surface,
             replies=OwnerReply.batch(spec.get('owner_reply_facts')) if context.platform == 'avibe' else (),
             source=source_label(metadata, context.platform),
             room=spec.get("room_input"),
@@ -1984,6 +1993,7 @@ class MessageHandler(BaseHandler):
                     reply_payload = dict(context.platform_specific or {})
                     if quick_reply_echo_id:
                         reply_payload["processing_indicator_message_id"] = quick_reply_echo_id
+                    reply_payload["button_of"] = str(remove_target_message_id or "")  # The message it stands on, which it quotes.
                     context_for_reply = MessageContext(
                         user_id=context.user_id,
                         channel_id=context.channel_id,
@@ -2017,13 +2027,7 @@ class MessageHandler(BaseHandler):
             if not self.session_handler:
                 raise RuntimeError("Session handler not initialized")
 
-            base_getter = getattr(self.session_handler, "get_base_session_id", None)
-            working_path: Optional[str] = None
-            composite_key: Optional[str] = None
-            if callable(base_getter):
-                base_session_id = base_getter(context)
-            else:
-                base_session_id, working_path, composite_key = self.session_handler.get_session_info(context)
+            base_session_id = self.session_handler.get_base_session_id(context)
             session_key = self._get_session_key(context)
             manager = getattr(self.controller, "session_turns", None)
             cancel = getattr(manager, "cancel", None)
@@ -2094,21 +2098,12 @@ class MessageHandler(BaseHandler):
                 except Exception as send_error:
                     logger.error(f"Failed to send inline stop error message: {send_error}", exc_info=True)
                 return True
-            if working_path is None:
-                resolve_target = getattr(self.controller, "resolve_agent_run_target", None)
-                working_path_getter = getattr(self.session_handler, "get_working_path", None)
-                if callable(resolve_target):
-                    working_path = resolve_target(
-                        context,
-                        base_session_id=base_session_id,
-                        create_session=False,
-                    ).workdir
-                    composite_key = f"{base_session_id}:{working_path}"
-                elif callable(working_path_getter):
-                    working_path = working_path_getter(context)
-                    composite_key = f"{base_session_id}:{working_path}"
-                else:
-                    base_session_id, working_path, composite_key = self.session_handler.get_session_info(context)
+            working_path = self.controller.resolve_agent_run_target(
+                context,
+                base_session_id=base_session_id,
+                create_session=False,
+            ).workdir
+            composite_key = f"{base_session_id}:{working_path}"
             agent_name = self.controller.resolve_agent_for_context(context)
             from dataclasses import replace
 

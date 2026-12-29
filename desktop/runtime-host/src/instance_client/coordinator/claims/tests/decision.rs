@@ -44,7 +44,13 @@ impl ClientView for NoPlatform {
         panic!("private decision broadcast")
     }
     fn invalidate(&self, _: u64) {}
-    async fn commit(&self, _: Epoch, _: ClientTarget, _: Vec<cookie::Cookie<'static>>) -> Result<()> {
+    async fn commit(
+        &self,
+        _: Epoch,
+        _: ClientTarget,
+        _: Vec<cookie::Cookie<'static>>,
+        _: crate::instance_client::transport::NativeRendezvous,
+    ) -> Result<()> {
         panic!("unexpected view commit")
     }
     async fn restore(

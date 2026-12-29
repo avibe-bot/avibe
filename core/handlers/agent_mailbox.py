@@ -14,11 +14,20 @@ from storage.background_turn_runs import run_update_event_transaction
 
 
 def execute_box(operation: str, args: Namespace, invocation) -> dict:
+    result = _execute_box(operation, args, invocation)
+    if operation == 'outbox.withdraw' and result.get('letter') and result['ok'] and not result['already']:
+        from core.inbox_events import publish_mail_friends_updated
+
+        publish_mail_friends_updated()  # A card that asks its user for this very letter may stand open.
+    return result
+
+
+def _execute_box(operation: str, args: Namespace, invocation) -> dict:
     listing = operation in ('inbox.list', 'outbox.list')
     if listing:
         valid = (vars(args).keys() == {'address', 'q', 'all'} and type(args.all) is bool
                  and (args.q is None or isinstance(args.q, str) and len(args.q) <= 4096))
-    elif operation == 'inbox.read':
+    elif operation in ('inbox.read', 'inbox.fetch'):
         valid = vars(args).keys() == {'address'}
     elif operation == 'inbox.wait':
         valid = vars(args).keys() == {'address', 'after'} and (args.after is None or type(args.after) is int and 0 <= args.after < 2**63)
@@ -42,6 +51,8 @@ def execute_box(operation: str, args: Namespace, invocation) -> dict:
         bot = mail_box.caller(conn, sid)
         address, number = getattr(args, 'address', None), None
         letters_only = bot and isinstance(address, str) and '@' in address
+        if operation == 'inbox.fetch' and not bot:
+            return dict(ok=False, code='no_letters')
         if operation == 'inbox.wait' and (not bot or address is not None and not letters_only):
             return dict(ok=False, code='invalid_address' if bot else 'no_letters')
         if letters_only:
@@ -53,7 +64,7 @@ def execute_box(operation: str, args: Namespace, invocation) -> dict:
         elif address is not None:
             if not isinstance(address, str) or not re.fullmatch(r'[a-zA-Z0-9_.*\-/]{1,256}', address):
                 return dict(ok=False, code='invalid_address')
-            if operation == 'inbox.read' and re.fullmatch('[1-9][0-9]{0,18}', address) and int(address) < 2**63:
+            if operation in ('inbox.read', 'inbox.fetch') and re.fullmatch('[1-9][0-9]{0,18}', address) and int(address) < 2**63:
                 number, address = int(address), None
             elif '*' not in address:
                 try:
@@ -63,8 +74,12 @@ def execute_box(operation: str, args: Namespace, invocation) -> dict:
                 number, address = parsed.answers, parsed.name
             elif '/' in address or operation == 'outbox.withdraw':
                 return dict(ok=False, code='invalid_address')
-            if number and operation != 'inbox.read':
+            if number and operation not in ('inbox.read', 'inbox.fetch'):
                 return dict(ok=False, code='invalid_address')
+        if operation == 'inbox.fetch':
+            if not number:
+                return dict(ok=False, code='invalid_address')
+            return mail_box.fetch(conn, bot, address=address, number=number, now=now)
         if operation == 'inbox.wait':
             if number:
                 return dict(ok=False, code='invalid_address')

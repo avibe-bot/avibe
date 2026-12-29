@@ -30,6 +30,8 @@ def _bots(conn):
 
 
 def _owners(conn, ids, bots):
+    if not ids:
+        return {}
     sid = _owner_id()
     stmt = select(d.id, sid, s.title, s.status).select_from(
         run_definitions.outerjoin(agent_sessions, s.id == sid)
@@ -132,16 +134,71 @@ def _present(row, owner, problems):
     }
 
 
-def _active(store, conn, live, *, full):
+def _live_records(conn, projection, filters, state, flying, *, filtered: bool, kind: str | None = None):
+    if filtered or flying is None:
+        kind_filter = (d.definition_type == kind,) if kind is not None else ()
+        query = projection.where(*filters, *kind_filter, state.in_(("waiting", "running")))
+        if flying is not None:
+            query = query.where(or_(d.enabled != 0, d.id.in_(flying)))
+        return conn.execute(query).mappings().all()
+    # Unfiltered reads split enabled definitions (``ix_run_definitions_live``)
+    # from disabled/retired in-flight definitions (primary key lookup, filtering
+    # kind/enabled in Python so SQLite never abandons the PK for
+    # ``ix_run_definitions_live``) so retired history is never scanned.
+    kind_pred = d.definition_type == kind if kind is not None else d.definition_type.in_(("scheduled", "watch"))
+    enabled_q = projection.where(
+        d.deleted_at.is_(None), kind_pred, d.enabled > 0, state.in_(("waiting", "running")),
+    )
+    rows = list(conn.execute(enabled_q).mappings().all())
+    if flying:
+        kinds = (kind,) if kind is not None else ("scheduled", "watch")
+        fly_rows = conn.execute(projection.where(d.id.in_(flying))).mappings().all()
+        rows.extend(
+            r for r in fly_rows
+            if r["deleted_at"] is None
+            and r["definition_type"] in kinds
+            and int(r["enabled"] or 0) <= 0
+            and r["lifecycle_state"] in ("waiting", "running")
+        )
+    return rows
+
+
+def _active(store, conn, projection, filters, state, flying, *, full: bool, filtered: bool):
     # Only the waiting page needs every next fire for its cross-kind sort.
     # Counts need the same Watch waiter verdict, but not every CronTrigger.
     if full:
-        rows = _enrich(store, conn, conn.execute(live).mappings().all())
+        raw = _live_records(conn, projection, filters, state, flying, filtered=filtered)
+        rows = _enrich(store, conn, raw)
         return rows, len(rows), {r["id"] for r in rows if r["health"] == "failing"}
-    ids = conn.scalars(live.with_only_columns(d.id).where(d.definition_type == "scheduled")).all()
+    if filtered or flying is None:
+        sched_q = select(d.id).where(*filters, d.definition_type == "scheduled", state.in_(("waiting", "running")))
+        if flying is not None:
+            sched_q = sched_q.where(or_(d.enabled != 0, d.id.in_(flying)))
+        ids = list(conn.scalars(sched_q).all())
+    else:
+        ids = list(conn.scalars(
+            select(d.id).where(
+                d.deleted_at.is_(None),
+                d.definition_type == "scheduled",
+                d.enabled > 0,
+                state.in_(("waiting", "running")),
+            )
+        ).all())
+        if flying:
+            fly_sched = conn.execute(
+                select(d.id, d.definition_type, d.deleted_at, d.enabled, state.label("lifecycle_state")).where(d.id.in_(flying))
+            ).mappings().all()
+            ids.extend(
+                r["id"] for r in fly_sched
+                if r["deleted_at"] is None
+                and r["definition_type"] == "scheduled"
+                and int(r["enabled"] or 0) <= 0
+                and r["lifecycle_state"] in ("waiting", "running")
+            )
     health = store.definition_health_batch(ids, conn=conn)
     failed = {key for key, value in health.items() if value["health"] == "failing"}
-    watches = _enrich(store, conn, conn.execute(live.where(d.definition_type == "watch")).mappings().all())
+    raw_watches = _live_records(conn, projection, filters, state, flying, filtered=filtered, kind="watch")
+    watches = _enrich(store, conn, raw_watches)
     failed.update(r["id"] for r in watches if r["health"] == "failing")
     return [], len(ids) + len(watches), failed
 
@@ -190,7 +247,8 @@ def read_waits(store, *, group: str = "waiting", page: PageRequest | None = None
             ))
         if query:
             filters.append(_matches(store, query, bots))
-        if owner or query:
+        filtered = bool(owner or query)
+        if filtered:
             # Evaluate the full-text and provenance predicates only once per snapshot.
             matches = conn.scalars(select(d.id).where(*filters)).all()
             total = len(matches)
@@ -202,18 +260,23 @@ def read_waits(store, *, group: str = "waiting", page: PageRequest | None = None
             filters = [_in_ids(matches)]
         projection = select(run_definitions, state.label("lifecycle_state"))
         records = projection.where(*filters)
-        live = records.where(state.in_(("waiting", "running")))
-        if flying is not None:
-            live = live.where(or_(d.enabled != 0, d.id.in_(flying)))
-        active, waiting, failed = _active(store, conn, live, full=page is not None and group == "waiting")
-        stopped = select(d.id).where(*filters, d.enabled == 0, d.retired_at.is_(None),
-                                     state == "paused", _self_paused())
+        active, waiting, failed = _active(
+            store, conn, projection, filters, state, flying,
+            full=page is not None and group == "waiting",
+            filtered=filtered,
+        )
+        # Only watches and one-shot ``at`` tasks are ever retired; cron tasks
+        # never carry ``retired_at``. Narrowing unfiltered paused lookups with
+        # ``retired_at IS NULL`` lets SQLite use ``ix_definitions_armed_kind``
+        # instead of scanning retired history.
+        paused_filters = (*filters, d.enabled == 0, d.retired_at.is_(None), state == "paused")
+        stopped = select(d.id).where(*paused_filters, _self_paused())
         auto = set(conn.scalars(stopped))
         problems = auto | failed
         counts = dict(waiting=waiting, problem=len(problems))
         if page is None:
             return {"ok": True, "counts": counts}
-        paused = conn.scalar(select(func.count()).where(*filters, d.enabled == 0, state == "paused"))
+        paused = conn.scalar(select(func.count()).where(*paused_filters))
         if total is None:
             total = conn.scalar(select(func.count()).where(*filters))
         counts.update(paused=paused, finished=total - paused - waiting)
@@ -223,9 +286,23 @@ def read_waits(store, *, group: str = "waiting", page: PageRequest | None = None
         else:
             # Sort narrow keys; never materialize command/message history for pagination.
             order = _history_order() if group == "finished" else d.updated_at
-            stmt = records.with_only_columns(d.id).where(_in_ids(problems) if group == "problem" else state == group)
-            keys = conn.scalars(stmt.order_by(func.julianday(order).desc(), d.id).offset(first).limit(page.limit)).all()
-            batch = conn.execute(projection.where(d.id.in_(keys))).mappings().all()
+            if group == "problem":
+                if not problems:
+                    keys = []
+                else:
+                    # ``problems`` already contains only matching live definitions;
+                    # join ``json_each`` directly on the primary key so SQLite never
+                    # scans ``ix_run_definitions_live`` over retired definitions.
+                    prob_ids = func.json_each(json.dumps(list(problems))).table_valued("value").alias("prob_ids")
+                    stmt = select(d.id).select_from(prob_ids.join(run_definitions, d.id == prob_ids.c.value))
+                    keys = conn.scalars(stmt.order_by(func.julianday(order).desc(), d.id).offset(first).limit(page.limit)).all()
+            else:
+                if group == "paused":
+                    stmt = select(d.id).where(*paused_filters)
+                else:
+                    stmt = records.with_only_columns(d.id).where(state == group)
+                keys = conn.scalars(stmt.order_by(func.julianday(order).desc(), d.id).offset(first).limit(page.limit)).all()
+            batch = conn.execute(projection.where(d.id.in_(keys))).mappings().all() if keys else []
             indexed = {r["id"]: r for r in _enrich(store, conn, batch)}
             rows = [indexed[key] for key in keys]
         owners = _owners(conn, [r["id"] for r in rows], bots)

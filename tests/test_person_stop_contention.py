@@ -153,9 +153,8 @@ async def test_restored_native_owner_needs_no_pre_restart_runtime_gate(managers)
     await manager.recover_durable_delivery_state(SID)
     agent.handle_stop.assert_awaited_once()
     payload = agent.handle_stop.await_args.args[0].context.platform_specific
-    assert payload["turn_token"] == tid and not service.runtime_turn_is_current(
-        payload["agent_runtime_turn_key"], payload["agent_runtime_turn_token"],
-    )
+    # Nor does the Stop name the runtime turn of the Avibe that is gone: its own ending would be dropped with it.
+    assert payload["turn_token"] == tid and "agent_runtime_turn_token" not in payload
     with engine.connect() as conn:
         assert store.get_turn(conn, tid)["control_receipt_outcome"] == "accepted"
 
@@ -369,8 +368,8 @@ async def test_stopping_exited_codex_launches_the_claimed_successor_now(managers
     assert signals == [tid] and starts == [(tid, "primary"), (owner["id"], text)]
 
 
-@pytest.mark.parametrize("retry", ["free", "busy", "recovery"])
-async def test_codex_retry_after_unclear_interrupt(managers, retry):
+@pytest.mark.parametrize("retry", ["free", "free_slow_probe", "busy", "recovery", "child_exit"])
+async def test_codex_retry_after_unclear_interrupt(managers, monkeypatch, retry):
     from modules.agents.codex.agent import CodexAgent
 
     manager, _, engine, other, _ = managers
@@ -399,9 +398,18 @@ async def test_codex_retry_after_unclear_interrupt(managers, retry):
             return {}
 
         transport.send_request = AsyncMock(side_effect=rpc)
+        transport._process = SimpleNamespace(returncode=None)
         lock.exec_driver_sql("BEGIN IMMEDIATE")
         result = await manager.cancel(SID, person_stop=True)
         assert result["code"] == "stop_unknown" and calls == [tid]
+        if retry == "child_exit":
+            # Unlike a missing registry entry, this proves the Turn cannot continue.
+            transport.is_alive, transport._process.returncode = False, 1
+            await manager.recover_durable_delivery_state(SID)
+            assert calls == [tid, tid] and transport.send_request.await_count == 1
+            with engine.connect() as conn:
+                assert store.get_turn(conn, tid)["settled_by"] == "adapter_not_active"
+            return
         if retry == "recovery":
             # The adapter lost its local handle, not proof that the native Turn ended.
             agent._turn_registry.get_active_turn = lambda _: None
@@ -414,9 +422,31 @@ async def test_codex_retry_after_unclear_interrupt(managers, retry):
             return
         if retry == "busy":
             lock.exec_driver_sql("BEGIN IMMEDIATE")
+        elif retry == "free_slow_probe":
+            # Force the exact slow-runner order with a gate (no sleep): the DB write lock is free,
+            # but _probe_stop_writer() expires its 0.15s budget so _early_person_stop takes the
+            # note.task road and returns interrupt_accepted=True while recording asynchronously.
+            probe_entered = asyncio.Event()
+
+            async def slow_probe():
+                probe_entered.set()
+                raise asyncio.TimeoutError
+
+            monkeypatch.setattr(manager, "_probe_stop_writer", slow_probe)
         second = await asyncio.wait_for(manager.cancel(SID, person_stop=True), 2)
         assert second["status"] == "cancel_requested" and calls == [tid, tid]
-        assert bool(second.get("interrupt_accepted")) == (retry == "busy")
+        if retry == "busy":
+            assert second.get("interrupt_accepted") is True
+        elif retry == "free_slow_probe":
+            assert probe_entered.is_set()
+            assert second.get("interrupt_accepted") is True
+        else:
+            # When the DB is free, either order is valid: inline receipt (interrupt_accepted absent)
+            # or early-stop note.task (interrupt_accepted=True) if the 0.15s probe lost to CPU load.
+            assert second.get("interrupt_accepted") in (None, True)
+            if not second.get("interrupt_accepted"):
+                with engine.connect() as conn:
+                    assert store.get_turn(conn, tid)["control_receipt_outcome"] == "accepted"
     await _recorded(manager, tid)
     assert transport.send_request.await_count == 2 and tid not in manager._unknown_interrupts
     agent.controller.emit_agent_message.assert_awaited_once()
@@ -456,6 +486,7 @@ async def test_claude_stop_during_signal(managers, monkeypatch, case):
     def claude_context(sid):
         context = _context(sid)
         context.platform_specific["agent_session_target"]["agent_backend"] = "claude"
+        context.platform_specific["backend_composite_session_id"] = sid
         return context
 
     manager.controller.resolve_agent_for_context = lambda _: "claude"

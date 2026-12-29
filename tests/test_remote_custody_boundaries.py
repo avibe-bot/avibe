@@ -50,8 +50,20 @@ async def test_voice_cold_custody_runs_off_loop(paired, monkeypatch, consumer):
         with pytest.raises(ValueError, match='voice_unavailable'):
             await cloud_audio(config, 'transcribe', '')
     elif consumer == 'status':
+        from core.handlers.device_session import DeviceSessions
+
+        # This test owns cold credential I/O, not kernel-peer verification.
+        # Use the real managed status handler with an explicit identity double.
+        peer = object()
+        def verified(actual):
+            assert actual is peer
+            return object()
+        controller = SimpleNamespace(config=config)
+        controller.device_sessions = DeviceSessions(controller, SimpleNamespace(verify_peer=verified), None)
         request = SimpleNamespace(expired=False, caller_env={}, arguments={'action': 'status'})
-        result = await handle_device_voice(SimpleNamespace(config=config), request)
+        result = await handle_device_voice(controller, request, peer=peer)
+        assert result['payload']['ok']
+        assert result['payload']['execution_policy'] == 'device_voice_session_v1'
         assert result['payload']['asr_available'] is False
     else:
         with ui_server.app.test_request_context('/api/asr/transcribe', method='POST', json={'finalize_only': True}):
@@ -269,7 +281,7 @@ def test_mixed_health_never_mislabels_slack(custody):
     (b'not a system credential envelope', 'invalid_domain'),
     (b'master key not found: The system cannot find the file specified. (os error 2)', 'envelope_missing'),
     (b'failed to stat master key: No such file or directory (os error 2)', 'envelope_missing'),
-    (b'master key has invalid length', 'corrupt_envelope'),
+    (b'master key has invalid length', 'master_key_damaged'),
     (b'master key not found: Permission denied (os error 13)', 'avault_unavailable'),
     (b'unexpected diagnostic', 'avault_unavailable'),
 ])

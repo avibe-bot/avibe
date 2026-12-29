@@ -460,6 +460,31 @@ for (const [theme, tokens] of [['light', systemLight], ['dark', systemDark]]) {
   }
 }
 
+// Dark separates its layers by the lightness of their fills (docs/plans/elevation-system.md):
+// the page, a card on it, a card on a card, what floats above. A rung within a hair of the
+// one below is a layer nobody sees: at 1.04:1 a card was hardly apart from the page on a
+// phone at night, and the rung above it stood at 1.02:1 over the card. Each floor is the
+// least step at which one fill is seen on the other, not the designed one. Light separates
+// its layers by shadow and draws them all white, so it has no ladder to hold.
+const DARK_LADDER = [
+  ['--surface', '--background', 1.08],
+  ['--surface-2', '--surface', 1.04],
+  ['--popover', '--surface-2', 1.06],
+];
+for (const [upper, lower, floor] of DARK_LADDER) {
+  const above = requireMeasurableColor('dark ladder', upper, systemDark.get(upper));
+  const below = requireMeasurableColor('dark ladder', lower, systemDark.get(lower));
+  if (relativeLuminance(above) <= relativeLuminance(below)) {
+    throw new Error(`dark ladder: ${upper} is not lighter than ${lower}, the layer it lies on.`);
+  }
+  const ratio = contrastRatio(above, below);
+  if (ratio < floor) {
+    throw new Error(
+      `dark ladder: ${upper} over ${lower} is ${ratio.toFixed(3)}:1, below the ${floor}:1 at which one layer is seen on the other.`,
+    );
+  }
+}
+
 // A Tailwind utility is named after the @theme alias, not after the token behind
 // it, so an alias is free to expose an accent under a name that hides which side
 // of the fill/ink split it lands on. That is exactly how `text-success` survived

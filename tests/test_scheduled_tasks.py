@@ -1778,9 +1778,13 @@ def test_hfr_161_two_registered_cron_jobs_outlast_a_six_second_writer(tmp_path, 
     db = _binding_env(tmp_path, monkeypatch)
     supervisor = RuntimeWorkSupervisor()
     service = ScheduledTaskService(SimpleNamespace(runtime_work_supervisor=supervisor))
+    # An arbitrary next_run_time on a yearly trigger is not a cron firing.
+    # Submit a real minute inside grace, after the generation was armed.
+    due = datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(minutes=1)
+    monkeypatch.setattr('storage.task_clock.utc_now_iso', lambda: (due - timedelta(seconds=1)).isoformat())
     tasks = [service.store.add_task(
         session_key="slack::channel::C123" if policy == "existing" else "", session_policy=policy,
-        prompt="digest", schedule_type="cron", cron="0 0 1 1 *", timezone_name="UTC",
+        prompt="digest", schedule_type="cron", cron=f"{due.minute} * * * *", timezone_name="UTC",
     ) for policy in ("existing", "create_per_run")]
     service.reconcile_jobs()
     scheduler = service.scheduler
@@ -1828,7 +1832,6 @@ def test_hfr_161_two_registered_cron_jobs_outlast_a_six_second_writer(tmp_path, 
         try:
             with closing(sqlite3.connect(db)) as blocker:
                 blocker.execute("BEGIN IMMEDIATE")
-                due = datetime.now(timezone.utc)
                 for task in tasks:
                     scheduler.modify_job(task.id, next_run_time=due)
                 scheduler.resume()
@@ -2600,7 +2603,7 @@ def test_reconcile_jobs_stops_after_service_lease_loss(tmp_path: Path, monkeypat
     service.scheduler = _StubScheduler()
     service._running = True
     service._requires_service_lease = True
-    monkeypatch.setattr("core.scheduled_tasks.runtime.current_process_owns_service_instance", lambda: False)
+    monkeypatch.setattr("core.scheduled_tasks.runtime.current_process_owns_service_instance", lambda *, cached=False: False)
 
     service.reconcile_jobs()
 
@@ -3625,7 +3628,7 @@ def test_task_definition_projection_follows_the_exact_terminal_cas_winner(
             service._requires_service_lease = True
             monkeypatch.setattr(
                 "core.scheduled_tasks.runtime.current_process_owns_service_instance",
-                lambda: False,
+                lambda *, cached=False: False,
             )
             assert service._owns_service_instance() is False
             teardown = service._service_teardown_task
@@ -3894,7 +3897,7 @@ def test_service_teardown_terminalizes_transferred_turn_without_starting_queued_
         service._requires_service_lease = True
         monkeypatch.setattr(
             "core.scheduled_tasks.runtime.current_process_owns_service_instance",
-            lambda: False,
+            lambda *, cached=False: False,
         )
         assert service._owns_service_instance() is False
         assert shutdown_reasons == ["service lease lost"]
@@ -4624,7 +4627,7 @@ def test_service_lease_loss_cancels_inflight_execution(tmp_path: Path, monkeypat
 
     monkeypatch.setattr(
         "core.scheduled_tasks.runtime.current_process_owns_service_instance",
-        lambda: owner_state["owns"],
+        lambda *, cached=False: owner_state["owns"],
     )
     service._execute_claimed_request = fake_execute  # type: ignore[assignment]
 
@@ -4852,7 +4855,7 @@ def test_run_task_uses_tracked_execution_for_lease_loss(tmp_path: Path, monkeypa
 
     monkeypatch.setattr(
         "core.scheduled_tasks.runtime.current_process_owns_service_instance",
-        lambda: owner_state["owns"],
+        lambda *, cached=False: owner_state["owns"],
     )
     service._execute_claimed_request = fake_execute  # type: ignore[assignment]
 
@@ -7138,18 +7141,52 @@ def test_recovery_preserves_delivery_owned_agent_run_batch(
     assert retained[0]["turn_id"] == claimed["turn"]["id"]
 
 
+@pytest.mark.parametrize('cut', ['old', 'cancel', 'archived', 'read', 'withdrawn', 'answered', 'retargeted'])
+def test_sent_run_requires_an_intact_unanswered_letter_at_restart(tmp_path, monkeypatch, cut):
+    target = _make_avibe_session(monkeypatch, tmp_path)
+    sender = _make_avibe_session(monkeypatch, tmp_path, scope_native_id='caller')
+    store = TaskExecutionStore()
+    request = store.enqueue_agent_run(session_id=target, message='work', source_kind='agent',
+                                      source_actor=sender, callback_session_id=sender)
+    claimed = store.claim(request.id)
+    if cut == 'old':
+        assert store.mark_execution_started(request.id)
+    else:
+        service = _callback_service(tmp_path=tmp_path, request_store=store)
+        assert asyncio.run(service._mark_execution_started_for_claimed_request(claimed))[1]
+    if cut == 'cancel':
+        assert store.cancel_run(request.id)
+    elif cut == 'answered':
+        store.enqueue_agent_run(session_id=sender, source_kind='agent', source_actor=target,
+                                message='done', metadata={'answers': request.metadata['message_number']})
+    else:
+        with store.sqlite_backend.engine.begin() as conn:
+            if cut == 'archived':
+                conn.execute(agent_sessions.update().where(agent_sessions.c.id == target).values(status='archived'))
+            elif cut == 'retargeted':
+                conn.execute(agent_runs.update().where(agent_runs.c.id == request.id).values(session_id=sender))
+            elif cut in ('read', 'withdrawn'):
+                conn.exec_driver_sql('UPDATE agent_messages SET held_state=? WHERE run_id=?', (cut, request.id))
+    store.recover_processing()
+    assert store.get_run(request.id)['status'] == ('canceled' if cut == 'cancel' else 'failed')
+
+
+@pytest.mark.parametrize('source', ['agent', 'cli'])
 def test_recovered_agent_run_resubmits_through_real_session_gate(
     tmp_path: Path,
     monkeypatch,
+    source,
 ) -> None:
     from core import internal_server, session_turns
 
     session_id = _make_avibe_session(monkeypatch, tmp_path)
+    sender = _make_avibe_session(monkeypatch, tmp_path, scope_native_id='caller') if source == 'agent' else None
     request_store = TaskExecutionStore()
     request = request_store.enqueue_agent_run(
         session_id=session_id,
         message="recover through the durable gate",
         agent_name="codex",
+        source_kind=source, source_actor=sender, callback_session_id=sender,
     )
     engine = create_sqlite_engine()
 
@@ -7235,6 +7272,12 @@ def test_recovered_agent_run_resubmits_through_real_session_gate(
         if turn is not None:
             await asyncio.wait_for(asyncio.shield(turn.task), timeout=3)
 
+    # Cut after the PID commit, before Session admission. The original numbered input must survive.
+    claimed = request_store.claim(request.id)
+    assert asyncio.run(service._mark_execution_started_for_claimed_request(claimed))[1]
+    request_store.recover_processing()
+    assert [r.id for r in request_store.list_pending()] == [request.id]
+    assert request_store.sqlite_backend.owed_failure_notice(request.id) is None
     asyncio.run(_exercise())
 
     assert dispatched == ["recover through the durable gate"]
@@ -7249,6 +7292,13 @@ def test_recovered_agent_run_resubmits_through_real_session_gate(
     assert owner is not None
     assert owner["state"] == "accepted"
     assert owner["id"] == accepted_message["id"] == stored_run["delivery_id"]
+    assert request_store.get_run(request.id)['metadata']['message_number'] == request.metadata['message_number']
+    if sender:
+        request_store.complete(claimed, ok=False, error='provider unavailable')
+        for _ in range(2):
+            asyncio.run(service._drain_callbacks())
+        notice, = [r for r in request_store.list_runs() if r['parent_run_id'] == request.id]
+        assert notice['session_id'] == sender and notice['source_actor'] == f'{request.id}:notice:failed'
 
 
 def test_agent_run_early_failure_settles_only_the_exact_run(tmp_path: Path, monkeypatch) -> None:
@@ -12201,6 +12251,7 @@ def test_one_shot_late_executor(tmp_path: Path, monkeypatch, late_seconds, comma
             return now.astimezone(tz)
 
     monkeypatch.setattr(executor, "datetime", Clock)
+    monkeypatch.setattr('core.scheduled_tasks_store._utc_now_iso', lambda: (run_at - timedelta(hours=1)).isoformat())
     task = store.add_task(
         session_key="",
         prompt="send digest",
@@ -12251,13 +12302,21 @@ def test_one_shot_late_executor(tmp_path: Path, monkeypatch, late_seconds, comma
                 service._on_scheduler_event(event)
             if service._scheduler_event_tasks:
                 await asyncio.gather(*service._scheduler_event_tasks)
+            if late_seconds > 300 and not command:
+                await service._recovery.poll(now)
+                await service._recovery.poll(now)
             current = store.refresh_task(task.id)
             assert current.enabled is False
             rows = requests._sqlite.list_runs()
             assert len(rows) == 1
             owner = rows[0]
             assert owner["definition_id"] == task.id
-            if late_seconds <= 300:
+            if late_seconds <= 300 or not command:
+                if late_seconds > 300:
+                    facts = owner["metadata"]["cron_fire"]
+                    assert facts == dict(first_due=run_at.astimezone(timezone.utc).isoformat(),
+                                         latest_due=run_at.astimezone(timezone.utc).isoformat(), missed_count=1,
+                                         live_due=None, timezone="Asia/Shanghai", notice=True)
                 assert owner["status"] == "queued"
                 assert current.retirement_reason == "schedule_consumed"
                 assert requests._sqlite.owed_failure_notice(owner["id"]) is None
@@ -12354,7 +12413,7 @@ def test_missed_one_shot_retirement_and_notice_are_atomic(tmp_path: Path, monkey
     assert requests._sqlite.owed_failure_notice(current.last_run_id)["state"] == "pending"
 
 
-def test_one_shot_grace_does_not_change_cron(tmp_path: Path, monkeypatch) -> None:
+def test_one_shot_and_cron_share_grace(tmp_path: Path, monkeypatch) -> None:
     _binding_env(tmp_path, monkeypatch)
     store = ScheduledTaskStore()
     task = store.add_task(
@@ -12370,7 +12429,7 @@ def test_one_shot_grace_does_not_change_cron(tmp_path: Path, monkeypatch) -> Non
         service.scheduler.start(paused=True)
         try:
             service.reconcile_jobs()
-            assert service.scheduler.get_job(task.id).misfire_grace_time == 1
+            assert service.scheduler.get_job(task.id).misfire_grace_time == 300
         finally:
             service.scheduler.shutdown(wait=False)
             await asyncio.sleep(0)
@@ -12391,6 +12450,8 @@ def test_hfr_478_misfire_retires_only_the_schedule_apscheduler_observed(
     original_instant = (datetime.now(timezone.utc) - timedelta(hours=2)).replace(
         microsecond=0
     )
+    monkeypatch.setattr('core.scheduled_tasks_store._utc_now_iso',
+                        lambda: (original_instant - timedelta(hours=1)).isoformat())
     original_run_at = original_instant.isoformat()
     replacement_run_at = original_instant.astimezone(
         timezone(timedelta(hours=8))
@@ -12453,11 +12514,12 @@ def test_hfr_478_misfire_retires_only_the_schedule_apscheduler_observed(
     )
     service.scheduler.remove_job(replacement_job_id)
     asyncio.run(service._handle_scheduler_event(missed_event))
+    asyncio.run(service._recovery.poll(datetime.now(timezone.utc)))
     missed = store.refresh_task(task.id)
     assert missed is not None
     assert missed.enabled is False
     assert missed.retired_at is not None
-    assert missed.retirement_reason == "schedule_missed"
+    assert missed.retirement_reason == "schedule_consumed"
     assert service.scheduler.get_jobs() == []
     assert task.id not in service._job_ids
     runs = [
@@ -12466,12 +12528,10 @@ def test_hfr_478_misfire_retires_only_the_schedule_apscheduler_observed(
         if row["definition_id"] == task.id
     ]
     assert len(runs) == 1
-    assert runs[0]["status"] == "failed"
-    assert "did not run" in runs[0]["error"]
+    assert runs[0]["status"] == "queued"
+    assert runs[0]["metadata"]["cron_fire"]["timezone"] == "Asia/Shanghai"
     assert runs[0]["started_at"] is None
-    notice = service.request_store._sqlite.owed_failure_notice(runs[0]["id"])
-    assert notice["state"] == "pending"
-    assert notice["schedule_missed"] is True
+    assert service.request_store._sqlite.owed_failure_notice(runs[0]["id"]) is None
     # Replaying the same event cannot create another Run or another notice.
     asyncio.run(service._handle_scheduler_event(missed_event))
     assert len(service.request_store._sqlite.list_runs()) == 1
@@ -13856,7 +13916,7 @@ def test_request_recovery_registration_is_owned_by_exact_service_generation(
             service._requires_service_lease = True
             monkeypatch.setattr(
                 "core.scheduled_tasks.runtime.current_process_owns_service_instance",
-                lambda: False,
+                lambda *, cached=False: False,
             )
             assert service._owns_service_instance() is False
             stop_task = asyncio.create_task(service.stop())
@@ -21252,7 +21312,7 @@ def test_a_probe_that_cannot_read_the_process_keeps_its_identity(
         return True
 
     monkeypatch.setattr(
-        process_isolation, "probe_process_liveness", lambda _pid: "unknown"
+        process_isolation, "probe_process_liveness", lambda _pid, **kw: "unknown"
     )
     monkeypatch.setattr(
         process_isolation, "terminate_process_tree_by_pid", _record_kill

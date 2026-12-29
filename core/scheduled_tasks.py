@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, Dict, Mapping, Optional, Sequence
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -244,6 +244,7 @@ from core.scheduled_tasks_models import (
 )
 from core.scheduled_tasks_store import ScheduledTaskStore as ScheduledTaskStore
 from core.task_execution_store import TaskExecutionStore as TaskExecutionStore
+from core.task_recovery import TaskRecovery
 
 # A cancelled claim's settlement that projected no definition result.
 _NOT_PROJECTED = object()
@@ -253,6 +254,11 @@ _OUTAGE_ACTION_PARTITION = "outage-action-summaries"
 
 
 _RESTART_RECHECK_SECONDS = 2.0
+
+
+def _job_signature(task: ScheduledTask) -> tuple:
+    return (task.schedule_type, task.cron, task.run_at, task.timezone, task.session_id, task.session_key,
+            task.prompt, task.enabled, task.has_command, task.updated_at if task.schedule_type == 'at' else None)
 
 
 def _clock_fire(request: TaskExecutionRequest) -> bool:
@@ -698,6 +704,8 @@ class ScheduledTaskService:
             self._on_scheduler_event, EVENT_JOB_MISSED | EVENT_JOB_ERROR
         )
         self._cron_due: dict[str, datetime] = {}
+        self._recovery = TaskRecovery(self)
+        self._recovery_task: asyncio.Task | None = None
         self.scheduler.add_listener(self._remember_cron_due, EVENT_JOB_SUBMITTED)
         self._scheduler_event_tasks: set[asyncio.Task[None]] = set()
         self._reconcile_task: Optional[asyncio.Task] = None
@@ -873,7 +881,7 @@ class ScheduledTaskService:
         if not stamped:
             raise RuntimeError(self._t("harness.command.workerNotRecorded"))
 
-    def _clear_command_worker(self, execution_id: str) -> None:
+    def _clear_command_worker(self, execution_id: str, *, foreign: bool = False) -> None:
         """Drop a fire's worker record, never failing the fire.
 
         Best-effort on purpose, and the opposite trade from the stamp: this runs when
@@ -884,7 +892,10 @@ class ScheduledTaskService:
         """
 
         try:
-            self.request_store.record_command_worker(execution_id, None)
+            if foreign:
+                self.request_store.forget_copied_command_worker(execution_id)
+            else:
+                self.request_store.record_command_worker(execution_id, None)
         except Exception:
             logger.debug(
                 "failed to clear command worker for %s", execution_id, exc_info=True
@@ -908,7 +919,7 @@ class ScheduledTaskService:
         it the same way.
 
         THE PASS COMMUNICATES BY WRITING, and that is why it returns nothing. Only a
-        proven death retires the record; every maybe keeps it, and ``recover_processing``
+        proven death or a live worker in another home retires the record; every maybe keeps it, and ``recover_processing``
         -- which runs next -- leaves any fire still carrying one ``running``. Clearing
         on a maybe throws away the ONLY durable handle on a backup or deployment that is
         still writing, and it is unrecoverable: that row is where the identity lives, so
@@ -970,7 +981,7 @@ class ScheduledTaskService:
             if outcome == "unconfirmed" and run_id and self._retain_unreaped_command_worker(run_id, payload):
                 continue
             if run_id:
-                self._clear_command_worker(run_id)
+                self._clear_command_worker(run_id, foreign=outcome == "foreign")
 
     def _retain_unreaped_command_worker(
         self,
@@ -1467,11 +1478,8 @@ class ScheduledTaskService:
             raise ValueError(f"unsupported task platform: {platform}")
 
     async def prepare_cron_clocks(self) -> None:
-        from storage.task_clock import seed_cron_clocks
-
-        backend = self.store.sqlite_backend
-        if backend is not None:
-            await self._run_runtime_sync(seed_cron_clocks, backend.engine)
+        if self.store.sqlite_backend is not None:
+            await self._recovery.prepare()
 
     def start(self) -> None:
         if self._running:
@@ -1517,6 +1525,8 @@ class ScheduledTaskService:
             self.reconcile_jobs()
         except Exception as exc:
             logger.error("Initial scheduled task reconcile failed: %s", exc, exc_info=True)
+        if self.request_store.sqlite_backend is not None:
+            self._recovery_task = asyncio.create_task(self._recovery.run())
         try:
             # Startup integrity check: a broken binding is otherwise invisible until
             # the next fire, which for a weekly cron is a week of silence.
@@ -2139,6 +2149,8 @@ class ScheduledTaskService:
         if self._mobile_probe is not None:
             self._mobile_probe.cancel()
             self._mobile_probe = None
+        if self._recovery_task is not None:
+            self._recovery_task.cancel()
         request_recovery_stop = self._begin_runtime_work_unregistration()
         current_task = self._current_asyncio_task()
         if cancel_reconcile and self._reconcile_task and self._reconcile_task is not current_task:
@@ -2165,10 +2177,16 @@ class ScheduledTaskService:
         self._ensure_service_teardown_task()
         return request_recovery_stop
 
-    def _owns_service_instance(self) -> bool:
+    async def _admit(self) -> bool:
+        if not self._requires_service_lease:
+            return self._owns_service_instance()
+        held = await runtime.check_service_lease(lambda: self._running is not False)
+        return self._running is not False and self._owns_service_instance(held)
+
+    def _owns_service_instance(self, held: bool | None = None) -> bool:
         if not self._requires_service_lease:
             return True
-        if runtime.current_process_owns_service_instance():
+        if held if held is not None else runtime.current_process_owns_service_instance(cached=True):
             return True
         logger.error(
             "Scheduled task service lost the service lock; requesting controller shutdown"
@@ -2189,6 +2207,9 @@ class ScheduledTaskService:
 
     async def stop(self) -> None:
         request_recovery_stop = self._begin_stop()
+        if self._recovery_task is not None:
+            await asyncio.gather(self._recovery_task, return_exceptions=True)
+            self._recovery_task = None
         # An observed terminal event must commit its retirement and notice together.
         if self._scheduler_event_tasks:
             await asyncio.gather(*self._scheduler_event_tasks, return_exceptions=True)
@@ -2561,25 +2582,21 @@ class ScheduledTaskService:
         if applied_store is store and generation < applied_generation:
             return
         self._job_reconcile_applied = (store, generation)
+        self._recovery.sync(tasks)
         desired_ids = set()
         desired_job_ids = set()
         for task in tasks:
-            if not task.enabled or task.retired_at is not None:
+            if not task.enabled or task.retired_at is not None or self._recovery.deferred(task):
                 continue
             desired_ids.add(task.id)
-            signature = (
-                task.schedule_type,
-                task.cron,
-                task.run_at,
-                task.timezone,
-                task.session_id,
-                task.session_key,
-                task.prompt,
-                task.enabled,
-                task.updated_at if task.schedule_type == "at" else None,
-            )
+            signature = _job_signature(task)
             job_id = self._job_ids.get(task.id, task.id)
-            if self._job_signatures.get(task.id) == signature and self.scheduler.get_job(job_id):
+            # A missed Agent date stays registered by identity until its owner
+            # consumes it. Don't keep resubmitting an already removed DateTrigger.
+            if self._job_signatures.get(task.id) == signature and (
+                self.scheduler.get_job(job_id) or (task.schedule_type == 'at'
+                    and task.id in self._recovery.definitions and job_id in self._one_shot_job_identities)
+            ):
                 desired_job_ids.add(job_id)
                 continue
             if self.scheduler.get_job(job_id):
@@ -2599,11 +2616,8 @@ class ScheduledTaskService:
                     replace_existing=True,
                     coalesce=True,
                     max_instances=1,
-                    **(
-                        # A plan of the Session itself is late after a sleep of the machine, never lost.
-                        {"misfire_grace_time": None if isinstance((task.metadata or {}).get("plan"), dict) else ONE_SHOT_MISFIRE_GRACE_SECONDS}
-                        if task.schedule_type == "at" else {}
-                    ),
+                    # A Session's own plan remains runnable after any delay.
+                    misfire_grace_time=None if self._recovery.is_plan(task) else ONE_SHOT_MISFIRE_GRACE_SECONDS,
                     args=[
                         task.id,
                         task.run_at if task.schedule_type == "at" else None,
@@ -2707,6 +2721,19 @@ class ScheduledTaskService:
             )
             return
         missed = event.code == EVENT_JOB_MISSED
+        if (missed and scheduled > self._recovery.baseline and task_id in self._recovery.definitions
+                and self.request_store.sqlite_backend is not None):
+            # An enabled Agent date is durable evidence. Only the applying
+            # writer can consume it. A command still follows retirement below.
+            registered = self._recovery.definitions[task_id]
+            if registered.schedule_type == 'at' and not registered.has_command:
+                current = await self._run_runtime_sync(self.store.refresh_task, task_id)
+                if not current or not current.enabled or (current.schedule_type, current.run_at, current.timezone,
+                                                           current.updated_at) != (
+                    'at', expected_run_at, expected_timezone, expected_updated_at,
+                ):
+                    await self._reconcile_rejected_one_shot_fire(task_id)
+                return
         error = (
             self._t("harness.task.scheduleMissed", run_at=expected_run_at)
             if missed
@@ -2800,8 +2827,58 @@ class ScheduledTaskService:
         # cron this job was registered for.
         await self._run_runtime_sync(self.store.load)
         task = self.store.get_task(task_id)
-        if task is None or task.schedule_type != "cron":
+        if task is None or task.schedule_type != "cron" or self._job_signatures.get(task_id) != _job_signature(task):
             self.reconcile_jobs()
+
+    def _command_miss(self, task, facts, run_id):
+        from storage.missed_task_lines import render_command_missed_message
+
+        lang = str(getattr(getattr(self.controller, 'config', None), 'language', 'en') or 'en')
+        error = render_command_missed_message(facts, lang)
+        miss = dict(id=run_id, error=error, facts=facts)
+        if task.on_failure == 'auto':
+            identity = [task.shell_command, task.command, 'cron_outage']
+            miss['fingerprint'] = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        owner = failure_owner_session_id(task.session_id, task.session_policy, task.metadata)
+        if task.on_failure in {'agent', 'auto'} and owner:
+            report = self.request_store.build_hook_send(
+                session_key='', session_id=owner, agent_name=task.agent_name, session_policy='existing',
+                run_type='task_escalation', definition_id=task.id, source_kind='scheduler', parent_run_id=run_id,
+                prompt=self._escalation_prompt(task, run_id=run_id, error=error, exit_code=None, stdout=None, stderr=None),
+                metadata={**(task.metadata or {}), 'scheduled_recovery': True},
+            )
+            miss['report'] = self.request_store.queued_run_payload(report)
+        return miss
+
+    async def _admit_recovered(self, task: ScheduledTask, fire: Any, paced: bool) -> bool:
+        date = task.schedule_type == 'at'
+        job = self._job_ids.get(task.id) if date else None
+        if date and not job:
+            return False
+        miss = None
+        if fire and fire.command and not fire.facts['live_due']:
+            from storage.task_recovery import run_id
+            try:
+                facts = await self._recovery.resolve(task.id, fire.facts, True)
+            except Exception:
+                logger.warning('Uncounted expired command interval definition_id=%s due=%s', task.id, fire.due)
+                facts = None
+            miss = self._command_miss(task, facts, run_id(task.id, fire.due)) if facts else {}
+        queued = await self._run_runtime_sync(
+            self.request_store.enqueue_task_run, task.id, source_kind='scheduler', task=task,
+            suppress_scheduler_successor=True, cron_due_at=fire.due if fire else None, cron_fire=fire,
+            expected_run_at=task.run_at if date else None, expected_timezone=task.timezone if date else None,
+            expected_updated_at=task.updated_at if date else None,
+            expected_job_id=job, paced=paced, command_miss=miss,
+        )
+        if date:
+            await self._run_runtime_sync(self.store.load)
+            self.reconcile_jobs()
+            if queued:
+                _publish_task_definitions_updated()
+        if queued:
+            self._wake_runtime_work(RuntimeWorkLane.REQUESTS, RuntimeWorkLane.FAILURE_NOTICES)
+        return queued is not None
 
     async def _run_task(
         self,
@@ -2811,12 +2888,14 @@ class ScheduledTaskService:
         expected_updated_at: Optional[str] = None,
         expected_job_id: Optional[str] = None,
     ) -> None:
-        if self._running is False or not self._owns_service_instance():
-            return
         due = self._cron_due.pop(task_id, None) if expected_job_id == task_id else None
+        if self._running is False or not await self._admit():
+            return
         if expected_job_id is not None and self._job_ids.get(task_id) != expected_job_id:
             if expected_run_at is not None:
                 await self._reconcile_rejected_one_shot_fire(task_id)
+            return
+        if due and self._recovery.before_activation(due):
             return
         with track_read_op("scheduler_tick"):
             task = await self._run_runtime_sync(self.store.refresh_task, task_id)
@@ -2852,6 +2931,8 @@ class ScheduledTaskService:
         # the definition, and the store requires that identity whole or absent. A
         # cron fire has no run_at, so it must not present a partial one.
         enqueue_job_id = expected_job_id if expected_run_at is not None else None
+        if due and self._job_signatures.get(task_id) != _job_signature(task):
+            self.reconcile_jobs()
         try:
             queued = await self._run_runtime_sync(
                 self.request_store.enqueue_task_run,
@@ -2865,6 +2946,8 @@ class ScheduledTaskService:
                 expected_job_id=enqueue_job_id,
                 **({"cron_due_at": due.isoformat()} if due else {}),
             )
+            if due:
+                self._recovery.pending.pop(task_id, None)
         except Exception as exc:
             if self._running is False:
                 return
@@ -3066,7 +3149,13 @@ class ScheduledTaskService:
             claimable, identity = self._claim_activation(pending)
             if not claimable:
                 return True
-            request = await self._run_runtime_sync(self._commit_claim, pending, identity)
+            if self._recovery.missed_report(pending):
+                request = await self._recovery.claim_report(pending, identity)
+                if request is None:
+                    self._defer_request(pending.id)
+                    return True
+            else:
+                request = await self._run_runtime_sync(self._commit_claim, pending, identity)
             if request is None:
                 return True
             if registration is not None and (
@@ -3173,7 +3262,11 @@ class ScheduledTaskService:
                 continue
             if await self._folder_wait(pending):
                 continue
-            request = self._claim_pending_request(pending)
+            if self._recovery.missed_report(pending):
+                claimable, identity = self._claim_activation(pending)
+                request = await self._recovery.claim_report(pending, identity) if claimable else None
+            else:
+                request = self._claim_pending_request(pending)
             if request is None:
                 continue
             self._spawn_execution(request, lock_key)
@@ -3185,7 +3278,7 @@ class ScheduledTaskService:
         status update) runs on the runtime-work executor like the lane's, never on the
         loop: a settled run calls this from its execution task (#2630).
         """
-        if not self._owns_service_instance():
+        if not await self._admit():
             return
         pending = await self._run_runtime_sync(self.request_store.list_pending_callbacks)
         for run in pending:
@@ -5047,7 +5140,7 @@ class ScheduledTaskService:
         being marked ``sent``/``skipped``/``failed``. Delivery is at-least-once; enqueue or mirror
         and the ``sent`` mark are separate writes, with stable identities closing duplicate windows.
         """
-        if not self._owns_service_instance():
+        if not await self._admit():
             return
         from storage import vault_service
 
@@ -5857,6 +5950,9 @@ class ScheduledTaskService:
                 self.request_store.requeue(request.id, metadata=metadata)
                 self._schedule_runtime_work_wake(RuntimeWorkLane.REQUESTS, _RESTART_RECHECK_SECONDS)
                 return False
+            sent = request.request_type == 'agent_run' and request.source_kind in ('agent', 'cli') and request.session_id
+            if (sent or _clock_fire(request)) and not command_snapshot_of_run({'metadata': request.metadata}):
+                return self.request_store.mark_execution_started(request.id, awaiting_delivery=True)
             return self.request_store.mark_execution_started(request.id)
 
         activation_registry = self._runtime_activation_registry()
@@ -5876,6 +5972,17 @@ class ScheduledTaskService:
         return request, bool(commit_start())
 
     async def _execute_claimed_request(self, request: TaskExecutionRequest) -> None:
+        # Keep the claim requeueable throughout the read-only count. The PID
+        # written by mark_execution_started fences startup recovery.
+        resolved = None
+        timing = (request.metadata or {}).get('cron_fire')
+        if (request.source_kind == 'scheduler' and request.request_type in {'scheduled', 'task_run'}
+                and isinstance(timing, dict) and 'after' in timing):
+            try:
+                command = bool(command_snapshot_of_run({'metadata': request.metadata}))
+                resolved = await self._recovery.resolve(request.task_id, timing, command)
+            except Exception:
+                logger.warning('Cron resolution failed for Run %s; dispatching without count', request.id, exc_info=True)
         request, execution_started = (
             await self._mark_execution_started_for_claimed_request(request)
         )
@@ -5936,6 +6043,20 @@ class ScheduledTaskService:
                 task_id = task.id
                 session_key = task.session_key
                 session_id = task.session_id
+                if request.source_kind == 'scheduler' and isinstance(timing, dict) and consumed_generation is None:
+                    if task.has_command != bool(command_snapshot_of_run({'metadata': request.metadata})):
+                        raise ValueError(self._t('harness.task.scheduleReplaced'))
+                if resolved:
+                    try:
+                        backend = self.request_store.sqlite_backend
+                        if task.has_command:
+                            miss = self._command_miss(task, resolved, uuid5(NAMESPACE_URL, request.id).hex)
+                            await self._store_step(backend.record_cron_miss, self.request_store.queued_run_payload(request), miss)
+                            self._wake_runtime_work(RuntimeWorkLane.REQUESTS, RuntimeWorkLane.FAILURE_NOTICES)
+                        else:
+                            await self._store_step(backend.resolve_cron_run, request.id, resolved)
+                    except Exception:
+                        logger.warning('Cron resolution failed for Run %s; dispatching without count', request.id, exc_info=True)
                 if consumed_generation is not None and (
                     task.schedule_type != "at"
                     or task.enabled
@@ -5946,7 +6067,10 @@ class ScheduledTaskService:
                     or task.last_run_id != request.id
                 ):
                     raise ValueError(self._t("harness.task.scheduleReplaced"))
-                if not await self._store_step(self.request_store.record_task_execution_snapshot, request, task):
+                if not await self._store_step(
+                    self.request_store.record_task_execution_snapshot, request, task,
+                    delivery_gate=getattr(self.controller, 'session_turn_gate', None) is not None,
+                ):
                     # A different terminal owner already settled this Run.
                     should_complete = False
                     return
@@ -8922,7 +9046,7 @@ class ScheduledTaskService:
                 "source_kind": source_kind,
                 "source_actor": source_actor,
                 **{key: metadata[key] for key in ("message_number", "message_sender", "answers", "answers_words",
-                                                 "failed_message_number", "failed_message_target", "failed_message_words")
+                                                 "failed_message_number", "failed_message_target", "failed_message_words", "old_command")
                    if metadata and key in metadata},
                 "source_session_id": (metadata or {}).get("source_session_id"),
                 "source_session_title": (metadata or {}).get("source_session_title"),

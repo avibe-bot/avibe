@@ -17,7 +17,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, NoReturn, Sequence
+from typing import Any, Callable, Sequence
 
 from config import paths
 from config.atomic_io import write_atomic
@@ -44,6 +44,10 @@ from vibe.model_hub_runtime.api_key_vendors import (
 
 logger = logging.getLogger(__name__)
 
+# avault's verdicts on one envelope. Every other code is about the store, the session or the transport.
+_ENVELOPE_VERDICTS = frozenset({"corrupt_envelope", "key_mismatch", "invalid_domain"})
+# What a record that was read says about itself, as opposed to a record that could not be read just now.
+_RECORD_VERDICTS = frozenset({"credential is unavailable", "invalid system credential reference"})
 _CREDENTIAL_REF_RE = re.compile(r"^cred_[A-Za-z0-9_-]{6,128}$")
 _BEARER_CREDENTIAL_REF_RE = re.compile(r"^cred_auth_bearer_[0-9a-f]{32}$")
 _PROTOCOLS = {"anthropic", "openai_responses", "openai_chat", "google", "search"}
@@ -89,6 +93,10 @@ class EngineCredentialStorageError(EngineCredentialHelperUnavailableError):
     def __init__(self, reason: str, message: str = "unable to seal API key credential") -> None:
         super().__init__(message)
         self.reason = reason
+
+
+class EngineCredentialDamagedError(EngineCredentialStorageError):
+    """This one credential certainly cannot be opened: its bytes, or avault's verdict on them, say so."""
 
 
 class EngineStateContentError(EngineStateError):
@@ -261,6 +269,8 @@ class EngineStateStore:
     def __init__(self, root: Path) -> None:
         self.root = root
         self._lock = threading.RLock()
+        # Credential refs the engine's applied config was rendered without. Derived, never stored.
+        self.unreadable: frozenset[str] = frozenset()
 
     @property
     def auth_dir(self) -> Path:
@@ -532,8 +542,11 @@ class EngineStateStore:
                 if payload.get("source_id") != source_id or payload.get("vendor") != normalized_vendor:
                     raise EngineStateError("OAuth auth record is already bound to another source")
                 return credential_ref
+            held = self.unrecorded_grant_source(normalized_auth_name, source_id, normalized_vendor)
+            if held is not None and held.source_id != source_id:
+                raise EngineStateError("OAuth auth record is already bound to another source")
             credential_ref = f"cred_{secrets.token_hex(16)}"
-            prefix = f"avibe-{secrets.token_hex(12)}"
+            prefix = held.prefix if held is not None else f"avibe-{secrets.token_hex(12)}"
             self._secure_write_json(
                 self._credential_path(credential_ref),
                 {
@@ -798,12 +811,19 @@ class EngineStateStore:
                     raise EngineStateError("duplicate source binding")
                 seen.add(source_id)
                 credential_ref = str(binding.credential_ref)
-                credential = self.read_credential_metadata(credential_ref)
                 protocol = str(binding.protocol)
                 if protocol not in _PROTOCOLS:
                     raise EngineStateError("unsupported source protocol")
                 vendor = str(binding.vendor).strip().lower()
                 base_url = _validated_base_url(binding.base_url)
+                try:
+                    credential = self.read_credential_metadata(credential_ref)
+                except EngineCredentialDamagedError:
+                    # The render leaves it out; its place, models and address stay as its binding names them.
+                    credential = {
+                        "kind": "oauth" if binding.allowed_origins else "api_key", "source_id": source_id,
+                        "vendor": vendor, "protocol": protocol, "base_url": base_url,
+                    }
                 _validate_source_target(
                     vendor,
                     protocol,
@@ -1019,7 +1039,8 @@ class EngineStateStore:
             if self._credential_metadata_refusal(message):
                 raise
             code = "credential_missing" if message == "credential is unavailable" else "credential_damaged"
-            self._raise_credential_read_failure(code, credential_ref, exc)
+            certain = isinstance(exc, EngineStateContentError) or message in _RECORD_VERDICTS
+            self._raise_credential_read_failure(code, credential_ref, exc, certain=certain)
         except OSError as exc:
             self._raise_credential_read_failure("credential_damaged", credential_ref, exc)
 
@@ -1224,6 +1245,13 @@ class EngineStateStore:
         if any(source.credential_ref == credential_ref for source in self.list_sources()):
             raise EngineStateError("credential is still bound to a source")
 
+    def undamaged_credential_metadata(self, credential_ref: str) -> dict[str, Any] | None:
+        """The record, or None when it is missing or damaged; one that cannot be read just now still raises."""
+        try:
+            return self.read_credential_metadata(credential_ref)
+        except EngineCredentialDamagedError:
+            return None
+
     def revoke_credential(self, credential_ref: str) -> None:
         _credential_ref_auth_scheme(credential_ref)
         self._ensure_private_dir(self.root)
@@ -1232,7 +1260,7 @@ class EngineStateStore:
             path, temporary_path, stage_path, stage_temporary_path = (
                 self._credential_namespace_paths(credential_ref)
             )
-            self.credential_metadata_if_present(credential_ref)
+            self.undamaged_credential_metadata(credential_ref)
             self._remove_private_file_if_present(stage_path)
             self._remove_private_file_if_present(stage_temporary_path)
             self._remove_private_file_if_present(temporary_path)
@@ -1309,14 +1337,17 @@ class EngineStateStore:
             raise EngineStateError("API key credential is unavailable")
         return values[credential_ref]
 
-    @staticmethod
     def _raise_credential_read_failure(
+        self,
         code: str,
         credential_ref: str,
         error: BaseException | None = None,
         *,
         error_label: str | None = None,
-    ) -> NoReturn:
+        certain: bool = False,
+        left_out: set[str] | None = None,
+    ) -> None:
+        """Log the failure and raise it, unless ``left_out`` takes a credential that certainly cannot be opened."""
         fields = [
             f"cred={credential_ref}",
             f"error={error_label or (type(error).__name__ if error is not None else 'unknown')}",
@@ -1324,22 +1355,41 @@ class EngineStateStore:
         if error is not None and (detail := local_error_detail(error)):
             fields.append(f"os={detail}")
         fields.append(f"code={code}")
-        logger.warning("Model Hub credential could not be read %s", " ".join(fields))
-        raise EngineCredentialStorageError("credential_unreadable", "credential is unavailable") from None
+        # A credential already left out is tried again every few minutes; its cause was logged when it was.
+        level = logging.DEBUG if credential_ref in self.unreadable else logging.WARNING
+        logger.log(level, "Model Hub credential could not be read %s", " ".join(fields))
+        if certain and left_out is not None:
+            left_out.add(credential_ref)
+            return
+        failure = EngineCredentialDamagedError if certain else EngineCredentialStorageError
+        raise failure("credential_unreadable", "credential is unavailable") from None
 
-    def read_api_keys(self, refs: Sequence[str]) -> dict[str, str]:
-        """Resolve one render's API keys together. OAuth grants never enter this batch."""
+    def read_api_keys(self, refs: Sequence[str], *, left_out: set[str] | None = None) -> dict[str, str]:
+        """Resolve one render's API keys together. OAuth grants never enter this batch.
+
+        ``left_out`` collects the credentials that certainly cannot be opened, and the
+        others are read. A failure that proves nothing about one credential ends the read.
+        """
         values, pending = {}, {}
         items = []
         for ref in dict.fromkeys(refs):
-            payload = self.read_credential_metadata(ref)
+            try:
+                payload = self.read_credential_metadata(ref)
+            except EngineCredentialDamagedError:
+                if left_out is None:
+                    raise
+                left_out.add(ref)
+                continue
             if payload["kind"] != "api_key":
                 continue
             identity = _sealed_identity(ref, payload)
             if identity is None:
                 value = payload.get("value")
                 if not isinstance(value, str) or not value:
-                    self._raise_credential_read_failure("credential_damaged", ref, error_label="CredentialRecord")
+                    self._raise_credential_read_failure(
+                        "credential_damaged", ref, error_label="CredentialRecord", certain=True, left_out=left_out,
+                    )
+                    continue
                 values[ref] = value
                 continue
             key, generation = identity
@@ -1349,13 +1399,17 @@ class EngineStateStore:
                 if (doc["schema_version"] != 1 or doc["key"] != key or doc["generation"] != generation
                         or not isinstance(doc["envelope"], dict)):
                     raise ValueError
-            except FileNotFoundError as exc:
-                self._raise_credential_read_failure("credential_missing", ref, exc)
-            except EngineStateError as exc:
-                code = "credential_missing" if str(exc) == "OAuth credential is unavailable" else "credential_damaged"
-                self._raise_credential_read_failure(code, ref, exc)
-            except (KeyError, ValueError, TypeError, RecursionError, OSError) as exc:
-                self._raise_credential_read_failure("credential_damaged", ref, exc)
+            except (EngineStateError, KeyError, ValueError, TypeError, RecursionError, OSError) as exc:
+                missing = isinstance(exc.__cause__, FileNotFoundError)
+                # A record replaced meanwhile names another envelope, so this one proves nothing.
+                certain = (missing or not isinstance(exc, (EngineStateError, OSError))) and (
+                    self.read_credential_metadata(ref) == payload
+                )
+                self._raise_credential_read_failure(
+                    "credential_missing" if missing else "credential_damaged", ref, exc,
+                    certain=certain, left_out=left_out,
+                )
+                continue
             pending[key] = ref, payload
             items.append({"key": key, "envelope": doc["envelope"]})
         if items:
@@ -1369,10 +1423,16 @@ class EngineStateStore:
                     code = str(result.get("code") or "avault_unavailable") if isinstance(result, dict) else "avault_unavailable"
                     result_key = str(result.get("key")) if isinstance(result, dict) else ""
                     result_ref = pending.get(result_key, (pending_refs, None))[0]
-                    self._raise_credential_read_failure(code, result_ref, error_label="AvaultResult")
+                    self._raise_credential_read_failure(
+                        code, result_ref, error_label="AvaultResult",
+                        certain=code in _ENVELOPE_VERDICTS and result_key in pending, left_out=left_out,
+                    )
+                    del pending[result_key]
             failed_ref = pending_refs
             try:
                 for result in results:
+                    if not result["ok"]:
+                        continue
                     ref, payload = pending.pop(result["key"])
                     failed_ref = ref
                     value = result["plaintext_bytes"].decode("utf-8")
@@ -1551,6 +1611,33 @@ class EngineStateStore:
         if len(matches) > 1:
             raise EngineStateError("OAuth auth record binding is ambiguous")
         return matches[0] if matches else None
+
+    def unrecorded_grant_source(self, auth_name: str, source_id: str, vendor: str, *, fresh=True) -> SourceRecord | None:
+        """The Source a grant file belongs to when that Source's own record can no longer say so.
+
+        The file names it by its address. While a record of another Source is unreadable, a file that names nobody
+        is nobody's only if this sign-in just made it. A Source that offers no model is not even in the projection.
+        """
+        self._oauth_credentials(broken := set())
+        sources = self.list_sources()
+        unreadable = [
+            source for source in sources if source.allowed_origins and source.vendor == vendor
+            and self.undamaged_credential_metadata(source.credential_ref) is None
+        ]
+        others = {s.credential_ref for s in unreadable if s.source_id != source_id} | (broken - {s.credential_ref for s in sources})
+        if not unreadable and not others:
+            return None
+        payload = self._read_json(self.auth_dir / _validated_oauth_auth_name(auth_name))
+        prefix = payload.get("prefix") if payload else None
+        held = next((source for source in unreadable if source.prefix == prefix), None)
+        if held is None and others and (payload is None or prefix or not fresh):
+            raise EngineCredentialDamagedError("credential_unreadable", f"OAuth grant owner is not known: {sorted(others)}")
+        return held
+
+    def grant_file_shared(self, credential_ref: str) -> bool:
+        """Whether a Source needs this record's grant file through another record: a sign-in over a broken one."""
+        prefix = (self.undamaged_credential_metadata(credential_ref) or {}).get("prefix")
+        return any(source.prefix == prefix and source.credential_ref != credential_ref for source in self.list_sources())
 
     def delete_oauth_auth_file(self, auth_name: str) -> None:
         """Delete one managed OAuth file without requiring a running engine.
@@ -1873,7 +1960,7 @@ class EngineStateStore:
         self._ensure_private_dir(self.oauth_staging_dir)
         return self.oauth_staging_dir / f"{credential_ref}.json"
 
-    def _oauth_credentials(self) -> list[tuple[str, dict[str, Any]]]:
+    def _oauth_credentials(self, broken: set[str] | None = None) -> list[tuple[str, dict[str, Any]]]:
         self._ensure_private_dir(self.root)
         credentials_dir = self.root / "credentials"
         self._ensure_private_dir(credentials_dir)
@@ -1886,7 +1973,12 @@ class EngineStateStore:
             if path.suffix != ".json" or _CREDENTIAL_REF_RE.fullmatch(credential_ref) is None:
                 raise EngineStateError("credential state contains an unsafe entry")
             _credential_ref_auth_scheme(credential_ref)
-            payload = self._read_json(path)
+            try:
+                payload = self._read_json(path)
+            except EngineStateContentError:
+                if broken is not None:  # Whose grant it named is asked of the file: ``unrecorded_grant_source``.
+                    broken.add(credential_ref)
+                continue
             if payload and payload.get("kind") == "oauth":
                 _validate_credential_auth_scheme(credential_ref, payload)
                 result.append((credential_ref, payload))

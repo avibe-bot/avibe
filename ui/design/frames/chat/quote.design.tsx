@@ -62,6 +62,31 @@ const chosen = talk([REPORT, DATE, COVER, both]);
 const BEGUN = `${marked(DARK)}${pick('就用浅色的。', ': the light one. ')}`;
 const PARTNERS = '[data-message-bubble] >> nth=0';
 
+// A letter he talks about with its partner hangs above his words as a quoted message does. Its line is its row in
+// the list 「邮件」: who and the title; for one the partner wrote itself, to whom; of a stranger the address, not the
+// name the stranger gave itself. Whoever may not read letters sees that a letter stands there; a letter that is gone says so.
+const letterRow = (id: string, over: object) => ({
+  id, at: '2026-12-24T14:00:00Z', mine: false, box: 'letters', partner: { bot: partner.handle, name: partner.display_name },
+  title: '', first: '', files: 0, read: true, state: null, reason: null, uncertain: false, ...over,
+});
+const aboutLetter = (text: string, minutesAgo: number, id: string, over: object) => ({
+  ...userSays(text, minutesAgo),
+  quote: { message_id: `letter:${id}`, number: null, author: 'letter', author_name: null, at: '2026-12-24T14:00:00Z', state: 'ok' as const, kind: 'letter' as const, ...over },
+}) as WorkbenchMessage;
+const letters = talk([
+  aboutLetter(pick('这封你先看一遍，周五前回他。', 'Read this one first and answer him by Friday.'), 30, 'L1', {
+    letter: letterRow('L1', { who: { kind: 'friend', id: 'f1', name: pick('陈律师', 'Chen'), address: 'chen@hengxin-law.example' }, title: pick('服务协议修订稿（第三版）', 'Service agreement, third draft') }),
+  }),
+  aboutLetter(pick('这个地址以前来过信吗？', 'Has this address written before?'), 24, 'L2', {
+    letter: letterRow('L2', { box: 'strangers', reason: 'outside', who: { kind: 'address', id: null, name: pick('Avibe 安全中心', 'Avibe Security'), address: 'help@avibe-login.example' }, title: pick('你的账号将在今天停用', 'Your account will be closed today') }),
+  }),
+  aboutLetter(pick('你回他的这封，口气再软一点。', 'Your answer to him: a little softer, please.'), 18, 'L3', {
+    letter: letterRow('L3', { mine: true, who: { kind: 'friend', id: 'f2', name: pick('周航', 'Zhou Hang'), address: 'zhou@harbor' }, first: pick('报价单改好了，见附件。两处数字我标黄了。', 'The quote is fixed, see the file. I marked two numbers.'), state: 'taken' }),
+  }),
+  aboutLetter(pick('那封的事先放一放。', 'Leave that letter for now.'), 12, 'L4', {}),
+  aboutLetter(pick('上个月那封还找得到吗？', 'Can last month\u2019s letter still be found?'), 6, 'L5', { state: 'withdrawn' as const }),
+]);
+
 const PHONE = { width: 390, height: 844, status: 'shipped' as const, route: chatRoute(TOPIC_ID), render: chatPhone, fixtures };
 
 const designFrames = frames([
@@ -72,6 +97,7 @@ const designFrames = frames([
   { ...PHONE, name: 'draft', title: '手机 · 整条引用停在输入框上面', fixtures: chosen, click: [PARTNERS, '[data-message-bar] button:has-text("{t:chat.selection.quote}")'] },
   { ...PHONE, name: 'words', title: '手机 · 选中的字进输入框，接着写', fixtures: chosen, click: [{ fill: '[contenteditable="true"]', text: BEGUN }] },
   { ...PHONE, name: 'beside', title: '桌面 · 鼠标在气泡旁边找到同样的', width: 1280, height: 800, render: chatDesktop, fixtures: chosen, hover: PARTNERS },
+  { ...PHONE, name: 'letters', title: '手机 · 一封信挂在他的话上面：朋友的、陌生地址的、伙伴自己写的、看不到信的人、信已经不在了', fixtures: letters },
 ]);
 
 export default designFrames;

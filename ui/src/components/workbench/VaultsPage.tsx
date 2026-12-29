@@ -34,6 +34,8 @@ import {
   type VaultAuditEvent,
   type VaultCapabilities,
   type VaultGrant,
+  type VaultPasskeyKeySummary,
+  type VaultPasskeyStatus,
   type VaultRequest,
   type VaultRevealContextResult,
   type VaultSecret,
@@ -44,12 +46,18 @@ import { VaultHandoffDone } from '../ui/vault-handoff-done';
 import { VaultPendingRequests } from '../ui/vault-pending-requests';
 import { VaultGeneratedOriginBadge } from '../ui/vault-generated-origin';
 import { VaultEnvImportDialog } from '../ui/vault-env-import-dialog';
+import { VaultKeyNoticeBanner } from '../ui/vault-key-notice';
 import { VaultSecretDialog } from '../ui/vault-secret-dialog';
 import { VaultSettingsDialog } from '../ui/vault-settings-dialog';
 import { VaultTotpRevealDialog } from '../ui/vault-totp-reveal-dialog';
 import { VaultStandardRevealDialog, VaultStandardRevealSetupDialog } from '../ui/vault-standard-reveal-dialog';
 import { VaultStandardUpgradeDialog } from '../ui/vault-standard-upgrade-dialog';
-import { useProtectedVault, useVaultSandboxWarm } from '../../lib/useProtectedVault';
+import { applyPasskeyChangedState, useProtectedVault, useVaultSandboxWarm } from '../../lib/useProtectedVault';
+import {
+  runTwoPasskeysSingleWindowFlow,
+  type VaultSettingsInitialFlowOutcome,
+} from '../../lib/vaultPasskeyChange';
+import { isTwoPasskeysManagementEnabled } from '../../lib/vaultTwoPasskeysGate';
 import {
   revealStandardSecret,
   type RevealedStandardField,
@@ -753,7 +761,7 @@ const DEFAULT_SORT = 'recent';
 const timestamp = (value: string | null) => value ? Date.parse(value) || 0 : 0;
 
 export const VaultsPage: React.FC = () => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const api = useApi();
   const { showToast } = useToast();
   const vault = useProtectedVault();
@@ -788,6 +796,10 @@ export const VaultsPage: React.FC = () => {
   const [importing, setImporting] = useState<{ startProtected?: boolean; desktopHandoff?: boolean } | null>(null);
   const [totpTarget, setTotpTarget] = useState<{ secretName: string; field: string } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsFlowOutcome, setSettingsFlowOutcome] = useState<VaultSettingsInitialFlowOutcome | null>(null);
+  const flowOutcomeSeqRef = useRef(0);
+  const [passkeyStatusOverride, setPasskeyStatusOverride] = useState<VaultPasskeyStatus | null | undefined>(undefined);
+  const [bannerFlowBusy, setBannerFlowBusy] = useState(false);
   const [showAudit, setShowAudit] = useState(false);
   const [audit, setAudit] = useState<VaultAuditEvent[] | null>(null);
   const [auditFailed, setAuditFailed] = useState(false);
@@ -899,10 +911,114 @@ export const VaultsPage: React.FC = () => {
   }, [canUseVaultSecrets, step, clearStep]);
 
   useEffect(() => {
-    if (!canManageVaultSecrets || step?.kind !== 'passkey-change') return;
+    if (!canManageVaultSecrets || (step?.kind !== 'passkey-change' && step?.kind !== 'passkey-add')) return;
+    setSettingsFlowOutcome(null);
     setShowSettings(true);
     clearStep();
   }, [canManageVaultSecrets, step, clearStep]);
+
+  const openSettingsDialog = useCallback((flowOutcome: VaultSettingsInitialFlowOutcome | null = null) => {
+    setSettingsFlowOutcome(flowOutcome);
+    setShowSettings(true);
+  }, []);
+
+  const handleSettingsOpenChange = useCallback((open: boolean) => {
+    setShowSettings(open);
+    if (!open) setSettingsFlowOutcome(null);
+  }, []);
+
+  const runBannerPasskeyFlow = useCallback(
+    async (
+      mode: 'add' | 'replace',
+      targetKey: VaultPasskeyKeySummary | null,
+      otherKey: VaultPasskeyKeySummary | null,
+    ) => {
+      if (bannerFlowBusy) return;
+      if (!isTwoPasskeysManagementEnabled()) {
+        openSettingsDialog(null);
+        return;
+      }
+      if (vaultPasskeyNeedsBrowser()) {
+        openVaultsInBrowser({ kind: mode === 'add' ? 'passkey-add' : 'passkey-change' });
+        return;
+      }
+      const entry = vaultEntryIssue();
+      if (entry && entry !== 'desktop') {
+        openSettingsDialog(null);
+        return;
+      }
+      setBannerFlowBusy(true);
+      setError(null);
+      const beforeKeyIds = [targetKey?.id, otherKey?.id].filter((id): id is string => Boolean(id));
+      try {
+        const uiContext =
+          mode === 'add'
+            ? (targetKey ? { firstKey: { providerId: targetKey.is_legacy ? undefined : targetKey.provider_id, createdAt: targetKey.created_at } } : undefined)
+            : (targetKey
+              ? {
+                  targetKey: { providerId: targetKey.is_legacy ? undefined : targetKey.provider_id, createdAt: targetKey.created_at },
+                  otherKey: otherKey
+                    ? { providerId: otherKey.is_legacy ? undefined : otherKey.provider_id, createdAt: otherKey.created_at }
+                    : null,
+                }
+              : undefined);
+        const outcome = await runTwoPasskeysSingleWindowFlow(
+          { api },
+          {
+            mode,
+            ...(mode === 'replace' && targetKey ? { targetFactorId: targetKey.id } : {}),
+            ...(uiContext ? { uiContext } : {}),
+          },
+        );
+        if (outcome.ok) {
+          applyPasskeyChangedState(outcome.wrapMeta);
+          if (outcome.passkey) setPasskeyStatusOverride(outcome.passkey);
+          flowOutcomeSeqRef.current += 1;
+          openSettingsDialog({
+            id: flowOutcomeSeqRef.current,
+            mode,
+            beforeKeyIds,
+            outcome,
+          });
+          return;
+        }
+        if (outcome.reason === 'browser_fallback') return;
+        // Leaving before a passkey was made stays silent, as approved.
+        if (
+          (outcome.reason === 'cancelled' || outcome.code === 'passkey_rotate_expired')
+          && outcome.stage === 'before-create'
+        ) {
+          return;
+        }
+        // Step-3 leave after a passkey was made, unknown commit outcome, or failure all open
+        // VaultSettingsDialog through the same finish handler as Settings-initiated flows.
+        flowOutcomeSeqRef.current += 1;
+        openSettingsDialog({
+          id: flowOutcomeSeqRef.current,
+          mode,
+          beforeKeyIds,
+          outcome,
+        });
+      } finally {
+        setBannerFlowBusy(false);
+      }
+    },
+    [api, bannerFlowBusy, openSettingsDialog],
+  );
+
+  const onBannerAddSecond = useCallback(
+    (firstKey: VaultPasskeyKeySummary | null) => {
+      void runBannerPasskeyFlow('add', firstKey, null);
+    },
+    [runBannerPasskeyFlow],
+  );
+  const onBannerReplaceKey = useCallback(
+    (targetKey: VaultPasskeyKeySummary, otherKey: VaultPasskeyKeySummary) => {
+      void runBannerPasskeyFlow('replace', targetKey, otherKey);
+    },
+    [runBannerPasskeyFlow],
+  );
+  const onBannerOpenSettings = useCallback(() => openSettingsDialog(null), [openSettingsDialog]);
 
   const refresh = useCallback(async (): Promise<VaultSecret[] | null> => {
     let liveSecrets: VaultSecret[] | null = null;
@@ -1383,7 +1499,7 @@ export const VaultsPage: React.FC = () => {
                 needsSetup: alreadyInitialized ? false : prev.needsSetup,
                 error: alreadyInitialized
                   ? null
-                  : vaultErrorMessage(t, err, t('vaults.standardUpgrade.errors.failed')),
+                  : vaultErrorMessage(t, err, t('vaults.standardUpgrade.errors.failed'), i18n?.language),
               }
             : prev,
         );
@@ -1394,7 +1510,7 @@ export const VaultsPage: React.FC = () => {
     let authorizationWindow: VaultAuthorizationWindow | null = null;
     setStandardUpgrade((prev) => (prev ? { ...prev, busy: true, error: null } : prev));
     try {
-      authorizationWindow = openVaultAuthorizationWindow();
+      authorizationWindow = openVaultAuthorizationWindow('standard_upgrade');
       const messageByReason: Partial<Record<StandardUpgradeFailure, string>> = {
         popup_blocked: t('vaults.standardUpgrade.errors.popupBlocked'),
         browser_fallback: t('vaults.reveal.browserFallback'),
@@ -1549,7 +1665,7 @@ export const VaultsPage: React.FC = () => {
     } catch (err: unknown) {
       const errorText = isVaultPasskeyFallback(err)
         ? t('vaults.reveal.browserFallback')
-        : vaultErrorMessage(t, err, t('vaults.standardUpgrade.errors.failed'));
+        : vaultErrorMessage(t, err, t('vaults.standardUpgrade.errors.failed'), i18n?.language);
       setStandardUpgrade((prev) => (prev ? { ...prev, busy: false, error: errorText } : prev));
     } finally {
       authorizationWindow?.close();
@@ -1563,7 +1679,7 @@ export const VaultsPage: React.FC = () => {
     async (secret: VaultSecret) => {
       let authorizationWindow: VaultAuthorizationWindow | null = null;
       try {
-        authorizationWindow = openVaultAuthorizationWindow();
+        authorizationWindow = openVaultAuthorizationWindow('standard_reveal');
         const outcome = await revealStandardSecret(
           api,
           getVaultSandboxClient,
@@ -1625,7 +1741,7 @@ export const VaultsPage: React.FC = () => {
     async (secret: VaultSecret, targetFields?: string[]) => {
       let authorizationWindow: VaultAuthorizationWindow | null = null;
       try {
-        authorizationWindow = openVaultAuthorizationWindow();
+        authorizationWindow = openVaultAuthorizationWindow('reveal');
         const requestedFields = targetFields && targetFields.length > 0 ? targetFields : vaultFieldNames(secret);
         const defaultField = vaultDefaultField(secret);
         const version = vaultFieldFingerprint(secret);
@@ -1666,7 +1782,7 @@ export const VaultsPage: React.FC = () => {
         // This attempt moved the app to the browser hand-off: the row's menu now offers View in browser.
         showToast(isVaultPasskeyFallback(err)
           ? t('vaults.reveal.browserFallback')
-          : vaultErrorMessage(t, err, t('vaults.reveal.errors.contextFailed')), 'warning');
+          : vaultErrorMessage(t, err, t('vaults.reveal.errors.contextFailed'), i18n?.language), 'warning');
       } finally {
         authorizationWindow?.close();
       }
@@ -1732,7 +1848,7 @@ export const VaultsPage: React.FC = () => {
               variant={showSettings ? 'secondary' : 'ghost'}
               size="icon"
               className="max-sm:border max-sm:border-border max-sm:bg-surface"
-              onClick={() => setShowSettings(true)}
+              onClick={() => openSettingsDialog(null)}
               aria-label={t('vaults.settings.title')}
             >
               <Settings className="size-4" />
@@ -1766,6 +1882,16 @@ export const VaultsPage: React.FC = () => {
           </>
         }
       />
+      {canManageVaultSecrets && isInstanceOwner ? (
+        <VaultKeyNoticeBanner
+          enabled={canManageVaultSecrets && isInstanceOwner}
+          externalStatus={passkeyStatusOverride}
+          actionBusy={bannerFlowBusy}
+          onAddSecond={onBannerAddSecond}
+          onReplaceKey={onBannerReplaceKey}
+          onOpenSettings={onBannerOpenSettings}
+        />
+      ) : null}
       {error && (
         <div className="rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive-ink">{error}</div>
       )}
@@ -1936,7 +2062,14 @@ export const VaultsPage: React.FC = () => {
       {canManageVaultSecrets ? (
         <LazyDialogSlot
           open={showSettings}
-          render={() => <VaultSettingsDialog open={showSettings} onOpenChange={setShowSettings} />}
+          render={() => (
+            <VaultSettingsDialog
+              open={showSettings}
+              onOpenChange={handleSettingsOpenChange}
+              initialFlowOutcome={settingsFlowOutcome}
+              onPasskeyStatusChange={setPasskeyStatusOverride}
+            />
+          )}
         />
       ) : null}
       {canUseVaultSecrets && totpTarget ? (

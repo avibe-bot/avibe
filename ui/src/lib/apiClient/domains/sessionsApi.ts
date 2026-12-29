@@ -23,18 +23,27 @@ import { seenChats } from '../../seenChats';
 import { atHand } from '../../atHand';
 import { inFlightGetSince } from '../../inFlightGets';
 import { passages } from '../../passages';
+import { isPendingTopicId, listPendingVoiceSessionIds } from '../../pendingTopicCreate';
+import { sessionDraftAttachmentsCache } from '../../sessionDraftAttachmentsCache';
 import { sessionDraftQuotes } from '../../sessionDraftQuotes';
 import type { Passage } from '../../letters';
 import type { Stands } from '../../reactions';
 import { isPartnerTopicId } from '../../partnerTopicId';
 import { ApiError, INBOX_READ_CACHE_TTL_MS, type ApiTransport } from '../transport';
 import type {
+  AnswerEndTopicResult,
   ArchivePreview,
   ArchivedChatsPage,
   InboxFeedResult,
+  KeepsResult,
   MessageSearchResult,
   MessageVersions,
+  PutKeepRequest,
+  PutKeepResult,
+  PutTodoRequest,
+  PutTodoResult,
   SessionRuntimeState,
+  TodosResult,
   WorkbenchEventHandlers,
   WorkbenchMessage,
   WorkbenchSession,
@@ -75,7 +84,6 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     postJson,
     deleteJson,
     patchJson,
-    handleApiError,
     forgetRefusedSession,
     localStoreTicketFor,
     clearReadCacheMatching,
@@ -107,8 +115,25 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       const path = qs ? `/api/sessions?${qs}` : '/api/sessions';
       return params?.cache === false ? getJson(path) : getCachedJson(path);
     },
-    createSession: (payload: WorkbenchSessionCreate): Promise<WorkbenchSession> =>
-      postJson('/api/sessions', payload),
+    createSession: (
+      payload: WorkbenchSessionCreate,
+      options?: { quiet?: boolean },
+    ): Promise<WorkbenchSession> => {
+      if (payload.reuse_empty) {
+        const excluded = new Set<string>(payload.exclude_session_ids ?? []);
+        const addIfReal = (sid: string) => {
+          if (sid && !isPendingTopicId(sid)) excluded.add(sid);
+        };
+        for (const sid of drafts.persistence.listNonEmptySessionIds()) addIfReal(sid);
+        for (const sid of sessionDraftAttachmentsCache.listNonEmptySessionIds()) addIfReal(sid);
+        for (const sid of sessionDraftQuotes.listSessionIds()) addIfReal(sid);
+        for (const sid of listPendingVoiceSessionIds()) addIfReal(sid);
+        if (excluded.size > 0) {
+          payload = { ...payload, exclude_session_ids: Array.from(excluded).slice(0, 64) };
+        }
+      }
+      return postJson('/api/sessions', payload, options);
+    },
     forkSession: (sessionId: string): Promise<WorkbenchSession> =>
       postJson(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, {}),
     getSession: async (
@@ -244,15 +269,44 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       clearReadCacheMatching((path) => path.startsWith('/api/archived-chats'));
       return payload;
     },
-    restoreSession: async (sessionId: string): Promise<{ session: WorkbenchSession }> => {
+    discardEmptySession: async (
+      sessionId: string,
+      options?: { keepalive?: boolean; token?: string | null },
+    ): Promise<{ ok: boolean; deleted: boolean }> => {
+      const qs = options?.token ? `?token=${encodeURIComponent(options.token)}` : '';
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/empty${qs}`;
+      try {
+        const { res, payloadJson } = await requestJson<{ ok?: boolean; deleted?: boolean }>(
+          path,
+          { method: 'DELETE', ...(options?.keepalive ? { keepalive: true } : {}) },
+          path,
+          { handleError: false },
+        );
+        const deleted = Boolean(res.ok && payloadJson?.deleted);
+        if (deleted) {
+          drafts.clearSessionDraftCaches(sessionId);
+          void forgetLocalStoreSession(sessionId);
+        }
+        return { ok: res.ok, deleted };
+      } catch {
+        return { ok: false, deleted: false };
+      }
+    },
+    restoreSession: async (
+      sessionId: string,
+      options?: { undo?: boolean; undoToken?: string | null },
+    ): Promise<{ session: WorkbenchSession }> => {
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/restore`;
       const startedAt = Date.now();
+      const body = options?.undo
+        ? { undo: true, ...(options.undoToken ? { undo_token: options.undoToken } : {}) }
+        : {};
       const { res, payloadJson } = await requestJson<{ session?: WorkbenchSession; code?: string }>(
         path,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({}),
+          body: JSON.stringify(body),
         },
         path,
         { handleError: false },
@@ -275,12 +329,15 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     listArchivedChats: async (params?: {
       limit?: number;
       cursor?: string | null;
+      q?: string | null;
       cache?: boolean;
       handleError?: boolean;
     }): Promise<ArchivedChatsPage> => {
       const search = new URLSearchParams();
       if (typeof params?.limit === 'number') search.set('limit', String(params.limit));
       if (params?.cursor) search.set('cursor', params.cursor);
+      const query = params?.q?.trim();
+      if (query) search.set('q', query);
       const qs = search.toString();
       const path = qs ? `/api/archived-chats?${qs}` : '/api/archived-chats';
       if (params?.handleError === false) {
@@ -513,7 +570,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     },
     getTurnState: async (
       sessionId: string,
-      options?: { handleError?: boolean },
+      _options?: { handleError?: boolean },
     ): Promise<SessionRuntimeState> => {
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/turn-state`;
       const res = await apiFetch(path);
@@ -530,10 +587,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         };
       }
       if (!res.ok) {
-        if (options?.handleError === false) {
-          throw new ApiError(`Request failed: ${path} (${res.status})`, res.status, null);
-        }
-        await handleApiError(res, path);
+        throw new ApiError(`Request failed: ${path} (${res.status})`, res.status, null);
       }
       return res.json();
     },
@@ -551,6 +605,159 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       atHand.take(payloadJson?.at_hand, asked, epoch);
       if (!Array.isArray(payloadJson?.reactions)) throw new Error(payloadJson?.code === 'message_changed' ? 'message_changed' : 'reaction_not_saved');
       return payloadJson;
+    },
+    getTodos: async (): Promise<TodosResult> => {
+      const path = '/api/todos';
+      const res = await apiFetch(path);
+      let payload: unknown;
+      try {
+        payload = await res.json();
+      } catch {
+        payload = null;
+      }
+      if (!res.ok) {
+        const fallback = `Request failed: ${path} (${res.status})`;
+        const parsed = payload && typeof payload === 'object' ? selectApiErrorFields(payload, fallback) : null;
+        throw new ApiError(parsed?.fallback ?? fallback, res.status, parsed?.code ?? null);
+      }
+      const data = payload as Partial<TodosResult> | null;
+      if (!Array.isArray(data?.todos) || !Array.isArray(data?.struck_today)) {
+        throw new ApiError(`Invalid response: ${path}`, res.status, null);
+      }
+      return {
+        todos: data.todos,
+        struck_today: data.struck_today,
+        server_time: typeof data.server_time === 'string' ? data.server_time : new Date().toISOString(),
+      };
+    },
+    putMessageTodo: async (
+      sessionId: string,
+      messageId: string,
+      body: PutTodoRequest,
+    ): Promise<PutTodoResult> => {
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/todo`;
+      const payload: Record<string, unknown> = {};
+      if (body.n !== undefined) payload.n = body.n;
+      if (body.words !== undefined) payload.words = body.words;
+      if (body.waits !== undefined) payload.waits = body.waits;
+      if ('hurry' in body) payload.hurry = body.hurry;
+      const { res, payloadJson } = await requestJson<PutTodoResult & { code?: string; error?: { code?: string; message?: string } | string }>(
+        path,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        `PUT ${path}`,
+        { handleError: false },
+      );
+      if (!res.ok) {
+        const fallback = `Request failed: ${path} (${res.status})`;
+        const parsed = payloadJson && typeof payloadJson === 'object'
+          ? selectApiErrorFields(payloadJson, fallback)
+          : null;
+        const code = parsed?.code
+          ?? (typeof payloadJson?.code === 'string' ? payloadJson.code : null);
+        throw new ApiError(parsed?.fallback ?? fallback, res.status, code);
+      }
+      return {
+        todo: payloadJson?.todo ?? null,
+        changed: Boolean(payloadJson?.changed),
+      };
+    },
+    getKeeps: async (): Promise<KeepsResult> => {
+      const path = '/api/keeps';
+      const res = await apiFetch(path);
+      let payload: unknown;
+      try {
+        payload = await res.json();
+      } catch {
+        payload = null;
+      }
+      if (!res.ok) {
+        const fallback = `Request failed: ${path} (${res.status})`;
+        const parsed = payload && typeof payload === 'object' ? selectApiErrorFields(payload, fallback) : null;
+        throw new ApiError(parsed?.fallback ?? fallback, res.status, parsed?.code ?? null);
+      }
+      const data = payload as Partial<KeepsResult> | null;
+      if (!Array.isArray(data?.keeps)) {
+        throw new ApiError(`Invalid response: ${path}`, res.status, null);
+      }
+      return { keeps: data.keeps };
+    },
+    putMessageKeep: async (
+      sessionId: string,
+      messageId: string,
+      body: PutKeepRequest,
+    ): Promise<PutKeepResult> => {
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/keep`;
+      const payload: Record<string, unknown> = { kept: body.kept };
+      if (body.words !== undefined) payload.words = body.words;
+      if (body.kept && typeof body.at === 'string' && body.at) payload.at = body.at;
+      const { res, payloadJson } = await requestJson<PutKeepResult>(
+        path,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        `PUT ${path}`,
+        { handleError: false },
+      );
+      if (!res.ok) {
+        const fallback = `Request failed: ${path} (${res.status})`;
+        const parsed = payloadJson && typeof payloadJson === 'object'
+          ? selectApiErrorFields(payloadJson, fallback)
+          : null;
+        throw new ApiError(parsed?.fallback ?? fallback, res.status, parsed?.code ?? null);
+      }
+      return { kept: Boolean(payloadJson?.kept) };
+    },
+    /** Answer a partner's proposal to end a topic (`content.end_topic`).
+     *  200 returns `{ answer: { outcome: "accepted", choice, undo_token? } }` with no user bubble;
+     *  409 `already_handled` settles quietly without a failure toast. */
+    answerEndTopic: async (
+      sessionId: string,
+      messageId: string,
+      choice: string,
+    ): Promise<AnswerEndTopicResult> => {
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages`;
+      const { res, payloadJson } = await requestJson<{
+        answer?: { outcome?: string; choice?: string | null; undo_token?: string | null };
+        error?: { code?: string; message?: string } | string;
+        code?: string;
+      }>(
+        path,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: choice, metadata: { quick_reply_for: messageId } }),
+        },
+        `POST ${path}`,
+        { handleError: false },
+      );
+      const outcome = payloadJson?.answer?.outcome;
+      const returnedChoice = typeof payloadJson?.answer?.choice === 'string' ? payloadJson.answer.choice : null;
+      const undoToken =
+        typeof payloadJson?.answer?.undo_token === 'string' && payloadJson.answer.undo_token
+          ? payloadJson.answer.undo_token
+          : undefined;
+      if (res.ok && (outcome === 'accepted' || outcome === 'already_handled')) {
+        return {
+          outcome,
+          choice: returnedChoice ?? (outcome === 'accepted' ? choice : null),
+          ...(outcome === 'accepted' && undoToken ? { undo_token: undoToken } : {}),
+        };
+      }
+      if (res.status === 409 && (outcome === 'already_handled' || outcome === 'stale')) {
+        return { outcome, choice: returnedChoice };
+      }
+      const fallback = `Request failed: ${path} (${res.status})`;
+      const parsed = payloadJson && typeof payloadJson === 'object'
+        ? selectApiErrorFields(payloadJson, fallback)
+        : null;
+      const code = parsed?.code ?? (typeof payloadJson?.code === 'string' ? payloadJson.code : null);
+      throw new ApiError(parsed?.fallback ?? fallback, res.status, code);
     },
     getCachedSessionDraft: (sessionId: string): string | null => {
       const draft = drafts.persistence.peek(sessionId);

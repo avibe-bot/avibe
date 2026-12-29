@@ -4,15 +4,14 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 
 import zh from '../../i18n/zh.json';
 import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { InstanceAuthorizationProvider } from '../../context/InstanceAuthorizationProvider';
 import { ToastProvider } from '../../context/ToastProvider';
-import { atHand } from '../../lib/atHand';
+import { AT_HAND, atHand } from '../../lib/atHand';
 import { applyMessageUpdateById, fenceWindowAgainstHeld } from '../../lib/messageRevision';
-import { AT_HAND } from '../../lib/reactionEmojis';
 import { normalizeSessionInfo } from '../../lib/sessionInfo';
 import { placed } from '../../lib/passages';
 import { mergeById } from '../../lib/transcriptOrder';
@@ -46,6 +45,11 @@ const its = (id: string, second: number, answers?: string, over: object = {}) =>
   ...(answers ? { quote: { message_id: answers, number: 7, author: 'user', author_name: null, at: at(1), state: 'ok', text: `Words of ${answers}`, answers: true, ...over } } : {}),
 });
 
+function Path() {
+  const { pathname, search } = useLocation();
+  return <i data-testid="path">{pathname + search}</i>;
+}
+
 type TranscriptProps = ComponentProps<typeof Transcript>;
 
 function open(messages: WorkbenchMessage[], over: Partial<TranscriptProps> = {}) {
@@ -70,6 +74,7 @@ function open(messages: WorkbenchMessage[], over: Partial<TranscriptProps> = {})
         <MemoryRouter>
           <InstanceAuthorizationProvider session={normalizeSessionInfo({ remote: false })}>
             <Transcript {...props} {...next} />
+            <Path />
           </InstanceAuthorizationProvider>
         </MemoryRouter>
       </ToastProvider>
@@ -317,8 +322,8 @@ describe('a tap on a bubble', () => {
     const quote = vi.fn();
     open([his('one', 1), its('two', 2)], { onQuoteMessage: quote, onReact: vi.fn() });
     tap(bubble('one'));
-    expect(bar()?.querySelectorAll('button')).toHaveLength(8);
-    expect(bar()?.textContent).toContain('引用复制');
+    expect(bar()?.querySelectorAll('button')).toHaveLength(9);
+    expect(bar()?.textContent).toContain('引用复制收藏');
     tap(bubble('one'));
     expect(bar()).toBeNull();
     tap(bubble('two'));
@@ -352,13 +357,32 @@ describe('a tap on a bubble', () => {
     expect(bar()).toBeNull();
   });
 
-  it('does nothing where he may only read, and on what cannot be quoted yet', () => {
+  it('offers only Copy and Save where he may only read, and nothing on what cannot be quoted yet', () => {
     open([his('one', 1)], { onQuoteMessage: vi.fn(), onReact: vi.fn(), readOnly: true });
     tap(bubble('one'));
-    expect(bar()).toBeNull();
+    expect(bar()?.textContent).toBe('复制收藏');
+    expect(bar()?.querySelector('[data-bar-todo]')).toBeNull();
+    expect(bar()?.querySelector('[data-bar-keep]')).toBeTruthy();
     cleanup();
     open([{ ...his('one', 1), delivery_pending: true }], { onQuoteMessage: vi.fn(), onReact: vi.fn() });
     tap(bubble('one'));
     expect(bar()).toBeNull();
+  });
+
+  it('shows a letter by who wrote it and its title, and a tap opens it where letters are read', () => {
+    const letter = {
+      id: 'L1', at: at(1), mine: false, box: 'letters', who: { kind: 'friend', id: 'f1', name: '小王', address: 'wang@harbor' }, partner: { bot: 'release', name: '发布' },
+      title: '周五的验收', first: '还差两项', files: 0, read: false, state: null, reason: null, uncertain: false,
+    };
+    const quoting = (id: string, more: object) => row(id, 2, { quote: { message_id: 'letter:L1', number: null, author: 'letter', author_name: null, at: at(1), state: 'ok', kind: 'letter', ...more } });
+    const goTo = vi.fn();
+    // What a partner on another Avibe of his is called there is its own claim: the address stands instead.
+    const own = { ...letter, who: { ...letter.who, own: true } };
+    open([quoting('m1', { letter }), quoting('m4', { letter: own }), quoting('m2', {}), quoting('m3', { state: 'withdrawn' })], { onGoToMessage: goTo });
+    const shown = [...document.querySelectorAll<HTMLButtonElement>('[data-message-quote]')];
+    expect(shown.map((each) => [each.textContent, each.disabled])).toEqual([['小王 · 周五的验收', false], ['wang@harbor · 周五的验收', false], ['一封信', true], ['信已经不在了', true]]);
+    fireEvent.click(shown[0]);
+    expect(goTo).not.toHaveBeenCalled();
+    expect(screen.getByTestId('path').textContent).toBe('/contacts?view=mail&open=L1');
   });
 });

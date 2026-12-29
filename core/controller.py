@@ -39,6 +39,7 @@ from core.handlers import (
     MessageHandler,
 )
 from core.agent_auth_service import AgentAuthService
+from core.agent_core.ai.image_limits import prune_expired_downscales
 from core.audio_asr import AudioAsrService
 from core.citations import CitationBundle
 from core.message_context import build_context_session_key
@@ -63,7 +64,7 @@ from vibe.i18n import get_supported_languages, t as i18n_t
 from core.loop_watchdog import EventLoopWatchdog
 from storage.configured_assistants import configured_id
 from storage import db as sqlite_db, loop_writers
-from vibe.runtime import current_process_owns_service_instance, mark_service_instance_started
+from vibe.runtime import check_service_lease, current_process_owns_service_instance, mark_service_instance_started
 
 if TYPE_CHECKING:
     pass
@@ -481,8 +482,10 @@ class Controller:
         # dispatcher, and scheduler all share this one owner's in_flight + flush state.
         turn_started = time.monotonic()
         from core.mail_exchange_work import ExchangeWork
+        from core.mail_fetch import LargeFiles
         from core.mail_junk import JunkJudge
         from core.mail_notice import MailNoticeHandler
+        from core.mail_sending_lane import OutgoingMail
         from core.session_turns import SessionTurnManager
 
         self.runtime_activation = RuntimeActivationRegistry()
@@ -509,6 +512,8 @@ class Controller:
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_NOTICES, MailNoticeHandler(self.session_turns)),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_EXCHANGE, self.mail_exchange),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_JUNK, JunkJudge(self)),
+            self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_FILES, LargeFiles(self.mail_exchange)),
+            self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_SENDING, OutgoingMail(self.mail_exchange)),
         ]
         # The internal server publishes the Session gate before waiting on this
         # event. Controller startup owns backend restoration, durable owner
@@ -1527,6 +1532,9 @@ class Controller:
         except Exception as exc:
             logger.warning("Bot Session maintenance not scheduled (%s)", type(exc).__name__)
 
+    async def _startup_owner(self) -> bool:
+        return await check_service_lease(lambda: not self.shutdown_requested and not getattr(self, '_cleanup_owns_loop', False))
+
     async def _on_runtime_ready(self) -> None:
         """Start aggregate services, and announce readiness once they are started.
 
@@ -1551,7 +1559,18 @@ class Controller:
         if self.primary_platform == "avibe":
             workbench_platforms.add("")
         restore_started_at = time.monotonic()
-        if current_process_owns_service_instance() and not getattr(self, 'folder_monitor', None):
+        owner = await self._startup_owner()
+        if self.shutdown_requested or getattr(self, '_cleanup_owns_loop', False):
+            return
+        if owner:
+            from storage import topic_list_setting
+            from storage.db import get_cached_sqlite_engine
+
+            try:
+                await asyncio.to_thread(topic_list_setting.ensure_migrated, get_cached_sqlite_engine())
+            except Exception:
+                logger.warning("Topic list startup migration deferred; will retry on next start", exc_info=True)
+        if owner and not getattr(self, 'folder_monitor', None):
             from core.folder_monitor import FolderMonitor
 
             self.folder_monitor = FolderMonitor(self)
@@ -1710,7 +1729,7 @@ class Controller:
         try:
             # A notice the database update left (no backup kept on a nearly full
             # disk). Only the service delivers it, and only once.
-            if current_process_owns_service_instance() and getattr(self, "storage_notice_task", None) is None:
+            if await self._startup_owner() and getattr(self, "storage_notice_task", None) is None:
                 from core.storage_notices import deliver_storage_notices
 
                 self.storage_notice_task = asyncio.create_task(deliver_storage_notices(self._t))
@@ -1718,7 +1737,7 @@ class Controller:
             logger.error("Failed to start the storage notice delivery: %s", e, exc_info=True)
 
         try:
-            if current_process_owns_service_instance():
+            if await self._startup_owner():
                 from core.live_activities import controller_service
 
                 controller_service(self).start()
@@ -1738,7 +1757,7 @@ class Controller:
         try:
             # Only the service process owns the runtime's Web UI; a controller
             # embedded in a test or tool must never start one.
-            if current_process_owns_service_instance() and (
+            if await self._startup_owner() and (
                 self.web_ui_watchdog_task is None or self.web_ui_watchdog_task.done()
             ):
                 self.web_ui_watchdog_task = asyncio.create_task(watch_web_ui(lambda: self.shutdown_requested))
@@ -2404,6 +2423,7 @@ class Controller:
         self,
         raw_session_id: str,
         *,
+        authorization_context: Any = None,
         deadline_seconds: float = 5.0,
     ) -> dict[str, Any]:
         """Archive one Workbench session through its serialized lifecycle."""
@@ -2458,6 +2478,7 @@ class Controller:
                     return workbench_sessions_service.get_session(
                         conn,
                         raw_session_id,
+                        authorization_context=authorization_context,
                     )
 
         existing = await asyncio.to_thread(read_session)
@@ -2480,6 +2501,7 @@ class Controller:
                     return workbench_sessions_service.archive_session(
                         conn,
                         raw_session_id,
+                        authorization_context=authorization_context,
                     )
 
         async def archive_operation() -> dict[str, Any]:
@@ -3551,6 +3573,13 @@ class Controller:
                     await self.agent_service.retry_pending()
                 except Exception as e:
                     logger.error("Teardown retry sweep failed: %s", e, exc_info=True)
+
+                # Process-wide, even if Vibey was disabled after the last image.
+                # A large expired batch can hold the cache lock while it drains.
+                try:
+                    await asyncio.to_thread(prune_expired_downscales)
+                except Exception:
+                    logger.exception("Image cache sweep failed")
 
                 # Retiring runtime generations stop once drained, whatever the
                 # idle timeouts say.

@@ -105,7 +105,7 @@ def test_instance_block_leaves_the_former_owner_and_a_third_claimant_independent
 
 
 def test_friend_may_use_our_former_local_label(client):
-    client.remember_address()
+    client.remember_address("epoch")
     after = PeerMailStore(client.store, BINDING, "new")
     stranger = replace(BOB, label=HOME.label)
     assert _legacy_hold(after, stranger).action == "held"
@@ -223,7 +223,7 @@ def test_accepted_send_in_flight_outlives_block_and_foreign_binding_work_is_reti
     assert client.status(waiting.letter_id).reason == "blocked"
     abandoned = client.queue("ses_alice", OTHER, "bob", "", "letter")
     fresh = PeerMailStore(client.store, replace(BINDING, local_instance_id="different"), "new")
-    fresh.remember_address()
+    fresh.remember_address("epoch")
     assert not client.pending() and fresh.status(abandoned.letter_id).reason == "pairing_reset"
 
 

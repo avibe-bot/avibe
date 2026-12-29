@@ -777,6 +777,11 @@ class ModelHubTurnGateway:
         assert self._base_url is not None
         return f"{self._base_url}/{backend}", token
 
+    @property
+    def base_url(self) -> str | None:
+        """Where this gateway listens, once something has started it."""
+        return self._base_url
+
     @asynccontextmanager
     async def hook_gateway_env(self) -> AsyncIterator[dict[str, str]]:
         """A source filter hook's gateway address and a key that lives only while the hook runs.
@@ -2165,6 +2170,10 @@ class ModelHubTurnGateway:
         delay = self._cooldown_retry_delay(turn_outcome)
         if delay is not None and status == 409:
             status = 503
+        facts = turn_outcome.supply_facts if turn_outcome is not None else None
+        if status == 409 and facts is not None and facts.supply_state == "interrupted" and not facts.source:
+            # No hop is cooling, so nothing clears this unattended, and every client replays a 409.
+            status = 400 if facts.backend == "codex" else 424
         return self._error_response(
             status=status,
             code=code,

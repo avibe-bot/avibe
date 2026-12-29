@@ -117,6 +117,8 @@ export type ArchivedChatRow = {
   code: string | null;
   /** Partner handle when this archived row is a partner's topic; null for an ordinary chat. */
   partner?: string | null;
+  /** Stored partner display name (present even if the partner was later removed, when still known). */
+  partner_name?: string | null;
 };
 
 export type ArchivedChatsPage = {
@@ -148,6 +150,11 @@ export type WorkbenchSessionCreate = {
   speed?: 'fast';
   title?: string;
   metadata?: Record<string, unknown>;
+  /** Reuse a leftover untouched empty topic for this caller and place, else mark the new one empty. */
+  reuse_empty?: boolean;
+  opened_empty?: boolean;
+  /** Session IDs this browser knows have local unsent work (e.g. non-owner drafts) and must not be reused. */
+  exclude_session_ids?: string[];
 };
 
 export type WorkbenchSessionUpdate = {
@@ -213,6 +220,10 @@ export type WorkbenchEventHandlers = {
    *  The server sends it only to the account's own streams; it is taken as a
    *  nudge to re-read, so the read path stays the one place a record is adopted. */
   onNotificationPreferencesChanged?: () => void;
+  /** Shared to-dos changed (put in, struck, put back, hurry or line updated): re-read GET /api/todos. */
+  onTodosChanged?: (data: { session_id?: string }) => void;
+  /** This person's own saved messages changed on any device: re-read GET /api/keeps. */
+  onKeepsChanged?: () => void;
   onConnectionState?: (state: WorkbenchEventConnectionState) => void;
   onEventBridgeStatus?: (data: { connected: boolean }) => void;
   onAuthorizationChanged?: (data: {
@@ -239,6 +250,8 @@ export type WorkbenchEventHandlers = {
     // ``moved``: a Project this reader may not read is left out.
     project_id?: string | null;
     previous_project_id?: string | null;
+    /** Partner handle when this session is a partner's topic. */
+    partner?: string | null;
     sorted_at?: string;
     /** The words ``sorted_at`` is the time of, null for none. Absent: they are what they were. */
     sentence?: TopicSentence | null;
@@ -321,8 +334,10 @@ export type MessageQuote = {
   text?: string;
   /** The same with names where `text` has mentions, as this reader may see them. Absent without any. */
   shown?: string;
-  kind?: 'image' | 'file';
+  kind?: 'image' | 'file' | 'letter';
   name?: string | null;
+  /** Of a letter (`kind`): its row as the list 「邮件」 has it now. Absent for whoever may not read letters. */
+  letter?: unknown;
   /** The words are a sentence somebody picked, not the message by its first line. */
   picked?: boolean;
   /** The message says more than the words here. */
@@ -375,6 +390,12 @@ export type WorkbenchMessage = {
   author_name: string | null;
   /** Read-side author lifecycle state (e.g. ``'removed'`` when the configured assistant was deleted). */
   author_display_state?: string | null;
+  /** Read-side actor on partner-main-chat ``topic_opened`` / ``topic_ended`` lines, resolved per reader. */
+  topic_actor?: {
+    kind: 'you' | 'partner' | 'person' | 'owner';
+    name?: string | null;
+    handle?: string | null;
+  } | null;
   // Read-side display name for a human sender on an Organization instance,
   // resolved from author_id. Absent on a personal instance and whenever the
   // sender cannot be resolved; never carries the underlying email address.
@@ -402,6 +423,7 @@ export type WorkbenchMessage = {
   /** On an `unconfirmed` row: the server refused it for certain, so it did not go out. In a partner's topic,
    *  on his own message: he stopped before the partner had it, and it never goes by itself. */
   unsent?: boolean;
+  unsent_reason?: string | null;
   /** Why, on an `unsent` row, in the reader's language, where a person can do something about it. */
   error?: { message?: string } | null;
   text: string;

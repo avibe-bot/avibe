@@ -2716,7 +2716,7 @@ async def test_opencode_connector_refusal_preserves_reconciliation_boundary() ->
 
 
 @pytest.mark.anyio
-async def test_opencode_rejects_stale_runner_and_unavailable_runtime() -> None:
+async def test_opencode_rejects_stale_runner_and_missing_generation() -> None:
     primary = _primary_request(backend="opencode")
     gate_task = await _held_task()
     server = _OpenCodeServer()
@@ -2727,14 +2727,22 @@ async def test_opencode_rejects_stale_runner_and_unavailable_runtime() -> None:
         assert stale.outcome is SteerOutcome.NOT_ACTIVE
         assert server.prompt_calls == []
 
-        # The native turn has no generation that could take the steer.
-        agent._steering_states[primary.base_session_id].generation = None
-        identity = agent.steering_native_turn_id(
-            SimpleNamespace(runtime_key="runtime-key", agent_request=primary)
+        # Losing the generation invalidates the previously issued identity.
+        target = ActiveSteerTarget(
+            runtime_key="runtime-key",
+            logical_turn_id="logical-turn",
+            context=primary.context,
+            agent_request=primary,
+            agent=agent,
         )
+        identity = agent.steering_native_turn_id(target)
+        assert identity
+        agent._steering_states[primary.base_session_id].generation = None
+        assert agent.steering_native_turn_id(target) is None
         unavailable = await steer_active_turn(controller, "opencode", _steer_request(identity))
-        assert unavailable.outcome is SteerOutcome.REFUSED
-        assert unavailable.reason == "runtime_unavailable"
+        assert unavailable.outcome is SteerOutcome.NOT_ACTIVE
+        assert unavailable.reason == "stale_native_turn"
+        assert server.prompt_calls == []
     finally:
         await _cancel_tasks(gate_task)
 
@@ -2958,6 +2966,7 @@ async def test_opencode_coordinator_error_aborts_through_steering_owner(
     events: list[str] = []
 
     class _Server:
+        generation_id = "generation-1"
         prompt_count = 0
 
         def caller_context_binding_path(self):
@@ -3108,7 +3117,7 @@ async def test_opencode_coordinator_error_aborts_through_steering_owner(
 
     process_task = asyncio.create_task(agent._process_message(primary))
     agent._active_requests[primary.base_session_id] = process_task
-    await poll_started.wait()
+    await asyncio.wait_for(poll_started.wait(), timeout=5)
     await asyncio.wait_for(retry_succeeded.wait(), timeout=5)
     state = agent._steering_states[primary.base_session_id]
     assert state.awaiting_user_text == prefix + primary.message
@@ -3123,9 +3132,9 @@ async def test_opencode_coordinator_error_aborts_through_steering_owner(
         agent_request=primary,
         agent=agent,
     )
-    request = _steer_request(state.native_turn_id)
+    request = _steer_request(state.native_turn_id, logical_turn_id=durable.turn_id)
     steer_task = asyncio.create_task(agent.steer_active_turn(request, target))
-    await steer_started.wait()
+    await asyncio.wait_for(steer_started.wait(), timeout=5)
     fail_poll.set()
     await asyncio.sleep(0)
     assert events == ["primary"]

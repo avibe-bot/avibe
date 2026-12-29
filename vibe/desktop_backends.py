@@ -45,6 +45,7 @@ from core.process_isolation import (
     process_group_exists,
     processes_carrying_marker,
     process_identity_from_payload,
+    process_identity_subprocess_env,
     reap_marked_processes,
     reap_orphaned_process_tree,
     serialize_process_identity,
@@ -1313,8 +1314,7 @@ def _spawn_owned_installer(
     marker = new_process_identity_marker()
     worker_fingerprint = fingerprint_process_marker(marker)
     record_path = _installer_record_path(cwd)
-    child_env = dict(env)
-    child_env[PROCESS_IDENTITY_ENV] = marker
+    child_env = process_identity_subprocess_env(marker, env)
     # Every member inherits these, so a process scan finds the whole tree and
     # its owner without its record: the stops and the claim decide by them.
     child_env[DESKTOP_ROLE_ENV] = DESKTOP_INSTALLER_ROLE

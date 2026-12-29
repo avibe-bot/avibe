@@ -185,6 +185,9 @@ class _IMClient:
         self.uploads.append(file_path)
         return f"file-{len(self.uploads)}"
 
+    async def upload_image_from_path(self, context, file_path, title=None):
+        return await self.upload_file_from_path(context, file_path, title=title)  # As ``BaseIMClient``.
+
     async def send_message_with_buttons(self, context, text, keyboard, parse_mode=None, subtext=None):
         self.keyboards.append(keyboard)
         return await self.send_message(context, text, parse_mode=parse_mode)
@@ -289,7 +292,8 @@ class _Controller:
         self.terminal_evidence.append(terminal_evidence)
 
     async def _resolve(
-        self, backend, requested_model, *, process_scope=None, turn_id=None, speed=None, reasoning_effort=None
+        self, backend, requested_model, *, process_scope=None, turn_id=None, speed=None, reasoning_effort=None,
+        in_topic=False,
     ) -> ModelHubLaunch:
         self.hub_calls.append(requested_model)
         self.hub_speeds.append(speed)
@@ -2114,7 +2118,7 @@ async def test_a_failed_run_shows_localized_copy_and_a_refusal_shows_its_explana
         engine,
         tmp_path,
         "telegram",
-        [[Done(assistant(""))], [Done(assistant(""))], [Done(refusal)], [Done(refusal)]],
+        [[Done(assistant(""))], [Done(assistant(""))], [Done(refusal)], [Done(refusal)], [Done(refusal)]],
         language=language,
     )
     reported: list[str] = []
@@ -2130,7 +2134,8 @@ async def test_a_failed_run_shows_localized_copy_and_a_refusal_shows_its_explana
 
     sent = harness.controller.im_client.sent
     empty_copy = i18n_t("vibeyAgent.error.emptyResponse", language)
-    refusal_copy = i18n_t("vibeyAgent.error.refusal", language)
+    # Both unanswered own turns ("say nothing" and "say something unsafe") are skipped together.
+    refusal_copy = i18n_t("vibeyAgent.refusalNotice.mixed", language, provider=ORIGIN.provider)
     # Each failed final carries its own explanation in its row.
     assert sent == [empty_copy, refusal_copy]
     assert sorted(row["content_text"] for row in harness.rows("error")) == sorted([empty_copy, refusal_copy])
@@ -3321,7 +3326,7 @@ async def test_running_bot_follows_agent_edit_including_cleared_effort(engine, s
             bots.store.update(bot.agent.name, model="other-model", reasoning_effort=None)
             return ToolResult((text("a.py"),))
 
-        harness = _Harness(engine, tmp_path, "avibe", _tool_turn(), tools=[FakeTool("echo", execute=edit)],
+        harness = _Harness(engine, tmp_path, "avibe", [*_tool_turn(), [Done(assistant(""))]], tools=[FakeTool("echo", execute=edit)],
                            session_id=bot.session_id)
         harness.controller.hub_limits.update(supports_reasoning=True, reasoning_efforts=("low", "high"))
         request = harness.request("list files")
@@ -3329,9 +3334,9 @@ async def test_running_bot_follows_agent_edit_including_cleared_effort(engine, s
         request.vibe_agent_reasoning_effort = request.vibe_agent_inherited_reasoning_effort = "low"
         await harness.agent.handle_message(request)
         assert [(r.endpoint.model_id, r.reasoning_effort) for r in harness.provider.requests] == [
-            ("test-model", "low"), ("other-model", None),
+            ("test-model", "low"), ("other-model", None), ("other-model", None),
         ]
-        assert harness.controller.hub_speeds == [None, None]
+        assert harness.controller.hub_speeds == [None, None, None]
 
 
 @pytest.mark.parametrize("case", list(_FOLLOWED))
@@ -3816,55 +3821,39 @@ def _settle_speech(engine, tid, outcome, evidence):
     return result
 
 
-@pytest.mark.parametrize('mark', [None, False, True])
 @pytest.mark.parametrize('body', ['private-final-491', ''])
 async def test_partner_end_uses_the_start_snapshot_even_after_switch_changes(
-    engine, speech_partner, tmp_path, published, continuation_policy, mark, body,
+    engine, speech_partner, tmp_path, published, continuation_policy, body,
 ):
-    """Freeze the old visible reply and blank retry; a live switch read would invert both."""
+    """Freeze the marked partner reply policy on the Turn's start snapshot. Words that nobody was told are asked about once
+    (``core.closing_slip``), and what is written then is shown to nobody either."""
     from storage import turn_speech
-    from storage.models import state_meta
 
     continuation_policy(initial_delay_s=0)
-    key = state_meta.c.key == 'experimental.topic-list'
-    with engine.begin() as conn:
-        if mark is None:
-            conn.execute(state_meta.delete().where(key))
-        elif not mark:
-            conn.execute(state_meta.update().where(key).values(value_json='{"enabled":false}'))
-    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(body))], [Done(assistant('second'))]],
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(body))], [Done(assistant('private-second-492'))]],
                        session_id='ses_main')
     request = harness.request('answer', message_kind='original')
     tid = _turn(request.context)
     with engine.begin() as conn:
-        conn.execute(state_meta.delete().where(key))
-        if not mark:
-            conn.execute(state_meta.insert().values(key='experimental.topic-list',
-                                                   value_json='{"enabled":true}', updated_at=NOW))
-        assert turn_speech.marked(conn, tid) is bool(mark)
+        assert turn_speech.marked(conn, tid) is True
     await harness.agent.handle_message(request)
     [terminal] = harness.controller.terminals
     assert not terminal['is_error']
-    assert len(harness.provider.requests) == (1 if mark or body else 2)
+    said = [body, 'private-second-492'] if body else ['']
+    assert len(harness.provider.requests) == len(said)
     [evidence] = harness.controller.terminal_evidence
     assert not harness.rows('notify') and not harness.rows('error')
-    if mark:
-        assert not harness.rows('result') and evidence['result_text'] == ''
-        [hidden] = harness.rows('assistant')
-        assert hidden['content_text'] == ''
-        if body:
-            assert (await harness.context_rows())[-1].message.content[0] == text(body)
-            assert body not in repr(published) and body not in repr(evidence)
-    else:
-        [result] = harness.rows('result')
-        assert result['content_text'] == (body or 'second')
-        assert evidence['result_text'] == (body or 'second')
-        assert 'speech_footer' not in evidence and 'final_empty' not in evidence
+    assert not harness.rows('result') and evidence['result_text'] == ''
+    assert [row['content_text'] for row in harness.rows('assistant')] == [''] * len(said)
+    if body:
+        answers = [row.message.content[0].text for row in await harness.context_rows() if row.kind == 'response']
+        assert answers == said
+        assert not any(words in repr(published) + repr(evidence) for words in said)
     assert _settle_speech(engine, tid, 'completed', evidence)['changed']
     assert not _settle_speech(engine, tid, 'completed', evidence)['changed']
     with engine.connect() as conn:
         turn = message_deliveries.get_turn(conn, tid)
-        assert turn_speech.marked(conn, tid) is bool(mark)
+        assert turn_speech.marked(conn, tid)
         facts = json.loads(turn['terminal_evidence_json'])
         assert 'speech' not in facts and 'at_rest' not in facts
         assert facts['delegation_receipt_eligible'] is True
@@ -3934,7 +3923,7 @@ async def test_existing_partner_transitions_once_on_real_task_or_watch_before_le
 @pytest.mark.parametrize('body', ['', 'never show this refusal'])
 async def test_marked_refusal_is_not_a_successful_empty_end(engine, speech_partner, tmp_path, published, reason, body):
     final = AssistantMessage((text(body),) if body else (), ORIGIN, reason)
-    attempts = 2 if reason == 'refusal' and not body else 1
+    attempts = 3 if reason == 'refusal' and not body else 1
     h = _Harness(engine, tmp_path, 'avibe', [[Done(final)] for _ in range(attempts)], session_id='ses_main')
     await h.agent.handle_message(h.request('answer', message_kind='original'))
     assert len(h.provider.requests) == attempts
@@ -3942,6 +3931,8 @@ async def test_marked_refusal_is_not_a_successful_empty_end(engine, speech_partn
     [notice] = h.rows('notify')
     assert not h.rows('result') and 'never show this refusal' not in repr(published)
     assert json.loads(notice['metadata_json'])['event'] == 'backend_failure'
+    if reason == 'refusal' and not body:
+        assert notice['content_text'] == f"❌ {i18n_t('vibeyAgent.refusalNotice.own', 'en', provider=ORIGIN.provider)}"
 
 
 @pytest.mark.parametrize('missing', [
@@ -5251,7 +5242,10 @@ async def test_a_final_is_stored_with_its_outcome_semantics(
         "refusal": AssistantMessage((), ORIGIN, "refusal"),
     }[final]
     retry_script = [Done(message)] if final == "refusal" else [Done(assistant(""))]
-    harness = _Harness(engine, tmp_path, "avibe", [[Done(message)], retry_script])
+    scripts = [[Done(message)], retry_script]
+    if final == "refusal":
+        scripts.append([Done(message)])  # Also refuse the one request without the offending input.
+    harness = _Harness(engine, tmp_path, "avibe", scripts)
 
     # Exercise a committed blank final only where no direct-reply notice is owed.
     request = (
@@ -8632,20 +8626,18 @@ async def test_a_turns_failed_model_request_is_kept_with_its_session_and_turn(en
 async def test_refusal_retry_succeeds_silently_and_second_refusal_shows_plain_copy_once(
     engine, session, tmp_path, published, caplog, language
 ) -> None:
-    from modules.agents.vibey.errors import error_text
-
     detail = (
         "category: reasoning_extraction; explanation: This request was blocked. "
         "https://www.anthropic.com/legal/commercial-terms."
     )
     refusal = AssistantMessage((), ORIGIN, "refusal", error_message=detail)
     # Turn 1: refused once, answered on retry -> user sees only the normal reply, zero errors.
-    # Turn 2: refused twice -> user sees one plain message (no category/URL leaked), log keeps detail.
+    # Turn 2: refused past the changed request -> user sees one plain message (no category/URL leaked), log keeps detail.
     harness = _Harness(
         engine,
         tmp_path,
         "telegram",
-        [[Done(refusal)], [Done(assistant("all good"))], [Done(refusal)], [Done(refusal)]],
+        [[Done(refusal)], [Done(assistant("all good"))], [Done(refusal)], [Done(refusal)], [Done(refusal)]],
         language=language,
     )
 
@@ -8653,7 +8645,7 @@ async def test_refusal_retry_succeeds_silently_and_second_refusal_shows_plain_co
         await harness.agent.handle_message(harness.request("first"))
         await harness.agent.handle_message(harness.request("second"))
 
-    expected_refusal = error_text("refusal", language)
+    expected_refusal = i18n_t("vibeyAgent.refusalNotice.own", language, provider=ORIGIN.provider)
     assert "reasoning_extraction" not in expected_refusal
     assert "https://" not in expected_refusal
     assert harness.controller.im_client.sent == ["all good", expected_refusal]

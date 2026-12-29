@@ -108,6 +108,8 @@ class RuntimeWorkLane(str, Enum):
     MAIL_NOTICES = "mail_notices"
     MAIL_EXCHANGE = "mail_exchange"
     MAIL_JUNK = "mail_junk"
+    MAIL_FILES = "mail_files"
+    MAIL_SENDING = "mail_sending"
     TASK_DEFINITIONS = "task_definitions"
     WATCH_DEFINITIONS = "watch_definitions"
     REQUESTS = "requests"
@@ -187,7 +189,8 @@ _PAGE_DRIVEN = (RuntimeWorkLane.SESSION_DELIVERIES, RuntimeWorkLane.DELEGATION_S
 _EVENT_LANES = {
     "mail.updated": (RuntimeWorkLane.MAIL_NOTICES,),
     MAILBOXES_UPDATED_EVENT: (RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES),
-    MAIL_FRIENDS_UPDATED_EVENT: (RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES, RuntimeWorkLane.MAIL_JUNK),
+    MAIL_FRIENDS_UPDATED_EVENT: (RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES, RuntimeWorkLane.MAIL_JUNK,
+                                 RuntimeWorkLane.MAIL_FILES, RuntimeWorkLane.MAIL_SENDING),
     QUEUE_UPDATED_EVENT: (RuntimeWorkLane.SESSION_DELIVERIES, RuntimeWorkLane.DELEGATION_SAFETY_NET),
     RUNS_UPDATED_EVENT: (
         RuntimeWorkLane.REQUESTS,
@@ -498,6 +501,8 @@ class RuntimeWorkSupervisor:
         assert current is not None
         owner_task: asyncio.Task[_T] | None = None
         while True:
+            if not await self._admit(registration):
+                raise RuntimeError('runtime work partition is stopping')
             self._require_live_partition_admission(registration)
             owner = registration.workers.get(partition)
             if owner is current:
@@ -726,8 +731,17 @@ class RuntimeWorkSupervisor:
     def _owns_service_instance(self) -> bool:
         return (
             not self._requires_service_lease
-            or runtime.current_process_owns_service_instance()
+            or runtime.current_process_owns_service_instance(cached=True)
         )
+
+    async def _admit(self, registration: _Registration) -> bool:
+        if not self._requires_service_lease:
+            return True
+        if await runtime.check_service_lease(lambda: registration.live and self._active):
+            return True
+        if registration.live and self._active:
+            self._stop_for_lost_lease()
+        return False
 
     async def _coordinate(self, registration: _Registration) -> None:
         lane = registration.token.lane
@@ -744,6 +758,11 @@ class RuntimeWorkSupervisor:
                     break
                 if not self._owns_service_instance():
                     self._stop_for_lost_lease()
+                    return
+                # These scans can themselves reap workers, expire requests or sweep files.
+                if lane in (
+                    RuntimeWorkLane.WATCH_DEFINITIONS, RuntimeWorkLane.VAULT_CALLBACKS, RuntimeWorkLane.MAIL_EXCHANGE,
+                ) and not await self._admit(registration):
                     return
                 # Every admitted worker reserves room for its exact partition in
                 # the bounded backoff ledger. Once that ledger is full, wait for an
@@ -926,6 +945,8 @@ class RuntimeWorkSupervisor:
         partition = item.partition_key
         should_backoff = False
         try:
+            if not await self._admit(registration):
+                return
             if registration.live and self._owns_service_instance():
                 with track_read_op("runtime_work_item"):
                     processed = await registration.handler.process(item)

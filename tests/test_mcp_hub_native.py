@@ -442,3 +442,63 @@ def test_opencode_v2_delete_preserves_nested_config(native_files):
     assert path.read_text() == original.replace('      "drop": {"type": "local", "command": ["false"]},\n', '')
     assert native.remove_entry('opencode', 'keep')
     assert json.loads(path.read_text().replace('// keep outer', ''))['mcp'] == {'servers': {}, 'other': {'keep': True}}
+
+
+@pytest.mark.parametrize("source", list(native.SOURCES))
+@pytest.mark.parametrize("content", ["", "   \n\t\n"])
+def test_empty_or_whitespace_native_file_returns_no_servers_without_warning(
+    monkeypatch, tmp_path, caplog, source, content
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / ".avibe"))
+    native._LOAD_CACHE.clear()
+    native._LOGGED_UNREADABLE.clear()
+    path = native._source_path(source)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    caplog.set_level("WARNING", logger="core.mcp_hub.native")
+
+    assert native.read_all() == {}
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize("source", list(native.SOURCES))
+def test_broken_native_file_still_warns(monkeypatch, tmp_path, caplog, source):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / ".avibe"))
+    native._LOAD_CACHE.clear()
+    native._LOGGED_UNREADABLE.clear()
+    path = native._source_path(source)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{broken", encoding="utf-8")
+    caplog.set_level("WARNING", logger="core.mcp_hub.native")
+
+    assert native.read_all() == {}
+    assert len(caplog.records) == 1
+
+
+def test_opencode_v2_remote_mcp_preserves_singular_oauth_scope(native_files):
+    """Contract: OpenCode remote MCP entries using singular oauth.scope map cleanly to definition oauth.scopes."""
+    path = native_files[2]
+    path.write_text(
+        json.dumps(
+            {
+                "mcp": {
+                    "servers": {
+                        "oauth-remote": {
+                            "type": "remote",
+                            "url": "https://mcp.example/sse",
+                            "oauth": {"clientId": "cid-1", "scope": "read write"},
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    found = native.read_all()
+    assert found["oauth-remote"].definition["oauth"] == {"clientId": "cid-1", "scopes": "read write"}

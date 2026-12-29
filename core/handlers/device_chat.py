@@ -70,7 +70,9 @@ class DeviceChat:
 
     def __init__(self, controller):
         from config.paths import get_state_dir
+        from core.handlers.device_realtime import RealtimeCooldown
 
+        self.realtime_cooldown = RealtimeCooldown()
         self.controller = controller
         self.root = get_state_dir() / "device-voice"
         self.active: Conversation | None = None
@@ -249,6 +251,19 @@ class DeviceChat:
         await self._save(conversation)
         await emit({**event, "segment_id": segment_id})
 
+    async def device_control(self, conversation_id, request_id, text, output):
+        if any(not isinstance(value, str) or not value.strip() or len(value) > 120 for value in (text, output)):
+            raise ValueError("invalid_device_request")
+        conversation, record = self._begin(conversation_id, request_id, fallback=True)
+        try:
+            segment_id = "s" + str(len(record["segments"]) + 1)
+            record.update(input=text, output=output, route="device_control", status="completed")
+            record["segments"].append({"id": segment_id, "text": output, "source": "device_control"})
+            await self._save(conversation)
+            return {"segment_id": segment_id}
+        finally:
+            conversation.task = None
+
     async def playback(self, conversation_id, request_id, segment_ids):
         conversation = self.active
         if (conversation is None or conversation.id != identifier(conversation_id) or conversation.closed
@@ -282,7 +297,7 @@ class DeviceChat:
 
     async def voice_turn(self, conversation_id, request_id, audio, emit):
         from core.handlers.device_realtime import RealtimeSession
-        from core.handlers.device_voice import MAX_AUDIO_BYTES, stream_answer
+        from core.handlers.device_voice import MAX_AUDIO_BYTES, VoiceUpstreamFailure, stream_answer
         from vibe.i18n import t
 
         if not isinstance(audio, str) or len(audio) > MAX_AUDIO_BYTES * 4 // 3 + 4:
@@ -343,6 +358,7 @@ class DeviceChat:
                     f"You are {conversation.display_name[:80]}. Speak concise, natural Chinese. "
                     "This isolated voice conversation can only chat and suggest. "
                     "It cannot execute actions, access files, grant approval or use shared memory.",
+                    cooldown=self.realtime_cooldown,
                 )
             text, value = await conversation.realtime.turn(request_id, wav, response, audio_segment)
             record["input"] = text
@@ -372,10 +388,16 @@ class DeviceChat:
             if conversation.realtime is not None:
                 await conversation.realtime.close()
             raise
-        except Exception:
+        except Exception as error:
             record["status"] = "fallback_pending"
             if conversation.realtime is not None:
                 await conversation.realtime.close()
+            if isinstance(error, VoiceUpstreamFailure):
+                raise
+            if isinstance(error, asyncio.TimeoutError):
+                raise VoiceUpstreamFailure("timeout") from None
+            if isinstance(error, OSError):
+                raise VoiceUpstreamFailure("network") from None
             raise ValueError("device_realtime_unavailable") from None
         finally:
             if consultation is not None:

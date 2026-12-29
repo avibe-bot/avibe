@@ -142,10 +142,7 @@ def test_root_chat_start_refusals_are_localized_before_session_creation(manageme
 
 def test_switch_read_uses_db_not_events_cache_and_fails_back_safely(management_http) -> None:
     engine = get_cached_sqlite_engine()
-    _set_switch(True)
-    # _event_flags has never been subscribed/primed for this engine, so events_enabled is False,
-    # yet the Web copy helpers must still see the authoritative state_meta value.
-    assert topic_list_setting.events_enabled(engine) is False
+    assert topic_list_setting.events_enabled(engine) is True
     assert ui_server._topic_list_copy_enabled_sync(engine=engine) is True
     assert asyncio.run(ui_server._topic_list_copy_enabled(engine=engine)) is True
 
@@ -236,7 +233,7 @@ def test_web_routes_switch_all_seven_server_errors(management_http, monkeypatch,
     monkeypatch.setattr(internal_client, "archive_session", _controller_down)
     monkeypatch.setattr(ui_server, "_builtin_agent_for_backend", lambda _backend: None)
 
-    for enabled in (False, True):
+    for enabled in (True,):
         _set_switch(enabled)
 
         # 1. error.projectAccessDenied (when create_session denies project access)

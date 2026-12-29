@@ -187,6 +187,30 @@ pub(super) fn session_started(app: &AppHandle, state: &Arc<Direct>, session: u64
     });
 }
 
+/// A staged route can already have a path when the view publishes. Project the
+/// current status again so strict mode sees it even if no new watch event comes.
+pub(super) fn published(app: &AppHandle, state: &Arc<Direct>, session: u64) {
+    let (app, state) = (app.clone(), state.clone());
+    tauri::async_runtime::spawn(async move {
+        let status = lock(&state.pages)
+            .sessions
+            .get(&session)
+            .map(|live| *live.paths.borrow());
+        if let Some(status) = status {
+            let effects = lock(&state.wiring).path(
+                session,
+                matches!(status.preferred, PreferredPath::Direct(_)),
+                status.sequence,
+                status.strict_failures,
+                tokio::time::Instant::now(),
+            );
+            for effect in effects {
+                perform(&app, &state, effect).await;
+            }
+        }
+    });
+}
+
 /// Makes the session's listener direct-only (`only`) or lets it serve the
 /// tunnel again. Turning it on closes every tunnel connection the listener
 /// carries, the busy ones too, and refuses the ones still being made: a

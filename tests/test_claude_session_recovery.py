@@ -1,4 +1,4 @@
-"""Missing native transcripts preserve durable input until explicit recovery."""
+"""A missing Claude transcript is told once, and the input goes back as not sent."""
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -99,23 +99,18 @@ async def test_missing_session_delivers_localized_notice_and_terminal_failure(
     assert controller.receiver_tasks == {}
     assert backend_dispatch_attempted(context) is False
     assert request.message == "请继续，保留这段输入"
-    expected = f"❌ {t('error.claudeSessionNotFound', language, sessionId=NATIVE_ID, path=working_path)}"
-    controller.im_client.send_message.assert_awaited_once_with(context, expected)
-    terminal = controller.emit_agent_message.await_args
+    expected = f"❌ {t('error.chatNotOpened', language, backend='Claude Code')}"
+    controller.im_client.send_message.assert_not_awaited()  # The shared road tells it, on every surface.
+    notice, terminal = controller.emit_agent_message.await_args_list
+    assert notice.args == (context, "notify", expected)
     assert terminal.args == (context, "result", "")
     assert terminal.kwargs["is_error"] is True
     assert terminal.kwargs["level"] == "silent"
     assert terminal.kwargs["output"].completes_turn is True
     assert terminal.kwargs["output"].settles_run is True
-    assert NATIVE_ID in terminal.kwargs["terminal_error"]
+    assert NATIVE_ID not in terminal.kwargs["terminal_error"]
     with engine.connect() as conn:
-        notices = messages_service.list_session_messages(conn, session_id="ses_fsm")["messages"]
         binding = conn.execute(select(agent_sessions).where(agent_sessions.c.id == "ses_fsm")).mappings().one()
-    assert len(notices) == 1
-    assert notices[0]["text"] == expected
-    assert notices[0]["type"] == "notify"
-    assert notices[0]["metadata"]["event"] == "backend_failure"
-    assert notices[0]["metadata"]["turn_id"] == "trn_missing"
     assert binding["native_session_id"] == NATIVE_ID
     assert binding["workdir"] == working_path
 
@@ -152,11 +147,8 @@ async def test_unlisted_hub_model_shows_the_shared_refusal_once(
     assert [notice["text"] for notice in notices] == [expected]
 
 
-@pytest.mark.parametrize("retry", ["failure_notice", "send_now", "still_missing"])
-async def test_missing_session_queue_waits_for_explicit_recovery(
-    managers, monkeypatch, tmp_path, retry
-):
-    """MESSAGE-DELIVERY-029: failed startup -> retained input -> explicit retry."""
+async def test_missing_session_gives_the_input_back_and_never_replays_it(managers, monkeypatch, tmp_path):
+    """MESSAGE-DELIVERY-029: failed startup -> the input stands as not sent, also after a restart."""
     manager, restarted, engine, _other, starts = managers
     working_path = str(tmp_path / "原目录")
     with engine.begin() as conn:
@@ -192,14 +184,8 @@ async def test_missing_session_queue_waits_for_explicit_recovery(
         retained = deliveries.get_delivery(conn, admitted.delivery_id)
         turn = deliveries.get_turn(conn, admitted.turn_id)
         notices = messages_service.list_session_messages(conn, session_id="ses_fsm")["messages"]
-    assert retained["state"] == "queued"
-    assert retained["message_id"] is None
-    assert retained["current_attempt_id"] is None
-    assert turn["state"] == "terminal"
-    assert turn["terminal_outcome"] == "not_written"
-    assert turn["start_receipt_outcome"] == "not_written"
-    notice = next(row for row in notices if row["type"] == "notify")
-    assert notice["metadata"]["turn_id"] == admitted.turn_id
+    assert retained["state"] == "retired"
+    assert (turn["state"], turn["start_receipt_outcome"]) == ("terminal", "not_written")
     assert any(row["text"] == "历史回复" for row in notices)
 
     # Repeated timer drains and a new manager after restart cannot replay.
@@ -207,45 +193,10 @@ async def test_missing_session_queue_waits_for_explicit_recovery(
         assert not await manager.drain_delivery_queue("ses_fsm")
         await restarted.recover_durable_delivery_state("ses_fsm")
     with engine.connect() as conn:
-        unchanged = deliveries.get_delivery(conn, admitted.delivery_id)
-        turns = list(conn.execute(select(session_turns.c.id)))
-    assert unchanged == retained
-    assert len(turns) == 1
+        assert deliveries.get_delivery(conn, admitted.delivery_id) == retained
+        assert len(list(conn.execute(select(session_turns.c.id)))) == 1
     assert starts == []
     controller.session_handler.get_or_create_claude_session.assert_awaited_once()
-
-    # The same durable input and snapshot remain owned by the retry.
-    if retry == "still_missing":
-        result = await manager.send_now("ses_fsm", expected_delivery_id=admitted.delivery_id)
-        assert result["status"] == "claimed"
-        await manager.in_flight["ses_fsm"].task
-        assert controller.session_handler.get_or_create_claude_session.await_count == 2
-        for _ in range(3):
-            await restarted.recover_durable_delivery_state("ses_fsm")
-        with engine.connect() as conn:
-            retried = deliveries.get_delivery(conn, admitted.delivery_id)
-        assert retried["snapshot_json"] == retained["snapshot_json"]
-        assert retried["state"] == "queued"
-        assert starts == []
-        return
-    elif retry == "failure_notice":
-        with engine.begin() as conn:
-            reserved = reserve_failure_retry(conn, notice)
-        assert reserved["id"] == admitted.delivery_id
-        result = await restarted.deliver(
-            DeliveryRequest(session_id="ses_fsm", priority="p3", content="ignored", delivery_id=reserved["id"]),
-            context=_context(),
-        )
-        assert result.state == "claimed"
-    else:
-        result = await restarted.send_now("ses_fsm", expected_delivery_id=admitted.delivery_id)
-        assert result["status"] == "claimed"
-    assert len(starts) == 1
-    assert "请继续原来的工作" in starts[0][1]
-    with engine.connect() as conn:
-        retried = deliveries.get_delivery(conn, admitted.delivery_id)
-    assert retried["snapshot_json"] == retained["snapshot_json"]
-    assert retried["turn_id"] != admitted.turn_id
 
 
 @pytest.mark.parametrize("phase", [None, DISPATCH_PHASE_ATTEMPTING])

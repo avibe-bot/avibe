@@ -209,6 +209,18 @@ describe('ShowPageVoiceDictation set aside', () => {
     take.dictation.abort();
     await idle();
     expect(await readVoiceTakes('ses_a')).toHaveLength(1);
+    // Retargeting after setAside() moves the persisted take onto the adopted session without
+    // losing its setAside flag or audio.
+    take.dictation.retarget('ses_adopted');
+    await vi.waitFor(async () => {
+      expect(await readVoiceTakes('ses_a')).toEqual([]);
+      expect((await readVoiceTakes('ses_adopted'))[0]).toMatchObject({
+        id: 'kept-take',
+        target: 'ses_adopted',
+        status: 'pending',
+        setAside: true,
+      });
+    });
   });
 
   it.each([

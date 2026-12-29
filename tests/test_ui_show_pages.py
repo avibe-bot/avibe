@@ -121,6 +121,21 @@ def test_show_runtime_entry_injection_adds_only_native_install_metadata():
     assert "token" not in injected.lower()
 
 
+# The pinned runtime prepends this mapping to transformed documents, not public files.
+_VENDOR_IMPORTS = {
+    "react": "/_show-runtime/vendor/abc123/react.js",
+    "react-dom": "/_show-runtime/vendor/abc123/react-dom.js",
+    "react-dom/client": "/_show-runtime/vendor/abc123/client.js",
+    "react/jsx-runtime": "/_show-runtime/vendor/abc123/jsx-runtime.js",
+}
+_VENDOR_MAP = json.dumps({"imports": _VENDOR_IMPORTS}, indent=2)
+_VENDOR_SCRIPT = f'<script type="importmap">{_VENDOR_MAP}</script>'
+_RUNTIME_ENTRY = (
+    f'<!doctype html><html><head>{_VENDOR_SCRIPT}</head><body><div id="root"></div>'
+    '<script type="module" src="/src/main.tsx"></script></body></html>'
+).encode()
+
+
 class _FakeShowRuntimeManager:
     def __init__(
         self,
@@ -1520,10 +1535,7 @@ def test_limited_show_guest_is_rechecked_after_access_changes(
     _configure_show_identity(config)
     share_id = _create_show_page("ses123", "limited")
     manager = _FakeShowRuntimeManager(
-        body=(
-            b'<!doctype html><html><body><script type="module" '
-            b'src="/src/main.tsx"></script></body></html>'
-        ),
+        body=_RUNTIME_ENTRY,
         bodies_by_path={
             "/sessions/ses123/app/app.js": b"window.guestPage = true;",
         },
@@ -1880,10 +1892,7 @@ def test_limited_show_page_admits_group_and_organization_entries_readonly(
         },
     )
     manager = _FakeShowRuntimeManager(
-        body=(
-            b'<!doctype html><html><body><script type="module" '
-            b'src="/src/main.tsx"></script></body></html>'
-        ),
+        body=_RUNTIME_ENTRY,
     )
 
     def verify_identity(*_args, **_kwargs):
@@ -3501,7 +3510,7 @@ def test_show_page_history_route_requests_entry_directly(monkeypatch, tmp_path, 
 
     entry_runtime_path = "/sessions/ses123/app/?vibe-embed=1"
     entry = (
-        '<!doctype html><html><head><base href="/show/ses123/"></head><body>'
+        f'<!doctype html><html><head>{_VENDOR_SCRIPT}<base href="/show/ses123/"></head><body>'
         '<script type="module" src="/show/ses123/src/main.tsx"></script></body></html>'
     ).encode()
     manager = _FakeShowRuntimeManager(
@@ -3522,6 +3531,8 @@ def test_show_page_history_route_requests_entry_directly(monkeypatch, tmp_path, 
     body = response.content.decode()
     assert f'<base href="{expected_base}">' in body
     assert f'"basePath":"{expected_base}"' in body
+    assert f'src="{expected_base}__show/annotation.js"' in body
+    assert ('"writeToken"' in body) == (surface == "private")
     assert response.headers["cache-control"] == "no-store"
     assert [call[1] for call in manager.calls] == [entry_runtime_path]
     expected_context = "private" if surface == "private" else "shared"
@@ -4238,13 +4249,14 @@ def test_private_show_page_materializes_workspace_before_runtime_proxy(monkeypat
     assert manager.calls[0][1] == "/sessions/ses123/app/"
 
 
-def test_private_show_page_injects_runtime_event_config(monkeypatch, tmp_path):
+@pytest.mark.parametrize("entry", ["", "index.html"])
+def test_private_show_page_injects_runtime_event_config(monkeypatch, tmp_path, entry):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     _save_config(tmp_path)
     _create_show_page("ses123", "private")
     monkeypatch.setattr("vibe.ui_server.show_event_write_token", lambda session_id: f"token-{session_id}")
     manager = _FakeShowRuntimeManager(
-        body=b'<!doctype html><html><head></head><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+        body=_RUNTIME_ENTRY,
         extra_headers={
             "cache-control": "public, max-age=3600",
             "etag": '"runtime-etag"',
@@ -4254,7 +4266,7 @@ def test_private_show_page_injects_runtime_event_config(monkeypatch, tmp_path):
     )
     set_show_runtime_manager_for_tests(manager)
     try:
-        response = app.test_client().get("/show/ses123/", base_url="http://127.0.0.1:5123")
+        response = app.test_client().get(f"/show/ses123/{entry}", base_url="http://127.0.0.1:5123")
     finally:
         set_show_runtime_manager_for_tests(None)
 
@@ -4289,9 +4301,7 @@ def test_show_live_035_public_show_page_injects_auth_aware_annotation_config(
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config = _save_config(tmp_path)
     share_id = _create_show_page("ses123", "public")
-    manager = _FakeShowRuntimeManager(
-        body=b'<!doctype html><html><head></head><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>'
-    )
+    manager = _FakeShowRuntimeManager(body=_RUNTIME_ENTRY)
     set_show_runtime_manager_for_tests(manager)
     client = app.test_client()
     if authenticated:
@@ -4338,9 +4348,7 @@ def test_show_document_keeps_native_install_metadata_without_injected_prompt(mon
         base_path = "/show/ses123/"
     else:
         base_path = f"/p/{_create_show_page('ses123', 'public')}/"
-    manager = _FakeShowRuntimeManager(
-        body=b'<!doctype html><html><head></head><body><div id="root"></div></body></html>'
-    )
+    manager = _FakeShowRuntimeManager(body=_RUNTIME_ENTRY)
     set_show_runtime_manager_for_tests(manager)
     try:
         response = app.test_client().get(
@@ -4417,12 +4425,52 @@ def test_show_protocol_transport_failure_remains_runtime_unavailable(
     assert manager.calls[0][4] is None
 
 
+@pytest.mark.parametrize(
+    ("asset", "script", "etag"),
+    [
+        ("reports/plain.html", '<script type="module" src="./app.js"></script>', '"plain"'),
+        ("index.html", "", '"static-index"'),
+        ("", f'<!-- {_VENDOR_SCRIPT} -->', '"comment"'),
+        ("", f'<template>{_VENDOR_SCRIPT}</template>', '"template"'),
+        ("", '<script type="importmap">not json</script>', '"invalid"'),
+        ("", '<script type="importmap">{"imports":{"react":"/_show-runtime/vendor/abc123/react.js"}}</script>', '"partial"'),
+        ("reports/copy.html", _VENDOR_SCRIPT, 'W/"show:revision:123-456"'),
+    ],
+)
+def test_show_page_leaves_non_runtime_html_alone(monkeypatch, tmp_path, asset, script, etag):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _save_config(tmp_path)
+    _create_show_page("ses123", "private")
+    body = f'<!doctype html><html><head>{script}</head><body>Report</body></html>'.encode()
+    if asset:
+        file = paths.get_show_page_dir("ses123") / "public" / asset
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(body)
+    manager = _FakeShowRuntimeManager(body=body, extra_headers={"etag": etag, "cache-control": "no-cache"})
+    set_show_runtime_manager_for_tests(manager)
+    try:
+        with patch("vibe.ui_server.show_event_write_token", return_value="unused") as token:
+            response = app.test_client().get(
+                f"/show/ses123/{asset}", base_url="http://127.0.0.1:5123", headers={"Accept": "text/html"}
+            )
+    finally:
+        set_show_runtime_manager_for_tests(None)
+
+    assert response.status_code == 200
+    assert response.content == body
+    token.assert_not_called()
+    assert "vibe_show_event_token=" not in "\n".join(response.headers.getlist("set-cookie"))
+    if asset.startswith("reports/"):
+        assert response.headers["etag"] == etag
+        assert response.headers["cache-control"] == "no-cache"
+
+
 def test_private_show_page_does_not_inject_runtime_event_config_into_attachment_html(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     _save_config(tmp_path)
     _create_show_page("ses123", "private")
     monkeypatch.setattr("vibe.ui_server.show_event_write_token", lambda session_id: f"token-{session_id}")
-    body = b'<!doctype html><script type="module" src="/src/main.tsx"></script>'
+    body = _RUNTIME_ENTRY
     manager = _FakeShowRuntimeManager(
         body=body,
         extra_headers={
@@ -4447,7 +4495,7 @@ def test_private_show_page_does_not_inject_runtime_event_config_into_ranged_html
     _save_config(tmp_path)
     _create_show_page("ses123", "private")
     monkeypatch.setattr("vibe.ui_server.show_event_write_token", lambda session_id: f"token-{session_id}")
-    body = b'<!doctype html><script type="module" src="/src/main.tsx"></script>'
+    body = _RUNTIME_ENTRY
     manager = _FakeShowRuntimeManager(
         body=body,
         status_code=206,
@@ -4480,7 +4528,7 @@ def test_private_show_page_runtime_config_overrides_existing_client_defaults(mon
     _create_show_page("ses123", "private")
     monkeypatch.setattr("vibe.ui_server.show_event_write_token", lambda session_id: f"token-{session_id}")
     manager = _FakeShowRuntimeManager(
-        body=b'<!doctype html><script>globalThis.__AVIBE_SHOW__={eventsPath:"runtime-only"}</script><script type="module" src="/src/main.tsx"></script>'
+        body=_RUNTIME_ENTRY.replace(b'<body>', b'<body><script>globalThis.__AVIBE_SHOW__={eventsPath:"runtime-only"}</script>')
     )
     set_show_runtime_manager_for_tests(manager)
     try:
@@ -4646,9 +4694,7 @@ def test_public_show_page_does_not_inject_write_runtime_config(monkeypatch, tmp_
     _save_config(tmp_path)
     share_id = _create_show_page("ses123", "public")
     monkeypatch.setattr("vibe.ui_server.show_event_write_token", lambda session_id: f"token-{session_id}")
-    manager = _FakeShowRuntimeManager(
-        body=b'<!doctype html><html><body><script type="module" src="/src/main.tsx"></script></body></html>'
-    )
+    manager = _FakeShowRuntimeManager(body=_RUNTIME_ENTRY)
     set_show_runtime_manager_for_tests(manager)
     try:
         response = app.test_client().get(
@@ -5769,9 +5815,7 @@ def test_private_show_page_allows_instance_viewer_read_access(monkeypatch, tmp_p
     config = _save_config(tmp_path)
     _create_agent_session("ses123")
     _create_show_page("ses123", "private")
-    manager = _FakeShowRuntimeManager(
-        body=b'<!doctype html><html><body><script type="module" src="/src/main.tsx"></script></body></html>'
-    )
+    manager = _FakeShowRuntimeManager(body=_RUNTIME_ENTRY)
     set_show_runtime_manager_for_tests(manager)
     client = app.test_client()
     client.set_cookie(
@@ -5804,6 +5848,9 @@ def test_private_show_page_allows_instance_viewer_read_access(monkeypatch, tmp_p
         "canAnnotate": False,
     }
     assert page_response.status_code == 200
+    assert b'"writeToken"' not in page_response.content
+    assert any("vibe_show_event_token=" in value and "Max-Age=0" in value
+               for value in page_response.headers.getlist("set-cookie"))
 
 
 def test_public_show_me_is_anonymous_without_oauth_session(monkeypatch, tmp_path):
@@ -6888,23 +6935,52 @@ def test_private_show_page_accepts_mark_read_receipt_and_records_reader(monkeypa
         store.close()
 
 
-def test_private_show_page_sets_show_event_write_cookie(monkeypatch, tmp_path):
+@pytest.mark.parametrize("legacy_reload", [False, True], ids=["after-assets", "legacy-cookie-reload"])
+def test_private_show_page_sets_show_event_write_cookie(monkeypatch, tmp_path, legacy_reload):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     _save_config(tmp_path)
     _create_agent_session("ses123")
     _create_show_page("ses123", "private")
-    monkeypatch.setattr("vibe.ui_server.show_event_write_token", lambda session_id: f"token-{session_id}")
+    origin = "http://127.0.0.1:5123"
+    base = "/show/ses123/"
+    client = app.test_client()
+    if legacy_reload:
+        client.set_cookie("vibe_show_event_token", "stale", domain="127.0.0.1", path=base)
+    asset_path = "/sessions/ses123/app/app.js"
+    manager = _FakeShowRuntimeManager(
+        body=_RUNTIME_ENTRY,
+        bodies_by_path={asset_path: b"window.ready = true;"},
+        headers_by_path={asset_path: {"content-type": "text/javascript"}},
+    )
+    set_show_runtime_manager_for_tests(manager)
+    try:
+        response = client.get(base, base_url=origin)
+        assert response.status_code == 200
+        cookie = next(c for c in response.headers.getlist("set-cookie") if c.startswith("vibe_show_event_token="))
+        assert "Path=/show/ses123/" in cookie
+        assert "HttpOnly" not in cookie
+        assert response.headers["content-security-policy"] == "frame-ancestors 'self'"
+        assert "permissions-policy" not in response.headers
+        if legacy_reload:
+            # Older scaffold reads document.cookie on load, without reading the injected token.
+            token = response.cookies["vibe_show_event_token"]
+            assert token != "stale"
+        else:
+            token = re.search(r'"writeToken":"([^"]+)"', response.text).group(1)
+            assert response.cookies["vibe_show_event_token"] == token
+            asset = client.get(base + "app.js", base_url=origin)
+            assert asset.content == b"window.ready = true;"
+            assert "vibe_show_event_token=" not in "\n".join(asset.headers.getlist("set-cookie"))
 
-    response = app.test_client().get("/show/ses123/", base_url="http://127.0.0.1:5123")
-
-    assert response.status_code == 200
-    cookies = "\n".join(response.headers.getlist("set-cookie"))
-    assert "vibe_show_event_token=token-ses123" in cookies
-    assert "Path=/show/ses123/" in cookies
-    # 'self' (not 'none'): the workbench frames a private Show Page in the chat
-    # view (same origin); cross-origin framing stays blocked.
-    assert response.headers["content-security-policy"] == "frame-ancestors 'self'"
-    assert "permissions-policy" not in response.headers
+        result = client.post(
+            base + "__show/events", base_url=origin,
+            headers={"Origin": origin, "X-Vibe-Show-Token": token},
+            json={"type": "human.annotation.created", "annotation": {"comment": "Review", "dispatch": False}},
+        )
+    finally:
+        set_show_runtime_manager_for_tests(None)
+    assert result.status_code == 201
+    assert result.get_json()["event"]["message"]["type"] == "annotation"
 
 
 def test_public_show_page_clears_show_event_write_cookie(monkeypatch, tmp_path):
@@ -13300,6 +13376,37 @@ def test_show_runtime_proxy_logs_entry_timing(monkeypatch, tmp_path, caplog, ent
     assert len(lines) == 1 and f'name={entry or "<entry>"} status=200' in lines[0] and 'via=local ms=' in lines[0]
 
 
+def test_show_opening_sec_purpose(caplog):
+    from vibe import ui_server
+
+    caplog.set_level('INFO')
+
+    async def answer(scope, receive, send):
+        await send({'type': 'http.response.start', 'status': 200})
+        await send({'type': 'http.response.body', 'body': b'ok'})
+
+    wrapped = ui_server._ShowOpeningLog(answer)
+
+    async def hit(sec_purpose: str | None):
+        hdrs = [(b'accept', b'text/html')]
+        if sec_purpose is not None:
+            hdrs.append((b'sec-purpose', sec_purpose.encode()))
+        scope = {'type': 'http', 'method': 'GET', 'path': '/p/purpose-page/', 'query_string': b'',
+                 'client': ('127.0.0.1', 1234), 'headers': hdrs}
+        await wrapped(scope, None, lambda _m: asyncio.sleep(0))
+
+    async def run():
+        await hit(None)
+        await hit('prefetch')
+        await hit('Prefetch;prerender')
+        await hit('secret-custom-purpose')
+
+    asyncio.run(run())
+    lines = _opening_lines(caplog)
+    assert [re.search(r'purpose=(\S+)', line)[1] for line in lines] == ['none', 'prefetch', 'prefetch', 'other']
+    assert 'secret-custom-purpose' not in ''.join(lines)
+
+
 def test_private_show_page_hmr_websocket_requires_private_page(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     _save_config(tmp_path)
@@ -14487,7 +14594,7 @@ def test_private_show_page_passes_runtime_importmap_through(monkeypatch, tmp_pat
     _save_config(tmp_path)
     _create_show_page("ses123", "private")
     monkeypatch.setattr("vibe.ui_server.show_event_write_token", lambda session_id: f"token-{session_id}")
-    import_map = '{\n  "imports": {\n    "react": "/_show-runtime/vendor/abc123/react.js"\n  }\n}'
+    import_map = _VENDOR_MAP
     vendor_link = '<link rel="stylesheet" href="/_show-runtime/vendor/abc123/index.css">'
     body = (
         "<!doctype html><html><head>"
@@ -14521,7 +14628,7 @@ def test_public_show_page_passes_runtime_importmap_through_unmodified(monkeypatc
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     _save_config(tmp_path)
     share_id = _create_show_page("ses123", "public")
-    import_map = '{"imports":{"react":"/_show-runtime/vendor/abc123/react.js","@avibe/show-ui/":"/_show-runtime/vendor/abc123/@avibe_show-ui/"}}'
+    import_map = json.dumps({"imports": {**_VENDOR_IMPORTS, "@avibe/show-ui/": "/_show-runtime/vendor/abc123/@avibe_show-ui/"}})
     body = (
         "<!doctype html><html><head>"
         f'<script type="importmap">{import_map}</script>'

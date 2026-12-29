@@ -108,6 +108,7 @@ from vibe.model_hub_runtime.installer import (
 )
 from vibe.model_hub_runtime.config import image_prefix
 from vibe.model_hub_runtime.state import (
+    EngineCredentialDamagedError,
     EngineCredentialHelperUnavailableError,
     EngineStateError,
     EngineStateStore,
@@ -190,7 +191,10 @@ def _search_check_matches(body: object, rule: Mapping[str, Any]) -> bool:
         if not isinstance(current, Mapping) or part not in current:
             return False
         current = current[part]
-    return current == rule.get("equals")
+    if "equals" not in rule:
+        # The field itself is the evidence: a number has to be there.
+        return isinstance(current, (int, float)) and not isinstance(current, bool)
+    return current == rule["equals"]
 
 
 def _search_limit_outcome(body: object, rule: Mapping[str, Any]) -> Literal["pass", "limit", "unknown"]:
@@ -2552,6 +2556,17 @@ class CLIProxyEngineAdapter:
                 await self._restart_lost_engine()
                 await run_owned_in_thread(self._sync_sources_transaction, tuple(bindings))
 
+    def unreadable_credentials(self) -> frozenset[str]:
+        return self.state_store.unreadable
+
+    @engine_operation
+    async def restore_readable_credentials(self) -> bool:
+        """Try the left-out credentials again; True when the engine needs its config applied anew."""
+        refs, still = self.state_store.unreadable, set()
+        await run_owned_in_thread(self.state_store.read_api_keys, sorted(refs), left_out=still)
+        async with self._routing_lock:  # Not while reading: custody may hang, and requests take this lock.
+            return refs == self.state_store.unreadable != still and not await run_owned_in_thread(self.supervisor.mark_unreadable_while_stopped, frozenset(still))
+
     def _sync_sources_transaction(self, bindings: Sequence[SourceBinding]) -> None:
         try:
             previous = self.state_store.list_sources()
@@ -2738,13 +2753,17 @@ class CLIProxyEngineAdapter:
             headers.update(extra_headers)
         timeout = aiohttp.ClientTimeout(total=timeout_total, connect=connect_timeout)
         callback_called = False
+        request_sent = False
         response_status: int | None = None
         response_headers: dict[str, str] = {}
         response_received_at: datetime | None = None
 
         class SearchRequest(aiohttp.ClientRequest):
             async def send(self, conn):
-                nonlocal callback_called
+                nonlocal callback_called, request_sent
+                if request_sent:
+                    # aiohttp repeats a GET whose connection dropped; the first may already be charged.
+                    raise aiohttp.ClientConnectionError("search request already sent")
                 # At send(), aiohttp owns the Connection and closes it if
                 # admission fails. Raising from connection-create trace hooks
                 # can instead orphan the not-yet-owned transport.
@@ -2753,6 +2772,7 @@ class CLIProxyEngineAdapter:
                     if inspect.isawaitable(admission):
                         await admission
                     callback_called = True
+                request_sent = True
                 return await super().send(conn)
         try:
             async with aiohttp.ClientSession(
@@ -2764,7 +2784,9 @@ class CLIProxyEngineAdapter:
                     method,
                     configured_endpoint,
                     headers=headers,
-                    json=dict(payload) if payload is not None else None,
+                    # A GET search carries its mapped request in the query string, never in a body.
+                    **({"params": dict(payload)} if method == "GET" and payload is not None
+                       else {"json": dict(payload) if payload is not None else None}),
                     allow_redirects=False,
                 ) as response:
                     response_status = response.status
@@ -2875,8 +2897,6 @@ class CLIProxyEngineAdapter:
                 return SearchCredentialCheck("pass")
             if isinstance(balance, Mapping) and _search_check_matches(body, balance):
                 return SearchCredentialCheck("balance")
-            if balance is None and isinstance(passed, Mapping) and passed.get("status") == 200:
-                return SearchCredentialCheck("pass")
             return SearchCredentialCheck("unknown")
 
         return await run_owned_in_thread(decode)
@@ -3307,7 +3327,7 @@ class CLIProxyEngineAdapter:
 
     async def revoke_credential(self, credential_ref: str) -> None:
         self._projection_epoch += 1
-        metadata = await run_owned_in_thread(self.state_store.credential_metadata_if_present, credential_ref)
+        metadata = await run_owned_in_thread(self.state_store.undamaged_credential_metadata, credential_ref)
         if metadata is not None and metadata.get("kind") == "api_key" and metadata.get("protocol") == "search":
             await self.revoke_search_credential(credential_ref)
             return
@@ -3320,7 +3340,7 @@ class CLIProxyEngineAdapter:
             credential_ref,
         )
         metadata = await run_owned_in_thread(
-            self.state_store.credential_metadata_if_present,
+            self.state_store.undamaged_credential_metadata,
             credential_ref,
         )
         if metadata is not None and metadata.get("protocol") == "search":
@@ -3331,6 +3351,8 @@ class CLIProxyEngineAdapter:
             if metadata.get("activation_state") != "staged":
 
                 def remove_grant(client: EngineClient | None) -> None:
+                    if self.state_store.grant_file_shared(credential_ref):
+                        return
                     if client is not None:
                         try:
                             client.management_request(
@@ -4295,6 +4317,9 @@ class CLIProxyEngineAdapter:
                         os_errno=local_os_errno(exc),
                     )
                 )
+            if source.credential_ref in self.state_store.unreadable:
+                # The engine runs without this Source and would answer that it offers no such model.
+                raise EngineCredentialDamagedError("credential_unreadable", "credential is unavailable")
             if getattr(request, "protocol", None) == "openai_images":
                 metadata = await run_owned_in_thread(self.state_store.credential_metadata, source.credential_ref)
                 if metadata["kind"] == "api_key":
@@ -4386,7 +4411,7 @@ class CLIProxyEngineAdapter:
         inventory = await run_owned_in_thread(_auth_inventory, client)
         provider_records = [record for record in inventory.values() if record.provider == flow.auth_provider]
         try:
-            foreign = await run_owned_in_thread(self._foreign_bound_identities, provider_records, flow.source_id)
+            foreign = await run_owned_in_thread(self._foreign_bound_identities, provider_records, flow)
         except EngineStateError:
             self._set_retained_material(flow, RetainedMaterialDisposition.UNKNOWN)
             self._fail_flow(flow, "models.oauth.binding_failed")
@@ -4425,7 +4450,7 @@ class CLIProxyEngineAdapter:
                 # Restore the existing ref before ownership or cleanup decisions.
                 await run_owned_in_thread(self.state_store.reconcile_claude_login, auth.name)
                 foreign = await run_owned_in_thread(
-                    self._foreign_bound_identities, provider_records, flow.source_id,
+                    self._foreign_bound_identities, provider_records, flow,
                 )
             except (EngineStateError, OSError):
                 self._set_retained_material(flow, RetainedMaterialDisposition.UNKNOWN)
@@ -4555,15 +4580,22 @@ class CLIProxyEngineAdapter:
         flow.state = "success"
         self._release_provider(flow)
 
-    def _foreign_bound_identities(self, records: Sequence[_AuthRecord], source_id: str) -> set[str]:
+    def _foreign_bound_identities(self, records: Sequence[_AuthRecord], flow: _OAuthFlow) -> set[str]:
         """Identities of auth records another Source's credential is bound to."""
         foreign: set[str] = set()
         for record in records:
             credential_ref = self.state_store.oauth_credential_ref(record.name)
             if credential_ref is None:
-                continue
-            owner = self.state_store.credential_metadata(credential_ref).get("source_id")
-            if owner and owner != source_id:
+                fresh = record.identity not in flow.before_auth_fingerprints
+                try:
+                    held = self.state_store.unrecorded_grant_source(record.name, flow.source_id, flow.vendor, fresh=fresh)
+                    owner = held.source_id if held is not None else None
+                except EngineCredentialDamagedError as exc:
+                    owner = "unknown"  # Taken by somebody: this account is refused, any other may sign in.
+                    logger.warning("Model Hub sign-in treats an account as taken. %s", exc)
+            else:
+                owner = self.state_store.credential_metadata(credential_ref).get("source_id")
+            if owner and owner != flow.source_id:
                 foreign.add(record.identity)
         return foreign
 
@@ -4585,6 +4617,8 @@ class CLIProxyEngineAdapter:
 
     async def _cleanup_oauth_material(self, auth_name: str, credential_ref: str) -> bool:
         def remove_grant(client: EngineClient | None) -> bool:
+            if self.state_store.grant_file_shared(credential_ref):
+                return True
             engine_delete_succeeded = True
             if client is not None:
                 try:

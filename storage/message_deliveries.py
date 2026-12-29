@@ -62,6 +62,7 @@ from storage.models import (
 
 
 TURN_OWNER_STATES = ("starting", "active")
+PARTNER_RESERVATION_HOLD = timedelta(seconds=10)
 # Delivery states whose input may have reached the native Turn. ``steering``
 # and ``reconciling_steer`` count: the adapter may already have written the
 # prompt and returned an unknown acknowledgement. Only ``queued`` and
@@ -495,7 +496,7 @@ def delivery_admission_context(delivery: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def initial_delivery_event(delivery: dict[str, Any]) -> Mapping[str, Any]:
+def initial_delivery_event(delivery: Mapping[str, Any]) -> Mapping[str, Any]:
     """The event recorded when this Delivery was reserved, not later annotations."""
     events = _history(delivery.get("delivery_history_json"))["events"]
     first = events[0] if events else None
@@ -707,6 +708,67 @@ def person_input(conn: Connection, row: dict[str, Any], *, snapshot: Mapping[str
     return (human or _owner_topic(row)) and not agent_run_ids_for_delivery(conn, row)
 
 
+def _partner_admission(row: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    # Bot IM carries its origin in a Harness-shaped snapshot. The admission
+    # decision, not the author's name or supplied metadata, identifies it.
+    from storage.agent_session_rows import is_bot_session_id
+
+    event = initial_delivery_event(row)
+    policy = event.get("policy")
+    reason = policy.get("reason") if isinstance(policy, dict) else None
+    if reason in ("bot_conversation", OWNER_TOPIC_REASON) or (
+        reason == "source:im" and is_bot_session_id(row["session_id"])
+    ):
+        return event
+    return None
+
+
+def holds_partner_input(row: Mapping[str, Any]) -> bool:
+    """A lost wake must not cost each later sender a fresh wait budget."""
+    admission = _partner_admission(row)
+    if not admission:
+        return False
+    if row["state"] != "reserved":
+        return row["state"] in ("pending_steer", "steering")
+    # Avibe stamps the first event locally, even for IM. submitted_at can move.
+    try:
+        return datetime.now(timezone.utc) - _utc_instant(str(admission.get("at"))) < PARTNER_RESERVATION_HOLD
+    except (TypeError, ValueError):
+        return False
+
+
+def first_partner_slot(conn: Connection, candidates: Select[Any], first: dict[str, Any]) -> dict[str, Any]:
+    """Only replace a partner P1 slot, among live candidates for this Session or Turn."""
+    delivery = get_delivery(conn, first["delivery_id"]) if "delivery_id" in first else first
+    if not delivery or delivery["priority"] != "p1" or not _partner_admission(delivery):
+        return first
+    query = candidates.order_by(None).where(message_deliveries.c.priority == "p1").add_columns(
+        literal_column("message_deliveries.rowid").label("seq")
+    )
+    rows = conn.execute(query).mappings()
+    earliest = min((r for r in rows if _partner_admission(r)), key=lambda r: r["seq"], default=None)
+    return {k: earliest[k] for k in first} if earliest else first
+
+
+def earlier_partner_input(conn: Connection, row: dict[str, Any], turn_id: str | None) -> str | None:
+    """Nearest still-unclaimed input, including a steer still preparing or awaiting its receipt.
+
+    SQLite serializes inserts; compare rowids only within this statement, never
+    save one as an identity. IM timestamps can have whole-second precision and
+    delivery IDs can be allocated before the reserving transaction starts.
+    """
+    if row["priority"] != "p1" or not _partner_admission(row):
+        return None
+    rows = conn.execute(text(
+        "SELECT rowid AS seq, id, session_id, state, delivery_history_json FROM message_deliveries "
+        "WHERE session_id = :sid AND priority = 'p1' AND state IN ('reserved', 'pending_steer', 'steering') "
+        "AND CASE WHEN state = 'reserved' THEN 1 ELSE current_target_turn_id = :turn END "
+        "AND rowid < (SELECT rowid FROM message_deliveries WHERE id = :did)"
+    ), {"sid": row["session_id"], "turn": turn_id, "did": row["id"]})
+    previous = max((r for r in rows.mappings() if holds_partner_input(r)), key=lambda r: r["seq"], default=None)
+    return previous["id"] if previous else None
+
+
 def _person_to_bot(conn: Connection, row: dict[str, Any]) -> bool:
     from storage.agent_session_rows import is_bot_session
 
@@ -811,7 +873,8 @@ def _unconfirmed_input_payload(row: dict[str, Any]) -> dict[str, Any] | None:
     events = _history(row["delivery_history_json"])["events"]
     last = events[-1] if events else None
     if isinstance(last, dict) and last.get("web_unsent") is True and is_web_composer_input(row):
-        return {**delivery_payload(row), "unconfirmed": True, "unsent": True}
+        reason = last.get("unsent_reason")
+        return {**delivery_payload(row), "unconfirmed": True, "unsent": True, **({"unsent_reason": reason} if isinstance(reason, str) and reason else {})}
     if not isinstance(last, dict) or (last.get("kind"), last.get("outcome")) not in (
         ("steer", STEER_UNCONFIRMED), ("start", START_UNCONFIRMED),
     ):
@@ -862,13 +925,18 @@ def is_quota_row(row: Mapping[str, Any]) -> bool:
     return isinstance(key, str) and (key == f"quota:{row.get('session_id')}" or key.startswith("quota-member:"))
 
 
+def for_the_agent_alone(row: Mapping[str, Any]) -> bool:
+    """A line of the system's (``core.closing_slip.ask_again``): it waits with the inputs of its Session, and nobody is shown it."""
+    return str(row["dedupe_key"] or "").startswith("closing_net:")
+
+
 def count_queued(conn: Connection, session_id: str) -> int:
     """Count the operational queue without sorting or loading Delivery snapshots."""
     # delivery_payload always returns a dict, even for missing or invalid JSON.
     # Only retired (unconfirmed) inputs can be omitted for lack of a payload.
     c = message_deliveries.c
     query = select(c.session_id, c.dedupe_key).where(c.session_id == session_id, c.state == "queued")
-    return sum(1 for row in conn.execute(query).mappings() if not is_quota_row(row))
+    return sum(1 for row in conn.execute(query).mappings() if not is_quota_row(row) and not for_the_agent_alone(row))
 
 
 def is_web_composer_input(row: Mapping[str, Any]) -> bool:
@@ -909,7 +977,7 @@ def list_queued(
     # priority slot to a queued P1, keeping other projections chronological.
     first = and_(c.state == "queued", c.priority == "p1").desc()
     for row in conn.execute(query.order_by(first, c.submitted_at, c.id)).mappings():
-        if is_quota_row(row):
+        if is_quota_row(row) or include_steering and for_the_agent_alone(row):
             continue  # A wait has its own Stop, not a queue item to edit or send.
         if row["state"] == "reserved" and not is_web_composer_input(row):
             continue
@@ -1156,6 +1224,9 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
         # Dictated and typed inputs never share a batch: the merged Message keeps the first
         # one's metadata, and the Agent reads one input mode per input (``is_voice_input``).
         is_voice_input(metadata),
+        # Authenticated Surface ingress sets this split-only discriminator.
+        # It is never evidence of routing authority (the admission owns that).
+        metadata.get("surface_merge_id"),
         # One materialized Message has room for exactly one quote.
         _canonical_json(content.get(message_quotes.KEY)),
         # Passages stand at a place in their own text, so a message with some is taken by itself.
@@ -1203,6 +1274,7 @@ def list_queued_page(conn: Connection, session_id: str, *, page_request: Any) ->
         .where(message_deliveries.c.state == "queued")
         .where(message_deliveries.c.dedupe_key.is_distinct_from(f"quota:{session_id}"))
         .where(func.coalesce(message_deliveries.c.dedupe_key, "").not_like("quota-member:%"))
+        .where(func.coalesce(message_deliveries.c.dedupe_key, "").not_like("closing_net:%"))
         .order_by(message_deliveries.c.priority != "p1", message_deliveries.c.submitted_at, message_deliveries.c.id)
         .limit(page_request.limit + 1)
         .offset(page_request.offset)
@@ -1367,6 +1439,11 @@ def insert_delivery(
         "retired_at": None,
     }
     conn.execute(message_deliveries.insert().values(**values))
+    target_room = values.get("room_id") or values.get("session_id")
+    if target_room:
+        from storage import empty_topic
+
+        empty_topic.mark_non_empty(conn, str(target_room))
     return values
 
 
@@ -1541,7 +1618,10 @@ def cas_delivery(
             } or history_event.get("outcome") in ("invalid_input", "refused")
             replayed = retryable_composer_rejection(history_event) and last_history_event(current).get("kind") == "web_replay"
             if (unsent or refused or replayed) and is_web_composer_input(current):
-                history_event = {**history_event, "web_unsent": True}
+                receipt = history_event.get("receipt") if isinstance(history_event.get("receipt"), dict) else {}
+                denials = receipt.get("denials") or (receipt.get("details") if isinstance(receipt.get("details"), dict) else {}).get("denials")
+                cause = getattr(history_event.get("reason") or (denials.get(delivery_id) if isinstance(denials, dict) else None), "unsent_reason", None)
+                history_event = {**history_event, "web_unsent": True, **({"unsent_reason": cause} if cause else {})}
         next_values["delivery_history_json"] = _append_history_value(
             current.get("delivery_history_json"),
             history_event,
@@ -2712,7 +2792,7 @@ def record_definitive_attempt(
         "current_receipt_json": "{}",
         "current_attempt_opened_at": None,
     }
-    if next_priority:
+    if next_priority and not for_the_agent_alone(delivery):  # It speaks of the last message, so nothing may come before it.
         values["priority"] = next_priority
     if next_state in {"queued", "reserved", "retired"}:
         values.update(turn_id=None, turn_role=None, turn_position=None)
@@ -2850,6 +2930,12 @@ def terminalize_turn(
     browser_parked: list[str] = []
     quota_owner = None
     if settled is not None:
+        # The checkpoint is recovery evidence for an open Turn, never a second
+        # owner. Removing it in this writer transaction prevents a late startup
+        # pass from reviving evidence for a terminal Turn.
+        from storage.turn_resume_checkpoints import delete_in_connection
+
+        delete_in_connection(conn, turn_id)
         accepted_inputs = deliveries_for_turn(conn, turn_id)
         if stopped or broke_off and (turn["backend"] == "vibey" or "cut" in evidence):
             try:
@@ -2898,6 +2984,14 @@ def terminalize_turn(
                 carried["quota_effect"] = effect
         if quota_owner:
             carried["quota_owner"] = quota_owner
+        from core import closing_slip
+
+        if outcome == "completed" and evidence.get(closing_slip.LAST_WORDS):
+            try:
+                with optional_step(conn):
+                    closing_slip.ask_again(conn, settled, evidence[closing_slip.LAST_WORDS])
+            except StepFailed:
+                logging.getLogger(__name__).warning("Could not bring back the last words of Turn=%s", turn_id, exc_info=True)
     return {"changed": settled is not None, "turn": settled or turn, "browser_parked": browser_parked, **carried}
 
 
@@ -3980,18 +4074,28 @@ def recoverable_reservations(
 ) -> list[dict[str, Any]]:
     """Pre-write producer reservations safe to re-enter through admission."""
 
-    query = select(message_deliveries).where(
+    query = select(message_deliveries, literal_column("rowid").label("seq")).where(
         message_deliveries.c.state == "reserved",
         text(_LIVE_DELIVERY_INDEX_PREDICATE),
     )
     if session_id:
         query = query.where(message_deliveries.c.session_id == session_id)
-    return [
-        dict(row)
-        for row in conn.execute(
-            query.order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
-        ).mappings()
-    ]
+    # Restart wakes reservations serially. It must not wait on an earlier
+    # input whose wake is itself later in this loop (e.g. tied timestamps).
+    # Only permute each partner's ordinary P1 slots, never other priorities.
+    reservations = []
+    slots: dict[str, list[tuple[int, int]]] = {}
+    for row in conn.execute(query.order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)).mappings():
+        delivery = dict(row)
+        seq = delivery.pop("seq")
+        if delivery["priority"] == "p1" and _partner_admission(delivery):
+            slots.setdefault(delivery["session_id"], []).append((seq, len(reservations)))
+        reservations.append(delivery)
+    for group in slots.values():
+        ordered = [reservations[i] for _, i in sorted(group)]
+        for (_, i), delivery in zip(group, ordered):
+            reservations[i] = delivery
+    return reservations
 
 
 def session_ids_with_live_turns(conn: Connection) -> set[str]:
@@ -4628,7 +4732,7 @@ def retire_for_archive(conn: Connection, session_id: str) -> dict[str, Any]:
     }
 
 
-def set_draft(conn: Connection, session_id: str, text: str | None, *, quote=None, previous=None, passages=None) -> bool:
+def set_draft(conn: Connection, session_id: str, text: str | None, *, quote=None, previous=None, passages=None, letter=None) -> bool:
     # A clear is a real draft revision too: retaining its timestamp prevents an
     # offline client based on the previous revision from recreating text that a
     # successful send already cleared. Microseconds keep rapid edits distinct.
@@ -4643,7 +4747,7 @@ def set_draft(conn: Connection, session_id: str, text: str | None, *, quote=None
         )
     )
     if result.rowcount == 1:
-        message_quotes.save_draft(conn, session_id, now, quote, previous, passages)
+        message_quotes.save_draft(conn, session_id, now, quote, previous, passages, letter)
     return result.rowcount == 1
 
 
@@ -4701,14 +4805,12 @@ def turn_has_unresolved_steer(conn: Connection, turn_id: str) -> bool:
 
 
 def pending_steer_for_turn(conn: Connection, turn_id: str) -> dict[str, Any] | None:
-    return _one(
-        conn,
-        select(message_deliveries)
-        .where(message_deliveries.c.current_target_turn_id == turn_id)
-        .where(message_deliveries.c.state == "pending_steer")
-        .order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
-        .limit(1),
+    candidates = select(message_deliveries).where(
+        message_deliveries.c.current_target_turn_id == turn_id,
+        message_deliveries.c.state == "pending_steer",
     )
+    first = _one(conn, candidates.order_by(message_deliveries.c.submitted_at, message_deliveries.c.id).limit(1))
+    return first_partner_slot(conn, candidates, first) if first else None
 
 
 def topic_only(conn, turn_id, *, read=False):

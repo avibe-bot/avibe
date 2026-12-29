@@ -125,7 +125,7 @@ defined effect, including when it is unknown:
 | `max_output_tokens` | upper bound for `max_tokens` | — | the configured default (8,192) |
 | `supports_tools` | tools sent | the route is refused before the run with a clear error: the agent needs tools | tools sent; a provider rejection surfaces as an error |
 | `supports_images` | images sent | placeholders | placeholders |
-| `supports_reasoning` | `reasoning_effort` sent if it is one of `reasoning_efforts`; if that list is empty, nobody states the levels: the chosen one is sent, and after an `invalid_request` or `overflow` before any output the same request goes out once without it | `reasoning_effort = None` | as when it is true | Adapters are constructed with a
+| `supports_reasoning` | `reasoning_effort` sent if it is one of `reasoning_efforts`; if that list is empty, nobody states the levels: the chosen one is sent, and after an `invalid_request` or `overflow` before any output the same request goes out once without it unless the input alone is too large (below) | `reasoning_effort = None` | as when it is true | Adapters are constructed with a
 `MediaLoader` and resolve each `ImageBlock`'s bytes at request time; the canonical message never carries bytes. The
 token names an immutable snapshot (`message.schema.json`), so the bytes never change for a committed block.
 
@@ -166,6 +166,11 @@ own bounded continuation policy (`loop-control.md`).
 | `auth`, `invalid_request` | not retryable | end the run with the error, except for the corroborated search changed-request repair above and strict final tool-argument recovery below. Neither permits generic replay or execution of malformed calls. |
 | `aborted` | cancelled by the caller | end the run as aborted |
 | `unknown` | anything else | end the run with the error; after thinking alone, retry once (below) |
+
+An HTTP 400 that says the prompt alone exceeds the maximum (`prompt is too long: … tokens > … maximum`),
+directly or through Model Hub, goes to overflow recovery without a speculative thread replay or an effort downgrade.
+The numbers do not set a limit. Combined input and output budgets and ambiguous window errors still allow both
+compatibility retries. Local byte limits and HTTP 413 keep their separate size handling.
 
 **A stream that dropped after thinking alone** (owner decision, 2026-10-11). When a response fails after it
 streamed thinking and nothing else (no text, no tool call), with a `network`, `stalled`, `server`, `overloaded`,

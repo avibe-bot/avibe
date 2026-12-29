@@ -6,7 +6,8 @@
 // external/data/blob URLs pass through unchanged. Agent-reply image URLs that
 // carry only ``?w=&h=`` pixel-dimension hints are eligible for ``/thumb``.
 
-const MEDIA_TOKEN_PATH_RE = /^\/api\/media\/[^/?#]+$/;
+// A letter's file (``letter_…``) has no derivatives: this computer never decodes what a stranger sent.
+const MEDIA_TOKEN_PATH_RE = /^\/api\/media\/(?!letter_)[^/?#]+$/;
 const POSITIVE_INT_RE = /^[1-9]\d*$/;
 const DEFAULT_THUMB_WIDTH = 800;
 

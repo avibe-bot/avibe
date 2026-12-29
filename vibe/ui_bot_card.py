@@ -87,7 +87,7 @@ def _running(conn, sid, agents):
 
 
 def _add_addresses(conn, card, context):
-    from core.mail_names import letters_released
+    from core.mail_names import address_suffix, letters_released
 
     if not letters_released(conn):
         return
@@ -108,7 +108,7 @@ def _add_addresses(conn, card, context):
             return
     except (OSError, ValueError, InstanceAuthorizationError):
         return
-    label = instance_label(config)
+    label = instance_label(config) + address_suffix(conn)
     card["addresses"] = [dict(address=f"{name}@{label}", writes_from=writer) for name, writer in rows]
 
 

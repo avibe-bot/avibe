@@ -115,6 +115,9 @@ def observed(conn: Connection, binding: Binding, peer: Peer, friend, now: dateti
         conn.execute(friends.update().filter_by(**asdict(binding), instance_id=peer.instance_id).values(
             state="stopped", key_changed=now.date().isoformat()))
         mail_key_notices.owe(conn, asdict(binding), friend, now)
+        from core.mail_own import another_key
+
+        another_key(conn, asdict(binding), friend, peer.key_id, now)
         changed(conn)
     elif friend.state == "stopped" and matches:
         conn.execute(friends.update().filter_by(**asdict(binding), instance_id=peer.instance_id).values(
@@ -150,7 +153,7 @@ def _withdraw(conn, scope, instance):
     conn.execute(work.delete().filter_by(**scope, slot=instance).where(work.c.kind.in_(("request", "yes"))))
     c = outbox.c
     mail.outbox_end(conn, (c.backend_origin == scope["backend_origin"]) & (c.local_instance_id == scope["local_instance_id"])
-                    & (c.target_id == instance) & c.state.in_(("waiting", "held")), "withdrawn")
+                    & (c.target_id == instance) & c.state.in_(mail.NOT_GONE), "withdrawn")
 
 
 def _sender(conn, proposer=None, addressed=None):

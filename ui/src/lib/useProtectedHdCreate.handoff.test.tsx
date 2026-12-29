@@ -42,6 +42,7 @@ it('says nothing of its own when the app refused the window', async () => {
   });
   const { result } = renderHook(() => page.useProtectedHdCreate());
   await act(() => result.current.start(start(() => Promise.reject(new Error('not reached')))));
+  expect(sandbox.open).toHaveBeenCalledWith('hd_wallet');
   expect(result.current.phase).toEqual({ kind: 'idle' });
 });
 

@@ -4,7 +4,7 @@ import json
 import logging
 import re
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, true
 
 from storage import context_visibility, message_revisions, room_numbers
 from storage.models import messages
@@ -14,6 +14,8 @@ from storage.shown_words import shown_words
 KEY = '_chat_quote'
 #: What he put into his own text with 「引用」: where it stands there, and where it comes from.
 PASSAGES = '_chat_passages'
+#: So a letter is named that he wants to talk about: it hangs above the box as a whole message does, and is none of the chat's.
+LETTER = 'letter:'
 _MARKS = (('「', '」'), ('“', '”'))
 #: Marks inside the words stand there in their other form, so that the end is always the end (``ui/src/lib/passages.ts``).
 _ALIKE = str.maketrans(dict.fromkeys('「」『』“”‘’', '"'))
@@ -32,15 +34,16 @@ def _optional(conn):
         logging.getLogger(__name__).warning('Chat quote unavailable: %s', type(exc).__name__)
 
 
-def _sources(conn, targets):
+def _sources(conn, targets, *, apps=False):
+    """``apps``: also what stands in a chat app. Only a button pressed there quotes it."""
     from storage.messages_service import _history_by_id, _in_chat
 
     page = _history_by_id().columns(*messages.c).subquery()
     m = page.c
     stmt = select(m.id, m.session_id, m.scope_id, m.type, m.context_seq, m.author, m.author_id, m.created_at,
                   m.content_text, m.content_json, func.json_extract(m.metadata_json, '$.topic_unsent').label('unsent')).where(
-        _in_chat(page), m.platform == 'avibe', func.json_extract(m.metadata_json, '$.delivery_suppressed').is_not(1),
-        ((m.author == 'user') & (m.type == 'user')) | ((m.author == 'agent') & m.type.in_(['output', 'result'])))
+        _in_chat(page), true() if apps else m.platform == 'avibe', func.json_extract(m.metadata_json, '$.delivery_suppressed').is_not(1),
+        ((m.author == 'user') & (m.type == 'user')) | ((m.author == 'agent') & m.type.in_(['output', 'result', 'interim'])))
     mask = context_visibility.Membership(conn.connection.driver_connection)
     try:
         rows = conn.execute(stmt, {'ids': list({mid for _, mid in targets})})
@@ -181,10 +184,20 @@ def which(text, start, end, nth, of):
     return f" ({told}, {side} \"{beside.replace(chr(34), chr(39))}\")" if any(map(str.isalnum, beside)) else f' ({told})'
 
 
-def capture(conn, sid, value, *, previous=None):
-    """False persists the negative outcome for idempotent retries."""
+def letter_named(value):
+    """The id of the letter this quote is of, or None."""
+    mid = (request_key(value) or ('', ''))[0]
+    return mid[len(LETTER):] or None if mid.startswith(LETTER) else None
+
+
+def capture(conn, sid, value, *, previous=None, letter=None):
+    """False persists the negative outcome for idempotent retries. ``letter``: what the pages of letters found under the
+    id that is named here (``vibe.mail_friends.quotable``), for whoever may read it. Nobody else's word for one counts."""
     if value is None:
         return None
+    if uid := letter_named(value):
+        return dict(message_id=LETTER + uid, author='letter', at=letter['at'], version=None, span=None, form=2,
+                    letter=letter) if letter and letter['id'] == uid else False
     with _optional(conn):
         mid, selection = request_key(value) or ('', '')
         row = _sources(conn, {(sid, mid)}).get((sid, mid))
@@ -208,6 +221,33 @@ def capture(conn, sid, value, *, previous=None):
             version, span, _ = _found(conn, sid, row, body, selection)
             return dict(message_id=mid, author=row['author'], at=row['created_at'], version=version, span=span, form=2)
     return False
+
+
+def pressed(conn, sid, mid, held=None):
+    """A button he pressed quotes the message it stands on, whole, as he had it before him: in version ``held`` where the page
+    says so. Every surface sends the message alone, so the quote is made here (owner, 2026-12-29)."""
+    with _optional(conn):
+        if row := _sources(conn, {(sid, mid)}, apps=True).get((sid, mid)):
+            row, body = _as_of(conn, sid, row, json.loads(row['content_json'] or '{}'), held) or (row, {'withdrawn': True})
+            if not body.get('withdrawn') and any(_display(row, body)):
+                return dict(message_id=mid, author=row['author'], at=row['created_at'], version=body.get('revision'), span=None, form=2)
+    return None
+
+
+#: How many of a Session's answers in a chat app are looked through for the one a button stands on.
+_ANSWERS = 200
+
+
+def pressed_in_app(conn, sid, app, app_message):
+    """The same in a chat app. That names its own message, whose id was kept with ours when it went out (``carried_ids``)."""
+    with _optional(conn):
+        # One look for each kind keeps to the index by kind, and the unary plus out of the others: the writer's lock is held.
+        answers = ' UNION ALL '.join(f'''SELECT * FROM (SELECT id, metadata_json FROM messages WHERE session_id=? AND type='{kind}'
+            AND +platform=? AND +author='agent' ORDER BY created_at DESC LIMIT {_ANSWERS})''' for kind in ('result', 'output'))
+        mid = conn.exec_driver_sql(f'''SELECT id FROM ({answers}) WHERE CASE WHEN json_valid(metadata_json) THEN
+            EXISTS (SELECT 1 FROM json_each(metadata_json,'$.carried_ids') WHERE value=?) END LIMIT 1''', (sid, app, sid, app, app_message)).scalar()
+        return pressed(conn, sid, mid) if mid else None
+    return None
 
 
 def _as_of(conn, sid, row, body, version):
@@ -368,6 +408,8 @@ def line(sid, quote):
     """
     from core.bots import bot_handle_for_session_id
 
+    if quote.get('kind') == 'letter':
+        return '> [a letter]' if quote['state'] == 'ok' else '> [a letter that is no longer there]'
     where = f"{bot_handle_for_session_id(sid) or sid}/{quote['number']}" if quote.get('number') else None
     if quote['state'] == 'ok' and quote['text']:
         words = '> ' + quote['text']
@@ -393,13 +435,15 @@ def named(conn, sid, content):
     whole, inside = content.get(KEY), content.get(PASSAGES) or []
     said = []
     with _optional(conn):
-        if whole and not whole['span']:
+        if whole and whole.get('letter'):
+            said.append(_letter_told(conn, whole))
+        elif whole and not whole['span']:
             row, = project(conn, [{'session_id': sid, 'content': {KEY: whole}}])
             quote = row['quote']
             words = first_words(quote.get('text')) if quote['state'] == 'ok' else ''
             words += '…' if words and quote.get('more') and not words.endswith('…') else ''
             other = 'taken back since' if quote['state'] != 'ok' else f"a {'picture' if quote['kind'] == 'image' else 'file'}" if 'kind' in quote else ''
-            said.append(' '.join(filter(None, (f"all of {quote['number'] or quote['message_id']}",
+            said.append(' '.join(filter(None, (f"all of {quote['number'] or room_numbers.number_for(conn, sid, quote['message_id']) or quote['message_id']}",
                                                f'"{words}"' if words else other and f'({other})'))))
         rows = _sources(conn, {(sid, each['message_id']) for each in inside if 'nth' in each}) if any('nth' in each for each in inside) else {}
         numbers = [f"{room_numbers.number_for(conn, sid, each['message_id']) or each['message_id']}"
@@ -496,7 +540,7 @@ def _sentences(conn, sid, answer, answered):
 
 def project(conn, rows, context=None, *, editable=False):
     """Remove private fields before fallible reads. Resolve only within the parent chat."""
-    pending, inside = [], []
+    pending, inside, of_letters = [], [], []
     for row in rows:
         content = row.get('content') or {}
         if isinstance(content, dict) and PASSAGES in content:
@@ -507,13 +551,15 @@ def project(conn, rows, context=None, *, editable=False):
             ref = row['content'].pop(KEY)
             if ref is False:
                 row['quote_dropped'] = True
+            elif isinstance(ref, dict) and isinstance(ref.get('letter'), dict):
+                of_letters.append((row, ref))
             elif isinstance(ref, dict) and isinstance(ref.get('message_id'), str):
                 pending.append((row, ref, (row.get('session_id'), ref['message_id'])))
         elif mid := _answered(row.get('author'), row.get('metadata')):
             pending.append((row, None, (row.get('session_id'), mid)))
     if pending and conn is not None:
         with _optional(conn):
-            sources = _sources(conn, {key for _, _, key in pending})
+            sources = _sources(conn, {key for _, _, key in pending}, apps=True)
             room_numbers.attach(conn, list(sources.values()))
             with _optional(conn):
                 attach_sender_labels(conn, list(sources.values()))
@@ -532,6 +578,8 @@ def project(conn, rows, context=None, *, editable=False):
                             row['quote']['sentences'] = sentences
                     if context is not None:
                         _name(conn, row['quote'], context)
+    if of_letters and conn is not None:
+        _letters_shown(conn, of_letters, context)
     if inside and conn is not None:
         with _optional(conn):
             sources = _sources(conn, {(row.get('session_id'), each['message_id']) for row, refs in inside for each in refs})
@@ -539,6 +587,52 @@ def project(conn, rows, context=None, *, editable=False):
                 row['passages'] = [found for each in refs if (source := sources.get((row.get('session_id'), each['message_id'])))
                                    and (found := _shown_place(conn, row['session_id'], row.get('text') or '', each, source))]
     return rows
+
+
+def _letters_shown(conn, quotes, context):
+    """A quoted letter as the list of letters has it now, for one who may open that list. Anybody else who reads the chat
+    is told that a letter hangs there, and nothing of it."""
+    for row, ref in quotes:
+        row['quote'] = dict(message_id=ref['message_id'], number=None, author='letter', at=ref['at'], author_name=None, kind='letter',
+                            state='withdrawn')
+    with _optional(conn):
+        from core.mail_list import quoted
+        from vibe.authorization import InstanceAuthorizationError, require_room_owner
+
+        there = quoted(conn, [ref['letter'] for _, ref in quotes], context)
+        try:
+            require_room_owner(context)
+            may = True
+        except InstanceAuthorizationError:
+            may = False
+        for row, ref in quotes:
+            if letter := there.get(ref['letter']['id']):
+                row['quote'].update(state='ok', **({'letter': letter} if may else {}))
+
+
+def _letter_told(conn, ref):
+    """What the partner hears of it: which one, and how to read it. Title and words of one it got are its writer's, and stay
+    in the letter. An address stands here only where it is proven; what a mail merely calls itself is said when it is read."""
+    from core.first_prompt import first_words
+    from core.mail import _SUFFIX
+    from core.mail_list import quoted
+    from storage.models import mail_letters as letters, mail_numbers
+
+    if ref['letter']['id'] not in quoted(conn, [ref['letter']]):
+        return 'a letter that is no longer there'
+    c = letters.c
+    row = conn.execute(select(c.route, c.from_addr, c.to_addr, c.subject, func.substr(c.body, 1, 600).label('body'), mail_numbers.c.number,
+                              func.json_extract(c.outside, '$.proof').label('proof'), c.outside.is_not(None).label('ordinary')).select_from(letters).outerjoin(
+        mail_numbers, mail_numbers.c.row_id == c.id).where(c.id == ref['letter']['id'])).one()
+    mine, number = row.route == 'outgoing', row.number
+    address = (row.to_addr if mine else row.from_addr).removesuffix(_SUFFIX)
+    if row.ordinary and row.proof != 'domain' or len(address) > 80 or not re.fullmatch(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+", address):
+        address = None
+    which = '/'.join(str(each) for each in (address, number) if each)
+    if mine:  # It can look this one up nowhere once it has forgotten it. These words are its own.
+        words = first_words(row.subject or row.body)
+        return ' '.join(filter(None, ('your letter', which, words and f'"{words}"')))
+    return ' '.join(filter(None, ('the letter', which, number and f'(`vibe inbox read {number}`)')))
 
 
 def _shown_place(conn, sid, text, ref, row):
@@ -591,14 +685,14 @@ def saved(conn, pairs, context=None):
                 hits[entry['session_id'], entry['id']].update({key: entry[key] for key in ('quote', 'passages') if key in entry})
 
 
-def save_draft(conn, sid, stamp, value, previous, inside=None):
+def save_draft(conn, sid, stamp, value, previous, inside=None, letter=None):
     """``inside``: which passages of the text he put in with 「引用」, kept as he sent them. They are looked up when it goes out."""
     key = 'draft-quote:' + sid
     with _optional(conn):
         if value is ...:
             conn.exec_driver_sql('UPDATE runtime_records SET updated_at=? WHERE id=? AND updated_at=?',
                                  (stamp, key, previous))
-        elif ref := {**(capture(conn, sid, value, previous=previous) or {}),
+        elif ref := {**(capture(conn, sid, value, previous=previous, letter=letter) or {}),
                      **({'passages': kept} if (kept := [dict(message_id=mid, text=text,
                                                          **{key: said for key, said in (('source', source), ('nth', nth), ('revision', held)) if said is not None})
                                                     for mid, text, source, nth, held in targets(inside)]) else {})}:

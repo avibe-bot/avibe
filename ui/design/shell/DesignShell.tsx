@@ -18,6 +18,8 @@ import { NotificationPreferencesContext } from '@/context/NotificationPreference
 import { UnsavedChangesContext } from '@/context/unsavedChangesContext';
 import { WindowManagerContext, type WindowManagerValue } from '@/context/WindowManagerContext';
 import { WorkbenchInboxContext, type InboxState } from '@/context/WorkbenchInboxContext';
+import { TodosContext, type TodosContextValue } from '@/components/workbench/todo/TodosContext';
+import { TodoStore } from '@/components/workbench/todo/todoStore';
 import {
   projectDisplayedUnread,
   startOrJoinMarkAllHold,
@@ -37,9 +39,16 @@ import { WorkbenchProjectsContext, type WorkbenchProjectsTree } from '@/context/
 import { UNSCOPED_SESSIONS_KEY } from '@/lib/unscopedSessionsKey';
 import { seenChats } from '@/lib/seenChats';
 import { ROOT, type TopicState } from '@/lib/topicList/state';
-import type { TopicGroup, TopicPlace, TopicUnread } from '@/lib/topicList/types';
+import type { TopicGroup, TopicPlace, TopicRowData, TopicUnread } from '@/lib/topicList/types';
 import { countTopicUnread } from '@/lib/topicList/unread';
-import { NO_TOPIC_LIST, TopicListContext, type TopicListStore } from '@/lib/topicList/useTopicList';
+import {
+  NO_TOPIC_LIST,
+  NO_TOPIC_SEARCH,
+  TopicListContext,
+  TopicListSearchContext,
+  type TopicListStore,
+  type TopicSearchFn,
+} from '@/lib/topicList/useTopicList';
 import { NOTHING_UNREAD, TopicUnreadContext } from '@/lib/topicList/useTopicUnread';
 import { MacShowAppActionsContext } from '@/lib/macShowApp';
 import { DesktopNotificationActionsContext } from '@/context/DesktopNotificationActionsContext';
@@ -235,7 +244,11 @@ function projectsValue(fixtures: WorkbenchFixtures): WorkbenchProjectsTree {
   });
 }
 
-function useTopicListFixture(fixtures: WorkbenchFixtures): { list: TopicListStore; unread: TopicUnread } {
+function useTopicListFixture(fixtures: WorkbenchFixtures): {
+  list: TopicListStore;
+  search: TopicSearchFn;
+  unread: TopicUnread;
+} {
   const spec = fixtures.topicList && typeof fixtures.topicList === 'object' ? fixtures.topicList : null;
   const enabled = Boolean(fixtures.topicList);
   const initialOpen = useMemo(
@@ -263,7 +276,7 @@ function useTopicListFixture(fixtures: WorkbenchFixtures): { list: TopicListStor
   );
 
   return useMemo(() => {
-    if (!enabled) return { list: NO_TOPIC_LIST, unread: NOTHING_UNREAD };
+    if (!enabled) return { list: NO_TOPIC_LIST, search: NO_TOPIC_SEARCH, unread: NOTHING_UNREAD };
     const projects = fixtures.projectsLoading ? null : (fixtures.projects ?? []);
     const rootRows = spec?.root ?? [];
     const rootTotal = Math.max(spec?.rootTotal ?? rootRows.length, rootRows.length);
@@ -332,6 +345,32 @@ function useTopicListFixture(fixtures: WorkbenchFixtures): { list: TopicListStor
       live: true,
     };
 
+    const allRows: TopicRowData[] = [
+      ...rootRows,
+      ...Object.values(byProject).flat(),
+    ];
+    const search: TopicSearchFn = async ({ q = '', limit = 12, exclude } = {}) => {
+      const needle = q.trim().toLowerCase();
+      return allRows
+        .filter((row) => row.id !== exclude)
+        .filter((row) => !needle || (row.title ?? '').toLowerCase().includes(needle))
+        .sort((a, b) => {
+          const pin = Number(b.pinned) - Number(a.pinned);
+          if (pin !== 0) return pin;
+          if (a.sorted_at !== b.sorted_at) return a.sorted_at < b.sorted_at ? 1 : -1;
+          return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+        })
+        .slice(0, limit)
+        .map((row) => ({
+          id: row.id,
+          title: row.title,
+          pinned: row.pinned,
+          sorted_at: row.sorted_at,
+          partner: row.partner,
+          agent_backend: row.partner ? null : row.agent_backend,
+        }));
+    };
+
     const list: TopicListStore = {
       projects,
       projectsLoaded: !fixtures.projectsLoading,
@@ -345,8 +384,9 @@ function useTopicListFixture(fixtures: WorkbenchFixtures): { list: TopicListStor
         if (to !== null && shared.has(to) && !options?.confirmShared) return 'ask-shared';
         return 'moved';
       },
+      search,
     };
-    return { list, unread: countTopicUnread(state, fixtures.unreadBySession ?? {}) };
+    return { list, search, unread: countTopicUnread(state, fixtures.unreadBySession ?? {}) };
   }, [enabled, fixtures.projects, fixtures.projectsLoading, fixtures.unreadBySession, openSet, spec, toggle]);
 }
 
@@ -396,7 +436,7 @@ export function DesignShell({
   const pendingVaultRequests = useMemo(() => pendingVaultRequestsValue(fixtures), [fixtures]);
   const pendingDeviceRequests = useMemo(() => pendingDeviceRequestsValue(fixtures), [fixtures]);
   const projects = useMemo(() => projectsValue(fixtures), [fixtures]);
-  const { list: topicList, unread: topicUnread } = useTopicListFixture(fixtures);
+  const { list: topicList, search: topicSearch, unread: topicUnread } = useTopicListFixture(fixtures);
   const status = useMemo(() => statusValue(fixtures), [fixtures]);
   const desktopNotifications = useMemo(() => notificationActions(fixtures.desktopNotifications), [fixtures.desktopNotifications]);
   const themeValue = useMemo(() => ({ mode: theme, resolvedTheme: theme, setMode: () => {}, cycleMode: () => {} }), [theme]);
@@ -413,6 +453,54 @@ export function DesignShell({
     }),
     [fixtures],
   );
+  const todosValue = useMemo<TodosContextValue>(() => {
+    const store = new TodoStore();
+    const spec = fixtures.todos;
+    const canManage = Boolean(authorization.capabilities.can_manage_instance);
+    if (spec) {
+      store.seed({
+        todos: spec.todos ?? [],
+        struckToday: spec.struckToday ?? [],
+        todosStatus: spec.todosStatus ?? (canManage ? 'loaded' : 'forbidden'),
+        todosLoadedOnce: spec.todosLoadedOnce ?? ((spec.todosStatus ?? 'loaded') === 'loaded'),
+        todosRefreshFailed: spec.todosRefreshFailed ?? false,
+        keeps: spec.keeps ?? [],
+        keepsStatus: spec.keepsStatus ?? 'loaded',
+        keepsLoadedOnce: spec.keepsLoadedOnce ?? ((spec.keepsStatus ?? 'loaded') === 'loaded'),
+        keepsRefreshFailed: spec.keepsRefreshFailed ?? false,
+      });
+    } else {
+      store.seed({
+        todos: [],
+        struckToday: [],
+        todosStatus: canManage ? 'loaded' : 'forbidden',
+        todosLoadedOnce: canManage,
+        keeps: [],
+        keepsStatus: 'loaded',
+        keepsLoadedOnce: true,
+      });
+    }
+    return {
+      store,
+      canManageTodos: canManage,
+      addTodo: (input) => store.addTodo(input),
+      strikeTodo: (todo) => store.strikeTodo(todo),
+      putBackTodo: (crossed) => store.putBackTodo(crossed),
+      setTodoHurry: (todo, hurry) => store.setTodoHurry(todo, hurry),
+      answerEnding: (input) => store.answerEnding(input),
+      setKeep: (input) => store.setKeep(input),
+      unkeepWithUndo: (keep) => {
+        store.setKeep({
+          sessionId: keep.session_id,
+          messageId: keep.message_id,
+          words: keep.words ? { text: keep.words.text, nth: keep.words.nth } : null,
+          kept: false,
+        });
+      },
+      refreshTodos: () => {},
+      refreshKeeps: () => {},
+    };
+  }, [authorization.capabilities.can_manage_instance, fixtures.todos]);
   return (
     <MemoryRouter initialEntries={[route]}>
       <FixturesContext.Provider value={fixtures}>
@@ -429,21 +517,25 @@ export function DesignShell({
                   <PendingDeviceRequestsContext.Provider value={pendingDeviceRequests}>
                   <WorkbenchProjectsContext.Provider value={projects}>
                   <TopicListContext.Provider value={topicList}>
+                  <TopicListSearchContext.Provider value={topicSearch}>
                   <TopicUnreadContext.Provider value={topicUnread}>
                     <DockContext.Provider value={dock}>
                       <ShowPageDragContext.Provider value={showPageDrag}>
                         <BotRosterProvider>
                           <BotsProvider>
-                            <StatusContext.Provider value={status}>
-                              <ServiceReadinessContext.Provider value={status.readiness}>
-                                <ThemeContext.Provider value={themeValue}>{children}</ThemeContext.Provider>
-                              </ServiceReadinessContext.Provider>
-                            </StatusContext.Provider>
+                            <TodosContext.Provider value={todosValue}>
+                              <StatusContext.Provider value={status}>
+                                <ServiceReadinessContext.Provider value={status.readiness}>
+                                  <ThemeContext.Provider value={themeValue}>{children}</ThemeContext.Provider>
+                                </ServiceReadinessContext.Provider>
+                              </StatusContext.Provider>
+                            </TodosContext.Provider>
                           </BotsProvider>
                         </BotRosterProvider>
                       </ShowPageDragContext.Provider>
                     </DockContext.Provider>
                   </TopicUnreadContext.Provider>
+                  </TopicListSearchContext.Provider>
                   </TopicListContext.Provider>
                   </WorkbenchProjectsContext.Provider>
                   </PendingDeviceRequestsContext.Provider>

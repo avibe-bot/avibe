@@ -5,6 +5,7 @@ import { ChevronDown, ChevronLeft, RotateCw } from 'lucide-react';
 
 import { FlipList } from '@/components/ui/flip-list';
 import {
+  appShellIntersectionRoot,
   appShellScrollElement,
   holdTopicsPlaceForChatReturn,
   markTopicsPlaceRestored,
@@ -32,6 +33,7 @@ import { TopicRowsSkeleton } from './TopicRowsSkeleton';
 import { TopicRowMenu } from './TopicRowMenu';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
+import { useMarkTopic } from './useMarkTopic';
 
 export interface TopicsPlacePageProps {
   onTopicMenu?: TopicMenuHandler;
@@ -51,6 +53,7 @@ function TopicsPlaceContent({
   const navigate = useNavigate();
   const topicList = useTopicList({ place });
   const unread = useTopicUnread();
+  const markTopic = useMarkTopic();
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const [menuState, setMenuState] = useState<{
     topic: TopicRowData;
@@ -169,7 +172,7 @@ function TopicsPlaceContent({
           triggerLoadMore('auto');
         }
       },
-      { root: appShellScrollElement() as Element | null, rootMargin: '200px 0px' },
+      { root: appShellIntersectionRoot(), rootMargin: '200px 0px' },
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
@@ -235,6 +238,7 @@ function TopicsPlaceContent({
                     unread={unread.of(topic.id)}
                     onMenu={effectiveOnTopicMenu}
                     onLeave={handleLeaveTopic}
+                    onMark={markTopic}
                     onOpen={capturePlaceForChatReturn}
                     renaming={effectiveRenamingId === topic.id}
                     onRenameDone={effectiveOnRenameDone}

@@ -21,8 +21,10 @@ import { isComposingKey } from '@/lib/imeComposition';
 import { useLatestRef } from '@/lib/useLatestRef';
 import { cn } from '@/lib/utils';
 
+import { AddressText } from './AddressText';
 import {
   activeMailboxNames,
+  addressHost,
   formatFullAddress,
   formatMailboxHeldUntil,
   MAILBOX_NAME_MAX_LENGTH,
@@ -135,8 +137,8 @@ function MailboxNameField({
       {middle}
       <div className="flex flex-col gap-1 rounded-xl border border-edge bg-field px-3.5 py-3">
         <span className="text-xs text-muted">{t('letters.mailbox.open.wholeAddress')}</span>
-        <span className={cn('break-all font-mono text-lg font-semibold', previewDimmed ? 'text-muted/60' : 'text-foreground')}>
-          {formatFullAddress(value || '…', previewAvibe)}
+        <span className={cn('font-mono text-lg font-semibold [overflow-wrap:anywhere]', previewDimmed ? 'text-muted/60' : 'text-foreground')}>
+          <AddressText value={formatFullAddress(value || '…', previewAvibe)} />
         </span>
       </div>
     </>
@@ -263,7 +265,10 @@ function OpenMailboxSheetBody({
       title={t('letters.mailbox.open.title', { partner: partnerName })}
       footer={
         snapshot?.outside && avibe
-          ? t(snapshot.outside === 'open' ? 'letters.mailbox.open.footerOutside' : 'letters.mailbox.open.footerTaken', { avibe })
+          ? t(snapshot.outside === 'taken' ? 'letters.mailbox.open.footerTaken'
+            // Before the first mailbox avibe.bot has not said whether it sends from here, and then the page says neither.
+            : snapshot.sending === undefined ? 'letters.mailbox.open.footerOutsideNotSaid'
+              : snapshot.sending ? 'letters.mailbox.open.footerOutsideSends' : 'letters.mailbox.open.footerOutside', { avibe })
           : t('letters.mailbox.open.footer')
       }
       errorText={errorText}
@@ -326,7 +331,7 @@ function OpenMailboxSheetBody({
         disabled={submitting}
         nameRefusal={activeNameRefusal}
         resolveBotName={resolveBotName}
-        previewAvibe={avibeBlock ? null : avibe}
+        previewAvibe={avibeBlock ? null : addressHost(snapshot)}
         previewDimmed={blocked || name.length === 0 || activeNameRefusal !== null}
       />
 
@@ -527,7 +532,7 @@ function AddNameSheetBody({
         disabled={submitting}
         nameRefusal={activeNameRefusal}
         resolveBotName={resolveBotName}
-        previewAvibe={snapshot?.avibe ?? null}
+        previewAvibe={addressHost(snapshot)}
         previewDimmed={name.length === 0 || activeNameRefusal !== null}
         middle={(
           <div className="flex flex-col gap-1.5">
@@ -744,7 +749,7 @@ function NameDetailSheetBody({
       }}
       className="max-w-md"
     >
-      <DialogHeader><DialogTitle className="font-mono"><span ref={titleNodeRef}>{fullAddress}</span></DialogTitle></DialogHeader>
+      <DialogHeader><DialogTitle className="font-mono [overflow-wrap:anywhere]"><span ref={titleNodeRef}><AddressText value={fullAddress} /></span></DialogTitle></DialogHeader>
       <div className="divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
         <div className="flex flex-col gap-2 px-3.5 py-2.5">
           {editingNote ? (

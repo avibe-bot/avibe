@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from core import reactions
-from core.reaction_emojis import AT_HAND, GROUPS, known
+from core.reaction_emojis import AT_HAND, known
 from core.session_turns import DeliveryRequest
 from storage import message_deliveries as store, message_reactions, messages_service
 from storage.agent_session_rows import reserve_write_lock
@@ -390,7 +390,7 @@ async def test_who_may_and_on_what(talk, here, management_http):  # noqa: F811
     other = create(owner, "main")
     assert _react(owner, other, said["id"], "👍").status_code == 404
     assert _react(owner, here, "missing", "👍").status_code == 404
-    assert _react(owner, here, said["id"], "🧭").status_code == 400
+    assert _react(owner, here, said["id"], "🇫🇷").status_code == 400
     viewer = management_http("viewer")
     assert _react(viewer, here, said["id"], "👍").status_code in (403, 404)
     assert _on(owner, here, said["id"]) == []
@@ -457,9 +457,9 @@ async def test_each_reader_sees_which_one_is_his(talk, clock):  # noqa: F811
         assert [each.get("mine", False) for each in frame["data"]["reactions"]] == mine
 
 
-async def _asked(engine, owner, wakes, room):
+async def _asked(engine, owner, wakes, room, words="Is it done?"):
     """He asked, and the partner is at work on it."""
-    _say(owner, room, "Is it done?", "asked")
+    _say(owner, room, words, "asked")
     turn = await begin(engine, wakes[-1], "turn_reacts")
     return turn, next(row for row in page(owner, room)["messages"] if row["author"] == "user")
 
@@ -513,7 +513,7 @@ async def test_a_partner_is_told_why_not(talk, here, vibe):  # noqa: F811
     other = create(owner)  # A topic of another partner.
     for emoji, ref, reason in (
         ("👀", f"{room}/{his['number']}", "👀 says that you have seen it"),
-        ("🧭", f"{room}/{his['number']}", "not in the set the page can show"),
+        ("🇫🇷", f"{room}/{his['number']}", "Any single one will do, but no flag"),
         ("👍", f"{room}/{own.number}", f"{room}/{own.number} is not a message of the user"),
         ("👍", f"{room}/999999", "is not a message of the user"),
         ("👍", f"{other}/1", "is not a message of the user"),
@@ -543,27 +543,16 @@ async def test_words_he_put_an_emoji_on_are_not_changed_under_it(talk, here, vib
 
 
 def test_the_set():
-    everything = [emoji for group in GROUPS for emoji in group.split()]
-    assert len(everything) == len(set(everything)) and set(AT_HAND) <= set(everything)
-    assert "👀" not in everything and known("👀") is None and known("") is None and known(None) is None
+    assert all(known(emoji) == emoji for emoji in (*AT_HAND, "🧭", "🧑‍🚀", "❤️‍🔥", "🏁"))
+    assert not any(known(emoji) for emoji in ("👀", "🇫🇷", "👍👍", "ok", "", None))
     assert known("👍🏿") == "👍" and known("❤") == "❤️" and known(" ✅ ") == "✅"
-
-
-def test_the_page_offers_the_same_ones():
-    import re
-    from pathlib import Path
-
-    page = (Path(__file__).parents[1] / "ui/src/lib/reactionEmojis.ts").read_text(encoding="utf-8")
-    listed, at_hand = page.split("];", 1)
-    assert [emoji for group in re.findall("'([^']+)'", listed) for emoji in group.split()] == [e for g in GROUPS for e in g.split()]
-    assert re.findall("'([^']+)'", at_hand.split("AT_HAND", 1)[1]) == list(AT_HAND)
 
 
 def test_the_partner_is_told_of_it_in_one_sentence():
     from core.speaking_texts import speaking_section
 
     section = speaking_section("product", topics=True)
-    assert "`vibe send --react 👍 product/50433` puts an emoji on a message where a word would say no more; it notifies nobody." in section
+    assert "`vibe send --react 👍 product/50433` puts an emoji on a message where a word would say no more; it notifies nobody. What came out differently than asked needs words." in section
     assert "--react" not in speaking_section("product")
 
 
@@ -585,3 +574,19 @@ async def test_a_turn_begun_by_an_emoji_owes_him_no_word(talk, clock, teller, wh
         conn.exec_driver_sql("INSERT INTO agent_messages (sender_session_id, receiver_session_id, wished, reply_wanted, created_at, sender_turn_id) "
                              "VALUES (?, 'sesk8m4q2p7x', 'now', 0, '2026-12-27T00:00:00Z', ?)", (PERSON, turn))
         assert (closing_slip.bring_back(conn, PERSON, turn) is not None) is lost
+
+
+@pytest.mark.parametrize("words,length,lost", [("See you tomorrow.", 40, False), ("See you tomorrow.", 500, True), ("Shall we take the red one?", 40, True)])
+async def test_the_partners_emoji_on_his_words_is_an_answer(talk, here, vibe, words, length, lost):  # noqa: F811
+    """In a topic too, where the partner has a copy of his message and the emoji stands on the one he sees. Behind it a short
+    last text says no more; a long one, or a question of his, is another matter."""
+    from core import closing_slip
+
+    engine, owner, wakes = talk
+    turn, his = await _asked(engine, owner, wakes, here, words)
+    with engine.connect() as conn:
+        assert closing_slip.lost(conn, turn, length)[0]
+    ref = f"{'main' if here == PERSON else here}/{his['number']}"
+    assert "👍" in await vibe("send", "--react", "👍", ref)
+    with engine.connect() as conn:
+        assert closing_slip.lost(conn, turn, length)[0] is lost

@@ -4,7 +4,7 @@
 // framed plain-text block—never Markdown, never clickable links, and never cutting the verified `@avibe`.
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Ban, ChevronLeft } from 'lucide-react';
+import { Ban, Check, ChevronLeft, UserCheck, X } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import type {
@@ -24,9 +24,29 @@ import {
   sanitizeStrangerName,
 } from './friendsModel';
 import { CARD_BUTTON } from './contactsPrimitives';
+import { OwnAccountWarning } from './OwnAccountWarning';
 import { cn } from '@/lib/utils';
 
+/** An Avibe that appeared in his account and waits for his one answer (`own_asks` of the friends read). */
+export interface OwnAsk {
+  id: string;
+  avibe: string;
+  at: string;
+  /** Another Avibe of his on which he said 「不是我的」 of this one. */
+  said_by: string | null;
+  /** It was his before, and is back with another key. */
+  new_key: boolean;
+  /** A friend he had added himself: until he answers it stays that friend, so the card does not call it a stranger. */
+  friend?: boolean;
+}
+
 export interface FriendRequestsViewProps {
+  /** Avibes in his account that wait for 「是我的 / 不是我的」. They stand first and count with the requests. */
+  ownAsks?: readonly OwnAsk[];
+  onAnswerOwn?: (id: string, answer: 'mine' | 'not_mine') => Promise<FriendsActionResult<unknown>>;
+  /** Friends of whose Avibe he just said 「不是我的」 here: each stays a friend, and the page says so in the
+   *  place of its question, with what an Avibe in his account that is not his may mean. */
+  keptAsFriends?: readonly { id: string; avibe: string; accountHref?: string | null }[];
   requests: readonly LetterIncomingRequest[];
   proposals: readonly LetterFriendProposal[];
   cannotCheck: boolean;
@@ -51,6 +71,9 @@ export interface FriendRequestsViewProps {
 }
 
 export function FriendRequestsView({
+  ownAsks = [],
+  onAnswerOwn,
+  keptAsFriends = [],
   requests,
   proposals,
   cannotCheck,
@@ -84,12 +107,15 @@ export function FriendRequestsView({
         ? t('contacts.mailFriends.refusal.changed')
         : t('contacts.mailFriends.requests.staleChanged');
 
-  const total = requests.length + proposals.length;
+  const total = requests.length + proposals.length + ownAsks.length;
   const unreadFailure = !loaded && Boolean(error);
   const subtitle = unreadFailure
     ? null
     : total === 0
       ? t('contacts.mailFriends.requests.empty')
+      : ownAsks.length > 0
+        // With a question about an Avibe of his own among them, one sentence counts all that waits.
+        ? t('contacts.own.ask.waiting', { count: total })
       : requests.length > 0 && proposals.length > 0
         ? t('contacts.mailFriends.requests.subtitleBoth', {
             total,
@@ -117,6 +143,18 @@ export function FriendRequestsView({
       setItemError((prev) => ({
         ...prev,
         [id]: formatFriendsRefusal(res.refusal, t, { context: 'agree', timedOut: res.timedOut }),
+      }));
+    }
+  };
+
+  const handleAnswerOwn = async (id: string, answer: 'mine' | 'not_mine') => {
+    if (!onAnswerOwn) return;
+    setItemError((prev) => (prev[id] ? { ...prev, [id]: null } : prev));
+    const res = await onAnswerOwn(id, answer);
+    if (!res.ok) {
+      setItemError((prev) => ({
+        ...prev,
+        [id]: formatFriendsRefusal(res.refusal, t, { context: answer === 'mine' ? 'agree' : 'decline', timedOut: res.timedOut }),
       }));
     }
   };
@@ -207,6 +245,100 @@ export function FriendRequestsView({
           {error}
         </div>
       ) : null}
+
+      {keptAsFriends.map((kept) => (
+        <div
+          key={kept.id}
+          data-kept-as-friend={kept.id}
+          className="flex flex-col items-start gap-3 rounded-xl border border-gold/40 bg-surface px-3.5 py-3.5 text-sm leading-relaxed text-foreground shadow-elevation-0"
+        >
+          <div className="flex items-center gap-3">
+            <span aria-hidden="true" className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted">
+              {monogramInitial(kept.avibe)}
+            </span>
+            <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <span className="min-w-0 break-all font-mono text-sm font-semibold text-foreground">{kept.avibe}</span>
+              <span role="status" className="text-sm text-foreground">{t('contacts.own.kept')}</span>
+            </span>
+          </div>
+          <OwnAccountWarning accountHref={kept.accountHref} />
+        </div>
+      ))}
+
+      {/* An Avibe in his account that nothing let in by itself: the shape of a request, two answers and no third. */}
+      {ownAsks.map((ask) => {
+        const busy = isPending(ask.id);
+        const rel = formatRelativeTimestamp(ask.at, t, now);
+        const appeared = t(ask.friend ? 'contacts.own.ask.friendAppeared' : 'contacts.own.ask.appeared');
+        const rowError = itemError[ask.id];
+        // A card that warns does not push "mine": under a gold line both answers are plain.
+        const warned = Boolean(ask.said_by) || ask.new_key;
+        return (
+          <div
+            key={ask.id}
+            data-own-ask-id={ask.id}
+            className="flex flex-col gap-3 rounded-xl border border-edge bg-surface px-3.5 py-3.5 shadow-elevation-0"
+          >
+            <div className="flex items-center gap-3">
+              <span
+                aria-hidden="true"
+                className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted"
+              >
+                {monogramInitial(ask.avibe)}
+              </span>
+              <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span className="min-w-0 break-all font-mono text-sm font-semibold text-foreground">{ask.avibe}</span>
+                <span className="text-xs text-muted">
+                  {rel ? t('contacts.mailFriends.requests.metaJoin', { first: appeared, second: rel }) : appeared}
+                </span>
+              </span>
+            </div>
+            {ask.said_by ? (
+              <p className="text-xs leading-relaxed text-gold-ink">{t('contacts.own.ask.saidElsewhere', { avibe: ask.said_by })}</p>
+            ) : null}
+            {ask.new_key ? (
+              <p className="text-xs leading-relaxed text-gold-ink">{t('contacts.own.ask.newKey')}</p>
+            ) : null}
+            <p className="text-sm leading-relaxed text-foreground">
+              {t(ask.friend ? 'contacts.own.ask.friendQuestion' : 'contacts.own.ask.question')}
+            </p>
+            {onAnswerOwn ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant={warned ? 'secondary' : 'brand'}
+                  size="sm"
+                  className={CARD_BUTTON}
+                  disabled={busy}
+                  onClick={() => void handleAnswerOwn(ask.id, 'mine')}
+                >
+                  <Check aria-hidden="true" />
+                  {t('contacts.own.mine')}
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  className={CARD_BUTTON}
+                  disabled={busy}
+                  onClick={() => void handleAnswerOwn(ask.id, 'not_mine')}
+                >
+                  <X aria-hidden="true" />
+                  {t('contacts.own.notMine')}
+                </Button>
+              </div>
+            ) : null}
+            {rowError ? (
+              <p role="alert" className="text-xs leading-relaxed text-destructive-ink">
+                {rowError}
+              </p>
+            ) : null}
+            <p className="text-xs leading-relaxed text-muted">
+              {t(ask.friend ? 'contacts.own.ask.friendUntil' : 'contacts.own.ask.until')}
+            </p>
+          </div>
+        );
+      })}
 
       {requests.map((request) => {
         const busy = isPending(request.id);
@@ -334,6 +466,7 @@ export function FriendRequestsView({
                   disabled={busy || cannotCheck}
                   onClick={() => void handleAgreeRequest(request.id)}
                 >
+                  <UserCheck aria-hidden="true" />
                   {t('contacts.mailFriends.requests.agree')}
                 </Button>
                 {cannotCheck ? (
@@ -429,6 +562,7 @@ export function FriendRequestsView({
                   disabled={busy}
                   onClick={() => void handleProposalAction(proposal.id, 'agree')}
                 >
+                  <UserCheck aria-hidden="true" />
                   {t('contacts.mailFriends.requests.agree')}
                 </Button>
                 <Button
@@ -439,6 +573,7 @@ export function FriendRequestsView({
                   disabled={busy}
                   onClick={() => void handleProposalAction(proposal.id, 'decline')}
                 >
+                  <X aria-hidden="true" />
                   {t('contacts.mailFriends.requests.decline')}
                 </Button>
               </div>

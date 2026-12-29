@@ -43,7 +43,6 @@ SENSITIVE_REQUEST_MARKER = re.compile(r'\.github/sensitive-requests/(?!\.)[^/\\\
 # Exact UI source paths read directly by Python unit tests. Any edit to these,
 # ui/src/i18n/, or *.fixture.json keeps unit-test-shards in scope on PRs.
 UI_PYTHON_CONTRACT_FILES = frozenset({
-    'ui/src/lib/reactionEmojis.ts',
     'ui/src/components/onboarding/collaborationTimeline.ts',
     'ui/src/components/settings/PlatformConfigEmbed.tsx',
     'ui/src/components/settings/SettingsPlatformsPage.tsx',
@@ -123,6 +122,7 @@ UI_EXTERNAL_INPUT_FILES = frozenset({
     'docs/plans/web-ui-first-load.md',
     'ios/Avibe/Resources/Localizable.xcstrings',
     'tests/e2e/drivers/browser_main_flow_harness.py',
+    'tests/e2e/drivers/main_flow_netlog.py',
     'vibe/backend_model_catalog.py',
     'vibe/message_types.json',
     'vibe/model_hub_client.py',
@@ -182,6 +182,7 @@ MIGRATION_GUARD_FILES = frozenset({
     'vibe/desktop_runtime.py',
     'vibe/instance_address.py',
     'vibe/internal_client.py',
+    'vibe/local_origin.py',
     'vibe/paths.py',
     'vibe/permissions.py',
     'vibe/release_asset_download.py',

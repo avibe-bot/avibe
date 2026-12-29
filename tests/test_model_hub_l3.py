@@ -482,7 +482,8 @@ def test_every_turn_outcome_matrix_variant_projects_or_stays_silent(
         producer_kwargs = {"unavailable_model": "actual-target"}
         if variant == "attributed":
             producer_kwargs["last_upstream_failure"] = TurnUpstreamFailure("Actual Source", 404, "", model_id="actual-target")
-    elif variant in {"waiting", "interrupted"}:
+    elif variant in {"waiting", "interrupted", "unreadable"}:
+        cause = "credential_unreadable" if variant == "unreadable" else "credential_revoked"
         if decision == "turn.no_candidate.unconfigured":
             config = _config([])
         else:
@@ -496,21 +497,19 @@ def test_every_turn_outcome_matrix_variant_projects_or_stays_silent(
                     else None
                 ),
             )
-            if variant == "interrupted":
-                source.state.detail_key = (
-                    "models.source.needs_action.credential_revoked"
-                )
+            if variant != "waiting":
+                source.state.detail_key = f"models.source.needs_action.{cause}"
             config = _config([source])
         resolution = _terminal_resolution_facts(
             config,
-            supply_status=variant,
+            supply_status="waiting" if variant == "waiting" else "interrupted",
             structural_reason=(
                 "route_unconfigured"
                 if decision == "turn.no_candidate.unconfigured"
                 else None
             ),
             blocker_reason=(
-                "credential_revoked" if variant == "interrupted" else None
+                None if variant == "waiting" else cause
             ),
         )
         producer_kwargs = {"config": config, "resolution": resolution}
@@ -1633,7 +1632,8 @@ def test_admitted_retry_supersedes_earlier_supply_failure(tmp_path, previous_dec
         config=config,
         resolution=_terminal_resolution_facts(
             config,
-            supply_status="degraded" if variant == "waiting_without_retry" else variant,
+            supply_status={"waiting_without_retry": "degraded", "unreadable": "interrupted"}.get(variant, variant),
+            blocker_reason="credential_unreadable" if variant == "unreadable" else None,
             structural_reason="route_unconfigured" if previous_decision == "turn.no_candidate.unconfigured" else None,
             next_hop=(source.id, "shared-model") if variant == "waiting_without_retry" else None,
         ),
@@ -3018,6 +3018,7 @@ def test_runtime_no_candidate_projects_live_exact_hop_blockers(
                 "shared-model",
                 process_scope="/repo",
                 turn_id="turn_runtime_blocked",
+                in_topic=True,  # Elsewhere the program starts and the gateway refuses, as below.
             )
         )
 
@@ -3218,7 +3219,7 @@ def test_gateway_no_candidate_projects_live_exact_hop_blockers(
                     json={"model": "removed-model", "input": "ping", "stream": False},
                     headers={"Authorization": f"Bearer {token}"},
                 )
-                assert response.status == 409
+                assert response.status == 400
                 await response.read()
         finally:
             await gateway.close()
@@ -3443,7 +3444,7 @@ def test_gateway_cooldown_uses_one_cancellable_recovery_window(
                             await response.read()
                             assert response.status == {
                                 "recover": 200, "fail": 400 if backend == "codex" else 424,
-                                "config_change": 409, "extend_recover": 200,
+                                "config_change": 400 if backend == "codex" else 424, "extend_recover": 200,
                             }[ending]
                             if ending == "fail":
                                 assert await response.json() == {
@@ -11768,7 +11769,7 @@ def test_gateway_meters_nothing_for_a_turn_that_never_reached_the_model(
 
         result = await gateway._handle_request(request)
 
-        assert result.status == 409
+        assert result.status == 400
         summary = service.usage_summary(days=30)
         assert summary["sources"] == []
         assert summary["totals"]["requests"] == 0

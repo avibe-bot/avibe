@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
 } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
@@ -19,6 +20,7 @@ import { useInstanceAuthorization } from '../../context/InstanceAuthorizationCon
 import { useBots } from '../../context/BotsContext';
 import { useNotificationPreferences } from '../../context/NotificationPreferencesContext';
 import { useBotRoster } from '../../context/BotRosterContext';
+import { selectNothingWhileHeld } from '../../lib/fingerHold';
 import { inboxCategory, isCategoryLoud } from '../../lib/notificationPreferences';
 import type { InboxSession } from '../../context/ApiContext';
 import { formatInboxTabCount } from '../../lib/conversationRowSummary';
@@ -28,7 +30,9 @@ import { usePendingVaultRequestsList } from '../../context/PendingVaultRequestsC
 import { livePendingDeviceRequests, usePendingDeviceRequestsList } from '../../context/PendingDeviceRequestsContext';
 import { liveVaultRequests } from '../../lib/vaultPendingRequests';
 import { VaultPendingRequests } from '../ui/vault-pending-requests';
+import { useFinePointer } from '../../lib/useFinePointer';
 import { useMinute } from '../../lib/useMinute';
+import { useLatestRef } from '../../lib/useLatestRef';
 import { UnsavedChangesContext } from '../../context/unsavedChangesContext';
 import { Button } from '../ui/button';
 import { NotificationMenu } from './NotificationMenu';
@@ -36,33 +40,230 @@ import { useNotificationMode } from './useNotificationMode';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { Presence } from '../ui/presence';
 import { useInboxScrollRestoration } from './useInboxScrollRestoration';
+import { TodoTab, TodoWaitingList } from './todo/TodoTab';
+import { useTodos } from './todo/TodosContext';
+import { listedTodoCount, listedWaitingTodos } from './todo/todoStore';
 import { useChatPrefetch } from './useChatPrefetch';
 import { Skeleton } from '../ui/skeleton';
 import { useSkeletonHandover } from '../ui/skeleton-handover';
 import { FlipList } from '../ui/flip-list';
 import {
-  readInboxFilter,
-  writeInboxFilter,
+  inboxTabOf,
+  keepInboxTab,
   type InboxFilter as FilterMode,
 } from '../../lib/inboxFilterMemory';
 
 const EMPTY_VAULT_REQUESTS: ReturnType<typeof liveVaultRequests> = [];
 const EMPTY_DEVICE_REQUESTS: ReturnType<typeof livePendingDeviceRequests> = [];
 const PANEL_CLASS = 'overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0';
-const FILTER_TABS = ['unread', 'all'] as const;
+const BASE_FILTER_TABS = ['unread', 'all'] as const;
+const MANAGER_FILTER_TABS = ['unread', 'all', 'todo'] as const;
+/** Grace window (ms) after lifting a finger/pointer for its click to land on the original row
+ *  before swapping away when no click follows (for example a swipe commit or scroll). */
+const POST_LIFT_CLICK_GRACE_MS = 180;
+/** Window (ms) after a non-click deferred swap to swallow any late synthetic click from that
+ *  same touch lift so it cannot activate a newly mounted unread row underneath. */
+const STRAY_CLICK_GUARD_MS = 350;
+
+/** Keeps the Unread-tab waiting to-do block mounted while a finger/pointer is pressing the
+ *  screen or pulling a row, so arriving unread messages wait until release and the release
+ *  always counts on the original row rather than clicking a newly mounted unread row. */
+function useHoldWhilePointerActive(canShowWaiting: boolean, unreadCaughtUp: boolean): boolean {
+  const [pointerHeld, setPointerHeld] = useState(false);
+  const unreadCaughtUpRef = useLatestRef(unreadCaughtUp);
+  const strayClickAbortRef = useRef<AbortController | null>(null);
+
+  if (!canShowWaiting && pointerHeld) {
+    setPointerHeld(false);
+  }
+  const showingWaiting = canShowWaiting && (unreadCaughtUp || pointerHeld);
+
+  useEffect(() => () => {
+    strayClickAbortRef.current?.abort();
+    strayClickAbortRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (!showingWaiting) return;
+
+    const activePointers = new Set<number>();
+    let touchDown = false;
+    let awaitingPostLiftClick = false;
+    let releaseTimer: number | null = null;
+
+    const clearReleaseTimer = () => {
+      if (releaseTimer !== null) {
+        window.clearTimeout(releaseTimer);
+        releaseTimer = null;
+      }
+    };
+
+    const armStrayClickGuard = () => {
+      strayClickAbortRef.current?.abort();
+      const guard = new AbortController();
+      strayClickAbortRef.current = guard;
+      const timer = window.setTimeout(() => {
+        guard.abort();
+        if (strayClickAbortRef.current === guard) strayClickAbortRef.current = null;
+      }, STRAY_CLICK_GUARD_MS);
+      guard.signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
+      window.addEventListener(
+        'click',
+        (event) => {
+          if (event.detail === 0) return;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          guard.abort();
+          if (strayClickAbortRef.current === guard) strayClickAbortRef.current = null;
+        },
+        { capture: true, signal: guard.signal },
+      );
+      window.addEventListener(
+        'pointerdown',
+        () => {
+          guard.abort();
+          if (strayClickAbortRef.current === guard) strayClickAbortRef.current = null;
+        },
+        { capture: true, passive: true, signal: guard.signal },
+      );
+    };
+
+    const finishRelease = (seenClick: boolean) => {
+      clearReleaseTimer();
+      awaitingPostLiftClick = false;
+      if (!seenClick && !unreadCaughtUpRef.current) {
+        armStrayClickGuard();
+      }
+      setPointerHeld(false);
+    };
+
+    const scheduleRelease = (delayMs: number) => {
+      clearReleaseTimer();
+      awaitingPostLiftClick = delayMs > 0;
+      releaseTimer = window.setTimeout(() => finishRelease(false), delayMs);
+    };
+
+    const ac = new AbortController();
+    const { signal } = ac;
+
+    window.addEventListener(
+      'pointerdown',
+      (event) => {
+        if (event.pointerType === 'mouse' && event.button !== 0) return;
+        activePointers.add(event.pointerId);
+        clearReleaseTimer();
+        awaitingPostLiftClick = false;
+        setPointerHeld(true);
+      },
+      { capture: true, passive: true, signal },
+    );
+
+    window.addEventListener(
+      'touchstart',
+      (event) => {
+        touchDown = event.touches.length > 0;
+        if (touchDown) {
+          clearReleaseTimer();
+          awaitingPostLiftClick = false;
+          setPointerHeld(true);
+        }
+      },
+      { capture: true, passive: true, signal },
+    );
+
+    window.addEventListener(
+      'pointerup',
+      (event) => {
+        activePointers.delete(event.pointerId);
+        // A swipe commit can unmount the touched row on pointerup before touchend fires;
+        // the browser dispatches touchend to that detached row so it never reaches window.
+        if (event.pointerType === 'touch' && activePointers.size === 0) {
+          touchDown = false;
+        }
+        if (activePointers.size === 0 && !touchDown) {
+          scheduleRelease(POST_LIFT_CLICK_GRACE_MS);
+        }
+      },
+      { capture: true, passive: true, signal },
+    );
+
+    window.addEventListener(
+      'pointercancel',
+      (event) => {
+        activePointers.delete(event.pointerId);
+        if (activePointers.size === 0 && !touchDown) {
+          scheduleRelease(0);
+        }
+      },
+      { capture: true, passive: true, signal },
+    );
+
+    window.addEventListener(
+      'touchend',
+      (event) => {
+        touchDown = event.touches.length > 0;
+        if (activePointers.size === 0 && !touchDown) {
+          scheduleRelease(POST_LIFT_CLICK_GRACE_MS);
+        }
+      },
+      { capture: true, passive: true, signal },
+    );
+
+    window.addEventListener(
+      'touchcancel',
+      () => {
+        touchDown = false;
+        if (activePointers.size === 0) {
+          scheduleRelease(0);
+        }
+      },
+      { capture: true, passive: true, signal },
+    );
+
+    // Bubble phase on window runs after React's delegated onClick handlers, so the
+    // original row's tap/action finishes before we release and swap to the Unread list.
+    window.addEventListener(
+      'click',
+      () => {
+        if (awaitingPostLiftClick) {
+          finishRelease(true);
+        }
+      },
+      { capture: false, signal },
+    );
+
+    window.addEventListener(
+      'blur',
+      (event) => {
+        if (event.target !== event.currentTarget) return;
+        activePointers.clear();
+        touchDown = false;
+        finishRelease(false);
+      },
+      { capture: true, passive: true, signal },
+    );
+
+    document.addEventListener(
+      'visibilitychange',
+      () => {
+        if (document.visibilityState === 'visible') return;
+        activePointers.clear();
+        touchDown = false;
+        finishRelease(false);
+      },
+      { signal },
+    );
+
+    return () => {
+      ac.abort();
+      clearReleaseTimer();
+    };
+  }, [showingWaiting, unreadCaughtUpRef]);
+
+  return showingWaiting;
+}
 
 const MemoVaultPendingRequests = memo(VaultPendingRequests);
-
-/** Whether this device has a fine pointer with hover (mouse/trackpad), by pointer capability
- *  rather than viewport width. */
-function useFinePointer(): boolean {
-  return useMemo(
-    () => typeof window !== 'undefined'
-      && typeof window.matchMedia === 'function'
-      && window.matchMedia('(hover: hover) and (pointer: fine)').matches,
-    [],
-  );
-}
 
 /** Notifications bell button + shipped NotificationMenu popover, isolated so opening or closing
  *  the menu never re-renders visible InboxRow items. */
@@ -109,6 +310,8 @@ const InboxBellPopover = memo(function InboxBellPopover({ word }: { word: boolea
 const InboxControlsRow = memo(function InboxControlsRow({
   filter,
   unreadSessions,
+  todoCount,
+  showTodoTab,
   totalUnread,
   canChat,
   onFilter,
@@ -116,6 +319,8 @@ const InboxControlsRow = memo(function InboxControlsRow({
 }: {
   filter: FilterMode;
   unreadSessions: number;
+  todoCount: number | null;
+  showTodoTab: boolean;
   totalUnread: number;
   canChat: boolean;
   onFilter: (next: FilterMode) => void;
@@ -127,49 +332,65 @@ const InboxControlsRow = memo(function InboxControlsRow({
   const leftRef = useRef<HTMLDivElement>(null);
   const rightRef = useRef<HTMLDivElement>(null);
   const probeRef = useRef<HTMLSpanElement>(null);
+  const markAllProbeRef = useRef<HTMLSpanElement>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [roomy, setRoomy] = useState(true);
+  const [compactMarkAll, setCompactMarkAll] = useState(false);
   const unreadLabel = t('workbench.inbox.filterUnread');
   const allLabel = t('workbench.inbox.filterAll');
-  const labels: Record<FilterMode, string> = { unread: unreadLabel, all: allLabel };
+  const todoLabel = t('todo.tab');
+  const markAllLabel = t('workbench.inbox.markAllRead');
+  const showMarkAll = canChat && totalUnread > 0 && filter !== 'todo';
+  const canCompactMarkAll = showMarkAll && showTodoTab;
+  // Keep compact width while Presence fades the button out so it never widens mid-exit.
+  const isCompactMarkAll = showTodoTab && compactMarkAll;
+  const labels: Record<FilterMode, string> = { unread: unreadLabel, all: allLabel, todo: todoLabel };
+  const tabs: readonly FilterMode[] = showTodoTab ? MANAGER_FILTER_TABS : BASE_FILTER_TABS;
 
   useLayoutEffect(() => {
-    if (mode === 'all') return undefined;
+    if (mode === 'all' && !canCompactMarkAll) return undefined;
     const whole = rowRef.current;
     const words = leftRef.current;
     const acts = rightRef.current;
-    const word = probeRef.current;
-    if (!whole || !words || !acts || !word) return undefined;
+    const bellWord = probeRef.current;
+    const markAllProbe = markAllProbeRef.current;
+    if (!whole || !words || !acts || !bellWord || !markAllProbe) return undefined;
     const measure = () => {
       const style = getComputedStyle(whole);
       const room = whole.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
       if (room <= 0) return;
-      const shown = acts.querySelector<HTMLElement>('[data-inbox-bell-word]');
-      // Acts without the bell's word; the word with its gap; and 20 px of air between both sides.
-      const bare = acts.offsetWidth - (shown ? shown.offsetWidth + 6 : 0);
-      setRoomy(words.offsetWidth + 20 + bare + word.offsetWidth + 6 <= room);
+      const bellBare = 32;
+      const rightGap = showMarkAll ? 6 : 0;
+      const markAllFull = showMarkAll ? markAllProbe.offsetWidth : 0;
+      const fitsMarkAllWord = !canCompactMarkAll
+        || (words.offsetWidth + 12 + markAllFull + rightGap + bellBare <= room);
+      if (showMarkAll) setCompactMarkAll(!fitsMarkAllWord);
+      if (mode !== 'all') {
+        const markAllWidth = showMarkAll ? (fitsMarkAllWord ? markAllFull : 32) : 0;
+        setRoomy(words.offsetWidth + 20 + markAllWidth + rightGap + bellBare + bellWord.offsetWidth + 6 <= room);
+      }
     };
     measure();
     if (typeof ResizeObserver === 'undefined') return undefined;
     const observer = new ResizeObserver(measure);
     for (const each of [whole, words, acts]) observer.observe(each);
     return () => observer.disconnect();
-  }, [mode, totalUnread, unreadSessions, unreadLabel, allLabel]);
+  }, [mode, showMarkAll, canCompactMarkAll, totalUnread, unreadSessions, todoCount, showTodoTab, unreadLabel, allLabel, todoLabel, markAllLabel]);
 
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     let nextIndex: number | null = null;
     if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
-      nextIndex = (index + 1) % FILTER_TABS.length;
+      nextIndex = (index + 1) % tabs.length;
     } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
-      nextIndex = (index - 1 + FILTER_TABS.length) % FILTER_TABS.length;
+      nextIndex = (index - 1 + tabs.length) % tabs.length;
     } else if (event.key === 'Home') {
       nextIndex = 0;
     } else if (event.key === 'End') {
-      nextIndex = FILTER_TABS.length - 1;
+      nextIndex = tabs.length - 1;
     }
     if (nextIndex === null) return;
     event.preventDefault();
-    const nextTab = FILTER_TABS[nextIndex];
+    const nextTab = tabs[nextIndex];
     onFilter(nextTab);
     tabRefs.current[nextIndex]?.focus();
   };
@@ -182,7 +403,7 @@ const InboxControlsRow = memo(function InboxControlsRow({
         aria-label={t('workbench.inbox.filterLabel')}
         className="flex shrink-0 items-center gap-5"
       >
-        {FILTER_TABS.map((id, index) => {
+        {tabs.map((id, index) => {
           const active = filter === id;
           return (
             <button
@@ -207,35 +428,54 @@ const InboxControlsRow = memo(function InboxControlsRow({
                   {formatInboxTabCount(unreadSessions)}
                 </span>
               ) : null}
+              {id === 'todo' && todoCount !== null && todoCount > 0 ? (
+                <span data-todo-count="" className="text-scope-body font-medium tabular-nums text-muted">
+                  {formatInboxTabCount(todoCount)}
+                </span>
+              ) : null}
             </button>
           );
         })}
       </div>
       <span className="min-w-3 flex-1" />
       <div ref={rightRef} className="flex shrink-0 items-center gap-1.5">
-        <Presence show={canChat && totalUnread > 0} kind="fade">
+        <Presence show={showMarkAll} kind="fade">
           {() => (
             <button
               type="button"
               data-inbox-control=""
               data-inbox-markall=""
+              data-compact={isCompactMarkAll ? 'true' : undefined}
+              aria-label={markAllLabel}
+              title={isCompactMarkAll ? markAllLabel : undefined}
               onClick={onMarkAllRead}
-              className="press inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-field px-2.5 text-[12px] font-semibold text-foreground transition hover:bg-field-hover active:bg-field-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className={clsx(
+                'press inline-flex h-8 shrink-0 items-center justify-center whitespace-nowrap rounded-md bg-field text-[12px] font-semibold text-foreground transition hover:bg-field-hover active:bg-field-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                isCompactMarkAll ? 'w-8' : 'gap-1.5 px-2.5',
+              )}
             >
-              <CheckCheck className="size-3.5 shrink-0" />
-              {t('workbench.inbox.markAllRead')}
+              <CheckCheck className="size-3.5 shrink-0" aria-hidden="true" />
+              {isCompactMarkAll ? null : markAllLabel}
             </button>
           )}
         </Presence>
         <InboxBellPopover word={roomy} />
       </div>
-      {/* Bell mode text, measured out of sight without moving the visible row. */}
+      {/* Optional action labels, measured out of sight without moving the visible row. */}
       <span
         ref={probeRef}
         aria-hidden="true"
         className="pointer-events-none invisible absolute left-0 top-0 whitespace-nowrap text-[12px] font-medium"
       >
         {mode === 'all' ? '' : t(`workbench.notifications.mode.${mode}`)}
+      </span>
+      <span
+        ref={markAllProbeRef}
+        aria-hidden="true"
+        className="pointer-events-none invisible absolute left-0 top-0 inline-flex h-8 items-center gap-1.5 whitespace-nowrap px-2.5 text-[12px] font-semibold"
+      >
+        <CheckCheck className="size-3.5 shrink-0" aria-hidden="true" />
+        {markAllLabel}
       </span>
     </div>
   );
@@ -274,30 +514,66 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   useChatPrefetch(inboxSessions, !loading);
 
   // The tab changes when a person taps it, and never otherwise (owner, 2026-12-27): with nothing
-  // unread, Unread stays open and says so.
-  const [filter, setFilterState] = useState<FilterMode>(readInboxFilter);
+  // unread, Unread stays open and says so. A visit opens on Unread, also one that comes to /inbox
+  // while it is open; going back to a visit finds its own tab (lib/inboxFilterMemory).
+  const entryKey = location.key;
+  const [chosen, setChosen] = useState(() => ({ entryKey, tab: inboxTabOf(entryKey) }));
+  const filter = chosen.entryKey === entryKey ? chosen.tab : inboxTabOf(entryKey);
   const setFilter = useCallback((next: FilterMode) => {
-    setFilterState(next);
-    writeInboxFilter(next);
-  }, []);
+    keepInboxTab(entryKey, next);
+    setChosen({ entryKey, tab: next });
+  }, [entryKey]);
 
-  // Coming to /inbox while it is already open reads the tab again: the sidebar's list asks for
-  // Unread that way when a person presses its note about unread conversations further down.
-  const entryKeyRef = useRef(location.key);
-  useEffect(() => {
-    if (entryKeyRef.current === location.key) return;
-    entryKeyRef.current = location.key;
-    setFilterState(readInboxFilter());
-  }, [location.key]);
+  const { todos, todosStatus, todosLoadedOnce } = useTodos();
+  const showTodoTab = Boolean(capabilities.can_manage_instance) && todosStatus !== 'forbidden';
+  const activeFilter: FilterMode = filter === 'todo' && !showTodoTab ? 'unread' : filter;
+  // Tab count is shown only once the server has answered (never 0 while unknown).
+  const todoCount = todosLoadedOnce ? listedTodoCount(todos) : null;
+  const waitingRows = useMemo(() => listedWaitingTodos(todos), [todos]);
 
   const unreadOf = (s: InboxSession) => unreadBySession[s.session_id] ?? 0;
 
   const visible = useMemo(() => {
-    if (filter === 'all') return inboxSessions;
+    if (activeFilter === 'all') return inboxSessions;
     return inboxSessions.filter((s) => (unreadBySession[s.session_id] ?? 0) > 0);
-  }, [filter, inboxSessions, unreadBySession]);
+  }, [activeFilter, inboxSessions, unreadBySession]);
 
-  const capturePosition = useInboxScrollRestoration(listRef, location.key, filter, visible);
+  const drawnFrom = useMemo(() => ({ visible, todos }), [visible, todos]);
+  const capturePosition = useInboxScrollRestoration(listRef, entryKey, activeFilter, drawnFrom);
+
+  const leavingRef = useRef<{ id: string; next: string[] } | null>(null);
+  const onListClickCapture = (event: ReactMouseEvent<HTMLDivElement>) => {
+    leavingRef.current = null;
+    if (activeFilter !== 'unread' || event.detail !== 0) return;
+    const row = (event.target as Element | null)?.closest('[data-inbox-mark]')?.closest<HTMLElement>('[data-flip-id]:not([data-flip-ghost])');
+    const id = row?.dataset.flipId;
+    if (!row || !id || !row.contains(document.activeElement)) return;
+    const idx = visible.findIndex((s) => s.session_id === id);
+    if (idx !== -1) {
+      leavingRef.current = {
+        id,
+        next: [...visible.slice(idx + 1), ...visible.slice(0, idx).reverse()].map((s) => s.session_id),
+      };
+    }
+  };
+  useLayoutEffect(() => {
+    const leaving = leavingRef.current;
+    if (!leaving) return;
+    if (activeFilter !== 'unread') { leavingRef.current = null; return; }
+    if (visible.some((s) => s.session_id === leaving.id)) return;
+    leavingRef.current = null;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const root = listRef.current;
+    if (!root) return;
+    const byId = new Map(
+      Array.from(root.querySelectorAll<HTMLElement>('[data-inbox-session-id]:not([data-flip-ghost] *)'))
+        .map((el) => [el.dataset.inboxSessionId, el]),
+    );
+    const nextId = leaving.next.find((id) => byId.has(id));
+    const target = (nextId ? byId.get(nextId)?.querySelector<HTMLElement>('a[href]') : null)
+      ?? root.querySelector<HTMLElement>('[data-inbox-filter="unread"]');
+    target?.focus();
+  }, [visible, activeFilter]);
 
   const unsavedChanges = useContext(UnsavedChangesContext);
   const openSession = useCallback((s: InboxSession) => {
@@ -359,16 +635,16 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     return ids;
   }, [inboxSessions]);
   const unreadNotLoaded = useMemo(() => {
-    if (!nextCursor || filter === 'all') return false;
+    if (!nextCursor || activeFilter === 'all') return false;
     for (const [id, n] of Object.entries(unreadBySession)) {
       if (n > 0 && !loadedSessionIds.has(id)) return true;
     }
     return false;
-  }, [filter, loadedSessionIds, nextCursor, unreadBySession]);
-  const hasMore = !!nextCursor && (filter === 'all' || unreadNotLoaded);
+  }, [activeFilter, loadedSessionIds, nextCursor, unreadBySession]);
+  const hasMore = !!nextCursor && (activeFilter === 'all' || unreadNotLoaded);
   const onLoadMore = useCallback(() => {
-    void loadMore(filter === 'unread' ? 'unread' : 'any');
-  }, [filter, loadMore]);
+    void loadMore(activeFilter === 'unread' ? 'unread' : 'any');
+  }, [activeFilter, loadMore]);
 
   const flipIds = useMemo(() => [
     ...visible.map((row) => row.session_id),
@@ -377,15 +653,37 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   // Rows from the device's snapshot can stand here before the counts, and the counts before the
   // rows they count: "all caught up" is said only when both have answered and agree.
   const nothingKnown = inboxSessions.length === 0
-    || (filter === 'unread' && visible.length === 0 && (!countsKnown || unreadSessions > 0));
+    || (activeFilter === 'unread' && visible.length === 0 && (!countsKnown || unreadSessions > 0));
   const showSkeleton = nothingKnown && feedStatus === 'pending';
   const showFailed = nothingKnown && feedStatus === 'failed';
   const rowsHandover = useSkeletonHandover(showSkeleton);
   const showEmpty = !showSkeleton && !showFailed && visible.length === 0 && !hasMore;
 
+  // When Unread is caught up and waiting to-dos exist, show them right here. As soon as new
+  // unread arrives, switch back to the normal Unread list — deferring only while a finger/pointer
+  // is actively pressing the screen or pulling a row so the release counts on that original row
+  // and never clicks the newly mounted unread row.
+  const canShowWaiting = activeFilter === 'unread'
+    && showTodoTab
+    && todosLoadedOnce
+    && waitingRows.length > 0;
+  const unreadCaughtUp = activeFilter === 'unread'
+    && showEmpty
+    && unreadSessions === 0
+    && totalUnread === 0;
+  const showWaitingUnderUnread = useHoldWhilePointerActive(canShowWaiting, unreadCaughtUp);
+  const focusInsideWaitingRef = useRef(false);
+  useLayoutEffect(() => {
+    if (showWaitingUnderUnread || !focusInsideWaitingRef.current) return;
+    focusInsideWaitingRef.current = false;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    listRef.current?.querySelector<HTMLElement>('[data-inbox-filter="unread"]')?.focus();
+  }, [showWaitingUnderUnread]);
+
   return (
     <div
       ref={listRef}
+      onClickCapture={onListClickCapture}
       className="mx-auto flex w-full max-w-2xl flex-col gap-4 pb-2 sm:gap-6 md:pt-2"
     >
       {/* Desktop header: title and counts, without Refresh (live feed + reconnect catch-up). */}
@@ -433,17 +731,40 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
         onDeviceRequestNotPending={onDeviceRequestNotPending}
       />
 
-      <div className="flex flex-col gap-1.5">
+      {/* A finger held anywhere on the lists selects nothing: iOS would take the text beside a row that is
+          not selectable itself. Here for all of them, so no row has to remember it. */}
+      <div className="flex flex-col gap-1.5" onPointerDown={selectNothingWhileHeld}>
         <InboxControlsRow
-          filter={filter}
+          filter={activeFilter}
           unreadSessions={unreadSessions}
-          totalUnread={totalUnread}
+          todoCount={todoCount}
+          showTodoTab={showTodoTab}
+          totalUnread={showWaitingUnderUnread ? 0 : totalUnread}
           canChat={capabilities.can_chat}
           onFilter={setFilter}
           onMarkAllRead={onMarkAllRead}
         />
 
-        {showSkeleton ? (
+        {activeFilter === 'todo' ? (
+          <TodoTab finePointer={finePointer} onLeave={capturePosition} />
+        ) : showWaitingUnderUnread ? (
+          <section
+            data-inbox-unread-waiting=""
+            className="flex flex-col"
+            onFocus={() => { focusInsideWaitingRef.current = true; }}
+            onBlur={(event) => {
+              const next = event.relatedTarget as Node | null;
+              if (next && !event.currentTarget.contains(next)) {
+                focusInsideWaitingRef.current = false;
+              }
+            }}
+          >
+            <p data-inbox-empty="" className="px-4 pt-6 pb-3 text-center text-scope-lead leading-5 text-muted">
+              {t('todo.unreadWaiting')}
+            </p>
+            <TodoWaitingList finePointer={finePointer} onLeave={capturePosition} />
+          </section>
+        ) : showSkeleton ? (
           <div className={PANEL_CLASS}>
             <div className="px-2 py-2">
               <TopicRowsSkeleton rows={8} />
@@ -462,7 +783,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
           </div>
         ) : showEmpty ? (
           <p data-inbox-empty="" className="px-4 py-16 text-center text-scope-lead text-muted">
-            {filter === 'unread' ? t('workbench.inbox.allClearTitle') : t('workbench.inbox.emptyTitle')}
+            {activeFilter === 'unread' ? t('workbench.inbox.allClearTitle') : t('workbench.inbox.emptyTitle')}
           </p>
         ) : (
           <div className="flex flex-col gap-3">
@@ -472,7 +793,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
               </div>
             ) : (
               <div className={PANEL_CLASS}>
-                <FlipList ids={flipIds} group={filter} className={clsx('flex flex-col gap-0.5 px-2 py-2', rowsHandover)}>
+                <FlipList ids={flipIds} group={activeFilter} className={clsx('flex flex-col gap-0.5 px-2 py-2', rowsHandover)}>
                   {visible.map((session) => {
                     const bot = botForSession(session.session_id);
                     const category = session.category ?? inboxCategory(session.session_id, roster.sessionIds, categoryBySession);

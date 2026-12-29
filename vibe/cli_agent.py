@@ -901,8 +901,10 @@ def _resolve_bot_run_target(args) -> None:
 
 
 #: Forms of ``agent run`` that are gone (owner, 2026-12-28): a result is a letter, and nothing waits for one.
-_GONE = (("sync_run", "--sync"), ("wait_timeout", "--wait-timeout"), ("callback", "--callback"),
-         ("callback_session_id", "--callback-session-id"), ("no_callback", "--no-callback"),
+#: Who gives one of these waits there for an answer that comes by letter now.
+_GONE = (("sync_run", "--sync"), ("wait_timeout", "--wait-timeout"))
+#: These change nothing any more.
+_IDLE = (("callback", "--callback"), ("callback_session_id", "--callback-session-id"), ("no_callback", "--no-callback"),
          ("queue", "--queue"), ("no_reply", "--no-reply"))
 _RUN_OPTIONS = (
     ("agent", "--agent"), ("fork_session", "--fork-session"), ("fork_after_message", "--fork-after-message"),
@@ -912,39 +914,98 @@ _RUN_OPTIONS = (
 )
 
 
+def _given(args, flags) -> list[str]:
+    return [flag for key, flag in flags if (value := vars(args).get(key)) is not None and value is not False]
+
+
+def old_address(args, caller_env) -> str | None:
+    """Whom an old form writes to that is there already: ``vibe send`` is the one road to them."""
+    from core.caller_context import caller_context_from_env
+    from storage.rooms import address_of
+
+    address = next((value for key in ("bot", "session_id") if (value := str(vars(args).get(key) or "").strip())), None)
+    if address:
+        caller = caller_context_from_env(caller_env)
+        name, slash, number = address.partition("/")
+        if caller and name == address_of(caller.session_id):  # To itself. By its handle a partner would speak to the user.
+            address = caller.session_id + slash + number
+    return address
+
+
+def old_send(arguments, caller_env) -> dict | None:
+    """The same words as a ``message.send``; None where nobody that is there is named, or somebody waits for the answer."""
+    import uuid
+    from types import SimpleNamespace
+
+    args = SimpleNamespace(**arguments)
+    address = None if _given(args, _GONE) or arguments.get("message_input_error") else old_address(args, caller_env)
+    if not address:
+        return None
+    call = arguments.get("speech_call")
+    return {"address": address, "message": arguments.get("message") or "", "queue": bool(arguments.get("queue")),
+            "no_reply": bool(arguments.get("no_reply")), **({"speech_call": call, "operation_key": uuid.uuid4().hex} if call else {})}
+
+
+def old_note(args, caller_env) -> str | None:
+    """For who gave an old form that still does its work: the command to use from now on."""
+    from core.send_address import OLD_SEND_GONE_FROM
+
+    if old_address(args, caller_env):
+        return f"Old command, gone from {OLD_SEND_GONE_FROM}. {_this_is_now(args, caller_env)}"
+    if idle := _given(args, _IDLE):
+        return f"{' and '.join(idle)} {'does' if len(idle) == 1 else 'do'} nothing any more: whoever you bring in answers with a letter."
+    return None
+
+
+def _this_is_now(args, caller_env) -> str:
+    """The command to use from now on, as a sentence. An ordinary Session that wrote to itself did so to wake itself: its own id
+    is the address of its chat with the user. The command of a Watch or a Task wakes it there as before."""
+    from core.caller_context import caller_context_from_env
+    from storage.agent_session_rows import is_bot_session_id
+
+    caller = caller_context_from_env(caller_env)
+    itself = caller and old_address(args, caller_env).partition("/")[0] == caller.session_id
+    if itself and not (caller.is_a_definitions_command or is_bot_session_id(caller.session_id)):
+        return ("To wake yourself, use `vibe task add --name again --at TIME --message '...'`: "
+                "`vibe send` to your own id is for your user.")
+    return f"This is now {_send_now(args, caller_env)}."
+
+
+def _send_now(args, caller_env) -> str:
+    import shlex
+
+    given = vars(args).get
+    words = ["vibe", "send", old_address(args, caller_env), *(("--when", "next") if given("queue") else ()), *(("--no-reply",) if given("no_reply") else ())]
+    path = given("message_file")
+    if path and path not in ("-", "/dev/stdin"):
+        return f"`{shlex.join([*words, '--text-file', path])}`"
+    return f"`{shlex.join(words)}`, with the text on standard input"
+
+
 def old_form(args, caller_env) -> str | None:
-    """The command to use now, in one line, for a form that is gone. Asked before anything is done.
+    """The command to use now, in one line, for a form that is refused. Asked before anything is done.
 
     Sessions have the old forms in their memory and people have them in scripts.
     """
     import shlex
 
     from core.caller_context import caller_context_from_env
-    from storage.rooms import address_of
 
     given, caller = vars(args).get, caller_context_from_env(caller_env)
-    if address := next((value for key in ("bot", "session_id") if (value := str(given(key) or "").strip())), None):
-        name, slash, number = address.partition("/")
-        if caller and name == address_of(caller.session_id):  # To itself. By its handle a partner would speak to the user.
-            address = caller.session_id + slash + number
-        words = ["vibe", "send", address, *(("--when", "next") if given("queue") else ()), *(("--no-reply",) if given("no_reply") else ())]
-        path = given("message_file")
-        if path and path not in ("-", "/dev/stdin"):
-            return f"Not sent: this is now `{shlex.join([*words, '--text-file', path])}`."
-        return f"Not sent: this is now `{shlex.join(words)}`, with the text on standard input."
-    gone = [flag for key, flag in _GONE if given(key) is not None and given(key) is not False]
+    gone = _given(args, _GONE)
     if not gone:
         return None
+    if old_address(args, caller_env):
+        now = _this_is_now(args, caller_env)
+        return f"Not sent: {now[0].lower()}{now[1:]}"
     words = ["vibe", "agent", "run"]
     for key, flag in _RUN_OPTIONS:
         if value := given(key):
             words += [flag] if value is True else [flag, " ".join(str(value).split())]
     words += [*(("--visible",) if given("visibility") == "foreground" else ()), *(("--message", "…") if given("message") else ())]
     line = f"Not started: {' and '.join(gone)} {'is' if len(gone) == 1 else 'are'} gone. This is now `{shlex.join(words)}`."
-    if {"--sync", "--wait-timeout"} & set(gone):
-        line += (" The new Session answers you with a letter." if caller
-                 else " Nothing waits for it: `vibe runs show RUN` shows how it went, with the id it prints.")
-    return line
+    return line + (" The new Session answers you with a letter." if caller
+                   else " Nothing waits for it: `vibe runs show RUN` shows how it went, with the id it prints.")
 
 
 def cmd_agent_run(args):
@@ -955,6 +1016,8 @@ def cmd_agent_run(args):
     if line := old_form(args, cli.os.environ):
         print(line, file=cli.sys.stderr)
         return 2
+    if note := old_note(args, cli.os.environ):
+        print(note, file=cli.sys.stderr)
     arguments = dict(vars(args))
     # Older controllers reject unknown keys even when null. Preserve ordinary runs across upgrades.
     for key in ("fork_after_message", "title"):
@@ -1252,6 +1315,8 @@ def _enqueue_agent_run(
             return response
         if address and address.answers is not None:
             provenance_metadata["answers"] = address.answers
+        if sending and args.old_command:
+            provenance_metadata["old_command"] = args.old_command
         if source_actor:
             with get_cached_sqlite_engine(read_only=True).connect() as conn:
                 provenance_metadata["message_sender"] = sender_address(conn, source_actor)

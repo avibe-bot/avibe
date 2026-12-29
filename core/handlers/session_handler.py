@@ -41,7 +41,7 @@ from core.agent_tool_policy import (
     session_only_background_tool_names,
 )
 from core.agent_session_context import resolve_context_agent_session_target
-from core.caller_context import AVIBE_SESSION_ID_ENV, caller_env_for_platform_payload
+from core.caller_context import AVIBE_NATIVE_SESSION_ID_ENV, AVIBE_SESSION_ID_ENV, caller_env_for_platform_payload
 from core.managed_skills import (
     managed_skill_environment,
     managed_skill_project_base,
@@ -99,15 +99,44 @@ CLAUDE_ABANDONED_CONNECT_TIMEOUT_SECONDS = 10.0
 
 
 class ClaudeSessionNotFoundError(RuntimeError):
-    """Claude Code could not resume a persisted session in the current cwd."""
+    """Claude Code could not resume a persisted session. ``history_gone``: its transcript is nowhere any more.
 
-    def __init__(self, session_id: str, working_path: str, stderr: str = ""):
+    Claude Code deletes a transcript that was not used for 30 days, unless its settings say otherwise."""
+
+    def __init__(self, session_id: str, working_path: str, stderr: str = "", *, history_gone: bool = False):
+        self.history_gone = history_gone
         self.session_id = session_id
         self.working_path = working_path
         self.stderr = stderr
-        super().__init__(
-            f"Claude Code session not found in current working directory: {session_id} ({working_path})"
-        )
+        super().__init__("Claude Code did not find the conversation of this chat")
+
+    @property
+    def words(self) -> str:
+        """What else Claude Code said, for the person: neither the internal id nor a value it quotes."""
+        from modules.agents.codex.transport import codex_words
+
+        said = "\n".join(line for line in self.stderr.splitlines() if not CLAUDE_NO_CONVERSATION_RE.search(line))
+        return codex_words(said.replace(self.session_id, "…"))
+
+
+def _claude_transcript_gone(projects: os.PathLike[str], session_id: str) -> bool:
+    """Whether no project folder holds it. Raises OSError if one could not be looked into and no other holds it."""
+    hidden: OSError | None = None
+    try:
+        with os.scandir(projects) as folders:
+            for folder in folders:
+                try:
+                    os.stat(os.path.join(folder.path, f"{session_id}.jsonl"))
+                    return False
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                except OSError as exc:
+                    hidden = exc
+    except FileNotFoundError:
+        return True
+    if hidden is not None:
+        raise hidden
+    return True
 
 
 class ClaudeBackendDisabledError(RuntimeError):
@@ -537,9 +566,19 @@ class SessionHandler(BaseHandler):
         caller: then the client is replaced and that work interrupted.
         """
         launch_changed = getattr(client, "_vibe_model_hub_fingerprint", "direct") != model_hub_launch.fingerprint
-        # The caller's identity carries its resource authority, so a different
-        # caller can never run in a process that holds the previous one's.
-        caller_changed = getattr(client, "_vibe_caller_env", {}) != self._caller_env_for_context(context)
+        # A fresh client learns its native id from Claude's init after launch.
+        # Compare against that id without changing the process's baked-in env.
+        launched = getattr(client, "_vibe_caller_env", {})
+        incoming = self._caller_env_for_context(context)
+        native_id = getattr(client, "_vibe_native_session_id", None)
+        if (
+            native_id
+            and AVIBE_NATIVE_SESSION_ID_ENV not in launched
+            and incoming.get(AVIBE_NATIVE_SESSION_ID_ENV) == native_id
+        ):
+            launched = {**launched, AVIBE_NATIVE_SESSION_ID_ENV: native_id}
+        # Every other field, including the caller's resource authority, must match.
+        caller_changed = launched != incoming
         changes = (
             ("model_hub_channel_changed", launch_changed),
             ("caller_env_changed", caller_changed),
@@ -1880,15 +1919,24 @@ class SessionHandler(BaseHandler):
             match = CLAUDE_NO_CONVERSATION_RE.search(stderr_text) or CLAUDE_NO_CONVERSATION_RE.search(str(exc))
             if match:
                 # FAIL LOUD: a session bound to a native id that no longer resumes
-                # (cwd changed, expired, or gone) surfaces the error rather than
+                # (cleaned up by Claude Code, or gone) surfaces the error rather than
                 # silently starting a fresh session — silent recovery hides the
                 # context loss and strands the user in an empty conversation
                 # (product decision: no silent fallbacks). The persisted mapping is
-                # kept so resuming in the correct cwd still works.
+                # kept, so the chat goes on when the transcript is back.
+                from vibe.claude_config import get_claude_home
+
+                projects = get_claude_home() / "projects"
+                try:
+                    gone = await read_folder(projects, lambda: _claude_transcript_gone(projects, match.group(1)))
+                except (FolderTimeout, OSError):
+                    gone = False  # Not known, so nobody is told to leave the chat.
+                logger.warning("Claude session %s not found from %s; its transcript is gone: %s", match.group(1), working_path, gone)
                 raise ClaudeSessionNotFoundError(
                     session_id=match.group(1),
                     working_path=str(working_path),
                     stderr=stderr_text,
+                    history_gone=gone,
                 ) from exc
             raise
 
@@ -1959,6 +2007,7 @@ class SessionHandler(BaseHandler):
 
         system_prompt_injection = await asyncio.to_thread(
             build_system_prompt_injection,
+            backend="claude",
             agent_instructions=base_prompt or "",
             include_quick_replies=quick_replies_on and platform != "wechat",
             context=context,
@@ -2934,14 +2983,6 @@ class SessionHandler(BaseHandler):
             # This input never reached Claude. Keep existing background work,
             # persisted mappings and any replacement client intact.
             await notify(self._t(error.message_key))
-            return False
-        if isinstance(error, ClaudeSessionNotFoundError):
-            logger.warning(
-                "Claude session %s not found for current working directory %s; keeping persisted mapping unchanged",
-                error.session_id,
-                error.working_path,
-            )
-            await notify(self._t("error.claudeSessionNotFound", sessionId=error.session_id, path=error.working_path))
             return False
         from modules.agents.model_hub import launch_refusal_copy
 

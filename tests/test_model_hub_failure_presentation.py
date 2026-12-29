@@ -15,6 +15,7 @@ from config.v2_config import (
     ModelHubRouteHopConfig,
     ModelHubSourceStateConfig,
 )
+from core.agent_auth_service import AgentAuthService, classify_auth_error
 from core.backend_failure import emit_backend_failure, emit_replayed_backend_failure
 from core.controller import Controller
 from core.handlers.model_hub.adapter import RawOutcomeKind
@@ -581,3 +582,74 @@ async def test_the_models_step_names_the_source_that_failed(blockers, upstream, 
 
     _text, metadata = _notice(controller)
     assert (metadata.get("failure_next_step"), metadata.get("failure_source_id")) == ("models", opened)
+
+
+# Names a person can give an account, each with a word the sign-in recognition of a program looks for.
+_NAMES = {"claude": ["Work login", "OAuth 2"], "codex": ["OAuth 2", "Authentication relay"]}
+_CAUSES = ["oauth_expired", "credential_revoked", "balance_exhausted"]
+
+
+def _refused_by_the_hub(tmp_path, backend, name, cause):
+    source = _source("src_named0001", ("m",))
+    source.display_name = name
+    source.state = ModelHubSourceStateConfig(status="needs_action", detail_key=f"models.source.needs_action.{cause}")
+    config = _config([source], model="m")
+    config.agents[backend].models.append(ModelHubBackendModelConfig(id="m", origin="manual"))
+    config.agents[backend].routes["m"] = ModelHubRouteConfig(hops=(ModelHubRouteHopConfig(source.id, "m"),))
+    service, _, _ = _service(tmp_path, config)
+    config, resolution = service._inspect_terminal_chain(backend=backend, model_id="m")
+    return service._produce_no_candidate_terminal_outcome(config=config, resolution=resolution)
+
+
+def _with_real_sign_in_recognition(projection, language):
+    controller = SimpleNamespace(
+        config=SimpleNamespace(language=language),
+        model_hub_turn_gateway=SimpleNamespace(
+            correlation=SimpleNamespace(terminal_projection=Mock(return_value=projection))),
+        emit_agent_message=AsyncMock(return_value="msg-failed"),
+    )
+    auth = controller.agent_auth_service = AgentAuthService(controller)
+    auth._send_message_with_button = AsyncMock(return_value="msg-offer")
+    context = MessageContext(user_id="user", channel_id="channel", platform="slack",
+                             platform_specific={"turn_token": "turn-exact"})
+    return controller, auth, context
+
+
+@pytest.mark.parametrize("language", ["en", "zh"])
+@pytest.mark.parametrize("cause", _CAUSES)
+@pytest.mark.parametrize("backend, name", [
+    (backend, name) for backend in ("claude", "codex") for name in _NAMES[backend]
+])
+async def test_the_name_of_an_account_never_offers_the_sign_in_of_a_program(tmp_path, backend, name, cause, language):
+    """MH-REFUSED-KEY-001: the Hub knows why it refused, so nothing is guessed from the words of its sentence."""
+    projection = _refused_by_the_hub(tmp_path, backend, name, cause)
+    sentence = render_turn_outcome_copy(projection, language)
+    assert name in sentence and classify_auth_error(backend, sentence)
+    controller, auth, context = _with_real_sign_in_recognition(projection, language)
+    assert await emit_backend_failure(controller, context, backend, f"API Error: 424 {sentence}") is False
+    # Claude Code also asks for the offer itself, before the shared notice.
+    assert await auth.maybe_emit_auth_recovery_message(context, backend, sentence, terminal_error=sentence) is False
+    auth._send_message_with_button.assert_not_awaited()
+    assert controller.emit_agent_message.await_args_list[0].args[2].startswith(sentence)
+
+
+@pytest.mark.parametrize("backend", ["claude", "codex"])
+async def test_the_status_a_provider_answered_is_no_word_about_the_programs_sign_in(tmp_path, backend):
+    """The sentence of a refusal found out just now can end with the provider's own 401."""
+    projection = replace(
+        _refused_by_the_hub(tmp_path, backend, "Work account", "credential_revoked"), outcome="exhausted",
+        discriminator="final_supply_state",
+        last_upstream_failure=TurnUpstreamFailure(source="Work account", http_status=401, detail="invalid API key"),
+    )
+    sentence = render_turn_outcome_copy(projection, "en")
+    assert "HTTP 401" in sentence and classify_auth_error(backend, sentence)
+    controller, auth, context = _with_real_sign_in_recognition(projection, "en")
+    assert await emit_backend_failure(controller, context, backend, sentence) is False
+    auth._send_message_with_button.assert_not_awaited()
+
+
+@pytest.mark.parametrize("backend", ["claude", "codex"])
+async def test_a_programs_own_failed_sign_in_still_offers_it(backend):
+    controller, auth, context = _with_real_sign_in_recognition(None, "en")
+    assert await emit_backend_failure(controller, context, backend, "OAuth token expired: unauthorized") is True
+    auth._send_message_with_button.assert_awaited_once()

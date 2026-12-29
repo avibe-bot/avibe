@@ -51,9 +51,8 @@ def test_a_request_is_shown_in_the_topic_its_partner_named(talk, ask, management
     assert ask('LATE_KEY', '--topic', here) != 0
     assert 'LATE_KEY' not in cards(owner) and 'room_not_found' in capsys.readouterr().err
     assert ask('OTHER_KEY', '--topic', other) == 0
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
-    assert set(cards(owner, PERSON)) == {'HERE_KEY', 'MAIN_KEY', 'OTHER_KEY'}
+    assert set(cards(owner, other)) == {'OTHER_KEY'}
+    assert set(cards(owner, PERSON)) == {'HERE_KEY', 'MAIN_KEY'}
 
 
 def test_a_topic_of_somebody_else_is_refused_before_anybody_is_asked(talk, ask, capsys):  # noqa: F811
@@ -91,6 +90,68 @@ async def test_a_card_says_whether_its_turn_began_in_the_room_it_stands_in(talk,
     # Once the topic is put away, the card stands in the main chat, and nothing there began it.
     assert end(engine, tid) and owner('DELETE', f'/api/sessions/{here}').get_json()['status'] == 'archived'
     assert elsewhere(cards(owner, PERSON)) == set(cards(owner, PERSON)) == {'HERE_KEY', 'HERE_TOO_KEY', 'UNNAMED_KEY'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('again', ['quota', 'retry', 'emoji', 'damaged'])
+async def test_after_a_cut_a_card_stands_where_he_had_asked(talk, ask, again):  # noqa: F811
+    """The Turn that goes on has no words of his. The card went to the main chat, and in his topic he waited beside nothing.
+
+    An emoji he puts on something in the main chat meanwhile does not move it. Where nobody can tell what the Turn carries
+    on, he is asked all the same, in the main chat."""
+    from storage import message_deliveries as store, messages_service
+    from storage.background_turn_runs import run_update_event_transaction
+    from storage.models import agent_sessions
+    from tests.test_partner_topic_talk import _start_topic, local_owner
+    from tests.test_quota_episode import _accept, _fail, _manager
+    from tests.two_rooms import begin
+
+    engine, owner, wakes = talk
+    if again == 'quota':
+        with engine.begin() as conn:
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == PERSON).values(agent_backend='vibey', model='fixture-model'))
+        owner, gate = local_owner(), _manager(engine)
+        here = create(owner, 'main')
+        send(owner, here, 'Do this')
+        context, _ = await _start_topic(gate, engine, PERSON, wakes[0])
+        await _fail(gate, context, 0)
+        await _accept(gate, PERSON)
+    else:
+        here = create(owner, 'main')
+        send(owner, here, 'Do this')
+        turn = await begin(engine, wakes[-1], 'turn_cut')
+        with run_update_event_transaction(engine) as conn:
+            store.terminalize_turn(conn, turn, outcome='failed', settled_by='terminal_result', evidence_kind='terminal_result', evidence={})
+            notice = messages_service.append(
+                conn, session_id=PERSON, scope_id=None, platform='avibe', author='agent', source='agent', message_type='notify', text='Failed',
+                metadata={'backend': 'vibey', 'event': 'backend_failure', 'turn_id': turn, 'failure_id': 'turn:' + turn})
+        assert owner('POST', f'/api/sessions/{PERSON}/messages', payload={'retry_for': notice['id']}).status_code in (200, 202)
+        await begin(engine, wakes[-1], 'turn_again')
+        if again == 'emoji':
+            _an_emoji_joins(engine, 'turn_again')
+        if again == 'damaged':
+            with engine.begin() as conn:
+                assert conn.exec_driver_sql("UPDATE message_deliveries SET delivery_history_json=json_remove(delivery_history_json, "
+                                            "'$.events[0].source_turn_id') WHERE turn_id='turn_again' AND "
+                                            "json_extract(delivery_history_json, '$.events[0].source_turn_id') IS NOT NULL").rowcount == 1
+    assert ask('LATER_KEY') == 0
+    asked, other = (PERSON, here) if again == 'damaged' else (here, PERSON)
+    assert set(cards(owner, asked)) == {'LATER_KEY'} and not cards(owner, other)
+
+
+def _an_emoji_joins(engine, turn):
+    from storage import message_deliveries as store
+    from storage.background_turn_runs import run_update_event_transaction
+
+    with run_update_event_transaction(engine) as conn:
+        row = store.insert_delivery(
+            conn, delivery_id='emoji', session_id=PERSON, priority='p3', state='queued', dispatch_text='He put an emoji there.',
+            snapshot=store.message_snapshot(scope_id=None, session_id=PERSON, platform='avibe', author='user', source='user', message_type='user',
+                                            text='He put an emoji there.', metadata={'reaction': True}))
+        assert store.open_steer_attempt(conn, row['id'], expected_version=row['version'], turn_id=turn, attempt_id='att_emoji',
+                                        expected_native_turn_id='native')
+        assert store.materialize_steer_acceptance(conn, leader_delivery_id=row['id'], expected_attempt_id='att_emoji', turn_id=turn,
+                                                  evidence={'kind': 'accepted'})
 
 
 @pytest.mark.asyncio
@@ -212,7 +273,7 @@ async def test_a_waiting_fetch_says_where_the_card_stands(talk, monkeypatch, cap
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('why', ['nobody spoke', 'a member', 'topics off', 'an ordinary chat', 'his own form'])
+@pytest.mark.parametrize('why', ['nobody spoke', 'a member', 'an ordinary chat', 'his own form'])
 async def test_a_card_without_a_place_in_a_topic_stands_in_the_chat_as_before(talk, ask, capsys, monkeypatch, why):  # noqa: F811
     from storage import message_deliveries as store
     from storage.vault_crypto import Sealed
@@ -235,9 +296,6 @@ async def test_a_card_without_a_place_in_a_topic_stands_in_the_chat_as_before(ta
     if why == 'a member':
         who = AuthorizationContext(instance_role='member', subject='remote-user', instance_id='inst', is_remote=True,
                                    instance_access_source='email')
-    elif why == 'topics off':
-        with engine.begin() as conn:
-            topic_list_setting.update_settings(conn, {'enabled': False})
     elif why == 'an ordinary chat':
         monkeypatch.setenv('AVIBE_SESSION_ID', 'ses01J8XK5M8T')
     if why == 'his own form':  # From the page, not by a command: it stands where he opened it.
@@ -407,7 +465,7 @@ async def test_a_topic_has_a_show_page_and_its_marks_are_said_there(talk, manage
             assert waiting(owner, room) == []
             tid = await begin(engine, wake, f'turn_{room}')
             with engine.connect() as conn:
-                assert closing_slip.reached_nobody(conn, tid, person=True)
+                assert closing_slip.reached_nobody(conn, tid)
             # The command the partner is given with the mark answers it, on the page it stands on.
             [command] = [line.split(' --message-file')[0].split()[1:] for line in wake['dispatch_text'].splitlines() if ' show reply ' in line]
             with monkeypatch.context() as partner:
@@ -416,7 +474,7 @@ async def test_a_topic_has_a_show_page_and_its_marks_are_said_there(talk, manage
                 assert cli.cmd_show_reply(cli.build_parser().parse_args([*command, '--message', 'Because'])) == 0
             assert [reply['body'] for reply in store.active_marks(room)] == ['Because']
             with engine.connect() as conn:
-                assert not closing_slip.reached_nobody(conn, tid, person=True)  # It stands where he asked, also on a topic's page.
+                assert not closing_slip.reached_nobody(conn, tid)  # It stands where he asked, also on a topic's page.
             [mark] = [row for row in page(owner, room)['messages'] if row['id'] == shown_as]  # The answer stands there too.
             assert (mark['type'], mark['text']) == ('annotation', 'Why this part?')
             settled = store.get_event(room, event['id'])
@@ -560,7 +618,7 @@ def test_who_only_reads_the_instance_finds_a_topics_page_by_no_way(talk, managem
             owner = management_http(role, access_source=source)
             assert owner('GET', f'/api/show-pages/{here}').status_code == 200 and here in owner('GET', '/api/dock').text
 
-        # Topics off: nobody finds the topic to take the page back, so it is offline until they are on again.
+        # A public Show Page stays live for its link; a private link answers identically to a nonexistent link.
         store.update_visibility(here, 'public')
 
         def live():
@@ -568,13 +626,6 @@ def test_who_only_reads_the_instance_finds_a_topics_page_by_no_way(talk, managem
                 return ShowFence(here, share_id=share)._resource_allowed(conn)
 
         assert live() and store.get_by_share_id(share).visibility == 'public'
-        with engine.begin() as conn:
-            topic_list_setting.update_settings(conn, {'enabled': False})
-        assert not live() and store.get_by_share_id(share).visibility == 'offline' and here not in owner('GET', '/api/dock').text
-        with engine.begin() as conn:
-            topic_list_setting.update_settings(conn, {'enabled': True})
-        assert live() and store.get_by_share_id(share).visibility == 'public'
-        # The link of a private page answers as if it were none, topics on or off.
         store.update_visibility(here, 'private')
 
         def answers():
@@ -582,9 +633,6 @@ def test_who_only_reads_the_instance_finds_a_topics_page_by_no_way(talk, managem
             return [[(answer.status_code, answer.text.replace(one, 'LINK')) for answer in (
                 stranger('GET', f'/p/{one}'), stranger('GET', f'/p/{one}/'))] for one in (share, 'no-such-link')]
 
-        assert answers()[0] == answers()[1]
-        with engine.begin() as conn:
-            topic_list_setting.update_settings(conn, {'enabled': False})
         assert answers()[0] == answers()[1]
     finally:
         store.close()

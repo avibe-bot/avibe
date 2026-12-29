@@ -14,6 +14,7 @@ from config.v2_config import (
     ModelHubRouteConfig,
     ModelHubRouteHopConfig,
     ModelHubSourceConfig,
+    ModelHubSourceStateConfig,
     normalized_model_hub_override,
 )
 
@@ -51,6 +52,12 @@ class SourceRecoveryAnnotation:
     # Recovery retires only this exact old disk observation, never a later
     # cooldown in a fresh config or a draft with the same Source identity.
     retired_cooldown: tuple[str | None, str | None] | None = None
+
+
+def unreadable_source_view(source: ModelHubSourceConfig) -> ModelHubSourceConfig:
+    """The Source as shown and routed while the engine runs without its credential; never saved."""
+    detail_key = "models.source.needs_action.credential_unreadable"
+    return replace(source, state=ModelHubSourceStateConfig(status="needs_action", detail_key=detail_key))
 
 
 @dataclass(frozen=True)
@@ -131,6 +138,20 @@ class ModelHubTurnResolution:
             hop for hop in self.inspected_hops
             if hop.temporary_blocker
             and (supply_channel is None or hop.source.supply_channel == supply_channel)
+        )
+
+    @property
+    def needs_person(self) -> bool:
+        """Every hop is a Hub Source in a saved state that only the person clears.
+
+        Stricter than ``interrupted``: one hop that is ready, untried or cooling, or a program's own sign-in, and
+        the route may serve again without anybody.
+        """
+
+        return bool(self.inspected_hops) and all(
+            hop.source is not None and hop.source.supply_channel == "hub" and hop.model_id is not None
+            and hop.source.state_for(hop.model_id).status in {"needs_action", "error"}
+            for hop in self.inspected_hops
         )
 
     @property
@@ -488,7 +509,7 @@ def inspect_exact_hop(
     now: datetime | None = None,
     unavailable_source_ids: frozenset[str] = frozenset(),
     supply_channel: Literal["hub"] | None = None,
-    live_recovery: Mapping[tuple[str, str], SourceRecoveryAnnotation] | None = None,
+    live_recovery: Mapping[tuple[str, str | None], SourceRecoveryAnnotation] | None = None,
 ) -> ExactHopInspection:
     """Inspect one exact hop without matching, substituting, or reordering it."""
 
@@ -525,6 +546,8 @@ def inspect_exact_hop(
             retry_at=None,
         )
 
+    if (source.id, None) in (live_recovery or {}):
+        source = unreadable_source_view(source)
     configuration_eligible = source_eligible_for_backend(source, backend)
     inventory_member = any(
         model.id == hop.model_id and not model.retired
@@ -633,7 +656,7 @@ def resolve_model_hub_turn(
     reasoning_effort: str | None = None,
     excluded_runnable_sources: frozenset[str] = frozenset(),
     excluded_runnable_hops: frozenset[tuple[str, str]] = frozenset(),
-    live_recovery: Mapping[tuple[str, str], SourceRecoveryAnnotation] | None = None,
+    live_recovery: Mapping[tuple[str, str | None], SourceRecoveryAnnotation] | None = None,
 ) -> ModelHubTurnResolution:
     """Annotate the effective route without changing its membership or tier."""
 

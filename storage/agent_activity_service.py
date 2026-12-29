@@ -1464,9 +1464,13 @@ def list_turn_groups(conn, *, session_id: str, authorization_context: Any = None
     if topics and loose and is_bot_session_id(session_id):
         # What topics began can fill the window alone. It follows the last words said here, however long ago.
         shown = next((item["id"] for item in items if item.get("is_transcript")), None)
-        last = [] if shown else messages_service.list_session_messages(
-            conn, session_id=session_id, limit=1, tail=True, types=messages_service.TRANSCRIPT_TYPES,
-            authorization_context=authorization_context)["messages"]
+        last: list[dict[str, Any]] = []
+        if not shown:
+            with context_visibility.scope(conn, session_id) as mask:
+                last = messages_service.activity_rows(
+                    conn, session_id, messages_service.TRANSCRIPT_TYPES, 1, mask,
+                    projection=lambda table: select(table.c.id), topics=False,
+                )
         for group in loose:
             group.update(anchor_message_id=shown or (last[0]["id"] if last else None), anchor_position="before" if shown else "after")
     return {"groups": groups}
