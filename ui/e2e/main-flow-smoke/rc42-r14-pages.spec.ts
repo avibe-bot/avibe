@@ -186,10 +186,12 @@ test('rc42 Row 14 (#6942, #6944, #6949, #6952, #6938): Page changes + Stranger A
     // 2. #6944: Selection toolbar waits for release through pauses, hides on new drag, appears on release outside
     // -------------------------------------------------------------------------
     await gotoWithRetry(desk, `${origin}/chat/ses_main`, 25_000, issues);
+    // Wait for stranger cards above to finish hydrating before measuring caret coordinates on selRow!
+    await expect(desk.locator(`[data-send-card="${seed.stranger_cards.desk_send.letter_id}"]`).first()).toBeVisible({ timeout: 15_000 });
     const selRow = desk.locator(`[data-message-id="${seed.sel_msg_id}"]`).first();
     await expect(selRow).toBeVisible({ timeout: 15_000 });
     await selRow.evaluate((el) => el.scrollIntoView({ block: 'center' }));
-    await desk.waitForTimeout(350);
+    await desk.waitForTimeout(450);
 
     const toolbar = desk.getByRole('toolbar');
     const fromPt = await caretOf(desk, seed.sel_msg_id, 'Before', 0);

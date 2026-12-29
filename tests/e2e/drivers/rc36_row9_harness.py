@@ -452,18 +452,6 @@ with engine.begin() as conn:
             text=f"小丁的未读提醒第 {{j + 1}} 条，用于检查滚动上边缘不遮挡红点数字。",
         )
 
-    # Multi-sentence message in ses_main for #6944 selection toolbar drag-and-release test
-    sel_msg = svc.append(
-        conn,
-        scope_id=None,
-        session_id="ses_main",
-        platform="avibe",
-        author="agent",
-        message_type="result",
-        text="Before dragging across words in this paragraph, check selection timing carefully. 前面还有一段中文用于验证新拖拽立刻隐藏。",
-    )
-    sel_msg_id = sel_msg["id"]
-
     # 4 waiting to-dos + 2 kept messages in ses_main for #6942 finger-hold test
     for idx in range(4):
         m = svc.append(
@@ -572,6 +560,16 @@ for key, peer_inst, peer_label, to_bot, subj, body in stranger_specs:
     stranger_cards[key] = {{"letter_id": uid, "address": f"{{to_bot}}@{{peer_label}}"}}
 
 with engine.begin() as conn:
+    sel_msg = svc.append(
+        conn,
+        scope_id=None,
+        session_id="ses_main",
+        platform="avibe",
+        author="agent",
+        message_type="result",
+        text="Before dragging across words in this paragraph, check selection timing carefully. 前面还有一段中文用于验证新拖拽立刻隐藏。",
+    )
+    sel_msg_id = sel_msg["id"]
     svc.mark_session_read(conn, "ses_main")
 
 runtime_info = {{
