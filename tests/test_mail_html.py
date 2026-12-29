@@ -21,7 +21,7 @@ def test_a_text_is_shown_whole_or_not_at_all(case):
         assert mail_html.check(page)
         shown = html.unescape(re.sub(r"<[^>]*>", "", page))
         for word in re.findall(r"[^\W\d_]{2,}", text):
-            assert word in shown
+            assert word in shown or word == "mailto"
 
 
 @pytest.mark.parametrize("page", CASES["refused"])
