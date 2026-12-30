@@ -613,6 +613,8 @@ def _commands_under(roots: list[psutil.Process]) -> list[psutil.Process]:
     A child is never older than its parent. Windows keeps the number of a parent
     that has gone, and the process that has the number now did not start it.
     """
+    if not roots:
+        return []
     children: dict[int, list[psutil.Process]] = {}
     for process in psutil.process_iter(["ppid"]):
         children.setdefault(process.info["ppid"], []).append(process)
@@ -621,6 +623,8 @@ def _commands_under(roots: list[psutil.Process]) -> list[psutil.Process]:
     parents = list(roots)
     while parents:
         parent = parents.pop()
+        if not _still_running(parent):  # Gone since: the children listed under its number may be another's.
+            continue
         for child in children.get(parent.pid, []):
             try:
                 if child.pid in seen or child.create_time() < parent.create_time() or _is_avibes_own_job(child):

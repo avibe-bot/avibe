@@ -214,6 +214,7 @@ def test_a_number_that_is_no_longer_our_cli_names_nothing(tmp_path):
 class Fake:
     def __init__(self, pid, ppid, born, env="ses-claude"):
         self.pid, self.info, self.born, self.env, self.signals = pid, {"ppid": ppid}, born, env, []
+        self.gone = False
 
     def create_time(self):
         if self.born is None:
@@ -225,7 +226,7 @@ class Fake:
             raise psutil.AccessDenied(self.pid)
         return {"AVIBE_SESSION_ID": self.env} if self.env else {"HOME": "/h"}
 
-    is_running = lambda self: "KILL" not in self.signals
+    is_running = lambda self: not self.gone and "KILL" not in self.signals
     status = lambda self: "running"
     terminate = lambda self: self.signals.append("TERM")
     kill = lambda self: self.signals.append("KILL")
@@ -241,6 +242,18 @@ def test_a_process_older_than_its_parent_is_somebody_elses(monkeypatch):
     strangers_child, own = Fake(40, 30, 6.0), Fake(50, 20, 7.0)
     _list(monkeypatch, cli, shell, stranger, strangers_child, own)
     assert reaper._commands_under([cli]) == [shell, own]
+
+
+def test_a_parent_that_went_during_the_look_vouches_for_no_child(monkeypatch):
+    # Its number went to a process of another chat, whose child is younger than the old parent.
+    shell, others_child = Fake(20, 10, 2.0), Fake(30, 20, 9.0, env="ses-other")
+
+    def look(_attrs):
+        shell.gone = True
+        return [others_child]
+
+    monkeypatch.setattr(reaper.psutil, "process_iter", look)
+    assert reaper._commands_under([shell]) == []
 
 
 def test_a_command_that_goes_during_the_look_hides_no_other(monkeypatch):
