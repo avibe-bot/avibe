@@ -463,10 +463,14 @@ def verify_app_window_7109(*, api: row3.LoopbackApiClient, app_pid: int) -> dict
         _activate_and_key('keystroke "w" using command down')
         time.sleep(0.3)
 
+    def _two_windows() -> list[str] | None:
+        titles = _avibe_window_titles()
+        return titles if len(titles) >= 2 else None
+
     # Phase B: open standalone app window -> reload it while loading -> close it early!
     method_b = _trigger_standalone_app_window(app_pid)
     titles_b = row3.wait_until(
-        lambda: (t := _avibe_window_titles()) if len(t) >= 2 else None,
+        _two_windows,
         timeout=12.0,
         interval=0.1,
         label="standalone_app_window_opened_b",
@@ -489,7 +493,7 @@ def verify_app_window_7109(*, api: row3.LoopbackApiClient, app_pid: int) -> dict
     # Phase C: open standalone app window cleanly again after early close -> verify clean open + clean close
     method_c = _trigger_standalone_app_window(app_pid)
     titles_c = row3.wait_until(
-        lambda: (t := _avibe_window_titles()) if len(t) >= 2 else None,
+        _two_windows,
         timeout=12.0,
         interval=0.1,
         label="standalone_app_window_reopened_c",
