@@ -2000,6 +2000,7 @@
           "empty": "未配置模型",
           "unknown": "路由状态待确认",
           "unconfigured": "没有供应商提供",
+          "set_aside": "当前版本用不了",
           "available": "路由可用",
           "partial": "部分路由不可用",
           "unavailable": "路由不可用"
@@ -2009,6 +2010,7 @@
           "summary_other": "{{count}} 个 Agent 需关注",
           "modelMissing": "未选择模型",
           "routeMissing": "没有供应商提供 {{model}}。请换一个模型，或添加提供它的供应商。",
+          "routeSetAside": "当前版本用不了",
           "degraded": "部分供应商不可用，请求已自动切换到其他供应商",
           "waiting": "等待供应商恢复",
           "interrupted": "此模型没有可用供应商"
@@ -2040,6 +2042,7 @@
             "waiting": "等待供应商恢复",
             "interrupted": "没有可用供应商",
             "unconfigured": "没有供应商提供",
+            "setAside": "当前版本用不了",
             "unused": "暂无 Agent 使用"
           },
           "emptyModels": "这个后端的模型列表是空的",
@@ -2275,6 +2278,10 @@
           "standby": "可用 · 当前未使用",
           "unavailableRetry": "暂不可用 · {{delay}} 后自动重试",
           "unavailableDue": "暂不可用 · 下次请求时重试"
+        },
+        "setAside": {
+          "unnamed": "未命名的供应商",
+          "note": "当前版本的 Avibe 用不了这个供应商，它可能是在更新的版本里设置的。设置已原样保留，更新 Avibe 后通常就能恢复。"
         }
       },
       "subscriptionPicker": {
@@ -2356,11 +2363,13 @@
         "preview": {
           "automatic": "保存后：跟随默认路由",
           "passthrough": "保存后：原样转发",
-          "unconfigured": "保存后：没有供应商提供"
+          "unconfigured": "保存后：没有供应商提供",
+          "set_aside": "保存后：当前版本用不了"
         },
         "previewLoading": "正在读取默认路由…",
         "previewFailed": "读不到默认路由，还没有保存任何更改。请重试，或撤销这次切换。",
         "draftEmpty": "草稿中暂无路由条目。",
+        "setAside": "当前版本用不了",
         "noDefaults": "默认路由里没有列出这个模型的供应商。可以添加一个列出它的供应商，或把已有的加入默认路由；如果你的供应商其实提供它，在「单独设置」里为它指定。",
         "inventoryNotProvided": "模型列表未提供",
         "configureDefaults": "设置默认路由",
@@ -7924,6 +7933,7 @@
         "no_enabled_source": "没有已启用的供应商",
         "no_eligible_source": "没有能提供该模型的供应商",
         "route_unconfigured": "尚未配置路由",
+        "set_aside": "当前版本用不了",
         "source_missing": "供应商已不存在",
         "model_unsupported": "该供应商不提供此模型"
       }

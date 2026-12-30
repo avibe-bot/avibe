@@ -129,6 +129,8 @@ const ModelRow: React.FC<{
   const currentSource = resolved ? sourceName(sources, current.source_id) : '';
   const currentCopy = supplyState === 'paused'
     ? t('settings.models.legend.unavailable') as string
+    : supplyState === 'set_aside'
+      ? t('settings.models.gateway.group.status.setAside') as string
     : supplyState === 'unconfigured'
       ? t('settings.models.gateway.group.status.unconfigured') as string
     : resolved
@@ -165,7 +167,7 @@ const ModelRow: React.FC<{
       </span>
       {/* A model nothing supplies says so in its own line; a badge naming the absent
           route would only repeat it. */}
-      {!(supplyState === 'unconfigured' && routeOrigin === null) && <span className="relative flex shrink-0 items-center"><RouteOriginBadge origin={routeOrigin} backend={agent.backend} open={originHelpOpen} onOpenChange={onHelpOpenChange} /></span>}
+      {!((supplyState === 'unconfigured' || supplyState === 'set_aside') && routeOrigin === null) && <span className="relative flex shrink-0 items-center"><RouteOriginBadge origin={routeOrigin} backend={agent.backend} open={originHelpOpen} onOpenChange={onHelpOpenChange} /></span>}
       <ChevronRight className="model-hub-overview-chevron pointer-events-none size-[15px] shrink-0" aria-hidden="true" />
     </div>
   );
@@ -181,7 +183,7 @@ const AgentSupplyIssues: React.FC<{
   const [open, setOpen] = React.useState(false);
   const detailsId = React.useId();
   const issues = (agent.named_agents ?? []).filter((named) =>
-    named.effective_model_id === null || named.route_reason === 'route_unconfigured'
+    named.effective_model_id === null || named.route_reason === 'route_unconfigured' || named.route_reason === 'set_aside'
     || (named.supply_status !== null && named.supply_status !== 'ok')
   );
   if (issues.length === 0) return null;
@@ -201,6 +203,7 @@ const AgentSupplyIssues: React.FC<{
       <ul id={detailsId} hidden={!open} className="min-w-0 space-y-3 pb-1 pt-2">
         {issues.map((named) => {
           const reason = named.effective_model_id === null ? 'modelMissing'
+            : named.route_reason === 'set_aside' ? 'routeSetAside'
             : named.route_reason === 'route_unconfigured' ? 'routeMissing'
               : named.supply_status;
           if (reason === null || reason === 'ok') return null;

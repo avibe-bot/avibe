@@ -517,8 +517,8 @@ _HUB_SUPPLY_REFUSALS = {
 # The turn-outcome copy whose fix is in Models: it sends its reader there, or names a backend's
 # model list, which Models keeps (a model the person removed from the list, even its last one).
 _MODELS_ROUTE_REFUSALS = frozenset(
-    {"modelHub.launch.interrupted", "modelHub.launch.route_unconfigured", "modelHub.launch.model_unlisted",
-     "modelHub.launch.credential_unreadable"}
+    {"modelHub.launch.interrupted", "modelHub.launch.route_unconfigured", "modelHub.launch.route_set_aside",
+     "modelHub.launch.model_unlisted", "modelHub.launch.credential_unreadable"}
 )
 MODELS_PAGE_PATH = "/settings/models"
 

@@ -2000,6 +2000,7 @@
           "empty": "No models",
           "unknown": "Unknown",
           "unconfigured": "No supplier",
+          "set_aside": "Not usable in this version",
           "available": "Ready",
           "partial": "Partial",
           "unavailable": "Unavailable"
@@ -2009,6 +2010,7 @@
           "summary_other": "{{count}} Agents need attention",
           "modelMissing": "No model selected",
           "routeMissing": "No provider supplies {{model}}. Pick another model, or add a provider that supplies it.",
+          "routeSetAside": "Not usable in this version",
           "degraded": "Some providers are unavailable; requests fall back to the next one",
           "waiting": "Waiting for a provider to recover",
           "interrupted": "No provider is available for this model"
@@ -2040,6 +2042,7 @@
             "waiting": "Supply unavailable for now",
             "interrupted": "No provider is available",
             "unconfigured": "No provider supplies it",
+            "setAside": "Not usable in this version",
             "unused": "No Agent uses this backend"
           },
           "emptyModels": "This backend's model list is empty",
@@ -2275,6 +2278,10 @@
           "standby": "Available · not currently supplying",
           "unavailableRetry": "Unavailable · retrying automatically after {{delay}}",
           "unavailableDue": "Unavailable · the retry is due"
+        },
+        "setAside": {
+          "unnamed": "Unnamed provider",
+          "note": "This version of Avibe can't use this provider. It may have been set up in a newer version. Its settings are kept as they are, and updating Avibe usually brings it back."
         }
       },
       "subscriptionPicker": {
@@ -2356,11 +2363,13 @@
         "preview": {
           "automatic": "After saving: follows default routing",
           "passthrough": "After saving: forwarded as is",
-          "unconfigured": "After saving: no provider supplies it"
+          "unconfigured": "After saving: no provider supplies it",
+          "set_aside": "After saving: not usable in this version"
         },
         "previewLoading": "Reading default routing…",
         "previewFailed": "Could not read default routing. Nothing has been saved. Retry, or undo this switch.",
         "draftEmpty": "No route entries in this draft.",
+        "setAside": "Not usable in this version",
         "noDefaults": "No provider in default routing lists this model. Add one that lists it or put an existing one in default routing; if your provider does serve it, choose it under Set separately.",
         "inventoryNotProvided": "Model list not provided",
         "configureDefaults": "Configure default routing",
@@ -7924,6 +7933,7 @@
         "no_enabled_source": "No provider is enabled",
         "no_eligible_source": "No provider can serve this model",
         "route_unconfigured": "No route configured",
+        "set_aside": "Not usable in this version",
         "source_missing": "Provider no longer exists",
         "model_unsupported": "Model not offered by this provider"
       }

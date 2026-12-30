@@ -114,6 +114,7 @@ const TURN_ERROR_CODE_KEYS: Readonly<Record<string, TranslationKey>> = {
   no_enabled_source: 'chat.failureDetails.reason.no_enabled_source',
   no_eligible_source: 'chat.failureDetails.reason.no_eligible_source',
   route_unconfigured: 'chat.failureDetails.reason.route_unconfigured',
+  set_aside: 'chat.failureDetails.reason.set_aside',
   source_missing: 'chat.failureDetails.reason.source_missing',
   model_unsupported: 'chat.failureDetails.reason.model_unsupported',
   invalid_parameter: 'settings.models.routing.errorReason.invalid_parameter',

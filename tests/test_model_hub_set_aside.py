@@ -312,3 +312,106 @@ async def test_cleanup_respects_hidden_ownership_even_under_a_different_journal_
     else:
         assert await service._rollback_credential(B, ref, operation=operation)
     retire.assert_awaited_once_with("cred_orphan")
+
+
+@pytest.mark.parametrize(
+    ("hidden", "route", "order", "names", "expected_zh", "expected_en"),
+    [
+        (
+            (B,),
+            (B,),
+            None,
+            {B: "新供应商"},
+            "新供应商",
+            "新供应商",
+        ),
+        (
+            (B, C),
+            (B, C),
+            None,
+            {B: "供应商甲", C: "供应商乙"},
+            "供应商甲、供应商乙",
+            "供应商甲, 供应商乙",
+        ),
+        (
+            (B,),
+            None,
+            (B,),
+            {B: ""},
+            "未命名的供应商",
+            "Unnamed provider",
+        ),
+    ],
+)
+def test_set_aside_turn_outcome_copy_hold_and_event(
+    tmp_path, hidden, route, order, names, expected_zh, expected_en,
+):
+    from types import SimpleNamespace
+
+    from core.handlers.model_hub.provenance import (
+        no_candidate_decision,
+        outcome_holds_input,
+        produce_turn_outcome,
+        render_turn_outcome_copy,
+        supply_interruption_reason,
+        turn_outcome_failing_source_id,
+    )
+    from modules.agents.model_hub import (
+        ModelHubRuntimeRouter,
+        _hold_unrunnable_input,
+        refusal_fixed_in_models,
+    )
+
+    ids = (A, B, C)
+    path, model, _ = _document(ids, hidden, route=route, order=order)
+    doc = json.loads(path.read_bytes())
+    if route is None:
+        doc["model_hub"]["agents"]["codex"]["routes"].pop(model, None)
+    for row in doc["model_hub"]["sources"]:
+        if row["id"] in names:
+            if names[row["id"]]:
+                row["display_name"] = names[row["id"]]
+            else:
+                row.pop("display_name", None)
+    path.write_bytes(json.dumps(doc, ensure_ascii=False, separators=(", ", " : ")).encode())
+
+    config = V2Config.load(path).model_hub
+    resolution = resolve_model_hub_turn(config, "codex", model)
+    assert resolution.route_reason == "set_aside"
+    assert no_candidate_decision(config, resolution) == "turn.no_candidate.set_aside"
+    assert supply_interruption_reason(config, resolution) == "set_aside"
+
+    outcome = produce_turn_outcome("turn.no_candidate.set_aside", config=config, resolution=resolution)
+    assert outcome_holds_input(outcome) is True
+    assert refusal_fixed_in_models(outcome=outcome) is True
+    assert turn_outcome_failing_source_id(outcome) is None
+    assert render_turn_outcome_copy(outcome, "zh") == (
+        f"模型 {model} 现在用不了：当前版本的 Avibe 用不了供应商 {expected_zh}，"
+        "它可能是在更新的版本里设置的。更新 Avibe 通常就能恢复，也可以先换一个模型。"
+    )
+    assert render_turn_outcome_copy(outcome, "en") == (
+        f"Model {model} can't be used right now: this version of Avibe can't use the provider {expected_en}, "
+        "which may have been set up in a newer version. Updating Avibe usually brings it back, or choose another model for now."
+    )
+
+    from core.native_dispatch_phase import (
+        DISPATCH_PHASE_PREWRITE,
+        prewrite_failure_evidence,
+        set_dispatch_phase,
+    )
+
+    service, _, _ = _service(tmp_path, config)
+    service.store = V2ModelHubConfigStore()
+    router = ModelHubRuntimeRouter(service=service)
+    err = router._no_candidate_error(backend="codex", requested_model=model, process_scope="codex:p1", turn_id="turn-1")
+    ctx = SimpleNamespace(platform_specific={})
+    set_dispatch_phase(ctx, DISPATCH_PHASE_PREWRITE)
+    _hold_unrunnable_input(ctx, err)
+    assert prewrite_failure_evidence(ctx) == {
+        "reason": "model_hub_route_set_aside",
+        "requires_explicit_retry": True,
+    }
+    events = service.events.list(limit=5)
+    assert events and events[0]["kind"] == "supply_interrupted" and events[0]["reason"] == "set_aside"
+    assert "当前版本用不了" in events[0]["human_zh"]
+    assert "Not usable in this version" in events[0]["human_en"]

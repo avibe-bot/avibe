@@ -82,7 +82,7 @@ export type CollapsedModelRows = {
   hidden: string[];
 };
 
-export type ModelSupplyState = 'available' | 'paused' | 'unconfigured';
+export type ModelSupplyState = 'available' | 'paused' | 'unconfigured' | 'set_aside';
 export const modelRouteOrigin = (agent: AgentSupply, modelId: string): RouteOrigin =>
   agent.model_supply?.find((row) => row.model_id === modelId)?.route_origin ?? null;
 
@@ -90,6 +90,7 @@ export const modelRouteOrigin = (agent: AgentSupply, modelId: string): RouteOrig
 export function modelSupplyState(agent: AgentSupply, modelId: string): ModelSupplyState {
   const supply = agent.model_supply?.find((row) => row.model_id === modelId);
   if (!supply) return 'available';
+  if (supply.route_reason === 'set_aside') return 'set_aside';
   if (supply.chain_length === 0) return 'unconfigured';
   return supply.has_runnable_hop ? 'available' : 'paused';
 }
