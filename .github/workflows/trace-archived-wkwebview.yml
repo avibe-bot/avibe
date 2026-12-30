@@ -51,7 +51,7 @@ jobs:
         id: build_ui
         env:
           INPUT_UI_REF: ${{ github.event.inputs.ui_ref || 'f3f2aa564d48a6931df67e96bb0d3ad6b22c4a1d' }}
-          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || '1c45022c3ebd69053a2b2415e923cf6b07bde23e' }}
+          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || '8af738e0257bd65bbb535c7f1407bdf79ee279d3' }}
         run: |
           set -euo pipefail
           git fetch --depth=50 origin "$INPUT_UI_REF" || true

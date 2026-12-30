@@ -1290,6 +1290,41 @@ def _build_diag_probe_js(probe_base_url: str) -> str:
     if (cmd.action === 'scroll_raf') {
       return await runRafScroll(cmd.selector || 'auto', cmd.duration_ms || 3000, cmd.step_px || 48, cmd.tag || 'raf');
     }
+    if (cmd.action === 'sidebar_arrow_probe') {
+      const link = document.querySelector(`a[href="${cmd.href || '/skills'}"]`);
+      if (!link) return { error: 'sidebar_link_not_found:' + (cmd.href || '/skills') };
+      link.focus();
+      link.click();
+      await sleep(1600);
+      await nextFrame(); await nextFrame();
+      const target = resolveScrollTarget('auto');
+      writeScrollY(target, 0);
+      await nextFrame(); await nextFrame();
+      const describeEl = (el) => el ? `${el.tagName}${el.id ? '#' + el.id : ''}${el.getAttribute('href') ? '[href=' + el.getAttribute('href') + ']' : ''}` : 'none';
+      const y0 = readScrollY(target);
+      const active0 = describeEl(document.activeElement);
+      await postJson('/marker', { event: 'press_arrow_down' });
+      await sleep(300); await nextFrame();
+      const y1 = readScrollY(target);
+      const active1 = describeEl(document.activeElement);
+      await postJson('/marker', { event: 'press_arrow_down' });
+      await sleep(300); await nextFrame();
+      const y2 = readScrollY(target);
+      const active2 = describeEl(document.activeElement);
+      return {
+        href: cmd.href || '/skills',
+        resolved_selector: target.selector,
+        max_scroll_y: Math.round(maxScrollY(target)),
+        y0: Math.round(y0),
+        y1: Math.round(y1),
+        y2: Math.round(y2),
+        arrow1_delta_y: Math.round(y1 - y0),
+        arrow2_delta_y: Math.round(y2 - y1),
+        active0,
+        active1,
+        active2,
+      };
+    }
     return { error: 'unknown_action:' + cmd.action };
   }
 
@@ -1344,6 +1379,19 @@ class DiagControllerServer(base.ProbeControllerServer):
 
     def _handle_marker(self, body: dict[str, Any]) -> dict[str, Any]:
         ev = str(body.get("event") or "")
+        if ev == "press_arrow_down":
+            cp = subprocess.run(
+                [
+                    "/usr/bin/osascript",
+                    "-e", 'tell application id "bot.avibe.desktop" to activate',
+                    "-e", 'tell application "System Events" to tell process "Avibe" to key code 125',
+                ],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            return {"rc": cp.returncode, "err": (cp.stderr or "").strip()[:120]}
         if ev != "trackpad_run":
             return super()._handle_marker(body)
 
@@ -2031,6 +2079,10 @@ def main() -> int:
                     ab_cand[ckey] = _measure_page(
                         ctrl, key=f"ab_cand_{ckey}", url=curl, selector=csel, themes=cthemes, wheel_mode=chosen_mode
                     )
+                ctrl.run_cmd("navigate", url="/agents", selector="auto", settle_ms=1200)
+                arrow_probe = ctrl.run_cmd("sidebar_arrow_probe", href="/skills")
+                _log(f"[ab_cand_sidebar_arrow_probe] {json.dumps(arrow_probe)}")
+                ab_cand["sidebar_arrow_probe"] = arrow_probe
             report["ab_appshell"] = {
                 "baseline_ref": UI_REF,
                 "candidate_ref": CANDIDATE_UI_REF,
