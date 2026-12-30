@@ -642,7 +642,7 @@ def ask_again(conn: Connection, turn: Mapping[str, Any], length: int | bool | No
 
     session_id = turn["session_id"]
     asked, heard = _asked(conn, turn) if length else (None, None)
-    gone = asked is not None and reached_nobody(conn, turn["id"], app_room=heard and heard["im_room"]) and not (
+    gone = asked is not None and reached_nobody(conn, turn["id"], app_room=heard and heard["im_room"], since=heard and heard["heard_at"]) and not (
         heard and asked["id"] == turn["id"] and _he_sees_it(conn, turn["id"], heard, length))
     if type(length) is int and length == 0:  # Of work that ran on in the background he was told when it began.
         (gone, heard), asked = lost(conn, turn["id"], 0), turn
@@ -776,7 +776,7 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
         about = [turn_id]
     elif first:  # What the line asked before it came (``ask_again``), and once more now.
         asked, heard = _asked(conn, store.get_turn(conn, origin) or {"id": None, "session_id": None})
-        gone = asked is not None and reached_nobody(conn, origin, app_room=heard and heard["im_room"]) and not (heard and _he_sees_it(conn, asked["id"], heard, len(first)))
+        gone = asked is not None and reached_nobody(conn, origin, app_room=heard and heard["im_room"], since=heard and heard["heard_at"]) and not (heard and _he_sees_it(conn, asked["id"], heard, len(first)))
         about = [turn_id, origin, *([asked["id"]] if asked else [])]
     else:
         gone, heard = lost(conn, origin, 0)
