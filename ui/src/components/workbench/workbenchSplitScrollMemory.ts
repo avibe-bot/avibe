@@ -15,8 +15,3 @@ export function rememberSplitScroll(key: string, value: SavedSplitScroll): void 
     if (oldest !== undefined) savedSplitScrollByKey.delete(oldest);
   }
 }
-
-/** Test-only reset helper so independent test cases start with empty scroll history. */
-export function resetWorkbenchSplitScrollMemory(): void {
-  savedSplitScrollByKey.clear();
-}

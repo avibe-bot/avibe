@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { useState } from 'react';
-import { cleanup, fireEvent, render } from '@testing-library/react';
+import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { RouteSurfaceActiveContext } from '@/lib/routeSurfaceActivity';
@@ -9,7 +9,6 @@ import {
   WorkbenchSplitShell,
   type SplitAnchorTarget,
 } from './WorkbenchSplitShell';
-import { resetWorkbenchSplitScrollMemory } from './workbenchSplitScrollMemory';
 
 function setScrollMetrics(el: HTMLElement, { clientHeight, scrollHeight, top = 0, left = 0, width = 400 }: {
   clientHeight: number;
@@ -36,13 +35,12 @@ function setScrollMetrics(el: HTMLElement, { clientHeight, scrollHeight, top = 0
 describe('WorkbenchSplitShell', () => {
   afterEach(() => {
     cleanup();
-    resetWorkbenchSplitScrollMemory();
   });
 
   it('resets detail scroll to top when selecting another item while preserving left list scroll', () => {
     function Harness() {
       const [detailKey, setDetailKey] = useState<string>('a');
-      const [historyKey, setHistoryKey] = useState<string>('k1');
+      const [historyKey, setHistoryKey] = useState<string>('switch-k1');
       return (
         <>
           <button
@@ -50,7 +48,7 @@ describe('WorkbenchSplitShell', () => {
             data-testid="switch-b"
             onClick={() => {
               setDetailKey('b');
-              setHistoryKey('k2');
+              setHistoryKey('switch-k2');
             }}
           >
             B
@@ -92,23 +90,23 @@ describe('WorkbenchSplitShell', () => {
   it('restores BOTH list and detail scroll positions on Back and Forward (POP), even across unmount/remount', () => {
     function Harness() {
       const [route, setRoute] = useState<{ key: string; detail: string; isPop: boolean; mounted: boolean }>({
-        key: 'k1',
+        key: 'pop-k1',
         detail: 'a',
         isPop: false,
         mounted: true,
       });
       return (
         <>
-          <button type="button" data-testid="go-b" onClick={() => setRoute({ key: 'k2', detail: 'b', isPop: false, mounted: true })}>
+          <button type="button" data-testid="go-b" onClick={() => setRoute({ key: 'pop-k2', detail: 'b', isPop: false, mounted: true })}>
             Go B
           </button>
-          <button type="button" data-testid="leave" onClick={() => setRoute({ key: 'chat', detail: 'none', isPop: false, mounted: false })}>
+          <button type="button" data-testid="leave" onClick={() => setRoute({ key: 'pop-chat', detail: 'none', isPop: false, mounted: false })}>
             Leave
           </button>
-          <button type="button" data-testid="back-a" onClick={() => setRoute({ key: 'k1', detail: 'a', isPop: true, mounted: true })}>
+          <button type="button" data-testid="back-a" onClick={() => setRoute({ key: 'pop-k1', detail: 'a', isPop: true, mounted: true })}>
             Back A
           </button>
-          <button type="button" data-testid="fwd-b" onClick={() => setRoute({ key: 'k2', detail: 'b', isPop: true, mounted: true })}>
+          <button type="button" data-testid="fwd-b" onClick={() => setRoute({ key: 'pop-k2', detail: 'b', isPop: true, mounted: true })}>
             Fwd B
           </button>
           {route.mounted ? (
@@ -136,13 +134,11 @@ describe('WorkbenchSplitShell', () => {
     setScrollMetrics(listEl, { clientHeight: 500, scrollHeight: 1500 });
     setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 1500 });
 
-    // Scroll A to (280, 460)
     listEl.scrollTop = 280;
     detailEl.scrollTop = 460;
     fireEvent.scroll(listEl);
     fireEvent.scroll(detailEl);
 
-    // Push B -> list stays 280, detail resets to 0; then scroll B to (520, 190)
     fireEvent.click(getByTestId('go-b'));
     expect(listEl.scrollTop).toBe(280);
     expect(detailEl.scrollTop).toBe(0);
@@ -151,11 +147,9 @@ describe('WorkbenchSplitShell', () => {
     fireEvent.scroll(listEl);
     fireEvent.scroll(detailEl);
 
-    // Leave the page completely (unmount)
     fireEvent.click(getByTestId('leave'));
     expect(document.querySelector('[data-split-list-scroll]')).toBeNull();
 
-    // Back to A (POP + remount): restores A's (280, 460)
     fireEvent.click(getByTestId('back-a'));
     listEl = document.querySelector<HTMLElement>('[data-split-list-scroll]')!;
     detailEl = document.querySelector<HTMLElement>('[data-split-detail-scroll]')!;
@@ -164,7 +158,6 @@ describe('WorkbenchSplitShell', () => {
     expect(listEl.scrollTop).toBe(280);
     expect(detailEl.scrollTop).toBe(460);
 
-    // Forward to B (POP): restores B's (520, 190)
     fireEvent.click(getByTestId('fwd-b'));
     expect(listEl.scrollTop).toBe(520);
     expect(detailEl.scrollTop).toBe(190);
@@ -173,7 +166,7 @@ describe('WorkbenchSplitShell', () => {
   it('preserves outgoing detail scroll even when the incoming route skeleton clamps detail scrollTop to 0 before layout effects run', () => {
     function Harness() {
       const [route, setRoute] = useState<{ key: string; detail: string; isPop: boolean }>({
-        key: 'k1',
+        key: 'clamp-k1',
         detail: 'a',
         isPop: false,
       });
@@ -183,11 +176,10 @@ describe('WorkbenchSplitShell', () => {
             type="button"
             data-testid="go-b-short"
             onClick={() => {
-              // Simulate the browser clamping detailEl.scrollTop to 0 as soon as a short loading skeleton commits.
               const detailEl = document.querySelector<HTMLElement>('[data-split-detail-scroll]')!;
               setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 500 });
               detailEl.scrollTop = 0;
-              setRoute({ key: 'k2', detail: 'b', isPop: false });
+              setRoute({ key: 'clamp-k2', detail: 'b', isPop: false });
             }}
           >
             Go B
@@ -198,7 +190,7 @@ describe('WorkbenchSplitShell', () => {
             onClick={() => {
               const detailEl = document.querySelector<HTMLElement>('[data-split-detail-scroll]')!;
               setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 1500 });
-              setRoute({ key: 'k1', detail: 'a', isPop: true });
+              setRoute({ key: 'clamp-k1', detail: 'a', isPop: true });
             }}
           >
             Back A
@@ -240,6 +232,75 @@ describe('WorkbenchSplitShell', () => {
     expect(detailEl.scrollTop).toBe(340);
   });
 
+  it('does not reset a 0-offset pane back to 0 when the user scrolls it while the sibling pane is still loading on POP', async () => {
+    function Harness() {
+      const [route, setRoute] = useState<{ key: string; detail: string; isPop: boolean; loaded: boolean }>({
+        key: 'zero-k1',
+        detail: 'a',
+        isPop: false,
+        loaded: true,
+      });
+      return (
+        <>
+          <button type="button" data-testid="go-b" onClick={() => setRoute({ key: 'zero-k2', detail: 'b', isPop: false, loaded: true })}>
+            Go B
+          </button>
+          <button type="button" data-testid="back-a-loading" onClick={() => setRoute({ key: 'zero-k1', detail: 'a', isPop: true, loaded: false })}>
+            Back A loading
+          </button>
+          <button type="button" data-testid="finish-a" onClick={() => setRoute({ key: 'zero-k1', detail: 'a', isPop: true, loaded: true })}>
+            Finish A
+          </button>
+          <WorkbenchSplitShell
+            splitAt="md"
+            columns="equal"
+            maxWidth="5xl"
+            isSplit
+            header={<h1>Contacts</h1>}
+            list={<div>List</div>}
+            detail={route.loaded ? <div data-detail-body="loaded">Full detail</div> : <div>Skeleton</div>}
+            detailOpen
+            historyKey={route.key}
+            isPop={route.isPop}
+            detailKey={route.detail}
+          />
+        </>
+      );
+    }
+
+    const { getByTestId } = render(<Harness />);
+    const listEl = document.querySelector<HTMLElement>('[data-split-list-scroll]')!;
+    const detailEl = document.querySelector<HTMLElement>('[data-split-detail-scroll]')!;
+    setScrollMetrics(listEl, { clientHeight: 500, scrollHeight: 1500 });
+    setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 1500 });
+
+    // On A: list stays at 0, detail scrolled to 300
+    listEl.scrollTop = 0;
+    detailEl.scrollTop = 300;
+    fireEvent.scroll(detailEl);
+
+    // Move to B
+    fireEvent.click(getByTestId('go-b'));
+    // Simulate returning to A while detail skeleton is short (maxScroll = 0)
+    setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 500 });
+    fireEvent.click(getByTestId('back-a-loading'));
+
+    // User manually scrolls the left list to 180 while detail is still loading
+    fireEvent.wheel(listEl, { deltaY: 180 });
+    listEl.scrollTop = 180;
+    fireEvent.scroll(listEl);
+
+    // Detail finishes loading and mutates the DOM -> MutationObserver fires
+    setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 1500 });
+    await act(async () => {
+      fireEvent.click(getByTestId('finish-a'));
+      await Promise.resolve();
+    });
+
+    expect(detailEl.scrollTop).toBe(300);
+    expect(listEl.scrollTop).toBe(180);
+  });
+
   it('forwards header wheel events to the column beneath clientX and listHeader wheel to the left column', () => {
     render(
       <WorkbenchSplitShell
@@ -263,28 +324,24 @@ describe('WorkbenchSplitShell', () => {
     setScrollMetrics(listEl, { clientHeight: 500, scrollHeight: 2000, left: 0, width: 420 });
     setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 2000, left: 420, width: 600 });
 
-    // Wheel over left side of header -> scrolls left column only
     const leftEvent = new WheelEvent('wheel', { deltaY: 120, clientX: 200, cancelable: true });
     headerEl.dispatchEvent(leftEvent);
     expect(leftEvent.defaultPrevented).toBe(true);
     expect(listEl.scrollTop).toBe(120);
     expect(detailEl.scrollTop).toBe(0);
 
-    // Wheel over right side of header -> scrolls detail column only
     const rightEvent = new WheelEvent('wheel', { deltaY: 180, clientX: 650, cancelable: true });
     headerEl.dispatchEvent(rightEvent);
     expect(rightEvent.defaultPrevented).toBe(true);
     expect(listEl.scrollTop).toBe(120);
     expect(detailEl.scrollTop).toBe(180);
 
-    // Wheel over pinned listHeader -> scrolls left column
     const listHeaderEvent = new WheelEvent('wheel', { deltaY: 80, clientX: 250, cancelable: true });
     listHeaderEl.dispatchEvent(listHeaderEvent);
     expect(listHeaderEvent.defaultPrevented).toBe(true);
     expect(listEl.scrollTop).toBe(200);
     expect(detailEl.scrollTop).toBe(180);
 
-    // Pinch-to-zoom (ctrlKey) -> ignored
     const pinch = new WheelEvent('wheel', { deltaY: 50, clientX: 200, ctrlKey: true, cancelable: true });
     headerEl.dispatchEvent(pinch);
     expect(pinch.defaultPrevented).toBe(false);
@@ -321,24 +378,20 @@ describe('WorkbenchSplitShell', () => {
     setScrollMetrics(listEl, { clientHeight: 500, scrollHeight: 2000 });
     setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 2000 });
 
-    // Default active pane is detail when detailOpen is true
     fireEvent.keyDown(window, { key: 'PageDown' });
     expect(detailEl.scrollTop).toBe(425);
     expect(listEl.scrollTop).toBe(0);
 
-    // Clicking / interacting with list shifts keyboard scrolling to list
     fireEvent.pointerDown(listEl);
     fireEvent.keyDown(window, { key: 'ArrowDown' });
     expect(listEl.scrollTop).toBe(48);
     expect(detailEl.scrollTop).toBe(425);
 
-    // Space scrolls down, Shift+Space scrolls up
     fireEvent.keyDown(window, { key: ' ' });
     expect(listEl.scrollTop).toBe(473);
     fireEvent.keyDown(window, { key: ' ', shiftKey: true });
     expect(listEl.scrollTop).toBe(48);
 
-    // Focus in an input or button MUST NOT be hijacked
     getByTestId('search-input').focus();
     fireEvent.keyDown(window, { key: ' ' });
     expect(listEl.scrollTop).toBe(48);
@@ -348,79 +401,80 @@ describe('WorkbenchSplitShell', () => {
     expect(listEl.scrollTop).toBe(48);
     getByTestId('add-btn').blur();
 
-    // Backgrounded route surface (e.g., behind Settings) MUST NOT handle keys
     rerender(<Harness active={false} />);
     fireEvent.keyDown(window, { key: 'PageDown' });
     expect(listEl.scrollTop).toBe(48);
   });
 
-  it('scrolls an off-screen deep-linked detail anchor into view without moving an already-visible head', () => {
-    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 0);
+  it('keeps deep-link detail anchoring pending across slow async thread loads until the target letter mounts', async () => {
+    vi.useFakeTimers();
     try {
       const anchor: SplitAnchorTarget = { attr: 'data-letter', value: 'l9' };
-      const { rerender } = render(
-        <WorkbenchSplitShell
-          splitAt="md"
-          columns="mail"
-          maxWidth="6xl"
-          isSplit
-          header={<h1>Mail</h1>}
-          list={<div>List</div>}
-          detail={
-            <div>
-              <div data-letter="l1">First</div>
-              <div data-letter="l9">Target</div>
-            </div>
-          }
-          detailOpen
-          historyKey="k-deep"
-          detailKey="l9"
-          detailAnchor={anchor}
-        />,
-      );
+      function Harness() {
+        const [loaded, setLoaded] = useState(false);
+        return (
+          <>
+            <button type="button" data-testid="mount-letter" onClick={() => setLoaded(true)}>
+              Load
+            </button>
+            <WorkbenchSplitShell
+              splitAt="md"
+              columns="mail"
+              maxWidth="6xl"
+              isSplit
+              header={<h1>Mail</h1>}
+              list={<div>List</div>}
+              detail={
+                loaded ? (
+                  <div>
+                    <div data-letter="l1">First</div>
+                    <div data-letter="l9">Target</div>
+                  </div>
+                ) : (
+                  <div>Loading skeleton…</div>
+                )
+              }
+              detailOpen
+              historyKey="deep-slow-k1"
+              detailKey="l9"
+              detailAnchor={anchor}
+            />
+          </>
+        );
+      }
 
+      const { getByTestId } = render(<Harness />);
       const detailEl = document.querySelector<HTMLElement>('[data-split-detail-scroll]')!;
-      const targetEl = document.querySelector<HTMLElement>('[data-letter="l9"]')!;
       setScrollMetrics(detailEl, { clientHeight: 400, scrollHeight: 1600, top: 100 });
-      // Target head sits below the fold at y = 920
-      targetEl.getBoundingClientRect = () => ({
-        top: 920,
-        bottom: 1080,
-        left: 420,
-        right: 900,
-        width: 480,
-        height: 160,
-        x: 420,
-        y: 920,
-        toJSON: () => ({}),
+
+      // Simulate a 3-second multi-page thread load before the target letter arrives.
+      await act(async () => {
+        vi.advanceTimersByTime(3000);
       });
 
-      // Re-trigger with a new deep-link key once metrics exist
-      rerender(
-        <WorkbenchSplitShell
-          splitAt="md"
-          columns="mail"
-          maxWidth="6xl"
-          isSplit
-          header={<h1>Mail</h1>}
-          list={<div>List</div>}
-          detail={
-            <div>
-              <div data-letter="l1">First</div>
-              <div data-letter="l9">Target</div>
-            </div>
-          }
-          detailOpen
-          historyKey="k-deep-2"
-          detailKey="l9-deep"
-          detailAnchor={anchor}
-        />,
-      );
-
-      // 920 - 100 (pane top) - 12 (breathing room) = 808
-      expect(detailEl.scrollTop).toBe(808);
+      // Now mount the target letter off-screen below the fold at y = 920.
+      const origGetBounding = Element.prototype.getBoundingClientRect;
+      const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+        if (this === detailEl) {
+          return { top: 100, bottom: 500, left: 420, right: 900, width: 480, height: 400, x: 420, y: 100, toJSON: () => ({}) };
+        }
+        if (this.getAttribute('data-letter') === 'l9') {
+          return { top: 920, bottom: 1080, left: 420, right: 900, width: 480, height: 160, x: 420, y: 920, toJSON: () => ({}) };
+        }
+        return origGetBounding.call(this);
+      });
+      try {
+        await act(async () => {
+          fireEvent.click(getByTestId('mount-letter'));
+          await Promise.resolve();
+        });
+        // 920 - 100 (pane top) - 12 (breathing room) = 808
+        expect(detailEl.scrollTop).toBe(808);
+      } finally {
+        rectSpy.mockRestore();
+      }
     } finally {
-      rafSpy.mockRestore();
+      vi.useRealTimers();
     }
   });
 });

@@ -92,7 +92,6 @@ export interface WorkbenchSplitShellProps {
 }
 
 const RESTORE_TIMEOUT_MS = 2500;
-const ANCHOR_TIMEOUT_MS = 1200;
 
 function writePaneScrollTop(pane: HTMLElement, nextTop: number): void {
   const max = Math.max(0, pane.scrollHeight - pane.clientHeight);
@@ -370,6 +369,15 @@ export function WorkbenchSplitShell({
     // 1. Browser Back / Forward (`POP`) with a saved snapshot: restore BOTH columns.
     const saved = isPop && historyKey ? readSplitScroll(historyKey) : undefined;
     if (saved !== undefined) {
+      // Apply zero offsets once up front so subsequent observer callbacks while the
+      // sibling pane finishes loading never undo manual scrolling on a 0-offset pane.
+      if (saved.listTop === 0 && listEl.scrollTop !== 0) {
+        listEl.scrollTop = 0;
+      }
+      if (detailEl && saved.detailTop === 0 && detailEl.scrollTop !== 0) {
+        detailEl.scrollTop = 0;
+      }
+
       let listPending = saved.listTop > 0;
       let detailPending = Boolean(detailEl && saved.detailTop > 0);
       restoringListRef.current = listPending;
@@ -383,19 +391,13 @@ export function WorkbenchSplitShell({
             listPending = false;
             restoringListRef.current = false;
           }
-        } else if (saved.listTop === 0 && listEl.scrollTop !== 0) {
-          listEl.scrollTop = 0;
         }
-        if (detailEl) {
-          if (detailPending) {
-            detailEl.scrollTop = saved.detailTop;
-            const maxDetail = Math.max(0, detailEl.scrollHeight - detailEl.clientHeight);
-            if (maxDetail >= saved.detailTop - 1) {
-              detailPending = false;
-              restoringDetailRef.current = false;
-            }
-          } else if (saved.detailTop === 0 && detailEl.scrollTop !== 0) {
-            detailEl.scrollTop = 0;
+        if (detailEl && detailPending) {
+          detailEl.scrollTop = saved.detailTop;
+          const maxDetail = Math.max(0, detailEl.scrollHeight - detailEl.clientHeight);
+          if (maxDetail >= saved.detailTop - 1) {
+            detailPending = false;
+            restoringDetailRef.current = false;
           }
         }
         if (!listPending && !detailPending) {
@@ -476,18 +478,21 @@ export function WorkbenchSplitShell({
       }
 
       // Deep-link anchor inside the detail pane (e.g. `?open=<olderLetterId>`):
-      // wait briefly for async thread content to mount, stop immediately on user input.
+      // stay pending while sequential fetches load the thread, cancelling only once
+      // anchored, on user interaction, or on navigation/unmount.
       if (detailAnchorAttr && detailAnchorValue && detailEl && (isFirstRun || detailChanged)) {
         const anchor: SplitAnchorTarget = { attr: detailAnchorAttr, value: detailAnchorValue };
         let stopped = false;
         const tryAnchor = () => {
-          if (stopped || detailEl.scrollTop > 0) return;
+          if (stopped) return;
+          if (detailEl.scrollTop > 0) {
+            stop();
+            return;
+          }
           const target = findAnchorElement(detailEl, anchor);
           if (!target) return;
           if (scrollChildIntoPane(detailEl, target, 'head')) {
-            stopped = true;
-            observer?.disconnect();
-            mutation?.disconnect();
+            stop();
           }
         };
         const stop = () => {
@@ -501,14 +506,12 @@ export function WorkbenchSplitShell({
         mutation?.observe(detailEl, { childList: true, subtree: true });
         tryAnchor();
         const frame = requestAnimationFrame(tryAnchor);
-        const timer = window.setTimeout(stop, ANCHOR_TIMEOUT_MS);
         for (const evt of USER_INTERRUPT_EVENTS) {
           detailEl.addEventListener(evt, stop, { passive: true, capture: true });
         }
         cleanups.push(() => {
           stopped = true;
           cancelAnimationFrame(frame);
-          window.clearTimeout(timer);
           observer?.disconnect();
           mutation?.disconnect();
           for (const evt of USER_INTERRUPT_EVENTS) {
@@ -518,39 +521,41 @@ export function WorkbenchSplitShell({
       }
 
       // Initial deep-link anchor inside the left list (e.g. arriving directly at `?view=mail&open=<id>`):
-      // bring the highlighted row into view once if it sits below the fold, never fighting manual scroll.
+      // stay pending until rows load, cancelling on first user interaction or navigation.
       if (listAnchorAttr && listAnchorValue && !listAnchoredOnceRef.current && listEl.scrollTop === 0) {
         const anchor: SplitAnchorTarget = { attr: listAnchorAttr, value: listAnchorValue };
         let stopped = false;
         const tryListAnchor = () => {
-          if (stopped || listEl.scrollTop > 0) {
-            stopped = true;
+          if (stopped) return;
+          if (listEl.scrollTop > 0) {
+            stop();
             return;
           }
           const target = findAnchorElement(listEl, anchor);
           if (!target) return;
           if (scrollChildIntoPane(listEl, target, 'nearest')) {
             listAnchoredOnceRef.current = true;
-            stopped = true;
-            mutation?.disconnect();
+            stop();
           }
         };
         const stop = () => {
           stopped = true;
+          observer?.disconnect();
           mutation?.disconnect();
         };
+        const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(tryListAnchor);
         const mutation = typeof MutationObserver === 'undefined' ? null : new MutationObserver(tryListAnchor);
+        observer?.observe(listEl);
         mutation?.observe(listEl, { childList: true, subtree: true });
         tryListAnchor();
         const frame = requestAnimationFrame(tryListAnchor);
-        const timer = window.setTimeout(stop, ANCHOR_TIMEOUT_MS);
         for (const evt of USER_INTERRUPT_EVENTS) {
           listEl.addEventListener(evt, stop, { passive: true, capture: true });
         }
         cleanups.push(() => {
           stopped = true;
           cancelAnimationFrame(frame);
-          window.clearTimeout(timer);
+          observer?.disconnect();
           mutation?.disconnect();
           for (const evt of USER_INTERRUPT_EVENTS) {
             listEl.removeEventListener(evt, stop, true);
