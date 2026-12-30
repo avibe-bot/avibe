@@ -15,17 +15,28 @@ def _unique(pairs: list) -> dict:
     return value
 
 
-def _enabled(raw: str) -> bool:
+def _enabled(raw: str) -> bool | None:
+    """What it says, None where it cannot be read."""
     try:
         value = json.loads(raw, object_pairs_hook=_unique, parse_constant=int)
-        return isinstance(value, dict) and value.get("enabled") is True
     except (TypeError, ValueError, RecursionError):
-        return False
+        return None
+    said = value.get("enabled") if isinstance(value, dict) else None
+    return said if isinstance(said, bool) else None
 
 
 def enabled_switches(conn: Connection, keys: set[str]) -> set[str]:
     """One indexed lookup for the requested keys; a malformed setting disables only itself."""
+    return _those(conn, keys, True)
+
+
+def switched_off(conn: Connection, keys: set[str]) -> set[str]:
+    """Those of them somebody has switched off, for what is on by default. A malformed setting says nothing."""
+    return _those(conn, keys, False)
+
+
+def _those(conn: Connection, keys: set[str], said: bool) -> set[str]:
     if not keys:
         return set()
     rows = conn.execute(select(state_meta.c.key, state_meta.c.value_json).where(state_meta.c.key.in_(keys)))
-    return {key for key, raw in rows if _enabled(raw)}
+    return {key for key, raw in rows if _enabled(raw) is said}

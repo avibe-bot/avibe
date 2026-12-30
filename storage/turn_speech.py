@@ -9,16 +9,19 @@ from sqlalchemy.engine import Connection
 from modules.agents.catalog import NATIVE_CLI_BACKENDS
 from storage.agent_session_rows import is_bot_session, is_partner_topic
 from storage.models import agent_messages, agent_sessions, message_deliveries, messages, runtime_records, session_turns, state_meta
-from storage.state_switches import enabled_switches
+from storage.state_switches import enabled_switches, switched_off
 
 
-#: The final message is a slip for the system (``core.closing_slip``). Internal, read with the rest when a Turn starts; off,
-#: the prompt is what it was. That lost words come back once does not hang on it.
+#: On for everybody since 3.2.15, after a day on the owner's machine each: speaking by ``vibe send`` in every Session of the Web,
+#: whatever program runs it, and the closing slip. A key only switches it off, and is the way back for one version.
+
+#: The final message is a slip for the system (``core.closing_slip``). Read with the rest when a Turn starts; off, the prompt is
+#: what it was. That lost words come back once does not hang on it.
 _SLIP = 'experimental.closing_slip'
-#: Holds back the Sessions that are no partner until their words are proven. It goes out together with the old way.
+#: The Sessions that are no partner. It goes out together with the old way.
 _EVERY_SESSION = 'experimental.speaks_by_send.every_session'
-#: Each of the other backends has a key of its own until it has been tried with its real program. One that is not here has
-#: no shell of ours, or takes its prompt only once, and keeps its final message.
+#: Each of the other backends has a key of its own. One that is not here has no shell of ours, or takes its prompt only once, and
+#: keeps its final message.
 OTHER_BACKENDS = NATIVE_CLI_BACKENDS
 _BACKEND = 'experimental.speaks_by_send.backend.'
 #: A Session whose chat is in a chat app says its words there. A key of its own until that has been tried with a real app.
@@ -38,7 +41,7 @@ def _ready() -> bool:
 
 
 def slip_enabled(conn: Connection) -> bool:
-    return _SLIP in enabled_switches(conn, {_SLIP})
+    return _SLIP not in switched_off(conn, {_SLIP})
 
 
 def set_slip(conn: Connection, enabled: bool) -> None:
@@ -52,7 +55,7 @@ def set_slip(conn: Connection, enabled: bool) -> None:
 
 
 def backend_speaks(conn: Connection, backend: str) -> bool:
-    return backend == 'vibey' or backend in OTHER_BACKENDS and bool(enabled_switches(conn, {_BACKEND + backend}))
+    return backend == 'vibey' or backend in OTHER_BACKENDS and not switched_off(conn, {_BACKEND + backend})
 
 
 def set_backend(conn: Connection, backend: str, enabled: bool) -> None:
@@ -92,8 +95,7 @@ def set_every_session(conn: Connection, enabled: bool) -> None:
 def every_session(conn: Connection) -> bool:
     from storage import topic_list_setting
 
-    # Its own key first: while it is off, every message of an ordinary chat pays for this one read and no more.
-    return _EVERY_SESSION in enabled_switches(conn, {_EVERY_SESSION}) and topic_list_setting.enabled(conn)
+    return _EVERY_SESSION not in switched_off(conn, {_EVERY_SESSION}) and topic_list_setting.enabled(conn)
 
 
 def held_back(conn: Connection, session_id: str) -> bool:
@@ -102,7 +104,7 @@ def held_back(conn: Connection, session_id: str) -> bool:
     The name alone does not tell: ``ses_vibey`` can be an ordinary chat of the Agent vibey. Only such names ask the catalog.
     """
     return (not (is_partner_topic(session_id) or is_bot_session(conn, session_id))
-            and _EVERY_SESSION not in enabled_switches(conn, {_EVERY_SESSION}))
+            and bool(switched_off(conn, {_EVERY_SESSION})))
 
 
 def in_web_chat(conn, session_id) -> bool:
