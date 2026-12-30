@@ -24,7 +24,7 @@ from config.atomic_io import read_snapshot, write_atomic
 from config.credential_fields import BY_KEY, FIELDS, CredentialField, mask_secret_value, valid_generation
 from config.v2_config import (
     AntigravityConfig, V2Config, VibeCloudRemoteAccessConfig, config_file_lock, config_file_locked,
-    config_recovery_refusal, try_config_file_lock,
+    config_recovery_refusal, own_config_copies, try_config_file_lock,
 )
 from vibe.avault_agent import AvaultAgentAuthorizationRequiredError, AvaultAgentError
 
@@ -993,6 +993,44 @@ def _migrate_remote(store: SystemSecretStore, cloud: VibeCloudRemoteAccessConfig
             config.save(store.config_path)
 
 
+_old_copies_blanked = False
+
+
+def _blank_old_copies(config: V2Config, path: Path) -> None:
+    """Take the moved values out of the older copies of ``config.json`` that Avibe itself wrote; the rest of a copy stays.
+
+    Only once a later start has opened them: on the day of the move a copy may still be the way back.
+    """
+    global _old_copies_blanked
+    from vibe.runtime import process_create_time
+
+    started = process_create_time(os.getpid())
+    if _old_copies_blanked or not started or not config.remote_access.vibe_cloud.has_sealed_credentials():
+        return
+    if (paths.get_remote_access_key_dir() / "machine.key").stat().st_mtime >= started:
+        return
+    cloud, status = resolve_remote_access(config, bypass_agent=True)
+    if status.error:
+        return
+    values = [json.dumps(value, ensure_ascii=ascii).encode()
+              for item in REMOTE_FIELDS if (value := getattr(cloud, item.field)) for ascii in (True, False)]
+    blanked = 0
+    for copy_path in own_config_copies(path):
+        info = copy_path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            continue
+        old = new = copy_path.read_bytes()  # As bytes: a copy of a damaged file is not JSON, and holds them all the same.
+        for value in values:
+            new = new.replace(value, b'""')
+        if new != old:
+            write_atomic(copy_path, new, mode=stat.S_IMODE(info.st_mode))
+            os.utime(copy_path, ns=(info.st_atime_ns, info.st_mtime_ns))
+            blanked += 1
+    _old_copies_blanked = True
+    if blanked:
+        logger.info("Remote access credentials blanked in older copies of the settings: %d", blanked)
+
+
 def maintain_config_credentials(cancel_event=None) -> bool:
     """Service-owned worker pass. False means readiness needs another check."""
     from vibe.runtime import service_credential_migration_ready
@@ -1053,4 +1091,8 @@ def maintain_config_credentials(cancel_event=None) -> bool:
             store.gc_unreferenced_envelopes(grace_seconds=600)
         except Exception:
             logger.info("System credential cleanup deferred")
+        try:
+            _blank_old_copies(V2Config.load(store.config_path, recover=False), store.config_path)
+        except Exception:
+            logger.info("Older copies of the settings keep their remote access credentials for now")
     return True

@@ -1508,6 +1508,12 @@ def config_recovery_refusal(config: object, *sections: str) -> Optional[str]:
     return guard.scope_refusal(sections)
 
 
+def own_config_copies(path: Path) -> list[Path]:
+    """The copies ``_backup_config_file`` wrote beside ``path``, and no file that somebody else named."""
+    name = re.compile(re.escape(path.name) + r"\.bak-[a-z]+(-[a-z]+)*-[0-9]{20}")
+    return sorted(copy for copy in path.parent.glob(f"{path.name}.bak-*") if name.fullmatch(copy.name))
+
+
 def _backup_config_file(
     path: Path,
     label: str,
