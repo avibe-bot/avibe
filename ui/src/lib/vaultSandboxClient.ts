@@ -216,15 +216,19 @@ function diagnosticFlowForSandboxOp(op: VaultSandboxOp): VaultPasskeyDiagnosticF
   }
 }
 // Cancels that an in-app failure produces too, so they count toward the same in-a-row rule as a
-// passkey cancel: the protected seed-phrase window turns every WebAuthn refusal into its own cancel,
-// and a window this page reserved that the sandbox never loads into ends, at the frame's pairing
-// timeout, as a closed window. That window is still open then (the app gives up on it only later);
-// one that reads closed was closed by the user or declined by the app while it was not in front,
-// and either is a plain cancel: trying again works.
-function cancelMayBeFailure(op: VaultSandboxOp, reserved: ReservedWindow | undefined, error: unknown): boolean {
+// passkey cancel: the protected seed-phrase window turns every WebAuthn refusal into its own cancel.
+function cancelMayBeFailure(op: VaultSandboxOp, error: unknown): boolean {
   const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
-  return (op === PROTECTED_HD_OP && code === 'authorization_cancelled')
-    || (reserved !== undefined && code === 'authorization_window_closed' && !reserved.windowClosed());
+  return op === PROTECTED_HD_OP && code === 'authorization_cancelled';
+}
+
+// A reserved window that is still open when the sandbox iframe reports `authorization_window_closed`
+// never paired and was never closed by the user (one that reads closed was closed by the user or
+// declined by the app while it was not in front). Close the lingering popup and switch to the
+// browser on the first occurrence instead of waiting for two stalls.
+function openWindowPairingFailed(reserved: ReservedWindow | undefined, error: unknown): boolean {
+  const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
+  return reserved !== undefined && code === 'authorization_window_closed' && !reserved.windowClosed();
 }
 
 // Steps that end early once their reserved window has closed and no answer came within the grace,
@@ -488,6 +492,10 @@ type ReservedWindow = VaultAuthorizationWindow & {
   assertOpen: () => void;
   /** The window itself reads closed: the user closed it, or the app declined to show it. */
   windowClosed: () => boolean;
+  /** Subscribe to the 10 s `about:blank` stalled-load watchdog for this window. */
+  onLoadStalled: (listener: (error: VaultSandboxError) => void) => () => void;
+  /** Non-null once the stalled-load watchdog has fired and closed this window. */
+  stalledError: () => VaultSandboxError | null;
 };
 const authorizationWindows = new Map<string, ReservedWindow>();
 let singleton: Promise<VaultSandboxClient> | null = null;
@@ -525,6 +533,8 @@ function randomId(): string {
 export type VaultAuthorizationWindow = {
   id: string;
   close: () => void;
+  /** Whether the underlying popup window itself reports closed. */
+  windowClosed?: () => boolean;
   /**
    * Detaches this still-open popup from Sandbox #1 so `resetVaultSandboxClient()` does not close
    * it, then returns a launcher that hops the SAME popup through `about:blank` to unload Sandbox #1
@@ -577,12 +587,22 @@ function showWindowLoading(popup: Window): void {
 const COLD_BLANK_UNLOAD_POLL_MS = 15;
 const COLD_BLANK_UNLOAD_FALLBACK_MS = 2_000;
 const COLD_BLANK_UNLOAD_LOADING_MAX_MS = 5_000;
+const AUTHORIZATION_WINDOW_LOAD_TIMEOUT_MS = 10_000;
+const AUTHORIZATION_WINDOW_LOAD_POLL_MS = 250;
 
 function isPopupClosed(popup: Window): boolean {
   try {
     return popup.closed;
   } catch {
     return true;
+  }
+}
+
+function isSameOriginAboutBlank(popup: Window): boolean {
+  try {
+    return popup.location.href === 'about:blank';
+  } catch {
+    return false;
   }
 }
 
@@ -719,14 +739,63 @@ function bindAuthorizationPopup(popup: Window, forceDocumentReload: boolean): Re
   }
   let closed = false;
   let detached = false;
+  let loadStallError: VaultSandboxError | null = null;
+  const loadStallListeners = new Set<(error: VaultSandboxError) => void>();
+  let loadPollTimer: number | null = null;
+  let loadDeadlineTimer: number | null = null;
+  const stopLoadWatchdog = (): void => {
+    if (loadPollTimer !== null) {
+      window.clearInterval(loadPollTimer);
+      loadPollTimer = null;
+    }
+    if (loadDeadlineTimer !== null) {
+      window.clearTimeout(loadDeadlineTimer);
+      loadDeadlineTimer = null;
+    }
+  };
   const windowClosed = (): boolean => isPopupClosed(popup);
   const close = (): void => {
+    stopLoadWatchdog();
+    loadStallListeners.clear();
     closed = true;
     authorizationWindows.delete(id);
     windowController.abort();
     if (detached) return;
     try { if (!popup.closed) popup.close(); } catch { /* Already closed. */ }
   };
+  const startLoadWatchdog = (): void => {
+    if (closed || detached || windowClosed() || !isSameOriginAboutBlank(popup)) return;
+    stopLoadWatchdog();
+    const isDisarmed = (): boolean => {
+      if (closed || detached || windowClosed() || !isSameOriginAboutBlank(popup)) {
+        stopLoadWatchdog();
+        return true;
+      }
+      return false;
+    };
+    loadPollTimer = window.setInterval(() => {
+      isDisarmed();
+    }, AUTHORIZATION_WINDOW_LOAD_POLL_MS);
+    loadDeadlineTimer = window.setTimeout(() => {
+      if (isDisarmed()) return;
+      const err = new VaultSandboxError('authorization_window_stalled', 'The secure window did not load in time', true);
+      loadStallError = err;
+      const listeners = [...loadStallListeners];
+      close();
+      for (const listener of listeners) listener(err);
+    }, AUTHORIZATION_WINDOW_LOAD_TIMEOUT_MS);
+  };
+  const onLoadStalled = (listener: (error: VaultSandboxError) => void): (() => void) => {
+    if (loadStallError) {
+      listener(loadStallError);
+      return () => {};
+    }
+    loadStallListeners.add(listener);
+    return () => {
+      loadStallListeners.delete(listener);
+    };
+  };
+  const stalledError = (): VaultSandboxError | null => loadStallError;
   const assertOpen = (): void => {
     if (closed || detached || windowClosed() || generation !== clientGeneration) {
       throw new VaultSandboxError('sandbox_reset', 'Sandbox authorization was cancelled', true);
@@ -747,7 +816,9 @@ function bindAuthorizationPopup(popup: Window, forceDocumentReload: boolean): Re
     url.search = '';
     url.hash = new URLSearchParams({ mode: 'authorize', id, ...getVaultSandboxAppearance() }).toString();
     popup.location.replace(url.toString());
+    startLoadWatchdog();
   }).catch((error: unknown) => {
+    stopLoadWatchdog();
     windowController.abort();
     const cancelled = closed || detached || windowClosed() || generation !== clientGeneration;
     if (!detached) {
@@ -761,6 +832,8 @@ function bindAuthorizationPopup(popup: Window, forceDocumentReload: boolean): Re
   void ready.catch(() => undefined); // The eventual RPC observes this rejection.
   const detachForColdReload = (): (() => VaultAuthorizationWindow | null) | null => {
     if (closed || detached || windowClosed()) return null;
+    stopLoadWatchdog();
+    loadStallListeners.clear();
     detached = true;
     authorizationWindows.delete(id);
     windowController.abort();
@@ -769,7 +842,16 @@ function bindAuthorizationPopup(popup: Window, forceDocumentReload: boolean): Re
       return bindAuthorizationPopup(popup, true);
     };
   };
-  const handle: ReservedWindow = { id, close, ready, assertOpen, windowClosed, detachForColdReload };
+  const handle: ReservedWindow = {
+    id,
+    close,
+    ready,
+    assertOpen,
+    windowClosed,
+    onLoadStalled,
+    stalledError,
+    detachForColdReload,
+  };
   authorizationWindows.set(id, handle);
   return handle;
 }
@@ -1327,9 +1409,11 @@ export class VaultSandboxClient {
           });
         }
       }
+      const openPairingFailed = openWindowPairingFailed(reserved, error);
+      if (openPairingFailed) reserved?.close();
       if (op === 'setup' && code === 'setup_window_closed' && canRunDesktopVaultPasskey()) {
         reportVaultPasskeyHandoff('setup', 'present', code);
-      } else if (recordVaultPasskeyOutcome(error, cancelMayBeFailure(op, reserved, error))) {
+      } else if (recordVaultPasskeyOutcome(error, cancelMayBeFailure(op, error), openPairingFailed)) {
         const operation = op === 'setup' || op === 'unlock' ? op : op === 'seal' ? 'static_seal' : 'approval';
         if (op !== 'seal' || staticSeal) {
           reportVaultPasskeyHandoff(operation, stage, code);
@@ -1347,15 +1431,19 @@ export class VaultSandboxClient {
     options: { timeoutMs?: number; interactive?: boolean; authorizationWindow?: string },
     onDispatch?: () => void,
   ): Promise<T> {
+    const authorization = options.authorizationWindow ? authorizationWindows.get(options.authorizationWindow) : undefined;
+    if (options.authorizationWindow && !authorization) {
+      throw new VaultSandboxError('sandbox_reset', 'Sandbox authorization window is no longer available', true);
+    }
     await this.readyPromise;
     this.assertLive();
-    if (options.authorizationWindow) {
-      const authorization = authorizationWindows.get(options.authorizationWindow);
-      if (!authorization) throw new VaultSandboxError('sandbox_reset', 'Sandbox authorization window is no longer available', true);
+    if (authorization) {
       await authorization.ready;
+      const stalled = authorization.stalledError();
+      if (stalled) throw stalled;
       authorization.assertOpen();
       this.assertLive();
-      if (authorizationWindows.get(options.authorizationWindow) !== authorization) {
+      if (authorizationWindows.get(options.authorizationWindow!) !== authorization) {
         throw new VaultSandboxError('sandbox_reset', 'Sandbox authorization was cancelled', true);
       }
     }
@@ -1417,8 +1505,20 @@ export class VaultSandboxClient {
         pending.reject(error instanceof Error ? error : new Error('Sandbox message could not be sent'));
       }
     }
-    const authorization = options.authorizationWindow ? authorizationWindows.get(options.authorizationWindow) : undefined;
-    if (authorization && ENDS_WITH_ITS_WINDOW.has(op)) this.endWhenWindowCloses(id, authorization, promise);
+    const activeAuthorization = options.authorizationWindow ? authorizationWindows.get(options.authorizationWindow) : undefined;
+    if (activeAuthorization) {
+      const stopStall = activeAuthorization.onLoadStalled((stallError) => {
+        const pending = this.pending.get(id);
+        if (!pending || this.modalVisible) return;
+        window.clearTimeout(pending.timer);
+        this.pending.delete(id);
+        this.interactiveRequests.delete(id);
+        if (this.pending.size === 0 && this.modalVisible) this.setModalVisible(false);
+        pending.reject(stallError);
+      });
+      promise.then(stopStall, stopStall);
+      if (ENDS_WITH_ITS_WINDOW.has(op)) this.endWhenWindowCloses(id, activeAuthorization, promise);
+    }
     return promise;
   }
 

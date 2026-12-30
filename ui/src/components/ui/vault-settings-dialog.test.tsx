@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 
 import { createInstance } from 'i18next';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { VaultPasskeyStatus, VaultSettingsResult } from '@/context/ApiContext';
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
+import { recordVaultPasskeyOutcome } from '@/lib/vaultBrowserHandoff';
 import { notifyVaultPasskeyStatusChanged } from '@/lib/vaultPasskeys';
 import { getVaultSandboxPolicy } from '@/lib/vaultSandboxPolicy';
 
@@ -209,6 +210,7 @@ beforeEach(() => {
   reconcilePasskeyChangeCommit.mockReset();
   runPasskeyChangeStep1.mockReset();
   runPasskeyChangeStep2.mockReset();
+  runTwoPasskeysSingleWindowFlow.mockReset();
   openVaultsInBrowser.mockReset();
 });
 
@@ -1538,6 +1540,210 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     });
     expect(strictSwitch.getAttribute('aria-checked')).toBe('true');
     expect(getVaultSandboxPolicy().strictApprovals).toBe(true);
+  });
+
+  it('runs Add, Change, and inline Open it now in-app on a signed macOS Desktop App (__AVIBE_DESKTOP_VAULT_PASSKEY__ = true)', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    (window as unknown as { __AVIBE_DESKTOP_SHELL__?: boolean }).__AVIBE_DESKTOP_SHELL__ = true;
+    (window as unknown as { __AVIBE_DESKTOP_VAULT_PASSKEY__?: boolean }).__AVIBE_DESKTOP_VAULT_PASSKEY__ = true;
+
+    const singleKeyStatus: VaultPasskeyStatus = {
+      configured: true,
+      protected_count: 2,
+      key_count: 1,
+      max_keys: 2,
+      keys: [KEY_ONEPW],
+      can_add: true,
+      can_change: true,
+      can_reset: false,
+      is_owner: true,
+      legacy: false,
+    };
+    api.getVaultSettings.mockResolvedValue(settingsResponse(singleKeyStatus));
+    runTwoPasskeysSingleWindowFlow.mockResolvedValue({
+      ok: false,
+      stage: 'before-create',
+      reason: 'cancelled',
+    });
+
+    await renderDialog('zh');
+    const addBtn = await screen.findByRole('button', { name: zh.vaults.settings.passkey.addSecond });
+    expect(screen.queryByText('在浏览器中添加')).toBeNull();
+    fireEvent.click(addBtn);
+    await waitFor(() => expect(runTwoPasskeysSingleWindowFlow).toHaveBeenCalledTimes(1));
+    expect(openVaultsInBrowser).not.toHaveBeenCalled();
+
+    const changeBtn = screen.getByRole('button', { name: zh.vaults.settings.passkey.change });
+    fireEvent.click(changeBtn);
+    await waitFor(() => expect(runTwoPasskeysSingleWindowFlow).toHaveBeenCalledTimes(2));
+    expect(openVaultsInBrowser).not.toHaveBeenCalled();
+    cleanup();
+
+    // Inline Open it now also renders and runs in-app when revoke_rollback_pending is true.
+    api.getVaultSettings.mockResolvedValue(settingsResponse({
+      ...singleKeyStatus,
+      revoke_rollback_pending: true,
+      can_add: false,
+      can_change: false,
+    }));
+    await renderDialog('zh');
+    const openNowBtn = await screen.findByRole('button', { name: zh.vaults.settings.passkey.openNow });
+    fireEvent.click(openNowBtn);
+    await waitFor(() => expect(vault.unlockPasskey).toHaveBeenCalledTimes(1));
+    expect(openVaultsInBrowser).not.toHaveBeenCalled();
+  });
+
+  it('keeps Add label as addSecond and hands off Add and Change to browser on a non-capable Desktop App', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    (window as unknown as { __AVIBE_DESKTOP_SHELL__?: boolean }).__AVIBE_DESKTOP_SHELL__ = true;
+
+    const singleKeyStatus: VaultPasskeyStatus = {
+      configured: true,
+      protected_count: 2,
+      key_count: 1,
+      max_keys: 2,
+      keys: [KEY_ONEPW],
+      can_add: true,
+      can_change: true,
+      can_reset: false,
+      is_owner: true,
+      legacy: false,
+    };
+    api.getVaultSettings.mockResolvedValue(settingsResponse(singleKeyStatus));
+
+    await renderDialog('zh');
+    const addBtn = await screen.findByRole('button', { name: zh.vaults.settings.passkey.addSecond });
+    fireEvent.click(addBtn);
+    expect(openVaultsInBrowser).toHaveBeenCalledWith({ kind: 'passkey-add' });
+
+    const changeBtn = screen.getByRole('button', { name: zh.vaults.settings.passkey.change });
+    fireEvent.click(changeBtn);
+    expect(openVaultsInBrowser).toHaveBeenCalledWith({ kind: 'passkey-change' });
+    expect(runTwoPasskeysSingleWindowFlow).not.toHaveBeenCalled();
+  });
+
+  it('verify_window_needed opens VaultPasskeyChangeVerifyView (mode add), completes Step 3 with new-key highlight, and cancels cleanly leaving Key 1 untouched', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    const singleKeyStatus: VaultPasskeyStatus = {
+      configured: true,
+      protected_count: 2,
+      key_count: 1,
+      max_keys: 2,
+      keys: [KEY_ONEPW],
+      can_add: true,
+      can_change: true,
+      can_reset: false,
+      is_owner: true,
+      legacy: false,
+    };
+    const twoKeyAfter: VaultPasskeyStatus = {
+      ...singleKeyStatus,
+      key_count: 2,
+      can_add: false,
+      keys: [
+        KEY_ONEPW,
+        {
+          ...KEY_ONEPW,
+          id: 'vaf_new_2',
+          provider_id: 'apple_passwords',
+          created_at: '2026-12-30T10:00:00Z',
+        },
+      ],
+    };
+    const stagedAdd = {
+      ...STAGED_PAYLOAD,
+      rotationId: 'rot_add_focus_1',
+      mode: 'add' as const,
+      newProviderId: 'apple_passwords',
+    };
+
+    // 1. Complete Step 3 from VaultPasskeyChangeVerifyView -> highlights new key and applies wrapMeta.
+    api.getVaultSettings.mockResolvedValue(settingsResponse(singleKeyStatus));
+    runTwoPasskeysSingleWindowFlow.mockResolvedValueOnce({
+      ok: false,
+      stage: 'after-create',
+      reason: 'verify_window_needed',
+      staged: stagedAdd,
+    });
+    runPasskeyChangeStep2.mockResolvedValueOnce({
+      ok: true,
+      changed: true,
+      wrapMeta: stagedAdd.stagedNewWrapMeta,
+      passkey: twoKeyAfter,
+    });
+
+    await renderDialog('zh');
+    fireEvent.click(await screen.findByRole('button', { name: zh.vaults.settings.passkey.addSecond }));
+
+    expect(await screen.findByText(zh.vaults.settings.passkey.changeDialog.verifySubtitle)).toBeTruthy();
+    expect(screen.queryByText(zh.vaults.settings.passkey.changeDialog.step2)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: zh.vaults.settings.passkey.changeDialog.verifyAction }));
+
+    expect(await screen.findByText(zh.vaults.settings.passkey.addedBadge)).toBeTruthy();
+    expect(screen.getByText(zh.vaults.settings.passkey.noteAdded)).toBeTruthy();
+    expect(applyPasskeyChangedState).toHaveBeenCalledWith(stagedAdd.stagedNewWrapMeta);
+    cleanup();
+
+    // 2. Cancel from VaultPasskeyChangeVerifyView -> sends /cancel and leaves Key 1 untouched with post-create note.
+    api.cancelVaultPasskeyChange.mockResolvedValueOnce({ ok: true, cancelled: true, passkey: singleKeyStatus });
+    runTwoPasskeysSingleWindowFlow.mockResolvedValueOnce({
+      ok: false,
+      stage: 'after-create',
+      reason: 'verify_window_needed',
+      staged: stagedAdd,
+    });
+
+    await renderDialog('zh');
+    fireEvent.click(await screen.findByRole('button', { name: zh.vaults.settings.passkey.addSecond }));
+    expect(await screen.findByText(zh.vaults.settings.passkey.changeDialog.verifySubtitle)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: zh.vaults.settings.passkey.changeDialog.cancel }));
+
+    expect(await screen.findByText(zh.vaults.settings.passkey.noteAddInterruptedCreated)).toBeTruthy();
+    expect(api.cancelVaultPasskeyChange).toHaveBeenCalledWith({ rotation_id: stagedAdd.rotationId });
+  });
+
+  it('browser_fallback switches Settings reactively to show the fallback note and sends the next Add click to the browser', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    (window as unknown as { __AVIBE_DESKTOP_SHELL__?: boolean }).__AVIBE_DESKTOP_SHELL__ = true;
+    (window as unknown as { __AVIBE_DESKTOP_VAULT_PASSKEY__?: boolean }).__AVIBE_DESKTOP_VAULT_PASSKEY__ = true;
+
+    const singleKeyStatus: VaultPasskeyStatus = {
+      configured: true,
+      protected_count: 2,
+      key_count: 1,
+      max_keys: 2,
+      keys: [KEY_ONEPW],
+      can_add: true,
+      can_change: true,
+      can_reset: false,
+      is_owner: true,
+      legacy: false,
+    };
+    api.getVaultSettings.mockResolvedValue(settingsResponse(singleKeyStatus));
+    runTwoPasskeysSingleWindowFlow.mockImplementationOnce(async () => {
+      act(() => {
+        recordVaultPasskeyOutcome({ code: 'authorization_window_stalled' });
+      });
+      return {
+        ok: false,
+        stage: 'before-create',
+        reason: 'browser_fallback',
+        code: 'authorization_window_stalled',
+      };
+    });
+
+    await renderDialog('zh');
+    const addBtn = await screen.findByRole('button', { name: zh.vaults.settings.passkey.addSecond });
+    fireEvent.click(addBtn);
+
+    // Settings re-renders immediately with the browser fallback note.
+    expect(await screen.findByText(zh.vaults.settings.passkey.changeDialog.browserNote)).toBeTruthy();
+    expect(openVaultsInBrowser).not.toHaveBeenCalled();
+
+    // Next click hands off directly to the browser without retrying in-app.
+    fireEvent.click(screen.getByRole('button', { name: zh.vaults.settings.passkey.addSecond }));
+    expect(openVaultsInBrowser).toHaveBeenCalledExactlyOnceWith({ kind: 'passkey-add' });
+    expect(runTwoPasskeysSingleWindowFlow).toHaveBeenCalledTimes(1);
   });
 });
 

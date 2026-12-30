@@ -982,7 +982,16 @@ export const VaultsPage: React.FC = () => {
           });
           return;
         }
-        if (outcome.reason === 'browser_fallback') return;
+        if (outcome.reason === 'browser_fallback') {
+          flowOutcomeSeqRef.current += 1;
+          openSettingsDialog({
+            id: flowOutcomeSeqRef.current,
+            mode,
+            beforeKeyIds,
+            outcome,
+          });
+          return;
+        }
         // Leaving before a passkey was made stays silent, as approved.
         if (
           (outcome.reason === 'cancelled' || outcome.code === 'passkey_rotate_expired')

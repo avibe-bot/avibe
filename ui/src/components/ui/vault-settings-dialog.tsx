@@ -7,14 +7,13 @@ import {
   type VaultPasskeyStatus,
   type VaultSettings,
 } from '@/context/ApiContext';
-import { isDesktopShell } from '@/lib/desktopShell';
 import { useLatestRef } from '@/lib/useLatestRef';
 import { applyPasskeyChangedState, useProtectedVault } from '@/lib/useProtectedVault';
 import {
   isVaultPasskeyFallback,
   openVaultsInBrowser,
   useVaultPasskeyHandoff,
-  vaultPasskeyNeedsBrowser,
+  useVaultPasskeyPrfFallback,
 } from '@/lib/vaultBrowserHandoff';
 import { vaultEntryIssue } from '@/lib/vaultEntry';
 import { vaultErrorMessage } from '@/lib/vaultErrors';
@@ -146,7 +145,8 @@ export const VaultSettingsDialog: React.FC<{
   const { t, i18n } = useTranslation();
   const api = useApi();
   const vault = useProtectedVault();
-  useVaultPasskeyHandoff();
+  const passkeyHandoff = useVaultPasskeyHandoff();
+  const prfFallback = useVaultPasskeyPrfFallback();
   const twoPasskeysEnabled = isTwoPasskeysManagementEnabled();
 
   const [loading, setLoading] = useState(false);
@@ -180,6 +180,7 @@ export const VaultSettingsDialog: React.FC<{
   // Tracks a staged rotation sitting idle in `change-verify` so dismissing/closing the dialog
   // fires a single scoped `/cancel` without waiting 5 minutes for TTL expiry.
   const verifyStagedIdRef = useRef<string | null>(null);
+  const pendingVerifyBeforeIdsRef = useRef<string[] | null>(null);
   const pendingHighlightBeforeIdsRef = useRef<string[] | null>(null);
   const pendingReconcileBeforeIdsRef = useRef<string[] | null>(null);
   const lastConsumedOutcomeIdRef = useRef<number | null>(null);
@@ -296,7 +297,25 @@ export const VaultSettingsDialog: React.FC<{
         return;
       }
       if (!opts.skipOpenCheck && !openRef.current) return;
-      if (outcome.reason === 'browser_fallback') return;
+      if (outcome.reason === 'verify_window_needed' && outcome.staged) {
+        verifyStagedIdRef.current = outcome.staged.rotationId;
+        pendingVerifyBeforeIdsRef.current = [...opts.beforeKeyIds];
+        setStagedChange(outcome.staged);
+        setConfirmMode(opts.mode);
+        setConfirmUncertain(false);
+        setChangeError(null);
+        setError(null);
+        setView('change-verify');
+        return;
+      }
+      if (outcome.reason === 'browser_fallback') {
+        if (outcome.stage === 'after-create') {
+          setRowNote(opts.mode === 'add' ? 'add-interrupted-created' : 'interrupted-created');
+          if (!opts.skipRefresh) void refreshSettingsSilently();
+        }
+        setView('settings');
+        return;
+      }
       if (outcome.reason === 'commit_uncertain' && outcome.reconcile) {
         pendingReconcileBeforeIdsRef.current = [...opts.beforeKeyIds];
         setConfirmMode(opts.mode);
@@ -347,6 +366,7 @@ export const VaultSettingsDialog: React.FC<{
       const pendingVerifyId = verifyStagedIdRef.current;
       verifyStagedIdRef.current = null;
       if (pendingVerifyId) void cancelStagedRotation(pendingVerifyId);
+      pendingVerifyBeforeIdsRef.current = null;
       pendingHighlightBeforeIdsRef.current = null;
       pendingReconcileBeforeIdsRef.current = null;
       setView('settings');
@@ -361,6 +381,7 @@ export const VaultSettingsDialog: React.FC<{
       return;
     }
     let alive = true;
+    pendingVerifyBeforeIdsRef.current = null;
     pendingHighlightBeforeIdsRef.current = null;
     pendingReconcileBeforeIdsRef.current = null;
     setLoading(true);
@@ -505,7 +526,7 @@ export const VaultSettingsDialog: React.FC<{
     }
   };
 
-  const needsBrowserForChange = isDesktopShell() || vaultPasskeyNeedsBrowser();
+  const needsBrowserForChange = passkeyHandoff !== null;
   const rawEntryIssue = vaultEntryIssue();
   const nonDesktopEntryIssue =
     rawEntryIssue === 'address' || rawEntryIssue === 'browser' ? rawEntryIssue : null;
@@ -693,7 +714,9 @@ export const VaultSettingsDialog: React.FC<{
   const onCancelPasskeyChangeVerify = async () => {
     if (changing) return;
     const current = stagedChange;
+    const currentMode = current?.mode ?? 'replace';
     verifyStagedIdRef.current = null;
+    pendingVerifyBeforeIdsRef.current = null;
     setChanging(true);
     try {
       const fenced = current ? await cancelStagedRotation(current.rotationId) : false;
@@ -703,7 +726,11 @@ export const VaultSettingsDialog: React.FC<{
       setChangeError(null);
       // Only mention the unused passkey created in Step 1 (with the keep-it / don't-delete warning)
       // once `/cancel` confirms the server slot is gone; never mention it while the slot may still commit.
-      setRowNote(fenced ? 'interrupted-created' : 'interrupted');
+      setRowNote(
+        currentMode === 'add'
+          ? (fenced ? 'add-interrupted-created' : 'add-interrupted')
+          : (fenced ? 'interrupted-created' : 'interrupted'),
+      );
       setView('settings');
     } finally {
       if (mountedRef.current) setChanging(false);
@@ -712,11 +739,20 @@ export const VaultSettingsDialog: React.FC<{
 
   const onVerifyPasskeyChangeStep2 = async () => {
     if (changing || !stagedChange) return;
+    const active = stagedChange;
+    const activeMode = active.mode ?? 'replace';
     if (needsBrowserForChange) {
-      openVaultsInBrowser({ kind: 'passkey-change' });
+      verifyStagedIdRef.current = null;
+      pendingVerifyBeforeIdsRef.current = null;
+      void cancelStagedRotation(active.rotationId);
+      setStagedChange(null);
+      setConfirmUncertain(false);
+      setChangeError(null);
+      setView('settings');
+      openVaultsInBrowser({ kind: activeMode === 'add' ? 'passkey-add' : 'passkey-change' });
       return;
     }
-    const active = stagedChange;
+    const beforeKeyIds = pendingVerifyBeforeIdsRef.current ?? (passkey?.keys ?? []).map((key) => key.id);
     verifyStagedIdRef.current = null;
     setChanging(true);
     setChangeError(null);
@@ -728,6 +764,7 @@ export const VaultSettingsDialog: React.FC<{
         {
           onConfirming: () => {
             if (openRef.current) {
+              setConfirmMode(activeMode);
               setConfirmUncertain(false);
               setView('change-confirming');
             }
@@ -737,30 +774,56 @@ export const VaultSettingsDialog: React.FC<{
       if (outcome.ok) {
         applyPasskeyChangedState(outcome.wrapMeta);
         if (!openRef.current) return;
+        pendingVerifyBeforeIdsRef.current = null;
         setStagedChange(null);
         setConfirmUncertain(false);
         setChangeError(null);
-        if (outcome.passkey) updatePasskeyState(outcome.passkey);
-        else void refreshSettingsSilently();
-        setRowNote('changed');
+        if (outcome.passkey) {
+          pendingHighlightBeforeIdsRef.current = null;
+          setHighlightedKeyId(findNewKeyIdByIds(beforeKeyIds, outcome.passkey.keys));
+          updatePasskeyState(outcome.passkey);
+        } else {
+          pendingHighlightBeforeIdsRef.current = [...beforeKeyIds];
+          void refreshSettingsSilently();
+        }
+        setRowNote(activeMode === 'add' ? 'added' : 'changed');
         setView('settings');
         return;
       }
       if (outcome.reason === 'commit_uncertain') {
         if (!openRef.current) return;
+        pendingReconcileBeforeIdsRef.current = [...beforeKeyIds];
+        setConfirmMode(activeMode);
         setConfirmUncertain(true);
         setView('change-confirming');
         return;
       }
       if (outcome.reason === 'commit_uncertain_unchanged') {
         if (!openRef.current) return;
+        pendingVerifyBeforeIdsRef.current = null;
         setStagedChange(null);
         setConfirmUncertain(false);
         setChangeError(null);
         if (outcome.passkey) updatePasskeyState(outcome.passkey);
         else void refreshSettingsSilently();
-        setRowNote('interrupted-created');
+        setRowNote(activeMode === 'add' ? 'add-interrupted-created' : 'interrupted-created');
         setView('settings');
+        return;
+      }
+      if (outcome.reason === 'browser_fallback') {
+        const fenced = await cancelStagedRotation(active.rotationId);
+        if (!openRef.current) return;
+        pendingVerifyBeforeIdsRef.current = null;
+        setStagedChange(null);
+        setConfirmUncertain(false);
+        setChangeError(null);
+        setRowNote(
+          activeMode === 'add'
+            ? (fenced ? 'add-interrupted-created' : 'add-interrupted')
+            : (fenced ? 'interrupted-created' : 'interrupted'),
+        );
+        setView('settings');
+        void refreshSettingsSilently();
         return;
       }
       if (outcome.reason === 'popup_blocked') {
@@ -775,13 +838,18 @@ export const VaultSettingsDialog: React.FC<{
       }
       const fenced = await cancelStagedRotation(active.rotationId);
       if (!openRef.current) return;
+      pendingVerifyBeforeIdsRef.current = null;
       setStagedChange(null);
       setConfirmUncertain(false);
       setChangeError(null);
       if (outcome.reason !== 'cancelled') {
         setError(passkeyChangeFailureMessage(t, outcome));
       }
-      setRowNote(fenced ? 'interrupted-created' : 'interrupted');
+      setRowNote(
+        activeMode === 'add'
+          ? (fenced ? 'add-interrupted-created' : 'add-interrupted')
+          : (fenced ? 'interrupted-created' : 'interrupted'),
+      );
       setView('settings');
       void refreshSettingsSilently();
     } finally {
@@ -899,6 +967,7 @@ export const VaultSettingsDialog: React.FC<{
             error={changeError}
             entryIssue={nonDesktopEntryIssue}
             browserHandoff={needsBrowserForChange}
+            prfFallback={prfFallback}
             onOpenInBrowser={() => openVaultsInBrowser({ kind: 'passkey-change' })}
             onCancel={() => {
               setChangeError(null);
@@ -908,6 +977,8 @@ export const VaultSettingsDialog: React.FC<{
           />
         ) : view === 'change-verify' ? (
           <VaultPasskeyChangeVerifyView
+            mode={stagedChange?.mode}
+            step={twoPasskeysEnabled ? null : undefined}
             busy={changing}
             error={changeError}
             onCancel={() => void onCancelPasskeyChangeVerify()}
@@ -933,6 +1004,8 @@ export const VaultSettingsDialog: React.FC<{
             error={error}
             twoPasskeysEnabled={twoPasskeysEnabled}
             needsBrowserForAdd={needsBrowserForChange}
+            passkeyHandoff={passkeyHandoff}
+            prfFallback={prfFallback}
             entryIssue={nonDesktopEntryIssue}
             actionBusy={changing}
             unlocking={unlocking}

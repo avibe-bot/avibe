@@ -34,6 +34,7 @@ import type {
   VaultPasskeyChangeBlockedReason,
   VaultPasskeyStatus,
 } from '@/context/ApiContext';
+import { canRunDesktopVaultPasskey } from './desktopShell';
 import { isVaultPasskeyFallback } from './vaultBrowserHandoff';
 import { vaultErrorMessage } from './vaultErrors';
 import {
@@ -77,6 +78,7 @@ export type StagedPasskeyChange = {
 export type PasskeyChangeFailureReason =
   | 'cancelled'
   | 'popup_blocked'
+  | 'verify_window_needed'
   | 'browser_fallback'
   | 'prf_unavailable'
   | 'sandbox_unavailable'
@@ -234,7 +236,80 @@ export type PasskeyChangeDeps = {
   getSandbox?: () => Promise<PasskeyChangeSandbox>;
   resetSandbox?: () => void;
   openAuthWindow?: (flow?: VaultPasskeyDiagnosticFlow) => VaultAuthorizationWindow | null;
+  /** Override how long the desktop close-and-reopen path waits for Child #1 to report closed (ms). */
+  windowCloseWaitMs?: number;
+  /** Override how long the desktop close-and-reopen path waits for Avibe to regain focus (ms). */
+  focusWaitMs?: number;
+  /** Override how long the focus-race safety net waits after Child #2 closes before checking focus (ms). */
+  focusRecheckDelayMs?: number;
 };
+
+const DEFAULT_DESKTOP_WINDOW_CLOSE_WAIT_MS = 2_000;
+const DESKTOP_WINDOW_CLOSE_POLL_MS = 15;
+const DEFAULT_DESKTOP_FOCUS_WAIT_MS = 1_500;
+const DESKTOP_FOCUS_POLL_MS = 50;
+const DEFAULT_DESKTOP_FOCUS_RECHECK_DELAY_MS = 300;
+
+function isDocumentActiveAndFocused(): boolean {
+  if (typeof document === 'undefined') return true;
+  return document.visibilityState === 'visible' && document.hasFocus();
+}
+
+function delay(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForWindowClosed(win: VaultAuthorizationWindow, timeoutMs: number): Promise<void> {
+  if (!win.windowClosed || win.windowClosed() || timeoutMs <= 0) return;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      if (pollTimer !== null) clearInterval(pollTimer);
+      if (deadlineTimer !== null) clearTimeout(deadlineTimer);
+      resolve();
+    };
+    pollTimer = setInterval(() => {
+      if (win.windowClosed?.()) finish();
+    }, DESKTOP_WINDOW_CLOSE_POLL_MS);
+    deadlineTimer = setTimeout(finish, timeoutMs);
+  });
+}
+
+async function waitForDocumentFocus(timeoutMs: number): Promise<boolean> {
+  if (isDocumentActiveAndFocused()) return true;
+  if (timeoutMs <= 0 || typeof window === 'undefined' || typeof document === 'undefined') {
+    return isDocumentActiveAndFocused();
+  }
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+    const cleanup = (): void => {
+      window.removeEventListener('focus', onCheck);
+      document.removeEventListener('visibilitychange', onCheck);
+      if (pollTimer !== null) clearInterval(pollTimer);
+      if (deadlineTimer !== null) clearTimeout(deadlineTimer);
+    };
+    const finish = (focused: boolean): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(focused);
+    };
+    const onCheck = (): void => {
+      if (isDocumentActiveAndFocused()) finish(true);
+    };
+    window.addEventListener('focus', onCheck);
+    document.addEventListener('visibilitychange', onCheck);
+    pollTimer = setInterval(onCheck, DESKTOP_FOCUS_POLL_MS);
+    deadlineTimer = setTimeout(() => finish(isDocumentActiveAndFocused()), timeoutMs);
+  });
+}
 
 export type PasskeyChangeStep1Options = {
   mode?: PasskeyRotateMode;
@@ -843,6 +918,7 @@ export async function runPasskeyChangeStep2(
         context: staged.verifyContext,
         stagedNewWrapMeta: staged.stagedNewWrapMeta,
         sampleRecord: staged.sampleRecord,
+        ...(staged.newProviderId !== undefined ? { uiContext: { newProviderId: staged.newProviderId } } : {}),
       },
       authWindow.id,
     );
@@ -942,6 +1018,7 @@ export type TwoPasskeysSingleWindowOutcome =
       message?: string;
       passkey?: VaultPasskeyStatus;
       reconcile?: PendingPasskeyReconcile;
+      staged?: StagedPasskeyChange;
     };
 
 /** Outcome handed from the VaultsPage top banner into `VaultSettingsDialog` so both entrances share one finish path. */
@@ -1195,20 +1272,58 @@ export async function runTwoPasskeysSingleWindowFlow(
       newProviderId: tap2.providerId ?? null,
     };
 
-    // Detach the still-open popup BEFORE destroying Sandbox #1, then force a full cold document
-    // reload in that SAME window for brand-new Sandbox #2 (zero extra clicks, zero memory carryover).
-    const reloadSameWindow = authWindow.detachForColdReload?.() ?? null;
-    resetSandbox();
-    sandbox1 = null;
+    const desktopCloseAndReopen = canRunDesktopVaultPasskey();
+    if (desktopCloseAndReopen) {
+      // Signed macOS Desktop App: macos_vault_window.rs blocks `about:blank` once committed, so
+      // close Child #1, destroy Sandbox #1, wait for Child #1 to report closed (clearing
+      // sibling_on_screen), and wait briefly for Avibe to regain focus before opening Child #2.
+      authWindow.close();
+      resetSandbox();
+      sandbox1 = null;
 
-    verifyWindow = reloadSameWindow ? reloadSameWindow() : null;
-    if (!verifyWindow) {
-      return {
-        ok: false,
-        stage: 'after-create',
-        reason: 'cancelled',
-        code: 'authorization_window_closed',
-      };
+      await waitForWindowClosed(authWindow, deps.windowCloseWaitMs ?? DEFAULT_DESKTOP_WINDOW_CLOSE_WAIT_MS);
+      const focused = await waitForDocumentFocus(deps.focusWaitMs ?? DEFAULT_DESKTOP_FOCUS_WAIT_MS);
+      if (!focused) {
+        skipFinallyCancel = true;
+        return {
+          ok: false,
+          stage: 'after-create',
+          reason: 'verify_window_needed',
+          staged: stagedInfo,
+        };
+      }
+
+      try {
+        verifyWindow = openAuthWindow('passkey_change');
+      } catch (error) {
+        return { ok: false, stage: 'after-create', ...classifySandboxError(error) };
+      }
+      if (!verifyWindow) {
+        skipFinallyCancel = true;
+        return {
+          ok: false,
+          stage: 'after-create',
+          reason: 'verify_window_needed',
+          staged: stagedInfo,
+        };
+      }
+    } else {
+      // Ordinary browsers: detach the still-open popup BEFORE destroying Sandbox #1, then force a
+      // full cold document reload in that SAME window for brand-new Sandbox #2 (zero extra clicks,
+      // zero memory carryover, never triggers browser popup blockers).
+      const reloadSameWindow = authWindow.detachForColdReload?.() ?? null;
+      resetSandbox();
+      sandbox1 = null;
+
+      verifyWindow = reloadSameWindow ? reloadSameWindow() : null;
+      if (!verifyWindow) {
+        return {
+          ok: false,
+          stage: 'after-create',
+          reason: 'cancelled',
+          code: 'authorization_window_closed',
+        };
+      }
     }
 
     let tap3: PasskeyRotateVerifyResult;
@@ -1225,7 +1340,27 @@ export async function runTwoPasskeysSingleWindowFlow(
         verifyWindow.id,
       );
     } catch (error) {
-      if (errorCode(error) === 'passkey_rotate_expired') {
+      const code = errorCode(error);
+      if (
+        desktopCloseAndReopen
+        && (code === 'authorization_window_closed' || code === 'sandbox_reset')
+        && verifyWindow.windowClosed?.() === true
+      ) {
+        // Focus-race safety net: wait briefly so macOS can return key focus if the user closed
+        // Child #2 themselves; if Avibe is still unfocused, another app stole focus and caused
+        // macOS to close Child #2, so keep `/stage` alive for a one-click verify resume.
+        await delay(deps.focusRecheckDelayMs ?? DEFAULT_DESKTOP_FOCUS_RECHECK_DELAY_MS);
+        if (!isDocumentActiveAndFocused()) {
+          skipFinallyCancel = true;
+          return {
+            ok: false,
+            stage: 'after-create',
+            reason: 'verify_window_needed',
+            staged: stagedInfo,
+          };
+        }
+      }
+      if (code === 'passkey_rotate_expired') {
         keepWindowOpenOnExpired = true;
         skipFinallyCancel = true;
         const outcome = await resolvePasskeyRotateExpiry({
