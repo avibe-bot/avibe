@@ -23,7 +23,7 @@ import time
 from config import paths
 from storage import device_cutover_admission as admission
 from storage.lock import MigrationFileLock, MigrationLockTimeout, migration_lock_path_for
-from vibe import device_cutover_processes as processes, runtime
+from vibe import device_cutover_processes as processes, device_storage_state, runtime
 from vibe.device_storage_state import (
     BASELINE_KEY, DeviceStorageState, LOW_SPACE, QUIET, QUIET_LOW_SPACE, QUIET_NO_RESTART, READY, RESTAGE_KEY,
     UNUSABLE, UNUSABLE_KEY, WAITING, WAITING_NO_RESTART,
@@ -301,17 +301,18 @@ def _bounded_prepare(previous, missing_main, deadline):
                 reason = parsed or _WaitReason()
                 if reason.code == 'census' and census_notes:
                     reason = census_notes[-1]
+                no_restart = reason.code in _NON_RESTART_REASONS and device_storage_state._is_windows()
                 if word == 'quiet':
                     if reason.code == 'low_space':
                         state = QUIET_LOW_SPACE
-                    elif reason.code in _NON_RESTART_REASONS:
+                    elif no_restart:
                         state = QUIET_NO_RESTART
                     else:
                         state = QUIET
                 elif word == 'waiting':
                     if reason.code == 'low_space':
                         state = LOW_SPACE
-                    elif reason.code in _NON_RESTART_REASONS:
+                    elif no_restart:
                         state = WAITING_NO_RESTART
                     else:
                         state = WAITING

@@ -118,7 +118,11 @@ def test_census_refusal_logs_the_parent_observation(monkeypatch, caplog, reason)
     monkeypatch.setattr(inv.Generation, 'exited', lambda self: False)
     monkeypatch.setattr(inv, 'has_listener', lambda _: True)
     monkeypatch.setattr(handoff, '_current_page', lambda _: False)
-    expected_state = handoff.QUIET_NO_RESTART if reason == 'argv_unavailable' else handoff.QUIET
+    expected_state = (
+        handoff.QUIET_NO_RESTART
+        if reason == 'argv_unavailable' and handoff.device_storage_state._is_windows()
+        else handoff.QUIET
+    )
     assert handoff.prepare_device_storage() == expected_state
     fields = ' reason=' + reason
     if reason not in ('incomplete_inventory', 'census_deadline'):
@@ -164,7 +168,8 @@ def test_storage_refusal_survives_real_worker_pipe(tmp_path, monkeypatch, releas
             prepare(cfg)
         expected_state = (
             handoff.LOW_SPACE if why == 'low_space'
-            else handoff.WAITING_NO_RESTART if why == 'handoff_unavailable'
+            else handoff.WAITING_NO_RESTART
+            if why == 'handoff_unavailable' and handoff.device_storage_state._is_windows()
             else handoff.WAITING
         )
         assert prepare.device_storage == expected_state

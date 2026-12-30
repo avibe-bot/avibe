@@ -818,16 +818,19 @@ def test_a_moved_home_does_not_say_it_and_ready_started_runtime_markers_keep_cha
             assert status['device_storage'] == {'state': 'waiting', 'message': RESTART_SENTENCES['en']}
 
 
-def test_bounded_prepare_preserves_wait_reasons_from_worker_reply(monkeypatch):
+@pytest.mark.parametrize('on_windows', [True, False], ids=['windows', 'non-windows'])
+def test_bounded_prepare_preserves_wait_reasons_from_worker_reply(monkeypatch, on_windows):
     from io import StringIO
     import time
+    from tests.fake_pid_helpers import fake_pid
+    from vibe import device_storage_state
     from vibe.device_storage_state import (
         LOW_SPACE, QUIET, QUIET_LOW_SPACE, QUIET_NO_RESTART, WAITING, WAITING_NO_RESTART,
     )
 
     class _FakeProc:
-        def __init__(self, line: str):
-            self.stdout = StringIO(line)
+        def __init__(self, lines: str):
+            self.stdout = StringIO(lines)
             self.stdin = StringIO()
             self._rc = 0
 
@@ -841,17 +844,185 @@ def test_bounded_prepare_preserves_wait_reasons_from_worker_reply(monkeypatch):
             self._rc = -9
 
     monkeypatch.setattr(runtime, 'current_process_owns_service_instance', lambda: True)
+    monkeypatch.setattr(device_storage_state, '_is_windows', lambda: on_windows)
     for line, expected in (
         ('quiet low_space\n', QUIET_LOW_SPACE),
         ('waiting low_space\n', LOW_SPACE),
-        ('quiet handoff_unavailable\n', QUIET_NO_RESTART),
-        ('waiting handoff_unavailable\n', WAITING_NO_RESTART),
+        ('quiet handoff_unavailable\n', QUIET_NO_RESTART if on_windows else QUIET),
+        ('waiting handoff_unavailable\n', WAITING_NO_RESTART if on_windows else WAITING),
         ('quiet census\n', QUIET),
         ('waiting lock_held sqlite\n', WAITING),
     ):
         monkeypatch.setattr(handoff.subprocess, 'Popen', lambda *_a, _line=line, **_kw: _FakeProc(_line))
         state, _reason = handoff._bounded_prepare((), False, time.monotonic() + 5.0)
-        assert state == expected, line
+        assert state == expected, (on_windows, line)
+
+    # Census refusal with argv_unavailable vs previous_page across both Windows and non-Windows arms.
+    pid = fake_pid()
+    for word, census_reason, expected in (
+        ('quiet', 'argv_unavailable', QUIET_NO_RESTART if on_windows else QUIET),
+        ('waiting', 'argv_unavailable', WAITING_NO_RESTART if on_windows else WAITING),
+        ('quiet', 'previous_page', QUIET),
+        ('waiting', 'previous_page', WAITING),
+    ):
+        def _fake_drained(_prev, _dl, *, note=handoff._ignore_reason, _r=census_reason):
+            gen = handoff.processes.Generation(pid, '1234.5', 'ui', 'python page server')
+            note(handoff._WaitReason(_r, gen))
+            return False
+
+        monkeypatch.setattr(handoff, '_drained', _fake_drained)
+        monkeypatch.setattr(
+            handoff.subprocess, 'Popen',
+            lambda *_a, _w=word, **_kw: _FakeProc(f'census\n{_w} census\n'),
+        )
+        state, reason = handoff._bounded_prepare((), False, time.monotonic() + 5.0)
+        assert state == expected and reason.code == census_reason, (on_windows, word, census_reason)
+
+
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('on_windows', [True, False], ids=['windows', 'non-windows'])
+@pytest.mark.parametrize('cause', ['argv_unavailable', 'handoff_unavailable'])
+@pytest.mark.parametrize('phase', ['empty-file', 'pair'])
+def test_argv_and_handoff_unavailable_split_windows_vs_non_windows_across_all_surfaces(
+    tmp_path, monkeypatch, capsys, tagged_device_seed, request, on_windows, cause, phase
+):
+    """Both non-restartable causes drop restart_helps on Windows only; Mac/Linux keep today's restart path."""
+    from contextlib import nullcontext
+    from io import StringIO
+    from types import SimpleNamespace
+    import main
+    from core.handlers import device_health_service as health_service, devices
+    from storage import device_channel_registry as reg_mod
+    from tests.fake_pid_helpers import fake_pid
+    from vibe import device_storage_state
+
+    _, cfg = quiet_home(tmp_path, monkeypatch, tagged_device_seed, request, phase=phase)
+    monkeypatch.setattr(api, 'get_version_info', lambda: {'current': '3.3.0'})
+    monkeypatch.setattr(cli_device_channel, '_service', lambda: devices)
+    monkeypatch.setattr(device_storage_state, '_is_windows', lambda: on_windows)
+    monkeypatch.setattr(health_service, 'admitted', lambda _ctx: nullcontext())
+    monkeypatch.setattr(health_service, '_session', lambda _reg, _ctx: None)
+    monkeypatch.setattr(devices, '_scope', lambda _cfg: ('inst-test', 'bind-test', 'epoch-test'))
+    monkeypatch.setattr(reg_mod.device_registry, 'binding_retired', lambda _reg, _binding: False)
+    eligible_ctx = SimpleNamespace(
+        session_id='ses-test',
+        authority=SimpleNamespace(is_remote=False, instance_id='inst-test'),
+    )
+    is_quiet = phase == 'empty-file'
+    word = 'quiet' if is_quiet else 'waiting'
+
+    class _FakeProc:
+        def __init__(self, lines: str):
+            self.stdout = StringIO(lines)
+            self.stdin = StringIO()
+            self._rc = 0
+
+        def wait(self, timeout=None):
+            return self._rc
+
+        def poll(self):
+            return self._rc
+
+        def kill(self):
+            self._rc = -9
+
+    if cause == 'argv_unavailable':
+        pid = fake_pid()
+        gen = handoff.processes.Generation(pid, '1234.5', 'ui', 'process command unreadable')
+        monkeypatch.setattr(
+            handoff, '_drained',
+            lambda _prev, _dl, *, note=handoff._ignore_reason: (note(handoff._WaitReason('argv_unavailable', gen)), False)[1],
+        )
+        worker_reply = f'census\n{word} census\n'
+    else:
+        worker_reply = f'{word} handoff_unavailable\n'
+    monkeypatch.setattr(handoff.subprocess, 'Popen', lambda *_a, **_kw: _FakeProc(worker_reply))
+
+    with ExitStack() as stack:
+        stack.callback(
+            lambda: runtime.release_service_instance_lock() if runtime.current_process_owns_service_instance() else None
+        )
+        with main._shipping_preparation() as prepare:
+            prepare(cfg)
+        runtime.mark_service_instance_started()
+
+        if on_windows:
+            expected_state = (
+                device_storage_state.QUIET_NO_RESTART if is_quiet else device_storage_state.WAITING_NO_RESTART
+            )
+            assert prepare.device_storage == expected_state
+            assert prepare.device_storage.restart_helps is False
+            assert prepare.device_storage.wait_reason == 'no_restart'
+        else:
+            expected_state = device_storage_state.QUIET if is_quiet else device_storage_state.WAITING
+            assert prepare.device_storage == expected_state
+            assert prepare.device_storage.restart_helps is True
+            assert prepare.device_storage.wait_reason is None
+
+        origin, _ = stack.enter_context(serving_prepared_origin(monkeypatch, prepare))
+        health = internal_client.health_identity_sync()
+        assert health['device_storage'] == 'waiting'
+        assert bool(health.get('device_quiet_home')) is is_quiet
+        if on_windows:
+            assert health['device_storage_reason'] == 'no_restart'
+        else:
+            assert 'device_storage_reason' not in health
+
+        with httpx.Client(base_url=origin, trust_env=False) as browser:
+            version = browser.get('/api/version').json()
+            assert version['device_channel'] == 0
+            if on_windows:
+                assert 'hint' not in version
+                assert restart_hint() is None
+            else:
+                assert version['hint'] == RESTART_SENTENCES
+                assert restart_hint() == RESTART_SENTENCES
+
+            expected_sentences = WINDOWS_UNAVAILABLE_SENTENCES if on_windows else RESTART_SENTENCES
+            assert link_refusal_hint() == expected_sentences
+            for lang in ('en', 'zh'):
+                catalog = browser.get('/api/devices', headers={'Accept-Language': lang}).json()
+                assert catalog['device_storage'] == {'state': 'waiting', 'next': expected_sentences[lang]}
+                assert 'device_channel_restart' not in catalog
+
+            link = browser.post(routes.REDEEM_PATH, json={}, headers={'Authorization': 'Bearer ' + 'x' * 43})
+            assert link.status_code == 503 and link.json() == {
+                'ok': False,
+                'code': 'device_channel_not_ready',
+                'device_channel': 0,
+                'hint': expected_sentences,
+            }
+
+        expected_cli_next = WINDOWS_UNAVAILABLE_SENTENCES['en'] if on_windows else RESTART_CLI_NEXT
+        assert vibe_device('vibe device list')['next'] == expected_cli_next
+        assert status_json(monkeypatch, capsys)['device_storage'] == {
+            'state': 'waiting', 'message': expected_sentences['en'],
+        }
+
+        with pytest.raises(MobileError) as raised:
+            devices.require_ready_storage(eligible_ctx, 'health')
+        expected_details = {'reason': 'windows_unavailable'} if on_windows else None
+        assert (raised.value.code, raised.value.status, raised.value.details) == (
+            'device_storage_waiting', 503, expected_details,
+        )
+        assert cli_device_channel.next_for_error(None, raised.value.code, raised.value.details or {}) == expected_cli_next
+
+        class _NotReadyService:
+            def invocation(self):
+                return eligible_ctx
+
+            def health_status(self, _ctx):
+                raise MobileError('device_channel_not_ready', 503)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(cli_device_channel, '_service', lambda: _NotReadyService())
+            not_ready_out = vibe_device('vibe device health status')
+            assert not_ready_out['ok'] is False and not_ready_out['code'] == 'device_channel_not_ready'
+            assert 'reason' not in not_ready_out
+            if on_windows:
+                assert not_ready_out['next'] == WINDOWS_UNAVAILABLE_SENTENCES['en']
+            else:
+                assert not_ready_out['next'] == cli_device_channel.ERROR_NEXT['device_channel_not_ready']
 
 
 @pytest.mark.no_sqlite_template
@@ -861,7 +1032,7 @@ def test_bounded_prepare_preserves_wait_reasons_from_worker_reply(monkeypatch):
     [(QUIET_NO_RESTART_HEALTH, True), (WAITING_NO_RESTART_HEALTH, False)],
     ids=['quiet-no-restart', 'waiting-no-restart'],
 )
-def test_non_restart_causes_suppress_top_bar_and_show_windows_sentence_on_windows_only(
+def test_no_restart_health_payload_suppresses_bar_and_never_leaks_windows_copy_off_windows(
     tmp_path, monkeypatch, capsys, tagged_device_seed, request, on_windows, health_payload, is_quiet
 ):
     from contextlib import nullcontext
@@ -902,7 +1073,7 @@ def test_non_restart_causes_suppress_top_bar_and_show_windows_sentence_on_window
         )
         assert got == observed
 
-    # Top-of-page bar (/api/version hint) is OFF on EVERY platform when restart_helps is False.
+    # Top-of-page bar (/api/version hint) is OFF when restart_helps is False.
     assert restart_hint() is None
     version = local.get('/api/version', base_url=LOCAL).get_json()
     assert version['device_channel'] == 0 and 'hint' not in version
@@ -921,7 +1092,7 @@ def test_non_restart_causes_suppress_top_bar_and_show_windows_sentence_on_window
         expected_link['hint'] = expected_refusal_hint
     assert link.status_code == 503 and link.get_json() == expected_link
 
-    # Settings > Devices: Windows sentence on Windows; no restart sentence on non-Windows.
+    # Settings > Devices: Windows sentence on Windows; no Windows sentence off Windows.
     for lang in ('en', 'zh'):
         catalog = local.get('/api/devices', base_url=LOCAL, headers={'Accept-Language': lang}).get_json()
         expected_storage = {'state': 'waiting'}
@@ -942,7 +1113,7 @@ def test_non_restart_causes_suppress_top_bar_and_show_windows_sentence_on_window
     assert 'device_storage' not in listed
     assert listed['next'] == (WINDOWS_UNAVAILABLE_SENTENCES['en'] if on_windows else PHONES_UNAVAILABLE_CLI_NEXT)
 
-    # CLI precheck (require_ready_storage): Windows sentence on Windows; generic unavailable on non-Windows.
+    # CLI precheck (require_ready_storage): Windows sentence on Windows; generic unavailable off Windows.
     with pytest.raises(MobileError) as raised:
         devices.require_ready_storage(eligible_ctx, 'health')
     if on_windows:
@@ -998,62 +1169,3 @@ def test_non_restart_causes_suppress_top_bar_and_show_windows_sentence_on_window
         reset_mp.setattr(cli_device_channel, '_service', lambda: _NotReadyService())
         reset_not_ready = vibe_device('vibe device health status')
         assert reset_not_ready['next'] == UNAVAILABLE_CLI_NEXT
-
-
-@pytest.mark.no_sqlite_template
-@pytest.mark.parametrize('phase', ['empty-file', 'pair'])
-def test_real_handoff_unavailable_serializes_no_restart_through_live_origin(
-    tmp_path, monkeypatch, capsys, tagged_device_seed, request, phase
-):
-    import main
-    from core.handlers import devices
-    from vibe import device_storage_state
-
-    _, cfg = quiet_home(tmp_path, monkeypatch, tagged_device_seed, request, phase=phase)
-    monkeypatch.setattr(api, 'get_version_info', lambda: {'current': '3.3.0'})
-    monkeypatch.setattr(cli_device_channel, '_service', lambda: devices)
-    monkeypatch.setattr(device_storage_state, '_is_windows', lambda: True)
-
-    is_quiet = phase == 'empty-file'
-    expected_state = (
-        device_storage_state.QUIET_NO_RESTART if is_quiet else device_storage_state.WAITING_NO_RESTART
-    )
-
-    with ExitStack() as stack:
-        stack.callback(
-            lambda: runtime.release_service_instance_lock() if runtime.current_process_owns_service_instance() else None
-        )
-        monkeypatch.setattr(handoff, 'prepare_device_storage', lambda **_kw: expected_state)
-        with main._shipping_preparation() as prepare:
-            prepare(cfg)
-        runtime.mark_service_instance_started()
-
-        assert prepare.device_storage == expected_state
-        origin, _ = stack.enter_context(serving_prepared_origin(monkeypatch, prepare))
-        health = internal_client.health_identity_sync()
-        assert health['device_storage'] == 'waiting'
-        assert health['device_storage_reason'] == 'no_restart'
-        assert bool(health.get('device_quiet_home')) is is_quiet
-
-        with httpx.Client(base_url=origin, trust_env=False) as browser:
-            version = browser.get('/api/version').json()
-            assert version['device_channel'] == 0 and 'hint' not in version
-
-            for lang in ('en', 'zh'):
-                catalog = browser.get('/api/devices', headers={'Accept-Language': lang}).json()
-                assert catalog['device_storage'] == {
-                    'state': 'waiting', 'next': WINDOWS_UNAVAILABLE_SENTENCES[lang],
-                }
-
-            link = browser.post(routes.REDEEM_PATH, json={}, headers={'Authorization': 'Bearer ' + 'x' * 43})
-            assert link.status_code == 503 and link.json() == {
-                'ok': False,
-                'code': 'device_channel_not_ready',
-                'device_channel': 0,
-                'hint': WINDOWS_UNAVAILABLE_SENTENCES,
-            }
-
-        assert vibe_device('vibe device list')['next'] == WINDOWS_UNAVAILABLE_SENTENCES['en']
-        assert status_json(monkeypatch, capsys)['device_storage'] == {
-            'state': 'waiting', 'message': WINDOWS_UNAVAILABLE_SENTENCES['en'],
-        }
