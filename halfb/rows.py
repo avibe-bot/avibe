@@ -373,6 +373,38 @@ def waiting(s):
     must(not [w for w in SECRET if w in seen], "no hidden line and no raw error is shown")
 
 
+def starts(s):
+    """Twelve starts of an installed service, nobody asks for its engine: is it up by itself, and if not (two installations crossed, seen
+    on 3.3.0rc1 and rc49, 12-30), what does the next message of a person get, and how long after?"""
+    s.vibe("bot", "speaking", "+every", "on")
+    chat = s.new_chat("Starts")
+    down = 0
+    for n in range(12):
+        tape.SCRIPT[f"M-S{n}"] = [("call", f"vibe send @TO@ <<'MSG_END'\nHere, {n}.\nMSG_END"), ("text", "Done.")]
+        if n % 2:
+            s.vibe("restart")
+            time.sleep(6)
+        else:
+            s.stop()
+            s.vibe("start")
+        s.until(lambda: s.api("version")["current"], 90, "the service answers")
+        t0, up = time.time(), None
+        while time.time() - t0 < 25 and up is None:
+            try:
+                status = s.api("models/runtime/status")["runtime"]["status"]
+                up = round(time.time() - t0, 1) if status.get("health") == "ok" else None
+            except (OSError, RuntimeError, ValueError, KeyError) as error:
+                status = str(error)[:200]
+            time.sleep(0.5)
+        down += up is None
+        sent = time.time()
+        s.say(chat, f"CASE-M-S{n}")
+        s.until(lambda: any(r["author"] != "user" and (r.get("text") or "").startswith(f"Here, {n}.") for r in s.page(chat)), 240, f"start {n}: the message is answered, engine {status}")
+        print(f"READ {s.version} start {n}: engine up after {up} s; the answer after {time.time() - sent:.1f} s" + ("" if up is not None else f"   ENGINE NOT UP BY ITSELF {str(status)[:300]}"), flush=True)
+        s.idle(chat)
+    must(True, f"twelve starts, the engine was not up by itself {down} times, every message was answered")
+
+
 def calm(s, seconds=180):
     """Until the service has done whatever it does after its start."""
     def used():
@@ -716,6 +748,8 @@ def main():
             slips(s)
         elif LANE == "matter":
             matter(s)
+        elif LANE == "starts":
+            starts(s)
         elif LANE == "waiting":
             waiting(s)
         elif LANE == "closed":
