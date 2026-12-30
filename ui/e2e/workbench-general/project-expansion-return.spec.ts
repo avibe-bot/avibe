@@ -16,14 +16,17 @@ const projects = names.map((display_name, index) => ({
 }));
 const sessionsOf = (projectId: string) => Array.from({ length: 8 }, (_, index) => ({
   id: `${projectId}-s${index}`, title: `${projectId} conversation ${index + 1}`, project_id: projectId,
-  scope_id: projects.find((p) => p.id === projectId)?.scope_id, status: 'active', agent_status: 'idle',
+  scope_id: projects.find((p) => p.id === projectId)?.scope_id ?? null, status: 'active', agent_status: 'idle',
+  agent_id: null, agent_name: null, agent_backend: 'claude',
   pinned: false, visibility: 'foreground', created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z',
   last_active_at: '2026-01-01T00:00:00Z', metadata: {},
+  partner: null, sorted_at: '2026-01-01T00:00:00Z', sentence: null,
+  capabilities: { can_chat: true, can_move: true, can_edit: true }, unread: 0,
 }));
 const page0 = (projectId: string) => ({ sessions: sessionsOf(projectId), next_before_id: null });
 
 /** The product against a server holding `projects`. While `held` is set, the
- *  tree's bootstrap is not answered, so only what the device stored can paint. */
+ *  topic list read is not answered, so only what the device stored can paint. */
 async function serve(page: Page) {
   const bootstrap = { held: false };
   await serveProduct(page);
@@ -31,6 +34,29 @@ async function serve(page: Page) {
   await page.route('**/api/session', (route) => route.fulfill({
     json: { remote: false, authenticated: true, authorization_state: 'current', instance_kind: 'personal', instance_role: 'owner', author_id: 'local' },
   }));
+  await page.route('**/api/topic-list/page**', (route) => {
+    const place = new URL(route.request().url()).searchParams.get('place') ?? '';
+    const rows = place && place !== 'root' ? sessionsOf(place) : [];
+    return route.fulfill({ json: { rows, next: null, unread_rest: 0, total: rows.length, unread: 0 } });
+  });
+  await page.route((url) => url.pathname === '/api/topic-list', async (route) => {
+    if (bootstrap.held) return;
+    const open: Record<string, { rows: ReturnType<typeof sessionsOf>; next: null; unread_rest: number }> = {};
+    for (const entry of new URL(route.request().url()).searchParams.getAll('open')) {
+      const place = entry.split(':')[0];
+      if (place && place !== 'root') {
+        open[place] = { rows: sessionsOf(place), next: null, unread_rest: 0 };
+      }
+    }
+    await route.fulfill({
+      json: {
+        root: { rows: [], next: null, unread_rest: 0, total: 0, unread: 0 },
+        projects: projects.map((p) => ({ ...p, total: 8, unread: 0 })),
+        open,
+        unread_projects: {},
+      },
+    });
+  });
   await page.route('**/api/projects**', (route) => route.fulfill({ json: { projects } }));
   await page.route('**/api/workbench/projects-bootstrap**', async (route) => {
     if (bootstrap.held) return;
@@ -117,6 +143,23 @@ test('a reload paints the open projects from the device, never closed for a fram
   await expect(row(page, 'project-0', 1)).toBeVisible();
   await header(page, 'Research').click();
   await expect(row(page, 'project-2', 1)).toBeVisible();
+  // The topic list debounces its IndexedDB snapshot write (`STORE_DELAY_MS`);
+  // wait until the device has stored both open Projects before reloading offline.
+  await expect.poll(() => page.evaluate(() => new Promise<boolean>((resolve) => {
+    const openReq = indexedDB.open('avibe-local-snapshots');
+    openReq.onerror = () => resolve(false);
+    openReq.onsuccess = () => {
+      const db = openReq.result;
+      if (!db.objectStoreNames.contains('snapshots')) { db.close(); resolve(false); return; }
+      const getReq = db.transaction('snapshots', 'readonly').objectStore('snapshots').get('local\ntopics:list');
+      getReq.onerror = () => { db.close(); resolve(false); };
+      getReq.onsuccess = () => {
+        db.close();
+        const pages = (getReq.result as { value?: { pages?: Record<string, { rows?: unknown[] }> } } | undefined)?.value?.pages;
+        resolve(Boolean(pages?.['project-0']?.rows?.length && pages?.['project-2']?.rows?.length));
+      };
+    };
+  }))).toBe(true);
 
   // Every frame of the next document: whether it draws the list, and which open
   // projects it draws with their rows.
