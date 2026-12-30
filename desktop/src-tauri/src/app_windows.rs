@@ -326,13 +326,31 @@ type LaunchOutcome = tokio::sync::watch::Sender<Option<Status>>;
 pub(crate) struct Document {
     resource: OnceLock<tauri::ResourceId>,
     generation: AtomicU64,
+    navigation: tokio::sync::Notify,
     outcomes: Mutex<BTreeMap<(u64, String), LaunchOutcome>>,
 }
 impl tauri::Resource for Document {}
 impl Document {
+    async fn wait_for_load(
+        &self,
+        generation: u64,
+        ready: &tokio::sync::Notify,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        // Subscribe before checking the generation so a reload cannot slip between them.
+        let navigation = self.navigation.notified();
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return true;
+        }
+        tokio::select! {
+            _ = navigation => true,
+            result = tokio::time::timeout_at(deadline, ready.notified()) => result.is_ok(),
+        }
+    }
     fn begin_navigation(&self) {
         let mut outcomes = self.outcomes.lock().expect("outcomes");
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.navigation.notify_waiters();
         // Dropping the senders wakes replays still waiting on this document.
         outcomes.clear();
     }
@@ -566,6 +584,7 @@ struct AppWindow {
     snapshot: Mutex<Snapshot>,
     directory: Mutex<Option<tempfile::TempDir>>,
     retired: AtomicBool,
+    ready: tokio::sync::Notify,
     /// True once retirement has observed and acted on this window's WebView.
     observed: AtomicBool,
     /// A close or quit is asking this window's page; one question at a time.
@@ -1245,6 +1264,7 @@ async fn launch_owned(
         snapshot: Mutex::new(snapshot.clone()),
         directory: Mutex::new(directory),
         retired: AtomicBool::new(false),
+        ready: tokio::sync::Notify::new(),
         observed: AtomicBool::new(false),
         asking: AtomicBool::new(false),
         cleanup: Arc::new(Cleanup::default()),
@@ -1262,11 +1282,7 @@ async fn launch_owned(
     let label_for_nav = label.clone();
     let doc_for_nav = doc.clone();
     let loaded_entry = entry.clone();
-    let ready = Arc::new(tokio::sync::Notify::new());
-    let ready_callback = ready.clone();
     let expected_url = destination.clone();
-    let loaded = Arc::new(AtomicBool::new(false));
-    let loaded_callback = loaded.clone();
     let mut builder =
         WebviewWindowBuilder::new(app, &label, WebviewUrl::External("about:blank".parse().expect("blank")))
             .title(
@@ -1318,8 +1334,7 @@ async fn launch_owned(
                     let snapshot = loaded_entry.snapshot.lock().expect("snapshot").clone();
                     let _ = view.eval(snapshot_script(&snapshot, true));
                     if event.url() == &expected_url {
-                        loaded_callback.store(true, Ordering::SeqCst);
-                        ready_callback.notify_one();
+                        loaded_entry.ready.notify_one();
                     }
                 }
             });
@@ -1518,13 +1533,16 @@ async fn launch_owned(
     let strict = show_receipt.is_some();
     if strict || !matches!(target, AppWindowTarget::SharedShow(_)) {
         let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + std::time::Duration::from_secs(30));
-        let timed_out =
-            !loaded.load(Ordering::SeqCst) && tokio::time::timeout_at(deadline, ready.notified()).await.is_err();
+        let timed_out = !source
+            .document
+            .wait_for_load(source.generation, &entry.ready, deadline)
+            .await;
         if !source.current() || entry.retired.load(Ordering::SeqCst) {
             return discard(app, &label, entry, Status::Stale, strict).await;
         }
         if timed_out {
-            return discard(app, &label, entry, Status::Fallback, strict).await;
+            let removed = retire_failed_launch(app, &label, &entry, strict).await;
+            return discard_result(Status::Fallback, removed, false);
         }
     }
     if let Some(receipt) = show_receipt {
@@ -1539,14 +1557,23 @@ async fn launch_owned(
     Status::Opened
 }
 async fn discard(app: &AppHandle, label: &str, entry: Arc<AppWindow>, status: Status, strict: bool) -> Status {
-    let removed = retire(app, label, &entry).await.is_ok();
+    let removed = retire_failed_launch(app, label, &entry, strict).await;
+    if !removed && strict {
+        return Status::Fallback;
+    }
+    discard_result(status, removed, true)
+}
+async fn retire_failed_launch(app: &AppHandle, label: &str, entry: &Arc<AppWindow>, strict: bool) -> bool {
+    let removed = retire(app, label, entry).await.is_ok();
     if !removed && strict {
         if let Some(client) = app.try_state::<instance_client::Client>() {
             client.coordinator.show_retirement_failed();
         }
-        return Status::Fallback;
     }
-    if !removed && status == Status::Fallback {
+    removed
+}
+fn discard_result(status: Status, removed: bool, may_be_visible: bool) -> Status {
+    if !removed && may_be_visible && status == Status::Fallback {
         Status::Opened
     } else {
         status
@@ -1562,6 +1589,7 @@ fn begin_retirement(app: &AppHandle, label: &str, entry: &Arc<AppWindow>) -> Cle
         let mut reg = reg.0.lock().expect("app windows");
         reg.retired_work.register(label, entry, &entry.retired, &entry.cleanup);
     }
+    entry.ready.notify_one();
     // Retirement hides the window before its store completes and it is
     // destroyed; its Mac App launcher stops standing for it now.
     crate::show_entry::detach(app, label);
@@ -1905,6 +1933,40 @@ pub(crate) use probe::run as run_probe;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test(start_paused = true)]
+    async fn interrupted_load_releases_the_launch_without_waiting_for_the_deadline() {
+        for reload in [true, false] {
+            let source = Document::default();
+            let ready = tokio::sync::Notify::new();
+            let start = tokio::time::Instant::now();
+            let wait = source.wait_for_load(0, &ready, start + std::time::Duration::from_secs(30));
+            let interrupt = async {
+                if reload {
+                    source.begin_navigation();
+                } else {
+                    ready.notify_one();
+                }
+            };
+            assert!(tokio::join!(wait, interrupt).0);
+            assert_eq!(tokio::time::Instant::now(), start);
+            if reload {
+                assert!(
+                    source
+                        .wait_for_load(0, &ready, start + std::time::Duration::from_secs(30))
+                        .await
+                );
+                assert_eq!(tokio::time::Instant::now(), start);
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_load_timeout_allows_fallback_even_if_cleanup_fails() {
+        assert_eq!(discard_result(Status::Fallback, false, false), Status::Fallback);
+        assert_eq!(discard_result(Status::Fallback, false, true), Status::Opened);
+        assert_eq!(discard_result(Status::Stale, false, false), Status::Stale);
+    }
 
     #[tokio::test]
     async fn concurrent_and_completed_replays_share_one_launch() {
