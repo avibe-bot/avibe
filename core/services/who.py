@@ -34,6 +34,12 @@ MEMORY_BYTES = 64 * 1024
 _IN_BATCH_SIZE = 200
 _SCALAR_SUBQUERY_BATCH_SIZE = 96
 _UNION_BATCH_SIZE = 64
+# Cap the covering-index scan window for busy coordinators; sessions with fewer
+# delegations go straight to PK lookups, and any coordinator whose newest
+# delegation sits past this window falls back to its exact delegation rows so
+# cost stays bounded by O(delegations) even with 10k+ unrelated Harness inputs.
+_ASSIGNMENT_SMALL_DELEGATION_LIMIT = 8
+_ASSIGNMENT_RECENT_HARNESS_WINDOW = 128
 
 
 def _chunks(items, size: int):
@@ -523,52 +529,116 @@ class Roster:
             return
         for sid in wanted:
             batch.assignments[sid] = None
-        have: list[str] = []
+        small: list[str] = []
+        busy: list[str] = []
         for chunk in _chunks(wanted, _IN_BATCH_SIZE):
-            have.extend(
-                row["recipient_session_id"]
-                for row in self.query(
-                    "SELECT DISTINCT recipient_session_id FROM session_delegations "
-                    "INDEXED BY ix_delegations_recipient_message "
-                    f"WHERE recipient_session_id IN ({_placeholders(len(chunk))})",
-                    *chunk,
-                )
-            )
-        if not have:
-            return
-        # Find the newest delegation message per recipient via covering indexes only
-        # (``ix_who_messages_legacy`` + ``ix_delegations_recipient_message``),
-        # avoiding full-history ``messages`` table lookups for busy coordinators.
-        # ``record_accepted_exchange`` records only accepted Harness messages
-        # (``author='harness', type='harness'``); ``_goal`` already adds latest
-        # ``user`` and ``annotation`` rows separately.
-        arm = (
-            "SELECT * FROM ("
-            "SELECT session_id, id, coalesce(delivered_at, created_at) AS at "
-            "FROM messages WHERE author='harness' AND session_id=? AND type='harness' "
-        )
-        exists_del = (
-            "AND EXISTS (SELECT 1 FROM session_delegations d "
-            "INDEXED BY ix_delegations_recipient_message "
-            "WHERE d.recipient_session_id=messages.session_id AND d.message_id=messages.id) "
-        )
-        sub_not_null = arm + "AND delivered_at IS NOT NULL " + exists_del + "ORDER BY delivered_at DESC, id DESC LIMIT 1)"
-        sub_null = arm + "AND delivered_at IS NULL " + exists_del + "ORDER BY created_at DESC, id DESC LIMIT 1)"
+            for row in self.query(
+                "SELECT recipient_session_id, count(*) AS cnt FROM session_delegations "
+                "INDEXED BY ix_delegations_recipient_message "
+                f"WHERE recipient_session_id IN ({_placeholders(len(chunk))}) "
+                "GROUP BY recipient_session_id",
+                *chunk,
+            ):
+                if int(row["cnt"]) <= _ASSIGNMENT_SMALL_DELEGATION_LIMIT:
+                    small.append(row["recipient_session_id"])
+                else:
+                    busy.append(row["recipient_session_id"])
+
         best_by_sid: dict[str, tuple[str, str]] = {}
-        for chunk in _chunks(have, max(1, _UNION_BATCH_SIZE // 2)):
-            subqueries: list[str] = []
-            params: list[str] = []
-            for sid in chunk:
-                subqueries.append(sub_not_null)
-                params.append(sid)
-                subqueries.append(sub_null)
-                params.append(sid)
-            for row in self.query(" UNION ALL ".join(subqueries), *params):
-                sid = row["session_id"]
-                cand = (row["at"], row["id"])
-                prev = best_by_sid.get(sid)
-                if prev is None or cand > prev:
-                    best_by_sid[sid] = cand
+        fallback: list[str] = list(small)
+
+        if busy:
+            # For busy coordinators (>8 historical delegations), probe a hard-bounded
+            # window of the newest Harness messages via covering indexes only
+            # (``ix_who_messages_legacy`` + ``ix_delegations_recipient_message``),
+            # avoiding hundreds of random ``messages`` table lookups while never
+            # walking unbounded non-delegation message history. Any coordinator whose
+            # arm overflows the window without a match falls back to exact PK lookups.
+            win = _ASSIGNMENT_RECENT_HARNESS_WINDOW
+            exists_del = (
+                "EXISTS (SELECT 1 FROM session_delegations d "
+                "INDEXED BY ix_delegations_recipient_message "
+                "WHERE d.recipient_session_id=recent.session_id AND d.message_id=recent.id)"
+            )
+            arm_not_null = (
+                "SELECT * FROM ("
+                "SELECT recent.session_id, recent.id, recent.at, 1 AS arm FROM ("
+                "SELECT session_id, id, delivered_at AS at "
+                "FROM messages WHERE author='harness' AND session_id=? AND type='harness' "
+                "AND delivered_at IS NOT NULL ORDER BY delivered_at DESC, id DESC "
+                f"LIMIT {win}) recent WHERE {exists_del} LIMIT 1)"
+            )
+            arm_null = (
+                "SELECT * FROM ("
+                "SELECT recent.session_id, recent.id, recent.at, 0 AS arm FROM ("
+                "SELECT session_id, id, created_at AS at "
+                "FROM messages WHERE author='harness' AND session_id=? AND type='harness' "
+                "AND delivered_at IS NULL ORDER BY created_at DESC, id DESC "
+                f"LIMIT {win}) recent WHERE {exists_del} LIMIT 1)"
+            )
+            hit_arms: dict[str, set[int]] = defaultdict(set)
+            for chunk in _chunks(busy, max(1, _UNION_BATCH_SIZE // 2)):
+                subqueries: list[str] = []
+                params: list[str] = []
+                for sid in chunk:
+                    subqueries.append(arm_not_null)
+                    params.append(sid)
+                    subqueries.append(arm_null)
+                    params.append(sid)
+                for row in self.query(" UNION ALL ".join(subqueries), *params):
+                    sid = row["session_id"]
+                    hit_arms[sid].add(int(row["arm"]))
+                    cand = (row["at"], row["id"])
+                    prev = best_by_sid.get(sid)
+                    if prev is None or cand > prev:
+                        best_by_sid[sid] = cand
+
+            # Verify whether any missed arm actually overflowed the bounded window.
+            missed_arms: list[tuple[str, int]] = []
+            for sid in busy:
+                seen_arms = hit_arms.get(sid, set())
+                if not seen_arms:
+                    fallback.append(sid)
+                    continue
+                for arm_flag in (1, 0):
+                    if arm_flag not in seen_arms:
+                        missed_arms.append((sid, arm_flag))
+            if missed_arms:
+                overflow_not_null = (
+                    "SELECT * FROM (SELECT session_id FROM messages "
+                    "WHERE author='harness' AND session_id=? AND type='harness' "
+                    f"AND delivered_at IS NOT NULL LIMIT 1 OFFSET {win})"
+                )
+                overflow_null = (
+                    "SELECT * FROM (SELECT session_id FROM messages "
+                    "WHERE author='harness' AND session_id=? AND type='harness' "
+                    f"AND delivered_at IS NULL LIMIT 1 OFFSET {win})"
+                )
+                overflowed: set[str] = set()
+                for chunk in _chunks(missed_arms, _UNION_BATCH_SIZE):
+                    subqueries = [
+                        overflow_not_null if arm_flag else overflow_null
+                        for _sid, arm_flag in chunk
+                    ]
+                    params = [sid for sid, _arm_flag in chunk]
+                    for row in self.query(" UNION ALL ".join(subqueries), *params):
+                        overflowed.add(row["session_id"])
+                fallback.extend(sorted(overflowed))
+
+        if fallback:
+            for chunk in _chunks(fallback, _IN_BATCH_SIZE):
+                for row in self.query(
+                    "SELECT d.recipient_session_id, m.id, coalesce(m.delivered_at,m.created_at) at "
+                    "FROM session_delegations d CROSS JOIN messages m "
+                    f"WHERE d.recipient_session_id IN ({_placeholders(len(chunk))}) AND m.id=d.message_id",
+                    *chunk,
+                ):
+                    sid = row["recipient_session_id"]
+                    cand = (row["at"], row["id"])
+                    prev = best_by_sid.get(sid)
+                    if prev is None or cand > prev:
+                        best_by_sid[sid] = cand
+
         for sid, (at, mid) in best_by_sid.items():
             batch.assignments[sid] = {"id": mid, "at": at}
 

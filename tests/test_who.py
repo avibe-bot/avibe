@@ -1501,3 +1501,77 @@ def test_prefetch_assignments_uses_covering_indexes_without_messages_table_looku
         assert any("COVERING INDEX ix_who_messages_legacy" in step for step in plan), plan
         assert any("COVERING INDEX ix_delegations_recipient_message" in step for step in plan), plan
         assert not any("USING INDEX sqlite_autoindex_messages_1" in step for step in plan), plan
+
+
+def test_prefetch_assignments_stays_bounded_with_sparse_delegation_and_deep_harness_history(db):
+    """Sparse delegations followed by thousands of unrelated Harness messages stay bounded."""
+    from core.services import who as who_service
+
+    session(db, "sparse")
+    session(db, "sender_one")
+    message(db, "sparse", "msg_del_old", "harness", "Original assignment", "2026-11-29T08:00:00Z")
+    db.exec_driver_sql("UPDATE messages SET delivered_at='2026-11-29T08:00:00Z' WHERE id='msg_del_old'")
+    db.exec_driver_sql(
+        "INSERT INTO session_delegations VALUES('sender_one','sparse','msg_del_old','r0','answered',NULL,'2026-11-29T08:00:00Z')"
+    )
+    # 2,000 newer non-delegating Harness messages (e.g. Watch/Task inputs) must not be scanned.
+    db.exec_driver_sql(
+        "INSERT INTO messages (id, scope_id, session_id, platform, author, type, source, "
+        "content_text, content_json, metadata_json, created_at, updated_at, delivered_at) "
+        "VALUES (?, NULL, 'sparse', 'avibe', 'harness', 'harness', 'harness', 'watch tick', '{}', '{}', ?, ?, ?)",
+        [
+            (
+                f"msg_tick_{i:05d}",
+                f"2026-11-29T09:{i // 60:02d}:{i % 60:02d}Z",
+                f"2026-11-29T09:{i // 60:02d}:{i % 60:02d}Z",
+                f"2026-11-29T09:{i // 60:02d}:{i % 60:02d}Z",
+            )
+            for i in range(2000)
+        ],
+    )
+    # Also test a busy coordinator (>8 delegations) whose latest delegation predates >128
+    # unrelated Harness ticks: bounded window overflows and falls back to exact PK lookup.
+    session(db, "busy_deep")
+    for idx in range(12):
+        sender = f"busy_s_{idx:02d}"
+        session(db, sender)
+        mid = f"msg_bd_{idx:02d}"
+        ts = f"2026-11-29T08:{idx:02d}:00Z"
+        message(db, "busy_deep", mid, "harness", f"Busy goal {idx:02d}", ts)
+        db.exec_driver_sql("UPDATE messages SET delivered_at=? WHERE id=?", (ts, mid))
+        db.exec_driver_sql(
+            "INSERT INTO session_delegations VALUES(?,?,?,'r','answered',NULL,?)",
+            (sender, "busy_deep", mid, ts),
+        )
+    db.exec_driver_sql(
+        "INSERT INTO messages (id, scope_id, session_id, platform, author, type, source, "
+        "content_text, content_json, metadata_json, created_at, updated_at, delivered_at) "
+        "VALUES (?, NULL, 'busy_deep', 'avibe', 'harness', 'harness', 'harness', 'watch tick', '{}', '{}', ?, ?, ?)",
+        [
+            (
+                f"msg_bdt_{i:05d}",
+                f"2026-11-29T09:{i // 60:02d}:{i % 60:02d}Z",
+                f"2026-11-29T09:{i // 60:02d}:{i % 60:02d}Z",
+                f"2026-11-29T09:{i // 60:02d}:{i % 60:02d}Z",
+            )
+            for i in range(1000)
+        ],
+    )
+
+    # Sparse session (1 delegation <= 8): must resolve directly via PK without scanning Harness history.
+    stmts: list[tuple[str, object]] = []
+    event.listen(db, "before_cursor_execute", lambda c, cu, s, p, *_: stmts.append((s, p)))
+    out_sparse = Roster(db, "sparse", NOW).snapshot()
+    assert out_sparse["you"]["doing"] == "Original assignment"
+    assert not any(
+        "FROM messages" in s and "EXISTS (SELECT 1 FROM session_delegations d" in s for s, _ in stmts
+    ), "sparse recipient should skip Harness window scan and use direct PK lookup"
+
+    # Busy coordinator with 1,000 unrelated ticks after its last delegation: must still find
+    # Busy goal 11 via bounded window + exact fallback (never scanning all 1,000 ticks).
+    stmts.clear()
+    out_busy = Roster(db, "busy_deep", NOW).snapshot()
+    assert out_busy["you"]["doing"] == "Busy goal 11"
+    assert any(
+        f"LIMIT {who_service._ASSIGNMENT_RECENT_HARNESS_WINDOW})" in s for s, _ in stmts
+    ), "busy coordinator should bound its Harness scan window"
