@@ -38,6 +38,30 @@ running service is older than the last activation, `vibe status` includes a
 `generation_downgrade` object and `vibe doctor` warns; restart through the named
 launcher to run the new version.
 
+## Upgrading a pip install to a higher Python version
+
+When an official release requires a newer Python version than the interpreter
+running an existing POSIX `pip` installation, `vibe upgrade` and the Web UI
+stop before modifying the install and report the required Python version. Your
+current version keeps working.
+
+To update on macOS or Linux, run the official stable installer from a terminal
+as the **same OS user**:
+
+```bash
+bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --restart'
+```
+
+- Leave any active virtual environment (`deactivate`) before running the
+  command.
+- If this Avibe uses a custom `AVIBE_HOME`, set the same `AVIBE_HOME` in that
+  shell.
+- Running the command with `--restart` restarts Avibe once after activation and
+  interrupts any work in progress.
+- The installer creates a separate managed environment and repoints the stable
+  `vibe` launcher to it; the older `pip` environment stays separate and is not
+  upgraded in place.
+
 ## Windows 3.2.5 launcher recovery
 
 The released Windows 3.2.5 client can fail during `vibe.exe upgrade` with

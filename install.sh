@@ -1213,16 +1213,22 @@ pair_remote_access() {
 restart_installed_vibe() {
     # PATH can still name the old pip install. Only the generation activated
     # by this run may request a restart, never a rediscovered executable.
-    local candidate="$VIBE_CANDIDATE_BIN_PATH"
-    if [ ! -x "$candidate" ] || [ ! "$VIBE_TOOL_BIN_DIR/vibe" -ef "$candidate" ]; then
+    local candidate="$VIBE_CANDIDATE_BIN_PATH" launcher="$VIBE_TOOL_BIN_DIR/vibe" status=0
+    if [ -z "$VIBE_TOOL_BIN_DIR" ] || [ ! -x "$candidate" ] || [ ! "$launcher" -ef "$candidate" ]; then
         warn "Installation complete. Please restart Avibe."
         return 0
     fi
+    # Future upgrades need the stable public path, not the generation that
+    # happens to own it now. Override any old pip launcher inherited here.
     (
         cd "$AVIBE_RUNTIME_HOME" || exit 1
         env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV AVIBE_HOME="$AVIBE_RUNTIME_HOME" \
-            VIBE_CURRENT_EXECUTABLE="$candidate" "$candidate" restart
-    )
+            VIBE_CURRENT_EXECUTABLE="$launcher" "$launcher" restart
+    ) || status=$?
+    if [ "$status" -ne 0 ]; then
+        warn "Installation complete. Please restart Avibe."
+        return "$status"
+    fi
 }
 
 launch_vibe() {

@@ -927,7 +927,7 @@ def test_pipe_to_shell_launch_uses_verified_vibe_path(tmp_path):
 
 
 @pytest.mark.parametrize("case", ["ok", "install-failed", "switched", "restart-failed"])
-def test_upgrade_restart_only_uses_the_installed_generation(tmp_path, case):
+def test_upgrade_restart_only_uses_the_installed_generation(tmp_path, case, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     tools = tmp_path / "bin"
@@ -953,9 +953,20 @@ def test_upgrade_restart_only_uses_the_installed_generation(tmp_path, case):
         assert not calls.exists()
     else:
         assert result.returncode == (9 if case == "restart-failed" else 0), result.stdout + result.stderr
-        candidate = (tools / "vibe").readlink()
-        assert candidate.parent.parent.parent.name == "install-generations"
-        assert calls.read_text().splitlines() == [f"restart {candidate}"]
+        from vibe import upgrade
+
+        if case == "restart-failed":
+            assert "Please restart Avibe" in result.stdout + result.stderr
+        launcher = tools / "vibe"
+        assert calls.read_text().splitlines() == [f"restart {launcher}"]
+        # The next self-update must be able to replace the public entry point.
+        monkeypatch.setattr(upgrade.config_paths, "get_vibe_remote_dir", lambda: home / ".avibe")
+        plan = upgrade.build_upgrade_plan(
+            python_executable=str(launcher.resolve().with_name("python3")),
+            uv_path=str(tools / "uv"), vibe_path=str(launcher), base_env=env,
+        )
+        assert not plan.preflight_error and plan.activation is not None
+        assert plan.activation.launcher == launcher
 
 
 def test_public_install_command_propagates_download_failure(tmp_path):
