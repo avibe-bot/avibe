@@ -79,16 +79,18 @@ export function PendingVoiceItem({ take, retrying = false, failed = false, onRet
       )}
     >
       {/* What does not fit beside the words goes under them: a narrow phone, English, larger text. */}
-      <div className="flex min-w-0 flex-wrap items-center gap-x-2 text-xs">
-        {ready
-          ? <AudioLines className="size-4 shrink-0 text-mint-ink" />
-          : hasAudio
-            ? <FileHeadphone className="size-4 shrink-0 text-gold-ink" />
-            : <FileX className="size-4 shrink-0 text-gold-ink" />}
-        <span className="min-w-0 font-semibold text-foreground">
-          {ready ? t('voice.pending.ready') : t('voice.pending.title')}
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 text-xs">
+        <span className="flex min-w-0 items-center gap-2">
+          {ready
+            ? <AudioLines className="size-4 shrink-0 text-mint-ink" />
+            : hasAudio
+              ? <FileHeadphone className="size-4 shrink-0 text-gold-ink" />
+              : <FileX className="size-4 shrink-0 text-gold-ink" />}
+          <span className="min-w-0 font-semibold text-foreground">
+            {ready ? t('voice.pending.ready') : t('voice.pending.title')}
+          </span>
+          <span className="shrink-0 font-mono text-muted">{clock(voiceTakeDurationMs(take))}</span>
         </span>
-        <span className="shrink-0 font-mono text-muted">{clock(voiceTakeDurationMs(take))}</span>
         {!ready && (
           <span className="ml-auto flex shrink-0 items-center gap-2">
             {discard}
