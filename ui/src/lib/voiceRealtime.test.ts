@@ -456,5 +456,30 @@ describe('voice realtime client protocol', () => {
     expect(await caught).toBeInstanceOf(Error);
     expect(failing.timings()).toEqual({ tokenMs: 50, wsOpenMs: 180 });
   });
+
+  it('invalidates the refused token synchronously before onError even when onError immediately aborts for a reconnect', async () => {
+    const order: string[] = [];
+    const refused = new FakeSocket();
+    const invalidate = vi.fn(() => {
+      order.push('invalidate');
+    });
+    const session = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket: async () => ({ socket: refused as unknown as WebSocket, capabilities: [], invalidate }),
+      onError: () => {
+        order.push('onError');
+        session.abort();
+      },
+    });
+    const started = session.start();
+    const caught = started.catch((error) => error);
+    await Promise.resolve();
+    refused.emit('error');
+    refused.close();
+    expect(await caught).toBeInstanceOf(Error);
+    expect(invalidate).toHaveBeenCalledOnce();
+    expect(order).toEqual(['invalidate', 'onError']);
+  });
 });
 
