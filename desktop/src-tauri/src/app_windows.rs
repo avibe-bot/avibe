@@ -319,12 +319,14 @@ impl Snapshot {
 }
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+type LaunchOutcome = tokio::sync::watch::Sender<Option<Status>>;
+
 /// Resource-table identity fences native handles even if Tauri reuses a label.
 #[derive(Default)]
 pub(crate) struct Document {
     resource: OnceLock<tauri::ResourceId>,
     generation: AtomicU64,
-    outcomes: Mutex<BTreeMap<(u64, String), tokio::sync::watch::Sender<Option<Status>>>>,
+    outcomes: Mutex<BTreeMap<(u64, String), LaunchOutcome>>,
 }
 impl tauri::Resource for Document {}
 impl Document {
