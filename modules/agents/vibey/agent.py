@@ -2641,9 +2641,11 @@ class VibeyAgent(BaseAgent):
             metadata = replace(metadata, in_sight=await asyncio.to_thread(self._said_in_sight, session_id))
         composed = self.compose_input(body, metadata)
         rendered = composed.text
-        content = ([text_block(rendered)] if rendered or not images else []) + images
         if metadata and metadata.original_hardware_input:
-            content.append(text_block(_DEVICE_ANSWER))
+            # Keep the canonical body block: carry projection preserves a handoff
+            # from its prefix when it removes the rest of this input.
+            rendered += "\n\n---\n" + _DEVICE_ANSWER
+        content = ([text_block(rendered)] if rendered or not images else []) + images
         handoff = (metadata.handoff or "").rstrip() if metadata else ""
         quotes_body = bool(metadata and metadata.quotes_body())
         unnumbered_room = bool(metadata and metadata.room and metadata.room.number is None)
