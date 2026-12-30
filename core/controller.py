@@ -1287,9 +1287,10 @@ class Controller:
             from core.session_turns import SessionTurnManager
 
             if not is_stop:
-                await self._await_runtime_owner_recovery()  # The Stop may be waiting for it too: its time counts from there.
-                if ahead := stopping.get(room):
-                    await asyncio.wait(tuple(ahead), timeout=SessionTurnManager.END_ANSWER_SECONDS)
+                ahead = tuple(stopping.get(room, ()))  # Those that came before it: a later Stop is meant for this one too.
+                await self._await_runtime_owner_recovery()  # A Stop may be waiting for it as well: its time counts from there.
+                if ahead:
+                    await asyncio.wait(ahead, timeout=SessionTurnManager.END_ANSWER_SECONDS)
                 return await work()
             stopped = asyncio.get_running_loop().create_future()
             stopping.setdefault(room, set()).add(stopped)

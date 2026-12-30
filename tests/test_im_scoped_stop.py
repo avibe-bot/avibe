@@ -281,6 +281,25 @@ async def test_a_stop_that_waits_for_the_start_of_the_service_is_not_passed(next
     assert seen == ["stop", "next"]
 
 
+async def test_a_message_before_the_stop_does_not_wait_for_it():
+    """Both come while the service is starting. Behind the Stop it would begin what he has just stopped."""
+    owner, seen = Controller.__new__(Controller), []
+    owner._loop, owner._delivery_recovery_complete = None, asyncio.Event()
+
+    async def handle(ctx, text):
+        seen.append(text)
+        await asyncio.sleep(0.05)
+
+    on_message = owner._dispatch_im_message_to_controller_loop(handle, wait_for_owner_recovery=True)
+    context = MessageContext("U1", "C1", "slack", "10")
+    for words in ("first", "stop", "next"):
+        await on_message(context, words)
+        await asyncio.sleep(0)
+    owner._delivery_recovery_complete.set()
+    await _until(lambda: len(seen) == 3)
+    assert seen == ["first", "stop", "next"]
+
+
 async def test_a_message_behind_two_stops_waits_for_both():
     owner, seen, ends = Controller.__new__(Controller), [], {"1": asyncio.Event(), "2": asyncio.Event()}
     owner._loop = None
