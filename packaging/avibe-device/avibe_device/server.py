@@ -15,7 +15,7 @@ from aiohttp import WSMsgType, web
 from .attempt import confirm
 from .codec import FRAME_MS, MAX_FRAMES, NO_SPEECH_FRAMES, SHORT_CLIP_FRAMES, Codec, Utterance
 from .controls import DeviceControls
-from .host import OPEN_SECONDS, REASONS, Host, HostFailure, failure_detail
+from .host import OPEN_SECONDS, REASONS, VOICE_SERVICE_REASONS, Host, HostFailure, failure_detail
 from .pairing import Pairing
 
 WAKE_IDS = {"xiaowai-xiaowai", "hi-xiaowai", "xiaowai-tongxue"}
@@ -615,6 +615,8 @@ class Conversation:
                                          segment_ids=segments, reason="invalid_speech")
                 else:
                     await release(retire=True)
+                    if error.reason in VOICE_SERVICE_REASONS:
+                        self.diagnostics("notify", outcome="failed", host_reason=error.reason, **log)
             except (ValueError, asyncio.TimeoutError):
                 await release(retire=True)
             else:
