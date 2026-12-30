@@ -1291,9 +1291,13 @@ class Controller:
                 return await callback(context, text, *args, **kwargs)
 
             platform = self._platform_for_im_callback_context(context)
-            if platform in tracked_platforms or BaseIMClient.is_stop_word(context, text):
+            if platform in tracked_platforms:
                 return await self._run_on_controller_loop(_invoke)
-            self._schedule_controller_callback(_invoke)
+            work = self._schedule_controller_callback(_invoke)
+            if BaseIMClient.is_stop_word(context, text):
+                # The adapter holds the next message in the room until this is done. It only looks on: the Stop goes on
+                # when the app's connection ends.
+                await asyncio.shield(asyncio.wrap_future(work))
             return None
 
         return _wrapped
@@ -1339,7 +1343,7 @@ class Controller:
         future = asyncio.run_coroutine_threadsafe(callback(*args, **kwargs), loop)
         return await asyncio.wrap_future(future)
 
-    def _schedule_controller_callback(self, callback, *args, **kwargs) -> None:
+    def _schedule_controller_callback(self, callback, *args, **kwargs) -> asyncio.Future | concurrent.futures.Future:
         async def _runner():
             await callback(*args, **kwargs)
 
@@ -1347,7 +1351,7 @@ class Controller:
         if loop is None:
             task = asyncio.create_task(_runner())
             task.add_done_callback(self._log_background_callback_result)
-            return
+            return task
 
         try:
             current_loop = asyncio.get_running_loop()
@@ -1357,10 +1361,11 @@ class Controller:
         if current_loop is loop:
             task = loop.create_task(_runner())
             task.add_done_callback(self._log_background_callback_result)
-            return
+            return task
 
         future = asyncio.run_coroutine_threadsafe(_runner(), loop)
         future.add_done_callback(self._log_background_callback_result)
+        return future
 
     @staticmethod
     def _log_background_callback_result(future) -> None:

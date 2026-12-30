@@ -278,3 +278,65 @@ async def test_slack_has_its_receipt_while_the_controller_is_still_stopping(to_c
     finally:
         release.set()
     await bot._drain_event_tasks()
+
+
+@pytest.fixture
+def slow_stop(to_controller):
+    """A Stop the controller is at: ``entered``, then as long as nobody releases it, then ``stopped``."""
+    held = SimpleNamespace(entered=threading.Event(), release=threading.Event(), stopped=threading.Event())
+
+    async def handle(ctx, text):
+        held.entered.set()
+        await asyncio.to_thread(held.release.wait, 10)
+        held.stopped.set()
+
+    held.on_message = to_controller(handle)
+    yield held
+    held.release.set()
+
+
+@pytest.mark.parametrize("platform", ["slack", "discord", "lark"])
+def test_a_stop_goes_on_in_the_controller_when_the_connection_ends(platform, slow_stop, monkeypatch):
+    """Its claim is spent, so nobody would press it again: the connection's loop takes nothing of it along."""
+    async def connection():
+        bot, send = _inbox(platform, monkeypatch)
+        bot.register_callbacks(on_message=slow_stop.on_message)
+        stop = asyncio.create_task(send("stop"))
+        await _until(slow_stop.entered.is_set)
+        assert not stop.done()
+
+    asyncio.run(connection())  # Its end cancels whatever is left on that loop.
+    slow_stop.release.set()
+    assert slow_stop.stopped.wait(5)
+
+
+@pytest.mark.parametrize("handed_over", [True, False])
+async def test_slack_closes_without_waiting_for_a_stop_the_controller_has(handed_over, slow_stop, monkeypatch):
+    """A hot removal gives it five seconds. One that is not handed over yet still is."""
+    bot, _ = _inbox("slack", monkeypatch)
+    bot._stop_event, asked, known = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def verify_team(*_):
+        asked.set()
+        await known.wait()
+        return True
+
+    bot._sender_team_matches = verify_team
+    bot.register_callbacks(on_message=slow_stop.on_message)
+    bot._create_event_task(bot._handle_event(dict(team_id="T1", event=dict(
+        type="message", user="1", channel="C1", thread_ts="10", ts="11", text="stop"))))
+    await asyncio.wait_for(asked.wait(), 5)
+    if handed_over:
+        known.set()
+        await _until(slow_stop.entered.is_set)
+    bot._stop_event.set()
+    drained = asyncio.create_task(bot._drain_event_tasks())
+    if not handed_over:
+        await asyncio.sleep(0.05)
+        assert not drained.done()
+        known.set()
+    await asyncio.wait_for(drained, 2)
+    await _until(slow_stop.entered.is_set)
+    assert not slow_stop.stopped.is_set()
+    slow_stop.release.set()
+    assert await asyncio.to_thread(slow_stop.stopped.wait, 5)

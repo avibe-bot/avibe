@@ -361,9 +361,13 @@ class BaseIMClient(ABC):
         if not callback:
             return
         if self.is_stop_word(context, text):
-            await self._run_stop(context, callback, text)
+            await self._look_on(self._run_stop(context, callback, text))
         else:
             await callback(context, text)
+
+    async def _look_on(self, stop) -> None:
+        """While the controller stops. An adapter that waits for its tasks when it closes ends this wait then."""
+        await stop
 
     async def dispatch_text_command(self, context: MessageContext, text: str, allow_plain_bind: bool = False) -> bool:
         """Dispatch slash-style text command if registered.
