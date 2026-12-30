@@ -13,6 +13,7 @@ from tests.test_mail_comes_down import _came, down as down
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_friend_settings import _api
 from tests.test_mail_goes_up import _data, small as small, up as up
+from tests.test_mail_strangers import shell as shell
 
 
 def _nothing_technical(said):
@@ -130,3 +131,88 @@ def test_who_could_not_take_files_hears_what_to_do(down, small, monkeypatch):
     assert read["items"][0]["enclosed"] == {"without": True} and letter
     said = _render_read_block(json.loads(json.dumps(read["items"][0])))
     assert "a.pdf" in said and said.rstrip().endswith("[The files that it names did not come along: this Avibe could not take any when the letter came. Ask for them again.]")
+
+
+def _process(up, times):
+    up.homes.use("One")
+    for _ in range(times):
+        asyncio.run(up.lane.process(SimpleNamespace(partition_key="oldest")))
+
+
+def test_the_partner_reads_how_far_its_files_are_and_what_stops_them(up, shell, small):
+    up.write(("film.mov", _data(4 * small)))
+    code, said = shell("One", "outbox")
+    assert code == 0 and "\n  Not sent yet: its files go up first, 0% of 391 KB so far. Then it goes by itself. If they are not all there by " in said, said
+    _process(up, 3)
+    assert "50% of 391 KB so far" in shell("One", "outbox")[1]
+    (up.folder / "film.mov").rename(up.folder / "elsewhere")
+    up.run()
+    said = shell("One", "outbox")[1]
+    assert 'its files stopped at 50% of 391 KB: "film.mov" is not where it was. Once it is back there, or its disk is connected, they go on by themselves. If' in said
+    (up.folder / "film.mov").write_bytes(b"other" * 80_000)
+    up.homes.relay.advance(700)
+    up.run()
+    said = shell("One", "outbox")[1]
+    assert '\n  Not sent: one of its files was changed before it had gone up. Write it again. The file: "film.mov".\n' in said, said
+
+
+def test_every_reason_for_a_rest_has_its_words(up, shell, small):
+    from core import mail_goes_up_lane as lane
+    from vibe import cli_box
+
+    assert cli_box._RESTS.keys() == lane.FULL | {word for word, _ in lane._WHY.values()}
+    up.write(("a.pdf", _data(small)))
+    up.no["begin"] = 409, {"error": "receiver_full"}
+    up.run()
+    assert "its files stopped at 0% of 98 KB: as much as may wait for that Avibe lies at avibe.bot. They go on by themselves, there is nothing to do." in shell("One", "outbox")[1]
+    assert cli_box._going_up(dict(gone=1, size=4, why="of a later version")) == "Not sent yet: its files stopped at 25% of 4 B. They go on by themselves, there is nothing to do."
+
+
+def test_what_nobody_fetched_is_told_once_and_by_a_letter_that_has_long_arrived(down, shell, small):
+    from core import mail_failures
+
+    letter = down.write(("film.mov", _data(small)), ("notes.txt", b"hello"))
+    homes = down.up.homes  # noqa: F811
+    down.up.done("Two", letter.letter_id, 1, **{"from": "One"})
+    homes.tick("One")
+    assert homes.outcome("One", letter.letter_id) == "taken" and shell("One", "outbox")[1] == "Nothing open.\n"
+    homes.relay.advance(7 * 86_400 + 600)
+    homes.tick("One")
+    assert shell("One", "outbox")[1] == "Nothing open.\n"  # avibe.bot has not said so yet.
+    down.up.over = True
+    homes.tick("One")
+    with homes.services["One"].engine.connect() as conn:
+        assert (mail_failures.count(conn, "alice"), mail_failures.arrived(conn, "alice")) == (1, 1)
+    said = shell("One", "outbox")[1]
+    assert "  delivered" in said and '\n  Nobody fetched "film.mov" within seven days, so avibe.bot has deleted it. Send it again if they still want it.\n' in said, said
+    assert shell("One", "outbox")[1] == "Nothing open.\n" and "Nobody fetched" in shell("One", "outbox", "--all")[1]
+    homes.relay.advance(2 * 86_400)
+    homes.tick("One")
+    asked = homes.relay.calls["notes"]
+    homes.relay.advance()
+    homes.tick("One")
+    assert homes.relay.calls["notes"] == asked  # Nobody asks for ever.
+
+
+def test_that_somebody_fetched_them_is_never_told(down, shell, small):
+    down.write(("a.pdf", _data(small)))
+    homes = down.up.homes  # noqa: F811
+    down.run()
+    homes.tick("One")
+    homes.relay.advance(7 * 86_400 + 600)
+    down.up.over = True
+    homes.tick("One")
+    assert shell("One", "outbox")[1] == "Nothing open.\n" and "Nobody" not in shell("One", "outbox", "--all")[1]
+
+
+@pytest.mark.parametrize("files", [[], [100], [-1], [True], [0, 0], ["0"], None])
+def test_a_note_about_files_that_no_letter_has_is_no_note(down, files):
+    from uuid import uuid4
+
+    from core.mail_relay import Failure, Relay, RelayError
+
+    relay = down.up.homes.relay
+    down.up.unfetched = lambda name, kept: [dict(id=str(uuid4()), letter_id=str(uuid4()), files=files)]
+    with pytest.raises(RelayError) as no:
+        Relay(("https://backend.test", "One", relay.devices["One"]), lambda: None, takes_files=True).notes([])
+    assert no.value.code == Failure.PROTOCOL
