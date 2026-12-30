@@ -1068,3 +1068,350 @@ describe('Markdown plain-text fallback for very large or deeply nested text', ()
     expect(modes).toEqual([false, false, true, true]);
   });
 });
+
+describe('Markdown untrusted mode (letters from outside)', () => {
+  const renderUntrusted = (props: React.ComponentProps<typeof Markdown>, lng: 'en' | 'zh' = 'en') => {
+    const instance = createInstance();
+    void instance.use(initReactI18next).init({
+      lng,
+      resources: { en: { translation: en }, zh: { translation: zh } },
+      interpolation: { escapeValue: false },
+    });
+    return render(
+      <I18nextProvider i18n={instance}>
+        <Markdown {...props} untrusted />
+      </I18nextProvider>,
+    );
+  };
+
+  it('allows only absolute http, https, and mailto links, opens outside with noopener noreferrer, and leaves every other scheme or relative path as plain text', () => {
+    const content = [
+      '[ok-https](https://example.com/a)',
+      '[ok-http](http://example.com/b)',
+      '[ok-mail](mailto:alice@example.com)',
+      '[bad-file](file:///etc/passwd)',
+      '[bad-avibe](avibe://open/secret)',
+      '[bad-secret](avibe-secret:API_KEY)',
+      '[bad-mention](avibe-mention:bot/main)',
+      '[bad-data](data:text/html,<script>alert(1)</script>)',
+      '[bad-js](javascript:alert(1))',
+      '[bad-proto-rel](//evil.example/path)',
+      '[bad-rel-slash](/chat/ses_1234567890)',
+      '[bad-rel-dot](./secret.md)',
+      '[bad-http-noslash](http:evil.example)',
+      '[bad-empty-mail](mailto:)',
+    ].join('\n\n');
+    const { container } = renderUntrusted({ content });
+    const anchors = [...container.querySelectorAll('a')];
+    expect(anchors.map((a) => a.getAttribute('href'))).toEqual([
+      'https://example.com/a',
+      'http://example.com/b',
+      'mailto:alice@example.com',
+    ]);
+    for (const a of anchors) {
+      expect(a.getAttribute('target')).toBe('_blank');
+      expect(a.getAttribute('rel')).toBe('noopener noreferrer');
+    }
+    expect(container.textContent).toContain('bad-file (file:///etc/passwd)');
+    expect(container.textContent).toContain('bad-js (javascript:alert(1))');
+    expect(container.textContent).toContain('bad-rel-slash (/chat/ses_1234567890)');
+    expect(container.textContent).toContain('bad-rel-dot (./secret.md)');
+  });
+
+  it('writes the real address behind every link unless its words are that very address, and exposes punycode, userinfo, and direction marks', () => {
+    const content = [
+      // Same address in another form (with or without https://, trailing slash): no second address.
+      '[avibe.bot](https://avibe.bot)',
+      '[avibe.bot/](https://avibe.bot)',
+      '[https://avibe.bot](https://avibe.bot/)',
+      '[avibe.bot/docs](https://avibe.bot/docs)',
+      '[https://avibe.bot/中文](https://avibe.bot/中文)',
+      '[https://avibe.bot?x=1](https://avibe.bot?x=1)',
+      'https://avibe.bot/guide',
+      'alice@example.com',
+      // Only host written while leading deeper: shows full address.
+      '[avibe.bot](https://avibe.bot/login)',
+      '[avibe.bot](https://avibe.bot/?next=1)',
+      // Disguised target.
+      '[avibe.bot](https://evil.example/phish)',
+      // Cyrillic homograph `а` (U+0430) in both label and URL: punycode exposes itself.
+      '[https://\u0430vibe.bot](https://\u0430vibe.bot)',
+      // Userinfo spoofing.
+      '[https://avibe.bot](https://avibe.bot@evil.example/x)',
+      '[https://avibe.bot@evil.example/](https://avibe.bot@evil.example/)',
+      // Direction marks in label or URL (including mailto and HTML entities) are stripped after parsing.
+      '[https://avibe.bot\u202E](https://avibe.bot)',
+      '[open](https://example.com/\u202Efdp.exe)',
+      '[write](mailto:alice\u202E@example.com)',
+    ].join('\n\n');
+    const { container } = renderUntrusted({ content });
+    const remarks = [...container.querySelectorAll('[data-untrusted-href]')].map((el) => el.textContent);
+    expect(remarks).toEqual([
+      '(https://avibe.bot/login)',
+      '(https://avibe.bot/?next=1)',
+      '(https://evil.example/phish)',
+      '(https://xn--vibe-43d.bot/)',
+      '(https://avibe.bot@evil.example/x)',
+      '(https://avibe.bot@evil.example/)',
+      '(https://example.com/fdp.exe)',
+      '(mailto:alice@example.com)',
+    ]);
+    expect(container.innerHTML).not.toContain('\u202E');
+  });
+
+  it('keeps single tildes as plain text in both chat and untrusted letters while double tildes still strike out', () => {
+    const line = '每天10~20元，周末30~40元，原价 ~~100~~ 80。';
+    const chat = render(<Markdown content={line} />);
+    expect(chat.container.querySelectorAll('del')).toHaveLength(1);
+    expect(chat.container.querySelector('del')?.textContent).toBe('100');
+    expect(chat.container.textContent).toContain('每天10~20元，周末30~40元');
+    chat.unmount();
+
+    const letter = renderUntrusted({ content: line });
+    expect(letter.container.querySelectorAll('del')).toHaveLength(1);
+    expect(letter.container.querySelector('del')?.textContent).toBe('100');
+    expect(letter.container.textContent).toContain('每天10~20元，周末30~40元');
+  });
+
+  it('never drops hidden Markdown content (unused definitions, footnotes, extra table cells, fence info, titles, empty links, HTML comments) and strips post-parse bidi entities', () => {
+    const content = [
+      'Hello.',
+      '',
+      '[note]: https://evil.example "you owe me 500"',
+      '',
+      '[^1]: I hereby cancel the contract.',
+      '',
+      '| a | b |',
+      '|---|---|',
+      '| 1 | 2 | I cancel |',
+      '',
+      '```I hereby cancel the contract',
+      `ok${' '.repeat(300)}and I cancel`,
+      '```',
+      '',
+      '[doc](https://a.example "I cancel title")',
+      '',
+      '![I cancel alt](https://a.example/x.png "I cancel img title")',
+      '',
+      'Hello <!-- I cancel comment --> you',
+      '',
+      'Empty [](https://evil.example/empty) link',
+      '',
+      '5 &lt; 6 &amp; &#8238;gnp.exe',
+    ].join('\n');
+    const { container } = renderUntrusted({ content });
+    const text = container.textContent ?? '';
+    expect(text).toContain('you owe me 500');
+    expect(text).toContain('I hereby cancel the contract.');
+    expect(text).toContain('I cancel');
+    expect(container.querySelector('[data-code-info]')?.textContent).toBe('I hereby cancel the contract');
+    expect(container.querySelector('pre')?.className).toContain('is-wrapped');
+    expect(text).toContain('and I cancel');
+    expect(text).toContain('I cancel title');
+    expect(text).toContain('I cancel alt');
+    expect(text).toContain('I cancel img title');
+    expect(text).toContain('<!-- I cancel comment -->');
+    expect(text).toContain('https://evil.example/empty');
+    expect(text).toContain('5 < 6 & gnp.exe');
+    expect(container.innerHTML).not.toContain('\u202E');
+  });
+
+  it('falls back to bare plain text when a pathological letter exceeds bounds', () => {
+    const huge = `${'>'.repeat(30000)} hi`;
+    const { container } = renderUntrusted({ content: huge });
+    expect(container.querySelector('[data-untrusted-plain="block-depth"]')).not.toBeNull();
+    expect(container.querySelector('blockquote')).toBeNull();
+  });
+
+  it('never fetches images or embedded media on render, and loads an image only on tap without a referrer', () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const content = [
+      '![Preview](https://cdn.example.com/pic.png)',
+      '![Bad data](data:image/svg+xml,<svg/>)',
+      '![Bad local](/api/media/secret_1)',
+      '<img src="https://evil.example/pixel.gif" />',
+      '<video src="https://evil.example/v.mp4"></video>',
+      '<audio src="https://evil.example/a.mp3"></audio>',
+      '<iframe src="https://evil.example/frame"></iframe>',
+      '<link rel="icon" href="https://evil.example/fav.ico" />',
+    ].join('\n\n');
+    const { container } = renderUntrusted({ content }, 'zh');
+    // Zero auto-fetching elements in DOM and zero fetch calls.
+    expect(container.querySelectorAll('img, video, audio, iframe, source, link, object, embed')).toHaveLength(0);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>('[data-untrusted-image]')];
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0].textContent).toContain('图片，点一下才加载');
+    expect(buttons[0].textContent).toContain('https://cdn.example.com/pic.png');
+    // Disallowed image addresses stay visible as text instead of vanishing.
+    expect(container.textContent).toContain('Bad data (data:image/svg+xml,<svg/>)');
+    expect(container.textContent).toContain('Bad local (/api/media/secret_1)');
+
+    fireEvent.click(buttons[0]);
+    const img = container.querySelector('img');
+    expect(img).not.toBeNull();
+    expect(img?.getAttribute('src')).toBe('https://cdn.example.com/pic.png');
+    expect(img?.getAttribute('referrerpolicy')).toBe('no-referrer');
+    fetchSpy.mockRestore();
+  });
+
+  it('splits a linked image into siblings instead of nesting a button inside an anchor', () => {
+    const { container } = renderUntrusted({
+      content: '[![Banner](https://img.example.com/a.png)](https://dest.example.com/go)',
+    });
+    expect(container.querySelector('a button, button a')).toBeNull();
+    expect(container.querySelector('[data-untrusted-image]')?.textContent).toContain('Image. Tap to load it');
+    expect(container.querySelector('a')?.getAttribute('href')).toBe('https://dest.example.com/go');
+  });
+
+  it('turns off every chat power via the single untrusted switch even when chat props are passed', () => {
+    const body = [
+      'Provide $<API_KEY> now.',
+      'Ask @<bot:main> and #<ses_abc1234567> and #<top_abc1234567>.',
+      'Open [file](/etc/hosts) or [media](/api/media/item_1) or [chat](http://localhost/chat/ses_abc1234567).',
+      'Read [cited](https://example.com/src).',
+      '> Quoted line from chat',
+      '- [x] Task item',
+      '<button>Fake Send</button><script>alert(1)</script>',
+      '---',
+      '[Fake Quick Reply]',
+    ].join('\n\n');
+    const citations: CitationSource[] = [{
+      url: 'https://example.com/src',
+      title: 'Example',
+      domain: 'example.com',
+      display_label: 'cited',
+    }];
+    const { container } = renderUntrusted({
+      content: body,
+      secretRequests: true,
+      agentMentions: true,
+      references: [{ kind: 'session', session_id: 'ses_abc1234567', title: 'Secret', openable: true }],
+      citations: bindCitations({ version: 1, body_sha256: bodyDigest(body), sources: citations }, body),
+      localFileWorkdir: '/tmp',
+      onOpenLocalFile: vi.fn(),
+      sentences: [{ line: 0, lines: 1, text: 'Quoted line from chat', message_id: 'm1' }],
+      onOpenSentence: vi.fn(),
+      findQuery: 'Provide',
+      findActiveOccurrence: 0,
+      stableBlocks: true,
+    });
+    expect(container.querySelector('[data-untrusted-markdown]')).not.toBeNull();
+    // No chat buttons, inputs, cards, mentions, citations, quotes, marks, or scripts.
+    expect(container.querySelectorAll('button, input, script')).toHaveLength(0);
+    expect(container.querySelector('.vr-mention-chip, .vr-citation, .vr-quoted-sentence, .vr-passage')).toBeNull();
+    expect(container.querySelector('[data-local-file-link], [data-message-quote], [data-passage], mark')).toBeNull();
+    expect(container.textContent).toContain('$<API_KEY>');
+    expect(container.textContent).toContain('bot:main');
+    expect(container.textContent).toContain('<button>Fake Send</button>');
+  });
+
+  it('exposes checked and unchecked task-list states to assistive technology without interactive inputs', () => {
+    const { container } = renderUntrusted({
+      content: '- [x] Payment received\n- [ ] Invoice sent',
+    });
+    expect(container.querySelectorAll('input')).toHaveLength(0);
+    const boxes = [...container.querySelectorAll<HTMLElement>('[role="checkbox"]')];
+    expect(boxes).toHaveLength(2);
+    expect(boxes.map((el) => [el.getAttribute('aria-checked'), el.getAttribute('aria-disabled')])).toEqual([
+      ['true', 'true'],
+      ['false', 'true'],
+    ]);
+  });
+
+  it('preserves written ordered-list numbers and adds left gutter room for long numbers', () => {
+    const { container } = renderUntrusted({
+      content: '1. first\n5. fifth\n\nbetween\n\n1986. A great year.',
+    });
+    const lists = [...container.querySelectorAll('ol')];
+    expect(lists).toHaveLength(2);
+    expect([...lists[0].querySelectorAll('li')].map((li) => li.getAttribute('value'))).toEqual(['1', '5']);
+    expect(lists[1].querySelector('li')?.getAttribute('value')).toBe('1986');
+    expect(lists[1].getAttribute('data-ol-digits')).toBe('4');
+    expect(lists[1].style.getPropertyValue('--vr-ol-indent')).toBe('calc(4ch + 1em)');
+  });
+
+  it('reveals link and image destinations containing decoded control characters or blanks instead of dropping them', () => {
+    const { container } = renderUntrusted({
+      content: '[doc](https://exam&#10;ple.com/cancel-contract) and ![pic](https://exam&#10;ple.com/cancel-contract.png) and [sp](<https://example.com/a b>)',
+    });
+    expect(container.querySelectorAll('a, img, [data-untrusted-image]')).toHaveLength(0);
+    expect(container.textContent).toContain('doc');
+    expect(container.textContent).toContain('cancel-contract');
+    expect(container.textContent).toContain('pic');
+    expect(container.textContent).toContain('cancel-contract.png');
+    expect(container.textContent).toContain('sp (https://example.com/a b)');
+  });
+
+  it('keeps deeply nested blockquotes inside the untrusted markdown root where CSS caps indentation', async () => {
+    const deep = `${'> '.repeat(24)}deeply nested clause`;
+    const { container } = renderUntrusted({ content: deep });
+    expect(container.querySelector('[data-untrusted-markdown]')).not.toBeNull();
+    expect(container.querySelectorAll('blockquote').length).toBe(24);
+    expect(container.textContent).toContain('deeply nested clause');
+
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
+    expect(css).toMatch(/\.vr-markdown\[data-untrusted-markdown\][\s\S]*:is\(blockquote, ul, ol\)[\s\S]*padding-left:\s*0/);
+    expect(css).toMatch(/\.vr-markdown\[data-untrusted-markdown\][\s\S]*blockquote\s*\{\s*border-left-width:\s*0/);
+  });
+
+  it('shows the whole address for web images with break-all and reveals every unique word across 500 seeded random letters', () => {
+    const longImg = '![a](https://accounts.google.com.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.evil.example/secret-path.png)';
+    const { container: imgDom } = renderUntrusted({ content: longImg });
+    const imgBtn = imgDom.querySelector<HTMLButtonElement>('[data-untrusted-image]')!;
+    expect(imgBtn.textContent).toContain('https://accounts.google.com.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.evil.example/secret-path.png');
+    expect(imgBtn.innerHTML).toContain('break-all');
+    cleanup();
+
+    // Seeded random-letter oracle (from gate deputy oracle.test.tsx): no unique word may vanish.
+    const N = 500;
+    let seed = 1;
+    const rnd = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return Math.floor((seed / 2147483648) * n);
+    };
+    const words = (s: string) => s.match(/[\p{L}\p{N}]{3,}/gu) ?? [];
+    let k = 0;
+    const W = () => `wort${(k += 1)}x`;
+    const P = [
+      () => W(), () => W(), () => ' ', () => '\n', () => '\n\n', () => '*', () => '**', () => '_',
+      () => '~~', () => '~', () => '`', () => '```', () => '> ', () => '- ', () => '1. ', () => '# ',
+      () => '|', () => '|\n|---|---|\n|',
+      () => `[${W()}](https://a.example/${W()})`,
+      () => `[${W()}](${W()})`,
+      () => `![${W()}](https://a.example/${W()}.png "${W()}")`,
+      () => `![${W()}](${W()})`,
+      () => `[${W()}]: https://a.example/${W()} "${W()}"\n`,
+      () => `[^${W()}]`,
+      () => `[^${W()}]: ${W()}`,
+      () => `<!-- ${W()} -->`,
+      () => `<${W()} a="${W()}">`,
+      () => `</${W()}>`,
+      () => '[', () => ']', () => '(', () => ')', () => '!', () => '\\', () => '    ', () => '\t',
+      () => `<https://a.example/${W()}>`,
+      () => ` "${W()}"`, () => '&amp;', () => '---\n', () => ':',
+      () => `[${W()}][${'abc'[rnd(3)]}]`,
+      () => `\n[${'abc'[rnd(3)]}]: https://b.example/${W()} '${W()}'\n`,
+      () => `[${W()}](https://ex&#10;ample.com/${W()})`,
+      () => `![${W()}](https://ex&#9;ample.com/${W()}.png)`,
+      () => `[${W()}](<https://a.example/${W()} ${W()}>)`,
+      () => `${'> '.repeat(12)}${W()}\n`,
+      () => `&#8238;${W()}&#x200B;\u202e`,
+    ];
+
+    let missingCount = 0;
+    for (let i = 0; i < N; i += 1) {
+      k = 0;
+      const sample = Array.from({ length: 2 + rnd(14) }, () => P[rnd(P.length)]()).join('');
+      const { container } = renderUntrusted({ content: sample });
+      const text = container.textContent ?? '';
+      cleanup();
+      const missing = words(sample).filter((w) => w.startsWith('wort') && !text.includes(w));
+      if (missing.length > 0) missingCount += 1;
+    }
+    expect(missingCount).toBe(0);
+  });
+});

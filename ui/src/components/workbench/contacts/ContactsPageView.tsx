@@ -11,6 +11,7 @@ import { BotAvatar } from '@/components/ui/bot-avatar';
 import { PageSectionTitle } from '@/components/workbench/PageSectionTitle';
 import { WorkbenchPageHeader } from '@/components/workbench/WorkbenchPageHeader';
 
+import { ContactAvatar } from './ContactAvatar';
 import type { PartnerListRowModel, WaitsRowModel } from './contactsModel';
 import {
   ContactsGroup,
@@ -19,7 +20,6 @@ import {
   ContactsValueRow,
 } from './contactsPrimitives';
 import {
-  monogramInitial,
   type BlockedListRowModel,
   type FriendListRowModel,
   type OwnListRowModel,
@@ -281,14 +281,7 @@ export function ContactsPageView({
                     <ContactsRow
                       key={row.key}
                       dataHandle={row.key}
-                      lead={
-                        <span
-                          aria-hidden="true"
-                          className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted"
-                        >
-                          {monogramInitial(row.title)}
-                        </span>
-                      }
+                      lead={<ContactAvatar name={row.title} address={row.address ?? row.title} size={40} />}
                       title={row.title}
                       aside={row.avibe}
                       line={row.line}
@@ -313,14 +306,7 @@ export function ContactsPageView({
                       <ContactsRow
                         key={key}
                         dataHandle={key}
-                        lead={
-                          <span
-                            aria-hidden="true"
-                            className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted"
-                          >
-                            {monogramInitial(row.title)}
-                          </span>
-                        }
+                        lead={<ContactAvatar name={row.title} address={row.address ?? row.title} size={40} />}
                         title={row.title}
                         aside={row.aside}
                         mono={row.mono}

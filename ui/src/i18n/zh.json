@@ -11121,7 +11121,14 @@
         "leftWhy": "附件太多或太大，放不下了。",
         "moreLeft_one": "还有 {{count}} 个没带过来",
         "moreLeft_other": "还有 {{count}} 个没带过来",
-        "stranger": "不在通讯录里，以后来信不叫醒伙伴，也不提醒你。"
+        "stranger": "不在通讯录里，以后来信不叫醒伙伴，也不提醒你。",
+        "fold": "收起{{name}}的信",
+        "unfold": "展开{{name}}的信",
+        "openCard": "看{{name}}的名片",
+        "senderDetails": "看{{name}}的地址",
+        "imageTapToLoad": "图片，点一下才加载",
+        "imageLoadFailed": "图片加载失败",
+        "linkAddress": "({{url}})"
       },
       "send": {
         "send": "发送",

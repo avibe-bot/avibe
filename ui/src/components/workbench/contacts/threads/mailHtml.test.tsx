@@ -211,6 +211,8 @@ describe('mailHtml E13 reader against shared tests/fixtures/mail_html.json', () 
 
   it('leaves room for a long number of a list', () => {
     const { container } = render(<div>{readMailHtml('<ol><li value="1986">x</li></ol><ol><li value="2">y</li></ol>')}</div>);
-    expect([...container.querySelectorAll('ol')].map((list) => list.getAttribute('style') ?? '')).toEqual([expect.stringContaining('4ch'), '']);
+    const lists = [...container.querySelectorAll('ol')];
+    expect(lists.map((list) => list.getAttribute('data-ol-digits'))).toEqual(['4', null]);
+    expect(lists.map((list) => list.getAttribute('style') ?? '')).toEqual([expect.stringContaining('4ch'), '']);
   });
 });

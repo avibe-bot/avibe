@@ -908,7 +908,7 @@ describe('ContactsPage Friends slice', () => {
     fireEvent.click(document.querySelector('[data-contact-handle="partner-dealing:fr_a"]')!.closest('button')!);
     await waitFor(() => expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?view=mail&friend=fr_a&with=product'));
     fireEvent.click(await waitFor(() => screen.getByText('A letter').closest('button')!));
-    expect(await screen.findByRole('button', { name: 'Friend A' })).toBeTruthy(); // The letter's head names the friend.
+    expect(await screen.findByRole('button', { name: '看Friend A的名片' })).toBeTruthy(); // The letter's head face leads to the friend's card.
     fireEvent.click(screen.getByRole('button', { name: '邮件' }));
     await waitFor(() => expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?view=mail&friend=fr_a&with=product'));
     fireEvent.click(await screen.findByRole('button', { name: '产品伙伴' })); // The list's way back names the card it came from.

@@ -395,9 +395,11 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     expect(document.querySelector('[data-thread-subject]')?.textContent).toBe('ops@cedar · 发布负责人'); // Who with whom stands in its place.
     expect(screen.queryByText('（没有标题）')).toBeNull();
 
-    // A tap on the name -> the list, only that sender. He has a card of the block, and all of his lies in junk.
+    // A tap on the face opens the blocked card, which leads to all of this sender's junk letters.
     const path = () => screen.getByTestId('location-spy').getAttribute('data-path');
-    fireEvent.click(document.querySelector('[data-letter-name]')!);
+    fireEvent.click(document.querySelector('[data-letter-face="card"]')!);
+    await waitFor(() => expect(path()).toBe('/contacts?blocked=fr_cedar'));
+    fireEvent.click(await screen.findByText('它的信，在垃圾箱里'));
     await waitFor(() => expect(document.querySelectorAll('[data-thread]')).toHaveLength(3));
     expect(path()).toBe('/contacts?view=mail&tab=junk&friend=fr_cedar');
     expect(screen.getByText('仅看：ops@cedar')).toBeTruthy();
@@ -655,15 +657,21 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     expect(document.querySelector('[data-thread-open]')).toBeNull();
     expect(document.querySelector('[data-thread="ql_plain"]')).toBeTruthy();
 
-    // (i) Plain-text frame: zero <a> and zero <img> inside kept letter!
+    // (i) Safe untrusted Markdown on an Avibe letter: zero <img>, raw HTML stays literal text,
+    // and links open outside with noopener noreferrer + real-address disclosure!
     fireEvent.click(document.querySelector('[data-thread="ql_plain"]')!);
     const frame = await waitFor(() => {
       const el = document.querySelector('[data-thread-open]');
       expect(el).toBeTruthy();
       return el!;
     });
-    expect(frame.querySelectorAll('a')).toHaveLength(0);
     expect(frame.querySelectorAll('img')).toHaveLength(0);
+    expect(frame.textContent).toContain('<img src="https://evil.example/x.png" />');
+    for (const anchor of frame.querySelectorAll('a')) {
+      expect(anchor.getAttribute('target')).toBe('_blank');
+      expect(anchor.getAttribute('rel')).toBe('noopener noreferrer');
+    }
+    expect(frame.querySelector('[data-untrusted-href]')?.textContent).toBe('(https://evil.example/)');
     expect(frame.textContent).toContain('https://evil.example');
 
     // (iv) no_partner says why!

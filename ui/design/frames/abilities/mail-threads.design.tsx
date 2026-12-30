@@ -45,7 +45,9 @@ const desk = (name: string, title: string, scene: ThreadsScene = {}, more: Parti
 const designFrames = frames([
   phone('phone', '邮件 · 手机 · 全部：一行一件事，1 封、3 封、12 封，没读的加粗', {}, { height: 1340 }),
   phone('phone-thread', '邮件 · 手机 · 点开：三封，旧的收成一行，最新的打开', { open: 't_chen' }),
+  phone('phone-markdown', '邮件 · 手机 · Avibe 之间：一封收起、一封打开，列表、表格、外链、拒链与完整图片地址', { open: 't_island' }, { height: 1120 }),
   phone('phone-stranger', '邮件 · 手机 · 陌生人的来信：能做的两件事，和一个说明', { open: 't_notion' }),
+  phone('phone-stranger-popover', '邮件 · 手机 · 点陌生人的头像：完整地址、复制、没验证说明与全部来信', { open: 't_wang' }, { click: ['[data-letter-face="popover"]'] }),
   phone('phone-stranger-info', '邮件 · 手机 · 点开说明：每个按钮会做什么', { open: 't_notion' }, { click: ['[aria-label="{t:contacts.mail.thread.whatTheButtonsDo}"]'] }),
   phone('phone-waiting', '邮件 · 手机 · 陌生人的来信，伙伴的回信等你发送', { open: 't_zhou' }, { height: 1100 }),
   phone('phone-waiting-first', '邮件 · 手机 · 第一次写给这个地址：等你发送', { open: 't_editor' }, { height: 1400 }),
@@ -123,6 +125,8 @@ const designFrames = frames([
     fixtures,
     render: () => <ProposalCardsScene />,
   },
+  phone('phone-deep-quote', '邮件 · 手机 · 24 层嵌套引用：缩进封顶后文字仍留在纸面内', { open: 't_deep_quote' }, { height: 540 }),
+  phone('phone-formatted-thread', '邮件 · 手机 · 线程里发出的带格式普通邮件（打开）', { open: 't_formatted_thread' }, { height: 920 }),
 ]);
 
 export default designFrames;

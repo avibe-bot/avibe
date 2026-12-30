@@ -17,6 +17,7 @@ import { useCopyAddressFeedback } from '@/components/workbench/letters/usePartne
 import type { Bot } from '@/lib/bots';
 import { cn } from '@/lib/utils';
 
+import { ContactAvatar } from './ContactAvatar';
 import { formatRelativeTimestamp } from './contactsModel';
 import { CARD_BUTTON, CARD_MENU_ITEM, ContactsGroup, ContactsRow, PartnerCardBodySkeleton } from './contactsPrimitives';
 import { EditFriendDialog } from './EditFriendDialog';
@@ -25,7 +26,6 @@ import {
   blockQuestion,
   formatFriendsRefusal,
   formatShortLocalDate,
-  monogramInitial,
   resolveActorPartnerName,
   resolvePartnerDisplayName,
   sanitizeDisplayText,
@@ -74,6 +74,7 @@ export interface FriendCardViewProps {
   /** Everybody in Contacts: a block takes one address or a whole Avibe, by who else of it stands there. */
   friends?: readonly LetterFriend[];
   onBack?: () => void;
+  backLabel?: string;
 }
 
 export function FriendCardView({
@@ -93,6 +94,7 @@ export function FriendCardView({
   keptAsFriend = null,
   friends = [],
   onBack,
+  backLabel,
 }: FriendCardViewProps) {
   const { t, i18n } = useTranslation();
   const copyFeedback = useCopyAddressFeedback();
@@ -125,7 +127,7 @@ export function FriendCardView({
   if (!friend) {
     return (
       <div className="flex w-full flex-col gap-5">
-        {onBack ? <BackButton onBack={onBack} /> : null}
+        {onBack ? <BackButton onBack={onBack} label={backLabel} /> : null}
         {loading ? (
           <PartnerCardBodySkeleton label={t('common.loading')} />
         ) : (
@@ -280,15 +282,10 @@ export function FriendCardView({
 
   return (
     <div className="flex w-full flex-col gap-5">
-      {onBack ? <BackButton onBack={onBack} /> : null}
+      {onBack ? <BackButton onBack={onBack} label={backLabel} /> : null}
 
       <div className="flex items-center gap-3.5 md:gap-3">
-        <span
-          aria-hidden="true"
-          className="grid size-14 shrink-0 place-items-center rounded-full bg-field text-2xl font-semibold text-muted md:size-10 md:text-base"
-        >
-          {monogramInitial(displayName)}
-        </span>
+        <ContactAvatar name={displayName} address={friend.address} size={56} className="md:!size-10 md:!text-[17px]" />
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <h2
             className={cn(
@@ -520,18 +517,7 @@ export function FriendCardView({
                 <ContactsRow
                   key={dealing.bot}
                   dataHandle={`dealing:${dealing.bot}`}
-                  lead={
-                    localBot ? (
-                      <BotAvatar avatar={localBot.avatar} name={partnerLabel} size={40} inList />
-                    ) : (
-                      <span
-                        aria-hidden="true"
-                        className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted"
-                      >
-                        {monogramInitial(partnerLabel)}
-                      </span>
-                    )
-                  }
+                  lead={<BotAvatar avatar={localBot?.avatar ?? null} name={partnerLabel} size={40} inList />}
                   title={partnerLabel}
                   line={line}
                   onSelect={onOpenLetters ? () => onOpenLetters(dealing.bot) : undefined}
@@ -669,16 +655,17 @@ export function FriendCardView({
   );
 }
 
-function BackButton({ onBack }: { onBack: () => void }) {
+function BackButton({ onBack, label }: { onBack: () => void; label?: string }) {
   const { t } = useTranslation();
   return (
     <button
       type="button"
+      data-card-back=""
       onClick={onBack}
       className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
     >
       <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
-      <span>{t('contacts.title')}</span>
+      <span>{label ?? t('contacts.title')}</span>
     </button>
   );
 }
