@@ -311,23 +311,40 @@ def waiting(s):
     s.say(waiter, "CASE-M-WAIT")
     s.until(lambda: s.rows("SELECT 1 FROM session_waits WHERE session_id=?", waiter), 60, "somebody waits for it")
     s.idle(waiter)
-    for k, hard in ((1, False), (2, True)):
-        name = "KILLED" if hard else "RESTART"
+    def service():
+        """The processes of this service, without me and what starts me."""
+        mine = {str(os.getpid()), str(os.getppid())}
+        return {each for each in subprocess.run(["pgrep", "-f", f"{s.venv}/"], capture_output=True, text=True).stdout.split() if each not in mine}
+
+    for k, name in ((1, "RESTART"), (2, "STOPPED"), (3, "KILLED")):
         since = len(tape.SEEN)
         s.say(room, f"CASE-W-BUSY{k} Run the long one, then tell me.")
         s.until(lambda: any(f"W-BUSY{k}: the long" in x["step"] for x in tape.SEEN[since:]), 60, f"{name}: the Turn runs")
         time.sleep(2)
         s.say(room, f"CASE-W-ONE{k} What is the first price?")
         s.say(room, f"CASE-W-TWO{k} And the second?")
-        at = datetime.now(timezone.utc) + timedelta(seconds=9)
+        at = datetime.now(timezone.utc) + timedelta(seconds=14)
         print("      Task:", s.vibe("task", "add", "--name", f"noon{k}", "--at", at.isoformat(timespec="seconds"), "--session-id", room, "--message", f"CASE-W-DUE{k} TO=shop It is noon, tell the user.")[:200].replace("\n", " "), flush=True)
         before = s.rows("SELECT state, count(*) AS n FROM message_deliveries WHERE session_id=? GROUP BY state", room)
         must(not any(f"DONE-W-ONE{k}" in t or f"DONE-W-TWO{k}" in t for t in told(room)), f"{name}: both messages wait {before}")
-        down = datetime.now(timezone.utc)
-        s.again(hard)
+        old, down = service(), datetime.now(timezone.utc)
+        if name == "RESTART":  # by its own command, as an update does it; that command comes back before the old process is gone
+            s.vibe("restart")
+            s.until(lambda: not old & service(), 90, f"{name}: the old processes are gone")
+        else:
+            if name == "STOPPED":
+                s.stop()
+            else:
+                subprocess.run(["kill", "-KILL", *old])
+            s.until(lambda: not service(), 30, f"{name}: nothing runs")
+            while datetime.now(timezone.utc) < at + timedelta(seconds=4):
+                time.sleep(0.2)
+            must(not service(), f"{name}: the Task fell due while nothing ran")
+            s.vibe("start")
+        s.ready()
         up = datetime.now(timezone.utc)
+        must(not old & service(), f"{name}: every process is a new one ({len(old)} old, {len(service())} new)")
         print(f"      gone {down:%H:%M:%S}, due {at:%H:%M:%S}, back {up:%H:%M:%S}", flush=True)
-        must(down < at < up, f"{name}: the Task fell due while nothing ran")
         four = [f"DONE-W-{x}{k}" for x in ("BUSY", "ONE", "TWO", "DUE")]
         s.until(lambda: all(any(w in t for t in told(room)) for w in four), 240, f"{name}: all four are told {[t[:40] for t in told(room)][-8:]}")
         s.idle(room, 120)
