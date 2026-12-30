@@ -254,7 +254,7 @@ def test_a_picture_too_large_for_a_phone_is_a_file_for_both(out, cards, desk):
 def test_what_cannot_be_shown_does_not_go(out, desk, text, line):
     """To somebody in Contacts it would be out, with all its marks, before the partner hears of it."""
     code, said = out.send(text, "--file", "p.png")
-    assert code == 1 and f"Not sent, and nothing is kept: this text cannot be shown formatted, from line {line} on. The usual causes:" in said and not out.relay.amazon
+    assert code == 1 and f"Not sent, and nothing is kept: this text cannot be shown formatted, from line {line} on. The usual causes:" in said and said.rstrip().endswith("Mend the text and send it again; your user need not be asked.") and not out.relay.amazon
     with out.homes.use("Two").engine.connect() as conn:
         assert not conn.execute(models.mail_sending.select()).all()
     from core import mail_files
