@@ -15860,26 +15860,42 @@ class SessionTurnManager:
         def confirm(turn: dict[str, Any]) -> bool:
             """Retry only a known shell exit whose wrapper or group is still retiring."""
             group_retiring = False
+            confirmed_shells = set()
 
             def check_shell(job_id, call, exit_code):
                 nonlocal group_retiring
                 completion = adapter.completed_shell_for_restart(job_id, call, exit_code)
                 group_retiring |= completion is None
+                if completion is True:
+                    confirmed_shells.add((job_id, call, exit_code))
                 # Inspect the rest of the transcript before waiting on any group.
                 # None still cannot authorize a joined receipt below.
                 return completion is not False
 
+            exact = managed_cut_identity(turn)
+            expected = {"phase": "pending", "owner": exact, "token": handoff.token}
+
+            def current_owner(conn):
+                current = delivery_store.get_turn(conn, turn["id"])
+                if (current and current["state"] == "active" and managed_cut_identity(current) == exact
+                        and managed_cut(conn, current) == expected and not stop_requested(conn, current)):
+                    return current
+                return None
+
+            # The group probes can touch the filesystem and kernel repeatedly.
+            # They must never take the write lock away from incoming messages.
+            with self._sqlite_engine().connect() as conn, _sqlite_read_snapshot(conn):
+                current = current_owner(conn)
+                if current is None or not transcript_is_safe_to_continue(conn, current, verify_shell=check_shell):
+                    return False
+            if group_retiring:
+                return True
             with self._sqlite_engine().begin() as conn:
                 reserve_write_lock(conn)
-                current = delivery_store.get_turn(conn, turn["id"])
-                exact = managed_cut_identity(turn)
-                if (current and current["state"] == "active" and managed_cut_identity(current) == exact
-                        and managed_cut(conn, current) == {"phase": "pending", "owner": exact, "token": handoff.token}
-                        and not stop_requested(conn, current) and transcript_is_safe_to_continue(
-                            conn, current, verify_shell=check_shell,
-                        )):
-                    if group_retiring:
-                        return True
+                current = current_owner(conn)
+                if current is not None and transcript_is_safe_to_continue(
+                    conn, current, verify_shell=lambda *shell: shell in confirmed_shells,
+                ):
                     record_managed_cut(conn, current, {"phase": "joined", "owner": exact, "token": handoff.token})
             return False
 

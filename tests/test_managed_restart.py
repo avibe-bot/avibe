@@ -527,6 +527,14 @@ async def test_managed_cut_never_kills_foreground_shell_and_resumes_after_proved
                 if probed != pgid:
                     return group_exists(probed)
                 probes.append(probed)
+                if shell_boundary == 'group-exiting':
+                    # A probe must not hold the same SQLite writer used to
+                    # accept messages while the service is still online.
+                    with engine.connect() as conn:
+                        conn.exec_driver_sql("PRAGMA busy_timeout=0")
+                        conn.exec_driver_sql("BEGIN IMMEDIATE")
+                        conn.rollback()
+                        conn.exec_driver_sql("PRAGMA busy_timeout=5000")
                 return shell_boundary == 'group-lingers' or len(probes) <= 2
 
             monkeypatch.setattr(job_runtime, '_group_exists', pending_exit)
