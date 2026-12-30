@@ -148,6 +148,11 @@ def test_a_file_is_meant_by_its_name_with_the_emoji_joined_or_not(desk):
         assert mail_paths.settle(f"![x]({said})", "", files, str(desk)).text == "![x](👩💻.png)"
 
 
+def test_of_two_files_that_differ_by_a_joiner_the_very_name_is_meant(desk):
+    files = [mail_paths.Enclosed("👩💻.png", "👩💻.png", str(desk / name)) for name in ("👩💻.png", "👩\u200d💻.png")]
+    assert mail_paths._leads("👩\u200d💻.png", files, str(desk)) == 1
+
+
 def test_a_title_and_a_missing_file_stand_in_one_refusal(out, desk):
     code, said = out.send('![x](p.png "Our plan")')
     assert code == 1 and '"Our plan": a title of a link or a picture is not shown.' in said and "p.png: no file of this mail. Add --file" in said and not out.relay.amazon
