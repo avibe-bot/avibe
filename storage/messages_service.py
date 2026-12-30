@@ -328,7 +328,7 @@ def _attach_harness_provenance(
             select(
                 agent_runs.c.id, agent_runs.c.source_kind,
                 agent_runs.c.source_actor, agent_runs.c.parent_run_id,
-                case((agent_runs.c.source_actor == "matter", func.json_extract(agent_runs.c.metadata_json, "$.matter.kind"))).label("matter"),
+                case((and_(agent_runs.c.source_kind == "callback", agent_runs.c.source_actor == "matter"), func.json_extract(agent_runs.c.metadata_json, "$.matter.kind"))).label("matter"),
             ).where(agent_runs.c.id.in_(set(exec_by_msg.values())))
         ).mappings()
     }
