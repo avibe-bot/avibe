@@ -411,27 +411,29 @@ def revoke_browser_session(
 ) -> bool:
     """Commit the session tombstone first; return whether scoped Health cleanup is deferred."""
     from storage import device_registry, device_health_registry
-    from storage.models import remote_device_sessions as sessions
 
     _ensure_sqlite_state()
     engine = get_cached_sqlite_engine()
+    started = time.monotonic()
 
     def _write():
         with _begin_immediate_transaction(engine) as conn:
-            where = [sessions.c.session_id == session_id]
-            if binding is not None:
-                where.append(sessions.c.binding == binding)
-            if subject is not None:
-                where.append(sessions.c.subject == subject)
-            existed = conn.execute(select(sessions.c.session_id).where(*where)).first() is not None
-            pending = device_registry.revoke_sid(
-                conn, session_id, expires_at, now, logout=logout, proof=proof, binding=binding, subject=subject,
+            locked_now = now + max(0, int(time.monotonic() - started))
+            pending, revoked = device_registry._revoke_sid_live(
+                conn,
+                session_id,
+                expires_at,
+                locked_now,
+                logout=logout,
+                proof=proof,
+                binding=binding,
+                subject=subject,
             )
-            device_registry.prune(conn, now)
-            return pending, existed
+            device_registry.prune(conn, locked_now)
+            return pending, revoked
 
-    pending, existed = retry_sqlite_write(_write)
-    if existed and on_revoked is not None:
+    pending, revoked = retry_sqlite_write(_write)
+    if revoked and on_revoked is not None:
         on_revoked()
     return bool(device_health_registry.finish_pending(engine, pending))
 

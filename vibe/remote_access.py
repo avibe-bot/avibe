@@ -8289,7 +8289,7 @@ def parse_session_identity(
     else:
         # Fixed once here, from the cookie itself, so its renewal and its
         # sign-out agree on the cap.
-        payload["auth_time"] = _session_auth_time(payload) or issued_at
+        auth_time = _session_auth_time(payload) or issued_at
     authorization_reference = payload.get(_SESSION_AUTHORIZATION_REFERENCE_KEY)
     if not isinstance(authorization_reference, str) or not _SESSION_AUTHORIZATION_REFERENCE_RE.fullmatch(
         authorization_reference
@@ -8300,10 +8300,25 @@ def parse_session_identity(
         browser_session_id
     ):
         return None
-    payload['_device_binding'] = device_binding(config)
-    if not allow_revoked and _browser_session_is_revoked(payload, now=current):
+    cleaned: dict[str, Any] = {
+        "email": email,
+        "sub": subject,
+        "instance_id": instance_id,
+        "iat": issued_at,
+        "exp": expires_at,
+        "auth_time": auth_time,
+        _SESSION_BROWSER_ID_KEY: browser_session_id,
+        _SESSION_AUTHORIZATION_REFERENCE_KEY: authorization_reference,
+        "_device_binding": device_binding(config),
+    }
+    claims_issued_at = _positive_int(payload.get("claims_issued_at"))
+    if claims_issued_at is not None:
+        cleaned["claims_issued_at"] = claims_issued_at
+    if payload.get("device_registered") is True:
+        cleaned["device_registered"] = True
+    if not allow_revoked and _browser_session_is_revoked(cleaned, now=current):
         return None
-    return payload
+    return cleaned
 
 
 def session_identity_is_current(payload: Mapping[str, Any], *, now: int | None = None) -> bool:
@@ -8436,9 +8451,17 @@ def _validated_authorization_payload(
     claims = _validated_authorization_claims(config, record, binding_gate=gate)
     if claims is None:
         return None
-    payload = dict(identity)
-    payload.update(record['claims'])
-    payload['vibe_instance_role'] = claims['vibe_instance_role']
+    payload = {
+        key: value
+        for key, value in identity.items()
+        if key not in _SESSION_AUTHORIZATION_CLAIM_KEYS
+        and key not in {"vibe_instance_kind", "claims_issued_at"}
+    }
+    record_email = record.get("email")
+    if isinstance(record_email, str) and record_email.strip():
+        payload["email"] = record_email.strip()
+    payload.update(record["claims"])
+    payload["vibe_instance_role"] = claims["vibe_instance_role"]
     reference = record.get("id")
     if isinstance(reference, str):
         payload[_SESSION_AUTHORIZATION_REFERENCE_KEY] = reference
@@ -8480,7 +8503,12 @@ def _fetch_authorization_context(
         remote_access_authorization_service.current_instance_binding_generation()
     )
     subject = str(identity.get("sub") or "").strip()
-    email = str(identity.get("email") or "").strip()
+    record_email = record.get("email") if record is not None else None
+    email = (
+        record_email.strip()
+        if isinstance(record_email, str) and record_email.strip()
+        else str(identity.get("email") or "").strip()
+    )
     request_payload: dict[str, Any] = {"sub": subject, "email": email}
     try:
         response = _device_json_request(

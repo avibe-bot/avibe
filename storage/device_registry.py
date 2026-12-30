@@ -611,18 +611,24 @@ def _end_functions(conn,binding,subject,device,now,sids,keep,actor,actor_subject
     return pending
 
 
-def revoke_sid(conn, sid, expiry, now, *, logout=False, proof=None, binding=None, subject=None):
-    if logout:
-        device_proofs.end(conn, now, sid=sid, cookie=proof)
-    pending = []
-    where = [sessions.c.session_id == sid]
+def _revoke_sid_live(conn, sid, expiry, now, *, logout=False, proof=None, binding=None, subject=None):
+    """Revoke one live registered session row; return ``(pending_health_cleanup, revoked)``."""
+    where = [
+        sessions.c.session_id == sid,
+        sessions.c.cookie_exp > now,
+        sessions.c.expires_at > now,
+    ]
     if binding is not None:
         where.append(sessions.c.binding == binding)
     if subject is not None:
         where.append(sessions.c.subject == subject)
     row = conn.execute(select(sessions).where(*where)).mappings().first()
     if not row:
-        return pending
+        if logout and proof is not None:
+            device_proofs.end(conn, now, cookie=proof)
+        return [], False
+    if logout:
+        device_proofs.end(conn, now, sid=sid, cookie=proof)
     _tombstone(conn, sid, expiry, now)
     sibling = conn.scalar(select(sessions.c.session_id).where(sessions.c.binding==row['binding'],
         sessions.c.subject==row['subject'],sessions.c.device_id==row['device_id'],sessions.c.session_id!=sid,
@@ -634,11 +640,18 @@ def revoke_sid(conn, sid, expiry, now, *, logout=False, proof=None, binding=None
                            & (channel.links.c.device_id == row['device_id']), now)
         device_push.stop_targets(conn,row['binding'],row['subject'],False,sid,row['device_id'],None,None,now)
     pending = _end_functions(conn,row['binding'],row['subject'],row['device_id'],now,[sid],bool(sibling),row['device_id'],row['subject'],
-                             visible=row['cookie_exp'] > now and row['expires_at'] > now)
+                             visible=True)
     from storage.models import device_session_extensions as ext
     conn.execute(account_refs.delete().where(account_refs.c.sid == sid))
     conn.execute(ext.delete().where(ext.c.session_id == sid))
     conn.execute(sessions.delete().where(sessions.c.session_id == sid))
+    return pending, True
+
+
+def revoke_sid(conn, sid, expiry, now, *, logout=False, proof=None, binding=None, subject=None):
+    pending, _revoked = _revoke_sid_live(
+        conn, sid, expiry, now, logout=logout, proof=proof, binding=binding, subject=subject,
+    )
     return pending
 
 

@@ -797,6 +797,7 @@ def test_unregistered_session_cookie_is_refused_across_all_surfaces(install, mon
 def test_session_register_requires_matching_binding_subject_and_unexpired_row(install, monkeypatch):
     """A register row authorizes only its own binding, subject, and session id while unexpired."""
     from tests.test_remote_access_vibe_cloud import _pin_clock
+    from vibe.sse_broker import broker
 
     base = int(time.time())
     clock = _pin_clock(monkeypatch, base)
@@ -807,8 +808,43 @@ def test_session_register_requires_matching_binding_subject_and_unexpired_row(in
     assert viewer_identity is not None
     viewer_sid = viewer_identity["browser_session_id"]
 
+    # Link a device proof to the viewer session so mismatch logouts can be checked against it.
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO remote_device_proofs("
+            "id,digest,binding,generation,subject,email,confirmed_role,access_source,kind,display_name,"
+            "custody,first_used_at,last_used_at,renewed_at,preexisting,revoked_at"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "proof-viewer-1", "digest-viewer-1", remote_access.device_binding(install), 1,
+                "viewer", "viewer@test.invalid", "member", "email", "browser", "Chrome",
+                "cookie", base, base, base, 0, None,
+            ),
+        )
+        conn.exec_driver_sql(
+            "UPDATE remote_device_sessions SET proof_id=? WHERE session_id=?",
+            ("proof-viewer-1", viewer_sid),
+        )
+
+    published = []
+    monkeypatch.setattr(broker, "publish", lambda name, data: published.append((name, data)))
+
+    def assert_logout_is_noop(cookie_value):
+        published.clear()
+        c = client(cookie_value)
+        response = c.post("/auth/logout", base_url=ORIGIN, json={}, headers=csrf_headers(c, ORIGIN))
+        assert response.status_code == 200
+        assert published == []
+        with get_cached_sqlite_engine().connect() as conn:
+            assert conn.scalar(
+                select(state_meta.c.key).where(state_meta.c.key == REVOKED_BROWSER_SESSION_KEY_PREFIX + viewer_sid)
+            ) is None
+            assert conn.exec_driver_sql(
+                "SELECT revoked_at FROM remote_device_proofs WHERE id=?", ("proof-viewer-1",)
+            ).scalar_one() is None
+
     cloud = install.remote_access.vibe_cloud
-    # Reusing a live viewer's session id under a different subject is refused.
+    # Reusing a live viewer's session id under a different subject is refused on admission and logout.
     mismatched_subject = remote_access._encode_session_cookie(cloud.session_secret, {
         "email": "owner@test.invalid",
         "sub": "owner",
@@ -822,8 +858,11 @@ def test_session_register_requires_matching_binding_subject_and_unexpired_row(in
     })
     assert remote_access.parse_session_identity(install, mismatched_subject) is None
     assert client(mismatched_subject).get("/api/devices", base_url=ORIGIN).status_code == 401
+    assert_logout_is_noop(mismatched_subject)
+    assert remote_access.parse_session_identity(install, viewer_cookie) is not None
 
-    # Advancing past the row's cookie_exp refuses even a freshly signed cookie for the same sid.
+    # Advancing past the row's cookie_exp refuses even a freshly signed cookie for the same sid,
+    # and logout on the idle-expired row writes no tombstone and publishes no revocation.
     with get_cached_sqlite_engine().connect() as conn:
         row_cookie_exp, row_expires_at = conn.execute(
             select(remote_device_sessions.c.cookie_exp, remote_device_sessions.c.expires_at)
@@ -842,27 +881,88 @@ def test_session_register_requires_matching_binding_subject_and_unexpired_row(in
         "authorization_ref": viewer_identity["authorization_ref"],
     })
     assert remote_access.parse_session_identity(install, re_dated) is None
+    assert_logout_is_noop(re_dated)
 
-    # Advancing past the row's absolute cap refuses even if cookie_exp were higher.
-    clock["now"] = row_expires_at
+    # Isolate the row's absolute deadline while both the cookie and cookie_exp stay future:
+    # admitted immediately before equality, refused on admission and logout at equality.
+    short_cap = base + 11
     with get_cached_sqlite_engine().begin() as conn:
         conn.execute(
             remote_device_sessions.update()
             .where(remote_device_sessions.c.session_id == viewer_sid)
-            .values(cookie_exp=row_expires_at + 3600)
+            .values(cookie_exp=row_cookie_exp, expires_at=short_cap)
         )
-    assert remote_access.parse_session_identity(install, re_dated) is None
+    clock["now"] = short_cap - 1
+    assert remote_access.parse_session_identity(install, viewer_cookie) is not None
+    clock["now"] = short_cap
+    assert remote_access.parse_session_identity(install, viewer_cookie) is None
+    assert_logout_is_noop(viewer_cookie)
 
-    # Wrong binding on the row refuses the original cookie even while clock is current.
+    # Wrong binding on the row refuses the original cookie even while clock and deadlines are current.
     clock["now"] = base + 10
     with get_cached_sqlite_engine().begin() as conn:
         conn.execute(
             remote_device_sessions.update()
             .where(remote_device_sessions.c.session_id == viewer_sid)
-            .values(cookie_exp=row_cookie_exp, binding="other-binding")
+            .values(cookie_exp=row_cookie_exp, expires_at=row_expires_at, binding="other-binding")
         )
     assert remote_access.parse_session_identity(install, viewer_cookie) is None
     assert client(viewer_cookie).get("/api/devices", base_url=ORIGIN).status_code == 401
+    assert_logout_is_noop(viewer_cookie)
+
+
+def test_viewer_cookie_extra_claims_and_email_do_not_override_stored_record(install):
+    """Authorization fields and email always come from the stored record, never extra cookie keys."""
+    from vibe.authorization import context_from_session_payload
+
+    viewer_cookie = login(install, "viewer1", "viewer")
+    raw_body = json.loads(urllib.parse.unquote(viewer_cookie.rsplit(".", 1)[0]))
+    cloud = install.remote_access.vibe_cloud
+    now = int(time.time())
+    augmented = remote_access._encode_session_cookie(
+        cloud.session_secret,
+        {
+            **raw_body,
+            "email": "owner@example.com",
+            "vibe_group_ids": ["admins"],
+            "vibe_organization_id": "org_other",
+            "vibe_organization_member_id": "mem_other",
+            "vibe_organization_role": "owner",
+            "vibe_membership_version": "99",
+            "vibe_instance_role": "owner",
+            "vibe_instance_access_source": "owner",
+            "vibe_instance_kind": "personal",
+            "claims_issued_at": now + 86400,
+        },
+    )
+
+    identity = remote_access.parse_session_identity(install, augmented)
+    assert identity is not None
+    for forbidden in (*remote_access._SESSION_AUTHORIZATION_CLAIM_KEYS, "vibe_instance_kind"):
+        assert forbidden not in identity
+
+    resolution = remote_access.resolve_current_authorization(install, identity)
+    assert resolution.current and resolution.payload is not None
+    payload = resolution.payload
+    assert payload["email"] == "viewer1@test.invalid"
+    assert payload["vibe_instance_role"] == "viewer"
+    assert payload.get("vibe_group_ids") is None
+    assert payload.get("vibe_organization_role") is None
+    assert payload.get("vibe_organization_id") is None
+    assert payload.get("vibe_instance_kind") is None
+    assert payload["claims_issued_at"] <= now
+
+    context = context_from_session_payload(payload)
+    assert context.email == "viewer1@test.invalid"
+    assert context.instance_role == "viewer"
+    assert context.group_ids == frozenset()
+    assert context.organization_role is None
+    assert not context.can_chat and not context.is_instance_owner
+
+    session_body = client(augmented).get("/api/session", base_url=ORIGIN).get_json()
+    assert session_body["authenticated"] is True
+    assert session_body["email"] == "viewer1@test.invalid"
+    assert session_body["instance_role"] == "viewer"
 
 
 def test_registered_session_without_stored_authorization_record_ignores_inline_claims(install):
