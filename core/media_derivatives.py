@@ -43,6 +43,7 @@ from config import paths
 from config.atomic_io import replace_snapshot
 from core.daemon_pool import DaemonPool
 from core.live_database_files import require_non_database_file
+from core.media_types import registered_image_formats
 from core.mobile_storage_boundary import is_mobile_private_path
 
 logger = logging.getLogger(__name__)
@@ -809,7 +810,7 @@ def get_or_create_image_thumbnail(
         max_pixels = _effective_max_image_pixels()
         try:
             try:
-                with Image.open(resolved) as img:
+                with Image.open(resolved, formats=registered_image_formats()) as img:
                     if on_image_open is not None:
                         on_image_open()
                     width, height = img.size
@@ -851,7 +852,7 @@ def get_or_create_image_thumbnail(
                 if sips_handle is None:
                     _record_negative_cache(cache_key)
                     return None
-                with sips_handle, Image.open(sips_handle) as decoded:
+                with sips_handle, Image.open(sips_handle, formats=("PNG",)) as decoded:
                     width, height = decoded.size
                     if width <= 0 or height <= 0 or width * height > max_pixels:
                         _record_negative_cache(cache_key)

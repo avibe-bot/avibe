@@ -277,7 +277,7 @@ class _Round:
         self.marker, self.stale_marker = _Marker.read(self.engine, self.binding)
         self.network_failed = False
         self.unreached: str | None = None  # Why nothing could be fetched, of a mailbox that is registered.
-        self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=exchange.stop)
+        self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=exchange.stop, takes_files=mail_goes_up.can(self.engine, self.config))
         self.relay.deadline = deadline
         self.friends = FriendExchange(self)
         self.strangers = StrangerExchange(self)
@@ -551,7 +551,7 @@ class _Round:
         if isinstance(opened, custody.MailOpenRejected):
             return Decision("discarded") if row.request else Decision("refused", "unreadable")
         facts = Opened(row.key_id, row.letter["letter_id"], opened.kind, opened.sender_id, opened.sender_seal_key,
-                       opened.sender_sign_key, opened.sender_key_id)
+                       opened.sender_sign_key, opened.sender_key_id, row.files)
         if row.request:
             self.friends.receive(facts, opened.content, row.same_owner)
             return Decision("discarded")
@@ -716,7 +716,6 @@ class _Round:
         try:
             target = dict(instance_id=self.author) if self.author else dict(label=self.target.label)
             if self.parcel:
-                self.relay.takes_files = True
                 look = functools.partial(self.relay.lookup_files, stranger=self.stranger)
                 peer, can = self.outside(look, **target) if self.stranger else look(**target)
                 if not can:

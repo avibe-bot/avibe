@@ -22,6 +22,7 @@ import {
 } from '@/lib/nativeDirectChoice';
 import { onPageReactivated } from '@/lib/pageActivity';
 import { openLinkInNewContext } from '@/lib/pwaNavigation';
+import { reportRemoteAuthorizationState } from '@/lib/remoteAuth';
 import { useLatestRef } from '@/lib/useLatestRef';
 import { measureNativeDirect, nativeDirectMeasureAvailable, type DirectMeasurement } from '@/lib/nativeDirectMeasure';
 import { deviceUsing, directCertificateDate } from '@/lib/remoteAccessDirect';
@@ -89,10 +90,11 @@ export function ConnectionPage() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
-  const { remote, capabilities, letters } = useInstanceAuthorization();
+  const { remote, instanceKind, capabilities, letters } = useInstanceAuthorization();
   // Connection and direct switches are Member-managed; address, unbinding, rebinding and host LAN stay the owner's.
   const canManage = capabilities.can_manage_instance;
   const owner = capabilities.is_instance_owner;
+  const organization = instanceKind === 'organization';
   const lettersEnabledRef = useLatestRef(letters === true && owner);
   const unbindAbort = useRef<AbortController | null>(null);
   const asNewAbort = useRef<AbortController | null>(null);
@@ -655,9 +657,9 @@ export function ConnectionPage() {
     if (!rebind) return undefined;
     if (rebind.state === 'ready') return { ...rebind, busy: flowBusy, refusal: rebindRefused ?? rebind.refusal };
     if (rebind.state === 'asNewOffered') return { ...rebind, busy: flowBusy || rebindBusy, refusal: rebindRefused };
-    if (rebind.state === 'damaged') return { ...rebind, busy: rebindBusy, refusal: rebindRefused };
+    if (rebind.state === 'damaged') return { ...rebind, busy: rebindBusy, refusal: rebindRefused, ...(organization ? { organization: true } : {}) };
     return rebind;
-  }, [flowBusy, rebind, rebindBusy, rebindRefused]);
+  }, [flowBusy, organization, rebind, rebindBusy, rebindRefused]);
   const rebindStateRef = useLatestRef(rebindState);
 
   // Binding as a new computer deletes the binding at avibe.bot first, as unbinding does; after
@@ -690,6 +692,7 @@ export function ConnectionPage() {
             healthConnected: answer.hasSyncedHealthData,
             hasOpenMailbox,
             damaged: true,
+            ...(organization ? { organization: true } : {}),
           });
         } catch (error) {
           if (alive.current && asNewAbort.current === controller) {
@@ -742,7 +745,7 @@ export function ConnectionPage() {
         }
       }
     })();
-  }, [addressRef, flowRef, readHasOpenMailbox, readRebind, rebindStateRef, unbindReportRef]);
+  }, [addressRef, flowRef, organization, readHasOpenMailbox, readRebind, rebindStateRef, unbindReportRef]);
 
   const confirmAsNew = useCallback(() => {
     const confirmation = resetConfirmation.current;
@@ -752,6 +755,7 @@ export function ConnectionPage() {
     const oldHost = addressRef.current?.hostname;
     const currentRebind = rebindStateRef.current;
     const otherAccount = currentRebind?.state === 'asNewOffered' && currentRebind.reason === 'other_account';
+    const wasOrganization = organization;
     setRebindBusy(true);
     void (async () => {
       try {
@@ -769,7 +773,12 @@ export function ConnectionPage() {
           return;
         }
         clearClaimMarker();
-        if (alive.current) setRebindDialog(result === 'unpaired' ? { kind: 'resetDone', oldHost } : undefined);
+        if (result === 'unpaired') reportRemoteAuthorizationState('changed');
+        if (alive.current) {
+          setRebindDialog(result === 'unpaired'
+            ? { kind: 'resetDone', oldHost, ...(wasOrganization ? { organization: true } : {}) }
+            : undefined);
+        }
       } catch (error) {
         if (alive.current) {
           setRebindDialog(undefined);
@@ -788,7 +797,7 @@ export function ConnectionPage() {
         await Promise.all([readRebind(), readAddress(), readStatus(), readConnection(), readDevices()]);
       }
     })();
-  }, [addressRef, flowRef, markUnbindPressed, readAddress, readConnection, readDevices, readRebind, readStatus, rebindStateRef]);
+  }, [addressRef, flowRef, markUnbindPressed, organization, readAddress, readConnection, readDevices, readRebind, readStatus, rebindStateRef]);
 
   const rawTunnel = tunnelFromStatus(status, now);
   const tunnel = useMemo<TunnelStatus>(
@@ -851,6 +860,7 @@ export function ConnectionPage() {
     if (!unbound || !followingUnbind.current) return;
     followingUnbind.current = false;
     clearClaimMarker();
+    reportRemoteAuthorizationState('changed');
     const originalAccount = otherAccountsName.current;
     otherAccountsName.current = false;
     navigate(DEVICES_PATH, {

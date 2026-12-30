@@ -191,7 +191,7 @@ def test_asleep_nobody_is_led_to_it(terminal, monkeypatch, capsys):
 
     assert _command(monkeypatch, "remote", "login") == 2
     said = capsys.readouterr()
-    assert "not ready yet" in said.err and said.err.rstrip().endswith("vibe remote") and not said.out
+    assert said.err == "To turn on remote access, run:\n  vibe remote\n" and not said.out
 
     asked = []
     monkeypatch.setattr(cli, "_run_remote_pair", lambda _args, *, guided: asked.append(guided) or 0)

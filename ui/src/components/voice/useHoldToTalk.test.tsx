@@ -66,6 +66,8 @@ const native = vi.hoisted(() => ({
   notify: vi.fn(),
   selection: vi.fn(),
   permission: vi.fn(),
+  canRequestPermission: vi.fn(() => false),
+  requestPermission: vi.fn(async () => null as 'granted' | 'denied' | 'prompt' | null),
   android: vi.fn(() => false),
   compatibility: vi.fn(() => false),
   capture: vi.fn(() => false),
@@ -153,6 +155,8 @@ vi.mock('../../lib/native', async (importOriginal) => ({
   nativeHapticNotify: native.notify,
   nativeHapticSelection: native.selection,
   nativeVoicePermission: native.permission,
+  hasNativeVoicePermissionRequest: native.canRequestPermission,
+  nativeVoiceRequestPermission: native.requestPermission,
   isAndroidNativeShell: native.android,
   isAndroidCompatibility: native.compatibility,
   watchNativeCompatibilityReady: (probe: () => void) => {
@@ -258,6 +262,8 @@ beforeEach(() => {
   native.notify.mockReset().mockResolvedValue(true);
   native.selection.mockReset().mockResolvedValue(true);
   native.permission.mockReset().mockResolvedValue(null);
+  native.canRequestPermission.mockReset().mockReturnValue(false);
+  native.requestPermission.mockReset().mockResolvedValue(null);
   native.capture.mockReset().mockReturnValue(false);
   native.android.mockReset().mockReturnValue(false);
   native.compatibility.mockReset().mockReturnValue(false);
@@ -6074,5 +6080,170 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
       firstPreviewMs: 420,
       stopToFinalMs: 680,
     });
+  });
+});
+
+describe('iOS voicePermissionRequest under Lockdown Mode and normal mode', () => {
+  it('asks via voice.requestPermission (never getUserMedia) when capability is present, both under Lockdown Mode and with Lockdown off', async () => {
+    const originalMedia = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+    const originalAudio = Object.getOwnPropertyDescriptor(globalThis, 'AudioContext');
+    const originalLocks = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    const originalIdb = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+    try {
+      for (const lockdown of [true, false]) {
+        cleanup();
+        pipeline.takes.length = 0;
+        native.capture.mockReturnValue(true);
+        native.hold.mockReturnValue(true);
+        native.canRequestPermission.mockReturnValue(true);
+        let perm: 'prompt' | 'granted' | 'denied' = 'prompt';
+        native.permission.mockImplementation(async () => perm);
+        native.requestPermission.mockReset().mockImplementation(async () => {
+          perm = 'granted';
+          return 'granted';
+        });
+
+        const getUserMedia = vi.fn();
+        if (lockdown) {
+          Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: undefined });
+          Object.defineProperty(globalThis, 'AudioContext', { configurable: true, value: undefined });
+          Object.defineProperty(navigator, 'locks', { configurable: true, value: undefined });
+          Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: undefined });
+        } else {
+          Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } });
+        }
+
+        const el = await mount();
+        // First hold prompts via voice.requestPermission -> asking, next hold records natively.
+        await holdFor(el);
+        expect(native.requestPermission).toHaveBeenCalledOnce();
+        expect(getUserMedia).not.toHaveBeenCalled();
+        expect(hold.outcome).toBe('asking');
+        expect(pipeline.takes).toHaveLength(0);
+        up(el, 720);
+        await flush();
+
+        // Next hold records natively for >= 500 ms and sends cleanly even without mediaDevices/AudioContext/locks/indexedDB.
+        await holdFor(el);
+        expect(pipeline.takes).toHaveLength(1);
+        expect(pipeline.takes[0].input.nativeCapture).toBe(true);
+        await elapse(1_000);
+        up(el, 720);
+        await act(async () => pipeline.takes[0].resolve('spoken under lockdown'));
+        await flush();
+        expect(send).toHaveBeenCalledWith('spoken under lockdown', expect.anything());
+        expect(hold.outcome).toBe('sent');
+      }
+    } finally {
+      if (originalMedia) Object.defineProperty(navigator, 'mediaDevices', originalMedia);
+      if (originalAudio) Object.defineProperty(globalThis, 'AudioContext', originalAudio);
+      else Reflect.deleteProperty(globalThis, 'AudioContext');
+      if (originalLocks) Object.defineProperty(navigator, 'locks', originalLocks);
+      else Reflect.deleteProperty(navigator, 'locks');
+      if (originalIdb) Object.defineProperty(globalThis, 'indexedDB', originalIdb);
+      else Reflect.deleteProperty(globalThis, 'indexedDB');
+    }
+  });
+
+  it('keeps voice consent ahead of voice.requestPermission and maps denied and inactive-prompt identically to today', async () => {
+    native.capture.mockReturnValue(true);
+    native.canRequestPermission.mockReturnValue(true);
+    native.permission.mockResolvedValue('prompt');
+    pipeline.asr.consent = null;
+
+    // Consent comes first: undecided consent never calls voice.requestPermission.
+    const el = await mount();
+    await holdFor(el);
+    expect(native.requestPermission).not.toHaveBeenCalled();
+    up(el, 720);
+    await flush();
+
+    // Once consented, denied maps to 'denied' (today's copy & telemetry).
+    cleanup();
+    closeVoiceConsent();
+    pipeline.asr.consent = 'granted';
+    const el2 = await mount();
+    native.requestPermission.mockResolvedValueOnce('denied');
+    await holdFor(el2);
+    await flush();
+    expect(native.requestPermission).toHaveBeenCalledTimes(1);
+    expect(hold.outcome).toBe('denied');
+    up(el2, 720);
+    await flush();
+
+    // Inactive / App Lock returning 'prompt' maps to 'mic-failed' (today's copy).
+    native.requestPermission.mockResolvedValueOnce('prompt');
+    await holdFor(el2);
+    await flush();
+    expect(native.requestPermission).toHaveBeenCalledTimes(2);
+    expect(hold.outcome).toBe('mic-failed');
+    up(el2, 720);
+    await flush();
+
+    // VoiceOver startLocked also uses voice.requestPermission and never calls getUserMedia.
+    const getUserMedia = vi.fn();
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } });
+    native.requestPermission.mockResolvedValueOnce('denied');
+    await act(async () => { await hold.startLocked(); });
+    await flush();
+    expect(native.requestPermission).toHaveBeenCalledTimes(3);
+    expect(getUserMedia).not.toHaveBeenCalled();
+    expect(hold.outcome).toBe('denied');
+  });
+
+  it('completes Cancel + Undo and failed-take retry in memory under Lockdown Mode (no indexedDB, no navigator.locks)', async () => {
+    const originalMedia = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+    const originalAudio = Object.getOwnPropertyDescriptor(globalThis, 'AudioContext');
+    const originalLocks = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    const originalIdb = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+    try {
+      Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: undefined });
+      Object.defineProperty(globalThis, 'AudioContext', { configurable: true, value: undefined });
+      Object.defineProperty(navigator, 'locks', { configurable: true, value: undefined });
+      Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: undefined });
+
+      native.capture.mockReturnValue(true);
+      native.canRequestPermission.mockReturnValue(true);
+      native.permission.mockResolvedValue('granted');
+
+      // 1) Hold, speak, slide to Cancel (80+ px up from default y=200), then Undo within 5 s and send.
+      const el = await mount();
+      await holdFor(el);
+      await speak('cancel and undo');
+      await elapse(1_000);
+      move(el, 100);
+      up(el, 100);
+      await flush();
+      expect(hold.outcome).toBe('cancelled');
+      expect(hold.canUndoCancel).toBe(true);
+      act(() => hold.undoCancel());
+      await act(async () => pipeline.takes[0].resolve('taken back under lockdown'));
+      await flush();
+      expect(hold.phase).toBe('editing');
+      expect(hold.editText).toBe('taken back under lockdown');
+      act(() => hold.sendEdited());
+      await flush();
+      expect(send).toHaveBeenCalledWith('taken back under lockdown', expect.anything());
+
+      // 2) A take whose transcription fails stays retryable in memory even without indexedDB/locks.
+      await holdFor(el);
+      await elapse(1_000);
+      const failedTake = pipeline.takes[1];
+      up(el, 720);
+      await act(async () => failedTake.reject(new VoiceTranscriptionError('unavailable')));
+      await flush();
+      expect(hold.canRetry).toBe(true);
+      await act(async () => { await hold.retry(); });
+      await flush();
+      expect(send).toHaveBeenCalledWith('heard again', expect.anything());
+    } finally {
+      if (originalMedia) Object.defineProperty(navigator, 'mediaDevices', originalMedia);
+      if (originalAudio) Object.defineProperty(globalThis, 'AudioContext', originalAudio);
+      else Reflect.deleteProperty(globalThis, 'AudioContext');
+      if (originalLocks) Object.defineProperty(navigator, 'locks', originalLocks);
+      else Reflect.deleteProperty(navigator, 'locks');
+      if (originalIdb) Object.defineProperty(globalThis, 'indexedDB', originalIdb);
+      else Reflect.deleteProperty(globalThis, 'indexedDB');
+    }
   });
 });
