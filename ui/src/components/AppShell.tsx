@@ -782,7 +782,6 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     settingsOpen,
     historyKey: surfaceLocation.key,
     pathname: surfaceLocation.pathname,
-    hash: surfaceLocation.hash,
   });
 
   if (routeDenied) {
@@ -1119,6 +1118,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       <main
         ref={mainScrollRef}
         id={APP_SHELL_SCROLL_ID}
+        tabIndex={isDesktopShellScroll ? -1 : undefined}
         className={clsx(
           // Mobile: the internal scroll area of the locked flex-column shell, so
           // the document itself never scrolls. Desktop: normal flow (min-h-screen
@@ -1132,7 +1132,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
             )
             : isDesktopShellScroll
               ? clsx(
-                'flex-1 min-h-0 md:ml-[var(--app-sidebar-w)] md:pb-0',
+                'flex-1 min-h-0 outline-none md:ml-[var(--app-sidebar-w)] md:pb-0',
                 (settingsCoversSidebar || isFullScreenMobile)
                   ? 'overflow-hidden md:overflow-y-auto'
                   : 'overflow-y-auto',

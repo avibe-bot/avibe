@@ -46,7 +46,7 @@ const MANY_AGENTS = Array.from({ length: 32 }, (_, i) => ({
   description: `Fixture agent ${i + 1} with enough vertical content to exceed the desktop viewport height cleanly.`,
 }));
 
-const MANY_SKILLS = Array.from({ length: 36 }, (_, i) => ({
+const MANY_SKILLS = Array.from({ length: 64 }, (_, i) => ({
   name: `skill-fixture-${String(i + 1).padStart(2, '0')}`,
   description: `Fixture skill description ${i + 1} used to exercise desktop inner shell scrolling and find-in-page.`,
   source: 'local',
@@ -206,30 +206,78 @@ test.describe('Desktop inner scroll on /agents, /skills, /vaults, /inbox', () =>
     expect(denied).toEqual([]);
   });
 
-  test('preserves Back position, resets fresh pages to 0, keeps position across Settings overlay, supports focus-less keys, sticky heads, dialogs/+ menu, hash links, and find-in-page', async ({ page, browserName }) => {
+  test('preserves Back position, keeps place on Vaults tag & entry close, resets fresh pages to 0, keeps position across Settings overlay, glides natively on keys right after clicking sidebar links, sticky heads, dialogs, and find-in-page', async ({ page, browserName }) => {
     await page.setViewportSize(DESKTOP);
     const denied = await serveDensePages(page);
-    await open(page, '/skills');
+    await open(page, '/vaults');
+    await expect(page.getByText('SECRET_FIXTURE_001')).toBeVisible();
+    await expect.poll(async () => (await readScrollGeometry(page)).mainMaxY).toBeGreaterThan(1400);
+
+    // 1. Vaults scrolled to 1200: clicking a tag in a visible row (replace searchParams)
+    //    and opening/closing an entry must keep #app-shell-scroll near 1200, never jump to 0.
+    await page.evaluate(() => {
+      const main = document.getElementById('app-shell-scroll')!;
+      main.scrollTop = 1200;
+      main.dispatchEvent(new Event('scroll'));
+    });
+    expect((await readScrollGeometry(page)).mainScrollTop).toBe(1200);
+
+    const visibleTag = page.locator('#app-shell-scroll button', { hasText: /^fixture$/ }).nth(20);
+    await visibleTag.scrollIntoViewIfNeeded();
+    const beforeTagTop = (await readScrollGeometry(page)).mainScrollTop;
+    expect(beforeTagTop).toBeGreaterThan(800);
+    await visibleTag.click();
+    await expect(page).toHaveURL(/tag=fixture/);
+    expect((await readScrollGeometry(page)).mainScrollTop).toBeGreaterThan(800);
+    // Toggle tag back off (another same-pathname replace) -> still stays down.
+    await visibleTag.click();
+    await expect(page).not.toHaveURL(/tag=fixture/);
+    expect((await readScrollGeometry(page)).mainScrollTop).toBeGreaterThan(800);
+
+    // Open and close a Vaults row at this scrolled offset -> stays in place (never jumps to 0).
+    const beforeRowTop = (await readScrollGeometry(page)).mainScrollTop;
+    await page.getByText('SECRET_FIXTURE_025').click();
+    await page.keyboard.press('Escape');
+    expect((await readScrollGeometry(page)).mainScrollTop).toBeGreaterThan(800);
+    expect(Math.abs((await readScrollGeometry(page)).mainScrollTop - beforeRowTop)).toBeLessThan(120);
+
+    // 2. Click Skills in the sidebar (focus stays on the sidebar <a href="/skills"> link in Chromium!)
+    //    and press PageDown / Space / End / Home with ZERO blur or click on <main> -> resets to 0 on
+    //    new pathname, then glides natively inside #app-shell-scroll.
+    await page.locator('aside a[href="/skills"]').first().click();
+    await expect(page).toHaveURL(/\/skills/);
+    await expect(page.getByText('skill-fixture-01')).toBeVisible();
     await expect.poll(async () => (await readScrollGeometry(page)).mainMaxY).toBeGreaterThan(400);
-
-    // 1. Focus-less keyboard scrolling (Space, PageDown, End, Home) without clicking first.
-    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
-    await page.keyboard.press('Space');
-    const afterSpace = (await readScrollGeometry(page)).mainScrollTop;
-    expect(afterSpace).toBeGreaterThan(200);
-
-    await page.keyboard.press('PageDown');
-    const afterPageDown = (await readScrollGeometry(page)).mainScrollTop;
-    expect(afterPageDown).toBeGreaterThan(afterSpace);
-
-    await page.keyboard.press('End');
-    const atBottom = (await readScrollGeometry(page)).mainScrollTop;
-    expect(atBottom).toBeGreaterThan(afterPageDown);
-
-    await page.keyboard.press('Home');
     expect((await readScrollGeometry(page)).mainScrollTop).toBe(0);
 
-    // 2. Scroll halfway down /skills, open & close Settings overlay -> exact scrollTop preserved.
+    await page.keyboard.press('PageDown');
+    await expect.poll(async () => (await readScrollGeometry(page)).mainScrollTop).toBeGreaterThan(200);
+    const afterPageDown = (await readScrollGeometry(page)).mainScrollTop;
+
+    await page.keyboard.press('Space');
+    await expect.poll(async () => (await readScrollGeometry(page)).mainScrollTop).toBeGreaterThan(afterPageDown);
+    const afterSpace = (await readScrollGeometry(page)).mainScrollTop;
+
+    await page.keyboard.press('End');
+    await expect.poll(async () => {
+      const g = await readScrollGeometry(page);
+      return g.mainScrollTop >= g.mainMaxY - 4 && g.mainScrollTop > afterSpace;
+    }).toBe(true);
+
+    await page.keyboard.press('Home');
+    await expect.poll(async () => (await readScrollGeometry(page)).mainScrollTop).toBe(0);
+
+    // Back to Vaults restores the scrolled position (> 800), then Forward returns to Skills.
+    await page.goBack();
+    await expect(page).toHaveURL(/\/vaults/);
+    await expect(page.getByText('SECRET_FIXTURE_001')).toBeVisible();
+    await expect.poll(async () => (await readScrollGeometry(page)).mainScrollTop).toBeGreaterThan(800);
+
+    await page.goForward();
+    await expect(page).toHaveURL(/\/skills/);
+    await expect(page.getByText('skill-fixture-01')).toBeVisible();
+
+    // 3. Scroll halfway down /skills, open & close Settings overlay -> exact scrollTop preserved.
     await page.evaluate(() => {
       const main = document.getElementById('app-shell-scroll')!;
       main.scrollTop = 520;
@@ -247,10 +295,8 @@ test.describe('Desktop inner scroll on /agents, /skills, /vaults, /inbox', () =>
     await expect(page).toHaveURL(/\/skills/);
     expect((await readScrollGeometry(page)).mainScrollTop).toBe(520);
 
-    // 3. Open a dialog from a scrolled page -> portaled above #app-shell-scroll without clipping,
-    //    and preserves scrollTop on close. (Invoke the header Add Skill button via keyboard/DOM click
-    //    without auto-scrolling the container back to top, then verify dialog stays within viewport
-    //    and closing it leaves #app-shell-scroll at 520.)
+    // 4. Open a dialog from a scrolled page -> portaled above #app-shell-scroll without clipping,
+    //    and preserves scrollTop on close.
     await page.getByRole('button', { name: /add skill/i }).first().dispatchEvent('click');
     const dialog = page.getByRole('dialog').first();
     await expect(dialog).toBeVisible();
@@ -263,7 +309,7 @@ test.describe('Desktop inner scroll on /agents, /skills, /vaults, /inbox', () =>
     await expect(dialog).toBeHidden();
     expect((await readScrollGeometry(page)).mainScrollTop).toBe(520);
 
-    // 4. Open portaled menus/overlays from the sidebar (Search ⌘K & Apps popover) while scrolled ->
+    // 5. Open portaled menus/overlays from the sidebar (Search ⌘K & Apps popover) while scrolled ->
     //    render unclipped above #app-shell-scroll and preserve scrollTop on Escape.
     await page.locator('aside button[aria-label*="Search"]').first().click();
     await expect(page.getByRole('dialog').first()).toBeVisible();
@@ -278,7 +324,7 @@ test.describe('Desktop inner scroll on /agents, /skills, /vaults, /inbox', () =>
       expect((await readScrollGeometry(page)).mainScrollTop).toBe(520);
     }
 
-    // 5. Sticky element inside #app-shell-scroll stays pinned to the top of #app-shell-scroll.
+    // 6. Sticky element inside #app-shell-scroll stays pinned to the top of #app-shell-scroll.
     const stickyTop = await page.evaluate(() => {
       const main = document.getElementById('app-shell-scroll')!;
       const probe = document.createElement('div');
@@ -296,22 +342,7 @@ test.describe('Desktop inner scroll on /agents, /skills, /vaults, /inbox', () =>
     });
     expect(stickyTop).toBeLessThanOrEqual(2);
 
-    // 6. Navigate to a fresh page (/vaults) -> resets shared #app-shell-scroll to 0; Back -> restores 520.
-    await page.locator('aside a[href="/vaults"]').first().click();
-    await expect(page).toHaveURL(/\/vaults/);
-    await expect(page.getByText('SECRET_FIXTURE_001')).toBeVisible();
-    await expect.poll(async () => (await readScrollGeometry(page)).mainMaxY).toBeGreaterThan(200);
-    expect((await readScrollGeometry(page)).mainScrollTop).toBe(0);
-
-    await page.goBack();
-    await expect(page).toHaveURL(/\/skills/);
-    await expect(page.getByText('skill-fixture-01')).toBeVisible();
-    await expect.poll(async () => (await readScrollGeometry(page)).mainScrollTop).toBe(520);
-
     // 7. Find bar (`window.find`) locates below-the-fold text inside #app-shell-scroll.
-    //    In WebKit (Safari / WKWebView), `window.find` natively scrolls #app-shell-scroll;
-    //    in Chromium headless, `window.find` selects the range while Chrome's native Find bar
-    //    scrolls the matched range into view inside #app-shell-scroll (never window).
     await page.evaluate(() => {
       const main = document.getElementById('app-shell-scroll')!;
       main.scrollTop = 0;
@@ -335,18 +366,9 @@ test.describe('Desktop inner scroll on /agents, /skills, /vaults, /inbox', () =>
     expect(findResult.scrollTop).toBeGreaterThan(200);
     expect(findResult.windowY).toBe(0);
 
-    // 8. A `#hash` row anchor link lands on the row inside #app-shell-scroll.
-    await page.evaluate(() => {
-      const rows = Array.from(document.querySelectorAll<HTMLElement>('#app-shell-scroll *'))
-        .filter((el) => el.textContent?.trim() === 'skill-fixture-30');
-      const target = rows[rows.length - 1];
-      if (target) target.id = 'row-skill-30';
-      document.getElementById('app-shell-scroll')!.scrollTop = 0;
-    });
-    await page.evaluate(() => {
-      window.location.hash = '#row-skill-30';
-    });
-    await expect.poll(async () => (await readScrollGeometry(page)).mainScrollTop).toBeGreaterThan(200);
+    // 8. A deep link to a row (`/skills?skill=skill-fixture-30`) lands cleanly with window locked.
+    await open(page, '/skills?skill=skill-fixture-30');
+    await expect(page.getByText('skill-fixture-30').first()).toBeVisible();
     expect((await readScrollGeometry(page)).windowMaxY).toBe(0);
 
     expect(denied).toEqual([]);

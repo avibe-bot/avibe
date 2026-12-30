@@ -40,7 +40,6 @@ interface HarnessProps {
   settingsOpen?: boolean;
   historyKey: string;
   pathname: string;
-  hash?: string;
   scrollHeight?: number;
   clientHeight?: number;
   children?: React.ReactNode;
@@ -52,7 +51,6 @@ function ShellHarness({
   settingsOpen = false,
   historyKey,
   pathname,
-  hash = '',
   scrollHeight = 2400,
   clientHeight = 800,
   children,
@@ -68,12 +66,12 @@ function ShellHarness({
     settingsOpen,
     historyKey,
     pathname,
-    hash,
   });
 
   return (
     <div>
       <aside data-testid="sidebar">
+        <a href="/skills" data-testid="sidebar-link">Skills</a>
         <button type="button" data-testid="sidebar-btn">Sidebar</button>
       </aside>
       <div ref={dragRegionRef} data-testid="drag-region" />
@@ -83,6 +81,7 @@ function ShellHarness({
           if (node) setScrollMetrics(node, { scrollHeight, clientHeight });
         }}
         id={APP_SHELL_SCROLL_ID}
+        tabIndex={active ? -1 : undefined}
         style={{ overflowY: 'auto' }}
       >
         {children}
@@ -124,7 +123,7 @@ describe('useDesktopShellScroll', () => {
     main.scrollTop = 920;
     fireEvent.scroll(main);
 
-    // Open a second distinct /skills entry (same URL, new historyKey) -> starts at 0, not 640!
+    // Navigate to a second distinct /skills entry (different pathname from /vaults) -> starts at 0.
     view.rerender(<ShellHarness historyKey={skillsKey2} pathname="/skills" />);
     expect(main.scrollTop).toBe(0);
 
@@ -135,6 +134,35 @@ describe('useDesktopShellScroll', () => {
     // Press Forward to Vaults entry -> restores 920!
     view.rerender(<ShellHarness historyKey={vaultsKey} pathname="/vaults" />);
     expect(main.scrollTop).toBe(920);
+  });
+
+  it('keeps scroll in place on same-pathname replace (Vaults tag, filter, entry open/close) and records it under the new key', () => {
+    const vaultsBaseKey = uniqueKey('vaults-base');
+    const vaultsTagKey = uniqueKey('vaults-tag');
+    const vaultsDetailClosedKey = uniqueKey('vaults-closed');
+    const skillsKey = uniqueKey('skills-other');
+
+    const view = render(<ShellHarness historyKey={vaultsBaseKey} pathname="/vaults" />);
+    const main = document.getElementById(APP_SHELL_SCROLL_ID)!;
+
+    main.scrollTop = 1200;
+    fireEvent.scroll(main);
+
+    // Clicking a tag replaces searchParams on /vaults -> new location.key, same pathname -> must NOT jump to 0!
+    view.rerender(<ShellHarness historyKey={vaultsTagKey} pathname="/vaults" />);
+    expect(main.scrollTop).toBe(1200);
+
+    // Opening and closing an entry replaces searchParams on /vaults -> stays at 1200 and saves under new key.
+    view.rerender(<ShellHarness historyKey={vaultsDetailClosedKey} pathname="/vaults" />);
+    expect(main.scrollTop).toBe(1200);
+
+    // Navigating to a different pathname (/skills) still resets to 0.
+    view.rerender(<ShellHarness historyKey={skillsKey} pathname="/skills" />);
+    expect(main.scrollTop).toBe(0);
+
+    // Back to the latest /vaults key restores 1200.
+    view.rerender(<ShellHarness historyKey={vaultsDetailClosedKey} pathname="/vaults" />);
+    expect(main.scrollTop).toBe(1200);
   });
 
   it('recovers exact scrollTop after Settings overlay hides the background route with display:none and closes', () => {
@@ -261,62 +289,44 @@ describe('useDesktopShellScroll', () => {
     expect(main.scrollTop).toBe(540);
   });
 
-  it('lands on a #hash row link below the titlebar inset, including asynchronously mounted rows', () => {
-    const hashKey = uniqueKey('skills-hash');
-    const view = render(<ShellHarness historyKey={hashKey} pathname="/skills" hash="#skill-row-42" />);
+  it('hands focus to <main tabIndex={-1}> without preventDefault so the browser glides natively from body or a sidebar nav link', () => {
+    const view = render(<ShellHarness historyKey={uniqueKey('vaults-keys')} pathname="/vaults" />);
     const main = document.getElementById(APP_SHELL_SCROLL_ID)!;
-    main.style.setProperty('--shell-titlebar-inset', '34px');
-    vi.spyOn(main, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 800, left: 0, right: 1000, width: 1000, height: 800, x: 0, y: 0, toJSON: () => ({}) });
+    const focusSpy = vi.spyOn(main, 'focus');
 
-    // Row mounts asynchronously after initial render.
-    view.rerender(
-      <ShellHarness historyKey={hashKey} pathname="/skills" hash="#skill-row-42">
-        <div id="skill-row-42" data-testid="hash-target" />
-      </ShellHarness>,
-    );
-    const target = view.getByTestId('hash-target');
-    vi.spyOn(target, 'getBoundingClientRect').mockReturnValue({ top: 1100, bottom: 1160, left: 0, right: 800, width: 800, height: 60, x: 0, y: 1100, toJSON: () => ({}) });
-    act(() => {
-      resizeCallbacks.forEach((cb) => cb([], {} as ResizeObserver));
-    });
-
-    // 1100 - (34 titlebar + 12 gap) = 1054
-    expect(main.scrollTop).toBe(1054);
-  });
-
-  it('scrolls with Space / Shift+Space / PageDown / PageUp / Arrow / Home / End without a prior click', () => {
-    render(<ShellHarness historyKey={uniqueKey('vaults-keys')} pathname="/vaults" />);
-    const main = document.getElementById(APP_SHELL_SCROLL_ID)!;
+    // 1. Focus on document.body (no click before) -> hands focus to <main>, leaves default action intact.
     expect(document.activeElement).toBe(document.body);
+    for (const init of [
+      { key: ' ' },
+      { key: ' ', shiftKey: true },
+      { key: 'PageDown' },
+      { key: 'PageUp' },
+      { key: 'ArrowDown' },
+      { key: 'ArrowUp' },
+      { key: 'Home' },
+      { key: 'End' },
+    ]) {
+      (document.activeElement as HTMLElement | null)?.blur();
+      focusSpy.mockClear();
+      const event = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+      window.dispatchEvent(event);
+      expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
+      expect(document.activeElement).toBe(main);
+      expect(event.defaultPrevented).toBe(false);
+    }
 
-    // PageDown / Space -> +Math.round(800 * 0.85) = +680
-    fireEvent.keyDown(window, { key: ' ' });
-    expect(main.scrollTop).toBe(680);
-
-    fireEvent.keyDown(window, { key: 'PageDown' });
-    expect(main.scrollTop).toBe(1360);
-
-    fireEvent.keyDown(window, { key: 'ArrowDown' });
-    expect(main.scrollTop).toBe(1432);
-
-    fireEvent.keyDown(window, { key: 'ArrowUp' });
-    expect(main.scrollTop).toBe(1360);
-
-    fireEvent.keyDown(window, { key: 'End' });
-    expect(main.scrollTop).toBe(1600);
-
-    fireEvent.keyDown(window, { key: 'Shift', shiftKey: true });
-    fireEvent.keyDown(window, { key: ' ', shiftKey: true });
-    expect(main.scrollTop).toBe(920);
-
-    fireEvent.keyDown(window, { key: 'PageUp' });
-    expect(main.scrollTop).toBe(240);
-
-    fireEvent.keyDown(window, { key: 'Home' });
-    expect(main.scrollTop).toBe(0);
+    // 2. Focus left on a sidebar nav <a href> link (after clicking Skills in Chrome) -> hands focus to <main>.
+    const sidebarLink = view.getByTestId('sidebar-link');
+    sidebarLink.focus();
+    focusSpy.mockClear();
+    const pageDown = new KeyboardEvent('keydown', { key: 'PageDown', bubbles: true, cancelable: true });
+    sidebarLink.dispatchEvent(pageDown);
+    expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
+    expect(document.activeElement).toBe(main);
+    expect(pageDown.defaultPrevented).toBe(false);
   });
 
-  it('ignores keyboard scrolling inside fields, buttons, dialogs, menus, app windows, Settings, sidebar, nested scrollers, split shells, and mobile', () => {
+  it('does not move focus inside fields, buttons, dialogs, menus, app windows, Settings, sidebar buttons, nested scrollers, split shells, and mobile', () => {
     const key = uniqueKey('guards');
     const view = render(
       <ShellHarness historyKey={key} pathname="/skills">
@@ -328,32 +338,33 @@ describe('useDesktopShellScroll', () => {
       </ShellHarness>,
     );
     const main = document.getElementById(APP_SHELL_SCROLL_ID)!;
+    const focusSpy = vi.spyOn(main, 'focus');
 
     // 1. Field focus
     const field = view.getByTestId('field');
     field.focus();
     fireEvent.keyDown(field, { key: ' ' });
-    expect(main.scrollTop).toBe(0);
+    expect(focusSpy).not.toHaveBeenCalled();
 
-    // 2. Button focus
+    // 2. Button focus inside main
     const btn = view.getByTestId('btn');
     btn.focus();
     fireEvent.keyDown(btn, { key: ' ' });
-    expect(main.scrollTop).toBe(0);
+    expect(focusSpy).not.toHaveBeenCalled();
 
-    // 3. Sidebar focus
+    // 3. Sidebar button focus (not an <a href> link)
     const sidebarBtn = view.getByTestId('sidebar-btn');
     sidebarBtn.focus();
-    fireEvent.keyDown(window, { key: 'PageDown' });
-    expect(main.scrollTop).toBe(0);
+    fireEvent.keyDown(sidebarBtn, { key: 'PageDown' });
+    expect(focusSpy).not.toHaveBeenCalled();
 
     // 4. Nested scrollable container inside <main>
     const nestedScroll = view.getByTestId('nested-scroll');
     setScrollMetrics(nestedScroll, { scrollHeight: 600, clientHeight: 200 });
     const nestedFocus = view.getByTestId('nested-focus');
     nestedFocus.focus();
-    fireEvent.keyDown(window, { key: 'PageDown' });
-    expect(main.scrollTop).toBe(0);
+    fireEvent.keyDown(nestedFocus, { key: 'PageDown' });
+    expect(focusSpy).not.toHaveBeenCalled();
 
     // Clear focus back to body for global overlay guards.
     (document.activeElement as HTMLElement | null)?.blur();
@@ -363,7 +374,7 @@ describe('useDesktopShellScroll', () => {
     dialog.setAttribute('role', 'dialog');
     document.body.appendChild(dialog);
     fireEvent.keyDown(window, { key: 'PageDown' });
-    expect(main.scrollTop).toBe(0);
+    expect(focusSpy).not.toHaveBeenCalled();
     dialog.remove();
 
     // 6. Open menu (+ menu)
@@ -371,7 +382,7 @@ describe('useDesktopShellScroll', () => {
     menu.setAttribute('role', 'menu');
     document.body.appendChild(menu);
     fireEvent.keyDown(window, { key: 'PageDown' });
-    expect(main.scrollTop).toBe(0);
+    expect(focusSpy).not.toHaveBeenCalled();
     menu.remove();
 
     // 7. Focused foreground app window blocks, minimized inert app window does NOT block
@@ -383,19 +394,19 @@ describe('useDesktopShellScroll', () => {
     document.body.appendChild(appWin);
     winBody.focus();
     fireEvent.keyDown(winBody, { key: 'PageDown', bubbles: true });
-    expect(main.scrollTop).toBe(0);
+    expect(focusSpy).not.toHaveBeenCalled();
     winBody.blur();
     appWin.setAttribute('inert', '');
     fireEvent.keyDown(window, { key: 'PageDown' });
-    expect(main.scrollTop).toBe(680);
+    expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
     appWin.remove();
-    main.scrollTop = 0;
-    fireEvent.scroll(main);
+    (document.activeElement as HTMLElement | null)?.blur();
+    focusSpy.mockClear();
 
     // 8. Under Settings overlay
     view.rerender(<ShellHarness historyKey={key} pathname="/skills" settingsOpen />);
     fireEvent.keyDown(window, { key: 'PageDown' });
-    expect(main.scrollTop).toBe(0);
+    expect(focusSpy).not.toHaveBeenCalled();
 
     // 9. Inside WorkbenchSplitShell (never double-handles)
     view.rerender(
@@ -404,12 +415,12 @@ describe('useDesktopShellScroll', () => {
       </ShellHarness>,
     );
     fireEvent.keyDown(window, { key: 'PageDown' });
-    expect(main.scrollTop).toBe(0);
+    expect(focusSpy).not.toHaveBeenCalled();
 
     // 10. Mobile width (isDesktop = false) stays untouched
     view.rerender(<ShellHarness historyKey={key} pathname="/skills" isDesktop={false} />);
     fireEvent.keyDown(window, { key: 'PageDown' });
-    expect(main.scrollTop).toBe(0);
+    expect(focusSpy).not.toHaveBeenCalled();
   });
 
   it('forwards vertical wheel over DesktopDragRegion to <main> while ignoring pinch-zoom and horizontal gestures', () => {

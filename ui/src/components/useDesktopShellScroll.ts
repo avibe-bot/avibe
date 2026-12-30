@@ -7,11 +7,8 @@ import {
 } from './desktopShellScrollMemory';
 import { consumeInboxScrollClaim } from './workbench/useInboxScrollRestoration';
 
-const LINE_STEP_PX = 72;
 const WHEEL_LINE_PX = 40;
 const RESTORE_TIMEOUT_MS = 2500;
-const HASH_SCROLL_TIMEOUT_MS = 2500;
-const HASH_TOP_GAP_PX = 12;
 
 const INTERACTIVE_SELECTOR = [
   'input',
@@ -48,8 +45,6 @@ export interface UseDesktopShellScrollOptions {
   historyKey: string;
   /** `surfaceLocation.pathname`. */
   pathname: string;
-  /** `surfaceLocation.hash` (e.g. `#row-42`) for deep-linked rows. */
-  hash: string;
 }
 
 interface PendingRestore {
@@ -77,7 +72,7 @@ function hasScrollableAncestorBetween(node: HTMLElement, stopAt: HTMLElement): b
   return false;
 }
 
-function hasOpenInteractiveMenu(doc: Document): boolean {
+function hasOpenOverlay(doc: Document): boolean {
   for (const overlay of doc.querySelectorAll<HTMLElement>('[role="menu"], [role="dialog"]:not([data-window-id])')) {
     if (overlay.closest('[inert], [aria-hidden="true"]')) continue;
     if (overlay.dataset.state === 'closed') continue;
@@ -87,45 +82,6 @@ function hasOpenInteractiveMenu(doc: Document): boolean {
     }
   }
   return false;
-}
-
-function readTitlebarInsetPx(el: HTMLElement): number {
-  const raw = getComputedStyle(el).getPropertyValue('--shell-titlebar-inset').trim();
-  const parsed = Number.parseFloat(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
-}
-
-function findHashTarget(main: HTMLElement, hash: string): HTMLElement | null {
-  const raw = hash.startsWith('#') ? hash.slice(1) : hash;
-  if (!raw) return null;
-  let decoded = raw;
-  try {
-    decoded = decodeURIComponent(raw);
-  } catch {
-    // Keep raw fragment when malformed percent-encoding appears in the URL.
-  }
-  const doc = main.ownerDocument;
-  const byId = doc.getElementById(decoded);
-  if (byId && main.contains(byId)) return byId;
-  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
-    const escaped = CSS.escape(decoded);
-    const byName = main.querySelector<HTMLElement>(`[name="${escaped}"]`);
-    if (byName) return byName;
-  }
-  return null;
-}
-
-function scrollHashTargetIntoMain(main: HTMLElement, target: HTMLElement): number {
-  const mainRect = main.getBoundingClientRect();
-  const targetRect = target.getBoundingClientRect();
-  const titlebarInset = readTitlebarInsetPx(main);
-  const scrollMarginTop = Number.parseFloat(getComputedStyle(target).scrollMarginTop) || 0;
-  const clearance = Math.max(scrollMarginTop, titlebarInset + HASH_TOP_GAP_PX);
-  const desired = Math.max(0, Math.round(main.scrollTop + targetRect.top - mainRect.top - clearance));
-  const maxScroll = Math.max(0, main.scrollHeight - main.clientHeight);
-  const clamped = Math.min(desired, maxScroll);
-  main.scrollTop = clamped;
-  return clamped;
 }
 
 function isBareModifierKey(key: string): boolean {
@@ -144,11 +100,12 @@ function normalizeWheelDeltaY(event: WheelEvent, pageHeight: number): number {
  * - Locks `html`/`body`/`#root` via `data-desktop-shell-scroll` (`@media (min-width: 768px)`)
  *   so `window` has `maxY=0` and phones (`< 768px`) stay untouched.
  * - Restores per-`surfaceLocation.key` scroll position on Back/Forward (yielding
- *   to `useInboxScrollRestoration` on Inbox -> Chat returns) and resets new
- *   entries to `0` (or scrolls `#hash` targets into view).
- * - Handles focus-less keyboard scrolling (`Space`, `PageDown`/`PageUp`,
- *   `ArrowDown`/`ArrowUp`, `Home`/`End`) without fighting inputs, buttons,
- *   dialogs, menus, Settings, sidebar focus, or nested scrollers.
+ *   to `useInboxScrollRestoration` on Inbox -> Chat returns), keeps scroll in
+ *   place on same-pathname search/tab `replace` updates, and resets to `0` when
+ *   navigating to a different pathname.
+ * - Moves focus into `<main tabIndex={-1}>` on unobstructed scroll keys when
+ *   focus sits on `document.body` or a sidebar link so the browser itself
+ *   glides natively (`Space`, `PageDown`/`PageUp`, `Arrow`, `Home`/`End`).
  * - Forwards vertical wheel gestures over the fixed macOS `DesktopDragRegion`
  *   into `<main>` while leaving `<main>` itself free of non-passive wheel listeners.
  */
@@ -160,14 +117,12 @@ export function useDesktopShellScroll({
   settingsOpen,
   historyKey,
   pathname,
-  hash,
 }: UseDesktopShellScrollOptions): void {
   const enabled = active && isDesktop;
   const activeKeyRef = useRef<string | null>(null);
+  const activePathnameRef = useRef<string | null>(null);
   const liveScrollRef = useRef<{ key: string; top: number } | null>(null);
   const pendingRestoreRef = useRef<PendingRestore | null>(null);
-  const pendingHashCleanupRef = useRef<(() => void) | null>(null);
-  const prevHashForKeyRef = useRef<{ key: string; hash: string } | null>(null);
   const prevSettingsOpenRef = useRef(settingsOpen);
   const settingsSavedScrollRef = useRef<{ key: string; top: number } | null>(null);
 
@@ -176,13 +131,6 @@ export function useDesktopShellScroll({
     if (!pending) return;
     pendingRestoreRef.current = null;
     pending.cleanup();
-  }, []);
-
-  const cancelPendingHash = useCallback(() => {
-    const cleanup = pendingHashCleanupRef.current;
-    if (!cleanup) return;
-    pendingHashCleanupRef.current = null;
-    cleanup();
   }, []);
 
   const startRestore = useCallback((main: HTMLElement, entryKey: string, target: number) => {
@@ -254,78 +202,6 @@ export function useDesktopShellScroll({
     }
   }, [cancelPendingRestore]);
 
-  const startHashScroll = useCallback((main: HTMLElement, entryKey: string, targetHash: string) => {
-    cancelPendingHash();
-    if (!targetHash) return;
-
-    let cancelled = false;
-    let rafId = 0;
-    let followUpRafId = 0;
-    let timerId = 0;
-    let resizeObserver: ResizeObserver | null = null;
-    let mutationObserver: MutationObserver | null = null;
-    const doc = main.ownerDocument;
-    const ownerInputs = ['wheel', 'touchstart', 'pointerdown'] as const;
-
-    const onDocKeyDown = (event: KeyboardEvent) => {
-      if (isBareModifierKey(event.key)) return;
-      finish();
-    };
-
-    const finish = () => {
-      if (cancelled) return;
-      cancelled = true;
-      cancelAnimationFrame(rafId);
-      cancelAnimationFrame(followUpRafId);
-      window.clearTimeout(timerId);
-      resizeObserver?.disconnect();
-      mutationObserver?.disconnect();
-      ownerInputs.forEach((event) => main.removeEventListener(event, finish, true));
-      doc.removeEventListener('keydown', onDocKeyDown, true);
-      if (pendingHashCleanupRef.current === finish) {
-        pendingHashCleanupRef.current = null;
-      }
-    };
-
-    const attempt = () => {
-      if (cancelled) return;
-      const target = findHashTarget(main, targetHash);
-      if (!target) return;
-      const top = scrollHashTargetIntoMain(main, target);
-      liveScrollRef.current = { key: entryKey, top };
-      writeDesktopShellScroll(entryKey, top);
-      cancelAnimationFrame(followUpRafId);
-      followUpRafId = requestAnimationFrame(() => {
-        if (cancelled) return;
-        const settledTarget = findHashTarget(main, targetHash);
-        if (settledTarget) {
-          const settledTop = scrollHashTargetIntoMain(main, settledTarget);
-          liveScrollRef.current = { key: entryKey, top: settledTop };
-          writeDesktopShellScroll(entryKey, settledTop);
-        }
-        finish();
-      });
-    };
-
-    pendingHashCleanupRef.current = finish;
-    ownerInputs.forEach((event) => main.addEventListener(event, finish, { passive: true, capture: true }));
-    doc.addEventListener('keydown', onDocKeyDown, { passive: true, capture: true });
-
-    if (typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver(attempt);
-      resizeObserver.observe(main);
-    }
-    if (typeof MutationObserver !== 'undefined') {
-      mutationObserver = new MutationObserver(attempt);
-      mutationObserver.observe(main, { childList: true, subtree: true });
-    }
-    timerId = window.setTimeout(finish, HASH_SCROLL_TIMEOUT_MS);
-    attempt();
-    if (!cancelled) {
-      rafId = requestAnimationFrame(attempt);
-    }
-  }, [cancelPendingHash]);
-
   // Keep `data-desktop-shell-scroll` synced on <html> whenever this shell is on
   // a desktop inner-scroll route. CSS gates the lock with `@media (min-width: 768px)`
   // so phones and phone widths are never affected even before media-query hydration.
@@ -359,9 +235,9 @@ export function useDesktopShellScroll({
     };
   }, [enabled, mainRef, settingsOpen]);
 
-  // Save outgoing entry position, restore Back/Forward position, reset fresh
-  // routes to 0, recover scroll after Settings overlay closes, or land on a
-  // `#hash` row target.
+  // Save outgoing entry position, restore Back/Forward position, keep same-pathname
+  // search/tab replaces in place, reset fresh cross-route navigations to 0, and
+  // recover scroll after Settings overlay closes.
   useLayoutEffect(() => {
     const main = mainRef.current;
     const wasSettingsOpen = prevSettingsOpenRef.current;
@@ -382,15 +258,15 @@ export function useDesktopShellScroll({
         writeDesktopShellScroll(outgoingKey, outgoingTop);
       }
       cancelPendingRestore();
-      cancelPendingHash();
       activeKeyRef.current = null;
+      activePathnameRef.current = null;
       liveScrollRef.current = null;
-      prevHashForKeyRef.current = null;
       settingsSavedScrollRef.current = null;
       return;
     }
 
     const prevKey = activeKeyRef.current;
+    const prevPathname = activePathnameRef.current;
     const keyChanged = prevKey !== historyKey;
 
     if (keyChanged) {
@@ -405,12 +281,12 @@ export function useDesktopShellScroll({
         writeDesktopShellScroll(prevKey, outgoingTop);
       }
 
+      const samePathname = prevPathname !== null && prevPathname === pathname;
       cancelPendingRestore();
-      cancelPendingHash();
       settingsSavedScrollRef.current = null;
       activeKeyRef.current = historyKey;
+      activePathnameRef.current = pathname;
       liveScrollRef.current = null;
-      prevHashForKeyRef.current = { key: historyKey, hash };
 
       // Yield 100% to Inbox's row-anchored restoration when returning from Chat
       // or a First-letter route so the two scroll restorers never fight.
@@ -420,14 +296,19 @@ export function useDesktopShellScroll({
 
       const saved = readDesktopShellScroll(historyKey);
       if (saved === null) {
-        // Fresh navigation: reset the shared <main> container to 0, then land
-        // on any `#hash` row anchor if present.
+        if (samePathname) {
+          // Same pathname with a new location.key (e.g. Vaults tag/filter/sort/
+          // search/row-close replace, or Agents/Skills tab switch): keep <main>
+          // where the user is and record that offset under the new key.
+          const currentTop = Math.max(0, Math.round(main.scrollTop));
+          liveScrollRef.current = { key: historyKey, top: currentTop };
+          writeDesktopShellScroll(historyKey, currentTop);
+          return;
+        }
+        // Fresh navigation to another page: reset the shared <main> container to 0.
         main.scrollTop = 0;
         liveScrollRef.current = { key: historyKey, top: 0 };
         writeDesktopShellScroll(historyKey, 0);
-        if (hash) {
-          startHashScroll(main, historyKey, hash);
-        }
         return;
       }
 
@@ -452,7 +333,6 @@ export function useDesktopShellScroll({
       settingsSavedScrollRef.current = { key: historyKey, top: savedTop };
       writeDesktopShellScroll(historyKey, savedTop);
       cancelPendingRestore();
-      cancelPendingHash();
       return;
     }
 
@@ -466,28 +346,14 @@ export function useDesktopShellScroll({
       if (saved !== null) {
         startRestore(main, historyKey, saved);
       }
-      return;
-    }
-
-    // Same history entry: handle in-page `#hash` changes cleanly.
-    const prevHash = prevHashForKeyRef.current;
-    if (!prevHash || prevHash.key !== historyKey || prevHash.hash !== hash) {
-      prevHashForKeyRef.current = { key: historyKey, hash };
-      if (hash) {
-        cancelPendingRestore();
-        startHashScroll(main, historyKey, hash);
-      }
     }
   }, [
-    cancelPendingHash,
     cancelPendingRestore,
     enabled,
-    hash,
     historyKey,
     mainRef,
     pathname,
     settingsOpen,
-    startHashScroll,
     startRestore,
   ]);
 
@@ -508,10 +374,12 @@ export function useDesktopShellScroll({
       writeDesktopShellScroll(outgoingKey, outgoingTop);
     }
     cancelPendingRestore();
-    cancelPendingHash();
-  }, [cancelPendingHash, cancelPendingRestore, mainRef]);
+  }, [cancelPendingRestore, mainRef]);
 
-  // Focus-less keyboard scrolling on `<main id="app-shell-scroll">`.
+  // Native focus-less keyboard scrolling on `<main id="app-shell-scroll">`:
+  // hand focus to `<main tabIndex={-1}>` without calling `preventDefault()` so
+  // the browser itself glides on Space / PageDown / PageUp / Arrow / Home / End
+  // even when focus sits on `document.body` or a sidebar nav link.
   const handleKeyDown = useCallback((event: KeyboardEvent) => {
     const main = mainRef.current;
     if (!main) return;
@@ -530,12 +398,16 @@ export function useDesktopShellScroll({
 
     if (isConversationShortcutBlocked(event.target instanceof Element ? event.target : null)) return;
     const doc = main.ownerDocument;
-    if (hasOpenInteractiveMenu(doc)) return;
+    if (hasOpenOverlay(doc)) return;
     // Never double-handle keys on a page whose own split shell manages them.
     if (main.querySelector('[data-split-shell]')) return;
 
     const activeEl = doc.activeElement;
-    if (activeEl instanceof HTMLElement && activeEl !== doc.body && activeEl !== doc.documentElement) {
+    const outsideLink =
+      activeEl instanceof HTMLElement
+      && activeEl.matches('a[href]')
+      && !main.contains(activeEl);
+    if (!outsideLink && activeEl instanceof HTMLElement && activeEl !== doc.body && activeEl !== doc.documentElement) {
       if (
         activeEl.isContentEditable
         || activeEl.matches(INTERACTIVE_SELECTOR)
@@ -547,68 +419,15 @@ export function useDesktopShellScroll({
       if (hasScrollableAncestorBetween(activeEl, main)) return;
     }
 
-    const maxScroll = Math.max(0, main.scrollHeight - main.clientHeight);
-    if (maxScroll <= 1) return;
+    if (main.scrollHeight <= main.clientHeight + 1) return;
 
-    const pageStep = Math.max(120, Math.round(main.clientHeight * 0.85));
-    let nextTop: number;
-    switch (event.key) {
-      case ' ':
-        nextTop = event.shiftKey ? main.scrollTop - pageStep : main.scrollTop + pageStep;
-        break;
-      case 'PageDown':
-        nextTop = main.scrollTop + pageStep;
-        break;
-      case 'PageUp':
-        nextTop = main.scrollTop - pageStep;
-        break;
-      case 'ArrowDown':
-        nextTop = main.scrollTop + LINE_STEP_PX;
-        break;
-      case 'ArrowUp':
-        nextTop = main.scrollTop - LINE_STEP_PX;
-        break;
-      case 'Home':
-        nextTop = 0;
-        break;
-      case 'End':
-        nextTop = maxScroll;
-        break;
-      default:
-        return;
-    }
-
-    event.preventDefault();
     cancelPendingRestore();
-    cancelPendingHash();
-    const clamped = Math.max(0, Math.min(maxScroll, Math.round(nextTop)));
-    main.scrollTop = clamped;
-    const key = activeKeyRef.current;
-    if (key) {
-      liveScrollRef.current = { key, top: clamped };
-      writeDesktopShellScroll(key, clamped);
+    if (!main.contains(activeEl)) {
+      main.focus({ preventScroll: true });
     }
-  }, [cancelPendingHash, cancelPendingRestore, mainRef]);
+  }, [cancelPendingRestore, mainRef]);
 
   useRouteSurfaceWindowEvent('keydown', handleKeyDown, enabled && !settingsOpen);
-
-  // Handle native `hashchange` events (e.g. plain `<a href="#row">` links or
-  // direct `window.location.hash` updates) so targets also clear the titlebar.
-  useEffect(() => {
-    const main = mainRef.current;
-    if (!enabled || settingsOpen || !main) return;
-    const onHashChange = () => {
-      const nextHash = window.location.hash;
-      const key = activeKeyRef.current;
-      if (!nextHash || !key) return;
-      cancelPendingRestore();
-      startHashScroll(main, key, nextHash);
-    };
-    window.addEventListener('hashchange', onHashChange);
-    return () => {
-      window.removeEventListener('hashchange', onHashChange);
-    };
-  }, [cancelPendingRestore, enabled, mainRef, settingsOpen, startHashScroll]);
 
   // Forward vertical wheel events over the fixed top macOS drag strip into
   // `<main id="app-shell-scroll">` without putting any non-passive listener on `<main>`.
@@ -626,12 +445,11 @@ export function useDesktopShellScroll({
       const nextTop = Math.max(0, Math.min(maxScroll, main.scrollTop + dy));
       event.preventDefault();
       cancelPendingRestore();
-      cancelPendingHash();
       main.scrollTop = nextTop;
     };
     dragRegion.addEventListener('wheel', onWheel, { passive: false });
     return () => {
       dragRegion.removeEventListener('wheel', onWheel);
     };
-  }, [cancelPendingHash, cancelPendingRestore, dragRegionRef, enabled, mainRef, settingsOpen]);
+  }, [cancelPendingRestore, dragRegionRef, enabled, mainRef, settingsOpen]);
 }

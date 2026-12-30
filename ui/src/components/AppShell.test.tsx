@@ -2494,6 +2494,8 @@ describe('AppShell desktop inner scroll', () => {
     expect(await screen.findByTestId('inner-scroll-page')).toBeTruthy();
     const main = document.getElementById('app-shell-scroll');
     expect(main).toBeTruthy();
+    expect(main?.tabIndex).toBe(-1);
+    expect(main?.className).toContain('outline-none');
     expect(main?.className).toContain('overflow-y-auto');
     expect(main?.className).not.toContain('md:overflow-visible');
     expect(main?.parentElement?.className).not.toContain('md:overflow-visible');
@@ -2595,6 +2597,8 @@ describe('AppShell desktop inner scroll', () => {
 
     expect(await screen.findByTestId('harness-surface')).toBeTruthy();
     const main = document.getElementById('app-shell-scroll');
+    expect(main?.tabIndex).toBe(-1);
+    expect(main?.hasAttribute('tabindex')).toBe(false);
     expect(main?.className).toContain('md:overflow-visible');
     expect(document.documentElement.hasAttribute('data-desktop-shell-scroll')).toBe(false);
   });
