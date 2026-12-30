@@ -11400,7 +11400,7 @@
           "titleWhole": "Block the Avibe {{avibe}}?",
           "text": "Its letters go straight to Junk from now on. The other side is not told.",
           "report": "Also report this letter",
-          "reportSends": "Sends the text of this letter, the address of its sender and the name of your Avibe to the Avibe team. Attachments are not sent. The other side gets no notice.",
+          "reportSends": "Sends this letter’s text, the sender’s address and your Avibe’s name to the Avibe team. Attachments are not sent. The other side gets no notice.",
           "andReport": "Block and report",
           "unsent": "Blocked, but the report was not sent.",
           "tryAgain": "Try again",
