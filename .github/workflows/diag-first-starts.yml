@@ -53,7 +53,7 @@ jobs:
           sed -i 's/^Version: 3.0.99rc1$/Version: 3.3.0rc2/' "$SITE"/avibe_os-*.dist-info/METADATA
           grep -rl '3\.0\.99rc1' "$SITE/vibe" --include=_version.py | xargs -r sed -i 's/3\.0\.99rc1/3.3.0rc2/g'
           if [ "${{ matrix.arm }}" = repaired ]; then (cd "$SITE" && patch -p1 < "$GITHUB_WORKSPACE/diag/first-starts/7161.patch"); fi
-          "$RUNNER_TEMP/old/bin/vibe" --version; "$RUNNER_TEMP/new/bin/vibe" --version
+          for v in old new; do "$RUNNER_TEMP/$v/bin/python" -c "import importlib.metadata as m, vibe; print(m.version('avibe-os'), vibe.__version__)"; done
       - name: Starts
         shell: bash
         run: |
