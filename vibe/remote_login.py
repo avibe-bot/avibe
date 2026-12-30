@@ -21,8 +21,10 @@ TEXT = {
         "the account and the address and asks once. There is no key to copy.\n"
         "\n"
         "After binding, it starts Avibe if it is not running. On a computer that is already\n"
-        "bound it changes nothing and starts nothing. The question is for the person who will\n"
-        "own this Avibe: an Agent does not answer it, but uses --account."
+        "bound it changes nothing and starts nothing. Where avibe.bot refuses the old binding,\n"
+        "for example because its Avibe was moved to another computer, it asks before it clears\n"
+        "what is left of it. The questions are for the person who will own this Avibe: an Agent\n"
+        "does not answer them, but uses --account."
     ),
     "not_interactive": (
         "Without a terminal nobody can be asked who may own this computer's Avibe.\n"
@@ -50,6 +52,21 @@ TEXT = {
     ),
     "ready": "Ready. On your phone or another computer, open https://{host}\nand sign in as {email}.",
     "belongs": "This Avibe belongs to the organization {organization}.",
+    "moved": "It was moved here from {computer}, which can no longer be opened from elsewhere.",
+    "refused": (
+        "avibe.bot refuses this computer's binding to {host}.\n"
+        "Its Avibe was moved to another computer, bound again from there, or deleted. This\n"
+        "computer cannot tell which.\n"
+        "\n"
+        "You can bind it again: move that Avibe back if it still exists, or claim a new\n"
+        "address. What is left of the old binding on this computer is cleared first."
+    ),
+    "refused_unchanged": (
+        "This does not change:\n"
+        "  - The Avibe on avibe.bot, its address, the people with access, and the computer it\n"
+        "    is on now. That one goes on until you move the Avibe back in the next step."
+    ),
+    "refused_question": "Type yes to clear the old binding and get a link. Press Enter to leave everything as it is: ",
     "tunnel_not_running": (
         "The tunnel is not running yet, so the address does not open. Start it with:\n"
         "  vibe remote start"
@@ -101,7 +118,8 @@ def run() -> int:
         inside = remote_login_agent._inside_avibe()
         print(remote_login_agent.TEXT["inside"] if inside else TEXT["not_interactive"], file=sys.stderr)
         return 1
-    if (code := standing()) is not None:
+    refused = state() == "binding_rejected"
+    if not refused and (code := standing()) is not None:
         return code
     if (ended := remote_login_agent.end_waiting()) is False:
         print(remote_login_agent.TEXT["not_ended"], file=sys.stderr)
@@ -109,6 +127,8 @@ def run() -> int:
     if ended:
         print(TEXT["link_ended"])
         print()
+    if refused and not _cleared():
+        return 1
     if state() == "unanswered":
         print(TEXT["unanswered"])
     return remote_rebind._link(remote_rebind._context(), after_reset=False, may_offer_reset=False, finish=_finish)
@@ -143,11 +163,42 @@ def _finish(host: str, email: str) -> int:
     return say_standing(host, email, started=start_avibe())
 
 
-def say_standing(host: str, email: str, *, started: bool, organization: str = "") -> int:
-    from vibe import cli
+def _cleared() -> bool:
+    """The way back for a computer whose binding is refused: the reset of `rebind`, with its checks, and what it costs here."""
+    from core.mail_names import has_open_mailbox
 
-    if organization:  # For an Agent, which was not asked. A person has read it in the question.
+    context, say = remote_rebind._context(), remote_rebind._say
+
+    def disclose() -> str:
+        print(TEXT["refused"].format(host=context.host or remote_rebind.TEXT["current_domain"]))
+        print()
+        say("reset_lose_heading")
+        say("reset_lose_devices")
+        if remote_rebind._health_data_present():
+            say("reset_lose_health")
+        if has_open_mailbox():
+            say("reset_lose_mail")
+        print()
+        say("reset_keep")
+        print()
+        print(TEXT["refused_unchanged"])
+        print()
+        say("reset_irreversible")
+        return TEXT["refused_question"]
+
+    return remote_rebind._offer_reset(context, disclose=disclose) == "reset"
+
+
+def say_change(attempt: dict) -> None:
+    """What came with the binding, for an Agent, which was not asked. A person has read both in the question."""
+    if organization := attempt.get("organization"):
         print(TEXT["belongs"].format(organization=organization))
+    if replaces := attempt.get("replaces"):
+        print(TEXT["moved"].format(computer=replaces))
+
+
+def say_standing(host: str, email: str, *, started: bool) -> int:
+    from vibe import cli
 
     if not started:
         print(TEXT["start_failed"], file=sys.stderr)

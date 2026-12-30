@@ -1,4 +1,4 @@
-"""AUTH-SETUP-963 and 964 in a file of their own: their subject is a process that outlives the command that started it,
+"""AUTH-SETUP-963 to 965 in a file of their own: their subject is a process that outlives the command that started it,
 and ``test_auth_setup_scenarios.py`` forbids every real process. Nothing here reaches a network, a native
 credential store or a service: see ``tests/helpers/remote_login_child.py``."""
 import json
@@ -17,7 +17,7 @@ from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.models import messages
 from tests.test_pairing_recovery import pairing_host as pairing_host
-from vibe import remote_access, remote_login
+from vibe import binding_health, desktop_local_instance as local, remote_access, remote_login
 from vibe.launcher_path import CURRENT_VIBE_EXECUTABLE_ENV
 from vibe.ui_server import app
 
@@ -47,7 +47,7 @@ def server(pairing_host, tmp_path_factory):
     def bound():
         return V2Config.load().remote_access.vibe_cloud.instance_id
 
-    return SimpleNamespace(stage=stage, vibe=vibe, confirm=confirm, bound=bound)
+    return SimpleNamespace(stage=stage, env=env, vibe=vibe, confirm=confirm, bound=bound)
 
 
 def test_an_agent_outside_avibe_binds_a_server_for_the_account_it_named(server):
@@ -108,3 +108,43 @@ def test_a_server_goes_into_an_organisation_although_the_first_answer_is_lost(se
     # Two keys, each sent once, as one from the Console would be: without a request id.
     sent = [json.loads(line) for line in (stage / "paired.jsonl").read_text().splitlines()]
     assert len(sent) == 2 and not any("redeem_request_id" in fields for fields in sent)
+
+
+def test_an_avibe_that_was_moved_away_comes_back_with_the_same_command(server):
+    """AUTH-SETUP-965: a computer bound by a key -> its Avibe is moved to another one and avibe.bot refuses the binding
+    here -> `vibe remote login` at its terminal says what clearing costs -> a typed yes -> a link -> the question names
+    the computer it leaves -> bound again, as a computer that avibe.bot has not seen before."""
+    import pty
+
+    assert remote_access.pair("vrp_before", "https://avibe.bot")["ok"]
+    first = local.ensure_installation_id()
+    binding_health._set(V2Config.load(), rejected=True)
+    (server.stage / "replaces").write_text("ubuntu-server")
+    server.confirm("owner-id", "owner@fixture.test")
+
+    # An Agent cannot do it, and nothing is asked of avibe.bot.
+    assert server.vibe("login", "--account", "owner@fixture.test")[0] == 1 and not (server.stage / "asked.jsonl").exists()
+
+    ours, theirs = pty.openpty()
+    command = subprocess.Popen([str(server.stage / "vibe"), "remote", "login"], env=server.env, stdin=theirs, stdout=theirs, stderr=theirs, close_fds=True)
+    os.close(theirs)
+    said, answers = b"", [(b"get a link", b"yes\n"), (b"[y/N]", b"y\n")]
+    try:
+        while True:
+            try:
+                part = os.read(ours, 4096)
+            except OSError:  # Linux says so when the other end is closed.
+                break
+            if not part:
+                break
+            said += part
+            if answers and answers[0][0] in said:
+                os.write(ours, answers.pop(0)[1])
+    finally:
+        os.close(ours)
+    assert command.wait(60) == 0 and not answers
+    shown = said.decode().replace("\r\n", "\n")
+    assert shown.index("refuses this computer's binding") < shown.index("https://avibe.bot/connect/") < shown.index("now on ubuntu-server")
+    assert server.bound() == "inst_A" and remote_login.state() == "bound" and local._installation_id() != first
+    asked = [json.loads(line) for line in (server.stage / "asked.jsonl").read_text().splitlines()]
+    assert asked[0]["installation"] == local._installation_id()

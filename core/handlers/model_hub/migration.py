@@ -2133,7 +2133,7 @@ async def _prepare_takeover(
             host._carry_agent_selections(
                 updated, backend, native_sources=native_sources.get(backend, ()), fetch_catalog=False,
             )
-        updated = ModelHubConfig.from_payload(updated.to_payload())
+        updated = updated.revalidated()
         for edit in edits:
             edit.check()
         record = {
@@ -2192,6 +2192,8 @@ async def _revert_takeover(host: MigrationHost, record: dict[str, Any]) -> None:
     previous = ModelHubConfig.from_payload(record["previous"])
     updated = ModelHubConfig.from_payload(record["updated"])
     current = host.store.load()
+    previous.inherit_set_aside(current)
+    updated.inherit_set_aside(current)
     if current.to_payload() not in (previous.to_payload(), updated.to_payload()):
         raise MigrationConflictError
     if current.to_payload() == updated.to_payload():
@@ -2304,6 +2306,10 @@ async def _resume_takeover(
         previous = ModelHubConfig.from_payload(record["previous"])
         updated = ModelHubConfig.from_payload(record["updated"])
         current = host.store.load()
+        # Journal snapshots contain only the live projection. Restore hidden
+        # manual-route intent from disk before comparing, saving or syncing.
+        previous.inherit_set_aside(current)
+        updated.inherit_set_aside(current)
         terminal = record.get("terminal")
         if current.to_payload() not in (
             previous.to_payload(), updated.to_payload(),
@@ -2433,7 +2439,9 @@ async def _resume_takeover(
 async def _finish_rejected_takeover(
     host: MigrationHost, record: dict[str, Any],
 ) -> tuple[int, list[dict]]:
-    await host._save_config(ModelHubConfig.from_payload(record["terminal"]["config"]))
+    terminal_config = ModelHubConfig.from_payload(record["terminal"]["config"])
+    terminal_config.inherit_set_aside(host.store.load())
+    await host._save_config(terminal_config)
     host._reconcile_native_auth(tuple(record["backends"]))
     host.migration_journal.complete(record)
     host.migration_blocked_backends.difference_update(record["backends"])
@@ -2747,7 +2755,9 @@ async def prepare_takeover_reauthentication(host: MigrationHost, source_id: str)
             async with host._mutation_lock:
                 if not record.get("terminal"):
                     updated = ModelHubConfig.from_payload(record["updated"])
-                    if host.store.load().to_payload() != updated.to_payload():
+                    current = host.store.load()
+                    updated.inherit_set_aside(current)
+                    if current.to_payload() != updated.to_payload():
                         raise MigrationConflictError
                     unresolved = [
                         value for value in oauth_ids
