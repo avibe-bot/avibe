@@ -51,6 +51,9 @@ def look(name):
 
 
 home, avibe_home, env = gate._prepare_env(WORK)
+# The gate's own settings file is too small to be read whole: 3.2.14 then starts recovered and without a Model Hub.
+(WORK / "cwd").mkdir()
+(avibe_home / "config/config.json").write_text((HERE / "config-3214.json").read_text().replace("@WORK@", str(WORK / "cwd")))
 env = {k: v for k, v in env.items() if k != "VIBE_MODEL_HUB_ENGINE_OFFLINE"}
 env.update(HTTPS_PROXY=scene.line.open_line(), NO_PROXY="127.0.0.1,localhost")
 try:

@@ -1,0 +1,987 @@
+{
+ "platform": "avibe",
+ "platforms": {
+  "enabled": [],
+  "primary": "avibe"
+ },
+ "mode": "self_host",
+ "version": "v2",
+ "slack": {
+  "proxy_url": null,
+  "bot_token": "",
+  "app_token": "",
+  "signing_secret": null,
+  "team_id": null,
+  "team_name": null,
+  "app_id": null,
+  "require_mention": false,
+  "require_bind": false,
+  "disable_link_unfurl": false,
+  "bot_token_ref": null,
+  "bot_token_generation": null,
+  "bot_token_masked": null,
+  "app_token_ref": null,
+  "app_token_generation": null,
+  "app_token_masked": null,
+  "signing_secret_ref": null,
+  "signing_secret_generation": null,
+  "signing_secret_masked": null
+ },
+ "discord": null,
+ "telegram": null,
+ "lark": null,
+ "wechat": null,
+ "avibe": {
+  "proxy_url": null,
+  "enabled": true
+ },
+ "runtime": {
+  "default_cwd": "@WORK@",
+  "log_level": "INFO",
+  "show_page_api_timeout_seconds": 90.0,
+  "resource_governance": {
+   "mode": "auto"
+  },
+  "harness_run_sweep_interval_seconds": 60,
+  "harness_run_orphan_grace_seconds": 120,
+  "harness_run_queued_ttl_seconds": 1800,
+  "harness_run_hold_ttl_seconds": 3600,
+  "harness_prompt_echo": true,
+  "agent_events_trace_retention_enabled": true,
+  "agent_events_trace_retention_days": 30,
+  "skill_observability_enabled": true
+ },
+ "agents": {
+  "opencode": {
+   "enabled": false,
+   "cli_path": "opencode",
+   "auto_update": true,
+   "default_agent": null,
+   "default_reasoning_effort": null,
+   "default_provider": null
+  },
+  "claude": {
+   "enabled": false,
+   "cli_path": "claude",
+   "auto_update": true,
+   "idle_timeout_seconds": 600,
+   "auth_mode": "oauth",
+   "api_key": null,
+   "base_url": null,
+   "auth_mode_set": false,
+   "api_key_ref": null,
+   "api_key_generation": null,
+   "api_key_masked": null
+  },
+  "codex": {
+   "enabled": false,
+   "cli_path": "codex",
+   "auto_update": true,
+   "idle_timeout_seconds": 600,
+   "auth_mode": "oauth",
+   "api_key": null,
+   "base_url": null,
+   "oauth_relay_marker": null,
+   "api_key_ref": null,
+   "api_key_generation": null,
+   "api_key_masked": null
+  },
+  "antigravity": {
+   "enabled": false,
+   "cli_path": "agy",
+   "auto_update": true,
+   "idle_timeout_seconds": 600,
+   "auth_mode": "oauth-personal",
+   "api_key": null,
+   "base_url": null,
+   "gcp_project": null,
+   "gcp_location": null,
+   "api_key_ref": null,
+   "api_key_generation": null,
+   "api_key_masked": null,
+   "api_key_inventory_binding": null
+  },
+  "avault": {
+   "cli_path": "avault"
+  }
+ },
+ "model_hub": {
+  "enabled": true,
+  "runtime_default_applied": true,
+  "sources": [],
+  "agents": {
+   "opencode": {
+    "backend": "opencode",
+    "mode": "hub",
+    "menu_kind": "open",
+    "sources": {
+     "order": []
+    },
+    "routes": {},
+    "menu": {
+     "view": "featured",
+     "checked": []
+    },
+    "models": [],
+    "removed_model_ids": []
+   },
+   "claude": {
+    "backend": "claude",
+    "mode": "hub",
+    "menu_kind": "fixed",
+    "sources": {
+     "order": []
+    },
+    "routes": {},
+    "menu": null,
+    "models": [
+     {
+      "id": "claude-fable-5-2",
+      "display_name": "claude-fable-5-2 [1M]",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "claude-fable-5-1",
+      "display_name": "claude-fable-5-1 [1M]",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "claude-fable-5",
+      "display_name": "claude-fable-5 [1M]",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "claude-opus-5-5",
+      "display_name": "claude-opus-5-5 [1M]",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "claude-opus-5",
+      "display_name": "claude-opus-5 [1M]",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "claude-opus-4-8",
+      "display_name": "claude-opus-4-8 [1M]",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "claude-opus-4-7",
+      "display_name": "claude-opus-4-7 [1M]",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "claude-opus-4-6",
+      "display_name": "claude-opus-4-6 [1M]",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "max"
+      ]
+     },
+     {
+      "id": "claude-sonnet-5-5",
+      "display_name": "claude-sonnet-5-5 [1M]",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "claude-sonnet-5",
+      "display_name": "claude-sonnet-5 [1M]",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "claude-sonnet-4-6",
+      "display_name": "claude-sonnet-4-6 [1M]",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "max"
+      ]
+     },
+     {
+      "id": "claude-haiku-5-5",
+      "display_name": null,
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "claude-haiku-4-5",
+      "display_name": null,
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ]
+     },
+     {
+      "id": "claude-opus-4-5",
+      "display_name": null,
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ]
+     },
+     {
+      "id": "claude-sonnet-4-5",
+      "display_name": null,
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ]
+     },
+     {
+      "id": "fable",
+      "display_name": "fable [1M]",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "opus",
+      "display_name": "opus [1M]",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "sonnet",
+      "display_name": "sonnet [1M]",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "haiku",
+      "display_name": null,
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ]
+     },
+     {
+      "id": "opus[1m]",
+      "display_name": "opus[1m] [1M]",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "sonnet[1m]",
+      "display_name": "sonnet[1m] [1M]",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "claude-opus-4",
+      "display_name": null,
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": []
+     },
+     {
+      "id": "claude-sonnet-4",
+      "display_name": null,
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": []
+     },
+     {
+      "id": "claude-haiku-4",
+      "display_name": null,
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": []
+     },
+     {
+      "id": "claude-sonnet-4-0",
+      "display_name": null,
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": []
+     },
+     {
+      "id": "claude-sonnet-4-20250514",
+      "display_name": null,
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": []
+     },
+     {
+      "id": "claude-sonnet-3-7",
+      "display_name": null,
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": []
+     },
+     {
+      "id": "claude-haiku-3-5",
+      "display_name": null,
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": []
+     }
+    ],
+    "removed_model_ids": []
+   },
+   "codex": {
+    "backend": "codex",
+    "mode": "hub",
+    "menu_kind": "fixed",
+    "sources": {
+     "order": []
+    },
+    "routes": {},
+    "menu": null,
+    "models": [
+     {
+      "id": "gpt-6.2-sol",
+      "display_name": "GPT-6.2-Sol",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max",
+       "ultra"
+      ]
+     },
+     {
+      "id": "gpt-6.2-astra",
+      "display_name": "GPT-6.2-Astra",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max",
+       "ultra"
+      ]
+     },
+     {
+      "id": "gpt-6-astra",
+      "display_name": "GPT-6-Astra",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max",
+       "ultra"
+      ]
+     },
+     {
+      "id": "gpt-6.1-sol",
+      "display_name": "GPT-6.1-Sol",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "gpt-6-sol",
+      "display_name": "GPT-6-Sol",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "gpt-6-luna",
+      "display_name": "GPT-6-Luna",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "gpt-6.1-terra",
+      "display_name": "GPT-6.1-Terra",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "gpt-5.6-sol",
+      "display_name": "GPT-5.6-Sol",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max",
+       "ultra"
+      ]
+     },
+     {
+      "id": "gpt-5.6-terra",
+      "display_name": "GPT-5.6-Terra",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max",
+       "ultra"
+      ]
+     },
+     {
+      "id": "gpt-5.6-luna",
+      "display_name": "GPT-5.6-Luna",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     {
+      "id": "gpt-5.5",
+      "display_name": "GPT-5.5",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ]
+     },
+     {
+      "id": "gpt-5.4",
+      "display_name": "GPT-5.4",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ]
+     },
+     {
+      "id": "gpt-5.4-mini",
+      "display_name": "GPT-5.4-Mini",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ]
+     },
+     {
+      "id": "gpt-5.2",
+      "display_name": "GPT-5.2",
+      "origin": "builtin",
+      "models_dev_id": null,
+      "context_window": null,
+      "max_output_tokens": null,
+      "input_modalities": [],
+      "output_modalities": [],
+      "supports_tools": null,
+      "supports_reasoning": null,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ]
+     }
+    ],
+    "removed_model_ids": []
+   }
+  }
+ },
+ "gateway": null,
+ "ui": {
+  "setup_host": "127.0.0.1",
+  "setup_port": 5123,
+  "open_browser": false,
+  "chat_message_font_size": 14,
+  "show_agent_activity": false,
+  "show_tool_calls": true,
+  "steer_session_messages": false,
+  "trusted_public_origins": [],
+  "instance_name": ""
+ },
+ "remote_access": {
+  "provider": "vibe_cloud",
+  "vibe_cloud": {
+   "enabled": false,
+   "backend_url": "https://avibe.bot",
+   "public_url": "",
+   "instance_id": "",
+   "instance_kind": "",
+   "client_id": "",
+   "issuer": "",
+   "authorization_endpoint": "",
+   "token_endpoint": "",
+   "jwks_uri": "",
+   "redirect_uri": "",
+   "tunnel_token": "",
+   "instance_secret": "",
+   "session_secret": "",
+   "cloudflared_path": "",
+   "transport_protocol": "auto",
+   "auto_recovery": true,
+   "optimization_profile": "balanced",
+   "edge_ip_version": "4",
+   "edge_bind_address": "",
+   "dev_login_hint": "",
+   "direct": true,
+   "public_relay_trial": false,
+   "direct_choice": "default",
+   "public_relay_choice": "default",
+   "tunnel_token_ref": null,
+   "tunnel_token_generation": null,
+   "tunnel_token_masked": null,
+   "instance_secret_ref": null,
+   "instance_secret_generation": null,
+   "instance_secret_masked": null,
+   "session_secret_ref": null,
+   "session_secret_generation": null,
+   "session_secret_masked": null
+  }
+ },
+ "audio_asr": {
+  "enabled": true,
+  "echo_transcript": true,
+  "enabled_configured": false,
+  "timeout_seconds": 60.0,
+  "endpoint_path": "/v1/audio/transcriptions",
+  "model": "qwen3-asr-flash",
+  "max_file_bytes": null,
+  "app_hold": true,
+  "app_hold_main_at_touch": true,
+  "app_hold_start_ms": null,
+  "mouse_hold_start_ms": null,
+  "app_hold_prepare_at_touch": true
+ },
+ "update": {
+  "auto_update": false,
+  "check_interval_minutes": 0,
+  "idle_minutes": 30,
+  "notify_admins": true,
+  "prereleases": false,
+  "model_hub_engine_auto_update": true
+ },
+ "ack_mode": "typing",
+ "show_duration": false,
+ "include_time_info": true,
+ "include_user_info": true,
+ "reply_enhancements": true,
+ "language": "zh",
+ "agent_progress_style": "off",
+ "agent_status_heartbeat_ms": 8000,
+ "agent_status_no_output_ms": 180000,
+ "setup_completed": true
+}
