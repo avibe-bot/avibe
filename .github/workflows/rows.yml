@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         round: [1]
-        what: ["slips rc46"]
+        what: ["matter rc47", "slips rc47", "every rc47", "page rc47", "closed rc47"]
     name: ${{ matrix.what }} ${{ matrix.round }}
     env:
       WHAT: ${{ matrix.what }}
