@@ -841,11 +841,15 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
       const reply = await call('desktop_claim_review', { type: 'open_elsewhere', receipt: h.receipt });
       if (!reply) return false;
       if (!reply.ok) {
-        // Native opens nothing when the claim cannot be cancelled (for example Confirm ran first):
-        // leave the window untouched. Only a post-cancel browser launch failure ends this dialog.
+        // Native opens nothing when the claim is busy/contending (for example Confirm ran first):
+        // leave the window untouched. When the claim has ended under the user or the browser failed
+        // after cancel, clear local timers/handles as the good road does so no late check fires.
         if (reply.code === 'browser_unavailable') {
-          h.receipt = null;
+          reset();
           setStep({ kind: 'problem', problem: 'unknown' });
+        } else if (reply.code === 'expired' || reply.code === 'stale_generation' || reply.code === 'decision_changed') {
+          reset();
+          setStep(problemFor(reply.code));
         }
         return false;
       }

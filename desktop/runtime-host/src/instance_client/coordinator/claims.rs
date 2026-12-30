@@ -40,6 +40,9 @@ fn busy() -> ClientError {
 fn changed() -> ClientError {
     ClientError::new("decision_changed")
 }
+fn expired() -> ClientError {
+    ClientError::new("expired")
+}
 fn auth() -> ClientError {
     ClientError::new("authentication_required")
 }
@@ -218,19 +221,20 @@ impl Claims {
             .active
             .as_ref()
             .filter(|a| a.receipt == receipt)
-            .ok_or_else(changed)?;
-        let Stage::Reading {
-            idle: Some(claim),
-            delivery: Delivery::Released(_) | Delivery::EditOnly,
-            ..
-        } = &active.stage
-        else {
-            return Err(changed());
-        };
-        if !claim.offers_elsewhere() {
-            return Err(changed());
+            .ok_or_else(expired)?;
+        match &active.stage {
+            Stage::Reading {
+                idle: Some(claim),
+                delivery: Delivery::Released(_) | Delivery::EditOnly,
+                ..
+            } => {
+                if !claim.offers_elsewhere() {
+                    return Err(changed());
+                }
+                claim.local_origin()
+            }
+            Stage::Reading { .. } | Stage::Proof(_) | Stage::Reserved { .. } | Stage::Observing { .. } => Err(busy()),
         }
-        claim.local_origin()
     }
     fn begin(&mut self, receipt: Uuid, account: &Account, wake: oneshot::Sender<()>) -> Result<oneshot::Receiver<()>> {
         self.expire(); // synchronous also when the native observer was suspended

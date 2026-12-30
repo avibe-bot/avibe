@@ -2185,4 +2185,202 @@ async fn open_elsewhere_cancels_only_an_idle_choices_review_and_never_interrupts
             Some(json!({"state": "bound"}))
         );
     }
+
+    // 4. Undelivered read (Delivery::Unreleased): OpenElsewhere is refused with claim_in_progress
+    //    and leaves the pending review deliverable.
+    {
+        let (m, _peer, expiry) = crate::instance_client::machine::tests::peer_with_choices("fixture-a", true);
+        let hosted = Arc::new(ChoicesHosted {
+            expiry,
+            choices: Some(json!(true)),
+            hold_grant: Mutex::new(None),
+            grant_entered: Notify::new(),
+        });
+        let a = Account {
+            id: "fixture-a".into(),
+            email: "fixture@example.test".into(),
+        };
+        let mut client_state = ClientState::new("fixture computer".into(), "0.1.0".into(), json!({}));
+        client_state.account.identity = Some(a.clone());
+        client_state.account.email = Some(a.email.clone());
+        client_state.account.status = AccountStatus::SignedIn;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConnectionStore::new(dir.path().join("state.json"));
+        let mut record = store.load("fixture computer").unwrap();
+        record.account_id = Some(a.id.clone());
+        store.save(&record).unwrap();
+        let c = Arc::new(Coordinator::new(
+            client_state,
+            record,
+            store,
+            hosted.clone(),
+            Arc::new(NoPlatform),
+            Arc::new(NoPlatform),
+            Arc::new(NoPlatform),
+        ));
+        let generation = {
+            let mut i = c.inner.lock().unwrap();
+            i.account.resumes = Some(a.id.clone());
+            let origin = i.account.session.origin.clone();
+            let mut fixture = NativeSession::new(origin.clone(), hosted.clone());
+            fixture.store_cookies(
+                vec![cookie::Cookie::parse("session=synthetic; Path=/; HttpOnly; Secure")
+                    .unwrap()
+                    .into_owned()],
+                &origin,
+            );
+            let saved = fixture.persist().unwrap();
+            i.account.session = NativeSession::restore_account(hosted.clone(), &saved).unwrap();
+            i.state.generation
+        };
+        let doc = c.claim_document(generation).unwrap();
+        let caller = doc.caller().unwrap();
+        let epoch = Epoch::new(c.generation.clone(), generation);
+        let (mut flow, state) = {
+            let i = c.inner.lock().unwrap();
+            (i.account.for_claim(epoch.clone()), i.state.account.clone())
+        };
+        let open = c
+            .reserve_claim(&caller, epoch.clone())
+            .unwrap()
+            .deliver()
+            .unwrap()
+            .unwrap();
+        let receipt = opaque(open["receipt"].as_str().unwrap()).unwrap();
+        let _stop = c
+            .claims
+            .lock()
+            .unwrap()
+            .begin(receipt, &a, oneshot::channel().0)
+            .unwrap();
+        let mut claim = HostedClaim::new(m, epoch.clone(), caller.epoch.clone(), &state).unwrap();
+        claim.read(&mut flow, &state, claim.revision(), None).await.unwrap();
+        let mut borrow = Borrow {
+            owner: &c.claims,
+            receipt,
+            returned: false,
+        };
+        let review = c
+            .finish_claim_review(&caller, epoch, claim, flow, &mut borrow, None)
+            .unwrap();
+        drop(borrow);
+        // Before review.deliver(), Delivery is Unreleased: OpenElsewhere must refuse and not cancel it.
+        let err = output::dispatch(
+            &c,
+            &caller,
+            generation,
+            json!({"type": "open_elsewhere", "receipt": receipt.to_string()}),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err.code, "claim_in_progress");
+        assert!(review.deliver().unwrap().is_some());
+    }
+
+    // 5. Window between OpenElsewhere admission and deliver_action(): Confirm overtakes.
+    {
+        let (release_grant, hold_grant) = oneshot::channel();
+        let (c, _doc, caller, generation, receipt, revision, mut peer, hosted) =
+            setup_review(true, Some(json!(true)), Some(hold_grant)).await;
+        let pending_elsewhere = output::dispatch(
+            &c,
+            &caller,
+            generation,
+            json!({"type": "open_elsewhere", "receipt": receipt.to_string()}),
+        )
+        .await
+        .unwrap();
+        let confirm = output::dispatch(
+            &c,
+            &caller,
+            generation,
+            json!({"type": "confirm", "receipt": receipt.to_string(), "revision": revision.to_string()}),
+        );
+        tokio::pin!(confirm);
+        tokio::select! {
+            _ = &mut confirm => panic!("grant was held"),
+            _ = hosted.grant_entered.notified() => (),
+        }
+        // Delivering the already-admitted OpenElsewhere after Confirm took over must fail
+        // with claim_in_progress and must NOT cancel Confirm.
+        assert_eq!(
+            pending_elsewhere.deliver_action().err().unwrap().code,
+            "claim_in_progress"
+        );
+        assert!(c.claims.lock().unwrap().active.is_some());
+        let _ = release_grant.send(());
+        let arm = tokio::select! {
+            _ = &mut confirm => panic!("publication held"),
+            r = peer.arm() => r.unwrap(),
+        };
+        assert_eq!(arm["hostname"], "desk-app.avibe.bot");
+        let (_adoption, nonce, ack) = peer.published();
+        let _ = tokio::select! {
+            _ = &mut confirm => panic!("recheck held"),
+            n = nonce => n.unwrap(),
+        };
+        ack.send(Ok(())).unwrap();
+        assert_eq!(
+            confirm.await.unwrap().deliver().unwrap(),
+            Some(json!({"state": "bound"}))
+        );
+    }
+
+    // 6. Window between admission and deliver_action(): operation.claim lock held -> claim_in_progress,
+    //    leaving the claim intact.
+    {
+        let (c, _doc, caller, generation, receipt, _, mut peer, _) = setup_review(true, Some(json!(true)), None).await;
+        let pending_elsewhere = output::dispatch(
+            &c,
+            &caller,
+            generation,
+            json!({"type": "open_elsewhere", "receipt": receipt.to_string()}),
+        )
+        .await
+        .unwrap();
+        let held = c.operation.claim.lock().await;
+        assert_eq!(
+            pending_elsewhere.deliver_action().err().unwrap().code,
+            "claim_in_progress"
+        );
+        drop(held);
+        assert!(c.claims.lock().unwrap().active.is_some());
+        peer.assert_unarmed();
+    }
+
+    // 7. Window between admission and deliver_action(): account generation advances -> stale_generation.
+    {
+        let (c, _doc, caller, generation, receipt, _, _peer, _) = setup_review(true, Some(json!(true)), None).await;
+        let pending_elsewhere = output::dispatch(
+            &c,
+            &caller,
+            generation,
+            json!({"type": "open_elsewhere", "receipt": receipt.to_string()}),
+        )
+        .await
+        .unwrap();
+        c.generation.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            pending_elsewhere.deliver_action().err().unwrap().code,
+            "stale_generation"
+        );
+    }
+
+    // 8. Window between admission and deliver_action(): claim expires -> expired, no OpenElsewhere.
+    {
+        tokio::time::pause();
+        let (c, _doc, caller, generation, receipt, _, _peer, _) = setup_review(true, Some(json!(true)), None).await;
+        let pending_elsewhere = output::dispatch(
+            &c,
+            &caller,
+            generation,
+            json!({"type": "open_elsewhere", "receipt": receipt.to_string()}),
+        )
+        .await
+        .unwrap();
+        tokio::time::advance(Duration::from_secs(6 * 60)).await;
+        assert_eq!(pending_elsewhere.deliver_action().err().unwrap().code, "expired");
+        assert!(c.claims.lock().unwrap().active.is_none());
+    }
 }

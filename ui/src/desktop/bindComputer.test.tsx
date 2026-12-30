@@ -981,4 +981,55 @@ describe('choose in browser (elsewhere)', () => {
     expect(screen.getByRole('button', { name: copy.elsewhere })).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
   });
+
+  it('clears pending name checks and shows a problem when browser launch fails after cancel', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const page = mount({
+      open: { receipt: 'r-3' },
+      read: review(NEW('xiaoming', { elsewhere: true })),
+      open_elsewhere: refuse('browser_unavailable'),
+    });
+    const input = await screen.findByRole('textbox');
+    fireEvent.change(input, { target: { value: 'xiaoming-lab' } });
+    fireEvent.click(screen.getByRole('button', { name: copy.elsewhere }));
+    await screen.findByText(copy.problem.unknown);
+    expect(page.leaves()).toEqual([]);
+    // Advancing past the 400ms changeName debounce must send no late check on the dead claim.
+    await act(async () => { vi.advanceTimersByTime(600); });
+    expect(page.types()).not.toContain('check');
+  });
+
+  it.each(['expired', 'stale_generation', 'decision_changed'])('tells the person when the claim ended under them (%s)', async (code) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const page = mount({
+      open: { receipt: 'r-4' },
+      read: review(NEW('xiaoming', { elsewhere: true })),
+      open_elsewhere: refuse(code),
+    });
+    const input = await screen.findByRole('textbox');
+    fireEvent.change(input, { target: { value: 'xiaoming-home' } });
+    fireEvent.click(screen.getByRole('button', { name: copy.elsewhere }));
+    await screen.findByText(copy.problem.expired);
+    expect(page.leaves()).toEqual([]);
+    await act(async () => { vi.advanceTimersByTime(600); });
+    expect(page.types()).not.toContain('check');
+  });
+
+  it('blocks a same-tick click on elsewhere after confirm before React re-renders busy', async () => {
+    let settleConfirm: (value: unknown) => void = () => {};
+    const page = mount({
+      open: { receipt: 'r-5' },
+      read: review(NEW('xiaoming', { elsewhere: true })),
+      confirm: () => new Promise((resolve) => { settleConfirm = resolve; }),
+      open_elsewhere: null,
+    });
+    const confirmBtn = await screen.findByRole('button', { name: copy.confirm });
+    const elsewhereBtn = screen.getByRole('button', { name: copy.elsewhere });
+    fireEvent.click(confirmBtn);
+    fireEvent.click(elsewhereBtn);
+    expect(page.types()).toContain('confirm');
+    expect(page.types()).not.toContain('open_elsewhere');
+    await act(async () => { settleConfirm({ state: 'bound' }); });
+    await screen.findByRole('heading', { name: copy.boundTitle });
+  });
 });

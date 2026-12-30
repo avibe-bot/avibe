@@ -209,7 +209,10 @@ impl Transport for Issuer {
     async fn send(&self, r: Request) -> Result<Response> {
         let Step(path, body, status, reply) = self.steps.lock().unwrap().pop_front().expect("unscheduled request");
         assert_eq!(r.url.as_str(), format!("https://avibe.bot{path}"));
-        assert_eq!(r.headers[COOKIE], "session=private-fixture");
+        assert!(
+            r.headers[COOKIE] == "session=private-fixture" || r.headers[COOKIE] == "session=discovery-only",
+            "unexpected cookie header"
+        );
         assert!(!r.headers.contains_key(AUTHORIZATION));
         if path == READ {
             self.seen_asks
@@ -757,5 +760,108 @@ async fn read_sends_choices_header_only_when_local_avibe_is_awake_and_projects_e
     asleep_cap.read(asleep_cap.claim.revision()).await.unwrap();
     assert_eq!(*asleep_cap.issuer.seen_asks.lock().unwrap(), vec![None]);
     assert!(!asleep_cap.claim.offers_elsewhere());
+    assert!(matches!(
+        asleep_cap
+            .claim
+            .screen(&asleep_cap.flow, &asleep_cap.state)
+            .unwrap()
+            .screen,
+        Screen::Capacity {
+            names: None,
+            prefilled: None,
+            elsewhere: false,
+        }
+    ));
+    // Even if a Screen::New carried elsewhere=true, machine_page_choices() gates offers_elsewhere().
+    asleep_cap.claim.review = Some(Read {
+        screen: Screen::New {
+            prefilled: None,
+            selected: Some("pc".into()),
+            taken: false,
+            names: None,
+            elsewhere: true,
+        },
+        target: None,
+    });
+    assert!(!asleep_cap.claim.offers_elsewhere());
     asleep_cap.empty();
+}
+
+#[tokio::test]
+async fn proof_reread_carries_choices_ask_and_updates_elsewhere_change_detection() {
+    let mut initial = new(Some("pc"), Some("pc"), false);
+    initial["choices_on_computer"] = json!(true);
+    let mut s = setup_with_choices(
+        vec![
+            read_step(initial.clone()),
+            Step(
+                GRANT,
+                grant_body("pc", None),
+                403,
+                json!({"error":"first_factor_reauthentication_required"}),
+            ),
+            Step(
+                SESSION,
+                Value::Null,
+                200,
+                json!({"account":{"id":"fixture-a","email":"fixture@example.test"}}),
+            ),
+            Step(READ, json!({"user_code":CODE,"prefix":"pc"}), 200, initial),
+        ],
+        true,
+        false,
+        true,
+    );
+    s.read(s.claim.revision()).await.unwrap();
+    let GrantResponse::ProofRequired(proof) = s.confirm(s.claim.revision()).await.unwrap() else {
+        panic!("expected proof refusal");
+    };
+    let (reread, unchanged) = proof.reread(&mut s.flow, &s.state).await.unwrap();
+    assert!(unchanged);
+    assert!(reread.offers_elsewhere());
+    assert_eq!(
+        *s.issuer.seen_asks.lock().unwrap(),
+        vec![Some("choices".into()), Some("choices".into())]
+    );
+    s.empty();
+
+    // If choices_on_computer flips from false -> true on reread, unchanged becomes false and elsewhere turns on.
+    let mut before = new(Some("pc"), Some("pc"), false);
+    before["choices_on_computer"] = json!(false);
+    let mut after = new(Some("pc"), Some("pc"), false);
+    after["choices_on_computer"] = json!(true);
+    let mut flipped = setup_with_choices(
+        vec![
+            read_step(before),
+            Step(
+                GRANT,
+                grant_body("pc", None),
+                403,
+                json!({"error":"first_factor_reauthentication_required"}),
+            ),
+            Step(
+                SESSION,
+                Value::Null,
+                200,
+                json!({"account":{"id":"fixture-a","email":"fixture@example.test"}}),
+            ),
+            Step(READ, json!({"user_code":CODE,"prefix":"pc"}), 200, after),
+        ],
+        true,
+        false,
+        true,
+    );
+    flipped.read(flipped.claim.revision()).await.unwrap();
+    assert!(!flipped.claim.offers_elsewhere());
+    let GrantResponse::ProofRequired(proof) = flipped.confirm(flipped.claim.revision()).await.unwrap() else {
+        panic!("expected proof refusal");
+    };
+    let (reread, unchanged) = proof.reread(&mut flipped.flow, &flipped.state).await.unwrap();
+    assert!(!unchanged);
+    assert!(reread.offers_elsewhere());
+    assert_eq!(
+        *flipped.issuer.seen_asks.lock().unwrap(),
+        vec![Some("choices".into()), Some("choices".into())]
+    );
+    flipped.empty();
 }
