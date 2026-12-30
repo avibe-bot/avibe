@@ -25,7 +25,7 @@ type SelectionRect = {
 };
 
 type SelectionState = {
-  // What Quote and Ask in a new session take; empty for an image or a rule alone.
+  // What Quote and New session take; empty for an image or a rule alone.
   text: string;
   // The same, as the message it stands in has it.
   /** The same words as they go into the box. */
@@ -141,7 +141,7 @@ const Hand: React.FC<{ children: (emoji: string | null) => React.ReactNode }> = 
 
 // A floating toolbar that appears over a text selection inside the chat
 // transcript. "Quote" quotes the selection in the current composer
-// (only offered when the composer can accept it); "Ask in a new session" forks +
+// (only offered when the composer can accept it); "New session" forks +
 // prefills the fork's draft (only offered when the session is forkable); "Copy"
 // copies the Markdown the selected part of the bubble was written in; "Select
 // all" widens the selection to the whole bubble and keeps the toolbar up. It
@@ -452,7 +452,7 @@ export const SelectionQuoteToolbar: React.FC<{
   }, [sel, onQuote, onReact, onAskInNew, isTouch, todoPlace, canTodo]);
 
   if (!sel) return null;
-  // Quote and Ask in a new session carry text, so an image or a rule alone offers neither.
+  // Quote and New session carry text, so an image or a rule alone offers neither.
   const quote = sel.text ? onQuote : undefined;
   const ask = sel.text ? onAskInNew : undefined;
 
@@ -686,7 +686,8 @@ export const SelectionQuoteToolbar: React.FC<{
     }
     dismiss();
   };
-  const itemClass = 'h-9 gap-1.5 rounded-none px-3 text-[13px] font-medium';
+  // Closer together on the narrowest phones, where four actions with English words would not all fit.
+  const itemClass = 'h-9 gap-1.5 rounded-none px-3 text-[13px] font-medium max-[400px]:gap-1 max-[400px]:px-2';
 
   return createPortal(
     <div
@@ -733,7 +734,7 @@ export const SelectionQuoteToolbar: React.FC<{
       )}
       {ask && (
         <>
-          {quote && <span className="h-5 w-px bg-border" />}
+          {quote && <span className="h-5 w-px shrink-0 bg-border" />}
           <Button
             variant="ghost"
             className={itemClass}
@@ -747,7 +748,7 @@ export const SelectionQuoteToolbar: React.FC<{
           </Button>
         </>
       )}
-      {(quote || ask) && <span className="h-5 w-px bg-border" />}
+      {(quote || ask) && <span className="h-5 w-px shrink-0 bg-border" />}
       <Button
         variant="ghost"
         className={itemClass}
@@ -761,7 +762,7 @@ export const SelectionQuoteToolbar: React.FC<{
       </Button>
       {sel.whole && (
         <>
-          <span className="h-5 w-px bg-border" />
+          <span className="h-5 w-px shrink-0 bg-border" />
           <Button
             variant="ghost"
             className={itemClass}
@@ -793,7 +794,7 @@ export const SelectionQuoteToolbar: React.FC<{
                 <TodoActionIcon crossed={Boolean(todoAlready)} />
                 {todoAlready ? t('todo.cross') : t('todo.add')}
               </Button>
-              <span className="h-5 w-px bg-border" />
+              <span className="h-5 w-px shrink-0 bg-border" />
             </>
           ) : null}
           <Button

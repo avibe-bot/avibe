@@ -683,6 +683,15 @@ class RuntimeWorkSupervisor:
         if event_type == DEFINITIONS_UPDATED_EVENT and type(_payload) is WatchBookkeeping:
             return
         lanes = _EVENT_LANES.get(event_type)
+        if (
+            event_type == RUNS_UPDATED_EVENT
+            and lanes
+            and isinstance(_payload, dict)
+            and str(_payload.get("status") or "").strip().lower() in ("queued", "pending", "running", "processing")
+        ):
+            # A non-terminal Run update cannot release an idle delegation debt;
+            # only terminal transitions (or status-free hints) can clear live work.
+            lanes = tuple(lane for lane in lanes if lane is not RuntimeWorkLane.DELEGATION_SAFETY_NET)
         if (event_type == "session.status" and isinstance(_payload, dict)
                 and _payload.get("agent_status") in ("idle", "failed") and str(_payload.get("session_id")).startswith("ses_")):
             lanes = (RuntimeWorkLane.MAIL_NOTICES,)

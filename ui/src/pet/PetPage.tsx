@@ -1511,7 +1511,7 @@ function usePetVoice({ enabled, epoch, draft, keepTarget, onOpenComposer, onCapt
   type Capture = { dictation: ShowPageVoiceDictation; ending: boolean; cancelled: boolean };
   const captureRef = useRef<Capture | null>(null);
   const desktopNative = hasDesktopNativeVoiceCapture() && appVoiceEnabled();
-  const supported = typeof navigator !== 'undefined' && Boolean(navigator.locks && (desktopNative || navigator.mediaDevices?.getUserMedia));
+  const supported = typeof navigator !== 'undefined' && Boolean(desktopNative || navigator.mediaDevices?.getUserMedia);
   const asrForEpoch = asr.epoch === epoch && asr.enabled === enabled ? asr : { epoch, enabled, available: false, checked: false };
   const available = enabled && supported && asrForEpoch.available;
   // Read ASR status as soon as voice may be used. The pet window is created

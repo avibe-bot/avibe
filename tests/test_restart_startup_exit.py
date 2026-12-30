@@ -845,7 +845,7 @@ def test_worker_call_graph_lazy_imports_are_preloaded_in_load_controller(tmp_pat
 def test_worker_lazy_import_static_guard_rejects_unpreloaded_import(tmp_path):
     root = Path(__file__).resolve().parents[1]
     api_source = (root / "vibe/api.py").read_text(encoding="utf-8")
-    anchor = "def avault_system_unseal(key: str, envelope: dict[str, Any]) -> bytes:\n"
+    anchor = "def avault_system_unseal(key: str, envelope: dict[str, Any], *, home: Path | None = None) -> bytes:\n"
     assert anchor in api_source
     mutated_api = api_source.replace(
         anchor,

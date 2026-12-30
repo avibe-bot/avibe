@@ -552,22 +552,22 @@ describe('the hold surfaces the iOS App follows', () => {
       holdMs: 200,
     });
 
-    // Unset again: the App's own default, and preparing at touch-down.
+    // Unset again: everybody's default, said to the App as well, whose own is older; and preparing at touch-down.
     noteAppVoice({ app_hold_start_ms: null, app_hold_prepare_at_touch: true });
     await settle();
     expect(named().at(-1)).toEqual({
       surfaces: [
-        { id: 'composer', x: 0, y: 700, width: 390, height: 60 },
+        { id: 'composer', x: 0, y: 700, width: 390, height: 60, startAfterMs: 100 },
         { id: 'bot', x: 150, y: 780, width: 90, height: 60, start: 'recognition' },
       ],
       holdMs: 200,
     });
 
-    // A time out of 0..500, or not a whole number, is the App's default.
+    // A time out of 0..500, or not a whole number, is the default.
     for (const wrong of [501, -1, 80.5, '80']) {
       noteAppVoice({ app_hold_start_ms: wrong });
       await settle();
-      expect(named().at(-1)?.surfaces?.[0], String(wrong)).toEqual({ id: 'composer', x: 0, y: 700, width: 390, height: 60 });
+      expect(named().at(-1)?.surfaces?.[0], String(wrong)).toEqual({ id: 'composer', x: 0, y: 700, width: 390, height: 60, startAfterMs: 100 });
     }
   });
 
@@ -632,5 +632,24 @@ describe('the hold surfaces the iOS App follows', () => {
     await settle();
     expect(named().at(-1)).toEqual({ surfaces: [] });
     expect(listeners).toHaveLength(0);
+  });
+
+  it('re-measures hold surfaces when returning from background so a previously closed surface is followed again', async () => {
+    let open = false;
+    const element = box(0, 700, 390, 60);
+    registerHoldSurface('composer', surface(null, { element: () => (open ? element : null) }));
+    await settle();
+    expect(holdMissReason('composer', 100, 720)).toBe('closed');
+
+    // Page goes to background, surface becomes ready while away, then returns to foreground.
+    const visibility = vi.spyOn(document, 'visibilityState', 'get');
+    visibility.mockReturnValue('hidden');
+    document.dispatchEvent(new Event('visibilitychange'));
+    open = true;
+    visibility.mockReturnValue('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await settle();
+    expect(holdMissReason('composer', 100, 720)).toBeUndefined();
+    visibility.mockRestore();
   });
 });

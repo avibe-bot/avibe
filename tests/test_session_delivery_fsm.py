@@ -4086,13 +4086,17 @@ async def test_refused_bot_input_starts_before_older_harness_work(managers, monk
 
 
 @pytest.mark.parametrize("over", [False, True])
+@pytest.mark.parametrize("met", [
+    ("refused", "run_closed"), ("refused", "runtime_closing"), ("not_active", "no_matching_active_turn"),
+    ("refused", "unsupported"),  # The program takes nothing while it works: that is waiting, until the Turn is over.
+])
 @pytest.mark.parametrize("rows, begins", [
     ([("a", {}), ("b", {})], ["a", "b"]),  # Both sent while it ended: one batch.
     ([("older", None), ("a", {})], []),  # An older input goes first, as a Turn of its own.
     ([("a", {}), ("other_room", {"room_id": "topk7m2x9qf4c"})], ["a"]),
     ([("a", {"native_message_id": "im-1"}), ("b", {"native_message_id": "im-2"})], ["a"]),
 ])
-def test_only_what_the_next_turn_takes_is_told_to_begin_it(managers, rows, begins, over):
+def test_only_what_the_next_turn_takes_is_told_to_begin_it(managers, rows, begins, met, over):
     """MESSAGE-DELIVERY-339: the page's answer is the batch the next Turn claims, whether or not the last one is over."""
     from core.session_turns import _collect_delivery_segment
 
@@ -4107,7 +4111,7 @@ def test_only_what_the_next_turn_takes_is_told_to_begin_it(managers, rows, begin
                     scope_id=None, session_id="ses_fsm", platform="avibe", author="user" if person else "harness",
                     source="user" if person else "harness", message_type="user" if person else "harness", text=key, **(given or {}),
                 ),
-                history_event={"kind": "steer", "outcome": "refused", "turn_id": turn, "receipt": {"reason": "run_closed"}} if person else None,
+                history_event={"kind": "steer", "outcome": met[0], "turn_id": turn, "receipt": {"reason": met[1]}} if person else None,
             )
         if over:
             conn.execute(update(session_turns).where(session_turns.c.id == turn).values(
@@ -4116,7 +4120,8 @@ def test_only_what_the_next_turn_takes_is_told_to_begin_it(managers, rows, begin
     with engine.connect() as conn:
         told = [row["id"] for row in delivery_store.list_queued(conn, "ses_fsm", include_steering=True) if row.get("next_turn")]
         claimed = [row["id"] for row in _collect_delivery_segment(delivery_store.claimable_fifo_prefix(conn, "ses_fsm"))]
-    assert told == begins == [key for key in claimed if key != "older"]
+    assert begins == [key for key in claimed if key != "older"]
+    assert told == ([] if met[1] == "unsupported" and not over else begins)
 
 
 @pytest.mark.parametrize("source,person_stop", [("user", True), ("user", False), ("harness", True)])

@@ -436,7 +436,7 @@ class _Flow:
                             approved = _names(self.expected_account, result)
                             mismatch = not approved
                         else:
-                            approved = self.mode == "login" and self.confirm is not None and self.confirm(
+                            approved = self.mode in ("link", "login") and self.confirm is not None and self.confirm(
                                 result.email, result.hostname, **({"organization": result.organization} if result.organization else {}),
                                 **({"shared": True} if result.shared else {})) is True
                         if not approved:
@@ -586,6 +586,13 @@ def _names(named: str, grant: Grant) -> bool:
     return hmac.compare_digest(named.translate(fold).encode(), grant.email.translate(fold).encode())
 
 
+def _link_mode() -> str:
+    """A link from a command that can also redeem an ordinary key. Asleep nobody says so: an older avibe.bot refuses the word."""
+    from vibe import remote_login_release
+
+    return "login" if remote_login_release.awake() else "link"
+
+
 def link_claim(*, begin: Callable[[], None], show_link: Callable[[str], None], expected_account: str,
                admit: Callable[[str, Grant], bool], locale="en") -> _Flow:
     """A link claim whose account was named beforehand; its caller runs it, and may cancel it from another thread.
@@ -594,7 +601,7 @@ def link_claim(*, begin: Callable[[], None], show_link: Callable[[str], None], e
     """
     if not text(expected_account, 254) or not callable(begin) or not callable(show_link) or not callable(admit):
         raise ClaimError("link_confirmation_required")
-    return _Flow("login", locale, expected_account=expected_account, admit=admit, begin=begin, show=show_link)
+    return _Flow(_link_mode(), locale, expected_account=expected_account, admit=admit, begin=begin, show=show_link)
 
 
 def binding_from(claim_id: str) -> bool | None:
@@ -615,7 +622,7 @@ def run_link(*, show_link: Callable[[str], None], expected_subject: str | None =
     if ((expected_subject is None) == (confirm is None) or expected_subject is not None and not text(expected_subject, 200)
             or confirm is not None and not callable(confirm) or not callable(show_link)):
         return {"state": "error", "code": "link_confirmation_required"}
-    return _Flow("login", locale, expected=expected_subject, confirm=confirm, show=show_link).run()
+    return _Flow(_link_mode(), locale, expected=expected_subject, confirm=confirm, show=show_link).run()
 
 
 @dataclass(frozen=True, repr=False)

@@ -1005,9 +1005,13 @@ async def test_internal_reset_writes_localized_divider(engine, session, tmp_path
     from core import inbox_events, internal_server
     from vibe.i18n import t
 
+    from storage import seen_messages
+
     bot_id = "ses_main"
     with engine.begin() as conn:
         _insert_session(conn, bot_id, _SCOPES["avibe"])
+        # The eyes of a message that a crash left open: nobody is at it any more.
+        seen_messages._hold(conn, bot_id, bot_id, {"message_id": "msg_left", "at": "2026-12-30T06:00:00.000000Z", "read": True}, "2026-12-30T06:00:00.000000Z")
     bot = _Harness(engine, tmp_path, "avibe", [], session_id=bot_id)
     controller = TurnController()
     controller.agent_service.agents["vibey"] = bot.agent
@@ -1024,6 +1028,8 @@ async def test_internal_reset_writes_localized_divider(engine, session, tmp_path
     divider, = bot.rows("notify")
     assert divider["id"] == response.json()["message_id"]
     assert divider["content_text"] == t("error.conversationReset.divider", language) == expected
+    with engine.connect() as conn:
+        assert seen_messages._held(conn, bot_id)["over"]
 
 
 @pytest.mark.parametrize("same_session", [True, False], ids=["own-turn", "other-session"])

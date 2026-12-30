@@ -654,17 +654,23 @@ scenarios:
       - tests/test_rooms.py::test_a_stop_puts_back_unread_words_in_their_room
       - tests/test_bot_conversation_reset.py::test_unread_words_run_once_after_a_stop_and_a_reset
   - id: MESSAGE-DELIVERY-347
-    name: The last message of a chat that went out to the model wears the "seen" sign, from the moment the request leaves; one that is only accepted into a running Turn has none yet, and a page puts the sign into the face of what is answered after it
+    name: The last message of a person in a chat wears the eyes from the moment this instance has it, on every backend; nothing the Agent says takes them before the message was taken in, then they go into the face of what answers it, and a Turn that ends without an answer takes them away
     status: covered
     kind: contract
     layer: contract
     test:
-      - tests/test_seen_sign.py::test_the_sign_comes_when_the_request_leaves_and_a_busy_partner_has_none_before
+      - tests/test_seen_sign.py::test_they_come_with_the_message_and_it_is_read_when_the_request_leaves
+      - tests/test_seen_sign.py::test_words_about_something_else_leave_the_eyes_of_a_message_that_waits
+      - tests/test_seen_sign.py::test_a_backend_that_does_not_tell_when_it_reads
+      - tests/test_seen_sign.py::test_a_message_he_takes_back_gives_the_eyes_to_the_one_before
+      - tests/test_seen_sign.py::test_in_a_list_they_stand_an_hour_where_nobody_is_at_work
+      - tests/test_seen_sign.py::test_the_answer_to_his_send_and_the_queue_say_it
       - tests/test_seen_sign.py::test_no_answer_is_older_than_the_sign_of_its_message
       - tests/test_seen_sign.py::test_what_a_stop_puts_back_is_seen_on_the_message_he_wrote
       - tests/test_seen_sign.py::test_each_chat_of_a_partner_has_its_own_and_it_never_goes_back
       - tests/test_seen_sign.py::test_reading_and_moving_the_pointer_use_keys
       - "ui/src/components/workbench/SeenSign.test.tsx::MESSAGE-DELIVERY-347 comes to a message sent while the partner wrote an answer to an older one, though that answer stands below it"
+      - "ui/src/components/workbench/SeenSign.test.tsx::MESSAGE-DELIVERY-347 stands from the start on a message that waits, and no words of the partner take it before the message was taken in"
   - id: MESSAGE-DELIVERY-349
     name: After a Runtime restart while an OpenCode tool is running, a surviving generation keeps the exact tool-call owner and continues the same Turn without replaying the prompt or effect
     status: covered

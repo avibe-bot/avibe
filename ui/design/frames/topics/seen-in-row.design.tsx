@@ -1,6 +1,6 @@
 // The eyes of the chat in a row of the topic list, the Inbox and the desktop sidebar, in the place of the unread count.
-// They say what they say in the chat: the partner has taken in the reader's last message there and has not answered
-// yet. A count wins the place; else the eyes; else nothing. The second line is the last message, here the reader's own.
+// They say what they say in the chat: the instance has the reader's last message there, and the partner has not answered
+// it yet. A count wins the place; else the eyes; else nothing. The second line is the last message, here the reader's own.
 import { Route, Routes } from 'react-router-dom';
 
 import { AppShell } from '@/components/AppShell';

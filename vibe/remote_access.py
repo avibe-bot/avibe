@@ -7903,18 +7903,6 @@ _SESSION_AUTHORIZATION_CLAIM_KEYS = (
 )
 
 
-def _authorization_claims_from_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
-    claims = {
-        key: payload[key]
-        for key in _SESSION_AUTHORIZATION_CLAIM_KEYS
-        if key in payload
-    }
-    claims_issued_at = payload.get("claims_issued_at")
-    if isinstance(claims_issued_at, int) and not isinstance(claims_issued_at, bool):
-        claims["claims_issued_at"] = claims_issued_at
-    return claims
-
-
 def _authorization_revision_from_claims(claims: Mapping[str, Any]) -> int | None:
     try:
         return _normalize_authorization_revision(claims.get(_AUTHORIZATION_REVISION_KEY))
@@ -8040,7 +8028,7 @@ def make_session_cookie(
         _SESSION_BROWSER_ID_KEY: secrets.token_urlsafe(24),
         _SESSION_AUTHORIZATION_REFERENCE_KEY: reference,
     }
-    cookie = _encode_session_cookie(cloud.session_secret, payload)
+    cookie = _encode_session_cookie(cloud.signing_secret, payload)
     register_device_session(config, payload, validated_claims, device_headers or {}, fresh=True,
                             account_session_ref=account_session_ref, account_enroll_before=account_enroll_before,
                             previous=previous, owner_signed_out=owner_signed_out)
@@ -8054,19 +8042,21 @@ def device_binding(config: V2Config) -> str:
     return binding_key(cloud.instance_id, cloud.session_secret)
 
 
-def register_device_session(config, identity, claims, headers, *, fresh=False, account_session_ref=None,
+def register_device_session(config, identity, claims, headers, *, fresh=True, account_session_ref=None,
                             account_enroll_before=None, previous=None, owner_signed_out=None):
     from vibe.account_session_revoke import pairing_epoch
     from storage import device_health_registry, device_registry
     from storage.db import get_cached_sqlite_engine
     from vibe.device_metadata import describe
 
+    if not fresh:
+        raise PermissionError("session_registration_requires_sign_in")
     replaced = device_registry.record_session(
         device_binding(config), identity, claims['vibe_instance_role'], describe(headers),
-        expires_at=identity['auth_time'] + SESSION_ABSOLUTE_TTL_SECONDS, now=int(time.time()), fresh=fresh,
+        expires_at=identity['auth_time'] + SESSION_ABSOLUTE_TTL_SECONDS, now=int(time.time()), fresh=True,
         epoch=pairing_epoch(config) if account_session_ref else None, reference=account_session_ref,
-        account_enroll_before=account_enroll_before, previous=previous if fresh else None,
-        owner_signed_out=owner_signed_out if fresh else None,
+        account_enroll_before=account_enroll_before, previous=previous,
+        owner_signed_out=owner_signed_out,
     )
     if replaced == device_registry.ENDED:
         from storage.device_account_signout import AccountSignInEnded
@@ -8168,14 +8158,6 @@ def session_cookie_max_age(cookie_value: str, *, now: int | None = None) -> int:
     return max(0, int(payload["exp"]) - current)
 
 
-def _legacy_browser_session_id(secret: str, cookie_value: str) -> str:
-    return hmac.new(
-        secret.encode("utf-8"),
-        f"legacy-browser-session:{cookie_value}".encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-
-
 def revoke_browser_session(payload: Mapping[str, Any]) -> bool:
     recorded, _ = revoke_browser_session_with_cleanup(payload)
     return recorded
@@ -8208,12 +8190,15 @@ def revoke_browser_session_with_cleanup(
             session_id,
             expires_at=expires_at,
             now=int(time.time()),
-            logout=logout, proof=proof,
+            logout=logout,
+            proof=proof,
+            binding=payload.get("_device_binding"),
+            subject=payload.get("sub"),
+            on_revoked=lambda: publish_browser_session_revoked(session_id),
         )
     except Exception:
         logger.warning("browser session revocation persistence failed", exc_info=True)
         return False, False
-    publish_browser_session_revoked(session_id)
     return True, bool(deferred)
 
 
@@ -8229,13 +8214,16 @@ def publish_browser_session_revoked(session_id: str) -> None:
         logger.debug("failed to publish browser session revocation", exc_info=True)
 
 
-def _browser_session_is_revoked(payload: Mapping[str, Any], *, now: int) -> bool:
+def _browser_session_is_revoked(
+    payload: Mapping[str, Any],
+    *,
+    now: int,
+    raise_on_error: bool = False,
+) -> bool:
     from vibe.binding_admission import reset_in_progress
     if reset_in_progress():
         return True
     session_id = payload.get(_SESSION_BROWSER_ID_KEY)
-    if session_id is None:
-        return False
     if not isinstance(session_id, str) or not _SESSION_BROWSER_ID_RE.fullmatch(session_id):
         return True
     from storage import remote_access_authorization_service
@@ -8246,8 +8234,12 @@ def _browser_session_is_revoked(payload: Mapping[str, Any], *, now: int) -> bool
             subject=payload.get('sub', ''), auth_time=_session_auth_time(payload) or 0,
         )
     except Exception:
-        # A sign-out that cannot be read is treated as present.
+        # A session check that cannot be read never admits the request; callers
+        # that can answer unavailable ask with raise_on_error=True so a busy
+        # database refuses the request without signing the browser out.
         logger.warning("browser session revocation lookup failed", exc_info=True)
+        if raise_on_error:
+            raise
         return True
 
 
@@ -8277,8 +8269,8 @@ def parse_session_identity(
     if not cloud.session_secret:
         return None
     payload_text, signature = cookie_value.rsplit(".", 1)
-    expected = _session_signature(cloud.session_secret, payload_text)
-    if not hmac.compare_digest(signature, expected):
+    if not any(hmac.compare_digest(signature, _session_signature(secret, payload_text))
+               for secret in cloud.session_verifiers(time.time())):
         return None
     try:
         payload = json.loads(urllib.parse.unquote(payload_text))
@@ -8313,28 +8305,36 @@ def parse_session_identity(
     else:
         # Fixed once here, from the cookie itself, so its renewal and its
         # sign-out agree on the cap.
-        payload["auth_time"] = _session_auth_time(payload) or issued_at
+        auth_time = _session_auth_time(payload) or issued_at
     authorization_reference = payload.get(_SESSION_AUTHORIZATION_REFERENCE_KEY)
-    if authorization_reference is not None:
-        if not isinstance(authorization_reference, str) or not _SESSION_AUTHORIZATION_REFERENCE_RE.fullmatch(
-            authorization_reference
-        ):
-            return None
-    browser_session_id = payload.get(_SESSION_BROWSER_ID_KEY)
-    if browser_session_id is not None and (
-        not isinstance(browser_session_id, str)
-        or not _SESSION_BROWSER_ID_RE.fullmatch(browser_session_id)
+    if not isinstance(authorization_reference, str) or not _SESSION_AUTHORIZATION_REFERENCE_RE.fullmatch(
+        authorization_reference
     ):
         return None
-    if browser_session_id is None:
-        payload[_SESSION_BROWSER_ID_KEY] = _legacy_browser_session_id(
-            cloud.session_secret,
-            cookie_value,
-        )
-    payload['_device_binding'] = device_binding(config)
-    if not allow_revoked and _browser_session_is_revoked(payload, now=current):
+    browser_session_id = payload.get(_SESSION_BROWSER_ID_KEY)
+    if not isinstance(browser_session_id, str) or not _SESSION_BROWSER_ID_RE.fullmatch(
+        browser_session_id
+    ):
         return None
-    return payload
+    cleaned: dict[str, Any] = {
+        "email": email,
+        "sub": subject,
+        "instance_id": instance_id,
+        "iat": issued_at,
+        "exp": expires_at,
+        "auth_time": auth_time,
+        _SESSION_BROWSER_ID_KEY: browser_session_id,
+        _SESSION_AUTHORIZATION_REFERENCE_KEY: authorization_reference,
+        "_device_binding": device_binding(config),
+    }
+    claims_issued_at = _positive_int(payload.get("claims_issued_at"))
+    if claims_issued_at is not None:
+        cleaned["claims_issued_at"] = claims_issued_at
+    if payload.get("device_registered") is True:
+        cleaned["device_registered"] = True
+    if not allow_revoked and _browser_session_is_revoked(cleaned, now=current):
+        return None
+    return cleaned
 
 
 def session_identity_is_current(payload: Mapping[str, Any], *, now: int | None = None) -> bool:
@@ -8402,75 +8402,14 @@ def _load_authorization_record(
     instance_id = str(identity.get("instance_id") or "")
     subject = str(identity.get("sub") or "")
     reference = identity.get(_SESSION_AUTHORIZATION_REFERENCE_KEY)
-    if isinstance(reference, str):
-        record = remote_access_authorization_service.load_reference_record(
-            reference=reference,
-            instance_id=instance_id,
-            subject=subject,
-            now=now,
-        )
-        if record is not None:
-            return record
-
-    inline_claims = _authorization_claims_from_payload(identity)
-    if not inline_claims:
+    if not isinstance(reference, str):
         return None
-    try:
-        validated = session_claims_from_oidc(config, inline_claims)
-        checked_at = int(inline_claims.get("claims_issued_at", identity.get("iat", 0)))
-    except (OAuthCodeExchangeError, TypeError, ValueError):
-        return None
-    if checked_at <= 0:
-        return None
-    claims = {**validated, "claims_issued_at": checked_at}
-    scope_kind = "instance"
-    scope_ref = instance_id
-    existing = remote_access_authorization_service.load_scoped(
+    return remote_access_authorization_service.load_reference_record(
+        reference=reference,
         instance_id=instance_id,
         subject=subject,
-        scope_kind=scope_kind,
-        scope_ref=scope_ref,
+        now=now,
     )
-    if existing is not None:
-        return existing
-    try:
-        request_binding_generation = (
-            remote_access_authorization_service.current_instance_binding_generation(
-                ensure=False
-            )
-        )
-        stored_reference = _store_scoped_authorization(
-            config,
-            reference=None,
-            subject=subject,
-            email=str(identity.get("email") or ""),
-            claims=claims,
-            authorization_state="current",
-            checked_at=checked_at,
-            expected_binding_generation=request_binding_generation,
-        )
-        return remote_access_authorization_service.load_reference_record(
-            reference=stored_reference,
-            instance_id=instance_id,
-            subject=subject,
-            now=now,
-        )
-    except Exception:
-        logger.warning("legacy remote authorization migration failed", exc_info=True)
-        return {
-            "id": None,
-            "instance_id": instance_id,
-            "subject": subject,
-            "email": identity.get("email"),
-            "scope_kind": scope_kind,
-            "scope_ref": scope_ref,
-            "authorization_state": "current",
-            "claims": claims,
-            "expires_at": identity.get("exp"),
-            "created_at": checked_at,
-            "last_checked_at": checked_at,
-            "updated_at": checked_at,
-        }
 
 
 def _validated_authorization_claims(config, record, *, binding_gate):
@@ -8528,9 +8467,18 @@ def _validated_authorization_payload(
     claims = _validated_authorization_claims(config, record, binding_gate=gate)
     if claims is None:
         return None
-    payload = dict(identity)
-    payload.update(record['claims'])
-    payload['vibe_instance_role'] = claims['vibe_instance_role']
+    record_email = record.get("email")
+    if not isinstance(record_email, str) or not record_email.strip():
+        return None
+    payload = {
+        key: value
+        for key, value in identity.items()
+        if key not in _SESSION_AUTHORIZATION_CLAIM_KEYS
+        and key not in {"vibe_instance_kind", "claims_issued_at"}
+    }
+    payload["email"] = record_email.strip()
+    payload.update(record["claims"])
+    payload["vibe_instance_role"] = claims["vibe_instance_role"]
     reference = record.get("id")
     if isinstance(reference, str):
         payload[_SESSION_AUTHORIZATION_REFERENCE_KEY] = reference
@@ -8572,7 +8520,10 @@ def _fetch_authorization_context(
         remote_access_authorization_service.current_instance_binding_generation()
     )
     subject = str(identity.get("sub") or "").strip()
-    email = str(identity.get("email") or "").strip()
+    record_email = record.get("email") if record is not None else None
+    email = record_email.strip() if isinstance(record_email, str) and record_email.strip() else ""
+    if not email:
+        return AuthorizationResolution("unavailable", reason="authorization_context_invalid")
     request_payload: dict[str, Any] = {"sub": subject, "email": email}
     try:
         response = _device_json_request(
@@ -8903,7 +8854,20 @@ def resolve_current_authorization(
 
     revision_now = None if now is None else float(now)
     current = int(time.time()) if now is None else now
-    if not session_identity_is_current(identity, now=current):
+    try:
+        expires_at = int(identity.get("exp", 0))
+    except (TypeError, ValueError):
+        return AuthorizationResolution("invalid_identity", reason="identity_expired")
+    if expires_at <= current:
+        return AuthorizationResolution("invalid_identity", reason="identity_expired")
+    try:
+        revoked_session = _browser_session_is_revoked(identity, now=current, raise_on_error=True)
+    except Exception:
+        return AuthorizationResolution(
+            "unavailable",
+            reason="authorization_record_unavailable",
+        )
+    if revoked_session:
         return AuthorizationResolution("invalid_identity", reason="identity_expired")
     try:
         record = _load_authorization_record(config, identity, now=current)
@@ -8913,10 +8877,7 @@ def resolve_current_authorization(
             "unavailable",
             reason="authorization_record_unavailable",
         )
-    if (
-        record is None
-        and isinstance(identity.get(_SESSION_AUTHORIZATION_REFERENCE_KEY), str)
-    ):
+    if record is None:
         return AuthorizationResolution(
             "invalid_identity",
             reason="authorization_record_missing",
@@ -9130,29 +9091,11 @@ def renew_session_cookie(
     if expires_at <= current:
         raise ValueError("session_absolute_lifetime_reached")
     reference = payload.get(_SESSION_AUTHORIZATION_REFERENCE_KEY)
-    if not isinstance(reference, str):
-        from storage import remote_access_authorization_service
-
-        claims = _authorization_claims_from_payload(payload)
-        checked_at = int(payload.get("claims_issued_at", payload.get("iat", current)))
-        request_binding_generation = (
-            remote_access_authorization_service.current_instance_binding_generation(
-                ensure=False
-            )
-        )
-        reference = _store_scoped_authorization(
-            config,
-            reference=None,
-            subject=str(payload.get("sub") or ""),
-            email=str(payload.get("email") or ""),
-            claims=claims,
-            authorization_state="current",
-            checked_at=checked_at,
-            expected_binding_generation=request_binding_generation,
-        )
+    if not isinstance(reference, str) or not _SESSION_AUTHORIZATION_REFERENCE_RE.fullmatch(reference):
+        raise ValueError("session_authorization_reference_required")
     browser_session_id = payload.get(_SESSION_BROWSER_ID_KEY)
-    if not isinstance(browser_session_id, str):
-        browser_session_id = secrets.token_urlsafe(24)
+    if not isinstance(browser_session_id, str) or not _SESSION_BROWSER_ID_RE.fullmatch(browser_session_id):
+        raise ValueError("browser_session_id_required")
     identity = {
         "email": str(payload.get("email") or ""),
         "sub": str(payload.get("sub") or ""),
@@ -9168,7 +9111,7 @@ def renew_session_cookie(
     from storage.device_registry import touch
 
     touch(browser_session_id, current, expires_at)
-    return _encode_session_cookie(cloud.session_secret, identity)
+    return _encode_session_cookie(cloud.signing_secret, identity)
 
 
 def parse_session_cookie(config: V2Config, cookie_value: str | None) -> dict[str, Any] | None:

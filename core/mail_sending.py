@@ -16,7 +16,6 @@ import shutil
 import stat
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
-from functools import partial
 from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
@@ -24,8 +23,7 @@ from uuid import uuid4
 from sqlalchemy import and_, false, func, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_asks, mail_box, mail_files, mail_friends, mail_html, mail_names, mail_paths, mail_threads
-from core.folder_health import read_folder_sync
+from core import mail, mail_asks, mail_box, mail_files, mail_friends, mail_html, mail_names, mail_paths, mail_sources, mail_threads
 from core.mail import Address, Envelope, MailError
 from core.mail_content import _CONTROL
 from core.mail_outside import _TYPE, REFERENCE, File, contact, person
@@ -283,7 +281,9 @@ def read_files(paths, called=None) -> list[File]:
             raise MailError("kind_refused", name=name)
         try:
             # A folder that does not answer (a Mac asks its user first, a disk is gone) must not hold up the letters of everybody.
-            data = read_folder_sync(path.parent, partial(_plain, path, room + 1))
+            data = mail_sources.small(str(path), room + 1)
+        except MailError as exc:
+            raise MailError(exc.code, name=path.name) from None
         except (OSError, ValueError):
             raise MailError("no_such_file", name=path.name) from None
         room -= len(data)

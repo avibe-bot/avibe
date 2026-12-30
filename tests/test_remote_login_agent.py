@@ -27,6 +27,7 @@ DELIVER_NOW = binding_notice.deliver_now
 
 @pytest.fixture(autouse=True)
 def service(monkeypatch):
+    monkeypatch.setenv("AVIBE_REMOTE_LOGIN", "1")
     seen = SimpleNamespace(running=False, starts=[], code=0, tunnel=True, posted=[])
     read_state = remote_rebind.read_state
 
