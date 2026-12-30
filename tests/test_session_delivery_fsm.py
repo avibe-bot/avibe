@@ -1146,8 +1146,44 @@ def test_queued_owner_report_and_ordinary_prompt_start_separate_turns(managers, 
     assert _row(engine, inputs[1][1])["turn_id"] != first_turn
 
 
+def _record_read_threads(monkeypatch, owner, name):
+    read = getattr(owner, name)
+    threads = []
+
+    def record(*args, **kwargs):
+        threads.append(threading.get_ident())
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, record)
+    return threads
+
+
 @pytest.mark.anyio
-async def test_scheduled_submit_passes_metadata_separately_to_native_steering(managers) -> None:
+async def test_submit_and_named_receipt_reads_leave_the_controller_loop(managers, monkeypatch):
+    from dataclasses import replace
+
+    manager, _, engine, _, _ = managers
+    loop = threading.get_ident()
+    active = _record_read_threads(monkeypatch, delivery_store, "active_turn")
+    reloads = _record_read_threads(monkeypatch, manager, "_committed_delivery_result")
+    manager._start_persisted_turn = AsyncMock(return_value=False)
+    result = await manager.submit("ses_fsm", _context(), "first", delivery_intent="steer")
+    assert not result.target_was_busy
+    assert active and loop not in active
+    assert reloads and loop not in reloads
+
+    delivery, = _rows(engine)
+    reads = _record_read_threads(monkeypatch, delivery_store, "get_delivery")
+    named = DeliveryRequest(session_id="ses_fsm", priority="p1", delivery_id=delivery["id"])
+    receipt = await manager.deliver(named, context=_context())
+    assert receipt.state == "claimed"
+    with pytest.raises(ValueError, match="P3 requires content"):
+        await manager.deliver(replace(named, priority="p3"), context=_context())
+    assert len(reads) == 2 and loop not in reads
+
+
+@pytest.mark.anyio
+async def test_scheduled_submit_passes_metadata_separately_to_native_steering(managers, monkeypatch) -> None:
     manager, _other, engine, _engine_b, _starts = managers
     metadata = AgentInputMetadata(harness_source="agent run run-1 from #source-session")
     prepare = AsyncMock(return_value=metadata)
@@ -1164,6 +1200,7 @@ async def test_scheduled_submit_passes_metadata_separately_to_native_steering(ma
             "source_session_id": "source-session",
         }
     )
+    payload_reads = _record_read_threads(monkeypatch, delivery_store, "execution_delivery_payload")
     result = await manager.deliver(
         DeliveryRequest(
             session_id="ses_fsm",
@@ -1186,6 +1223,7 @@ async def test_scheduled_submit_passes_metadata_separately_to_native_steering(ma
 
     assert result.state == "accepted"
     prepare.assert_awaited_once()
+    assert payload_reads and threading.get_ident() not in payload_reads
     assert prepare.await_args.kwargs == {"human": False}
     assert prepare.await_args.args[0].platform_specific["source_session_id"] == "source-session"
     manager._steer.assert_awaited_once()
@@ -10465,7 +10503,9 @@ def test_browser_wait_across_session_reset(managers, browser_wait, monkeypatch, 
 def test_content_p1_with_attachment_steers_the_active_turn(
     managers,
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
+    from core import workbench_media
     from storage import media_service
 
     manager, _other, engine, _engine_b, _starts = managers
@@ -10485,6 +10525,7 @@ def test_content_p1_with_attachment_steers_the_active_turn(
         )
     manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
 
+    attachments = _record_read_threads(monkeypatch, workbench_media, "resolve_delivery_attachments")
     admitted = asyncio.run(
         manager.deliver(
             DeliveryRequest(
@@ -10500,6 +10541,7 @@ def test_content_p1_with_attachment_steers_the_active_turn(
     assert admitted.state == "accepted"
     assert admitted.turn_id == turn_id
     request = manager._steer.await_args.args[1]
+    assert attachments and threading.get_ident() not in attachments
     assert request.text == "review this first"
     assert request.files[0].local_path == str(attachment)
     row = _row(engine, str(admitted.delivery_id))

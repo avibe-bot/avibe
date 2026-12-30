@@ -60,6 +60,36 @@ afterEach(() => {
   vi.useRealTimers();
   // The guard remembers its last confirmed outcome here; no test may inherit one.
   window.localStorage.clear();
+  document.documentElement.removeAttribute('data-theme');
+});
+
+describe('AuthGuard loading surface', () => {
+  function mountPending(path: string) {
+    api.getAuthSession.mockReturnValue(new Promise(() => undefined));
+    return render(
+      <MemoryRouter initialEntries={[path]}>
+        <AuthGuard><div>protected shell</div></AuthGuard>
+      </MemoryRouter>,
+    ).container;
+  }
+
+  it.each(['light', 'dark'])('fills a standalone app window with the themed app surface in %s mode', (theme) => {
+    document.documentElement.dataset.theme = theme;
+    for (const route of ['show/session.1', 'files', 'terminal', 'editor', 'library', 'models', 'preview']) {
+      const windowBody = mountPending(`/apps/${route}?standalone=1`);
+      expect(windowBody.querySelector('aside')).toBeNull();
+      expect(screen.getByText('common.loading').matches('.h-full.w-full.bg-surface')).toBe(true);
+      cleanup();
+    }
+  });
+
+  it.each(['/', '/apps/files', '/chat/session.1?standalone=1'])('keeps the workbench sidebar on %s', (path) => {
+    expect(mountPending(path).querySelector('aside')).toBeTruthy();
+  });
+
+  it('leaves the pet window empty', () => {
+    expect(mountPending('/pet').firstChild).toBeNull();
+  });
 });
 
 // A cold start renders the shell from the last outcome the server confirmed

@@ -8,10 +8,10 @@ import {
   adoptedCaptureFactory,
   desktopAdoptedCaptureFactory,
   emptyVoiceStream,
+  ensureNativeCapturePermission,
   isNativeHoldGone,
   NATIVE_CAPTURE_SAMPLE_RATE,
   NATIVE_HOLD_GONE,
-  nativeCaptureAllowed,
   nativeCaptureEndedError,
   nativeCaptureEndReason,
   NativePcmCapture,
@@ -408,36 +408,36 @@ describe('NativePcmCapture', () => {
   });
 
   it('records through the App only where it can and its microphone is allowed', async () => {
-    expect(await nativeCaptureAllowed()).toBe(true);
-    // The first answer to the microphone question is WebKit's.
+    expect(await ensureNativeCapturePermission()).toBe(true);
+    // Without `voicePermissionRequest`, the first answer to the microphone question is WebKit's.
     permission = 'prompt';
-    expect(await nativeCaptureAllowed()).toBe(false);
+    expect(await ensureNativeCapturePermission()).toBe(false);
     permission = 'denied';
-    expect(await nativeCaptureAllowed()).toBe(false);
+    expect(await ensureNativeCapturePermission()).toBe(false);
     permission = 'granted';
     install({ voice: 1 });
-    expect(await nativeCaptureAllowed()).toBe(false);
+    expect(await ensureNativeCapturePermission()).toBe(false);
     delete (window as { avibeNative?: unknown }).avibeNative;
-    expect(await nativeCaptureAllowed()).toBe(false);
+    expect(await ensureNativeCapturePermission()).toBe(false);
 
     // The instance's off switch: tap and Show Page takes are the page's again.
     install();
     try {
       noteAppVoice({ app_hold: false });
-      expect(await nativeCaptureAllowed()).toBe(false);
+      expect(await ensureNativeCapturePermission()).toBe(false);
     } finally {
       noteAppVoice({ app_hold: true });
     }
-    expect(await nativeCaptureAllowed()).toBe(true);
+    expect(await ensureNativeCapturePermission()).toBe(true);
   });
 
   it('routes Android’s first take to captureStart for the native permission prompt', async () => {
     permission = 'prompt';
     install({ voice: 1, voiceCapture: 1 }, 'android');
-    expect(await nativeCaptureAllowed()).toBe(true);
+    expect(await ensureNativeCapturePermission()).toBe(true);
     expect(call).not.toHaveBeenCalled();
     install({ voice: 1 }, 'android');
-    expect(await nativeCaptureAllowed()).toBe(false);
+    expect(await ensureNativeCapturePermission()).toBe(false);
   });
 
   it('reports a take the App ended on its own as a capture failure, keeping what came', async () => {
@@ -736,9 +736,9 @@ describe('NativePcmCapture', () => {
     window.addEventListener(VOICE_INPUT_FALLBACK_EVENT, fallbacks);
     try {
       // macOS Desktop allows native capture even when TCC is undetermined (prompts in start).
-      expect(await nativeCaptureAllowed()).toBe(true);
+      expect(await ensureNativeCapturePermission()).toBe(true);
       noteAppVoice({ app_hold: false });
-      expect(await nativeCaptureAllowed()).toBe(false);
+      expect(await ensureNativeCapturePermission()).toBe(false);
       noteAppVoice({ app_hold: true });
 
       // Direct start forwards saved deviceUid and announces fallback.
@@ -846,6 +846,68 @@ describe('NativePcmCapture', () => {
       delete win.__AVIBE_DESKTOP_SHELL__;
       delete win.__AVIBE_DESKTOP_VOICE__;
       delete win.__TAURI_INTERNALS__;
+    }
+  });
+
+  it('ensureNativeCapturePermission asks natively when voicePermissionRequest is present and preserves old-App fallback', async () => {
+    let permission: 'granted' | 'denied' | 'prompt' = 'prompt';
+    let requestAnswer: 'granted' | 'denied' | 'prompt' = 'granted';
+    const makeBridge = (capabilities: Record<string, number>) => {
+      const call = vi.fn(async (method: string) => {
+        if (method === 'voice.permission') return { state: permission };
+        if (method === 'voice.requestPermission') {
+          permission = requestAnswer;
+          return { state: requestAnswer };
+        }
+        return null;
+      });
+      Object.defineProperty(window, 'avibeNative', {
+        configurable: true,
+        writable: true,
+        value: {
+          contract: 1,
+          platform: 'ios',
+          shellVersion: '1.0 (102)',
+          capabilities,
+          call,
+          on: () => () => undefined,
+        },
+      });
+      return call;
+    };
+
+    try {
+      const oldCall = makeBridge({ voice: 1, voiceCapture: 2 });
+      await expect(ensureNativeCapturePermission()).resolves.toBe(false);
+      expect(oldCall).not.toHaveBeenCalledWith('voice.requestPermission', {});
+
+      const newCall = makeBridge({ voice: 1, voicePermissionRequest: 1, voiceCapture: 2 });
+      permission = 'prompt';
+      requestAnswer = 'granted';
+      await expect(ensureNativeCapturePermission()).resolves.toBe(true);
+      expect(newCall).toHaveBeenCalledWith('voice.requestPermission', {});
+
+      newCall.mockClear();
+      await expect(ensureNativeCapturePermission()).resolves.toBe(true);
+      expect(newCall).not.toHaveBeenCalledWith('voice.requestPermission', {});
+
+      permission = 'prompt';
+      requestAnswer = 'denied';
+      await expect(ensureNativeCapturePermission()).rejects.toMatchObject({ name: 'NotAllowedError' });
+
+      newCall.mockClear();
+      await expect(ensureNativeCapturePermission()).rejects.toMatchObject({ name: 'NotAllowedError' });
+      expect(newCall).not.toHaveBeenCalledWith('voice.requestPermission', {});
+
+      permission = 'prompt';
+      requestAnswer = 'prompt';
+      await expect(ensureNativeCapturePermission()).rejects.toBeInstanceOf(TypeError);
+
+      noteAppVoice({ app_hold: false });
+      await expect(ensureNativeCapturePermission()).resolves.toBe(false);
+    } finally {
+      noteAppVoice({ app_hold: true });
+      Reflect.deleteProperty(window, 'avibeNative');
     }
   });
 });

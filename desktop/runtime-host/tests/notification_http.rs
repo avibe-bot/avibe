@@ -309,7 +309,7 @@ async fn unread_total_prefers_loud_badge_total_and_only_falls_back_when_absent()
     assert_eq!(requests.len(), 13);
     for request in requests.iter() {
         let normalized = request.to_ascii_lowercase();
-        assert!(request.starts_with("GET /api/inbox?platform=avibe&limit=1 HTTP/1.1\r\n"));
+        assert!(request.starts_with("GET /api/inbox?platform=avibe&limit=1&counts_only=1 HTTP/1.1\r\n"));
         for forbidden in ["authorization:", "cookie:"] {
             assert!(!normalized.contains(forbidden));
         }

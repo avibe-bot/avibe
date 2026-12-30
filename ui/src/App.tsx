@@ -1,3 +1,6 @@
+import { AppBodyLoading } from './apps/AppBodyLoading';
+import { isStandaloneAppRoutePath, isStandaloneAppTab } from './apps/appLaunch';
+import { useStandaloneAppTab } from './context/StandaloneAppTabContext';
 import { useAppLaunch } from './apps/useAppLaunch';
 import {
   createBrowserRouter,
@@ -381,7 +384,10 @@ function authorityOf(session: SessionInfo | null): string {
     if (!session) return '';
     return JSON.stringify(session, (key, value: unknown) => {
         // Experimental UI switches turn over in the mounted shell, with what stands in an input.
-        if (key === 'session_expires_at' || key === 'revise_latest') return undefined;
+        if (key === 'session_expires_at' || key === 'topic_list' || key === 'revise_latest') return undefined;
+        // On a local owner session, clearing or changing a binding only updates instance_kind
+        // while local owner capabilities stay unchanged; update context in place without remounting open dialogs.
+        if (key === 'instance_kind' && !session.remote) return undefined;
         if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
         return Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)));
     });
@@ -419,6 +425,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
     const startupGateTimedOutRef = useRef(false);
     const location = useLocation();
     const guardTarget = location.pathname + location.search;
+    const [standaloneAppTab] = useState(() => isNativeAppWindow() || isStandaloneAppTab(location.search));
     // A cold start with a recent confirmed outcome renders the shell from it
     // right away and lets the first check below confirm or tear it down
     // (docs/plans/web-ui-local-cache.md section 4.5). Without one, the guard
@@ -950,7 +957,9 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
     // show as a solid square for the whole recheck; leave the frame empty.
     const guardLoading = setupRedirectExempt
         ? null
-        : <BootSkeleton />;
+        : standaloneAppTab && isStandaloneAppRoutePath(location.pathname)
+            ? <div className="h-[var(--app-shell-h)]"><AppBodyLoading /></div>
+            : <BootSkeleton />;
 
     const effectiveGuardStatus: GuardStatus =
         guardStatus === 'service-starting' && observedReadiness.migrating
@@ -1049,6 +1058,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
 // loading state once mounted).
 const AppsRouteFallback = () => {
   const { t } = useTranslation();
+  if (useStandaloneAppTab()) return <AppBodyLoading />;
   return <div className="grid min-h-[40vh] place-items-center text-[12px] text-muted">{t('common.loading')}</div>;
 };
 

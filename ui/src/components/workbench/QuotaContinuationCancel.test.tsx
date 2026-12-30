@@ -380,6 +380,190 @@ describe('the quota notice row', () => {
     expect(showToast).not.toHaveBeenCalled();
   });
 
+  it('moves focus to Retry when Retry becomes enabled shortly after cancel settles', async () => {
+    apiFetch.mockResolvedValueOnce(CANCELED());
+    function DelayedEnableChat({ retryEnabled }: { retryEnabled: boolean }) {
+      const [message, setMessage] = useState<WorkbenchMessage>(pendingNotice());
+      const [settledBusy, setSettledBusy] = useState(false);
+      const reread = useCallback(async () => {
+        // Cancel settles while the row is momentarily busy (retryDisabled: true),
+        // unmounting QuotaContinuationCancel and mounting a disabled FailureRetry.
+        flushSync(() => {
+          setMessage(restoredNotice());
+          setSettledBusy(true);
+        });
+      }, []);
+      return (
+        <InstanceAuthorizationContext.Provider value={authorization}>
+          {row(message, reread, { retryDisabled: settledBusy && !retryEnabled })}
+          <textarea aria-label="composer" />
+        </InstanceAuthorizationContext.Provider>
+      );
+    }
+    const view = render(<DelayedEnableChat retryEnabled={false} />);
+    cancelButton().focus();
+    await act(async () => { fireEvent.click(cancelButton()); });
+    expect(screen.queryByRole('button', { name: '不用继续' })).toBeNull();
+    expect((retry() as HTMLButtonElement).disabled).toBe(true);
+    expect(document.activeElement).toBe(document.body);
+
+    view.rerender(<DelayedEnableChat retryEnabled />);
+    await waitFor(() => expect(document.activeElement).toBe(retry()));
+  });
+
+  it('moves focus to Retry when the restored notice commits asynchronously after onSettled', async () => {
+    apiFetch.mockResolvedValueOnce(CANCELED());
+    // onSettled resolves before message.updated commits the restored notice.
+    const reread = vi.fn(async () => undefined);
+    const renderNotice = (message: WorkbenchMessage) => (
+      <InstanceAuthorizationContext.Provider value={authorization}>
+        {row(message, reread)}
+        <textarea aria-label="composer" />
+      </InstanceAuthorizationContext.Provider>
+    );
+    const view = render(renderNotice(pendingNotice()));
+    cancelButton().focus();
+    await act(async () => { fireEvent.click(cancelButton()); });
+    expect(retry()).toBeNull();
+
+    view.rerender(renderNotice(restoredNotice()));
+    await waitFor(() => expect(document.activeElement).toBe(retry()));
+  });
+
+  it('moves focus to Retry even when the notice row remounts and detaches the original actions node', async () => {
+    apiFetch.mockResolvedValueOnce(CANCELED());
+    function RemountingRowChat() {
+      const [version, setVersion] = useState(0);
+      const [message, setMessage] = useState<WorkbenchMessage>(pendingNotice());
+      const reread = useCallback(async () => {
+        flushSync(() => {
+          setVersion((v) => v + 1);
+          setMessage(restoredNotice());
+        });
+      }, []);
+      return (
+        <InstanceAuthorizationContext.Provider value={authorization}>
+          <div key={version} data-remount-probe={version}>
+            <MessageRow
+              key={version}
+              message={message}
+              messageFontSize={13}
+              onFailureRetry={vi.fn().mockResolvedValue(true)}
+              onQuotaContinuationSettled={reread}
+            />
+          </div>
+          <textarea aria-label="composer" />
+        </InstanceAuthorizationContext.Provider>
+      );
+    }
+    render(
+      wrap(<RemountingRowChat />),
+    );
+    const originalActions = cancelButton().parentElement;
+    cancelButton().focus();
+    await act(async () => { fireEvent.click(cancelButton()); });
+    expect(originalActions?.isConnected).toBe(false);
+    await waitFor(() => expect(document.activeElement).toBe(retry()));
+  });
+
+  it.each([
+    ['stays in the composer', false],
+    ['was moved to the composer and then blurred back to body', true],
+  ])('never steals focus when the person moved focus elsewhere before Retry enabled (%s)', async (_case, blurAfter) => {
+    apiFetch.mockResolvedValueOnce(CANCELED());
+    function DelayedEnableChat({ retryEnabled }: { retryEnabled: boolean }) {
+      const [message, setMessage] = useState<WorkbenchMessage>(pendingNotice());
+      const [settledBusy, setSettledBusy] = useState(false);
+      const reread = useCallback(async () => {
+        flushSync(() => {
+          setMessage(restoredNotice());
+          setSettledBusy(true);
+        });
+      }, []);
+      return (
+        <InstanceAuthorizationContext.Provider value={authorization}>
+          {row(message, reread, { retryDisabled: settledBusy && !retryEnabled })}
+          <textarea aria-label="composer" />
+        </InstanceAuthorizationContext.Provider>
+      );
+    }
+    const view = render(<DelayedEnableChat retryEnabled={false} />);
+    cancelButton().focus();
+    await act(async () => { fireEvent.click(cancelButton()); });
+    expect((retry() as HTMLButtonElement).disabled).toBe(true);
+
+    composer().focus();
+    expect(document.activeElement).toBe(composer());
+    if (blurAfter) {
+      composer().blur();
+      expect(document.activeElement).toBe(document.body);
+    }
+
+    view.rerender(<DelayedEnableChat retryEnabled />);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect((retry() as HTMLButtonElement).disabled).toBe(false);
+    expect(document.activeElement).toBe(blurAfter ? document.body : composer());
+  });
+
+  it('does not install a post-settle focus handoff when cancel fails', async () => {
+    apiFetch.mockResolvedValueOnce(json(503, { ok: false, code: 'internal_unavailable' }));
+    const view = render(
+      <InstanceAuthorizationContext.Provider value={authorization}>
+        {row(pendingNotice(), vi.fn(async () => undefined))}
+        <textarea aria-label="composer" />
+      </InstanceAuthorizationContext.Provider>,
+    );
+    cancelButton().focus();
+    await act(async () => { fireEvent.click(cancelButton()); });
+    expect(showToast).toHaveBeenCalledOnce();
+    expect(cancelButton().disabled).toBe(false);
+
+    // A later external notice update after a failed cancel does not move focus onto Retry.
+    view.rerender(
+      <InstanceAuthorizationContext.Provider value={authorization}>
+        {row(restoredNotice(), vi.fn(async () => undefined))}
+        <textarea aria-label="composer" />
+      </InstanceAuthorizationContext.Provider>,
+    );
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect(retry()).toBeTruthy();
+    expect(document.activeElement).not.toBe(retry());
+  });
+
+  it('stops waiting for Retry once the bounded post-settle window expires', async () => {
+    vi.useFakeTimers();
+    try {
+      apiFetch.mockResolvedValueOnce(CANCELED());
+      function DelayedEnableChat({ retryEnabled }: { retryEnabled: boolean }) {
+        const [message, setMessage] = useState<WorkbenchMessage>(pendingNotice());
+        const [settledBusy, setSettledBusy] = useState(false);
+        const reread = useCallback(async () => {
+          flushSync(() => {
+            setMessage(restoredNotice());
+            setSettledBusy(true);
+          });
+        }, []);
+        return (
+          <InstanceAuthorizationContext.Provider value={authorization}>
+            {row(message, reread, { retryDisabled: settledBusy && !retryEnabled })}
+            <textarea aria-label="composer" />
+          </InstanceAuthorizationContext.Provider>
+        );
+      }
+      const view = render(<DelayedEnableChat retryEnabled={false} />);
+      cancelButton().focus();
+      await act(async () => { fireEvent.click(cancelButton()); });
+      expect((retry() as HTMLButtonElement).disabled).toBe(true);
+
+      await act(async () => { vi.advanceTimersByTime(6_000); });
+      view.rerender(<DelayedEnableChat retryEnabled />);
+      expect((retry() as HTMLButtonElement).disabled).toBe(false);
+      expect(document.activeElement).toBe(document.body);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     ['moves focus to Retry when the page held it', false],
     ['leaves focus in the composer', true],

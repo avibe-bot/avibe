@@ -358,6 +358,10 @@ class _SessionRuntime:
 
 
 _CALL_JOB_SLOT = "call_job_slot_v1"
+_DEVICE_ANSWER = (
+    "For this device question only, check relevant records with tools, then give the complete verified answer "
+    "in one short spoken sentence when possible. Keep any necessary details."
+)
 
 
 class VibeyAgent(BaseAgent):
@@ -2641,6 +2645,10 @@ class VibeyAgent(BaseAgent):
             metadata = replace(metadata, in_sight=await asyncio.to_thread(self._said_in_sight, session_id))
         composed = self.compose_input(body, metadata)
         rendered = composed.text
+        if metadata and metadata.original_hardware_input:
+            # Carry finds the handoff at the start of this block; context
+            # edits find the original words at its end, before attachments.
+            rendered = composed.header + _DEVICE_ANSWER + "\n" + composed.text[len(composed.header):]
         content = ([text_block(rendered)] if rendered or not images else []) + images
         handoff = (metadata.handoff or "").rstrip() if metadata else ""
         quotes_body = bool(metadata and metadata.quotes_body())
