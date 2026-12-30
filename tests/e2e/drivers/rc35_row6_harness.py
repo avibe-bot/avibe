@@ -117,6 +117,8 @@ class Row6AnthropicStandin:
         self._lock = threading.Lock()
         self._seq = 0
         self.delay_ms = 0
+        self.last_eof_seq = 0
+        self.last_eof_ms = 0
         self.requests: list[dict[str, Any]] = []
         self.tool_results: list[dict[str, Any]] = []
 
@@ -209,6 +211,8 @@ class Row6AnthropicStandin:
                     ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 6}}),
                     ("message_stop", {"type": "message_stop"}),
                 ])
+                standin.last_eof_seq += 1
+                standin.last_eof_ms = int(time.time() * 1000)
 
             def do_GET(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]

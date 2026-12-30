@@ -152,7 +152,7 @@ async function verifyToolbarAtEdge(
       const lastNode = textNodes[textNodes.length - 1];
       const range = document.createRange();
       range.setStart(firstNode, 0);
-      range.setEnd(lastNode, Math.min(lastNode.textContent?.length || 1, 60));
+      range.setEnd(lastNode, lastNode.textContent?.length || 1);
 
       const sel = window.getSelection();
       if (!sel) throw new Error('window.getSelection() returned null');
@@ -161,8 +161,7 @@ async function verifyToolbarAtEdge(
 
       document.dispatchEvent(new Event('selectionchange'));
       if (touch) {
-        bubble.dispatchEvent(new Event('touchend', { bubbles: true }));
-        document.dispatchEvent(new Event('touchend', { bubbles: true }));
+        // On touch, selectionchange drives SelectionQuoteToolbar cleanly without synthetic Event('touchend') lacking e.touches.
       } else {
         bubble.dispatchEvent(
           new MouseEvent('mouseup', {
@@ -218,10 +217,225 @@ async function verifyToolbarAtEdge(
   return { ...setup, toolbarRect };
 }
 
+
+interface ShotObserverResult {
+  marker: string;
+  offsetMs: number;
+  queueBatchSeen: number;
+  zeroAfterSeen: number;
+  dupSeen: number;
+  undeliveredSeen: number;
+  unconfirmedEndedSeen: number;
+  maxCount: number;
+  takeInMs: number;
+  finalCount: number;
+}
+
+async function installTurnEndObserver(page: Page, markers: string[]) {
+  await page.evaluate((ms) => {
+    const w = window as unknown as Record<string, unknown>;
+    const prev = w.__rc49Obs as { stop?: () => void } | undefined;
+    prev?.stop?.();
+
+    const state: Record<
+      string,
+      {
+        startedAt: number;
+        firstSeenAt: number | null;
+        settledAt: number | null;
+        queueBatchSeen: number;
+        zeroAfterSeen: number;
+        dupSeen: number;
+        undeliveredSeen: number;
+        unconfirmedEndedSeen: number;
+        maxCount: number;
+        lastCount: number;
+      }
+    > = {};
+    const now = performance.now();
+    for (const m of ms) {
+      state[m] = {
+        startedAt: now,
+        firstSeenAt: null,
+        settledAt: null,
+        queueBatchSeen: 0,
+        zeroAfterSeen: 0,
+        dupSeen: 0,
+        undeliveredSeen: 0,
+        unconfirmedEndedSeen: 0,
+        maxCount: 0,
+        lastCount: 0,
+      };
+    }
+
+    const countOccurrences = (marker: string): number => {
+      const main = document.querySelector('main');
+      if (!main) return 0;
+      // Count text nodes containing marker OUTSIDE the contenteditable composer!
+      const walker = document.createTreeWalker(main, NodeFilter.SHOW_TEXT);
+      let count = 0;
+      let node = walker.nextNode();
+      while (node) {
+        const txt = node.textContent || '';
+        if (txt.includes(marker)) {
+          const el = node.parentElement;
+          if (el && !el.closest('[contenteditable="true"]')) {
+            count += 1;
+          }
+        }
+        node = walker.nextNode();
+      }
+      return count;
+    };
+
+    const sample = () => {
+      const hasQueueBatch = Boolean(document.querySelector('[data-queue-batch]'));
+      const hasUndelivered = Boolean(document.querySelector('[data-undelivered]'));
+      const hasUnconfirmed = Boolean(document.querySelector('[data-unconfirmed-row="true"]'));
+      const t = performance.now();
+      for (const m of ms) {
+        const st = state[m];
+        const c = countOccurrences(m);
+        st.lastCount = c;
+        if (c > st.maxCount) st.maxCount = c;
+        if (c >= 1 && st.firstSeenAt === null) st.firstSeenAt = t;
+        if (hasQueueBatch) st.queueBatchSeen += 1;
+        if (st.firstSeenAt !== null) {
+          if (c === 0) st.zeroAfterSeen += 1;
+          if (c > 1) st.dupSeen += 1;
+        }
+        if (hasUndelivered) st.undeliveredSeen += 1;
+        if (hasUnconfirmed) st.unconfirmedEndedSeen += 1;
+        if (c === 1 && !hasUndelivered && !hasUnconfirmed && st.firstSeenAt !== null && st.settledAt === null) {
+          st.settledAt = t;
+        }
+      }
+    };
+
+    const observer = new MutationObserver(() => sample());
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true });
+    sample();
+    w.__rc49Obs = {
+      sample,
+      read: () => {
+        sample();
+        return state;
+      },
+      stop: () => observer.disconnect(),
+    };
+  }, markers);
+}
+
+async function readAndStopTurnEndObserver(page: Page) {
+  return page.evaluate(() => {
+    const w = window as unknown as Record<string, unknown>;
+    const obs = w.__rc49Obs as { read: () => Record<string, any>; stop: () => void } | undefined;
+    if (!obs) return {};
+    const out = obs.read();
+    obs.stop();
+    return out;
+  });
+}
+
+async function getStandinEofSeq(controlUrl: string): Promise<number> {
+  const r = await fetch(`${controlUrl}/__control/standin-eof`);
+  const j = (await r.json()) as { seq: number };
+  return j.seq;
+}
+
+async function waitStandinEofAfter(controlUrl: string, prevSeq: number, timeoutMs = 15_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if ((await getStandinEofSeq(controlUrl)) > prevSeq) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+}
+
+async function runAimedTurnEndShots(
+  page: Page,
+  baseUrl: string,
+  controlUrl: string,
+  label: string,
+  offsetsMs: number[],
+): Promise<ShotObserverResult[]> {
+  const results: ShotObserverResult[] = [];
+  for (let i = 0; i < offsetsMs.length; i += 1) {
+    const offsetMs = offsetsMs[i];
+    const t1Msg = `RC49_${label}_T1_${i}`;
+    const marker = `RC49_${label}_END_${i}`;
+    const prevEof = await getStandinEofSeq(controlUrl);
+    await setStandinDelay(controlUrl, 300);
+    await clearAndType(page, t1Msg);
+    await page.keyboard.press('Enter');
+
+    if (offsetMs < 0) {
+      // Aim just BEFORE SSE message_stop (Turn 1 is ~300ms + overhead)
+      await expect(page.locator('[data-working="true"]').first()).toBeVisible({ timeout: 15_000 });
+      await page.waitForTimeout(Math.max(40, 260 + offsetMs));
+    } else {
+      // Wait for the EXACT millisecond Turn 1 writes SSE message_stop, then wait offsetMs!
+      await waitStandinEofAfter(controlUrl, prevEof, 15_000);
+      if (offsetMs > 0) await page.waitForTimeout(offsetMs);
+    }
+
+    await setStandinDelay(controlUrl, 0);
+    await installTurnEndObserver(page, [marker]);
+    await clearAndType(page, marker);
+    await page.keyboard.press('Enter');
+    await waitTurnIdle(page, baseUrl, 35_000);
+    const snap = await readAndStopTurnEndObserver(page);
+    const st = snap[marker];
+    const finalCount = await page.locator('main').getByText(marker, { exact: false }).count();
+    results.push({
+      marker,
+      offsetMs,
+      queueBatchSeen: st?.queueBatchSeen ?? 0,
+      zeroAfterSeen: st?.zeroAfterSeen ?? 0,
+      dupSeen: st?.dupSeen ?? 0,
+      undeliveredSeen: st?.undeliveredSeen ?? 0,
+      unconfirmedEndedSeen: st?.unconfirmedEndedSeen ?? 0,
+      maxCount: st?.maxCount ?? 0,
+      takeInMs: st && st.firstSeenAt !== null && st.settledAt !== null ? Math.round(st.settledAt - st.firstSeenAt) : 0,
+      finalCount,
+    });
+  }
+  return results;
+}
+
+async function runBackToBackPairAtTurnEnd(
+  page: Page,
+  baseUrl: string,
+  controlUrl: string,
+  label: string,
+) {
+  const m1 = `RC49_${label}_B2B_A`;
+  const m2 = `RC49_${label}_B2B_B`;
+  const prevEof = await getStandinEofSeq(controlUrl);
+  await setStandinDelay(controlUrl, 300);
+  await clearAndType(page, `RC49_${label}_B2B_T1`);
+  await page.keyboard.press('Enter');
+  await waitStandinEofAfter(controlUrl, prevEof, 15_000);
+  await page.waitForTimeout(25);
+  await setStandinDelay(controlUrl, 0);
+  await installTurnEndObserver(page, [m1, m2]);
+  await clearAndType(page, m1);
+  await page.keyboard.press('Enter');
+  await clearAndType(page, m2);
+  await page.keyboard.press('Enter');
+  await waitTurnIdle(page, baseUrl, 40_000);
+  const snap = await readAndStopTurnEndObserver(page);
+  const c1 = await page.locator('main').getByText(m1, { exact: false }).count();
+  const c2 = await page.locator('main').getByText(m2, { exact: false }).count();
+  return {
+    m1: { ...snap[m1], finalCount: c1 },
+    m2: { ...snap[m2], finalCount: c2 },
+  };
+}
+
 test('rc49 List B Pages (#7057 voices, #7050 turn-end send, #7051 waiting-for, #7047 sidebar long name, #7040/#7043/#7038)', async ({
   browser,
 }, testInfo) => {
-  test.setTimeout(480_000);
+  test.setTimeout(600_000);
   const engine = testInfo.project.name;
   const pointDir = path.resolve(
     process.cwd(),
@@ -566,30 +780,38 @@ test('rc49 List B Pages (#7057 voices, #7050 turn-end send, #7051 waiting-for, #
     await waitAllVisibleImagesLoaded(desk);
     shots.push(await saveShot(desk, pointDir, 'desk-rc49-toolbar-bottom-edge.png'));
 
-    // Clear selection before #7050 live Turn-end send race on Desktop!
+    // #7050 (UI lead 38061): 10 aimed Turn-end shots + 1 back-to-back pair on Desktop with continuous MutationObserver!
     await desk.evaluate(() => window.getSelection()?.removeAllRanges());
-    await setStandinDelay(controlUrl, 2200);
-    await clearAndType(desk, 'RC49_TURN1_ENDING_DESK');
-    await desk.keyboard.press('Enter');
-    await expect(desk.locator('[data-working="true"]').first()).toBeVisible({ timeout: 20_000 });
-    // Send follow-up right as Turn 1 is finishing (~1.7s into 2.2s Turn 1)!
-    await desk.waitForTimeout(1700);
-    await setStandinDelay(controlUrl, 0);
-    await clearAndType(desk, 'RC49_MEETS_TURN_END_DESK');
-    await desk.keyboard.press('Enter');
-
-    const deskRace = await waitTurnIdle(desk, baseUrl, 40_000);
-    expect(deskRace.sawUnconfirmed, 'Message sent at Turn end must NEVER show as unconfirmed/not delivered (Desktop)').toBe(false);
-    await expect(desk.locator('[data-unconfirmed-row="true"]')).toHaveCount(0);
-    const deskFollowupCount = await desk.locator('main').getByText('RC49_MEETS_TURN_END_DESK', { exact: false }).count();
-    expect(deskFollowupCount, 'Follow-up message must stand once in transcript (Desktop)').toBe(1);
+    const deskShots = await runAimedTurnEndShots(desk, baseUrl, controlUrl, 'DESK', [-80, -30, 0, 10, 20, 35, 55, 85, 130, 200]);
+    const deskB2B = await runBackToBackPairAtTurnEnd(desk, baseUrl, controlUrl, 'DESK');
     await waitAllVisibleImagesLoaded(desk);
     shots.push(await saveShot(desk, pointDir, 'desk-rc49-turn-end-delivered.png'));
 
-    // Reload and confirm persistence!
-    await gotoWithRetry(desk, `${baseUrl}/chat/ses_main`, issues);
-    await expect(desk.locator('main').getByText('RC49_MEETS_TURN_END_DESK', { exact: false }).first()).toBeVisible({ timeout: 20_000 });
-    await expect(desk.locator('[data-unconfirmed-row="true"]')).toHaveCount(0);
+    for (const sh of deskShots) {
+      expect(sh.queueBatchSeen, `Desktop shot ${sh.marker} must never show [data-queue-batch]`).toBe(0);
+      expect(sh.zeroAfterSeen, `Desktop shot ${sh.marker} must never vanish (0 times) after press`).toBe(0);
+      expect(sh.dupSeen, `Desktop shot ${sh.marker} must never appear twice`).toBe(0);
+      expect(sh.unconfirmedEndedSeen, `Desktop shot ${sh.marker} must never end unconfirmed`).toBe(0);
+      expect(sh.finalCount, `Desktop shot ${sh.marker} must stand once in transcript`).toBe(1);
+    }
+    expect(deskB2B.m1.queueBatchSeen).toBe(0);
+    expect(deskB2B.m2.queueBatchSeen).toBe(0);
+    expect(deskB2B.m1.finalCount).toBe(1);
+    expect(deskB2B.m2.finalCount).toBe(1);
+
+    // Positive counter-check for [data-queue-batch]: prove our EXACT SAME MutationObserver catches the queue card
+    // when a message truly must wait (Helper bot has no model -> real WAITING FOR A MODEL queue)!
+    await openSpaPath(desk, `/chat/${seed.helper_session_id}`);
+    await expect(desk.locator('[contenteditable="true"]').first()).toBeVisible({ timeout: 20_000 });
+    await installTurnEndObserver(desk, ['RC49_QUEUE_COUNTERCHECK']);
+    await clearAndType(desk, 'RC49_QUEUE_COUNTERCHECK');
+    await desk.keyboard.press('Enter');
+    await expect(desk.locator('[data-queue-batch]').first()).toBeVisible({ timeout: 15_000 });
+    const counterSnap = await readAndStopTurnEndObserver(desk);
+    const counterQueueBatchSeen = counterSnap['RC49_QUEUE_COUNTERCHECK']?.queueBatchSeen ?? 0;
+    expect(counterQueueBatchSeen, 'Positive counter-check: MutationObserver must observe [data-queue-batch]').toBeGreaterThanOrEqual(1);
+    await waitAllVisibleImagesLoaded(desk);
+    shots.push(await saveShot(desk, pointDir, 'desk-rc49-queue-countercheck.png'));
 
     // Repeat #7038 toolbar edges + #7050 Turn-end send on Phone!
     await openSpaPath(phone, '/chat/ses_main');
@@ -602,29 +824,47 @@ test('rc49 List B Pages (#7057 voices, #7050 turn-end send, #7051 waiting-for, #
     const phoneBottomEdge = await verifyToolbarAtEdge(phone, 'RC49_BOTTOM_EDGE_MSG', 'bottom', true);
     await phone.evaluate(() => window.getSelection()?.removeAllRanges());
 
-    await setStandinDelay(controlUrl, 2200);
-    await clearAndType(phone, 'RC49_TURN1_ENDING_PHONE');
-    await phone.keyboard.press('Enter');
-    await expect(phone.locator('[data-working="true"]').first()).toBeVisible({ timeout: 20_000 });
-    await phone.waitForTimeout(1700);
-    await setStandinDelay(controlUrl, 0);
-    await clearAndType(phone, 'RC49_MEETS_TURN_END_PHONE');
-    await phone.keyboard.press('Enter');
-
-    const phoneRace = await waitTurnIdle(phone, baseUrl, 40_000);
-    expect(phoneRace.sawUnconfirmed, 'Message sent at Turn end must NEVER show as unconfirmed/not delivered (Phone)').toBe(false);
-    await expect(phone.locator('[data-unconfirmed-row="true"]')).toHaveCount(0);
-    const phoneFollowupCount = await phone.locator('main').getByText('RC49_MEETS_TURN_END_PHONE', { exact: false }).count();
-    expect(phoneFollowupCount, 'Follow-up message must stand once in transcript (Phone)').toBe(1);
+    // #7050 (UI lead 38061): 10 more aimed Turn-end shots (total 20) + 1 back-to-back pair (total 2) on Phone!
+    const phoneShots = await runAimedTurnEndShots(phone, baseUrl, controlUrl, 'PHONE', [-60, -20, 5, 15, 30, 50, 75, 110, 160, 240]);
+    const phoneB2B = await runBackToBackPairAtTurnEnd(phone, baseUrl, controlUrl, 'PHONE');
     await waitAllVisibleImagesLoaded(phone);
     shots.push(await saveShot(phone, pointDir, 'phone-rc49-turn-end-delivered.png'));
 
-    observations['turn_end_7050'] = {
-      deskSawUnconfirmed: deskRace.sawUnconfirmed,
-      deskFollowupCount,
-      phoneSawUnconfirmed: phoneRace.sawUnconfirmed,
-      phoneFollowupCount,
+    for (const sh of phoneShots) {
+      expect(sh.queueBatchSeen, `Phone shot ${sh.marker} must never show [data-queue-batch]`).toBe(0);
+      expect(sh.zeroAfterSeen, `Phone shot ${sh.marker} must never vanish (0 times) after press`).toBe(0);
+      expect(sh.dupSeen, `Phone shot ${sh.marker} must never appear twice`).toBe(0);
+      expect(sh.unconfirmedEndedSeen, `Phone shot ${sh.marker} must never end unconfirmed`).toBe(0);
+      expect(sh.finalCount, `Phone shot ${sh.marker} must stand once in transcript`).toBe(1);
+    }
+    expect(phoneB2B.m1.queueBatchSeen).toBe(0);
+    expect(phoneB2B.m2.queueBatchSeen).toBe(0);
+    expect(phoneB2B.m1.finalCount).toBe(1);
+    expect(phoneB2B.m2.finalCount).toBe(1);
+
+    // Check real SQLite delivery_history_json for genuine `run_closed` refusals (UI lead 38061: >= 3)!
+    const deliveryStats = (await (await fetch(`${controlUrl}/__control/rc49-delivery-stats`)).json()) as {
+      ok: boolean;
+      total_deliveries: number;
+      run_closed_count: number;
+      run_closed_ids: string[];
     };
+    const all20 = [...deskShots, ...phoneShots];
+    observations['turn_end_7050'] = {
+      aimedShotsTotal: all20.length,
+      queueBatchTotal: all20.reduce((a, b) => a + b.queueBatchSeen, 0),
+      zeroOrDupTotal: all20.reduce((a, b) => a + b.zeroAfterSeen + b.dupSeen, 0),
+      undeliveredTotal: all20.reduce((a, b) => a + b.undeliveredSeen, 0),
+      unconfirmedEndedTotal: all20.reduce((a, b) => a + b.unconfirmedEndedSeen, 0),
+      maxTakeInMs: Math.max(0, ...all20.map((s) => s.takeInMs)),
+      backToBackPairs: { desk: deskB2B, phone: phoneB2B },
+      counterCheckQueueBatchSeen: counterQueueBatchSeen,
+      deliveryStats,
+    };
+    expect(
+      deliveryStats.run_closed_count,
+      `UI lead 38061 requires >= 3 genuine run_closed refusals in delivery history, got ${JSON.stringify(deliveryStats)}`,
+    ).toBeGreaterThanOrEqual(3);
     observations['toolbar_7038'] = {
       deskTop: deskTopEdge,
       deskBottom: deskBottomEdge,

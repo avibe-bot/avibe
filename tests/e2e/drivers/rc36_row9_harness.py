@@ -2159,6 +2159,55 @@ class Rc36Row9Harness(Rc35Row6Harness):
         class Row9Handler(orig_handler_cls):  # type: ignore[valid-type, misc]
             def do_GET(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
+                if parsed.path == "/__control/standin-eof":
+                    inst = harness.instances["a"]
+                    st = getattr(inst, "_r6_standin", None)
+                    self._send_json(200, {
+                        "ok": st is not None,
+                        "seq": int(getattr(st, "last_eof_seq", 0)) if st else 0,
+                        "ms": int(getattr(st, "last_eof_ms", 0)) if st else 0,
+                    })
+                    return
+
+                if parsed.path == "/__control/rc49-delivery-stats":
+                    import sqlite3 as _sq
+                    inst = harness.instances["a"]
+                    db_path = inst.avibe_home / "state" / "vibe.sqlite"
+                    run_closed_ids: list[str] = []
+                    total_rows = 0
+                    if db_path.exists():
+                        con = _sq.connect(str(db_path), timeout=5.0)
+                        try:
+                            rows = con.execute(
+                                "SELECT id, state, payload_json, delivery_history_json FROM message_deliveries WHERE session_id = 'ses_main'"
+                            ).fetchall()
+                            total_rows = len(rows)
+                            for did, _st, _pl, hist_raw in rows:
+                                try:
+                                    hist = json.loads(hist_raw or "{}")
+                                except Exception:
+                                    hist = {}
+                                evs = hist.get("events") if isinstance(hist, dict) else []
+                                for ev in (evs or []):
+                                    if (
+                                        isinstance(ev, dict)
+                                        and ev.get("kind") == "steer"
+                                        and ev.get("outcome") == "refused"
+                                        and isinstance(ev.get("receipt"), dict)
+                                        and ev["receipt"].get("reason") == "run_closed"
+                                    ):
+                                        run_closed_ids.append(str(did))
+                                        break
+                        finally:
+                            con.close()
+                    self._send_json(200, {
+                        "ok": True,
+                        "total_deliveries": total_rows,
+                        "run_closed_count": len(run_closed_ids),
+                        "run_closed_ids": run_closed_ids[:30],
+                    })
+                    return
+
                 if parsed.path == "/__control/vibe-who-q":
                     qs = parse_qs(parsed.query)
                     q = (qs.get("q") or [""])[0]
