@@ -221,7 +221,7 @@ const designFrames = frames([
   // 1 · The chat's ⋯.
   onPhone('menu-phone', '1 · 手机 · 普通话题的 ⋯：这一组的最后一行是「变成伙伴」', chatOf('chat'), [MENU]),
   onDesk('menu-desktop', '1 · 桌面 · 同一个菜单', chatOf('chat'), [MENU]),
-  onPhone('menu-other-phone', '1 · 手机 · 别的程序在跑的话题：这一行还在，指着或点它，说为什么不行', otherChat, [MENU, { hover: ROW }], chatRoute(OTHER_ID)),
+  onPhone('menu-other-phone', '1 · 手机 · 别的程序在跑的话题：这一行还在，指着或点它，说为什么不行', otherChat, [MENU], chatRoute(OTHER_ID)),
   onPhone('menu-full-phone', '1 · 手机 · 伙伴已满 8 位：这一行还在，说的是添加伙伴那里的同一句', chatOf('chat', { bots: fullTeam }), [MENU, { hover: ROW }]),
   // 2 · The question.
   onPhone('ask-phone', '2 · 手机 · 只问名字', chatOf('chat'), [MENU, ROW]),
