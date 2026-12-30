@@ -833,6 +833,12 @@ class CodexEventHandler:
         thread_dir = self._generated_images_dir(self._extract_thread_id(params))
         if thread_dir is None:
             return
+        # Codex keeps the picture there itself and says so. A second file of it would be a second picture for the user.
+        try:
+            if (saved := item.get("savedPath")) and Path(saved).is_file() and Path(saved).parent.samefile(thread_dir):
+                return
+        except (OSError, TypeError):
+            pass
 
         try:
             image = base64.b64decode(encoded, validate=True)
