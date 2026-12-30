@@ -54,6 +54,7 @@ COMPONENT_TIERS = {
     "base-capabilities-intro": 1,
     "agent-working-principles": 1,
     "gpt-reporting-prompt": 1,
+    "deepseek-news-prompt": 1,
     "base-capabilities-body": 1,
     "show-pages-prompt": 1,
     "quick-replies-prompt": 1,

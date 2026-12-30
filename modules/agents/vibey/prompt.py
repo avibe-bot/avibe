@@ -24,7 +24,7 @@ from typing import Iterable, Mapping, Optional, Sequence, Union
 from core.agent_core.harness.context import display, escape
 from core.agent_core.harness.store import ContextEntry
 from core.agent_core.messages import TextBlock, UserMessage
-from core.prompt_registry import RenderedPromptBlock
+from core.prompt_registry import FAMILY_SECTIONS, RenderedPromptBlock
 from core.speaking_texts import APP_ROOMS
 
 VIBEY_PREAMBLE = (
@@ -60,7 +60,7 @@ CONCURRENT_CALLS_RULE = (
 LEADING_AVIBE_MODULES = frozenset({
     "base-capabilities-intro",
     "agent-working-principles",
-    "gpt-reporting-prompt",
+    *FAMILY_SECTIONS.values(),
 })
 #: The first input of a fork (C-10 fork.md section 8): the inherited history is the source's, and so is its work.
 FORK_NOTICE = (
