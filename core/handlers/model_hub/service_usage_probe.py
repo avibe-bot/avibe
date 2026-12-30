@@ -270,6 +270,11 @@ def _runtime_payload(status: EngineStatus, *, enabled: bool) -> dict:
     }
 
 
+# How long a start waits for another installation of the engine: a crossing takes well under a second,
+# a first download longer. After that the engine is prepared on demand, as after any other failure.
+_INSTALL_WAITS_S = (0.25, 0.5, 1, 2, 4, 8, 15, 30)
+
+
 def _resume_cause(error: Exception) -> str:
     # The public error suppresses its engine exception. Never log either one's text.
     cause = error.__context__ if isinstance(error, ModelHubError) and error.__context__ is not None else error
@@ -383,6 +388,7 @@ class _ModelHubUsageAndProbeMixin:
             )
 
     async def _resume_runtime_intent(self) -> bool | None:
+        waits = iter(_INSTALL_WAITS_S)
         while True:
             self._runtime_resume_retry_requested = False
             self._runtime_resume_failed = False
@@ -420,6 +426,13 @@ class _ModelHubUsageAndProbeMixin:
                         "Model Hub runtime resume retrying after startup dependency reconcile cause=%s", _resume_cause(exc)
                     )
                     continue
+                # Another part of this start holds the installation for a moment. Giving up here
+                # left the engine down until somebody asked for it.
+                if _resume_cause(exc) == "model_hub_engine_install_already_running" and (wait := next(waits, None)):
+                    try:
+                        await asyncio.wait_for(self._startup_wait_stopped.wait(), timeout=wait)
+                    except asyncio.TimeoutError:
+                        continue
                 if (
                     not self._runtime_resume_stopped
                     and self._runtime_resume_task is asyncio.current_task()
