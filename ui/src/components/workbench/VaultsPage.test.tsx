@@ -1974,15 +1974,25 @@ describe('VaultsPage single-key backup banner (Stage-1 gate vs Stage-2 Owner-onl
     },
   };
 
-  it('stays hidden in Stage 1 (default gate false)', async () => {
-    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'false');
+  it('stays hidden in Stage 1 (default unset gate false) and ?passkey_add=1 does not launch 2nd-key add', async () => {
+    vi.unstubAllEnvs();
     apiRecord.getVaultSettings = vi.fn().mockResolvedValue(singleKeySettings);
     apiRecord.saveVaultSettings = vi.fn().mockResolvedValue(singleKeySettings);
     api.listVaultSecrets.mockResolvedValue({ secrets: [] });
 
-    renderPage(remoteOwner);
-    await waitFor(() => expect(apiRecord.getVaultSettings).toHaveBeenCalled());
-    expect(screen.queryByText(en.vaults.settings.passkey.notice.oneText)).toBeNull();
+    const passkeyChange = await import('../../lib/vaultPasskeyChange');
+    const flowSpy = vi.spyOn(passkeyChange, 'runTwoPasskeysSingleWindowFlow');
+
+    try {
+      renderPage(remoteOwner, '/vaults?passkey_add=1');
+      await waitFor(() => expect(apiRecord.getVaultSettings).toHaveBeenCalled());
+      expect(await screen.findByRole('dialog')).toBeTruthy();
+      expect(screen.queryByText(en.vaults.settings.passkey.notice.oneText)).toBeNull();
+      expect(screen.queryByRole('button', { name: en.vaults.settings.passkey.addSecond })).toBeNull();
+      expect(flowSpy).not.toHaveBeenCalled();
+    } finally {
+      flowSpy.mockRestore();
+    }
   });
 
   it('shows exact approved banner to Owner in Stage 2 and persists permanent dismiss via PATCH /api/vault/settings', async () => {

@@ -789,8 +789,8 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     is_legacy: false,
   };
 
-  it('hides [添加第二把] when Stage-1 gate is false and renders Manager coarse status with zero rows/buttons', async () => {
-    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'false');
+  it('defaults to Stage-1 gate off (unset): hides [添加第二把], shows 2-key vault read-only, and renders Manager coarse status', async () => {
+    vi.unstubAllEnvs();
     api.getVaultSettings.mockResolvedValue(
       settingsResponse({
         configured: true,
@@ -809,6 +809,29 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     await renderDialog('zh');
     await screen.findByText('已设置 · 保护着 5 个条目');
     expect(screen.queryByRole('button', { name: '添加第二把' })).toBeNull();
+
+    cleanup();
+    // Already-upgraded 2-key Owner vault renders both keys read-only in Stage 1:
+    // zero [添加第二把], zero per-key [更换], and zero legacy 1-key [更换].
+    api.getVaultSettings.mockResolvedValue(
+      settingsResponse({
+        configured: true,
+        protected_count: 5,
+        key_count: 2,
+        max_keys: 2,
+        keys: [KEY_LEGACY, KEY_ONEPW],
+        can_add: false,
+        can_change: true,
+        can_reset: false,
+        is_owner: true,
+        legacy: false,
+      }),
+    );
+    await renderDialog('zh');
+    expect(await screen.findByText('1Password')).toBeTruthy();
+    expect(screen.getByText(/12\s*月\s*27\s*日/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '添加第二把' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '更换' })).toBeNull();
 
     cleanup();
     // Non-owner Manager sees coarse count ONLY: zero key rows, zero buttons, zero lost link.
