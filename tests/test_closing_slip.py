@@ -251,6 +251,7 @@ def _seen(engine, session_id, said, *, final=True, raw=None):  # noqa: F811
     return closing_slip.for_people(engine, session_id, said, final=final, silent='<silent' in (raw or said))
 
 
+@pytest.mark.usefixtures('the_old_way')
 @pytest.mark.parametrize('said,seen', [
     # Nothing else: what it says in words is left. In a fence too.
     (SLIP, 'read the letter'), (f'```json\n{SLIP}\n```', 'read the letter'), ('{"doing": "waits for X", "next": null}', 'waits for X'),
@@ -291,6 +292,7 @@ def test_an_answer_is_never_taken_for_a_slip(engine, session, said):  # noqa: F8
     assert _seen(engine, session, said) == said
 
 
+@pytest.mark.usefixtures('the_old_way')
 @pytest.mark.parametrize('where', ['its text', 'its Turn'])
 @pytest.mark.parametrize('how', ['a fork', 'on now'])
 def test_whose_slips_are_a_habit(engine, speech_partner, how, where):  # noqa: F811
@@ -324,6 +326,7 @@ def test_whose_slips_are_a_habit(engine, speech_partner, how, where):  # noqa: F
     assert _seen(engine, SESSION, SLIP) == 'read the letter'
 
 
+@pytest.mark.usefixtures('the_old_way')
 async def test_the_record_is_asked_before_the_lock_is_taken(engine, session, tmp_path, monkeypatch):  # noqa: F811
     """It goes through all the Session ever wrote, and others wait for the lock."""
     from contextvars import ContextVar
@@ -351,6 +354,7 @@ async def test_the_record_is_asked_before_the_lock_is_taken(engine, session, tmp
     assert [row['content_text'] for row in harness.rows('result')] == ['It is 42.']
 
 
+@pytest.mark.usefixtures('the_old_way')
 async def test_a_damaged_row_costs_no_answer(engine, session, tmp_path):  # noqa: F811
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(f'It is 42.\n{SLIP}'))]])
     _wrote_slips(engine, session, metadata='{broken')
@@ -358,6 +362,7 @@ async def test_a_damaged_row_costs_no_answer(engine, session, tmp_path):  # noqa
     assert not harness.controller.terminals[0]['is_error'] and harness.rows('result')[0]['content_text'].startswith('It is 42.')
 
 
+@pytest.mark.usefixtures('the_old_way')
 @pytest.mark.parametrize('platform', ['avibe', 'telegram'])
 @pytest.mark.parametrize('final,seen', [(SLIP, 'read the letter'), (f'It is 42.\n{SLIP}', 'It is 42.'), (EXPLAINED, EXPLAINED), (f'<silent>nothing</silent>\n{SLIP}', None), ('{"did": "half \\ud83d"}', 'half ?'), (f'**So:**\n```json\n{SLIP}\n```', f'**So:**\n```json\n{SLIP}\n```'), ('{"doing": ""}', None)])
 async def test_with_the_switch_off_again_no_slip_stands_before_a_person(engine, session, tmp_path, published, platform, final, seen):  # noqa: F811
@@ -377,6 +382,7 @@ async def test_with_the_switch_off_again_no_slip_stands_before_a_person(engine, 
         assert harness.controller.im_client.sent[-1].startswith(seen[:20])
 
 
+@pytest.mark.usefixtures('the_old_way')
 @pytest.mark.parametrize('final,comes_back', [('{"next": "/page/2"}', True), ('{"doing": "build", "status": "green"}', True), (SLIP, True),
                                                ('{}', False), ('```json\n{}\n```', False), ('{"next": null}', False), ('{"next": {"a": null, "b": null}}', False)])
 async def test_without_the_switch_other_json_is_an_answer(engine, speech_partner, tmp_path, final, comes_back):  # noqa: F811

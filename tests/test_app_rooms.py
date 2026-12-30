@@ -805,6 +805,7 @@ async def test_only_a_room_needs_a_turn_whose_prompt_knows_them(engine, bot, tmp
     assert [row.row_id for row in await h.context_rows() if row.kind == "input"].count(delivery) == 1
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_ordinary_session_knows_of_no_rooms(engine, session, bot, published, tmp_path):
     bind(engine, "slack::channel::C")
     h = _Harness(engine, tmp_path, "avibe", [[Done(assistant("answer"))]])

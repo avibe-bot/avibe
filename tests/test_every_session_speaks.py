@@ -1,7 +1,7 @@
 """A Session that is no partner speaks with ``vibe send`` too, in its own chat, by its own id.
 
-Owner, 2026-12-24: every Session has one main topic and one way of speaking. Until their words are proven, an internal
-key holds these Sessions back; with it off nothing about them is different.
+Owner, 2026-12-24: every Session has one main topic and one way of speaking. It is the way for everybody
+since 3.2.15. An internal key holds these Sessions back for one version more; with it off nothing about them is different.
 """
 import json
 from pathlib import Path
@@ -218,8 +218,8 @@ async def test_a_comment_on_its_show_page_is_answered_on_the_page_and_in_its_cha
 @pytest.mark.asyncio
 @pytest.mark.parametrize('where', ['its chat', 'a partner'])
 async def test_who_may_read_an_ordinary_chat_reads_what_began_its_turns(chat, where):
-    """What a partner was woken with is between it and who manages it. A chat a team shares shows each of them all of it, as it
-    did while its answers were final messages: the comment one of them wrote, and what a Task or another Session sent."""
+    """What a partner was woken with is between it and who manages it. A chat that is shared shows a Viewer all of it, as it did while
+    its answers were final messages: a comment on its page, and what a Task or another Session sent."""
     from storage import messages_service
     from vibe.authorization import AuthorizationContext, instance_owner_context
     from vibe.ui_server import _workbench_payload_for_delivery
@@ -235,9 +235,9 @@ async def test_who_may_read_an_ordinary_chat_reads_what_began_its_turns(chat, wh
             assert turn_speech.marked(conn, tid)
         assert end(engine, tid, text='')
     whole = ['Quagga annotation', 'Quagga harness']
-    for role in ('owner', 'editor', 'viewer'):
+    for role in ('owner', 'member', 'viewer'):
         reader = instance_owner_context() if role == 'owner' else AuthorizationContext(instance_role=role, is_remote=True, subject='v1')
-        sees = whole if role == 'owner' or where == 'its chat' else ['', '']
+        sees = whole if role != 'viewer' or where == 'its chat' else ['', '']
         with engine.connect() as conn:
             page = messages_service.list_session_messages(conn, session_id=sid, authorization_context=reader)['messages']
             found = messages_service.find_in_session(conn, session_id=sid, query='Quagga', authorization_context=reader)['total']
@@ -246,6 +246,18 @@ async def test_who_may_read_an_ordinary_chat_reads_what_began_its_turns(chat, wh
             frame = json.dumps({'type': 'message.new', 'data': {**row, 'text': text}})
             seen = _workbench_payload_for_delivery(reader, 'message.new', frame)
             assert json.loads(seen)['data']['text'] == (text if sees == whole else ''), role
+
+
+@pytest.mark.parametrize('sid, sees', [('ses1234567890', True), ('ses_main', False)])
+def test_who_may_read_an_ordinary_chat_sees_the_commands_it_left_running(sid, sees):
+    """The words of a partner can be for another room. What an ordinary Session runs and says stands in its own chat."""
+    from storage.job_watch_privacy import project
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+
+    row = {'session_id': sid, 'shell_command': 'npm test', 'metadata': {'watch_target': {'kind': 'job', 'job_id': 'job_1', 'speaks_by_send': True}}}
+    assert project(row, instance_owner_context()) is row
+    seen = project(row, AuthorizationContext(instance_role='viewer', is_remote=True, subject='v1'))
+    assert (seen['shell_command'] == 'npm test') is sees
 
 
 @pytest.mark.asyncio
@@ -495,6 +507,8 @@ def test_what_holds_it_back_leaves_everything_as_it_was(chat, held):
     with engine.begin() as conn:
         if held == 'key':
             turn_speech.set_every_session(conn, False)
+        elif held == 'backend':
+            turn_speech.set_backend(conn, 'codex', False)
         elif held == 'chat app':
             conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
             conn.exec_driver_sql("UPDATE agent_sessions SET scope_id='slack::channel::C1' WHERE id=?", (sid,))
@@ -742,7 +756,7 @@ def test_the_internal_door(chat):
 
     assert door() == (True, False) and door('off') == (False, True) and door('off') == (False, False) and door('on') == (True, True)
     with engine.connect() as conn:
-        assert turn_speech.every_session(conn) and not turn_speech.slip_enabled(conn)
+        assert turn_speech.every_session(conn) and turn_speech.slip_enabled(conn)
 
 
 def test_its_prompt_says_how_to_speak_and_names_no_session():
