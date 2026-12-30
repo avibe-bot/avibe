@@ -1509,11 +1509,18 @@ class VibeyAgent(BaseAgent):
         """The slip is for the system; whatever is wrong with it, the Turn ends as it would have."""
         from core import closing_slip
 
+        as_ever = False
         try:
             with self._engine.connect() as conn:
                 facts, broken = closing_slip.of_turn(conn, run.session_id, run.turn_id)
-                if not (facts or broken) or closing_slip.taken(conn, run.final_row):
+                as_ever = not (facts or broken) and closing_slip.ended_as_ever(conn, run.final_row)
+                if not (facts or broken or as_ever and not closing_slip.heard_the_news(conn, run.session_id)) or closing_slip.taken(conn, run.final_row):
                     return
+            if as_ever:
+                with self._engine.begin() as conn:
+                    reserve_write_lock(conn)
+                    closing_slip.tell_news(conn, run.session_id, run.final_row)
+                return
             told = [closing_slip.UNREAD] if broken else []
             with self._engine.begin() as conn:
                 reserve_write_lock(conn)
@@ -1521,6 +1528,8 @@ class VibeyAgent(BaseAgent):
             self._wake_whoever_waits()
         except Exception:
             logger.warning("The closing slip of Turn=%s was left out", run.turn_id, exc_info=True)
+            if as_ever:
+                return  # There was none, and the news can come with another Turn.
             with suppress(Exception), self._engine.begin() as conn:
                 reserve_write_lock(conn)
                 closing_slip.left_out(conn, run.session_id, run.final_row)
