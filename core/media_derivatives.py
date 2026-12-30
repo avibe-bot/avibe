@@ -58,7 +58,7 @@ MAX_THUMB_IMAGE_PIXELS = 50_000_000
 
 # macOS system image converter used for HEIC/HEIF (and AVIF on older Pillow builds
 # lacking libavif), always confined inside /usr/bin/sandbox-exec with no network
-# and writes limited to a fresh per-conversion work directory and the user temp dir.
+# and writes limited to a fresh per-conversion work directory.
 SANDBOX_EXEC_BIN = "/usr/bin/sandbox-exec"
 SIPS_BIN = "/usr/bin/sips"
 SIPS_TIMEOUT_SECONDS = 15
@@ -75,7 +75,6 @@ _SIPS_SANDBOX_PROFILE = """(version 1)
 (allow file-read-metadata)
 (allow file-read* (literal (param "SRC")))
 (allow file-read* file-write* (subpath (param "WORK")) (literal "/dev/null"))
-(allow file-read* file-write* (regex (string-append "^" (regex-quote (param "TMP")) "/[.]?[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}(-[A-Za-z0-9]+)?$")))
 (deny file-write-create (vnode-type SYMLINK))
 (deny process-exec*)
 (allow process-exec* (literal "/usr/bin/sips"))
@@ -541,31 +540,11 @@ def _sniff_isobmff_image_kind(path: Path) -> str | None:
     return None
 
 
-def _darwin_user_temp_dir() -> str | None:
-    """Return the real path of macOS's per-user temp directory (confstr 65537).
-
-    ``sips`` may stage a UUID-named temporary file there even when ``TMPDIR``
-    points at the per-conversion work directory.
-    """
-    try:
-        raw = os.confstr(65537)
-    except (AttributeError, OSError, ValueError):
-        return None
-    if not raw:
-        return None
-    resolved = os.path.realpath(raw)
-    if not resolved or not os.path.isabs(resolved):
-        return None
-    return resolved
-
-
-def _sandboxed_sips_cmd(work_dir: str, user_tmp: str, source: str, *sips_args: str) -> list[str]:
+def _sandboxed_sips_cmd(work_dir: str, source: str, *sips_args: str) -> list[str]:
     return [
         SANDBOX_EXEC_BIN,
         "-D",
         f"WORK={work_dir}",
-        "-D",
-        f"TMP={user_tmp}",
         "-D",
         f"SRC={source}",
         "-p",
@@ -668,9 +647,6 @@ def _decode_with_sips_to_png(
         return None, None, True
     if not os.path.isfile(SANDBOX_EXEC_BIN) or not os.path.isfile(SIPS_BIN):
         return None, None, False
-    user_tmp = _darwin_user_temp_dir()
-    if not user_tmp:
-        return None, None, False
     # Canonical paths on macOS always begin with "/"; reject anything else so a
     # leading "-" can never be interpreted by sips as an option flag.
     if not os.path.isabs(canonical) or canonical.startswith("-"):
@@ -692,7 +668,7 @@ def _decode_with_sips_to_png(
             if not _verify_unchanged_source(source_path, expected_st, require_canonical=require_canonical):
                 return None, None, False
             probe = _run_sips(
-                _sandboxed_sips_cmd(work_dir_str, user_tmp, canonical, "-g", "pixelWidth", "-g", "pixelHeight", canonical),
+                _sandboxed_sips_cmd(work_dir_str, canonical, "-g", "pixelWidth", "-g", "pixelHeight", canonical),
                 work_dir=work_dir_str,
                 capture_stdout=True,
             )
@@ -715,7 +691,7 @@ def _decode_with_sips_to_png(
             if not _verify_unchanged_source(source_path, expected_st, require_canonical=require_canonical):
                 return None, None, False
             completed = _run_sips(
-                _sandboxed_sips_cmd(work_dir_str, user_tmp, canonical, *sips_args),
+                _sandboxed_sips_cmd(work_dir_str, canonical, *sips_args),
                 work_dir=work_dir_str,
                 capture_stdout=False,
             )

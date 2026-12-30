@@ -1617,9 +1617,6 @@ def test_heic_sips_missing_sandbox_missing_failing_and_pixel_limit(tmp_path, mon
     degrade cleanly, never run sips unsandboxed, and leave no work directory or temp files."""
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(media_derivatives.sys, "platform", "darwin")
-    darwin_tmp = tmp_path / "darwin_tmp"
-    darwin_tmp.mkdir()
-    monkeypatch.setattr(media_derivatives, "_darwin_user_temp_dir", lambda: str(darwin_tmp.resolve()))
     src = _copy_fixture("a.heic", tmp_path / "photo.heic")
     cache_dir = media_derivatives.get_media_derivatives_cache_dir()
     st = src.stat()
@@ -1676,7 +1673,6 @@ def test_heic_sips_missing_sandbox_missing_failing_and_pixel_limit(tmp_path, mon
         work_path = Path(work_arg.split("=", 1)[1])
         assert work_path.parent == Path(os.path.realpath(str(cache_dir)))
         assert work_path != Path(os.path.realpath(str(cache_dir)))
-        assert f"TMP={darwin_tmp.resolve()}" in cmd
         calls.append(list(cmd))
         if "-g" in cmd:
             return _FakeProc(0, b"  pixelWidth: 240\n  pixelHeight: 120\n")
@@ -1727,16 +1723,11 @@ def test_heic_sips_hanging_kills_inner_process_cleans_up_work_dir_and_does_not_n
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(media_derivatives.sys, "platform", "darwin")
     monkeypatch.setattr(media_derivatives, "SIPS_TIMEOUT_SECONDS", 1.5)
-    darwin_tmp = (tmp_path / "darwin_tmp").resolve()
-    darwin_tmp.mkdir()
-    monkeypatch.setattr(media_derivatives, "_darwin_user_temp_dir", lambda: os.path.realpath(str(darwin_tmp)))
     src = _copy_fixture("a.heic", tmp_path / "hang.heic")
     cache_dir = media_derivatives.get_media_derivatives_cache_dir()
 
     if os.name == "posix":
-        # Put pid_file inside TMP (allowed by sandbox-exec profile) so this runs
-        # through real /usr/bin/sandbox-exec on macOS without touching real user temp.
-        pid_file = Path(os.path.realpath(str(darwin_tmp))) / "sips.pid"
+        pid_file = Path(os.path.realpath(str(tmp_path))) / "sips.pid"
         hang_script = tmp_path / "hang_sips"
         hang_script.write_text(
             "#!/bin/sh\n"
@@ -1842,12 +1833,13 @@ def test_real_mac_a_taken_over_decoder_reaches_nothing_but_its_picture(tmp_path)
     for folder in (work, tmp, elsewhere):
         folder.mkdir()
     source, secret, of_others = elsewhere / "a.heic", elsewhere / "secret.txt", tmp / "of-another-app.txt"
-    short_hex_names = [tmp / name for name in ("A", ".A-secret", "--secret", "DEAD-BEEF-foo")]
-    for path in (source, secret, of_others, work / "own.txt", *short_hex_names):
+    uuid_name = "550E8400-E29B-41D4-A716-446655440000"
+    other_tmp_files = [tmp / name for name in (uuid_name, "A", ".A-secret", "--secret", "DEAD-BEEF-foo")]
+    for path in (source, secret, of_others, work / "own.txt", *other_tmp_files):
         path.write_text("x")
     tools = "/bin/cat", "/bin/ls", "/bin/ln", "/usr/bin/touch", "/usr/bin/nc"
     profile = media_derivatives._SIPS_SANDBOX_PROFILE + "(allow process-exec* " + " ".join(f'(literal "{each}")' for each in tools) + ")"
-    inside = media_derivatives._sandboxed_sips_cmd(str(work), str(tmp), str(source))
+    inside = media_derivatives._sandboxed_sips_cmd(str(work), str(source))
     inside = [profile if each == media_derivatives._SIPS_SANDBOX_PROFILE else each for each in inside[:-1]]
 
     def goes(*command) -> tuple[bool, bool]:
@@ -1857,15 +1849,12 @@ def test_real_mac_a_taken_over_decoder_reaches_nothing_but_its_picture(tmp_path)
         port = server.getsockname()[1]
         assert goes("/bin/cat", source) == goes("/bin/cat", work / "own.txt") == goes("/usr/bin/touch", work / "new") == (True, True)
         assert goes("/bin/cat", secret) == goes("/bin/cat", of_others) == (True, False)
-        assert all(goes("/bin/cat", p) == (True, False) for p in short_hex_names)
-        assert all(
-            (
-                subprocess.run(["/usr/bin/touch", str(tmp / f"ctrl-{n}")], capture_output=True).returncode == 0,
-                subprocess.run([*inside, "/usr/bin/touch", str(tmp / f"jailed-{n}")], capture_output=True).returncode == 0,
-            ) == (True, False)
-            and not (tmp / f"jailed-{n}").exists()
-            for n in ("A", ".A-secret", "--secret", "DEAD-BEEF-foo")
-        )
+        assert all(goes("/bin/cat", p) == (True, False) for p in other_tmp_files)
+        for name in ("B", ".B-secret", "--secret2", "CAFE-BABE-foo", "660E8400-E29B-41D4-A716-446655440000"):
+            jailed_target = tmp / name
+            assert subprocess.run([*inside, "/usr/bin/touch", "--", str(jailed_target)], capture_output=True).returncode != 0
+            assert not jailed_target.exists()
+            assert subprocess.run(["/usr/bin/touch", "--", str(jailed_target)], capture_output=True).returncode == 0
         assert goes("/usr/bin/touch", elsewhere / "new") == goes("/usr/bin/touch", tmp / "new.txt") == (True, False)
         assert goes("/bin/ls", "/private/var/tmp") == (True, False)
         # Distinct target paths so the sandboxed ln -s fails from Seatbelt, not EEXIST.
@@ -1880,9 +1869,6 @@ def test_heic_sips_parent_refuses_symlink_and_fifo_output_in_work_dir(tmp_path, 
     the parent rejects it with O_NOFOLLOW / S_ISREG, never reads the target, and removes WORK."""
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(media_derivatives.sys, "platform", "darwin")
-    darwin_tmp = tmp_path / "darwin_tmp"
-    darwin_tmp.mkdir()
-    monkeypatch.setattr(media_derivatives, "_darwin_user_temp_dir", lambda: str(darwin_tmp.resolve()))
     fake_sandbox = tmp_path / "fake_sandbox"
     fake_sandbox.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     fake_sandbox.chmod(0o700)
