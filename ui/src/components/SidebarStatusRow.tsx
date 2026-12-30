@@ -17,8 +17,8 @@ export function SidebarStatusRow({
 }) {
   const row = (
     <div data-sidebar-status-row className="flex h-8 min-w-0 items-center justify-between gap-2">
-      <div className="flex min-w-0 flex-1 items-center">{status}</div>
-      {version && <div data-version-trigger className="shrink-0">{version}</div>}
+      <div className="flex flex-1 items-center">{status}</div>
+      {version && <div data-version-trigger className="min-w-0">{version}</div>}
     </div>
   );
   if (!notice) return row;

@@ -287,7 +287,7 @@ it.each([
   expect(within(account).queryByText(/^(Direct|Relay)$/)).toBeNull();
 });
 
-it('lets a long remote instance name shrink before the path label and version', async () => {
+it('keeps the start of a long instance name and the whole path label, and cuts the version below that', async () => {
   mock.remote = true;
   mock.name = 'a-very-long-remote-instance-name-that-the-sidebar-cannot-show-whole';
   await reportConnection('ipv6');
@@ -296,10 +296,18 @@ it('lets a long remote instance name shrink before the path label and version', 
   const name = screen.getByText(mock.name);
   const tag = screen.getByText('Direct');
   const version = await screen.findByRole('button', { name: `${mock.name} is on v3.2.6rc12` });
-  // jsdom cannot measure flex layout. Check the truncation contract at each flex item.
-  expect(name.classList.contains('min-w-0')).toBe(true);
-  expect(name.classList.contains('truncate')).toBe(true);
+  const has = (element: Element | null, ...classes: string[]) => classes.filter((item) => !element?.classList.contains(item));
+  // jsdom cannot measure flex layout (the pictures do, ui/design: desktop/direct-tag). Check the contract at each
+  // flex item: the name asks for 40 px and grows to its own width, and nothing around it may squeeze it below that.
+  expect(has(name, 'w-10', 'max-w-max', 'grow', 'truncate')).toEqual([]);
   expect(name.nextElementSibling).toBe(tag);
-  expect(tag.classList.contains('shrink-0')).toBe(true);
-  expect(version.closest('[data-version-trigger]')?.classList.contains('shrink-0')).toBe(true);
+  expect(has(tag, 'shrink-0', 'whitespace-nowrap')).toEqual([]);
+  const account = name.closest('button')!;
+  expect(account.classList.contains('min-w-0')).toBe(false);
+  expect(account.parentElement!.classList.contains('min-w-0')).toBe(false);
+  // The version gives way, and is still whole in its tooltip.
+  expect(has(version.closest('[data-version-trigger]'), 'min-w-0')).toEqual([]);
+  expect(has(version, 'min-w-0', 'max-w-full')).toEqual([]);
+  expect(has(screen.getByText('v3.2.6rc12'), 'min-w-0', 'truncate')).toEqual([]);
+  expect(version.title).toContain('v3.2.6rc12');
 });

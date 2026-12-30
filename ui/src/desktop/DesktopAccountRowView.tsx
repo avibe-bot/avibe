@@ -35,7 +35,7 @@ export function DesktopAccountRowView({ state, onPresent, localUpdater, instance
   // on the iPhone), sign-in otherwise. Nothing opens in between, so the button promises no menu: no
   // chevron and no expansion state. The account and its sign-out are on the Instances page.
   const accountTrigger = <button data-account-trigger type="button" onClick={() => onPresent(signedIn ? 'instances' : 'account')}
-    className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md pl-2.5 pr-3 text-left text-xs font-medium text-foreground transition-colors hover:bg-field-hover active:bg-field-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background">
+    className="flex h-7 flex-1 items-center gap-1.5 rounded-md pl-2.5 pr-3 text-left text-xs font-medium text-foreground transition-colors hover:bg-field-hover active:bg-field-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background">
     {/* A fixed 10 px slot centred on the button, not on the name's letters. The icon fills its box where
         the dot leaves 2 px free, so it sits 2 px left: the same clear space before the name in every
         state, and the name does not move. */}
@@ -44,7 +44,7 @@ export function DesktopAccountRowView({ state, onPresent, localUpdater, instance
         : busy ? <RefreshCw data-status-indicator className="size-3 shrink-0 animate-spin text-cyan-ink" aria-label={t('desktopClient.connecting')} />
         : <StatusDot tone="running" label={t('desktopClient.connected')} />}
     </span>
-    <span data-account-label className="min-w-0 truncate">{label}</span>
+    <span data-account-label className="w-10 max-w-max grow truncate">{label}</span>
     {/* How this page reaches another computer's instance, beside its name as on the phone
         (ui/design: desktop/direct-tag): 「直连」 or 「中继」, nothing for a tunnel or this computer. */}
     {remote && signedIn && <DirectTag />}

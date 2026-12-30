@@ -3,7 +3,8 @@
 // (ui/design: mobile-app/direct-tag). 「直连」 only for an IPv4 or IPv6 address, 「中继」 through the
 // relay, never 「直连」 for a relayed path. A Cloudflare tunnel or this computer's own instance shows
 // nothing, and the name simply ends there: no reserved slot, so nothing shifts when the path changes.
-// The name truncates first; the tag and the version chip keep their size.
+// The tag is always whole. A long name truncates first, down to about 40 px; only below that is the version
+// cut (a prerelease one, in the narrowest sidebar): its tooltip and the update panel have it in full.
 import { Route, Routes } from 'react-router-dom';
 
 import { AppShell, AppShellFooter } from '@/components/AppShell';
@@ -39,14 +40,14 @@ const projection = (remote: boolean, name: string): DesktopClientProjection => (
 });
 
 function frame(name: string, title: string, lang: Lang, opts: {
-  remote?: boolean; via?: 'direct' | 'other'; path?: Path; instance?: string; width?: number;
+  remote?: boolean; via?: 'direct' | 'other'; path?: Path; instance?: string; width?: number; version?: string;
 } = {}): FrameSpec {
-  const { remote = true, via = 'direct', path = 'ipv6', instance = REMOTE, width = 1200 } = opts;
+  const { remote = true, via = 'direct', path = 'ipv6', instance = REMOTE, width = 1200, version = '3.2.7' } = opts;
   const row = <DesktopAccountRowView
     state={projection(remote, instance)}
     onPresent={() => {}}
     localUpdater={remote ? null : <VersionBadge openUpward size="row" />}
-    instanceVersion={remote ? <InstanceVersionChipView name={instance} version="3.2.7" attention={false} size="row" /> : undefined}
+    instanceVersion={remote ? <InstanceVersionChipView name={instance} version={version} attention={false} size="row" /> : undefined}
   />;
   const home = homeFactsApi({ model: true, push: true, computerUse: true, chatApps: true, paired: true });
   return {
@@ -62,7 +63,7 @@ function frame(name: string, title: string, lang: Lang, opts: {
       ...home,
       '/api/config': { ...home['/api/config'], language: lang },
       '/api/session': { remote: false },
-      '/api/version': { current: '3.2.7', latest: '3.2.7', has_update: false, error: null },
+      '/api/version': { current: version, latest: version, has_update: false, error: null },
     }, {
       desktopShell: true,
       // The desktop app only injects its direct bridge on remote instance pages.
@@ -90,6 +91,9 @@ const designFrames = frames([
   frame('long-name-zh', '超长实例名＋直连 · 窄窗口 880：名字截断，标签与版本号不挤压', 'zh', { instance: LONG, width: 880 }),
   frame('direct-en', 'Desktop on milly over a direct address: "Direct"', 'en'),
   frame('relay-en', 'Desktop on milly over the relay: "Relay"', 'en', { path: 'relay' }),
+  frame('prerelease-zh', '预发布版本＋直连：实例名、标签与版本号都完整', 'zh', { version: '3.2.15rc45' }),
+  frame('prerelease-en', 'A prerelease version: the name and the tag stay whole, the version is cut', 'en', { version: '3.2.15rc45' }),
+  frame('prerelease-long-name-en', 'A long name beside a prerelease version: the name keeps about 40 px', 'en', { instance: LONG, version: '3.2.15rc45' }),
 ]);
 
 export default designFrames;
