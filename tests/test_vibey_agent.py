@@ -3370,6 +3370,27 @@ _FOLLOWED = {
 }
 
 
+@pytest.mark.parametrize("reasoning,menu,expected", [
+    (True, ("high", "low", "medium"), "low"),
+    (True, ("high", "none", "low"), "none"),
+    (True, ("provider-preset", "high", "medium"), "medium"),
+    (True, ("custom",), "high"),
+    (None, (), "high"),
+    (False, ("low", "high"), "high"),
+])
+def test_spoken_opening_only_ranks_the_declared_hop(reasoning, menu, expected):
+    from core.agent_core.ai.provider import ModelCapabilities, ModelRequest
+    from modules.agents.vibey.agent import _spoken_opening
+    from tests.agent_core.fakes import ENDPOINT
+
+    original = ModelRequest(endpoint=ENDPOINT, system="keep", messages=(), tools=(), max_tokens=2048, reasoning_effort="high")
+    limits = ModelCapabilities(supports_reasoning=reasoning, reasoning_efforts=menu)
+    prepared = _spoken_opening(original, limits)
+    assert prepared.reasoning_effort == expected
+    assert original.system == "keep" and original.reasoning_effort == "high"
+    assert prepared.system.startswith("keep") and "one short spoken sentence" in prepared.system
+
+
 async def test_running_bot_follows_agent_edit_including_cleared_effort(engine, session, tmp_path, published):
     from core.bots import BotService
 

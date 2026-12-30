@@ -107,6 +107,35 @@ def user_texts(request):
     return [message.content[0].text for message in request.messages if isinstance(message, UserMessage)]
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_opening_is_bound_to_the_sole_input_and_consumed_before_retry(mixed):
+    async def drop(request, cancel):
+        yield ProviderError("server", "transient", True)
+
+    def opening(request, capabilities):
+        return replace(request, system="opening", reasoning_effort="low")
+
+    provider = ScriptedProvider([drop, [Done(assistant("answer"))], [Done(assistant("next"))]])
+    agent = make_agent(provider, system="default", retry=RetryPolicy(initial_delay_s=0))
+
+    class BeforeUpload(FakeModelRouter):
+        async def resolve(self):
+            if self.resolutions == 0 and mixed:
+                assert await agent.steer(input_row("web", "Web follow-up"))
+            return await super().resolve()
+
+    agent.models = BeforeUpload(provider)
+    row = replace(input_row("board", "exact question"), opening_request=opening)
+    events = [event async for event in agent.run(row, turn_id="voice")]
+    assert events[-1].reason == "completed"
+    await collect(agent, "later", "ordinary Web input", "next")
+    first, retry, later = provider.requests
+    assert user_texts(first) == user_texts(retry) == ["exact question"] + (["Web follow-up"] if mixed else [])
+    assert (first.system, first.reasoning_effort) == (("default", None) if mixed else ("opening", "low"))
+    assert [(r.system, r.reasoning_effort) for r in (retry, later)] == [("default", None)] * 2
+    assert user_texts(later)[-1] == "ordinary Web input"
+
+
 async def test_resume_reuses_the_committed_transcript_without_consuming_an_input():
     provider = ScriptedProvider(
         [

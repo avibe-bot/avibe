@@ -63,7 +63,7 @@ from core.agent_core.agent.preview import RequestPreview
 from core.agent_core.agent.models import ModelSelection, RetryPolicy
 from core.agent_core.agent.recovery import settle_open_calls
 from core.agent_core.harness.context import ContextConfig, cache_cold
-from core.agent_core.ai.provider import ModelRequest
+from core.agent_core.ai.provider import ModelCapabilities, ModelRequest
 from core.agent_core.harness.projection import open_tool_calls
 from core.agent_core.hosted_continuations import pending_hosted
 from core.agent_core.ai.request_artifacts import RequestArtifactStore, capture_model_requests
@@ -360,6 +360,20 @@ class _SessionRuntime:
 _CALL_JOB_SLOT = "call_job_slot_v1"
 
 
+def _spoken_opening(request: ModelRequest, capabilities: ModelCapabilities) -> ModelRequest:
+    from vibe.backend_model_catalog import REASONING_EFFORT_VOCABULARY
+
+    effort = request.reasoning_effort
+    # Take only a ranked value from the actual hop; provider presets and unknown tiers aren't portable defaults.
+    if capabilities.supports_reasoning is not False:
+        effort = next((level for level in REASONING_EFFORT_VOCABULARY if level in capabilities.reasoning_efforts), effort)
+    return replace(request, reasoning_effort=effort, system=request.system + (
+        "\n\nFor this voice question, use tools to check relevant records before reporting task or project status. "
+        "When possible, send the entire verified answer in one short spoken sentence in the user's language. "
+        "Skip progress chatter; never omit necessary details or guess."
+    ))
+
+
 class VibeyAgent(BaseAgent):
     """Backend ``vibey``: the first-party agent loop over Avibe's own transcript rows."""
 
@@ -567,8 +581,16 @@ class VibeyAgent(BaseAgent):
             # The ack message goes once the native write is accepted, as for the other backends.
             await indicator.delete_ack_message(request)
         accept_catalog(self.controller, context, prompt_state.snapshot.prefix.catalog, backend=BACKEND)
-        agent_input: Optional[AgentInput] = AgentInput(input_id, message)
         platform_specific = context.platform_specific or {}
+        admission = platform_specific.get("delivery_admission_context") or {}
+        opening = None
+        if (isinstance(admission, dict) and admission.get("surface_request")
+                and not resuming and not platform_specific.get("vibey_source_turn_id") and not request.subagent_model
+                and bot_handle_for_session_id(session_id) is not None
+                and not self._uses_namespaced_backend_session(context, subagent_name=request.subagent_name)
+                and await asyncio.to_thread(self._hardware_opening, session_id, turn.turn_id, input_id)):
+            opening = _spoken_opening
+        agent_input: Optional[AgentInput] = AgentInput(input_id, message, opening_request=opening)
         transcript_resume = platform_specific.get("vibey_resume") is True
         resume_turn_inputs = (
             await asyncio.to_thread(
@@ -704,6 +726,12 @@ class VibeyAgent(BaseAgent):
     def _service_stopping(self, run: _Run) -> bool:
         """Whether the service is stopping under a run nobody asked to stop."""
         return not run.stop_requested and getattr(self.controller, "shutdown_requested", False) is True
+
+    def _hardware_opening(self, session_id: str, turn_id: str, input_id: str) -> bool:
+        from storage import surface_text
+
+        with self._engine.connect() as conn:
+            return surface_text.hardware_opening(conn, session_id, turn_id, input_id)
 
     def _resume_turn_inputs(self, session_id: str, source_turn_id: Any) -> tuple[int, ...]:
         """Committed inputs of the failed task, including steers across its retry ancestry."""

@@ -111,7 +111,7 @@ async def ready(ws, offer):
     await ws.send_json({k: v for k, v in {**offer, "state": "ready"}.items() if k != "mode"})
 
 
-async def playback(ws, *, notify_id=None, drain=True):
+async def playback(ws, *, notify_id=None, drain=True, on_first=None):
     tts = await ws.receive_json(timeout=8)
     assert tts["type"] == "tts" and tts["state"] == "start"
     if notify_id is not None:
@@ -124,6 +124,8 @@ async def playback(ws, *, notify_id=None, drain=True):
             assert json.loads(packet.data) == {**tts, "state": "stop"}
             break
         assert packet.type == aiohttp.WSMsgType.BINARY
+        if not frames and on_first:
+            on_first()
         frames += 1
     assert frames
     receipt = {**tts, "type": "playback", "state": "drained", "boundary": "queues_empty_after_output_write", "tail_guard_ms": 80}
@@ -637,6 +639,7 @@ async def test_real_partner_admission_order_and_shared_turn_attribution(device_r
     from storage.models import messages
 
     runtime = device_runtime
+    runtime.harness.controller.hub_limits.update(supports_reasoning=True, reasoning_efforts=("low", "high"))
     clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T23:00:00", seconds=15)
     # Age the reservation on the same fixture clock that stamped its admission.
     monkeypatch.setattr(deliveries, "datetime", device_idle.datetime)
@@ -713,6 +716,10 @@ async def test_real_partner_admission_order_and_shared_turn_attribution(device_r
             runtime.release.set()
             await asyncio.wait_for(runtime.finished.wait(), 3)
             await _until(lambda: runtime.session_id not in manager.in_flight, "shared terminal committed", timeout=5)
+            # Neither the Web opening nor the subsequent hardware steer owns a voice-only opening.
+            assert len(runtime.harness.provider.requests) >= 2
+            assert all(req.reasoning_effort is None and "one short spoken sentence" not in req.system
+                       for req in runtime.harness.provider.requests)
             with runtime.engine.connect() as conn:
                 terminal = deliveries.get_turn(conn, turn["id"])
                 assert terminal["terminal_outcome"] == "completed"
