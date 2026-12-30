@@ -259,20 +259,6 @@ export function useFriends(options?: { enabled?: boolean }) {
       ),
     [actWithTimeout],
   );
-  /** Changes nothing here, so nothing is read again. */
-  const reportLetter = useCallback(
-    async (id: string): Promise<FriendsActionResult<void>> => {
-      if (!enabled) return { ok: false, refusal: { error: 'forbidden' } };
-      try {
-        await defaultFriendsClient.reportLetter(id);
-        return { ok: true };
-      } catch (err) {
-        if (err instanceof FriendsApiError && !err.noServerAnswer) return { ok: false, refusal: err.refusal };
-        return { ok: false, refusal: { error: 'later' }, timedOut: true };
-      }
-    },
-    [enabled],
-  );
   const unblockFriend = useCallback(
     async (id: string) => {
       const currentEntry = blockedList.find((b) => b.id === id) ?? null;
@@ -339,7 +325,6 @@ export function useFriends(options?: { enabled?: boolean }) {
     answerOwn,
     removeFriend,
     blockFriend,
-    reportLetter,
     unblockFriend,
   };
 }

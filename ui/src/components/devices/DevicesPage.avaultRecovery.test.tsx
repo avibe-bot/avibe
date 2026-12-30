@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -64,7 +64,7 @@ function mountDevices(path = '/settings/remote-access', instanceKind: 'personal'
   );
 }
 
-function mountConnection(letters?: boolean) {
+function mountConnection(letters?: boolean, instanceKind: 'personal' | 'organization' = 'personal') {
   const capabilities = {
     ...DENIED_INSTANCE_CAPABILITIES,
     can_manage_instance: true,
@@ -72,7 +72,7 @@ function mountConnection(letters?: boolean) {
   };
   return render(
     <InstanceAuthorizationContext.Provider
-      value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities, letters }}
+      value={{ remote: false, instanceKind, instanceRole: 'owner', capabilities, letters }}
     >
       <MemoryRouter initialEntries={['/settings/remote-access/connection']}>
         <Routes>
@@ -192,22 +192,89 @@ describe('Remote access damaged binding · Devices & Connection', () => {
     expect(stopSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps an organization computer on the organization notice with no rebind offer even when damaged', async () => {
+  it.each([true, false])('shows the damaged row with organization copy on an organization computer and never offers personal bind (paired=%s)', async (paired) => {
     vi.spyOn(devicesApi, 'status').mockResolvedValue({
       ok: true,
       enabled: true,
-      paired: false,
+      paired,
       running: false,
       pid_state: 'none',
       public_url: `https://${HOST}`,
     } as never);
-    const healthSpy = vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(true);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(true);
+
+    mountDevices('/settings/remote-access', 'organization');
+    expect(await screen.findByText(zh.devices.reach.held.statusDamaged)).toBeTruthy();
+    expect(screen.getByText(zh.devices.reach.held.damagedLead)).toBeTruthy();
+    expect(screen.getByText(zh.devices.reach.held.damagedBodyOrganization)).toBeTruthy();
+    expect(screen.queryByText(zh.devices.reach.held.damagedBody)).toBeNull();
+    expect(screen.queryByRole('button', { name: zh.devices.reach.turnOn })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: zh.devices.reach.held.damagedAction }));
+    await waitFor(() => expect(screen.getByTestId('loc').textContent).toBe('/settings/remote-access/connection#rebind'));
+  });
+
+  it('keeps an ordinary unbound organization computer on the organization notice', async () => {
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true,
+      enabled: false,
+      paired: false,
+      running: false,
+      pid_state: 'none',
+      public_url: '',
+    } as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(false);
 
     mountDevices('/settings/remote-access', 'organization');
     expect(await screen.findByText(said(zh.devices.claim.problem.organization))).toBeTruthy();
     expect(screen.queryByText(zh.devices.reach.held.damagedLead)).toBeNull();
     expect(screen.queryByRole('button', { name: zh.devices.reach.held.damagedAction })).toBeNull();
-    expect(healthSpy).not.toHaveBeenCalled();
+  });
+
+  it('shows organization copy on Connection damaged row and confirmation dialog, then runs damagedReset', async () => {
+    vi.spyOn(devicesApi, 'interfaces').mockResolvedValue([]);
+    vi.spyOn(devicesApi, 'connection').mockResolvedValue({
+      settings: {
+        transport_protocol: 'auto',
+        auto_recovery: true,
+        optimization_profile: 'balanced',
+        edge_ip_version: 'auto',
+        edge_bind_address: '',
+      },
+      interfaces: [],
+      direct: 'off',
+    });
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true,
+      enabled: true,
+      paired: true,
+      running: false,
+      pid_state: 'none',
+      public_url: `https://${HOST}`,
+    } as never);
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'damaged' });
+    const previewSpy = vi.spyOn(devicesApi, 'previewDamagedReset').mockResolvedValue({
+      confirmationId: 'conf_org_1',
+      hasSyncedHealthData: false,
+    });
+    const commitSpy = vi.spyOn(devicesApi, 'damagedReset').mockResolvedValue('unpaired');
+
+    mountConnection(false, 'organization');
+
+    expect(await screen.findByText(said(zh.devices.rebind.damagedReason))).toBeTruthy();
+    expect(screen.getByText(said(zh.devices.reach.held.damagedBodyOrganization))).toBeTruthy();
+    expect(screen.queryByText(said(zh.devices.rebind.damagedBeforeAction))).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: zh.devices.rebind.asNewAction }));
+    await waitFor(() => expect(previewSpy).toHaveBeenCalledTimes(1));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(said(zh.devices.rebind.asNewLocal.nextOrganization))).toBeTruthy();
+    expect(within(dialog).queryByText(said(zh.devices.rebind.asNewLocal.next))).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: zh.devices.rebind.asNew.localAction }));
+    await waitFor(() => expect(commitSpy).toHaveBeenCalledWith('conf_org_1'));
+    expect(await screen.findByText(zh.devices.rebind.resetDoneTitle)).toBeTruthy();
   });
 
   it('renders the Devices page without waiting when /api/health never answers', async () => {

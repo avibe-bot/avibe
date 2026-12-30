@@ -15,7 +15,7 @@ from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.messages import ToolCallBlock
 from storage import message_deliveries as store, turn_speech
 from tests.agent_core.fakes import assistant
-from tests.test_closing_slip import ASKED, FROM_A_TASK, _Held, _in_a_room, _joins, _sent, slip  # noqa: F401
+from tests.test_closing_slip import ASKED, FROM_A_TASK, ON_HIS_PAGE, _Held, _in_a_room, _joins, _sent, slip  # noqa: F401
 from tests.test_one_slip_for_all import world  # noqa: F401
 from tests.test_other_backends_speak import chat  # noqa: F401
 from tests.test_partner_topic_talk import create, end, send, start, talk  # noqa: F401
@@ -249,9 +249,9 @@ async def test_a_topic_comes_before_the_direct_chat_of_an_administrator(talk, pa
         assert closing_slip._among_fewest(conn, bot.session_id, [tid], closing_slip._heard_last(conn, tid))[::2] == (topic, False)
 
 
-@pytest.mark.parametrize('first', ['on the page', 'in the direct chat', 'in another direct chat', 'only there'])
+@pytest.mark.parametrize('first', ['on the page', 'in the direct chat', 'in another direct chat', 'only there', 'a comment on its page', 'an emoji'])
 async def test_a_direct_chat_has_them_only_where_all_was_asked_there(engine, slip, tmp_path, monkeypatch, first):  # noqa: F811
-    """It is one administrator's. Who asked on the page would see nothing, and that one the answer to another."""
+    """It is one administrator's. Who asked on the page would see nothing, and that one the answer to another. An emoji asks nothing."""
     carried = AsyncMock(return_value={'ok': True})
     monkeypatch.setattr(speech, 'send_to_room', carried)
     monkeypatch.setattr('core.im_reply.answered', lambda *_: '7')
@@ -259,7 +259,8 @@ async def test_a_direct_chat_has_them_only_where_all_was_asked_there(engine, sli
     direct = _in_a_room('admin', 'telegram::user::7')
     working = _Held(Done(assistant('', calls=(ToolCallBlock('c1', 'read', {'path': '/nowhere'}),))))
     harness = _Harness(engine, tmp_path, 'avibe', [working, [Done(assistant('You owe 4,000.'))], [Done(assistant('Said.'))]], session_id=SID)
-    begins = {'on the page': ASKED, 'in another direct chat': _in_a_room('admin', 'telegram::user::8')}.get(first, direct)
+    begins = {'on the page': ASKED, 'in another direct chat': _in_a_room('admin', 'telegram::user::8'), 'a comment on its page': ON_HIS_PAGE,
+              'an emoji': {**ASKED, 'metadata': {'reaction': True}}}.get(first, direct)
     request = harness.request('What do I owe?', **begins)
     running = asyncio.create_task(harness.agent.handle_message(request))
     await asyncio.wait_for(working.begun.wait(), 10)
@@ -267,7 +268,7 @@ async def test_a_direct_chat_has_them_only_where_all_was_asked_there(engine, sli
     await _joins(harness, request, 'And when?', **{key: value for key, value in later.items() if key != 'author_name'})
     working.go.set()
     await asyncio.wait_for(running, 20)
-    if first == 'only there':
+    if first in ('only there', 'an emoji'):
         [call] = carried.await_args_list
         assert _shown(harness) == [] and call.args[4].to_key() == 'telegram::user::7'
     else:

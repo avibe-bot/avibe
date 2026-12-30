@@ -10085,6 +10085,7 @@
         "statusDamaged": "Stopped: this computer's binding can't be read",
         "damagedLead": "This computer needs to be bound again",
         "damagedBody": "The saved binding is damaged or missing. Binding again gives you a new address; you can try to take the old one back. Your workspace and chats stay.",
+        "damagedBodyOrganization": "The saved binding is damaged or missing. After clearing it, ask your organization's administrator to bind this computer again. Your workspace and chats stay.",
         "damagedAction": "Go to Bind again"
       },
       "appDirectPageTunnel": "The App is connected over {{path}} ({{ms}}); this page is still on the Cloudflare tunnel. Reopen the App to return to direct.",
@@ -10617,7 +10618,8 @@
       "asNewLocal": {
         "title": "Clear this computer's binding only?",
         "untouched": "This step changes nothing at avibe.bot.",
-        "next": "After that, this computer is bound as a new computer to the account you sign in with next at avibe.bot."
+        "next": "After that, this computer is bound as a new computer to the account you sign in with next at avibe.bot.",
+        "nextOrganization": "After clearing it, ask your organization's administrator to bind this computer again."
       }
     },
     "notice": {
@@ -11418,20 +11420,6 @@
         "block": "Block",
         "addHint": "Add to Contacts: its letters wake {{partner}} from now on. The other side gets no notice.",
         "blockHint": "Block: its letters go straight to Junk. The other side is not told.",
-        "blocking": {
-          "title": "Block {{who}}?",
-          "titleWhole": "Block the Avibe {{avibe}}?",
-          "text": "Its letters go straight to Junk from now on. The other side is not told.",
-          "report": "Also report this letter",
-          "reportSends": "Sends this letter’s subject and text, the sender’s address and your Avibe’s name to the Avibe team. Attachments are not sent. The other side gets no notice.",
-          "andReport": "Block and report",
-          "unsent": "Blocked, but the report was not sent.",
-          "tryAgain": "Try again",
-          "usedUp": "Blocked.",
-          "usedUpWhy": "You have used up today’s reports, so this one was not sent.",
-          "done": "Blocked",
-          "doneReported": "Blocked and reported"
-        },
         "askElsewhere": "To be sure who it is, ask in some other way.",
         "outside": {
           "reason": {
