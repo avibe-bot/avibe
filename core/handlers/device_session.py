@@ -15,6 +15,7 @@ from sqlalchemy import select
 from core import async_timeouts
 from core import surface_v1 as wire
 from core.bots import bot_from_agent, bot_session_id, bot_voice, voice_target_refusal
+from core.device_farewell import is_quiet_handoff
 from core.handlers.device_chat import identifier
 from core.handlers.device_idle import QuietHours, quiet_settings, resolve_quiet_hours
 from core.handlers.device_voice_fallback import direct_reply, normalized_utterance
@@ -581,6 +582,9 @@ class DeviceSessions:
                 return {"request_id": rid, "outcome": "silent"}
             if state["state"] == "retired" or state["completed"]:
                 reply = self._copy("sessionNotFinished")
+            elif is_quiet_handoff(text):
+                # The original words are already admitted; only omit the acknowledgment.
+                return {"request_id": rid, "outcome": "silent"}
             else:
                 name = " ".join(conversation.display_name.split())
                 reply = self._copy("sessionHandoff", name=name)

@@ -143,9 +143,9 @@ export type Reach =
   /** Bound, and this browser stopped being this computer the moment it was: it opened Avibe at a
    *  private-network address, which now needs a sign-in. `host` only when the local API said it. */
   | { state: 'moved'; host?: string }
-  | { state: 'on'; host: string; account?: string; tunnel: TunnelStatus['state']; ms?: number; direct?: boolean; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; organization?: boolean; damagedSignIn?: DamagedSignInView }
+  | { state: 'on'; host: string; account?: string; tunnel: TunnelStatus['state']; ms?: number; direct?: boolean; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; damagedRefusal?: RebindRefusal; organization?: boolean; damagedSignIn?: DamagedSignInView }
   /** Bound, switched off: the domain is kept. */
-  | { state: 'paused'; host: string; account?: string; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; organization?: boolean; damagedSignIn?: DamagedSignInView }
+  | { state: 'paused'; host: string; account?: string; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; damagedRefusal?: RebindRefusal; organization?: boolean; damagedSignIn?: DamagedSignInView }
   /** The state is being read for the first time. */
   | { state: 'loading' }
   /** The state could not be read. */
@@ -387,8 +387,9 @@ export type RebindDialog =
   | { kind: 'confirm' }
   /** After avibe.bot did not accept deleting the old binding (this computer's key no longer
    *  works), or when the saved link on this computer is damaged/missing (`damaged: true`): clear
-   *  this computer only, then bind as a new computer. */
-  | { kind: 'asNewLocal'; healthConnected: boolean; hasOpenMailbox?: boolean; damaged?: boolean; organization?: boolean }
+   *  this computer only, then bind as a new computer. `canSignIn`: sign-in recovery is offered,
+   *  so clearing does not say the old binding is lost for good. */
+  | { kind: 'asNewLocal'; healthConnected: boolean; hasOpenMailbox?: boolean; damaged?: boolean; canSignIn?: boolean; organization?: boolean }
   /** Binding as a new computer by first deleting the old binding at avibe.bot (the instance's new
    *  preview). `releaseAt` / `holdDays`: how long the name stays the original account's. */
   | { kind: 'asNewCloud'; healthConnected: boolean; hasOpenMailbox?: boolean; releaseAt?: string; holdDays?: number }

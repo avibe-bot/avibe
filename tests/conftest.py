@@ -806,6 +806,13 @@ def _isolate_vibe_remote_home(request, tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _remote_access_moves_at_once(request: pytest.FixtureRequest, monkeypatch):
+    """The days an upgraded home waits before its remote access moves are tested in their own file only."""
+    if not request.node.get_closest_marker("waits_to_move"):
+        monkeypatch.setattr("vibe.system_secrets._move_is_due", lambda: True)
+
+
+@pytest.fixture(autouse=True)
 def _reset_latest_version_cache():
     """Keep the process-lifetime version cache from crossing test boundaries.
 

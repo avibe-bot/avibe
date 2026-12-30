@@ -4,6 +4,7 @@
 // across reloads/revisits, and reports `bound` (with optional `health_reconnect`) or a refusal.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
+import { hasDesktopClient } from '@/desktop/bridge';
 import { onPageReactivated } from '@/lib/pageActivity';
 import { openLinkInNewContext } from '@/lib/pwaNavigation';
 import { useLatestRef } from '@/lib/useLatestRef';
@@ -172,24 +173,64 @@ export function useDamagedSignIn({
     startingRef.current = true;
     setPhase('starting');
     setRefusal(undefined);
+    // In plain browsers, reserve a new tab synchronously while transient user activation is active
+    // so a slow claim-start request is not blocked by popup blockers. In Avibe Desktop, only
+    // http(s) URLs hand off to the system browser, so Desktop opens the final `userUrl` directly.
+    let reservedTab: Window | null = null;
+    if (!hasDesktopClient()) {
+      reservedTab = openLinkInNewContext('about:blank');
+      if (reservedTab) {
+        try { reservedTab.opener = null; } catch { /* ignore cross-origin or frozen window */ }
+      }
+    }
+    const deliverUrl = (url: string) => {
+      if (reservedTab && !reservedTab.closed) {
+        const tab = reservedTab;
+        reservedTab = null;
+        try {
+          tab.location.replace(url);
+          return;
+        } catch {
+          try { tab.close(); } catch { /* ignore */ }
+        }
+      }
+      openUrlRef.current(url);
+    };
+    const closeReserved = () => {
+      if (reservedTab && !reservedTab.closed) {
+        try { reservedTab.close(); } catch { /* ignore */ }
+      }
+      reservedTab = null;
+    };
     try {
       const started = await api.startDamagedSignIn(claimLocale(localeRef.current));
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) {
+        closeReserved();
+        return;
+      }
       setClaimId(started.claimId);
       setUserUrl(started.userUrl);
       setPhase('waiting');
-      openUrlRef.current(started.userUrl);
+      deliverUrl(started.userUrl);
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) {
+        closeReserved();
+        return;
+      }
       if (error instanceof DevicesApiError && error.code === 'claim_in_progress' && typeof error.body.claim_id === 'string' && error.body.claim_id) {
         const existingId = error.body.claim_id;
         try {
           const existing = await api.damagedSignInState(existingId);
-          if (!mountedRef.current) return;
+          if (!mountedRef.current) {
+            closeReserved();
+            return;
+          }
           const ended = applyAttempt(existing);
-          if (!ended && existing.userUrl) openUrlRef.current(existing.userUrl);
+          if (!ended && existing.userUrl) deliverUrl(existing.userUrl);
+          else closeReserved();
           return;
         } catch (readError) {
+          closeReserved();
           if (!mountedRef.current) return;
           setPhase('idle');
           const seconds = readError instanceof DevicesApiError && typeof readError.body.retry_after_seconds === 'number'
@@ -199,6 +240,7 @@ export function useDamagedSignIn({
           return;
         }
       }
+      closeReserved();
       setPhase('idle');
       if (error instanceof DevicesApiError) {
         const seconds = typeof error.body.retry_after_seconds === 'number' ? error.body.retry_after_seconds : undefined;
