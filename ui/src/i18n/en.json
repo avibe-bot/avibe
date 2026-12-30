@@ -10128,6 +10128,14 @@
         "inProgress": "Another request to bind this computer is already open. Finish or cancel that one first.",
         "unknown": "avibe.bot did not complete this request. Nothing was bound. (code: {{code}})",
         "linkRequiredHere": "Remote access cannot be turned on from this address. Open Avibe on the computer that runs it and turn it on there."
+      },
+      "done": {
+        "title": "This computer is bound",
+        "body": "{{host}} now opens this computer. On another device, open it and sign in as {{email}}.",
+        "replaces": "This address was on {{computer}}. That computer can no longer be opened remotely. Its conversations and files stay on it.",
+        "shared": "Other people who can open this address can now open this computer and see what is in it.",
+        "organization": "It belongs to the organization {{organization}}. Its administrators see it in the Console at avibe.bot and can delete it.",
+        "alone": "For now only you can open it."
       }
     },
     "list": {
