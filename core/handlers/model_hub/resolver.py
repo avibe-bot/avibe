@@ -156,7 +156,7 @@ class ModelHubTurnResolution:
 
     @property
     def structural_blocker_reason(self) -> str | None:
-        if self.route_reason == "route_unconfigured":
+        if self.route_reason in {"route_unconfigured", "set_aside"}:
             return self.route_reason
         return next(
             (
@@ -722,6 +722,11 @@ def resolve_model_hub_turn(
         if not route.hops
         else None
     )
+    if not route.hops and (
+        (route.manual_override is not None and not route.manual_override.hops and route.manual_override.set_aside_ids)
+        or (route.manual_override is None and not agent.sources.order and config.set_aside_orders.get(backend))
+    ):
+        route_reason = "set_aside"
     matching_inspections = tuple(
         inspection
         for inspection in inspected_hops

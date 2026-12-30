@@ -11,6 +11,7 @@ Two directions, one owner each:
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 import re
@@ -31,7 +32,10 @@ from core.agent_core.messages import (
     WebFetchRecord,
     HostedSource,
     HostedToolBlock,
+    Message,
+    TextBlock,
     ToolCallBlock,
+    ToolResultMessage,
 )
 from core.agent_core.tools.read import MAX_INLINE_IMAGE_BYTES
 from core.agent_core.tools.truncate import format_size
@@ -376,6 +380,48 @@ def reported_cost(usage: Any) -> Optional[HostedCost]:
 # --- rendering (§3.4, §4.4, §5) --------------------------------------------------------------------------------
 
 
+SearchPassages = Mapping[str, str]
+
+
+def chain_passages(messages: Sequence[Message]) -> dict[int, SearchPassages]:
+    """Only a finished answer can enrich an earlier search, once, across its own client results.
+
+    Walk backwards so another user input, terminal response or broken chain always closes the scope.
+    Positions refer to the result before deferred calls are joined, not to globally unique call IDs.
+    """
+    by_position: dict[int, SearchPassages] = {}
+    final: AssistantMessage | None = None
+    results: list[str] = []
+    for index in reversed(range(len(messages))):
+        message = messages[index]
+        if isinstance(message, ToolResultMessage):
+            results.append(message.tool_call_id)
+            continue
+        if isinstance(message, AssistantMessage) and message.stop_reason == "stop":
+            final = message if any(isinstance(b, TextBlock) and b.citations for b in message.content) else None
+        elif (final is not None and isinstance(message, AssistantMessage) and message.stop_reason == "tool_use"
+              and results and sorted(results) == sorted(call.id for call in message.tool_calls)):
+            if message.hosted_summary is not None:
+                by_position[index] = search_passages(message, final)
+        else:
+            final = None
+        results.clear()
+    return by_position
+
+
+def search_passages(answer: AssistantMessage, final: AssistantMessage | None = None) -> SearchPassages:
+    """Distinct passages in citation order from the result response and its closing answer."""
+    passages: dict[str, dict[str, None]] = {}
+    for block in answer.content + (final.content if final else ()):
+        if isinstance(block, TextBlock):
+            for item in block.citations or ():
+                # Keep page text on its own snippet line, as in the search proxy.
+                passage = " ".join((item.cited_text or "").split())
+                if passage:
+                    passages.setdefault(item.url, {})[passage] = None
+    return {url: " … ".join(texts) for url, texts in passages.items()}
+
+
 def record_text(
     tool: str,
     record: HostedRecord | WebFetchRecord,
@@ -384,6 +430,7 @@ def record_text(
     further_queries: Sequence[str] = (),
     notes: Sequence[str] = (),
     cited: Sequence[HostedSource] = (),
+    passages: SearchPassages | None = None,
     speaks_by_send: bool = False,
 ) -> str:
     """The model-facing text of one finished hosted call: its status line first, then everything it carries.
@@ -406,12 +453,24 @@ def record_text(
     if further_queries:
         lines.append("Also searched: " + "; ".join(json.dumps(item, ensure_ascii=False) for item in further_queries))
     lines.extend(notes)
-    lines.extend(_numbered(record.sources))
+    sources = record.sources
+    # Only portable history supplies passages (possibly none), never a fresh proxy result.
+    explain = (passages is not None and tool == "web_search" and record.status == "completed"
+               and bool(sources) and not any(source.snippet for source in sources))
+    if explain and passages:
+        sources = tuple(replace(source, snippet=passages.get(source.url)) for source in sources)
+    lines.extend(_numbered(sources))
     for image in record.images or ():
         lines.extend(_image_lines(image, speaks_by_send=speaks_by_send))
     if cited:
         lines.append("Posts cited in the answer:")
         lines.extend(_numbered(cited))
+    if explain:
+        lines.append(
+            "You read extracts of these pages then; only the passages you cited are kept here."
+            if any(source.snippet for source in sources)
+            else "You read extracts of these pages then; they are not kept here."
+        )
     if record.status == "completed" and not record.sources and not record.images and not cited and not notes:
         lines.append("No results were returned.")
     return "\n".join(lines)
@@ -506,15 +565,16 @@ def _unit(block: HostedToolBlock) -> tuple[dict[str, Any], tuple[str, ...]]:
 
 
 def _unit_text(
-    block: HostedToolBlock, *, cited: Sequence[HostedSource], pending: str, speaks_by_send: bool = False,
+    block: HostedToolBlock, *, cited: Sequence[HostedSource], passages: SearchPassages, pending: str | None,
+    speaks_by_send: bool = False,
 ) -> str:
     """The text one hosted call goes back as, in either portable form: ``pending`` for a call cut off with its turn,
     else its record with every line attached to it."""
 
-    if block.record.status == "pending":
-        return pending
     arguments, notes = _unit(block)
     query = arguments.get("query") or arguments.get("prompt")
+    if block.record.status == "pending":
+        return pending if pending is not None else f"[{block.tool}: {json.dumps(query, ensure_ascii=False)}] (no result)"
     further = (block.action.queries or ())[1:]
     return record_text(
         block.tool,
@@ -523,21 +583,7 @@ def _unit_text(
         further_queries=further,
         notes=notes,
         cited=cited,
-        speaks_by_send=speaks_by_send,
-    )
-
-
-def in_place_text(
-    block: HostedToolBlock, *, cited: Sequence[HostedSource] = (), speaks_by_send: bool = False,
-) -> str:
-    """A hosted call replaced in place by one text block (§4.4); its status always shows."""
-
-    arguments, _ = _unit(block)
-    query = arguments.get("query") or arguments.get("prompt")
-    return _unit_text(
-        block,
-        cited=cited,
-        pending=f"[{block.tool}: {json.dumps(query, ensure_ascii=False)}] (no result)",
+        passages=passages,
         speaks_by_send=speaks_by_send,
     )
 
@@ -558,7 +604,8 @@ def portable_hosted(
     *,
     in_flight: bool,
     interrupted: str,
-    parallel_group: bool = False,
+    passages: SearchPassages | None = None,
+    deferred: Mapping[str, SearchPassages] | None = None,
     omit_pending: bool = False,
     speaks_by_send: bool = False,
 ) -> dict[int, PortableHosted]:
@@ -570,8 +617,8 @@ def portable_hosted(
     * otherwise a synthetic same-named call and its result.
 
     The posts the answer cites are listed once, on its first call that was not cut off, whichever form it takes.
-    ``interrupted`` is the result of a synthetic call cut off with its turn. A deferred mixed ``parallel_group``
-    is rendered intact by the caller, so calls after a client call can also be synthetic without splitting it.
+    ``interrupted`` is the result of a synthetic call cut off with its turn. A ``deferred`` group carries the
+    completing answer's passages by call ID and stays parallel even after a client call.
     ``omit_pending`` selects the portable mixed-group or payload-refusal repair: an unexecuted pending call is omitted
     rather than represented by Avibe-authored ``no result`` text. Completed, failed and incomplete records retain
     their portable result semantics.
@@ -581,33 +628,39 @@ def portable_hosted(
     summary = message.hosted_summary
     owner = next((block for block in blocks if block.record.status != "pending"), None)
     plan: dict[int, PortableHosted] = {}
+    if passages is None:
+        passages = search_passages(message) if blocks else {}
     in_place = in_flight
     for block in message.content:
         if not isinstance(block, HostedToolBlock):
-            in_place = in_place or (not parallel_group and isinstance(block, ToolCallBlock))
+            in_place = in_place or (not deferred and isinstance(block, ToolCallBlock))
             continue
         cited = summary.cited_sources if summary is not None and block is owner else ()
         if omit_pending and block.record.status == "pending":
             plan[id(block)] = PortableHosted("omit")
             continue
+        text = _unit_text(
+            block, cited=cited, passages=deferred.get(block.id, passages) if deferred else passages,
+            pending=None if in_place else interrupted, speaks_by_send=speaks_by_send,
+        )
         if in_place:
-            plan[id(block)] = PortableHosted(
-                "in_place", text=in_place_text(block, cited=cited, speaks_by_send=speaks_by_send)
-            )
+            plan[id(block)] = PortableHosted("in_place", text=text)
             continue
         arguments, _ = _unit(block)
         failed = block.record.status in ("failed", "incomplete", "pending")
-        text = _unit_text(block, cited=cited, pending=interrupted, speaks_by_send=speaks_by_send)
         plan[id(block)] = PortableHosted("call", block.tool, arguments, text, failed)
     return plan
 
 
-def portable_sizes(message: AssistantMessage, *, interrupted: str, measure: Callable[[str], float]) -> dict[int, float]:
+def portable_sizes(
+    message: AssistantMessage, *, interrupted: str, measure: Callable[[str], float], passages: SearchPassages | None = None,
+) -> dict[int, float]:
     """Cost of each hosted call by block identity: the larger of its two portable forms, measured like native text."""
 
     sizes: dict[int, float] = {}
     for in_flight in (False, True):
-        for key, unit in portable_hosted(message, in_flight=in_flight, interrupted=interrupted).items():
+        plan = portable_hosted(message, in_flight=in_flight, interrupted=interrupted, passages=passages)
+        for key, unit in plan.items():
             arguments = json.dumps(dict(unit.arguments), ensure_ascii=False, separators=(",", ":")) if unit.kind == "call" else ""
             sizes[key] = max(sizes.get(key, 0), measure(unit.name + arguments + unit.text))
     return sizes

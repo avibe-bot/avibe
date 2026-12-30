@@ -397,6 +397,16 @@ async def test_without_the_switch_one_written_by_habit_does_not_come_back(engine
     assert len(harness.provider.requests) == 3 and _kept(engine) == [{}]  # Asked about in the first alone: there it was a slip.
 
 
+def test_a_steer_can_leave_a_line_for_a_different_end_of_the_same_turn(engine, speech_partner):  # noqa: F811
+    # Nothing has consumed the first line: real work won the race with the closing check.
+    with engine.begin() as conn:
+        row_id, _ = closing_slip.bring_back(conn, SID, 'turn', None, refused='first wait')
+        assert closing_slip.came_back(conn, SID, 'turn') is None
+        assert closing_slip.bring_back(conn, SID, 'turn', None, refused='new wait') == (row_id, 'new wait')
+        assert conn.exec_driver_sql('SELECT id, content_text, context_seq FROM messages WHERE author_name = ?',
+                                    (closing_slip.NET,)).all() == [(row_id, 'new wait', None)]
+
+
 async def test_who_was_told_costs_no_writers_lock(engine, speech_partner, tmp_path, monkeypatch):  # noqa: F811
     """Most Turns end with words behind an answer that has gone out. All the others would wait for each of them."""
     looked = []
@@ -890,6 +900,102 @@ class _Held:
         await self.go.wait()
         for event in self.events:
             yield event
+
+
+async def test_a_steer_during_the_closing_check_rules_out_the_old_answer_on_restart(engine, slip, tmp_path, monkeypatch):  # noqa: F811
+    # The response and a private NET row are durable, but the line lost to new work.
+    # On either side of committing that input, a restart must not show the old answer.
+    second = _Held(Done(assistant('It is 43.')))
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('It is 42.'))], second, [Done(assistant('Said.'))]], session_id=SID)
+    request = harness.request('What is it?', **ASKED)
+    tid = _turn(request.context)
+    build, consume = harness.agent._build_agent, harness.agent.store.consume_input
+    closing, writing = asyncio.Event(), asyncio.Event()
+    release, commit = asyncio.Event(), asyncio.Event()
+
+    def build_agent(*args, **kwargs):
+        agent = build(*args, **kwargs)
+        probe = agent._closing
+
+        async def pause(message):
+            line = await probe(message)
+            closing.set()
+            await release.wait()
+            return line
+
+        agent._closing = pause
+        return agent
+
+    async def write(*args, **kwargs):
+        if closing.is_set():
+            writing.set()
+            await commit.wait()
+        return await consume(*args, **kwargs)
+
+    monkeypatch.setattr(harness.agent, '_build_agent', build_agent)
+    monkeypatch.setattr(harness.agent.store, 'consume_input', write)
+    running = asyncio.create_task(harness.agent.handle_message(request))
+    try:
+        await asyncio.wait_for(closing.wait(), 10)
+        await asyncio.wait_for(_joins(harness, request, 'And plus one?', message_kind='original'), 5)
+        release.set()
+        for point in (writing, second.begun):
+            await asyncio.wait_for(point.wait(), 10)
+            with engine.connect() as conn:
+                assert closing_slip.came_back(conn, SID, tid) is None
+                assert closing_slip._left_behind(conn, tid)
+                assert closing_slip.unsaid(conn, SID, tid, '') is None
+            commit.set()
+    finally:
+        release.set()
+        commit.set()
+        second.go.set()
+        await asyncio.wait_for(running, 20)
+    assert len(harness.provider.requests) == 3
+    assert [row['content_text'] for row in harness.rows('result')] == ['It is 43.']
+
+
+async def test_a_stop_after_an_unconsumed_steer_cannot_restart_at_the_closing_line(engine, slip, tmp_path, monkeypatch):  # noqa: F811
+    from core.restart_resume import restart_resume_plan
+
+    scripts = [[Done(assistant(text))] for text in ('It is 42.', 'It is 43.', 'Said.')]
+    harness = _Harness(engine, tmp_path, 'avibe', scripts, session_id=SID)
+    request = harness.request('What is it?', **ASKED)
+    tid = _turn(request.context)
+    consume = harness.agent.store.consume_input
+    written, release = asyncio.Event(), asyncio.Event()
+
+    async def write(session_id, message_id, message):
+        row = await consume(session_id, message_id, message)
+        if _is_the_line(message.content[0].text):
+            written.set()
+            await release.wait()
+        return row
+
+    monkeypatch.setattr(harness.agent.store, 'consume_input', write)
+    running = asyncio.create_task(harness.agent.handle_message(request))
+    try:
+        await asyncio.wait_for(written.wait(), 10)
+        with engine.connect() as conn:
+            turn = message_deliveries.get_turn(conn, tid)
+            assert closing_slip.came_back(conn, SID, tid) == 3
+            assert closing_slip.unsaid(conn, SID, tid, '').words == 'It is 42.'
+            assert restart_resume_plan(conn, {**turn, 'control_mode': 'stop_only'}) == 'rerun'
+        await asyncio.wait_for(_joins(harness, request, 'And plus one?', **ASKED), 5)
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql(
+                'SELECT d.state, m.context_seq FROM message_deliveries d JOIN messages m ON m.id = d.message_id '
+                'WHERE d.turn_id = ? AND m.content_text = ?', (tid, 'And plus one?')).one() == ('accepted', None)
+            turn = message_deliveries.get_turn(conn, tid)
+            assert restart_resume_plan(conn, turn) == 'rerun'
+            # The process could die here: the steer has a receipt but no place in the transcript yet.
+            line = closing_slip.came_back(conn, SID, tid)
+            answer = closing_slip.unsaid(conn, SID, tid, '')
+            stopped = restart_resume_plan(conn, {**turn, 'control_mode': 'stop_only'})
+            assert (line, answer, stopped) == (None, None, 'unavailable')
+    finally:
+        release.set()
+        await asyncio.wait_for(running, 20)
 
 
 async def _joins(harness, request, words, **how):

@@ -27,7 +27,7 @@ from typing import Any, Callable, Collection, Literal, Mapping, Optional, Protoc
 
 from core.agent_core.ai._common import endpoint_origin, native_hosted_tools
 from core.agent_core.ai.claude_thinking import is_claude_model
-from core.agent_core.ai.hosted import portable_sizes
+from core.agent_core.ai.hosted import SearchPassages, chain_passages, portable_sizes
 from core.agent_core.ai.transform import SYNTHETIC_TOOL_RESULT
 from core.agent_core.ai.provider import HostedToolRoute, ModelCapabilities, ModelEndpoint, ModelRequest
 from core.agent_core.cloning import clone_messages
@@ -448,7 +448,7 @@ def _checkpoint_tokens(value: str) -> int:
     return math.ceil(_utf8(value) / 4)
 
 
-def message_tokens(message: Message, *, extra: float = _DEFAULT_EXTRA) -> int:
+def message_tokens(message: Message, *, extra: float = _DEFAULT_EXTRA, passages: SearchPassages | None = None) -> int:
     """``tokens()`` of a message as replayed (section 2): its text, its thinking text, and each tool
     call's name and JSON arguments, 1,600 per image, and, when it carries an opaque reasoning payload, its reasoning
     in place of the payload's size."""
@@ -480,7 +480,7 @@ def message_tokens(message: Message, *, extra: float = _DEFAULT_EXTRA) -> int:
             if hosted is None:
                 hosted = portable_sizes(
                     message,  # type: ignore[arg-type]
-                    interrupted=SYNTHETIC_TOOL_RESULT, measure=lambda s: _text_size(s, extra),
+                    interrupted=SYNTHETIC_TOOL_RESULT, measure=lambda s: _text_size(s, extra), passages=passages,
                 )
             native = json.dumps(list(block.native.payload), ensure_ascii=False, separators=(",", ":"))
             hosted_size += max(hosted[id(block)], _text_size(native, extra))
@@ -501,7 +501,8 @@ def _reasoning(message: Message, payload: int) -> int:
 
 
 def messages_tokens(messages: Sequence[Message], *, extra: float = _DEFAULT_EXTRA) -> int:
-    return sum(message_tokens(message, extra=extra) for message in messages)
+    passages = chain_passages(messages)
+    return sum(message_tokens(message, extra=extra, passages=passages.get(i)) for i, message in enumerate(messages))
 
 
 def request_image_tokens(messages: Sequence[Message]) -> tuple[str, ...]:

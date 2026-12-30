@@ -1004,7 +1004,10 @@ def _run_child_test_file(
         "-v",
     ]
     if child_tmp is not None:
-        argv.append(f"--basetemp={child_tmp / 'pytest'}")
+        # A long file can fill the shared tmpfs with successful cases' SQLite
+        # copies before the parent can reap even one child. Keep failed cases
+        # and module/session templates until the normal child cleanup.
+        argv.extend([f"--basetemp={child_tmp / 'pytest'}", "-o", "tmp_path_retention_policy=failed"])
     sys.argv = ["pytest", *argv]
     split_batch = (
         (item.batch_index, item.batch_count)
