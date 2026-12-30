@@ -231,24 +231,47 @@ async def test_a_text_that_can_answer_two_rooms_stands_where_fewer_read(talk, pa
     assert history(engine, topic) == [('user', 'What do we pay Zebrafink?'), ('result', both)]
 
 
-@pytest.mark.parametrize('first', ['on the page', 'in the direct chat'])
-async def test_with_a_direct_chat_among_them_they_go_there(engine, slip, tmp_path, monkeypatch, first):  # noqa: F811
+async def test_a_topic_comes_before_the_direct_chat_of_an_administrator(talk, partner):  # noqa: F811
+    """He can be somebody else, and what stands in Telegram cannot be taken back."""
+    from tests.two_rooms import begin, hear
+
+    engine, owner, wakes = talk  # noqa: F811
+    bot, _ = partner
+    topic = create(owner)
+    send(owner, topic, 'What do we pay Zebrafink?')
+    tid = await begin(engine, wakes[-1], 'turn_both')
+    his = _in_a_room('admin', 'telegram::user::7')
+    with engine.begin() as conn:
+        his = store.insert_delivery(conn, delivery_id=store.new_delivery_id(), session_id=bot.session_id, state='queued', priority='p1', dispatch_text='Lunch?', snapshot=store.message_snapshot(
+            scope_id=None, session_id=bot.session_id, platform='avibe', author='harness', source='harness', message_type='harness', text='Lunch?', metadata=his['metadata']))
+    await hear(engine, tid, his)
+    with engine.connect() as conn:
+        assert closing_slip._among_fewest(conn, bot.session_id, [tid], closing_slip._heard_last(conn, tid))[::2] == (topic, False)
+
+
+@pytest.mark.parametrize('first', ['on the page', 'in the direct chat', 'in another direct chat', 'only there'])
+async def test_a_direct_chat_has_them_only_where_all_was_asked_there(engine, slip, tmp_path, monkeypatch, first):  # noqa: F811
+    """It is one administrator's. Who asked on the page would see nothing, and that one the answer to another."""
     carried = AsyncMock(return_value={'ok': True})
     monkeypatch.setattr(speech, 'send_to_room', carried)
     monkeypatch.setattr('core.im_reply.answered', lambda *_: '7')
     monkeypatch.setattr('modules.agents.vibey.agent.has_bound_room', lambda *_: True)
-    direct, page_ = _in_a_room('admin', 'telegram::user::7'), ASKED
+    direct = _in_a_room('admin', 'telegram::user::7')
     working = _Held(Done(assistant('', calls=(ToolCallBlock('c1', 'read', {'path': '/nowhere'}),))))
     harness = _Harness(engine, tmp_path, 'avibe', [working, [Done(assistant('You owe 4,000.'))], [Done(assistant('Said.'))]], session_id=SID)
-    request = harness.request('What do I owe?', **(page_ if first == 'on the page' else direct))
+    begins = {'on the page': ASKED, 'in another direct chat': _in_a_room('admin', 'telegram::user::8')}.get(first, direct)
+    request = harness.request('What do I owe?', **begins)
     running = asyncio.create_task(harness.agent.handle_message(request))
     await asyncio.wait_for(working.begun.wait(), 10)
-    later = direct if first == 'on the page' else page_
+    later = ASKED if first == 'in the direct chat' else direct
     await _joins(harness, request, 'And when?', **{key: value for key, value in later.items() if key != 'author_name'})
     working.go.set()
     await asyncio.wait_for(running, 20)
-    [call] = carried.await_args_list
-    assert _shown(harness) == [] and call.args[4].to_key() == 'telegram::user::7'
+    if first == 'only there':
+        [call] = carried.await_args_list
+        assert _shown(harness) == [] and call.args[4].to_key() == 'telegram::user::7'
+    else:
+        assert _shown(harness) == ['You owe 4,000.'] and not carried.await_count
 
 
 async def test_a_chat_app_that_does_not_answer_holds_no_turn_up(engine, slip, tmp_path, monkeypatch, caplog):  # noqa: F811

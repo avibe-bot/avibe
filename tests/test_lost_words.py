@@ -11,6 +11,7 @@ from core import closing_slip
 from core.speaking_texts import unheard_line
 from storage import matters, message_deliveries as store, message_reactions, quota_continuations as quota
 from storage.background_turn_runs import run_update_event_transaction
+from storage.message_revisions import work_of
 from storage.models import agent_sessions
 from tests.test_partner_topic_talk import _start_topic, create, local_owner, send, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
@@ -160,6 +161,11 @@ async def test_of_two_questions_behind_one_wait_the_last_one_counts(talk, ids, t
             {**json.loads(one['delivery_history_json']), 'events': [{'kind': quota.KIND, 'cut_turn_id': turn} for turn in ids]}), one['id']))
         one = store.get_delivery(conn, one['id'])
     assert _comes_back(engine, await begin(engine, one, 'turn_later')) == (None if told else _his_address(owner, PERSON))
+    # He is asked about the last one. Words that nobody was to read can answer both, and stand where the fewest read.
+    with engine.connect() as conn:
+        for turns, room in ((['turn_later'], topic), ([ids[1]], 'main')):
+            work = {each: None for turn in turns for each in work_of(conn, turn)}
+            assert closing_slip._among_fewest(conn, PERSON, work, closing_slip._heard_last(conn, ids[1]))[0] == room
 
 
 @pytest.mark.parametrize('asked, mail, length, comes', [

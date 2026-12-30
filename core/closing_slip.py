@@ -350,7 +350,7 @@ def came_back(conn: Connection, session_id: str, turn_id: str) -> int | None:
 _HEARD = (
     "d.*, m.delivered_at AS heard_at, m.platform AS heard_on, json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.room') AS im_room, "
     "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.number') AS im_number, "
-    "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.role') AS im_role "
+    "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.role') AS im_role, m.author AS written_by "
     "FROM message_deliveries d JOIN messages m ON m.id = d.message_id")
 
 
@@ -760,6 +760,7 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
     that broke off chose nothing.
     """
     from storage import message_deliveries as store, turn_speech
+    from storage.message_revisions import work_of
 
     if turn_speech.chat_app(conn, session_id):  # Its key is off for everybody (``turn_speech``). To be here before that goes on.
         return None
@@ -771,16 +772,18 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
         return None
     if origin == turn_id:
         gone, heard = lost(conn, turn_id, len(first))
-        turns = _open_question(conn, turn_id)[0]
+        about = [turn_id]
     elif first:  # What the line asked before it came (``ask_again``), and once more now.
         asked, heard = _asked(conn, store.get_turn(conn, origin) or {"id": None, "session_id": None})
         gone = asked is not None and reached_nobody(conn, origin, app_room=heard and heard["im_room"]) and not (heard and _he_sees_it(conn, asked["id"], heard, len(first)))
-        turns = [turn_id, origin, *([asked["id"]] if asked else [])]
+        about = [turn_id, origin, *([asked["id"]] if asked else [])]
     else:
         gone, heard = lost(conn, origin, 0)
-        turns = [turn_id, *_open_question(conn, origin)[0]]
+        about = [turn_id, origin]
     if not gone or not reached_nobody(conn, turn_id, app_room=heard and heard["im_room"]):
         return None
+    # One Turn can go on with the questions of several (a wait for the quota): of all of them the words may speak.
+    turns = {turn: None for one in about for turn in work_of(conn, one)}
     return Unsaid(words, *_among_fewest(conn, session_id, turns, heard), place=place)
 
 
@@ -788,18 +791,20 @@ def _among_fewest(conn: Connection, session_id: str, turns: Iterable[str], heard
     """The room for words that were written for nobody, the number of his message there, and whether it is one of a chat app.
 
     One text can answer all that its Turn has heard, and name in it what stood in a topic, which a Viewer of the main chat does not
-    read (reader of #7117). So they go where the fewest read: to a direct chat among these rooms, else to a topic, else to the main
-    chat. Never to a group: there strangers read."""
+    read (reader of #7117). So they go to a topic among these rooms, which only who manages this instance reads. To a direct chat only
+    where all that was asked stood in it: it is that of one administrator, who would read the answer to another, and that one none (gate
+    deputy). Else to the main chat. Never to a group: there strangers read."""
     from core.scheduled_tasks_models import parse_session_key
     from storage import rooms
 
     rows = conn.execute(sql(f"SELECT {_HEARD} JOIN session_turns t ON t.id = d.turn_id WHERE d.turn_id IN (SELECT value FROM json_each(:turns)) AND +d.state = 'accepted' "
                             "ORDER BY t.created_at DESC, m.context_seq IS NULL DESC, m.context_seq DESC, d.turn_position DESC"),
-                        {"turns": json.dumps(list(dict.fromkeys(turns)))}).mappings().all()
-    if direct := next((row for row in rows if row["im_role"] == "admin" and row["im_room"] and not rooms.topic_of(row) and parse_session_key(row["im_room"]).is_dm), None):
-        return direct["im_room"], direct["im_number"], True
+                        {"turns": json.dumps(list(turns))}).mappings().all()
     if topic := next((row for row in rows if rooms.topic_of(row)), None):
         return *_where(conn, session_id, {**topic, "im_room": None}), False
+    asked = [row for row in rows if row["written_by"] == "user" or row["im_role"] == "admin"]
+    if len({row["im_room"] for row in asked}) == 1 and asked[0]["im_room"] and parse_session_key(asked[0]["im_room"]).is_dm:
+        return asked[0]["im_room"], asked[0]["im_number"], True
     return *(_where(conn, session_id, heard) if heard and not heard["im_room"] else (rooms.address_of(session_id), None)), False
 
 
