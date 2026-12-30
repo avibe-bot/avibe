@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from core.session_turns import DeliveryRequest
+from core.session_turns import DeliveryRequest, Turn
 from storage import message_deliveries as deliveries
 from tests.test_session_delivery_fsm import _context, _fsm_schema_template, managers  # noqa: F401
 from tests.test_ui_session_stream import isolated_state  # noqa: F401
@@ -28,6 +28,8 @@ async def test_online_restart_drains_existing_work_but_keeps_new_messages(manage
         assert deliveries.bind_native_start(conn, first.turn_id, expected_version=turn['version'],
                                            runtime_key='owner', runtime_turn_id='original', native_turn_id=None)
         assert deliveries.materialize_start_acceptance(conn, turn_id=first.turn_id, evidence={'kind': 'test'})
+    runner = asyncio.create_task(asyncio.Event().wait())
+    manager.in_flight[session_id] = Turn(task=runner, context=context, logical_turn_id=first.turn_id)
     draining = asyncio.create_task(manager.prepare_managed_restart('job'))
     try:
         await asyncio.sleep(0)
@@ -42,12 +44,16 @@ async def test_online_restart_drains_existing_work_but_keeps_new_messages(manage
         with engine.begin() as conn:
             deliveries.terminalize_turn(conn, first.turn_id, outcome='completed', settled_by='terminal_result',
                                         evidence_kind='test')
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
         assert await asyncio.wait_for(draining, 2)
         assert len(starts) == 1
         await successor.drain_delivery_queue(session_id)
         assert len(starts) == 2
         assert starts[-1][1].index('one') < starts[-1][1].index('two') < starts[-1][1].index('three')
     finally:
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
         if not draining.done():
             draining.cancel()
             await asyncio.gather(draining, return_exceptions=True)
@@ -150,6 +156,143 @@ async def test_managed_cut_reuses_the_turn_only_with_join_and_effect_evidence(
             await new.gateway.close()
 
 
+async def test_managed_unknown_start_cannot_launch_from_delivery_recovery(engine, session, tmp_path, monkeypatch):
+    """MESSAGE-DELIVERY-360: Both startup and background delivery recovery honor the same hold."""
+    from core.restart_resume import managed_cut_identity, record_managed_cut
+    from tests.test_model_hub_needs_person_launch import _Chat, SessionDeliveryRecoveryHandler
+    from tests.test_model_hub_vibey_consumer import _vibey_service
+
+    chat = _Chat(engine, tmp_path, _vibey_service(tmp_path, [], handles=[]))
+    launches = []
+
+    async def capture(*args, **kwargs):
+        launches.append(kwargs["logical_turn_id"])
+
+    monkeypatch.setattr(chat.turns, "_run", capture)
+    original = await chat.turns.deliver(
+        DeliveryRequest(session_id=SESSION, priority="p3", content="must not replay"), context=chat.context(),
+    )
+    assert launches == [original.turn_id]
+    launches.clear()
+    with engine.begin() as conn:
+        turn = deliveries.get_turn(conn, original.turn_id)
+        turn = deliveries.mark_start_unknown(conn, original.turn_id, expected_version=turn["version"], receipt={})
+        record_managed_cut(conn, turn, {"phase": "pending", "owner": managed_cut_identity(turn), "token": "old"})
+    try:
+        await chat.turns.recover_durable_delivery_state(service_restart=True)
+        await asyncio.gather(*chat.turns._owner_notices)
+        assert any("could not confirm" in row["content_text"] for row in chat.notices())
+        recovery = SessionDeliveryRecoveryHandler(chat.turns)
+        for item in recovery.scan(limit=8, occupied=frozenset())[0]:
+            if not item.cursor_only:
+                await recovery.process(item)
+        assert not launches
+        assert (await chat.turns.cancel(SESSION, person_stop=True))["ok"]
+        with engine.connect() as conn:
+            assert deliveries.get_turn(conn, original.turn_id)["state"] == "terminal"
+    finally:
+        await chat.gateway.close()
+
+
+@pytest.mark.parametrize("failure", ["context", "process", "offline", "second-managed-cut"])
+async def test_a_joined_turn_can_retry_until_its_runner_actually_takes_over(engine, session, tmp_path, monkeypatch, failure):
+    """MESSAGE-DELIVERY-360: A prepared generation survives a lost launch and transport wait."""
+    from core.handlers.model_hub.adapter import RawOutcomeKind
+    from core.restart_resume import managed_cut
+    from tests.test_model_hub_l3 import BlockingLiveInvokeHandle, LiveInvokeHandle, _outcome, _source
+    from tests.test_model_hub_needs_person_launch import _Chat
+    from tests.test_model_hub_vibey_consumer import _body, _vibey_service
+
+    src = _source("src_handoff", "Model", protocol="openai_chat")
+    outcome = _outcome(RawOutcomeKind.SUCCESS, status=200, source_id=src.id)
+    stream = BlockingLiveInvokeHandle(outcome)
+    old = _Chat(engine, tmp_path, _vibey_service(tmp_path, [src], handles=[stream]))
+    old.turns.MANAGED_RESTART_GRACE = 0
+    chats = [old]
+
+    def successor(answer=None):
+        answer = answer or LiveInvokeHandle(outcome, (_body("openai_chat", True),))
+        follower = LiveInvokeHandle(outcome, (_body("openai_chat", True),))
+        chat = _Chat(engine, tmp_path, _vibey_service(tmp_path, [src], handles=[answer, follower]))
+        chats.append(chat)
+        return chat
+
+    try:
+        original = await old.turns.deliver(
+            DeliveryRequest(session_id=SESSION, priority="p3", content="original"), context=old.context(),
+        )
+        await asyncio.wait_for(stream.started.wait(), 3)
+        await old.turns._join_pending_native_start(original.turn_id)
+        assert await old.turns.prepare_managed_restart("first")
+        assert (await old.turns.deliver(
+            DeliveryRequest(session_id=SESSION, priority="p3", content="next"), context=old.context(),
+        )).state == "queued"
+        if failure == "second-managed-cut":
+            second_stream = BlockingLiveInvokeHandle(outcome)
+            chat = successor(second_stream)
+            await chat.turns.recover_durable_delivery_state(service_restart=True)
+            await asyncio.wait_for(second_stream.started.wait(), 3)
+            await chat.turns._join_pending_native_start(original.turn_id)
+            with engine.connect() as conn:
+                turn = deliveries.get_turn(conn, original.turn_id)
+                assert turn["runtime_turn_id"] and managed_cut(conn, turn)["phase"] == "consumed"
+            chat.turns.MANAGED_RESTART_GRACE = 0
+            assert await chat.turns.prepare_managed_restart("second")
+            assert second_stream.cancelled.is_set()
+            with engine.connect() as conn:
+                assert managed_cut(conn, deliveries.get_turn(conn, original.turn_id))["phase"] == "joined"
+            chat = successor()
+        elif failure == "offline":
+            chat = successor()
+            with monkeypatch.context() as scope:
+                scope.setattr(chat.turns, "_transport_can_deliver", lambda _platform: False)
+                await chat.turns.recover_durable_delivery_state(service_restart=True)
+                assert not chat.starts and not chat.turns.in_flight and chat.turns._reruns_awaiting_transport
+                # No task is making progress during the grace. A second handoff is immediate.
+                assert await asyncio.wait_for(chat.turns.prepare_managed_restart("offline"), 0.5)
+            chat = successor()
+        else:
+            chat = successor()
+            async def interrupted_launch(*args, **kwargs):
+                raise asyncio.CancelledError
+
+            resolve = chat.turns._delivery_context
+            lookups = 0
+
+            def fail_to_resolve(session_id):
+                nonlocal lookups
+                lookups += 1
+                if lookups == 2:  # After rotation, while preparing the new runner.
+                    raise OSError("temporary context lookup failure")
+                return resolve(session_id)
+
+            with monkeypatch.context() as scope:
+                if failure == "process":
+                    scope.setattr(chat.turns, "_rerun_turn", interrupted_launch)
+                    with pytest.raises(asyncio.CancelledError):
+                        await chat.turns.recover_durable_delivery_state(service_restart=True)
+                else:
+                    scope.setattr(chat.turns, "_delivery_context", fail_to_resolve)
+                    await chat.turns.recover_durable_delivery_state(service_restart=True)
+                    assert lookups >= 2
+            assert not chat.starts
+            with engine.connect() as conn:
+                turn = deliveries.get_turn(conn, original.turn_id)
+                assert turn["runtime_turn_id"] is None and managed_cut(conn, turn)["phase"] == "ready"
+            if failure == "process":
+                chat = successor()
+        await chat.turns.recover_durable_delivery_state(service_restart=True)
+        await chat.settled()
+        assert chat.starts == ["", "next"]
+        with engine.connect() as conn:
+            assert deliveries.get_turn(conn, original.turn_id)["terminal_outcome"] == "completed"
+    finally:
+        for chat in chats:
+            if handoff := chat.turns._managed_restart:
+                await chat.turns.abort_managed_restart(handoff.token)
+            await chat.gateway.close()
+
+
 async def test_web_stays_online_and_durable_until_managed_supervisor_handoff(isolated_state, tmp_path, monkeypatch):
     """MESSAGE-DELIVERY-359: Authenticated private handoff, real Web read/send, durable FIFO."""
     import os
@@ -191,6 +334,8 @@ async def test_web_stays_online_and_durable_until_managed_supervisor_handoff(iso
         monkeypatch.setattr('vibe.internal_client.dispatch_async', dispatch)
         assert (await control.post(path, json=token)).status_code == 401
         assert (await control.post(path, json={**token, 'expected_pid': os.getpid() + 1}, headers=headers)).status_code == 409
+        runner = asyncio.create_task(asyncio.Event().wait())
+        gate.in_flight[sid] = Turn(task=runner, context=gate._delivery_context(sid), logical_turn_id=original.turn_id)
         pending = asyncio.create_task(control.post(path, json=token, headers=headers))
         try:
             for _ in range(100):
@@ -211,9 +356,13 @@ async def test_web_stays_online_and_durable_until_managed_supervisor_handoff(iso
             assert starts == [(sid, 'original')]
             gate._terminalize_durable_turn(original.turn_id, 'completed', settled_by='terminal_result',
                                            evidence_kind='terminal_result')
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
             assert (await asyncio.wait_for(pending, 2)).json() == {'ok': True}
             assert starts == [(sid, 'original')]
         finally:
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
             await gate.abort_managed_restart(token['token'])
             await asyncio.gather(pending, return_exceptions=True)
     new = _build_controller_double()

@@ -223,7 +223,12 @@ def record_managed_cut(conn: Connection, turn: dict[str, Any], cut: dict[str, An
 
 
 def managed_cut_allows_resume(turn: dict[str, Any], cut: dict[str, Any]) -> bool:
-    return cut.get("phase") == "joined" and cut.get("owner") == managed_cut_identity(turn)
+    return cut.get("phase") in ("joined", "ready") and cut.get("owner") == managed_cut_identity(turn)
+
+
+def managed_start_held(conn: Connection, turn: dict[str, Any]) -> bool:
+    """A managed cutoff left an unproved initial start; no fresh dispatch may take it."""
+    return turn["backend"] == "vibey" and turn["state"] == "starting" and managed_cut(conn, turn) is not None
 
 
 def transcript_is_safe_to_continue(
