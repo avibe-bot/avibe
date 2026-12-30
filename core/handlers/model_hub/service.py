@@ -8528,7 +8528,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             raise AssertionError("fallback-class outcome must retain its Source reason")
         event_reason = cast(EventReason, decision.reason)
         quota = quota_notice(source.display_name, decision, outcome)
-        if recovery_request is not None:
+        if recovery_request is not None and decision.reason != "model_unavailable":
             recovery_request.quota = quota
         if decision.reason in {"request_refused", "model_unavailable"}:
             # No health verdict or retry timer. Give a half-open slot back.
@@ -9739,11 +9739,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         outcome: RawCallOutcome,
         *,
         inventory_member: bool = True,
-        thread_attempt: bool = False,
     ) -> ResolutionDecision:
         """Apply the credential-capability branch of the section 4.3 matrix once."""
 
-        decision = classify_outcome(outcome, inventory_member=inventory_member, thread_attempt=thread_attempt)
+        decision = classify_outcome(outcome, inventory_member=inventory_member)
         if decision.action != "refresh":
             return decision
         return await self._classify_credential_outcome(
@@ -10063,9 +10062,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     routing_effort=_routing_effort(request),
                     inventory_member=inventory_member,
                 )
-            decision = await self._classify_source_outcome(
-                source, outcome, inventory_member=inventory_member, thread_attempt=thread_mode(request) is not None,
-            )
+            decision = await self._classify_source_outcome(source, outcome, inventory_member=inventory_member)
             if decision.reason == "model_unavailable" and (exact_replay is not None or getattr(request, "plain_thread_recovery", False)):
                 # This exact resend has no traversal budget; preserve the terminal
                 # request-error behavior without manufacturing a Source settlement.
@@ -10152,10 +10149,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         routing_effort=_routing_effort(request),
                         inventory_member=inventory_member,
                     )
-                decision = classify_outcome(
-                    outcome, refresh_attempted=True, inventory_member=inventory_member,
-                    thread_attempt=thread_mode(request) is not None,
-                )
+                decision = classify_outcome(outcome, refresh_attempted=True, inventory_member=inventory_member)
                 learned = await self._learn_capability_evidence(source, target_model, request, outcome)
                 if cancelled is not None:
                     await self._settle_cancelled_attempt(
@@ -10320,18 +10314,20 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     else:
                         recovery_request.non_retryable_failure = True
                 # The newest refusal wins even without text: an older message
-                # would name a response that did not end this request.
-                last_upstream_failure = self._upstream_failure(
-                    source.display_name, outcome, source_id=source.id,
-                    model_id=target_model, inventory_member=inventory_member,
-                )
-                quota_cut = quota_cut_or_none(
-                    lambda: attempt_quota_cut(
-                        decision, outcome, requested_model=model_id, source_id=source.id,
-                        source_label=source.display_name,
-                    ),
-                    context=f"backend={backend} source={source.id}",
-                )
+                # would name a response that did not end this request. A Source
+                # that has no such model ends nothing while another one failed.
+                if only_refusals or not unoffered:
+                    last_upstream_failure = self._upstream_failure(
+                        source.display_name, outcome, source_id=source.id,
+                        model_id=target_model, inventory_member=inventory_member,
+                    )
+                    quota_cut = quota_cut_or_none(
+                        lambda: attempt_quota_cut(
+                            decision, outcome, requested_model=model_id, source_id=source.id,
+                            source_label=source.display_name,
+                        ),
+                        context=f"backend={backend} source={source.id}",
+                    )
                 if recovery_request is not None:
                     recovery_request.last_upstream_failure = last_upstream_failure
                     recovery_request.quota_cut = quota_cut
@@ -10530,7 +10526,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     # An action already owed elsewhere in the chain keeps it
                     # `interrupted` for display, but must not end this request
                     # while another hop may still heal.
-                    waitable = resolution.self_healing_hops(supply_channel)
+                    waitable = tuple(
+                        hop for hop in resolution.self_healing_hops(supply_channel)
+                        if (hop.source_id, hop.model_id) not in pending.unoffered_hops
+                    )
                     if pending.owed_hops:
                         waitable = tuple(h for h in waitable if (h.source_id, h.model_id) in pending.owed_hops)
                     if not waitable:

@@ -199,6 +199,27 @@ async def test_what_the_person_reads_when_the_other_source_does_not_come_back(tm
         await _ask(service)
     assert raised.value.code == RECOVERY_EXHAUSTED_CODE and asked().count(RELAY) == 1
     assert render_turn_outcome_copy(raised.value.turn_outcome, "en") == said
+    cut = raised.value.turn_outcome.quota_cut  # What lets a held Session go on by itself when the quota is back.
+    assert (cut.source_id if cut else None) == (GMAIL if failure is USED_UP else None)
+
+
+@pytest.mark.asyncio
+async def test_nobody_waits_for_a_source_that_has_no_such_model(tmp_path):
+    """Another request has put it to rest meanwhile. Its return would not help this one."""
+    service, clock, asked = _two_sources(tmp_path, [LACKS_IT], order=(RELAY,))
+    settle = service._settle_fallback_source
+
+    async def rested_by_another(source, decision, **kwargs):
+        settled = await settle(source, decision, **kwargs)
+        rest = ResolutionDecision("fallback", reason="server_error")
+        await settle(source, rest, backend="codex", model_id="shared-model",
+                     settlement_generation=service._reserve_settlement_generation(source.id, model_id="shared-model"))
+        return settled
+
+    service._settle_fallback_source = rested_by_another
+    with pytest.raises(ModelHubError):
+        await _ask(service)
+    assert asked() == [RELAY] and clock.delays == []
 
 
 @pytest.mark.asyncio

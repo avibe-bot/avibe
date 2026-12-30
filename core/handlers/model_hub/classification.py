@@ -95,7 +95,7 @@ _MODEL_SURFACE_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 MODEL_UNAVAILABLE_CODES = frozenset({"model_not_found", "unknown_model"})
-# The kind of a 404 that names no other thing than what was asked for, as providers and relays spell it.
+# The kind of a 404, as providers and relays spell it. It does not say what was not found.
 _NOT_FOUND_KIND = re.compile(r"(?:resource[_ -]?)?not[_ -]?found(?:[_ -]?error)?")
 
 
@@ -281,14 +281,22 @@ def machine_error_codes(outcome: RawCallOutcome) -> tuple[str, ...]:
 
 
 def names_model_refusal(outcome: RawCallOutcome) -> bool:
-    """Whether the upstream says it does not serve the requested model: a code naming it, or the kind of a 404.
-
-    Not for a request that continues a thread: its 404 can mean the thread.
-    """
+    """Whether the upstream says it does not serve the requested model: a code naming it, or a 404 not_found_error."""
 
     return machine_codes_name_model(outcome) or (
         outcome.http_status == 404
         and any(_NOT_FOUND_KIND.fullmatch(code) for code in machine_error_codes(outcome))
+    )
+
+
+def _model_is_what_was_not_found(outcome: RawCallOutcome) -> bool:
+    """A 404 can also mean a file, a container, a thread or an earlier response, and says so in a code of its own or
+    only in its text. It means the model when nothing but "not found" is coded and the text names this very model."""
+
+    codes = machine_error_codes(outcome)
+    return (
+        outcome.http_status == 404 and bool(codes) and all(_NOT_FOUND_KIND.fullmatch(code) for code in codes)
+        and bool(outcome.model_id) and outcome.model_id.casefold() in (outcome.upstream_detail or "").casefold()
     )
 
 
@@ -343,7 +351,6 @@ def _classify_unstreamed(
     outcome: RawCallOutcome,
     *,
     refresh_attempted: bool = False,
-    thread_attempt: bool = False,
 ) -> ResolutionDecision:
     if (
         outcome.kind is RawOutcomeKind.HTTP_ERROR
@@ -358,17 +365,14 @@ def _classify_unstreamed(
     # Signed machine-code rows precede every transport and status heuristic,
     # except that a status clearing the request outranks the request family.
     before_output = outcome.kind is RawOutcomeKind.HTTP_ERROR and not outcome.stream_started
+    unoffered = before_output and (machine_codes_name_model(outcome) or _model_is_what_was_not_found(outcome))
     for code in machine_error_codes(outcome):
         machine_row = _MACHINE_ERROR_TAXONOMY.get(code)
         if machine_row is None:
             continue
         # A typed refusal names this model on this hop even behind a relay's
-        # generic status/type. So does the kind of a 404, except where the
-        # request continues a thread: there the thread is what was not found.
-        if before_output and (
-            code in MODEL_UNAVAILABLE_CODES
-            or (machine_row.family == "request" and not thread_attempt and names_model_refusal(outcome))
-        ):
+        # generic status/type. Prose and a generic not_found_error do not.
+        if (before_output and code in MODEL_UNAVAILABLE_CODES) or (unoffered and machine_row.family == "request"):
             return ResolutionDecision("fallback", reason="model_unavailable", downstream_status=400)
         if code == "unknown_model" and outcome.stream_started:
             # This spelling previously used the model-pattern terminal path.
@@ -407,7 +411,7 @@ def _classify_unstreamed(
     if outcome.http_status == 403:
         return ResolutionDecision("fallback", reason="request_refused", downstream_status=400)
 
-    if before_output and not thread_attempt and names_model_refusal(outcome):
+    if unoffered:
         return ResolutionDecision("fallback", reason="model_unavailable", downstream_status=400)
 
     error_text = _error_text(outcome)
@@ -455,12 +459,8 @@ def classify_outcome(
     *,
     refresh_attempted: bool = False,
     inventory_member: bool = True,
-    thread_attempt: bool = False,
 ) -> ResolutionDecision:
-    """Apply the signed taxonomy using the hop's admission-time inventory fact.
-
-    ``thread_attempt``: the request creates or continues a provider-side thread, so a 404 can mean that thread.
-    """
+    """Apply the signed taxonomy using the hop's admission-time inventory fact."""
 
     if outcome.kind == RawOutcomeKind.SUCCESS:
         return ResolutionDecision("return")
@@ -468,7 +468,6 @@ def classify_outcome(
     decision = _classify_unstreamed(
         outcome,
         refresh_attempted=refresh_attempted,
-        thread_attempt=thread_attempt,
     )
     if (
         not inventory_member

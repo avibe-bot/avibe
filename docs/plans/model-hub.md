@@ -745,8 +745,9 @@ naming the request's routed model is a local registration miss, not an outage. L
 an upstream `model_not_found` or `unknown_model` (including a pre-output 2xx error
 event), it skips just that Source/model hop, without changing health or retry timers.
 So does a pre-output 404 whose kind is only "not found" (`not_found_error`, as Anthropic,
-Google and relays answer for a model they do not serve), unless the request creates or
-continues a provider-side thread: there the 404 can mean the thread. Such a refusal does
+Google and relays answer for a model they do not serve) and whose text names the requested
+model: the same kind also stands for a file, a container or a provider-side thread, and
+those stay request errors. Such a refusal does
 not end a request while another hop only stumbled: that hop is waited for as usual, and
 the refusing one is not asked again for this request. For five minutes afterwards the
 running service asks the refusing hop after the others; the saved chain keeps its order.
