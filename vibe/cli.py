@@ -2427,13 +2427,12 @@ def _remote_rebind_help_text() -> str:
           lists what is lost and asks first.
 
         Taking the old address back
-          If the old Avibe still exists on avibe.bot, open the link that login or rebind
-          prints, signed in with the account that owns it, and choose to use an address
-          you already have. The people with access keep it. If the address opens another
-          computer now, that computer can no longer be opened remotely once this one is
-          bound. The name of a deleted Avibe is kept for 30 days for the account that had
-          it: choose it when avibe.bot asks for a name. avibe.bot decides whether it can
-          be taken.
+          If the old Avibe still exists, open the link that login or rebind prints, sign
+          in with the account that owns it and choose to use an address you already have.
+          The people with access keep it. If the address opens another computer now, that
+          one can no longer be opened remotely once this one is bound. The name of a
+          deleted Avibe is kept 30 days for the account that had it: choose it when asked
+          for a name. avibe.bot decides whether you get it.
 
         Examples:
           vibe remote rebind
