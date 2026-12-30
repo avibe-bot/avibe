@@ -11,6 +11,7 @@ import {
 } from '../lib/sessionInfo';
 import { setLocalSnapshotPrincipal } from '../lib/localSnapshots';
 import { setShownExperiments } from '../lib/experimentsChanged';
+import { setVoiceReaderMayChat } from '../lib/voiceConsent';
 
 export const InstanceAuthorizationProvider = ({
   session,
@@ -55,6 +56,10 @@ export const InstanceAuthorizationProvider = ({
       letters: session.letters === true,
     };
   }, [provisional, session]);
+
+  // Before the reader is made known below: that makes the page read the answer about voice.
+  const mayChat = value.capabilities.can_chat;
+  useLayoutEffect(() => setVoiceReaderMayChat(mayChat), [mayChat]);
 
   // Local snapshots are stored per reader, so they follow the same answer: known
   // while this boundary is mounted with a principal, unknown otherwise.

@@ -13,7 +13,7 @@ import { useSyncExternalStore } from 'react';
 
 import { apiFetch } from './apiFetch';
 import { noteAppVoice } from './appVoice';
-import { subscribeLocalSnapshotPrincipal } from './localSnapshots';
+import { getLocalSnapshotPrincipal, subscribeLocalSnapshotPrincipal } from './localSnapshots';
 
 export type VoiceConsent = 'granted' | 'declined' | null;
 export type VoicePress = 'granted' | 'declined' | 'ask';
@@ -49,6 +49,16 @@ const set = (next: VoiceConsent | undefined) => {
 /** The instance refused voice because this account has not allowed it (`voice_consent_required`
  *  from `/api/cloud/token` or `/api/asr/transcribe`): the answer here is stale, so read it again. */
 export const VOICE_CONSENT_REQUIRED_EVENT = 'avibe:voice-consent-required';
+
+// Who may not write here has no voice either, and the instance refuses the read.
+let mayChat = true;
+
+/** Told by the reader's rights. A right that comes while the page is open reads the answer then. */
+export function setVoiceReaderMayChat(next: boolean): void {
+  if (next === mayChat) return;
+  mayChat = next;
+  if (next && getLocalSnapshotPrincipal()) void refreshVoiceConsent();
+}
 
 // The answer belongs to the reader it was read for: a new reader reads its own.
 subscribeLocalSnapshotPrincipal((next) => {
@@ -144,6 +154,7 @@ export async function resolveVoicePress(): Promise<VoicePress> {
 
 /** Read the answer now (the question does when it opens on an unknown answer). */
 export async function refreshVoiceConsent(): Promise<VoiceConsent | undefined> {
+  if (!mayChat) return known;
   const read = beginVoiceConsentRead();
   try {
     const response = await apiFetch('/api/asr/status');
