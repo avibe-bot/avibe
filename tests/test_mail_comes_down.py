@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select
 
-from core import mail_box, mail_comes_down, mail_enclosed, mail_fetch, mail_files, mail_goes_up
+from core import mail, mail_box, mail_comes_down, mail_enclosed, mail_fetch, mail_files, mail_goes_up
 from core.mail_enclosed import Enclosed, sum43
 from storage import models
 from tests.test_mail_exchange import homes as homes
@@ -182,6 +182,44 @@ def test_without_room_it_rests_and_says_how_much_is_missing(down, small):
     assert (later["state"], later["need"]) == ("no_room", 2 * small) and not down.up.gets
     down.room.free = 1 << 40
     down.up.homes.relay.advance(601)
+    down.run()
+    assert down.states()["later"] == []
+
+
+def test_one_without_room_holds_up_none_of_the_others(down, small):
+    down.write(("film.mov", _data(9 * small)), ("report.pdf", _data(2 * small)), ("notes.txt", b"hello"))
+    down.room.free = mail_comes_down.FREE + 3 * small
+    assert down.run() < 10
+    later, = down.states()["later"]
+    assert (later["name"], later["state"], later["need"]) == ("film.mov", "no_room", 6 * small) and len(down.up.gets) == 3
+    down.up.homes.relay.advance(300)
+    assert down.run() == 0  # It rests its own time.
+    down.room.free = 1 << 40
+    down.up.homes.relay.advance(301)
+    down.run()
+    assert down.states()["later"] == [] and len(down.up.gets) == 12
+
+
+def test_beside_one_that_rests_a_failure_waits_as_always(down, small):
+    """Otherwise the two would take turns without a pause."""
+    down.write(("film.mov", _data(9 * small)), ("report.pdf", _data(2 * small)))
+    down.room.free, down.up.gives = mail_comes_down.FREE + 3 * small, [Answer.UNKNOWN] * 4
+    for tries in range(1, 5):
+        assert down.run() <= 2 and len(down.up.gets) == tries and [each["state"] for each in down.states()["later"]] == ["no_room", "coming"]
+        down.up.homes.relay.advance(15 * 2 ** tries - 1)
+        assert down.run() <= 1 and len(down.up.gets) == tries  # At most the one that rests is looked at again.
+        down.up.homes.relay.advance(1)
+    down.run()
+    assert [each["name"] for each in down.states()["later"]] == ["film.mov"]
+
+
+def test_who_asks_again_does_not_wait_for_the_rest(down, small):
+    down.write(("film.mov", _data(2 * small)))
+    down.room.free = 0
+    down.run()
+    down.room.free, uid = 1 << 40, _came(down.up)[0].id
+    with down.engine.begin() as conn:
+        mail_comes_down.wanted(conn, uid, [0], mail._now())
     down.run()
     assert down.states()["later"] == []
 

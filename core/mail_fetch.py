@@ -140,16 +140,35 @@ def _here(uid: str, n: int) -> int:
         return 0
 
 
+def _rest(wanted: dict, n: int, now: datetime) -> float:
+    """For how many seconds nobody asks for this one. A time beyond the longest wait comes from a clock that was set back."""
+    until = wanted.get("rests", {}).get(str(n))
+    left = (datetime.fromisoformat(until) - now).total_seconds() if until else 0
+    return left if 0 < left <= _LONGEST else 0
+
+
+def _next(facts: dict, wanted: dict) -> float:
+    """In how many seconds the letter has its next turn. Each file has a time of its own, so none of them holds up another."""
+    now = mail._now()
+    return min((_rest(wanted, n, now) for n in wanted["want"] if n in _open(facts, now)), default=0)
+
+
+def _pause(facts: dict, wanted: dict, n: int, seconds: float) -> float:
+    wanted["rests"] = dict(wanted.get("rests", {}), **{str(n): (mail._now() + timedelta(seconds=seconds)).isoformat()})
+    return _next(facts, wanted)
+
+
 def _resting(n: int, why: dict, wait: float, facts: dict, wanted: dict) -> float:
     for item in (facts.get("later") or {}).get("files", ()):
         if item["n"] == n:
             item["why"] = why
-    return wait
+    return _pause(facts, wanted, n, wait)
 
 
 def _arrived(n: int, facts: dict, wanted: dict) -> int:
     """One piece more. What went wrong before does not count any more."""
     wanted["tries"].pop(str(n), None)
+    wanted.get("rests", {}).pop(str(n), None)
     for item in (facts.get("later") or {}).get("files", ()):
         if item["n"] == n:
             item.pop("why", None)
@@ -258,10 +277,14 @@ class LargeFiles(Beside):
                 return
             uid, raw = row.slot, conn.scalar(select(self.road.facts).where(letters.c.id == row.slot))
         facts, wanted = json.loads(raw) if raw else {}, json.loads(row.payload_json)
+        now = mail._now()
+        there = [item for n, item in _open(facts, now).items() if n in wanted["want"]]
         # The one that went wrong least often: a file that never works does not hold up the others.
-        item = min((item for n, item in _open(facts, mail._now()).items() if n in wanted["want"]), key=lambda item: (_tries(wanted, item["n"]), item["n"]), default=None)
+        item = min((item for item in there if not _rest(wanted, item["n"], now)), key=lambda item: (_tries(wanted, item["n"]), item["n"]), default=None)
         if item is None:
-            self._write(uid, lambda facts, wanted: 0)
+            self._write(uid, _next)
+            if there:
+                return
             for beside in self._beside(uid, 0).parent.glob(".coming-*"):
                 beside.unlink(missing_ok=True)
             return
@@ -287,10 +310,9 @@ class LargeFiles(Beside):
 
     @staticmethod
     def _failed(facts, wanted, n: int) -> float:
-        """One more for this file. The next one has its turn at once, if it went better so far."""
+        """One more for this file. The next one has its turn at once, if its own time has come."""
         wanted["tries"] = dict(wanted["tries"], **{str(n): min(_tries(wanted, n) + 1, 10)})
-        least = min((_tries(wanted, other) for other in wanted["want"] if other in _open(facts, mail._now())), default=0)
-        return min(_SLOWEST, 15 * 2 ** least) if least else 0
+        return _pause(facts, wanted, n, min(_SLOWEST, 15 * 2 ** _tries(wanted, n)))
 
     def _lost(self, uid: str, n: int, *, once=False, why: str | None = None) -> None:
         """Gone for good; `once`: only when it has happened a few times, for a fault may have been on the way."""
