@@ -1,7 +1,8 @@
 """What becomes of the last text of a Turn, which nobody reads in a Session that speaks with ``vibe send``.
 
 THE NET, always there: where a person wrote and was told nothing, and the last text has words, they come back once. A Turn
-that a letter, a Watch or a Task began by itself may end in silence, and so may one that chose it.
+that a letter, a Watch or a Task began by itself may end in silence, and so may one that chose it. Where words stand there
+again, the model has not learnt to speak, and he is shown them (``unsaid``).
 THE SLIP, behind a switch of its own (owner, 2026-12-27): that text is one JSON object, what the Session has in hand, by
 name, and what it waits for (``storage.matters``; owner, 2026-12-29).
 
@@ -359,16 +360,23 @@ def _heard_last(conn: Connection, turn_id: str) -> Mapping[str, Any] | None:
         "ORDER BY m.author = 'user' DESC, m.context_seq IS NULL DESC, m.context_seq DESC, d.turn_position DESC LIMIT 1"), {"turn": turn_id}).mappings().first()
 
 
-def _line(conn: Connection, session_id: str, heard: Mapping[str, Any] | None) -> str:
-    """With the command that reaches the person where he spoke last; else the Session's own main chat."""
+def _where(conn: Connection, session_id: str, heard: Mapping[str, Any] | None) -> tuple[str, int | None]:
+    """The room in which the person spoke last, and the number of his message; else the Session's own main chat."""
     from core.agent_input import resolve_room_input
-    from core.speaking_texts import unheard_line
     from storage import rooms
 
     if heard and heard["im_room"]:
-        return unheard_line(f"{heard['im_room']}/{heard['im_number']}" if heard["im_number"] else heard["im_room"], app_room=True)
+        return heard["im_room"], heard["im_number"]
     room = resolve_room_input(conn, session_id, dict(heard), {"platform": "avibe", "source": "user"}) if heard else None
-    return unheard_line(f"{room.address}/{room.number}" if room and room.number else room.address if room else rooms.address_of(session_id))
+    return (room.address, room.number) if room else (rooms.address_of(session_id), None)
+
+
+def _line(conn: Connection, session_id: str, heard: Mapping[str, Any] | None) -> str:
+    """With the command that reaches him there."""
+    from core.speaking_texts import unheard_line
+
+    address, number = _where(conn, session_id, heard)
+    return unheard_line(f"{address}/{number}" if number else address, app_room=bool(heard and heard["im_room"]))
 
 
 def _open_question(conn: Connection, turn_id: str) -> tuple[list[str], Mapping[str, Any] | None]:
@@ -511,6 +519,8 @@ IN_VAIN = "in_vain"
 #: In the metadata of the output that ends a Turn of Vibey: its last text, which that output does not carry. Without it nothing is
 #: read: a refusal of the provider is no text of the Session.
 SAID = "last_text"
+#: Beside it: the Session may have been told in this very Turn that the person sees nothing (Vibey, whose Turn goes on for that one step).
+CAME_BACK = "came_back"
 #: A last message of so many characters says no more than the emoji the Session has put on his, or the card with his mail. Tried on 2026-12-28 with Claude Code
 #: (Opus 5.6, Sonnet 5.5) and Codex (GPT-6.3), 475 Turns: behind an emoji it had 71 at most, and the line, 27 times, brought no
 #: word; the long answers that were lost had 350 and more.
@@ -712,6 +722,113 @@ def _began_with_the_line(conn: Connection, turn_id: str) -> bool:
     """Once: what the line of the system alone began is not asked again."""
     return conn.execute(sql("SELECT 1 FROM session_turns t JOIN message_deliveries d ON d.id = t.initial_delivery_id WHERE t.id = :turn AND d.dedupe_key LIKE :net"),
                         {"turn": turn_id, "net": f"{NET}:%"}).first() is not None
+
+
+@dataclass(frozen=True)
+class Unsaid:
+    """Words that a person waits for, and that stand twice where nobody reads them."""
+
+    words: str
+    #: Where he asked: the address of the room, and the number of his message.
+    address: str
+    number: int | None
+    #: The place of the response in which they stood; only Vibey counts its context.
+    place: int | None = None
+    #: The room is one of a chat app.
+    app: bool = False
+
+
+def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid | None:
+    """THE WAY BACK for a model that does not learn to speak, whatever its name (Product, 2026-12-30). A person asked, the Session was
+    told once that he sees nothing, and it ends with words again: he is shown them. ``said``: this last text.
+
+    What he is shown is the text the line was about, the one he would always have read. The later one speaks to the line, as in "I have
+    sent it"; it counts where the first had no words. An end without words, or on a slip alone, is silence that was chosen. An end
+    that broke off chose nothing.
+    """
+    from core.scheduled_tasks_models import parse_session_key
+    from storage import message_deliveries as store, rooms, turn_speech
+
+    if turn_speech.chat_app(conn, session_id):  # Its key is off for everybody (``turn_speech``). To be here before that goes on.
+        return None
+    now = _facts(conn, turn_id)
+    if now.get("speaks_by_send") is not True:
+        return None
+    again, first, place, origin = _before_and_after_the_line(conn, session_id, turn_id, said, slip=now.get("slip") is True)
+    if again == "" or not (words := first or again):
+        return None
+    if origin == turn_id:
+        gone, heard = lost(conn, turn_id, len(first))
+    else:
+        asked, heard = _asked(conn, store.get_turn(conn, origin) or {"id": None, "session_id": None})
+        room = heard and heard["im_room"]
+        gone = asked is not None and all(reached_nobody(conn, turn, app_room=room) for turn in (turn_id, origin)) and not (
+            _he_sees_it(conn, asked["id"], heard, len(first)) if first and heard else not first and _he_sees_something(conn, asked["id"], heard))
+    if not gone:
+        return None
+    address, number = _where(conn, session_id, heard)
+    app = bool(heard and heard["im_room"])
+    if app and not parse_session_key(address).is_dm:
+        # Others read there what was written for nobody: it may name what is none of their business. His own chat with it is safe.
+        return Unsaid(words, rooms.address_of(session_id), None, place)
+    return Unsaid(words, address, number, place, app)
+
+
+def _written(conn: Connection, row_id: str) -> str:
+    """The text of a response as the model wrote it: its row shows none where nobody is to read it."""
+    from core.agent_core.messages import message_from_dict
+    from storage.agent_transcript import render_text
+
+    kept = json.loads(conn.execute(sql("SELECT content_json FROM messages WHERE id = :id"), {"id": row_id}).scalar() or "{}")
+    return render_text(message_from_dict(kept["model"]["message"]))
+
+
+def _before_and_after_the_line(conn: Connection, session_id: str, turn_id: str, said: str, *, slip: bool) -> tuple[str | None, str, int | None, str]:
+    """The words behind the line, None where it broke off before its end; those before it, their place, and the Turn they ended.
+    Without a line all is silence."""
+    from storage import message_deliveries as store
+    from storage.agent_transcript import last_response
+    from storage.session_delegations import turn_took_person_input
+
+    if line := came_back(conn, session_id, turn_id):  # Vibey: the same Turn went on for one step.
+        before, last = last_response(conn, session_id, before=line), last_response(conn, session_id)
+        if not before or before.turn_id != turn_id:
+            return "", "", None, turn_id
+        ended = last.context_seq > line and not last.has_tool_calls and last.stop_reason == "stop"
+        return words_left(conn, session_id, _written(conn, last.row_id), slip=slip) if ended else None, words_left(
+            conn, session_id, _written(conn, before.row_id), slip=slip), before.context_seq, turn_id
+    began = conn.execute(sql("SELECT d.dedupe_key FROM session_turns t JOIN message_deliveries d ON d.id = t.initial_delivery_id WHERE t.id = :turn"),
+                         {"turn": turn_id}).scalar() or ""
+    origin = store.get_turn(conn, began.partition(":")[2]) if began.startswith(f"{NET}:") else None
+    if not origin or origin["session_id"] != session_id or _heard_last(conn, turn_id) or turn_took_person_input(conn, turn_id):
+        return "", "", None, turn_id  # What he has said since is asked about like anything he says.
+    # Its last message was the last step it kept before that Turn was over (``unheard`` in the dispatcher). Such a step names no Turn.
+    first = conn.execute(sql(
+        "SELECT content_text FROM messages WHERE session_id = :sid AND created_at >= :begun AND created_at <= :over AND +author = 'agent' AND +type = 'assistant' "
+        "ORDER BY created_at DESC, id DESC LIMIT 1"),
+        {"sid": session_id, "begun": origin["created_at"], "over": origin["terminal_at"] or ""}).scalar() if _facts(conn, origin["id"]).get(LAST_WORDS) else None
+    return words_left(conn, session_id, said, slip=slip), words_left(conn, session_id, first or "", slip=slip), None, origin["id"]
+
+
+def bring_out(engine: Engine, session_id: str, turn_id: str, said: str) -> Mapping[str, Any] | None:
+    """He is shown them, as an ordinary message where he asked, and once. The row, where a chat app has yet to be told."""
+    from core import speech
+    from core.workbench_media import prepare_reply_media
+    from storage.agent_session_rows import reserve_write_lock
+    from storage.background_turn_runs import run_update_event_transaction
+
+    with engine.connect() as conn:  # Nearly no Turn has any, and none takes the writer's lock for that.
+        found = unsaid(conn, session_id, turn_id, said)
+    if not found:
+        return None
+    prepared = prepare_reply_media(found.words)
+    with run_update_event_transaction(engine) as conn:
+        reserve_write_lock(conn)
+        if unsaid(conn, session_id, turn_id, said) != found:
+            return None
+        row = speech.bring_out(conn, session_id, turn_id, found, prepared=prepared)
+    logger.warning("The last words of Turn=%s were shown: the model did not send them", turn_id)
+    return row if row.get(speech.TO_CARRY) else None
 
 
 def beside_a_step(engine: Engine, session_id: str, turn_id: str, said: str, *, authority: Mapping[str, Any] | None = None) -> str:
