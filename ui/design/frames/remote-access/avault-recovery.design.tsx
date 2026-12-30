@@ -11,7 +11,6 @@ import { DESIGN_NOW } from '../../shell/clock';
 import type { WorkbenchFixtures } from '../../shell/fixtures';
 import { copyFor } from '../desktop/instances-fixtures';
 import { settingsFixtures, settingsPage } from '../settings/fixtures';
-import { DamagedBindingFlow } from './DamagedBindingFlow';
 
 type DraftLang = 'zh' | 'en';
 const LANGS: DraftLang[] = ['zh', 'en'];
@@ -53,11 +52,6 @@ const office = (lang: DraftLang, extra: Partial<Device> = {}): Device => ({
 });
 
 const cutOff = (lang: DraftLang): Device[] => [computer(lang, { self: true }), iphone({ lastActiveAt: ago(12) }), office(lang, { lastActiveAt: ago(12) })];
-const back = (lang: DraftLang): Device[] => [
-  computer(lang, { self: true }),
-  iphone({ online: { path: 'punched', family: 'ipv6', ms: 38 } }),
-  office(lang, { online: { path: 'tunnel', ms: 120 } }),
-];
 
 const damagedReach: Reach = { state: 'paused', host, damaged: true };
 
@@ -88,6 +82,8 @@ const deviceFrames = LANGS.flatMap((lang): FrameSpec[] => [
     { reach: damagedReach, devices: cutOff(lang) }),
   devicesFrame('card-damaged-phone', '绑定信息损坏 · 375 宽：按钮换到说明下面，和文字对齐', PHONE, lang,
     { reach: damagedReach, devices: cutOff(lang) }),
+  devicesFrame('card-damaged-org', '设置 · 设备 · 组织电脑绑定信息损坏：提示清除后请组织管理员重新绑定，工作区和对话都在', DESKTOP, lang,
+    { reach: { state: 'paused', host, damaged: true, organization: true }, devices: cutOff(lang) }),
 ]);
 
 // ── Settings · Devices · 连接方式: where a damaged binding is recovered, with no terminal ──────────
@@ -129,6 +125,28 @@ const connectionFrames = LANGS.flatMap((lang): FrameSpec[] => [
       />
     )),
   })),
+  {
+    name: `connection-damaged-org${suffix(lang)}`,
+    title: titled(lang, '连接方式 · 组织电脑绑定信息损坏：按钮前改为请组织管理员重新绑定'),
+    width: 1440, height: 1300, status: 'shipped', themes: ['light'], route: `${route}/connection`,
+    fixtures: settingsFixtures(damagedHealth, { copy: shipped(lang) }),
+    render: settingsPage('remote-access/connection', (
+      <ConnectionPageView {...connection} rebind={{ state: 'damaged', organization: true }} />
+    )),
+  },
+  {
+    name: `connection-damaged-confirm-org${suffix(lang)}`,
+    title: titled(lang, '连接方式 · 组织电脑确认弹窗：灰框改为清除以后请组织管理员再绑定一次这台电脑'),
+    width: 1440, height: 900, status: 'shipped', themes: themes(lang), route: `${route}/connection`,
+    fixtures: settingsFixtures(damagedHealth, { copy: shipped(lang) }),
+    render: settingsPage('remote-access/connection', (
+      <ConnectionPageView
+        {...connection}
+        rebind={{ state: 'damaged', organization: true }}
+        rebindDialog={{ kind: 'asNewLocal', healthConnected: true, hasOpenMailbox: true, damaged: true, organization: true }}
+      />
+    )),
+  },
 ]);
 
 // ── What another device sees (HTTP 503 remote_access_credentials_corrupt) ────────────────────────
@@ -161,41 +179,6 @@ const blockedFrames = LANGS.flatMap((lang): FrameSpec[] => [
   },
 ]);
 
-// ── Interactive walkthrough frames (personal & organization, Chinese light) ──────────────────────
-
-const FLOW_SIZE = { width: 780, height: 760 };
-const flowProps = {
-  host,
-  account,
-  connection,
-  cutOffDevices: cutOff('zh'),
-  hostOnlyDevices: [computer('zh', { self: true })],
-  restoredDevices: back('zh'),
-};
-
-const flowFrames: FrameSpec[] = [
-  {
-    name: 'flow-personal',
-    title: '个人的电脑 · 完整恢复流程（可点击）',
-    ...FLOW_SIZE,
-    status: 'shipped',
-    themes: ['light'],
-    route,
-    fixtures: settingsFixtures(damagedHealth),
-    render: () => <DamagedBindingFlow {...flowProps} />,
-  },
-  {
-    name: 'flow-organization',
-    title: '组织的电脑 · 完整恢复流程（可点击）',
-    ...FLOW_SIZE,
-    status: 'shipped',
-    themes: ['light'],
-    route,
-    fixtures: settingsFixtures(damagedHealth),
-    render: () => <DamagedBindingFlow {...flowProps} organization />,
-  },
-];
-
-const designFrames = frames([...deviceFrames, ...connectionFrames, ...blockedFrames, ...flowFrames]);
+const designFrames = frames([...deviceFrames, ...connectionFrames, ...blockedFrames]);
 
 export default designFrames;
