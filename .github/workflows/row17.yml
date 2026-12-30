@@ -44,7 +44,44 @@ jobs:
           uv venv -q --python 3.12 "$RUNNER_TEMP/new"; uv pip install -q --python "$RUNNER_TEMP/new/bin/python" new/*.whl
       - name: Write while it loads
         run: LIMIT=${{ matrix.limit }} PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/new/bin/python" diag/first-starts/write_while_loading.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v331" "$RUNNER_TEMP/new" "${{ matrix.line }}"
-  wheel:  # The steps of lint.yml's build-linux-artifacts, on the exact head of the PR: its own CI builds no wheel.
+  new-machine:
+    name: A new machine, ${{ matrix.line }}, ${{ matrix.how }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        line: ["1000", off300]
+        how: [page, api]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          gh run download 52786542832 -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D ci
+          diag/first-starts/renumber.sh ci new
+          uv venv -q --python 3.12 "$RUNNER_TEMP/new"; uv pip install -q --python "$RUNNER_TEMP/new/bin/python" new/*.whl
+          uv pip install -q --python "$RUNNER_TEMP/new/bin/python" playwright
+          "$RUNNER_TEMP/new/bin/playwright" install --with-deps chromium > /dev/null
+      - run: PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/new/bin/python" diag/first-starts/new_machine.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/new" "${{ matrix.line }}" "${{ matrix.how }}"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: shots-new-${{ matrix.line }}-${{ matrix.how }}
+          path: shots-new
+          if-no-files-found: ignore
+          retention-days: 3
+  wheel:
+    if: false  # run 52786542832
+    # The steps of lint.yml's build-linux-artifacts, on the exact head of the PR: its own CI builds no wheel.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -76,6 +113,7 @@ jobs:
           if-no-files-found: error
           retention-days: 3
   serve-on:
+    if: false  # run 52786542832
     needs: wheel
     name: ${{ matrix.old }} to the new one, ${{ matrix.line }}
     runs-on: ubuntu-latest
