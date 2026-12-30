@@ -8,6 +8,7 @@ case $1 in
   rc45) RUN=52649963894 NAME=dry-run-release-dist-1 SUM=9851a70485a304f4d45d00de303b70362fee2305dffeb2b467519f74ba76f5eb LIKE='avibe_os-3.2.15rc45-*.whl' ;;  # the frozen commit ddc9345162fd
   rc46) RUN=52670769884 NAME=dry-run-release-dist-1 SUM=2d7fc941b1639afd911bd280e4878dc66b1b6c20341851e249fada2577e86b07 LIKE='avibe_os-3.2.15rc46-*.whl' ;;  # the frozen commit ed6773f771eb
   rc47) RUN=52676404658 NAME=dry-run-release-dist-1 SUM=714f440d6631054d8acab06009837e1cc5d8ed93c0d5e12ab6961b1360e1a432 LIKE='avibe_os-3.2.15rc47-*.whl' ;;  # the frozen commit d5f682d68bec
+  rc48) RUN=52687545122 NAME=dry-run-release-dist-1 SUM=d4a15b3743d8f0c8e7d698e7cbc0b71e1e19ad306a083980a3af2e25ac32f348 LIKE='avibe_os-3.2.15rc48-*.whl' ;;  # the frozen commit e299565a8adf
   old) RUN=52597668648 NAME=dry-run-release-dist-1 SUM=6e3a00716c6dd497ec58ff74ecbfbeca31fb6cb1769125ed2c80e6801b1c1eda LIKE='avibe_os-3.2.15rc44-*.whl' ;;
 esac
 gh run download $RUN --repo "$GITHUB_REPOSITORY" --name $NAME --dir "$1-all"

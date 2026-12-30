@@ -297,7 +297,7 @@ def timeline(t0, t1, sent):
 def long(s):
     """The reason for rc48: in a chat with some 60,000 entries, with the slip on, a message in the last second of a Turn and one right after its end."""
     import os
-    entries, chars, rounds = int(os.environ.get("ENTRIES") or 60000), int(os.environ.get("CHARS") or 4000), 7
+    entries, chars, rounds = int(os.environ.get("ENTRIES") or 60000), int(os.environ.get("CHARS") or 4000), int(os.environ.get("ROUNDS") or 7)
     for switch in ("+every", "+slip"):
         s.vibe("bot", "speaking", switch, "on")
     room = s.api("bots", {"display_name": "Shop", "handle": "shop", "role": "Runs the shop", "model": tape.MODEL})["bot"]["session_id"]
