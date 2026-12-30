@@ -15,7 +15,8 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, extname, join, relative, resolve } from 'node:path';
+import { createServer as createHttpServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 
 import { createServer } from 'vite';
@@ -229,10 +230,92 @@ try {
   await server.close();
 }
 
+// SCRATCH (the voice lab), never merged: the BUILT page walked on a phone's width with real sounds beside it,
+// as the page that holds it has them. Three sounds are made here (a second of a low tone); the fourth is
+// left out, so that one tap meets a sound that cannot be loaded. What was seen goes to `_walk/voice.json`.
+function tone(seconds) {
+  const rate = 8000;
+  const count = Math.round(rate * seconds);
+  const wav = Buffer.alloc(44 + count * 2);
+  wav.write('RIFF', 0); wav.writeUInt32LE(36 + count * 2, 4); wav.write('WAVEfmt ', 8); wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22); wav.writeUInt32LE(rate, 24); wav.writeUInt32LE(rate * 2, 28);
+  wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(count * 2, 40);
+  for (let i = 0; i < count; i += 1) wav.writeInt16LE(Math.round(Math.sin((i / rate) * 2 * Math.PI * 220) * 1500), 44 + i * 2);
+  return wav;
+}
+async function voiceWalk() {
+  const dir = join(out, '_walk');
+  await mkdir(join(dir, 'sounds'), { recursive: true });
+  for (const id of ['longanhuan', 'longanlingxin', 'longanfengyue']) await writeFile(join(dir, 'sounds', `${id}_02_weather.mp3`), tone(1.2));
+  const root = resolve(out);
+  const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json', '.png': 'image/png', '.mp3': 'audio/wav', '.woff2': 'font/woff2' };
+  const built = createHttpServer(async (request, response) => {
+    const file = resolve(root, `.${decodeURIComponent(new URL(request.url ?? '/', 'http://built').pathname)}`);
+    if (!file.startsWith(root)) return void response.writeHead(403).end();
+    try {
+      response.writeHead(200, { 'content-type': types[extname(file)] ?? 'application/octet-stream' }).end(await readFile(file));
+    } catch {
+      response.writeHead(404).end();
+    }
+  });
+  await new Promise((done) => built.listen(0, '127.0.0.1', done));
+  const walker = await launchSafeBrowser({ contextOptions: { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 } });
+  const page = await walker.context.newPage();
+  const seen = {};
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(String(error)));
+  const stateOf = (id) => page.evaluate((voice) => document.querySelector(`[data-voice="${voice}"]`)?.getAttribute('data-voice-state') ?? null, id);
+  const checked = () => page.evaluate(() => document.querySelector('[data-voice][aria-checked="true"]')?.getAttribute('data-voice') ?? null);
+  const tap = (id) => page.locator(`[data-voice="${id}"]`).click({ timeout: 10_000 });
+  try {
+    await page.goto(`http://127.0.0.1:${built.address().port}/_voice/design.html?frame=voice%2Flab%2Ftry&theme=light&lang=zh&open=main&sounds=..%2F_walk%2Fsounds%2F`);
+    await page.locator('[data-partner-menu]').click({ timeout: 30_000 });
+    seen.menuBefore = await page.locator('[data-partner-voice]').innerText();
+    await page.locator('[data-partner-voice]').click();
+    await page.locator('[data-voice-sheet]').waitFor({ timeout: 10_000 });
+    seen.atOpen = { checked: await checked(), where: await page.locator('[data-voice-where]').innerText() };
+    // A tap: it speaks and is chosen; the sound ends by itself.
+    await tap('longanhuan');
+    await page.waitForTimeout(300);
+    seen.afterTap = { state: await stateOf('longanhuan'), checked: await checked() };
+    await page.screenshot({ path: join(dir, 'voice-speaking.png') });
+    await page.waitForTimeout(2200);
+    seen.afterItsEnd = { state: await stateOf('longanhuan'), checked: await checked() };
+    // A tap on the one that speaks stops it.
+    await tap('longanfengyue');
+    await page.waitForTimeout(300);
+    seen.second = await stateOf('longanfengyue');
+    await tap('longanfengyue');
+    await page.waitForTimeout(200);
+    seen.secondTappedAgain = { state: await stateOf('longanfengyue'), checked: await checked() };
+    // One whose sound is not there: chosen, and the row says that it did not sound.
+    await tap('xunanchuan');
+    await page.waitForTimeout(1200);
+    seen.missing = { state: await stateOf('xunanchuan'), checked: await checked(), row: await page.locator('[data-voice="xunanchuan"]').innerText() };
+    await page.screenshot({ path: join(dir, 'voice-missing.png') });
+    // Two taps at once: the first is cut off, and is not called failed for it.
+    await tap('longanhuan');
+    await tap('longanlingxin');
+    await page.waitForTimeout(400);
+    seen.twoAtOnce = { first: await stateOf('longanhuan'), second: await stateOf('longanlingxin'), missingStill: await stateOf('xunanchuan'), checked: await checked() };
+    // Closed while it speaks: silence, and the menu names the chosen one.
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(500);
+    await page.locator('[data-partner-menu]').click();
+    seen.menuAfter = await page.locator('[data-partner-voice]').innerText();
+  } catch (error) {
+    errors.push(String(error));
+  }
+  await writeFile(join(dir, 'voice.json'), JSON.stringify({ seen, errors }, null, 2));
+  await walker.close();
+  built.close();
+}
+
 // SCRATCH (the voice lab), never merged: the page to hold as a small static app beside the pictures.
 if (prefixes.some((prefix) => prefix.startsWith('voice/lab')) && lang === 'zh') {
   const built = spawnSync(process.execPath, [join(uiRoot, 'scripts', 'design-build-voice.scratch.mjs'), join(out, '_voice')], { cwd: uiRoot, stdio: 'inherit', timeout: 300_000 });
   if (built.status !== 0) console.error(`voice build: exit ${built.status}`);
+  else await Promise.race([voiceWalk().catch((error) => console.error(`voice walk: ${String(error)}`)), new Promise((done) => setTimeout(done, 120_000))]);
 }
 
 if (manifestPath && shots.length) {

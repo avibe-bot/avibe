@@ -322,7 +322,8 @@ const designFrames = frames([
   lab('sheet-speech-off', '这台电脑还没接语音硬件：最下面那行说，照样能选', PHONE, [main, MENU, ENTRY]),
   lab('row-card', '另一个放法：名片上单独一行（产品伙伴的第一个猜想）', PHONE, [main]),
   lab('row-sheet', '另一个放法：点那一行', PHONE, [main, ROW]),
-  lab('own-card-menu', '另一台 Avibe 上的伙伴：⋯ 里没有「声音」', PHONE, [rowOf('own:ow_mini:main'), 'button[aria-label="{t:contacts.mailFriends.card.moreActions}"]']),
+  lab('list', '通讯录：这台 Avibe 上的伙伴，和另一台上的', PHONE),
+  lab('own-card', '另一台 Avibe 上的伙伴：名片上没有 ⋯，也就没有「声音」', PHONE, [rowOf('own:ow_mini:main')]),
   lab('desk-sheet', '电脑 · 点「声音」', DESK, [MENU, ENTRY]),
   lab('desk-speaking', '电脑 · 正在念', DESK, [MENU, ENTRY, '[data-voice="longanfengyue"]']),
 ]);
