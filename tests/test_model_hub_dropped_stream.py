@@ -148,6 +148,9 @@ async def test_a_refusal_with_the_code_follows_its_status(tmp_path, status, dela
     assert calls == 2 and clock.delays == [delay]
 
 
+GOAWAY = 'http2: server sent GOAWAY and closed the connection; LastStreamID=357, ErrCode={}, debug="{}"'
+
+
 def claude(message, kind="api_error"):
     return b"event: error\ndata: " + json.dumps(
         {"type": "error", "error": {"type": kind, "message": message}}).encode() + b"\n\n"
@@ -163,10 +166,16 @@ def chat(message, code="internal_server_error"):
     ("anthropic", claude("unexpected EOF"), True),
     ("anthropic", claude("http2: client connection lost"), True),
     ("anthropic", claude("stream error: stream ID 357; INTERNAL_ERROR; received from peer"), True),
+    ("anthropic", claude(GOAWAY.format("NO_ERROR", "")), True),
+    ("anthropic", claude("read tcp 10.0.0.2:52133->10.0.0.3:443: read: connection reset by peer"), True),
     ("openai_chat", chat("unexpected EOF"), True),
     ("openai_chat", chat("upstream stream closed before any chunk carried finish_reason"), True),
     # The provider's own words or class are its verdict.
     ("anthropic", claude("Internal server error"), False),
+    ("anthropic", claude("Inference service unavailable: connection refused"), False),
+    ("openai_chat", chat("Inference service unavailable: connection refused"), False),
+    ("anthropic", claude(GOAWAY.format("ENHANCE_YOUR_CALM", "too_many_pings")), False),
+    ("openai_chat", chat(GOAWAY.format("ENHANCE_YOUR_CALM", "too_many_pings")), False),
     ("anthropic", claude("unexpected EOF", "overloaded_error"), False),
     ("anthropic", claude("stream error: stream ID 5; ENHANCE_YOUR_CALM; received from peer"), False),
     ("openai_chat", chat("unexpected EOF", code="server_error"), False),
@@ -178,3 +187,25 @@ async def test_only_the_engines_own_report_is_a_lost_connection(monkeypatch, pro
     assert (outcome.dropped_stream, outcome.stream_started) == (dropped, after_output)
     assert (decision.reason, decision.retry_delays, decision.write_health) == (
         ("server_error", RETRY_DELAYS["network"], False) if dropped else ("server_error", None, True))
+
+
+async def test_a_whole_answer_that_is_an_error_is_no_stream(tmp_path):
+    """MH-RETRY-DROP-001: the provider's own JSON error keeps its rest, though its unknown code is not kept."""
+    source = _source("src_exact001", "First", vendor="anthropic")
+    service, clock, models = configured_service(tmp_path, sources=[source])
+    calls = 0
+    error = {"type": "api_error", "code": "vendor_backend_down", "message": "unexpected EOF"}
+
+    async def respond(_request):
+        nonlocal calls
+        calls += 1
+        return web.json_response({"type": "error", "error": error} if calls == 1 else {
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "shared-model",
+            "content": [{"type": "text", "text": "Hello"}], "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1}})
+
+    async with loopback_engine(tmp_path, service, respond):
+        async with gateway_client(service, "claude", models["claude"]) as (_, client, url, headers):
+            async with client.post(url, headers=headers, json={"model": "shared-model", "messages": []}) as response:
+                assert response.status == 200, await response.text()
+    assert calls == 2 and clock.delays == [30]

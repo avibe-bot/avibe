@@ -847,6 +847,7 @@ scenarios:
       - tests/test_model_hub_dropped_stream.py::test_a_verdict_of_the_provider_keeps_its_rest
       - tests/test_model_hub_dropped_stream.py::test_a_refusal_with_the_code_follows_its_status
       - tests/test_model_hub_dropped_stream.py::test_only_the_engines_own_report_is_a_lost_connection
+      - tests/test_model_hub_dropped_stream.py::test_a_whole_answer_that_is_an_error_is_no_stream
   - id: MH-RETRY-OVERLOAD-001
     name: Exact Responses overload discards the first body and replays once with independent accounting
     status: covered
