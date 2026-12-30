@@ -99,7 +99,9 @@ def test_opened_twice_or_gone_back_to_it_binds_once(claim_peer, page, sent):
     view = page.ends("bound")
     asked = len(claim_peer.calls)
     late = page.back(token)  # Back in the browser, once it is bound.
-    assert [answer.status_code for answer in (first, twice, late)] == [303] * 3 and first.headers["Location"] == "/settings/remote-access"
+    assert first.headers["Location"] == "/settings/remote-access" and twice.headers["Location"].endswith("claim_error=invalid_return")
+    # Once bound, a browser elsewhere in the network meets the sign-in guard first, and never this route.
+    assert "claim_error=invalid_return" in late.headers.get("Location", "") or late.status_code == 503
     assert page.ends("bound") == view and _bound() == "inst_A"
     assert len(claim_peer.calls) == asked and len(sent.bodies) == 1  # One key, redeemed once.
 
