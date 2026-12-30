@@ -13651,6 +13651,21 @@ def _system_unseal_failure(stderr: bytes, env: dict[str, str]) -> str | None:
     }.get(message)
 
 
+def _take_back_key_home(home: Path) -> bool:
+    """avault refuses a key that others could read, which is what a copied folder can look like."""
+    from core.private_fs import take_back
+
+    changed = False
+    for path in (home, home / "machine.key"):
+        try:
+            changed = take_back(path) or changed
+        except OSError:
+            continue  # Absent, or not ours to change: avault's refusal stands.
+    if changed:
+        logger.info("The Remote Access key file is private to this user again")
+    return changed
+
+
 def _system_credential_command(operation: str, key: str, data: bytes, home: Path | None = None) -> bytes:
     """``home`` selects a key file of its own there, instead of this host's default avault store."""
     from config.credential_fields import validate_system_key
@@ -13670,16 +13685,22 @@ def _system_credential_command(operation: str, key: str, data: bytes, home: Path
             # avault reads AVAULT_STORE before the option: a caller's own value must not matter.
             env = {name: value for name, value in env.items() if name.upper() not in {"AVAULT_HOME", "AVAULT_STORE"}}
             env["AVAULT_HOME"] = str(home)
-        proc = subprocess.run(
-            [launch.exec_path, *(["--store", "file", *args] if home is not None else _avault_args(args))],
-            input=data,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE if operation == 'unseal' else subprocess.DEVNULL,
-            cwd=launch.exec_dir,
-            env=env,
-            timeout=_AVAULT_TIMEOUT_SECONDS,
-            **isolated_subprocess_kwargs(),
-        )
+
+        def run():
+            return subprocess.run(
+                [launch.exec_path, *(["--store", "file", *args] if home is not None else _avault_args(args))],
+                input=data,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE if operation == 'unseal' else subprocess.DEVNULL,
+                cwd=launch.exec_dir,
+                env=env,
+                timeout=_AVAULT_TIMEOUT_SECONDS,
+                **isolated_subprocess_kwargs(),
+            )
+
+        proc = run()
+        if proc.returncode and home is not None and _take_back_key_home(home):
+            proc = run()
     except (OSError, subprocess.TimeoutExpired):
         raise AvaultError("system credential transport unavailable") from None
     if proc.returncode == _AVAULT_EXIT_AUTHORIZATION_REQUIRED:

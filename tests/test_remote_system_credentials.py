@@ -410,6 +410,43 @@ def test_remote_credentials_use_one_key_file_of_their_own(tmp_path, monkeypatch)
     assert launched == [(['system', operation, '--key'], str(tmp_path / 'ordinary'), True) for operation in ('seal', 'unseal')]
 
 
+@pytest.mark.parametrize('others_can_read', [True, False])
+def test_a_copied_key_file_is_taken_back_and_tried_once_more(tmp_path, monkeypatch, others_can_read):
+    """avault refuses a key others could read. Only that is mended, and only for this key file."""
+    monkeypatch.setattr(api, '_prepare_verified_avault_launch', lambda **kw: SimpleNamespace(exec_path='avault', exec_dir=str(tmp_path)))
+    home = tmp_path / 'remote-access'
+    home.mkdir()
+    (home / 'machine.key').write_bytes(b'fixture')
+    private = not others_can_read
+    launched, taken = [], []
+
+    def take_back(path):
+        nonlocal private
+        taken.append(path)
+        changed, private = not private, private or path.name == 'machine.key'
+        return changed
+
+    def run(command, **kwargs):
+        launched.append(command[-3])
+        return SimpleNamespace(returncode=0 if private and others_can_read else 1, stdout=b'opened', stderr=b'avault: master key mode is too open')
+
+    monkeypatch.setattr('core.private_fs.take_back', take_back)
+    monkeypatch.setattr(api.subprocess, 'run', run)
+    key = system.REMOTE_FIELDS[0].key
+    if others_can_read:
+        assert api._system_credential_command('unseal', key, b'{}', home) == b'opened'
+    else:
+        with pytest.raises(api.AvaultError):
+            api._system_credential_command('unseal', key, b'{}', home)
+    assert taken == [home, home / 'machine.key'] and len(launched) == (2 if others_can_read else 1)
+    monkeypatch.setattr(api, '_avault_store_args', lambda: [])
+    private = False
+    launched.clear(), taken.clear()
+    with pytest.raises(api.AvaultError):
+        api._system_credential_command('unseal', 'sys.im.slack.default.bot_token', b'{}')
+    assert len(launched) == 1 and not taken
+
+
 SPLIT = {'v': 1, 'signing_key': 'new-signing-key', 'filing_key': 'fixture-session_secret', 'filing_key_verifies_until': 0}
 
 
