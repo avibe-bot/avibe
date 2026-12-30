@@ -2274,6 +2274,49 @@ async def test_interrupted_native_search_emits_immediately_and_only_web_projects
         assert live == [stored]
 
 
+@pytest.mark.parametrize("handback", [True, False], ids=["hub-replay-409", "provider-400"])
+async def test_explicit_search_refusal_survives_restart(engine, session, tmp_path, published, handback):
+    """MH-HOSTED-VIBEY-005: a fresh runtime sees the repair even without Hub capability or thread memory."""
+    import httpx
+    from modules.agents.vibey.models import registry_providers
+    from tests.agent_core.ai import test_hosted_replay as replay
+    from tests.agent_core.ai.test_search_history_recovery import SEARCH_ERROR
+
+    sent = []
+    served = {"provider": "test-provider", "api": "anthropic", "model": "test-model", "source": replay.SOURCE}
+
+    def gateway(request):
+        sent.append(json.loads(request.content))
+        if len(sent) == 2:
+            if handback:
+                # The Hub learned the refusal under its current wire stamp. A new release need not have it.
+                harness.controller.hub_hosted_tools["web_search"]["replay"] = "unsupported"
+                return httpx.Response(409, json=replay._hosted_unsupported(aspect="replay"))
+            return httpx.Response(400, json=replay._anthropic_refusal(SEARCH_ERROR, via_gateway=True))
+        body = replay._searched_and_answered() if len(sent) == 1 else replay._sse("anthropic", replay._ANSWERED["anthropic"])
+        return httpx.Response(200, headers={"content-type": "text/event-stream", "x-avibe-served-hop": json.dumps(served)}, text=body)
+
+    for inputs in (("search", "follow up"), ("after restart",)):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
+            harness = _Harness(engine, tmp_path, "telegram", [], providers=registry_providers(media_loader=None, client=client))
+            harness.controller.hub_source_id = replay.SOURCE
+            harness.controller.hub_hosted_tools = {"web_search": {
+                "native": "assumed", "declaration": {"type": "web_search_20250305", "name": "web_search"},
+                "include": [], "replay": "assumed",
+            }}
+            for prompt in inputs:
+                await harness.agent.handle_message(harness.request(prompt))
+                assert not harness.controller.terminals[-1]["is_error"]
+
+    assert len(sent) == 4
+    assert replay.RESULT in replay._history_items("anthropic", sent[1])
+    assert sent[1].get("thread") == {"type": "create"}  # A speculative send must not consume the reason.
+    for body in sent[2:]:
+        assert replay.RESULT not in replay._history_items("anthropic", body)
+        assert "https://avibe.bot/r" in json.dumps(body) and "sig-account-a" in json.dumps(body)
+        assert body["tools"] == sent[1]["tools"]
+
+
 @pytest.mark.parametrize("output", ["text", "thinking", "tool", "complete-tool", "search"])
 @pytest.mark.parametrize("refusal", ["prefill", "encrypted"])
 @pytest.mark.parametrize("again", [False, True])
@@ -2339,7 +2382,7 @@ async def test_search_history_repair_after_partial_output_does_not_republish_or_
     assert tuple(rows[:len(original)]) == original
     partials = [row.message for row in rows if row.kind == "response" and row.message.stop_reason == "error"]
     assert partials == []
-    assert not any(row.kind == "replay_refusal" for row in rows)  # No new persisted shape; rollback remains readable.
+    assert sum(row.kind == "replay_refusal" for row in rows) == int(refusal == "encrypted")
     assert not any("partial answer" in line for line in harness.controller.im_client.sent)
     assert sum("next release" in line for line in harness.controller.im_client.sent) == (0 if again else 1)
     with engine.connect() as conn:
@@ -7329,12 +7372,13 @@ async def test_a_stream_that_drops_after_thinking_alone_gets_provider_retry_then
     ('hang', [300], 'answered'), ('always_400', [300], 'answered'), ('admitted', [300], 'answered'),
     ('headers_only', [300], 'answered'), ('always_silent', [300, 600], 'cut_again'),
     ('retry_error', [300], 'failed'), ('slow', [], 'answered'), ('ping', [], 'answered'),
+    ('free_slot', [], 'answered'), ('connection', [], 'answered'), ('early_ping', [], 'answered'),
     ('refused_403', [300], 'answered'), ('slow_then_403', [300], 'answered'),
     ('slow_then_dead', [300, 300], 'answered'), ('dead_then_slow', [300, 300, 600], 'answered'),
     ('cooling_peer', [300], 'answered'), ('fast_backup', [300], 'answered'),
 ])
 async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, continuation_policy, monkeypatch,
-                                         shape, stops, ending):
+                                         shape, stops, ending, caplog):
     """MH-RUNTIME-013: even an admitted retry has a deadline; a silent cut gets one patient retry."""
     import time
     from aiohttp import web
@@ -7404,11 +7448,11 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
         start = network_time()
         response = web.StreamResponse(headers={'Content-Type': 'text/event-stream'})
         try:
-            if shape in ('ping', 'headers_only'):
-                clock.advance(200)
+            if shape in ('ping', 'early_ping', 'headers_only'):
+                clock.advance(1 if shape == 'early_ping' else 200)
                 await response.prepare(incoming)
                 await asyncio.wait_for(reading.wait(), 2)
-                if shape == 'ping':
+                if shape in ('ping', 'early_ping'):
                     reading.clear()
                     await response.write(b': ping\n\n')
                     await asyncio.wait_for(reading.wait(), 2)  # next read: ping received
@@ -7420,9 +7464,9 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
                 await response.write(b'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n')
                 await response.write(b'data: {"error":{"type":"invalid_request_error","message":"failed"}}\n\n')
                 return response
-            if shape == 'slow':
+            if shape in ('slow', 'free_slot', 'connection'):
                 clock.advance(290)
-            elif (index == 1 and shape != 'ping') or shape in ('always_silent', 'always_400') or shape in routes:
+            elif (index == 1 and shape not in ('ping', 'early_ping')) or shape in ('always_silent', 'always_400') or shape in routes:
                 if shape == 'cooling_peer':
                     # A concurrent Turn put the sibling in backoff half a second
                     # earlier. Its timer must not drive this request's wait.
@@ -7445,12 +7489,33 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
             raise
 
     try:
-        async with loopback_engine(tmp_path, service, respond) as (adapter, _):
+        async with loopback_engine(tmp_path, service, respond) as (adapter, client):
             thinker = adapter.state_store.get_source(source.id).prefix
+            if shape in ('free_slot', 'connection'):
+                # Delay before admission or after it but before the loopback POST. No real minute-long wait.
+                owner = adapter if shape == 'free_slot' else client
+                invoke = owner.invoke
+
+                async def delayed(*args, **kwargs):
+                    clock.advance(59)
+                    await asyncio.sleep(0.01)
+                    assert 'waiting 60s' not in caplog.text
+                    clock.advance(1)
+                    await asyncio.sleep(0.01)
+                    return await invoke(*args, **kwargs)
+
+                monkeypatch.setattr(owner, 'invoke', delayed)
             run = asyncio.create_task(harness.agent.handle_message(request))
             await run
     finally:
         await gateway.close()
+    warnings = [r.getMessage() for r in caplog.records if 'waiting 60s for first byte' in r.getMessage()]
+    if shape == 'early_ping':
+        assert not warnings  # A heartbeat is a byte even when the first model output is late.
+    elif shape in ('admitted', 'free_slot', 'connection', 'always_silent', 'headers_only'):
+        phase = shape if shape in ('free_slot', 'connection') else 'provider_first_byte'
+        attempt = 2 if shape == 'admitted' else 1
+        assert warnings == [f'Vibey waiting 60s for first byte: source={source.id} attempt={attempt} waiting_for={phase}']
     if shape == 'cooling_peer':
         assert clock.delays == [1] and calls == [thinker, thinker]
     if shape in routes:
@@ -7509,8 +7574,8 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
         assert row['cuts'] == 0
         record, = (await harness.context_rows())[-1].payload['cache']['stream_requests']
         hop, = record['hops']
-        assert hop['first_byte_ms'] == (200000 if shape == 'ping' else 290000)
-        assert hop['first_output_ms'] == (400000 if shape == 'ping' else 290000)
+        assert hop['first_byte_ms'] == {'ping': 200000, 'early_ping': 1000}.get(shape, 290000)
+        assert hop['first_output_ms'] == {'ping': 400000, 'early_ping': 201000}.get(shape, 290000)
 
 
 @pytest.mark.parametrize("protocol", ["openai_chat", "google"])

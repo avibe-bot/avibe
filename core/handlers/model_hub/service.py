@@ -9442,9 +9442,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         generation: int | None = None
         asked_pasts = self._pasts_to_ask(source, request) if backend != "vibey" else frozenset()
 
+        wait = getattr(request, "vibey_stream", None)
+
         def admitted(value: int, listed: bool) -> None:
             nonlocal generation
             generation = value
+            if wait is not None:
+                wait.waiting_for = "connection"
             if on_admitted is not None:
                 on_admitted(value, listed)
 
@@ -9470,6 +9474,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         async def invoke_and_meter_bodyless() -> tuple[InvokeHandle, Optional[RawCallOutcome]]:
             nonlocal acquired_handle
+            if wait is not None:
+                wait.watch_first_byte(source.id)
             try:
                 handle = await self._invoke_admitted(
                     source=source,
@@ -9490,6 +9496,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             except InvokeCancelledError as cancelled:
                 await meter_observed(cancelled.observed, None)
                 raise
+            finally:
+                if wait is not None:
+                    wait.stop_watching()
             acquired_handle = handle
             if handle.stream is not None:
                 # The body is the gateway's to forward, so the tokens in it are the

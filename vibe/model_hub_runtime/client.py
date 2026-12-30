@@ -820,7 +820,7 @@ class EngineClient:
                 callback()
 
         trace_configs: list[aiohttp.TraceConfig] = []
-        if on_request_sent is not None or prepare_startup_retry is not None:
+        if on_request_sent is not None or prepare_startup_retry is not None or wait is not None:
             # CPA resolves the route as soon as it reads the body, while a
             # config write only applies after its 150ms reload debounce, so a
             # body written to the loopback socket precedes any route removal.
@@ -829,6 +829,9 @@ class EngineClient:
             trace = aiohttp.TraceConfig()
 
             async def request_sent(*_args: Any) -> None:
+                if wait is not None:
+                    # The local engine owns the upstream connection. We only see its first response chunk.
+                    wait.waiting_for = "provider_first_byte"
                 consume_request_sent()
 
             trace.on_request_chunk_sent.append(request_sent)
@@ -953,7 +956,8 @@ class EngineClient:
                 display_spool = None
                 try:
                     await _await_engine_io(
-                        _read_response_into(response.content, error_body, max_bytes=bound),
+                        _read_response_into(response.content, error_body, max_bytes=bound,
+                                            on_first=wait.stop_watching if wait is not None else None),
                         timeout=self.timeout,
                     )
                     observed_payload = await _observe_buffered_protocol_response_async(
@@ -1092,6 +1096,7 @@ class EngineClient:
                 )
             first_received = True
             if wait is not None:
+                wait.stop_watching()
                 hop['first_byte_ms'] = round((time.monotonic() - started) * 1000)
             if not stream:
                 buffered_body = _StreamPrelude()
@@ -2360,9 +2365,12 @@ async def _read_response_into(
     target: _StreamPrelude,
     *,
     max_bytes: int | None = None,
+    on_first: Callable[[], None] | None = None,
 ) -> None:
     received = 0
     while chunk := await content.read(_STREAM_CHUNK_BYTES):
+        if not received and on_first is not None:
+            on_first()
         received += len(chunk)
         if max_bytes is not None and received > max_bytes:
             # Stop reading: what is past the bound is never written anywhere.

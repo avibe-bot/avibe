@@ -269,6 +269,11 @@ async def _silent(*_: Any, **__: Any) -> None:
 MAX_REFUSAL_RESOLVES = 2
 
 
+# A v1 replay_refusal key disjoint from actual Source identities (sha256:...). An older reader
+# ignores it rather than disabling *live* hosted exchanges or rejecting an unknown payload kind.
+_SEARCH_HISTORY = "search-history:"
+
+
 @dataclass
 class _Refusals:
     """A run's refusals and changed-request recovery (``vibey-hosted-tools.md`` §3.5).
@@ -292,9 +297,17 @@ class _Refusals:
     rules: set[tuple[Optional[str], str, Optional[str]]] = field(default_factory=set)
     opaque: set[tuple[Optional[str], str]] = field(default_factory=set)
     unsaved: dict[Optional[str], list[str]] = field(default_factory=dict)
-    # A guarded compatibility trial is not permanent capability evidence. Keep it within this run, not in a new
-    # on-disk payload vocabulary that older releases cannot load after a rollback.
     search_history: set[Optional[str]] = field(default_factory=set)
+
+    @classmethod
+    def restored(cls, refused: frozenset[tuple[Optional[str], str]]) -> _Refusals:
+        result = cls()
+        for identity, kind in refused:
+            if kind == "hosted" and identity and identity.startswith(_SEARCH_HISTORY):
+                result.search_history.add(identity.removeprefix(_SEARCH_HISTORY))
+            else:
+                result.opaque.add((identity, kind))
+        return result
 
     def answer(self, refusal: Refusal, trial: ImageTrial | None = None) -> Optional[Literal["resolve", "portable", "same"]]:
         """How the next attempt answers ``refusal``, counted; None when the refusal stands as the error."""
@@ -306,11 +319,17 @@ class _Refusals:
                 return None
             self.image_retries += 1
             return "same"
-        if refusal.kind == "search_history":
-            if refusal.source_identity in self.search_history:
-                return None
-            self.search_history.add(refusal.source_identity)
-            return "same"
+        # A pinned Hub request sees the named web_search/replay handback (409), not the upstream 400.
+        # Preserve the handback's fresh resolution; its capability evidence is wire-version scoped.
+        handback = (refusal.kind == "pin_unavailable" and refusal.tool == "web_search" and refusal.aspect == "replay")
+        if refusal.kind == "search_history" or handback:
+            identity = refusal.source_identity
+            new_history = identity not in self.search_history
+            self.search_history.add(identity)
+            if new_history and identity and (handback or "hosted" in refusal.payloads):  # Not a guarded prefill trial.
+                self.unsaved[_SEARCH_HISTORY + identity] = ["hosted"]
+            if not handback:
+                return "same" if new_history else None
         if refusal.kind == "opaque_refused":
             fresh = [kind for kind in refusal.payloads if (refusal.source_identity, kind) not in self.opaque]
             if not fresh:
@@ -678,7 +697,7 @@ class Agent:
             preparing._carry_projection = epoch
             preparing._checkpoint_lengths = lengths
             preparing._last_model_at = clocks
-            preparing._refusals = _Refusals(opaque=set(projection.opaque_refused))
+            preparing._refusals = _Refusals.restored(projection.opaque_refused)
             if preparing.context is not None:
                 now = preparing.context.clock()
                 preparing.context = replace(preparing.context, clock=lambda: now)
@@ -968,7 +987,7 @@ class Agent:
                     self._turn_inputs = pins or set()
                 self._attempts = []
                 # The Session's earlier opaque refusals hold from this run's first request.
-                self._refusals = _Refusals(opaque=set(projection.opaque_refused))
+                self._refusals = _Refusals.restored(projection.opaque_refused)
                 loaded = True
                 system = self.system
                 self._run_tools = dict(self._tools)
