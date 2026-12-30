@@ -518,6 +518,7 @@ def test_mail_round_commit_classifies_sealed_session_rotation_as_unpaired(
     monkeypatch.setattr(mail_exchange, 'open_generation', lambda _conn: 'gen-1')
     monkeypatch.setattr(mail_exchange, 'pairing_retired', lambda _conn, **_kw: False)
     monkeypatch.setattr(mail_exchange, 'reset_in_progress', lambda: False)
+    monkeypatch.setattr(mail_exchange.mail_goes_up, 'can', lambda *_a: False)
     monkeypatch.setattr(mail_exchange, 'PeerMailStore',
                         lambda store, binding, label: SimpleNamespace(store=store, binding=binding, local_label=label))
     monkeypatch.setattr(mail_exchange, 'MailStore', lambda *_a, **_kw: SimpleNamespace())

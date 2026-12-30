@@ -207,10 +207,11 @@ def test_whatever_the_command_claims_the_service_looks_itself(send, small, monke
     assert code == 1 and '"a.txt" is among Avibe\'s own data, which goes to nobody.' in said
 
 
-def test_asleep_it_says_what_it_said_before(send, small, monkeypatch):
+def test_put_to_sleep_again_nothing_is_written(send, small, monkeypatch):
+    """Should a version ever have to close it."""
     monkeypatch.setattr(mail_goes_up, "OPEN", False)
     code, said = send("a.txt", a_txt=b"x")
-    assert code == 1 and "--subject and --file are for ordinary mail; a letter to another Avibe has only its text." in said
+    assert code == 1 and said.startswith("Not sent: ") and _letters(send.up) == []
 
 
 assert json and os

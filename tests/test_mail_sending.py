@@ -980,8 +980,8 @@ def test_a_time_far_ahead_closes_the_way_for_a_month_at_most(out):
         assert mail_sending.word(conn)["ask_until"] <= (out.relay.now + timedelta(days=31)).isoformat()
 
 
-def test_subject_and_files_are_for_ordinary_mail(out):
-    assert "are for ordinary mail" in out.shell("Two", "send", "alice@one", "--subject", "x", text="hello")[1]
+def test_a_subject_is_for_ordinary_mail(out):
+    assert "--subject is for ordinary mail" in out.shell("Two", "send", "alice@one", "--subject", "x", text="hello")[1]
 
 
 def test_whoever_closes_the_mailbox_or_unpairs_ends_what_is_on_its_way(out):
