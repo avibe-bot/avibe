@@ -7,7 +7,7 @@
 import { BecomePartnerDialog, type BecomePartnerStage } from '@/components/workbench/bots/BecomePartnerDialog';
 import { RemoveBotDialog } from '@/components/workbench/bots/RemoveBotDialog';
 import { ProjectsPage } from '@/components/workbench/ProjectsPage';
-import { notePartnerSessions, type Bot } from '@/lib/bots';
+import type { Bot } from '@/lib/bots';
 import type { TopicPlace, TopicRowData } from '@/lib/topicList/types';
 
 import { frames, type FrameSpec, type FrameStep } from '../../frame';
@@ -181,32 +181,19 @@ const ROW = 'role=button[name="{t:bots.fromChat.menu}"]';
 const FIELD = '[data-become-partner] input';
 const CONFIRM = '[data-become-partner] >> role=button[name="{t:bots.fromChat.confirm}"]';
 
-const knowing = (fixtures: WorkbenchFixtures) => notePartnerSessions(fixtures.bots ?? []);
 const onPhone = (name: string, title: string, fixtures: WorkbenchFixtures, click: FrameStep[] = [], route = chatRoute()): FrameSpec => ({
   name, title, ...PHONE, status: 'shipped', route, fixtures, click: click.length ? click : undefined, wait: click.length ? 400 : undefined,
-  render: () => {
-    knowing(fixtures);
-    return chatPhone();
-  },
+  render: () => chatPhone(),
 });
 const onDesk = (name: string, title: string, fixtures: WorkbenchFixtures, click: FrameStep[] = []): FrameSpec => ({
   name, title, ...DESK, status: 'shipped', route: chatRoute(), fixtures, click: click.length ? click : undefined, wait: click.length ? 400 : undefined,
-  render: () => {
-    knowing(fixtures);
-    return withChatProviders(<DesktopScreen />);
-  },
+  render: () => withChatProviders(<DesktopScreen />),
 });
-const list = (name: string, title: string, stage: Stage): FrameSpec => {
-  const fixtures = workbenchFixtures(anyLanguage, shell(stage));
-  const page = phoneShell('/projects', <ProjectsPage />);
-  return {
-    name, title, width: 390, height: 1000, status: 'shipped', route: '/projects', fixtures,
-    render: () => {
-      knowing(fixtures);
-      return page();
-    },
-  };
-};
+const list = (name: string, title: string, stage: Stage): FrameSpec => ({
+  name, title, width: 390, height: 1000, status: 'shipped', route: '/projects',
+  fixtures: workbenchFixtures(anyLanguage, shell(stage)),
+  render: phoneShell('/projects', <ProjectsPage />),
+});
 const asking = (name: string, title: string, stage: BecomePartnerStage, bots?: Bot[]): FrameSpec => ({
   name, title, ...PHONE, status: 'shipped', route: chatRoute(), fixtures: chatOf('chat', bots ? { bots } : {}),
   render: () => (

@@ -1118,3 +1118,131 @@ def test_promoted_partner_im_ordering_matter_waits_and_bot_checkpoint_dir(servic
         assert matters._session_of(conn, bot.handle) is None
     assert _bot_directory_for_session(sid) is None
 
+
+def test_job_watch_privacy_redacts_promoted_partner_before_and_after_removal(service, home):
+    """Codex R6 P1: Watch command privacy applies to promoted partners' kept IDs both while active and after removal."""
+    import asyncio
+
+    from core.agent_core.messages import AssistantMessage, Origin, ToolCallBlock
+    from core.agent_core.tools.jobs import _call_job_id, call_instance
+    from storage import job_watch_privacy, messages_service
+    from storage.agent_transcript import SQLiteTranscriptStore
+    from storage.background_failure_notices import WATCH_TARGET_METADATA_KEY
+    from storage.models import messages as messages_table, run_definitions
+    from vibe.authorization import AuthorizationContext
+
+    proj_dir = home / "watch-priv-proj"
+    proj_dir.mkdir()
+    owner = AuthorizationContext(is_remote=False, subject="owner", instance_role="owner")
+    viewer = AuthorizationContext(is_remote=True, subject="viewer-1", instance_role="viewer")
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, "proj_wpriv", "WatchPrivProj", str(proj_dir))
+        sid = _create_chat(conn, scope_id=scope_id, workdir=str(proj_dir), title="Job Watch chat")["id"]
+
+    bot, _ = service.promote_chat(sid, display_name="WatcherPartner", authorization_context=owner)
+    now = "2026-12-30T15:30:00Z"
+
+    with service.engine.begin() as conn:
+        inp = messages_service.append(
+            conn,
+            scope_id=None,
+            session_id=sid,
+            platform="avibe",
+            author="user",
+            message_type="user",
+            text="run job",
+        )
+        conn.execute(update(messages_table).where(messages_table.c.id == inp["id"]).values(context_seq=1))
+
+    tstore = SQLiteTranscriptStore(service.engine)
+    entry = asyncio.run(
+        tstore.append_response(
+            sid,
+            AssistantMessage(
+                (ToolCallBlock("call_secret_1", "bash", {"command": "echo TOP_SECRET_TOKEN"}),),
+                Origin("anthropic", "anthropic", "claude-sonnet-4-5"),
+                "tool_use",
+            ),
+            final=False,
+        )
+    )
+    raw_target = {
+        "kind": "job",
+        "speaks_by_send": True,
+        "response_id": entry.row_id,
+        "response_seq": entry.context_seq,
+        "tool_call_id": "call_secret_1",
+    }
+    call = call_instance({**raw_target, "session_id": sid})
+    assert call is not None
+    raw_target["job_id"] = _call_job_id(call)
+    meta = {WATCH_TARGET_METADATA_KEY: raw_target}
+    with service.engine.begin() as conn:
+        conn.execute(
+            run_definitions.insert().values(
+                id="watch_partner_job_1",
+                definition_type="watch",
+                name="bg-job",
+                session_id=sid,
+                session_policy="existing",
+                enabled=True,
+                metadata_json=json.dumps(meta),
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    def _load_watch_row(conn):
+        raw = conn.execute(
+            select(run_definitions.c.metadata_json).where(run_definitions.c.id == "watch_partner_job_1")
+        ).scalar_one()
+        return {"id": "watch_partner_job_1", "session_id": sid, "shell_command": "", "metadata": json.loads(raw)}
+
+    # While promoted: Viewer gets shell_command=None and stripped watch_target; Owner gets the real command.
+    with service.engine.connect() as conn:
+        v_row = _load_watch_row(conn)
+        job_watch_privacy.owner_command(conn, [v_row], viewer)
+        assert v_row["shell_command"] is None
+        assert set(v_row["metadata"][WATCH_TARGET_METADATA_KEY]) == {"kind", "job_id", "speaks_by_send"}
+
+        o_row = _load_watch_row(conn)
+        job_watch_privacy.owner_command(conn, [o_row], owner)
+        assert o_row["shell_command"] == "echo TOP_SECRET_TOKEN"
+
+    # After returning to the shared Project: partner-era Watch stays stamped partner_private & hidden from Viewer!
+    service.remove_bot(bot.handle, authorization_context=owner)
+    with service.engine.connect() as conn:
+        v_after = _load_watch_row(conn)
+        assert v_after["metadata"][WATCH_TARGET_METADATA_KEY].get("partner_private") is True
+        job_watch_privacy.owner_command(conn, [v_after], viewer)
+        assert v_after["shell_command"] is None
+        assert "partner_private" not in v_after["metadata"][WATCH_TARGET_METADATA_KEY]
+
+        o_after = _load_watch_row(conn)
+        job_watch_privacy.owner_command(conn, [o_after], owner)
+        assert o_after["shell_command"] == "echo TOP_SECRET_TOKEN"
+
+
+def test_promoting_background_chat_with_runtime_anchor_passes_ensure_home(service, home):
+    """Codex R6 P2: promoting a standalone background chat normalizes runtime_* session_anchor to sid."""
+    from storage.models import agent_sessions
+
+    workdir = str(home / "bg-anchor-work")
+    (home / "bg-anchor-work").mkdir()
+    with service.engine.begin() as conn:
+        created = _create_chat(conn, scope_id=None, workdir=workdir, title="Background task chat", visibility="background")
+        sid = created["id"]
+        conn.execute(
+            update(agent_sessions)
+            .where(agent_sessions.c.id == sid)
+            .values(session_anchor="runtime_bg_12345")
+        )
+
+    bot, _ = service.promote_chat(sid, display_name="BgPartner")
+    with service.engine.connect() as conn:
+        anchor = conn.execute(select(agent_sessions.c.session_anchor).where(agent_sessions.c.id == sid)).scalar_one()
+        assert anchor == sid
+    ensured = service.ensure_home(bot)
+    assert ensured["id"] == sid
+    assert ensured["session_anchor"] == sid
+

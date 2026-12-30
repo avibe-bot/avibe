@@ -2,7 +2,7 @@
 import json
 import logging
 
-from storage.agent_session_rows import is_bot_session_id
+from storage.agent_session_rows import is_bot_session, is_bot_session_id, may_be_bot_session
 from storage.background_failure_notices import WATCH_TARGET_METADATA_KEY, watch_job_target
 
 
@@ -26,13 +26,42 @@ def _owner(context):
     return manages(context)
 
 
-def project(row, context=None):
+def _session_is_partner_for_watch(sid, *, conn=None) -> bool:
+    if conn is not None:
+        return is_bot_session(conn, sid)
+    try:
+        from config import paths
+        from storage.db import get_cached_sqlite_engine
+
+        db_path = paths.get_sqlite_state_path()
+        if not db_path.is_file():
+            return False
+        engine = get_cached_sqlite_engine(db_path, read_only=True)
+        if not may_be_bot_session(engine, sid):
+            return False
+        with engine.connect() as ro:
+            return is_bot_session(ro, sid)
+    except Exception:
+        return True
+
+
+def project(row, context=None, *, conn=None):
     """A partner's command can hold what it says in a room somebody else may not read. An ordinary Session says all of it in its own
     chat, which who sees this row may read. A row that names no Session is a partner's, for all we know;
     a topic runs nothing, and its jobs stand under its partner's id."""
     meta, sid = row.get('metadata'), row.get('session_id')
     target = watch_job_target(meta)
-    if target and target.get('speaks_by_send') and (not sid or is_bot_session_id(sid)) and not _owner(context):
+    if (
+        target
+        and target.get('speaks_by_send')
+        and not _owner(context)
+        and (
+            not sid
+            or is_bot_session_id(sid)
+            or target.get('partner_private') is True
+            or _session_is_partner_for_watch(sid, conn=conn)
+        )
+    ):
         return {**row, 'shell_command': None, 'metadata': without_command(meta)}
     return row
 
@@ -44,7 +73,7 @@ def owner_command(conn, rows, context):
         target = watch_job_target(row.get('metadata'))
         if not target or not target.get('speaks_by_send'):
             continue
-        projected = project(row, context)
+        projected = project(row, context, conn=conn)
         if projected is not row:
             row.update(projected)
             continue

@@ -1128,7 +1128,7 @@ class BotService:
                 previous_project_id=origin_project_id,
                 pinned=bool(row["pinned"]),
                 kept_workdir=kept_workdir,
-                session_anchor=str(row["session_anchor"] or "").strip() or sid,
+                session_anchor=sid,
                 raw_metadata=row["metadata_json"],
                 was_empty=False,
             )
@@ -1338,6 +1338,18 @@ class BotService:
                                    AND (d.room_id IS NOT NULL OR d.id LIKE 'topic:%')
                              )
                          )""",
+                    (bot.session_id,),
+                )
+                conn.exec_driver_sql(
+                    """UPDATE run_definitions
+                       SET metadata_json = json_set(
+                           metadata_json,
+                           '$.watch_target.partner_private', json('true')
+                       )
+                       WHERE definition_type = 'watch'
+                         AND session_id = ?
+                         AND json_valid(metadata_json)
+                         AND json_type(metadata_json, '$.watch_target.speaks_by_send') = 'true'""",
                     (bot.session_id,),
                 )
                 conn.execute(
