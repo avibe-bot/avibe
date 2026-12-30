@@ -430,11 +430,24 @@ def _windows_generation_fixture(tmp_path_factory):
         check=True,
     )
     site_packages = gen_venv / "Lib" / "site-packages"
-    pth_lines = [str(ROOT), *site.getsitepackages()]
+    (site_packages / "_avibe_test_desktop_hook.py").write_text(
+        "import os\n"
+        "if os.environ.get('VIBE_TEST_DESKTOP_REFUSE') == '1':\n"
+        "    import vibe.restart_supervisor as _rs\n"
+        "    def _refuse(launcher=None):\n"
+        "        log = os.environ.get('TEST_DESKTOP_PLAN_LOG')\n"
+        "        if log:\n"
+        "            with open(log, 'a', encoding='utf-8') as fh:\n"
+        "                fh.write(str(launcher) + '\\n')\n"
+        "        return None, 'desktop refused'\n"
+        "    _rs.desktop_restart_plan = _refuse\n",
+        encoding="utf-8",
+    )
+    pth_lines = [str(ROOT), *site.getsitepackages(), "import _avibe_test_desktop_hook"]
     (site_packages / "avibe_repo.pth").write_text("\n".join(pth_lines) + "\n", encoding="utf-8")
 
     gen_python = gen_venv / "Scripts" / "python.exe"
-    # Prove the staged venv's python.exe -I -B can actually import verified_service_running
+    # Prove the staged venv's python.exe -I -B can actually import both interfaces
     # so negative cases below can never pass by accidental import failure.
     probe = subprocess.run(
         [
@@ -442,7 +455,11 @@ def _windows_generation_fixture(tmp_path_factory):
             "-I",
             "-B",
             "-c",
-            "from vibe.runtime import verified_service_running; assert callable(verified_service_running)",
+            (
+                "from vibe.runtime import verified_service_running; "
+                "from vibe.restart_supervisor import desktop_restart_plan; "
+                "assert callable(verified_service_running) and callable(desktop_restart_plan)"
+            ),
         ],
         capture_output=True,
         text=True,
@@ -466,6 +483,7 @@ def _windows_generation_fixture(tmp_path_factory):
         "starting-phase",
         "other-home",
         "switched-launcher",
+        "desktop-refused",
     ],
 )
 def test_powershell_running_service_restart_prompt(tmp_path, shell, case, _windows_generation_fixture):
@@ -479,6 +497,7 @@ def test_powershell_running_service_restart_prompt(tmp_path, shell, case, _windo
     runtime_home.mkdir()
     other_home = tmp_path / "other-home"
     other_home.mkdir()
+    desktop_plan_log = tmp_path / "desktop-plan.log"
 
     candidate = _windows_generation_fixture
     stable_bin = home / ".local" / "bin"
@@ -492,7 +511,7 @@ def test_powershell_running_service_restart_prompt(tmp_path, shell, case, _windo
     lock_fh = None
     locked = False
     try:
-        if case in {"running", "starting-phase", "other-home", "switched-launcher"}:
+        if case in {"running", "starting-phase", "other-home", "switched-launcher", "desktop-refused"}:
             (runtime_home / "runtime").mkdir(parents=True, exist_ok=True)
             phase = "starting" if case == "starting-phase" else "running"
             lock_fh = (runtime_home / "runtime" / "service.lock").open("a+", encoding="utf-8")
@@ -528,10 +547,14 @@ exit 0
             HOME=str(home),
             TEST_CANDIDATE=str(candidate),
             TEST_LAUNCHER=str(stable_launcher),
+            TEST_DESKTOP_PLAN_LOG=str(desktop_plan_log),
             PYTHONPATH=str(tmp_path / "ignored-pythonpath"),
             VIRTUAL_ENV=r"C:\should\be\cleared",
         )
         env.pop("PYTHONHOME", None)
+        env.pop("VIBE_TEST_DESKTOP_REFUSE", None)
+        if case == "desktop-refused":
+            env["VIBE_TEST_DESKTOP_REFUSE"] = "1"
         if case == "other-home":
             env["AVIBE_HOME"] = str(other_home)
         else:
@@ -562,9 +585,16 @@ exit 0
     )
     if case == "running":
         assert normalized.count(notice) == 1, combined
+        assert "Run 'vibe' to start the setup wizard" not in normalized, combined
+        assert "Configure your Slack app tokens" not in normalized, combined
+        assert "Quick commands:" in normalized, combined
     else:
         assert notice not in normalized, combined
         assert "vibe restart" not in normalized, combined
+        assert "Run 'vibe' to start the setup wizard" in normalized, combined
+        assert "Configure your Slack app tokens" in normalized, combined
+        if case == "desktop-refused":
+            assert desktop_plan_log.read_text(encoding="utf-8").splitlines() == [str(stable_launcher)]
         if case == "fresh":
             assert not (runtime_home / "runtime" / "service.lock").exists()
         if case == "other-home":

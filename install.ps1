@@ -1142,7 +1142,8 @@ function Test-AvibeServiceRunning {
             $env:AVIBE_HOME = $runtimeHome
             $probe = Invoke-NativeCommand -FilePath $python -Arguments @(
                 "-I", "-B", "-c",
-                "import sys; from vibe.runtime import verified_service_running; sys.exit(0 if verified_service_running() else 1)"
+                "import sys; from vibe.runtime import verified_service_running; sys.exit(1) if not verified_service_running() else None; from vibe.restart_supervisor import desktop_restart_plan; sys.exit(0 if desktop_restart_plan(sys.argv[1])[1] is None else 1)",
+                $launcher
             )
             return [bool]$probe.Success
         } finally {
@@ -1165,12 +1166,13 @@ function Write-NextSteps {
     if ($serviceRunning) {
         Write-Host ""
         Write-Warning "Avibe is still running. Run 'vibe restart' to switch to the newly installed version; work in progress will be interrupted."
+    } else {
+        Write-Host ""
+        Write-Host "Next steps:" -ForegroundColor Blue
+        Write-Host "  1. Run 'vibe' to start the setup wizard"
+        Write-Host "  2. Configure your Slack app tokens in the web UI"
+        Write-Host "  3. Enable channels and start chatting with AI agents"
     }
-    Write-Host ""
-    Write-Host "Next steps:" -ForegroundColor Blue
-    Write-Host "  1. Run 'vibe' to start the setup wizard"
-    Write-Host "  2. Configure your Slack app tokens in the web UI"
-    Write-Host "  3. Enable channels and start chatting with AI agents"
     Write-Host ""
     Write-Host "Quick commands:" -ForegroundColor Blue
     Write-Host "  vibe          - Start Avibe (service + web UI)"

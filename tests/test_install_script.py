@@ -141,7 +141,25 @@ def _write_fake_uv(path: Path, uv_log: Path) -> None:
         " + 'entrypoints = [{ name = \"vibe\", install-path = '"
         " + json.dumps(sys.argv[2]) + ' }]\\n')"
     )
-    probe_runner = f"import sys; sys.path.insert(0, {str(REPO_ROOT)!r}); exec(sys.argv[1], {{}})"
+    probe_source = (
+        "import os, sys\n"
+        f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+        "code = sys.argv[1]\n"
+        "sys.argv = ['-c', *sys.argv[2:]]\n"
+        "if os.environ.get('VIBE_TEST_DESKTOP_REFUSE') == '1':\n"
+        "    import vibe.restart_supervisor as rs\n"
+        "    def _refuse(launcher=None):\n"
+        "        log = os.environ.get('VIBE_TEST_DESKTOP_PLAN_LOG')\n"
+        "        if log:\n"
+        "            with open(log, 'a', encoding='utf-8') as fh:\n"
+        "                fh.write(str(launcher) + '\\n')\n"
+        "        return None, 'desktop refused'\n"
+        "    rs.desktop_restart_plan = _refuse\n"
+        "exec(code, {})\n"
+    )
+    # As with activation_driver, keep embedded Python on one line so the
+    # surrounding shell script and its here-doc terminators dedent together.
+    probe_runner = f"exec({probe_source!r})"
     _write_executable(
         path,
         f"""\
@@ -368,10 +386,12 @@ def _write_fake_uv(path: Path, uv_log: Path) -> None:
             cat > "$fixture_bin/python" <<'PYWRAP'
         #!/usr/bin/env bash
         if [ -n "${{VIBE_TEST_PROBE_LOG:-}}" ]; then
-            printf 'probe|%s|%s|%s|%s|%s|%s\\n' "${{1:-}}" "${{2:-}}" "${{3:-}}" "${{AVIBE_HOME:-}}" "${{PYTHONPATH:-}}" "${{VIRTUAL_ENV:-}}" >> "$VIBE_TEST_PROBE_LOG"
+            printf 'probe|%s|%s|%s|%s|%s|%s|%s\\n' "${{1:-}}" "${{2:-}}" "${{3:-}}" "${{AVIBE_HOME:-}}" "${{PYTHONPATH:-}}" "${{VIRTUAL_ENV:-}}" "${{5:-}}" >> "$VIBE_TEST_PROBE_LOG"
         fi
         if [ "${{1:-}}" = "-I" ] && [ "${{2:-}}" = "-B" ] && [ "${{3:-}}" = "-c" ]; then
-            exec {shlex.quote(sys.executable)} -B -c {shlex.quote(probe_runner)} "$4"
+            code="$4"
+            shift 4
+            exec {shlex.quote(sys.executable)} -B -c {shlex.quote(probe_runner)} "$code" "$@"
         fi
         exit 2
         PYWRAP
@@ -1022,30 +1042,57 @@ def test_upgrade_restart_only_uses_the_installed_generation(tmp_path, case, monk
     "case",
     [
         "running",
+        "running-old-path",
+        "running-special-path",
+        "running-with-launch",
+        "fresh-with-launch",
+        "running-paired",
+        "fresh-paired",
         "fresh",
         "stale-lock",
         "starting-phase",
         "other-home",
         "with-restart",
-        "with-launch",
         "switched-launcher",
+        "desktop-refused",
         "probe-error",
     ],
 )
 def test_install_script_running_service_restart_prompt(tmp_path, case):
     import fcntl
 
-    home = tmp_path / "home"
+    home = (
+        tmp_path / "home with ' $x \\n dir"
+        if case == "running-special-path"
+        else tmp_path / "home"
+    )
     home.mkdir()
     tools = tmp_path / "bin"
     tools.mkdir()
+    old_pip_bin = tmp_path / "old-pip-bin"
+    old_pip_bin.mkdir()
     calls = tmp_path / "calls.log"
     probe_log = tmp_path / "probe.log"
+    desktop_plan_log = tmp_path / "desktop-plan.log"
     ignored_pypath = tmp_path / "ignored-pythonpath"
     ignored_pypath.mkdir()
     old = tmp_path / "old-vibe"
     _write_executable(old, '#!/bin/sh\necho old >> "$VIBE_TEST_CALL_LOG"\n')
-    _write_fake_uv(tools / "uv", tmp_path / "uv.log")
+
+    if case == "running-special-path":
+        _write_fake_uv(old_pip_bin / "uv", tmp_path / "uv.log")
+        _write_executable(old_pip_bin / "vibe", "#!/bin/sh\necho old-pip\n")
+        path_value = f"{old_pip_bin}:/usr/bin:/bin"
+        expected_launcher = home / ".local" / "bin" / "vibe"
+    elif case == "running-old-path":
+        _write_fake_uv(tools / "uv", tmp_path / "uv.log")
+        _write_executable(old_pip_bin / "vibe", "#!/bin/sh\necho old-pip\n")
+        path_value = f"{old_pip_bin}:{tools}:/usr/bin:/bin"
+        expected_launcher = tools / "vibe"
+    else:
+        _write_fake_uv(tools / "uv", tmp_path / "uv.log")
+        path_value = f"{tools}:/usr/bin:/bin"
+        expected_launcher = tools / "vibe"
 
     runtime_home = home / ".avibe"
     other_home = tmp_path / "other-avibe-home"
@@ -1053,11 +1100,12 @@ def test_install_script_running_service_restart_prompt(tmp_path, case):
     env = dict(
         os.environ,
         HOME=str(home),
-        PATH=f"{tools}:/usr/bin:/bin",
+        PATH=path_value,
         VIBE_INSTALL_SKIP_NODE="1",
         VIBE_INSTALL_SKIP_SHOW_RUNTIME="1",
         VIBE_TEST_CALL_LOG=str(calls),
         VIBE_TEST_PROBE_LOG=str(probe_log),
+        VIBE_TEST_DESKTOP_PLAN_LOG=str(desktop_plan_log),
         VIBE_TEST_GENERATION_PYTHON="error" if case == "probe-error" else "real",
         PYTHONPATH=str(ignored_pypath),
         VIRTUAL_ENV="/should/be/cleared",
@@ -1065,10 +1113,29 @@ def test_install_script_running_service_restart_prompt(tmp_path, case):
     env.pop("AVIBE_HOME", None)
     env.pop("UV_TOOL_BIN_DIR", None)
     env.pop("PYTHONHOME", None)
+    env.pop("AVIBE_PAIRING_KEY", None)
+    env.pop("AVIBE_PAIRING_BACKEND_URL", None)
+    env.pop("VIBE_TEST_DESKTOP_REFUSE", None)
+
+    running_cases = {
+        "running",
+        "running-old-path",
+        "running-special-path",
+        "running-with-launch",
+        "running-paired",
+    }
+    lock_cases = running_cases | {
+        "starting-phase",
+        "other-home",
+        "with-restart",
+        "switched-launcher",
+        "desktop-refused",
+        "probe-error",
+    }
 
     lock_fh = None
     try:
-        if case in {"running", "starting-phase", "other-home", "with-restart", "with-launch", "switched-launcher", "probe-error"}:
+        if case in lock_cases:
             (runtime_home / "runtime").mkdir(parents=True)
             if case == "with-restart":
                 (runtime_home / "config").mkdir(parents=True)
@@ -1091,12 +1158,16 @@ def test_install_script_running_service_restart_prompt(tmp_path, case):
             env["AVIBE_HOME"] = str(other_home)
         if case == "switched-launcher":
             env["VIBE_TEST_SWITCH_AFTER_ACTIVATION"] = str(old)
+        if case == "desktop-refused":
+            env["VIBE_TEST_DESKTOP_REFUSE"] = "1"
+        if case in {"running-paired", "fresh-paired"}:
+            env["AVIBE_PAIRING_KEY"] = "test-pair-key"
 
         extra_arg = (
             " --restart"
             if case == "with-restart"
             else " --launch"
-            if case == "with-launch"
+            if case in {"running-with-launch", "fresh-with-launch"}
             else ""
         )
         result = _run(f"bash {shlex.quote(str(INSTALL_SCRIPT))}{extra_arg}", cwd=tmp_path, env=env)
@@ -1106,32 +1177,68 @@ def test_install_script_running_service_restart_prompt(tmp_path, case):
 
     combined = result.stdout + result.stderr
     assert result.returncode == 0, combined
-    notice = (
-        "Avibe is still running. Run 'vibe restart' to switch to the newly installed version; "
-        "work in progress will be interrupted."
-    )
     assert "/secret/" not in combined
 
-    if case == "running":
-        assert combined.count(notice) == 1
-        assert probe_log.read_text(encoding="utf-8").splitlines() == [f"probe|-I|-B|-c|{runtime_home}||"]
-        assert not calls.exists() or "restart" not in calls.read_text(encoding="utf-8")
+    if case in {"running-old-path", "running-special-path"}:
+        quoted = "'" + str(expected_launcher).replace("'", "'\\''") + "' restart"
+        expected_notice = (
+            f"Avibe is still running. Run {quoted} to switch to the newly installed version; "
+            "work in progress will be interrupted."
+        )
     else:
-        assert notice not in combined
-        if case in {"stale-lock", "starting-phase"}:
-            assert probe_log.read_text(encoding="utf-8").splitlines() == [f"probe|-I|-B|-c|{runtime_home}||"]
+        expected_notice = (
+            "Avibe is still running. Run 'vibe restart' to switch to the newly installed version; "
+            "work in progress will be interrupted."
+        )
+
+    if case in running_cases:
+        assert combined.count(expected_notice) == 1, combined
+        assert probe_log.read_text(encoding="utf-8").splitlines() == [
+            f"probe|-I|-B|-c|{runtime_home}|||{expected_launcher}"
+        ]
+        if case in {"running-old-path", "running-special-path"}:
+            assert "Run 'vibe restart'" not in combined
+        if case == "running-with-launch":
+            assert calls.read_text(encoding="utf-8").splitlines() == ["launch"]
+            assert "Finish setup in the browser" not in combined
+            assert "Run 'vibe' to open the setup wizard" not in combined
+        elif case == "running-paired":
+            assert calls.read_text(encoding="utf-8").splitlines() == [
+                "remote pair test-pair-key --backend-url https://avibe.bot",
+                "start",
+            ]
+            assert "Open your avibe.bot URL" in combined
+        else:
+            assert not calls.exists() or "restart" not in calls.read_text(encoding="utf-8")
+            assert "Run 'vibe' to open the setup wizard" not in combined
+            assert "Quick commands:" in combined
+    else:
+        assert "Avibe is still running." not in combined
+        if case in {"stale-lock", "starting-phase", "desktop-refused"}:
+            assert probe_log.read_text(encoding="utf-8").splitlines() == [
+                f"probe|-I|-B|-c|{runtime_home}|||{expected_launcher}"
+            ]
         elif case == "probe-error":
             assert probe_log.read_text(encoding="utf-8").splitlines() == ["probe-error"]
         else:
             assert not probe_log.exists()
-        if case == "fresh":
+        if case == "desktop-refused":
+            assert desktop_plan_log.read_text(encoding="utf-8").splitlines() == [str(expected_launcher)]
+        if case in {"fresh", "fresh-with-launch", "fresh-paired"}:
             assert not (runtime_home / "runtime" / "service.lock").exists()
         if case == "other-home":
             assert not (other_home / "runtime" / "service.lock").exists()
         if case == "with-restart":
-            assert calls.read_text(encoding="utf-8").splitlines() == [f"restart {tools / 'vibe'}"]
-        elif case == "with-launch":
+            assert calls.read_text(encoding="utf-8").splitlines() == [f"restart {expected_launcher}"]
+        elif case == "fresh-with-launch":
             assert calls.read_text(encoding="utf-8").splitlines() == ["launch"]
+            assert "Finish setup in the browser" in combined
+        elif case == "fresh-paired":
+            assert calls.read_text(encoding="utf-8").splitlines() == [
+                "remote pair test-pair-key --backend-url https://avibe.bot",
+                "start",
+            ]
+            assert "Open your avibe.bot URL" in combined
         else:
             assert "Run 'vibe' to open the setup wizard" in combined
 
