@@ -360,7 +360,8 @@ class _SessionRuntime:
 _CALL_JOB_SLOT = "call_job_slot_v1"
 _DEVICE_ANSWER = (
     "For this device question only, check relevant records with tools, then give the complete verified answer "
-    "in one short spoken sentence when possible. Keep any necessary details."
+    "in one short spoken sentence when possible. Keep any necessary details. "
+    "If the user is only saying goodbye or needs no reply, use <silent>reason</silent>."
 )
 
 
