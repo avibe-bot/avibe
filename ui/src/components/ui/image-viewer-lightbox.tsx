@@ -6,7 +6,14 @@ import { TransformWrapper, TransformComponent, type ReactZoomPanPinchRef } from 
 
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogOverlay, DialogPortal, DialogTitle } from '@/components/ui/dialog';
+import { apiFetch } from '@/lib/apiFetch';
 import { handleMediaDownloadClick, mediaDownloadHref } from '@/lib/downloadMedia';
+import {
+  LARGE_MEDIA_THUMB_WIDTH,
+  isBrowserConvertibleImage,
+  toMediaMetaUrl,
+  toMediaThumbUrl,
+} from '@/lib/mediaUrls';
 import { useRouteSurfaceActive, useRouteSurfaceWindowEvent } from '@/lib/routeSurfaceActivity';
 import { useImageRetry } from '@/lib/useImageRetry';
 import { cn } from '@/lib/utils';
@@ -17,6 +24,18 @@ import { readMotionMs, releaseVelocity, trackGesture, useMotionPreference, type 
 // to white-on-translucent while still inheriting Button's sizing/focus/disabled
 // behavior instead of hand-rolling a <button>.
 const OVERLAY_BTN = 'bg-white/10 text-white hover:bg-white/20 hover:text-white';
+
+// Remember /meta format checks per media URL so paging back to a HEIC/AVIF
+// image whose original failed does not repeat the metadata lookup.
+const MAX_CONVERTIBLE_META_CACHE = 256;
+const convertibleMetaCache = new Map<string, boolean>();
+function rememberConvertibleMeta(metaUrl: string, convertible: boolean): void {
+  convertibleMetaCache.set(metaUrl, convertible);
+  if (convertibleMetaCache.size > MAX_CONVERTIBLE_META_CACHE) {
+    const oldest = convertibleMetaCache.keys().next().value;
+    if (oldest !== undefined) convertibleMetaCache.delete(oldest);
+  }
+}
 
 export type ImageViewerView = { src: string; gallery: string[] | null };
 
@@ -29,7 +48,59 @@ export const ImageViewerLightbox: React.FC<{
   const { t } = useTranslation();
   const src = view?.src ?? null;
   const routeSurfaceActive = useRouteSurfaceActive();
-  const { attempt: imageAttempt, onError: onImageError, onLoad: onImageLoad } = useImageRetry(src);
+  const convertedFallbackUrl = React.useMemo(() => {
+    if (!src) return null;
+    const candidate = toMediaThumbUrl(src, LARGE_MEDIA_THUMB_WIDTH);
+    return candidate !== src ? candidate : null;
+  }, [src]);
+  const metaUrl = React.useMemo(() => (src ? toMediaMetaUrl(src) : null), [src]);
+  const [fallbackSrc, setFallbackSrc] = React.useState<string | null>(null);
+  const usingConvertedFallback = Boolean(src && convertedFallbackUrl && fallbackSrc === src);
+  const displaySrc = usingConvertedFallback ? convertedFallbackUrl! : (src ?? '');
+  const metaAbortRef = React.useRef<AbortController | null>(null);
+
+  React.useEffect(() => {
+    setFallbackSrc(null);
+    return () => {
+      metaAbortRef.current?.abort();
+      metaAbortRef.current = null;
+    };
+  }, [src]);
+
+  // While displaying the converted fallback, stop retrying the unreadable original.
+  const {
+    attempt: imageAttempt,
+    onError: onRetryError,
+    onLoad: onRetryLoad,
+  } = useImageRetry(usingConvertedFallback ? null : src);
+
+  const onImageLoad = React.useCallback(() => {
+    if (!usingConvertedFallback) onRetryLoad();
+  }, [usingConvertedFallback, onRetryLoad]);
+
+  const onImageError = React.useCallback(() => {
+    if (!src || usingConvertedFallback) return;
+    onRetryError();
+    if (!convertedFallbackUrl || !metaUrl) return;
+    const cached = convertibleMetaCache.get(metaUrl);
+    if (cached === true) {
+      setFallbackSrc(src);
+      return;
+    }
+    if (cached === false) return;
+    metaAbortRef.current?.abort();
+    const controller = new AbortController();
+    metaAbortRef.current = controller;
+    void apiFetch(metaUrl, { signal: controller.signal, headers: { Accept: 'application/json' } })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((meta: { name?: string; content_type?: string; ext?: string } | null) => {
+        if (controller.signal.aborted || !meta) return;
+        const convertible = isBrowserConvertibleImage(meta.name, meta.content_type, meta.ext);
+        rememberConvertibleMeta(metaUrl, convertible);
+        if (convertible) setFallbackSrc(src);
+      })
+      .catch(() => {});
+  }, [src, usingConvertedFallback, onRetryError, convertedFallbackUrl, metaUrl]);
   // Controls the zoom/pan transform (wired to the desktop +/- buttons). The
   // wrapper is keyed on ``src`` so paging to another image remounts it back to 1x.
   const transformRef = React.useRef<ReactZoomPanPinchRef>(null);
@@ -421,9 +492,9 @@ export const ImageViewerLightbox: React.FC<{
                     the stage; zooming scales the image into the full area. */}
                 <TransformComponent wrapperStyle={{ width: '90vw', height: '90vh', cursor: 'grab' }}>
                   <img
-                    key={imageAttempt}
+                    key={usingConvertedFallback ? 'converted' : imageAttempt}
                     ref={imgRef}
-                    src={src}
+                    src={displaySrc}
                     alt=""
                     onLoad={onImageLoad}
                     onError={onImageError}

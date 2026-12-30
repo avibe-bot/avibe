@@ -25,7 +25,12 @@ import {
   previewRenderKind,
 } from '@/lib/filePreview';
 import { FIT_VIEW, type ImageView, clampPan, maxScale, oneToOneScale, toggleScale, zoomPercent, zoomToPoint } from '@/lib/imageZoom';
-import { toMediaPreviewUrl } from '@/lib/mediaUrls';
+import {
+  LARGE_MEDIA_THUMB_WIDTH,
+  isBrowserConvertibleImage,
+  toMediaPreviewUrl,
+  toMediaThumbUrl,
+} from '@/lib/mediaUrls';
 import { shouldRenderPdfPages } from '@/lib/pdfPreview';
 import { useLatestRef } from '@/lib/useLatestRef';
 
@@ -106,7 +111,7 @@ export const FilePreview: React.FC<FilePreviewProps> = React.memo(({
 
   if (!kind) return <Centered className={className}>{t('preview.unsupported')}</Centered>;
   if (kind === 'image')
-    return source.url ? <ImageBody src={source.url} name={source.name} className={className} onDownload={onDownload} onLoadState={onLoadState} /> : <Centered className={className}>{t('preview.failed')}</Centered>;
+    return source.url ? <ImageBody src={source.url} name={source.name} mime={source.mime} ext={source.ext} className={className} onDownload={onDownload} onLoadState={onLoadState} /> : <Centered className={className}>{t('preview.failed')}</Centered>;
   if (kind === 'audio' || kind === 'video')
     return source.url ? <MediaView key={source.url} kind={kind} src={source.url} className={className} onLoadState={onLoadState} /> : <Centered className={className}>{t('preview.failed')}</Centered>;
   if (kind === 'pdf')
@@ -207,8 +212,24 @@ const ImageZoomToolbar: React.FC<{
 });
 ImageZoomToolbar.displayName = 'ImageZoomToolbar';
 
-const ImageBody: React.FC<{ src: string; name?: string; className?: string; onDownload?: () => void; onLoadState?: (loaded: boolean) => void }> = React.memo(({ src, name, className, onDownload, onLoadState }) => {
+const ImageBody: React.FC<{
+  src: string;
+  name?: string;
+  mime?: string | null;
+  ext?: string | null;
+  className?: string;
+  onDownload?: () => void;
+  onLoadState?: (loaded: boolean) => void;
+}> = React.memo(({ src, name, mime, ext, className, onDownload, onLoadState }) => {
   const { t } = useTranslation();
+  const fallbackSrc = React.useMemo(() => {
+    if (!isBrowserConvertibleImage(name, mime, ext)) return null;
+    const candidate = toMediaThumbUrl(src, LARGE_MEDIA_THUMB_WIDTH);
+    return candidate !== src ? candidate : null;
+  }, [src, name, mime, ext]);
+  const [fallbackForSrc, setFallbackForSrc] = React.useState<string | null>(null);
+  const usingFallback = fallbackSrc !== null && fallbackForSrc === src;
+  const activeSrc = usingFallback ? fallbackSrc : src;
   const [status, setStatus] = React.useState<'loading' | 'ready' | 'error'>('loading');
   useReportLoadState(onLoadState, status === 'ready' ? true : status === 'error' ? false : null);
   const [view, setView] = React.useState<ImageView>(FIT_VIEW);
@@ -229,9 +250,20 @@ const ImageBody: React.FC<{ src: string; name?: string; className?: string; onDo
     // A cached image can finish before this effect (including StrictMode replay).
     // Do not overwrite its already-delivered load event with a permanent spinner.
     const image = imgRef.current;
-    setStatus(image?.complete ? (image.naturalWidth > 0 ? 'ready' : 'error') : 'loading');
+    if (image?.complete) {
+      if (image.naturalWidth > 0) {
+        setStatus('ready');
+      } else if (fallbackSrc && fallbackForSrc !== src) {
+        setFallbackForSrc(src);
+        setStatus('loading');
+      } else {
+        setStatus('error');
+      }
+    } else {
+      setStatus('loading');
+    }
     setView(FIT_VIEW);
-  }, [src]);
+  }, [activeSrc, src, fallbackSrc, fallbackForSrc]);
 
   // Read geometry straight from the DOM on every gesture, so zoom/pan stays correct after the shell
   // (e.g. the Preview window) is resized with no stored size to go stale. ``offsetWidth/Height`` are
@@ -347,7 +379,14 @@ const ImageBody: React.FC<{ src: string; name?: string; className?: string; onDo
     const m = measure();
     if (m) setOneToOne(m.one);
   }, [measure]);
-  const handleError = React.useCallback(() => setStatus('error'), []);
+  const handleError = React.useCallback(() => {
+    if (fallbackSrc && fallbackForSrc !== src) {
+      setFallbackForSrc(src);
+      setStatus('loading');
+      return;
+    }
+    setStatus('error');
+  }, [fallbackSrc, fallbackForSrc, src]);
 
   if (status === 'error') return <Centered className={clsx('!bg-[#0c0c0f]', className)}>{t('preview.failed')}</Centered>;
 
@@ -368,8 +407,9 @@ const ImageBody: React.FC<{ src: string; name?: string; className?: string; onDo
       >
         {status === 'loading' && <div className="absolute inset-0 grid place-items-center text-[12px] text-muted">{t('common.loading')}</div>}
         <img
+          key={activeSrc}
           ref={imgRef}
-          src={src}
+          src={activeSrc}
           alt={name || ''}
           onLoad={handleLoad}
           onError={handleError}

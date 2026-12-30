@@ -7,6 +7,9 @@ const entry = (name: string, size = 100) => ({ kind: 'file', name, size });
 describe('File Browser open classification', () => {
   it.each([
     ['photo.png', 'image'],
+    ['photo.avif', 'image'],
+    ['photo.heic', 'image'],
+    ['photo.heif', 'image'],
     ['voice.wav', 'audio'],
     ['clip.mp4', 'video'],
     ['document.pdf', 'pdf'],
