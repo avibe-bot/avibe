@@ -7,18 +7,24 @@ when the letter was written. How much of it has gone is there for the page alone
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+import os
+import shutil
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
-from core import mail_friends
+from core import mail, mail_enclosed, mail_files, mail_friends, mail_html, mail_paths, mail_sources
+from core.mail import MailError
 from core.mail_sources import Source
+from core.private_fs import ensure_private_directory
+from core.ulid import ulid
 from storage.models import mail_friend_work as work, mail_outbox as outbox
 
 KIND, STATE = "goes_up", "files"
 OPEN = False  # Asleep, until what goes up can also come down.
 TRIED_FOR = timedelta(days=7)
+COPIED = 25_000_000  # Bytes of all files of a letter together. Above that they stay where they are.
 
 
 @dataclass(frozen=True)
@@ -48,6 +54,84 @@ class Row:
     def source(self, n: int) -> Source:
         each = self.said["files"][n]
         return Source(each["path"], each["size"], each["sha256"], tuple(each["sums"]))
+
+
+def summed(paths) -> list[dict]:
+    """In the partner's own process: a large file takes minutes, and no call to the service may. Nothing of it is believed there without being looked at."""
+    if len(paths) > mail_enclosed.MOST:
+        raise MailError("too_many_files", limit=mail_enclosed.MOST)
+    found, room = [], mail_enclosed.BYTES
+    for path in paths:
+        found.append(asdict(mail_sources.take(path, room)))
+        room -= found[-1]["size"]
+    return found
+
+
+def _source(said: dict) -> Source:
+    try:
+        source = Source(said["path"], said["size"], said["sha256"], tuple(said["sums"]))
+        sound = (said.keys() == {"path", "size", "sha256", "sums"} and os.path.isabs(source.path) and type(source.size) is int and 0 <= source.size <= mail_enclosed.BYTES
+                 and len(source.sums) == max(1, -(-source.size // mail_sources.PIECE)) and all(type(each) is str and len(each) == 43 for each in (source.sha256, *source.sums)))
+    except (KeyError, TypeError):
+        sound = False
+    if not sound:
+        raise MailError("invalid_request")
+    return source
+
+
+def _copied(uid: str, source: Source, name: str) -> Source:
+    """What his card shows and what goes up is this copy, and it is what was summed: compared while it is made."""
+    path = mail_files.root() / uid / name
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600), "wb") as file:
+        for place in range(len(source.sums)):
+            file.write(mail_sources.read(source, place))
+    return replace(source, path=str(path))
+
+
+def pack(store: mail.MailStore, config, said: list[dict], body: str, folder: str) -> tuple[Parcel, str, dict]:
+    """The files of a letter and its text as it is signed, before the letter is written: off the controller's loop and before any lock. The third is what the
+    partner has to hear beside, as for an ordinary mail. Who does not write the letter calls ``unpack``."""
+    from core.mail_sending import _apart, _called, _own_name
+    from vibe import mail_pieces
+
+    sources = [_source(each) for each in said]
+    if len(sources) > mail_enclosed.MOST:
+        raise MailError("too_many_files", limit=mail_enclosed.MOST)
+    if sum(source.size for source in sources) > mail_enclosed.BYTES:
+        raise MailError("files_too_large", limit=mail_enclosed.BYTES)
+    if not mail_pieces.ready(config.agents.avault.cli_path):
+        raise MailError("vault_too_old")
+    paths = [source.path for source in sources]
+    with store._connection(history=True) as conn:
+        called = _called(conn, paths, most=mail_enclosed.MOST)
+    used: set[str] = set()
+    names = [_apart(_own_name(path, called), used) for path in paths]
+    settled = mail_paths.settle(mail_html.clean(body), "", [mail_paths.Enclosed(name, _own_name(path, called), path) for name, path in zip(names, paths)], folder)
+    text = mail_enclosed.written(settled.text, [mail_enclosed.Enclosed(name, source.size, source.sha256) for name, source in zip(names, sources)])
+    uid = ulid(mail._now())
+    try:
+        if sum(source.size for source in sources) <= COPIED:
+            ensure_private_directory(mail_files.root())
+            ensure_private_directory(mail_files.root() / uid)
+            sources = [_copied(uid, source, name) for source, name in zip(sources, names)]
+        else:
+            for source in sources:
+                mail_sources.read(source, 0)  # That it may go is asked here too, and that it still is what was summed.
+    except BaseException:
+        unpack(uid)
+        raise
+    return Parcel(uid, tuple(names), tuple(sources)), text, dict(code_lines=list(settled.code)) if settled.code else {}
+
+
+def unpack(uid: str) -> None:
+    shutil.rmtree(mail_files.root() / uid, ignore_errors=True)
+
+
+def program(names) -> str | None:
+    """The first that could run by itself. It goes to his own Avibes and to contacts, never to strangers."""
+    from core.mail_sending import KINDS
+
+    return next((name for name in names if "." in name and name.rpartition(".")[2].lower() in KINDS), None)
 
 
 def keep(conn, scope: dict, parcel: Parcel, now: datetime) -> None:

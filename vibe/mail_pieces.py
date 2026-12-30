@@ -56,6 +56,17 @@ class Piece:
         return dict(letter_id=self.letter_id, file_sha256=self.sha256, piece_index=self.place, piece_count=self.count, file_len=self.size)
 
 
+def ready(configured_path: str | None) -> bool:
+    """Whether the avault here can do this at all. Letters go on with an older one."""
+    from core.avault_verification import AvaultVerificationError, prepare_verified_avault_launch
+
+    try:
+        prepare_verified_avault_launch(configured_path=configured_path or "avault", min_version=AVAULT_MAIL_PIECES_MIN_VERSION)
+    except (AvaultVerificationError, OSError, ValueError, RuntimeError):
+        return False
+    return True
+
+
 def _ask(configured_path: str, operation: str, head: dict[str, Any], body: bytes) -> tuple[dict[str, Any], bytes]:
     encoded = json.dumps(head, separators=(",", ":"), allow_nan=False).encode("ascii")
     if len(encoded) > 4096 or not _AT_ONCE.acquire(timeout=_SECONDS):
