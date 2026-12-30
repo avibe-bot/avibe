@@ -13,6 +13,7 @@ from core.inbox_events import bus
 from storage import message_deliveries as store, message_reactions, messages_service, seen_messages
 from storage.messages_service import TRANSCRIPT_TYPES, spec_for
 from storage.rooms import heard_id, person_of, shown_id
+from storage.background_turn_runs import run_update_event_transaction
 from storage.db import get_cached_sqlite_engine
 from tests.agent_core.fakes import FakeTool, ToolResult, assistant
 from tests import test_partner_topic_talk as topics
@@ -474,7 +475,7 @@ async def test_a_reset_leaves_the_eyes_only_on_what_still_waits(chats, ends):
     assert [_eyes(engine, chat) for chat in (ANA, topic, waits)] == [("main", "over"), ("one", "over"), ("waits", "waits")]
 
 
-def test_a_sign_costs_no_message(chats, caplog):
+def test_a_sign_costs_no_message(chats, management_http, caplog):  # noqa: F811
     """MESSAGE-DELIVERY-347: The record is damaged. The message is taken all the same, and so is taking it back."""
     engine, topic = chats  # noqa: F811
     with engine.begin() as conn:
@@ -482,9 +483,32 @@ def test_a_sign_costs_no_message(chats, caplog):
         conn.exec_driver_sql("UPDATE runtime_records SET payload_json='broken' WHERE id=?", ("seen:" + topic,))
         row = wait_here(conn, topic, "two")
         assert store.retire_queued(conn, ANA, row["id"])
+        row = wait_here(conn, topic, "three")
+    assert management_http()("DELETE", f"/api/sessions/{topic}/queue/{shown_id(row['id'])}").get_json() == {"removed": True}
     with engine.connect() as conn:
         assert [each["text"] for each in store.list_queued(conn, ANA)] == ["one"]
     assert "where the eyes stand" in caplog.text
+
+
+@pytest.mark.parametrize("stopped, stands", [(False, "over"), (True, "waits")])
+async def test_a_receipt_that_comes_after_the_end_of_its_turn(chats, ends, stopped, stands):
+    """MESSAGE-DELIVERY-347: It had been put into the Turn, and only now is that known. The end of the Turn was looked at
+    before. What a Stop kept from being read waits again."""
+    engine, topic = chats  # noqa: F811
+    turn, ids = await _heard(engine, [(topic, "first")])
+    await seen.inputs_went_out(engine, ids, _now())
+    with engine.begin() as conn:
+        second = wait_here(conn, topic, "second")
+        assert store.open_steer_attempt(conn, second["id"], expected_version=second["version"], turn_id=turn, attempt_id="late", expected_native_turn_id="native")
+    if stopped:
+        assert _settle(engine, turn, {"origin": "person_stop"})
+    else:
+        assert end(engine, turn)
+    ends(turn=turn)
+    assert _eyes(engine, topic) == ("second", "waits")
+    with run_update_event_transaction(engine) as conn:
+        assert store.materialize_steer_acceptance(conn, leader_delivery_id=second["id"], expected_attempt_id="late", turn_id=turn, evidence={"kind": "accepted"})
+    assert _eyes(engine, topic) == ("second", stands) and (topic in _standing(engine)) is (stands == "waits")
 
 
 @pytest.mark.parametrize("kind, event, answers", [

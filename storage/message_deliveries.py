@@ -2722,6 +2722,8 @@ def materialize_steer_acceptance(
     _materialize_browser_custody(conn, target_turn, accepted)
     if target_turn.get("state") == "terminal":
         carry_accepted_inputs(conn, target_turn, accepted, late=True)
+        with seen_messages.aside(conn):  # What its end means for a message was asked before this one was known to be in it.
+            seen_messages.turn_over(conn, target_turn["session_id"], turn_id)
     if successors:
         accepted[0]['_successors'] = successors
     return accepted

@@ -17300,7 +17300,10 @@ def sessions_queue_remove(session_id: str, message_id: str):
             removed = message_deliveries.retire_reserved(conn, row["session_id"], message_id, reason="queue_remove")
         else:
             removed = message_deliveries.retire_queued_with_run(conn, row["session_id"], message_id)
-        eyes = seen_messages.points_at(conn, session_id) if removed else None
+        eyes = None
+        if removed:
+            with seen_messages.aside(conn):
+                eyes = seen_messages.points_at(conn, session_id)
     if removed:
         broker.publish("queue.updated", {"session_id": session_id})
         _publish_updated(engine, session_id, [eyes] if eyes else [])  # They are on the message before it again, as it stands now.
