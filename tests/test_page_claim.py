@@ -1,8 +1,10 @@
 """Remote access opened on Avibe's own page, by an Avibe that redeems an ordinary key too: the key goes to the browser that comes back."""
+import json
 import secrets
 
 import pytest
 
+from config import paths
 from tests.test_pairing_recovery import pairing_host as pairing_host
 from tests.test_personal_claims import (_assert_bad_return, _start, callback_proof, claim_peer as claim_peer,
                                         owner_browser as owner_browser)
@@ -72,6 +74,34 @@ def test_a_computer_of_the_same_name_may_be_this_one(claim_peer, page, sent):
         facts["replaces"] = {"computer": claim_peer.calls[0][1]["device_name"]}
     page.back("&return_token=" + TOKEN)
     assert page.ends("bound")["replaces_perhaps"] is True
+
+
+def test_the_token_of_the_return_is_written_nowhere(claim_peer, page, sent, caplog):
+    """It came in an address. The browser is sent on to one without it, and Avibe keeps it in memory alone."""
+    caplog.set_level("DEBUG")
+    _chosen(claim_peer)
+    token = "&return_token=" + TOKEN
+    answers = [page.back(token + token), page.back(token)]  # A refused return and the one that counts.
+    view = page.ends("bound")
+    assert [answer.status_code for answer in answers] == [303, 303] and all(answer.headers["Referrer-Policy"] == "no-referrer" for answer in answers)
+    logged = [record.getMessage() for record in caplog.records if not record.name.startswith("httpx")]  # That one is the browser here.
+    assert logged
+    said = "".join(logged) + json.dumps(view) + "".join(answer.headers["Location"] + answer.text for answer in answers)
+    assert TOKEN not in said
+    files = [file for file in paths.get_vibe_remote_dir().rglob("*") if file.is_file()]
+    assert files and not [file for file in files if TOKEN.encode() in file.read_bytes()]
+
+
+def test_opened_twice_or_gone_back_to_it_binds_once(claim_peer, page, sent):
+    _chosen(claim_peer)
+    token = "&return_token=" + TOKEN
+    first, twice = page.back(token), page.back(token)  # A second tab, or a browser that asks again.
+    view = page.ends("bound")
+    asked = len(claim_peer.calls)
+    late = page.back(token)  # Back in the browser, once it is bound.
+    assert [answer.status_code for answer in (first, twice, late)] == [303] * 3 and first.headers["Location"] == "/settings/remote-access"
+    assert page.ends("bound") == view and _bound() == "inst_A"
+    assert len(claim_peer.calls) == asked and len(sent.bodies) == 1  # One key, redeemed once.
 
 
 def test_a_new_name_comes_the_same_way(claim_peer, page):
