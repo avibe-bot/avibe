@@ -523,15 +523,48 @@ class Roster:
             return
         for sid in wanted:
             batch.assignments[sid] = None
-        best_by_sid: dict[str, tuple[str, str]] = {}
+        have: list[str] = []
         for chunk in _chunks(wanted, _IN_BATCH_SIZE):
-            for row in self.query(
-                "SELECT d.recipient_session_id, m.id, coalesce(m.delivered_at,m.created_at) at "
-                "FROM session_delegations d CROSS JOIN messages m "
-                f"WHERE d.recipient_session_id IN ({_placeholders(len(chunk))}) AND m.id=d.message_id",
-                *chunk,
-            ):
-                sid = row["recipient_session_id"]
+            have.extend(
+                row["recipient_session_id"]
+                for row in self.query(
+                    "SELECT DISTINCT recipient_session_id FROM session_delegations "
+                    "INDEXED BY ix_delegations_recipient_message "
+                    f"WHERE recipient_session_id IN ({_placeholders(len(chunk))})",
+                    *chunk,
+                )
+            )
+        if not have:
+            return
+        # Find the newest delegation message per recipient via covering indexes only
+        # (``ix_who_messages_legacy`` + ``ix_delegations_recipient_message``),
+        # avoiding full-history ``messages`` table lookups for busy coordinators.
+        # ``record_accepted_exchange`` records only accepted Harness messages
+        # (``author='harness', type='harness'``); ``_goal`` already adds latest
+        # ``user`` and ``annotation`` rows separately.
+        arm = (
+            "SELECT * FROM ("
+            "SELECT session_id, id, coalesce(delivered_at, created_at) AS at "
+            "FROM messages WHERE author='harness' AND session_id=? AND type='harness' "
+        )
+        exists_del = (
+            "AND EXISTS (SELECT 1 FROM session_delegations d "
+            "INDEXED BY ix_delegations_recipient_message "
+            "WHERE d.recipient_session_id=messages.session_id AND d.message_id=messages.id) "
+        )
+        sub_not_null = arm + "AND delivered_at IS NOT NULL " + exists_del + "ORDER BY delivered_at DESC, id DESC LIMIT 1)"
+        sub_null = arm + "AND delivered_at IS NULL " + exists_del + "ORDER BY created_at DESC, id DESC LIMIT 1)"
+        best_by_sid: dict[str, tuple[str, str]] = {}
+        for chunk in _chunks(have, max(1, _UNION_BATCH_SIZE // 2)):
+            subqueries: list[str] = []
+            params: list[str] = []
+            for sid in chunk:
+                subqueries.append(sub_not_null)
+                params.append(sid)
+                subqueries.append(sub_null)
+                params.append(sid)
+            for row in self.query(" UNION ALL ".join(subqueries), *params):
+                sid = row["session_id"]
                 cand = (row["at"], row["id"])
                 prev = best_by_sid.get(sid)
                 if prev is None or cand > prev:

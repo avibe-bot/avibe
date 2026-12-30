@@ -1463,3 +1463,41 @@ def test_who_set_when_card_and_detail_render(tmp_path, monkeypatch, capsys):
     })
     query_rendered = render({"query": "product", "sessions": [row], "bots": [bot_row], "remaining": 0})
     assert "when:" not in list_rendered and "when:" not in query_rendered
+
+
+def test_prefetch_assignments_uses_covering_indexes_without_messages_table_lookups(db):
+    """Latest assignment per recipient stays index-only across many historical senders."""
+    session(db, "coord")
+    for idx in range(40):
+        sender = f"sender_{idx:02d}"
+        session(db, sender)
+        mid = f"msg_del_{idx:02d}"
+        ts = f"2026-11-29T10:{idx:02d}:00Z"
+        message(db, "coord", mid, "harness", f"Task {idx:02d} " + ("x" * 16384), ts)
+        if idx % 2 == 0:
+            db.exec_driver_sql("UPDATE messages SET delivered_at=? WHERE id=?", (ts, mid))
+        db.exec_driver_sql(
+            "INSERT INTO session_delegations VALUES(?,?,?,'r','answered',NULL,?)",
+            (sender, "coord", mid, ts),
+        )
+    # Also seed a later delivered_at on an earlier id so acceptance order beats id order.
+    db.exec_driver_sql(
+        "UPDATE messages SET delivered_at='2026-11-29T11:55:00Z' WHERE id='msg_del_05'"
+    )
+
+    stmts: list[tuple[str, object]] = []
+    event.listen(db, "before_cursor_execute", lambda c, cu, s, p, *_: stmts.append((s, p)))
+    out = Roster(db, "coord", NOW).snapshot()
+    assert out["you"]["doing"].startswith("Task 05")
+
+    assign_stmts = [
+        (s, p)
+        for s, p in stmts
+        if "FROM messages" in s and "EXISTS (SELECT 1 FROM session_delegations" in s
+    ]
+    assert assign_stmts, "expected covering assignment lookup"
+    for sql, params in assign_stmts:
+        plan = [r[3] for r in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+        assert any("COVERING INDEX ix_who_messages_legacy" in step for step in plan), plan
+        assert any("COVERING INDEX ix_delegations_recipient_message" in step for step in plan), plan
+        assert not any("USING INDEX sqlite_autoindex_messages_1" in step for step in plan), plan
