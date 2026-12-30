@@ -41,8 +41,9 @@ const bot = (voice?: string): Bot => ({
   handle: 'cso', display_name: 'CSO', avatar: null, role: '', agent_name: 'cso', session_id: 'ses_cso',
   builtin: false, hide_details: true, ...(voice ? { voice } : {}),
 });
+const refresh = vi.fn(async () => undefined);
 const roster = (order: number) => ({
-  rosterReadOrder: order, afterWrite: async () => undefined, displayName: (each: Bot) => each.display_name,
+  rosterReadOrder: order, refresh, afterWrite: async () => undefined, displayName: (each: Bot) => each.display_name,
 }) as unknown as BotsState;
 
 function Settings({ of, canEdit }: { of: Bot; canEdit: boolean }) {
@@ -74,6 +75,7 @@ const openSheet = async () => { await act(async () => { fireEvent.click(row()!);
 
 beforeEach(() => {
   mocks.language = 'zh-CN';
+  refresh.mockClear();
   mocks.updateBot.mockReset().mockImplementation(async (_handle, { voice: id }) => bot(id));
   mocks.hardware.mockReset().mockResolvedValue({ installed: true, paired: true, binding: { confirmed: true } });
   vi.stubGlobal('Audio', FakeAudio);
@@ -137,8 +139,40 @@ describe('a partner has a voice of its own', () => {
     await tap(FENGYUE);
     expect(chosen()).toBe(HUAN);
     expect(voice(FENGYUE).textContent).toContain('bots.voice.unsaved');
-    await tap(NANCHUAN);
+    // It still speaks: the tap its row asks for tries again, and does not only stop it.
+    expect(speaking()).toBe(FENGYUE);
+    await tap(FENGYUE);
+    expect([speaking(), chosen()]).toEqual([FENGYUE, FENGYUE]);
     expect(document.body.textContent).not.toContain('bots.voice.unsaved');
+  });
+
+  it('is silent once closed, and a save that fails after that is not told at the next opening', async () => {
+    let refuse = () => {};
+    mocks.updateBot.mockImplementationOnce(() => new Promise((_resolve, reject) => { refuse = () => reject(new Error('away')); }));
+    render(page(bot(DEFAULT)));
+    await openSheet();
+    await tap(HUAN);
+    FakeAudio.last.pause.mockClear();
+    fireEvent.click(screen.getByText('common.close'));
+    expect(FakeAudio.last.pause).toHaveBeenCalled();
+    await act(async () => refuse());
+    expect(row()!.textContent).toContain('bots.voice.names.lingxin');
+    await openSheet();
+    expect([speaking(), chosen()]).toEqual([null, DEFAULT]);
+    expect(document.body.textContent).not.toContain('bots.voice.unsaved');
+  });
+
+  it('reads the list once more after saving: another device may have chosen while the answer was on its way', async () => {
+    let answer = () => {};
+    mocks.updateBot.mockImplementationOnce(() => new Promise((resolve) => { answer = () => resolve(bot(HUAN)); }));
+    const { rerender } = render(page(bot(DEFAULT)));
+    await openSheet();
+    await tap(HUAN);
+    rerender(page(bot(FENGYUE)));
+    await act(async () => answer());
+    expect(refresh).toHaveBeenCalledTimes(1);
+    rerender(page(bot(FENGYUE)));
+    expect(chosen()).toBe(FENGYUE);
   });
 
   it('is chosen all the same when its sample cannot be played', async () => {

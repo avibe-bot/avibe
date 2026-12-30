@@ -70,6 +70,22 @@ def test_bot_commands_print_json_envelopes(home, monkeypatch, capsys):
     assert (code, again["bot"]["session_id"]) == (0, "ses_cso")
 
 
+def test_a_bots_voice_is_changed_by_its_user_or_itself_as_its_model_is(home, monkeypatch, capsys):
+    from core.bots import BotService
+
+    with BotService() as service:
+        service.ensure_main_bot()
+        service.create_bot(display_name="CSO", handle="cso")
+    argv = ("bot", "update", "cso", "--voice", "xunanchuan_v3.1")
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_main")
+    code, refused = _run(monkeypatch, capsys, *argv)
+    assert (code, refused["code"]) == (1, "bot_model_is_users")
+    assert _run(monkeypatch, capsys, "bot", "show", "cso")[1]["bot"]["voice"] == "longanlingxin_v3.1"
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_cso")
+    code, updated = _run(monkeypatch, capsys, *argv)
+    assert (code, updated["bot"]["voice"]) == (0, "xunanchuan_v3.1")
+
+
 def test_bot_create_and_set_say_the_limit_to_the_agent_that_runs_them(home, monkeypatch, capsys):
     """The main Bot adding a colleague in conversation reads this refusal (bots.md D12)."""
     from core.bots import BotService

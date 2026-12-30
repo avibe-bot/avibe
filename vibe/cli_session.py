@@ -575,7 +575,7 @@ def _session_turn_running(conn, session_id: str, payload: dict) -> bool:
 
 
 def _bot_session_refusal(conn, session_id: str, caller_env=None) -> Optional[TaskCliError]:
-    """A Bot Session's model is its user's: only the user (no calling Agent Session) or that Bot itself changes it.
+    """A Bot's model and voice are its user's: only the user (no calling Agent Session) or that Bot itself changes it.
 
     This guards against one Agent changing another's Bot by mistake; it is not a security boundary.
     """
@@ -588,7 +588,7 @@ def _bot_session_refusal(conn, session_id: str, caller_env=None) -> Optional[Tas
     if not caller_session_id or caller_session_id == str(session_id):
         return None
     return cli.TaskCliError(
-        f"session '{session_id}' is a Bot's Session, and its model, effort, and speed are its user's choice",
+        f"session '{session_id}' is a Bot's Session, and its model, effort, speed, and voice are its user's choice",
         code="bot_model_is_users",
         hint=(
             "Only the user or that Bot itself changes them. Ask the user, or message the Bot with "

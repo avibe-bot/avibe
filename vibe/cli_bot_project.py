@@ -138,6 +138,12 @@ def cmd_bot_update(args):
             )
         with BotService() as service:
             caller = cli.caller_context_from_env()
+            if caller and "voice" in fields:
+                from vibe.cli_session import _bot_session_refusal
+
+                with service.engine.connect() as conn:
+                    if refusal := _bot_session_refusal(conn, service.get_bot(args.handle).session_id):
+                        raise refusal
             bot = service.update_bot(args.handle, caller_session_id=caller.session_id if caller else None, **fields)
         cli._print_cli_payload("bot", bot=_bot_cli_payload(bot))
         return 0

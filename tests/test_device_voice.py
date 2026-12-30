@@ -949,6 +949,37 @@ async def test_abort_cancels_pending_voice_capability(plugin, tmp_path, pending)
         await runner.cleanup()
 
 
+def test_each_box_speaks_in_the_voice_of_the_partner_it_is_open_with(monkeypatch, tmp_path):
+    from core.bots import BotService
+    from core.handlers.device_session import DeviceSessions
+    from storage.importer import ensure_sqlite_state
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    ensure_sqlite_state()
+    with BotService() as bots:
+        bots.ensure_main_bot()
+        bots.create_bot(display_name="Research", handle="research")
+        bots.update_bot("research", voice="xunanchuan_v3.1")
+        sessions = DeviceSessions(None, None, None)
+
+        def opened(box, bot, closed=False):
+            sessions.conversations[box] = SimpleNamespace(closed=closed, binding=SimpleNamespace(launch=box, bot=bot))
+
+        opened("kitchen", "main")
+        opened("desk", "research")
+        assert (sessions.voice("kitchen"), sessions.voice("desk")) == ("longanlingxin_v3.1", "xunanchuan_v3.1")
+        # A choice is heard with the next sentence, in the conversation that is open.
+        bots.update_bot("main", voice="longanhuan_v3.1")
+        assert sessions.voice("kitchen") == "longanhuan_v3.1"
+        # The box is given to another partner; then its conversation is over; then its partner is gone.
+        opened("kitchen", "research")
+        assert sessions.voice("kitchen") == "xunanchuan_v3.1"
+        opened("kitchen", "main", closed=True)
+        assert (sessions.voice("kitchen"), sessions.voice("unknown")) == (None, None)
+        bots.remove_bot("research")
+        assert sessions.voice("desk") is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["transcribe", "speech"])
 async def test_real_host_disconnect_cancels_cloud_audio(monkeypatch, action):
@@ -956,7 +987,7 @@ async def test_real_host_disconnect_cancels_cloud_audio(monkeypatch, action):
 
     started, cancelled, disconnected = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def pending_cloud(_config, actual_action, _value):
+    async def pending_cloud(_config, actual_action, _value, **_):
         assert actual_action == action
         started.set()
         try:

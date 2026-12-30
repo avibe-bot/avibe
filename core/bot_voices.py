@@ -9,12 +9,13 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-#: Id at the provider, and what it is called and like: for the CLI's help, in the order the page shows them.
+#: Id at the provider, and what it is called in English and like: for the CLI's help, in the order the page shows
+#: them. In Chinese they are 龙安欢, 龙安灵心, 龙安风悦 and 许南川.
 BOT_VOICES: Mapping[str, str] = {
-    "longanhuan_v3.1": "龙安欢, Huan: female, cheerful",
-    "longanlingxin_v3.1": "龙安灵心, Lingxin: female, gentle",
-    "longanfengyue_v3.1": "龙安风悦, Fengyue: female, even and natural",
-    "xunanchuan_v3.1": "许南川, Nanchuan: male, warm and deep",
+    "longanhuan_v3.1": "Huan: female, cheerful",
+    "longanlingxin_v3.1": "Lingxin: female, gentle",
+    "longanfengyue_v3.1": "Fengyue: female, even and natural",
+    "xunanchuan_v3.1": "Nanchuan: male, warm and deep",
 }
 DEFAULT_BOT_VOICE = "longanlingxin_v3.1"
 

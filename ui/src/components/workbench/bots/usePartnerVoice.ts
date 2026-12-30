@@ -25,7 +25,7 @@ export interface PartnerVoiceEntry {
  *  through the list is one choice after another, so they are saved in turn, and only the last one waiting. */
 function useVoiceChoice(bot: Bot | undefined) {
   const api = useApi();
-  const { rosterReadOrder = 0, afterWrite } = useBots();
+  const { rosterReadOrder = 0, refresh, afterWrite } = useBots();
   const [wish, setWish] = useState<string | null>(null);
   const [saved, setSaved] = useState<{ voice: string; order: number } | null>(null);
   const [unsaved, setUnsaved] = useState<string | null>(null);
@@ -53,7 +53,9 @@ function useVoiceChoice(bot: Bot | undefined) {
       if (!kept) setUnsaved(next);
     }
     saving.current = false;
-    void afterWrite();
+    // Another device may have chosen while this answer was on its way, and the read its event asked for may be
+    // over by now: one read after the answer settles which voice is in force.
+    void (refresh ?? afterWrite)();
   };
 
   const known = saved && saved.order > rosterReadOrder ? saved.voice : bot?.voice;
@@ -91,7 +93,7 @@ export function usePartnerVoice(bot: Bot | undefined, canEdit: boolean): { entry
   const language = appLanguageFor(i18n.resolvedLanguage ?? i18n.language);
   const inForce = BOT_VOICES.find((voice) => voice.id === chosen);
   return {
-    entry: { name: inForce ? t(`bots.voice.names.${inForce.key}`) : chosen, onOpen: canEdit ? () => setOpen(true) : undefined },
+    entry: { name: inForce ? t(`bots.voice.names.${inForce.key}`) : chosen, onOpen: canEdit ? () => { forget(); setOpen(true); } : undefined },
     sheet: canEdit ? {
       open,
       onOpenChange: (next) => {
@@ -115,8 +117,9 @@ export function usePartnerVoice(bot: Bot | undefined, canEdit: boolean): { entry
       onTap: (id) => {
         const voice = BOT_VOICES.find((each) => each.id === id);
         if (!voice) return;
-        // A tap on the one that speaks only stops it. Any other tap speaks and chooses.
-        if (player.playing === id) {
+        // A tap on the one that speaks only stops it, unless it was not saved: then its row asks for this tap.
+        // Any other tap speaks and chooses.
+        if (player.playing === id && chosen === id) {
           player.stop();
           return;
         }
