@@ -7,7 +7,7 @@
 // Every name, address and sentence of a person here is made up. 203.0.113.0/24 is an address range kept for
 // examples; the city beside it is made up too.
 import { useEffect, useState, type ReactNode } from 'react';
-import { Navigate, Route, Routes, useNavigate } from 'react-router-dom';
+import { Navigate, Route, Routes } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 
 import logo from '@/assets/logo.png';
@@ -102,7 +102,6 @@ function DevicesLab({ lab, self }: { lab: Lab; self: 'iphone' | 'host' }) {
   const { state, act } = lab;
   const { t } = useTranslation();
   const { showToast } = useToast();
-  const navigate = useNavigate();
   const [detail, setDetail] = useState<string | undefined>();
   const [view, setView] = useState<'page' | 'activity'>('page');
   const devices = devicesOf(state, self);
@@ -122,7 +121,11 @@ function DevicesLab({ lab, self }: { lab: Lab; self: 'iphone' | 'host' }) {
       guard={{ on: state.guard, justOn: state.guard && state.justOn ? { known: devices.filter((each) => each.kind !== 'host' && !each.waiting).length, passkey: state.passkey } : undefined }}
       onGuardChange={(on) => act({ type: 'guard', on, actor })}
       onDismissGuardNote={() => act({ type: 'dismissJustOn' })}
-      onMakePasskey={() => navigate('/vaults')}
+      // Staged: in the product this leads to where a passkey is made; here one tap stands for having made it.
+      onMakePasskey={() => {
+        act({ type: 'passkeyOwned', owned: true });
+        showToast('演示：通行密钥建好了', 'success');
+      }}
       onAnswerKnock={(_id, yes) => {
         setDetail(undefined);
         act({ type: 'answer', yes, actor, host: self === 'host', device: NEW_NAME });
