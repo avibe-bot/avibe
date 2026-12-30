@@ -107,6 +107,8 @@ UNHEARD_IN_A_ROOM = "[Nobody reads the final message. To say this where you were
 #: the memory, and the next Turn is the other way.
 FINAL_IS_SEEN = "in this Turn the user sees your final message"
 FINAL_IS_ITS_ANSWER = f"{FINAL_IS_SEEN}, and it is also the answer to this"
+#: To a Session in the background, whose chat nobody has before his eyes.
+FINAL_IS_THE_ANSWER = "in this Turn your final message is the answer to this"
 
 #: Row 11 — ``[Harness: ...]`` label for a CLI-dispatched input that has no address to answer.
 T11_CLI_INPUT_HEADER = "message {number} from the CLI. It has no address, so it cannot be answered."

@@ -75,6 +75,7 @@ ROOM_REFUSALS = {
     "room_no_live_turn_generic": "this partner can speak only while a Turn of it is running.",
     "room_background": "a command in the background cannot speak in {address}. Send it from the Turn itself.",
     "room_final_is_read": "in this Turn the user sees your final message, in {handle}. Say it in that message.",
+    "room_final_is_all": "in this Turn your final message is what counts. Say it in that message.",
     "todo_elsewhere": "the user's to-do list takes messages of your own rooms on the page only. Without --todo this one can go to {address}.",
     "room_stopped": "this Turn was stopped.",
     "room_archived": "{ended}. An answer {who} asked for still belongs in it: send it again with --reopen, and the topic comes back to them with it, unread. Anything else can rest.",
@@ -287,7 +288,7 @@ def _room_refusal_text(
     if code == "room_background":
         return ROOM_REFUSALS["room_background"].format(address=handle or addr)
     if code == "room_final_is_read":
-        return ROOM_REFUSALS["room_final_is_read"].format(handle=handle or addr)
+        return ROOM_REFUSALS["room_final_is_all" if data.get("background") else code].format(handle=handle or addr)
     if code == "todo_elsewhere":
         return ROOM_REFUSALS["todo_elsewhere"].format(address=name)
     if code == "room_stopped":

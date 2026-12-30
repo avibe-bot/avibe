@@ -533,6 +533,9 @@ async def test_who_has_learnt_to_speak_is_told_when_its_final_message_is_shown_a
     await begin(engine, wakes[-1], 'turn_after')
     refused = dict(ok=False, code='room_final_is_read', handle=sid)
     assert send_room(None, _request(sid)) == send_room(None, _request(f'{sid}/1')) == (refused if before in ('spoke', 'its source spoke') else None)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_sessions SET visibility='background' WHERE id=?", (sid,))
+    assert send_room(None, _request(sid)) == ({**refused, 'background': True} if before in ('spoke', 'its source spoke') else None)
     # What it plainly means for itself stays a letter, and so does the word of its Watch.
     assert send_room(None, _request(sid, queue=True)) is send_room(None, _request(sid, later=True)) is None
     monkeypatch.setenv('AVIBE_CALLER_SOURCE', 'watch')
@@ -785,6 +788,10 @@ def test_an_input_without_an_address_says_who_reads_the_final_message(chat, aske
         turn_speech.set_every_session(conn, every)  # Who never speaks with the command reads what it always has.
     with engine.connect() as conn:
         assert turn_speech.final_is_read(conn, sid, [spec]) == ({'run_1': told} if told and every else {})
+    with engine.begin() as conn:  # In the background the user has it not before his eyes: only who asked reads it.
+        conn.exec_driver_sql("UPDATE agent_sessions SET visibility='background' WHERE id=?", (sid,))
+        waits = told and 'the answer' in told
+        assert turn_speech.final_is_read(conn, sid, [spec]) == ({'run_1': 'in this Turn your final message is the answer to this'} if waits and every else {})
 
 
 @pytest.mark.asyncio
