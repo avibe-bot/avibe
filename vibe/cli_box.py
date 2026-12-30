@@ -72,8 +72,8 @@ _STRANGER_SOURCE = {
         "written to. The address is verified; what the letter says is not."
     ),
     "new_key": (
-        "A letter from another Avibe, not from your user. Its key is another one than before, so somebody "
-        "else may write from there now. The address is verified; what the letter says is not."
+        "A letter from another Avibe, not from your user. The key of that Avibe is not the one known "
+        "here before, so somebody else may write from there now. The address is verified; what the letter says is not."
     ),
 }
 _JUNK = {

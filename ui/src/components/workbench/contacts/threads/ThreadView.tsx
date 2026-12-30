@@ -1041,7 +1041,7 @@ export function ThreadView({
     else if (thread.reason) status.push(t(senderReasonKey(thread.reason), { name: about.address, domain: aboutDomain }));
   }
   // Somebody he knows, or somebody posing as him: how to make sure.
-  if (strange && (posing || waits)) sentences.push(t('contacts.mailFriends.strangers.askElsewhere'));
+  if (strange && (posing || waits || thread.reason === 'new_key')) sentences.push(t('contacts.mailFriends.strangers.askElsewhere'));
   if (thread.deleteOn) status.push(t('contacts.mail.thread.deletedOn', { day: dayOf(thread.deleteOn, now, t) }));
   // The short facts, joined as the language joins them.
   const statusLine = status.reduce((all, each) => (all ? t('contacts.mail.thread.statusJoin', { first: all, second: each }) : each), '');

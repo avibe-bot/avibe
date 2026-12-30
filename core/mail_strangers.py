@@ -94,7 +94,9 @@ class StrangerStore:
                 return Taken()
             peer, standing = self._pinned(conn, opened)
             there = directory if directory and directory.instance_id == opened.sender_id and directory.keys() == _keys(opened) else None
-            if standing == "ask" and there and mail_friends.observed(conn, self.binding, there, self.peers._friend(conn, opened.sender_id), mail._now()):
+            if standing == "ask" and mail_own.missing(conn, self.scope, opened.sender_id):
+                standing = "away"  # Not known to be his now, whatever its key: there is no card on which he could answer.
+            elif standing == "ask" and there and mail_friends.observed(conn, self.binding, there, self.peers._friend(conn, opened.sender_id), mail._now()):
                 peer, standing = self._pinned(conn, opened)  # The pair that he knows is back.
             if standing == "ask":
                 # A new computer, most likely, and this letter may be the first that is heard of it: he is asked about the key, and the letter waits with the strangers'.
@@ -114,9 +116,9 @@ class StrangerStore:
             validate_peer(peer, self.binding, self.peers.local_label)
         except (ValueError, RecursionError, mail.MailError):
             return Taken(), None
-        friend = self.peers._friend(conn, peer.instance_id) if standing == "friend" else None
+        friend = self.peers._friend(conn, peer.instance_id) if standing in ("friend", "new_key") else None
         if friend and not mail_friends.stands(conn, self.scope, friend, value.from_name):
-            standing = None  # Another partner of a friend's Avibe.
+            standing = None  # Another partner of a friend's Avibe. He never knew a key of it.
         if value.type != "stranger" or (standing in (None, "new_key") and mail_names.reserved(value.from_name)):
             return Taken(), None
         return self._write(conn, peer, value, standing, opened=opened)

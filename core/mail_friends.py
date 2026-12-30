@@ -295,10 +295,10 @@ def _active(scope):
     return select(friends.c.instance_id, friends.c.key_id).filter_by(**scope).where(friends.c.state.in_(_ACTIVE))
 
 
-def _withdraw(conn, scope, instance):
+def _withdraw(conn, scope, instance, reason="withdrawn"):
     mail_key_notices.settle(conn, scope, instance)
     conn.execute(work.delete().filter_by(**scope, slot=instance).where(work.c.kind.in_(("request", "yes"))))
-    _end(conn, scope, instance, "withdrawn")
+    _end(conn, scope, instance, reason)
 
 
 def _end(conn, scope, instance, reason, *of) -> None:
@@ -411,7 +411,7 @@ class Friends:
             if warnings:
                 raise MailError("confirm", **warnings)
         if again:
-            _withdraw(conn, self.scope, peer.instance_id)  # What waits was written for the pair of before.
+            _withdraw(conn, self.scope, peer.instance_id, "key_changed")  # What waits was written for the pair of before.
         peer = follow(conn, self.binding, self.label, peer, now, claim=True)
         if again:
             conn.execute(friends.update().filter_by(**self.scope, instance_id=peer.instance_id).values(

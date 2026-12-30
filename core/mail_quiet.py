@@ -109,7 +109,9 @@ def _sender(row):
     # the warning names somebody, and that would be a name of the forger's own.
     contact = json.loads(row.contact) if row.contact else {}
     claimed = facts.get("name") if not contact or facts["proof"] in SOUND else None
-    name = row.nickname or row.display_name or contact.get("nickname") or contact.get("name") or claimed
+    # His name for a contact is for the pair of keys that he has taken. Under another one the address may be somebody else's by now, and it stands alone.
+    his = None if row.stranger and not facts else row.nickname or row.display_name
+    name = his or contact.get("nickname") or contact.get("name") or claimed
     outside = dict(outside=dict(proof=facts["proof"], known=bool(contact))) if facts else {}
     return dict(address=row.from_addr.removesuffix(mail._SUFFIX), name=name, **outside)
 
@@ -288,9 +290,10 @@ def reported(conn, book, uid):
                                 box=c.stranger.is_not(None)).where(c.id == uid)).first()
     if not row:
         raise mail.MailError("changed")
-    # Somebody whom he knows can have written it all the same: nothing proved it, or it was under another key.
+    # Somebody whom he knows can have written it all the same: nothing proved it, or it was under another key. Where that contact has stopped because of
+    # the key, it is not known who wrote, and he may report it.
     name, friend = row.from_addr.partition("@")[0], _friend(conn, book.scope, row.peer_instance_id)
-    if mail_people.holds(conn, book.scope, row.peer_instance_id) or friend and friend.state in ("friend", "stopped") and stands(conn, book.scope, friend, name):
+    if mail_people.holds(conn, book.scope, row.peer_instance_id) or friend and friend.state == "friend" and stands(conn, book.scope, friend, name):
         raise mail.MailError("changed")
     if row.peer_instance_id == NOBODY:
         raise mail.MailError("invalid_request")  # Without a usable address it names nobody.

@@ -241,14 +241,27 @@ def test_a_contact_who_writes_from_a_new_computer_is_heard_and_his_user_is_asked
     lies = [("new_key", None, "from my new computer"), ("new_key", None, "did you get it?")]
     assert [(r.stranger, r.quiet, r.body) for r in _rows(homes, "One")] == lies and _wakes(homes, "One") == []
     assert _friend(homes, "One", "Two") == ("stopped", 0 if stopped else 1)  # Asked once, when it was first seen, and by nothing else.
+    # His name for the contact does not stand on it: it may be somebody else's. Nor does it lie under the contact's card, or come up when he looks for that name.
+    card = _api(homes, "One")["friends"][0]["id"]
+    _api(homes, "One", "edit", id=card, name="Bob at work")
+    for rows, about in (("letters", "who"), ("threads", "about")):
+        for box in ("all", "strangers"):
+            found = [each[about] for each in _api(homes, "One", rows, box=box)[rows]]
+            assert found and all((who["address"], who["name"], who["kind"]) == ("bob@two", None, "stranger") for who in found), (rows, box, found)
+        assert not _api(homes, "One", rows, card=card)[rows] and not _api(homes, "One", rows, q="Bob at")[rows]
+    assert [(each["name"], each["reason"]) for each in _api(homes, "One", "strangers")["senders"]] == [(None, "new_key")]
+    # The window for adding finds the address although it stands there: only so he comes to the question.
+    assert _api(homes, "One", "find", address="bob@two")["result"] == "found"
     # From the letter he takes the new key, with a second press. What lay there is a contact's from now on, and he stands there once.
     letter = _rows(homes, "One")[0].id
     said = _api(homes, "One", "add", status=409, address="bob@two", letter=letter)
     assert said["error"] == "confirm" and said["key_changed_on"] and _friend(homes, "One", "Two")[0] == "stopped"
     assert [r.stranger for r in _rows(homes, "One")] == ["new_key", "new_key"]
     _api(homes, "One", "add", address="bob@two", letter=letter, confirmed=True, name="Bob at home")
+    assert {each["who"]["name"] for each in _api(homes, "One", "letters")["letters"]} == {"Bob at home"}
     assert _friend(homes, "One", "Two") == ("friend", 0) and [r.stranger for r in _rows(homes, "One")] == [None, None]
     assert [(f["address"], f["name"]) for f in _api(homes, "One")["friends"]] == [("bob@two", "Bob at home")]
+    assert _api(homes, "One", "find", address="bob@two")["result"] == "known"
     _send(homes, "and one more", "Two", "alice")
     _pull(homes, "One")
     assert [r.stranger for r in _rows(homes, "One")] == [None] * 3 and _wakes(homes, "One") == ["alice"]
@@ -268,6 +281,20 @@ def test_the_new_key_counts_for_everybody_of_that_avibe_and_so_do_their_letters(
     assert said["error"] == "confirm" and said["others"] == ["bob@two"]
     _api(homes, "One", "add", address="carol@two", confirmed=True)
     assert [r.stranger for r in _rows(homes, "One")] == [None] and sorted(f["address"] for f in _api(homes, "One")["friends"]) == ["bob@two", "carol@two"]
+
+
+def test_of_somebody_who_stands_nowhere_no_key_was_ever_known(homes):  # noqa: F811
+    """Another partner of a contact's Avibe writes from the new computer. The contact stops, for the key is the Avibe's; the letter is a stranger's like any other."""
+    from tests.test_mail_friend_settings import _api
+
+    _open(homes)
+    _api(homes, "One", "add", address="carol@two")
+    _knows(homes, "One", "Two", **_pair())
+    _send(homes, "from bob", "Two", "alice")
+    _pull(homes, "One")
+    assert [r.stranger for r in _rows(homes, "One")] == ["avibe"] and _friend(homes, "One", "Two") == ("stopped", 1)
+    _api(homes, "One", "add", address="carol@two", confirmed=True)
+    assert [r.stranger for r in _rows(homes, "One")] == ["avibe"]
 
 
 def test_a_partner_may_not_propose_the_new_key_of_a_contact(homes):  # noqa: F811
@@ -312,6 +339,9 @@ def test_a_blocked_contact_stays_blocked_under_a_new_key(homes):  # noqa: F811
     _send(homes, "x", "Two", "alice")
     _pull(homes, "One")
     assert [(r.quiet, r.stranger) for r in _rows(homes, "One")] == [("blocked", "new_key")] and _friend(homes, "One", "Two")[1] == 0 and _wakes(homes, "One") == []
+    assert [(each["who"]["name"], each["who"]["id"]) for each in _api(homes, "One", "letters", box="junk")["letters"]] == [(None, card)]  # From it he comes to the block.
+    assert _api(homes, "One", "find", address="bob@two")["kind"] == "blocked"
+    assert _api(homes, "One", "report", id=_rows(homes, "One")[0].id) == {"reported": True}  # Nobody knows who wrote it, so it can be reported.
     # He lets the contact go again. That is no yes to the other key: its letter lies with the strangers, and wakes nobody.
     _api(homes, "One", "unblock", id=card)
     assert [(r.quiet, r.stranger) for r in _rows(homes, "One")] == [(None, "new_key")] and _wakes(homes, "One") == []
@@ -509,7 +539,7 @@ def test_known_senders_come_first_and_another_key_is_named(homes, shell):  # noq
     said = shell("Two", "inbox", "read")[1]
     assert "> second" in said and "> from nobody we know" not in said and "1 more unread: `vibe inbox read` again." in said
     said = shell("Two", "inbox", "read")[1]
-    assert "> from nobody we know" in said and "Its key is another one than before, so somebody else may write from there now." in said
+    assert "> from nobody we know" in said and "The key of that Avibe is not the one known here before, so somebody else may write from there now." in said
 
 
 def test_closed_doors_and_a_changed_key_have_words_of_their_own(homes, shell):  # noqa: F811

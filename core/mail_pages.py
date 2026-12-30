@@ -13,7 +13,7 @@ from datetime import timedelta
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_asks, mail_comes_down, mail_files, mail_friends as grants, mail_list, mail_names, mail_people, mail_quiet, mail_sending, mail_threads
+from core import mail, mail_asks, mail_comes_down, mail_files, mail_friends as grants, mail_list, mail_names, mail_own, mail_people, mail_quiet, mail_sending, mail_threads
 from core.mail import MailError
 from core.mail_list import _among
 from core.mail_outside import NOBODY
@@ -318,8 +318,11 @@ def thread(conn, book, names, uid, *, before=None, alone=False, strangers=True) 
     ordinary = bool(last) and "@" in (last.peer_instance_id or "")
     blockable = bool(last) and summary[0]["box"] == "strangers" and not (
         ordinary and (last.peer_instance_id == NOBODY or mail_people.holds(conn, scope, last.peer_instance_id)))
-    return dict(summary[0], letters=result, earlier=some[0] if some and rows[0].id != some[0] and not alone else None, last=last.id if last else None, blockable=blockable,
-                addable=not last or last.peer_instance_id != NOBODY)
+    # One of his own Avibes under another key: 「是我的」 on its card is the answer, not adding or blocking it.
+    peer = grants._friend(conn, scope, last.peer_instance_id) if last and not ordinary else None
+    own = bool(peer) and peer.state != "ended" and peer.added_by == mail_own.OWN and not mail_own.missing(conn, scope, peer.instance_id)
+    return dict(summary[0], letters=result, earlier=some[0] if some and rows[0].id != some[0] and not alone else None, last=last.id if last else None, blockable=blockable and not own,
+                addable=not own and (not last or last.peer_instance_id != NOBODY))
 
 
 def look(conn, book, uid, *, strangers=True) -> dict:

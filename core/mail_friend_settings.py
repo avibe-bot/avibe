@@ -381,6 +381,8 @@ def find(conn, book, label, name, instance=None):
     if row and row.state != "ended":
         kind = "blocked" if row.blocked_at else "friend"
         if kind == "friend" and (one := grants.of(grants.contacts(conn, book.scope, row.instance_id), f"{name}@{row.instance_id}")):
+            if grants._again(row):  # It has another key: he may take that one, from its letter or by adding the address again.
+                return dict(result="found", avibe=row.label, same_owner=row.same_owner)
             return dict(result="known", kind=kind, id=one.id, name=one.shown)
         if held := grants._entry(conn, book.scope, "blocked", f"{name}@{row.instance_id}"):
             return dict(result="known", kind="blocked", id=held.id, name=json.loads(held.payload_json).get("name"))
