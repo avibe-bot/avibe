@@ -1,0 +1,147 @@
+"""First starts of a new Avibe over an installed 3.2.14 whose machine does not have the new engine yet.
+
+first_starts.py WORK OLD_VENV NEW_VENV COUNT. Nobody opens a page or sends a message: is the new engine up by itself?
+"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+WORK, OLD, NEW, COUNT = Path(sys.argv[1]).resolve(), Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4])
+HOME, SNAP, OUT, PORT = WORK / "home", WORK / "snapshot", WORK / "out", 5123
+LIMIT = float(os.environ.get("LIMIT", "120"))
+OUT.mkdir(parents=True, exist_ok=True)
+rows = []
+
+
+def engine_of(venv):
+    path = next(venv.glob("lib/python*/site-packages/vibe/model_hub_runtime/cliproxyapi_manifest.json"))
+    m = json.loads(path.read_text())
+    return m["asset_release_tag"], next(a["binary_sha256"] for a in m["assets"] if a["platform"] == "linux-amd64")
+
+
+def env(venv):
+    return {"HOME": str(HOME), "AVIBE_HOME": str(HOME / ".avibe"), "TMPDIR": str(HOME / "tmp"), "LANG": "C.UTF-8", "USER": "runner",
+            "PATH": f"{venv}/bin:{HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin", "NO_PROXY": "127.0.0.1,localhost",
+            "VIBE_INSTALL_SKIP_ASKILL": "1", "VIBE_ASKILL_AUTO_UPDATE": "0", "VIBE_SHOW_RUNTIME_OFFLINE": "1", "VIBE_TMUX_OFFLINE": "1", "VIBE_CLOUDFLARED_OFFLINE": "1"}
+
+
+def run(venv, *cmd, check=True, timeout=900):
+    r = subprocess.run(cmd, env=env(venv), cwd=HOME, capture_output=True, text=True, timeout=timeout)
+    if check and r.returncode:
+        raise RuntimeError(f"{cmd[:3]} exited {r.returncode}: {r.stdout[-1200:]} {r.stderr[-1200:]}")
+    return r
+
+
+def running():
+    """SHA-256 of the engine program that runs for this home."""
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            exe = os.readlink(proc / "exe")
+            if exe.startswith(str(HOME)) and "cli-proxy-api" in exe:
+                return hashlib.sha256(Path(exe).read_bytes()).hexdigest()
+        except OSError:
+            continue
+    return None
+
+
+def mine():
+    return [p.name for p in Path("/proc").glob("[0-9]*") if _belongs(p)]
+
+
+def _belongs(p):
+    try:
+        return f"HOME={HOME}\0".encode() in (p / "environ").read_bytes()
+    except OSError:
+        return False
+
+
+def wait(check, seconds, step=0.2):
+    begin = time.monotonic()
+    while time.monotonic() - begin < seconds:
+        if check():
+            return round(time.monotonic() - begin, 1)
+        time.sleep(step)
+    return None
+
+
+def api(path, body):
+    base = f"http://127.0.0.1:{PORT}"
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+    token = json.load(opener.open(f"{base}/api/csrf-token", timeout=20))["csrf_token"]
+    req = urllib.request.Request(base + path, json.dumps(body).encode(), {"Content-Type": "application/json", "Origin": base, "X-Vibe-CSRF-Token": token})
+    return json.load(opener.open(req, timeout=120))
+
+
+def stop(venv):
+    run(venv, "vibe", "stop", check=False, timeout=180)
+    if wait(lambda: not mine(), 40, 0.5) is None:
+        subprocess.run(["kill", "-9", *mine()], check=False)
+        time.sleep(1)
+
+
+old_tag, old_sum = engine_of(OLD)
+new_tag, new_sum = engine_of(NEW)
+assert old_sum != new_sum
+(HOME / "tmp").mkdir(parents=True)
+code = ("from config import paths; from core.services import settings\npaths.ensure_data_dirs(); c = settings.default_config()\n"
+        f"c.ui.setup_host='127.0.0.1'; c.ui.setup_port={PORT}; c.ui.open_browser=False\n"
+        "c.setup_completed=True; c.language='zh'; c.platforms.enabled=[]; c.platforms.primary='avibe'\n"
+        "c.update.auto_update=False\nc.save(paths.get_config_path())\n")
+run(OLD, f"{OLD}/bin/python", "-c", code)
+run(OLD, "vibe", "runtime", "prepare", check=False)
+run(OLD, "vibe", "start", "--no-open-browser", timeout=300)
+for _ in range(60):
+    try:
+        api("/api/models/runtime/start", {})
+        break
+    except Exception as e:  # noqa: BLE001 - it is still starting
+        last = e
+        time.sleep(2)
+else:
+    raise SystemExit(f"the old Hub did not start: {last!r}")
+assert wait(lambda: running() == old_sum, 180) is not None, "the old engine never ran"
+time.sleep(3)
+stop(OLD)
+assert not mine() and running() is None
+assert not [p for p in (HOME / ".avibe").rglob("cli-proxy-api") if hashlib.sha256(p.read_bytes()).hexdigest() == new_sum]
+subprocess.run(["cp", "-a", str(HOME), str(SNAP)], check=True)
+if os.environ.get("SLOW"):  # about 5 Mbit/s for everything that comes in: the engine alone takes a minute and a half
+    dev = subprocess.run("ip route show default | awk '{print $5}'", shell=True, capture_output=True, text=True).stdout.split()[0]
+    for cmd in (f"tc qdisc add dev {dev} handle ffff: ingress", f"tc filter add dev {dev} parent ffff: protocol ip prio 50 u32 match ip src 0.0.0.0/0 police rate 5mbit burst 200k drop flowid :1"):
+        subprocess.run(["sudo", *cmd.split()], check=True)
+print(json.dumps({"old": old_tag, "new": new_tag, "starts": COUNT}), flush=True)
+
+for n in range(1, COUNT + 1):
+    shutil.rmtree(HOME)
+    subprocess.run(["cp", "-a", str(SNAP), str(HOME)], check=True)
+    log = HOME / ".avibe/logs/vibe_remote.log"
+    size = log.stat().st_size if log.exists() else 0
+    begin = time.monotonic()
+    p = subprocess.Popen(["vibe", "start", "--no-open-browser"], env=env(NEW), cwd=HOME, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    up = wait(lambda: running() == new_sum, LIMIT)
+    total = round(time.monotonic() - begin, 1)
+    try:
+        p.wait(120)
+    except subprocess.TimeoutExpired:
+        p.kill()
+    time.sleep(2)
+    text = log.read_bytes()[size:].decode(errors="replace") if log.exists() and log.stat().st_size >= size else log.read_text(errors="replace")
+    row = {"start": n, "engine up by itself after s": up, "which": "new" if running() == new_sum else "old" if running() == old_sum else running(),
+           "crossings": text.count("install_already_running"), "resume failed": len(re.findall("runtime resume failed", text)),
+           "check failed": text.count("lifecycle check failed"), "start command": p.returncode, "watched s": total}
+    rows.append(row)
+    print(json.dumps(row), flush=True)
+    (OUT / "rows.json").write_text(json.dumps(rows, indent=1))
+    if up is None or row["crossings"]:
+        (OUT / f"log-{n}.txt").write_text("\n".join(x for x in text.splitlines() if re.search("model_hub|engine|install|Traceback|Error", x))[-200000:])
+    stop(NEW)
+
+print("RESULT", json.dumps({"starts": len(rows), "up by themselves": sum(r["engine up by itself after s"] is not None for r in rows),
+                            "with a crossing": sum(bool(r["crossings"]) for r in rows), "slowest s": max((r["engine up by itself after s"] or -1) for r in rows)}))

@@ -1,0 +1,70 @@
+name: First starts with the new engine (one-off)
+
+# A scratch branch, never merged. Read-only token, no environment, no secret.
+on:
+  push:
+    branches: [diag/first-starts-ses5zu9ky337q]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  starts:
+    name: ${{ matrix.arm }} ${{ matrix.line }} ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [now, repaired]
+        line: [fast]
+        shard: [1, 2]
+        count: [10]
+        include:
+          - {arm: now, line: slow, shard: 1, count: 3}
+          - {arm: repaired, line: slow, shard: 1, count: 3}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - name: Install 3.2.14 and master beside it
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv venv -q --python 3.12 "$RUNNER_TEMP/old"; uv pip install -q --python "$RUNNER_TEMP/old/bin/python" avibe-os==3.2.14
+          gh run download 52753265415 -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D wheel
+          uv venv -q --python 3.12 "$RUNNER_TEMP/new"; uv pip install -q --python "$RUNNER_TEMP/new/bin/python" wheel/*.whl
+          SITE=$(echo "$RUNNER_TEMP"/new/lib/python*/site-packages)
+          # The wheel is master 840febc93a; every shipped file that changed until 0abdb4c84520f621e0d20fbe6cfd9b89e4a57e8f is replaced by that commit's.
+          git diff --name-status 840febc93a 0abdb4c84520f621e0d20fbe6cfd9b89e4a57e8f | while read -r state path rest; do
+            case "$path" in tests/*|docs/*|ui/*|.github/*|ios/*|desktop/*) continue;; esac
+            [ -d "$SITE/${path%%/*}" ] || continue
+            case "$state" in D*) rm -f "$SITE/$path";; *) mkdir -p "$(dirname "$SITE/$path")"; git show "0abdb4c84520f621e0d20fbe6cfd9b89e4a57e8f:$path" > "$SITE/$path"; echo "replaced $path";; esac
+          done
+          cmp "$SITE/vibe/model_hub_runtime/cliproxyapi_manifest.json" patches/model-hub-engine-candidates/model-hub-engine-v8.1.37-5/model-hub-engine-manifest.json
+          sed -i 's/^Version: 3.0.99rc1$/Version: 3.3.0rc2/' "$SITE"/avibe_os-*.dist-info/METADATA
+          grep -rl '3\.0\.99rc1' "$SITE/vibe" --include=_version.py | xargs -r sed -i 's/3\.0\.99rc1/3.3.0rc2/g'
+          if [ "${{ matrix.arm }}" = repaired ]; then (cd "$SITE" && patch -p1 < "$GITHUB_WORKSPACE/diag/first-starts/7161.patch"); fi
+          "$RUNNER_TEMP/old/bin/vibe" --version; "$RUNNER_TEMP/new/bin/vibe" --version
+      - name: Starts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/work"
+          if [ "${{ matrix.line }}" = slow ]; then export SLOW=1 LIMIT=420; fi
+          python3 diag/first-starts/first_starts.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/old" "$RUNNER_TEMP/new" ${{ matrix.count }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with:
+          name: first-starts-${{ matrix.arm }}-${{ matrix.line }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/work/out
+          if-no-files-found: warn
+          retention-days: 7
