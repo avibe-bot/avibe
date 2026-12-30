@@ -607,6 +607,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
         "too_many_files": f"at most {payload.get('limit')} files go with one mail.",
         "files_too_large": "the files are larger than 3 MB together.",
         "no_such_file": f"the file {_quote_subject(str(payload.get('name')))} cannot be read.",
+        "file_is_ours": f"{_quote_subject(str(payload.get('name')))} is among Avibe's own data, which goes to nobody.",
         "not_a_bot": "only a Bot can have a mailbox.",
         "not_your_address": f"--from takes one of your own open addresses: {', '.join(_shown_addr(name) for name in payload.get('names') or ())}.",
         "no_own_mailbox": "you have no mailbox. Your user can open one on your card.",

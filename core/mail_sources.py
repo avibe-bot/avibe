@@ -45,13 +45,24 @@ def _own_folders() -> dict[tuple[int, int], bool]:
     return found
 
 
+def _a_copy(folder: Path) -> bool:
+    """A backup of Avibe's data, or a home that was moved, wherever it lies: its database and its settings under one folder."""
+    return any((folder / each).is_file() for each in ("vibe.sqlite", "state/vibe.sqlite")) and any(
+        (folder / each).is_file() for each in ("config/config.json", "creds/config/config.json", "config.json"))
+
+
 def _goes(real: str) -> bool:
-    """The nearest of those folders decides. In none of them: it goes."""
+    """The nearest of those folders decides. In none of them: it goes, unless it is of a copy of them. This keeps a mistake from happening and no more: whoever
+    wants to can copy a file to somewhere else first."""
+    if os.path.basename(real).startswith("vibe.sqlite"):
+        return False
     own = _own_folders()
     for folder in Path(real).parents:
         info = os.stat(folder)
         if (info.st_dev, info.st_ino) in own:
             return own[info.st_dev, info.st_ino]
+        if _a_copy(folder):
+            return False
     return True
 
 
@@ -84,6 +95,15 @@ def _piece(path: str, place: int) -> tuple[tuple[int, ...], bytes]:
         return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns), b"".join(parts)
     finally:
         os.close(opened)
+
+
+def small(path: str, limit: int) -> bytes:
+    """At most so much of a file, for an ordinary mail: the same question to the same file, and it is not held up either."""
+    def whole() -> bytes:
+        with open(_open(path), "rb") as file:
+            return file.read(limit)
+
+    return read_folder_sync(Path(path).parent, whole)
 
 
 def _bounded(path: str, place: int) -> tuple[tuple[int, ...], bytes]:
