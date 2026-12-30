@@ -22,6 +22,7 @@ import {
 } from '@/lib/nativeDirectChoice';
 import { onPageReactivated } from '@/lib/pageActivity';
 import { openLinkInNewContext } from '@/lib/pwaNavigation';
+import { reportRemoteAuthorizationState } from '@/lib/remoteAuth';
 import { useLatestRef } from '@/lib/useLatestRef';
 import { measureNativeDirect, nativeDirectMeasureAvailable, type DirectMeasurement } from '@/lib/nativeDirectMeasure';
 import { deviceUsing, directCertificateDate } from '@/lib/remoteAccessDirect';
@@ -754,6 +755,7 @@ export function ConnectionPage() {
     const oldHost = addressRef.current?.hostname;
     const currentRebind = rebindStateRef.current;
     const otherAccount = currentRebind?.state === 'asNewOffered' && currentRebind.reason === 'other_account';
+    const wasOrganization = organization;
     setRebindBusy(true);
     void (async () => {
       try {
@@ -771,7 +773,12 @@ export function ConnectionPage() {
           return;
         }
         clearClaimMarker();
-        if (alive.current) setRebindDialog(result === 'unpaired' ? { kind: 'resetDone', oldHost } : undefined);
+        if (result === 'unpaired') reportRemoteAuthorizationState('changed');
+        if (alive.current) {
+          setRebindDialog(result === 'unpaired'
+            ? { kind: 'resetDone', oldHost, ...(wasOrganization ? { organization: true } : {}) }
+            : undefined);
+        }
       } catch (error) {
         if (alive.current) {
           setRebindDialog(undefined);
@@ -790,7 +797,7 @@ export function ConnectionPage() {
         await Promise.all([readRebind(), readAddress(), readStatus(), readConnection(), readDevices()]);
       }
     })();
-  }, [addressRef, flowRef, markUnbindPressed, readAddress, readConnection, readDevices, readRebind, readStatus, rebindStateRef]);
+  }, [addressRef, flowRef, markUnbindPressed, organization, readAddress, readConnection, readDevices, readRebind, readStatus, rebindStateRef]);
 
   const rawTunnel = tunnelFromStatus(status, now);
   const tunnel = useMemo<TunnelStatus>(
@@ -853,6 +860,7 @@ export function ConnectionPage() {
     if (!unbound || !followingUnbind.current) return;
     followingUnbind.current = false;
     clearClaimMarker();
+    reportRemoteAuthorizationState('changed');
     const originalAccount = otherAccountsName.current;
     otherAccountsName.current = false;
     navigate(DEVICES_PATH, {

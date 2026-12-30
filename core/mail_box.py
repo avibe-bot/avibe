@@ -5,7 +5,7 @@ import json
 from sqlalchemy import case, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from core import mail, mail_failures, mail_fetch, mail_files, mail_friends, mail_names, mail_outside, mail_own, mail_people
+from core import mail, mail_comes_down, mail_failures, mail_fetch, mail_files, mail_friends, mail_names, mail_outside, mail_own, mail_people
 from core.mail_friends import contacts
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.models import (
@@ -647,7 +647,7 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
     own = select(friends.c.entry_id).join(refs, (refs.c.backend_origin == friends.c.backend_origin) & (
         refs.c.local_instance_id == friends.c.local_instance_id)).where(
         refs.c.row_id == c.id, friends.c.instance_id == c.peer_instance_id, friends.c.added_by == mail_own.OWN).exists()
-    bodies = select(c.id, c.body, c.subject, c.quiet, c.read_at, c.outside, answer.label("answers"), contact.label("known"), wrote.label("wrote"), own.label("own")).where(
+    bodies = select(c.id, c.body, c.subject, c.quiet, c.stranger, c.read_at, c.outside, c.enclosed, answer.label("answers"), contact.label("known"), wrote.label("wrote"), own.label("own")).where(
         c.id.in_(list(selected)))
     for row in conn.execute(bodies):
         item = selected[row.id]
@@ -660,8 +660,13 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
             item["own"] = True
         if row.outside:
             _outside(conn, bot, row.id, item, dict(json.loads(row.outside), known=bool(row.known), wrote=bool(row.wrote)), row.quiet)
-        elif row.quiet:
-            item["blocked"] = True
+        else:
+            seen = mail_comes_down.shown(conn, row.id, row.body, row.enclosed, row.stranger)
+            item["text"] = seen.pop("text")
+            if seen:
+                item["enclosed"] = seen
+            if row.quiet:
+                item["blocked"] = True
         items.append(item)
         if not row.read_at:
             changed.append(row.id)
@@ -694,11 +699,17 @@ def _outside(conn, bot, uid, item, facts, quiet):
 
 def fetch(conn, bot, *, address, number, now):
     """The large files of one letter are brought here. Asked again, it says how far that is."""
-    row = conn.execute(_source(bot, True, address, number).add_columns(letters.c.outside)).first()
+    row = conn.execute(_source(bot, True, address, number).add_columns(letters.c.outside, letters.c.enclosed, letters.c.stranger)).first()
     if not row:
         return dict(ok=False, code="not_to_you", number=number)
     if mail_names.open_generation(conn) is None:
         return dict(ok=False, code="no_letters")
+    if row.enclosed:
+        facts = json.loads(row.enclosed)
+        mail_comes_down.wanted(conn, row.id, [item["n"] for item in mail_comes_down.states(conn, row.id, facts, row.stranger)], now)
+        later = mail_comes_down.states(conn, row.id, facts, row.stranger)
+        return dict(ok=True, number=row.number, files=[dict(name=f["name"], size=f["size"], path=f["path"]) for f in facts["files"]],
+                    later=later, until=facts["later"]["until"] if later else None)
     facts = json.loads(row.outside) if row.outside else {}
     if ns := [item["n"] for item in mail_fetch.states(conn, row.id, facts) if item["state"] == "waits"]:
         mail_fetch.want(conn, row.id, ns, now)

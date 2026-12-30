@@ -369,7 +369,7 @@ export type RebindDialog =
    *  preview). `releaseAt` / `holdDays`: how long the name stays the original account's. */
   | { kind: 'asNewCloud'; healthConnected: boolean; hasOpenMailbox?: boolean; releaseAt?: string; holdDays?: number }
   /** The reset finished: this computer is no longer bound. `oldHost`: the name it had. */
-  | { kind: 'resetDone'; oldHost?: string }
+  | { kind: 'resetDone'; oldHost?: string; organization?: boolean }
   /** Bound again. */
   | { kind: 'bound'; disposition: 'existing' | 'new' | 'unknown'; host?: string };
 

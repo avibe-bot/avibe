@@ -147,6 +147,19 @@ const connectionFrames = LANGS.flatMap((lang): FrameSpec[] => [
       />
     )),
   },
+  {
+    name: `connection-damaged-cleared-org${suffix(lang)}`,
+    title: titled(lang, '连接方式 · 组织电脑清除完成弹窗：去掉名字框和开启按钮，只说请组织管理员再绑定一次，给「关闭」'),
+    width: 1440, height: 900, status: 'shipped', themes: themes(lang), route: `${route}/connection`,
+    fixtures: settingsFixtures(damagedHealth, { copy: shipped(lang) }),
+    render: settingsPage('remote-access/connection', (
+      <ConnectionPageView
+        {...connection}
+        rebind={{ state: 'unpaired' }}
+        rebindDialog={{ kind: 'resetDone', oldHost: host, organization: true }}
+      />
+    )),
+  },
 ]);
 
 // ── What another device sees (HTTP 503 remote_access_credentials_corrupt) ────────────────────────
