@@ -1612,6 +1612,7 @@ def test_heic_on_non_mac_host_serves_original_without_spawning_sips(tmp_path, mo
     assert media_derivatives.get_or_create_image_thumbnail(src, max_width=800) is None
 
 
+@pytest.mark.skip(reason="macOS sips conversion disabled pending sandbox verification")
 def test_heic_sips_missing_sandbox_missing_failing_and_pixel_limit(tmp_path, monkeypatch):
     """Missing sandbox-exec or sips, sandbox refusal, failing sips, and pixel-limit violations
     degrade cleanly, never run sips unsandboxed, and leave no work directory or temp files."""
@@ -1721,6 +1722,7 @@ def test_heic_sips_missing_sandbox_missing_failing_and_pixel_limit(tmp_path, mon
     assert list(cache_dir.iterdir()) == []
 
 
+@pytest.mark.skip(reason="macOS sips conversion disabled pending sandbox verification")
 def test_heic_sips_hanging_kills_inner_process_cleans_up_work_dir_and_does_not_negative_cache(tmp_path, monkeypatch):
     """A hanging sandboxed sips invocation kills the inner process itself (not only a wrapper),
     removes the private WORK directory, and is not negatively cached."""
@@ -1929,6 +1931,7 @@ def test_real_mac_sandbox_profile_blocks_outside_writes_and_local_network_beside
         server.close()
 
 
+@pytest.mark.skip(reason="macOS sips conversion disabled pending sandbox verification")
 @pytest.mark.skipif(
     sys.platform != "darwin" or not Path("/usr/bin/sips").is_file(),
     reason="requires macOS /usr/bin/sips",
@@ -2086,7 +2089,7 @@ def test_thumb_route_serves_converted_webp_for_avif_and_heic(tmp_path, monkeypat
         if sys.platform == "darwin" and Path("/usr/bin/sips").is_file():
             r_heic = client.get(f"/api/media/{heic_tok}/thumb?w=1600")
             assert r_heic.status_code == 200
-            assert r_heic.headers["Content-Type"].startswith("image/webp")
+            assert r_heic.headers["Content-Type"].startswith("image/heic")
             dl_heic = client.get(f"/api/media/{heic_tok}?download=1")
             assert dl_heic.status_code == 200
             assert dl_heic.content == heic_path.read_bytes()

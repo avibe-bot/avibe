@@ -613,6 +613,7 @@ def _decode_with_sips_to_png(
     Returns ``(png_path, work_dir, cache_negatively)``. Caller must always remove ``work_dir``
     when non-``None``. Never invokes ``sips`` without ``/usr/bin/sandbox-exec``.
     """
+    return None, None, True  # Disabled pending stricter macOS sandbox verification.
     if sys.platform != "darwin":
         return None, None, True
     if not os.path.isfile(SANDBOX_EXEC_BIN) or not os.path.isfile(SIPS_BIN):
