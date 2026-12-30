@@ -267,7 +267,16 @@ export function threadPeople(thread: MailThread): MailParty[] {
 export const firstWords = (letter: { text: string; preview?: string }) => oneLine(letter.preview ?? letter.text);
 
 /** Names one after another, joined as the reader's language joins them. */
-export const nameList = (names: readonly string[], language: string) => new Intl.ListFormat(language, { style: 'narrow', type: 'conjunction' }).format(names);
+const listFormatByLanguage = new Map<string, Intl.ListFormat>();
+export const nameList = (names: readonly string[], language: string) => {
+  let formatter = listFormatByLanguage.get(language);
+  if (!formatter) {
+    formatter = new Intl.ListFormat(language, { style: 'narrow', type: 'conjunction' });
+    if (listFormatByLanguage.size > 16) listFormatByLanguage.clear();
+    listFormatByLanguage.set(language, formatter);
+  }
+  return formatter.format(names);
+};
 
 /** The first lines of a text, as they stand in it. */
 export const firstLines = (text: string, count: number) => text.split('\n').slice(0, count).join('\n');

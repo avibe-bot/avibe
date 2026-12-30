@@ -28,7 +28,7 @@ export function DesktopScreen({ overlay, page }: { overlay?: ReactNode; page?: R
         </SidebarColumn>
       </div>
       <main className={clsx('relative h-full min-w-0 flex-1 overflow-hidden', home && 'bg-background')}>
-        <div className="mx-auto h-full px-10 py-8">
+        <div data-shell-page-pad="design" className="mx-auto h-full px-10 py-8">
           {page ?? (
             <Routes>
               <Route path="/" element={<Workbench />} />

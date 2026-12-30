@@ -2,7 +2,7 @@
 // In the window the list stands left at one width and the open thread right, from the first moment on; on a phone
 // the thread takes the list's place and Back lands where the reader left it.
 // The row is the two-line row of the Inbox and the topic list (`ConversationRowBody`), and the tabs are the Inbox's.
-import type { KeyboardEvent, ReactNode } from 'react';
+import { memo, type KeyboardEvent, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { ChevronLeft, Filter, Mail, Paperclip, X } from 'lucide-react';
@@ -10,6 +10,7 @@ import clsx from 'clsx';
 
 import { Button } from '@/components/ui/button';
 import { SearchBox } from '@/components/ui/search-box';
+import { WorkbenchSplitShell, type SplitAnchorTarget } from '@/components/workbench/WorkbenchSplitShell';
 import { CONVERSATION_ROW_SURFACE_CLASS } from '@/lib/conversationRowSummary';
 
 import { ConversationRowBody } from '../../ConversationRowContent';
@@ -58,11 +59,17 @@ export interface ThreadsPageViewProps {
   backLabel?: string | null;
   search?: string;
   onSearch?: (value: string) => void;
+  /** Split-scroll coordination props supplied by the routed page container. */
+  isDesktop?: boolean;
+  historyKey?: string;
+  listScopeKey?: string | null;
+  detailAnchor?: SplitAnchorTarget | null;
+  listAnchor?: SplitAnchorTarget | null;
 }
 
 const BOXES: readonly MailBox[] = ['all', 'strangers', 'junk'];
 
-function ThreadRowItem({
+const ThreadRowItem = memo(function ThreadRowItem({
   thread,
   tab,
   narrowed,
@@ -175,7 +182,7 @@ function ThreadRowItem({
       />
     </button>
   );
-}
+});
 
 export function ThreadsPageView({
   tab,
@@ -200,6 +207,11 @@ export function ThreadsPageView({
   backLabel = null,
   search = '',
   onSearch,
+  isDesktop,
+  historyKey,
+  listScopeKey = null,
+  detailAnchor = null,
+  listAnchor = null,
 }: ThreadsPageViewProps) {
   const { t } = useTranslation();
   const detailOpen = Boolean(detail);
@@ -215,153 +227,165 @@ export function ThreadsPageView({
     requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-mail-tab="${next}"]`)?.focus());
   };
 
-  return (
-    <div data-mail-page="" className="mx-auto flex w-full max-w-6xl flex-col gap-4 py-2 md:h-full md:min-h-0 md:gap-5">
-      <div className={clsx('flex flex-col gap-3', detailOpen && 'max-md:hidden')}>
-        {onBack ? (
-          <button
-            type="button"
-            onClick={onBack}
-            className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
-          >
-            <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
-            <span>{backLabel ?? t('contacts.title')}</span>
-          </button>
-        ) : backTo ? (
-          <Link
-            to={backTo}
-            className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
-          >
-            <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
-            <span>{backLabel ?? t('contacts.title')}</span>
-          </Link>
-        ) : null}
-        <h1 className="text-2xl font-bold leading-tight text-foreground">{t('contacts.mail.title')}</h1>
-      </div>
+  const header = (
+    <div className="flex flex-col gap-3">
+      {onBack ? (
+        <button
+          type="button"
+          onClick={onBack}
+          className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
+        >
+          <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
+          <span>{backLabel ?? t('contacts.title')}</span>
+        </button>
+      ) : backTo ? (
+        <Link
+          to={backTo}
+          className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
+        >
+          <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
+          <span>{backLabel ?? t('contacts.title')}</span>
+        </Link>
+      ) : null}
+      <h1 className="text-2xl font-bold leading-tight text-foreground">{t('contacts.mail.title')}</h1>
+    </div>
+  );
 
-      {/* The window: two columns of one height, the list at one width whatever is open. */}
-      <div className="flex min-h-0 flex-col gap-5 md:grid md:flex-1 md:grid-cols-[minmax(20rem,25rem)_minmax(0,1fr)] md:items-start md:gap-8">
-        <div className={clsx('flex min-w-0 flex-col gap-3', detailOpen && 'max-md:hidden')}>
-          {onSearch ? (
-            <SearchBox
-              value={search}
-              onValueChange={onSearch}
-              placeholder={t('harness.searchPlaceholder')}
-              clearOnEscape
-              className="h-10 rounded-lg border-transparent"
-            />
-          ) : null}
-          <div className="flex h-8 items-center gap-2 px-1">
-            {narrowed ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-edge bg-field py-1 pl-2.5 pr-1.5 text-xs font-medium text-foreground">
-                <Filter aria-hidden="true" className="size-3 shrink-0 text-muted" />
-                <span className="max-w-[180px] truncate">{t('waits.ownerFilter.chip', { name: narrowed.name })}</span>
-                {onClearNarrowed ? (
-                  <button
-                    type="button"
-                    data-mail-narrowed=""
-                    onClick={onClearNarrowed}
-                    aria-label={t('waits.ownerFilter.clear')}
-                    className="rounded-full p-0.5 text-muted transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
-                  >
-                    <X className="size-3" />
-                  </button>
-                ) : null}
-              </span>
-            ) : (
-              <div role="tablist" aria-label={t('contacts.mail.title')} className="flex shrink-0 items-center gap-5">
-                {boxes.map((each) => {
-                  const active = tab === each;
-                  return (
-                    <button
-                      key={each}
-                      type="button"
-                      role="tab"
-                      data-mail-tab={each}
-                      aria-selected={active}
-                      tabIndex={active ? 0 : -1}
-                      onClick={() => onTab(each)}
-                      onKeyDown={onTabKey}
-                      className={clsx(
-                        'press inline-flex h-8 items-center whitespace-nowrap rounded-md text-scope-lead focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                        active ? 'font-semibold text-foreground' : 'font-medium text-muted hover:text-foreground',
-                      )}
-                    >
-                      {t(LETTERS_TAB_KEYS[each])}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {error ? (
-            <div role="alert" className="flex items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-xs text-destructive-ink">
-              <span>{error}</span>
-              {onRetry ? (
-                <Button type="button" variant="ghost" size="xs" onClick={onRetry} className="h-6 px-2 text-xs">
-                  {t('contacts.mailFriends.quiet.retry')}
-                </Button>
-              ) : null}
-            </div>
-          ) : null}
-
-          {loading && threads.length === 0 ? (
-            <ContactsListSkeleton label={t('common.loading')} />
-          ) : threads.length > 0 || hasMore ? (
-            // Also when this page of the list is empty and more follows: then the way on stands there, not "no letters".
-            <div className="overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
-              <div className="flex flex-col gap-0.5 px-2 py-2">
-                {threads.map((thread) => (
-                  <ThreadRowItem
-                    key={thread.id}
-                    thread={thread}
-                    tab={tab}
-                    narrowed={narrowed}
-                    strange={mixed && thread.box === 'strangers'}
-                    selected={selectedId === thread.id}
-                    now={now}
-                    onOpen={onOpen}
-                  />
-                ))}
-                {hasMore ? (
-                  <button
-                    type="button"
-                    data-mail-more=""
-                    disabled={loadingMore}
-                    onClick={onMore}
-                    className="press press-surface mt-0.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-muted transition-colors hover:bg-wash hover:text-foreground disabled:opacity-60"
-                  >
-                    {loadingMore ? t('common.loading') : t('contacts.mail.more')}
-                  </button>
-                ) : null}
-              </div>
-            </div>
-          ) : error ? null : (
-            <p data-mail-empty="" className="px-4 py-12 text-center text-scope-lead text-muted">
-              {t(search.trim() ? 'contacts.mail.searchEmpty' : 'contacts.mailFriends.strangers.empty')}
-            </p>
-          )}
-        </div>
-
-        {detail ? (
-          <aside
-            key={detailId ?? selectedId ?? undefined}
-            data-mail-thread-pane=""
-            // In the window it stays in sight however far down the list was scrolled, and a long thread scrolls by
-            // itself. The room around it is for its shadow and focus rings, which a scrolling box would cut off.
-            className="min-w-0 md:sticky md:top-0 md:-mx-2 md:-mt-2 md:max-h-dvh md:overflow-y-auto md:px-2 md:pb-4 md:pt-2"
-          >
-            {detail}
-          </aside>
+  const listHeader = (
+    <>
+      {onSearch ? (
+        <SearchBox
+          value={search}
+          onValueChange={onSearch}
+          placeholder={t('harness.searchPlaceholder')}
+          clearOnEscape
+          className="h-10 rounded-lg border-transparent"
+        />
+      ) : null}
+      <div className="flex h-8 items-center gap-2 px-1">
+        {narrowed ? (
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-edge bg-field py-1 pl-2.5 pr-1.5 text-xs font-medium text-foreground">
+            <Filter aria-hidden="true" className="size-3 shrink-0 text-muted" />
+            <span className="max-w-[180px] truncate">{t('waits.ownerFilter.chip', { name: narrowed.name })}</span>
+            {onClearNarrowed ? (
+              <button
+                type="button"
+                data-mail-narrowed=""
+                onClick={onClearNarrowed}
+                aria-label={t('waits.ownerFilter.clear')}
+                className="rounded-full p-0.5 text-muted transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+              >
+                <X className="size-3" />
+              </button>
+            ) : null}
+          </span>
         ) : (
-          // Nothing is open: the right column says so, quietly, and the list does not move when something opens.
-          <div data-mail-nothing-open="" className="hidden min-h-64 flex-col items-center justify-center gap-3 self-stretch text-muted md:flex">
-            <Mail aria-hidden="true" className="size-7 opacity-50" strokeWidth={1.5} />
-            <p className="text-sm">{t('contacts.mail.nothingOpen')}</p>
+          <div role="tablist" aria-label={t('contacts.mail.title')} className="flex shrink-0 items-center gap-5">
+            {boxes.map((each) => {
+              const active = tab === each;
+              return (
+                <button
+                  key={each}
+                  type="button"
+                  role="tab"
+                  data-mail-tab={each}
+                  aria-selected={active}
+                  tabIndex={active ? 0 : -1}
+                  onClick={() => onTab(each)}
+                  onKeyDown={onTabKey}
+                  className={clsx(
+                    'press inline-flex h-8 items-center whitespace-nowrap rounded-md text-scope-lead focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    active ? 'font-semibold text-foreground' : 'font-medium text-muted hover:text-foreground',
+                  )}
+                >
+                  {t(LETTERS_TAB_KEYS[each])}
+                </button>
+              );
+            })}
           </div>
         )}
       </div>
+
+      {error ? (
+        <div role="alert" className="flex items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-xs text-destructive-ink">
+          <span>{error}</span>
+          {onRetry ? (
+            <Button type="button" variant="ghost" size="xs" onClick={onRetry} className="h-6 px-2 text-xs">
+              {t('contacts.mailFriends.quiet.retry')}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+    </>
+  );
+
+  const list = loading && threads.length === 0 ? (
+    <ContactsListSkeleton label={t('common.loading')} />
+  ) : threads.length > 0 || hasMore ? (
+    // Also when this page of the list is empty and more follows: then the way on stands there, not "no letters".
+    <div className="overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
+      <div className="flex flex-col gap-0.5 px-2 py-2">
+        {threads.map((thread) => (
+          <ThreadRowItem
+            key={thread.id}
+            thread={thread}
+            tab={tab}
+            narrowed={narrowed}
+            strange={mixed && thread.box === 'strangers'}
+            selected={selectedId === thread.id}
+            now={now}
+            onOpen={onOpen}
+          />
+        ))}
+        {hasMore ? (
+          <button
+            type="button"
+            data-mail-more=""
+            disabled={loadingMore}
+            onClick={onMore}
+            className="press press-surface mt-0.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-muted transition-colors hover:bg-wash hover:text-foreground disabled:opacity-60"
+          >
+            {loadingMore ? t('common.loading') : t('contacts.mail.more')}
+          </button>
+        ) : null}
+      </div>
     </div>
+  ) : error ? null : (
+    <p data-mail-empty="" className="px-4 py-12 text-center text-scope-lead text-muted">
+      {t(search.trim() ? 'contacts.mail.searchEmpty' : 'contacts.mailFriends.strangers.empty')}
+    </p>
+  );
+
+  const detailNode = detail ?? (
+    // Nothing is open: the right column says so, quietly, and the list does not move when something opens.
+    <div data-mail-nothing-open="" className="hidden min-h-64 flex-1 flex-col items-center justify-center gap-3 text-muted md:flex">
+      <Mail aria-hidden="true" className="size-7 opacity-50" strokeWidth={1.5} />
+      <p className="text-sm">{t('contacts.mail.nothingOpen')}</p>
+    </div>
+  );
+
+  return (
+    <WorkbenchSplitShell
+      splitAt="md"
+      columns="mail"
+      maxWidth="6xl"
+      headerGap="1rem"
+      isSplit={isDesktop}
+      rootProps={{ 'data-mail-page': '' } as Record<string, string>}
+      mobileGapClassName="gap-4"
+      header={header}
+      listHeader={listHeader}
+      list={list}
+      listContentClassName="gap-3"
+      detail={detailNode}
+      detailContentClassName="min-h-full"
+      detailOpen={detailOpen}
+      detailPaneProps={detail ? ({ 'data-mail-thread-pane': '' } as Record<string, string>) : undefined}
+      historyKey={historyKey}
+      detailKey={detailId ?? selectedId ?? null}
+      listScopeKey={listScopeKey}
+      detailAnchor={detailAnchor}
+      listAnchor={listAnchor}
+    />
   );
 }
