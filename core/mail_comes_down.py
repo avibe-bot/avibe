@@ -150,6 +150,8 @@ class FromAvibes(LargeFiles):
             raise Never()
         if (missing := _missing(uid, item)) > 0:
             raise Rests("no_room", 600, need=missing)
+        from core import mail_store
+
         self._moving = mail_store.signs(partial(os.utime, self._beside(uid, 0).parent))
         super()._piece(uid, later, item)
 
