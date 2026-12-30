@@ -56,6 +56,8 @@ export type Bot = {
   line?: string | null;
   /** ISO timestamp when `line` was set. Absent means not known. */
   line_set_at?: string | null;
+  /** What it has in hand, the newest words first. `line` then holds only their names. Absent when not permitted or not known. */
+  matters?: BotMatter[];
   /** Whether the partner's latest finished turn failed. Absent means not known. */
   last_turn_failed?: boolean;
   /** Error summary for the latest failed turn, or `null` when none. Absent means not known. */
@@ -297,6 +299,27 @@ export function parseBotRooms(value: unknown): BotRooms | null | undefined {
   return { groups: raw.groups, direct: raw.direct };
 }
 
+/** One thing a partner has in hand, in its own words. */
+export type BotMatter = {
+  name: string;
+  line: string;
+  /** Since when these words stand. */
+  set_at: string | null;
+};
+
+export function parseBotMatters(value: unknown): BotMatter[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.flatMap((item) => {
+    const raw = (item ?? {}) as Record<string, unknown>;
+    if (typeof raw.name !== 'string' || !raw.name.trim()) return [];
+    return [{
+      name: raw.name.trim(),
+      line: typeof raw.line === 'string' ? raw.line.trim() : '',
+      set_at: typeof raw.set_at === 'string' ? raw.set_at : null,
+    }];
+  });
+}
+
 export function parseBot(value: unknown): Bot | null {
   if (!value || typeof value !== 'object') return null;
   const raw = value as Record<string, unknown>;
@@ -310,6 +333,7 @@ export function parseBot(value: unknown): Bot | null {
   const lineSetAt = 'line_set_at' in raw
     ? (typeof raw.line_set_at === 'string' ? raw.line_set_at : raw.line_set_at === null ? null : undefined)
     : undefined;
+  const matters = parseBotMatters(raw.matters);
   const lastTurnFailed = typeof raw.last_turn_failed === 'boolean' ? raw.last_turn_failed : undefined;
   const lastTurnError = 'last_turn_error' in raw ? parseBotTurnError(raw.last_turn_error) : undefined;
   const rooms = 'rooms' in raw ? parseBotRooms(raw.rooms) : undefined;
@@ -328,6 +352,7 @@ export function parseBot(value: unknown): Bot | null {
     ...(typeof raw.last_user_message_at === 'string' ? { last_user_message_at: raw.last_user_message_at } : {}),
     ...(line !== undefined ? { line } : {}),
     ...(lineSetAt !== undefined ? { line_set_at: lineSetAt } : {}),
+    ...(matters ? { matters } : {}),
     ...(lastTurnFailed !== undefined ? { last_turn_failed: lastTurnFailed } : {}),
     ...(lastTurnError !== undefined ? { last_turn_error: lastTurnError } : {}),
     ...(rooms !== undefined ? { rooms } : {}),

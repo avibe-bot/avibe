@@ -335,6 +335,67 @@ describe('ContactsPage', () => {
     expect(screen.queryByRole('link', { name: '打开对话' })).toBeNull();
   });
 
+  it('lists what a partner has in hand, opens a row and all of them in place, and closes them with the card', () => {
+    const now = Date.now();
+    const i18n = createI18n('zh');
+    const t = i18n.t.bind(i18n);
+    const card = (handle: string) => {
+      const matters = ['一', '二', '三', '四', '五', '六'].map((n, index) => ({
+        name: `第${n}件`, line: index ? `${n}在等` : '', set_at: new Date(now - (index + 1) * 60_000).toISOString(),
+      }));
+      const model = resolvePartnerCardModel({
+        partner: { ...RELEASE_BOT, handle, line: matters.map((matter) => matter.name).join(' · '), matters },
+        card: null, canEditSettings: true, canReadWaits: true, canReadRunning: true, t, now,
+      });
+      return <I18nextProvider i18n={i18n}><MemoryRouter><PartnerCardView model={model} /></MemoryRouter></I18nextProvider>;
+    };
+    const { rerender, container } = render(card('release'));
+    const section = screen.getByRole('heading', { name: '现在在做' }).closest('section')!;
+    const names = (): (string | null)[] => [...container.querySelectorAll('[data-partner-matter]')].map((row) => row.textContent);
+    expect(names()).toEqual(['第一件1 分钟前', '第二件二在等2 分钟前', '第三件三在等3 分钟前', '第四件四在等4 分钟前', '第五件五在等5 分钟前']);
+    expect(within(section).queryByRole('link')).toBeNull();
+    expect(screen.queryByText(/它自己写的/)).toBeNull();
+    // A line is longer than a phone is wide: the row opens. Without a line there is nothing to open.
+    const second = within(section).getByRole('button', { name: /第二件/ });
+    expect(within(section).queryByRole('button', { name: /第一件/ })).toBeNull();
+    expect(second.getAttribute('aria-expanded')).toBe('false');
+    expect(within(second).getByText('二在等').className).toContain('truncate');
+    fireEvent.click(second);
+    expect(second.getAttribute('aria-expanded')).toBe('true');
+    expect(within(second).getByText('二在等').className).not.toContain('truncate');
+    fireEvent.click(second);
+    expect(second.getAttribute('aria-expanded')).toBe('false');
+
+    fireEvent.click(within(section).getByRole('button', { name: '全部 6 件' }));
+    expect(within(section).getAllByRole('listitem')).toHaveLength(6);
+    // The button is gone, and with it the focus: it goes on at the first row that is new.
+    expect(document.activeElement).toBe(within(section).getAllByRole('listitem')[5]);
+    expect(screen.queryByRole('button', { name: '全部 6 件' })).toBeNull();
+    rerender(card('cso'));
+    expect(names()).toHaveLength(5);
+  });
+
+  it('keeps a row open, and the focus in it, while another matter with new words passes it', () => {
+    const i18n = createI18n('zh');
+    const now = Date.now();
+    const card = (...matters: [string, string][]) => {
+      const model = resolvePartnerCardModel({
+        partner: { ...RELEASE_BOT, matters: matters.map(([name, line], n) => ({ name, line, set_at: new Date(now - n * 60_000).toISOString() })) },
+        card: null, canEditSettings: true, canReadWaits: true, canReadRunning: true, t: i18n.t.bind(i18n), now,
+      });
+      return <I18nextProvider i18n={i18n}><MemoryRouter><PartnerCardView model={model} /></MemoryRouter></I18nextProvider>;
+    };
+    const { rerender } = render(card(['报价', '等回话'], ['发版', '在签名'], ['发版', '另一件同名的']));
+    const row = screen.getByRole('button', { name: /报价/ });
+    row.focus();
+    fireEvent.click(row);
+    rerender(card(['发版', '签好了'], ['报价', '等回话'], ['发版', '另一件同名的']));
+    expect(screen.getByRole('button', { name: /报价/ })).toBe(row);
+    expect(row.getAttribute('aria-expanded')).toBe('true');
+    expect(document.activeElement).toBe(row);
+    expect(screen.getAllByRole('button', { name: /发版/ })).toHaveLength(2);
+  });
+
   it('renders desktop two-column layout with partner lines, plain-text status, exact links, and standalone running sessions row', async () => {
     renderContacts({ initialEntries: ['/contacts/release'] });
 

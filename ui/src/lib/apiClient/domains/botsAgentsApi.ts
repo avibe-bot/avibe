@@ -6,6 +6,7 @@ import {
   BOT_SESSION_ID_PREFIX,
   parseBot,
   parseBotRooms,
+  parseBotMatters,
   parseBotTurnError,
   type Bot,
   type BotEmojiAvatarInput,
@@ -162,6 +163,7 @@ export function createBotsAgentsApi(transport: ApiTransport) {
     const lineSetAt = 'line_set_at' in raw
       ? (typeof raw.line_set_at === 'string' ? raw.line_set_at : raw.line_set_at === null ? null : undefined)
       : undefined;
+    const matters = parseBotMatters(raw.matters);
     const lastTurnFailed = typeof raw.last_turn_failed === 'boolean' ? raw.last_turn_failed : undefined;
     const lastTurnError = 'last_turn_error' in raw ? parseBotTurnError(raw.last_turn_error) : undefined;
     const rooms = 'rooms' in raw ? parseBotRooms(raw.rooms) : undefined;
@@ -190,6 +192,7 @@ export function createBotsAgentsApi(transport: ApiTransport) {
       ...(when === null ? { when } : {}),
       ...(line !== undefined ? { line } : {}),
       ...(lineSetAt !== undefined ? { line_set_at: lineSetAt } : {}),
+      ...(matters ? { matters } : {}),
       ...(lastTurnFailed !== undefined ? { last_turn_failed: lastTurnFailed } : {}),
       ...(lastTurnError !== undefined ? { last_turn_error: lastTurnError } : {}),
       ...(rooms !== undefined ? { rooms } : {}),

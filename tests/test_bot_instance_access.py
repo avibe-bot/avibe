@@ -127,7 +127,7 @@ def test_signed_conversation_surface(installed_state, role, can_chat, monkeypatc
     if role == "viewer":
         assert set(data) == {"ok", "bots"}
         keys = {"handle", "display_name", "avatar", "session_id", "builtin", "agent_status",
-                "line", "line_set_at", "last_turn_failed", "last_turn_error"}
+                "line", "line_set_at", "matters", "last_turn_failed", "last_turn_error"}
         assert all(set(row) == keys for row in data["bots"])
         assert all(row["agent_status"] == "idle" for row in data["bots"])
     else:
@@ -222,7 +222,7 @@ def test_reader_list_never_initializes_main(monkeypatch, tmp_path):
 @pytest.mark.parametrize("role", ["owner", "member", "viewer"])
 def test_card_returns_only_current_visible_bot_facts(installed_state, role, monkeypatch):
     """Roster access alone must not disclose a directory, another Bot, or Harness data."""
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
     from core.services.who import set_line
     from tests.backend_failure_retry_helpers import seed_failed_notice
     from vibe import internal_client
@@ -242,9 +242,21 @@ def test_card_returns_only_current_visible_bot_facts(installed_state, role, monk
     rows = call(client, "GET", "/api/bots").get_json()["bots"]
     for row in (card, next(r for r in rows if r["handle"] == "visible")):
         assert ("rooms" in row) == (role != "viewer")
-        assert row["line"] == "preparing" and row["line_set_at"]
+        assert row["line"] == "preparing" and row["line_set_at"] and row["matters"] == []
         assert row["last_turn_failed"] is True
         assert row["last_turn_error"] == {"text": "Backend interrupted", "at": turn["terminal_at"]}
+    from storage import matters
+
+    now = datetime.now(timezone.utc)
+    with create_sqlite_engine().begin() as conn:  # What it has in hand by name takes the place of that line.
+        matters.hold(conn, "ses_visible", "none", {"the quote": "with him since product/35584", "rc48": "being built"}, now)
+        matters.hold(conn, "ses_visible", "none", {"the quote": "signed (d5f682d6)"}, now + timedelta(seconds=1))
+    stamp = card["line_set_at"]
+    for row in (call(client, "GET", "/api/bots/visible/card").get_json()["card"],
+                next(r for r in call(client, "GET", "/api/bots").get_json()["bots"] if r["handle"] == "visible")):
+        assert [(matter["name"], matter["line"]) for matter in row["matters"]] == [("the quote", "signed"), ("rc48", "being built")]
+        assert row["line"] == "the quote · rc48"
+        assert row["line_set_at"] == stamp  # When it last said so, which can be later than any new word.
     assert ("directory" in card) == (role != "viewer")
     assert ("waits" in card) == (role != "viewer")
     assert card.get("running_count") is None
@@ -448,7 +460,7 @@ def test_roster_and_card_require_the_same_chat_read_as_messages(installed_state,
     rows = call(reader, "GET", "/api/bots").get_json()["bots"]
     by_handle = {row["handle"]: row for row in rows}
     assert by_handle["visible"]["display_name"] == "Visible"
-    private = {"line", "line_set_at", "last_turn_failed", "last_turn_error"}
+    private = {"line", "line_set_at", "matters", "last_turn_failed", "last_turn_error"}
     for handle in ("main", "visible"):
         card = call(reader, "GET", f"/api/bots/{handle}/card").get_json()["card"]
         for row in (by_handle[handle], card):

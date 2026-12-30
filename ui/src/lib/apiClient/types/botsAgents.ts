@@ -1,4 +1,4 @@
-import type { AgentBotSummary, BotRooms, BotTurnError } from '../../bots';
+import type { AgentBotSummary, BotMatter, BotRooms, BotTurnError } from '../../bots';
 import type { HarnessDefinitionHealth, HarnessLifecycleState } from './harness';
 import type { SessionSpeed } from './settings';
 
@@ -307,6 +307,8 @@ export type BotCard = {
   line?: string | null;
   /** ISO timestamp when `line` was set. Absent when not permitted or not known. */
   line_set_at?: string | null;
+  /** What it has in hand, the newest words first. `line` then holds only their names. Absent when not permitted or not known. */
+  matters?: BotMatter[];
   /** Whether the partner's latest settled turn failed. Absent when not permitted or not known. */
   last_turn_failed?: boolean;
   /** Error summary for the latest failed turn, or `null` when none. Absent when not permitted or not known. */
