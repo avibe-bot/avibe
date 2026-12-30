@@ -631,7 +631,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
         number = payload.get("number") if payload.get("number") is not None else raw_address.strip().partition("/")[2]
         return _refusal(code, shown, number, "")
     if (payload.get("letter_files") or "." not in avibe) and (said := _files_refusal(code, payload, avibe)):
-        return _error(f"Not sent, and nothing is kept: {said}")
+        return _error(f"Not sent: {said}")
     if code == "mentions":
         return _error(_mentions(payload.get("places")))
     if code in {"invalid_address", "bare_avibe"}:
