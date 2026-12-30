@@ -50,8 +50,8 @@ jobs:
       - name: Checkout and build baseline + candidate ui/dist
         id: build_ui
         env:
-          INPUT_UI_REF: ${{ github.event.inputs.ui_ref || 'e299565a8adfcc7e719245a0537646497877eb9c' }}
-          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || '8b1eaa26cd9d7a1685a0964f93f28e8ec66314af' }}
+          INPUT_UI_REF: ${{ github.event.inputs.ui_ref || '1d1700930aada3e193f891003f5a806331386992' }}
+          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || '8659ee418ad7b31b49d7d680014f7aee28199e24' }}
         run: |
           set -euo pipefail
           git fetch --depth=50 origin "$INPUT_UI_REF" || true
