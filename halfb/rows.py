@@ -186,6 +186,10 @@ def matter(s):
         "M-CUT": [("call", say("The prices are in.")), ("text", end % ("prices", "all twelve prices are in the list, checked twice against the paper, nothing is missing"))],
         "M-END": [("call", say("The offer is out.")), ("text", end % ("quote", "the offer is out"))],
         "M-NEXT": [("call", say("Here I am.")), ("text", "{}")],
+        "M-GIVE": [("call", f"vibe agent run --agent vibey --model {tape.MODEL} --title Sewing --message 'CASE-M-SEW the third one, please.'"), ("call", "vibe watch add --name bell --shell 'sleep 32; echo rang' --message 'CASE-M-RANG TO=shop The bell has rung.'"), ("call", say("Both are at work.")), ("text", '{"doing": {"third awning": "a colleague sews it"}}')],
+        "M-SEW": [("call", "sleep 30; echo sewn >> /tmp/probe6972/sewn.txt"), ("call", say("CASE-M-SEWN TO=shop The third one is sewn.")), ("text", "{}")],
+        "M-SEWN": [("call", say("Sewn and ready.")), ("text", end % ("third awning", "sewn"))],
+        "M-RANG": [("call", say("The bell rang.")), ("text", "{}")],
     })
     ask(room, "M-OPEN")
     s.until(lambda: "quote" in hand(room), 60, "the matter is open")
@@ -226,6 +230,24 @@ def matter(s):
         s.idle(room, 120)
         print("      steps", steps(since), "| turns", s.rows("SELECT state, terminal_outcome, settled_by FROM session_turns WHERE session_id=? ORDER BY created_at DESC LIMIT 2", room), flush=True)
         open_still(name, "Still at it.", times=2 if hard else 1)
+
+    name = "RESTART while a colleague and a Watch are at work for it"  # rc49: the start asks another way for the Runs that are live
+    ask(room, "M-GIVE")
+    s.until(lambda: any(x["case"] == "M-SEW" for x in tape.SEEN) and any("Both are at work." in t for t in told(room)), 90, f"{name}: both have begun")
+    time.sleep(6)
+    s.again()
+    print("      just after:", s.rows("SELECT run_type, status, callback_status FROM agent_runs WHERE created_at > ? ORDER BY created_at DESC LIMIT 6", "2026"), flush=True)
+    s.until(lambda: any("Sewn and ready." in t for t in told(room)), 150, f"{name}: he is told of the work")
+    s.until(lambda: any("The bell rang." in t for t in told(room)), 90, f"{name}: he is told of the Watch")
+    s.idle(room)
+    time.sleep(15)
+    begun = lambda case: sum(x["case"] == case and " 1: " in x["step"] for x in tape.SEEN)  # noqa: E731
+    must(sum("Sewn and ready." in t for t in told(room)) == 1 and begun("M-SEWN") == 1, f"{name}: the answer of the colleague woke it once and he was told once ({begun('M-SEWN')})")
+    must(sum("The bell rang." in t for t in told(room)) == 1 and begun("M-RANG") == 1, f"{name}: the Watch woke it once and he was told once ({begun('M-RANG')})")
+    must(hand(room).get("third awning", (0, 0))[1] == "done", f"{name}: its matter is done")
+    others = [r["content_text"][:200] for r in s.rows("SELECT content_text FROM messages WHERE session_id=? AND author='harness'", room)]
+    must(len(others) == 2, f"{name}: it heard two things from outside, no failure and nothing twice {others}")
+    open_still(name, "Both are at work.", 1, 1)
 
     name, since = "RESTART while the slip is written", len(tape.SEEN)
     tape.PACE[0] = 0.03

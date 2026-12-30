@@ -86,7 +86,7 @@ def plan(body):
             "whole" if n > 1 else "in-arguments" if case == "SEND-ARGS" else "reported")
     elif case.startswith("M-"):
         act = SCRIPT[case][min(ran, len(SCRIPT[case]) - 1)]
-        found = re.findall(r"\[(?:Topic )?([a-z][A-Za-z0-9_]*)/(\d+), ", words)
+        found = re.findall(r"\[(?:Topic )?([a-z][A-Za-z0-9_]*)/(\d+), ", words) or re.findall(r"message from ([a-z][A-Za-z0-9_]*)/(\d+)", words)
         to = re.search(r"TO=(\S+)", words)
         step = case, f"{case} {ran + 1}: {act[0]}", (act[0], act[1].replace("@TO@", to[1] if to else "/".join(found[-1]) if found else "NO-ADDRESS")), "whole"
     elif case == "TOOLS":
