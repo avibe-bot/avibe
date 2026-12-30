@@ -482,10 +482,18 @@ def test_every_turn_outcome_matrix_variant_projects_or_stays_silent(
         producer_kwargs = {"unavailable_model": "actual-target"}
         if variant == "attributed":
             producer_kwargs["last_upstream_failure"] = TurnUpstreamFailure("Actual Source", 404, "", model_id="actual-target")
-    elif variant in {"waiting", "interrupted", "unreadable"}:
+    elif variant in {"waiting", "interrupted", "interrupted_many", "unreadable"}:
         cause = "credential_unreadable" if variant == "unreadable" else "credential_revoked"
         if decision == "turn.no_candidate.unconfigured":
             config = _config([])
+        elif variant == "interrupted_many":
+            from config.model_hub_archive import SetAsideSource
+
+            config = _config([])
+            config.set_aside_sources = (
+                SetAsideSource(id="src_future01", display_name="Future One"),
+                SetAsideSource(id="src_future02", display_name="Future Two"),
+            )
         else:
             source = _source(
                 "src_matrix001",
@@ -506,12 +514,16 @@ def test_every_turn_outcome_matrix_variant_projects_or_stays_silent(
             structural_reason=(
                 "route_unconfigured"
                 if decision == "turn.no_candidate.unconfigured"
+                else "set_aside"
+                if variant == "interrupted_many"
                 else None
             ),
             blocker_reason=(
-                None if variant == "waiting" else cause
+                None if variant in {"waiting", "interrupted_many"} else cause
             ),
         )
+        if variant == "interrupted_many":
+            resolution.route_reason = "set_aside"
         producer_kwargs = {"config": config, "resolution": resolution}
         if decision == "turn.streamed_fallback":
             producer_kwargs["attempted_hop"] = (
@@ -1625,18 +1637,31 @@ def test_admitted_retry_supersedes_earlier_supply_failure(tmp_path, previous_dec
         status="cooldown" if variant == "waiting" else "standby",
         retry_at=(NOW + timedelta(seconds=30)).isoformat() if variant == "waiting" else None,
     )
-    config = _config([] if previous_decision == "turn.no_candidate.unconfigured" else [source])
+    config = _config([] if previous_decision == "turn.no_candidate.unconfigured" or variant == "interrupted_many" else [source])
+    if variant == "interrupted_many":
+        from config.model_hub_archive import SetAsideSource
+
+        config.set_aside_sources = (
+            SetAsideSource(id="src_future01", display_name="Future One"),
+            SetAsideSource(id="src_future02", display_name="Future Two"),
+        )
+    resolution = _terminal_resolution_facts(
+        config,
+        supply_status={"waiting_without_retry": "degraded", "unreadable": "interrupted", "interrupted_many": "interrupted"}.get(variant, variant),
+        blocker_reason="credential_unreadable" if variant == "unreadable" else None,
+        structural_reason=(
+            "route_unconfigured" if previous_decision == "turn.no_candidate.unconfigured"
+            else "set_aside" if variant == "interrupted_many" else None
+        ),
+        next_hop=(source.id, "shared-model") if variant == "waiting_without_retry" else None,
+    )
+    if variant == "interrupted_many":
+        resolution.route_reason = "set_aside"
     projection = produce_turn_outcome(
         previous_decision,
         unavailable_model="shared-model" if previous_decision == "turn.model_unavailable" else None,
         config=config,
-        resolution=_terminal_resolution_facts(
-            config,
-            supply_status={"waiting_without_retry": "degraded", "unreadable": "interrupted"}.get(variant, variant),
-            blocker_reason="credential_unreadable" if variant == "unreadable" else None,
-            structural_reason="route_unconfigured" if previous_decision == "turn.no_candidate.unconfigured" else None,
-            next_hop=(source.id, "shared-model") if variant == "waiting_without_retry" else None,
-        ),
+        resolution=resolution,
     )
     if projection.outcome == "no_candidate":
         registry.mark_gateway_no_candidate(

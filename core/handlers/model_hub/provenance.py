@@ -363,7 +363,10 @@ TURN_OUTCOME_RENDERING_AUTHORITY: dict[str, TurnOutcomeRenderingRule] = {
     "turn.no_candidate.set_aside": TurnOutcomeRenderingRule(
         outcome="no_candidate",
         discriminator="route_set_aside",
-        copy_keys=(("interrupted", "modelHub.launch.route_set_aside"),),
+        copy_keys=(
+            ("interrupted", "modelHub.launch.route_set_aside"),
+            ("interrupted_many", "modelHub.launch.route_set_aside_many"),
+        ),
         holds_input=True,
     ),
     "turn.no_candidate.unlisted": TurnOutcomeRenderingRule(
@@ -569,6 +572,8 @@ def _turn_outcome_variant(
     ):
         return "waiting_without_retry"
     blockers = projection.supply_facts.blockers if projection.supply_facts is not None else ()
+    if "interrupted_many" in copy_keys and len(blockers) > 1:
+        return "interrupted_many"
     if "unreadable" in copy_keys and {blocker.reason for blocker in blockers} == {"credential_unreadable"}:
         return "unreadable"
     if (
@@ -1011,7 +1016,7 @@ def render_turn_outcome_copy(
         if copy.key == "modelHub.launch.credential_unreadable":
             params["source"] = i18n_t("modelHub.blockerJoiner", language).join(dict.fromkeys(blocker.source for blocker in blockers))
             params["detail"] = i18n_t("modelHub.errors.credential_storage_unreadable", language)
-        elif copy.key == "modelHub.launch.route_set_aside":
+        elif copy.key in {"modelHub.launch.route_set_aside", "modelHub.launch.route_set_aside_many"}:
             unnamed = i18n_t("modelHub.unnamedProvider", language)
             names = [blocker.source or unnamed for blocker in blockers if isinstance(blocker, TurnSupplyBlocker)] or [unnamed]
             params["source"] = i18n_t("modelHub.hostedTools.listSeparator", language).join(names)

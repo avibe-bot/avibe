@@ -11,7 +11,7 @@ const messages = [
   message(
     'agent',
     'notify',
-    '模型 minimax-m2 现在用不了：当前版本的 Avibe 用不了供应商 MiniMax 订阅，它可能是在更新的版本里设置的。更新 Avibe 通常就能恢复，也可以先换一个模型。',
+    '模型 minimax-m2 现在用不了：供应商 MiniMax 订阅 可能是在更新的 Avibe 里设置的，当前版本不认识它。更新 Avibe 通常就能恢复，也可以先换一个模型。',
     1,
     {
       source: 'agent',

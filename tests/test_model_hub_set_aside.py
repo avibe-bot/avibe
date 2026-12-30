@@ -385,14 +385,24 @@ def test_set_aside_turn_outcome_copy_hold_and_event(
     assert outcome_holds_input(outcome) is True
     assert refusal_fixed_in_models(outcome=outcome) is True
     assert turn_outcome_failing_source_id(outcome) is None
-    assert render_turn_outcome_copy(outcome, "zh") == (
-        f"模型 {model} 现在用不了：当前版本的 Avibe 用不了供应商 {expected_zh}，"
-        "它可能是在更新的版本里设置的。更新 Avibe 通常就能恢复，也可以先换一个模型。"
-    )
-    assert render_turn_outcome_copy(outcome, "en") == (
-        f"Model {model} can't be used right now: this version of Avibe can't use the provider {expected_en}, "
-        "which may have been set up in a newer version. Updating Avibe usually brings it back, or choose another model for now."
-    )
+    if len(hidden) > 1:
+        assert render_turn_outcome_copy(outcome, "zh") == (
+            f"模型 {model} 现在用不了：供应商 {expected_zh} 可能是在更新的 Avibe 里设置的，"
+            "当前版本不认识它们。更新 Avibe 通常就能恢复，也可以先换一个模型。"
+        )
+        assert render_turn_outcome_copy(outcome, "en") == (
+            f"Model {model} can't be used right now: the providers {expected_en} may have been set up in a newer Avibe, "
+            "and this version doesn't recognize them. Updating Avibe usually brings them back, or choose another model for now."
+        )
+    else:
+        assert render_turn_outcome_copy(outcome, "zh") == (
+            f"模型 {model} 现在用不了：供应商 {expected_zh} 可能是在更新的 Avibe 里设置的，"
+            "当前版本不认识它。更新 Avibe 通常就能恢复，也可以先换一个模型。"
+        )
+        assert render_turn_outcome_copy(outcome, "en") == (
+            f"Model {model} can't be used right now: the provider {expected_en} may have been set up in a newer Avibe, "
+            "and this version doesn't recognize it. Updating Avibe usually brings it back, or choose another model for now."
+        )
 
     from core.native_dispatch_phase import (
         DISPATCH_PHASE_PREWRITE,
@@ -415,3 +425,78 @@ def test_set_aside_turn_outcome_copy_hold_and_event(
     assert events and events[0]["kind"] == "supply_interrupted" and events[0]["reason"] == "set_aside"
     assert "当前版本用不了" in events[0]["human_zh"]
     assert "Not usable in this version" in events[0]["human_en"]
+
+
+@pytest.mark.asyncio
+async def test_vibey_preflight_and_bot_supply_when_only_set_aside_source_exists(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from config.v2_config import ModelHubBackendModelConfig, hub_supply_block
+    from core.handlers.model_hub.bot_supply import read_bot_supply
+    from modules.agents.model_hub import ModelHubRuntimeRouter, refusal_fixed_in_models
+    from modules.agents.vibey.agent import VibeyAgent
+    from storage.importer import ensure_sqlite_state
+
+    ensure_sqlite_state()
+    path, _, _ = _document((B,), (B,), route=(B,), order=(B,))
+    doc = json.loads(path.read_bytes())
+    vibey_model = "gpt-future"
+    base_cfg = V2Config.default()
+    base_cfg.model_hub.agents["vibey"].models = [ModelHubBackendModelConfig(id=vibey_model)]
+    vibey_payload = base_cfg.model_hub.agents["vibey"].to_payload()
+    vibey_payload["sources"] = {"order": [B]}
+    vibey_payload["routes"] = {vibey_model: {"hops": [{"source_id": B, "model_id": vibey_model}]}}
+    doc["model_hub"]["agents"]["vibey"] = vibey_payload
+    path.write_bytes(json.dumps(doc, ensure_ascii=False, separators=(", ", " : ")).encode())
+
+    loaded = V2Config.load(path, recover=False)
+    config = loaded.model_hub
+    assert hub_supply_block("vibey", config) == "set_aside"
+
+    service, _, _ = _service(tmp_path, config)
+    service.store = V2ModelHubConfigStore()
+    router = ModelHubRuntimeRouter(service=service)
+    err = router._no_candidate_error(backend="vibey", requested_model=vibey_model, process_scope="vibey:p1", turn_id="t1")
+
+    emitted: list[dict] = []
+
+    async def fake_emit(_controller, _context, _backend, _message, **kwargs):
+        emitted.append(kwargs)
+
+    monkeypatch.setattr("modules.agents.vibey.agent.emit_backend_failure", fake_emit)
+    controller = SimpleNamespace(
+        config=SimpleNamespace(language="zh"),
+        model_hub_service=service,
+        vibe_agent_store=None,
+    )
+    agent = object.__new__(VibeyAgent)
+    agent.controller = controller
+    agent.config = controller.config
+    agent.record_model_hub_native_failure = AsyncMock()
+    request = SimpleNamespace(context=SimpleNamespace(platform_specific={}), vibe_agent_id=None, vibe_agent_name=None)
+    await VibeyAgent._fail_preflight(agent, request, err)
+
+    assert len(emitted) == 1
+    assert emitted[0]["display_text"] == (
+        f"❌ 模型 {vibey_model} 现在用不了：供应商 新 Source 可能是在更新的 Avibe 里设置的，"
+        "当前版本不认识它。更新 Avibe 通常就能恢复，也可以先换一个模型。"
+    )
+    assert "还没有模型供应商" not in emitted[0]["display_text"]
+    assert refusal_fixed_in_models(cause=emitted[0]["cause"]) is True
+
+    fake_bot = SimpleNamespace(handle="main", agent=SimpleNamespace(model=vibey_model, reasoning_effort=None))
+    monkeypatch.setattr("core.handlers.model_hub.bot_supply.list_bots_by_recent_use", lambda _conn, visible_only=True: [fake_bot])
+    bot_rows = read_bot_supply(service, service.recovery, {})
+    assert bot_rows == [
+        {
+            "handle": "main",
+            "model": vibey_model,
+            "reasoning_effort": None,
+            "state": "interrupted",
+            "reason": "set_aside",
+            "retry_at": None,
+            "action_source": None,
+            "current_source": None,
+            "usual": None,
+        }
+    ]

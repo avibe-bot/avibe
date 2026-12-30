@@ -3216,6 +3216,7 @@
         "waiting": "On Model Hub · every provider is cooling down; turns fail until one recovers",
         "interrupted": "On Model Hub · supply interrupted, the next turn will fail",
         "noSources": "On Model Hub · no provider enabled yet, the next turn will fail",
+        "setAside": "On Model Hub · not usable in this version",
         "nothingRunnable": "On Model Hub · no enabled provider can serve right now, the next turn will fail"
       },
       "supplyMode": {
@@ -9263,6 +9264,7 @@
       "noteGatewayOff": "Model Hub is off. {{name}} needs it to run.",
       "noteHubDisabled": "Model Hub is disabled on this instance. {{name}} needs it to run.",
       "noteNoSource": "No provider supplies {{name}} yet.",
+      "noteSetAside": "Not usable in this version",
       "pickModelNamed": "Pick a model for {{name}}",
       "allModels": "All models…",
       "recommended": "Recommended",

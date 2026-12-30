@@ -96,6 +96,23 @@ describe('BackendSupplyModeCard', () => {
   });
 
   it.each([
+    ['en', 'On Model Hub · not usable in this version'],
+    ['zh', '已接入模型网关 · 当前版本用不了'],
+  ])('shows the set-aside warning without claiming no provider is enabled in %s', async (language, banner) => {
+    await i18n.changeLanguage(language);
+    vi.mocked(modelsApi.listAgents).mockResolvedValue([
+      { backend: 'vibey', cli_present: false, mode: 'hub', menu_kind: 'fixed', sources: { order: [], set_aside_order: ['src_future01'] } },
+    ]);
+    render(
+      <MemoryRouter>
+        <I18nextProvider i18n={i18n}><BackendSupplyModeCard backend="vibey" /></I18nextProvider>
+      </MemoryRouter>,
+    );
+    expect((await screen.findByText(banner)).textContent).toBe(banner);
+    expect(screen.queryByText(/no provider enabled|还没有启用任何供应商/)).toBeNull();
+  });
+
+  it.each([
     ['switching to the gateway', /Managed by Model Hub/, true],
     ['importing from the Direct strip', null, false],
   ] as const)('declining the migration offered while %s', async (_, radio, switches) => {

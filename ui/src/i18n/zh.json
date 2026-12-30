@@ -3216,6 +3216,7 @@
         "waiting": "已接入模型网关 · 所有供应商都在等待重试，恢复前的回合会失败",
         "interrupted": "已接入模型网关 · 没有可用供应商，下一个回合会失败",
         "noSources": "已接入模型网关 · 还没有启用任何供应商，下一个回合会失败",
+        "setAside": "已接入模型网关 · 当前版本用不了",
         "nothingRunnable": "已接入模型网关 · 已启用的供应商当前都不可用，下一个回合会失败"
       },
       "supplyMode": {
@@ -9263,6 +9264,7 @@
       "noteGatewayOff": "模型网关已关闭，{{name}} 需要它才能运行",
       "noteHubDisabled": "本实例已停用模型网关，{{name}} 需要它才能运行",
       "noteNoSource": "还没有供应商为 {{name}} 提供模型。",
+      "noteSetAside": "当前版本用不了",
       "pickModelNamed": "为 {{name}} 选择模型",
       "allModels": "全部模型…",
       "recommended": "推荐",

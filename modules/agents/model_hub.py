@@ -518,7 +518,8 @@ _HUB_SUPPLY_REFUSALS = {
 # model list, which Models keeps (a model the person removed from the list, even its last one).
 _MODELS_ROUTE_REFUSALS = frozenset(
     {"modelHub.launch.interrupted", "modelHub.launch.route_unconfigured", "modelHub.launch.route_set_aside",
-     "modelHub.launch.model_unlisted", "modelHub.launch.credential_unreadable"}
+     "modelHub.launch.route_set_aside_many", "modelHub.launch.model_unlisted",
+     "modelHub.launch.credential_unreadable"}
 )
 MODELS_PAGE_PATH = "/settings/models"
 
@@ -593,7 +594,7 @@ def hub_supply_refusal(
 
     store = getattr(getattr(controller, "model_hub_service", None), "store", None)
     block = hub_supply_block(backend, store.load() if store is not None else None)
-    if block is None:
+    if block is None or block == "set_aside":
         return None
     subject = refusal_subject_name(controller, backend, language, agent_id=agent_id, agent_name=agent_name)
     return ModelSupplyRefusal(

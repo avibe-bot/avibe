@@ -281,7 +281,9 @@ export const SettingsBackendsPage: React.FC = () => {
                           ? t('settings.backends.hubDisabled')
                           : supplyBlocks.get(meta.id) === 'no_source'
                             ? t('settings.backends.noModelSource')
-                            : t('settings.models.shell.stopped')}
+                            : supplyBlocks.get(meta.id) === 'set_aside'
+                              ? t('settings.models.gateway.routeStatus.set_aside')
+                              : t('settings.models.shell.stopped')}
                       </Badge>
                     ) : agent.enabled && withoutModel.has(meta.id) && (
                       <Badge variant="warning">{t('settings.models.gateway.agentIssues.modelMissing')}</Badge>
