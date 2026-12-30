@@ -166,6 +166,8 @@ class Row6AnthropicStandin:
                     self.wfile.write(chunks)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
+                standin.last_eof_seq += 1
+                standin.last_eof_ms = int(time.time() * 1000)
 
             def _emit_tool_use(self, msg_id: str, req_model: str, tool_id: str, cmd: str, stream: bool) -> None:
                 if not stream:
@@ -211,8 +213,6 @@ class Row6AnthropicStandin:
                     ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 6}}),
                     ("message_stop", {"type": "message_stop"}),
                 ])
-                standin.last_eof_seq += 1
-                standin.last_eof_ms = int(time.time() * 1000)
 
             def do_GET(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]
@@ -338,7 +338,7 @@ class Row6AnthropicStandin:
                             return
 
                 if tool_res_text is not None:
-                    self._emit_text(msg_id, req_model, "done", stream)
+                    self._emit_text(msg_id, req_model, "{}", stream)
                     return
 
                 last_msg_texts = _extract_anth_user_texts({"messages": [msgs[-1]]}) if msgs else user_texts[-2:]

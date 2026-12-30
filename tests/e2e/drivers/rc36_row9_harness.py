@@ -2352,6 +2352,32 @@ class Rc36Row9Harness(Rc35Row6Harness):
                     self._send_json(200, {"ok": True, "copied": copied})
                     return
 
+                if parsed.path == "/__control/rc49-hold-helper-queue":
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                    raw = self.rfile.read(length) if length > 0 else b"{}"
+                    body = json.loads(raw.decode("utf-8") or "{}")
+                    helper_sid = str(body["session_id"])
+                    inst = harness.instances["a"]
+                    hold_py = f"""
+import json
+from storage import message_deliveries as md
+from storage.db import get_cached_sqlite_engine
+
+eng = get_cached_sqlite_engine()
+with eng.begin() as conn:
+    dlv = md.enqueue_queued(
+        conn,
+        scope_id=None,
+        session_id={helper_sid!r},
+        text="RC49_QUEUE_COUNTERCHECK",
+        metadata={{"client_message_id": "rc49_cc_hold_1"}},
+    )
+print(json.dumps({{"ok": True, "delivery_id": dlv["id"]}}))
+"""
+                    code, out, err = _run_py_in_instance(inst, hold_py, tag="rc49_hold_helper")
+                    self._send_json(200, {"ok": code == 0, "stdout": out, "stderr": err})
+                    return
+
                 if parsed.path == "/__control/ensure-bots":
                     length = int(self.headers.get("Content-Length", "0") or "0")
                     raw = self.rfile.read(length) if length > 0 else b"{}"

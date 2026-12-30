@@ -375,7 +375,7 @@ async function runAimedTurnEndShots(
 
     if (offsetMs < 0) {
       // Aim just BEFORE Call #2 (closing slip) finishes
-      await page.waitForTimeout(Math.max(20, 220 + offsetMs));
+      await page.waitForTimeout(Math.max(5, 55 + offsetMs));
     } else {
       // Wait for Call #2 EOF (`prevEof + 2`, when `loop.py` sets `self._open = False`!) then wait `offsetMs`!
       await waitStandinEofAtLeast(controlUrl, prevEof + 2, 15_000);
@@ -653,8 +653,7 @@ test('rc49 List B Pages (#7057 voices, #7050 turn-end send, #7051 waiting-for, #
     // =========================================================================
     // 2. #7051 "Waiting for" on Partner Card + #7040 Matters + #7043/#7054 Contacts Note (Desktop + Phone)
     // =========================================================================
-    await desk.locator('aside a[href="/contacts"]').first().click();
-    await expect.poll(() => desk!.evaluate(() => window.location.pathname), { timeout: 15_000 }).toBe('/contacts');
+    await gotoWithRetry(desk, `${baseUrl}/contacts`, issues);
     const deskVibeyRow = desk.locator('main a, main button', { hasText: /Vibey/i }).first();
     await expect(deskVibeyRow).toBeVisible({ timeout: 25_000 });
     await deskVibeyRow.click();
@@ -785,7 +784,7 @@ test('rc49 List B Pages (#7057 voices, #7050 turn-end send, #7051 waiting-for, #
 
     // #7050 (UI lead 38061): 10 aimed Turn-end shots + 1 back-to-back pair on Desktop with continuous MutationObserver!
     await desk.evaluate(() => window.getSelection()?.removeAllRanges());
-    const deskShots = await runAimedTurnEndShots(desk, baseUrl, controlUrl, 'DESK', [-80, -25, 0, 5, 15, 25, 40, 60, 90, 140]);
+    const deskShots = await runAimedTurnEndShots(desk, baseUrl, controlUrl, 'DESK', [-40, -15, -5, 0, 5, 10, 18, 30, 50, 80]);
     const deskB2B = await runBackToBackPairAtTurnEnd(desk, baseUrl, controlUrl, 'DESK');
     await waitAllVisibleImagesLoaded(desk);
     shots.push(await saveShot(desk, pointDir, 'desk-rc49-turn-end-delivered.png'));
@@ -804,16 +803,17 @@ test('rc49 List B Pages (#7057 voices, #7050 turn-end send, #7051 waiting-for, #
 
     // Positive counter-check for [data-queue-batch]: prove our EXACT SAME MutationObserver catches the queue card
     // when a message truly must wait (Helper bot has no model -> real WAITING FOR A MODEL queue)!
-    await openSpaPath(desk, `/chat/${seed.helper_session_id}`);
-    await expect(desk.locator('[contenteditable="true"]').first()).toBeVisible({ timeout: 20_000 });
-    // Message #1 fails with model_supply_refusal ("Select a model") -> puts Helper's queue on hold
-    await clearAndType(desk, 'RC49_HELPER_HOLD_1');
-    await desk.keyboard.press('Enter');
-    await expect(desk.getByText(/Select a model|Interrupted|选择模型/i).first()).toBeVisible({ timeout: 15_000 });
-    // Message #2 MUST wait on the held queue -> renders [data-queue-batch="true"] for our exact MutationObserver!
+    // Enqueue a real P3 waiting delivery on Helper via `storage.message_deliveries.enqueue_queued` so opening
+    // Helper's chat renders the real `[data-queue-batch="true"]` card and proves our exact MutationObserver sees it!
+    const holdRes = await fetch(`${controlUrl}/__control/rc49-hold-helper-queue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: seed.helper_session_id }),
+    });
+    const holdJson = (await holdRes.json()) as { ok: boolean; stdout?: string; stderr?: string };
+    expect(holdJson.ok, `rc49-hold-helper-queue failed: ${JSON.stringify(holdJson)}`).toBe(true);
     await installTurnEndObserver(desk, ['RC49_QUEUE_COUNTERCHECK']);
-    await clearAndType(desk, 'RC49_QUEUE_COUNTERCHECK');
-    await desk.keyboard.press('Enter');
+    await openSpaPath(desk, `/chat/${seed.helper_session_id}`);
     await expect(desk.locator('[data-queue-batch]').first()).toBeVisible({ timeout: 15_000 });
     const counterSnap = await readAndStopTurnEndObserver(desk);
     const counterQueueBatchSeen = counterSnap['RC49_QUEUE_COUNTERCHECK']?.queueBatchSeen ?? 0;
@@ -833,7 +833,7 @@ test('rc49 List B Pages (#7057 voices, #7050 turn-end send, #7051 waiting-for, #
     await phone.evaluate(() => window.getSelection()?.removeAllRanges());
 
     // #7050 (UI lead 38061): 10 more aimed Turn-end shots (total 20) + 1 back-to-back pair (total 2) on Phone!
-    const phoneShots = await runAimedTurnEndShots(phone, baseUrl, controlUrl, 'PHONE', [-60, -15, 0, 8, 18, 30, 48, 70, 105, 160]);
+    const phoneShots = await runAimedTurnEndShots(phone, baseUrl, controlUrl, 'PHONE', [-30, -10, 0, 4, 8, 14, 22, 35, 60, 100]);
     const phoneB2B = await runBackToBackPairAtTurnEnd(phone, baseUrl, controlUrl, 'PHONE');
     await waitAllVisibleImagesLoaded(phone);
     shots.push(await saveShot(phone, pointDir, 'phone-rc49-turn-end-delivered.png'));
