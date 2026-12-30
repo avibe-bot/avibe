@@ -12,7 +12,7 @@ from storage.models import agent_messages, agent_sessions, message_deliveries, m
 from storage.state_switches import enabled_switches, switched_off
 
 
-#: On for everybody since 3.2.15, after a day on the owner's machine each: speaking by ``vibe send`` in every Session of the Web,
+#: On for everybody since 3.3.1, after a day on the owner's machine each: speaking by ``vibe send`` in every Session of the Web,
 #: whatever program runs it, and the closing slip. A key only switches it off, and is the way back for one version.
 
 #: The final message is a slip for the system (``core.closing_slip``). Read with the rest when a Turn starts; off, the prompt is
