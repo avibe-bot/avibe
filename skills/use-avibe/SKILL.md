@@ -17,7 +17,7 @@ Typical requests include:
 - choose a backend model, subagent, or reasoning level
 - show or hide intermediate message types
 - configure an outbound proxy (`proxy_url`) for an IM platform that cannot reach its API directly
-- pair, start, stop, or inspect Avibe Cloud remote Web UI access
+- bind, start, stop, or inspect Avibe Cloud remote Web UI access
 - create, update, inspect, pause, resume, or remove a managed background watch with `vibe watch`
 - create, inspect, run, pause, resume, or remove a scheduled task with `vibe task`
 - run a one-shot Agent job with `vibe agent run`, including async background runs
@@ -78,7 +78,7 @@ Paths below are relative to this Skill directory; scripts remain under
 | Send API requests with CSRF, cookies, JSON payloads, or the bundled helper | [API client](references/api-client.md) |
 | Change global defaults, platform credentials, proxies, or discover IM channels | [Global configuration and platforms](references/global-config.md) |
 | Change channel/DM routing, models, cwd, visibility, mention policy, or bind users | [Scopes and routing](references/scopes-and-routing.md) |
-| Pair, inspect, repair, or control the Avibe Cloud tunnel | [Remote access](references/remote-access.md) |
+| Bind, inspect, repair, or control the Avibe Cloud tunnel | [Remote access](references/remote-access.md) |
 | Run or delegate Agent work, schedule tasks, manage watches or Session queues | Load the `use-avibe-harness` Skill |
 | Choose backend/subagent settings or change native OpenCode, Claude, Codex, or Antigravity config | [Backends](references/backends.md) |
 | Inspect runtime paths, logs, or health; restart or upgrade the service; macOS login session and launch at login | [Operations and troubleshooting](references/operations.md) |

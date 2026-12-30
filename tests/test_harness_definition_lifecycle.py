@@ -1531,7 +1531,8 @@ def test_mark_cycle_result_stamps_a_finish_only_when_it_retires_the_watch(tmp_pa
     assert continuing.retired_at is None
 
 
-def test_the_scheduler_and_the_row_read_a_naive_run_at_the_same_way() -> None:
+@pytest.mark.parametrize(("suffix", "local_hour"), [("", 12), ("Z", 7), ("+0000", 7)])
+def test_the_scheduler_and_the_row_read_run_at_the_same_way(suffix, local_hour) -> None:
     """One resolver, two callers — the defect this closes was two of them.
 
     ``compute_next_run_at`` attached the task's own zone to a naive ``run_at``
@@ -1543,7 +1544,7 @@ def test_the_scheduler_and_the_row_read_a_naive_run_at_the_same_way() -> None:
     """
     from core.scheduled_tasks import ScheduledTask, ScheduledTaskService
 
-    run_at = f"{datetime.now().year + 1}-01-15T12:00:00"
+    run_at = f"{datetime.now().year + 1}-01-15T12:00:00{suffix}"
     task = ScheduledTask(
         id="t",
         name="t",
@@ -1561,5 +1562,5 @@ def test_the_scheduler_and_the_row_read_a_naive_run_at_the_same_way() -> None:
 
     assert shown is not None
     assert trigger.run_date == datetime.fromisoformat(shown)
-    # And that instant is noon in New York, whatever zone the host is in.
-    assert trigger.run_date.astimezone(ZoneInfo(NEW_YORK)).hour == 12
+    # A naive noon is local; UTC noon is 07:00 in New York in January.
+    assert trigger.run_date.astimezone(ZoneInfo(NEW_YORK)).hour == local_hour

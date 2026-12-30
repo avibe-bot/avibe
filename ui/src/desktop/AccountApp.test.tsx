@@ -5,12 +5,13 @@ import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
 import { desktopEn as en } from '../i18n/desktop';
 import { AccountApp } from './AccountApp';
+import type { InstanceSwitch } from './bridge';
 
 const send = vi.hoisted(() => vi.fn(async () => null));
 const update = vi.hoisted(() => ({ value: {} as Record<string, unknown> }));
 const bridge = vi.hoisted(() => ({ failed: false, error: null as string | null }));
 // What the shell reports for the selected instance; absent from a shell that predates it.
-const shown = vi.hoisted(() => ({ instance: undefined as unknown }));
+const shown = vi.hoisted(() => ({ instance: undefined as unknown, switching: undefined as InstanceSwitch | undefined }));
 vi.mock('./useAccountClient', () => ({
   useAccountClient: () => bridge.failed ? { error: 'bridge_unavailable', send, state: null } : ({
     error: bridge.error,
@@ -29,10 +30,11 @@ vi.mock('./useAccountClient', () => ({
       consent: null,
       remote_auxiliary: 'disabled_incomplete',
       ...(shown.instance === undefined ? {} : { instance_update: shown.instance }),
+      instance_switch: shown.switching,
     },
   }),
 }));
-afterEach(() => { cleanup(); vi.clearAllMocks(); vi.unstubAllGlobals(); update.value = {}; bridge.failed = false; bridge.error = null; shown.instance = undefined; window.history.replaceState(null, '', '/'); });
+afterEach(() => { cleanup(); vi.clearAllMocks(); vi.unstubAllGlobals(); update.value = {}; bridge.failed = false; bridge.error = null; shown.instance = undefined; shown.switching = undefined; window.history.replaceState(null, '', '/'); });
 
 // ui/design: update/panel/trusted-view
 it('AUTH-SETUP-178 the trusted update view acts on this computer\'s desktop app with the same panel', async () => {
@@ -109,6 +111,20 @@ it('AUTH-SETUP-179 full pages do not repeat the remote-instance note', async () 
   const i18n = createInstance(); await i18n.init({ lng: 'en', resources: { en: { translation: en } } });
   render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
   expect(screen.queryByText(en.desktopClient.auxiliaryIncomplete)).toBeNull();
+});
+
+it('keeps the switch announcement outside busy regions while the native request is pending', async () => {
+  window.history.replaceState(null, '', '/account/index.html?view=instances');
+  shown.switching = { instance_id: 'other', name: 'Other', phase: 'loading_workbench', slow: true, retryable: true, error_code: null };
+  let finish!: (value: null) => void;
+  send.mockImplementationOnce(() => new Promise<null>((resolve) => { finish = resolve; }));
+  const i18n = createInstance(); await i18n.init({ lng: 'en', resources: { en: { translation: en } } });
+  render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+  fireEvent.click(screen.getByRole('button', { name: en.common.retry }));
+  expect(send).toHaveBeenCalledWith({ type: 'retry_instance_switch' });
+  expect(screen.getByRole('status').closest('[aria-busy="true"]')).toBeNull();
+  expect(document.querySelector('[data-instance-list]')?.getAttribute('aria-busy')).toBe('true');
+  await act(async () => { finish(null); });
 });
 
 // ui/design: update/instance-and-app. The owner clicked Update here meaning the instance he was looking at,

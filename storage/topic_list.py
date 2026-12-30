@@ -12,7 +12,7 @@ from sqlalchemy import and_, case, func, literal, or_, select
 from sqlalchemy.engine import Connection
 
 from core.first_prompt import first_prompt_title
-from storage import empty_topic, messages_service, project_access_service as access, projects_service, topic_list_setting
+from storage import empty_topic, messages_service, project_access_service as access, projects_service
 from storage import workbench_sessions_service as sessions
 from storage.agent_session_rows import (
     WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_partner_topic, reserve_write_lock, visible_bot_session_agent_id,
@@ -31,11 +31,6 @@ class ListError(Exception):
         super().__init__(code)
 
 
-def require_enabled(conn: Connection) -> None:
-    if not topic_list_setting.enabled(conn):
-        raise ListError(409, "topic_list_disabled")
-
-
 def create(
     conn: Connection,
     context,
@@ -52,7 +47,6 @@ def create(
     if not access.manages(context):
         raise ListError(403, "forbidden")
     reserve_write_lock(conn)
-    require_enabled(conn)
     partner = bot_session_id(handle) if is_valid_handle(handle) else None
     agent = partner and visible_bot_session_agent_id(conn, partner)
     if not agent:
@@ -130,14 +124,28 @@ def title_from_first_words(conn: Connection, session: dict, text: str, files: li
     if session["title"] or (session.get("metadata") or {}).get("title_source"):
         return False
     from core.mention_resolution import (
-        extract_mention_candidates, omit_mention_markers, render_mentions_as_text, resolve_mentions_in_conn)
+        extract_mail_mention_addresses,
+        extract_mention_candidates,
+        omit_mention_markers,
+        render_mentions_as_text,
+        resolve_mentions_in_conn,
+    )
 
-    # ``@<bot:x>`` by its name. Never the title of another chat: this name is kept, and read by a whole Project, while
-    # that chat may be closed to it, now or later.
+    # ``@<bot:x>`` by its name; ``@<mail:x>`` by its address alone. Never a private friend
+    # nickname or the title of another chat: this name is kept, and read by a whole Project,
+    # while that chat or Contact may be closed to it, now or later.
     handles = extract_mention_candidates(text)[1]
+    mail_addrs = extract_mail_mention_addresses(text)
     anybody = AuthorizationContext(instance_role="viewer", is_remote=True)
     text = omit_mention_markers(render_mentions_as_text(
-        text, resolve_mentions_in_conn(conn, bot_handles=handles, authorization_context=anybody)))
+        text,
+        resolve_mentions_in_conn(
+            conn,
+            bot_handles=handles,
+            mail_addresses=mail_addrs,
+            authorization_context=anybody,
+        ),
+    ))
     lines = [text.strip(), *(stem for item in files if (stem := Path(str(item.get("name") or "")).stem.strip())
                              and not _UNTELLING_FILE.fullmatch(stem))]
     title = next((first_prompt_title(line.splitlines()[0].strip()) for line in lines if line), "")
@@ -181,8 +189,11 @@ def _page(keys: list[tuple], counts: dict, place: str, limit: int, cursor: tuple
 
 
 def _sorted_at():
-    c = agent_sessions.c
-    return func.coalesce(messages_service.visible_message_at(c.id), c.created_at).label('sorted_at')
+    # Rows are ranked by these texts, and by the page as times: a chat's whole second and a message's fraction of it must
+    # agree, or an empty chat stands in the first page here and at the end of the list there.
+    created = agent_sessions.c.created_at
+    created = func.replace(created, 'Z', case((created.like('%.%'), 'Z'), else_='.000000Z'))
+    return func.coalesce(messages_service.visible_message_at(agent_sessions.c.id), created).label('sorted_at')
 
 
 def _rows(conn: Connection, ids: list[str], counts: dict, context: AuthorizationContext, stamps: dict) -> dict:
@@ -219,18 +230,19 @@ def _places(context, project_ids):
 
 def listed_topics(conn: Connection, context: AuthorizationContext):
     """Active partner rooms visible on this reader's topic list, before pagination."""
-    if not topic_list_setting.enabled(conn):
-        return False
     projects = projects_service.list_projects(conn, authorization_context=context)
     return (agent_sessions.c.visibility == "topic") & _places(context, [p["id"] for p in projects]) & and_(*_eligible(conn, context))
 
 
+#: Default row count returned for root topics when ``open=root:...`` is omitted.
+DEFAULT_ROOT_ROWS = 8
+
+
 def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), place=None, limit="30", cursor=None) -> dict:
-    require_enabled(conn)
     projects = projects_service.list_projects(conn, navigation_order=True, authorization_context=context)
     available = {p["id"] for p in projects}
     if place is None:
-        wanted = {"root": 5}
+        wanted = {"root": DEFAULT_ROOT_ROWS}
         for spec in opened:
             pid, _, raw = spec.rpartition(":")
             if not pid:
@@ -279,7 +291,6 @@ def partner_page(conn: Connection, context: AuthorizationContext, handle: str, *
     """One partner's newest readable topics, across places. Pins belong to the places."""
     from core.bots import bot_session_id, is_valid_handle
 
-    require_enabled(conn)
     size = _limit(limit)
     place = f"partner:{handle}"
     boundary = _cursor(place, cursor)
@@ -313,7 +324,6 @@ def search(
     exclude: str | None = None,
 ) -> dict:
     """Active chats and topics from this reader's topic list, ordered like the list."""
-    require_enabled(conn)
     size = _limit(limit)
     projects = projects_service.list_projects(conn, navigation_order=True, authorization_context=context)
     available = {p["id"] for p in projects}
@@ -591,14 +601,12 @@ def activity_fields(conn: Connection, context: AuthorizationContext, sid: str, *
     if card is not None:
         fields['sentence'] = card['sentence']
     elif answer:
-        # Live fields are asked for only while topics are on.
         fields["sentence"] = messages_service.row_sentences(
-            conn, [row._mapping], context, revisions=Projection(conn, context, on=True)).get(sid)
+            conn, [row._mapping], context, revisions=Projection(conn, context)).get(sid)
     return fields
 
 
 def read_row(conn: Connection, context: AuthorizationContext, sid: str) -> dict:
-    require_enabled(conn)
     place = placement(conn, context, sid)
     if place is None:
         raise ListError(404, "not_found")
@@ -637,7 +645,6 @@ def shared(conn: Connection, pid: str, binding) -> bool:
 def move(conn: Connection, context: AuthorizationContext, sid: str, payload: dict, binding,
          *, actor: str = "person") -> tuple[dict, dict | None]:
     reserve_write_lock(conn)
-    require_enabled(conn)
     if not context or not context.has_role("member"):
         raise ListError(403, "forbidden")
     if (set(payload) - {"project_id", "confirm_shared"} or type(payload.get("confirm_shared", False)) is not bool):

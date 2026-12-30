@@ -1,12 +1,33 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 
 
-APPLICATION_LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - [%(filename)s:%(lineno)d] - %(funcName)s() - %(message)s"
+_APPLICATION_LOG_PREFIX = "%(asctime)s - %(name)s - %(levelname)s - [%(filename)s:%(lineno)d] - %(funcName)s()"
+APPLICATION_LOG_FORMAT = _APPLICATION_LOG_PREFIX + " - %(message)s"
 APPLICATION_LOG_MAX_BYTES = 20 * 1024 * 1024
 APPLICATION_LOG_BACKUP_COUNT = 5
+
+
+def login_error_summary(exc: Exception) -> str:
+    """Keep the failure kind and HTTP status, never a pasted code or provider response."""
+    kind = type(exc).__name__
+    for source in (exc, getattr(exc, "response", None)):
+        for field in ("status", "status_code"):
+            status = getattr(source, field, None)
+            if isinstance(status, int) and 100 <= status <= 599:
+                return f"{kind} HTTP {int(status)}"
+    # WeChat and OpenCode also report HTTP failures as plain RuntimeErrors.
+    if type(exc) is RuntimeError and exc.args and isinstance(exc.args[0], str):
+        match = re.match(
+            r"(?:Failed to (?:fetch QR code|poll QR status): HTTP |OpenCode V2 [^\n]+? failed: HTTP "
+            r"|OpenCode (?:authorize|callback) failed for [^:\n]+: )([1-5][0-9]{2})\b", exc.args[0],
+        )
+        if match:
+            return f"{kind} HTTP {match[1]}"
+    return kind
 
 
 class _WebSocketWireLogs(logging.Filter):
@@ -46,7 +67,14 @@ class RedactingFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         from core.agent_core.ai.errors import redact_provider_text
 
-        return redact_provider_text(super().format(record))
+        rendered = super().format(record)
+        if self._fmt == APPLICATION_LOG_FORMAT:
+            # A location like auth.py:80 looks like a credential assignment.
+            # Keep the separator so a JSON message still follows the free-text path.
+            prefix = _APPLICATION_LOG_PREFIX % record.__dict__
+            if rendered.startswith(prefix):
+                return prefix + redact_provider_text(rendered[len(prefix):])
+        return redact_provider_text(rendered)
 
 
 def application_log_paths(current_path: Path) -> list[Path]:

@@ -69,6 +69,37 @@ def make_private_file(path: Path) -> None:
     os.chmod(path, PRIVATE_FILE_MODE)
 
 
+def take_back(path: Path, *, fd: int | None = None) -> bool:
+    """Make a copied private directory or file this user's alone again; whether it had to change.
+
+    A copy gets the access rules of the place it was copied to, or none at all.
+    On POSIX, pass an open descriptor to check and repair the same owned
+    file even if its name is replaced. Never follow the path in that case.
+    """
+
+    if fd is not None:
+        info = os.fstat(fd)
+        if (os.name != "posix" or not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1 or info.st_uid != os.getuid()):
+            raise PrivatePathError(f"private file security is invalid at {path}")
+        if is_private(path, info.st_mode, fd=fd):
+            return False
+        os.fchmod(fd, PRIVATE_FILE_MODE)
+        if not is_private(path, os.fstat(fd).st_mode, fd=fd):
+            raise PrivatePathError(f"cannot secure the private file at {path}")
+        return True
+
+    mode = path.lstat().st_mode
+    if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+        raise PrivatePathError(f"private path security is invalid at {path}")
+    if os.name == "nt":
+        return windows_security().take_back(path, directory=stat.S_ISDIR(mode))
+    if is_private(path, mode):
+        return False
+    os.chmod(path, PRIVATE_DIRECTORY_MODE if stat.S_ISDIR(mode) else PRIVATE_FILE_MODE)
+    return True
+
+
 def _absolute_path(path: Path) -> Path:
     return Path(os.path.abspath(os.fspath(path.expanduser())))
 
@@ -524,6 +555,31 @@ class WindowsSecurity:
                     f"cannot secure the private path at {path}"
                 ) from self.ctypes.WinError(result)
         self.validate_path(path, sddl=sddl)
+
+    def take_back(self, path: Path, *, directory: bool) -> bool:
+        """Own ``path`` as the token user, with the private DACL; whether that changed anything."""
+
+        sddl = self.inheritable_sddl if directory else self.sddl
+        with self._security_descriptor(sddl) as expected:
+            owner = self._descriptor_owner(expected)
+            with self._named_path_security(path) as (current, _dacl, _descriptor):
+                owned = bool(current) and bool(self.advapi32.EqualSid(current, owner))
+            if owned and self._path_matches(path, sddl):
+                return False
+            result = self.advapi32.SetNamedSecurityInfoW(
+                str(path),
+                self._SE_FILE_OBJECT,
+                self._OWNER_SECURITY_INFORMATION
+                | self._DACL_SECURITY_INFORMATION
+                | self._PROTECTED_DACL_SECURITY_INFORMATION,
+                owner,
+                None,
+                self._descriptor_dacl(expected),
+                None,
+            )
+        if result:
+            raise PrivatePathError(f"cannot take back the private path at {path}") from self.ctypes.WinError(result)
+        return True
 
     def validate_path(self, path: Path, *, sddl: Optional[str] = None) -> None:
         with self._named_path_security(path) as (owner, dacl, descriptor):

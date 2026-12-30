@@ -218,6 +218,9 @@ enum MobileBridgeConfiguration {
     ) -> WKWebViewConfiguration {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
+        #if DEBUG
+        DebugLockdownMode.apply(to: configuration)
+        #endif
         configuration.setURLSchemeHandler(
             schemeHandler,
             forURLScheme: MobileBundleSchemeHandler.scheme
@@ -925,19 +928,5 @@ final class MobileOnboardingViewController: UIViewController, WKNavigationDelega
         } else {
             decisionHandler(.cancel)
         }
-    }
-}
-
-private extension MobileInstance {
-    var jsonObject: [String: Any] {
-        [
-            "id": id,
-            "name": name,
-            "host": host,
-            "url": url.absoluteString,
-            "relationship": relationship,
-            "owner_email": ownerEmail ?? NSNull(),
-            "available": available,
-        ]
     }
 }

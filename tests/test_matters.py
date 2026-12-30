@@ -40,8 +40,8 @@ def busy(h, sid, on=True):
                                  "VALUES ('w', 'watch', ?, 1, '2026-12-29T09:00:00Z', '2026-12-29T09:00:00Z', '{}')", (sid,))
 
 
-def turn(conn, sid, tid, *, at=NOW, state='terminal', began=None):
-    """A Turn of this Session; ``began``: the Session whose letter it began with."""
+def turn(conn, sid, tid, *, at=NOW, state='terminal', began=None, letter='{}'):
+    """A Turn of this Session; ``began``: the Session whose letter it began with, ``letter``: what is recorded of that one."""
     stamp = at.strftime('%Y-%m-%dT%H:%M:%SZ')
     conn.exec_driver_sql(
         "INSERT INTO message_deliveries (id, session_id, priority, state, dispatch_text, snapshot_json, snapshot_sha256, dispatch_sha256, delivery_history_json, version, submitted_at, updated_at) "
@@ -53,7 +53,7 @@ def turn(conn, sid, tid, *, at=NOW, state='terminal', began=None):
         (tid, sid, f'd_{tid}', state, f'att_{tid}', stamp, stamp, stamp, *((stamp, 'completed') if state == 'terminal' else (None, None))))
     if began:
         conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, source_kind, source_actor, session_id, delivery_id, created_at, updated_at, metadata_json) "
-                             "VALUES (?, 'agent_run', 'succeeded', 'agent', ?, ?, ?, ?, ?, '{}')", (f'r_{tid}', began, sid, f'd_{tid}', stamp, stamp))
+                             "VALUES (?, 'agent_run', 'succeeded', 'agent', ?, ?, ?, ?, ?, ?)", (f'r_{tid}', began, sid, f'd_{tid}', stamp, stamp, letter))
     return tid
 
 
@@ -151,6 +151,30 @@ async def test_done_and_nobody_waits_is_told_to_whoever_asked(h, wrote):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('at_once', [False, True])
+@pytest.mark.parametrize('letter,asked', [('{"no_reply": false}', True), ('{"no_reply": true}', False), ('{"answers": 7}', False)])
+async def test_who_wrote_news_or_an_answer_never_asked_for_what_was_named_then(h, letter, asked, at_once):
+    """The first slip of a Session names all it has had in hand for days, whatever letter that Turn began with (2026-12-30)."""
+    with h.engine.begin() as conn:
+        turn(conn, LEAD, 'first', began=WRITER, letter=letter)
+    if not at_once:
+        hold(h, LEAD, {'rc44': 'signing'}, tid='first')
+    hold(h, LEAD, {'rc44': {'done': 'out'}}, tid='first', at=NOW + timedelta(minutes=2))
+    assert [sid for sid, _, _ in await told(h)] == [WRITER] * asked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('letter', ['{}', '{"no_reply": true}', '{"answers": 7}'])
+async def test_who_waits_by_name_is_told_whatever_he_had_written(h, letter):
+    with h.engine.begin() as conn:
+        turn(conn, LEAD, 'first', began=WRITER, letter=letter)
+    hold(h, LEAD, {'rc44': 'signing'}, tid='first')
+    wait(h, WRITER, 'cards', 'sesA/rc44')
+    hold(h, LEAD, {'rc44': {'done': 'out'}}, tid='first', at=NOW + timedelta(minutes=2))
+    assert [(sid, above) for sid, above, _ in await told(h)] == [(WRITER, '"rc44" of sesA is done: "out"')]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('ended,watches,asks', [(9, True, False), (10, True, True), (0, False, True)])
 async def test_the_maker_is_asked_once_where_somebody_waits(h, ended, watches, asks):
     """After ten Turns with the same words, or when he does nothing any more. A Watch of a lead always stands, so he never is idle."""
@@ -162,7 +186,11 @@ async def test_the_maker_is_asked_once_where_somebody_waits(h, ended, watches, a
     with h.engine.begin() as conn:
         for n in range(ended):
             turn(conn, LEAD, f'later_{n}', at=NOW + timedelta(minutes=n + 1))
-    assert [(sid, above) for sid, above, _ in await told(h)] == ([(LEAD, '1 is waiting for your rc36, which still says "signing"')] if asks else [])
+    asked = await told(h)
+    assert [(sid, above) for sid, above, _ in asked] == ([(LEAD, '1 is waiting for your rc36, which still says "signing"')] if asks else [])
+    for _, _, words in asked:
+        assert words == ('Where does it stand? Write it in your closing slip: {"doing": {"rc36": "…"}} while you are at it, '
+                         '{"doing": {"rc36": {"done": "…"}}} once it is over, or "dropped" for "done" if you gave it up.')
     with h.engine.begin() as conn:
         conn.exec_driver_sql("UPDATE agent_runs SET status = 'succeeded'")
         for n in range(20, 40):
@@ -557,7 +585,7 @@ async def test_a_fault_in_here_costs_no_archive_and_whoever_waits_is_told_later(
 
 def _plan(h, ask):
     """The last statement this asks, and how SQLite goes about it."""
-    from sqlalchemy import event
+    from sqlalchemy import event, text
 
     asked = []
 
@@ -576,13 +604,26 @@ def _plan(h, ask):
 def test_what_is_looked_up_in_a_long_session_is_a_short_look(h):
     """Through all of one the first took 13 to 15 seconds on the owner's data, with the writer's lock in hand."""
     from core import closing_slip
+    from sqlalchemy import text
 
-    statement, plan = _plan(h, lambda conn: closing_slip._writes_before(conn, LEAD))
+    statement, plan = _plan(h, lambda conn: closing_slip._writes_before(conn, LEAD, 'this one'))
     assert 'uq_messages_session_context_seq' in plan and 'LIMIT 400' in statement
+    assert 'ix_session_turns_session_created (session_id=?)' in plan and 'LIMIT 100' in statement
+    for which, index in zip(closing_slip._NEWEST.values(), ('ix_session_turns_session_created', 'uq_messages_session_context_seq'), strict=True):
+        statement, plan = _plan(h, lambda conn: conn.execute(text(which), {'sid': LEAD}).all())
+        assert f'{index} (session_id=?' in plan and 'LIMIT' in statement and 'SCAN session_turns' not in plan, plan
+    with h.engine.begin() as conn:
+        turn_speech.set_slip(conn, False)  # With it on nothing is looked up.
+    _, plan = _plan(h, lambda conn: closing_slip._writes_slips(conn, LEAD))
+    assert 'SEARCH m USING INDEX ix_messages_turn_id' in plan, plan
     _, plan = _plan(h, lambda conn: matters._has_heard(conn, LEAD, DESIGN, '2026-12-29T09:00:00.123+00:00', 'n'))
     assert 'ix_agent_messages_pair (sender_session_id=? AND receiver_session_id=? AND created_at>?)' in plan
-    _, plan = _plan(h, lambda conn: matters.user_is_awaited(conn, [{'on_number': 77}]))
-    assert 'ix_messages_session_type_created_id (session_id=? AND type=? AND created_at>?)' in plan and 'SCAN his' not in plan and 'SCAN said' not in plan, plan
+    with h.engine.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO agent_messages (number, sender_session_id, receiver_session_id, wished, reply_wanted, created_at) VALUES (332, ?, ?, 'p3', 1, 'n')", (DESIGN, LEAD))
+    _, plan = _plan(h, lambda conn: pytest.raises(matters.Heard, matters._target, conn, DESIGN, 'sesA/332'))
+    assert 'SEARCH m USING INTEGER PRIMARY KEY' in plan and 'ix_agent_messages_answer (answers=?)' in plan and 'SCAN' not in plan.replace('SCALAR', ''), plan
+    _, plan = _plan(h, lambda conn: conn.execute(text(matters.ROWS_OF_A_ROOM), dict(room=LEAD, at='a', last='z', heard='topic:')).all())
+    assert 'ix_messages_session_type_created_id (session_id=? AND type=? AND (created_at,id)>(?,?))' in plan and 'SCAN' not in plan.replace('SCALAR', '').replace('SCAN h', ''), plan
 
 
 @pytest.mark.parametrize('since,heard', [
@@ -606,3 +647,78 @@ async def test_new_words_between_the_look_and_the_question_keep_it(h):
     with h.engine.connect() as conn:
         assert [row['asked_at'] for row in matters.in_hand(conn, LEAD)] == [None] and not matters.has_news(conn, LEAD)
     assert [above for _, above, _ in await told(h)] == ['1 is waiting for your rc36, which still says "uploading"']  # Later, and with the new words.
+
+
+@pytest.mark.parametrize('how,why,sleeps', [
+    ('open', 'an answer to your 332 wakes you by itself; it needs no wait', False),
+    ('answered', 'your 332 has been answered already; write again if something is still open', True),
+    ('on its way', 'an answer to your 332 wakes you by itself; it needs no wait', False),
+    ('failed', 'an answer to your 332 wakes you by itself; it needs no wait', False),
+    ('unread', 'the answer to your 332 lies in your inbox, where it wakes nobody; vibe inbox read shows it', True),
+    ('read', 'your 332 has been answered already; write again if something is still open', True),
+    ('no reply', 'your 332 asked for no answer, so none may come; write again and ask for one', True),
+    ("another's", 'sesA has only these in hand: sesA/rc36', True)])
+def test_a_wait_for_the_answer_to_its_own_letter_hears_what_is_true(h, how, why, sleeps):
+    """Opus, in the trials: told what that Session has in hand, it hung its wait on a matter that had nothing to do with its letter."""
+    hold(h, LEAD, {'rc36': 'signing'})
+    with h.engine.begin() as conn:
+        answer = {'answered': 'succeeded', 'on its way': 'queued', 'failed': 'failed'}.get(how)
+        if answer:
+            conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, source_kind, source_actor, session_id, created_at, updated_at, metadata_json) "
+                                 "VALUES ('r_back', 'agent_run', ?, 'agent', ?, ?, 'n', 'n', '{}')", (answer, LEAD, DESIGN))
+        held = {'unread': 'waiting', 'read': 'read'}.get(how)
+        for number, sender, receiver, answers in ((332, WRITER if how == "another's" else DESIGN, LEAD, None), *(((333, LEAD, DESIGN, 332),) if answer or held else ())):
+            conn.exec_driver_sql("INSERT INTO agent_messages (number, run_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, answers, created_at) VALUES (?, ?, ?, ?, 'p3', ?, ?, ?, 'n')",
+                                 (number, 'r_back' if answers and answer else None, sender, receiver, held if answers else None, int(how != 'no reply'), answers))
+        with pytest.raises(matters.NotKept) as refused:
+            matters.wait(conn, DESIGN, 'cards', {'after': 'sesA/332', 'message': 'go'}, NOW)
+        # Only where nothing would wake it does it cost a step in the same Turn.
+        assert str(refused.value) == why and isinstance(refused.value, matters.Heard) is not sleeps
+        matters.hold(conn, LEAD, 'none', {'332': 'a matter that is called so'}, NOW)
+        matters.wait(conn, DESIGN, 'cards', {'after': 'sesA/332', 'message': 'go'}, NOW)  # A matter of that name comes first.
+        assert [row['on_key'] for row in matters.waits(conn, DESIGN)] == ['332']
+
+
+@pytest.mark.parametrize('written,read', [
+    ('tagged 11:34 on ed6773f7, Stage 1 runs', 'tagged 11:34, Stage 1 runs'), ('frozen 11:32 at d5f682d6 (rc46 plus #7032 alone)', 'frozen 11:32 (rc46 plus #7032 alone)'),
+    ('samples sent to him (product/35584); phone waits', 'samples sent to him; phone waits'), ('Watch b9c3ed35577d calls me', 'Watch calls me'),
+    ('merged for rc46 (#7033); the reader said PASS (36162)', 'merged for rc46 (#7033); the reader said PASS'), ('asked in topcg42nd9rjj, on his to-do list', 'asked, on his to-do list'),
+    ('ses2cy36p3y3m, first after the stable', 'first after the stable'), ('等 #<ses2cy36p3y3m> 回话（/36123）', '等 回话'), ('@<bot:product> decides', 'product decides'),
+    ('S1 今晚：运维 /36097、QA /36123 均暂扣', 'S1 今晚：运维、QA 均暂扣'), ('等客户签字，12-31 07:00', '等客户签字，12-31 07:00'), ('the topography of 1234567 sessions, 3.8 GB, on/off', 'the topography of 1234567 sessions, 3.8 GB, on/off'),
+    ('d5f682d6', ''), ('reported as sesqrvzyf36n7/36016; trial of 9ccdd47611 from 09:10', 'reported; trial from 09:10'), ('merged as d5f682d6, in rc45', 'merged, in rc45'),
+    ('dpl_64HiruK7EtmeZYnzccMYohc9oucP is live, rc45 run 52664499634 reported', 'is live, rc45 run reported'), ('max_tokens4096 and step_version2 stay', 'max_tokens4096 and step_version2 stay'),
+    ('打给客户 13800138000，今天下午', '打给客户 13800138000，今天下午'),
+])
+def test_no_id_stands_on_a_page(written, read):
+    """As they stood in the slips of 2026-12-30."""
+    assert matters.for_a_person(written) == read
+
+
+@pytest.mark.asyncio
+async def test_on_the_page_it_waits_for_a_matter_by_its_name_and_no_longer_once_it_was_told(h):
+    hold(h, LEAD, {'The Signing d5f682d6': 'x', 'other': 'y'})
+    wait(h, DESIGN, 'upload', 'sesA/the signing d5f682d6', 'compare the sizes')
+    wait(h, DESIGN, 'later', 'sesA/other', 'x', at=NOW + timedelta(minutes=1))
+
+    def page_of():
+        with h.engine.connect() as conn:
+            return [{key: value for key, value in row.items() if key != 'since'} for row in matters.waits_on_the_page(conn, DESIGN)]
+
+    first = {'name': 'upload', 'message': 'compare the sizes', 'on': LEAD, 'of': 'The Signing'}
+    assert page_of() == [{'name': 'later', 'message': 'x', 'on': LEAD, 'of': 'other'}, first]
+    hold(h, LEAD, {'other': {'done': 'z'}})
+    assert page_of() == [first]
+
+
+def test_on_the_page_the_newest_words_come_first(h):
+    hold(h, LEAD, {'old': 'waits', 'd5f682d6': 'being signed', 'over': 'x'})
+    hold(h, LEAD, {'new': 'just begun', 'over': {'done': 'x'}}, at=NOW + timedelta(minutes=1))
+    hold(h, LEAD, {'old': 'moves again (product/35584)'}, at=NOW + timedelta(minutes=2))
+    hold(h, WRITER, {'walk': ''})
+    with h.engine.connect() as conn:
+        seen = matters.on_the_page(conn, [LEAD, WRITER, DESIGN])
+    assert {sid: [(row['name'], row['line']) for row in rows] for sid, rows in seen.items()} == {
+        LEAD: [('old', 'moves again'), ('new', 'just begun'), ('d5f682d6', 'being signed')], WRITER: [('walk', '')]}
+    assert seen[LEAD][0]['set_at'] > seen[LEAD][1]['set_at']
+    _, plan = _plan(h, lambda conn: matters.on_the_page(conn, [LEAD]))
+    assert 'SCAN m' not in plan and 'session_id=?' in plan, plan

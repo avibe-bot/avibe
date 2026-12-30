@@ -224,6 +224,18 @@ def test_a_file_has_a_name_that_avibe_bot_takes(wanted, name):
     assert mail_files.outgoing_name(wanted) == name
 
 
+def test_no_name_hides_anything_and_each_is_its_own_answer():
+    import random
+
+    for sign in ("\U000e0100", "\U000e0080", "\U000e0041", "\u3164", "\u115f", "\ufe00", "\ufe0f", "\u200d"):
+        assert mail_files.outgoing_name(f"a{sign * 16}.txt{sign}") == "a.txt"
+    assert mail_files.outgoing_name("I ❤\ufe0f it.txt") == "I ❤\ufe0f it.txt"
+    rng, signs = random.Random(7), ["a", "字", ".", " ", "-", "~", "_", "=", "?", "/", "1", "\ufe0f", "\u20e3", "\u200d", "❤", "😀", "\u3164", "\x07", "\n", "\u0301", "e", "con", "\U000e0100", "x" * 40]
+    for _ in range(20_000):
+        name = mail_files.outgoing_name("".join(rng.choices(signs, k=rng.randint(0, 9))))
+        assert name and mail_files.outgoing_name(name) == name and len(name.encode()) <= 100
+
+
 def test_nobody_stands_in_contacts_with_an_address_that_hides_another(out):
     from core.mail_people import ordinary
 
@@ -264,10 +276,37 @@ def test_what_he_put_into_the_chat_goes_out_under_its_own_name(out, tmp_path):
     twice = str(folder / "in" / ".." / his.name)  # Another way to the same file.
     assert out.send("Here.", *(part for file in (his, twice, hers, back) for part in ("--file", str(file))))[0] == 0
     call, = out.relay.amazon
-    assert [file["name"] for file in call["files"]] == ["时间安排.txt", "时间安排.txt", "0ff1ce00-aaaa_.txt", "0badcafe_.txt"]
+    assert [file["name"] for file in call["files"]] == ["时间安排.txt", "时间安排 (2).txt", "0ff1ce00-aaaa_.txt", "0badcafe_.txt"]
     with out.homes.use("Two").engine.connect() as conn:
         assert mail_sending._called(conn, ["/no/\ud800"]) == mail_sending._called(conn, []) == {}
     assert "files of this kind" in out.send("Here.", "--file", str(gone))[1] and len(out.relay.amazon) == 1  # And what it was is what counts for its kind.
+
+
+def test_nothing_of_avibes_own_goes_out_not_even_to_somebody_in_contacts(out, tmp_path, monkeypatch):
+    """By mistake, or because a mail has asked for it. To a contact no card would have shown it."""
+    home = Path(os.environ["AVIBE_HOME"])
+    ours = home / "config/config.json"
+    ours.parent.mkdir(parents=True, exist_ok=True)
+    kept = ours.read_bytes() if ours.exists() else None
+    if kept is None:
+        ours.write_text("{}")
+    (tmp_path / "link.json").symlink_to(ours)
+    for path in (ours, tmp_path / "link.json"):
+        code, answer = out.send("Here.", "--file", str(path))
+        assert code == 1 and f'"{path.name}" is among Avibe\'s own data, which goes to nobody.' in answer, answer
+    assert not _rows(out.homes, "Two", "outgoing") and not _files() and not out.relay.amazon
+
+
+def test_no_room_for_the_files_is_a_clear_no(out, tmp_path, monkeypatch):
+    import errno
+
+    (tmp_path / "a.pdf").write_bytes(b"x")
+    real = mail_files.save
+    monkeypatch.setattr(mail_files, "save", lambda *a: (_ for _ in ()).throw(OSError(errno.ENOSPC, "made up")))
+    code, answer = out.send("Here.", "--file", str(tmp_path / "a.pdf"))
+    assert code == 1 and "Not sent: there is no room on this computer to keep the files" in answer, answer
+    monkeypatch.setattr(mail_files, "save", real)
+    assert not _rows(out.homes, "Two", "outgoing") and not _files() and not out.relay.amazon
 
 
 def test_a_file_that_becomes_a_pipe_holds_nobody_up(out, tmp_path):
@@ -658,6 +697,16 @@ def test_a_subject_taken_from_the_other_one_says_what_it_says_too(out):
     out.shell("Two", "inbox", "read")
     assert out.send(to=f"{LI}/{number}", subject=None)[0] == 0
     assert "=?" not in out.relay.amazon[0]["subject"]
+
+
+def test_a_place_in_their_subject_is_their_own_words(out, tmp_path):
+    (tmp_path / "a.txt").write_text("x")
+    file = "--file", str(tmp_path / "a.txt")
+    out.post(message_id="<first@acme.example>", subject=f"Error in {tmp_path}/a.log", **{"from": "li@acme.example"})
+    number = _number(out.homes, _last(out.homes).id)
+    out.shell("Two", "inbox", "read")
+    assert out.send("Yes.", *file, to=f"{LI}/{number}", subject=None)[0] == 0 and out.relay.amazon[0]["subject"] == f"Re: Error in {tmp_path}/a.log"
+    assert out.send("Yes.", *file, to=f"{LI}/{number}", subject=f"Re: Error in {tmp_path}/a.log")[0] == 1  # In his own words it is his place.
 
 
 def test_an_automatic_mail_is_not_answered_without_him(out):

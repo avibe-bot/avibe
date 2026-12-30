@@ -12,6 +12,7 @@ import httpx
 import pytest
 from sqlalchemy import update
 
+from core import async_timeouts
 from core.agent_core.agent.loop import Agent
 from core.agent_core.ai.anthropic import wire_request
 from core.agent_core.ai.provider import Done, ProviderError
@@ -761,7 +762,7 @@ async def test_unread_words_run_once_after_a_stop_and_a_reset(engine, session, t
             assert (await manager.cancel(bot_id, person_stop=True))["ok"]
         if stop_order == "manual":
             await asyncio.wait_for(running, 3)
-            async with asyncio.timeout(3):
+            async with async_timeouts.timeout(3):
                 while len(bot.provider.requests) == 1:
                     await asyncio.sleep(0.01)
             _wire, new_wire = map(_wire_bytes, bot.provider.requests)
@@ -1005,9 +1006,13 @@ async def test_internal_reset_writes_localized_divider(engine, session, tmp_path
     from core import inbox_events, internal_server
     from vibe.i18n import t
 
+    from storage import seen_messages
+
     bot_id = "ses_main"
     with engine.begin() as conn:
         _insert_session(conn, bot_id, _SCOPES["avibe"])
+        # The eyes of a message that a crash left open: nobody is at it any more.
+        seen_messages._hold(conn, bot_id, bot_id, {"message_id": "msg_left", "at": "2026-12-30T06:00:00.000000Z", "read": True}, "2026-12-30T06:00:00.000000Z")
     bot = _Harness(engine, tmp_path, "avibe", [], session_id=bot_id)
     controller = TurnController()
     controller.agent_service.agents["vibey"] = bot.agent
@@ -1024,6 +1029,8 @@ async def test_internal_reset_writes_localized_divider(engine, session, tmp_path
     divider, = bot.rows("notify")
     assert divider["id"] == response.json()["message_id"]
     assert divider["content_text"] == t("error.conversationReset.divider", language) == expected
+    with engine.connect() as conn:
+        assert seen_messages._held(conn, bot_id)["over"]
 
 
 @pytest.mark.parametrize("same_session", [True, False], ids=["own-turn", "other-session"])
@@ -1506,6 +1513,45 @@ async def test_error_partial_narration_and_record_tool_started_preserve_reset_st
         event.remove(engine, "before_cursor_execute", interleave)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("fault", [False, True])
+async def test_a_reset_ends_what_it_had_in_hand_and_what_it_waited_for(engine, session, tmp_path, monkeypatch, fault):
+    """Whoever waits for it is told. Its own notes would come back to somebody who does not know what they mean."""
+    from datetime import timezone
+
+    from core.agent_input import harness_source
+    from storage import matters
+
+    now, other = datetime.now(timezone.utc), "sesk8m4q2p7x"
+    with engine.begin() as conn:
+        for sid in ("ses_main", other):
+            _insert_session(conn, sid, _SCOPES["avibe"])
+        matters.hold(conn, "ses_main", "none", {"rc36": "signing"}, now)
+        matters.hold(conn, other, "none", {"cards": "at it"}, now)
+        matters.wait(conn, other, "cards", {"after": "main/rc36", "message": "push it"}, now)
+        matters.wait(conn, "ses_main", "review", {"after": f"{other}/cards", "message": "read them"}, now)
+        conn.exec_driver_sql("INSERT INTO session_who_lines (session_id, line, set_at) VALUES ('ses_main', 'rc36: signing', 'n')")
+
+    def broken(*_, **__):
+        raise RuntimeError("a fault of ours")
+
+    if fault:
+        monkeypatch.setattr(matters, "session_ended", broken)
+    bot = _Harness(engine, tmp_path, "avibe", [], session_id="ses_main")
+    result = await bot.agent.reset_conversation("ses_main", notice="Conversation reset")
+    assert result["ok"] and result["changed"]  # Whatever is wrong in here, he gets his reset.
+    with engine.connect() as conn:
+        news = [(row[0], json.loads(row[1])) for row in conn.exec_driver_sql("SELECT session_id, facts_json FROM matter_news")]
+        held, waits = matters.in_hand(conn, "ses_main"), matters.waits(conn, "ses_main")
+        line = conn.exec_driver_sql("SELECT count(*) FROM session_who_lines").scalar()
+    if fault:
+        assert not news and held and waits and line
+        return
+    [(told, facts)] = news
+    assert told == other and facts["next"]["message"] == "push it" and not held and not waits and not line
+    assert harness_source({"task_trigger_kind": "agent_run", "source_kind": "callback", "source_actor": "matter", "matter": {**facts, "of": "main"}}) == (
+        '"rc36" of main has ended: its memory was reset; ask it again if you still need this')
 
 
 @pytest.mark.parametrize("damage", ["inline", "blob_missing", "blob_broken", "version_inline", "wrong_call", "whole"])

@@ -50,38 +50,47 @@ const centerOf = async (target: Locator) => {
   return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
 };
 
-test('the composer: a take slid away to cancel leaves a toast whose close a finger can tap', async ({ page }) => {
+test('the composer: a take slid away to cancel comes back into the box with Undo, and nothing is sent', async ({ page }) => {
   await page.goto('/e2e/voice-shortcut/fixture.html');
   const box = page.locator('[data-hold-to-talk="ready"]');
   await expect(box).toBeVisible();
   const rect = (await box.boundingBox())!;
-  await holdWithFinger(page, { x: rect.x + rect.width * 0.4, y: rect.y + 22 }, 1_000, true);
+  await holdWithFinger(page, { x: rect.x + rect.width * 0.4, y: rect.y + 22 }, 1_500, true);
 
-  const toast = page.getByRole('status').filter({ hasText: en.voice.cancelled });
-  await expect(toast).toBeVisible();
-  await tap(page, toast.getByRole('button', { name: en.voice.dismiss }));
-  // Well before the toast's own timeout.
-  await expect(toast).toBeHidden({ timeout: 1_000 });
+  const cancelled = page.getByRole('status').filter({ hasText: en.voice.cancelledShort });
+  await expect(cancelled).toBeVisible();
+  // Until it is taken back, nothing of the cancelled take is transcribed.
+  await page.waitForTimeout(600);
+  expect(await page.evaluate(() => window.voiceShortcutTest.transcribed)).toEqual([]);
+  await tap(page, cancelled.getByRole('button', { name: en.voice.undo }));
+  await expect(page.getByRole('textbox')).toHaveText('Send this transcript');
+  await expect(cancelled).toBeHidden();
   expect(await page.evaluate(() => window.voiceShortcutTest.sent)).toEqual([]);
 });
 
-test('the main Bot: the cancelled toast closes on a tap, and the sent toast opens the conversation', async ({ page }) => {
+test('the main Bot: a slid cancel comes back into the edit card, and the sent toast closes or opens the conversation', async ({ page }) => {
   await page.goto('/e2e/voice-shortcut/fixture.html?surface=center');
   const center = page.getByRole('button', { name: 'Open Vibey' });
   await expect(center).toBeVisible();
 
-  await holdWithFinger(page, await centerOf(center), 1_000, true);
-  const cancelled = page.getByRole('status').filter({ hasText: en.voice.cancelled });
+  await holdWithFinger(page, await centerOf(center), 1_500, true);
+  const cancelled = page.getByRole('status').filter({ hasText: en.voice.cancelledShort });
   await expect(cancelled).toBeVisible();
-  await tap(page, cancelled.getByRole('button', { name: en.voice.dismiss }));
-  await expect(cancelled).toBeHidden({ timeout: 1_000 });
+  await tap(page, cancelled.getByRole('button', { name: en.voice.undo }));
+  const card = page.getByRole('textbox');
+  await expect(card).toHaveValue('Send this transcript');
+  expect(await page.evaluate(() => window.voiceShortcutTest.sent)).toEqual([]);
+  await page.getByRole('button', { name: en.voice.send, exact: true }).click();
+  const sent = page.getByRole('status').filter({ hasText: 'Send this transcript' });
+  await expect(sent).toBeVisible();
+  await tap(page, sent.getByRole('button', { name: en.voice.dismiss }));
+  await expect(sent).toBeHidden({ timeout: 1_000 });
 
   await holdWithFinger(page, await centerOf(center), 1_200);
-  const sent = page.getByRole('status').filter({ hasText: 'Send this transcript' });
   await expect(sent).toBeVisible();
   await tap(page, sent.getByRole('button', { name: en.voice.view }));
   await expect(sent).toBeHidden({ timeout: 1_000 });
-  expect(await page.evaluate(() => window.voiceShortcutTest)).toMatchObject({ sent: ['Send this transcript'], opened: 1 });
+  expect(await page.evaluate(() => window.voiceShortcutTest)).toMatchObject({ sent: ['Send this transcript', 'Send this transcript'], opened: 1 });
   expect(await page.evaluate(() => window.voiceShortcutTest.transcribed.at(-1))).toEqual({
     reply: 'Answer from ses_main',
     user_previous: 'Question for ses_main',

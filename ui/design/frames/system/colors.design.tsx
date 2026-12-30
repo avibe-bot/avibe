@@ -128,7 +128,7 @@ const gradients = [
   ['page-glow-wizard-summary', '旧引导 · 完成（暂无页面使用）'],
 ] as const;
 
-// The utilities fix the glow to the viewport; a tile paints the same variable on itself instead.
+// Each tile paints the same gradient variable directly onto its own swatch.
 const gradientTile: Record<(typeof gradients)[number][0], string> = {
   'page-glow-console': '[background:var(--gradient-console)]',
   'page-glow-settings': '[background:var(--gradient-settings)]',
@@ -141,7 +141,7 @@ const gradientTile: Record<(typeof gradients)[number][0], string> = {
 
 const gradientsSheet = () => (
   <Sheet>
-    <Section title="页面光晕" note="铺在页面滚动容器上，随主题换透明度">
+    <Section title="页面光晕" note="铺在页面背景层上，随主题换透明度">
       {gradients.map(([utility, use]) => (
         <Specimen key={utility} name={utility} use={use}>
           <div className={cn('h-40 w-64 rounded-xl border border-border', gradientTile[utility])} />

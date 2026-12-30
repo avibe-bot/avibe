@@ -325,7 +325,7 @@ def bots_update(handle):
     from core.bots import BotService
 
     payload = request.json or {}
-    editable = ("display_name", "avatar", "hide_details")
+    editable = ("display_name", "avatar", "hide_details", "voice")
     fields = {key: payload[key] for key in editable if key in payload}
     unknown = sorted(set(payload) - set(editable))
     try:
@@ -418,9 +418,10 @@ def register_agents_bots_routes(app) -> None:
     app.route("/api/agents/<name>", methods=["PATCH"])(vibe_agent_patch)
     app.route("/api/agents/<name>", methods=["DELETE"])(vibe_agent_delete)
 
+    from core import binding_notice
     from vibe.ui_bot_card import bot_card
 
-    app.route("/api/bots", methods=["GET"])(bots_list)
+    app.route("/api/bots", methods=["GET"])(binding_notice.then_tell(bots_list))
     app.route("/api/bots/<handle>/card", methods=["GET"])(bot_card)
     app.route("/api/bots", methods=["POST"])(bots_create)
     app.route("/api/bots/set", methods=["POST"])(bots_set)

@@ -1098,6 +1098,52 @@ def test_after_an_update_the_failure_of_a_run_a_command_waited_for_is_told(harne
     assert (told["session_id"], told["parent_run_id"]) == ("sesA", live.id)
 
 
+def test_what_the_start_of_the_service_asks_does_not_grow_with_the_past(harness):
+    """One statement read every Run that ever was, 345,000 of them, and each start of the owner's Avibe took 13 seconds longer
+    (2026-12-28 to 12-30). SQLite had chosen that index by itself, so what is counted here is the work and not the plan."""
+    from sqlalchemy import event
+
+    h = harness
+    _send(h, callback_session_id="sesA", armed=False)  # One that is live: the statements have something to find.
+
+    def work_of_a_start():
+        steps = {}
+
+        def count(_conn, cursor, statement, *_):
+            def step():
+                steps[statement] = steps.get(statement, 0) + 1
+                return 0
+            cursor.connection.set_progress_handler(step, 1)
+
+        engines = {h.engine, h.requests._sqlite.engine}
+        for engine in engines:
+            event.listen(engine, "before_cursor_execute", count)
+        try:
+            ScheduledTaskService(h.service.controller, store=h.service.store, request_store=h.requests).recover_processing_requests()
+        finally:
+            for engine in engines:
+                event.remove(engine, "before_cursor_execute", count)
+                with engine.connect() as conn:
+                    conn.connection.driver_connection.set_progress_handler(None, 0)
+        return steps
+
+    work_of_a_start()  # The first one settles what is live.
+    before = work_of_a_start()
+    assert any("callback_status" in statement for statement in before)
+    with h.engine.begin() as conn:
+        conn.execute(agent_runs.insert(), [dict(
+            id=f"old{i}", run_type=("agent_run", "scheduled", "watch")[i % 3], status=("succeeded", "failed", "canceled")[i % 3],
+            session_id="sesB", source_kind="agent", source_actor="sesB", callback_session_id="sesA" if i % 2 else None,
+            callback_status=None if i % 4 else "sent", created_at=NOW, updated_at=NOW, completed_at=NOW, metadata_json="{}",
+        ) for i in range(6000)])
+        conn.execute(messages.insert(), [dict(
+            id=f"old{i}", session_id="sesB", platform="avibe", author="agent", type="result", source="agent",
+            content_text="Historical reply", content_json="{}", metadata_json="{}", created_at=NOW, updated_at=NOW,
+        ) for i in range(6000)])
+    grown = {statement: (before.get(statement, 0), steps) for statement, steps in work_of_a_start().items() if steps > before.get(statement, 0) + 100}
+    assert not grown
+
+
 @pytest.mark.parametrize("mixed", [False, True], ids=["harness-only", "mixed"])
 @pytest.mark.parametrize(("status", "count", "public_status"), [
     ("failed", 1, "The run failed."),
@@ -2138,3 +2184,50 @@ async def test_a_matter_that_ends_is_the_word_back_to_the_letter_it_began_with(h
     assert _pair(h)["state"] == ("answered" if settles else "open")
     h.lane._notify(pair)
     assert len(_notices(h)) == (not settles)
+
+
+def test_scan_reuses_prefetched_rows_and_deduplicates_shared_recipient_probes(harness):
+    """Scanning open pairs with shared recipients reuses prefetched joins and a single-snapshot cache."""
+    from sqlalchemy import event
+    from storage.session_delegations import eligible_pair
+
+    h = harness
+    # Seed 4 open pairs pointing at 2 shared recipients (sesB held by active watch, sesC idle).
+    # sesA -> sesB, sesD -> sesB, ses_main -> sesB (all held by sesB's watch), sesA -> sesC (eligible).
+    for sender in ("sesA", "sesD", "ses_main"):
+        _accept(h, _send(h, sender=sender, recipient="sesB"))
+    _accept(h, _send(h, sender="sesA", recipient="sesC"))
+    future = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+    with h.engine.begin() as conn:
+        conn.execute(run_definitions.insert().values(
+            id="w_hold_sesb", name="Hold sesB", definition_type="watch", session_id="sesB",
+            enabled=1, metadata_json="{}", created_at=future,
+            updated_at=future,
+        ))
+
+    # Measure uncached baseline query count and exact expected held flags.
+    uncached_reads: list[str] = []
+    event.listen(h.engine, "before_cursor_execute", lambda _c, _cu, s, *_: uncached_reads.append(s) if s.startswith("SELECT") else None)
+    with h.engine.connect() as conn:
+        raw_rows = list(conn.execute(candidate_query(limit=32)).mappings())
+        expected = {
+            str(row["run_id"]): eligible_pair(conn, {col.name: row[col.name] for col in session_delegations.c}) is None
+            for row in raw_rows
+        }
+
+    scan_reads: list[str] = []
+    listener = lambda _c, _cu, s, *_: scan_reads.append(s) if s.startswith("SELECT") else None
+    event.listen(h.engine, "before_cursor_execute", listener)
+    try:
+        items, has_more = h.lane.scan(limit=32, occupied=frozenset(), cursor=None)
+    finally:
+        event.remove(h.engine, "before_cursor_execute", listener)
+
+    assert not has_more and len(items) == 4
+    assert {item.partition_key: item.cursor_only for item in items} == expected
+    assert sum(1 for item in items if not item.cursor_only) == 1
+    # Prefetched candidate_query + 1 batched agent_sessions status lookup + shared _goes_on memo
+    # must eliminate all redundant per-row re-queries and cut total SELECTs by >50%.
+    assert len(scan_reads) * 2 < len(uncached_reads), (len(scan_reads), len(uncached_reads))
+    assert sum(1 for sql in scan_reads if "FROM session_delegations" in sql) == 2  # candidate_query + sesC open children
+    assert sum(1 for sql in scan_reads if "FROM agent_sessions" in sql) == 1  # single batched status prefetch

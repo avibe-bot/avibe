@@ -34,8 +34,9 @@ def _optional(conn):
         logging.getLogger(__name__).warning('Chat quote unavailable: %s', type(exc).__name__)
 
 
-def _sources(conn, targets, *, apps=False):
-    """``apps``: also what stands in a chat app. Only a button pressed there quotes it."""
+def _sources(conn, targets, *, apps=False, gone=False):
+    """``apps``: also what stands in a chat app. Only a button pressed there quotes it. ``gone``: also what was taken out of the
+    chat since: what somebody has marked or kept he still finds on his list."""
     from storage.messages_service import _history_by_id, _in_chat
 
     page = _history_by_id().columns(*messages.c).subquery()
@@ -50,7 +51,7 @@ def _sources(conn, targets, *, apps=False):
         return {(r.session_id, r.id): dict(r._mapping) for r in rows
                 if (r.session_id, r.id) in targets
                 and not (r.unsent == 1 and r.author == 'user')
-                and mask.message(r.session_id, r.id, r.context_seq)}
+                and (gone or mask.message(r.session_id, r.id, r.context_seq))}
     finally:
         mask.close()
 
@@ -69,9 +70,9 @@ def _display(row, body, *, old=False):
     return shown, attachments
 
 
-def source(conn, sid, mid):
+def source(conn, sid, mid, *, gone=False):
     """A message of this chat that can be pointed at, or None."""
-    return _sources(conn, {(sid, mid)}).get((sid, mid))
+    return _sources(conn, {(sid, mid)}, gone=gone).get((sid, mid))
 
 
 def shown(row):
@@ -92,7 +93,7 @@ def request_key(value):
 
 
 #: A mention is one word however it is spelled: ``@<agent:name>``, ``@<Name>`` and ``@name``, ``#<session>`` and ``#session``.
-_MENTION = re.compile(r'(?<=[@#])<(?:(?:agent|bot):)?([^<>\n]+)>')
+_MENTION = re.compile(r'(?<=[@#])<(?:(?:agent|bot|mail):)?([^<>\n]+)>')
 
 
 _NAME = frozenset('abcdefghijklmnopqrstuvwxyz0123456789_-')
@@ -615,13 +616,15 @@ def _letter_told(conn, ref):
     in the letter. An address stands here only where it is proven; what a mail merely calls itself is said when it is read."""
     from core.first_prompt import first_words
     from core.mail import _SUFFIX
+    from core.mail_comes_down import way
+    from core.mail_enclosed import beginning
     from core.mail_list import quoted
     from storage.models import mail_letters as letters, mail_numbers
 
     if ref['letter']['id'] not in quoted(conn, [ref['letter']]):
         return 'a letter that is no longer there'
     c = letters.c
-    row = conn.execute(select(c.route, c.from_addr, c.to_addr, c.subject, func.substr(c.body, 1, 600).label('body'), mail_numbers.c.number,
+    row = conn.execute(select(c.route, c.from_addr, c.to_addr, c.subject, func.substr(c.body, 1, 600).label('body'), c.enclosed, mail_numbers.c.number,
                               func.json_extract(c.outside, '$.proof').label('proof'), c.outside.is_not(None).label('ordinary')).select_from(letters).outerjoin(
         mail_numbers, mail_numbers.c.row_id == c.id).where(c.id == ref['letter']['id'])).one()
     mine, number = row.route == 'outgoing', row.number
@@ -630,8 +633,10 @@ def _letter_told(conn, ref):
         address = None
     which = '/'.join(str(each) for each in (address, number) if each)
     if mine:  # It can look this one up nowhere once it has forgotten it. These words are its own.
-        words = first_words(row.subject or row.body)
-        return ' '.join(filter(None, ('your letter', which, words and f'"{words}"')))
+        words = first_words(row.subject or beginning(row.body, row.enclosed))
+        up = way(conn, ref['letter']['id']).get('up')
+        return ' '.join(filter(None, ('your letter', which, words and f'"{words}"', up and (
+            '(not sent: `vibe outbox --all` says why)' if up.get('ended') else '(not sent yet: `vibe outbox` says how far its files are, and why if they stopped)'))))
     return ' '.join(filter(None, ('the letter', which, number and f'(`vibe inbox read {number}`)')))
 
 

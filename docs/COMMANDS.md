@@ -525,7 +525,7 @@ Interrupt the active backend execution for the current scope.
 
 - In threaded platforms, a plain `stop` or `/stop` in-thread may also be recognized by the message path.
 - This command does not change routing or clear historical state by itself.
-- In a chat bound to a partner, `/stop` stops the partner itself, as Stop on the page does, whichever room its work came from. What waits then goes on. Only an administrator of this Avibe can do this, in a direct chat and in a group; everyone else gets a short answer that says so.
+- In a chat bound to a partner, `/stop` stops the partner itself, as Stop on the page does, whichever room its work came from. What waits then goes on. Only people marked as Admin in this Avibe (the owner sets this in Settings, under Direct Messages) can do this, in a direct chat and in a group; everyone else gets a short answer that says so.
 
 ### `/bind <code>`
 
@@ -744,7 +744,7 @@ vibe remote
 - starts the guided Avibe Cloud remote-access setup
 - explains what remote access does before asking for a pairing key
 - guides the user to open `https://avibe.bot`, create a remote-access bot, claim a personal domain, and copy the one-time pairing key
-- saves remote-access credentials and starts the secure tunnel after pairing
+- saves remote-access credentials and starts the secure tunnel after binding
 
 Useful follow-up commands:
 
@@ -1064,7 +1064,7 @@ counts. If the run's Turn took input from a person, a failure notice to another
 Session reports the outcome without sharing the reply. If the Turn or a steer has
 not settled one minute after the Run ends, Avibe sends the notice without the reply.
 
-`--bot` and `--session-id` are old: they are `vibe send` now. Through 3.2.16 their
+`--bot` and `--session-id` are old: they are `vibe send` now. Through 3.3.1 their
 words still arrive that way, and both sides are told the command to use. `--sync` and
 `--wait-timeout` are refused; `--callback`, `--callback-session-id` and
 `--no-callback` do nothing. See [`vibe agent run`](CLI.md#vibe-agent-run).

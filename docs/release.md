@@ -5,9 +5,19 @@ for `AGENTS.md`. The workflows are the source of truth for the final commands.
 
 ## Select the release commit
 
-Fetch `origin/master` and record the candidate's exact SHA for all release-only
-validation and tag creation; do not switch it silently while checks run. New PRs
-may continue to merge: there is no routine release-time merge freeze.
+`master` never closes. Once a PR is green on its exact head, Codex-clean,
+reviewed, and has its required approvals, the author merges it at once rather
+than holding it for a release. Work that is not ready for users—or depends on a
+server change that is not live yet—merges behind an off-by-default switch.
+
+An RC (`gh-vX.Y.ZrcN`) takes the newest `master` commit whose own full backstop
+passed: it follows no PR list and waits for no PR. Cut one roughly every three
+hours while new commits are eligible, or immediately on the owner's request. A
+stable release (`vX.Y.Z`) uses the exact commit of the RC the owner accepts;
+stable-only evidence decides when stable ships, never what an RC includes.
+
+Fetch `origin/master` and pin the candidate's exact SHA for all release-only
+validation and tag creation; do not switch it silently while checks run.
 
 `release_ai.yml`, `publish.yml`, `desktop-release.yml`, and
 `direct-transport-release.yml` (`scripts/direct_transport_release.py`) each
@@ -276,11 +286,11 @@ before this rule still does, which the mandatory pre-tag check above covers.
 
 ### Before pushing the tag
 
-Fetch master again. If the release is required to include newly landed work,
-select the new tip and repeat candidate-specific gates; otherwise retain the
-recorded, validated candidate. Require the owner's release authorization
-in either case. The stable-release E2E below and asset-complete publication gates
-remain mandatory.
+Fetch `origin/master` again and keep the pinned, validated candidate SHA. An RC
+moves to a newer eligible commit only by re-selecting it and repeating its gates;
+a stable tag stays on the accepted RC's exact commit. Require the owner's
+release authorization before pushing the tag; the stable-release E2E below and
+asset-complete publication gates remain mandatory.
 
 - **Predecessor compatibility:** A revision that the previous release's service
   cannot run on is never shipped as an ordinary additive revision; the pre-tag
@@ -519,8 +529,9 @@ The official workflows stage notes and release assets in one immutable tag/relea
 GitHub-only pre-releases. For official tags `Publish to PyPI` verifies exact-source
 notes before uploading assets and again before finalizing the same release.
 Each publisher dispatches `Desktop Release (Stage 2)` only
-after publishing the core assets. Starting at `gh-v3.2.15rc6` and `v3.2.15`,
-Stage 2 pins the tag's published `avibe_os` wheel by its GitHub asset SHA-256.
+after publishing the core assets. Starting at `gh-v3.2.15rc6` for RCs and
+`v3.3.0` for stable, Stage 2 pins the tag's published `avibe_os` wheel by its
+GitHub asset SHA-256.
 Each target verifies those bytes, package version, bundled Workbench and matching
 Show Runtime manifest before installation. Publication checks every Runtime
 manifest against the live wheel again. Missing or mismatched proof stops the
@@ -532,9 +543,17 @@ manifest from that same tag and checks its bytes inside the final `runtime.zip`;
 a missing or different manifest fails packaging rather than falling back to an
 older release. Untagged builds use the ordinary local wheel's latest stable
 manifest. Replaying a tag that predates this contract still runs its original
-builder with its original pin. Stage 2 reconciles the complete macOS set
-independently. Windows requires a fresh hosted `windows-uia` job on the signed
-installer, without signing credentials. Check its six named results, SHA-256
+builder with its original pin. For stable tags, `stage-macos` reconciles the
+complete macOS set independently. For RCs, the signed macOS build stays a
+workflow run artifact until the selected Windows finalizer
+(`finalize-inner-windows` for inner-signing tags, or `windows-updater-finalize`
+for legacy tags) clears the final `desktop-updater` approval and succeeds;
+`stage-rc-macos` then attaches it independently of `windows-uia`. On an earlier
+failure, keep the run artifact, fix the failure, and rerun failed jobs rather
+than bypassing the gate. A legacy RC with the updater disabled has no finalizer
+and cannot attach; current inner-signing RCs still run `finalize-inner-windows`
+with the updater off. Windows requires a fresh hosted `windows-uia` job on the
+signed installer, without signing credentials. Check its six named results, SHA-256
 and wall minutes. `stage-desktop` independently hashes the same artifact by ID,
 then reconciles the full release including the Windows updater. A skipped or
 failed pass, absent proof or digest mismatch cannot publish Windows assets,
@@ -624,8 +643,9 @@ transient: one full re-run is sufficient.
 
 **Stage 2 signing window:** Desktop signing and notarization can run 20–70
 minutes after `release-backstop` without an intermediate proof check. A signed
-or notarized artifact is not publication authorization. `stage-macos` and
-`stage-desktop` each recheck before attachment; a failure blocks that upload.
+or notarized artifact is not publication authorization. `stage-macos`,
+`stage-rc-macos`, and `stage-desktop` each recheck before attachment; a failure
+blocks that upload.
 `announce-stable` checks again before lifting the silent marker. A failure there
 leaves already attached assets in place but does not announce the release.
 

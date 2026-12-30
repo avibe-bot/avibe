@@ -1,6 +1,7 @@
 package bot.avibe.android
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
@@ -138,8 +139,6 @@ internal class MobileAccountSession(context: Context, private val isolatedProces
             "session.logout" -> {
                 attempt = null
                 runCatching { transport.endSession() }
-                val account = preferences.getString("account", null)
-                if (account != null) preferences.edit().remove(selectionKey(account)).apply()
                 Answer(rotate())
             }
             else -> throw AccountError("unsupported")
@@ -235,8 +234,7 @@ internal class MobileAccountSession(context: Context, private val isolatedProces
             else -> challengeEmail = null
         }
         val account = discovered.optJSONObject("account")?.getString("id")
-        val previous = preferences.getString("account", null)
-        if (previous != null && (account != null && account != previous || discovered.optString("status") == "signedOut")) {
+        if (requiresAccountRotation(preferences.getString("account", null), account, discovered.optString("status"))) {
             return rotate()
         }
         if (account != null) {
@@ -255,7 +253,7 @@ internal class MobileAccountSession(context: Context, private val isolatedProces
         challengeEmail = null
         val old = profileName
         val next = if (isolatedProcess) CompatibilityWebView.newGeneration() else newProfileName()
-        check(preferences.edit().remove("account").putString("profile", next).commit())
+        commitAccountRotation(preferences, next)
         profileName = next
         if (isolatedProcess) CompatibilityWebView.retire() else {
             main.post { runCatching { ProfileStore.getInstance().deleteProfile(old) } }
@@ -290,8 +288,6 @@ internal class MobileAccountSession(context: Context, private val isolatedProces
     private fun value(params: JSONObject, key: String, max: Int): String = (params.opt(key) as? String)
         ?.takeIf { it.isNotBlank() && it.length <= max } ?: throw AccountError("invalid_argument")
 
-    private fun selectionKey(account: String) = "selection:$account"
-    private fun recentKey(account: String) = "recent:$account"
     private fun recentInstances(account: String): List<String> {
         val saved = runCatching { JSONArray(preferences.getString(recentKey(account), "[]")) }.getOrNull() ?: return emptyList()
         return (0 until saved.length()).mapNotNull { saved.opt(it) as? String }
@@ -308,6 +304,19 @@ internal class MobileAccountSession(context: Context, private val isolatedProces
             session ?: MobileAccountSession(context.applicationContext, isolatedProcess)
             .also { session = it }
     }
+}
+
+private fun selectionKey(account: String) = "selection:$account"
+private fun recentKey(account: String) = "recent:$account"
+
+internal fun requiresAccountRotation(previous: String?, discovered: String?, status: String): Boolean =
+    previous != null && (status == "signedOut" || (discovered != null && discovered != previous))
+
+internal fun commitAccountRotation(preferences: SharedPreferences, nextProfile: String) {
+    val outgoing = preferences.getString("account", null)
+    val editor = preferences.edit().remove("account").putString("profile", nextProfile)
+    if (outgoing != null) editor.remove(selectionKey(outgoing)).remove(recentKey(outgoing))
+    check(editor.commit())
 }
 
 /** Stable ordering leaves unvisited instances in the order returned by the server. */

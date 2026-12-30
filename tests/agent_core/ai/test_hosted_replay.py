@@ -422,7 +422,7 @@ async def test_an_opaque_payload_refusal_ends_the_send_as_a_refusal_of_its_sourc
     assert len(sent) == 1 and isinstance(error, ProviderError) and error.status == 400 and not error.retryable
     expected = Refusal("opaque_refused", SOURCE, IDENTITY, payloads=payloads) if payloads else None
     if history:
-        expected = Refusal("search_history", SOURCE, IDENTITY, "web_search", "replay") if native else None
+        expected = Refusal("search_history", SOURCE, IDENTITY, "web_search", "replay", ("hosted",)) if native else None
     assert error.refusal == expected
 
 
@@ -616,6 +616,9 @@ def _searched_and_answered() -> str:
         {"type": "content_block_stop", "index": 2},
         {"type": "content_block_start", "index": 3, "content_block": {"type": "text", "text": ""}},
         {"type": "content_block_delta", "index": 3, "delta": {"type": "text_delta", "text": "v8 is out"}},
+        {"type": "content_block_delta", "index": 3, "delta": {"type": "citations_delta", "citation": {
+            "type": "web_search_result_location", "url": "https://avibe.bot/r", "title": "R", "cited_text": "v8 released today",
+        }}},
         {"type": "content_block_stop", "index": 3},
         {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 3}},
         {"type": "message_stop"},
@@ -699,7 +702,7 @@ async def test_a_refused_payload_is_demoted_without_disabling_unrelated_native_c
     """A relay can serve a later turn from another upstream account, which cannot read the search results or thinking
     signatures the first minted; Anthropic then refuses the request before any output, naming what it refused. The
     Session's native search replays verbatim while accepted; once refused, the turn is sent again once without the
-    refused history, and succeeds. Signature restrictions persist; history-only search trials remain run-local.
+    refused history, and succeeds. Both explicit restrictions survive a fresh Agent on the same Session.
     Only the kind refused goes."""
 
     def answer(turn: int, attempt: int) -> httpx.Response:
@@ -721,10 +724,8 @@ async def test_a_refused_payload_is_demoted_without_disabling_unrelated_native_c
     if demoted == '"opaque"':
         # The search in its portable form: the query and the source, readable, with no encrypted data.
         assert "avibe release" in bodies[2][1] and "https://avibe.bot/r" in bodies[2][1]
-    # Signature rejection keeps its existing Session-wide restriction. History-only search repair is run-local;
-    # the gateway may learn replay evidence separately, but this fake gateway does not, so a new turn probes again.
-    assert len(bodies[3]) == 1 and kept in bodies[3][0]
-    assert (demoted not in bodies[3][0]) is (refusal == _SIGNATURE_REFUSAL)
+    # A fresh Agent must not need the gateway to remember the refusal.
+    assert len(bodies[3]) == 1 and kept in bodies[3][0] and demoted not in bodies[3][0]
 
 
 async def test_a_refusal_of_what_the_session_already_demoted_stands_as_the_error():

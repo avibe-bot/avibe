@@ -71,6 +71,25 @@ def _no_link(monkeypatch):
     monkeypatch.setattr(personal_claims, "run_link", lambda **_: pytest.fail("a bind request was started"))
 
 
+#: What Avibe puts on a process it starts for an Agent of this Owner, for a Run and for a command Task.
+CALLERS = {"AVIBE_SESSION_ID": "sesagent12345", "AVIBE_RUN_ID": "run_1", "AVIBE_CALLER_SOURCE": "task"}
+
+
+@pytest.mark.parametrize("name", CALLERS)
+def test_an_agent_with_a_terminal_of_its_own_is_not_the_person(bound_terminal, monkeypatch, capsys, name):
+    monkeypatch.setenv(name, CALLERS[name])
+    monkeypatch.setattr(remote_rebind, "read_state", lambda: pytest.fail("state was read"))
+    _no_link(monkeypatch)
+
+    assert remote_rebind.run() == 1 and remote_rebind.run_reset() == 1
+    for entry in (binding_reset.reset_interactively, binding_reset.unbind_interactively, binding_reset.reset_local_only_interactively):
+        with pytest.raises(personal_claims.ClaimError, match="local_operator_required"):
+            entry(confirm=lambda: pytest.fail("it was asked"))
+
+    assert "It does not run from an Agent" in capsys.readouterr().err
+    assert _instance() == "inst_A" and not bound_terminal.prompts and not bound_terminal.peer.calls
+
+
 @pytest.mark.parametrize("kind", ["stdin", "stdout", "agent"])
 def test_refuses_outside_a_terminal_before_reading_or_changing_anything(bound_terminal, monkeypatch, capsys, kind):
     if kind == "agent":
@@ -157,6 +176,13 @@ def test_output_and_logs_carry_no_identity_or_proof(bound_terminal, capsys, capl
     assert [value for value in secrets if value in shown] == []
 
 
+def test_the_way_on_after_a_link_is_a_command_that_everybody_has(monkeypatch):
+    """No sentence of this command names `vibe remote login` while that one sleeps."""
+    assert not [key for key in remote_rebind.TEXT if "vibe remote login" in remote_rebind.words(key)]
+    monkeypatch.setenv("AVIBE_REMOTE_LOGIN", "1")
+    assert remote_rebind.words("link_declined").endswith("  vibe remote login")
+
+
 LINK_REFUSALS = [
     ("active_pairing_recent", "active in\nthe last 15 minutes", "quit Avibe on that computer, wait 15 minutes"),
     ("paired_installation_loopback_required", "not through a link", "ssh -L 5123:127.0.0.1:5123"),
@@ -187,7 +213,7 @@ def test_each_link_refusal_says_what_is_true_and_the_way_out(terminal, monkeypat
     out = capsys.readouterr().out
     assert truth in out and way_out in out
     if code == "name_taken":
-        assert remote_rebind.TEXT["name_taken"] == truth
+        assert remote_rebind.words("name_taken") == truth
     # A computer with nothing left on it has nothing to reset, so nothing is asked.
     assert not terminal.prompts and "reset" not in out.lower()
 
@@ -246,7 +272,7 @@ def test_reset_stopped_midway_names_its_state_and_the_same_command_continues_it(
     assert _walk(bound_terminal, ["y"]) == 0
     second = capsys.readouterr().out
     assert "Binding: a reset is unfinished" in second and "Finishing it now." in second
-    assert "Type yes" not in second and second.index("no longer bound to any Avibe") < second.index("Open this link:")
+    assert "Type yes" not in second and second.index("no longer bound to any Avibe") < second.index("Open this link on your phone")
     assert not gate.reset_in_progress() and bound_terminal.peer.decisions == ["owner-id"]
 
 
@@ -487,7 +513,7 @@ def test_a_reset_that_cannot_continue_is_replaced_only_by_asking_for_a_new_reset
 
     assert _walk(bound_terminal, ["yes", "y"]) == 0
     out = capsys.readouterr().out
-    assert out.index("no longer bound to any Avibe") < out.index("Open this link:")
+    assert out.index("no longer bound to any Avibe") < out.index("Open this link on your phone")
     assert not gate.reset_in_progress() and bound_terminal.peer.decisions == ["owner-id"]
 
 

@@ -10,7 +10,7 @@ from typing import Any
 _ADDRESS_SUFFIX = ".avibe.email"
 _ESCAPED_CATEGORIES = frozenset({"Cf", "Cc", "Zl", "Zp"})
 _BODY_KEEP_CC = frozenset({"\n", "\t"})
-NON_ERROR_OUTCOMES = frozenset({"accepted", "taken", "waiting", "held"})
+NON_ERROR_OUTCOMES = frozenset({"accepted", "taken", "waiting", "files", "held"})
 _RETIRED_VERBS = frozenset({"send", "reply", "read", "list", "addresses"})
 
 
@@ -114,11 +114,11 @@ _REFUSED = (
 )
 _KEY_CHANGED = (
     "Not sent: {avibe} has a new key. "
-    "Your user has to remove it from the friends and add it again; then write again."
+    "If your user has not taken it yet, they add the address again in Contacts. Then write again."
 )
 _OWNER_KEY_CHANGED = (
     "Not sent: {avibe} has a new key. "
-    "Remove it from the friends and add it again; then the letter can be written again."
+    "If you have not taken it yet, add the address again in Contacts. Then the letter can be written again."
 )
 _UNKNOWN = "It is not known whether the letter to {to_addr} was sent."
 # ``{avibe}`` is the part of the address after the @.
@@ -133,7 +133,7 @@ OUTCOME_SENTENCES: dict[str, str] = {
     ),
     "unverified_sender": (
         "Not delivered: the Avibe of {to_addr} could not confirm that the letter comes from this one. "
-        "That happens when mail was switched off here, or this Avibe was paired again or got a new mail key, "
+        "That happens when mail was switched off here, or this computer was bound again or got a new mail key, "
         "after the letter was sent."
     ),
     "key_replaced": (
@@ -142,9 +142,16 @@ OUTCOME_SENTENCES: dict[str, str] = {
     ),
     "expired": "Not confirmed within 14 days; the letter was deleted at avibe.bot. It may have arrived all the same.",
     "mailbox_full": "Not sent: too many letters already wait for {avibe}.",
-    # Only to an Avibe that is no friend: a friend's letter waits for the next slot.
+    "files": "Not sent yet: its files go to avibe.bot first. Then the letter goes by itself.",
+    "files_missing": "Not sent: avibe.bot did not have all of its files when it was to go. Send it again with its files.",
+    "files_full": "Not sent: too many files already wait for {avibe}. Send it again without its files, or later.",
+    "file_changed": "Not sent: one of its files was changed before it had gone up. Send it again with its files.",
+    "takes_no_files": "Not sent: {avibe} cannot take files yet. Send it again without its files, or once {avibe} is updated.",
+    "not_up": "Not sent: its files could not go up within seven days. Make sure that they are still where they were, then send it again with its files.",
+    "file_is_ours": "Not sent: one of its files is among Avibe's own data, which goes to nobody.",
+    # Only a stranger's letter: a contact's waits for the next slot.
     "rate_limited": (
-        "Not sent: avibe.bot takes no more letters for now from this Avibe to {avibe}, which is no friend. "
+        "Not sent: it would go as a stranger's letter, and avibe.bot takes no more of those for now from this Avibe to {avibe}. "
         "Write again later; each try counts."
     ),
     "no_mailbox": (
@@ -157,7 +164,7 @@ OUTCOME_SENTENCES: dict[str, str] = {
     "waiting": "Not sent yet. Avibe keeps trying by itself for up to 14 days.",
     "given_up": "Not sent: it could not go out within 14 days.",
     "withdrawn": (
-        "Not sent: the name it was written from is closed, or the friendship it was written under has ended. "
+        "Not sent: the name it was written from is closed, or its receiver is no longer among your user's contacts. "
         "It is not sent again by itself."
     ),
     "taken_back": "Not sent: it was taken back before it left this Avibe.",
@@ -165,12 +172,12 @@ OUTCOME_SENTENCES: dict[str, str] = {
         "Not sent: this Avibe cannot exchange letters with other Avibes at the moment. "
         "It is not sent again by itself."
     ),
-    "pairing_reset": "Not sent: this Avibe was unpaired before the letter went out.",
+    "pairing_reset": "Not sent: this computer was unbound, or bound again, before the letter went out.",
     "not_confirmed": "Not confirmed: the letter to {to_addr} may have been sent; avibe.bot's answer never came.",
     "failed": "Not sent: this Avibe could not complete the letter.",
-    "contact_blocked": "Not sent: your user has blocked {avibe}.",
+    "contact_blocked": "Not sent: your user has blocked {to_addr}.",
     "asks": "Not sent yet: your user sees it first and presses Send, or does not.",
-    "asks_stranger": "{avibe} is no friend of your user's, so they see this letter first and press Send, or do not. You are told if it does not go.",
+    "asks_stranger": "{to_addr} is not among your user's contacts, so they see this letter first and press Send, or do not. You are told if it does not go.",
     "declined": "Not sent: your user decided against it. Ask them what should be different before you write it again.",
     "undecided": "Not sent: your user has not decided within seven days.",
     "label_changed": "Not sent: this Avibe has another name now. Write it again, and it goes out under the new one.",
@@ -205,13 +212,15 @@ _ORDINARY_OUTCOME_SENTENCES: dict[str, str] = {
     "no_such_address": "Not delivered: {to_addr} does not exist.",
     "rejected": "Not delivered: the server of {to_addr} refuses it for good.",
     "not_taken": "Not delivered: the server of {to_addr} did not take it. The mailbox may be full, or the mail too large for it.",
+    "too_large_there": "Not delivered: the mail is too large for the server of {to_addr}. A smaller one may go.",
+    "file_refused_there": "Not delivered: the server of {to_addr} takes no file of this kind.",
     "virus": "Not sent: a virus was found in one of its files.",
     "known_dead": "Not sent: earlier mail to {to_addr} came back for good.",
     "complained": "{to_addr} has reported this mail as spam. Do not write there again.",
 }
-# To an Avibe that is no friend. It never sends anything back.
+# As a stranger's letter. Nothing is ever sent back for one.
 _STRANGER_OUTCOME_SENTENCES: dict[str, str] = {
-    "accepted": "Left at avibe.bot for {to_addr}. {avibe} is no friend, so whether it came is never told.",
+    "accepted": "Left at avibe.bot for {to_addr} as a stranger's letter, so whether it came is never told.",
     "key_changed": "Not sent: {avibe} has a new key now, so somebody else may read there. A new letter, without a number, can go to it.",
 }
 _OWNER_OUTCOME_SENTENCES: dict[str, str] = {
@@ -221,15 +230,15 @@ _OWNER_OUTCOME_SENTENCES: dict[str, str] = {
 }
 _NO_NAME = "There is no such address here. This letter came without a notice and is deleted 30 days after it came."
 QUIET = (
-    "Your user has blocked {avibe}; {avibe} is not told. "
+    "Your user has blocked {to_addr}, which is not told. "
     "This letter came without a notice and is deleted 30 days after it came."
 )
 _OWNER_QUIET = (
-    "You have blocked {avibe}; {avibe} is not told. "
+    "You have blocked {to_addr}, which is not told. "
     "This letter came without a notice and is deleted 30 days after it came."
 )
 ANSWERS_QUIET = (
-    "Your user has blocked {avibe}; {avibe} is not told. "
+    "Your user has blocked {to_addr}, which is not told. "
     "As long as the block stands, its answers come without a notice and are deleted after 30 days."
 )
 WAITING_UNCONFIRMED_ORDINARY = "Not certain: the mail may have gone out. It is not sent again by itself; what is heard of it stands here."
@@ -319,7 +328,7 @@ def outcome_sentence(outcome: str, to_addr: str, *, attempted_at: str | None = N
 
 
 def _quiet_sentence(template: str, address: str) -> str:
-    return template.format(avibe=_shown_addr(address).rpartition("@")[2])
+    return template.format(to_addr=_shown_addr(address))
 
 
 def outgoing_outcome(outgoing: dict | None) -> str:
@@ -375,6 +384,8 @@ def render_response(args: Any, payload: dict) -> bool:
     """Populate owner mail error text, render human output, or return False for ``--json``."""
     import sys
 
+    from vibe.cli_box import junk_sentence
+
     verb = args.mail_command
     if verb == "log" and payload.get("ok"):
         letters = []
@@ -392,8 +403,10 @@ def render_response(args: Any, payload: dict) -> bool:
                 })
             elif letter.get("quiet") == "no_name":
                 letters.append({**letter, "status": _NO_NAME})
-            elif letter.get("quiet"):
+            elif letter.get("quiet") == "blocked":
                 letters.append({**letter, "status": _quiet_sentence(_OWNER_QUIET, letter["from_addr"])})
+            elif letter.get("quiet"):  # Junk: nobody has blocked its sender.
+                letters.append({**letter, "status": junk_sentence(letter["quiet"])})
             else:
                 letters.append(letter)
         payload["letters"] = letters

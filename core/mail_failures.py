@@ -6,7 +6,7 @@ import hashlib
 from collections import defaultdict
 from collections.abc import Iterable
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
@@ -38,9 +38,17 @@ def count(conn: Connection, bot: str) -> int:
     return len(pending(conn, bot))
 
 
+def arrived(conn: Connection, bot: str) -> int:
+    """How many of them did arrive, only that nobody fetched some of their files."""
+    ids = pending(conn, bot)
+    return sum(conn.scalar(select(func.count()).select_from(mail_outbox).where(mail_outbox.c.row_id.in_(ids[at:at + 500]), mail_outbox.c.state != "failed"))
+               for at in range(0, len(ids), 500))
+
+
 def pending(conn: Connection, bot: str, *, first=False) -> list[str]:
     """Resolve only the dates in the private notice set, never the full sent history."""
     from core.mail import numbered
+    from core.mail_enclosed import unfetched
 
     ids = []
     query = select(records.c.id, records.c.created_at).filter_by(record_type=_unseen(bot))
@@ -49,7 +57,7 @@ def pending(conn: Connection, bot: str, *, first=False) -> list[str]:
             # Earlier versions could leave debt for unnumbered or purged letters.
             keys = {m.id for m in page}
             candidates = numbered(bot, False).where(letters.c.date.in_({m.created_at for m in page}),
-                                                     mail_outbox.c.state == "failed")
+                                                     (mail_outbox.c.state == "failed") | unfetched(letters.c))
             ids.extend(uid for uid in conn.scalars(candidates) if _key(uid) in keys)
             if first and ids:
                 break

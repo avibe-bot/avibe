@@ -15,15 +15,23 @@ import os
 import signal
 import time
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import replace
 from urllib.parse import quote
 
 import aiohttp
 from aiohttp import web
+import httpx
 import pytest
 
+from core.agent_core.ai.openai_responses import OpenAIResponsesAdapter
+from core.agent_core.ai.provider import Done, ModelRequest
+from core.agent_core.cancel import CancelToken
+from core.agent_core.messages import TextBlock, ToolCallBlock, ToolResultMessage, UserMessage
+from core.agent_core.tools.base import ToolSpec
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
 from modules.agents.model_hub import ModelHubRuntimeRouter
+from modules.agents.vibey.models import selection_from_hop
 from tests.e2e.test_model_hub_runtime import _isolated_engine_adapter
 from tests.scenario_harness.model_hub import MemoryModelHubStore, service_for
 from tests.test_model_hub_google import _server, _sse
@@ -359,17 +367,30 @@ async def test_responses_stream_with_zero_bytes_is_a_failed_turn(tmp_path, monke
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
 async def test_upstream_drop_mid_stream_is_not_a_clean_completion(tmp_path, monkeypatch, protocol) -> None:
+    healthy = await _healthy(protocol)
+    calls = 0
+
     async def handler(request, body):
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            return await healthy(request, body)
         return await _stream(request, _partial_frames(protocol), close="abort")
 
     async with _through_engine(tmp_path, monkeypatch, protocol, handler) as harness:
         url, body = _frontend_request(protocol, harness.hop, stream=True)
         observed = await _post(url, harness.hop, body)
         outcome = await harness.outcome()
+        harness.hop = await harness.router.resolve_hop("menu-alias", process_scope="vibey:wire", turn_id=_TURN + "-2")
+        url, body = _frontend_request(protocol, harness.hop, stream=True)
+        following = await _post(url, harness.hop, body)
     _record(tmp_path, {"protocol": protocol, "observed": observed, "tail": _frames(observed["raw"])[-3:],
-                       "outcome": outcome})
+                       "outcome": outcome,
+                       "next_request": {key: following[key] for key in ("status", "seconds", "transport_error")}})
     assert "partial" in observed["raw"]
     assert outcome["provenance_outcome"] != "served", outcome
+    # One lost connection never rests the Source, so the next request goes out at once.
+    assert following["status"] == 200 and following["seconds"] < 10, following
     if protocol == "openai_responses":
         # The in-stream shape of an incomplete Codex Responses stream (the
         # astra-style drop) is what Vibey's retry policy keys on.
@@ -425,7 +446,7 @@ async def test_chat_stream_terminal_depends_on_finish_reason(tmp_path, monkeypat
         assert "[DONE]" not in tail, tail
         assert any("error" in frame for frame in _json_frames(observed["raw"])), tail
         assert outcome["provenance_outcome"] != "served", outcome
-    assert following["status"] == 200, following
+    assert following["status"] == 200 and following["seconds"] < 10, following
 
 
 @pytest.mark.parametrize(("vendor", "encrypted"), [("custom", _ENCRYPTED), ("xai", _XAI_ENCRYPTED)],
@@ -474,14 +495,71 @@ async def test_responses_stream_with_reasoning_and_tool_call(tmp_path, monkeypat
     assert call["call_id"] == "call_fixture" and call["arguments"] == "{\"city\":\"上海\"}", call
 
 
+async def test_a_relay_gets_a_models_clear_thoughts_back_in_a_tool_loop(tmp_path, monkeypatch) -> None:
+    """MH-HOSTED-GATEWAY-008: a relay on Responses may refuse a tool step without the model's own thoughts.
+
+    DeepSeek and GLM return them as clear ``reasoning_text`` and want each one back unchanged beside its call.
+    Vibey sends them to the relay that returned them, and the engine passes them on as they are.
+    """
+    seen: list[list[dict]] = []
+
+    async def handler(request, body):
+        items = body["input"]
+        seen.append(items)
+        calls = [i for i, item in enumerate(items) if item.get("type") == "function_call"]
+        for step, index in enumerate(calls, 1):
+            thought = items[index - 1]
+            if thought.get("type") != "reasoning" or thought.get("content") != [
+                {"type": "reasoning_text", "text": f"thought {step}"}
+            ]:
+                return web.json_response({"error": {"type": "invalid_request_error",
+                                                    "message": "reasoning content must be passed back"}}, status=400)
+        step = len(calls) + 1
+        output = [{"id": f"rs_{step}", "type": "reasoning", "summary": [],
+                   "content": [{"type": "reasoning_text", "text": f"thought {step}"}]}]
+        output.append(
+            {"id": f"fc_{step}", "type": "function_call", "status": "completed", "call_id": f"call_{step}",
+             "name": "weather", "arguments": "{}"}
+            if step < 3 else
+            {"id": "msg_1", "type": "message", "role": "assistant", "status": "completed",
+             "content": [{"type": "output_text", "text": "21 degrees", "annotations": []}]}
+        )
+        response = {"id": f"resp_{step}", "object": "response", "model": "deepseek-v4", "output": []}
+        events = [{"type": "response.created", "response": {**response, "status": "in_progress"}}]
+        for index, item in enumerate(output):
+            events += [{"type": "response.output_item.added", "output_index": index, "item": item},
+                       {"type": "response.output_item.done", "output_index": index, "item": item}]
+        events.append({"type": "response.completed", "response": {
+            **response, "status": "completed", "output": output,
+            "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4}}})
+        return await _stream(request, [f"event: {e['type']}\n".encode() + _sse(e) for e in events])
+
+    async with _through_engine(tmp_path, monkeypatch, "openai_responses", handler, model_id="deepseek-v4") as harness:
+        request = ModelRequest(
+            selection_from_hop(harness.hop).endpoint, "system", (UserMessage((TextBlock("weather?"),)),),
+            (ToolSpec("weather", "fixture", {"type": "object", "properties": {}}),), 128,
+        )
+        answers = []
+        async with httpx.AsyncClient(trust_env=False) as client:
+            adapter = OpenAIResponsesAdapter(client, gateway=True)
+            for _ in range(3):
+                events = [event async for event in adapter.stream(request, CancelToken())]
+                assert isinstance(events[-1], Done), events[-1]
+                answers.append(events[-1].message)
+                results = tuple(ToolResultMessage(block.id, block.name, (TextBlock("21"),))
+                                for block in answers[-1].content if isinstance(block, ToolCallBlock))
+                request = replace(request, messages=(*request.messages, answers[-1], *results))
+    _record(tmp_path, {"inputs": [[item.get("type") or item.get("role") for item in items] for items in seen]})
+    assert len(seen) == 3
+    assert [block.text for block in answers[-1].content if isinstance(block, TextBlock)] == ["21 degrees"]
+    # A thought never turns into something the assistant said.
+    assert not [item for items in seen for item in items if item.get("role") == "assistant" and "thought" in json.dumps(item)]
+
+
 @pytest.mark.parametrize("protocol", PROTOCOLS)
 async def test_consumer_cancel_closes_upstream_and_keeps_the_source(tmp_path, monkeypatch, protocol) -> None:
-    """A consumer that stops reading cancels the upstream call and leaves the Source routable.
-
-    An initial Responses stream is held until its upstream terminal (one exact overload replay,
-    docs/plans/openai-streamed-overload-retry.md), so its consumer sees no headers while the
-    upstream is still writing: it gives up while waiting instead of after the first bytes.
-    """
+    """MH-RETRY-HTTP2-001: stop after visible output, while the upstream is still streaming."""
+    text_started = asyncio.Event()
     upstream_closed: asyncio.Future = asyncio.get_running_loop().create_future()
     healthy = await _healthy(protocol)
     calls = 0
@@ -495,8 +573,13 @@ async def test_consumer_cancel_closes_upstream_and_keeps_the_source(tmp_path, mo
         await response.prepare(request)
         frames = _partial_frames(protocol)
         try:
-            for frame in frames:
+            for frame in frames[:-1]:
                 await response.write(frame)
+            if protocol == "openai_responses":
+                # Only creation and message metadata so far. Give premature headers time to arrive.
+                await asyncio.sleep(1.5)
+            text_started.set()
+            await response.write(frames[-1])
             for _ in range(150):
                 await asyncio.sleep(0.2)
                 await response.write(frames[-1])
@@ -510,18 +593,13 @@ async def test_consumer_cancel_closes_upstream_and_keeps_the_source(tmp_path, mo
         url, body = _frontend_request(protocol, harness.hop, stream=True)
         headers = {"Authorization": f'Bearer {harness.hop["token"]}', **harness.hop["request_headers"]}
         async with aiohttp.ClientSession() as client:
-            if protocol == "openai_responses":
-                request = asyncio.ensure_future(client.post(url, headers=headers, json=body))
-                done, _ = await asyncio.wait({request}, timeout=1.5)
-                assert not done, "a held Responses stream committed headers before its upstream terminal"
-                request.cancel()
-                await asyncio.gather(request, return_exceptions=True)
+            async with client.post(url, headers=headers, json=body) as response:
+                assert response.status == 200
+                if protocol == "openai_responses":
+                    assert text_started.is_set(), "Responses committed headers for the private prelude"
+                assert (await response.content.readuntil(b"partial")).endswith(b"partial")
+                assert not upstream_closed.done()
                 cancelled_at = time.monotonic()
-            else:
-                async with client.post(url, headers=headers, json=body) as response:
-                    assert response.status == 200
-                    await response.content.readuntil(b"partial")
-                    cancelled_at = time.monotonic()
         try:
             lag = round(await asyncio.wait_for(asyncio.shield(upstream_closed), timeout=10) - cancelled_at, 3)
         except asyncio.TimeoutError:
@@ -530,7 +608,8 @@ async def test_consumer_cancel_closes_upstream_and_keeps_the_source(tmp_path, mo
         state = harness.service.store.load().sources[0].state_for(MODEL).status
     _record(tmp_path, {"protocol": protocol, "upstream_close_lag_seconds": lag, "next_status": again["status"],
                        "source_status_after": state})
-    assert lag is not None and lag < 2, lag
+    assert lag is not None and 0 <= lag < 2, lag
+    assert calls == 2  # The cancelled request and the health check, never a replay.
     assert again["status"] == 200, again
     assert state != "cooldown", state
 

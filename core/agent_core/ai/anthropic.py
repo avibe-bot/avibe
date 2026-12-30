@@ -1109,7 +1109,9 @@ class AnthropicAdapter(ProviderAdapter):
                             if recovering_thread and not checkpoint_replay:
                                 yield ProviderError("thread_recovery_failed", "thread recovery failed: pin_unavailable", False)
                                 return
-                            if speculative and not replacement:
+                            # A named replay refusal is evidence about the uploaded history, not threads.
+                            # Let the Agent remember it before a plain send loses the gateway's reason.
+                            if speculative and not replacement and not (event.tool == "web_search" and event.aspect == "replay"):
                                 failed = "pin_unavailable"
                                 # A narrow hosted refusal still needs the ordinary handback path.
                                 if event.tool is not None:
@@ -1420,7 +1422,7 @@ class AnthropicAdapter(ProviderAdapter):
                 transformed_messages, loaded_images = prepared.messages, prepared.loaded_images
                 if first_sent is not None and _binding_prefix(
                     sending, transformed_messages, loaded_images
-                ) != _binding_prefix(request, (*first_sent[0], so_far), first_sent[1]):
+                ) != _binding_prefix(request, *first_sent, paused=so_far):
                     # The provider continues the paused response from exactly what it sent and served: anything this
                     # render changed (a hosted call or thinking the Session can no longer send back, an earlier
                     # message rendered differently) would make it a different request, or an assistant prefill.
@@ -1447,13 +1449,16 @@ def _replayable_digest(message: AssistantMessage) -> bytes | None:
 
 
 def _binding_prefix(
-    request: ModelRequest, messages: tuple[Any, ...], loaded_images: Mapping[str, LoadedImage] | None
+    request: ModelRequest, messages: tuple[Any, ...], loaded_images: Mapping[str, LoadedImage] | None,
+    *, paused: AssistantMessage | None = None,
 ) -> dict[str, Any]:
-    """What a Messages request's replayed content is bound to: its ``system``, ``tools`` and ``messages``, without
-    cache markers, which are not part of it. ``messages`` go through the payload builder unchanged, so an untransformed
-    response among them renders exactly as served."""
+    """Compare the proposed continuation with the original send plus the exact paused reply, without cache marks."""
 
     payload = build_messages_payload(replace(request, cache="none"), messages, loaded_images=loaded_images)
+    if paused is not None:
+        # Append *after* rendering the first send. Otherwise both sides could trim the paused reply,
+        # or both could restore a thinking tail that the first send never included.
+        payload["messages"].append(_message_to_anthropic(paused, False))
     return {key: payload.get(key) for key in ("system", "tools", "messages")}
 
 
@@ -1538,6 +1543,17 @@ def build_messages_payload(
             payload_messages[-1]["content"].extend(converted["content"])
         else:
             payload_messages.append(converted)
+
+    # Claude rejects a request ending in thinking. A silent refusal can leave just a signature,
+    # even after the refused input has been replaced. Check the actual end after all omissions;
+    # keep earlier signed history intact for later turns and for verified thread prefixes.
+    while payload_messages and payload_messages[-1]["role"] == "assistant":
+        blocks = payload_messages[-1]["content"]
+        while blocks and blocks[-1]["type"] in ("thinking", "redacted_thinking"):
+            blocks.pop()
+        if blocks:
+            break
+        payload_messages.pop()
 
     system: Any = request.system
     if request.cache == "default" and request.system:

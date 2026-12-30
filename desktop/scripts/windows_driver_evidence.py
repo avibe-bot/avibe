@@ -46,7 +46,9 @@ def digest(path: Path) -> str:
 def evidence(root: Path) -> dict[str, str]:
     paths = [root / 'provenance.json', *root.glob('junit-*.xml')]
     for directory in ('production', 'logs'):
-        paths.extend(p for p in (root / directory).rglob('*') if p.is_file())
+        paths.extend(p for p in (root / directory).rglob('*') if p.is_file() or p.is_symlink())
+    for p in paths:
+        require(p.is_file() and not p.is_symlink(), f'Invalid evidence file: {p.name}')
     return {p.relative_to(root).as_posix(): digest(p) for p in sorted(paths)}
 
 
@@ -54,8 +56,35 @@ def leg_root(parent: Path) -> Path:
     roots = list(parent.glob('avibe-windows-driver-security-*'))
     require(len(roots) == 1, f'Expected one evidence root for {parent.name}')
     root = roots[0]
+    require(root.is_dir() and not root.is_symlink(), 'Invalid evidence root')
     require(re.fullmatch(r'avibe-windows-driver-security-[0-9a-f]{32}', root.name) is not None, 'Invalid evidence root')
     return root
+
+
+def resolve_legs(incoming: Path, identity: dict) -> list[tuple[Path, str]]:
+    """Group leg artifacts under ``incoming`` and select strictly the highest attempt per role."""
+    require(incoming.is_dir() and not incoming.is_symlink(), 'Missing incoming leg artifact directory')
+    raw_attempt = identity.get('attempt', '')
+    require(isinstance(raw_attempt, str) and re.fullmatch(r'[1-9][0-9]*', raw_attempt) is not None, 'Invalid run attempt')
+    current_attempt = int(raw_attempt)
+    sha_run = re.escape(f"{identity['sha']}-{identity['run']}")
+    pattern = re.compile(rf'^windows-driver-leg-(debug|release)-{sha_run}-([1-9][0-9]*)$')
+    entries = list(incoming.iterdir())
+    require(bool(entries), 'Missing leg artifacts')
+    by_role: dict[str, list[tuple[int, Path]]] = {role: [] for role in ROLES}
+    for entry in entries:
+        require(entry.is_dir() and not entry.is_symlink(), f'Unexpected leg artifact entry: {entry.name}')
+        match = pattern.fullmatch(entry.name)
+        require(match is not None, f'Unexpected leg artifact name: {entry.name}')
+        role, attempt = match.group(1), int(match.group(2))
+        require(1 <= attempt <= current_attempt, f'Out-of-range {role} leg attempt: {attempt}')
+        by_role[role].append((attempt, entry))
+    resolved: list[tuple[Path, str]] = []
+    for role in ROLES:
+        require(bool(by_role[role]), f'Missing {role} leg artifact')
+        best_attempt, best_dir = max(by_role[role], key=lambda item: item[0])
+        resolved.append((leg_root(best_dir), str(best_attempt)))
+    return resolved
 
 
 def stamp(root: Path, role: str, identity: dict) -> dict:
@@ -75,9 +104,12 @@ def passed_case(path: Path) -> str:
 
 
 def bind(incoming: Path, dest: Path, identity: dict) -> None:
-    debug, release = roots = [leg_root(incoming / role) for role in ROLES]
-    for role, root in zip(ROLES, roots):
-        require(read(root / 'leg.json') == stamp(root, role, identity), f'Wrong {role} leg identity or file hash')
+    resolved = resolve_legs(incoming, identity)
+    roots = [root for root, _ in resolved]
+    debug, release = roots
+    for role, (root, leg_attempt) in zip(ROLES, resolved):
+        leg_identity = {**identity, 'attempt': leg_attempt}
+        require(read(root / 'leg.json') == stamp(root, role, leg_identity), f'Wrong {role} leg identity or file hash')
 
     tests, production = [read(r / 'provenance.json') for r in roots]
     shared = ('schema_version', 'avibe_head', 'source_commit', 'source_archive', 'source_archive_sha256',

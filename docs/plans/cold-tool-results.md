@@ -15,3 +15,13 @@ Large inline context tool results compete for space with current work. Keep appe
 ## Validation
 
 `tests/test_tool_result_compaction.py` exercises boundaries, rollback, contention, cursor resumption and query plans. `tests/test_payload_blobs.py` compares results across the production reader paths. For downgrade validation, write a fresh database with the new writer and open it read-only from a separate process importing the unmodified `v3.2.14` tag. Compare the original UTF-8 bytes, Session events, transcript and runtime tool messages, Watch ID, Activity and `tool_calls` against the inline baseline. No schema rollback or data conversion is involved.
+
+## Emergency pause without a new release
+
+Write `false` to `tool_result_compaction.daily_budget` in `state_meta`; each scheduled pass defers for 60 seconds before inspecting a row, and deleting the row resumes from the saved cursor:
+
+```bash
+sqlite3 -cmd '.timeout 5000' ~/.avibe/state/vibe.sqlite "INSERT INTO state_meta(key, value_json, updated_at) VALUES ('tool_result_compaction.daily_budget', 'false', strftime('%Y-%m-%dT%H:%M:%SZ','now')) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at;"
+# Resume:
+sqlite3 -cmd '.timeout 5000' ~/.avibe/state/vibe.sqlite "DELETE FROM state_meta WHERE key='tool_result_compaction.daily_budget';"
+```

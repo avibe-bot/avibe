@@ -1123,7 +1123,7 @@ class CommandHandlers(BaseHandler):
         return await self._run_bounded_room_stop(context, self._handle_im_stop_inner(context, args))
 
     async def _deny_partner_stop(self, context: MessageContext) -> bool:
-        from core.auth import log_partner_stop
+        from core.partner_stop import log_partner_stop
 
         log_partner_stop(context.platform, (context.platform_specific or {}).get("is_dm"), "denied")
         await self._get_im_client(context).send_message(context, self._t("command.stop.partnerAdminOnly"))
@@ -1146,7 +1146,7 @@ class CommandHandlers(BaseHandler):
             return False
 
     async def handle_partner_stop(self, context: MessageContext, handle: str) -> bool:
-        from core.auth import log_partner_stop
+        from core.partner_stop import log_partner_stop
         from core.bots import bot_session_id
         from .im_delivery import partner_stop_target, RemovedBotNotice
 

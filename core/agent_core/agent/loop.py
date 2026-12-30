@@ -269,6 +269,11 @@ async def _silent(*_: Any, **__: Any) -> None:
 MAX_REFUSAL_RESOLVES = 2
 
 
+# A v1 replay_refusal key disjoint from actual Source identities (sha256:...). An older reader
+# ignores it rather than disabling *live* hosted exchanges or rejecting an unknown payload kind.
+_SEARCH_HISTORY = "search-history:"
+
+
 @dataclass
 class _Refusals:
     """A run's refusals and changed-request recovery (``vibey-hosted-tools.md`` §3.5).
@@ -292,9 +297,17 @@ class _Refusals:
     rules: set[tuple[Optional[str], str, Optional[str]]] = field(default_factory=set)
     opaque: set[tuple[Optional[str], str]] = field(default_factory=set)
     unsaved: dict[Optional[str], list[str]] = field(default_factory=dict)
-    # A guarded compatibility trial is not permanent capability evidence. Keep it within this run, not in a new
-    # on-disk payload vocabulary that older releases cannot load after a rollback.
     search_history: set[Optional[str]] = field(default_factory=set)
+
+    @classmethod
+    def restored(cls, refused: frozenset[tuple[Optional[str], str]]) -> _Refusals:
+        result = cls()
+        for identity, kind in refused:
+            if kind == "hosted" and identity and identity.startswith(_SEARCH_HISTORY):
+                result.search_history.add(identity.removeprefix(_SEARCH_HISTORY))
+            else:
+                result.opaque.add((identity, kind))
+        return result
 
     def answer(self, refusal: Refusal, trial: ImageTrial | None = None) -> Optional[Literal["resolve", "portable", "same"]]:
         """How the next attempt answers ``refusal``, counted; None when the refusal stands as the error."""
@@ -306,11 +319,17 @@ class _Refusals:
                 return None
             self.image_retries += 1
             return "same"
-        if refusal.kind == "search_history":
-            if refusal.source_identity in self.search_history:
-                return None
-            self.search_history.add(refusal.source_identity)
-            return "same"
+        # A pinned Hub request sees the named web_search/replay handback (409), not the upstream 400.
+        # Preserve the handback's fresh resolution; its capability evidence is wire-version scoped.
+        handback = (refusal.kind == "pin_unavailable" and refusal.tool == "web_search" and refusal.aspect == "replay")
+        if refusal.kind == "search_history" or handback:
+            identity = refusal.source_identity
+            new_history = identity not in self.search_history
+            self.search_history.add(identity)
+            if new_history and identity and (handback or "hosted" in refusal.payloads):  # Not a guarded prefill trial.
+                self.unsaved[_SEARCH_HISTORY + identity] = ["hosted"]
+            if not handback:
+                return "same" if new_history else None
         if refusal.kind == "opaque_refused":
             fresh = [kind for kind in refusal.payloads if (refusal.source_identity, kind) not in self.opaque]
             if not fresh:
@@ -678,7 +697,7 @@ class Agent:
             preparing._carry_projection = epoch
             preparing._checkpoint_lengths = lengths
             preparing._last_model_at = clocks
-            preparing._refusals = _Refusals(opaque=set(projection.opaque_refused))
+            preparing._refusals = _Refusals.restored(projection.opaque_refused)
             if preparing.context is not None:
                 now = preparing.context.clock()
                 preparing.context = replace(preparing.context, clock=lambda: now)
@@ -968,7 +987,7 @@ class Agent:
                     self._turn_inputs = pins or set()
                 self._attempts = []
                 # The Session's earlier opaque refusals hold from this run's first request.
-                self._refusals = _Refusals(opaque=set(projection.opaque_refused))
+                self._refusals = _Refusals.restored(projection.opaque_refused)
                 loaded = True
                 system = self.system
                 self._run_tools = dict(self._tools)
@@ -1678,38 +1697,43 @@ class Agent:
         decision is made under the same lock as queued-input admission, so a concurrent steer still turns it into
         the ordinary non-final response path.
         """
-        pending: list[tuple[AgentInput, bool]] = []
-        consumed: list[tuple[AgentInput, bool]] = []
         failed = message.stop_reason in {"error", "aborted"}
+        natural_end = not message.tool_calls and not failed and not terminal_refusal
+        line = None
+        if natural_end and not message.refusal_quiet and self._closing is not None:
+            async with self._lock:
+                probe = not self.closed and not self._steers and not self._follow_ups
+            if probe:
+                line = await self._closing(message)
+
+        async with self._lock:
+            # The host may have been reading the transcript while real work arrived.
+            # Decide once, here: a later arrival cannot change this response's flags.
+            queue: Optional[deque[AgentInput]] = self._steers or self._follow_ups
+            pending = tuple(queue) if natural_end else ()
+            if line is not None and not pending and not self._ctx.cancel.cancelled:
+                # A closing line belongs to this attempt, never to the adapter's
+                # pending inputs if the response or the line fails to commit.
+                queue = None
+                pending = (line,)
+            final = not message.tool_calls and not pending and not failed
+            if (final or failed) and not keep_open:
+                self._open = False
+
+        # A reply cut off at its output limit never completed, even with a pending input.
+        superseded = bool(pending) and replied and message.stop_reason != "length"
+        consumed = []
         row = None
         try:
-            async with self._lock:
-                if not message.tool_calls and not failed and not terminal_refusal:
-                    pending = [(item, True) for item in self._steers]
-                    if not pending:
-                        pending = [(item, False) for item in self._follow_ups]
-                line = None
-                if (not terminal_refusal and not message.refusal_quiet and not pending and not failed
-                        and not message.tool_calls and self._closing is not None
-                        and not self.closed and (line := await self._closing(message)) is not None):
-                    self._follow_ups.append(line)
-                    pending = [(line, False)]
-                final = not message.tool_calls and not pending and not failed
-                # A completed reply the pending input took the final word from: one cut off at its output limit
-                # never completed, as ``final_outcome`` holds for a final.
-                superseded = bool(pending) and replied and message.stop_reason != "length"
-                if (final or failed) and not keep_open:
-                    self._open = False
-                discard = final and (
-                    discard_silent_final or (discard_blank_final is not None and await discard_blank_final())
-                )
-                if not discard:
-                    row = await self._response(message, final=final, replied=replied, superseded=superseded)
-                for item, is_steer in pending:
-                    await self._consume(item)
-                    (self._steers if is_steer else self._follow_ups).popleft()
-                    consumed.append((item, is_steer))
-                self.closed = self.closed or line is not None
+            discard = final and (
+                discard_silent_final or (discard_blank_final is not None and await discard_blank_final())
+            )
+            if not discard:
+                row = await self._response(message, final=final, replied=replied, superseded=superseded)
+            for item in pending:
+                await self._consume_queued(queue, item)
+                if queue is self._steers:
+                    consumed.append(item)
         finally:
             if row is not None and not self._consumer_closed:
                 await emit(
@@ -1719,9 +1743,8 @@ class Agent:
                     final=final,
                     superseded=superseded,
                 )
-                for item, is_steer in consumed:
-                    if is_steer:
-                        await emit(SteerApplied, message_id=item.message_id)
+                for item in consumed:
+                    await emit(SteerApplied, message_id=item.message_id)
         return row, final
 
     async def _loop(
@@ -2019,15 +2042,31 @@ class Agent:
             if steerable:
                 await self._drain_steers(emit)
 
+    async def _consume_queued(self, queue: Optional[deque[AgentInput]], item: AgentInput) -> None:
+        # Only the worker removes heads; admission only appends. Leave the head in place on
+        # failure, and join a successful write through acknowledgement even if a concurrent
+        # steer holds the lock for its admission callback when the consumer closes.
+        async def commit() -> None:
+            await self._consume(item)
+            async with self._lock:
+                if queue is not None:
+                    assert queue[0] is item
+                    queue.popleft()
+                elif not self._steers and not self._follow_ups:
+                    self.closed = True
+
+        await self._scope.call(commit, interruptible=False)
+
     async def _drain_steers(self, emit: Callable[..., Awaitable[None]]) -> None:
         applied = []
         try:
-            async with self._lock:
-                while self._steers:
+            while True:
+                async with self._lock:
+                    if not self._steers:
+                        break
                     item = self._steers[0]
-                    await self._consume(item)
-                    self._steers.popleft()
-                    applied.append(item)
+                await self._consume_queued(self._steers, item)
+                applied.append(item)
         finally:
             if not self._consumer_closed:
                 for item in applied:

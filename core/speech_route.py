@@ -106,7 +106,7 @@ def _denial(conn, sid, handle, *, stale=False, own=False):
         return {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}
     if own and turn and turn_speech.shows_its_final_message(conn, sid, turn['id']):
         # Its other Turns speak this way. Taken as a letter, the words would come back to itself, and he would never see them.
-        return {'ok': False, 'code': 'room_final_is_read', 'handle': handle}
+        return {'ok': False, 'code': 'room_final_is_read', 'handle': handle, **({'background': True} if turn_speech.in_background(conn, sid) else {})}
     return None
 
 

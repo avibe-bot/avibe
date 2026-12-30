@@ -169,7 +169,7 @@ def _drop_roles_left_behind():
 def _proven_config(config):
     # This reader needs the published binding, not permission to rewrite the
     # whole config. Recovery in another section does not obscure remote_access.
-    if config is None or config.whole_config_recovery or 'remote_access' in config.recovered_sections:
+    if config is None or config.remote_binding_unreadable:
         return None
     from vibe.system_secrets import resolve_remote_access
     if resolve_remote_access(config)[1].error:

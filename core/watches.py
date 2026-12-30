@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from config import paths
 from config.atomic_io import write_atomic
+from config.json_time import parse_iso_datetime
 from core.watch_protocol import (
     DEFAULT_RETRY_EXIT_CODE,
     DONE_EXIT_CODE,
@@ -43,14 +44,9 @@ from core.process_isolation import (
     PersistedProcessIdentity,
     inspect_process_identity,
     process_group_exists,
-    process_group_identity_status,
     process_identity_from_payload,
-    process_identity_is_foreign,
-    process_identity_matches,
-    process_identity_recycled,
+    reap_orphaned_process_tree,
     serialize_process_identity,
-    terminate_process_group_by_pgid,
-    terminate_process_tree_by_pid,
 )
 from core.read_attribution import count_watch, track_read_op
 from core.runtime_work import (
@@ -60,7 +56,7 @@ from core.runtime_work import (
     RuntimeWorkRegistrationToken,
 )
 from core.scheduled_tasks import TaskExecutionRequest, TaskExecutionStore
-from storage.background_definitions import DefinitionReceipt
+from storage.background_definitions import DefinitionReceipt, ResidentRows
 from storage.background import (
     BOT_PAUSE,
     COMMAND_TIMED_OUT_METADATA_KEY,
@@ -198,7 +194,7 @@ def _parse_utc_timestamp(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
     try:
-        parsed = datetime.fromisoformat(value)
+        parsed = parse_iso_datetime(value)
     except ValueError:
         return None
     if parsed.tzinfo is None:
@@ -261,7 +257,7 @@ def _entry_updated_timestamp(entry: dict[str, Any]) -> float | None:
     if not isinstance(updated_at, str) or not updated_at:
         return None
     try:
-        return datetime.fromisoformat(updated_at).timestamp()
+        return parse_iso_datetime(updated_at).timestamp()
     except ValueError:
         return None
 
@@ -415,7 +411,7 @@ class ManagedWatchStore:
         with self._mirror_lock:
             if self._sqlite is not None:
                 with track_read_op("watch_store_reload"):
-                    baseline: list[tuple] = []
+                    baseline = ResidentRows()
                     self._watches = {
                         item["id"]: ManagedWatch.from_dict(item)
                         for item in self._sqlite.list_watches(include_retired=False, enrich=False, resident_rows=baseline)
@@ -1538,23 +1534,17 @@ class _ManagedWatchRuntimeWorkHandler(RuntimeWorkHandler):
                     defer_until_partition_release=True,
                 )
             ], False
+        # The watch partition serializes recovery. Do not keep unrelated cycles
+        # out of their store while waiting for proof or for a worker to exit.
+        recovery = _StaleWorkerRecovery(True)
+        unblocked = ()
+        if self.service._recovery_pending:
+            recovery = self.service._inspect_stale_workers()
+        elif self.service._recovery_recheck_due():
+            unblocked = self.service._inspect_recovery_blocked_watches(
+                dict(self.service._unreaped_runtime_entries)
+            )
         with self.service._store_worker_lock:
-            recovery = _StaleWorkerRecovery(True)
-            if self.service._recovery_pending:
-                recovery = self.service._inspect_stale_workers()
-            blocked = {
-                watch_id: dict(entry)
-                for watch_id, entry in self.service._unreaped_runtime_entries.items()
-            }
-            blocked.update(
-                (watch_id, dict(entry))
-                for watch_id, entry in recovery.blocked
-            )
-            unblocked = (
-                self.service._inspect_recovery_blocked_watches(blocked)
-                if recovery.recovered and blocked
-                else ()
-            )
             watches: tuple[ManagedWatch, ...] = ()
             store_error: Exception | None = None
             if recovery.recovered:
@@ -1655,6 +1645,7 @@ class ManagedWatchService:
         self._unreaped_runtime_entries: dict[str, dict[str, Any]] = {}
         self._store_reconcile_failures = 0
         self._recovery_pending = True
+        self._recheck_after = 0.0
         self._requires_service_lease = runtime.service_instance_lock_attached_to_process()
         self._runtime_state_dirty = True
         self._runtime_state_revision = 0
@@ -1825,14 +1816,15 @@ class ManagedWatchService:
             return result(True)
 
         try:
-            backend = self.store.sqlite_backend
-            if backend is not None:
-                watch_ids = backend.existing_live_watch_ids(runtime_watches)
-            else:
-                watches = self.store.list_watches_for_recovery()
-                if not isinstance(watches, list) or any(not isinstance(watch, ManagedWatch) for watch in watches):
-                    raise ValueError("managed watch store returned an invalid watch list")
-                watch_ids = {watch.id for watch in watches}
+            with self._store_worker_lock:
+                backend = self.store.sqlite_backend
+                if backend is not None:
+                    watch_ids = backend.existing_live_watch_ids(runtime_watches)
+                else:
+                    watches = self.store.list_watches_for_recovery()
+                    if not isinstance(watches, list) or any(not isinstance(watch, ManagedWatch) for watch in watches):
+                        raise ValueError("managed watch store returned an invalid watch list")
+                    watch_ids = {watch.id for watch in watches}
         except Exception:
             logger.warning(
                 "Unable to read managed watch definitions; deferring watch reconciliation",
@@ -1846,122 +1838,29 @@ class ManagedWatchService:
             pid = entry.get("pid")
             if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid == os.getpid():
                 continue
-            expected_identity = _process_identity_from_runtime_entry(entry, pid)
-            try:
-                pid_is_alive = runtime.pid_alive(pid)
-                group_is_alive = process_group_exists(pid, logger, f"stale watch {watch_id}")
-                if not pid_is_alive:
-                    if not group_is_alive:
-                        continue
-                    if expected_identity is None:
-                        logger.warning(
-                            "Unable to verify historical identity for stale watch process group "
-                            "pgid=%s watch_id=%s; leaving it untouched",
-                            pid,
-                            watch_id,
-                        )
-                        block(watch_id, entry)
-                        continue
-                    if process_group_identity_status(pid, expected_identity, logger, f"stale watch {watch_id}") == "foreign":
-                        continue
-                    logger.warning(
-                        "Reaping stale watch process group pgid=%s watch_id=%s after its leader exited",
-                        pid,
-                        watch_id,
-                    )
-                    if not terminate_process_group_by_pgid(
-                        pid,
-                        logger,
-                        f"stale watch {watch_id}",
-                        expected_identity=expected_identity,
-                    ):
-                        block(watch_id, entry)
-                    continue
-            except Exception:
-                logger.warning(
-                    "Unable to inspect stale watch worker pid=%s watch_id=%s; leaving it untouched",
-                    pid,
-                    watch_id,
-                    exc_info=True,
-                )
-                block(watch_id, entry)
-                continue
-            if expected_identity is None:
-                live_identity = inspect_process_identity(pid)
-                if live_identity is not None and _legacy_pid_was_reused(
-                    entry,
-                    live_identity.create_time,
-                ):
-                    logger.info(
-                        "Legacy stale watch worker pid=%s watch_id=%s no longer exists; "
-                        "the pid belongs to a newer process",
-                        pid,
-                        watch_id,
-                    )
-                    continue
-                logger.warning(
-                    "Unable to verify historical identity for stale watch worker pid=%s watch_id=%s; "
-                    "leaving it untouched",
-                    pid,
-                    watch_id,
-                )
-                block(watch_id, entry)
-                continue
-            try:
-                live_identity = inspect_process_identity(pid)
-            except Exception:
-                live_identity = None
-                logger.warning(
-                    "Unable to inspect stale watch worker identity pid=%s watch_id=%s; leaving it untouched",
-                    pid,
-                    watch_id,
-                    exc_info=True,
-                )
-            if live_identity is None:
-                logger.warning(
-                    "Unable to verify stale watch worker identity pid=%s watch_id=%s; leaving it untouched",
-                    pid,
-                    watch_id,
-                )
-                block(watch_id, entry)
-                continue
-            if process_identity_is_foreign(expected_identity, live_identity):
-                continue
-            if process_identity_recycled(expected_identity, live_identity):
-                logger.info(
-                    "Recorded stale watch worker pid=%s watch_id=%s no longer exists; "
-                    "the pid belongs to a newer process",
-                    pid,
-                    watch_id,
-                )
-                continue
-            if not process_identity_matches(expected_identity, live_identity):
-                logger.warning(
-                    "Refusing to reap stale watch worker pid=%s watch_id=%s because its marker changed",
-                    pid,
-                    watch_id,
-                )
-                block(watch_id, entry)
-                continue
-
-            watch_label = f"stale watch {watch_id}"
+            label = f"stale watch {watch_id}"
             if watch_id not in watch_ids:
-                watch_label += " (deleted definition)"
-            logger.warning("Reaping stale watch worker pid=%s watch_id=%s", pid, watch_id)
-            try:
-                terminated = terminate_process_tree_by_pid(
-                    pid,
-                    logger,
-                    watch_label,
-                    expected_identity=expected_identity,
-                )
-            except Exception:
-                terminated = False
-                logger.exception("Unexpected error reaping stale watch worker pid=%s watch_id=%s", pid, watch_id)
-            if not terminated:
-                logger.error("Failed to reap stale watch worker pid=%s watch_id=%s", pid, watch_id)
+                label += " (deleted definition)"
+            if not self._recover_stale_worker(entry, pid, label):
                 block(watch_id, entry)
         return result(True)
+
+    @staticmethod
+    def _recover_stale_worker(entry: dict[str, Any], pid: int, label: str, *, retry_reads: bool = True) -> bool:
+        """Startup and recheck have the same authority: only the persisted tree."""
+        try:
+            expected = _process_identity_from_runtime_entry(entry, pid)
+            if expected is not None:
+                outcome = reap_orphaned_process_tree(logger, label, expected_identity=expected, retry_reads=retry_reads)
+                return outcome != "unconfirmed"
+            # Legacy records can prove exit or reuse, never authorize a signal.
+            if not runtime.pid_alive(pid):
+                return not process_group_exists(pid, logger, label)
+            live = inspect_process_identity(pid)
+            return live is not None and _legacy_pid_was_reused(entry, live.create_time)
+        except Exception:
+            logger.warning("Unable to recover %s pid=%s; leaving it tracked", label, pid, exc_info=True)
+            return False
 
     def _apply_stale_worker_recovery(
         self,
@@ -1969,8 +1868,13 @@ class ManagedWatchService:
     ) -> None:
         if not recovery.blocked:
             return
+        self._recheck_after = time.monotonic() + WATCH_RECONCILE_INTERVAL_SECONDS
         for watch_id, entry in recovery.blocked:
             self._block_watch_after_failed_recovery(watch_id, entry)
+
+    def _recovery_recheck_due(self) -> bool:
+        # Startup and unrelated definition edits wake the lane immediately.
+        return bool(self._unreaped_runtime_entries) and time.monotonic() >= self._recheck_after
 
     def _reap_stale_workers(self) -> bool:
         recovery = self._inspect_stale_workers()
@@ -1991,55 +1895,14 @@ class ManagedWatchService:
             if not isinstance(entry, dict):
                 continue
             pid = entry.get("pid")
-            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid == os.getpid():
                 continue
-            try:
-                if not runtime.pid_alive(pid):
-                    label = f"blocked stale watch {watch_id}"
-                    if not process_group_exists(pid, logger, label):
-                        worker_is_gone = True
-                    else:
-                        expected_identity = _process_identity_from_runtime_entry(entry, pid)
-                        if expected_identity is None:
-                            continue
-                        group_status = process_group_identity_status(
-                            pid,
-                            expected_identity,
-                            logger,
-                            label,
-                        )
-                        if group_status not in {"mismatch", "foreign"}:
-                            continue
-                        worker_is_gone = True
-                else:
-                    live_identity = inspect_process_identity(pid)
-                    if live_identity is None:
-                        continue
-                    expected_identity = _process_identity_from_runtime_entry(entry, pid)
-                    if expected_identity is None:
-                        worker_is_gone = _legacy_pid_was_reused(
-                            entry,
-                            live_identity.create_time,
-                        )
-                    else:
-                        worker_is_gone = process_identity_is_foreign(
-                            expected_identity, live_identity
-                        ) or process_identity_recycled(expected_identity, live_identity)
-            except Exception:
-                logger.debug(
-                    "Failed to recheck blocked stale watch pid=%s watch_id=%s",
-                    pid,
-                    watch_id,
-                    exc_info=True,
-                )
+            # The next scan is the retry. Never stack per-worker backoffs in front of new Watches.
+            if not self._recover_stale_worker(entry, pid, f"blocked stale watch {watch_id}", retry_reads=False):
                 continue
-            if not worker_is_gone:
-                continue
-            logger.info(
-                "Unblocking recovered watch_id=%s after its prior worker exited",
-                watch_id,
-            )
+            logger.info("Unblocking recovered watch_id=%s", watch_id)
             unblocked.append(watch_id)
+        self._recheck_after = time.monotonic() + WATCH_RECONCILE_INTERVAL_SECONDS
         return tuple(unblocked)
 
     def _apply_recovery_unblocked(self, watch_ids: tuple[str, ...]) -> bool:
@@ -2114,7 +1977,7 @@ class ManagedWatchService:
                 self._recovery_pending = False
                 self._runtime_state_dirty = True
             try:
-                if self._recovery_blocked_watch_ids:
+                if self._recovery_recheck_due():
                     blocked = {
                         watch_id: dict(entry)
                         for watch_id, entry in self._unreaped_runtime_entries.items()
@@ -3441,7 +3304,7 @@ class ManagedWatchService:
             "require_activation": activation,
         }
         try:
-            elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(since)).total_seconds()
+            elapsed = (datetime.now(timezone.utc) - parse_iso_datetime(since)).total_seconds()
         except ValueError:
             return extras
         notice_id = "wrn" + hashlib.sha256(f"{watch.id}\0{activation}".encode()).hexdigest()[:9]
@@ -3961,8 +3824,7 @@ def _job_elapsed_seconds(meta: Mapping[str, Any], state_dir: str) -> Optional[fl
     created_at = meta.get("created_at")
     if not isinstance(created_at, str):
         return None
-    # ``Z`` spelled out: ``fromisoformat`` accepts it only from Python 3.11.
-    started = _parse_utc_timestamp(created_at.replace("Z", "+00:00"))
+    started = _parse_utc_timestamp(created_at)
     if started is None:
         return None
     ended = time.time()

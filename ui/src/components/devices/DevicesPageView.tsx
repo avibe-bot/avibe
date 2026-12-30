@@ -6,7 +6,7 @@
 import { Fragment, type ReactNode } from 'react';
 import {
   AlarmClock, Bell, ChevronRight, Copy, Download, ExternalLink, Globe, HeartPulse, Laptop, LoaderCircle,
-  LogOut, Monitor, MonitorCog, MonitorSmartphone, Plus, RefreshCw, Smartphone,
+  LogOut, Monitor, MonitorCog, MonitorSmartphone, Plus, RefreshCw, Smartphone, TriangleAlert,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { Trans, useTranslation } from 'react-i18next';
@@ -297,6 +297,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
     );
   }
   const on = reach.state === 'on';
+  const damaged = reach.damaged === true;
   const down = on && reach.tunnel === 'down';
   const showRouteBand = on && Boolean(thisDeviceRoute);
   const showRouteSkeleton = on && !thisDeviceRoute && thisDeviceRoutePending;
@@ -323,9 +324,9 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
       {/* On a narrow screen the whole domain comes first; its buttons and the switch take the next line. */}
       <div className="flex flex-col gap-3 px-5 py-4 md:flex-row md:items-center md:gap-3.5">
         <div className="flex min-w-0 flex-1 items-center gap-3.5">
-          <IconTile tone={on && !down ? 'on' : 'plain'}><Globe size={18} /></IconTile>
+          <IconTile tone={on && !down && !damaged ? 'on' : 'plain'}><Globe size={18} /></IconTile>
           <div className="min-w-0 flex-1">
-            <div className={`break-all font-mono text-[14px] font-semibold md:truncate ${reach.state === 'paused' ? 'text-muted' : 'text-foreground'}`}>{reach.host}</div>
+            <div className={`break-all font-mono text-[14px] font-semibold md:truncate ${reach.state === 'paused' && !damaged ? 'text-muted' : 'text-foreground'}`}>{reach.host}</div>
             <div
               className={hasNativeRouteSlot
                 ? 'mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 text-[11px] leading-relaxed text-muted'
@@ -333,35 +334,59 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
             >
               {reach.account && <span className="truncate">{reach.account}</span>}
               {reach.account && <span aria-hidden className={hasNativeRouteSlot ? undefined : 'max-md:hidden'}>{t('devices.dot')}</span>}
-              <span className={down || (on && (reach.tunnel === 'slow' || reach.tunnel === 'unsteady')) ? 'text-gold-ink' : undefined}>{status}</span>
+              {damaged
+                ? <span className="text-destructive-ink">{t('devices.reach.held.statusDamaged')}</span>
+                : <span className={down || (on && (reach.tunnel === 'slow' || reach.tunnel === 'unsteady')) ? 'text-gold-ink' : undefined}>{status}</span>}
             </div>
           </div>
         </div>
         <div className="flex items-center gap-1.5 max-md:pl-[50px] md:shrink-0">
-          {on && (
+          {on && !damaged && (
             <>
               <Button variant="ghost" size="2xs" aria-label={t('devices.reach.copyAddress')} onClick={actions.onCopyAddress}><Copy /></Button>
               <Button variant="ghost" size="2xs" aria-label={t('devices.reach.openAddress')} onClick={actions.onOpenAddress}><ExternalLink /></Button>
             </>
           )}
-          {down && <Button variant="secondary" size="xs" onClick={actions.onRetry}><RefreshCw />{t('common.retry')}</Button>}
+          {down && !damaged && <Button variant="secondary" size="xs" onClick={actions.onRetry}><RefreshCw />{t('common.retry')}</Button>}
           <span className="ml-auto pl-2 text-[12px] text-muted md:ml-1">{t('devices.reach.title')}</span>
           <ToggleSwitch
             enabled={on}
-            disabled={reach.busy}
+            disabled={reach.busy || (damaged && !on)}
             onClick={() => actions.onRemoteAccessChange?.(!on)}
             label={t('devices.reach.title')}
           />
         </div>
       </div>
-      {reach.state === 'paused' && ownStay ? (
+      {reach.state === 'paused' && !damaged && ownStay ? (
         <p data-own-avibes-stay="" className="border-t border-border px-5 py-3 text-[12px] leading-relaxed text-muted">{ownStay}</p>
       ) : null}
       {showRouteBand && thisDeviceRoute && (
         <ThisDeviceRouteBand route={thisDeviceRoute} measure={thisDeviceMeasure} selfKind={selfKind} onMeasure={actions.onMeasureRoute} />
       )}
       {showRouteSkeleton && <ThisDeviceRouteSkeleton selfKind={selfKind} />}
-      {operate && on && (
+      {/* ui/design: remote-access/avault-recovery/card-damaged* */}
+      {damaged && (
+        <div
+          role="alert"
+          className="flex flex-col gap-3 border-t border-destructive/25 bg-destructive/[0.07] px-5 py-3.5 md:flex-row md:items-center md:gap-4"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-3.5">
+            <span className="flex w-9 shrink-0 justify-center pt-0.5 text-destructive-ink [&_svg]:size-4"><TriangleAlert /></span>
+            <div className="min-w-0 flex-1">
+              <div className="text-[13px] font-medium text-foreground">{t('devices.reach.held.damagedLead')}</div>
+              <p className="mt-0.5 max-w-2xl text-pretty text-[12px] leading-relaxed text-muted">
+                {t(reach.organization ? 'devices.reach.held.damagedBodyOrganization' : 'devices.reach.held.damagedBody')}
+              </p>
+            </div>
+          </div>
+          <div className="shrink-0 max-md:pl-[50px]">
+            <Button type="button" variant="secondary" size="sm" onClick={actions.onOpenRebind ?? actions.onOpenConnection}>
+              {t('devices.reach.held.damagedAction')}
+            </Button>
+          </div>
+        </div>
+      )}
+      {operate && on && !damaged && (
         <div className="border-t border-border"><OptimizeRow optimize={optimize} onOptimize={actions.onOptimizeRoute} /></div>
       )}
       <button

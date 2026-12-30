@@ -14,7 +14,7 @@ import { createFakeFriendsServer } from '@/lib/__fixtures__/friendsServer';
 import { createFakePartnerMailboxServer } from '@/lib/__fixtures__/partnerMailboxServer';
 import type { BotCardAddress, WorkbenchEventHandlers } from '@/lib/apiClient/types';
 import type { Bot } from '@/lib/bots';
-import type { FriendSender, OwnAvibe, OwnAvibeAsk } from '@/components/workbench/letters/friendsApi';
+import type { OwnAvibe, OwnAvibeAsk } from '@/components/workbench/letters/friendsApi';
 import { RouteSurfaceActiveContext } from '@/lib/routeSurfaceActivity';
 import {
   OWNER_INSTANCE_CAPABILITIES,
@@ -272,14 +272,15 @@ describe('「我的实例」', () => {
 
   it('asks once, counts the question, and 「不是我的」 leads to the card that says what followed and takes it back', async () => {
     start({ own_asks: [ASK] });
-    fireEvent.click((await found('[data-contacts-door="requests"]')).closest('button')!);
-    expect(await screen.findAllByText('有 1 件等你决定。')).toHaveLength(2); // Under the title of the page too.
+    // On top of 「我的实例」, which is there for it alone.
+    expect((await found('[data-contacts-kind="own"]')).querySelector('[data-contact-question="ask-attic"]')).toBeTruthy();
+    expect(await screen.findAllByText('有 1 件等你决定。')).toHaveLength(1);
     fireEvent.click(screen.getByRole('button', { name: '不是我的' }));
     await waitFor(() => expect(at()).toBe('/contacts?blocked=out-attic'));
     expect(answers()).toEqual([{ id: 'ask-attic', answer: 'not_mine' }]);
     expect(await screen.findByText('它在你的账号里，说明可能有别人登录了你的账号。')).toBeTruthy();
     expect(screen.getByRole('link', { name: '去看账号里的 Avibe' }).getAttribute('href')).toBe('https://avibe.bot/app');
-    expect(document.querySelector('[data-contacts-door="requests"]')).toBeNull();
+    expect(document.querySelector('[data-contact-question]')).toBeNull();
     expect(document.querySelector('[data-contact-handle="blocked:out-attic"]')!.textContent).toContain('attic');
     expect(document.body.textContent).not.toContain('main@attic');
 
@@ -289,19 +290,19 @@ describe('「我的实例」', () => {
   });
 
   it('keeps a friend he had added himself, and says so where he answered', async () => {
-    start({ own: [{ ...STUDIO, friend: true }], own_asks: [{ ...ASK, friend: true }] }, { initialEntry: '/contacts?view=requests' });
-    expect(await screen.findByText('你回答之前，它还是你的好友。')).toBeTruthy();
+    start({ own: [{ ...STUDIO, friend: true }], own_asks: [{ ...ASK, friend: true }] });
+    expect(await screen.findByText('你回答之前，它还是你的联系人。')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '不是我的' }));
-    expect(await screen.findByText('好，它还是你的好友。')).toBeTruthy();
-    expect(at()).toBe('/contacts?view=requests');
+    expect(await screen.findByText('好，它还在你的通讯录里。')).toBeTruthy();
+    expect(at()).toBe('/contacts');
 
     fireEvent.click(document.querySelector('[data-contact-handle="own-studio:ops"]')!.closest('button')!);
     // It leaves nothing, so the button does not say that it would.
-    expect(screen.getByText('它还是你的好友，回到「我的好友」里。')).toBeTruthy();
+    expect(screen.getByText('它还在通讯录里，回到「联系人」那一组。')).toBeTruthy();
     expect(document.body.textContent).not.toContain('它们的信进垃圾箱');
     fireEvent.click(screen.getByRole('button', { name: 'studio 不是我的' }));
-    expect(await screen.findByText('好，它还是你的好友。')).toBeTruthy();
-    expect(document.querySelector('[data-contacts-kind="own"]')).toBeNull();
+    await waitFor(() => expect(screen.getAllByText('好，它还在你的通讯录里。')).toHaveLength(2)); // Where he answered of the other, and on this card.
+    expect(document.querySelector('[data-contact-handle^="own-studio:"]')).toBeNull();
     expect(document.querySelector('[data-contact-handle="friend:own-studio"]')).toBeTruthy();
   });
 
@@ -326,7 +327,7 @@ describe('「我的实例」', () => {
   });
 
   it('says why where the answer did not come through, and keeps the question', async () => {
-    const server = start({ own_asks: [ASK] }, { initialEntry: '/contacts?view=requests' });
+    const server = start({ own_asks: [ASK] });
     await screen.findByRole('button', { name: '是我的' });
     server.setRefusal('answer', { error: 'later' });
     fireEvent.click(screen.getByRole('button', { name: '是我的' }));
@@ -337,10 +338,10 @@ describe('「我的实例」', () => {
   it('is brought into view where a notice led to it, and the others stay with it', async () => {
     const shown = vi.fn();
     Element.prototype.scrollIntoView = shown;
-    start({ own_asks: [ASK, { ...ASK, id: 'ask-loft', avibe: 'loft' }] }, { initialEntry: '/contacts?view=requests&request=ask-loft' });
-    await waitFor(() => expect((document.activeElement as HTMLElement).dataset.ownAskId).toBe('ask-loft'));
-    expect(shown).toHaveBeenCalledTimes(1);
-    expect(document.querySelectorAll('[data-own-ask-id]')).toHaveLength(2);
+    start({ own_asks: [ASK, { ...ASK, id: 'ask-loft', avibe: 'loft' }] }, { initialEntry: '/contacts?ask=ask-loft' });
+    await waitFor(() => expect((document.activeElement as HTMLElement).dataset.contactQuestion).toBe('ask-loft'));
+    expect(shown.mock.contexts.filter((each) => (each as HTMLElement).dataset.contactQuestion)).toHaveLength(1);
+    expect(document.querySelectorAll('[data-contact-question]')).toHaveLength(2);
   });
 
   it.each([
@@ -349,7 +350,7 @@ describe('「我的实例」', () => {
   ])('counts the notice as read by the tap on its push, where %i are unread there', async (unread, times) => {
     const markRead = vi.fn().mockResolvedValue(true);
     const inbox = { unreadBySession: { 'ses-workspace-notices': unread }, unreadLoaded: true, markRead } as unknown as InboxState;
-    start({ own_asks: [ASK] }, { initialEntry: '/contacts?view=requests&request=ask-attic&msg=m-7', inbox });
+    start({ own_asks: [ASK] }, { initialEntry: '/contacts?ask=ask-attic&msg=m-7', inbox });
     await screen.findByRole('button', { name: '是我的' });
     expect(markRead.mock.calls).toEqual(Array(times).fill(['ses-workspace-notices', 'm-7']));
   });
@@ -358,55 +359,5 @@ describe('「我的实例」', () => {
     start({});
     await screen.findByText('奶酪包');
     expect(document.querySelector('[data-contacts-kind="own"]')).toBeNull();
-  });
-});
-
-describe('「加为好友」 says who asks', () => {
-  const PM = { bot: 'main', address: 'pm@alex' };
-  const DESK = { bot: 'release', address: 'desk@alex' };
-  const open = async (senders: FriendSender[]) => {
-    const server = createFakeFriendsServer({ initial: { senders } });
-    wireServers(server, createFakePartnerMailboxServer());
-    renderContacts();
-    fireEvent.click(await screen.findByRole('button', { name: '添加' }));
-    const dialog = await screen.findByRole('dialog');
-    fireEvent.change(within(dialog).getByLabelText('对方给你的地址'), { target: { value: 'qa@harbor' } });
-    return dialog;
-  };
-  const send = async (dialog: HTMLElement) => {
-    const button = within(dialog).getByRole('button', { name: '发送申请' }) as HTMLButtonElement;
-    await waitFor(() => expect(button.disabled).toBe(false), { timeout: 3000 });
-    fireEvent.click(button);
-    await waitFor(() => expect(asked('/api/mail/friends/add')).toHaveLength(1));
-    return JSON.parse(String(asked('/api/mail/friends/add')[0][1]?.body));
-  };
-
-  it('with one address as a line, and nothing to choose', async () => {
-    const dialog = await open([PM]);
-    expect(within(dialog).getByText('从 pm@alex 发出')).toBeTruthy();
-    expect(within(dialog).queryByRole('combobox')).toBeNull();
-    expect(await send(dialog)).toMatchObject({ address: 'qa@harbor', from: 'main' });
-  });
-
-  it('says the address of now after a mailbox has changed on the page', async () => {
-    const server = createFakeFriendsServer({ initial: { senders: [PM] } });
-    wireServers(server, createFakePartnerMailboxServer());
-    renderContacts();
-    await waitFor(() => expect(asked('/api/mail/friends').length).toBeGreaterThan(0));
-    // He gives the partner another default sending address, and opens a second mailbox. Nothing of the friends has changed.
-    server.setState({ senders: [{ ...PM, address: 'chanpin@alex' }, DESK] }, { notify: false });
-    for (const handlers of capturedEventHandlers) handlers.onMailboxesUpdated?.();
-    fireEvent.click(await screen.findByRole('button', { name: '添加' }));
-    expect(await within(await screen.findByRole('dialog')).findByText('从 chanpin@alex 发出', {}, { timeout: 7000 })).toBeTruthy();
-  }, 10_000);
-
-  it('with more the line itself opens the list, the main partner first', async () => {
-    const dialog = await open([PM, DESK]);
-    const list = within(dialog).getByRole('combobox', { name: '谁来发' }) as HTMLSelectElement;
-    expect([...list.options].map((option) => option.text)).toEqual(['奶酪包 · pm@alex', '发布负责人 · desk@alex']);
-    expect(list.value).toBe('main');
-    fireEvent.change(list, { target: { value: 'release' } });
-    expect(within(dialog).getByText('从 desk@alex 发出')).toBeTruthy();
-    expect(await send(dialog)).toMatchObject({ from: 'release' });
   });
 });

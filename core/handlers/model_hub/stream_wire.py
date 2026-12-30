@@ -519,6 +519,7 @@ class ProtocolUsageReport:
 class ProtocolObservation:
     outcome: ProtocolObservationOutcome | None = None
     model_output_started: bool = False
+    responses_delivery_started: bool = False
     error_payload: bytes | None = None
     error_envelope_paths: tuple[ErrorEnvelopePath, ...] = ()
     sequence_number: int | None = None
@@ -1184,6 +1185,7 @@ def _protocol_projection_paths(protocol: str) -> frozenset[JSONPath]:
         )
     if protocol == "openai_responses":
         paths.add(("response", "output"))
+        paths.add(("delta",))
     if taxonomy.sequence_number_path is not None:
         paths.add(taxonomy.sequence_number_path)
     if taxonomy.hosted_items is not None:
@@ -1308,7 +1310,10 @@ class ProtocolFactProjector:
         usage = _usage_from_scalar_paths(self.taxonomy.usage, self._scalars)
         served_tier = self._served_tier()
         hosted_tools = self._hosted_tools(streamed=streamed)
-        model_output_started = any(
+        # Delivery is irreversible even when a tool opens before its first
+        # arguments. Reasoning also counts for health while still private.
+        delivery_started = self._responses_delivery_started(event_name)
+        model_output_started = delivery_started or any(
             envelope.event_name == event_name and self._selector_matches(envelope)
             for envelope in self.taxonomy.model_output_envelopes
         )
@@ -1402,6 +1407,7 @@ class ProtocolFactProjector:
         return ProtocolObservation(
             hosted_activity=self._responses_hosted_activity(event_name),
             model_output_started=model_output_started,
+            responses_delivery_started=delivery_started,
             sequence_number=sequence_number,
             usage=usage,
             recovery_verified=model_output_started,
@@ -1549,6 +1555,17 @@ class ProtocolFactProjector:
                 candidates.append(value)
         return tuple(candidates)
 
+    def _responses_delivery_started(self, event: str | None) -> bool:
+        # Reasoning counts for engine health but is still private to recovery.
+        if self.protocol != "openai_responses":
+            return False
+        kind = self._scalars.get(("type",), event)
+        if kind in ("response.output_text.delta", "response.refusal.delta"):
+            return ("delta",) in self._nonempty
+        if kind in ("response.output_item.added", "response.output_item.done"):
+            return self._scalars.get(("item", "type")) in ("function_call", "custom_tool_call")
+        return kind in ("response.function_call_arguments.delta", "response.custom_tool_call_input.delta")
+
     def _responses_hosted_activity(self, event: str | None) -> bool:
         if self.protocol != "openai_responses":
             return False
@@ -1661,11 +1678,12 @@ def observe_protocol_response(
     # evidence shares the incremental reader's handling of malformed JSON.
     projector = ProtocolFactProjector(protocol)
     projector.feed(data)
-    recovery_verified = projector.finish(
+    projected = projector.finish(
         streamed=streamed,
         event_name=event_name,
         previous_sequence_number=previous_sequence_number,
-    ).recovery_verified
+    )
+    recovery_verified = projected.recovery_verified
 
     if not streamed:
         if any(
@@ -1692,7 +1710,7 @@ def observe_protocol_response(
         if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate >= 0:
             sequence_number = max(previous_sequence_number, candidate)
 
-    model_output_started = is_protocol_model_output(protocol, event_name, payload)
+    model_output_started = projected.model_output_started
     for envelope in taxonomy.terminal_envelopes:
         if envelope.event_name != event_name:
             continue
@@ -1725,6 +1743,7 @@ def observe_protocol_response(
         )
     return ProtocolObservation(
         model_output_started=model_output_started,
+        responses_delivery_started=projected.responses_delivery_started,
         sequence_number=sequence_number,
         usage=usage,
         recovery_verified=recovery_verified,
@@ -1742,6 +1761,7 @@ class ProtocolSSEState:
     error_envelope_paths: tuple[ErrorEnvelopePath, ...] = ()
     last_sequence_number: int = -1
     model_output_started: bool = False
+    responses_delivery_started: bool = False
     usage: ProtocolUsageReport | None = None
     error_type_candidates: tuple[str, ...] = ()
     error_code_candidates: tuple[str, ...] = ()
@@ -1804,6 +1824,7 @@ class ProtocolSSEState:
             if self.protocol == "google" and self.terminal_outcome == "served" and observation.usage is not None:
                 self.usage = observation.usage if self.usage is None else self.usage.merge(observation.usage)
             return
+        self.responses_delivery_started |= observation.responses_delivery_started
         self.hosted_activity |= observation.hosted_activity
         if observation.model_output_started:
             self.model_output_started = True

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import logging
 from argparse import Namespace
 from dataclasses import asdict
 from time import monotonic as _monotonic
@@ -14,7 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.engine import Engine
 
 from config.v2_config import V2Config
-from core import mail, mail_box, mail_names
+from core import mail, mail_box, mail_goes_up, mail_names
 from core.mail import (
     MAX_HOPS,
     Address,
@@ -23,14 +24,20 @@ from core.mail import (
     instance_label,
 )
 
+logger = logging.getLogger(__name__)
+
 # Headroom above _SUBMIT_BUDGET so an exchange send plus IPC response finishes inside the CLI timeout.
 _REMOTE_SEND_MARGIN_SECONDS = 10.0
 
 # Known refusals before storage. Never forward a new code as a lost receipt.
 _UNQUEUED = frozenset({
-    "not_offered", "not_a_bot", "no_own_mailbox", "invalid_address", "outside_address", "not_a_friend", "asked", "no_text",
+    "not_offered", "not_a_bot", "no_own_mailbox", "invalid_address", "outside_address", "not_a_friend", "no_text",
     "too_large", "reply_name_closed", "unproven_answer", "unread_answer", "hop_limit", "rate_limited", "blocked", "key_changed",
     "no_mailbox", "mailbox_full", "no_exchange", "not_paired", "pair_again", "later", "instance_access_forbidden", "too_many_waiting", "contact_blocked",
+    "not_your_address",
+    # With files.
+    "too_many_files", "files_too_large", "no_such_file", "file_is_ours", "file_changed", "mentions", "ends_like_files", "no_room_for_files", "vault_too_old", "vault_silent",
+    "takes_no_files", "program_to_stranger", "no_room_here", "not_copied",
 })
 
 
@@ -114,9 +121,11 @@ def _send_ordinary(exchange, store, config, sid, address, answer, args, place=(N
 
     if exchange is None or (queued_at is not None and _monotonic() - queued_at >= queue_budget):
         return dict(ok=False, code="no_exchange", address=address)
+    told: dict = {}
     try:
         uid = mail_sending.write(store, config, sid, address, args.message, subject=getattr(args, "subject", None),
-                                 files=getattr(args, "files", None) or (), answers=answer, topic=place[0])
+                                 files=getattr(args, "files", None) or (), answers=answer, topic=place[0], sends_as=getattr(args, "sends_as", None),
+                                 folder=getattr(args, "folder", None) or "", told=told)
     except (MailError, LookupError) as exc:
         reply = _error_response(exc)
         if answer and reply["code"] == "not_found":
@@ -134,7 +143,7 @@ def _send_ordinary(exchange, store, config, sid, address, answer, args, place=(N
     finally:
         if slot:
             exchange._receipt_waits.release()
-    fields = dict(address=address, number=number, ordinary=True)
+    fields = dict(address=address, number=number, ordinary=True, **told)
     if state == "failed":
         store.acknowledge_failure(bot, sid, uid)  # He reads it right here.
         return dict(ok=False, code=reason, **fields)
@@ -143,14 +152,23 @@ def _send_ordinary(exchange, store, config, sid, address, answer, args, place=(N
     return dict(ok=True, outcome=state, **fields, **(dict(answers=answer) if answer else {}), **(dict(attempted_at=attempted) if attempted else {}))
 
 
-def _send_numbered(exchange, store, sid, target, body, parent, answer, place=lambda: (None, None), *, queued_at=None, queue_budget=None):
+def _packed(store, config, args):
+    """The files of a letter, looked at and set down before the letter is written. None: it has none."""
+    files = getattr(args, "files", None)
+    return mail_goes_up.pack(store, config, files, args.message, getattr(args, "folder", None) or "") if files else (None, args.message, {})
+
+
+def _send_numbered(exchange, store, sid, target, body, parent, answer, place=lambda: (None, None), sends_as=None, packed=None, *, queued_at=None, queue_budget=None):
     # Runs on the mail-send worker, including the read after the exchange commit.
     address = str(target)
     if exchange is None or (queued_at is not None and _monotonic() - queued_at >= queue_budget):
         return dict(ok=False, code="no_exchange", avibe=target.label, address=address.removesuffix(mail._SUFFIX))
-    uid = None
+    uid = parcel = None
+    beside: dict = {}
     try:
-        result = exchange.send(sid, target, "", body, reply_to=parent, topic=lambda: place()[0])
+        if packed:
+            parcel, body, beside = packed()
+        result = exchange.send(sid, target, "", body, reply_to=parent, topic=lambda: place()[0], sends_as=sends_as, **(dict(parcel=parcel) if parcel else {}))
     except (MailError, LookupError) as exc:
         reply = _error_response(exc)
         code = reply["code"]
@@ -167,12 +185,19 @@ def _send_numbered(exchange, store, sid, target, body, parent, answer, place=lam
             reply["attempted_at"] = result.attempted_at
     address = address.removesuffix(mail._SUFFIX)
     fields = dict(address=address)
+    if parcel and not uid and (stands := mail_goes_up.unpack(store, parcel.uid)):  # It is written, and only the answer was lost on the way.
+        uid, code = parcel.uid, stands if stands == "files" else "unknown"
+    if parcel and uid:
+        size = sum(source.size for source in parcel.sources)
+        fields.update(beside, files=len(parcel.sources), size=size, stay=size > mail_goes_up.COPIED)
     if uid:
         try:
             with store._connection(history=True) as conn:
                 bot = mail._sender(conn, sid)
                 receipt = mail.numbered(bot, False).where(mail.letters.c.id == uid)
                 number = conn.scalar(receipt.with_only_columns(mail.mail_numbers.c.number))
+                if parcel:
+                    fields["programs"] = mail_goes_up.programs(conn, uid, parcel.names)
         except (MailError, SQLAlchemyError):
             number = None
         if number is None:
@@ -185,10 +210,10 @@ def _send_numbered(exchange, store, sid, target, body, parent, answer, place=lam
         return dict(ok=False, code="wrong_answer", address=address, number=answer)
     elif code not in _UNQUEUED:
         code = "no_exchange"
-    if code not in ("accepted", "taken", "waiting", "asks", "not_confirmed", "unknown"):
+    if code not in ("accepted", "taken", "waiting", "files", "asks", "not_confirmed", "unknown"):
         if answer and code == "unread_answer":
             return dict(ok=False, code=code, address=address, number=answer)
-        for key in ("hops", "max_hops", "retry_after", "name", "stranger", "limit"):
+        for key in ("hops", "max_hops", "retry_after", "name", "names", "stranger", "limit", "places", "left"):
             if key in reply:
                 fields[key] = reply[key]
         return dict(ok=False, code=code, avibe=target.label, **fields)
@@ -215,7 +240,13 @@ def _execute(
     verb = args.mail_command
     if verb in ("propose", "retract"):
         from vibe.mail_friends import propose
-        return propose(store, session_id, args)
+        topic = None
+        if verb == "propose":
+            try:
+                topic = _topic(store, session_id, begun)[0]
+            except Exception as exc:  # The card then stands in the partner's main chat. The proposal is what counts.
+                logger.warning("The topic for a proposal: %s", type(exc).__name__)
+        return propose(store, session_id, args, topic=topic)
     if verb == "letter":
         try:
             config, bot = _admitted(store, session_id)
@@ -223,7 +254,8 @@ def _execute(
             if "." in label:
                 deliver = functools.partial(_send_ordinary, exchange, store, config, session_id, f"{name}@{label}", answer, args, _topic(store, session_id, begun))
                 return _submit(deliver, f"{name}@{label}", defer_remote, send_executor)
-            if getattr(args, "subject", None) or getattr(args, "files", None):
+            files = getattr(args, "files", None)
+            if getattr(args, "subject", None) or files and not (mail_goes_up.OPEN and all(isinstance(each, dict) for each in files)):
                 raise MailError("only_ordinary")
             target, parent, answer = _numbered(store, config, bot, name, label, answer)
         except MailError as exc:
@@ -233,7 +265,8 @@ def _execute(
             return {**_error_response(exc), "address": address, "avibe": address.partition("@")[2].removesuffix(mail._SUFFIX)}
         # Only a letter to an Avibe that is no friend gets a card. All others go their way without this, as whoever calls is known only here.
         place = functools.cache(functools.partial(contextvars.copy_context().run, _topic, store, session_id, begun))
-        deliver = functools.partial(_send_numbered, exchange, store, session_id, target, args.message, parent, answer, place)
+        packed = functools.partial(contextvars.copy_context().run, _packed, store, config, args) if files else None
+        deliver = functools.partial(_send_numbered, exchange, store, session_id, target, args.message, parent, answer, place, getattr(args, "sends_as", None), packed)
         return _submit(deliver, str(target), defer_remote, send_executor)
     if verb not in ("log", "purge"):
         raise MailError("invalid_arguments")

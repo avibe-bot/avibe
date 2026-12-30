@@ -23,6 +23,7 @@ import {
   deleteMapValueIfCurrent,
   isVoiceCaptureActive,
   isVoiceControlDisabled,
+  VOICE_FALLBACK_SEGMENT_MS,
   type VoiceCaptureClaim,
 } from './voiceRuntimeCore';
 
@@ -1104,6 +1105,33 @@ const tailPcmChunks = (
   return tail;
 };
 
+const splitLeadingPcmChunks = (
+  chunks: Int16Array<ArrayBuffer>[],
+  leadingSamples: number,
+): {
+  leading: Int16Array<ArrayBuffer>[];
+  rest: Int16Array<ArrayBuffer>[];
+} => {
+  const leading: Int16Array<ArrayBuffer>[] = [];
+  const rest: Int16Array<ArrayBuffer>[] = [];
+  let remaining = leadingSamples;
+  for (const chunk of chunks) {
+    if (remaining <= 0) {
+      rest.push(chunk);
+      continue;
+    }
+    if (chunk.length <= remaining) {
+      leading.push(chunk);
+      remaining -= chunk.length;
+    } else {
+      leading.push(chunk.subarray(0, remaining));
+      rest.push(chunk.subarray(remaining));
+      remaining = 0;
+    }
+  }
+  return { leading, rest };
+};
+
 /**
  * Captures mono PCM on the audio rendering thread, then frames it by sample
  * count. Even if the main thread is blocked, queued PCM chunks are converted
@@ -1112,8 +1140,9 @@ const tailPcmChunks = (
 export class VoiceRecordingPipeline {
   private readonly options: VoiceRecordingPipelineOptions;
   private readonly sampleRate: number;
-  private readonly segmentSamples: number;
-  private readonly overlapSamples: number;
+  private segmentSamples: number;
+  private overlapSamples: number;
+  private readonly minimumSegmentSamples: number;
   private readonly capture: VoicePcmCapture;
   private segmentChunks: Int16Array<ArrayBuffer>[] = [];
   private segmentSampleCount = 0;
@@ -1146,6 +1175,7 @@ export class VoiceRecordingPipeline {
     if (maxFileSamples != null && maxFileSamples < minimumFileSamples) {
       throw new Error('configured ASR file limit is too small for a practical WAV segment');
     }
+    this.minimumSegmentSamples = minimumFileSamples;
     this.segmentSamples = maxFileSamples == null
       ? durationSamples
       : Math.min(durationSamples, maxFileSamples);
@@ -1219,6 +1249,48 @@ export class VoiceRecordingPipeline {
 
   abort(): void {
     this.stop('abort');
+  }
+
+  /** Switch to shorter WAV segments once realtime streaming has permanently failed, and flush
+   *  buffered speech immediately so HTTP fallback uploads run in parallel during capture. */
+  enableProgressiveFallback(segmentMs: number = VOICE_FALLBACK_SEGMENT_MS): void {
+    if (this.stopped || this.stopping) return;
+    const requestedSamples = Math.max(
+      this.minimumSegmentSamples,
+      Math.round(this.sampleRate * segmentMs / 1000),
+    );
+    if (requestedSamples < this.segmentSamples) {
+      this.segmentSamples = requestedSamples;
+      this.overlapSamples = Math.min(this.overlapSamples, Math.floor(this.segmentSamples / 2));
+    }
+    while (this.segmentSampleCount >= this.segmentSamples) {
+      if (this.segmentSampleCount === this.segmentSamples) {
+        this.emitSegment(true, false);
+        break;
+      }
+      const { leading, rest } = splitLeadingPcmChunks(this.segmentChunks, this.segmentSamples);
+      const overlapTail = tailPcmChunks(leading, this.overlapSamples);
+      const leadingOverlapSamples = this.segmentLeadingOverlapSamples;
+      const emittedCount = this.segmentSamples;
+      const remainingFresh = Math.max(0, this.segmentSampleCount - emittedCount);
+      this.segmentChunks = [...overlapTail, ...rest];
+      this.segmentSampleCount = this.overlapSamples + remainingFresh;
+      this.segmentFreshSampleCount = remainingFresh;
+      this.segmentLeadingOverlapSamples = this.overlapSamples;
+      this.emittedSegmentCount += 1;
+      const overlapMs = Math.round(leadingOverlapSamples * 1000 / this.sampleRate);
+      this.options.onSegment(
+        wavBlob(this.sampleRate, emittedCount, leading),
+        {
+          durationMs: Math.round(emittedCount * 1000 / this.sampleRate),
+          ...(overlapMs > 0 ? { overlapMs } : {}),
+          final: false,
+        },
+      );
+    }
+    if (this.segmentFreshSampleCount >= this.minimumSegmentSamples) {
+      this.emitSegment(true, false);
+    }
   }
 
   private stop(reason: VoiceRecordingStopReason): void {

@@ -95,6 +95,7 @@ export function DevicesPage() {
 
   const [status, setStatus] = useState<RemoteAccessStatus | null>(null);
   const [statusRead, setStatusRead] = useState<'loading' | 'known' | 'unknown'>('loading');
+  const [credentialsDamaged, setCredentialsDamaged] = useState(false);
   const [snapshot, setSnapshot] = useState<DevicesSnapshot>(EMPTY);
   const [listRead, setListRead] = useState<'loading' | 'known' | 'unknown'>('loading');
   const [activityRead, setActivityRead] = useState<'loading' | 'known' | 'unknown'>('loading');
@@ -139,12 +140,24 @@ export function DevicesPage() {
   const { own } = useFriends();
   const ownAvibes = useMemo(() => own.filter((each) => each.state === 'friend').map((each) => each.avibe), [own]);
 
+  const localOwner = !remote && owner;
+
   /** Reads the page again. Says whether remote access's state could be read, and what it was. */
   const load = useCallback(async (): Promise<{ readable: boolean; status: RemoteAccessStatus | null }> => {
     const mine = ++readCount.current;
     const current = () => alive.current && mine === readCount.current;
-    const [devices, remote] = await Promise.allSettled([api.devices(language), reads ? api.status() : Promise.resolve(null)]);
-    const read = remote.status === 'fulfilled' && remote.value && typeof remote.value.paired === 'boolean' ? remote.value : null;
+    if (localOwner) {
+      void api.remoteCredentialsDamaged()
+        .then((next) => {
+          if (current() && next !== null) setCredentialsDamaged(next);
+        })
+        .catch(() => undefined);
+    }
+    const [devices, remoteRead] = await Promise.allSettled([
+      api.devices(language),
+      reads ? api.status() : Promise.resolve(null),
+    ]);
+    const read = remoteRead.status === 'fulfilled' && remoteRead.value && typeof remoteRead.value.paired === 'boolean' ? remoteRead.value : null;
     const result = { readable: read !== null, status: read };
     if (!current()) return result;
     if (devices.status === 'fulfilled') {
@@ -169,8 +182,8 @@ export function DevicesPage() {
       }
     }
     if (reads) {
-      if (remote.status === 'fulfilled' && remote.value && typeof remote.value.paired === 'boolean') {
-        const nextStatus = remote.value;
+      if (remoteRead.status === 'fulfilled' && remoteRead.value && typeof remoteRead.value.paired === 'boolean') {
+        const nextStatus = remoteRead.value;
         setStatus((prev) => keepIfEqual(prev, nextStatus));
         setStatusRead('known');
         // Read again through a tunnel that was supposed to be gone: it was not turned off after
@@ -210,7 +223,7 @@ export function DevicesPage() {
       setUnrecognizedChange((prev) => keepIfEqual(prev, nextUnrecognized));
     }
     return result;
-  }, [language, owner, reads, t]);
+  }, [language, localOwner, owner, reads, t]);
 
   const onEnd = useCallback((end: ClaimEnd) => {
     if (end.state === 'bound' || end.code === 'already_bound') {
@@ -260,6 +273,7 @@ export function DevicesPage() {
   const { optimize, recovering, run: optimizeRoute } = useOptimizeRoute({ status, now, onStatus, refresh: load });
   const stableOptimize = useStableOptimizeState(optimize);
   // An evaluation that is running, and a connector still starting or connecting, are followed until they end.
+  const damaged = localOwner && credentialsDamaged;
   const startingStill = justStarted && Boolean(status) && (!status?.paired || !hostOf(status) || !(status.running || status.pid_state === 'unknown'));
   const connecting = startingStill || (Boolean(status?.running) && tunnelFromStatus(status, now, justStarted).state === 'connecting');
   // An unbinding the instance carries on with is followed too, until it settles.
@@ -419,12 +433,17 @@ export function DevicesPage() {
     // Inside Avibe Desktop this computer is bound by the App's own account sign-in, not by a claim
     // from this page.
     // Binding is the owner's: anyone else is offered nothing on an instance that is not bound.
-    if ((!statusPaired || !host) && !owner) return { state: 'unknown' };
+    // A damaged binding reads as not bound, but it is not the ordinary off state: binding from here
+    // cannot recover it, so its own card comes first.
+    const unbound = !host || (!statusPaired && !damaged);
+    if (unbound && !owner) return { state: 'unknown' };
     // An Avibe this computer's own record calls an organization's is not bound by a person's claim,
     // from here or from the App: the page says so and offers nothing.
-    if ((!statusPaired || !host) && instanceKind === 'organization') return { state: 'off', surface: 'browser', problem: { code: 'organization' } };
-    if ((!statusPaired || !host) && desktopClient) return { state: 'off', surface: 'desktop', busy: claimRequest.requested };
-    if (!statusPaired || !host) return { state: 'off', surface: 'browser', busy: flow.phase === 'sending', problem: claimIssue };
+    if (unbound && instanceKind === 'organization') return { state: 'off', surface: 'browser', problem: { code: 'organization' } };
+    if (unbound && desktopClient) return { state: 'off', surface: 'desktop', busy: claimRequest.requested };
+    if (unbound) return { state: 'off', surface: 'browser', busy: flow.phase === 'sending', problem: claimIssue };
+    const organization = instanceKind === 'organization';
+    const damagedFlags = damaged ? { damaged: true, ...(organization ? { organization: true } : {}) } : undefined;
     if (statusRunning || statusPidState === 'unknown') {
       return {
         state: 'on',
@@ -435,12 +454,14 @@ export function DevicesPage() {
         ms: liveTunnelMs,
         direct: statusDirectOn,
         busy: switching,
+        ...damagedFlags,
       };
     }
-    return { state: 'paused', host, account: owner ? selfAccount : undefined, busy: switching };
+    return { state: 'paused', host, account: owner ? selfAccount : undefined, busy: switching, ...damagedFlags };
   }, [
     claimIssue,
     claimRequest.requested,
+    damaged,
     desktopClient,
     flow.phase,
     flowLostHost,

@@ -160,6 +160,10 @@ def _push(row, *, incoming):
     return 'not_certain'
 
 
+#: Whether an answer (``a``, with its Run ``ar`` and its Delivery ``ad``) has reached whoever asked: not one on its way, nor one that failed.
+HAS_COME = """(a.held_state IS NULL AND (ar.status='succeeded' OR ad.state='accepted' OR ad.current_receipt_outcome='accepted') OR a.held_state='read')"""
+
+
 def _query(sid, incoming, where, now, *, number=None, body=False, target=None, content=True):
     peer, owner = ('sender', 'receiver') if incoming else ('receiver', 'sender')
     # For explicit number sets drive the join by rowid, not the caller's entire history.
@@ -174,8 +178,7 @@ def _query(sid, incoming, where, now, *, number=None, body=False, target=None, c
             EXISTS(SELECT 1 FROM agent_sessions WHERE id=substr(m.{peer}_session_id,5)) AS shadowed,
             EXISTS(SELECT 1 FROM agent_messages a LEFT JOIN agent_runs ar ON ar.id=a.run_id
               LEFT JOIN message_deliveries ad ON ad.id=ar.delivery_id WHERE a.answers=m.number AND
-              (a.held_state IS NULL AND (ar.status='succeeded' OR ad.state='accepted' OR ad.current_receipt_outcome='accepted')
-                OR a.held_state='read'
+              ({HAS_COME}
                 OR (:incoming AND a.held_state='waiting' AND a.body_until>:now))) AS answered,
             r.status, r.completed_at, d.state AS delivery, d.delivery_history_json, d.current_receipt_outcome,
             t.start_attempt_id, d.current_attempt_id, t.start_receipt_outcome,

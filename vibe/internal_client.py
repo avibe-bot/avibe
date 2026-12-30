@@ -1756,17 +1756,32 @@ def health_identity_sync(socket_path: Optional[Path] = None) -> dict[str, Any] |
         return None
 
 
-def restart_ready_sync(generation: str) -> bool:
-    """Require a live proof, not just a health capability bit, before upgrading."""
+def managed_restart_drain_sync(
+    operation: str,
+    token: str,
+    *,
+    expected_pid: int,
+) -> bool | None:
+    """Use the owner-private control channel. None means no compatible listener."""
     try:
         endpoint = _resolve_endpoint(None)
+    except (InternalServerUnavailable, OSError):
+        return None
+    if endpoint.descriptor is None:
+        return None  # An earlier controller cannot acknowledge an instance-bound drain.
+    try:
         with httpx.Client(transport=_sync_transport(endpoint), base_url=endpoint.base_url,
-                          headers=endpoint.headers, timeout=httpx.Timeout(7.0, connect=2.0)) as client:
-            response = client.post('/internal/restart/readiness', json={'generation': generation})
+                          headers=endpoint.headers, timeout=httpx.Timeout(34.0, connect=1.0)) as client:
+            response = client.post('/internal/restart/drain', json={
+                'operation': operation, 'token': token,
+                'expected_pid': expected_pid,
+            }, timeout=3.0 if operation == 'abort' else httpx.Timeout(34.0, connect=1.0))
             _validate_response(response, endpoint)
-            return response.status_code == 200 and response.json().get('ready') is True
+            if response.status_code == 404:
+                return None
+            return response.status_code == 200 and response.json().get('ok') is True
     except Exception:
-        return False
+        return False  # The request may have reached the old service. Do not assert it drained.
 
 
 def schedule_restart_sync(

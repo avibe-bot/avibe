@@ -118,11 +118,14 @@ def mail_notice_text(count: int, *, outside: int = 0, unproven: int = 0) -> str:
     return text
 
 
-def mail_failure_notice_text(count: int) -> str:
-    """Tell a sending Bot that letters ended without arriving, or may have. Count only: no address, no reason."""
+def mail_failure_notice_text(count: int, unfetched: int = 0) -> str:
+    """Tell a sending Bot that letters ended without arriving, or may have, or that their files were not heard of. Count only: no address, no reason."""
     noun = "letter" if count == 1 else "letters"
     verb = "was" if count == 1 else "were"
-    return f"{count} {noun} you sent {verb} not delivered, or that is not certain. `vibe outbox` shows which."
+    said = [f"{count} {noun} you sent {verb} not delivered, or that is not certain."] if count else []
+    if unfetched:
+        said.append(f"avibe.bot has not heard within seven days that the files of {unfetched} {'letter' if unfetched == 1 else 'letters'} you sent arrived, and has deleted those files there.")
+    return " ".join([*said, "`vibe outbox` shows which."])
 
 
 @dataclass(frozen=True)
@@ -390,11 +393,16 @@ def _matter(news: Mapping[str, Any]) -> str:
     if kind == "ask":
         waiting = news.get("waiting") or 1
         return f'{waiting} {"is" if waiting == 1 else "are"} waiting for your {name}, which still says "{news.get("line") or ""}"'
+    if kind == "his":
+        still = ", ".join(f'"{each["name"]}" after {each["address"]}' for each in news.get("waits") or ())
+        return f"the user has written there since, and you still wait for the answer: {still}"
     if kind == "circle":
         ring = " -> ".join(f'"{each}"' for each in news.get("ring") or ())
         return f"nobody goes on here, each waits for the next: {ring}"
     if kind == "answered":
         return f"the user has answered {name}, which you waited for"
+    if kind == "reset":
+        return f'"{name}" of {who} has ended: its memory was reset; ask it again if you still need this'
     if kind == "gone":
         return f"{who} is put away, and {name} with it"
     return f'"{name}" of {who} {"was dropped" if kind == "dropped" else "is done"}{words}{"; nobody waits for it" if kind == "nobody_waits" else ""}'
@@ -624,7 +632,7 @@ class MentionedEntry:
 
 
 _TOPIC_HEADER_PREFIX_RE = re.compile(r'^Topic (?P<addr>[^\s/\],"]+?)(?:/[1-9][0-9]*)?(?: "(?P<title>[^"]*)")?(?=, |$)')
-_MENTION_ITEM_RE = re.compile(r'(?P<addr>[A-Za-z0-9_-]+)(?: "(?P<title>[^"]*)")?(?: of [a-z0-9-]+)?')
+_MENTION_ITEM_RE = re.compile(r'(?P<addr>[^\s,\[\]"]+)(?: "(?P<title>[^"]*)")?(?: of [a-z0-9-]+)?')
 
 
 def _titles_in_fact_line(line: str) -> list[tuple[str, str]]:
@@ -862,6 +870,8 @@ class AgentInputMetadata:
     voice: bool = False
     #: Registered Surface facts from durable admission, never caller metadata.
     surface: tuple[str, str] | None = None
+    #: An original managed device input attested while hydrating its Delivery.
+    original_hardware_input: bool = False
     #: Human terminal, resolved at admission; absent for Harness inputs.
     source: str | None = None
     workbench_owner: bool = False

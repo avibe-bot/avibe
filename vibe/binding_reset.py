@@ -128,16 +128,17 @@ def _new_record(config):
 
 
 def _damaged_candidate():
+    from vibe import personal_claims
     from vibe.binding_unbind import root_stamp
     if gate.reset_in_progress():
         raise ClaimError('operation_in_progress')
-    gate.check_rename_admission()
+    gate.check_rename_admission(clearing_damaged=True)
     cfg = local._config()
     _, status = resolve_remote_access(cfg)
     if status.state != 'needs_reentry' or not cfg.remote_access.vibe_cloud.instance_id:
         raise ClaimError(status.error or 'local_binding_changed')
     pending, error = remote._read_pending_pairing_record()
-    if error or (pending and not remote._issuer_replay_refused(pending)):
+    if error or (pending and not remote._issuer_replay_refused(pending) and not personal_claims.unanswered(pending)):
         raise ClaimError('pairing_recovery_required')
     from storage.mobile_store import has_synced_health_data
     try:
@@ -385,6 +386,8 @@ def _advance(record, *, open_source=None):
                     cfg.save()
             journal.retire_version(record.get('connection_file'))
     elif phase == 'artifacts':
+        from core import binding_notice
+        from vibe import remote_login_agent
         from vibe.browser_channel_identity import _key_path as browser_key_path
         from vibe.mail_identity import mail_key_path
 
@@ -392,7 +395,8 @@ def _advance(record, *, open_source=None):
             cfg = local._config()
             _verify_stage(record, cfg)
             for path in (remote._pending_pairing_path(), personal_claims._marker(), personal_claims._marker(True),
-                         binding_health._path(), local._identity_path(), browser_key_path(), mail_key_path()):
+                         binding_health._path(), local._identity_path(), browser_key_path(), mail_key_path(),
+                         binding_notice._path(), remote_login_agent._path()):
                 path.unlink(missing_ok=True)
             for path in mail_key_path().parent.glob("mail-key-list-*"):  # Public, only large: no reset waits for it.
                 with suppress(OSError):
@@ -450,12 +454,13 @@ def _released_reset_health(release, store, path):
 
 
 def _require_local_terminal():
+    from core.caller_context import started_by_avibe
     from vibe.authorization import current_invocation_authority
     from vibe.cli import _cli_invocation_authority
     from vibe.ui_request_context import has_request_context
 
     if (current_invocation_authority() is not None or has_request_context() or _cli_invocation_authority() is not None
-            or not sys.stdin.isatty() or not sys.stdout.isatty()):
+            or started_by_avibe() or not sys.stdin.isatty() or not sys.stdout.isatty()):
         raise ClaimError('local_operator_required')
 
 

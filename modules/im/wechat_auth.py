@@ -16,6 +16,7 @@ from typing import Dict, Optional
 from urllib.parse import urlparse
 
 from modules.im import wechat_api
+from vibe.logging_config import login_error_summary
 
 logger = logging.getLogger(__name__)
 
@@ -128,7 +129,7 @@ class WeChatAuthManager:
         """Remove sessions older than TTL."""
         expired_keys = [key for key, sess in self._sessions.items() if not self._is_session_fresh(sess)]
         for key in expired_keys:
-            logger.debug("Cleaning up expired session: %s", key)
+            logger.debug("Cleaning up expired WeChat login session")
             del self._sessions[key]
 
     def get_session(self, session_key: str) -> Optional[WeChatLoginSession]:
@@ -142,7 +143,7 @@ class WeChatAuthManager:
             return None
         parsed = urlparse(host if "://" in host else f"https://{host}")
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            logger.warning("Ignoring invalid WeChat QR redirect host: %s", redirect_host)
+            logger.warning("Ignoring invalid WeChat QR redirect host")
             return None
         refreshed = f"{parsed.scheme}://{parsed.netloc}"
         session.current_base_url = refreshed
@@ -160,7 +161,7 @@ class WeChatAuthManager:
         session.status = "wait"
         session.current_base_url = session.base_url
         session.pending_verify_code = None
-        logger.info("New QR code obtained for session=%s", session.session_key)
+        logger.info("New QR code obtained")
         return {
             "status": "refreshed",
             "qrcode_url": session.qrcode_url,
@@ -240,7 +241,7 @@ class WeChatAuthManager:
                 "message": "Scan the QR code with WeChat to connect.",
             }
         except Exception as exc:
-            logger.error("Failed to start WeChat login: %s", exc)
+            logger.error("Failed to start WeChat login: %s", login_error_summary(exc))
             return {
                 "ok": False,
                 "session_key": session_key,
@@ -283,7 +284,7 @@ class WeChatAuthManager:
         except Exception as exc:
             # Don't delete session on transient errors (timeouts, network blips).
             # The UI will retry on the next poll cycle.
-            logger.warning("Transient error polling QR status (session kept): %s", exc)
+            logger.warning("Transient error polling QR status (session kept): %s", login_error_summary(exc))
             return {
                 "status": "wait",
                 "message": "Waiting for QR code scan...",
@@ -292,9 +293,7 @@ class WeChatAuthManager:
         status = status_resp.get("status", "wait")
         session.status = status
         logger.debug(
-            "poll_status: session=%s status=%s has_bot_token=%s has_bot_id=%s",
-            session_key,
-            status,
+            "poll_status: bot access present=%s bot ID present=%s",
             bool(status_resp.get("bot_token")),
             bool(status_resp.get("ilink_bot_id")),
         )
@@ -342,7 +341,7 @@ class WeChatAuthManager:
             try:
                 return await self._refresh_qr_session(session)
             except Exception as exc:
-                logger.error("Failed to refresh QR code after blocked verification: %s", exc)
+                logger.error("Failed to refresh QR code after blocked verification: %s", login_error_summary(exc))
                 del self._sessions[session_key]
                 return {
                     "status": "error",
@@ -352,11 +351,7 @@ class WeChatAuthManager:
         if status == "expired":
             session.qr_refresh_count += 1
             if session.qr_refresh_count > self.MAX_QR_REFRESH:
-                logger.warning(
-                    "QR expired %d times, giving up session=%s",
-                    self.MAX_QR_REFRESH,
-                    session_key,
-                )
+                logger.warning("QR expired %d times, giving up", self.MAX_QR_REFRESH)
                 del self._sessions[session_key]
                 return {
                     "status": "expired",
@@ -364,15 +359,14 @@ class WeChatAuthManager:
                 }
 
             logger.info(
-                "QR expired, refreshing (%d/%d) session=%s",
+                "QR expired, refreshing (%d/%d)",
                 session.qr_refresh_count,
                 self.MAX_QR_REFRESH,
-                session_key,
             )
             try:
                 return await self._refresh_qr_session(session)
             except Exception as exc:
-                logger.error("Failed to refresh QR code: %s", exc)
+                logger.error("Failed to refresh QR code: %s", login_error_summary(exc))
                 del self._sessions[session_key]
                 return {
                     "status": "error",
@@ -403,11 +397,7 @@ class WeChatAuthManager:
 
             del self._sessions[session_key]
 
-            logger.info(
-                "Login confirmed! bot_id=%s user_id=%s...",
-                bot_id,
-                (user_id[:8] + "...") if user_id and len(user_id) > 8 else user_id,
-            )
+            logger.info("WeChat login confirmed")
             return {
                 "status": "confirmed",
                 "bot_token": bot_token,
@@ -452,11 +442,7 @@ class WeChatAuthManager:
         # Timed out
         if session_key in self._sessions:
             del self._sessions[session_key]
-        logger.warning(
-            "wait_for_login: timed out after %ds session=%s",
-            timeout_s,
-            session_key,
-        )
+        logger.warning("wait_for_login: timed out after %ds", timeout_s)
         return {
             "status": "expired",
             "message": "Login timed out. Please try again.",

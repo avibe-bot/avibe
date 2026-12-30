@@ -3,6 +3,7 @@ import { Check, ExternalLink, Fingerprint, KeyRound, Loader2, Plus, ShieldCheck 
 import { useTranslation } from 'react-i18next';
 
 import type { VaultPasskeyKeySummary, VaultPasskeyStatus } from '@/context/ApiContext';
+import type { VaultPasskeyHandoff } from '@/lib/vaultBrowserHandoff';
 import type { VaultEntryIssue } from '@/lib/vaultEntry';
 import { passkeyChangeBlockedMessage } from '@/lib/vaultPasskeyChange';
 import {
@@ -114,6 +115,7 @@ function PasskeyRowItem({
   beside,
   isLaterKey,
   badge,
+  isJustAddedOrReplaced,
   canChange,
   busy,
   showAction,
@@ -123,6 +125,7 @@ function PasskeyRowItem({
   beside?: VaultPasskeyKeySummary;
   isLaterKey: boolean;
   badge?: string;
+  isJustAddedOrReplaced: boolean;
   canChange: boolean;
   busy: boolean;
   showAction: boolean;
@@ -183,7 +186,11 @@ function PasskeyRowItem({
       </div>
       {showUnplacedNote ? (
         <p className="text-xs leading-relaxed text-muted">
-          {t('vaults.settings.passkey.noteUnplaced')}
+          {t(
+            isJustAddedOrReplaced
+              ? 'vaults.settings.passkey.noteUnplacedJustAdded'
+              : 'vaults.settings.passkey.noteUnplaced',
+          )}
         </p>
       ) : null}
     </li>
@@ -206,13 +213,17 @@ export function VaultPasskeySettingsView({
   error,
   twoPasskeysEnabled = isTwoPasskeysManagementEnabled(),
   needsBrowserForAdd = false,
+  passkeyHandoff = null,
+  prfFallback = false,
   entryIssue = null,
   actionBusy = false,
+  unlocking = false,
   onUnlockWindowChange,
   onStrictChange,
   onStartChange,
   onStartChangeKey,
   onStartAdd,
+  onUnlockNow,
   onStartReset,
   onOpenLost,
 }: {
@@ -226,13 +237,17 @@ export function VaultPasskeySettingsView({
   error: string | null;
   twoPasskeysEnabled?: boolean;
   needsBrowserForAdd?: boolean;
+  passkeyHandoff?: VaultPasskeyHandoff | null;
+  prfFallback?: boolean;
   entryIssue?: Exclude<VaultEntryIssue, 'desktop'> | null;
   actionBusy?: boolean;
+  unlocking?: boolean;
   onUnlockWindowChange: (next: VaultUnlockWindowChoice) => void;
   onStrictChange: (next: boolean) => void;
   onStartChange: () => void;
   onStartChangeKey?: (factorId: string) => void;
   onStartAdd?: () => void;
+  onUnlockNow?: () => void;
   onStartReset: () => void;
   onOpenLost: () => void;
 }) {
@@ -300,11 +315,10 @@ export function VaultPasskeySettingsView({
         ? t('vaults.settings.passkey.changedBadge')
         : undefined;
 
-  const addButtonLabel = needsBrowserForAdd
-    ? t('vaults.settings.passkey.addInBrowser')
-    : t('vaults.settings.passkey.addSecond');
+  const addButtonLabel = t('vaults.settings.passkey.addSecond');
 
   const blockedByEntry = Boolean(entryIssue) && !needsBrowserForAdd;
+  const anyActionBusy = actionBusy || unlocking;
 
   return (
     <>
@@ -383,7 +397,11 @@ export function VaultPasskeySettingsView({
                   </div>
                 </div>
                 <p className="mt-2 pl-12 text-xs leading-relaxed text-muted">
-                  {t('vaults.settings.passkey.noteMember')}
+                  {t(
+                    twoPasskeysEnabled
+                      ? 'vaults.settings.passkey.noteMember'
+                      : 'vaults.settings.passkey.noteMemberStage1',
+                  )}
                 </p>
               </VaultPasskeySection>
             ) : showOwnerKeyList ? (
@@ -404,7 +422,7 @@ export function VaultPasskeySettingsView({
                       variant="outline"
                       size="sm"
                       className="shrink-0 max-md:h-10"
-                      disabled={actionBusy}
+                      disabled={anyActionBusy}
                       onClick={onStartReset}
                     >
                       {t('vaults.settings.passkey.reset')}
@@ -415,6 +433,9 @@ export function VaultPasskeySettingsView({
                   <ul className="mt-3 flex flex-col divide-y divide-border border-t border-border">
                     {keys.map((key, index) => {
                       const beside = keys.find((other) => other.id !== key.id);
+                      const isJustAddedOrReplaced = Boolean(
+                        highlightedKeyId === key.id && (rowNote === 'added' || rowNote === 'changed'),
+                      );
                       const badge = keyRowBadgeText && highlightedKeyId === key.id ? keyRowBadgeText : undefined;
                       return (
                         <PasskeyRowItem
@@ -423,7 +444,8 @@ export function VaultPasskeySettingsView({
                           beside={beside}
                           isLaterKey={isLaterPasskey(key, beside, index > 0)}
                           badge={badge}
-                          canChange={passkey.can_change !== false && !blockedByEntry}
+                          isJustAddedOrReplaced={isJustAddedOrReplaced}
+                          canChange={passkey.can_change !== false && !blockedByEntry && !unlocking}
                           busy={actionBusy}
                           showAction={allowTwoKeyManagement}
                           onChange={() => {
@@ -465,17 +487,44 @@ export function VaultPasskeySettingsView({
                     ) : null}
                     {passkey.revoke_rollback_pending ? (
                       <span className="text-muted">
-                        {t('vaults.settings.passkey.noteRevokeRollbackPending')}
+                        <span>
+                          {t(
+                            twoPasskeysEnabled
+                              ? 'vaults.settings.passkey.noteRevokeRollbackPending'
+                              : 'vaults.settings.passkey.noteRevokeRollbackPendingStage1',
+                          )}
+                        </span>
+                        {allowTwoKeyManagement && !blockedByEntry && onUnlockNow ? (
+                          <button
+                            type="button"
+                            disabled={anyActionBusy}
+                            aria-busy={unlocking || undefined}
+                            onClick={onUnlockNow}
+                            className="relative ml-1.5 inline-flex cursor-pointer items-center gap-1 whitespace-nowrap align-baseline font-medium text-cyan-ink hover:underline disabled:cursor-not-allowed disabled:opacity-50 max-md:after:absolute max-md:after:-inset-x-2 max-md:after:-inset-y-2.5 max-md:after:content-['']"
+                          >
+                            {unlocking ? <Loader2 aria-hidden className="size-3 animate-spin" /> : null}
+                            {t('vaults.settings.passkey.openNow')}
+                          </button>
+                        ) : null}
                       </span>
                     ) : null}
                     {allowTwoKeyManagement && !passkey.revoke_rollback_pending && passkey.can_change === false ? (
                       <span className="text-muted">
-                        {passkeyChangeBlockedMessage(t, passkey.change_blocked_reason)}
+                        {passkeyChangeBlockedMessage(t, passkey.change_blocked_reason, twoPasskeysEnabled)}
                       </span>
                     ) : null}
                     {extraAuthzCount > 0 ? (
                       <span className="text-muted">
                         {t('vaults.settings.passkey.noteExtraAuthz', { count: extraAuthzCount })}
+                      </span>
+                    ) : null}
+                    {allowTwoKeyManagement && passkeyHandoff === 'fallback' ? (
+                      <span className="text-muted">
+                        {t(
+                          prfFallback
+                            ? 'vaults.protectedUnlock.browserPrfFallbackNote'
+                            : 'vaults.settings.passkey.changeDialog.browserFallbackNote',
+                        )}
                       </span>
                     ) : null}
                   </div>
@@ -487,7 +536,7 @@ export function VaultPasskeySettingsView({
                         variant="outline"
                         size="sm"
                         className="mb-1.5 max-md:h-10"
-                        disabled={passkey.can_add === false || blockedByEntry || actionBusy}
+                        disabled={passkey.can_add === false || blockedByEntry || anyActionBusy}
                         onClick={onStartAdd}
                       >
                         {actionBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Plus />}
@@ -557,7 +606,7 @@ export function VaultPasskeySettingsView({
                   )}
                   {legacyChangeDisabled && (
                     <span className="text-muted">
-                      {passkeyChangeBlockedMessage(t, passkey.change_blocked_reason)}
+                      {passkeyChangeBlockedMessage(t, passkey.change_blocked_reason, twoPasskeysEnabled)}
                     </span>
                   )}
                   {passkey.configured
@@ -589,6 +638,15 @@ export function VaultPasskeySettingsView({
                   )}
                   {rowNote === 'interrupted-created' && (
                     <span className="text-muted">{t('vaults.settings.passkey.noteInterruptedCreated')}</span>
+                  )}
+                  {showLegacyChangeButton && passkeyHandoff === 'fallback' && (
+                    <span className="text-muted">
+                      {t(
+                        prfFallback
+                          ? 'vaults.protectedUnlock.browserPrfFallbackNote'
+                          : 'vaults.settings.passkey.changeDialog.browserFallbackNote',
+                      )}
+                    </span>
                   )}
                   {passkey.configured && passkey.is_owner && (
                     <button
@@ -632,6 +690,8 @@ export function VaultPasskeyChangeIntroView({
   error,
   entryIssue,
   browserHandoff,
+  passkeyHandoff = null,
+  prfFallback = false,
   onOpenInBrowser,
   onCancel,
   onStart,
@@ -641,6 +701,8 @@ export function VaultPasskeyChangeIntroView({
   error: string | null;
   entryIssue?: Exclude<VaultEntryIssue, 'desktop'> | null;
   browserHandoff?: boolean;
+  passkeyHandoff?: VaultPasskeyHandoff | null;
+  prfFallback?: boolean;
   onOpenInBrowser?: () => void;
   onCancel: () => void;
   onStart: () => void;
@@ -670,7 +732,13 @@ export function VaultPasskeyChangeIntroView({
         ) : null}
         {browserHandoff ? (
           <p className="mt-3 text-xs text-muted">
-            {t('vaults.settings.passkey.changeDialog.browserNote')}
+            {t(
+              prfFallback
+                ? 'vaults.protectedUnlock.browserPrfFallbackNote'
+                : passkeyHandoff === 'fallback'
+                  ? 'vaults.settings.passkey.changeDialog.browserFallbackNote'
+                  : 'vaults.settings.passkey.changeDialog.browserNote',
+            )}
           </p>
         ) : null}
         {error ? (
@@ -713,18 +781,26 @@ export function VaultPasskeyChangeIntroView({
  * in a fresh sandbox (ui/design: vault/passkey/change-verify, vault/passkey/phone-change-verify).
  */
 export function VaultPasskeyChangeVerifyView({
+  mode = 'replace',
+  step,
   busy,
   error,
   onCancel,
   onVerify,
 }: {
+  mode?: 'add' | 'replace';
+  step?: string | null;
   busy: boolean;
   error: string | null;
   onCancel: () => void;
   onVerify: () => void;
 }) {
   const { t } = useTranslation();
-  const title = t('vaults.settings.passkey.changeDialog.title');
+  const title =
+    mode === 'add'
+      ? t('vaults.settings.passkey.addSecond')
+      : t('vaults.settings.passkey.changeDialog.title');
+  const resolvedStep = step === undefined ? t('vaults.settings.passkey.changeDialog.step2') : (step ?? undefined);
   return (
     <>
       <DialogTitle className="sr-only">{title}</DialogTitle>
@@ -732,13 +808,17 @@ export function VaultPasskeyChangeVerifyView({
         icon={KeyRound}
         title={title}
         subtitle={t('vaults.settings.passkey.changeDialog.verifySubtitle')}
-        step={t('vaults.settings.passkey.changeDialog.step2')}
+        step={resolvedStep}
       />
       <VaultPasskeySection>
         <VaultPasskeyFacts
           lines={[
             t('vaults.settings.passkey.changeDialog.verifyFactTestOpen'),
-            t('vaults.settings.passkey.changeDialog.verifyFactStillActive'),
+            t(
+              mode === 'add'
+                ? 'vaults.settings.passkey.changeDialog.verifyFactStillActiveAdd'
+                : 'vaults.settings.passkey.changeDialog.verifyFactStillActive',
+            ),
           ]}
         />
         {error ? (

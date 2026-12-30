@@ -106,8 +106,8 @@ class Replay(Upstream):
                 if self.mode == "late_error":
                     await ws.send_json({"type": "error", "turn_id": turn, "code": "upstream_unavailable"})
                     break
-                await ws.send_json({"type": "turn_done", "turn_id": turn,
-                                    "input_transcript": "Ask Vibey." if self.mode == "late_handoff" else "Hello."})
+                utterance = {"late_handoff": "Ask Vibey.", "farewell": " Good—bye! "}.get(self.mode, "Hello.")
+                await ws.send_json({"type": "turn_done", "turn_id": turn, "input_transcript": utterance})
                 self.input_sent.set()
         except (ConnectionError, RuntimeError):
             pass
@@ -119,7 +119,7 @@ class Replay(Upstream):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["normal", "handoff", "function_only", "projected_handoff", "late_handoff",
-                                  "early_error", "late_error", "unknown_function"])
+                                  "early_error", "late_error", "unknown_function", "farewell"])
 async def test_replay_routing_and_drained_transcripts(plugin, controller, monkeypatch, tmp_path, mode):  # noqa: F811
     from avibe_device.codec import Codec
 
@@ -145,6 +145,7 @@ async def test_replay_routing_and_drained_transcripts(plugin, controller, monkey
                 await ws.send_json({**tts, "type": "playback", "state": "started"})
                 frame = await ws.receive(timeout=5)
                 assert frame.type == aiohttp.WSMsgType.BINARY
+                conversation_id = controller.device_chat.active.id
                 first_frame = time.monotonic() - stopped
                 assert not replay.input_sent.is_set()
                 if mode not in {"early_error", "unknown_function"}:
@@ -165,19 +166,24 @@ async def test_replay_routing_and_drained_transcripts(plugin, controller, monkey
                     packets += 1
                 await ws.send_json({**tts, "type": "playback", "state": "drained",
                                     "boundary": "queues_empty_after_output_write", "tail_guard_ms": 80})
-                followup = await ws.receive_json(timeout=5)
-                assert followup["type"] == "listen"
-                conversation = controller.device_chat.active
-                record = controller.device_chat.history(conversation.id)
+                followup = await ws.receive(timeout=5)
+                if mode == "farewell":
+                    # The legacy transcript arrives after PCM can already play.
+                    assert followup.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+                else:
+                    assert followup.type == aiohttp.WSMsgType.TEXT
+                    assert json.loads(followup.data)["type"] == "listen"
+                record = controller.device_chat.history(conversation_id)
                 assert record["version"] == 2
                 turn, = record["turns"]
                 assert turn["playback_status"] == "drained"
                 assert turn["status"] == "completed"
                 assert replay.commits == 1 and replay.uploads
-                if mode == "normal":
+                if mode in {"normal", "farewell"}:
                     assert packets == 2 and replay.synthesis == []
                     assert turn["route"] == "realtime" and not turn["handoff"]
-                    assert turn["input"] == "Hello." and turn["vibey_output"] is None
+                    assert turn["input"] == ("Good—bye!" if mode == "farewell" else "Hello.")
+                    assert turn["vibey_output"] is None
                     assert turn["spoken_transcript"] == "A complete reply."
                 elif mode in {"handoff", "function_only", "projected_handoff", "late_handoff"}:
                     await asyncio.wait_for(replay.context_saved.wait(), 3)
@@ -271,7 +277,7 @@ async def test_pcm_segments_play_before_response_and_failure_retains_only_sent_s
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recognition", ["farewell", "empty", "refusal"])
+@pytest.mark.parametrize("recognition", ["farewell", "new_farewell", "empty", "refusal"])
 async def test_partial_realtime_receipt_survives_a_fallback_without_an_answer(
         plugin, controller, monkeypatch, tmp_path, recognition):  # noqa: F811
     replay = Replay("stream_error")
@@ -280,7 +286,7 @@ async def test_partial_realtime_receipt_survives_a_fallback_without_an_answer(
         if recognition == "refusal":
             await asyncio.sleep(0.06)
             return web.Response(status=503)
-        return web.json_response({"text": "先不聊了" if recognition == "farewell" else ""})
+        return web.json_response({"text": {"farewell": "先不聊了", "new_farewell": "退 下吧。"}.get(recognition, "")})
 
     replay.transcribe = transcribe
     async with serving(controller, monkeypatch, tmp_path, replay) as runtime:
@@ -304,7 +310,7 @@ async def test_partial_realtime_receipt_survives_a_fallback_without_an_answer(
                 await ws.send_json({**start, "type": "playback", "state": "drained",
                                     "boundary": "queues_empty_after_output_write", "tail_guard_ms": 80})
                 next_event = await ws.receive(timeout=5)
-                if recognition == "farewell":
+                if recognition in {"farewell", "new_farewell"}:
                     assert next_event.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
                 else:
                     assert next_event.type == aiohttp.WSMsgType.TEXT
@@ -316,7 +322,8 @@ async def test_partial_realtime_receipt_survives_a_fallback_without_an_answer(
                 record = controller.device_chat.history(conversation_id)["turns"][0]
                 assert record["playback_status"] == "drained"
                 assert record["route"] == "fallback" and record["fallback"]
-                assert record["status"] == {"farewell": "farewell", "empty": "not_heard", "refusal": "incomplete"}[recognition]
+                assert record["status"] == {"farewell": "farewell", "new_farewell": "farewell",
+                                            "empty": "not_heard", "refusal": "incomplete"}[recognition]
                 assert record["spoken_transcript"] is None and not record["spoken_transcript_complete"]
             finally:
                 replay.release_response.set()
@@ -728,6 +735,89 @@ async def test_consultation_uses_remaining_processing_budget_without_restarting_
                     turn = next(fields for action, fields in runtime.records if action == "turn")
                     assert turn["outcome"] == "deadline" and not turn.get("realtime_fallback")
             finally:
+                await ws.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "terminal", "language", "prefix", "notice"), [
+    ("early_error", {"type": "error", "code": "upstream_http2_stream_error", "message": "PRIVATE"},
+     "en", [FIRST], "The reply was interrupted."),
+    ("function_only", {"type": "error", "code": "upstream_stream_read_error", "message": "PRIVATE"},
+     "zh", ["我问问 Vibey。", FIRST], "回复中断了。"),
+    ("early_error", {"type": "response.failed", "response": {"status": "failed", "error": {
+        "code": "server_error", "message": "Our servers are currently overloaded. Please try again later.",
+    }}}, "en", [FIRST], "The reply was interrupted."),
+    ("early_error", None, "en", [], "The reply was interrupted."),
+])
+async def test_responses_disconnect_drains_playable_prefix_and_speaks_a_short_notice(
+        plugin, controller, monkeypatch, tmp_path, route, terminal, language, prefix, notice):  # noqa: F811
+    replay = Replay(route)
+    replay.release_input.set()
+    release_error = asyncio.Event()
+    model_inputs, transcriptions = [], []
+
+    async def model(request):
+        model_inputs.append(await request.json())
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        start = {"type": "response.output_item.added", "output_index": 0,
+                 "item": {"type": "message", "id": "item-1", "role": "assistant", "content": []}}
+        await response.write(f"data: {json.dumps(start)}\n\n".encode())
+        deltas = [FIRST, "unfinished fragment"] if prefix else ["unfinished fragment"]
+        for delta in deltas:
+            event = {"type": "response.output_text.delta", "item_id": "item-1", "output_index": 0,
+                     "content_index": 0, "delta": delta}
+            await response.write(f"data: {json.dumps(event)}\n\n".encode())
+        await release_error.wait()
+        if terminal:
+            await response.write(f"data: {json.dumps(terminal)}\n\n".encode())
+        return response
+
+    async def transcribe(_):
+        transcriptions.append(True)
+        return web.json_response({"text": "A synthetic question"})
+
+    replay.model, replay.transcribe = model, transcribe
+    controller.config.language = language
+    if not prefix:
+        release_error.set()
+    async with serving(controller, monkeypatch, tmp_path, replay, protocol="openai_responses") as runtime:
+        async with aiohttp.ClientSession() as client:
+            ws, _ = await start_turn(client, runtime)
+            try:
+                start = await ws.receive_json(timeout=5)
+                assert (start["type"], start["state"]) == ("tts", "start")
+                await ws.send_json({**start, "type": "playback", "state": "started"})
+                # Release the failure only once the first model sentence has
+                # reached the device, past any spoken handoff.
+                packets = 0
+                if prefix:
+                    packets = 2 * len(prefix) - 1
+                    for _ in range(packets):
+                        assert (await ws.receive(timeout=5)).type == aiohttp.WSMsgType.BINARY
+                    release_error.set()
+                while True:
+                    frame = await ws.receive(timeout=5)
+                    if frame.type != aiohttp.WSMsgType.BINARY:
+                        assert frame.type == aiohttp.WSMsgType.TEXT, "Speech closed before the interruption notice"
+                        assert json.loads(frame.data) == {**start, "state": "stop"}
+                        break
+                    packets += 1
+                assert packets == 2 * (len(prefix) + 1)
+                await ws.send_json({**start, "type": "playback", "state": "drained",
+                                    "boundary": "queues_empty_after_output_write", "tail_guard_ms": 80})
+                assert (await ws.receive_json(timeout=5))["type"] == "listen"
+                assert replay.synthesis == [*prefix, notice]
+                assert len(model_inputs) == replay.commits == 1
+                assert len(transcriptions) == (1 if route == "early_error" else 0)
+                turn = next(fields for action, fields in runtime.records if action == "turn")
+                assert turn["outcome"] == "interrupted" and turn["host_reason"] == "chat_interrupted"
+                record, = controller.device_chat.active.records
+                assert record["status"] == "refused" and record["vibey_output"] is None
+                if prefix:
+                    assert record["playback_status"] == "drained"
+            finally:
+                release_error.set()
                 await ws.close()
 
 

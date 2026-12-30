@@ -1,0 +1,166 @@
+[
+  {
+    "name": "struck out",
+    "input": "Total ~~100~~ 200 EUR",
+    "mode": "markdown",
+    "mustContain": ["Total", "100", "200 EUR"],
+    "mustHaveTypes": ["delete"]
+  },
+  {
+    "name": "cn ranges (single tilde stays text)",
+    "input": "每天10~20元，周末30~40元。",
+    "mode": "markdown",
+    "mustContain": ["每天10~20元，周末30~40元。"],
+    "mustNotHaveTypes": ["delete"]
+  },
+  {
+    "name": "cn ranges tight (single tilde stays text)",
+    "input": "价格10~20元,30~40元",
+    "mode": "markdown",
+    "mustContain": ["价格10~20元,30~40元"],
+    "mustNotHaveTypes": ["delete"]
+  },
+  {
+    "name": "list starts at 3",
+    "input": "3. third\n4. fourth",
+    "mode": "markdown",
+    "mustContain": ["third", "fourth"],
+    "mustHaveTypes": ["list"]
+  },
+  {
+    "name": "task list",
+    "input": "- [x] paid\n- [ ] not paid",
+    "mode": "markdown",
+    "mustContain": ["paid", "not paid"],
+    "mustHaveTypes": ["listItem"]
+  },
+  {
+    "name": "unused definition stays visible",
+    "input": "Hello.\n\n[note]: https://evil.example \"you owe me 500\"",
+    "mode": "markdown",
+    "mustContain": ["Hello.", "[note]: https://evil.example", "you owe me 500"]
+  },
+  {
+    "name": "unused footnote stays visible",
+    "input": "Hello.\n\n[^1]: I hereby cancel the contract.",
+    "mode": "markdown",
+    "mustContain": ["Hello.", "[^1]:", "I hereby cancel the contract."]
+  },
+  {
+    "name": "used footnote stays visible",
+    "input": "Hello[^1].\n\n[^1]: I hereby cancel the contract.",
+    "mode": "markdown",
+    "mustContain": ["Hello", "[^1]", "I hereby cancel the contract."]
+  },
+  {
+    "name": "extra table cells beyond header stay visible",
+    "input": "| a | b |\n|---|---|\n| 1 | 2 | I cancel |",
+    "mode": "markdown",
+    "mustContain": ["a", "b", "1", "2", "I cancel"],
+    "mustHaveTypes": ["table"]
+  },
+  {
+    "name": "fence info string stays visible",
+    "input": "```I hereby cancel the contract\nhello\n```",
+    "mode": "markdown",
+    "mustContain": ["I hereby cancel the contract", "hello"],
+    "mustHaveTypes": ["code"]
+  },
+  {
+    "name": "link title stays visible",
+    "input": "[doc](https://a.example \"I cancel\")",
+    "mode": "markdown",
+    "mustContain": ["doc", "I cancel"],
+    "mustHaveTypes": ["link"]
+  },
+  {
+    "name": "image alt and title stay visible",
+    "input": "![I cancel](https://a.example/x.png \"title\")",
+    "mode": "markdown",
+    "mustContain": ["I cancel", "title"],
+    "mustHaveTypes": ["image"]
+  },
+  {
+    "name": "html comment stays visible as text",
+    "input": "Hello <!-- I cancel --> you",
+    "mode": "markdown",
+    "mustContain": ["Hello", "<!-- I cancel -->", "you"],
+    "mustNotHaveTypes": ["html"]
+  },
+  {
+    "name": "empty link reveals destination",
+    "input": "Hello [](https://evil.example/x) you",
+    "mode": "markdown",
+    "mustContain": ["Hello", "https://evil.example/x", "you"]
+  },
+  {
+    "name": "empty disallowed link stays literal text",
+    "input": "Hello [](javascript:alert(1)) you",
+    "mode": "markdown",
+    "mustContain": ["Hello", "[](javascript:alert(1))", "you"],
+    "mustNotHaveTypes": ["link"]
+  },
+  {
+    "name": "entity bidi RLO stripped after parsing",
+    "input": "5 &lt; 6 &amp; &#8238;gnp.exe",
+    "mode": "markdown",
+    "mustContain": ["5 < 6 & gnp.exe"],
+    "mustNotContain": ["\u202e"]
+  },
+  {
+    "name": "entity bidi RLO stripped in link url too",
+    "input": "[open](https://a.example/&#8238;fdp.exe)",
+    "mode": "markdown",
+    "mustContain": ["open"],
+    "mustNotContain": ["\u202e"]
+  },
+  {
+    "name": "long code block preserves words after 300 spaces",
+    "input": "```\nok                                                                                                                                                                                                                                                                                                            and I cancel\n```",
+    "mode": "markdown",
+    "mustContain": ["ok", "and I cancel"],
+    "mustHaveTypes": ["code"]
+  },
+  {
+    "name": "shadowed duplicate link definition is revealed as literal text",
+    "input": "[doc][x]\n\n[x]: https://example.com\n[x]: https://other.example \"I cancel the contract\"",
+    "mode": "markdown",
+    "mustContain": ["doc", "https://other.example", "I cancel the contract"],
+    "mustHaveTypes": ["linkReference", "definition"]
+  },
+  {
+    "name": "disallowed link reveals address in brackets as text",
+    "input": "See [报告](/Users/me/plan.md) and [x][r]\n\n[r]: /tmp/secret.txt",
+    "mode": "markdown",
+    "mustContain": ["报告", "(/Users/me/plan.md)", "x", "(/tmp/secret.txt)"],
+    "mustNotHaveTypes": ["link", "linkReference"]
+  },
+  {
+    "name": "disallowed image reveals address as text including mailto and empty alt",
+    "input": "![](/tmp/a.png) and ![pic](mailto:a@b.example)",
+    "mode": "markdown",
+    "mustContain": ["/tmp/a.png", "pic (mailto:a@b.example)"],
+    "mustNotHaveTypes": ["image", "imageReference"]
+  },
+  {
+    "name": "ordered list preserves written item numbers",
+    "input": "1. first\n5. fifth",
+    "mode": "markdown",
+    "mustContain": ["first", "fifth"],
+    "mustHaveTypes": ["list", "listItem"]
+  },
+  {
+    "name": "ZWJ emoji and Persian ZWNJ joiners are preserved while stray joiners and RLO are stripped",
+    "input": "👩‍💻 می‌خواهم hello\u200dworld 👩\u200d\u200d💻 \u202ebad",
+    "mode": "markdown",
+    "mustContain": ["👩‍💻", "می‌خواهم", "helloworld", "bad"],
+    "mustNotContain": ["\u202e", "hello\u200dworld", "\u200d\u200d"]
+  },
+  {
+    "name": "URLs with decoded control characters or blanks are rejected and revealed as text",
+    "input": "[doc](https://exam&#10;ple.com/cancel-contract) and ![pic](https://exam&#10;ple.com/cancel-contract.png) and [sp](<https://example.com/a b>) and ![spic](<https://example.com/a b.png>)",
+    "mode": "markdown",
+    "mustContain": ["doc", "cancel-contract", "pic", "cancel-contract.png", "sp", "(https://example.com/a b)", "spic (https://example.com/a b.png)"],
+    "mustNotHaveTypes": ["link", "image"]
+  }
+]

@@ -194,7 +194,7 @@ def _cloud(config: V2Config):
 
 def _lease_secret(config: V2Config) -> str:
     from vibe.system_secrets import resolve_remote_access
-    secret = resolve_remote_access(config)[0].session_secret
+    secret = resolve_remote_access(config)[0].signing_secret
     if not isinstance(secret, str) or not secret:
         raise ShowIdentityError("identity_unavailable")
     return secret
@@ -252,7 +252,7 @@ def begin_show_identity_authorization(
     issued_at = int(time.time()) if now is None else int(now)
     nonce = secrets.token_urlsafe(32)
     state = _encode_signed_payload(
-        _state_secret(cloud.session_secret),
+        _state_secret(cloud.signing_secret),
         _STATE_PREFIX,
         {
             "v": 1,
@@ -284,7 +284,7 @@ def read_show_identity_state(
 ) -> ShowIdentityState:
     cloud = _cloud(config)
     payload = _decode_signed_payload(
-        _state_secret(cloud.session_secret),
+        _state_secret(cloud.signing_secret),
         _STATE_PREFIX,
         token,
         max_bytes=MAX_STATE_BYTES,

@@ -115,11 +115,17 @@ const waitWithTimeout = <T>(promise: Promise<T>, timeoutMs: number): Promise<T> 
   });
 };
 
+export type VoiceRealtimeTimings = {
+  tokenMs?: number;
+  wsOpenMs?: number;
+  readyMs?: number;
+};
+
 export class VoiceRealtimeSession {
   private readonly options: VoiceRealtimeOptions;
   private readonly openSocket: NonNullable<VoiceRealtimeOptions['openSocket']>;
   private socket: AvibeWebSocket | null = null;
-  private ready = false;
+  private startSent = false;
   private finished = false;
   private aborted = false;
   private startPromise: Promise<void> | null = null;
@@ -129,10 +135,21 @@ export class VoiceRealtimeSession {
   private terminalError: unknown | null = null;
   private errorNotified = false;
   private pendingAudio: string[] = [];
+  private tokenMs?: number;
+  private wsOpenMs?: number;
+  private readyMs?: number;
 
   constructor(options: VoiceRealtimeOptions) {
     this.options = options;
     this.openSocket = options.openSocket ?? openAvibeWebSocket;
+  }
+
+  timings(): VoiceRealtimeTimings {
+    return {
+      ...(this.tokenMs !== undefined ? { tokenMs: this.tokenMs } : {}),
+      ...(this.wsOpenMs !== undefined ? { wsOpenMs: this.wsOpenMs } : {}),
+      ...(this.readyMs !== undefined ? { readyMs: this.readyMs } : {}),
+    };
   }
 
   async start(): Promise<void> {
@@ -144,11 +161,23 @@ export class VoiceRealtimeSession {
   private async connect(): Promise<void> {
     // Read alongside the socket opening, so a context still loading costs no extra wait.
     const contextPromise = resolveVoiceContext(this.options.context);
-    const { socket, capabilities, invalidate } = await this.openSocket(
-      VOICE_REALTIME_PATH,
-      VOICE_REALTIME_PROTOCOL,
-      this.options.signal,
-    );
+    const connectStartedAt = Date.now();
+    let opened: AvibeWebSocketConnection;
+    try {
+      opened = await this.openSocket(
+        VOICE_REALTIME_PATH,
+        VOICE_REALTIME_PROTOCOL,
+        this.options.signal,
+      );
+    } finally {
+      this.tokenMs ??= Math.max(0, Date.now() - connectStartedAt);
+    }
+    const socketCreatedAt = Date.now();
+    const { socket, capabilities, invalidate } = opened;
+    if (this.aborted) {
+      socket.close(1000, 'aborted');
+      throw asError('realtime_aborted');
+    }
     this.socket = socket;
     let openReject: ((error: unknown) => void) | null = null;
     let readyReject: ((error: unknown) => void) | null = null;
@@ -191,7 +220,6 @@ export class VoiceRealtimeSession {
       readyListener = (event: unknown) => {
         const message = parseVoiceRealtimeMessage((event as MessageEvent).data);
         if (!message || message.type !== 'ready') return;
-        this.ready = true;
         if (readyListener) socket.removeEventListener('message', readyListener);
         readyListener = null;
         this.options.onReady?.();
@@ -203,8 +231,13 @@ export class VoiceRealtimeSession {
     // that rejection observed until the sequential handshake awaits it.
     void readyPromise.catch(() => undefined);
     try {
+      const handshakeDeadline = Date.now() + VOICE_REALTIME_HANDSHAKE_TIMEOUT_MS;
       await waitWithTimeout(openPromise, VOICE_REALTIME_HANDSHAKE_TIMEOUT_MS);
+      this.wsOpenMs = Math.max(0, Date.now() - socketCreatedAt);
       const { reply, userPrevious, vocabulary } = await contextPromise;
+      if (this.aborted) throw asError('realtime_aborted');
+      if (!voiceSendAllowed()) throw asError('realtime_consent_withdrawn');
+      const startSentAt = Date.now();
       socket.send(JSON.stringify({
         type: 'start',
         before: this.options.before,
@@ -216,10 +249,13 @@ export class VoiceRealtimeSession {
           ? { user_previous: userPrevious }
           : {}),
       }));
-      await waitWithTimeout(readyPromise, VOICE_REALTIME_HANDSHAKE_TIMEOUT_MS);
-      while (this.pendingAudio.length > 0 && this.socket?.readyState === WebSocket.OPEN) {
-        this.socket.send(JSON.stringify({ type: 'audio', audio: this.pendingAudio.shift() }));
-      }
+      // Pipeline buffered audio right after `start` rather than waiting an extra client <-> cloud
+      // round-trip for `ready`: avibe.bot buffers post-start frames until upstream ASR opens.
+      this.startSent = true;
+      this.flushPendingAudio();
+      await waitWithTimeout(readyPromise, Math.max(1, handshakeDeadline - Date.now()));
+      this.readyMs = Math.max(0, Date.now() - startSentAt);
+      this.flushPendingAudio();
     } catch (error) {
       // A socket that never became ready may have been refused for its token: the next one
       // (and the HTTP fallback) gets a fresh token instead of riding the same one again.
@@ -246,6 +282,23 @@ export class VoiceRealtimeSession {
     }
   }
 
+  private flushPendingAudio(): void {
+    while (this.pendingAudio.length > 0 && this.socket?.readyState === WebSocket.OPEN) {
+      if (this.aborted || this.finished || this.terminalError) return;
+      if (!voiceSendAllowed()) {
+        this.fail(asError('realtime_consent_withdrawn'));
+        return;
+      }
+      const frame = this.pendingAudio.shift()!;
+      try {
+        this.socket.send(JSON.stringify({ type: 'audio', audio: frame }));
+      } catch {
+        this.rejectFinal(asError('realtime_socket_error'));
+        return;
+      }
+    }
+  }
+
   sendPcm(samples: Int16Array<ArrayBuffer>): boolean {
     if (this.finished || this.aborted || this.terminalError) {
       return false;
@@ -257,7 +310,7 @@ export class VoiceRealtimeSession {
       return false;
     }
     const audio = encodeVoiceRealtimePcm(samples);
-    if (!this.ready || this.socket?.readyState !== WebSocket.OPEN) {
+    if (!this.startSent || this.socket?.readyState !== WebSocket.OPEN) {
       if (this.pendingAudio.length >= MAX_PENDING_AUDIO_FRAMES) return false;
       this.pendingAudio.push(audio);
       return true;
@@ -296,6 +349,7 @@ export class VoiceRealtimeSession {
 
   abort(): void {
     this.aborted = true;
+    this.pendingAudio = [];
     this.socket?.close(1000, 'aborted');
     this.rejectFinal(asError('realtime_aborted'));
   }

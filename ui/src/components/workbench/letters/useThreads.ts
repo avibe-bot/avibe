@@ -109,8 +109,15 @@ export function useThreads({ tab, card, name, bot, like, q = '' }: ThreadsQuery)
 const HAND = ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart', 'scroll', 'focus'] as const;
 
 const inSight = (letterId: string) => {
-  const box = [...document.querySelectorAll<HTMLElement>('[data-letter]')].find((item) => item.dataset.letter === letterId)?.getBoundingClientRect();
-  return box !== undefined && box.height > 0 && box.top < window.innerHeight && box.bottom > 0;
+  const el = [...document.querySelectorAll<HTMLElement>('[data-letter]')].find((item) => item.dataset.letter === letterId);
+  if (!el) return false;
+  const box = el.getBoundingClientRect();
+  if (box.height <= 0) return false;
+  const pane = el.closest<HTMLElement>('[data-split-detail-scroll]');
+  const paneBox = pane?.getBoundingClientRect();
+  const clipTop = paneBox && paneBox.height > 0 ? Math.max(0, paneBox.top) : 0;
+  const clipBottom = paneBox && paneBox.height > 0 ? Math.min(window.innerHeight, paneBox.bottom) : window.innerHeight;
+  return box.top < clipBottom && box.bottom > clipTop;
 };
 
 /** The newest letter that came is seen when he opens the thread. One that comes while it lies open is not seen by that: only

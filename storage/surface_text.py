@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from sqlalchemy import bindparam, select, text as sql_text
 
@@ -80,6 +81,19 @@ def _origin(conn, row) -> tuple[str, str] | None:
     return (sid, rid) if saved == original else None
 
 
+def is_original_hardware_input(conn, row, session_id: str) -> bool:
+    """Classify a delivered input using the original reservation, never display metadata."""
+    if row["session_id"] != session_id:
+        return False
+    event = deliveries.initial_delivery_event(row)
+    context = event.get("context") if event.get("kind") == "admission" else None
+    fact = context.get(FACT) if isinstance(context, dict) else None
+    return (isinstance(fact, dict) and fact.get("kind") == fact.get("origin") == "voice_hardware"
+            and fact.get("policy") == "can_act"
+            and all(isinstance(fact.get(k), str) and fact[k] for k in ("surface_id", "request_id", "launch_id"))
+            and not deliveries.turn_carry(row) and _origin(conn, row) is not None)
+
+
 def _current_delivery(conn, original):
     """Follow only the existing carry owner's deterministic, attested successor."""
     row = original
@@ -147,6 +161,36 @@ def presentation(link: registry.Link) -> str | None:
         except (ValueError, TypeError, LookupError):
             return None
         return name if isinstance(name, str) and name.strip() else None
+
+
+_MAIL_MENTION_RE = re.compile(r"@<mail:([^>]+)>")
+
+
+def mail_names_in(conn, outputs) -> dict[str, str | None]:
+    """Optional contact names for speech projection of *outputs*, never blocking output delivery."""
+    addrs = [
+        match[1].strip()
+        for row in outputs
+        if isinstance(row.get("text"), str) and "@<mail:" in row["text"]
+        for match in _MAIL_MENTION_RE.finditer(row["text"])
+        if match[1].strip()
+    ]
+    if not addrs:
+        return {}
+    from core import mail_box
+
+    try:
+        return mail_box.shown_names(conn, addrs)
+    except Exception:
+        return {}
+
+
+def mail_names(link: registry.Link, outputs) -> dict[str, str | None]:
+    """Optional contact names for speech projection, never blocking output delivery."""
+    if not any(isinstance(row.get("text"), str) and "@<mail:" in row["text"] for row in outputs):
+        return {}
+    with registry.request_reader(link) as conn:
+        return mail_names_in(conn, outputs)
 
 
 def output_page(link: registry.Link, request_id: str, turn_id: str | None, after: int = 0) -> dict:

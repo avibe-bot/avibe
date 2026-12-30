@@ -107,6 +107,36 @@ describe('voice realtime client protocol', () => {
     });
   });
 
+  it('sends nothing, neither context nor buffered audio, once aborted while the socket was opening', async () => {
+    vi.stubGlobal('WebSocket', { OPEN: 1, CLOSED: 3 });
+    const sockets = [new FakeSocket(), new FakeSocket()];
+    // Aborted before the socket is handed over, and before it opens.
+    for (const [index, socket] of sockets.entries()) {
+      let hand!: () => void;
+      const session = new VoiceRealtimeSession({
+        before: 'draft',
+        after: '',
+        openSocket: () => new Promise((resolve) => {
+          hand = () => resolve({ socket: socket as unknown as WebSocket, capabilities: [] });
+        }),
+      });
+      const started = session.start().catch((error: unknown) => error);
+      session.sendPcm(new Int16Array([1, 2]));
+      if (index === 1) {
+        hand();
+        await Promise.resolve();
+        await Promise.resolve();
+      }
+      session.abort();
+      hand();
+      await Promise.resolve();
+      socket.open();
+      await expect(started).resolves.toBeInstanceOf(Error);
+      expect(socket.sent).toEqual([]);
+      expect(socket.readyState).not.toBe(0);
+    }
+  });
+
   it('preserves a socket failure that happens before finish', async () => {
     vi.stubGlobal('WebSocket', { OPEN: 1 });
     const socket = new FakeSocket();
@@ -360,6 +390,71 @@ describe('voice realtime client protocol', () => {
     await ready;
     accepted.close();
     expect(invalidateAccepted).not.toHaveBeenCalled();
+  });
+
+  it('pipelines buffered and live PCM frames immediately after start while ready is still pending', async () => {
+    vi.stubGlobal('WebSocket', { OPEN: 1, CLOSED: 3 });
+    const socket = new FakeSocket();
+    socket.autoReady = false;
+    const session = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket: connect(socket),
+    });
+    const started = session.start();
+    expect(session.sendPcm(new Int16Array([1, 2]))).toBe(true);
+    socket.open();
+    await vi.waitFor(() => {
+      expect(socket.sent.map((frame) => JSON.parse(frame).type)).toEqual(['start', 'audio']);
+    });
+    expect(session.sendPcm(new Int16Array([3, 4]))).toBe(true);
+    expect(socket.sent.map((frame) => JSON.parse(frame).type)).toEqual(['start', 'audio', 'audio']);
+    socket.emit('message', { data: JSON.stringify({ type: 'ready', protocol: VOICE_REALTIME_PROTOCOL }) });
+    await started;
+    await expect(session.finish()).resolves.toEqual({ text: '最终文本', cleanup: 'success' });
+  });
+
+  it('records tokenMs, wsOpenMs, and readyMs handshake timings across success and partial failure', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('WebSocket', { OPEN: 1, CLOSED: 3 });
+    const socket = new FakeSocket();
+    socket.autoReady = false;
+    const session = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        return { socket: socket as unknown as WebSocket, capabilities: [] };
+      },
+    });
+    const started = session.start();
+    await vi.advanceTimersByTimeAsync(120);
+    await vi.advanceTimersByTimeAsync(340);
+    socket.open();
+    await vi.advanceTimersByTimeAsync(210);
+    socket.emit('message', { data: JSON.stringify({ type: 'ready', protocol: VOICE_REALTIME_PROTOCOL }) });
+    await started;
+    expect(session.timings()).toEqual({ tokenMs: 120, wsOpenMs: 340, readyMs: 210 });
+
+    const failedSocket = new FakeSocket();
+    failedSocket.autoReady = false;
+    const failing = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return { socket: failedSocket as unknown as WebSocket, capabilities: [] };
+      },
+    });
+    const failedStart = failing.start();
+    const caught = failedStart.catch((error) => error);
+    await vi.advanceTimersByTimeAsync(50);
+    await vi.advanceTimersByTimeAsync(180);
+    failedSocket.open();
+    await vi.advanceTimersByTimeAsync(90);
+    failedSocket.close();
+    expect(await caught).toBeInstanceOf(Error);
+    expect(failing.timings()).toEqual({ tokenMs: 50, wsOpenMs: 180 });
   });
 });
 

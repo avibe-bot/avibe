@@ -92,6 +92,9 @@ final class MobileAuthTransport: NSObject, MobileAuthTransporting {
         self.deadlines = deadlines
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = websiteDataStore
+        #if DEBUG
+        DebugLockdownMode.apply(to: configuration)
+        #endif
         let webView = WKWebView(frame: .zero, configuration: configuration)
         self.webView = webView
         super.init()

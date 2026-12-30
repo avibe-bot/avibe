@@ -291,8 +291,8 @@ class Refusal:
     account); ``payloads`` says which kind (``OPAQUE_PAYLOADS``): Anthropic names it, xAI's "Could not decrypt the
     provided encrypted_content" does not, so it is both. ``source_id`` and ``source_identity`` are the refused
     request's hop. ``search_history`` is a narrower Anthropic compatibility recovery: only completed historical
-    web searches become portable; in-flight content and native tool declarations stay intact. It is a run-local
-    replay decision, not a claim that the Source cannot execute searches or that a relay account changed.
+    web searches become portable; in-flight content and native tool declarations stay intact. A named ``hosted``
+    payload binds this history decision to the Session; without it the decision is only a guarded prefill trial.
     ``image`` names original digests for a trial; only provider-named parts are confirmed before success.
     """
 

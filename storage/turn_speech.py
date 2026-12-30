@@ -90,10 +90,7 @@ def set_every_session(conn: Connection, enabled: bool) -> None:
 
 
 def every_session(conn: Connection) -> bool:
-    from storage import topic_list_setting
-
-    # Its own key first: while it is off, every message of an ordinary chat pays for this one read and no more.
-    return _EVERY_SESSION in enabled_switches(conn, {_EVERY_SESSION}) and topic_list_setting.enabled(conn)
+    return _EVERY_SESSION in enabled_switches(conn, {_EVERY_SESSION})
 
 
 def held_back(conn: Connection, session_id: str) -> bool:
@@ -110,6 +107,10 @@ def in_web_chat(conn, session_id) -> bool:
     s = agent_sessions.c
     row = conn.execute(select(s.scope_id, s.visibility).where(s.id == session_id)).first()
     return bool(row and row.visibility in ('foreground', 'background') and (row.scope_id is None or row.scope_id.startswith('avibe::')))
+
+
+def in_background(conn, session_id) -> bool:
+    return conn.scalar(select(agent_sessions.c.visibility).where(agent_sessions.c.id == session_id)) == 'background'
 
 
 def chat_app(conn, session_id) -> str | None:
@@ -198,13 +199,15 @@ def _without_address(conn: Connection, ids: list[str], column: str) -> list[str]
 
 def final_is_read(conn: Connection, session_id: str, sources: list[dict]) -> dict[str, str]:
     """The fact for the line of an input that has no address, in a Session that otherwise speaks with ``vibe send``: its Turn has
-    the old way, and the Session remembers the other one."""
-    from core.speaking_texts import FINAL_IS_ITS_ANSWER, FINAL_IS_SEEN
+    the old way, and the Session remembers the other one. In the background the user sees none of its messages come in."""
+    from core.speaking_texts import FINAL_IS_ITS_ANSWER, FINAL_IS_SEEN, FINAL_IS_THE_ANSWER
 
     asked = {str(spec.get('task_execution_id')): spec.get('source_kind') == 'cli' and spec.get('no_reply') is not True for spec in sources}
     without = reads_the_final_message(conn, list(asked)) if asked else []
     if not without or posted(conn, without) or not speaks_otherwise(conn, session_id):
         return {}
+    if in_background(conn, session_id):
+        return {run: FINAL_IS_THE_ANSWER for run in without if asked[run]}
     return {run: FINAL_IS_ITS_ANSWER if asked[run] else FINAL_IS_SEEN for run in without}
 
 
@@ -220,13 +223,15 @@ def shows_its_final_message(conn: Connection, session_id: str, turn_id: str) -> 
 
 
 def _has_spoken(conn: Connection, session_id: str) -> bool:
-    """Whether this Session ever said something in its own chat with ``vibe send``. By the pair of who wrote to whom, so its
-    letters to others, thousands of them, are not looked at. One to itself is not that, nor a final message with a number:
-    only what the command said carries its Turn."""
+    """Whether this Session ever said something in its own chat with ``vibe send``, or one it was forked from: it remembers that as
+    its own. By the pair of who wrote to whom, so its letters to others, thousands of them, are not looked at. One to itself is not
+    that, nor a final message with a number: only what the command said carries its Turn."""
+    from storage.agent_transcript import _ancestry
+
     a = agent_messages.c
-    return conn.scalar(select(a.number).where(
-        a.sender_session_id == session_id, a.receiver_session_id == session_id,
-        a.room_message_id.is_not(None), a.sender_turn_id.is_not(None)).limit(1)) is not None
+    return any(conn.scalar(select(a.number).where(
+        a.sender_session_id == member, a.receiver_session_id == member,
+        a.room_message_id.is_not(None), a.sender_turn_id.is_not(None)).limit(1)) is not None for member, _ in _ancestry(conn, session_id))
 
 
 def _said_in_a_topic(conn: Connection, delivery_ids: list[str]) -> bool:
@@ -257,21 +262,19 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, delivery_ids: l
     """
     if backend != 'vibey' and _runs_on(conn, session_id):
         return _as_before(conn, session_id)
-    if (not _speaks(conn, session_id, backend, topic=topic)
+    if (not _speaks(conn, session_id, backend)
             or not (all_reachable(conn, list(delivery_ids)) or _said_in_a_topic(conn, delivery_ids))):
         return '{}'
     facts = {'speaks_by_send': True}
     if way := _learnt_the_old_way(conn, session_id):
         facts['pending'] = way
-    if backend == 'vibey' and slip_enabled(conn):
+    if slip_enabled(conn):
         facts['slip'] = True
     return json.dumps(facts, separators=(',', ':'))
 
 
-def _speaks(conn: Connection, session_id: str, backend: str, *, topic: bool = False) -> bool:
-    from storage import topic_list_setting
-
-    return bool(backend_speaks(conn, backend) and (topic or topic_list_setting.enabled(conn)) and not held_back(conn, session_id)
+def _speaks(conn: Connection, session_id: str, backend: str) -> bool:
+    return bool(backend_speaks(conn, backend) and not held_back(conn, session_id)
                 and _has_a_chat(conn, session_id) and _ready())
 
 
@@ -299,7 +302,12 @@ LAST_TURN = ("SELECT id FROM session_turns WHERE session_id=? AND +state IN ('ac
 def _as_before(conn: Connection, session_id: str) -> str:
     """The way of the Turn before, whatever the switch says and whoever asks. It takes effect once that work is over."""
     last = conn.exec_driver_sql(LAST_TURN, (session_id,)).scalar()
-    return json.dumps({'speaks_by_send': True}, separators=(',', ':')) if last and marked(conn, last) else '{}'
+    return as_it_goes_on(facts(conn, last))
+
+
+def as_it_goes_on(before: dict) -> str:
+    """Of the facts of a Turn those that hold for one its program goes on in: how it speaks, and what its last message is."""
+    return json.dumps({key: True for key in ('speaks_by_send', 'slip') if before.get('speaks_by_send') is True and before.get(key) is True}, separators=(',', ':'))
 
 
 def speaks(conn: Connection, session_id: str) -> bool:

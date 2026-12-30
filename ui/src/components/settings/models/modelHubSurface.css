@@ -2567,22 +2567,10 @@ a.model-hub-order-price:hover { text-decoration: underline; }
   background: var(--border);
 }
 
-.model-hub-usage-filter-empty,
-.model-hub-usage-filter-foot {
+.model-hub-usage-filter-empty {
   margin: 5px 8px;
   color: var(--model-hub-muted-b3);
   font-size: 10.5px;
-}
-
-.model-hub-usage-filter-context {
-  display: inline-flex;
-  min-width: 0;
-  align-items: center;
-  gap: 7px;
-  margin-left: auto;
-  color: var(--model-hub-muted-b3);
-  font-size: 10.5px;
-  white-space: nowrap;
 }
 
 .model-hub-usage-select {
@@ -3413,9 +3401,9 @@ a.model-hub-order-price:hover { text-decoration: underline; }
   .model-hub-usage-row { grid-template-columns: minmax(0, 1fr); gap: 7px; }
   .model-hub-usage-heading { align-items: flex-start; flex-direction: column; }
   .model-hub-usage-window { width: 100%; }
-  .model-hub-usage-filter-context { width: 100%; margin-left: 0; }
   .model-hub-usage-stat-grid,
-  .model-hub-usage-stat-grid--priced { grid-template-columns: 1fr; }
+  .model-hub-usage-stat-grid--priced { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .model-hub-usage-stat-card { padding: 11px 12px; }
   .model-hub-usage-card-header { align-items: flex-start; flex-direction: column; }
   .model-hub-usage-group-control { width: 100%; align-items: flex-start; flex-direction: column; }
   .model-hub-usage-group-control > div { width: 100%; }

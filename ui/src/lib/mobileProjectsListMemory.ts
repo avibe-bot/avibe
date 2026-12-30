@@ -1,4 +1,6 @@
-export const MOBILE_SESSION_PAGE_SIZE = 8;
+import { WORKBENCH_LIST_PAGE_SIZE } from './workbenchListPageSize';
+
+export const MOBILE_SESSION_PAGE_SIZE = WORKBENCH_LIST_PAGE_SIZE;
 export const APP_SHELL_SCROLL_ID = 'app-shell-scroll';
 
 export type MobileProjectsVisibleCounts = Record<string, number>;
@@ -94,12 +96,10 @@ export function isArchivedRoutePath(pathname: string): boolean {
 }
 
 /** Whether the phone's Workbench bottom tab is active for `pathname`.
- *  `/projects` and `/archived` stay under Workbench in both modes; with the
- *  topic-list switch on, `/topics/:place` stays under Workbench while
+ *  `/projects`, `/archived`, and `/topics/:place` stay under Workbench while
  *  `/topics/new` is full-screen. */
-export function isWorkbenchTabPath(pathname: string, topicListEnabled: boolean): boolean {
-  if (isProjectsRoutePath(pathname) || isArchivedRoutePath(pathname)) return true;
-  return topicListEnabled && isTopicsPlaceRoutePath(pathname);
+export function isWorkbenchTabPath(pathname: string): boolean {
+  return isProjectsRoutePath(pathname) || isArchivedRoutePath(pathname) || isTopicsPlaceRoutePath(pathname);
 }
 
 export function visibleSessionCountFor(

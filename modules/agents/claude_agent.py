@@ -6,6 +6,7 @@ from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal, Optional
 
+from core import async_timeouts
 from core.folder_health import FolderTimeout
 from core.agent_auth_service import classify_auth_error
 from core.agent_tool_policy import runs_in_background as tool_runs_in_background
@@ -382,7 +383,7 @@ class ClaudeAgent(BaseAgent):
         # The running program keeps its prompt and shell, hence its speech mark.
         keys = (
             "platform", "is_dm", "agent_session_id", "workbench_session_id", "agent_session_target",
-            "agent_backend", "vibe_agent_backend", "suppress_delivery", "speaks_by_send", "session_key_external",
+            "agent_backend", "vibe_agent_backend", "suppress_delivery", "speaks_by_send", "slip", "session_key_external",
             AGENT_RUNTIME_TURN_KEY, AGENT_RUNTIME_TURN_TOKEN, AGENT_TURN_TOKEN,
         )
         payload = {key: spec[key] for key in keys if key in spec}
@@ -511,14 +512,15 @@ class ClaudeAgent(BaseAgent):
     async def _prove_claude_resume(self, request, client) -> dict | None:
         """Only the failed main process's committed binding can authorize a continuation."""
         code = get_claude_client_returncode(client)
-        if code is None or request is None or getattr(client, "_vibe_intentional_teardown", False):
+        context = getattr(request, "context", None)
+        if client is None or context is None or getattr(client, "_vibe_intentional_teardown", False):
             return None
         client._vibe_claude_resumable = False
         native = getattr(client, "_vibe_native_session_id", None)
-        sid = self._reserved_agent_session_id(request.context)
+        sid = self._reserved_agent_session_id(context)
         if (not isinstance(native, str) or not native.strip() or not sid
                 or getattr(client, "_vibe_agent_session_id", None) != sid
-                or self._uses_namespaced_backend_session(request.context, subagent_name=getattr(request, "subagent_name", None))):
+                or self._uses_namespaced_backend_session(context, subagent_name=getattr(request, "subagent_name", None))):
             return None
 
         def matches():
@@ -532,12 +534,12 @@ class ClaudeAgent(BaseAgent):
                 )).scalar_one_or_none() == native
 
         try:
-            async with asyncio.timeout(CLAUDE_RESUME_PROOF_TIMEOUT_SECONDS):
+            async with async_timeouts.timeout(CLAUDE_RESUME_PROOF_TIMEOUT_SECONDS):
                 await self.controller.flush_session_bind(sid)  # Shields the bind itself.
                 if await asyncio.to_thread(matches):
                     client._vibe_claude_resumable = True
                     return {"native": native, "code": code}
-        except TimeoutError:
+        except (asyncio.TimeoutError, TimeoutError):
             logger.info(
                 "Claude resume binding verification timed out after %.2fs",
                 CLAUDE_RESUME_PROOF_TIMEOUT_SECONDS,
@@ -879,7 +881,7 @@ class ClaudeAgent(BaseAgent):
             self._remove_pending_request(runtime_session_key, request)
             self._mark_session_idle_if_no_pending_requests(runtime_session_key)
             await self._remove_ack_reaction(request)
-            await self._prove_claude_resume(request, client)
+            resume = await self._prove_claude_resume(request, client)
             error_notify = self._format_error_notify(
                 e,
                 composite_key=runtime_session_key,
@@ -960,11 +962,15 @@ class ClaudeAgent(BaseAgent):
                                 request=request,
                                 output=terminal_output_for(request),
                             )
+                            metadata = notification.provenance(context)
+                            # Pre-write recovery retries the original, not a continuation.
+                            if input_receipt is not None:
+                                metadata["claude_resume"] = resume
                             await persist_agent_message_async(
                                 context,
                                 "notify",
                                 error_notify,
-                                metadata=notification.provenance(context),
+                                metadata=metadata,
                                 native_message_id=notification.idempotency_key,
                             )
                         except Exception:
@@ -3965,6 +3971,7 @@ class ClaudeAgent(BaseAgent):
             composite_key,
             diagnostic,
             message,
+            client=self.claude_sessions.get(composite_key),
         )
         if handled_auth:
             return "auth"
@@ -4058,6 +4065,7 @@ class ClaudeAgent(BaseAgent):
             composite_key,
             diagnostic,
             message,
+            client=client,
         )
         return "auth" if handled_auth else "failure"
 
@@ -4100,6 +4108,8 @@ class ClaudeAgent(BaseAgent):
         composite_key: str,
         diagnostic: str,
         message: Any,
+        *,
+        client,
     ) -> bool:
         from modules.agents.native_failure import bind_native_failure, claude_failure_reason
 
@@ -4120,6 +4130,8 @@ class ClaudeAgent(BaseAgent):
             )
             kind = bind_native_failure(failure_context, "claude", reason, reset_at=reset)
         await self.record_model_hub_native_failure(failure_context, diagnostic, error_kind=kind)
+        resume = await self._prove_claude_resume(pending_request, client)
+        output = terminal_output_for(pending_request)
         # The long-lived receiver adopts tokens but not the current request's
         # private typed failure and launch; keep these on their actual owner.
         handled_auth = await emit_backend_failure(
@@ -4129,6 +4141,7 @@ class ClaudeAgent(BaseAgent):
             diagnostic,
             display_text=f"❌ Claude error: {diagnostic}",
             request=pending_request,
+            output=replace(output, metadata={**output.metadata, "claude_resume": resume}),
         )
         if handled_auth:
             self._retire_failed_auth_turn(composite_key, context)
@@ -6041,7 +6054,7 @@ class ClaudeAgent(BaseAgent):
                 context,
                 owner=record.request,
                 is_error=record.is_error,
-                last_words=said_at_last(record.text, record.activities),
+                last_words=said_at_last(record.text, record.activities, slip=(context.platform_specific or {}).get("slip") is True),
             )
         self._mark_session_idle_if_runtime_free(composite_key)
         self._signal_activity_output_settled(composite_key)

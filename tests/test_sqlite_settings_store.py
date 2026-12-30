@@ -215,6 +215,19 @@ def test_validate_bind_code_uses_constant_time_compare(tmp_path: Path, monkeypat
         store.close()
 
 
+def test_expiring_bind_code_accepts_utc_but_not_expired_or_malformed_stamps(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / "settings.json")
+    try:
+        future = store.create_bind_code("expiring", "2099-12-30T12:00:00.123Z")
+        expired = store.create_bind_code("expiring", "2000-01-01T00:00:00+0000")
+        invalid = store.create_bind_code("expiring", "2099-12-30Z")
+        assert store.validate_bind_code(future.code) == future
+        assert store.validate_bind_code(expired.code) is None
+        assert store.validate_bind_code(invalid.code) is None
+    finally:
+        store.close()
+
+
 def test_create_bind_code_limits_active_codes(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(v2_settings, "_MAX_ACTIVE_BIND_CODES", 2)
     store = SettingsStore(tmp_path / "settings.json")

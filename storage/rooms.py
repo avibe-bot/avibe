@@ -98,10 +98,10 @@ def spoken_in(session_id: str | None, address: str) -> str | None:
 
 
 def open_topic(conn: Connection, person: str | None, topic: object) -> str | None:
-    """A topic of this partner that stands in the list: its own, neither it nor its Project put away, topics on."""
-    from storage import project_access_service, topic_list_setting
+    """A topic of this partner that stands in the list: its own, neither it nor its Project put away."""
+    from storage import project_access_service
 
-    if not is_partner_topic(topic) or not topic_list_setting.enabled(conn) or person_of(conn, topic) != person:
+    if not is_partner_topic(topic) or person_of(conn, topic) != person:
         return None
     project = project_access_service.get_session_project_id(conn, topic)
     if project and not project_access_service.is_active_project(conn, project):

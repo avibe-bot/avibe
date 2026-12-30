@@ -187,7 +187,7 @@ for (const desktop of [false, true]) {
     await expect(header).toHaveCount(1);
     // Desktop carries the session menu right after the title — not among the
     // page-level controls on the right.
-    const sessionMenu = header.getByRole('button', { name: 'Session actions', exact: true });
+    const sessionMenu = header.getByRole('button', { name: 'Conversation actions', exact: true });
     await expect(sessionMenu).toHaveCount(1);
     await expect(sessionMenu).toBeVisible();
     const titleBox = await header.getByRole('button', { name: '中文窗口会话' }).boundingBox();
@@ -344,7 +344,7 @@ for (const desktop of [false, true]) {
       const brandMark = brand.locator('img');
       const brandMarkBounds = await brandMark.boundingBox();
       expect(brandMarkBounds?.x).toBeCloseTo((await sidebar.boundingBox())!.x + 16, 0);
-      expect(brandMarkBounds?.y).toBeCloseTo(topBounds!.y + topBounds!.height + 16, 0);
+      expect(brandMarkBounds?.y).toBeCloseTo(topBounds!.y + topBounds!.height + 10, 0);
       // There is no whole-window empty chrome added to the home page.
       await expect(page.locator('[data-desktop-window-chrome]')).toHaveCount(0);
 

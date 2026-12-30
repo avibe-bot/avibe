@@ -144,7 +144,7 @@ it('draws the root at the height the answer has, however far it was paged', asyn
   act(() => { for (const request of server.requests) request.release(); });
   await settle();
   expect(again.frames.at(-1)!.live).toBe(true);
-  expect(new Set(again.frames.filter(drawn).map((frame) => frame.root!.length))).toEqual(new Set([5]));
+  expect(new Set(again.frames.filter(drawn).map((frame) => frame.root!.length))).toEqual(new Set([8]));
 });
 
 it('draws topics in no project when there is no project at all', async () => {
@@ -255,7 +255,7 @@ it('of one reader goes at once when another is named: projects, what was open, a
   await settle();
   expect(page.list.projects).toBeNull();
   expect(page.frames.at(-1)).toMatchObject({ projects: [], open: [], root: null, a: null });
-  expect(server.asked()).toEqual(['list root:5']);
+  expect(server.asked()).toEqual(['list root:8']);
 });
 
 it.each([
@@ -286,7 +286,7 @@ it.each([
   await settle();
   expect(page.list.projects).toBeNull();
   // Nor asked for: what the first one had open stays the first one's.
-  expect(new Set(server.asked())).toEqual(new Set(['list root:5']));
+  expect(new Set(server.asked())).toEqual(new Set(['list root:8']));
 });
 
 it.each([
@@ -298,7 +298,7 @@ it.each([
   server.server.holding = true;
   const page = open(server, '');
   await settle();
-  expect(server.asked()).toEqual(['list root:5']);
+  expect(server.asked()).toEqual(['list root:8']);
   server.answer('a11', 400, 'since then');
   page.as('local');
   await settle(wait);
@@ -308,17 +308,6 @@ it.each([
   act(() => { for (const request of server.requests) request.release(); });
   await settle();
   expect(page.frames.at(-1)!.a![0]).toBe('a11');
-});
-
-it('asks nothing for a list that is off when another reader is named', async () => {
-  const server = fullServer();
-  const page = open(server, 'remote:first', false);
-  await settle();
-  page.as('remote:second');
-  await settle();
-  page.as('remote:third');
-  await settle();
-  expect(server.asked()).toEqual([]);
 });
 
 it('is gone after a sign-out, with what was still waiting to be stored', async () => {

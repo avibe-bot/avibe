@@ -169,6 +169,46 @@ test('switches pages on a desktop without a transition', async ({ page, isMobile
   expect(await steps(page)).toEqual([]);
 });
 
+test('keeps what two conversations share still while one fades into the other', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'the sidebar beside a conversation');
+  await open(page);
+  await cardBody(page, 1).click();
+  await expect(page.getByTestId('chat-detail')).toBeVisible();
+  // Stands for the sidebar: the same in both conversations.
+  await page.evaluate(() => {
+    const shared = document.createElement('div');
+    shared.style.cssText = 'position:fixed;right:0;bottom:0;width:80px;height:80px;background:rgb(34, 167, 122)';
+    document.body.append(shared);
+  });
+  const colour = async () => {
+    const { width, height } = page.viewportSize()!;
+    const shot = await page.screenshot({ clip: { x: width - 60, y: height - 60, width: 40, height: 40 } });
+    return page.evaluate(async (data) => {
+      const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${data}`)).blob());
+      const canvas = new OffscreenCanvas(1, 1).getContext('2d')!;
+      canvas.drawImage(bitmap, 10, 10, 1, 1, 0, 0, 1, 1);
+      return [...canvas.getImageData(0, 0, 1, 1).data].slice(0, 3);
+    }, shot.toString('base64'));
+  };
+  const rest = await colour();
+  // Holds the fade where both snapshots are partly there.
+  await page.evaluate(() => {
+    const start = document.startViewTransition.bind(document);
+    document.startViewTransition = ((...args: Parameters<Document['startViewTransition']>) => {
+      const transition = start(...args);
+      void transition.ready.then(() => document.getAnimations().forEach((animation) => {
+        animation.pause();
+        animation.currentTime = 30;
+      }));
+      return transition;
+    }) as Document['startViewTransition'];
+  });
+  await page.getByRole('button', { name: 'Another conversation' }).click();
+  await expect.poll(async () => (await steps(page))[0]?.next).toEqual(['motion-fade-in']);
+  const during = await colour();
+  during.forEach((channel, index) => expect(Math.abs(channel - rest[index])).toBeLessThanOrEqual(2));
+});
+
 test('sinks a pressed control and steps its colour, and keeps only the colour under reduced motion', async ({ page }) => {
   await open(page);
   // A control above the list: 「Mark all read」 (rows themselves are surfaces, which sink less).

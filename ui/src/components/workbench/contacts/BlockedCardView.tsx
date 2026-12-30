@@ -5,11 +5,12 @@
 //   when quiet letters are kept, reply-also-quiet sentence, and 「取消拉黑」 (restoring friend + kept letters).
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Ban, ChevronLeft, Undo2 } from 'lucide-react';
+import { Ban, Check, ChevronLeft, Copy, Undo2 } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import type { LetterBlockedEntry } from '@/components/workbench/letters/friendsApi';
 import type { FriendsActionResult } from '@/components/workbench/letters/useFriends';
+import { useCopyAddressFeedback } from '@/components/workbench/letters/usePartnerMailbox';
 import { cn } from '@/lib/utils';
 
 import { CARD_BUTTON, ContactsGroup, ContactsValueRow, PartnerCardBodySkeleton } from './contactsPrimitives';
@@ -41,6 +42,7 @@ export interface BlockedCardViewProps {
   onUnblock?: (id: string) => Promise<FriendsActionResult<void>>;
   onRetryRefresh?: () => void;
   onBack?: () => void;
+  backLabel?: string;
 }
 
 export function BlockedCardView({
@@ -59,8 +61,11 @@ export function BlockedCardView({
   onUnblock,
   onRetryRefresh,
   onBack,
+  backLabel,
 }: BlockedCardViewProps) {
   const { t, i18n } = useTranslation();
+  const copyFeedback = useCopyAddressFeedback();
+  const addressRef = useRef<HTMLSpanElement | null>(null);
   const [actionErrorState, setActionErrorState] = useState<{ id: string; message: string } | null>(null);
   const [unblockingId, setUnblockingId] = useState<string | null>(null);
   const mountedRef = useRef(true);
@@ -75,7 +80,7 @@ export function BlockedCardView({
   if (!entry) {
     return (
       <div className="flex w-full flex-col gap-5">
-        {onBack ? <BackButton onBack={onBack} /> : null}
+        {onBack ? <BackButton onBack={onBack} label={backLabel} /> : null}
         {loading ? (
           <PartnerCardBodySkeleton label={t('common.loading')} />
         ) : (
@@ -132,7 +137,7 @@ export function BlockedCardView({
 
   return (
     <div className="flex w-full flex-col gap-5">
-      {onBack ? <BackButton onBack={onBack} /> : null}
+      {onBack ? <BackButton onBack={onBack} label={backLabel} /> : null}
 
       <div className="flex items-center gap-3.5 md:gap-3">
         <span
@@ -172,12 +177,34 @@ export function BlockedCardView({
             <span className="w-20 shrink-0 text-xs text-muted">
               {t('contacts.mailFriends.card.addressLabel')}
             </span>
-            <span className="min-w-0 flex-1 break-all font-mono text-sm leading-relaxed text-muted">
+            <span
+              ref={addressRef}
+              className="min-w-0 flex-1 break-all font-mono text-sm leading-relaxed text-muted"
+            >
               {entry.address}
             </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className={cn('size-8 shrink-0 text-muted hover:text-foreground', copyFeedback.copiedKey === entry.id && 'text-mint-ink')}
+              aria-label={
+                copyFeedback.copiedKey === entry.id
+                  ? t('letters.mailbox.card.copiedAddressAria', { address: entry.address })
+                  : t('letters.mailbox.card.copyAddressAria', { address: entry.address })
+              }
+              onClick={() => void copyFeedback.copy(entry.address, entry.id, addressRef.current)}
+            >
+              {copyFeedback.copiedKey === entry.id ? <Check aria-hidden="true" className="size-4" /> : <Copy aria-hidden="true" className="size-4" />}
+            </Button>
           </div>
         </ContactsGroup>
       )}
+      {copyFeedback.selectFallback ? (
+        <p role="status" className="px-1 text-xs text-muted">
+          {t('letters.mailbox.card.selectToCopy')}
+        </p>
+      ) : null}
 
       {effectiveQuietCount > 0 && onOpenQuietBox ? (
         <ContactsGroup>
@@ -195,6 +222,8 @@ export function BlockedCardView({
         <p className="px-1 text-xs leading-relaxed text-muted">
           {t('contacts.mailFriends.blocked.repliesQuiet')}
         </p>
+      ) : entry.whole ? (
+        <p className="px-1 text-xs leading-relaxed text-muted">{t('contacts.mailFriends.blocked.wholeToo', { avibe: entry.avibe })}</p>
       ) : null}
 
       {undo ? (
@@ -212,7 +241,7 @@ export function BlockedCardView({
               ? t('contacts.own.gone.mistake')
               : isUnblocking
                 ? t('contacts.mailFriends.blocked.unblocking')
-                : t('contacts.mailFriends.blocked.unblock')}
+                : t(entry.whole ? 'contacts.mailFriends.blocked.unblockBoth' : 'contacts.mailFriends.blocked.unblock')}
           </Button>
         </div>
       ) : null}
@@ -240,16 +269,17 @@ export function BlockedCardView({
   );
 }
 
-function BackButton({ onBack }: { onBack: () => void }) {
+function BackButton({ onBack, label }: { onBack: () => void; label?: string }) {
   const { t } = useTranslation();
   return (
     <button
       type="button"
+      data-card-back=""
       onClick={onBack}
       className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
     >
       <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
-      <span>{t('contacts.title')}</span>
+      <span>{label ?? t('contacts.title')}</span>
     </button>
   );
 }

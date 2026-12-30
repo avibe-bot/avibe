@@ -59,11 +59,12 @@ def identities(config):
 
 
 def test_passive_load_and_all_identity_consumers(paired, custody, monkeypatch):
-    store, calls = custody
+    _, calls = custody
+    store = system.SystemSecretStore(allow_remote_access_sealing=False)
     original = identities(paired)
-    assert not store.allow_remote_access_sealing
     assert not store.prepare_live({item.key: 'fixture' for item in system.REMOTE_FIELDS})
     sealed = seal(paired)
+    calls.clear()  # Sealing verifies each value once.
     snapshot = V2Config.read_network()
     for cfg in (sealed, snapshot):
         cloud = cfg.remote_access.vibe_cloud
@@ -72,7 +73,7 @@ def test_passive_load_and_all_identity_consumers(paired, custody, monkeypatch):
     assert not calls
     assert snapshot.remote_access.vibe_cloud.runtime_credentials() == original[-2]
     assert identities(sealed) == original
-    assert calls == [[field.key for field in system.REMOTE_FIELDS]]
+    assert calls == [[field.key] for field in system.REMOTE_FIELDS]
     runtime, status = system.resolve_remote_access(sealed)
     assert not status.error and not status.since
     with pytest.raises(ValueError):
@@ -99,7 +100,7 @@ def test_passive_load_and_all_identity_consumers(paired, custody, monkeypatch):
     monkeypatch.setattr(mail_identity, '_pairing_retired', lambda **kw: False)
     with mail_identity._locked_state(paired, writing=True) as (scope, _, _):
         assert held and scope == original[-3]
-    assert len(calls) == 2
+    assert len(calls) == 2 * len(system.REMOTE_FIELDS)
 
 
 def test_writer_retries_publication_race(paired, monkeypatch):
@@ -216,37 +217,11 @@ def test_authorization_wakes_both_consumers(paired, monkeypatch):
     assert controller.wait(1) and connector.is_set() and system.resolve_remote_access(config)[1].since is None
 
 
-def test_headless_eligibility_requires_serving_and_thirty_gui_days(paired, monkeypatch):
-    from vibe import macos_session_diagnostics
-    monkeypatch.setattr(system, 'sys', SimpleNamespace(platform='darwin'))
-    monkeypatch.setattr(system, 'time', SimpleNamespace(time=lambda: day * 86400))
-    monkeypatch.setattr(macos_session_diagnostics, 'read_console_user', lambda: (user, None))
-    monkeypatch.setattr(api, 'macos_login_session_state', lambda: login)
-    day, user, login = 0, 'desktop', 'outside_gui_session'
-    system.record_remote_startup(serving=True)
-    assert not system.headless_marker_active()
-    user = 'root'
-    system.record_remote_startup(serving=False)
-    assert not system.headless_marker_active()
-    system.record_remote_startup(serving=True)
-    assert system.headless_marker_active()
-    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', False)
-    assert system.remote_health({'state': 'ok'})['remote_access_storage'] == 'plain'
-    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', True)
-    assert system.remote_health({'state': 'ok'})['remote_access_storage'] == 'plain_headless'
-    for day, user in ((1, 'desktop'), (30, 'desktop'), (31, 'root'), (32, 'desktop'), (61, 'desktop'), (62, 'desktop')):
-        login = 'healthy' if user == 'desktop' else 'outside_gui_session'
-        system.record_remote_startup(serving=True)
-        assert system.headless_marker_active() == (day != 62)
-
-
-@pytest.mark.parametrize('state', ['outside_gui_session', 'stale_login_session', 'keychain_authorization_required'])
+@pytest.mark.parametrize('state', ['avault_unavailable', 'credential_changed'])
 def test_restart_rechecks_before_stop_even_with_warm_success(paired, monkeypatch, state):
     from vibe import runtime
     config = seal(paired)
     system.require_remote_access(config)
-    monkeypatch.setattr(supervisor, 'outside_desktop_session', lambda: state == 'outside_gui_session')
-    monkeypatch.setattr(api, 'macos_login_session_state', lambda: 'healthy' if state.startswith('keychain') else state)
     monkeypatch.setattr(system, '_unseal', lambda items, **kw: [dict(key=i['key'], ok=False, code=state) for i in items])
     monkeypatch.setattr(runtime, 'stop_ui', lambda *a, **kw: pytest.fail('stopped UI'))
     monkeypatch.setattr(runtime, 'stop_service', lambda *a, **kw: pytest.fail('stopped service'))
@@ -255,31 +230,29 @@ def test_restart_rechecks_before_stop_even_with_warm_success(paired, monkeypatch
     assert runtime.read_json(runtime.get_restart_status_path())['reason'] == state
 
 
-def test_restart_proof_only_for_sealed_successor(paired, custody, monkeypatch):
-    monkeypatch.setattr(supervisor, 'outside_desktop_session', lambda: True)
+@pytest.mark.parametrize('session', ['healthy', 'outside_gui_session', 'stale_login_session'])
+def test_restart_opens_the_key_file_from_any_login_session(paired, custody, monkeypatch, session):
+    monkeypatch.setattr(supervisor, 'outside_desktop_session', lambda: session != 'healthy')
+    monkeypatch.setattr(api, 'macos_login_session_state', lambda: session)
     assert supervisor.remote_restart_refusal() is None and not custody[1]
     seal(paired)
-    monkeypatch.setattr(api, 'macos_login_session_state', lambda: 'healthy')
-    monkeypatch.setattr(supervisor, 'outside_desktop_session', lambda: False)
-    opened = []
-    direct = api.avault_system_unseal
-
-    def probe(key, envelope):
-        opened.append(key)
-        return direct(key, envelope)
-
-    monkeypatch.setattr(api, 'avault_system_unseal', probe)
+    custody[1].clear()  # Sealing verifies each value once.
     with system._opening:
         assert supervisor.remote_restart_refusal() is None
-    assert set(opened) == {item.key for item in system.REMOTE_FIELDS} and not custody[1]
+    assert custody[1] == [[item.key] for item in system.REMOTE_FIELDS]
 
 
-@pytest.mark.parametrize('enabled,suppressed', [(False, False), (True, False), (True, True)])
-def test_redeem_publish_and_reconcile_without_locked_ipc(paired, monkeypatch, enabled, suppressed):
-    if suppressed:
+@pytest.mark.parametrize('source,enabled,suppressed', [
+    ('new', True, False), ('plain', True, False), ('sealed', True, False),
+    ('sealed', True, True), ('sealed', False, False),
+])
+def test_redeem_publish_and_reconcile_without_locked_ipc(paired, monkeypatch, source, enabled, suppressed):
+    if source == 'sealed':
         seal(paired)
-        prepared = {}
-        monkeypatch.setattr(system.SystemSecretStore, 'prepare_live', lambda *a: prepared)
+    elif source == 'new':
+        V2Config.default().save()
+    if suppressed:
+        monkeypatch.setattr(system.SystemSecretStore, 'prepare_live', lambda *a: {})
     from tests.test_remote_access_vibe_cloud import _pair_redeem_response
     monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', enabled)
     import ipaddress
@@ -290,15 +263,17 @@ def test_redeem_publish_and_reconcile_without_locked_ipc(paired, monkeypatch, en
     monkeypatch.setattr(remote, 'status', lambda *a, **kw: {'ok': True, 'running': True, 'paired': True})
     monkeypatch.setattr(remote, '_stop_direct_lifecycle_before_pairing_discard', lambda *a: None)
     result = remote.pair('vrp_test', 'https://backend.test')
+    if enabled and suppressed:
+        assert not result['ok'] and result['pairing']['recoverable']
+        assert remote._pending_pairing_path().exists()
+        assert system.require_remote_access(V2Config.load()).instance_secret == 'fixture-instance_secret'
+        return
     assert result['ok'], result.get('error')
     assert not remote._pending_pairing_path().exists()
     config = V2Config.load()
-    if suppressed:
-        assert prepared == {}
-    sealed = enabled and not suppressed
-    assert config.remote_access.vibe_cloud.has_sealed_credentials() == sealed
+    assert all(bool(getattr(config.remote_access.vibe_cloud, f.field + '_ref')) == enabled for f in system.REMOTE_FIELDS)
     assert system.require_remote_access(config).instance_secret == 'new-instance-secret'
-    assert ('new-instance-secret' in paths.get_config_path().read_text()) != sealed
+    assert ('new-instance-secret' in paths.get_config_path().read_text()) != enabled
 
 
 @pytest.mark.asyncio
@@ -371,11 +346,11 @@ def test_outside_gui_is_never_reentry_and_remote_priority_is_independent(paired,
     assert health['platform_state'] == 'outside_gui_session' and health['platform_affected'] == ['discord']
 
 
-def test_auto_migration_default_off_atomic_and_fenced(paired, monkeypatch):
+def test_auto_migration_release_gate_atomic_and_fenced(paired, monkeypatch):
     from vibe import runtime
+    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', False)
     monkeypatch.setattr(runtime, 'service_credential_migration_ready', lambda: True)
     monkeypatch.setattr(system, '_automatic_sealing_allowed', lambda: True)
-    monkeypatch.setattr(system, '_migration_preflight', lambda: True)
     assert system.maintain_config_credentials()
     assert not V2Config.load().remote_access.vibe_cloud.has_sealed_credentials()
     monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', True)
@@ -404,3 +379,128 @@ def test_remote_ws_denial_reports_runtime_manager(paired, monkeypatch):
             pytest.fail('admitted a locked remote socket')
     assert exc.value.status_code == 503
     assert exc.value.json() == {'error': 'remote_access_outside_gui_session', 'runtime_manager': 'desktop'}
+
+
+def test_remote_credentials_use_one_key_file_of_their_own(tmp_path, monkeypatch):
+    """The one-shot command alone decides where a key lies. Ordinary credentials keep this host's default store."""
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    monkeypatch.setenv('AVAULT_HOME', str(tmp_path / 'ordinary'))
+    monkeypatch.setenv('AVAULT_STORE', '')
+    monkeypatch.setattr(api, '_prepare_verified_avault_launch', lambda **kw: SimpleNamespace(exec_path='avault', exec_dir=str(tmp_path)))
+    monkeypatch.setattr(api, '_avault_store_args', lambda: [])
+    monkeypatch.setattr(api, 'avault_supports_system_secrets', lambda: True)
+    monkeypatch.setattr(api, '_avault_agent_manager', lambda: pytest.fail('asked the resident agent'))
+    launched = []
+
+    def run(command, *, input, env, **kwargs):
+        key = command[-1]
+        launched.append((command[1:-1], env['AVAULT_HOME'], 'AVAULT_STORE' in env))
+        envelope = {'domain': 'system', 'key': key, 'id': input.decode()}
+        stdout = system.json.dumps(envelope).encode() if 'seal' in command else system.json.loads(input)['id'].encode()
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr=b'')
+
+    monkeypatch.setattr(api.subprocess, 'run', run)
+    remote_key, own = system.REMOTE_FIELDS[0].key, str(tmp_path / 'state' / 'vault' / 'remote-access')
+    envelope = system._verify(remote_key, b'fixture')
+    assert system._unseal([{'key': remote_key, 'envelope': envelope}])[0]['plaintext_bytes'] == b'fixture'
+    assert launched == [(['--store', 'file', 'system', operation, '--key'], own, False) for operation in ('seal', 'unseal', 'unseal')]
+    launched.clear()
+    system._verify('sys.im.slack.default.bot_token', b'fixture')
+    assert launched == [(['system', operation, '--key'], str(tmp_path / 'ordinary'), True) for operation in ('seal', 'unseal')]
+
+
+@pytest.mark.parametrize('others_can_read', [True, False])
+def test_a_copied_key_file_is_taken_back_and_tried_once_more(tmp_path, monkeypatch, others_can_read):
+    """avault refuses a key others could read. Only that is mended, and only for this key file."""
+    monkeypatch.setattr(api, '_prepare_verified_avault_launch', lambda **kw: SimpleNamespace(exec_path='avault', exec_dir=str(tmp_path)))
+    home = tmp_path / 'remote-access'
+    home.mkdir()
+    (home / 'machine.key').write_bytes(b'fixture')
+    private = not others_can_read
+    launched, taken = [], []
+
+    def take_back(path):
+        nonlocal private
+        taken.append(path)
+        changed, private = not private, private or path.name == 'machine.key'
+        return changed
+
+    def run(command, **kwargs):
+        launched.append(command[-3])
+        return SimpleNamespace(returncode=0 if private and others_can_read else 1, stdout=b'opened', stderr=b'avault: master key mode is too open')
+
+    monkeypatch.setattr('core.private_fs.take_back', take_back)
+    monkeypatch.setattr(api.subprocess, 'run', run)
+    key = system.REMOTE_FIELDS[0].key
+    if others_can_read:
+        assert api._system_credential_command('unseal', key, b'{}', home) == b'opened'
+    else:
+        with pytest.raises(api.AvaultError):
+            api._system_credential_command('unseal', key, b'{}', home)
+    assert taken == [home, home / 'machine.key'] and len(launched) == (2 if others_can_read else 1)
+    monkeypatch.setattr(api, '_avault_store_args', lambda: [])
+    private = False
+    launched.clear(), taken.clear()
+    with pytest.raises(api.AvaultError):
+        api._system_credential_command('unseal', 'sys.im.slack.default.bot_token', b'{}')
+    assert len(launched) == 1 and not taken
+
+
+SPLIT = {'v': 1, 'signing_key': 'new-signing-key', 'filing_key': 'fixture-session_secret', 'filing_key_verifies_until': 0}
+
+
+def seal_split(config, **changes):
+    seal(config)
+    system.SystemSecretStore(allow_remote_access_sealing=True).put_and_commit(
+        {system._SESSION_KEY: system.json.dumps({**SPLIT, **changes})})
+    return V2Config.load()
+
+
+def sign_in(config, secret):
+    now = int(remote.time.time())
+    return remote._encode_session_cookie(secret, {
+        'email': 'owner@example.com', 'sub': 'owner', 'instance_id': config.remote_access.vibe_cloud.instance_id,
+        'iat': now, 'exp': now + 3600, 'auth_time': now, 'browser_session_id': 'a' * 32, 'authorization_ref': 'b' * 32})
+
+
+def test_a_signing_key_of_its_own_renames_nothing(paired, monkeypatch):
+    before = identities(paired)
+    monkeypatch.setattr(remote, '_browser_session_is_revoked', lambda *a, **kw: False)
+    split = seal_split(paired)
+    cloud = system.require_remote_access(split)
+    assert identities(split) == before and cloud.session_secret == SPLIT['filing_key']
+    assert cloud.signing_secret == SPLIT['signing_key']
+    assert remote.parse_session_identity(split, sign_in(split, cloud.signing_secret))
+    assert not remote.parse_session_identity(split, sign_in(split, cloud.session_secret))
+    until = int(remote.time.time()) + 3600
+    window = seal_split(paired, filing_key_verifies_until=until)
+    assert system.require_remote_access(window).session_verifiers(until) == (SPLIT['signing_key'],)
+    for secret, accepted in ((SPLIT['signing_key'], True), (SPLIT['filing_key'], True), ('another', False)):
+        assert bool(remote.parse_session_identity(window, sign_in(window, secret))) is accepted
+    from vibe import show_identity
+    assert show_identity._lease_secret(window) == SPLIT['signing_key']
+
+
+def test_one_session_secret_signs_and_files_as_before(paired):
+    for config in (paired, seal(paired)):
+        cloud = system.require_remote_access(config)
+        assert cloud.signing_secret == cloud.session_secret == 'fixture-session_secret'
+        assert cloud.session_verifiers(0) == ('fixture-session_secret',)
+    assert not [key for key in api._vibe_cloud_payload(SimpleNamespace(
+        remote_access=SimpleNamespace(vibe_cloud=cloud)), False) if key.startswith('_')]
+
+
+def test_rotation_replaces_both_session_keys(paired):
+    split = seal_split(paired)
+    remote.rotate_session_secret(split)
+    cloud = system.require_remote_access(V2Config.load())
+    assert cloud.signing_secret == cloud.session_secret and cloud.session_secret not in SPLIT.values()
+
+
+@pytest.mark.parametrize('changes', [{'v': 2}, {'v': True}, {'signing_key': ''}, {'filing_key': None}, {'filing_key_verifies_until': 'soon'}])
+def test_an_unreadable_session_document_pauses_and_never_offers_repair(paired, changes):
+    split = seal_split(paired, **changes)
+    cloud, status = system.resolve_remote_access(split)
+    assert status.state == 'outside_gui_session' and not cloud.session_secret and not cloud.signing_secret
+    with pytest.raises(ClaimError):
+        binding_reset.damaged_snapshot()

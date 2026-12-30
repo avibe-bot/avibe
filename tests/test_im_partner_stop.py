@@ -22,9 +22,10 @@ from modules.settings_manager import SettingsManager
 from tests.test_im_bot_delivery import accept_start, app  # noqa: F401
 from tests.test_scope_bot_routing import patch, store  # noqa: F401
 from vibe.i18n import get_translator
+from vibe.logging_config import APPLICATION_LOG_FORMAT, RedactingFormatter
 
 pytestmark = pytest.mark.asyncio
-DENIED = "Only an administrator of this Avibe can stop me."
+DENIED = "Only people marked as Admin in this Avibe can stop me. The owner can change that in Settings, under Direct Messages."
 STOPPED = "I've stopped."
 GROUPS = ('slack', 'telegram', 'discord', 'lark')
 DIRECT = (*GROUPS, 'wechat')
@@ -249,9 +250,11 @@ async def test_direct_stops_never_fall_back(room, platform, case, monkeypatch, c
         monkeypatch.setattr(room.client.settings_manager, 'get_store', lambda: None)
     with caplog.at_level('INFO'):
         assert await room.send(user=user, dm=True) == [expected]
-    assert [r.message for r in caplog.records if r.message.startswith('IM partner Stop')] == [
-        f"IM partner Stop platform={platform} room=direct allowed={outcome != 'denied'} outcome={outcome}"
-    ]
+    said = f"IM partner Stop platform={platform} room=direct allowed={outcome != 'denied'} outcome={outcome}"
+    records = [r for r in caplog.records if r.message.startswith('IM partner Stop')]
+    assert [r.message for r in records] == [said]
+    # As the log file has it: its redaction must not take the line for a secret.
+    assert RedactingFormatter(APPLICATION_LOG_FORMAT).format(records[0]).endswith(f" - log_partner_stop() - {said}")
     room.interrupt.assert_not_awaited()
     room.gate._run.assert_not_called()
 
@@ -278,6 +281,23 @@ async def test_noncommand_reaches_partner_and_unbound_chat_stays_silent(room, te
     assert await room.send(text, mid=43) == []
     assert accept_start(room.gate)[2].endswith(text)
     room.interrupt.assert_not_called()
+
+
+@pytest.mark.parametrize('platform', ['telegram'])
+async def test_bound_topic_stop_is_a_partner_control_even_when_idle(room):
+    idle = ["I'm not working on anything right now."]
+    assert await room.send('stop', thread=3) == idle
+    room.gate._run.assert_not_called()
+    room.interrupt.assert_not_awaited()
+    room.client.add_reaction.assert_not_awaited()
+
+    await start(room.gate)
+    assert await room.send('stop', thread=3) == idle  # Replay adds nothing and cannot stop the new Turn.
+    room.interrupt.assert_not_awaited()
+    assert await room.send('stop', thread=3, mid=43) == idle
+    room.interrupt.assert_awaited_once()
+    room.client.add_reaction.assert_awaited_once()
+    assert room.client.add_reaction.await_args.args[1:] == ('43', '⏹️')
 
 
 @pytest.mark.parametrize('platform', ['telegram'])

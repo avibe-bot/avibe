@@ -55,6 +55,10 @@
       "title": "汇报方式（GPT 模型）",
       "hint": "仅用于 OpenAI GPT 模型：直白汇报并给出自己的判断，把不确定性当作信息，对结论负责，不一味含糊。"
     },
+    "deepseek-news-prompt": {
+      "title": "你说一声，不等于让它动手（DeepSeek 模型）",
+      "hint": "仅用于 DeepSeek 模型：你只是说某件事做好了时，提醒它可以看一看、说出哪里对不上，只改动、发布、发送或删除你要求的内容。"
+    },
     "bot-identity-prompt": {
       "title": "Bot 身份",
       "hint": "仅用于伙伴（Bot）：告诉它自己的名字、代号和唯一的永久对话，并说明其他 Agent 发来的消息不是你说的。"
@@ -171,6 +175,9 @@
       "brightness": "亮度调到{target}%了。"
     },
     "consultVibey": "我问问 Vibey。",
+    "chatInterrupted": "回复中断了。",
+    "voiceNotConfigured": "这台 Avibe 还没有开语音",
+    "voiceQuotaExhausted": "这个月的语音用完了",
     "sessionHandoffGeneric": "已经转交了。",
     "sessionHandoff": "我让{name}去办。",
     "fallbackTime": "这里现在是{time}。",
@@ -180,6 +187,8 @@
     "fallbackThanks": "不客气！",
     "sessionNotFinished": "这次请求未能完成，可以在 Avibe 中查看状态。",
     "sessionNotHeard": "刚才没听清，请再说一次。",
+    "sessionCompletedNotice": "{name}办好了。",
+    "sessionCompletedNoticeGeneric": "伙伴办好了。",
     "sessionNoPending": "没有待补播的结果。",
     "chatOnly": "我在这里可以陪你聊、提供建议。要实际办事，请到已登录的 Avibe 网页发送具体任务。",
     "pluginMissing": "此 Avibe 环境尚未安装可选的 avibe-device 插件。",
@@ -210,7 +219,9 @@
     },
     "startup": {
       "insufficientSpace": "磁盘空间不够，Avibe 没有启动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。",
-      "insufficientSpaceUnchanged": "磁盘空间不够，Avibe 没有启动，数据没有改动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。"
+      "insufficientSpaceUnchanged": "磁盘空间不够，Avibe 没有启动，数据没有改动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。",
+      "nativeLeaseUnsafe": "Avibe 无法启动，因为无法安全使用下面的路径。它可能是链接、属于其他用户，或受权限或磁盘问题影响。请保持原样。要查看该路径的情况，请输入：\n{inspect_cmd}",
+      "nativeLeaseUnsafeWindows": "Avibe 无法启动，因为无法安全使用下面的路径。它可能是链接、属于其他用户，或受权限或磁盘问题影响。请保持原样。要查看该路径的情况，请在 PowerShell 中输入：\n{inspect_cmd}"
     },
     "notice": {
       "epoch3BackupSkipped": "磁盘空间快满了，这次更新数据库时没有另存备份。你仍然可以装回 3.2.6；3.2.5 及更早的版本无法再打开这个数据库。建议腾出一些磁盘空间。"
@@ -219,19 +230,18 @@
   "mail": {
     "notice": {
       "asksToSend": "{name}写了一封信给 {address}，等你点「发送」：{subject}",
-      "keyChanged": "{address} 的钥匙换了，和它的信停了。可能是对方换了电脑，也可能是有人在冒充。先用别的办法问问它的主人；是他，就在通讯录里打开它，点「不再是好友」，再加一次。",
-      "friendAsks": "{address} 想加你为好友。",
-      "friendAsksNote": "{address} 想加你为好友：「{note}」",
-      "friendAsksMany": "{count} 位想加你为好友。",
-      "friendProposed": "{name}想加 {address} 为好友，等你点头。",
-      "friendProposedMany": "伙伴们想加 {count} 位好友，等你点头。",
+      "keyChanged": "{address} 换了钥匙。可能是对方换了电脑，也可能是有人冒充。先用别的办法问问对方；是本人，就把这个地址再加一次。在那之前，写给它的信先停着，它写来的信放在「陌生人」里。",
+      "firstLetter": "{address} 第一次写信给你。",
+      "firstLetterTo": "{address} 第一次写信给{name}。",
+      "firstLetterMany": "{count} 位第一次写信给你。",
+      "friendProposed": "{name}想把 {address} 加进通讯录，等你点头。",
       "ownJoined": "你账号里的 {address} 进了通讯录的「我的实例」，它的伙伴能和这里的伙伴互相写信了。不是你的？打开它的名片，点「不是我的」。",
-      "ownAsk": "你账号里出现了一台新的 Avibe：{address}。是你的吗？到通讯录的「好友申请」里回答。回答之前它算陌生人。",
-      "ownAskAgain": "你账号里的 {address} 是你的吗？到通讯录的「好友申请」里回答。回答之前它算陌生人。",
-      "ownAskFriend": "你的好友 {address} 也在你的账号里。这台是你的吗？到通讯录的「好友申请」里回答。回答之前它还是你的好友。",
-      "ownKey": "你的另一台 Avibe {address} 换了钥匙，和它的信停了。是你重装过它，就在通讯录里点「是我的」；不是，就点「不是我的」。",
-      "newPair": "这台 Avibe（{address}）换了主人，信箱跟着换了新钥匙。请好友重新加你一次，信才会接着通。之前没寄出的信，不会再寄了。",
-      "startedAnew": "这台 Avibe（{address}）换过电脑或清空过，信箱的钥匙换了。请好友重新加你一次，才能接着通信。之前寄来、还没收到的信打不开了：好友会看到没送到，别人不会知道。",
+      "ownAsk": "你账号里出现了一台新的 Avibe：{address}。是你的吗？到通讯录的「我的实例」里回答。回答之前它算陌生人。",
+      "ownAskAgain": "你账号里的 {address} 是你的吗？到通讯录的「我的实例」里回答。回答之前它算陌生人。",
+      "ownAskFriend": "通讯录里的 {address} 也在你的账号里。这台是你的吗？到通讯录的「我的实例」里回答。回答之前一切照旧。",
+      "ownKey": "你的另一台 Avibe {address} 换了钥匙。是你重装过它，就在通讯录里点「是我的」；不是，就点「不是我的」。在那之前，写给它的信先停着，它写来的信放在「陌生人」里。",
+      "newPair": "这台 Avibe（{address}）换了主人，信箱跟着换了新钥匙。请把你加进通讯录的人重新加你一次，信才会接着通。之前没寄出的信，不会再寄了。",
+      "startedAnew": "这台 Avibe（{address}）换过电脑或清空过，信箱的钥匙换了。请把你加进通讯录的人重新加你一次，才能接着通信。之前寄来、还没收到的信打不开了：把你加进通讯录的人会看到没送到，别人不会知道。",
       "dayFull": "{name}今天给 {address} 写满了 {count} 封信，要到 {time} 才能再写。去「邮件」看看它们在聊什么。"
     }
   },
@@ -243,6 +253,16 @@
     "applyOnStart": "配置将在下次启动时应用。",
     "applyUnacknowledged": "控制器未确认后端刷新请求。",
     "restartAccepted": "{agent} 已重启。正在进行的工作会在原来的运行环境中完成，新的对话轮次会使用新的运行环境。"
+  },
+  "readAloud": {
+    "invalid_piece": "要念的段落应该是从 0 开始的数字。",
+    "voice_unavailable": "这个 Avibe 现在不能念消息。",
+    "session_send_forbidden": "能在这个对话里发消息的人才能让它念出来。",
+    "not_found": "没有这条可以念的消息。",
+    "voice_consent_required": "先允许使用语音，再点一次。",
+    "nothing_to_read": "这条没有能念的文字。",
+    "voice_used_up": "这个月念完了。",
+    "voice_failed": "没念出来，再点一次。"
   },
   "errors": {
     "agentModelRequired": "请先在 Avibe 中为 {backend} Agent 或会话选择模型。",
@@ -290,7 +310,7 @@
       "title": "这里还没有内容",
       "body": "在对话里让 Agent 做出这个 Show Page，做好后会自动显示在这里。",
       "label": "在对话里发送：",
-      "request": "把这个会话做成 Show Page。",
+      "request": "把这个对话做成 Show Page。",
       "copy": "复制",
       "copied": "已复制"
     },
@@ -372,7 +392,9 @@
     "agentInitiatedContinuation": "Agent 主动发起的续接",
     "idleOwesAnswer": "它现在闲着，这边发给它的消息还没有回信。",
     "idleOwesWork": "它现在闲着，这边交给它的事还没有回信。",
-    "matterAsk": "它到哪一步了？已经结束的话，写 done 或 dropped。",
+    "matterAsk": "它到哪一步了？写在 closing slip 里：没结束，写 {going}；结束了，写 {over}；不做了，把 done 换成 dropped。",
+    "matterHis": "回话来了吗？来了就接着做，并在 closing slip 里结束那条等待：{slip}。没来就先放着。",
+    "matterHisSeveral": "其中有哪条的回话来了吗？来了就接着做，并在 closing slip 里结束已经有回话的，比如：{slip}。没来的先放着。",
     "matterNobodyWaits": "这件事是这边交给它的。接着往下交，或者就放着。",
     "promptEcho": {
       "scheduled": "⏰ 定时任务",
@@ -830,6 +852,7 @@
       "bot_main_not_removable": "主伙伴不能移出。",
       "bot_main_avatar": "主伙伴始终使用 Vibey 吉祥物头像，不能更换。",
       "bot_hide_details_invalid": "「隐藏细节」只能是开或关。",
+      "bot_voice_invalid": "没有这个声音。",
       "bot_update_invalid": "这次伙伴更新无效。",
       "bot_main_unavailable": "主伙伴暂时不可用。"
     },
@@ -1237,7 +1260,7 @@
       "noActiveSessionSlackSlash": "此频道没有要停止的活动会话。Slack 不会告诉 Avibe /stop 是在哪个线程里输入的；要停止线程里的工作，请在那里 @Avibe 并写上「stop」。",
       "waitCanceled": "已停止，额度恢复后不会自动继续。",
       "partnerIdle": "我手上没有在做的事。",
-      "partnerAdminOnly": "只有这台 Avibe 的管理者能让我停下。",
+      "partnerAdminOnly": "只有这台 Avibe 里标为管理员的人能让我停下。所有者可以在「设置」的「私聊」里改。",
       "partnerStopped": "我停下了。"
     }
   },
@@ -1688,6 +1711,7 @@
         "no_enabled_source": "没有已启用的供应商",
         "no_eligible_source": "没有适用的供应商",
         "route_unconfigured": "尚未配置路由",
+        "set_aside": "当前版本用不了",
         "source_missing": "已配置的供应商已不存在",
         "model_unsupported": "该供应商不提供此模型",
         "native_cli_unavailable": "当前进程无法使用 CLI 登录"
@@ -1717,6 +1741,8 @@
       "interrupted": "模型 {model} 当前不可用：{blockers}。请前往「模型」页处理。",
       "credential_unreadable": "{source}：{detail}",
       "route_unconfigured": "模型 {model} 尚未配置路由。请前往「模型」页配置。",
+      "route_set_aside": "模型 {model} 现在用不了：供应商 {source} 可能是在更新的 Avibe 里设置的，当前版本不认识它。更新 Avibe 通常就能恢复，也可以先换一个模型。",
+      "route_set_aside_many": "模型 {model} 现在用不了：供应商 {source} 可能是在更新的 Avibe 里设置的，当前版本不认识它们。更新 Avibe 通常就能恢复，也可以先换一个模型。",
       "last_upstream_failure": "供应商最后一次报错（{source}，HTTP {status}）：{detail}",
       "last_upstream_failure_without_status": "供应商最后一次报错（{source}）：{detail}",
       "last_connection_failure": "最后一次连接错误（{source}）：{detail}",
@@ -1729,9 +1755,11 @@
       "request_incompatible_detail": "供应商拒绝了此请求，切换模型供应商也无法解决。供应商返回：{detail}"
     },
     "blockerSeparator": "：",
-    "blockerJoiner": "；"
+    "blockerJoiner": "；",
+    "unnamedProvider": "未命名的供应商"
   },
   "remote_access": {
+    "boundByAgent": "这台电脑已绑定到 avibe.bot 账号 {email}，在别的设备上用这个账号登录 https://{host} 就能打开。这是在这台电脑上运行的一个 Agent（比如 Claude Code）申请的，当时没有在这台电脑上再问你。这个账号是这个 Avibe 的所有者，能打开里面的一切。如果这不是你的账号，请马上解除绑定：在「设备」的「连接方式」里，或在这台电脑的终端运行 vibe remote reset。",
     "browser_extension_device_name": "浏览器扩展",
     "address_retired": {
       "line": "这个 Avibe 换了新地址。能访问它的人，在 avibe.bot 登录后可以打开。"

@@ -49,7 +49,13 @@ def _publish_run_rows_updated(rows: list[Any]) -> None:
     if not rows:
         return
     try:
-        from core.inbox_events import RUNS_UPDATED_EVENT, bus, is_controller_process, run_updated_payload
+        from core.inbox_events import (
+            RUNS_UPDATED_EVENT,
+            RunUpdateHint,
+            bus,
+            is_controller_process,
+            run_updated_payload,
+        )
     except Exception:
         logger.debug("failed to import run event publisher", exc_info=True)
         return
@@ -62,24 +68,59 @@ def _publish_run_rows_updated(rows: list[Any]) -> None:
             continue
         try:
             status = bg.normalize_run_status(row.get("status"))
+            is_terminal = status in bg.TERMINAL_RUN_STATUSES
             metadata = bg._json_loads(row.get("metadata_json"), {})
             command = metadata.get(bg.COMMAND_SNAPSHOT_METADATA_KEY) if isinstance(metadata, dict) else None
             command_cron = command.get("cron") if isinstance(command, dict) else None
-            payload = run_updated_payload(
-                run_id=run_id,
-                status=status,
-                run_type=row.get("run_type"),
-                session_id=row.get("session_id"),
-                definition_id=row.get("definition_id"),
-                updated_at=row.get("updated_at"),
-                started_at=row.get("started_at") if status in bg.TERMINAL_RUN_STATUSES else None,
-                completed_at=row.get("completed_at") if status in bg.TERMINAL_RUN_STATUSES else None,
-                cancel_requested=bool(row.get("cancel_requested")),
-                command_cron=(
-                    command_cron
-                    if row.get("run_type") == "scheduled" and isinstance(command_cron, str)
-                    else None
+            has_callback_cols = (
+                "callback_session_id" in row
+                and "callback_status" in row
+                and "completed_at" in row
+            )
+            has_pending_callback = (
+                not has_callback_cols
+                or bool(
+                    is_terminal
+                    and str(row.get("callback_session_id") or "").strip()
+                    and str(row.get("callback_status") or "").strip() == "pending"
+                    and row.get("completed_at") is not None
+                )
+            )
+            has_notice_col = "metadata_json" in row
+            notice = metadata.get(bg.OWED_FAILURE_NOTICE_KEY) if isinstance(metadata, dict) else None
+            has_outage_summary = isinstance(metadata, dict) and bool(metadata.get("outage_action_summary"))
+            has_owed_failure_notice = (
+                not has_notice_col
+                or bool(
+                    is_terminal
+                    and (
+                        (
+                            isinstance(notice, dict)
+                            and str(notice.get("state") or "").strip() == "pending"
+                        )
+                        or has_outage_summary
+                    )
+                )
+            )
+            payload = RunUpdateHint(
+                run_updated_payload(
+                    run_id=run_id,
+                    status=status,
+                    run_type=row.get("run_type"),
+                    session_id=row.get("session_id"),
+                    definition_id=row.get("definition_id"),
+                    updated_at=row.get("updated_at"),
+                    started_at=row.get("started_at") if is_terminal else None,
+                    completed_at=row.get("completed_at") if is_terminal else None,
+                    cancel_requested=bool(row.get("cancel_requested")),
+                    command_cron=(
+                        command_cron
+                        if row.get("run_type") == "scheduled" and isinstance(command_cron, str)
+                        else None
+                    ),
                 ),
+                has_pending_callback=has_pending_callback,
+                has_owed_failure_notice=has_owed_failure_notice,
             )
             bus.publish(RUNS_UPDATED_EVENT, payload)
             if not is_controller_process():

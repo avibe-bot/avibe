@@ -43,6 +43,8 @@ import { PartnerSettingsRows } from './bots/PartnerSettingsRows';
 import type { PartnerChatAppsModel, PartnerMemoryFolderModel } from './bots/partnerSettingsModel';
 import { RemoveBotDialog } from './bots/RemoveBotDialog';
 import { usePartnerSettingsMeta } from './bots/usePartnerSettingsMeta';
+import { usePartnerVoice, type PartnerVoiceEntry } from './bots/usePartnerVoice';
+import { VoiceSheet } from './bots/VoiceSheet';
 import { settingsOverlayContinuationState } from '../../lib/settingsOverlay';
 import { AgentGlyph, AgentsPageView } from './AgentsPageView';
 import { contactCardPath } from './contacts/contactsModel';
@@ -1912,8 +1914,10 @@ const snapshotFromAgent = (value: VibeAgentFull) => ({
 function PartnerSettingsWithWindowLaunch({
   memoryFolder,
   chatApps,
+  voice,
   navigateKeepingAgent,
 }: {
+  voice: PartnerVoiceEntry | null;
   memoryFolder: PartnerMemoryFolderModel;
   chatApps: PartnerChatAppsModel;
   navigateKeepingAgent: (href: string) => void;
@@ -1924,6 +1928,7 @@ function PartnerSettingsWithWindowLaunch({
 
   return (
     <PartnerSettingsRows
+      voice={voice}
       memoryFolder={memoryFolder}
       chatApps={chatApps}
       onOpenMemoryFolder={(path) => {
@@ -1971,6 +1976,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   const bot = isBot ? bots.botForAgent(agent.name) : undefined;
   const botHandle = isBot ? (bot?.handle ?? agent.bot?.handle ?? null) : null;
   const partnerMeta = usePartnerSettingsMeta(botHandle);
+  const partnerVoice = usePartnerVoice(bot, canEdit);
   const [removingBot, setRemovingBot] = useState(false);
   // While an Agent is a Bot it stays enabled and keeps its name and row; a
   // configured assistant's routing name is its stable internal id, so inline
@@ -2681,12 +2687,14 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
       {isBot && (
         hasWindowManager ? (
           <PartnerSettingsWithWindowLaunch
+            voice={partnerVoice.entry}
             memoryFolder={partnerMeta.memoryFolder}
             chatApps={partnerMeta.chatApps}
             navigateKeepingAgent={navigateKeepingAgent}
           />
         ) : (
           <PartnerSettingsRows
+            voice={partnerVoice.entry}
             memoryFolder={partnerMeta.memoryFolder}
             chatApps={partnerMeta.chatApps}
             onOpenMemoryFolder={(path) => navigateKeepingAgent(`/apps/files?path=${encodeURIComponent(path)}`)}
@@ -2700,6 +2708,8 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
           />
         )
       )}
+
+      {partnerVoice.sheet && <VoiceSheet {...partnerVoice.sheet} />}
 
       {/* System prompt: collapsed by default. Token
           estimate (cheap heuristic, see lib/tokenEstimate) replaces the

@@ -62,6 +62,8 @@ concurrency:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  GIT_HTTP_LOW_SPEED_LIMIT: '1'
+  GIT_HTTP_LOW_SPEED_TIME: '45'
 
 jobs:
   changes:
@@ -302,7 +304,12 @@ jobs:
         env:
           EVENT_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
-          git fetch --no-tags --depth=2 origin "$GITHUB_SHA"
+          for _fetch_try in 1 2 3; do
+            _fetch_rc=0
+            GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=45 git fetch --no-tags --depth=2 origin "$GITHUB_SHA" && break || _fetch_rc=$?
+            [ "$_fetch_try" -lt 3 ] || exit "$_fetch_rc"
+            sleep "$((_fetch_try * 5))"
+          done
           base="${EVENT_BASE:-$GITHUB_SHA^1}"
           git rev-parse "$base^{commit}" >> /dev/null
           if git diff --quiet "$base" "$GITHUB_SHA" -- patches/model-hub-engine-channel.json; then exit 0; else test "$?" = 1; fi
@@ -893,7 +900,12 @@ jobs:
           rc1=refs/tags/gh-v3.2.12rc1
           rc7=refs/tags/gh-v3.2.11rc7
           release=refs/tags/v3.2.11
-          git fetch --no-tags --depth=1 origin "$rc1:$rc1" "$rc7:$rc7" "$release:$release"
+          for _fetch_try in 1 2 3; do
+            _fetch_rc=0
+            GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=45 git fetch --no-tags --depth=1 origin "$rc1:$rc1" "$rc7:$rc7" "$release:$release" && break || _fetch_rc=$?
+            [ "$_fetch_try" -lt 3 ] || exit "$_fetch_rc"
+            sleep "$((_fetch_try * 5))"
+          done
           test "$(git rev-parse --verify "$rc1^{commit}")" = 9fa6a36faa4aa14722533ab80045738b3ccbad82
           test "$(git rev-parse --verify "$rc7^{commit}")" = c9bc6cdb239cc749e1056611124225b243289bbf
           test "$(git rev-parse --verify "$release^{commit}")" = c9bc6cdb239cc749e1056611124225b243289bbf
@@ -904,7 +916,12 @@ jobs:
           # Keep the release-window test's denominator independent on shallow shards.
           # The required release guard still enumerates every tag with full history.
           tag=refs/tags/v1.0.0
-          git fetch --no-tags --depth=1 origin "$tag:$tag"
+          for _fetch_try in 1 2 3; do
+            _fetch_rc=0
+            GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=45 git fetch --no-tags --depth=1 origin "$tag:$tag" && break || _fetch_rc=$?
+            [ "$_fetch_try" -lt 3 ] || exit "$_fetch_rc"
+            sleep "$((_fetch_try * 5))"
+          done
           test "$(git rev-parse --verify "$tag^{commit}")" = fd7678278c4f703c84f3f026365d57e17e3cd0a6
 
       # Editable installs require the force-included directory, but unit tests
@@ -1030,7 +1047,14 @@ jobs:
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            for _fetch_try in 1 2 3; do
+              _fetch_rc=0
+              GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=45 git fetch --no-tags --depth=1 origin "$BASE_SHA" && break || _fetch_rc=$?
+              [ "$_fetch_try" -lt 3 ] || exit "$_fetch_rc"
+              sleep "$((_fetch_try * 5))"
+            done
+          fi
           if git diff --quiet "$BASE_SHA" HEAD -- vibe/model_hub_runtime/cliproxyapi_manifest.json; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
@@ -1113,7 +1137,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Fetch pinned released caller source (not a candidate rehearsal)
-        run: git fetch --no-tags --depth=1 origin ea402b8bc3ab5f7f29cc85b28f22aed17544cc2d
+        shell: bash
+        run: |
+          for _fetch_try in 1 2 3; do
+            _fetch_rc=0
+            GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=45 git fetch --no-tags --depth=1 origin ea402b8bc3ab5f7f29cc85b28f22aed17544cc2d && break || _fetch_rc=$?
+            [ "$_fetch_try" -lt 3 ] || exit "$_fetch_rc"
+            sleep "$((_fetch_try * 5))"
+          done
       # windows-11-arm preinstalls arm64 Python only; cache the clean emulated
       # x64 3.12 toolcache before pip/uv mutates site-packages so setup-python
       # hits local cache instead of re-downloading and copying ~5,000 files.
@@ -1213,7 +1244,13 @@ jobs:
 
       - name: Fetch pinned released caller source (not a candidate rehearsal)
         if: fromJSON(needs.changes.outputs.macos_native_checks)['lifecycle'] == 'run'
-        run: git fetch --no-tags --depth=1 origin ea402b8bc3ab5f7f29cc85b28f22aed17544cc2d
+        run: |
+          for _fetch_try in 1 2 3; do
+            _fetch_rc=0
+            GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=45 git fetch --no-tags --depth=1 origin ea402b8bc3ab5f7f29cc85b28f22aed17544cc2d && break || _fetch_rc=$?
+            [ "$_fetch_try" -lt 3 ] || exit "$_fetch_rc"
+            sleep "$((_fetch_try * 5))"
+          done
 
       - name: Download built wheel artifact
         if: fromJSON(needs.changes.outputs.macos_native_checks)['web_fetch'] == 'run' || (matrix.target == 'macos-15' && fromJSON(needs.changes.outputs.macos_native_checks)['installer'] == 'run')
@@ -1274,6 +1311,7 @@ jobs:
           export TMPDIR="$RUNNER_TEMP/tmp-lifecycle"
           uv run --no-sync python -c 'import os; from vibe.model_hub_runtime.installer import EngineRuntimeManager; assert EngineRuntimeManager(offline=True).host_platform() == os.environ["AVIBE_EXPECT_ENGINE_PLATFORM"]'
           uv run --no-sync python -m pytest -q -ra \
+            tests/test_macos_desktop_wake.py \
             tests/test_model_hub_engine_lifecycle.py tests/test_model_hub_engine_admission.py \
             tests/test_model_hub_engine_consumers.py tests/test_model_hub_engine_processes.py \
             tests/test_model_hub_engine_owner_crashes.py tests/test_model_hub_engine_released_callers.py

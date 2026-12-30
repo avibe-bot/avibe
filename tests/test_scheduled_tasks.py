@@ -21312,9 +21312,10 @@ def test_a_probe_that_cannot_read_the_process_keeps_its_identity(
         signalled.append(pid)
         return True
 
-    monkeypatch.setattr(
-        process_isolation, "probe_process_liveness", lambda _pid, **kw: "unknown"
-    )
+    def unreadable(_pid):
+        raise PermissionError
+
+    monkeypatch.setattr(process_isolation, "_open_process_identity", unreadable)
     monkeypatch.setattr(
         process_isolation, "terminate_process_tree_by_pid", _record_kill
     )
@@ -21547,7 +21548,7 @@ def test_an_enumeration_that_fails_leaves_the_records_it_could_not_read(
 
 
 def test_a_definition_does_not_fire_while_its_own_worker_may_be_alive(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, caplog,
 ) -> None:
     """SCT-040 -- single flight per definition must survive the restart that breaks it.
 
@@ -21616,9 +21617,21 @@ def test_a_definition_does_not_fire_while_its_own_worker_may_be_alive(
             "earlier worker is shown gone"
         )
 
-        # The drain reaches the same row on its own tick and must answer it the same way,
-        # recording the skip so an indefinitely deferred fire never looks sweepable.
-        asyncio.run(_drain_and_wait())
+        # Even prolonged uncertainty must neither start a second writer nor
+        # silently pin the definition. Each pass records and explains the wait.
+        environ = process_isolation.psutil.Process.environ
+
+        def denied(process):
+            if process.pid == survivor.pid:
+                raise process_isolation.psutil.AccessDenied(process.pid)
+            return environ(process)
+
+        with monkeypatch.context() as m:
+            m.setattr(process_isolation.psutil.Process, "environ", denied)
+            for _ in range(2):
+                caplog.clear()
+                asyncio.run(_drain_and_wait())
+                assert f"{orphan.id} (unknown); deferring" in caplog.text
         assert not second_copy.exists(), (
             "the drain ran the second copy the scheduler had just refused to run"
         )

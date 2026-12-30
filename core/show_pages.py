@@ -731,14 +731,6 @@ def _page_closed(session_id: str, status: str | None) -> bool:
     return status == "archived" and not is_partner_topic(session_id)
 
 
-def topic_page_shut(connection: Connection, session_id: str) -> bool:
-    """With topics off nobody finds the topic, so nobody could take its page back: until they are on again it is offline."""
-    from storage import topic_list_setting
-    from storage.agent_session_rows import is_partner_topic
-
-    return is_partner_topic(session_id) and not topic_list_setting.enabled(connection)
-
-
 def require_show_page_room(
     connection: Connection, session_id: str, *, caller: str | None, topic: bool = False, user_context: Any = None,
 ) -> None:
@@ -1865,9 +1857,8 @@ class ShowPageStore:
 
 
 def _page_from_row(connection: Connection, row: Any) -> ShowPage:
-    # A private page needs no more: its topic is found by nobody then, and its link never told whose it is.
-    shut = row["access_mode"] != VISIBILITY_PRIVATE and topic_page_shut(connection, row["session_id"])
-    offline_at = row["offline_at"] or (row["updated_at"] if shut else None)
+    del connection
+    offline_at = row["offline_at"]
     return ShowPage(
         session_id=str(row["session_id"]),
         access_mode=str(row["access_mode"]),

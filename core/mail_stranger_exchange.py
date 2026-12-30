@@ -1,6 +1,7 @@
 """The strangers' lane of one exchange round. After friends, a few letters at a time, on budgets of its own."""
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 
 from core import mail_names, mail_notice
@@ -73,6 +74,7 @@ class StrangerExchange:
             turn.commit(self._remember, word)
         self._rest(0 if rows else delay)
         if rows:
+            logging.getLogger("core.mail_exchange").info("Mail exchange fetched %d of strangers", len(rows))
             service.strangers = Hand(turn.snapshot.revision, list(rows))
         return bool(rows)
 
@@ -145,7 +147,7 @@ class StrangerExchange:
         if isinstance(opened, custody.MailOpenRejected):
             return
         facts = Opened(row.key_id, row.letter["letter_id"], opened.kind, opened.sender_id, opened.sender_seal_key,
-                       opened.sender_sign_key, opened.sender_key_id)
+                       opened.sender_sign_key, opened.sender_key_id, row.files)
         if row.outside or facts.kind != 1:
             # Each kind only on its own rows: the relay cannot pass one off as the other.
             if row.outside and (arrived := self.mail.prepare(facts, opened.content)):

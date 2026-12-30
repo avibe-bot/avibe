@@ -216,6 +216,51 @@ async def test_a_comment_on_its_show_page_is_answered_on_the_page_and_in_its_cha
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('where', ['its chat', 'a partner'])
+async def test_who_may_read_an_ordinary_chat_reads_what_began_its_turns(chat, where):
+    """What a partner was woken with is between it and who manages it. A chat that is shared shows a Viewer all of it, as it did while
+    its answers were final messages: a comment on its page, and what a Task or another Session sent."""
+    from storage import messages_service
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+    from vibe.ui_server import _workbench_payload_for_delivery
+
+    engine, owner, wakes, sid = chat
+    sid = sid if where == 'its chat' else 'ses_main'
+    for kind in ('annotation', 'harness'):
+        with engine.begin() as conn:
+            wake = store.insert_delivery(conn, delivery_id=store.new_delivery_id(), session_id=sid, state='queued', priority='p1', dispatch_text='Quagga', snapshot=store.message_snapshot(
+                scope_id=None, session_id=sid, platform='avibe', author='harness', source='harness', message_type=kind, text=f'Quagga {kind}'))
+        tid = await begin(engine, wake, f'turn_{kind}')
+        with engine.connect() as conn:
+            assert turn_speech.marked(conn, tid)
+        assert end(engine, tid, text='')
+    whole = ['Quagga annotation', 'Quagga harness']
+    for role in ('owner', 'member', 'viewer'):
+        reader = instance_owner_context() if role == 'owner' else AuthorizationContext(instance_role=role, is_remote=True, subject='v1')
+        sees = whole if role != 'viewer' or where == 'its chat' else ['', '']
+        with engine.connect() as conn:
+            page = messages_service.list_session_messages(conn, session_id=sid, authorization_context=reader)['messages']
+            found = messages_service.find_in_session(conn, session_id=sid, query='Quagga', authorization_context=reader)['total']
+        assert ([row['text'] for row in page], found) == (sees, len([each for each in sees if each])), role
+        for text, row in zip(whole, page, strict=True):
+            frame = json.dumps({'type': 'message.new', 'data': {**row, 'text': text}})
+            seen = _workbench_payload_for_delivery(reader, 'message.new', frame)
+            assert json.loads(seen)['data']['text'] == (text if sees == whole else ''), role
+
+
+@pytest.mark.parametrize('sid, sees', [('ses1234567890', True), ('ses_main', False), (None, False)])
+def test_who_may_read_an_ordinary_chat_sees_the_commands_it_left_running(sid, sees):
+    """The words of a partner can be for another room. What an ordinary Session runs and says stands in its own chat."""
+    from storage.job_watch_privacy import project
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+
+    row = {'session_id': sid, 'shell_command': 'npm test', 'metadata': {'watch_target': {'kind': 'job', 'job_id': 'job_1', 'speaks_by_send': True}}}
+    assert project(row, instance_owner_context()) is row
+    seen = project(row, AuthorizationContext(instance_role='viewer', is_remote=True, subject='v1'))
+    assert (seen['shell_command'] == 'npm test') is sees
+
+
+@pytest.mark.asyncio
 async def test_there_it_changes_a_message_and_puts_an_emoji_by_its_own_id_too(chat, monkeypatch):
     """The command line and the service take both of its names. A partner's full id stays a letter to itself."""
     from tests.test_room_revisions import _call
@@ -496,7 +541,7 @@ async def test_a_turn_that_has_begun_is_answered_whatever_the_switch_says_by_now
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('before', ['spoke', 'wrote a letter', 'answered a script', 'nothing'])
+@pytest.mark.parametrize('before', ['spoke', 'its source spoke', 'its source did not', 'wrote a letter', 'answered a script', 'nothing'])
 async def test_who_has_learnt_to_speak_is_told_when_its_final_message_is_shown_again(chat, monkeypatch, before):
     """The switch is turned back, and the chat goes on as it remembers. As a letter its words would come back to itself, and
     he would never see them. Who never spoke that way writes itself a letter, as ever."""
@@ -505,6 +550,12 @@ async def test_who_has_learnt_to_speak_is_told_when_its_final_message_is_shown_a
     from tests.test_speech_route import _request
 
     engine, owner, wakes, sid = chat
+    if before.startswith('its source'):  # What one it was forked from has done stands in its memory as its own.
+        with engine.begin() as conn:
+            if before == 'its source spoke':
+                conn.exec_driver_sql("INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, sender_turn_id) "
+                                     "VALUES ('msg_there', 'sesk8m4q2p7x', 'sesk8m4q2p7x', 'room', 'room', 0, 'n', 'turn_there')")
+            conn.exec_driver_sql("""UPDATE agent_sessions SET metadata_json = json_set(metadata_json, '$.fork_source_session_id', 'sesk8m4q2p7x', '$.fork_source_context_seq', 1) WHERE id = ?""", (sid,))
     if before == 'answered a script':  # Its final message was shown while the switch was on, and has a number.
         await answer_a_script(engine, owner, wakes, sid)
         with engine.connect() as conn:
@@ -526,7 +577,10 @@ async def test_who_has_learnt_to_speak_is_told_when_its_final_message_is_shown_a
     send(owner, sid, 'And now?', key='two')
     await begin(engine, wakes[-1], 'turn_after')
     refused = dict(ok=False, code='room_final_is_read', handle=sid)
-    assert send_room(None, _request(sid)) == send_room(None, _request(f'{sid}/1')) == (refused if before == 'spoke' else None)
+    assert send_room(None, _request(sid)) == send_room(None, _request(f'{sid}/1')) == (refused if before in ('spoke', 'its source spoke') else None)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_sessions SET visibility='background' WHERE id=?", (sid,))
+    assert send_room(None, _request(sid)) == ({**refused, 'background': True} if before in ('spoke', 'its source spoke') else None)
     # What it plainly means for itself stays a letter, and so does the word of its Watch.
     assert send_room(None, _request(sid, queue=True)) is send_room(None, _request(sid, later=True)) is None
     monkeypatch.setenv('AVIBE_CALLER_SOURCE', 'watch')
@@ -540,9 +594,9 @@ def test_whether_it_has_spoken_is_looked_up_by_the_pair(chat):
     with engine.connect() as conn:
         event.listen(conn, 'before_cursor_execute', lambda _c, _cur, statement, values, *_: seen.append((statement, values)))
         assert turn_speech._has_spoken(conn, sid) is False
-        (statement, values), = seen
-        plan = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, values)]
-    assert plan == ['SEARCH agent_messages USING INDEX ix_agent_messages_pair (sender_session_id=? AND receiver_session_id=?)']
+        plans = [[row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, values)] for statement, values in list(seen)]
+    assert plans == [['SEARCH agent_sessions USING INDEX sqlite_autoindex_agent_sessions_1 (id=?)'],  # Whom it was forked from.
+                     ['SEARCH agent_messages USING INDEX ix_agent_messages_pair (sender_session_id=? AND receiver_session_id=?)']]
 
 
 @pytest.mark.asyncio
@@ -779,6 +833,10 @@ def test_an_input_without_an_address_says_who_reads_the_final_message(chat, aske
         turn_speech.set_every_session(conn, every)  # Who never speaks with the command reads what it always has.
     with engine.connect() as conn:
         assert turn_speech.final_is_read(conn, sid, [spec]) == ({'run_1': told} if told and every else {})
+    with engine.begin() as conn:  # In the background the user has it not before his eyes: only who asked reads it.
+        conn.exec_driver_sql("UPDATE agent_sessions SET visibility='background' WHERE id=?", (sid,))
+        waits = told and 'the answer' in told
+        assert turn_speech.final_is_read(conn, sid, [spec]) == ({'run_1': 'in this Turn your final message is the answer to this'} if waits and every else {})
 
 
 @pytest.mark.asyncio

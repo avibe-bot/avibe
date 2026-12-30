@@ -12,7 +12,8 @@ import { usePendingDeviceRequestsList } from '../context/PendingDeviceRequestsCo
 import { mainBotStartsAtRecognition } from '../lib/appVoice';
 import { MAIN_BOT_SESSION_ID, botSessionPath, type BotAvatar as BotAvatarSpec } from '../lib/bots';
 import { selectNothingWhileHeld } from '../lib/fingerHold';
-import { loadVoiceContext } from '../lib/voiceContext';
+import { voiceConsentForPress } from '../lib/voiceConsent';
+import { loadVoiceContext, type VoiceContext } from '../lib/voiceContext';
 import { MobileTabBar, type BotCenterPhase, type ShellNavItem } from './MobileChrome';
 import { MainBotHoldOverlay, MainBotVoiceToast } from './voice/MainBotVoice';
 import { isAvatarEditing, useHoldToTalk, type HoldOver, type HoldPhase } from './voice/useHoldToTalk';
@@ -122,6 +123,8 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[]; barHidden: boolean }> = (
   const avatarRef = useRef<HTMLSpanElement | null>(null);
   const editInputRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingFocusRef = useRef(false);
+  const availableRef = useRef<boolean | null>(null);
+  const prefetchedContextRef = useRef<{ sessionId: string; promise: Promise<VoiceContext> } | null>(null);
   const open = () => navigate(botSessionPath({ session_id: mainSessionId }));
   const hold = useHoldToTalk({
     send: async (text, metadata) => {
@@ -129,6 +132,13 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[]; barHidden: boolean }> = (
       return true;
     },
     onTap: open,
+    onRingStart: () => {
+      if (availableRef.current === false || voiceConsentForPress() !== 'granted') return;
+      if (prefetchedContextRef.current?.sessionId === mainSessionId) return;
+      const promise = loadVoiceContext(api.listSessionMessages, mainSessionId);
+      void promise.catch(() => undefined);
+      prefetchedContextRef.current = { sessionId: mainSessionId, promise };
+    },
     arcAnchor: () => avatarRef.current?.getBoundingClientRect() ?? null,
     inlineEdit: true,
     onEditStart: () => {
@@ -136,13 +146,24 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[]; barHidden: boolean }> = (
       editInputRef.current?.focus({ preventScroll: true });
     },
     onSystemInterrupt: 'interrupt',
-    context: () => loadVoiceContext(api.listSessionMessages, mainSessionId),
+    context: () => {
+      const prefetched = prefetchedContextRef.current;
+      prefetchedContextRef.current = null;
+      if (prefetched?.sessionId === mainSessionId) return prefetched.promise;
+      return loadVoiceContext(api.listSessionMessages, mainSessionId);
+    },
     // Kept on the device until sent; if it cannot be, it waits in the main Bot's composer.
     keep: () => ({ target: mainSessionId }),
     // A tap here is navigation: the instance may say that it opens no microphone (lib/appVoice).
     startsAtRecognition: mainBotStartsAtRecognition,
     holdSurface: 'main_bot_tab',
   });
+  useEffect(() => {
+    availableRef.current = hold.available;
+  }, [hold.available]);
+  useEffect(() => {
+    if (hold.phase === 'idle') prefetchedContextRef.current = null;
+  }, [hold.phase]);
   // iOS raises the keyboard only inside a user-activation event: retry focus on touchend / click.
   useEffect(() => {
     const retry = () => {

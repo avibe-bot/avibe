@@ -22,7 +22,7 @@ from core import mail_failures, mail_names
 from core.bots import BOT_BACKEND, bot_handle_for_session_id, is_valid_handle, list_bots_in
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock, visible_bot_session_agent_id
 from storage.db import _is_sqlite_busy
-from storage.models import mail_letters as letters, mail_numbers, mail_open_limits, mail_outbox, mail_peer_refs, mail_sending, runtime_records, session_turns
+from storage.models import mail_friend_work, mail_letters as letters, mail_numbers, mail_open_limits, mail_outbox, mail_peer_refs, mail_sending, runtime_records, session_turns
 
 MAX_BODY_BYTES = 32 * 1024
 MAX_SUBJECT_CHARS = 200
@@ -124,11 +124,17 @@ RELAY_NOTES = frozenset({"refused", "no_such_bot", "unverified_sender", "unreada
 SENDING_NOTES = frozenset({"not_accepted", "no_such_address", "rejected", "not_taken", "virus", "known_dead", "complained"})
 
 
+def came_back(reason: str | None, why: str | None) -> str | None:
+    """Of what was not taken Amazon names two itself, and with these somebody can do something. Looked at where it is told: an older version on the same data knows only `not_taken`."""
+    return {"MessageTooLarge": "too_large_there", "AttachmentRejected": "file_refused_there"}.get(why or "", reason) if reason == "not_taken" else reason
+
+
 UNCERTAIN = frozenset({"not_confirmed", "expired", "unknown", "missing_receipt"})
 
 
-#: What has not left: it waits for its turn, for a friend's new key, or for its user. Whatever ends one of these ends all of them.
-NOT_GONE = ("waiting", "held", "asks")
+#: What has not left: it waits for its turn, for a friend's new key, for its user, or for its files. Whatever ends one of these ends all of them.
+NOT_GONE = ("waiting", "held", "asks", "files")
+PAGE = "html"  # Beside an ordinary mail of ours, in the work table under the pairing: what it looks like to his user and to whoever gets it.
 
 
 def outbox_end(conn: Connection, where, reason: str | None, *, taken: bool = False, ends=None, **values) -> None:
@@ -142,6 +148,10 @@ def outbox_end(conn: Connection, where, reason: str | None, *, taken: bool = Fal
     stamp = _now().isoformat() if reason is not None else None
     if reason is not None:
         affected = affected.join(mail_numbers, mail_numbers.c.row_id == letters.c.id)
+    else:
+        from core.mail_enclosed import unfetched
+
+        affected = affected.where(~unfetched(letters.c))  # That it arrived after all says nothing of its files: that nobody fetched them is still to be told.
     mail_failures.reconcile(conn, affected, failed_at=stamp)
     state = "failed" if reason is not None else "taken" if taken else "accepted"
     # The seven days restart on a change of visible outcome, not on a refinement
@@ -459,5 +469,7 @@ class MailStore:
                 conn.execute(mail_numbers.delete().where(mail_numbers.c.row_id.in_(deletable)))
                 conn.execute(mail_peer_refs.delete().where(mail_peer_refs.c.row_id.in_(deletable)))
                 conn.execute(mail_sending.delete().where(mail_sending.c.row_id.in_(deletable)))
+                left = select(mail_sending.c.row_id).where(mail_sending.c.row_id == mail_friend_work.c.slot).exists()  # Also what an older version has left behind.
+                conn.execute(mail_friend_work.delete().where(mail_friend_work.c.kind == PAGE, ~left))
                 conn.execute(mail_outbox.delete().where(mail_outbox.c.row_id.in_(deletable)))
             return conn.execute(letters.delete().where(expired)).rowcount

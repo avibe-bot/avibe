@@ -58,14 +58,14 @@ def missing(conn, scope, instance) -> bool:
 
 
 def standing(scope):
-    """Of the questions those that are one now, and his answers that are still to be carried out. Whom he has blocked, put out or
-    asked himself to be a friend is not asked about. That is said here alone, by what is so now: no way into such a state has to
+    """Of the questions those that are one now, and his answers that are still to be carried out. Whom he has blocked or
+    put out is not asked about. That is said here alone, by what is so now: no way into such a state has to
     remember the question."""
     other = work.alias("shut").c
     return ((work.c.kind == ASK)
             & ~select(other.id).where(*(other[k] == v for k, v in scope.items()), other.slot == work.c.slot, other.kind.in_((NO, "blocked"))).exists()
             & ~select(friends.c.instance_id).filter_by(**scope).where(
-                friends.c.instance_id == work.c.slot, (friends.c.state == "asked") | friends.c.blocked_at.is_not(None)).exists())
+                friends.c.instance_id == work.c.slot, friends.c.blocked_at.is_not(None)).exists())
 
 
 def _agreed(conn, scope) -> list[str]:
@@ -253,8 +253,9 @@ class OwnAvibes:
         peer = grants.follow(conn, self.binding, self.book.label, peer, now, claim=claim)
         prior = grants._friend(conn, self.scope, peer.instance_id)
         # It may have asked to be a friend. Letters under its own request are a yes to it, should one be there before the names.
-        request = _data(grants._entry(conn, self.scope, "incoming", peer.instance_id)).get("request") or str(uuid4())
+        request = grants.number(conn, self.scope, peer, now)
         _drop(conn, self.scope, peer.instance_id, "blocked", "incoming", ASK, LEFT, NONE, AWAY, TOLD)
+        conn.execute(work.delete().filter_by(**self.scope, kind="blocked").where(work.c.slot.endswith("@" + peer.instance_id, autoescape=True)))  # One partner of it.
         values = dict(**asdict(peer), entry_id=str(uuid4()), request=request, state="friend", since=now.isoformat(), added_by=OWN, name=None,
                       note=None, proposal_bot=None, asked_us=False, same_owner=True, display_name=None, key_changed=None, blocked_at=None,
                       nickname=prior.nickname if prior else None, remark=prior.remark if prior else None)
@@ -401,7 +402,10 @@ class OwnAvibes:
             return {row.slot: row.created_at for row in conn.execute(select(work).filter_by(**self.scope, kind=NAMES))}
 
     def content(self, conn, kind, body, letter_id) -> bytes:
-        _, name = grants._sender(conn)
+        n = mail_names.names.c
+        name = mail_names.writer(conn, "main") or conn.scalar(select(n.name).filter_by(closed_at=None, writes_from=True).order_by(n.since, n.name).limit(1))
+        if not name:
+            raise MailError("no_own_mailbox")
         return build_content(Content(name, name, "", mail._now().isoformat(), 0, letter_id, None, None, body, self.book.label, letter_id, None, type=kind))
 
     def told(self, peer: Peer, kind: str, settles: str) -> None:

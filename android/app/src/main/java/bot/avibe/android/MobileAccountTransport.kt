@@ -156,5 +156,14 @@ internal class MobileAccountTransport(private val cookies: CookieManager, privat
             .put("host", origin.host).put("url", origin.url).put("relationship", relationship)
             .put("owner_email", source.opt("owner_email") as? String ?: JSONObject.NULL)
             .put("available", source.getBoolean("available"))
+            .put("version", displayInstanceVersion(source.opt("version")) ?: JSONObject.NULL)
     }
+}
+
+// Keep optional display metadata out of the session's validity checks.
+private val unsafeVersionCharacters = Regex("[\\p{Cc}\\p{Cf}\\p{Cs}\\p{Zl}\\p{Zp}]")
+private val versionWhitespace = Regex("^[\\p{Zs}\\t\\n\\x0B\\f\\r\\u2028\\u2029\\uFEFF]+|[\\p{Zs}\\t\\n\\x0B\\f\\r\\u2028\\u2029\\uFEFF]+$")
+internal fun displayInstanceVersion(value: Any?): String? {
+    val version = (value as? String)?.replace(versionWhitespace, "") ?: return null
+    return version.takeIf { it.isNotEmpty() && it.length <= 80 && !unsafeVersionCharacters.containsMatchIn(it) }
 }

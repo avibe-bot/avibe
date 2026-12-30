@@ -37,6 +37,7 @@ from zoneinfo import ZoneInfo
 
 from config import paths
 from config.atomic_io import read_snapshot
+from config.json_time import parse_iso_datetime
 from modules.agents.catalog import (
     AGENT_BACKENDS,
     NATIVE_CLI_BACKENDS,
@@ -1574,7 +1575,7 @@ def _parse_cli_time_filter(value: str | None, *, field_name: str, help_command: 
         delta = timedelta(**{units[suffix]: int(amount)})
         return (datetime.now(timezone.utc) - delta).isoformat()
     try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        parsed = parse_iso_datetime(raw)
     except ValueError as exc:
         raise TaskCliError(
             f"{field_name} must be an ISO timestamp or a relative value like 30m, 6h, or 7d",
@@ -2873,7 +2874,7 @@ def _resolve_optional_message_input(
 
 
 def _normalize_run_at(value: str, timezone_name: str) -> str:
-    dt = datetime.fromisoformat(value)
+    dt = parse_iso_datetime(value)
     tz = ZoneInfo(timezone_name)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=tz)
@@ -13451,7 +13452,7 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
     That is another desktop Runtime, or this caller's own left in a login
     session other than the user's desktop session. Returns 0 to go on starting,
     3 when this start does not take the home over, and 2 when the superseded
-    Runtime may be left partly running.
+    Runtime has not released the service or UI.
     """
     from vibe import runtime
 
@@ -13490,11 +13491,28 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
     if result.refusal is not None:
         print(f"Refused to stop the {superseded}: {result.refusal}", file=sys.stderr)
         return 3
-    if result.failure is not None:
-        print(f"Failed to stop the {superseded}: {result.failure}", file=sys.stderr)
-        return 2
-    # Anything still running is not the superseded Runtime's; the start claims
-    # only what carries this Runtime's id.
+    if result.remaining:
+        # A scoped stop still reports every survivor. Only handover can
+        # proceed beside one: installers have a per-root lock and OpenCode
+        # adoption is scoped to a Runtime. For an unreadable child, rely
+        # on the service lock and UI record rather than guessing its role.
+        for item in result.remaining:
+            print(f"Desktop handover survivor: pid={item.pid} role={item.role} name={item.name!r}", file=sys.stderr)
+        blocked = (
+            any(item.role not in ("installer", "opencode", "unknown") for item in result.remaining)
+            or runtime.desktop_service_lock_presence() is not runtime.DesktopRuntimePresence.ABSENT
+            or not runtime.recorded_ui_is_gone(require_readable=True)
+        )
+        # The desktop host starts this with stderr on the null device. The last handover beside a survivor stays here.
+        with contextlib.suppress(OSError):
+            runtime.write_json(paths.get_runtime_dir() / "desktop-handover.json", {
+                "at": time.time(), "went_on": not blocked,
+                "survivors": [{"pid": item.pid, "role": item.role, "name": item.name} for item in result.remaining[:20]],
+            })
+        if blocked:
+            print(f"Failed to stop the {superseded}: {result.failure}", file=sys.stderr)
+            return 2
+    # Normal startup still claims the service and UI before reusing either.
     return 0
 
 
@@ -14548,6 +14566,8 @@ def _print_remote_status(result: dict) -> None:
         if direct.get("certificate_not_after"):
             print(f"  Direct certificate expiry: {direct['certificate_not_after']}")
         print(f"  Direct transport: {'running' if direct.get('transport_running') else 'stopped'}")
+    if link := result.get("login"):
+        print(f"  Sign-in: a link is waiting until {link['expires_at']}. See: vibe remote login --wait")
     binding_line = _REMOTE_BINDING_STATUS_LINES.get(result.get("binding_state"))
     if binding_line:
         print(f"  Binding: {binding_line}")
@@ -14876,7 +14896,13 @@ def _run_remote_pair(args, *, guided: bool) -> int:
             print("Run 'vibe remote' to restart setup.", file=sys.stderr)
         return 1
 
+    from vibe import remote_login_agent
+
     json_output = getattr(args, "json", False)
+    if remote_login_agent.still_runs():
+        if json_output:
+            _print_cli_payload("remote_pair", ok=False, error="sign_in_link_waiting", hint="Run 'vibe remote login --wait'.")
+        return 1
     if not json_output:
         print("Pairing this device with Avibe Cloud remote access...", flush=True)
     binding_reported = False
@@ -14937,19 +14963,45 @@ def cmd_remote_pair(args):
     return _run_remote_pair(args, guided=False)
 
 
+def cmd_remote_login(args):
+    from vibe import remote_login, remote_login_agent, remote_login_release
+
+    if not remote_login_release.awake():
+        print("To turn on remote access, run:\n  vibe remote", file=sys.stderr)
+        return 2
+    if getattr(args, "carry", False):
+        return remote_login_agent.carry()
+    if (named := getattr(args, "account", None)) is not None:
+        return remote_login_agent.start(named)
+    if getattr(args, "wait", False):
+        return remote_login_agent.wait()
+    if getattr(args, "cancel", False):
+        return remote_login_agent.cancel()
+    return remote_login.run()
+
+
 def cmd_remote_setup(args):
+    """Bare `vibe remote`: the guided pairing. Awake, it finishes a saved pairing and otherwise signs in."""
+    from vibe import remote_access, remote_login, remote_login_release
+
+    if remote_login_release.awake() and (not remote_access.pending_pairing_record_exists() or remote_login.state() == "unanswered"):
+        return cmd_remote_login(args)
     return _run_remote_pair(args, guided=True)
 
 
 def cmd_remote_rebind(args):
-    from vibe import remote_rebind
+    from vibe import remote_login_agent, remote_rebind
 
+    if remote_rebind._interactive() and remote_login_agent.still_runs():
+        return 1
     return remote_rebind.run()
 
 
 def cmd_remote_reset(args):
-    from vibe import remote_rebind
+    from vibe import remote_login_agent, remote_rebind
 
+    if remote_rebind._interactive() and remote_login_agent.still_runs():
+        return 1
     return remote_rebind.run_reset()
 
 
@@ -14994,6 +15046,10 @@ def cmd_remote_status(args):
             pass  # Keep the generic reset line.
     if binding_state in _REMOTE_BINDING_STATUS_LINES:
         result["binding_state"] = binding_state
+    from vibe import remote_login_agent
+
+    if link := remote_login_agent.waiting():
+        result["login"] = {"state": "waiting", "expires_at": link["expires_at"]}
     if getattr(args, "json", False):
         _print_cli_payload("remote_status", **result)
     else:
@@ -15046,12 +15102,18 @@ def cmd_remote_start(args):
 
 
 def cmd_remote_stop(args):
-    from vibe import remote_access
+    from vibe import remote_access, remote_login_agent
 
+    # The person's word, not that of whatever Avibe started: that has no say over a link.
+    unsettled = not remote_login_agent._inside_avibe() and remote_login_agent.still_runs()
     result = remote_access.stop()
+    if unsettled:  # What still runs may bind this computer and turn it on after us: not a finished stop.
+        print(remote_login_agent.TEXT["stop_again"], file=sys.stderr)
+        if result.get("ok"):
+            result = {**result, "ok": False, "error": "sign_in_link_waiting"}
     if getattr(args, "json", False):
         _print_cli_payload("remote_stop", **result)
-    else:
+    elif result.get("error") != "sign_in_link_waiting":  # That one is said above.
         if result.get("ok"):
             print("Remote access tunnel stopped." if result.get("stopped") else "Remote access tunnel is already stopped.")
         else:
@@ -15699,8 +15761,8 @@ def cmd_upgrade():
     print(f"Using {plan.method}: {' '.join(plan.command)}")
     runtime_was_running = _runtime_process_was_running()
     if runtime_was_running:
-        from vibe.restart_supervisor import remote_upgrade_refusal
-        if refusal := remote_upgrade_refusal(current_vibe_path):
+        from vibe.restart_supervisor import remote_restart_refusal
+        if refusal := remote_restart_refusal():
             print(refusal['message'], file=sys.stderr)
             return 3
 
@@ -16511,14 +16573,23 @@ def _ensure_model_hub_engine_during_prepare(
 ) -> dict:
     """Stage/repair required CPA files without making upgrade success depend on it."""
     from vibe import api
+    from vibe.model_hub_runtime.installer import EngineRuntimeManager
 
     try:
-        return api.ensure_model_hub_engine_installed(
+        result = api.ensure_model_hub_engine_installed(
             force=force,
             offline=True if offline else None,
         )
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "message": str(exc)}
+    if result.get("ok"):
+        try:
+            # An older Avibe that still runs, or one that was stopped, has kept its own engine above. The
+            # installer calls this before it starts the new version, whose engine is to be here by then.
+            EngineRuntimeManager(offline=True if offline else None).fetch_packaged_archive()
+        except Exception:  # noqa: BLE001
+            logger.warning("The engine of this version could not be fetched beforehand", exc_info=True)
+    return result
 
 
 def cmd_restart():
@@ -17074,6 +17145,27 @@ def build_parser(*, account_browser: bool = False):
         metavar="[command]",
     )
 
+    from vibe.remote_login import TEXT as _login_text
+
+    # No ``help``: the list of commands does not name it while it sleeps.
+    remote_login_parser = remote_subparsers.add_parser(
+        "login",
+        description=_login_text["description"],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        error_help_command="vibe remote login --help",
+    )
+    login_way = remote_login_parser.add_mutually_exclusive_group()
+    login_way.add_argument(
+        "--account", metavar="EMAIL",
+        help=(
+            "For an Agent outside Avibe: print the link and return. Ask the user which avibe.bot account to use; do not "
+            "guess it or take it from git or a file. Only that account can then bind the computer"
+        ),
+    )
+    login_way.add_argument("--wait", action="store_true", help="Wait for that link and say how it ended")
+    login_way.add_argument("--cancel", action="store_true", help="End the link that is waiting")
+    login_way.add_argument("--carry", action="store_true", help=argparse.SUPPRESS)
+
     remote_pair_parser = remote_subparsers.add_parser(
         "pair",
         help="Pair with a one-time pairing key from avibe.bot",
@@ -17494,9 +17586,9 @@ def build_parser(*, account_browser: bool = False):
 
     bot_update_parser = bot_subparsers.add_parser(
         "update",
-        help="Change a Bot's display name or avatar",
+        help="Change a Bot's display name, avatar, or voice",
         description=(
-            "Change a Bot's display name or emoji avatar. Change its role, model, or instructions with "
+            "Change a Bot's display name, emoji avatar, or the voice that reads its answers aloud. Change its role, model, or instructions with "
             "`vibe agent update`. Bots are listed by recent use, so there is no position to set."
         ),
         error_help_command="vibe bot update --help",
@@ -17504,6 +17596,13 @@ def build_parser(*, account_browser: bool = False):
     bot_update_parser.add_argument("handle", help="Bot handle")
     bot_update_parser.add_argument("--name", help="New display name")
     add_avatar_args(bot_update_parser, clear=True)
+    from core.bot_voices import BOT_VOICES
+
+    bot_update_parser.add_argument(
+        "--voice", choices=(*BOT_VOICES, "default"), metavar="VOICE",
+        help="Voice on voice hardware: " + "; ".join(f"{voice} ({words})" for voice, words in BOT_VOICES.items())
+        + "; or 'default'",
+    )
     _add_json_noop(bot_update_parser)
 
     bot_remove_parser = bot_subparsers.add_parser(
@@ -17746,7 +17845,7 @@ def build_parser(*, account_browser: bool = False):
     who_add.add_argument('--say', required=True, metavar='TEXT', help='One sentence for your user and the other side, at most 100 characters.')
     who_remove = who_commands.add_parser(
         'remove',
-        help='Take back a friend request you proposed.',
+        help='Take back somebody you proposed for the contacts.',
         error_help_command='vibe who remove --help',
     )
     who_remove.add_argument('address', metavar='ADDRESS', help='Address on another Avibe, for example qa@harbor')
@@ -19536,6 +19635,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("remote", "status"): "member",
     ("remote", "start"): "member",
     ("remote", "stop"): "member",
+    ("remote", "login"): "owner",
     ("remote", "pair"): "owner",
     ("remote", "rebind"): "owner",
     ("remote", "reset"): "owner",
@@ -20119,6 +20219,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
     if args.command == "remote":
         if args.remote_command is None:
             sys.exit(cmd_remote_setup(args))
+        if args.remote_command == "login":
+            sys.exit(cmd_remote_login(args))
         if args.remote_command == "pair":
             sys.exit(cmd_remote_pair(args))
         if args.remote_command == "rebind":

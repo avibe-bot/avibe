@@ -14,15 +14,21 @@ export type Passage = { text: string; nth: number };
 const NOT_WORDS = '[data-not-words], [data-message-quote]:not(blockquote), [data-message-marks], [data-message-beside], [data-word-marks], [data-since-line], .bot-avatar, .sr-only, button';
 /** What the message itself quotes are its words too, but nobody means them who quotes from it. */
 const NOT_MEANT = `${NOT_WORDS}, blockquote[data-message-quote]`;
-const CHIP = '[data-bot-mention], [data-agent-mention], [data-session-mention], [data-citation-label]';
-const MENTION = /([@#])<(?:(?:agent|bot):)?([^<>]+)>/g;
+const CHIP = '[data-bot-mention], [data-agent-mention], [data-mail-mention], [data-session-mention], [data-citation-label]';
+const MENTION = /([@#])<(?:(?:agent|bot|mail):)?([^<>]+)>/g;
 const SILENT = /[\s|]/;
 
 /** A mention or a source as the message writes it. */
 export function writtenOf(chip: HTMLElement): string {
-  const { botMention, agentMention, sessionMention, citationLabel } = chip.dataset;
+  const { botMention, agentMention, mailMention, sessionMention, citationLabel } = chip.dataset;
   if (citationLabel) return citationLabel;
-  return botMention ? `@<bot:${botMention}>` : agentMention ? `@<agent:${agentMention}>` : `#<${sessionMention}>`;
+  return botMention
+    ? `@<bot:${botMention}>`
+    : agentMention
+      ? `@<agent:${agentMention}>`
+      : mailMention
+        ? `@<mail:${mailMention}>`
+        : `#<${sessionMention}>`;
 }
 
 /** Written words one by one: letters, and mentions by the name they are kept under, for an Agent may be called in capitals. */

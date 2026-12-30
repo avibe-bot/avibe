@@ -31,7 +31,6 @@ export type SessionInfo =
       capabilities?: InstanceCapabilities;
       author_id?: string | null;
       revise_latest?: boolean;
-      topic_list?: boolean;
       letters?: boolean;
     }
   | { remote: true; authenticated: false; authorization_refresh_required?: boolean }
@@ -61,8 +60,6 @@ export type SessionInfo =
       access_digest?: string;
       /** True when the instance owner enabled the experimental revise-latest switch. */
       revise_latest?: boolean;
-      /** True when the instance owner enabled the experimental topic-list switch. */
-      topic_list?: boolean;
       /** True when this reader is the owner and letters are released, paired or not. */
       letters?: boolean;
     };
@@ -119,7 +116,6 @@ export const normalizeSessionInfo = (value: unknown): SessionInfo => {
       capabilities: OWNER_INSTANCE_CAPABILITIES,
       ...authorIdField(value.author_id),
       ...(value.revise_latest === true ? { revise_latest: true } : {}),
-      ...(value.topic_list === true ? { topic_list: true } : {}),
       ...(value.letters === true ? { letters: true } : {}),
     };
   }
@@ -177,7 +173,6 @@ export const normalizeSessionInfo = (value: unknown): SessionInfo => {
       : {}),
     ...(typeof value.access_digest === 'string' && value.access_digest ? { access_digest: value.access_digest } : {}),
     ...(value.revise_latest === true ? { revise_latest: true } : {}),
-    ...(value.topic_list === true ? { topic_list: true } : {}),
     ...(value.letters === true ? { letters: true } : {}),
   };
 };

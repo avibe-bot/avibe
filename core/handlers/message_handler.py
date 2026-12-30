@@ -1118,17 +1118,19 @@ class MessageHandler(BaseHandler):
 
     def _builtin_vibey_available(self) -> bool:
         """Whether a continuation on Vibey could run now: its built-in Agent exists and
-        the Model Hub supplies it a model (the same answer a Vibey turn starts from).
+        the Model Hub supplies it a model (the same check the continuation click makes).
         Blocking. A problem with Vibey's own selected model is not predicted here: the
         continuation then ends with Vibey's own notice, which says what to fix."""
-        from modules.agents.model_hub import hub_supply_refusal
+        from config.v2_config import hub_supply_block
 
         store = getattr(self.controller, "vibe_agent_store", None)
         getter = getattr(store, "get_builtin_default_agent_for_backend", None)
         if not callable(getter):
             return False
         try:
-            return getter("vibey") is not None and hub_supply_refusal(self.controller, "vibey", self._get_lang()) is None
+            hub_store = getattr(getattr(self.controller, "model_hub_service", None), "store", None)
+            hub = hub_store.load() if hub_store is not None else None
+            return getter("vibey") is not None and hub_supply_block("vibey", hub) is None
         except Exception:
             logger.debug("Could not resolve whether Vibey can run", exc_info=True)
             return False
@@ -1776,6 +1778,7 @@ class MessageHandler(BaseHandler):
             workbench_owner=is_workbench_owner(context.platform, context.user_id, metadata),
             voice=is_voice_input(metadata),
             surface=surface,
+            original_hardware_input=spec.get("original_hardware_input") is True,
             replies=OwnerReply.batch(spec.get('owner_reply_facts')) if context.platform == 'avibe' else (),
             source=source_label(metadata, context.platform),
             room=spec.get("room_input"),
@@ -2019,7 +2022,7 @@ class MessageHandler(BaseHandler):
             )
 
     async def _handle_inline_stop(self, context: MessageContext) -> bool:
-        """Route inline 'stop' messages to the active agent."""
+        """Return whether the inline command was consumed, not whether a Turn stopped."""
         return await self._run_bounded_room_stop(context, self._handle_inline_stop_inner(context), timeout_result=True)
 
     async def _handle_inline_stop_inner(self, context: MessageContext) -> bool:
@@ -2083,7 +2086,7 @@ class MessageHandler(BaseHandler):
                 code = result.get("code") if isinstance(result, dict) else None
                 if code == "not_in_flight":
                     await self._say_stop(context, f"ℹ️ {self._t('command.stop.noActiveSession')}")
-                    return False
+                    return True
                 reason = result.get("reason") if isinstance(result, dict) else None
                 backend = result.get("backend") if isinstance(result, dict) else None
                 logger.warning(
@@ -2126,7 +2129,7 @@ class MessageHandler(BaseHandler):
                     if state is not None:
                         state.closed = True
                     await self._handle_missing_agent(context, agent_name)
-                return False
+                return True
             if not handled:
                 from modules.agents.service import STALE_STOP_REASONS
 
@@ -2134,7 +2137,7 @@ class MessageHandler(BaseHandler):
                     await self._say_stop_failed(context, agent_name)
                 else:
                     await self._say_stop(context, f"ℹ️ {self._t('command.stop.noActiveSession')}")
-            return handled
+            return True
         except Exception as e:
             logger.error(f"Error handling inline stop: {e}", exc_info=True)
             try:

@@ -327,8 +327,14 @@ const rowsOf = (text: string) => screen.queryAllByText(text).map((node) => node.
 // The rows a quick-reply answer draws, apart from the agent message its buttons sit in.
 const answerRows = (text: string) => rowsOf(text).filter((row) => row && row.getAttribute('data-message-id') !== 'm1');
 const sendingRows = () => document.querySelectorAll('[aria-busy="true"][data-message-id]');
+/** As the server tells of a message that it has and that waits. */
+const ARRIVED = { seen_at: '2026-11-12T09:00:00.000000Z', seen_waits: true };
+/** The messages of the chat that wear the eyes. */
+const eyesOn = () => Array.from(document.querySelectorAll('[data-seen-sign]'), (each) => (
+  each.closest('[data-own-bubble]')!.querySelector('p, [data-message-text]')?.textContent ?? each.closest('[data-own-bubble]')!.textContent));
 
 beforeEach(() => {
+  vi.stubGlobal('CSS', { escape: (value: string) => value });
   for (const name of ['ResizeObserver', 'IntersectionObserver']) {
     vi.stubGlobal(name, class {
       observe() {}
@@ -797,10 +803,43 @@ describe('ChatPage optimistic send', () => {
     expect(mocks.api.recoverSessionDraftAfterRejectedSend).toHaveBeenCalledWith(SESSION);
   });
 
-  it('keeps a message the server holds until it can hand it over in the chat, says so when it lasts, and never in the queue', async () => {
+  it('says of a message the server has not answered for a while that it has not arrived, and shows the eyes once it has', async () => {
     await openChat();
     const { post, result } = send('while nobody is there');
-    const held = serverRow(post, 'd1', { type: null as never, state: 'reserved' });
+    const [row] = rowsOf('while nobody is there');
+    expect(row!.getAttribute('aria-busy')).toBe('true');
+    expect([eyesOn(), document.querySelector('[data-undelivered]')]).toEqual([[], null]);
+    await waitFor(() => expect(document.querySelector('[data-undelivered]')).toBeTruthy(), { timeout: 7_000 });
+    const held = serverRow(post, 'd1', { type: null as never, state: 'reserved', ...ARRIVED });
+    const read = deferred<{ queued: WorkbenchMessage[] }>();
+    mocks.api.listSessionQueue.mockReturnValue(read.promise);
+    await act(async () => post.reply.resolve(Response.json({ ...held, queued: true, dispatch_pending: true })));
+    await act(async () => result);
+    // From the answer itself, before anything else was read.
+    expect([eyesOn(), row!.getAttribute('aria-busy'), document.querySelector('[data-undelivered]')]).toEqual([['while nobody is there'], null, null]);
+    await act(async () => read.resolve({ queued: [held] }));
+    expect(eyesOn()).toEqual(['while nobody is there']);
+    expect(rowsOf('while nobody is there')).toEqual([row]);
+  }, 12_000);
+
+  it('has the eyes on his last message alone, wherever it waits', async () => {
+    await openChat();
+    const mine = message('u1', 'first', { type: 'user', author: 'user', source: 'user', seen_at: '2026-11-12T08:00:00.000000Z' });
+    act(() => mocks.events!.onMessageNew(mine));
+    expect(eyesOn()).toEqual(['first']);
+    const queued = message('d1', 'second', { type: 'queued', author: 'user', source: 'user', state: 'queued', ...ARRIVED });
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [queued] });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    expect([eyesOn(), document.querySelector('[data-queue-row] [data-seen-in-row]') !== null]).toEqual([[], true]);
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    expect(eyesOn()).toEqual(['first']);
+  });
+
+  it('keeps a message the server holds until it can hand it over in the chat, and never in the queue', async () => {
+    await openChat();
+    const { post, result } = send('while nobody is there');
+    const held = serverRow(post, 'd1', { type: null as never, state: 'reserved', ...ARRIVED });
     mocks.api.listSessionQueue.mockResolvedValue({ queued: [held] });
     await act(async () => post.reply.resolve(Response.json({ id: 'd1', delivery_id: 'd1', state: 'reserved', delivery_state: 'reserved', queued: true, dispatch_pending: true })));
     await act(async () => result);
@@ -810,15 +849,98 @@ describe('ChatPage optimistic send', () => {
     expect(rows()).toHaveLength(1);
     // Nothing works on it yet.
     expect(mocks.composer!.busy).toBe(false);
-    await waitFor(() => expect(document.querySelector('[data-undelivered]')).toBeTruthy(), { timeout: 7_000 });
-    expect(rows()).toHaveLength(1);
+    await new Promise((done) => setTimeout(done, 5_200));
+    expect([rows().length, eyesOn(), document.querySelector('[data-undelivered]')]).toEqual([1, ['while nobody is there'], null]);
 
-    // Handed over: the row it becomes takes its place, and the mark goes, also before the queue is read again.
+    // Handed over: the row it becomes takes its place, also before the queue is read again.
     act(() => mocks.events!.onMessageNew(serverRow(post, 'm77')));
     expect(rows()).toHaveLength(1);
     expect(rows()[0]!.getAttribute('data-message-id')).toBe('m77');
     expect(document.querySelector('[data-undelivered]')).toBeNull();
   }, 12_000);
+
+  // Owner, 2026-12-30: it queues, and he is not to notice.
+  it('keeps a message that met a Turn just ending in the chat, and never in the queue', async () => {
+    await openChat();
+    const { post, result } = send('one more thing');
+    const queued = serverRow(post, 'd1', { type: null as never, state: 'queued', next_turn: true });
+    const read = deferred<{ queued: WorkbenchMessage[] }>();
+    mocks.api.listSessionQueue.mockReturnValue(read.promise);
+    const strip = () => document.querySelector('[data-queue-batch]');
+    const inChat = () => rowsOf('one more thing').filter((row) => row !== null);
+    // Neither from the answer to the send, nor from the queue read after it.
+    await act(async () => post.reply.resolve(Response.json({ ...queued, queued: true }, { status: 202 })));
+    await act(async () => result);
+    expect([strip(), inChat().length]).toEqual([null, 1]);
+    await act(async () => read.resolve({ queued: [queued] }));
+    expect([strip(), inChat().length]).toEqual([null, 1]);
+    expect(document.querySelector('[data-undelivered]')).toBeNull();
+
+    // The next Turn has begun without it: now it waits, and the queue says so.
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [{ ...queued, next_turn: undefined }] });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    expect(strip()?.textContent).toContain('one more thing');
+    expect(inChat()).toHaveLength(0);
+  });
+
+  // The queue no longer lists it once the Turn has it, and its Message comes only when the Agent has begun.
+  it.each(['message', 'read'])('keeps such a message in its place until the chat shows it (%s), also on a page that did not send it', async (by) => {
+    await openChat();
+    const queued = message('d1', 'one more thing', { type: null as never, author: 'user', source: 'user', state: 'queued', next_turn: true });
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [queued] });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    const inChat = () => rowsOf('one more thing').filter((row) => row !== null);
+    expect(inChat()).toHaveLength(1);
+    const place = inChat()[0];
+
+    const tail = deferred<unknown>();
+    mocks.api.listSessionMessages.mockReturnValue(tail.promise);
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    expect(inChat()).toEqual([place]);
+
+    const taken = message('d1', 'one more thing', { type: 'user', author: 'user', source: 'user' });
+    if (by === 'message') act(() => mocks.events!.onMessageNew(taken));
+    else await act(async () => tail.resolve({ messages: [message('m1', 'earlier answer'), taken], next_before_id: null }));
+    expect(inChat()).toHaveLength(1);
+  });
+
+  it('shows two of them once when the Turn took them as one message, and the read of the chat failed', async () => {
+    await openChat();
+    const two = ['d1', 'd2'].map((id, index) => message(id, ['first of two', 'second of two'][index], {
+      type: null as never, author: 'user', source: 'user', state: 'queued', next_turn: true, metadata: { client_message_id: `c${id}` }, ...(index ? ARRIVED : {}),
+    }));
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: two });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    mocks.api.listSessionMessages.mockRejectedValue(new Error('Failed to fetch'));
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
+    // Two reads of the queue land before the page has drawn once.
+    await act(async () => {
+      mocks.events!.onQueueUpdated({ session_id: SESSION });
+      mocks.events!.onQueueUpdated({ session_id: SESSION });
+    });
+    expect(screen.getAllByText('first of two')).toHaveLength(1);
+    expect(screen.getAllByText('second of two')).toHaveLength(1);
+    expect(eyesOn()).toEqual(['second of two']);
+
+    act(() => mocks.events!.onMessageNew(message('d1', 'first and second', {
+      type: 'user', author: 'user', source: 'user', metadata: { client_message_id: 'cd1', merged_delivery_ids: ['topic:d1', 'topic:d2'] }, ...ARRIVED,
+    })));
+    expect(eyesOn()).toEqual(['first and second']);
+    expect(screen.queryByText('first of two')).toBeNull();
+    expect(screen.queryByText('second of two')).toBeNull();
+  });
+
+  it('lets such a message go when the chat turns out not to have it', async () => {
+    await openChat();
+    const queued = message('d1', 'one more thing', { type: null as never, author: 'user', source: 'user', state: 'queued', next_turn: true });
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [queued] });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
+    mocks.api.listSessionMessages.mockResolvedValue({ messages: [message('m1', 'earlier answer')], next_before_id: null });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    await waitFor(() => expect(screen.queryByText('one more thing')).toBeNull());
+  });
 
   it('leaves a Turn alone that started before the answer said that the message waits', async () => {
     await openChat();
@@ -1138,11 +1260,14 @@ describe('ChatPage send while the agent is busy', () => {
     const { post, result } = send('do this next');
     const row = queueRowsOf('do this next')[0];
 
-    await act(async () => post.reply.resolve(Response.json(queuedAnswer(post), { status: 201 })));
+    expect(row.className).toContain('opacity-60');
+    await act(async () => post.reply.resolve(Response.json({ ...queuedAnswer(post), ...ARRIVED }, { status: 201 })));
     await act(async () => result);
     expect(queueRowsOf('do this next')).toEqual([row]);
+    // The server has it: pale no more, and the eyes stand, before the queue was read.
+    expect([row.className.includes('opacity-60'), row.querySelector('[data-seen-in-row]') !== null]).toEqual([false, true]);
 
-    await act(async () => queueRead.resolve({ queued: [serverRow(post, 'q1', { type: 'queued', state: 'queued' })] }));
+    await act(async () => queueRead.resolve({ queued: [serverRow(post, 'q1', { type: 'queued', state: 'queued', ...ARRIVED })] }));
     // The same element, now the server's row: no remount, no reorder, one row.
     expect(queueRowsOf('do this next')).toEqual([row]);
     expect(row.getAttribute('aria-busy')).toBe('false');
@@ -1366,6 +1491,26 @@ describe('ChatPage send while the agent is busy', () => {
     expect(transcriptRowsOf('sent before empty 202')[0]?.getAttribute('aria-busy')).toBeNull();
   });
 
+  // Its answer shows the send alone. The Turn took it with the one before it, as one message.
+  it.each(['stream', 'read'])('does not take a claimed answer for the message it becomes (%s)', async (by) => {
+    await seededChat();
+    const tail = deferred<{ messages: WorkbenchMessage[]; next_after_id: string | null }>();
+    mocks.api.listSessionMessages.mockReturnValue(tail.promise);
+    const { post, result } = send('second of two');
+    await act(async () => post.reply.resolve(Response.json(serverRow(post, 'd2', { state: 'claimed', queued: false } as never), { status: 202 })));
+    await act(async () => result);
+    expect(transcriptRowsOf('second of two')).toHaveLength(1);
+    expect(document.querySelector('[data-queue-batch]')).toBeNull();
+
+    const merged = message('d1', 'first and second', {
+      type: 'user', author: 'user', source: 'user', metadata: { client_message_id: 'c1', merged_delivery_ids: ['d1', 'd2'] },
+    });
+    if (by === 'stream') act(() => mocks.events!.onMessageNew(merged));
+    await act(async () => tail.resolve({ messages: [message('m1', 'cached answer'), merged], next_after_id: null }));
+    expect(screen.getAllByText('first and second')).toHaveLength(1);
+    expect(screen.queryByText('second of two')).toBeNull();
+  });
+
   it('never replaces an already-streamed user row with an empty 202 POST answer', async () => {
     await seededChat();
     const tailRead = deferred<{ messages: WorkbenchMessage[]; next_after_id: string | null }>();
@@ -1433,14 +1578,14 @@ describe('ChatPage send in an ordinary Session with the steer setting', () => {
     expect(row).toBeTruthy();
     expect(queueRowsOf('also check the tests')).toHaveLength(0);
 
-    const steering = serverRow(post, 'q1', { type: 'queued', state: 'pending_steer' });
+    const steering = serverRow(post, 'q1', { type: 'queued', state: 'pending_steer', ...ARRIVED });
     mocks.api.listSessionQueue.mockResolvedValue({ queued: [steering] });
     await act(async () => post.reply.resolve(Response.json({ ...steering, queued: true }, { status: 201 })));
     await act(async () => result);
     await act(async () => queueRead.resolve({ queued: [steering] }));
     await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
     expect(rowsOf('also check the tests')).toEqual([row]);
-    expect(row!.getAttribute('aria-busy')).toBe('true');
+    expect([row!.getAttribute('aria-busy'), eyesOn()]).toEqual([null, ['also check the tests']]);
     expect(queueRowsOf('also check the tests')).toHaveLength(0);
   });
 
@@ -1493,7 +1638,7 @@ describe("ChatPage send in a Bot's conversation", () => {
       expect(queueRowsOf('also check the tests')).toHaveLength(0);
 
       // The server answers a steer as queued (core/internal_server.py), in a steering state.
-      const steering = serverRow(post, 'q1', { type: 'queued', state: 'pending_steer', session_id: BOT_SESSION });
+      const steering = serverRow(post, 'q1', { type: 'queued', state: 'pending_steer', session_id: BOT_SESSION, ...ARRIVED });
       const answer = async () => {
         await act(async () => post.reply.resolve(Response.json({ ...steering, queued: true }, { status: 201 })));
         await act(async () => result);
@@ -1505,8 +1650,12 @@ describe("ChatPage send in a Bot's conversation", () => {
       mocks.api.listSessionQueue.mockResolvedValue({ queued: [steering] });
       if (order === 'answer first') { await answer(); await read(); } else { await read(); await answer(); }
       expect(transcriptRowsOf('also check the tests')).toEqual([row]);
-      expect(row.getAttribute('aria-busy')).toBe('true');
+      expect([row.getAttribute('aria-busy'), eyesOn()]).toEqual([null, ['also check the tests']]);
       expect(queueRowsOf('also check the tests')).toHaveLength(0);
+      // What the partner says meanwhile stands below it, and does not move it.
+      act(() => mocks.events!.onMessageNew(message('m2', 'about something else', { session_id: BOT_SESSION, created_at: '2099-01-01T00:00:00Z' })));
+      expect(row.compareDocumentPosition(screen.getByText('about something else'))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      expect(eyesOn()).toEqual(['also check the tests']);
 
       // The Turn took it: its Message keeps the Delivery's id.
       act(() => mocks.events!.onMessageNew(serverRow(post, 'q1', { session_id: BOT_SESSION })));

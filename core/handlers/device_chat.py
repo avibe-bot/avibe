@@ -21,6 +21,7 @@ from core.agent_core.ai.registry import create_adapter
 from core.agent_core.ai.provider import ModelRequest
 from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import AssistantMessage, TextBlock, ThinkingBlock, UserMessage
+from core.device_farewell import is_farewell
 
 LEGACY_POLICY = "device_chat_only_v1"
 POLICY = "device_voice_chat_v2"
@@ -40,6 +41,10 @@ class ToolsForbidden(ValueError):
 
 class ConsultationFailed(ValueError):
     """A failed Vibey answer keeps the existing terminal sentence-path semantics."""
+
+
+class ChatStreamInterrupted(ConsultationFailed):
+    """An isolated Responses reply stopped after text had begun streaming."""
 
 
 def identifier(value: object) -> str:
@@ -231,7 +236,7 @@ class DeviceChat:
         conversation, record = self.fallback_record(conversation_id, request_id)
         record.update(input=text, route="fallback", fallback=True)
         words = re.sub(r"[\s。！？,.!?，、…]", "", text)
-        if not words or words == "先不聊了":
+        if not words or is_farewell(text):
             record.update(status="farewell" if words else "not_heard", output="",
                           playback_status="pending" if record["segments"] else "not_played")
         await self._save(conversation)
@@ -327,6 +332,8 @@ class DeviceChat:
                     self, {"conversation_id": conversation_id, "request_id": request_id, "text": question},
                     projected, generate=generate,
                 )
+            except ChatStreamInterrupted:
+                raise
             except Exception:
                 raise ConsultationFailed("device_chat_unavailable") from None
 
@@ -376,7 +383,7 @@ class DeviceChat:
             conversation.messages.extend([("user", text), ("assistant", record["output"])])
             conversation.messages = conversation.messages[-16:]
             words = re.sub(r"[\s。！？,.!?，、…]", "", text)
-            outcome = "farewell" if words == "先不聊了" else "played" if words else "not_heard"
+            outcome = "farewell" if is_farewell(text) else "played" if words else "not_heard"
             return {"request_id": request_id, "outcome": outcome}
         except ConsultationFailed:
             record["status"] = "refused"
@@ -424,7 +431,7 @@ class DeviceChat:
             conversation.messages.extend([("user", text), ("assistant", answer)])
             conversation.messages = conversation.messages[-16:]
             return answer
-        except ToolsForbidden:
+        except (ToolsForbidden, ChatStreamInterrupted):
             raise
         except Exception:
             # Provider/config errors never expose credentials or response bodies.
@@ -476,6 +483,9 @@ class DeviceChat:
                     if isinstance(event, (ToolCallStart, ToolCallDelta)):
                         raise ToolsForbidden("device_chat_tools_forbidden")
                     if isinstance(event, ProviderError):
+                        if (on_text is not None and streamed_chars and endpoint.protocol == "openai_responses"
+                                and event.kind in {"interrupted", "network", "overloaded"}):
+                            raise ChatStreamInterrupted("chat_interrupted")
                         raise ValueError("device_chat_response_refused")
                     if isinstance(event, TextDelta) and event.delta:
                         streamed_chars += len(event.delta)

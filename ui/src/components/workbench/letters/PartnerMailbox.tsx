@@ -33,7 +33,7 @@ export interface PartnerMailboxProps {
   bot: string;
   /** Optional display name; falls back to `useBots()` and then `bot`. */
   partnerName?: string;
-  /** Optional SPA navigator for settings links ("改名字", "去配对"). */
+  /** Optional SPA navigator for settings links ("改名字", "去绑定"). */
   onNavigate?: (href: string) => void;
 }
 

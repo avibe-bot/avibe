@@ -1,7 +1,11 @@
+import { takeSound } from './oneSound';
 import { appVoiceEnabled } from './appVoice';
 import { hasNativeVoiceCapture } from './native';
 
 export const VOICE_SEGMENT_MS = 60_000;
+/** Shorter WAV segment length once realtime streaming has permanently failed, so fallback
+ *  uploads run in parallel while the user is still speaking instead of waiting until release. */
+export const VOICE_FALLBACK_SEGMENT_MS = 15_000;
 export const VOICE_TRANSCRIPTION_CONCURRENCY = 2;
 /** After a release, no new automatic attempt starts this long after the first one: the take is
  *  then left for the user to retry, its audio kept, instead of 「正在整理」 waiting on a network
@@ -51,17 +55,37 @@ export type VoiceCaptureClaim = {
 type ActiveVoiceCapture = {
   token: symbol;
   finish: () => void;
+  closeChannel?: () => void;
+};
+
+type VoiceCaptureBroadcastMessage = {
+  type: 'claim';
+  at: number;
+  id: string;
+  echo?: boolean;
 };
 
 let activeVoiceCapture: ActiveVoiceCapture | null = null;
 const VOICE_CAPTURE_LOCK = 'avibe.voice-capture';
+let broadcastClaimSeq = 0;
+let lastSeenBroadcastAt = 0;
+
+const newBroadcastClaimId = (): string => {
+  broadcastClaimSeq += 1;
+  const rand = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
+  return `${broadcastClaimSeq.toString(36)}-${rand}`;
+};
 
 /**
  * Give the newest explicit voice action sole ownership of the browser mic.
  * Replacing an owner asks it to finish first, preserving captured speech while
  * preventing hidden Chat and Show Page recorders from running concurrently.
+ * Across windows, uses Web Locks when available and falls back to
+ * BroadcastChannel when Web Locks is absent (e.g. WebKit Lockdown Mode).
  */
 export const claimVoiceCapture = (finish: () => void): VoiceCaptureClaim => {
+  // What sounds must not be heard as his words.
+  takeSound();
   const token = Symbol('voice-capture');
   let finished = false;
   const finishOnce = () => {
@@ -74,11 +98,25 @@ export const claimVoiceCapture = (finish: () => void): VoiceCaptureClaim => {
     }
   };
   const previous = activeVoiceCapture;
-  activeVoiceCapture = { token, finish: finishOnce };
+  const entry: ActiveVoiceCapture = { token, finish: finishOnce };
+  activeVoiceCapture = entry;
+  previous?.closeChannel?.();
   previous?.finish();
   let released = false;
   let revoked = false;
   let releaseLock: (() => void) | null = null;
+  let channel: BroadcastChannel | null = null;
+  const closeChannel = () => {
+    if (!channel) return;
+    const target = channel;
+    channel = null;
+    try {
+      target.onmessage = null;
+      target.close();
+    } catch {
+      // Best-effort channel cleanup.
+    }
+  };
   let resolveReady!: () => void;
   let rejectReady!: (error: unknown) => void;
   const ready = new Promise<void>((resolve, reject) => {
@@ -88,8 +126,50 @@ export const claimVoiceCapture = (finish: () => void): VoiceCaptureClaim => {
   // A claim can be replaced before its caller reaches the microphone step.
   // The caller still observes the rejection when it awaits ready.
   void ready.catch(() => undefined);
-  const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+  const locks = typeof navigator !== 'undefined' && typeof navigator.locks?.request === 'function'
+    ? navigator.locks
+    : undefined;
   if (!locks) {
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        const claimId = newBroadcastClaimId();
+        const claimAt = Math.max(Date.now(), lastSeenBroadcastAt + 1);
+        lastSeenBroadcastAt = claimAt;
+        channel = new BroadcastChannel(VOICE_CAPTURE_LOCK);
+        entry.closeChannel = closeChannel;
+        channel.onmessage = (event: MessageEvent<unknown>) => {
+          if (released || revoked) return;
+          const message = event.data as Partial<VoiceCaptureBroadcastMessage> | null;
+          if (!message || message.type !== 'claim' || typeof message.id !== 'string' || typeof message.at !== 'number') {
+            return;
+          }
+          if (message.id === claimId) return;
+          if (message.at > lastSeenBroadcastAt) lastSeenBroadcastAt = message.at;
+          // Strict total order on (at, id) regardless of delivery delay, so two
+          // overlapping claims never both revoke even if messages arrive late.
+          const incomingWins =
+            message.at > claimAt
+            || (message.at === claimAt && message.id > claimId);
+          if (incomingWins) {
+            revoked = true;
+            closeChannel();
+            if (activeVoiceCapture?.token === token) activeVoiceCapture = null;
+            finishOnce();
+          } else if (!message.echo) {
+            // Simultaneous tie won by this claim: re-announce once so the loser
+            // yields even if it opened its channel after our initial broadcast.
+            try {
+              channel?.postMessage({ type: 'claim', at: claimAt, id: claimId, echo: true });
+            } catch {
+              // Channel already closed.
+            }
+          }
+        };
+        channel.postMessage({ type: 'claim', at: claimAt, id: claimId });
+      } catch {
+        closeChannel();
+      }
+    }
     resolveReady();
   } else {
     const lockHold = new Promise<void>((resolve) => {
@@ -121,6 +201,7 @@ export const claimVoiceCapture = (finish: () => void): VoiceCaptureClaim => {
     release: () => {
       if (released) return;
       released = true;
+      closeChannel();
       if (activeVoiceCapture?.token === token) activeVoiceCapture = null;
       releaseLock?.();
     },

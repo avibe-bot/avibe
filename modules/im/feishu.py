@@ -1604,10 +1604,8 @@ class FeishuBot(BaseIMClient):
 
             user_id = sender_id.get("open_id", "")
             chat_id = message.get("chat_id", "")
-            message_id = message.get("message_id", "")
+            root_id = message.get("root_id", "")
             msg_type = message.get("message_type", "text")
-            root_id = message.get("root_id", "")  # thread parent
-            parent_id = message.get("parent_id", "")
 
             # Parse message content
             content_str = message.get("content", "{}")
@@ -1629,16 +1627,25 @@ class FeishuBot(BaseIMClient):
 
             # Extract @mentions from text and clean them
             mentions = message.get("mentions") or []
+            for mention in mentions:
+                text = text.replace(mention.get("key", ""), "").strip()
+
+            scope_key = f"{chat_id}:{root_id or ''}:{user_id}"
+            await self._order_inbound(scope_key, text, self._dispatch_inbound, event_data, user_id, msg_content, text)
+        except Exception as exc:
+            logger.error("Error parsing Feishu message event: %s", exc, exc_info=True)
+
+    async def _dispatch_inbound(self, event_data: Dict[str, Any], user_id: str, msg_content: Dict[str, Any], text: str):
+        try:
+            message = event_data["message"]
+            chat_id = message.get("chat_id", "")
+            message_id = message.get("message_id", "")
+            msg_type = message.get("message_type", "text")
+            root_id = message.get("root_id", "")
+            mentions = message.get("mentions") or []
             if mentions and not self._bot_open_id:
                 await self._account.wait_for_identity()
-            bot_mentioned = False
-            for mention in mentions:
-                mention_key = mention.get("key", "")
-                mention_id = mention.get("id", {}).get("open_id", "")
-                if mention_id and mention_id == self._bot_open_id:
-                    bot_mentioned = True
-                # Remove @mention placeholders from text
-                text = text.replace(mention_key, "").strip()
+            bot_mentioned = any(self._bot_open_id and m.get("id", {}).get("open_id") == self._bot_open_id for m in mentions)
 
             # Extract file attachments
             file_attachments = None
@@ -1760,8 +1767,7 @@ class FeishuBot(BaseIMClient):
                     text = shared_text
 
             # Handle as regular message
-            if self.on_message_callback:
-                await self.on_message_callback(context, text)
+            await self._dispatch_message(context, text)
 
         except Exception as exc:
             logger.error("Error handling Feishu message event: %s", exc, exc_info=True)

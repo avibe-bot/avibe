@@ -72,6 +72,18 @@ KEY_BACKUP = "synthetic-only-key-B"
 _TRUNCATED_WS_TEXT_FRAME = b'\x81\x20{"type":"response.'
 
 
+# What OpenAI answered on 2026-12-30 to an account without credit: no status, no event ID, no response.
+_EMPTY_ACCOUNT = {"type": "insufficient_quota", "code": "credit_balance_exhausted", "param": None,
+                  "message": "You have run out of credits."}
+# What a ChatGPT-backed relay said about itself on 2026-12-30, and before which event of the answer.
+_RELAY_NOTICES = {
+    "response.created": ("codex.rate_limits", "codex.response.metadata"),
+    "response.output_item.done": ("response.metadata",),
+    "response.completed": ("responsesapi.websocket_timing",),
+}
+_FAULT = {"type": "server_error", "code": "server_error", "param": None, "message": "The server had an error."}
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -219,6 +231,7 @@ async def _native_harness(
                 "has_parent": "previous_response_id" in body,
                 "parent": body.get("previous_response_id"),
                 "has_event_id": "event_id" in body,
+                "cache_key": body.get("prompt_cache_key"),
                 "input": body["input"],
             }
         )
@@ -227,6 +240,10 @@ async def _native_harness(
     async def peer(req: web.Request) -> web.StreamResponse:
         if req.method == "POST":
             n = captured(req, await req.read(), "http")
+            if peer_mode == "empty_account" and req.headers.get("Authorization") == f"Bearer {KEY_PRIMARY}":
+                return web.json_response({"error": _EMPTY_ACCOUNT}, status=429)
+            if peer_mode == "fault_on_2" and n == 2:
+                return web.json_response({"error": _FAULT}, status=500)
             return web.Response(content_type="text/event-stream", body=_sse_body(_responses_events(n)))
         record["ws_upgrade_attempts"].append(
             {"path": req.raw_path, "authorization": req.headers.get("Authorization")}
@@ -239,12 +256,22 @@ async def _native_harness(
         async for message in ws:
             assert message.type == WSMsgType.TEXT
             n = captured(req, message.data.encode("utf-8"), "ws")
+            if peer_mode == "empty_account":
+                await ws.send_json({"type": "error", "error": _EMPTY_ACCOUNT})
+                continue
+            if (peer_mode, n) in {("fault_on_2", 2), ("forgotten_then_fault", 3)}:
+                await ws.send_json({"type": "error", "status": 500, "error": _FAULT})
+                continue
+            if peer_mode == "dead_line_on_2" and n == 2:
+                req.transport.abort()
+                break
             if peer_mode == "truncated_frame_on_2" and n == 2:
                 assert req.transport is not None
+                await ws.send_json(_responses_events(n)[0])
                 req.transport.write(_TRUNCATED_WS_TEXT_FRAME)
                 req.transport.close()
                 break
-            if peer_mode == "previous_response_not_found_on_2" and n == 2:
+            if peer_mode in ("previous_response_not_found_on_2", "forgotten_then_fault") and n == 2:
                 await ws.send_json(
                     {
                         "type": "error",
@@ -290,6 +317,9 @@ async def _native_harness(
                 )
                 break
             for event in _responses_events(n):
+                if peer_mode == "relay_notices" and event["type"] in _RELAY_NOTICES:
+                    for kind in _RELAY_NOTICES[event["type"]]:
+                        await ws.send_json({"type": kind, "response_id": f"resp_{n}"})
                 await ws.send_json(event)
         return ws
 
@@ -627,26 +657,13 @@ async def test_on_real_engine_ws_upgrade_426_not_sent_hands_back_same_source_htt
 
 
 @pytest.mark.asyncio
-async def test_on_real_engine_previous_response_not_found_is_terminal_on_v2(
-    engine, tmp_path, monkeypatch
-) -> None:
-    """Lost parent is terminal on responses.native.v2.
+async def test_on_real_engine_forgotten_parent_is_sent_again_in_full(engine, tmp_path, monkeypatch) -> None:
+    """A provider that no longer holds the last turn costs one full resend, not the answer.
 
-    Avibe negotiates only ``responses.native.v2``. In the engine
-    (``avibe-bot/CLIProxyAPI`` @ ``5c828a66``:
-    ``sdk/api/handlers/openai/openai_responses_native.go:130,175,241-256``,
-    ``sdk/cliproxy/executor/native_turn.go:65-81,129-130,154-156,192-200``,
-    ``internal/runtime/executor/codex_websockets_native_reader.go:52-63``), v2
-    sets ``ProviderScoped=true``, strips local ``event_id`` before sending
-    upstream, and routes frames through ``observeProviderFrame``, which refuses
-    to let an uncorrelated pre-``response.created`` error (including
-    ``previous_response_not_found``) authorize replay. The real engine therefore
-    emits ``native.rejected`` with ``disposition="unknown"`` rather than
-    ``parent_rejected``, and Avibe fails closed with a terminal non-retryable,
-    non-continuable ``ProviderError``, zero WS rebuild, and zero HTTP fallback.
-    (Avibe's own ``parent_rejected`` rebuild handler remains covered by the
-    synthetic-peer unit test
-    ``tests/test_vibey_native_responses.py::test_adapter_uses_only_committed_parent_across_real_turn_admissions``.)
+    The provider keeps the previous response only in the memory of one connection
+    and answers ``previous_response_not_found`` when it is gone. The engine reports
+    that exact answer as ``parent_rejected``, and Avibe sends the whole history once,
+    on a new connection to the same Source: no HTTP fallback and no other Source.
     """
     sid = "ses_native_e2e_lost_parent"
     async with _native_harness(
@@ -664,30 +681,36 @@ async def test_on_real_engine_previous_response_not_found_is_terminal_on_v2(
 
         history += (r1.message, UserMessage((TextBlock("which marker?"),)))
         _hop2, obs2, _ev2, r2 = await _run_turn(env, engine, sid, "turn_lp_1", history)
-        assert isinstance(r2, ProviderError), (r2, env.record)
-        assert not r2.retryable and not r2.continuable
+        assert isinstance(r2, Done), (r2, env.record)
+        assert r2.message.content[0].text == "violet"
 
-        _assert_v2_ready(env.record, expected_count=1)
+        _assert_v2_ready(env.record, expected_count=2)
         provider = env.record["provider"]
-        assert [p["kind"] for p in provider] == ["ws", "ws"]
+        assert [p["kind"] for p in provider] == ["ws", "ws", "ws"]
         assert all(not p["has_event_id"] for p in provider)
-        assert not provider[0]["has_parent"] and provider[1]["parent"] == "resp_1"
-        assert len(env.record["dials"]) == len(env.record["upgrades"]) == 1
-        assert len(env.record["engine_tx"]) == 2
-        assert env.record["engine_tx"][1]["previous"] == "resp_1"
-        turn2_event_id = env.record["engine_tx"][1]["event_id"]
+        assert provider[1]["parent"] == "resp_1"
+        assert _input_texts(provider[1]["input"]) == ["which marker?"]
+        assert not provider[2]["has_parent"]
+        assert _input_texts(provider[2]["input"]) == ["remember violet", "violet", "which marker?"]
+        assert len(env.record["dials"]) == len(env.record["upgrades"]) == 2
         assert not env.record["ordinary"]
         assert not any(p["authorization"] == f"Bearer {KEY_BACKUP}" for p in provider)
+        refused_event_id = env.record["engine_tx"][1]["event_id"]
         rejected = [frame for frame in env.record["engine_rx"] if frame["type"] == "native.rejected"]
-        assert rejected == [{"type": "native.rejected", "event_id": turn2_event_id, "disposition": "unknown"}]
-        assert [a["mode"] for a in obs2.attempts] == ["continue"]
+        assert rejected == [
+            {"type": "native.rejected", "event_id": refused_event_id, "disposition": "parent_rejected"}
+        ]
+        assert [(a["mode"], a["outcome"]) for a in obs2.attempts] == [
+            ("continue", "parent_rejected"),
+            ("recovery", "committed"),
+        ]
 
 
 @pytest.mark.asyncio
 async def test_on_real_engine_uncertain_truncated_frame_is_terminal_no_replay(
     engine, tmp_path, monkeypatch
 ) -> None:
-    """Truncated WebSocket text frame mid-payload on Turn 2 fails closed with no replay and no HTTP fallback."""
+    """An answer that began on Turn 2 and then broke off mid-frame ends the Turn: no replay, no HTTP fallback."""
     sid = "ses_native_e2e_truncated"
     async with _native_harness(
         tmp_path, monkeypatch, session_id=sid, enabled=True, peer_mode="truncated_frame_on_2"
@@ -845,3 +868,74 @@ async def test_on_real_engine_key_rotation_and_reload_invalidates_parent(
         assert provider[1]["input"] == env.record["turns"][1]["canonical_input"]
         commits_after = [f for f in env.record["engine_rx"] if f["type"] == "native.committed"]
         assert len(commits_after) == 2 and commits_after[1]["event_id"] == env.record["engine_tx"][1]["event_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["empty_account", "fault_on_2", "dead_line_on_2", "forgotten_then_fault"])
+async def test_on_real_engine_an_answer_that_never_began_goes_back_to_http(engine, tmp_path, monkeypatch, mode) -> None:
+    """Until the provider begins an answer, the native road ends as ordinary HTTP does.
+
+    An account without credit moves to the backup, a fault or a dead connection costs one full
+    request, and nobody reads that a delivery could not be confirmed.
+    """
+    sid = "ses_native_e2e_not_begun"
+    async with _native_harness(
+        tmp_path, monkeypatch, session_id=sid, enabled=True, with_backup=True, peer_mode=mode
+    ) as env:
+        history: tuple = (UserMessage((TextBlock("remember violet"),)),)
+        _hop, obs, _events, result = await _run_turn(env, engine, sid, "turn_nb_0", history)
+        if mode != "empty_account":
+            assert isinstance(result, Done), result
+            await settle(engine, env.router, "turn_nb_0")
+            history += (result.message, UserMessage((TextBlock("which marker?"),)))
+            _hop, obs, _events, result = await _run_turn(env, engine, sid, "turn_nb_1", history)
+        assert isinstance(result, Done), (result, env.record)
+        assert result.message.content[0].text == "violet"
+
+        provider = env.record["provider"]
+        assert [p["kind"] + ("+" if p["authorization"] == f"Bearer {KEY_BACKUP}" else "") for p in provider] == {
+            "empty_account": ["ws", "http", "http+"],
+            "fault_on_2": ["ws", "ws", "http"],
+            "dead_line_on_2": ["ws", "ws", "http"],
+            "forgotten_then_fault": ["ws", "ws", "ws", "http"],
+        }[mode]
+        assert not provider[-1]["has_parent"] and provider[-1]["input"] == env.record["turns"][-1]["canonical_input"]
+        rejected = [frame["disposition"] for frame in env.record["engine_rx"] if frame["type"] == "native.rejected"]
+        forgotten = ["parent_rejected"] if mode == "forgotten_then_fault" else []
+        assert rejected == [*forgotten, "not_begun"]
+        assert [a.get("outcome") or a["reason"] for a in obs.attempts] == [*forgotten, "not_begun", "not_begun"]
+
+
+@pytest.mark.asyncio
+async def test_on_real_engine_an_empty_account_without_backup_is_named(engine, tmp_path, monkeypatch) -> None:
+    """The person reads what is wrong with the account, in the words of the ordinary road."""
+    sid = "ses_native_e2e_empty_account"
+    async with _native_harness(tmp_path, monkeypatch, session_id=sid, enabled=True, peer_mode="empty_account") as env:
+        history: tuple = (UserMessage((TextBlock("remember violet"),)),)
+        _hop, _obs, _events, result = await _run_turn(env, engine, sid, "turn_empty_0", history)
+        assert isinstance(result, ProviderError) and "balance exhausted" in result.message, (result, env.record)
+        assert [p["kind"] for p in env.record["provider"]] == ["ws", "http"]
+
+
+@pytest.mark.asyncio
+async def test_on_real_engine_a_conversation_keeps_its_cache_key_over_a_relay(engine, tmp_path, monkeypatch) -> None:
+    """A pause ends the connection, not the conversation: the provider finds it again under one key.
+
+    The relay's own notices between the events of an answer neither end the turn nor reach the reader.
+    """
+    sid = "ses_native_e2e_cache_key"
+    async with _native_harness(tmp_path, monkeypatch, session_id=sid, enabled=True, peer_mode="relay_notices") as env:
+        history: tuple = (UserMessage((TextBlock("remember violet"),)),)
+        for n in range(4):
+            if n == 2:
+                env.gateway._native.pool.invalidate(sid)  # as the 60 second limit between turns does
+            _hop, _obs, _events, result = await _run_turn(env, engine, sid, f"turn_ck_{n}", history)
+            assert isinstance(result, Done), (result, env.record)
+            assert result.message.content[0].text == "violet"
+            await settle(engine, env.router, f"turn_ck_{n}")
+            history += (result.message, UserMessage((TextBlock(f"and {n}?"),)))
+        provider = env.record["provider"]
+        assert [(p["kind"], p["has_parent"]) for p in provider] == [
+            ("ws", False), ("ws", True), ("http", False), ("ws", False),
+        ]
+        assert provider[0]["cache_key"] and len({p["cache_key"] for p in provider}) == 1, provider

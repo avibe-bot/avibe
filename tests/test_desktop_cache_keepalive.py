@@ -147,7 +147,7 @@ def test_the_rust_cache_is_saved_without_first_party_output():
         re.search(r'^name = "([^"]+)"$', (ROOT / "desktop" / member / "Cargo.toml").read_text(encoding="utf-8"), re.M).group(1)
         for member in members
     ]
-    assert set(crates) == {"avibe-computer-use-windows", "avibe-runtime-host", "avibe-desktop"}
+    assert set(crates) == {"avibe-computer-use-windows", "avibe-runtime-host", "avibe-desktop", "avibe-system-proxy"}
     assert clean["run"] == "cargo clean --locked --release " + " ".join(f"-p {crate}" for crate in sorted(crates))
 
 

@@ -1097,7 +1097,10 @@ def _record_process_state(info: Mapping[str, Any], *, require_port: bool = True)
         return "gone"
     if alive is None:
         return "unknown"
-    if pid_belongs_to_another_home(pid):
+    other_home = pid_belongs_to_another_home(pid)
+    if other_home is None:
+        return "unknown"
+    if other_home:
         return "foreign"
     port = identity.port
     if require_port and port is None:

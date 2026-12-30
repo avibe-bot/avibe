@@ -370,14 +370,15 @@ failover, and is refused unpinned (C-6 item 7). What changes is what happens aft
     **every** opaque payload of that Source identity dropped for the rest of the turn: signatures, encrypted reasoning
     and native hosted payloads, since the refusal does not say which one failed. Once per (turn, identity); no
     evidence is written (§3.2).
-- **Anthropic search compatibility is request-scoped** (C-2 `provider.md`, `search-history-recovery.md`). A precise
+- **Anthropic search compatibility** (C-2 `provider.md`, `search-history-recovery.md`). A precise
   ciphertext/citation rejection must correspond to native search ciphertext actually sent. The exact prefill error
   allows only a guarded trial on a valid mixed server/client continuation with completed native search history; it
   is not a permanent capability diagnosis. Once per identity per run, render that history with `replay=False` on the
   same hop, preserving native execution and the in-flight exchange. An explicit refusal of remaining current
   ciphertext can still use the existing hosted-opaque fallback. Both paths may replace an uncommitted failed partial
   in the model-request loop: audit usage, do not publish duplicate narration/search cards or rerun completed client
-  tools. The history-only decision stays in memory; no new persisted refusal payload or gateway evidence rule is added.
+  tools. Only explicit refusals (including a named `web_search/replay` handback) bind future turns of this
+  Session and Source identity. Prefill trials stay in memory. No new payload kind or gateway evidence rule is added.
 - **The cost is one cold prompt prefix.** Dropping a native declaration changes the tools block, so the resend and
   the next turns start a new cache prefix: once per (Source, model, tool), since evidence is per model (another
   model of the same Source may run the tool), when the refusal is first learned, and again only
@@ -504,8 +505,8 @@ never dropped.
   A provider's counter or `cost_in_usd_ticks` past its bound is refused where it is read
   (`core/agent_core/ai/hosted.py`), for the native and the proxied call alike, so it reads as absent and never
   fails a response (#2572).
-- **`TextBlock.citations`** (optional): `[{url, title?, cited_text?, start?, end?}]`, presentation only, never
-  replayed, materialized at delivery by `core/citations.py`.
+- **`TextBlock.citations`** (optional): `[{url, title?, cited_text?, start?, end?}]`, materialized at delivery by
+  `core/citations.py`. Citation objects never go back on the wire. Portable searches can use their passages (§5).
 - **`ToolResultMessage.hosted`** (optional): `{record, execution?, action?}` for a proxied search call and for every
   historical `image_generate` call (new turns write none; rows already stored still decode and render).
   - `execution` (`executor_origin`, `executor_source_id`, `executor_billing`, `cost?`) is present exactly when an
@@ -591,8 +592,11 @@ those results: it would close the still-open server-tool turn and the provider r
 wait until the deferred result has arrived, including after a restart: T3 derives the open barrier from the
 persisted transcript and owning Turn, leaves accepted inputs unconsumed, and restores them to `Agent.resume`'s
 queue before it opens admission. A stopped/settled Turn has no continuation barrier and admits them normally.
-A subsequent internal `pause_turn` preserves the entire linked exchange
-natively without requiring historical replay evidence.
+A subsequent internal `pause_turn` or client tool call continues the entire linked exchange. Both the compiler
+and the Hub keep it native without requiring historical replay evidence. On the pinned wire with native search
+still declared, the Hub follows result-only search IDs back to the previous response's pending uses across
+matching client results. A self-contained use/result pair does not link responses. Unrelated history still
+needs replay permission; an actual pin refusal still triggers the usual handback.
 
 A failed partial and every client-tool result owned by that failed response are omitted together from the effective request history used by in-flight discovery, completion pairing and wire compilation. Their durable rows remain audit facts, and reused client call ids become eligible again only after the next valid assistant response resets that failed-attempt scope. For the same
 Anthropic origin/account's deferred exchange, the partial neither closes the in-flight request nor completes a pair for
@@ -616,7 +620,7 @@ These rules are C-1 rows in `cross-provider.md` and per-protocol rows in `conver
 | History item | All three hold: the target hop is `native.source_id` under the identity that minted the payload (#2626); the target's origin equals the message's `origin`; and the hop's `replay` is `assumed` now | Any other target |
 | --- | --- | --- |
 | `HostedToolBlock` | `native.payload` verbatim, in place | a synthetic same-named call plus result, with the assistant message split around it. One record-to-text function renders the result. |
-| `TextBlock.citations` | not sent | not sent |
+| `TextBlock.citations` | not sent | only matching `cited_text` as plain search snippets, never citation objects |
 | Proxied search or image call (`ToolCallBlock` + `ToolResultMessage.hosted`) | ordinary tool call and result | same |
 
 - **Cross-response Anthropic completions** (§4.3) are joined before replay eligibility is decided. The earlier use
@@ -638,6 +642,15 @@ These rules are C-1 rows in `cross-provider.md` and per-protocol rows in `conver
   (the engine stripped xAI ciphertext for months without an error).
 - **What is lost across providers: page text.** Anthropic returns page content only as `encrypted_content`, which
   no other origin can read; OpenAI and xAI never return it. The target sees queries, titles, URLs and snippets.
+- **Portable search evidence.** For a completed `web_search` with sources but no snippets, both portable forms
+  put distinct nonblank `cited_text` passages under exact matching URLs in citation order and say whether any
+  were kept. Collapse whitespace to keep each snippet on one line. Use the response containing the result
+  (including a deferred completion) and the final answer reached through its chain of matching client results.
+  Never cross a user input or another answer, infer a passage from offsets, or add an unmatched source.
+  Existing snippets, empty results, failures and pending calls are unchanged. No stored row changes. A cached
+  older portable rendering diverges at the first affected result once per otherwise stable prefix. A search
+  already portable within a running turn can gain passages once when that answer finishes, not at each step.
+  Retained records then render identically across newer turns, reload, compaction and fork.
 - **The served-hop report carries `source`** (Model Hub contract v12), which tags `native.source_id`, authorizes
   replay, and pins in-flight continuations.
 

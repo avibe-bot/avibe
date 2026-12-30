@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import itertools
 import json
 import logging
+import sys
 import threading
 import time
 import uuid
@@ -25,6 +26,7 @@ from config.v2_config import (
     enabled_agent_backends,
 )
 from modules.im import BaseIMClient, MessageContext, IMFactory
+from modules.im.base import INBOUND_ROOM
 from modules.im.multi import MultiIMClient
 from modules.agent_router import AgentRouter
 from modules.agents.service import AgentService
@@ -54,9 +56,11 @@ from core.runtime_ownership import RuntimeOwnershipProvider
 from core.runtime_recovery import SessionDeliveryRecoveryHandler
 from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
 from core.scheduled_tasks import ScheduledTaskService
+from core import seen
 from core.show_git import ShowGitCheckpointService
 from core.update_checker import UpdateChecker
 from core.watches import ManagedWatchService
+from core.macos_desktop_wake import watch_macos_desktop_wake
 from core.web_ui_watchdog import watch_web_ui
 from core.vibe_agents import VibeAgent, VibeAgentStore
 from core.blocking import run_blocking
@@ -70,6 +74,8 @@ if TYPE_CHECKING:
     pass
 
 logger = logging.getLogger(__name__)
+
+from storage.maintenance_power import is_on_battery
 
 _RUNTIME_WORK_SHUTDOWN_GRACE_SECONDS = 10.0
 _MODEL_HUB_SNAPSHOT_RECONCILE_INTERVAL_SECONDS = 5 * 60
@@ -481,8 +487,10 @@ class Controller:
         # binds the routing-context builder + exposes the gate endpoints; the gate,
         # dispatcher, and scheduler all share this one owner's in_flight + flush state.
         turn_started = time.monotonic()
+        from core.mail_comes_down import FromAvibes
         from core.mail_exchange_work import ExchangeWork
         from core.mail_fetch import LargeFiles
+        from core.mail_goes_up_lane import GoesUp
         from core.mail_junk import JunkJudge
         from core.mail_notice import MailNoticeHandler
         from core.mail_sending_lane import OutgoingMail
@@ -513,6 +521,8 @@ class Controller:
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_EXCHANGE, self.mail_exchange),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_JUNK, JunkJudge(self)),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_FILES, LargeFiles(self.mail_exchange)),
+            self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_FILES_UP, GoesUp(self.mail_exchange)),
+            self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_FILES_DOWN, FromAvibes(self.mail_exchange)),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_SENDING, OutgoingMail(self.mail_exchange)),
         ]
         # The internal server publishes the Session gate before waiting on this
@@ -591,6 +601,7 @@ class Controller:
         self.vibey_recovery = VibeyRecovery(self)
         self.trace_retention_task: Optional[asyncio.Task] = None
         self.web_ui_watchdog_task: Optional[asyncio.Task] = None
+        self.macos_desktop_wake_task: Optional[asyncio.Task] = None
         self.mcp_discovery_task: Optional[asyncio.Task] = None
         self._trace_retention_executor: Optional[Any] = None
         self._trace_retention_cancel_event: Optional[threading.Event] = None
@@ -1227,6 +1238,16 @@ class Controller:
         if recovery_complete is not None:
             await recovery_complete.wait()
 
+    async def _invoke_inbound(self, callback, *args, **kwargs):
+        # IM messages and commands (notably Stop) can precede Turn admission.
+        # Both dispatch wrappers invoke this on the controller loop.
+        self._inbound_in_flight = getattr(self, "_inbound_in_flight", 0) + 1
+        try:
+            await self._await_runtime_owner_recovery()
+            return await callback(*args, **kwargs)
+        finally:
+            self._inbound_in_flight -= 1
+
     def _dispatch_to_controller_loop(
         self,
         callback,
@@ -1236,7 +1257,7 @@ class Controller:
         async def _wrapped(*args, **kwargs):
             async def _invoke():
                 if wait_for_owner_recovery:
-                    await self._await_runtime_owner_recovery()
+                    return await self._invoke_inbound(callback, *args, **kwargs)
                 return await callback(*args, **kwargs)
 
             loop = self._loop
@@ -1256,24 +1277,54 @@ class Controller:
 
         return _wrapped
 
+    def _behind_stops(self):
+        """Keep a message behind a Stop said just before it in the same room by the same person: taken into the Turn that is
+        being stopped, it could be lost. The adapter hands both over in their order and returns, so the order is kept here,
+        where neither hangs on the app's connection."""
+        stopping: dict[tuple[str, str], set[asyncio.Future]] = {}
+
+        async def _in_order(room, is_stop, work):
+            from core.session_turns import SessionTurnManager
+
+            if not is_stop:
+                ahead = tuple(stopping.get(room, ()))  # Those that came before it: a later Stop is meant for this one too.
+                await self._await_runtime_owner_recovery()  # A Stop may be waiting for it as well: its time counts from there.
+                if ahead:
+                    await asyncio.wait(ahead, timeout=SessionTurnManager.END_ANSWER_SECONDS)
+                return await work()
+            stopped = asyncio.get_running_loop().create_future()
+            stopping.setdefault(room, set()).add(stopped)
+            try:
+                return await work()
+            finally:
+                stopped.set_result(None)
+                stopping[room].discard(stopped)
+                if not stopping[room]:
+                    del stopping[room]
+
+        return _in_order
+
     def _dispatch_im_message_to_controller_loop(
         self,
         callback,
         *,
         wait_for_owner_recovery: bool = False,
     ):
-        tracked_platforms = {"telegram", "wechat"}
+        tracked_platforms = {"telegram", "wechat"}  # Their adapters wait for each message, and so keep the order themselves.
+        in_order = self._behind_stops()
 
-        async def _wrapped(context, *args, **kwargs):
+        async def _wrapped(context, text, *args, **kwargs):
             async def _invoke():
                 if wait_for_owner_recovery:
-                    await self._await_runtime_owner_recovery()
-                return await callback(context, *args, **kwargs)
+                    return await self._invoke_inbound(callback, context, text, *args, **kwargs)
+                return await callback(context, text, *args, **kwargs)
 
             platform = self._platform_for_im_callback_context(context)
             if platform in tracked_platforms:
                 return await self._run_on_controller_loop(_invoke)
-            self._schedule_controller_callback(_invoke)
+            room = INBOUND_ROOM.get() or f"{context.channel_id}:{context.thread_id or ''}:{context.user_id}"
+            # The Stop is noted at its first step, before it waits for a recovery that the next message may find done.
+            self._schedule_controller_callback(in_order, (platform, room), BaseIMClient.is_stop_word(context, text), _invoke)
             return None
 
         return _wrapped
@@ -1576,37 +1627,49 @@ class Controller:
             self.folder_monitor = FolderMonitor(self)
         await self._restore_active_polls(workbench_platforms)
         self._log_startup_phase("restore_active_polls", restore_started_at)
-        recovery_started_at = time.monotonic()
+        session_turns = getattr(self, "session_turns", None)
+        hold_startup_dispatches = getattr(session_turns, "hold_startup_dispatches", None)
+        release_startup_dispatches = getattr(session_turns, "release_startup_dispatches", None)
+        if callable(hold_startup_dispatches):
+            hold_startup_dispatches()
         try:
-            await self._recover_runtime_owners()
-        except Exception:
-            self.request_shutdown("runtime owner recovery failed")
+            recovery_started_at = time.monotonic()
+            try:
+                await self._recover_runtime_owners()
+            except Exception:
+                self.request_shutdown("runtime owner recovery failed")
+                raise
+            self._log_startup_phase("runtime_owner_recovery", recovery_started_at)
+
+            agent_service = getattr(self, "agent_service", None)
+            codex_agent = getattr(agent_service, "agents", {}).get("codex")
+            prepare_codex_hub = getattr(codex_agent, "prepare_model_hub_runtime", None)
+            if callable(prepare_codex_hub):
+                try:
+                    await prepare_codex_hub()
+                except Exception as exc:  # noqa: BLE001 - direct Codex remains usable
+                    logger.warning("Codex Hub model catalog preparation failed: %s", exc)
+
+            # --- everything above must have succeeded for the service to be up ---
+            # A no-op in any process that does not hold the service lock, so the
+            # embedded and test paths that run a controller are unaffected.
+            # Recovery releases serve() to bind. Publishing immediately can beat
+            # uvicorn's registration of that socket on this very loop. IPC remains
+            # best effort: failure (or no listener at all) must not veto startup.
+            listener = getattr(self, "_internal_server_task", None)
+            if listener is not None and not listener.done():
+                try:
+                    await asyncio.wait_for(self._internal_server_listening.wait(), timeout=2.0)
+                except Exception as exc:
+                    logger.warning("Internal listener startup wait failed (%s)", type(exc).__name__)
+            if self.shutdown_requested or getattr(self, "_cleanup_owns_loop", False):
+                if callable(release_startup_dispatches):
+                    release_startup_dispatches()
+                return
+        except BaseException:
+            if callable(release_startup_dispatches):
+                release_startup_dispatches()
             raise
-        self._log_startup_phase("runtime_owner_recovery", recovery_started_at)
-
-        agent_service = getattr(self, "agent_service", None)
-        codex_agent = getattr(agent_service, "agents", {}).get("codex")
-        prepare_codex_hub = getattr(codex_agent, "prepare_model_hub_runtime", None)
-        if callable(prepare_codex_hub):
-            try:
-                await prepare_codex_hub()
-            except Exception as exc:  # noqa: BLE001 - direct Codex remains usable
-                logger.warning("Codex Hub model catalog preparation failed: %s", exc)
-
-        # --- everything above must have succeeded for the service to be up ---
-        # A no-op in any process that does not hold the service lock, so the
-        # embedded and test paths that run a controller are unaffected.
-        # Recovery releases serve() to bind. Publishing immediately can beat
-        # uvicorn's registration of that socket on this very loop. IPC remains
-        # best effort: failure (or no listener at all) must not veto startup.
-        listener = getattr(self, "_internal_server_task", None)
-        if listener is not None and not listener.done():
-            try:
-                await asyncio.wait_for(self._internal_server_listening.wait(), timeout=2.0)
-            except Exception as exc:
-                logger.warning("Internal listener startup wait failed (%s)", type(exc).__name__)
-        if self.shutdown_requested or getattr(self, "_cleanup_owns_loop", False):
-            return
 
         readiness_started_at = time.monotonic()
         self._publish_readiness_unless_im_runtime_failed()
@@ -1614,6 +1677,11 @@ class Controller:
             self._log_startup_phase("ready", readiness_started_at)
         except Exception:
             logger.exception("Failed to log startup readiness phase")
+        try:
+            if callable(release_startup_dispatches):
+                release_startup_dispatches()
+        except Exception:
+            logger.exception("Failed to release startup recovery dispatches")
         try:
             # Accept, read and reply span multiple loop turns. Leave a probe
             # interval free of optional imports and first-tick work, without
@@ -1737,6 +1805,15 @@ class Controller:
             logger.error("Failed to start the storage notice delivery: %s", e, exc_info=True)
 
         try:
+            # Said once after an Agent outside Avibe had this computer bound, if it could not be said then.
+            if await self._startup_owner() and getattr(self, "binding_notice_task", None) is None:
+                from core import binding_notice
+
+                self.binding_notice_task = asyncio.create_task(binding_notice.deliver(self._t))
+        except Exception as e:
+            logger.error("Failed to start the binding notice delivery: %s", e, exc_info=True)
+
+        try:
             if await self._startup_owner():
                 from core.live_activities import controller_service
 
@@ -1763,6 +1840,17 @@ class Controller:
                 self.web_ui_watchdog_task = asyncio.create_task(watch_web_ui(lambda: self.shutdown_requested))
         except Exception as e:
             logger.error("Failed to start the Web UI watchdog: %s", e, exc_info=True)
+        try:
+            if (
+                sys.platform == "darwin"
+                and await self._startup_owner()
+                and (self.macos_desktop_wake_task is None or self.macos_desktop_wake_task.done())
+            ):
+                self.macos_desktop_wake_task = asyncio.create_task(
+                    watch_macos_desktop_wake(lambda: self.shutdown_requested)
+                )
+        except Exception as e:
+            logger.error("Failed to start the macOS desktop wake watchdog: %s", e, exc_info=True)
         try:
             # Off the readiness path: native MCP handshake must not delay startup.
             task = asyncio.create_task(self.mcp_runtime.submit("discover", {}))
@@ -1942,7 +2030,8 @@ class Controller:
 
         fallback_started_at = time.monotonic()
         try:
-            self.scheduled_task_service.recover_processing_requests()
+            # Recovery may wait for fresh worker proof or for a verified tree to exit.
+            await asyncio.to_thread(self.scheduled_task_service.recover_processing_requests)
         except Exception:
             logger.exception("Failed to recover fallback request owners")
             raise
@@ -2361,14 +2450,9 @@ class Controller:
 
         async def _run_bind() -> None:
             if previous is not None and not previous.done():
-                try:
-                    await asyncio.shield(previous)
-                except asyncio.CancelledError:
-                    current_task = asyncio.current_task()
-                    if current_task is not None and current_task.cancelling() > 0:
-                        raise
-                except Exception:
-                    pass
+                # Wait for completion, not the result: a cancelled predecessor
+                # releases this bind, but cancelling this bind still propagates.
+                await asyncio.wait((previous,))
             try:
                 await self._run_off_loop(operation)
             except Exception:
@@ -2991,6 +3075,7 @@ class Controller:
             self._loop_watchdog.start()
             self._schedule_model_hub_snapshot_reconcile()
             self.show_git_checkpoint_service.start()
+            seen.listen()
             # Internal control-IPC ASGI server for the Web UI and the CLI. Lives on
             # the same loop as the IM dispatch path so they share one
             # asyncio scheduler. See core/internal_server.py.
@@ -3127,6 +3212,7 @@ class Controller:
             return None
         return {"days": policy.days}
 
+    @track_read_op("agent_events_retention")
     def _run_agent_events_retention_pass(
         self, cancel_event: Optional[threading.Event] = None
     ) -> dict[str, Any]:
@@ -3178,47 +3264,92 @@ class Controller:
         config = self._agent_events_retention_config()
         if config is None:
             return {"status": "disabled"}
-        retention_result = agent_events_retention.run_once(
+        return agent_events_retention.run_once(
             engine,
             retention_days=int(config["days"]),
             compact=False,
             cancel_event=cancel_event,
         )
-        if cancel_event is None or not cancel_event.is_set():
-            try:
-                from storage import sqlite_slimming
-                from storage.agent_events_retention import RetentionPolicy
 
-                slim_policy = RetentionPolicy(
-                    enabled=True,
-                    days=config["days"],
-                    recovered=False,
-                )
-                slim_result = sqlite_slimming.run_scheduled_online_slim(
-                    engine,
-                    policy=slim_policy,
-                    cancel_event=cancel_event,
-                    max_batches=sqlite_slimming.SCHEDULED_MAX_BATCHES,
-                )
-                if slim_result.get("status") == "ok" and (
-                    slim_result.get("modified_rows") or slim_result.get("incremental_reclaimed_pages")
-                ):
+    _SLIM_IDLE_SECONDS = 30
+
+    def _sqlite_slim_stop(self) -> bool:
+        return self.shutdown_requested or bool(getattr(self, "_inbound_in_flight", 0))
+
+    def _sqlite_slim_active_sessions(self) -> set[str]:
+        """Snapshot loop-owned maps, without waiting on the loop or a runtime lock.
+
+        Dispatch is keyed by attempt, terminals/native starts by Turn, and a
+        sink key can be channel-scoped. Restore/rewrite capture and conversation
+        reset fence the Session even before any durable context row exists.
+        """
+        turns = self.session_turns
+        active = turns.snapshot_active_session_ids()
+        active.update(turns._resetting_conversations.copy())
+        active.update(turns._point_writers.copy())
+        active.update(turns._conversation_reset_receipts.copy())
+        for key, sink in turns.active_turn_sinks.copy().items():
+            active.add(sink.get("agent_session_id") or key)
+        return active
+
+    def _sqlite_slim_idle(self) -> bool:
+        """Cheap pacing signal; a hard requirement only on battery."""
+        turns = self.session_turns
+        return not (
+            self._sqlite_slim_stop()
+            or turns._resetting_conversations or turns._point_writers or turns._conversation_reset_receipts
+            or turns.in_flight or turns.active_turn_sinks or turns._inflight_admissions
+            or turns._dispatching_starts or turns._dispatching_steers or turns._pending_native_starts
+            or turns._inflight_terminals or turns._pending_terminals
+            or time.monotonic() - self.update_checker._desktop_activity._last_activity < self._SLIM_IDLE_SECONDS
+        )
+
+    def _run_idle_sqlite_slim(self, cancel_event: threading.Event, *, desktop_idle: bool = True) -> int:
+        """Run one slice off-loop and return the delay before the next probe."""
+        from storage import sqlite_slimming
+        from storage.agent_events_retention import RetentionPolicy
+        from storage.db import get_cached_sqlite_engine
+
+        retry = sqlite_slimming.SCHEDULED_RETRY_SECONDS
+        if cancel_event.is_set() or self._sqlite_slim_stop():
+            return retry
+        try:
+            config = self._agent_events_retention_config()
+            if config is None:
+                return self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
+            battery = is_on_battery()
+            if battery and (not desktop_idle or not self._sqlite_slim_idle()):
+                return retry
+            result = sqlite_slimming.run_scheduled_online_slim(
+                get_cached_sqlite_engine(),
+                policy=RetentionPolicy(enabled=True, days=config["days"], recovered=False),
+                cancel_event=cancel_event,
+                should_stop=self._sqlite_slim_stop,
+                is_idle=lambda: desktop_idle and self._sqlite_slim_idle(),
+                active_session_ids=self._sqlite_slim_active_sessions,
+                on_battery=battery,
+            )
+            if result["status"] == "ok":
+                if result["modified_rows"]:
                     logger.info(
-                        "SQLite online slimming ok: modified=%s saved_bytes=%s reclaimed_pages=%s truncated=%s",
-                        slim_result.get("modified_rows"),
-                        slim_result.get("saved_bytes"),
-                        slim_result.get("incremental_reclaimed_pages"),
-                        slim_result.get("truncated"),
+                        "SQLite online slimming ok: modified=%s saved_bytes=%s truncated=%s",
+                        result["modified_rows"], result["saved_bytes"], result["truncated"],
                     )
-            except Exception as exc:
-                original = getattr(exc, "orig", exc)
-                code = getattr(original, "sqlite_errorcode", None)
-                logger.warning(
-                    "SQLite online slimming maintenance deferred (%s, sqlite_code=%s)",
-                    type(original).__name__,
-                    code if type(code) is int else None,
-                )
-        return retention_result
+                if not result["truncated"] or result.get("daily_budget_exhausted"):
+                    # The persisted UTC marker owns the daily interval. The
+                    # controller's monotonic clock may pause during sleep.
+                    return self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
+            elif result["status"] == "throttled" and not (result.get("last_run") or {}).get("truncated"):
+                return self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
+            return retry
+        except Exception as exc:
+            original = getattr(exc, "orig", exc)
+            code = getattr(original, "sqlite_errorcode", None)
+            logger.warning(
+                "SQLite online slimming maintenance deferred (%s, sqlite_code=%s)",
+                type(original).__name__, code if type(code) is int else None,
+            )
+            return self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
 
     def _run_sqlite_backup_expiry_pass(self, cancel_event=None, *, at_start: bool = False) -> dict:
         import os
@@ -3424,6 +3555,21 @@ class Controller:
             self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS,
         )
         loop = asyncio.get_running_loop()
+
+        async def on_worker(job):
+            # Both jobs use the same shielded, joined future. Cancellation of
+            # either wakes its worker before we wait for shutdown.
+            future = loop.run_in_executor(executor, job, cancel_event)
+            self._trace_retention_future = future
+            try:
+                return await asyncio.shield(future)
+            finally:
+                if self._trace_retention_future is future and future.done():
+                    self._trace_retention_future = None
+
+        # No startup probe, import, or SQLite work for slimming. Index and
+        # backup wakeups cannot accelerate its cadence.
+        next_slim = None
         try:
             while True:
                 if wake is not None and wake.is_set():
@@ -3431,17 +3577,7 @@ class Controller:
                     self._sqlite_backup_start_checked = False
                     self._next_sqlite_backup_check = 0
                 try:
-                    future = loop.run_in_executor(
-                        executor,
-                        self._run_background_storage_pass,
-                        cancel_event,
-                    )
-                    self._trace_retention_future = future
-                    try:
-                        summary = await asyncio.shield(future)
-                    finally:
-                        if self._trace_retention_future is future and future.done():
-                            self._trace_retention_future = None
+                    summary = await on_worker(self._run_background_storage_pass)
                     status = str((summary or {}).get("status") or "unknown")
                     if status not in {"not_due", "disabled"}:
                         logger.info(
@@ -3450,6 +3586,18 @@ class Controller:
                             (summary or {}).get("deleted_rows"),
                             ((summary or {}).get("compaction") or {}).get("status"),
                         )
+                    if next_slim is None or time.monotonic() >= next_slim:
+                        first_pass = next_slim is None
+                        next_slim = time.monotonic() + 60
+                        if not first_pass and not cancel_event.is_set() and not self._sqlite_slim_stop():
+                            desktop_idle = (
+                                self._sqlite_slim_idle()
+                                and await self.update_checker.desktop_idle_seconds() >= self._SLIM_IDLE_SECONDS
+                            )
+                            delay = await on_worker(
+                                lambda cancel: self._run_idle_sqlite_slim(cancel, desktop_idle=desktop_idle)
+                            )
+                            next_slim = time.monotonic() + delay
                 except asyncio.CancelledError:
                     cancel_event.set()
                     await self._join_trace_retention_future()
@@ -3876,6 +4024,16 @@ class Controller:
                     pass
             self.web_ui_watchdog_task = None
 
+        async def _cancel_macos_desktop_wake_task() -> None:
+            task = self.macos_desktop_wake_task
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            self.macos_desktop_wake_task = None
+
         async def _cancel_trace_retention_task() -> None:
             cancel_event = getattr(self, "_trace_retention_cancel_event", None)
             if cancel_event is not None:
@@ -3935,6 +4093,7 @@ class Controller:
             ("Vibey model supply seed", _cancel_vibey_model_supply_task, 5),
             ("MCP Hub discovery", _cancel_mcp_discovery_task, 5),
             ("Web UI watchdog task", _cancel_web_ui_watchdog_task, 5),
+            ("macOS desktop wake watchdog task", _cancel_macos_desktop_wake_task, 5),
             # Retention cancellation is cooperative at a delete-batch boundary;
             # wait for that bounded join instead of abandoning the worker after
             # the generic five-second cleanup timeout.

@@ -2,11 +2,12 @@
 
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { useEffect, useLayoutEffect, useState } from 'react';
+import { useEffect, useLayoutEffect } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 
 import { AuthGuard } from './App';
+import { ApiError } from './lib/apiClient/transport';
 import { PetWindow } from './pet/PetWindow';
 import { Summary } from './components/steps/Summary';
 import { useInstanceAuthorization } from './context/InstanceAuthorizationContext';
@@ -14,16 +15,12 @@ import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES } from './lib
 import { isOwnerOnlyPath } from './lib/adminNavigation';
 import { announceExperimentsChanged } from './lib/experimentsChanged';
 import { reportRemoteAuthorizationState, REMOTE_AUTH_STATE_EVENT } from './lib/remoteAuth';
-import { useTopicListEnabled } from './lib/topicList/useTopicListEnabled';
+import { useReviseLatestEnabled } from './lib/useReviseLatestEnabled';
 import { apiFetch } from './lib/apiFetch';
 import { DESKTOP_OPEN_SETTINGS_EVENT } from './lib/desktopShell';
 import { DesktopSettingsCommand } from './components/DesktopSettingsCommand';
 import { SettingsOverlayNavigationBoundary } from './components/settings/SettingsOverlayNavigationBoundary';
 import { BOOT_SESSION_MAX_AGE_MS, readBootSession, recordBootSession } from './lib/bootSession';
-import i18n from 'i18next';
-import zhCatalog from './i18n/zh.json';
-import topicListZhCatalog from './i18n/topicList/zh.json';
-import * as topicListCopy from './i18n/topicList';
 
 vi.hoisted(() => {
   vi.stubGlobal('matchMedia', vi.fn().mockImplementation((query: string) => ({
@@ -63,6 +60,36 @@ afterEach(() => {
   vi.useRealTimers();
   // The guard remembers its last confirmed outcome here; no test may inherit one.
   window.localStorage.clear();
+  document.documentElement.removeAttribute('data-theme');
+});
+
+describe('AuthGuard loading surface', () => {
+  function mountPending(path: string) {
+    api.getAuthSession.mockReturnValue(new Promise(() => undefined));
+    return render(
+      <MemoryRouter initialEntries={[path]}>
+        <AuthGuard><div>protected shell</div></AuthGuard>
+      </MemoryRouter>,
+    ).container;
+  }
+
+  it.each(['light', 'dark'])('fills a standalone app window with the themed app surface in %s mode', (theme) => {
+    document.documentElement.dataset.theme = theme;
+    for (const route of ['show/session.1', 'files', 'terminal', 'editor', 'library', 'models', 'preview']) {
+      const windowBody = mountPending(`/apps/${route}?standalone=1`);
+      expect(windowBody.querySelector('aside')).toBeNull();
+      expect(screen.getByText('common.loading').matches('.h-full.w-full.bg-surface')).toBe(true);
+      cleanup();
+    }
+  });
+
+  it.each(['/', '/apps/files', '/chat/session.1?standalone=1'])('keeps the workbench sidebar on %s', (path) => {
+    expect(mountPending(path).querySelector('aside')).toBeTruthy();
+  });
+
+  it('leaves the pet window empty', () => {
+    expect(mountPending('/pet').firstChild).toBeNull();
+  });
 });
 
 // A cold start renders the shell from the last outcome the server confirmed
@@ -245,6 +272,41 @@ describe('AuthGuard boot from the last confirmed outcome', () => {
       expect(api.getAuthSession.mock.calls.length).toBe(reads + 1);
       expect(screen.getByText('protected shell')).toBeTruthy();
       expect(screen.queryByText('setup wizard')).toBeNull();
+      consoleError.mockRestore();
+    });
+
+    it('keeps the replayed shell on 503 remote_access_host_mismatch from /api/session and checks again, while 503 remote_access_credentials_corrupt goes straight to AccessBlocked', async () => {
+      await confirmOnce();
+      inTheApp();
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const hostMismatch = new ApiError('Request failed: /api/session (503)', 503, 'remote_access_host_mismatch');
+      api.getAuthSession.mockRejectedValueOnce(hostMismatch).mockRejectedValueOnce(hostMismatch);
+
+      const kept = mountRoutes();
+      await act(async () => undefined);
+      await act(async () => undefined);
+      expect(screen.getByText('protected shell')).toBeTruthy();
+      expect(screen.queryByText('accessBlocked.title')).toBeNull();
+      expect(readBootSession()).not.toBeNull();
+      const reads = api.getAuthSession.mock.calls.length;
+
+      api.getAuthSession.mockResolvedValueOnce(member);
+      await act(async () => { window.dispatchEvent(new Event('online')); });
+      await act(async () => undefined);
+      expect(api.getAuthSession.mock.calls.length).toBe(reads + 1);
+      expect(screen.getByText('protected shell')).toBeTruthy();
+      kept.unmount();
+
+      // Beside it: 503 remote_access_credentials_corrupt from /api/session goes straight to its gate.
+      api.getAuthSession.mockRejectedValueOnce(
+        new ApiError('Request failed: /api/session (503)', 503, 'remote_access_credentials_corrupt'),
+      );
+      mountRoutes();
+      expect(await screen.findByText('accessBlocked.remoteCredentialsCorrupt.title')).toBeTruthy();
+      expect(screen.queryByText('protected shell')).toBeNull();
+      expect(readBootSession()).toBeNull();
+      consoleWarn.mockRestore();
       consoleError.mockRestore();
     });
 
@@ -538,18 +600,18 @@ describe('AuthGuard checks a signal behind the mounted shell', () => {
   });
 
   it('turns an experiment over in the mounted shell, both ways, and the last of two quick turns counts', async () => {
-    const TopicListProbe = () => {
+    const ReviseLatestProbe = () => {
       useEffect(() => { mounts += 1; }, []);
-      return <label>{useTopicListEnabled() ? 'topics' : 'projects'}<input aria-label="draft" /></label>;
+      return <label>{useReviseLatestEnabled() ? 'revise-on' : 'revise-off'}<input aria-label="draft" /></label>;
     };
     mounts = 0;
     api.getAuthSession.mockResolvedValueOnce(member);
     render(
       <MemoryRouter initialEntries={['/']}>
-        <AuthGuard><TopicListProbe /></AuthGuard>
+        <AuthGuard><ReviseLatestProbe /></AuthGuard>
       </MemoryRouter>,
     );
-    expect(await screen.findByText('projects')).toBeTruthy();
+    expect(await screen.findByText('revise-off')).toBeTruthy();
     // Wait for passive effects so AuthGuard's guardStatusRef has committed 'ready' before the event.
     await waitFor(() => expect(mounts).toBe(1));
     const draft = screen.getByLabelText('draft') as HTMLInputElement;
@@ -559,18 +621,18 @@ describe('AuthGuard checks a signal behind the mounted shell', () => {
     api.getAuthSession.mockImplementation(() => new Promise((resolve) => { answers.push(resolve); }));
     const change = () => act(async () => { announceExperimentsChanged(); });
     await change();
-    await act(async () => { answers[0]({ ...member, topic_list: true }); });
-    expect(screen.getByText('topics')).toBeTruthy();
+    await act(async () => { answers[0]({ ...member, revise_latest: true }); });
+    expect(screen.getByText('revise-on')).toBeTruthy();
 
     // Off, and on again before the first answer: it lands late and is not taken.
     await change();
     await change();
-    await act(async () => { answers[2]({ ...member, topic_list: true }); });
+    await act(async () => { answers[2]({ ...member, revise_latest: true }); });
     await act(async () => { answers[1](member); });
-    expect(screen.getByText('topics')).toBeTruthy();
+    expect(screen.getByText('revise-on')).toBeTruthy();
     await change();
     await act(async () => { answers[3](member); });
-    expect(screen.getByText('projects')).toBeTruthy();
+    expect(screen.getByText('revise-off')).toBeTruthy();
     expect(mounts).toBe(1);
     expect(screen.getByLabelText('draft')).toBe(draft);
     expect(draft.value).toBe('half a sentence');
@@ -1245,197 +1307,19 @@ describe('AuthGuard during service startup and database migration', () => {
     expect(screen.getByText('setup wizard')).toBeTruthy();
     fetchSpy.mockRestore();
   });
-});
 
-describe('AuthGuard topicList copy readiness', () => {
-  it('waits for the topicList overlay before rendering the shell on cold start, and skips loading when off', async () => {
-    const ownerSession = {
-      remote: false as const,
-      instance_kind: 'personal' as const,
-      instance_role: 'owner' as const,
-      capabilities: OWNER_INSTANCE_CAPABILITIES,
-    };
-    let finishPreload!: (ok: boolean) => void;
-    const preloadSpy = vi.spyOn(topicListCopy, 'preloadTopicListCopy').mockImplementation(
-      () => new Promise<boolean>((resolve) => { finishPreload = resolve; }),
+  it('surfaces HTTP 503 remote_access_credentials_corrupt from /api/session directly to AccessBlocked', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const blocked503 = new ApiError(
+      'Request failed: /api/session (503)',
+      503,
+      'remote_access_credentials_corrupt',
     );
-    const applySpy = vi.spyOn(topicListCopy, 'applyTopicListCopySync').mockImplementation(() => undefined);
+    api.getAuthSession.mockRejectedValue(blocked503);
 
-    api.getAuthSession.mockResolvedValue({ ...ownerSession, topic_list: true });
-    api.getConfig.mockResolvedValue({ mode: 'v2', setup_state: { needs_setup: false } });
+    renderRoutes();
 
-    render(
-      <MemoryRouter initialEntries={['/']}>
-        <AuthGuard>
-          <CapabilityProbe />
-        </AuthGuard>
-      </MemoryRouter>,
-    );
-
-    await waitFor(() => expect(preloadSpy).toHaveBeenCalledTimes(1));
-    // Still behind BootSkeleton while the overlay chunk is in flight — never paints old words first.
-    expect(screen.queryByText('owner-shell')).toBeNull();
-    expect(applySpy).not.toHaveBeenCalled();
-
-    await act(async () => {
-      finishPreload(true);
-    });
-
-    expect(await screen.findByText('owner-shell')).toBeTruthy();
-    expect(applySpy).toHaveBeenCalledWith(true);
-
-    // Switch off: never preloads the overlay chunk.
-    preloadSpy.mockClear();
-    applySpy.mockClear();
-    cleanup();
-    window.localStorage.clear();
-    api.getAuthSession.mockResolvedValue(ownerSession);
-
-    render(
-      <MemoryRouter initialEntries={['/']}>
-        <AuthGuard>
-          <CapabilityProbe />
-        </AuthGuard>
-      </MemoryRouter>,
-    );
-
-    expect(await screen.findByText('owner-shell')).toBeTruthy();
-    expect(preloadSpy).not.toHaveBeenCalled();
-
-    preloadSpy.mockRestore();
-    applySpy.mockRestore();
-  });
-
-  it('keeps a replayed shell provisional until the topicList overlay preload settles', async () => {
-    const ownerSession = {
-      remote: false as const,
-      instance_kind: 'personal' as const,
-      instance_role: 'owner' as const,
-      capabilities: OWNER_INSTANCE_CAPABILITIES,
-    };
-    // Boot record predates topic_list being enabled.
-    recordBootSession(ownerSession);
-
-    const ProvisionalProbe = () => {
-      const { provisional } = useInstanceAuthorization();
-      const on = useTopicListEnabled();
-      return <div data-testid="replay-probe">{`${provisional ? 'provisional' : 'confirmed'}:${on ? 'on' : 'off'}`}</div>;
-    };
-
-    let finishPreload!: (ok: boolean) => void;
-    const preloadSpy = vi.spyOn(topicListCopy, 'preloadTopicListCopy').mockImplementation(
-      () => new Promise<boolean>((resolve) => { finishPreload = resolve; }),
-    );
-    const applySpy = vi.spyOn(topicListCopy, 'applyTopicListCopySync').mockImplementation(() => undefined);
-
-    api.getAuthSession.mockResolvedValue({ ...ownerSession, topic_list: true });
-    api.getConfig.mockResolvedValue({ mode: 'v2', setup_state: { needs_setup: false } });
-
-    render(
-      <MemoryRouter initialEntries={['/']}>
-        <AuthGuard>
-          <ProvisionalProbe />
-        </AuthGuard>
-      </MemoryRouter>,
-    );
-
-    await waitFor(() => expect(preloadSpy).toHaveBeenCalledTimes(1));
-    // While the overlay preload is pending, the replayed shell must stay provisional
-    // rather than declaring old replayed capabilities confirmed prematurely.
-    expect(screen.getByTestId('replay-probe').textContent).toBe('provisional:off');
-    expect(applySpy).not.toHaveBeenCalled();
-
-    await act(async () => { finishPreload(true); });
-    await waitFor(() => expect(screen.getByTestId('replay-probe').textContent).toBe('confirmed:on'));
-    expect(applySpy).toHaveBeenCalledWith(true);
-
-    preloadSpy.mockRestore();
-    applySpy.mockRestore();
-  });
-
-  it('flips list and words together in one commit in both directions on live experiments.changed without remounting', async () => {
-    const ownerSession = {
-      remote: false as const,
-      instance_kind: 'personal' as const,
-      instance_role: 'owner' as const,
-      capabilities: OWNER_INSTANCE_CAPABILITIES,
-    };
-    if (!i18n.isInitialized) {
-      await i18n.init({
-        lng: 'zh',
-        fallbackLng: false,
-        resources: { zh: { translation: zhCatalog } },
-      });
-    } else {
-      i18n.addResourceBundle('zh', 'translation', zhCatalog, true, true);
-      await i18n.changeLanguage('zh');
-    }
-    topicListCopy.applyTopicListCopySync(false);
-
-    let mounts = 0;
-    const commits: Array<[boolean, string]> = [];
-    const LiveProbe = () => {
-      const on = useTopicListEnabled();
-      const [, bump] = useState(0);
-      useEffect(() => {
-        const onLanguageChanged = () => bump((count) => count + 1);
-        i18n.on('languageChanged', onLanguageChanged);
-        return () => { i18n.off('languageChanged', onLanguageChanged); };
-      }, []);
-      const word = i18n.t('workbench.nav.newChat');
-      commits.push([on, word]);
-      useEffect(() => { mounts += 1; }, []);
-      return <div data-testid="live-topic-list">{`${on ? 'on' : 'off'}:${word}`}</div>;
-    };
-
-    let releasePreload!: () => void;
-    const realPreload = topicListCopy.preloadTopicListCopy;
-    const preloadSpy = vi.spyOn(topicListCopy, 'preloadTopicListCopy').mockImplementation(
-      () => new Promise<boolean>((resolve) => {
-        releasePreload = () => { void realPreload().then(resolve); };
-      }),
-    );
-
-    api.getAuthSession.mockResolvedValue(ownerSession);
-    api.getConfig.mockResolvedValue({ mode: 'v2', setup_state: { needs_setup: false } });
-
-    render(
-      <MemoryRouter initialEntries={['/']}>
-        <AuthGuard>
-          <LiveProbe />
-        </AuthGuard>
-      </MemoryRouter>,
-    );
-
-    expect((await screen.findByTestId('live-topic-list')).textContent).toBe(`off:${zhCatalog.workbench.nav.newChat}`);
-    // Wait for passive effects so AuthGuard's guardStatusRef has committed 'ready' before the event.
-    await waitFor(() => expect(mounts).toBe(1));
-    expect(preloadSpy).not.toHaveBeenCalled();
-
-    // Turn on live: stays off + old word while overlay preloads, then flips both in one commit.
-    api.getAuthSession.mockResolvedValue({ ...ownerSession, topic_list: true });
-    act(() => { announceExperimentsChanged(); });
-
-    await waitFor(() => expect(preloadSpy).toHaveBeenCalledTimes(1));
-    expect(screen.getByTestId('live-topic-list').textContent).toBe(`off:${zhCatalog.workbench.nav.newChat}`);
-
-    await act(async () => { releasePreload(); });
-    await waitFor(() => expect(screen.getByTestId('live-topic-list').textContent).toBe(`on:${topicListZhCatalog.workbench.nav.newChat}`));
-    expect(mounts).toBe(1);
-
-    // Turn back off live: flips both off in one commit without remounting.
-    api.getAuthSession.mockResolvedValue({ ...ownerSession, topic_list: false });
-    act(() => { announceExperimentsChanged(); });
-
-    await waitFor(() => expect(screen.getByTestId('live-topic-list').textContent).toBe(`off:${zhCatalog.workbench.nav.newChat}`));
-    expect(mounts).toBe(1);
-
-    // Zero render commits may ever hold a mixed pair (list on with old word, or list off with new word).
-    for (const [on, word] of commits) {
-      expect(word).toBe(on ? topicListZhCatalog.workbench.nav.newChat : zhCatalog.workbench.nav.newChat);
-    }
-
-    topicListCopy.applyTopicListCopySync(false);
-    preloadSpy.mockRestore();
+    expect(await screen.findByText('accessBlocked.remoteCredentialsCorrupt.title')).toBeTruthy();
+    expect(screen.queryByText('remoteLogin.action')).toBeNull();
   });
 });

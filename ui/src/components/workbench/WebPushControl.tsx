@@ -16,6 +16,7 @@ import {
   type WebPushSupportState,
 } from '@/lib/webPush';
 import { hasNativeCapability, isAndroidNativeShell, nativePushStatus } from '@/lib/native';
+import { isLockdownMode } from '@/lib/lockdownMode';
 import { onPageReactivated } from '@/lib/pageActivity';
 import { normalBlockedKey } from './webPushNormalBlocked';
 import { AndroidNotificationControl } from './AndroidNotificationControl';
@@ -225,10 +226,16 @@ const BrowserOrIosPushControl: React.FC = () => {
   }
 
   if (status === 'unsupported') {
+    const lockdown = isLockdownMode();
     return (
-      <Badge variant="secondary" className="h-8 rounded-lg px-3">
-        <BellOff className="size-3" />
-        {t('workbench.inbox.notifications.unsupported')}
+      <Badge
+        variant="secondary"
+        className={lockdown
+          ? 'min-h-8 max-w-full items-start whitespace-normal rounded-lg px-3 py-1.5 text-left leading-snug md:max-w-[320px]'
+          : 'h-8 rounded-lg px-3'}
+      >
+        <BellOff className={lockdown ? 'mt-0.5 size-3 shrink-0' : 'size-3'} />
+        <span>{t(lockdown ? 'workbench.inbox.notifications.unsupportedLockdown' : 'workbench.inbox.notifications.unsupported')}</span>
       </Badge>
     );
   }

@@ -223,9 +223,10 @@ def test_the_bot_lifecycle_over_http(client, tmp_path):
         "role": "The user's main Bot and first point of contact.",
         "agent_name": "main",
         "hide_details": True,
+        "voice": "longanlingxin_v3.1",
         "created_at": main["created_at"],
         "last_user_message_at": None,
-        "line": None, "line_set_at": None, "last_turn_failed": False, "last_turn_error": None,
+        "line": None, "line_set_at": None, "matters": [], "last_turn_failed": False, "last_turn_error": None,
         "rooms": {"groups": 0, "direct": 0},
     }
     assert main == expected_main
@@ -260,6 +261,15 @@ def test_the_bot_lifecycle_over_http(client, tmp_path):
     }
     invalid = client.patch("/api/bots/cso", json={"hide_details": "no"}, headers=csrf_headers(client))
     assert (invalid.status_code, invalid.get_json()["error"]["code"]) == (400, "bot_hide_details_invalid")
+
+    spoken = client.patch("/api/bots/cso", json={"voice": "xunanchuan_v3.1"}, headers=csrf_headers(client))
+    assert spoken.get_json()["bot"]["voice"] == "xunanchuan_v3.1"
+    assert {row["handle"]: row["voice"] for row in client.get("/api/bots").get_json()["bots"]} == {
+        "main": "longanlingxin_v3.1",
+        "cso": "xunanchuan_v3.1",
+    }
+    unknown = client.patch("/api/bots/cso", json={"voice": "nobody"}, headers=csrf_headers(client))
+    assert (unknown.status_code, unknown.get_json()["error"]["code"]) == (400, "bot_voice_invalid")
 
     retired = client.patch("/api/bots/cso", json={"reply_while_working": True}, headers=csrf_headers(client))
     assert (retired.status_code, retired.get_json()["error"]["code"]) == (400, "bot_update_invalid")

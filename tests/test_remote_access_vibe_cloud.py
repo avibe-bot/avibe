@@ -685,34 +685,41 @@ def test_organization_session_cookie_uses_server_side_claims_for_large_membershi
     assert remote_access.parse_session_cookie(config, cookie) is None
 
 
-def test_parse_session_cookie_accepts_legacy_inline_organization_claims() -> None:
+def test_parse_session_cookie_rejects_unregistered_inline_claims_cookie() -> None:
+    from storage.models import remote_access_authorizations
+
     config = _config()
     issued_at = int(time.time())
+    inline_payload = {
+        "email": "legacy@example.com",
+        "sub": "legacy-user",
+        "instance_id": "inst_123",
+        "iat": issued_at,
+        "exp": issued_at + remote_access.SESSION_TTL_SECONDS,
+        "claims_issued_at": issued_at,
+        "vibe_instance_id": "inst_123",
+        "vibe_instance_role": "editor",
+        "vibe_instance_access_source": "organization_group",
+        "vibe_organization_id": "org_legacy",
+        "vibe_organization_member_id": "member_legacy",
+        "vibe_organization_role": "member",
+        "vibe_group_ids": ["grp_legacy"],
+    }
     cookie = remote_access._encode_session_cookie(
         config.remote_access.vibe_cloud.session_secret,
-        {
-            "email": "legacy@example.com",
-            "sub": "legacy-user",
-            "instance_id": "inst_123",
-            "iat": issued_at,
-            "exp": issued_at + remote_access.SESSION_TTL_SECONDS,
-            "claims_issued_at": issued_at,
-            "vibe_instance_id": "inst_123",
-            "vibe_instance_role": "editor",
-            "vibe_instance_access_source": "organization_group",
-            "vibe_organization_id": "org_legacy",
-            "vibe_organization_member_id": "member_legacy",
-            "vibe_organization_role": "member",
-            "vibe_group_ids": ["grp_legacy"],
-        },
+        inline_payload,
     )
 
-    identity = remote_access.parse_session_identity(config, cookie)
-    assert identity is not None and identity["vibe_instance_role"] == "editor"
-    payload = remote_access.parse_session_cookie(config, cookie)
-    assert payload is not None and payload["vibe_instance_role"] == "member"
-    assert payload["vibe_group_ids"] == ["grp_legacy"]
-    assert remote_access.parse_session_cookie(config, cookie + "x") is None
+    assert remote_access.parse_session_identity(config, cookie) is None
+    assert remote_access.parse_session_cookie(config, cookie) is None
+    with pytest.raises(ValueError, match="session_authorization_reference_required"):
+        remote_access.renew_session_cookie(config, inline_payload)
+    with create_sqlite_engine().connect() as conn:
+        assert conn.scalar(
+            select(remote_access_authorizations.c.id).where(
+                remote_access_authorizations.c.subject == "legacy-user"
+            )
+        ) is None
 
 
 _DAY = 24 * 60 * 60
@@ -4114,6 +4121,13 @@ def test_copied_connector_stop_forgets_but_does_not_stop_the_original(tmp_path, 
             assert remote_access._is_cloudflared_pid(process.pid)
             with monkeypatch.context() as m:
                 m.setenv("AVIBE_HOME", str(shutil.copytree(home, tmp_path / "copy")))
+                from tests.process_helpers import deny_stamped_home
+
+                with m.context() as denied:
+                    deny_stamped_home(denied, home)
+                    result = remote_access._stop_connector(config)
+                    assert result["error"] == "cloudflared_process_unknown"
+                    assert remote_access._read_pid() == process.pid and process.poll() is None
                 result = remote_access._stop_connector(config)
                 assert process.returncode is None
                 assert not result["stopped"] and not remote_access._pid_path().exists()

@@ -701,6 +701,8 @@ const VoiceboxOwnerPage: React.FC = () => {
         {status && status.models.length > 0 && (
           <ModelPicker status={status} busy={busy} onChange={(next) => { void load(next); }} />
         )}
+        {/* Where recordings go, in every state: the privacy page refers to it. */}
+        <p className="text-xs leading-relaxed text-muted">{t('settings.experimental.voicebox.recordingNote')}</p>
         {status && !status.enabled && <SwitchPanel busy={busy} run={run} />}
         {status?.enabled && status.plugin.state === 'unsupported' && <UnsupportedPanel />}
         {status?.enabled && !status.installed && status.plugin.state === 'missing' && (

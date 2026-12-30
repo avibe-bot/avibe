@@ -126,6 +126,9 @@ class AdapterTranscriptStore:
     async def load_for_run(self, session_id: str) -> RunTranscript:
         return await self._store.load_for_run(session_id)
 
+    async def load_tail_open_tool_calls(self, session_id: str):
+        return await self._store.load_tail_open_tool_calls(session_id)
+
     async def load_turn(self, session_id: str, turn_id: str) -> Sequence[ContextEntry]:
         return await self._store.load_turn(session_id, turn_id)
 
@@ -181,7 +184,8 @@ class AdapterTranscriptStore:
             agent_name=self._agents.get(session_id),
             turn_id=self._turns.get(session_id),
         )
-        self._on_response(session_id, entry.row_id, message, replied)
+        assert isinstance(entry.message, AssistantMessage)
+        self._on_response(session_id, entry.row_id, entry.message, replied)
         return entry
 
     async def _append_tool_result(

@@ -278,6 +278,11 @@ async def test_return_dispatch_busy_and_stale(engine, session, transcript, manag
     async def back():
         return await service._return_to_point(manager, session, pid, save_present=True)
 
+    from storage import seen_messages
+
+    with engine.begin() as conn:
+        # The eyes of a message that a crash left open: nobody is at it any more.
+        seen_messages._hold(conn, session, session, {"message_id": "msg_left", "at": "2026-12-30T06:00:00.000000Z", "read": True}, "2026-12-30T06:00:00.000000Z")
     owner = manager.in_flight[session] = object()
     assert (await service.handle(manager, data))["code"] == "busy"
     with pytest.raises(PointError, match="busy"):
@@ -300,6 +305,11 @@ async def test_return_dispatch_busy_and_stale(engine, session, transcript, manag
             await back()
     assert not manager._resetting_conversations and not manager._point_writers
     assert not (await transcript.load(session))
+    with engine.connect() as conn:
+        assert not seen_messages._held(conn, session).get("over")
+    await back()
+    with engine.connect() as conn:
+        assert seen_messages._held(conn, session)["over"]
     await _turn(engine, transcript, session, "one")
     await transcript.append_response(session, assistant("", calls=(ToolCallBlock("id", "read"),)), final=False)
     with pytest.raises(PointError, match="busy"):

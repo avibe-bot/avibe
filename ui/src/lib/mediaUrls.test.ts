@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
-import { toMediaPreviewUrl, toMediaThumbUrl } from './mediaUrls';
+import {
+  LARGE_MEDIA_THUMB_WIDTH,
+  isBrowserConvertibleImage,
+  toMediaMetaUrl,
+  toMediaPreviewUrl,
+  toMediaThumbUrl,
+} from './mediaUrls';
 
 describe('mediaUrls', () => {
   describe('toMediaThumbUrl', () => {
@@ -24,6 +30,7 @@ describe('mediaUrls', () => {
         '/api/media/med_1/preview',
         '/api/media/med_1/meta',
         '/api/media/med_1#section',
+        '/api/media/letter_01KDHV00000000000000000000_0',
         '/api/files/content?path=a.png',
         'https://cdn.example.com/api/media/med_1',
         'data:image/png;base64,AAA',
@@ -52,6 +59,32 @@ describe('mediaUrls', () => {
       ]) {
         expect(toMediaPreviewUrl(url)).toBe(url);
       }
+    });
+  });
+
+  describe('toMediaMetaUrl', () => {
+    it('derives /meta for eligible media proxy URLs and rejects letter_ and non-proxy URLs', () => {
+      expect(toMediaMetaUrl('/api/media/med_1')).toBe('/api/media/med_1/meta');
+      expect(toMediaMetaUrl('/api/media/tok_3f2a?w=240&h=120')).toBe('/api/media/tok_3f2a/meta');
+      expect(toMediaMetaUrl('/api/media/letter_01KDHV00000000000000000000_0')).toBeNull();
+      expect(toMediaMetaUrl('/api/files/content?path=a.heic')).toBeNull();
+      expect(toMediaMetaUrl('blob:http://localhost/abc')).toBeNull();
+    });
+  });
+
+  describe('isBrowserConvertibleImage', () => {
+    it('matches HEIC, HEIF, and AVIF by MIME or extension without misclassifying other images', () => {
+      expect(LARGE_MEDIA_THUMB_WIDTH).toBe(1600);
+      expect(isBrowserConvertibleImage('photo.heic')).toBe(true);
+      expect(isBrowserConvertibleImage('photo.HEIF')).toBe(true);
+      expect(isBrowserConvertibleImage('shot.avif')).toBe(true);
+      expect(isBrowserConvertibleImage('photo', 'image/heic')).toBe(true);
+      expect(isBrowserConvertibleImage('photo', 'image/heif; charset=binary')).toBe(true);
+      expect(isBrowserConvertibleImage('photo', 'image/avif')).toBe(true);
+      expect(isBrowserConvertibleImage('label', null, 'heic')).toBe(true);
+      expect(isBrowserConvertibleImage('photo.heic', 'image/png', 'png')).toBe(false);
+      expect(isBrowserConvertibleImage('photo.png', 'image/png', 'png')).toBe(false);
+      expect(isBrowserConvertibleImage('anim.gif', 'image/gif', 'gif')).toBe(false);
     });
   });
 });

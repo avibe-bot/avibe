@@ -367,6 +367,8 @@ final class AppLockController: ObservableObject, AppLockBridging {
 
     // MARK: Bridge
 
+    var isCovered: Bool { machine.covered }
+
     var statusObject: [String: Any] {
         [
             "policy": machine.policy.rawValue,
