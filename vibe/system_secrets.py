@@ -462,6 +462,8 @@ class SystemSecretStore:
             # Validate under the writer lock without making recovery backups,
             # then index the raw bytes (not normalized/defaulted sections).
             config = V2Config.load(self.config_path, recover=False)
+            if config.has_saved_binding:
+                return 0  # The file does not name what is in force.
             config.refresh_saved_binding(self.config_path)
             live = json.loads(read_snapshot(self.config_path))
             if not isinstance(live, dict):
@@ -1044,6 +1046,10 @@ def maintain_config_credentials(cancel_event=None) -> bool:
         # Recovery normally secures a copy of the original config. A
         # migrator must not make plaintext backups, even on a bad read.
         config = V2Config.load(store.config_path, recover=False)
+        if config.has_saved_binding:  # An older copy was put back whose credentials had been blanked.
+            with config_file_lock(store.config_path):
+                config = V2Config.load(store.config_path, recover=False)
+                config.save(store.config_path)
         cloud = config.remote_access.vibe_cloud
         if REMOTE_ACCESS_SEALING_ENABLED:
             start = _move_from()

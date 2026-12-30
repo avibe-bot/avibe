@@ -87,3 +87,38 @@ def test_while_the_binding_cannot_be_opened_the_copies_keep_everything(ready, cu
     monkeypatch.setattr(system, "_unseal", lambda items, **_: [dict(key=item["key"], ok=False, code="avault_unavailable") for item in items])
     system.invalidate_remote_access_cache()
     assert system.maintain_config_credentials() and copy.read_bytes() == whole
+
+
+@pytest.mark.parametrize("saves", [True, False])
+def test_a_blanked_copy_that_is_put_back_keeps_the_binding(ready, saves):
+    path = paths.get_config_path()
+    copy = _backup_config_file(path, "recovery")
+    assert system.maintain_config_credentials()
+    _a_later_start()
+    assert system.maintain_config_credentials()
+    before = V2Config.load().remote_access.vibe_cloud
+
+    path.write_bytes(copy.read_bytes())
+    system.invalidate_remote_access_cache()
+    assert V2Config.load().remote_access.vibe_cloud == before
+    if saves:
+        V2Config.load().save()
+    assert system.maintain_config_credentials()
+
+    raw = json.loads(path.read_text())["remote_access"]["vibe_cloud"]
+    assert all(raw[item.field + "_ref"] and not raw[item.field] for item in system.REMOTE_FIELDS)
+    assert not V2Config.load().has_saved_binding and system.require_remote_access(V2Config.load()).instance_id == before.instance_id
+
+
+def test_a_file_that_names_another_avibe_does_not_get_this_binding(ready):
+    path = paths.get_config_path()
+    assert system.maintain_config_credentials()
+    document = json.loads(path.read_text())
+    cloud = document["remote_access"]["vibe_cloud"]
+    for item in system.REMOTE_FIELDS:
+        for end in ("_ref", "_generation", "_masked"):
+            cloud.pop(item.field + end, None)
+    cloud["instance_id"] = "inst_other"
+    path.write_text(json.dumps(document))
+    config = V2Config.load()
+    assert not config.has_saved_binding and not config.remote_access.vibe_cloud.has_any_credential()
