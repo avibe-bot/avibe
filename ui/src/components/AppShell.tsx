@@ -826,6 +826,8 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // brand header AND the bottom tab bar are hidden on them.
   const isChat = surfaceLocation.pathname.startsWith('/chat/');
   const isNewTopic = surfaceLocation.pathname === '/topics/new';
+  const isDesktopSplitScroll =
+    surfaceLocation.pathname === '/contacts' || surfaceLocation.pathname.startsWith('/contacts/');
   const windowChrome = isDesktop && isChat && !chromeless && desktopDragRegion() !== undefined;
   const isSearch = surfaceLocation.pathname === '/search';
   const isSettings = settingsOpen;
@@ -1116,8 +1118,10 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
           pageGlow === 'flat' ? 'bg-background' : undefined
         )}
       >
-        <MacOSLoginSessionNotice overlay={(isChat || isNewTopic || isSearch) && !isDesktop} above={(isChat || isNewTopic) && isDesktop} toolbar={windowChrome} />
-        <div className={clsx(
+        <MacOSLoginSessionNotice overlay={(isChat || isNewTopic || isSearch) && !isDesktop} above={(isChat || isNewTopic || isDesktopSplitScroll) && isDesktop} toolbar={windowChrome} />
+        <div
+          data-shell-page-pad={!chromeless && !isSettings ? 'app' : undefined}
+          className={clsx(
           'w-full',
           isFullHeightApp
             ? clsx('min-h-0 flex-1 p-0', !chromeless && 'md:mx-auto md:h-auto md:px-10 md:py-8')

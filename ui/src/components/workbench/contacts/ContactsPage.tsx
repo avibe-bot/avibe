@@ -7,7 +7,7 @@
 // phones and desktops without adding new top-level routes.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useLocation, useNavigate, useParams } from 'react-router-dom';
+import { useLocation, useNavigate, useNavigationType, useParams } from 'react-router-dom';
 import { Plus } from 'lucide-react';
 
 import { AVIBE_BOT_APP_URL } from '@/components/devices/paths';
@@ -104,6 +104,8 @@ function friendsDetailPath(selection: FriendsDetailSelection): string {
 
 function scrollOwner(root: HTMLElement | null): HTMLElement | null {
   if (!root) return null;
+  const splitList = root.querySelector<HTMLElement>('[data-split-list-scroll]');
+  if (splitList && getComputedStyle(splitList).overflowY !== 'visible') return splitList;
   const shell = root.closest<HTMLElement>(`#${APP_SHELL_SCROLL_ID}`);
   if (shell && getComputedStyle(shell).overflowY !== 'visible') return shell;
   return root.ownerDocument.scrollingElement as HTMLElement | null;
@@ -161,6 +163,8 @@ export function ContactsPage({
   const api = useApi();
   const navigate = useNavigate();
   const location = useLocation();
+  const navigationType = useNavigationType();
+  const isPopNavigation = navigationType === 'POP';
   const params = useParams<{ handle?: string }>();
   const isDesktop = useIsDesktop();
   const { capabilities, letters } = useInstanceAuthorization();
@@ -1120,6 +1124,8 @@ export function ContactsPage({
           fromInbox={mailFromInbox}
           now={now}
           isDesktop={isDesktop}
+          historyKey={location.key}
+          isPop={isPopNavigation}
           botForHandle={botForHandle}
           botsListed={botsListed}
           resolveBotName={resolveBotName}
@@ -1166,6 +1172,10 @@ export function ContactsPage({
         onSelectBlocked={handleSelectBlocked}
         onNavigate={handleNavigate}
         onPartnersPointerHoldChange={setPointerHeld}
+        isDesktop={isDesktop}
+        historyKey={location.key}
+        isPop={isPopNavigation}
+        detailKey={effectiveHandle ? `partner:${effectiveHandle}` : outsideKey}
       />
       )}
       {lettersEnabled ? (
