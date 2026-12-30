@@ -235,6 +235,8 @@ def attach(conn: Connection, rows: Iterable[dict]) -> None:
     r = runtime_records.c
     seen = {held["message_id"]: held for held in map(json.loads, conn.scalars(select(r.payload_json).where(r.id.in_(chats))))}
     for row in rows:
-        if pointer := seen.get(row.get("id")):
+        # Inputs that a Turn has claimed together are shown as one before their Message is there.
+        parts = (row.get("metadata") or {}).get("merged_delivery_ids") or ()
+        if pointer := next(filter(None, map(seen.get, (row.get("id"), *map(shown_id, parts)))), None):
             row["seen_at"] = pointer["at"]
             row.update({f"seen_{each}": True for each in ("waits", "read", "over") if pointer.get(each)})

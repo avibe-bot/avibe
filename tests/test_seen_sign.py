@@ -229,6 +229,9 @@ async def test_two_that_become_one_message_keep_the_eyes_of_the_last(chats):
         rows = [wait_here(conn, ANA, words) for words in ("first", "second")]
     assert _eyes(engine, ANA) == ("second", "waits")
     topics.start(engine, rows, "turn_both")
+    with engine.connect() as conn:  # A chat that is opened just now shows them as one already.
+        claimed = store.public_delivery_payload(store.claimed_workbench_message_payload(conn, "turn_both"), conn)
+        assert (claimed["text"], claimed["seen_waits"]) == ("first\nsecond", True)
     with engine.begin() as conn:
         assert topics.accept(conn, "turn_both")
     assert _eyes(engine, ANA) == ("first\nsecond", "waits")
