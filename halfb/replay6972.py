@@ -127,10 +127,11 @@ def frames(what, end, n):
     "the events of one answer in the Responses form; with end other than whole the last ones are missing"
     base = dict(id=f'resp_replay{n:05d}', object='response', created_at=1798239260, model=MODEL, error=None, incomplete_details=None); ev = [dict(type='response.created', response=dict(base, status='in_progress', output=[]))]; kind, text = what
     if kind == 'call':
-        args = json.dumps(dict(command=text)); item = dict(type='function_call', id=f'fc_{n}', call_id=f'call_{n}', name='bash', arguments=args, status='completed'); cut = len(args) // 2
+        args = json.dumps(text if isinstance(text, dict) else dict(command=text)); item = dict(type='function_call', id=f'fc_{n}', call_id=f'call_{n}', name='bash', arguments=args, status='completed'); cut = 9 if len(args) > 500 else len(args) // 2
         ev += [dict(type='response.output_item.added', output_index=0, item=dict(item, arguments='', status='in_progress')), dict(type='response.function_call_arguments.delta', item_id=item['id'], output_index=0, delta=args[:cut])]
         if end == 'in-arguments': return ev
-        ev += [dict(type='response.function_call_arguments.delta', item_id=item['id'], output_index=0, delta=args[cut:]), dict(type='response.function_call_arguments.done', item_id=item['id'], output_index=0, name='bash', arguments=args), dict(type='response.output_item.done', output_index=0, item=item)]
+        ev += [dict(type='response.function_call_arguments.delta', item_id=item['id'], output_index=0, delta=args[i:i + 9]) for i in range(cut, len(args), 9)] if len(args) > 500 else [dict(type='response.function_call_arguments.delta', item_id=item['id'], output_index=0, delta=args[cut:])]
+        ev += [dict(type='response.function_call_arguments.done', item_id=item['id'], output_index=0, name='bash', arguments=args), dict(type='response.output_item.done', output_index=0, item=item)]
     else:
         item = dict(type='message', id=f'msg_{n}', role='assistant', status='completed', content=[dict(type='output_text', text=text, annotations=[], logprobs=[])]); on = dict(item_id=item['id'], output_index=0, content_index=0); part = item['content'][0]
         ev += [dict(type='response.output_item.added', output_index=0, item=dict(item, content=[], status='in_progress')), dict(type='response.content_part.added', **on, part=dict(part, text=''))] + [dict(type='response.output_text.delta', **on, delta=text[i:i + 9], logprobs=[]) for i in range(0, len(text), 9)]

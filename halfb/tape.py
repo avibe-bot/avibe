@@ -77,7 +77,11 @@ def answers_all(items):
                 count[m[3]] = count.get(m[3], 0) + 1
     for name, to in met.items():
         if "BUSY" in name and f"begun-{name}" not in calls:
-            return name, f"{name}: the long command", ("call", f"echo begun-{name} >> /tmp/probe6972/busy.txt; sleep 30; echo over"), "whole", count
+            return name, f"{name}: the long command", ("call", f"echo begun-{name} >> /tmp/probe6972/busy.txt; sleep {55 if 'BUSYL' in name else 30}; echo ended-{name} >> /tmp/probe6972/busy.txt; echo over"), "whole", count
+        if "WATCHED" in name and f"begun-{name}" not in calls:  # goes to a Watch at once; its end comes back as an input of its own
+            return name, f"{name}: the command for a Watch", ("call", dict(command=f"echo begun-{name} >> /tmp/probe6972/busy.txt; sleep 40; echo 'CASE-{name.replace('WATCHED', 'FIN')} TO=shop the check is over'", watch=True)), "whole", count
+        if "LONGA" in name and f"DONE-{name}" not in calls:  # an answer that takes its time to write
+            return name, f"{name}: the answer", ("call", f"vibe send {to} <<'MSG_END'\nDONE-{name}\n" + "The hinge is made of brass and holds the lid. " * 24 + "\nMSG_END"), "whole", count
         if "MUTE" in name and name not in MUTED:
             MUTED.add(name)
             return name, f"{name}: ends without sending", ("text", f"MUTED-{name}: the answer, but nobody reads it here."), "whole", count

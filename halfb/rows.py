@@ -841,6 +841,221 @@ def tools(s, sql):
             common("uncut", L, chat)
 
 
+def restarts(s, way):
+    """List A of 3.3.0rc4 (#7101): restarts of the service by `vibe restart` or by the button (Settings, Service), as the page presses it.
+    What runs gets 30 seconds to finish; what lasts longer goes on afterwards. Each word of his is answered once, in order; each command
+    runs once; a word written while it restarts is taken in. way: command | button | frozen | rc1"""
+    import signal
+    import threading
+    for switch in ("+every", "+slip"):
+        s.vibe("bot", "speaking", switch, "on")
+    room = s.api("bots", {"display_name": "Shop", "handle": "shop", "role": "Runs the shop", "model": tape.MODEL})["bot"]["session_id"]
+    busy, new_venv, table = Path("/tmp/probe6972/busy.txt"), s.venv, []
+    told = lambda: [r["text"] for r in s.page(room) if r["author"] != "user" and (r.get("text") or "").strip()]  # noqa: E731
+
+    def service():
+        mine = {str(os.getpid()), str(os.getppid())}
+        return {each for each in subprocess.run(["pgrep", "-f", f"{s.venv}/"], capture_output=True, text=True).stdout.split() if each not in mine}
+
+    def main_pid():
+        return int(json.loads((s.home / "runtime" / "status.json").read_text())["service_pid"])
+
+    def press(by):
+        t = time.time()
+        if by == "button":
+            print("      button:", json.dumps(s.api("control", {"action": "restart"}))[:200], flush=True)
+        else:
+            print("      command:", s.vibe("restart").strip().replace("\n", " | ")[:200], flush=True)
+        return t
+
+    class Watcher(threading.Thread):
+        """Asks the page's own version call every tenth of a second: how long nobody answers."""
+        def __init__(self):
+            super().__init__(daemon=True)
+            self.seen, self.over = [], False
+
+        def run(self):
+            import urllib.request
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            while not self.over:
+                t = time.time()
+                try:
+                    opener.open("http://127.0.0.1:5123/api/version", timeout=2).read()
+                    self.seen.append((t, True))
+                except Exception:
+                    self.seen.append((t, False))
+                time.sleep(0.1)
+
+        def gap(self):
+            down = [t for t, ok in self.seen if not ok]
+            return round(max(down) - min(down), 1) if down else 0.0
+
+    def back(old, name, t0, seconds=170):
+        s.until(lambda: not old & service(), seconds, f"{name}: the old processes are gone")
+        s.until(lambda: s.api("version")["current"], 120, f"{name}: it answers again")
+        s.ready()
+        return round(time.time() - t0, 1)
+
+    def job():
+        d = json.loads((s.home / "runtime" / "restart_status.json").read_text())
+        return {k: (round(v, 1) if isinstance(v, float) else v) for k, v in {**d, **(d.get("durations") or {})}.items() if k in ("state", "error", "message", "exit_code") or k.endswith("_seconds")}
+
+    def judge(name, words, commands, since, t0, times):
+        want = [f"DONE-{w}" for w in words]
+        s.until(lambda: all(any(w in t.split() for t in told()) for w in want), 240, f"{name}: all are answered {[t[:40] for t in told()][-8:]}")
+        first = round(time.time() - t0, 1)
+        s.idle(room, 120)
+        time.sleep(6)
+        T = told()
+        must([sum(w in t.split() for t in T) for w in want] == [1] * len(want), f"{name}: each is answered once {[sum(w in t.split() for t in T) for w in want]}")
+        order = [next(i for i, t in enumerate(T) if w in t.split()) for w in want]
+        must(order == sorted(order), f"{name}: in the order he wrote them {order}")
+        held = next((c for c in reversed(tape.COUNTED) if words[-1] in c), {})
+        must([held.get(w) for w in words] == [1] * len(words), f"{name}: each stands once in the memory {[held.get(w) for w in words]}")
+        his = [r["text"] for r in s.page(room) if r["author"] == "user"]
+        must(all(sum(f"CASE-{w} " in t for t in his) == 1 for w in words if "FIN" not in w), f"{name}: each of his stands once on the page")
+        ran = busy.read_text() if busy.exists() else ""
+        for c in commands:
+            must(ran.count(f"begun-{c}\n") == 1, f"{name}: the command ran once ({ran.count(f'begun-{c}' + chr(10))})")
+            must("WATCHED" in c or ran.count(f"ended-{c}\n") == 1, f"{name}: and to its end")
+        must({r["state"] for r in s.rows("SELECT state FROM message_deliveries WHERE session_id=?", room)} == {"accepted"}, f"{name}: nothing is left waiting")
+        table.append((name, *times, first))
+        print(f"      {name}: back after {times[0]} s, no answer from the page for {times[1]} s, all told after {first} s | steps {steps(since)}", flush=True)
+
+    def turn(name, kind, k, pace=0.02):
+        """A Turn of this kind is running, two more words of his wait."""
+        since, first = len(tape.SEEN), f"W-{kind}{k}"
+        tape.PACE[0] = pace
+        s.say(room, f"CASE-{first} Do this one first, please.")
+        s.until(lambda: any(x["case"] == first for x in tape.SEEN[since:]), 60, f"{name}: the Turn runs")
+        time.sleep(3)
+        if kind == "WATCHED":
+            s.until(lambda: any(f"DONE-{first}" in t for t in told()), 60, f"{name}: it says that it began")
+            s.idle(room)
+            return since, [first], [first]
+        s.say(room, f"CASE-W-ONE{k} What is the first price?")
+        s.say(room, f"CASE-W-TWO{k} And the second?")
+        must(not any(f"DONE-{first}" in t for t in told()), f"{name}: it is still at it")
+        return since, [first, f"W-ONE{k}", f"W-TWO{k}"], [first] if "BUSY" in kind else []
+
+    if way in ("command", "button"):
+        for k in range(1, 4):
+            old, eye, had = service(), Watcher(), (len(told()), len(tape.SEEN))
+            eye.start()
+            t0 = press(way)
+            took = back(old, f"idle {k}", t0)
+            eye.over = True
+            time.sleep(4)
+            must((len(told()), len(tape.SEEN)) == had, f"idle {k}: nobody is woken, nothing is told")
+            table.append((f"idle {k}", took, eye.gap(), ""))
+            print(f"      idle {k}: back after {took} s, no answer from the page for {eye.gap()} s | {job()}", flush=True)
+        for k, (what, kind, pace) in enumerate((("a command of 30 s", "BUSY", 0.02), ("a command of 55 s", "BUSYL", 0.02), ("an answer of 14 s", "LONGA", 0.1), ("an answer of a minute", "LONGA", 0.5), ("a command in a Watch", "WATCHED", 0.02), ("a second restart while the first one waits", "BUSY", 0.02)), 1):
+            since, words, commands = turn(what, kind, k, pace)
+            old, eye = service(), Watcher()
+            eye.start()
+            t0 = press(way)
+            time.sleep(0.7)
+            s.until(lambda: s.say(room, f"CASE-W-THREE{k} And this I write while it restarts.") or True, 60, f"{what}: his word is taken in")
+            taken = round(time.time() - t0, 1)
+            words.append(f"W-THREE{k}")
+            if what.startswith("a second"):
+                time.sleep(4)
+                must(bool(old & service()), f"{what}: the first one still waits for the work")
+                try:
+                    press(way)
+                except (SystemExit, RuntimeError) as refused:  # said, not judged: what counts is that everything is done once
+                    print("      the second one:", str(refused)[:300].replace("\n", " | "), flush=True)
+            s.until(lambda: not old & service(), 170, f"{what}: the old processes are gone")
+            tape.PACE[0] = 0.02
+            took = back(old, what, t0)
+            eye.over = True
+            if what.startswith("a second"):  # another one may still follow
+                calm, was = time.time(), service()
+                while time.time() - calm < 15:
+                    time.sleep(0.5)
+                    if service() != was:
+                        calm, was = time.time(), service()
+                s.ready()
+            if kind == "WATCHED":
+                words.append(f"W-FIN{k}")
+            judge(what, words, commands, since, t0, (took, eye.gap()))
+            print(f"      his word was taken in {taken} s after the press | {job()}", flush=True)
+    elif way == "frozen":
+        for k, by in enumerate(("command", "button"), 1):
+            name = f"frozen, by the {by}"
+            since, words, commands = turn(name, "BUSY", k)
+            old, eye, pid = service(), Watcher(), main_pid()
+            os.kill(pid, signal.SIGSTOP)
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+            must(state.startswith("T"), f"{name}: the service {pid} stands still ({state})")
+            eye.start()
+            time.sleep(1)
+            t0 = press(by)
+            took = back(old, name, t0)
+            eye.over = True
+            judge(name, words, commands, since, t0, (took, eye.gap()))
+            print(f"      {job()}", flush=True)
+    else:
+        for k, (name, to) in enumerate((("back to rc1", os.environ["HALFB_OLD"]), ("up again", new_venv), ("back to rc1 once more", os.environ["HALFB_OLD"]), ("up again once more", new_venv)), 1):
+            since, words, commands = turn(name, "BUSYL" if k < 3 else "BUSY", k)
+            old = service()
+            t0 = time.time()
+            s.stop()
+            s.until(lambda: not old & service(), 60, f"{name}: nothing runs")
+            s.venv = to
+            s.vibe("start")
+            s.until(lambda: s.api("version")["current"], 120, f"{name}: it answers")
+            try:
+                s.api("models/runtime/install", {})
+            except RuntimeError:
+                pass
+            s.ready()
+            took = round(time.time() - t0, 1)
+            print(f"      now {s.api('version')['current']}", flush=True)
+            judge(name, words, commands, since, t0, (took, ""))
+    had = len(told()), len(tape.SEEN)
+    s.again()
+    time.sleep(20)
+    must((len(told()), len(tape.SEEN)) == had, f"one more restart: nothing is told or asked again {had} {(len(told()), len(tape.SEEN))}")
+    L = looks(s, room)
+    seen = json.dumps([L["page"], L["activity"], L["details"], L["inbox"]], ensure_ascii=False)
+    must(not SLIP.search(seen) and not [w for w in (*SECRET, "nobody reads the final message") if w in seen], "no slip, no line of the machinery and no raw error is shown")
+    for row in table:
+        print("TABLE", " | ".join(str(x) for x in row), flush=True)
+
+
+def wakes(s):
+    """List A 2d of 3.3.0rc4 (#7179): a Session hands out a Run and ends its Turn; the other one ends with a letter, or only says in its
+    slip that it is done. How long until the first one is at it again: three times each, by the service's own clock."""
+    from datetime import datetime
+    for switch in ("+every", "+slip"):
+        s.vibe("bot", "speaking", switch, "on")
+    at = lambda t: datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp()  # noqa: E731
+    turns = lambda sid: s.rows("SELECT created_at, terminal_at, state FROM session_turns WHERE session_id=? ORDER BY created_at", sid)  # noqa: E731
+    known = {r["id"] for r in s.rows("SELECT id FROM agent_sessions")}
+    for how in ("letter", "slip"):
+        took = []
+        for k in range(1, 4):
+            tag = f"{'L' if how == 'letter' else 'S'}{k}"
+            one = s.new_chat(f"Asks {tag}")
+            known.add(one)
+            tape.SCRIPT[f"M-HAND{tag}"] = [("call", f"vibe agent run --agent vibey --title 'Count {tag}' --message 'CASE-M-PART{tag} TO={one} Count the hinges in the drawer and tell me.'"), ("text", '{"doing": {"hinges": "somebody counts them"}}')]
+            tape.SCRIPT[f"M-PART{tag}"] = [("call", "sleep 6; echo 14"), *([("call", "vibe send @TO@ <<'MSG_END'\nThere are 14 hinges.\nMSG_END"), ("text", "{}")] if how == "letter" else [("text", '{"doing": {"count of the hinges": {"done": "14 hinges are in the drawer"}}}')])]
+            s.say(one, f"CASE-M-HAND{tag} Have the hinges counted.")
+            other = s.until(lambda: [r["id"] for r in s.rows("SELECT id FROM agent_sessions") if r["id"] not in known and turns(r["id"])], 90, f"{how} {k}: somebody new counts")[0]
+            known.add(other)
+            s.idle(one)
+            s.until(lambda: turns(other)[0]["terminal_at"], 90, f"{how} {k}: the count has ended")
+            s.until(lambda: len(turns(one)) > 1, 90, f"{how} {k}: who asked is at it again")
+            s.idle(one)
+            took.append(round(at(turns(one)[1]["created_at"]) - at(turns(other)[0]["terminal_at"]), 2))
+            must(len(turns(one)) == 2 and len(turns(other)) == 1, f"{how} {k}: woken once, {took[-1]} s after the end of that Run")
+        must(max(took) < 5, f"{how}: within seconds, not half a minute {took}")
+        print("TABLE", f"from the end of a handed-out Run to the Session that asked, by its {how}", took, flush=True)
+    time.sleep(35)
+    must(all(len(turns(r["id"])) <= 2 for r in s.rows("SELECT id FROM agent_sessions")), "half a minute later nobody has been woken a second time")
+
+
 def main():
     from kit import start
     WORK.mkdir(parents=True, exist_ok=True)
@@ -880,6 +1095,10 @@ def main():
             starts(s)
         elif LANE == "waiting":
             waiting(s)
+        elif LANE == "wakes":
+            wakes(s)
+        elif LANE in ("command", "button", "frozen", "rc1"):
+            restarts(s, LANE)
         elif LANE == "closed":
             closed(s)
         elif LANE == "tools":
