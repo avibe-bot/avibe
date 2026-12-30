@@ -887,19 +887,29 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
         command.args(args);
         command.env(AVIBE_HOME_ENV, home);
         let operation = args[0];
-        // The Controller caps its grace at 30 seconds. Leave five seconds for
-        // launching Python and the identity-bound IPC response; never stop here.
+        // The Controller caps grace at 30 seconds. Leave enough time for cold
+        // Python and the private HTTP timeout to finish; never stop here.
         let result = crate::update_drain::run_receipt_helper(
             &mut command,
             if operation == "prepare" {
-                Duration::from_secs(35)
+                Duration::from_secs(38)
             } else {
-                Duration::from_secs(2)
+                Duration::from_secs(4)
             },
         );
         self.log.record(
             "update.drain",
-            &[("operation", operation.into()), ("outcome", format!("{:?}", result.0))],
+            &[
+                ("operation", operation.into()),
+                (
+                    "outcome",
+                    if result.0 == crate::update_drain::DrainOutcome::Prepared {
+                        "confirmed".into()
+                    } else {
+                        format!("not confirmed ({:?})", result.0)
+                    },
+                ),
+            ],
         );
         result
     }

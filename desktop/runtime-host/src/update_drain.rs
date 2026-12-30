@@ -17,6 +17,7 @@ pub enum DrainOutcome {
     Prepared,
     Unsupported,
     Refused,
+    Unconfirmed,
 }
 
 const HANDOFF_DIR: &str = "update-handoff";
@@ -24,6 +25,17 @@ const TICKET: &str = "ticket.json";
 const ACK: &str = "ack";
 pub const HANDOFF_ARGUMENT: &str = "--update-handoff";
 pub const HANDOFF_ENV: &str = "AVIBE_DESKTOP_UPDATE_HANDOFF";
+
+/// Remove private forward-launch arguments even if the ticket cannot be used.
+/// The caller always proceeds with ordinary startup in that case.
+pub fn take_update_selector(args: &mut Vec<String>) -> Option<String> {
+    if args.first().is_none_or(|arg| arg != HANDOFF_ARGUMENT) {
+        return None;
+    }
+    let selector = (args.len() == 2).then(|| args.pop().unwrap());
+    args.clear();
+    selector
+}
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +51,7 @@ struct Ticket {
     target_version: String,
     target_executable: PathBuf,
     issued_unix: u64,
+    lease_confirmed: bool,
 }
 
 pub struct UpdateDrain {
@@ -48,6 +61,7 @@ pub struct UpdateDrain {
     token: String,
     holder: String,
     instance: Option<String>,
+    lease_confirmed: bool,
     directory: Option<PathBuf>,
     committed: bool,
 }
@@ -65,21 +79,32 @@ impl UpdateDrain {
             token: operation_id(),
             holder: operation_id(),
             instance: None,
+            lease_confirmed: false,
             directory: None,
             committed: false,
         }
     }
 
-    pub fn prepare(&mut self) -> Result<(), String> {
+    pub fn prepare(&mut self) {
         let (outcome, instance) = self
             .launcher
             .managed_restart_drain(&["prepare", &self.token, &self.runtime_id, &self.holder], &self.home);
         self.instance = instance;
-        match outcome {
-            DrainOutcome::Prepared if self.instance.is_some() => Ok(()),
-            DrainOutcome::Unsupported => Ok(()),
-            _ => Err("runtime_update_drain_refused".into()),
+        self.lease_confirmed = outcome == DrainOutcome::Prepared && self.instance.is_some();
+        if let Some(instance) = &self.instance {
+            if self.lease_confirmed {
+                return;
+            }
+            // A lost reply might have left the fence armed. Try to withdraw
+            // this exact attempt. If the listener is stuck, the lease expires.
+            self.abort_holder(&self.holder, instance);
         }
+    }
+
+    fn abort_holder(&self, holder: &str, instance: &str) {
+        let _ = self
+            .launcher
+            .managed_restart_drain(&["abort", &self.token, &self.runtime_id, holder, instance], &self.home);
     }
 
     /// Allocate the same per-attempt private directory for the installer and
@@ -94,18 +119,20 @@ impl UpdateDrain {
     }
 
     pub fn publish(&mut self, version: &str, executable: &Path, transfer_to_worker: bool) -> Result<(), String> {
-        let Some(instance) = &self.instance else { return Ok(()) };
+        let Some(instance) = self.instance.clone() else {
+            return Ok(());
+        };
         let directory = self.directory.as_ref().ok_or("update handoff not staged")?;
         let (python, runtime_root) = self
             .launcher
             .update_drain_runtime_paths()
             .ok_or("update launcher unavailable")?;
-        let next = if transfer_to_worker {
+        let next = if self.lease_confirmed && transfer_to_worker {
             operation_id()
         } else {
             self.holder.clone()
         };
-        let ticket = Ticket {
+        let mut ticket = Ticket {
             token: self.token.clone(),
             instance: instance.clone(),
             runtime_id: self.runtime_id.clone(),
@@ -120,16 +147,25 @@ impl UpdateDrain {
                 .duration_since(UNIX_EPOCH)
                 .map_err(|e| e.to_string())?
                 .as_secs(),
+            lease_confirmed: self.lease_confirmed,
         };
-        if transfer_to_worker {
+        if self.lease_confirmed && transfer_to_worker {
             let result = self.launcher.managed_restart_drain(
-                &["renew", &self.token, &self.runtime_id, &self.holder, instance, &next],
+                &["renew", &self.token, &self.runtime_id, &self.holder, &instance, &next],
                 &self.home,
             );
             if result.0 != DrainOutcome::Prepared {
-                return Err("runtime_update_handoff_transfer_failed".into());
+                // A lost transfer reply can leave either holder in charge.
+                // Withdraw the original and, on ambiguity, the allocated next holder.
+                if result.0 == DrainOutcome::Unconfirmed {
+                    self.abort_holder(&next, &instance);
+                }
+                self.abort_holder(&self.holder, &instance);
+                self.lease_confirmed = false;
+                ticket.lease_confirmed = false;
+            } else {
+                self.holder = next;
             }
-            self.holder = next;
         }
         write_ticket(directory, &ticket).map_err(|e| e.to_string())
     }
@@ -142,31 +178,44 @@ impl UpdateDrain {
         self.instance.as_ref().map(|_| self.token.as_str())
     }
 
-    pub fn successor_acknowledged(&self) -> bool {
-        self.directory.as_ref().is_some_and(|dir| {
-            [ACK, "finished"]
-                .iter()
-                .any(|marker| private_entry(&dir.join(marker), false))
-        })
+    pub fn has_lease(&self) -> bool {
+        self.lease_confirmed
     }
 
-    pub fn complete_successor(&mut self) {
-        self.commit();
-        if let Some(dir) = self.directory.take() {
-            let _ = crate::private_runtime::remove_path_no_follow(&dir);
+    pub fn leave_ticket_for_launched_successor(&mut self) {
+        self.directory.take();
+    }
+
+    pub fn finish_if_successor_signalled(&mut self) -> bool {
+        let Some(dir) = self.directory.as_ref() else {
+            return false;
+        };
+        let acknowledged = private_entry(&dir.join(ACK), false);
+        if !acknowledged && !private_entry(&dir.join("finished"), false) {
+            return false;
         }
+        if !acknowledged && self.lease_confirmed {
+            if let Some(instance) = &self.instance {
+                self.abort_holder(&self.holder, instance);
+            }
+        }
+        let _ = crate::private_runtime::remove_path_no_follow(dir);
+        self.directory = None;
+        self.commit();
+        true
     }
 
     pub fn renew(&self) -> bool {
-        self.instance.as_ref().is_some_and(|instance| {
-            self.launcher
-                .managed_restart_drain(
-                    &["renew", &self.token, &self.runtime_id, &self.holder, instance],
-                    &self.home,
-                )
-                .0
-                == DrainOutcome::Prepared
-        })
+        self.lease_confirmed
+            && self.instance.as_ref().is_some_and(|instance| {
+                self.launcher
+                    .managed_restart_drain(
+                        &["renew", &self.token, &self.runtime_id, &self.holder, instance],
+                        &self.home,
+                    )
+                    .0
+                    == DrainOutcome::Prepared
+            })
     }
 }
 
@@ -175,11 +224,10 @@ impl Drop for UpdateDrain {
         if self.committed {
             return;
         }
-        if let Some(instance) = &self.instance {
-            self.launcher.managed_restart_drain(
-                &["abort", &self.token, &self.runtime_id, &self.holder, instance],
-                &self.home,
-            );
+        if self.lease_confirmed {
+            if let Some(instance) = &self.instance {
+                self.abort_holder(&self.holder, instance);
+            }
         }
         if let Some(dir) = self.directory.as_ref() {
             let _ = crate::private_runtime::remove_path_no_follow(dir);
@@ -298,7 +346,7 @@ impl Ticket {
         Some((value, directory))
     }
 
-    fn call(&self, operation: &str, holder: &str, next: Option<&str>) -> bool {
+    fn call(&self, operation: &str, holder: &str, next: Option<&str>, budget: Duration) -> DrainOutcome {
         let mut command = Command::new(&self.python);
         command.args([
             "-I",
@@ -329,7 +377,7 @@ impl Ticket {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
         }
-        run_helper(&mut command, Duration::from_secs(3)) == DrainOutcome::Prepared
+        run_helper(&mut command, budget)
     }
 }
 
@@ -355,18 +403,40 @@ impl UpdateSuccessor {
         // A second launcher, including a delayed launch command from an earlier
         // attempt, cannot start a second owner from this ticket.
         write_marker(&directory.join("claimed")).ok()?;
-        let attached = ticket.call("renew", &ticket.worker_holder, Some(&ticket.successor_holder))
-            || ticket.call("renew", &ticket.successor_holder, None);
+        let helper_budget = Duration::from_secs(4);
+        let mut last_confirmed = Instant::now();
+        let attached = ticket.lease_confirmed
+            && (ticket.call(
+                "renew",
+                &ticket.worker_holder,
+                Some(&ticket.successor_holder),
+                helper_budget,
+            ) == DrainOutcome::Prepared
+                || {
+                    last_confirmed = Instant::now();
+                    ticket.call("renew", &ticket.successor_holder, None, helper_budget) == DrainOutcome::Prepared
+                });
         let (release, wait) = std::sync::mpsc::channel();
         let owner = ticket.clone();
         let renewal = attached.then(|| {
             std::thread::spawn(move || {
+                let mut delay = Duration::from_secs(2);
                 while matches!(
-                    wait.recv_timeout(Duration::from_secs(2)),
+                    wait.recv_timeout(delay),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                 ) {
-                    if !owner.call("renew", &owner.successor_holder, None) {
+                    let remaining = Duration::from_secs(10).saturating_sub(last_confirmed.elapsed());
+                    if remaining.is_zero() {
                         break;
+                    }
+                    let started = Instant::now();
+                    match owner.call("renew", &owner.successor_holder, None, helper_budget.min(remaining)) {
+                        DrainOutcome::Prepared => {
+                            last_confirmed = started;
+                            delay = Duration::from_secs(2);
+                        }
+                        DrainOutcome::Unconfirmed => delay = Duration::from_millis(100),
+                        DrainOutcome::Refused | DrainOutcome::Unsupported => break,
                     }
                 }
             })
@@ -379,9 +449,22 @@ impl UpdateSuccessor {
             attached,
         };
         if attached {
-            write_marker(&guard.directory.join(ACK)).ok()?;
+            // The old shell may already have discarded the directory. The
+            // launch must still open, and the verified owner can still finish.
+            let _ = write_marker(&guard.directory.join(ACK));
         }
-        *SUCCESSOR_PROOF.lock().unwrap() = Some(serde_json::to_string(&guard.ticket).ok()?);
+        // Even an unconfirmed ticket pins the predecessor identity. Only an
+        // acknowledged holder is allowed to use it as a lease at the cut.
+        let cut_context = serde_json::json!({
+            "token": guard.ticket.token,
+            "successor_holder": guard.ticket.successor_holder,
+            "instance": guard.ticket.instance,
+            "runtime_id": guard.ticket.runtime_id,
+            "home": guard.ticket.home,
+            "issued_unix": guard.ticket.issued_unix,
+            "lease_confirmed": attached,
+        });
+        *SUCCESSOR_PROOF.lock().unwrap() = Some(cut_context.to_string());
         Some(guard)
     }
 
@@ -411,10 +494,14 @@ impl Drop for UpdateSuccessor {
             let _ = task.join();
         }
         if self.attached {
-            self.ticket.call("abort", &self.ticket.successor_holder, None);
+            self.ticket
+                .call("abort", &self.ticket.successor_holder, None, Duration::from_secs(4));
         }
-        // The predecessor may still be observing ACK. The next verified
-        // update can discard stale tickets; no ticket re-arms a dead lease.
+        if !self.ticket.lease_confirmed {
+            // No predecessor is waiting for an acknowledgement of this ticket.
+            let _ = crate::private_runtime::remove_path_no_follow(&self.directory);
+        }
+        // With a lease the predecessor may still be observing ACK/finished.
     }
 }
 
@@ -440,8 +527,8 @@ pub(crate) fn run_receipt_helper(command: &mut Command, budget: Duration) -> (Dr
 }
 
 /// No pipes to drain and no unbounded wait. Exit 2 is the older CLI's argparse
-/// rejection of this private command; the new handler uses only 0, 3 and 4.
-/// Crashes and timeouts are ambiguous dispatches, so the install is withdrawn.
+/// rejection of this private command; the new handler uses 0, 3, 4 and 5.
+/// Crashes and timeouts are ambiguous and never acknowledge a drain.
 pub(crate) fn run_helper(command: &mut Command, budget: Duration) -> DrainOutcome {
     let deadline = Instant::now() + budget;
     let Ok(mut child) = command.spawn() else {
@@ -453,7 +540,8 @@ pub(crate) fn run_helper(command: &mut Command, budget: Duration) -> DrainOutcom
                 return match status.code() {
                     Some(0) => DrainOutcome::Prepared,
                     Some(2 | 4) => DrainOutcome::Unsupported,
-                    _ => DrainOutcome::Refused,
+                    Some(3) => DrainOutcome::Refused,
+                    _ => DrainOutcome::Unconfirmed,
                 }
             }
             Ok(None) if Instant::now() < deadline => {
@@ -466,7 +554,7 @@ pub(crate) fn run_helper(command: &mut Command, budget: Duration) -> DrainOutcom
                 std::thread::spawn(move || {
                     let _ = child.wait();
                 });
-                return DrainOutcome::Refused;
+                return DrainOutcome::Unconfirmed;
             }
         }
     }
@@ -508,22 +596,28 @@ mod tests {
     }
     #[test]
     fn a_forward_handoff_prepares_once_and_only_failed_attempts_abort_the_same_token() {
-        for result in [DrainOutcome::Prepared, DrainOutcome::Refused, DrainOutcome::Unsupported] {
+        for result in [
+            DrainOutcome::Prepared,
+            DrainOutcome::Refused,
+            DrainOutcome::Unsupported,
+            DrainOutcome::Unconfirmed,
+        ] {
             for committed in [true, false] {
                 let launcher = Arc::new(Launcher {
                     result,
                     calls: Mutex::new(vec![]),
                 });
                 let mut drain = guard(launcher.clone());
-                let prepared = drain.prepare();
-                assert_eq!(prepared.is_ok(), result != DrainOutcome::Refused);
-                if committed && prepared.is_ok() {
+                drain.prepare();
+                assert_eq!(drain.has_lease(), result == DrainOutcome::Prepared);
+                if committed {
                     drain.commit();
                 }
                 drop(drain);
                 let calls = launcher.calls.lock().unwrap();
                 assert_eq!(calls[0].0, "prepare");
-                let abort = result == DrainOutcome::Refused || (!committed && result == DrainOutcome::Prepared);
+                let abort = matches!(result, DrainOutcome::Refused | DrainOutcome::Unconfirmed)
+                    || (!committed && result == DrainOutcome::Prepared);
                 assert_eq!(calls.len(), if abort { 2 } else { 1 });
                 if abort {
                     assert_eq!(calls[1], ("abort".into(), calls[0].1.clone()));
@@ -569,7 +663,12 @@ mod tests {
                 }
             }
         }
-        for outcome in [DrainOutcome::Prepared, DrainOutcome::Refused, DrainOutcome::Unsupported] {
+        for outcome in [
+            DrainOutcome::Prepared,
+            DrainOutcome::Refused,
+            DrainOutcome::Unsupported,
+            DrainOutcome::Unconfirmed,
+        ] {
             for fail_swap in [false, true] {
                 let launcher = Arc::new(Launcher {
                     result: outcome,
@@ -586,19 +685,23 @@ mod tests {
                     Path::new("replacement"),
                     Path::new("backup"),
                     Path::new("staged"),
-                    || drain.prepare(),
+                    || {
+                        drain.prepare();
+                        Ok(())
+                    },
                 );
                 if result.is_ok() {
                     drain.commit();
                 }
                 drop(drain);
-                assert_eq!(result.is_ok(), outcome != DrainOutcome::Refused && !fail_swap);
-                assert_eq!(fs.mutations == 0, outcome == DrainOutcome::Refused);
+                assert_eq!(result.is_ok(), !fail_swap);
+                assert!(fs.mutations > 0);
                 let calls = launcher.calls.lock().unwrap();
                 assert_eq!(calls[0].0, "prepare");
                 assert_eq!(
                     calls.last().unwrap().0 == "abort",
-                    result.is_err() && outcome != DrainOutcome::Unsupported
+                    matches!(outcome, DrainOutcome::Refused | DrainOutcome::Unconfirmed)
+                        || (fail_swap && outcome == DrainOutcome::Prepared)
                 );
             }
         }
@@ -612,7 +715,8 @@ mod tests {
             (2, DrainOutcome::Unsupported),
             (4, DrainOutcome::Unsupported),
             (3, DrainOutcome::Refused),
-            (1, DrainOutcome::Refused),
+            (5, DrainOutcome::Unconfirmed),
+            (1, DrainOutcome::Unconfirmed),
         ] {
             let mut command = Command::new("/bin/sh");
             command.args(["-c", &format!("exit {code}")]);
@@ -623,7 +727,7 @@ mod tests {
         let start = Instant::now();
         assert_eq!(
             run_helper(&mut command, Duration::from_millis(30)),
-            DrainOutcome::Refused
+            DrainOutcome::Unconfirmed
         );
         assert!(start.elapsed() < Duration::from_secs(1));
     }
@@ -678,6 +782,7 @@ mod tests {
             target_version: "1.2.4".into(),
             target_executable: target.clone(),
             issued_unix: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            lease_confirmed: true,
         };
         let directory = handoffs.join(&ticket.token);
         make_private_directory(&directory, false).unwrap();
@@ -687,6 +792,7 @@ mod tests {
         assert!(!calls.exists());
         let successor = UpdateSuccessor::attach(app_data.path(), &ticket.token, "1.2.4", &target).unwrap();
         assert!(directory.join(ACK).is_file());
+        assert!(successor_proof().unwrap().contains("\"lease_confirmed\":true"));
         assert!(UpdateSuccessor::attach(app_data.path(), &ticket.token, "1.2.4", &target).is_none());
         drop(successor);
         let calls = fs::read_to_string(calls).unwrap();
@@ -700,5 +806,30 @@ mod tests {
             "abort {} {} {} {}",
             ticket.token, ticket.runtime_id, ticket.successor_holder, ticket.instance
         )));
+        // A verified launch with a lost/no-op transfer still starts. Its
+        // identity remains pinned, but Ready is not an acknowledgment.
+        let ticket = Ticket {
+            token: operation_id(),
+            ..ticket
+        };
+        let directory = handoffs.join(&ticket.token);
+        make_private_directory(&directory, false).unwrap();
+        write_ticket(&directory, &ticket).unwrap();
+        fs::write(&ticket.python, b"#!/bin/sh\nexit 5\n").unwrap();
+        let successor = UpdateSuccessor::attach(app_data.path(), &ticket.token, "1.2.4", &target).unwrap();
+        assert!(!directory.join(ACK).exists());
+        assert!(successor_proof().unwrap().contains("\"lease_confirmed\":false"));
+        successor.ready();
+        assert!(directory.join("finished").is_file());
+        drop(successor);
+        assert!(successor_proof().is_none());
+
+        // The original launcher can outlive its ticket. The private argv
+        // does not become a login or deep-link command on the fallback path.
+        let mut launch = vec![HANDOFF_ARGUMENT.to_owned(), ticket.token];
+        let selector = take_update_selector(&mut launch).unwrap();
+        crate::private_runtime::remove_path_no_follow(&directory).unwrap();
+        assert!(UpdateSuccessor::attach(app_data.path(), &selector, "1.2.4", &target).is_none());
+        assert!(launch.is_empty());
     }
 }

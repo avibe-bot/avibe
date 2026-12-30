@@ -1181,30 +1181,31 @@ pub(crate) fn restart_after_computer_use_shutdown(
     authorize_exit(&app);
     tauri::async_runtime::spawn(async move {
         let _ = tokio::time::timeout(Duration::from_secs(5), shutdown_computer_use(&app)).await;
-        let (Some(target), Some(mut drain)) = (target, drain) else {
-            app.restart();
-        };
-        let Some(selector) = drain.selector() else {
-            drop(drain);
-            app.restart();
-        };
+        let Some(target) = target else { app.restart() };
+        let mut drain = drain;
         release_single_instance_for_restart(&app);
-        if update_install::spawn_macos_update_successor(&target, selector).is_err() {
+        if update_install::spawn_macos_update_successor(&target, drain.as_ref().and_then(|d| d.selector())).is_err() {
             drop(drain);
             app.restart();
         }
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while std::time::Instant::now() < deadline {
-                if drain.successor_acknowledged() {
-                    drain.complete_successor();
-                    return;
+        if let Some(mut drain) = drain.take().filter(|d| d.selector().is_some()) {
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                if drain.has_lease() {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while std::time::Instant::now() < deadline {
+                        if drain.finish_if_successor_signalled() {
+                            return;
+                        }
+                        let _ = drain.renew();
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
                 }
-                let _ = drain.renew();
-                std::thread::sleep(Duration::from_millis(500));
-            }
-        })
-        .await;
+                // A cold successor can read the identity even after we release
+                // the lease; a missing ticket would still open the shell.
+                drain.leave_ticket_for_launched_successor();
+            })
+            .await;
+        }
         app.exit(0);
     });
 }
@@ -3761,16 +3762,8 @@ pub fn run() {
         .skip(1)
         .filter_map(|a| a.into_string().ok())
         .collect();
-    let handoff = if startup_args
-        .first()
-        .is_some_and(|arg| arg == avibe_runtime_host::update_drain::HANDOFF_ARGUMENT)
-    {
-        if startup_args.len() != 2 {
-            return;
-        }
-        let selector = startup_args.pop().unwrap();
-        startup_args.clear();
-        let target = std::env::current_exe().ok();
+    let handoff = avibe_runtime_host::update_drain::take_update_selector(&mut startup_args).and_then(|selector| {
+        let target = std::env::current_exe().ok()?;
         #[cfg(target_os = "windows")]
         let data = dirs::data_local_dir();
         #[cfg(target_os = "macos")]
@@ -3779,22 +3772,15 @@ pub fn run() {
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let data: Option<std::path::PathBuf> = None;
         let data = data
-            .filter(|path| path.is_absolute())
-            .map(|path| path.join(&context.config().identifier));
-        let Some(handoff) = data.zip(target).and_then(|(data, exe)| {
-            avibe_runtime_host::update_drain::UpdateSuccessor::attach(
-                &data,
-                &selector,
-                &context.package_info().version.to_string(),
-                &exe,
-            )
-        }) else {
-            return;
-        };
-        Some(handoff)
-    } else {
-        None
-    };
+            .filter(|path| path.is_absolute())?
+            .join(&context.config().identifier);
+        avibe_runtime_host::update_drain::UpdateSuccessor::attach(
+            &data,
+            &selector,
+            &context.package_info().version.to_string(),
+            &target,
+        )
+    });
     let start_hidden = login_launch::take_login_launch_at_startup(&context.package_info().name, &startup_args);
     #[cfg(windows)]
     let autostart_plugin = tauri_plugin_autostart::Builder::new()

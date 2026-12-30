@@ -14,6 +14,7 @@ import pytest
 
 from tests.test_ui_session_stream import isolated_state  # noqa: F401
 from vibe import authorization, cli, desktop_runtime, internal_client
+from vibe.internal_client import DesktopUpdateHandoffStatus as Status
 
 RUNTIME_ID = "a" * 64
 TOKEN = "da1ca40a-4214-420d-b1d8-58a2d00f1470"
@@ -33,15 +34,15 @@ def bridge(monkeypatch):
     monkeypatch.setattr(authorization, "current_invocation_authority", lambda: None)
     monkeypatch.setattr(cli, "_cli_invocation_authority", lambda: None)
     monkeypatch.setattr(desktop_runtime, "desktop_caller_provenance", lambda: frozenset({RUNTIME_ID}))
-    helper = Mock(return_value=(True, INSTANCE))
+    helper = Mock(return_value=(Status.CONFIRMED, INSTANCE))
     monkeypatch.setattr(internal_client, "desktop_update_handoff_sync", helper, raising=False)
     return helper
 
 
 @pytest.mark.parametrize("operation", ["prepare", "renew", "abort"])
-@pytest.mark.parametrize("result,code", [(True, 0), (False, 3), (None, 4)])
+@pytest.mark.parametrize("result,code", [(Status.CONFIRMED, 0), (Status.REFUSED, 3), (Status.UNSUPPORTED, 4), (Status.UNCONFIRMED, 5)])
 def test_bridge_preserves_exact_operation_token_runtime_and_tristate(bridge, operation, result, code):
-    bridge.return_value = result, INSTANCE if result is not None else None
+    bridge.return_value = result, INSTANCE if result != Status.UNSUPPORTED else None
     assert cli._desktop_update_drain(args(operation)) == code
     bridge.assert_called_once_with(
         operation, TOKEN, runtime_id=RUNTIME_ID, holder=OLD,
@@ -72,7 +73,7 @@ def test_only_local_owned_launcher_can_reach_ipc(bridge, monkeypatch, boundary):
 
 def test_dispatch_uncertainty_is_refused_and_only_missing_support_is_unsupported(bridge, monkeypatch):
     bridge.side_effect = TimeoutError("possibly dispatched")
-    assert cli._desktop_update_drain(args()) == 3
+    assert cli._desktop_update_drain(args()) == 5
     monkeypatch.delattr(internal_client, "desktop_update_handoff_sync")
     assert cli._desktop_update_drain(args()) == 4
 
@@ -90,19 +91,102 @@ def test_actual_private_dispatch_never_builds_public_parser_or_runs_activation(b
 
 def test_a_lost_lease_requires_fresh_admission_on_the_same_controller(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    data = json.dumps({"runtime_id": RUNTIME_ID, "home": str(tmp_path), "token": TOKEN,
-                       "successor_holder": NEW, "instance": INSTANCE, "issued_unix": int(time.time())})
-    exchange = Mock(side_effect=[(False, INSTANCE), (True, INSTANCE)])
+    data = {"runtime_id": RUNTIME_ID, "home": str(tmp_path), "token": TOKEN,
+            "lease_confirmed": True, "successor_holder": NEW, "instance": INSTANCE, "issued_unix": int(time.time())}
+    exchange = Mock(side_effect=[(Status.REFUSED, INSTANCE), (Status.CONFIRMED, INSTANCE)])
     monkeypatch.setattr(internal_client, "desktop_update_handoff_sync", exchange)
+    monkeypatch.setattr(internal_client, "desktop_update_controller_instance_sync", lambda: INSTANCE)
     replacement = cli._confirm_desktop_update_cut(data, RUNTIME_ID)
     assert replacement is not None and replacement[0] != TOKEN and replacement[1:] == (NEW, INSTANCE)
     assert [call.args for call in exchange.call_args_list] == [("renew", TOKEN), ("prepare", replacement[0])]
     assert all(call.kwargs["instance"] == INSTANCE for call in exchange.call_args_list)
+
+    # The advertised instance can change after the snapshot but before renew.
     exchange.reset_mock(side_effect=True)
-    exchange.return_value = False, None  # Discovery now names another incarnation.
-    with pytest.raises(ValueError, match="different Controller incarnation"):
+    exchange.return_value = Status.REFUSED, "2" * 32
+    with pytest.raises(cli._DesktopUpdateOwnerChanged):
         cli._confirm_desktop_update_cut(data, RUNTIME_ID)
-    assert exchange.call_count == 1
+    exchange.assert_called_once()
+
+
+@pytest.mark.parametrize("mode", ["refused", "no_endpoint", "expired", "identity_only", "replacement"])
+def test_forward_cut_preserves_normal_scoped_stop_unless_controller_was_replaced(mode, monkeypatch, tmp_path, caplog):
+    from vibe import runtime
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setenv("AVIBE_DESKTOP_SHELL", "1")
+    monkeypatch.setenv("AVIBE_DESKTOP_RUNTIME_ID", "b" * 64)
+    monkeypatch.setenv("AVIBE_DESKTOP_UPDATE_HANDOFF", json.dumps({
+        "runtime_id": RUNTIME_ID, "home": str(tmp_path), "token": TOKEN, "lease_confirmed": mode != "identity_only",
+        "successor_holder": NEW, "instance": INSTANCE,
+        "issued_unix": int(time.time()) - (901 if mode == "expired" else 0),
+    }))
+    monkeypatch.setattr(internal_client, "health_identity_sync", lambda: {"desktop_runtime_id": RUNTIME_ID})
+    monkeypatch.setattr(internal_client, "desktop_update_controller_instance_sync", lambda: {
+        "no_endpoint": None, "replacement": "2" * 32,
+    }.get(mode, INSTANCE), raising=False)
+    exchange = Mock(return_value=(Status.REFUSED, INSTANCE))
+    monkeypatch.setattr(internal_client, "desktop_update_handoff_sync", exchange)
+    signalled = []
+
+    def scoped_stop(runtime_id, *, before_signal):
+        before_signal()
+        signalled.append(runtime_id)
+        return runtime.DesktopRuntimeStopResult()
+
+    monkeypatch.setattr(runtime, "stop_desktop_runtime", scoped_stop)
+    assert cli._handover_superseded_desktop_runtime(allowed=True) == (3 if mode == "replacement" else 0)
+    assert signalled == ([] if mode == "replacement" else [RUNTIME_ID])
+    assert ("not confirmed" in caplog.text) == (mode != "replacement")
+    if mode == "refused":
+        assert [call.args[0] for call in exchange.call_args_list] == ["renew", "prepare", "abort"]
+        assert exchange.call_args.args[1] != TOKEN
+    else:
+        exchange.assert_not_called()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="real Unix controller IPC")
+def test_silent_controller_still_allows_a_proven_runtime_to_take_the_ordinary_cut(monkeypatch, capsys):
+    from core.control_ipc import PosixUnixSocketHost
+    from vibe import runtime
+
+    with tempfile.TemporaryDirectory() as root:
+        host = PosixUnixSocketHost(Path(root) / "s")
+        bound = host.bind()
+        host.publish(bound)
+        try:
+            # The socket really accepts connects, but no server answers them.
+            monkeypatch.setenv("VIBE_INTERNAL_DISPATCH_SOCKET", str(host.socket_path))
+            monkeypatch.setenv("AVIBE_HOME", root)
+            monkeypatch.setenv("AVIBE_DESKTOP_SHELL", "1")
+            monkeypatch.setenv("AVIBE_DESKTOP_RUNTIME_ID", "b" * 64)
+            monkeypatch.setattr(internal_client, "_DESKTOP_UPDATE_PREPARE_TIMEOUT", 0.05)
+            monkeypatch.setattr(authorization, "current_invocation_authority", lambda: None)
+            monkeypatch.setattr(cli, "_cli_invocation_authority", lambda: None)
+            monkeypatch.setattr(desktop_runtime, "desktop_caller_provenance", lambda: frozenset({RUNTIME_ID}))
+            assert cli._desktop_update_drain(args()) == 5
+            assert capsys.readouterr().out == f"{host.instance_id}\n"
+            monkeypatch.setenv("AVIBE_DESKTOP_UPDATE_HANDOFF", json.dumps({
+                "runtime_id": RUNTIME_ID, "home": root, "token": TOKEN, "lease_confirmed": False,
+                "successor_holder": NEW, "instance": host.instance_id, "issued_unix": int(time.time()),
+            }))
+            signalled = []
+
+            def prove_runtime(*, include_ui, runtime_ids):
+                assert not include_ui and runtime_ids == {RUNTIME_ID}
+                return None
+
+            def scoped_stop(runtime_id, *, before_signal):
+                before_signal()
+                signalled.append(runtime_id)
+                return runtime.DesktopRuntimeStopResult()
+
+            monkeypatch.setattr(runtime, "desktop_provenance_refusal", prove_runtime)
+            monkeypatch.setattr(runtime, "stop_desktop_runtime", scoped_stop)
+            assert cli._handover_superseded_desktop_runtime(allowed=True) == 0
+            assert signalled == [RUNTIME_ID]
+        finally:
+            host.cleanup(bound)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="real Unix controller IPC")
@@ -138,11 +222,11 @@ async def test_desktop_bridge_transfers_over_real_private_ipc(isolated_state, tm
 
         try:
             await until(lambda: server.started, "private Controller to bind")
-            assert await exchange("prepare", OLD) == (True, host.instance_id)
-            assert await exchange("renew", OLD, instance="9" * 32) == (False, None)
-            assert await exchange("renew", OLD, instance=host.instance_id, next_holder=NEW) == (True, host.instance_id)
-            assert await exchange("abort", OLD, instance=host.instance_id) == (False, host.instance_id)
-            assert await exchange("abort", NEW, instance=host.instance_id) == (True, host.instance_id)
+            assert await exchange("prepare", OLD) == (Status.CONFIRMED, host.instance_id)
+            assert await exchange("renew", OLD, instance="9" * 32) == (Status.REFUSED, host.instance_id)
+            assert await exchange("renew", OLD, instance=host.instance_id, next_holder=NEW) == (Status.CONFIRMED, host.instance_id)
+            assert await exchange("abort", OLD, instance=host.instance_id) == (Status.REFUSED, host.instance_id)
+            assert await exchange("abort", NEW, instance=host.instance_id) == (Status.CONFIRMED, host.instance_id)
         finally:
             server.should_exit = True
             await asyncio.wait_for(serving, 4)

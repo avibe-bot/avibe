@@ -24,6 +24,7 @@ import os
 import stat
 import weakref
 from contextlib import asynccontextmanager
+from enum import IntEnum
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional
@@ -1784,6 +1785,26 @@ def managed_restart_drain_sync(
         return False  # The request may have reached the old service. Do not assert it drained.
 
 
+class DesktopUpdateHandoffStatus(IntEnum):
+    CONFIRMED = 0
+    REFUSED = 3
+    UNSUPPORTED = 4
+    UNCONFIRMED = 5
+
+
+_DESKTOP_UPDATE_RECEIPT_TIMEOUT = 1.5
+_DESKTOP_UPDATE_PREPARE_TIMEOUT = 34.0
+
+
+def desktop_update_controller_instance_sync() -> str | None:
+    """Read the private descriptor without asking a possibly hung Controller."""
+    try:
+        descriptor = _resolve_endpoint(None).descriptor
+    except (InternalServerUnavailable, OSError):
+        return None
+    return descriptor.instance_id if descriptor is not None else None
+
+
 def desktop_update_handoff_sync(
     operation: str,
     token: str,
@@ -1792,21 +1813,24 @@ def desktop_update_handoff_sync(
     holder: str,
     instance: str | None = None,
     next_holder: str | None = None,
-) -> tuple[bool | None, str | None]:
+) -> tuple[DesktopUpdateHandoffStatus, str | None]:
     """Prepare or extend a fence on the named private Controller incarnation."""
+    status = DesktopUpdateHandoffStatus
     try:
         endpoint = _resolve_endpoint(None)
     except (InternalServerUnavailable, OSError):
-        return None, None
+        return status.UNCONFIRMED, None
     descriptor = endpoint.descriptor
     if descriptor is None:
-        return None, None
-    if instance is not None and descriptor.instance_id != instance:
-        return False, None
-    if operation != "prepare" and instance is None:
-        return False, None
+        return status.UNSUPPORTED, None
     generation = descriptor.instance_id
-    timeout = httpx.Timeout(34.0 if operation == "prepare" else 1.5, connect=1.0)
+    if instance is not None and generation != instance:
+        return status.REFUSED, generation
+    if operation != "prepare" and instance is None:
+        return status.REFUSED, None
+    timeout = httpx.Timeout(
+        _DESKTOP_UPDATE_PREPARE_TIMEOUT if operation == "prepare" else _DESKTOP_UPDATE_RECEIPT_TIMEOUT, connect=1.0,
+    )
     try:
         with httpx.Client(
             transport=_sync_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
@@ -1818,10 +1842,18 @@ def desktop_update_handoff_sync(
             })
             _validate_response(response, endpoint)
             if response.status_code == 404:
-                return None, None
-            return response.status_code == 200 and response.json().get("ok") is True, generation
+                return status.UNSUPPORTED, None
+            if response.status_code >= 500:
+                return status.UNCONFIRMED, generation
+            if response.status_code == 200:
+                result = response.json()
+                if result == {"ok": True}:
+                    return status.CONFIRMED, generation
+                if result != {"ok": False}:
+                    return status.UNCONFIRMED, generation
+            return status.REFUSED, generation
     except (httpx.TransportError, OSError, ValueError, InternalServerUnavailable):
-        return False, generation
+        return status.UNCONFIRMED, generation
 
 
 def schedule_restart_sync(

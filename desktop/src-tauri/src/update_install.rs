@@ -242,20 +242,17 @@ pub(crate) fn spawn_macos_bundle_for_rollback(bundle: &Path) -> std::io::Result<
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn spawn_macos_update_successor(bundle: &Path, selector: &str) -> std::io::Result<()> {
+pub(crate) fn spawn_macos_update_successor(bundle: &Path, selector: Option<&str>) -> std::io::Result<()> {
     use std::ffi::OsStr;
-    spawn_detached_open(
-        Path::new("/usr/bin/open"),
-        &[
-            OsStr::new("-n"),
-            OsStr::new("-g"),
-            bundle.as_os_str(),
+    let mut args = vec![OsStr::new("-n"), OsStr::new("-g"), bundle.as_os_str()];
+    if let Some(selector) = selector {
+        args.extend([
             OsStr::new("--args"),
             OsStr::new(avibe_runtime_host::update_drain::HANDOFF_ARGUMENT),
             OsStr::new(selector),
-        ],
-    )
-    .map(|mut child| {
+        ]);
+    }
+    spawn_detached_open(Path::new("/usr/bin/open"), &args).map(|mut child| {
         std::thread::spawn(move || {
             let _ = child.wait();
         });
@@ -278,6 +275,22 @@ pub(crate) fn swap_macos_rollback_bundle(
         .map_err(|e| format!("rollback swap failed: {e}"))?;
     before_restart();
     Ok(current)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn optional_update_ticket<T>(app: &AppHandle, result: Result<T, String>) -> Option<T> {
+    use tauri::Manager;
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            if let Some(shell) = app.try_state::<super::Shell>() {
+                shell
+                    .diagnostics
+                    .record("update.drain", &[("outcome", "not confirmed".into()), ("error", error)]);
+            }
+            None
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -319,13 +332,18 @@ pub fn install_with_before_exit(
         || {
             before_install()?;
             let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
-            if let Some(drain) = drain {
-                drain.stage(&dir)?;
-                drain.prepare()?;
+            if let Some(attempt) = drain.as_mut() {
+                if optional_update_ticket(app, attempt.stage(&dir)).is_some() {
+                    attempt.prepare();
+                } else {
+                    drop(drain.take());
+                }
             }
             after_drain()?;
-            if let Some(drain) = drain {
-                drain.publish(version, &executable, false)?;
+            if let Some(attempt) = drain.as_mut() {
+                if optional_update_ticket(app, attempt.publish(version, &executable, false)).is_none() {
+                    drop(drain.take());
+                }
             }
             let store = UpdateRollbackStore::new(dir.join(UPDATE_ROLLBACK_FILE));
             let from_id = app.try_state::<super::Shell>().and_then(|s| s.host.owned_runtime_id());
@@ -468,9 +486,16 @@ pub fn install_with_before_exit(
     if let Some(backup) = &rollback_backup {
         payload["rollbackBackup"] = serde_json::json!(backup);
     }
-    if let Some(drain) = drain.as_mut() {
-        let data_dir = data_dir.as_ref().ok_or("update handoff data directory unavailable")?;
-        payload["handoff"] = serde_json::json!(drain.stage(data_dir)?);
+    if let Some(attempt) = drain.as_mut() {
+        let staged = data_dir
+            .as_ref()
+            .ok_or_else(|| "update handoff data directory unavailable".into())
+            .and_then(|dir| attempt.stage(dir));
+        if let Some(staged) = optional_update_ticket(app, staged) {
+            payload["handoff"] = serde_json::json!(staged);
+        } else {
+            drop(drain.take());
+        }
     }
     let mut child = spawn_windows_update_helper(&script, &request, &payload)?;
     let deadline = Instant::now() + Duration::from_secs(600);
@@ -497,12 +522,14 @@ pub fn install_with_before_exit(
     // superseded install request at this final boundary leaves the app running.
     let prepare = || {
         before_install()?;
-        if let Some(drain) = drain.as_mut() {
-            drain.prepare()?;
+        if let Some(attempt) = drain.as_mut() {
+            attempt.prepare();
         }
         after_drain()?;
-        if let Some(drain) = drain.as_mut() {
-            drain.publish(version, &current, true)?;
+        if let Some(attempt) = drain.as_mut() {
+            if optional_update_ticket(app, attempt.publish(version, &current, true)).is_none() {
+                drop(drain.take());
+            }
         }
         Ok::<(), String>(())
     };
