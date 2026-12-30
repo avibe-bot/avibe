@@ -313,6 +313,20 @@ async def test_a_page_is_told_that_the_one_before_is_over(chats, ends, managemen
     assert told == [("message.updated", "first", True), ("queue.updated", None, None)] and topic not in _standing(engine)
 
 
+async def test_one_that_is_over_goes_out_once_more_in_the_same_turn(chats):
+    """It was answered, and he took back the one after it. A later request of that Turn still holds it: no eyes for that."""
+    engine, topic = chats  # noqa: F811
+    _, ids = await _heard(engine, [(topic, "first")])
+    await seen.inputs_went_out(engine, ids, _now())
+    _says(engine, topic, "About the first")
+    with engine.begin() as conn:
+        later = wait_here(conn, topic, "second")
+        assert store.retire_queued(conn, ANA, later["id"])
+    assert _eyes(engine, topic) == ("first", "over")
+    await seen.inputs_went_out(engine, ids, _now())
+    assert _eyes(engine, topic) == ("first", "over") and topic not in _standing(engine)
+
+
 def test_of_three_that_wait_he_may_take_back_any(chats):
     engine, topic = chats  # noqa: F811
     with engine.begin() as conn:
@@ -458,9 +472,9 @@ async def test_what_a_stop_puts_back_waits_again_also_when_it_had_been_read(chat
     told = ends(turn=turn)
     if answered:
         assert not told and _eyes(engine, topic) == ("one", "over")
-        return
-    assert [(row["text"], row["seen_waits"]) for row in told] == [("one", True)] and _eyes(engine, topic) == ("one", "waits")
-    assert not ends(turn=turn) and topic in _standing(engine)
+    else:
+        assert [(row["text"], row["seen_waits"]) for row in told] == [("one", True)] and _eyes(engine, topic) == ("one", "waits")
+        assert not ends(turn=turn) and topic in _standing(engine)
     with engine.connect() as conn:
         copy = store.get_delivery(conn, heard_id(topic, mid) + "~carry")
     await begin(engine, copy, "turn_later")

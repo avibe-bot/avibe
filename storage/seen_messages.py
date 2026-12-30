@@ -135,12 +135,14 @@ def accepted(conn: Connection, rows: Sequence[Mapping], message_id: str, *, bega
 
 
 def went_out(conn: Connection, chat: str, message_id: str, at: str) -> bool:
-    """A request left with this message. Whether the eyes are on it. What a Stop put back goes out anew."""
+    """A request left with this message. Whether the eyes are on it. What is over goes out anew only with a later Turn, as
+    after a Stop: within the one that had it, it was answered."""
     pointer = _held(conn, chat)
     entries = _entries(pointer)
     mine = next((each for each in entries if each["message_id"] == message_id), None)
     if mine:
-        if not mine.pop("waits", None) and not mine.pop("over", None):
+        anew = mine.pop("over", False) and not _runs(conn, chat, mine["at"])
+        if not mine.pop("waits", None) and not anew:
             return False
         mine.update(at=max(at, mine["at"]), read=True)
     else:
