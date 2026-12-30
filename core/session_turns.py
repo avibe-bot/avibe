@@ -9381,6 +9381,8 @@ class SessionTurnManager:
         start_deferred = False
         linked_activation_deferred = False
         claimed_successor_was_linked = False
+        voice_owner = getattr(self.controller, "device_sessions", None)
+        voice_token = None
         with run_update_event_transaction(self._sqlite_engine()) as conn:
             if try_write_lock:
                 if not _try_reserve_write_lock(conn):
@@ -9737,6 +9739,15 @@ class SessionTurnManager:
                             )
                         materialized_id = str(accepted[0].get("message_id") or accepted[0]["id"])
                         successors = accepted[0].get('_successors', ())
+                if outcome == "completed" and voice_owner is not None:
+                    from core.handlers.device_session import DeviceSessions
+
+                    if isinstance(voice_owner, DeviceSessions):
+                        # This optional memory-only signal cannot own the Turn.
+                        try:
+                            voice_token = voice_owner.before_terminal(session_id)
+                        except Exception as error:
+                            logger.warning("Device terminal observation refused: %s", type(error).__name__)
                 settled = self._write_terminal_snapshot(
                     conn,
                     turn_id,
@@ -10018,6 +10029,13 @@ class SessionTurnManager:
                         .values(agent_status=projected_status)
                     )
                     status_changed = bool(projected.rowcount)
+        if voice_token is not None and result.get("changed"):
+            # The authoritative transaction has committed. The optional signal
+            # can be lost; its durable result remains recoverable on wake.
+            try:
+                voice_owner.after_terminal(voice_token, turn_id)
+            except Exception as error:
+                logger.warning("Device completion signal lost: %s", type(error).__name__)
         # The push receipt requires a new writer. Stay on the terminal worker,
         # after commit and outside any retry of the authoritative write.
         if effect := result.get("quota_effect"):

@@ -1689,6 +1689,9 @@ def config_to_payload(
             **(
                 {
                     "computer_use_desktop_enabled": config.runtime.computer_use_desktop_enabled,
+                    "voice_hardware_timezone": config.runtime.voice_hardware_timezone,
+                    "voice_hardware_quiet_start": config.runtime.voice_hardware_quiet_start,
+                    "voice_hardware_quiet_end": config.runtime.voice_hardware_quiet_end,
                 }
                 if include_internal else {}
             ),

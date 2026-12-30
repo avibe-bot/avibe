@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlparse
 
+import pytest
 from sqlalchemy import create_engine, insert
 
 from core import mail_box, mail_own, mail_people
@@ -24,6 +27,7 @@ from core.system_prompt_injection import BotPromptInfo, build_system_prompt_bloc
 from modules.im.base import MessageContext
 from storage import message_quotes, messages_service, topic_summary
 from storage.models import mail_friend_work, mail_friends, metadata
+from tests.test_device_session_receipts import receipt_owner  # noqa: F401
 from vibe.authorization import AuthorizationContext, instance_owner_context
 
 
@@ -555,63 +559,28 @@ def test_surface_text_conversation_resolves_mail_names_and_falls_back_on_error(m
     assert fallback[0]["text"] == "Sent to pm and ops."
 
 
-def test_device_session_speaks_contact_name_and_unnamed_local_part(tmp_path, monkeypatch):
-    import asyncio
-    from contextlib import contextmanager
-    from core.handlers.device_session import Binding, Conversation, DeviceSessions, Pending
-    from storage import surface_text as surface_store
-
-    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "packaging" / "avibe-device"))
-    engine = create_engine(f"sqlite:///{tmp_path / 'voice.sqlite'}")
-    metadata.create_all(engine)
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX pairing Store")
+async def test_device_session_speaks_contact_name_and_unnamed_local_part(receipt_owner, monkeypatch):
+    h = receipt_owner
     _patch_mail_env(monkeypatch, letters_on=True, outside_on=True)
-    with engine.begin() as conn:
+    with h.engine.begin() as conn:
         _seed_contacts(conn, "https://avibe.bot", "inst_local")
-        # Make ops@sandbox unnamed so the device exercises both named ("Sam") and unnamed ("ops").
-        conn.execute(
-            mail_friends.update()
-            .where(mail_friends.c.instance_id == "inst_sandbox")
-            .values(display_name=None, nickname=None)
-        )
+        conn.execute(mail_friends.update().where(mail_friends.c.instance_id == "inst_sandbox")
+                     .values(display_name=None, nickname=None))
 
-    binding = Binding(launch="l1", binding_id="b1", generation=1, bot="main", bot_agent_id="ag_main")
-    conversation = Conversation(id="c1", binding=binding)
-    sessions = DeviceSessions(SimpleNamespace(config=SimpleNamespace(language="en")), listeners={}, wakes=None)
-    sessions.pending[binding] = {"r1": Pending(request_id="r1", delivery_id="d1")}
-
-    @contextmanager
-    def _fake_bound(_peer, _binding):
-        with engine.connect() as conn:
-            yield conn, _binding
-
-    monkeypatch.setattr(sessions, "_bound", _fake_bound)
-    monkeypatch.setattr(sessions, "_display_name", lambda _conn, _binding: "Partner")
-    monkeypatch.setattr(
-        surface_store,
-        "_status",
-        lambda _conn, _binding, _rid: {"state": "accepted", "completed": True, "outcome": "completed"},
-    )
-    monkeypatch.setattr(
-        surface_store,
-        "_output_page",
-        lambda _conn, _binding, _status, _after: {
-            "outputs": [
-                {
-                    "output_id": "m1",
-                    "request_id": "r1",
-                    "text": "I wrote to @<mail:pm@example> and @<mail:ops@sandbox>.",
-                }
-            ],
-            "outputs_complete": True,
-        },
-    )
-
-    state, page, name, contacts = asyncio.run(sessions.read("peer", conversation, "r1"))
-    assert contacts == {"pm@example": "Sam", "ops@sandbox": None}
-    projected = sessions._project(conversation, "r1", state, page, name, contacts)
-    assert projected is not None
-    parts, _ = projected
-    assert parts == ("I wrote to Sam and ops.",)
+    rid = await h.reserve()
+    original = "I wrote to @<mail:pm@example> and @<mail:ops@sandbox>."
+    row = h.complete(rid, original)
+    await h.answer()
+    assert h.speech == ["I wrote to Sam and ops."]
+    assert not h.pending_entries[rid]["settled"]
+    with h.engine.begin() as conn:
+        conn.execute(mail_friends.update().where(mail_friends.c.entry_id == "fr_sam").values(nickname="Samuel"))
+    await h.drain()
+    assert h.pending_entries[rid]["settled"] == {row["id"]: hashlib.sha256(original.encode()).hexdigest()}
+    await h.answer()
+    assert h.speech == []
 
 
 def test_waiting_and_claimed_delivery_rows_hide_private_contact_name_from_non_owners(monkeypatch):

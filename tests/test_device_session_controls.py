@@ -102,7 +102,14 @@ async def test_managed_controls_keep_local_results_out_of_partner_delivery(
             sessions = runtime.controller.device_sessions
             [conversation] = sessions.conversations.values()
             assert conversation.envelope is None
-            assert set(sessions.pending[conversation.binding]) == (set() if reply else {rid})
+            from storage import voice_hardware_setting
+            from storage.db import get_cached_sqlite_engine
+            from storage.models import state_meta
+            from sqlalchemy import select
+
+            with get_cached_sqlite_engine().connect() as conn:
+                raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == voice_hardware_setting.PENDING_KEY))
+            assert set(json.loads(raw)["requests"] if raw else {}) == (set() if reply else {rid})
             calls = observed["calls"]
             _, transcribe, peer, result = next(call for call in calls if call[1]["action"] == "transcribe")
             assert result["ok"] and peer.pid == conversation.binding.launch.pid

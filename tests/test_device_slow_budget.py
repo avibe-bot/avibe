@@ -25,6 +25,8 @@ async def test_capture_budget_has_one_admission_deadline(monkeypatch, stt_second
     monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0] + 1000))
     calls, plays = [], []
     conversation = object.__new__(server.Conversation)
+    conversation.epoch_receipts = False
+    conversation.idle_link = False
     conversation.controls = server.DeviceControls("test-session", None)
     conversation.conversation_id, conversation.request_id = "conversation", "request"
     conversation._timing = lambda *_: None
@@ -66,6 +68,8 @@ async def test_silent_recovery_has_no_audio_or_transcription(monkeypatch):
 
     calls = []
     conversation = object.__new__(server.Conversation)
+    conversation.epoch_receipts = False
+    conversation.idle_link = False
     conversation.conversation_id, conversation.request_id = "conversation", "request"
     async def call(action, **args):
         calls.append(action)
@@ -139,6 +143,8 @@ async def test_session_exit_joins_the_actual_host_stream_and_scope_task(monkeypa
         SimpleNamespace(prepared=False), Host(),
     )
     conversation = object.__new__(server.Conversation)
+    conversation.epoch_receipts = False
+    conversation.idle_link = False
     conversation.conversation_id, conversation.request_id = "conversation", "request"
     conversation.host = scope
     conversation.controls = server.DeviceControls("test-session", scope.send_json)
@@ -187,6 +193,8 @@ async def test_tts_and_encoding_must_finish_before_playback_deadline(
     monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0] + 1000))
     calls, decoded, played = [], [], []
     conversation = object.__new__(server.Conversation)
+    conversation.epoch_receipts = False
+    conversation.idle_link = False
     conversation.conversation_id, conversation.request_id = "conversation", "request"
     conversation._timing = lambda *_: None
 
@@ -235,6 +243,8 @@ async def test_complete_envelope_is_encoded_and_sized_before_any_playback(monkey
     now = [100.0]
     monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0] + 1000))
     conversation = object.__new__(server.Conversation)
+    conversation.epoch_receipts = False
+    conversation.idle_link = False
     conversation.conversation_id, conversation.request_id = "conversation", "request"
     conversation._timing = lambda *_: None
     encoded, played, receipts = [], [], []
@@ -295,6 +305,8 @@ async def session_pipeline(monkeypatch):
         monotonic=lambda: h.now, time=lambda: h.now + 1000, monotonic_ns=lambda: int(h.now * 1e9),
     ))
     c = object.__new__(server.Conversation)
+    c.epoch_receipts = False
+    c.idle_link = False
     h.conversation = c
     c.conversation_id, c.request_id, c.session_id = "conversation", "request", "session"
     c.session_mode, c.closed_by = True, None
@@ -459,7 +471,8 @@ async def test_no_wire_start_before_host_marker_ack_or_after_processing_deadline
             assert receipts == [
                 {"conversation_id": "conversation", "request_id": "request",
                  "segment_ids": ["s1", "s2"], "phase": "started"},
-                {"conversation_id": "conversation", "request_id": "request", "segment_ids": ["s1", "s2"]},
+                {"conversation_id": "conversation", "request_id": "request", "segment_ids": ["s1", "s2"],
+                 "_admission_deadline": 1140.0},
             ]
         else:
             with pytest.raises(ValueError, match="^deadline$"):
@@ -483,6 +496,8 @@ async def test_transcribe_short_clip_is_session_only_and_session_errors_are_not_
 
     calls = []
     c = object.__new__(server.Conversation)
+    c.epoch_receipts = False
+    c.idle_link = False
     c.conversation_id, c.request_id, c.session_mode = "conversation", "request", session_mode
     c.controls = server.DeviceControls("test-session", None)
 
