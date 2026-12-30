@@ -4,6 +4,7 @@ own reading, in the inbox, in Activity and in the outbox.
     python rows.py page|every|closed|matter|slips|long|concise|off|tools WORKDIR VENV
 """
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -688,7 +689,6 @@ def tools(s, sql):
 
 def main():
     from kit import start
-    import os
     WORK.mkdir(parents=True, exist_ok=True)
     if LANE in ("concise", "off"):
         import slackd
