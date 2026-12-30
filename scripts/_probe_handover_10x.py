@@ -45,6 +45,7 @@ HOPS = int(os.environ.get("HANDOVER_HOPS", "10"))
 FORCED_FAULT = os.environ.get("HANDOVER_FORCED_FAULT", "0") == "1"
 PRE_7003 = os.environ.get("HANDOVER_PRE_7003", "0") == "1"
 VERIFY_CRON_TASK = os.environ.get("HANDOVER_VERIFY_CRON_TASK", "0") == "1"
+WITH_OPENCODE = os.environ.get("ROW3_WITH_OPENCODE", "1") == "1"
 
 
 def _read_handover_json(avibe_home: Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -614,7 +615,9 @@ def main() -> int:
     v1_spec, v2_spec = plan["previous"], plan["target"]
     home, avibe_home, desktop_env = row3.gate._prepare_env(case_root, seed_workbench=False)
     row3._seed_isolated_avault_machine_key(avibe_home)
-    oc_wrapper, oc_version = oc_helper.seed_opencode_wrapper_and_permission(home)
+    oc_wrapper, oc_version = (
+        oc_helper.seed_opencode_wrapper_and_permission(home) if WITH_OPENCODE else (None, None)
+    )
     row3._seed_taken_over_cli_state(home, avibe_home)
 
     desktop_env["AVIBE_PORT"] = str(row3.PORT)
@@ -717,18 +720,20 @@ def main() -> int:
             label="main_warmup_idle",
         )
 
-        src_id = (api.call("GET", "/api/models/sources").get("sources") or [])[0]["id"]
         oc_work_dir = case_root / "oc_work"
-        oc_sid = oc_helper.configure_opencode_hub_session(
-            api=api,
-            opencode_wrapper=oc_wrapper,
-            source_id=src_id,
-            stored_model=row3.MID,
-            project_dir=oc_work_dir,
-            agent_name="h10x-opencode",
-        )
-        warm_s = oc_helper.warmup_opencode_session(api=api, upstream=upstream, oc_sid=oc_sid)
-        row3._log(f"[h10x] OpenCode {oc_sid} warmed up in {warm_s}s")
+        oc_sid = None
+        if WITH_OPENCODE and oc_wrapper is not None:
+            src_id = (api.call("GET", "/api/models/sources").get("sources") or [])[0]["id"]
+            oc_sid = oc_helper.configure_opencode_hub_session(
+                api=api,
+                opencode_wrapper=oc_wrapper,
+                source_id=src_id,
+                stored_model=row3.MID,
+                project_dir=oc_work_dir,
+                agent_name="h10x-opencode",
+            )
+            warm_s = oc_helper.warmup_opencode_session(api=api, upstream=upstream, oc_sid=oc_sid)
+            row3._log(f"[h10x] OpenCode {oc_sid} warmed up in {warm_s}s")
 
         # Stage back.sh for fast V2 -> V1 reset between hops
         cache_dir = home / "Library" / "Caches" / "avibe-row6-back"
@@ -777,15 +782,19 @@ def main() -> int:
             wk = row3.stage_running_watch_and_command_task(
                 label=lbl, case_root=case_root, api=api, upstream=upstream, avibe_home=avibe_home, home=home, project_id=project_id
             )
-            oc = oc_helper.stage_opencode_mid_command(
-                label=lbl,
-                api=api,
-                upstream=upstream,
-                avibe_home=avibe_home,
-                work_dir=oc_work_dir,
-                oc_sid=oc_sid,
-                expect_checkpoint=False,
-                start_timeout=120.0,
+            oc = (
+                oc_helper.stage_opencode_mid_command(
+                    label=lbl,
+                    api=api,
+                    upstream=upstream,
+                    avibe_home=avibe_home,
+                    work_dir=oc_work_dir,
+                    oc_sid=oc_sid,
+                    expect_checkpoint=False,
+                    start_timeout=120.0,
+                )
+                if WITH_OPENCODE and oc_sid is not None
+                else None
             )
 
             old_rt = s_v1["desktop_runtime_id"]
@@ -943,11 +952,15 @@ def main() -> int:
             row3.verify_watch_and_command_task_after_transition(
                 workers=wk, api=api, upstream=upstream, avibe_home=avibe_home, home=home
             )
-            oc_res = oc_helper.verify_opencode_after_cut(
-                stage=oc, api=api, upstream=upstream, avibe_home=avibe_home, expect_checkpoint_cleaned=True
+            oc_res = (
+                oc_helper.verify_opencode_after_cut(
+                    stage=oc, api=api, upstream=upstream, avibe_home=avibe_home, expect_checkpoint_cleaned=True
+                )
+                if oc is not None
+                else {}
             )
             hop_rec["workload_and_opencode_ok"] = True
-            hop_rec["opencode_cut_outcome"] = oc_res.get("cut_terminal_outcome")
+            hop_rec["opencode_cut_outcome"] = oc_res.get("cut_terminal_outcome") if oc is not None else "skipped"
             hop_rec["db_revision"] = s_v2.get("db_revision")
             if row3.EXPECT_DB_SUBSTR and row3.EXPECT_DB_SUBSTR not in str(s_v2.get("db_revision") or ""):
                 raise RuntimeError(
@@ -1010,7 +1023,7 @@ def main() -> int:
                     "--session-id", "ses_main",
                     "--cron", "* * * * *",
                     "--shell", f"date -u +%FT%TZ >> '{cron_marker}'",
-                    "--on-failure", "none",
+                    "--on-failure", "agent",
                     "--timeout", "60",
                 ],
                 home=home,
