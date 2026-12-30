@@ -88,9 +88,34 @@ describe('the bar of a message', () => {
     }
   });
 
-  it('is centred on the finger, and held inside the window', () => {
+  it('stays over a keyboard that lies over the page, and off the finger there', () => {
+    // Safari: the page is as tall as before, moved up a little; the chat still reaches down behind the keyboard.
+    vi.stubGlobal('visualViewport', { offsetTop: 120, height: 260 });
+    boxes.bubble = { top: -900, bottom: 1_500, left: 16, right: 374 };
+    for (let y = 121; y < 380; y += 3) {
+      const bar = tap(195, y).top;
+      expect(bar).toBeGreaterThanOrEqual(120 + 8);
+      expect(bar + HEIGHT).toBeLessThanOrEqual(380 - 8);
+      expect(y < bar || y > bar + HEIGHT).toBe(true);
+    }
+  });
+
+  it('gives up its gap before it lies over the input box', () => {
+    boxes.chat.bottom = 103 + HEIGHT + 5;
+    boxes.bubble = { top: -900, bottom: 1_500, left: 16, right: 374 };
+    const bar = tap(195, 150).top;
+    expect(bar).toBeGreaterThanOrEqual(103);
+    expect(bar + HEIGHT).toBeLessThanOrEqual(boxes.chat.bottom);
+  });
+
+  it('is centred on the finger, and held inside the chat', () => {
     boxes.bubble = { top: 300, bottom: 344, left: 16, right: 374 };
     expect([tap(200, 320).left, tap(20, 320).left, tap(370, 320).left]).toEqual([200 - WIDTH / 2, 8, 390 - WIDTH - 8]);
+    // On a desktop the sidebar and an open panel stand beside the chat.
+    vi.stubGlobal('innerWidth', 1_280);
+    Object.assign(boxes.chat, { left: 260, right: 960 });
+    boxes.bubble = { top: 300, bottom: 344, left: 292, right: 940 };
+    expect([tap(300, 320).left, tap(930, 320).left]).toEqual([260 + 8, 960 - WIDTH - 8]);
   });
 
   it('stands at the part in view when the press names no point', () => {
@@ -104,5 +129,10 @@ describe('the bar of a message', () => {
     expect(tap(60, 410, keyOf(WORDS))).toEqual({ top: 422 + 8, left: 200 - WIDTH / 2 });
     boxes.line = { top: 650, bottom: 672, left: 40, right: 200 };
     expect(tap(60, 660, keyOf(WORDS)).top).toBe(650 - 8 - HEIGHT);
+    // No room beside them: the end away from the words, also when the keyboard pressed them and named no point.
+    vi.stubGlobal('innerHeight', 330);
+    boxes.chat.bottom = 300;
+    boxes.line = { top: 196, bottom: 290, left: 40, right: 200 };
+    expect(tap(60, 280, keyOf(WORDS)).top).toBe(103 + 8);
   });
 });

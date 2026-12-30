@@ -226,19 +226,19 @@ function MessageBar({ message, bubble, at, scrollRef, words = null, emojisOnly =
     if (!el || !chat) return;
     const { highest, lowest } = barRoom(chat, el.offsetHeight);
     const box = bubble.getBoundingClientRect();
-    // A press by the keyboard or a screen reader may name no point: then the nearest of the bubble in view.
-    const y = Math.max(box.top, chat.top, Math.min(at.y, box.bottom, chat.bottom));
     const lines = words ? passageBoxes(bubble, keyOf(words)) : [];
     const [first, last] = [lines[0], lines[lines.length - 1]];
+    // A press by the keyboard or a screen reader may name no point: then the nearest of the bubble in view.
+    const y = last ? (first.top + last.bottom) / 2 : Math.max(box.top, chat.top, Math.min(at.y, box.bottom, chat.bottom));
     const above = (first ? first.top : Math.max(box.top, y - FINGER)) - BAR_GAP - el.offsetHeight;
     const below = (last ? last.bottom : Math.min(box.bottom, y + FINGER)) + BAR_GAP;
     const fits = (top: number) => top >= highest && top <= lowest;
     // Neither side has room (the keyboard is open): the end away from the finger.
-    const top = (last ? [below, above] : [above, below]).find(fits) ?? (y - chat.top > chat.bottom - y ? highest : lowest);
+    const top = (last ? [below, above] : [above, below]).find(fits) ?? (y - highest > lowest + el.offsetHeight - y ? highest : lowest);
     const own = bubble.matches('[data-own-bubble]');
     const x = last ? (own ? first.left : last.right) : Math.max(box.left, Math.min(at.x, box.right));
     el.style.top = `${top}px`;
-    el.style.left = `${Math.max(BAR_GAP, Math.min(window.innerWidth - el.offsetWidth - BAR_GAP, x - el.offsetWidth / 2))}px`;
+    el.style.left = `${Math.max(chat.left + BAR_GAP, Math.min(chat.right - el.offsetWidth - BAR_GAP, x - el.offsetWidth / 2))}px`;
   }, [at, bubble, scrollRef, words]);
   useEffect(() => {
     const press = (event: Event) => {
