@@ -85,7 +85,7 @@ def _open_native_lock(path: Path):
             raise NativeLeasePathError(path)
         try:
             fd = os.open(path, os.O_CREAT | os.O_RDWR | flags, 0o600)
-            mode = "r+b"
+            mode = "a+b"
         except PermissionError:
             if os.name != "posix":
                 raise

@@ -157,6 +157,52 @@ def test_native_lease_refusal_reaches_start_with_one_literal_path(tmp_path, monk
     assert runtime.service_start_failure() is None
 
 
+def test_native_lease_refusal_localizes_web_status_and_keeps_cli_english(tmp_path, monkeypatch):
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe import runtime
+    from vibe.ui_server import app
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    state = tmp_path / "state"
+    runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(runtime.paths, "get_state_dir", lambda: state)
+    monkeypatch.setattr(runtime.paths, "get_runtime_dir", lambda: runtime_dir)
+    monkeypatch.setattr(
+        runtime,
+        "resolve_service_state",
+        lambda **_: runtime.ServiceState("stopped", "", None, None, []),
+    )
+    lock = state / "native-takeover" / "claude.lock"
+    runtime.record_service_start_failure("native_lease_unsafe", path=str(lock))
+
+    cli_status = json.loads(runtime.render_status(detect_extra_processes=False))
+    assert cli_status["code"] == "native_lease_unsafe"
+    assert cli_status["detail"].startswith("Avibe cannot start because it cannot safely use the path below.")
+    assert "path" not in cli_status
+
+    client = app.test_client()
+    zh_headers = {**csrf_headers(client), "Accept-Language": "zh-CN"}
+    en = client.get("/status", headers={"Accept-Language": "en-US"}).get_json()
+    zh = client.get("/status", headers={"Accept-Language": "zh-CN"}).get_json()
+    assert en["detail"] == cli_status["detail"]
+    assert zh["detail"].startswith("Avibe 无法启动，因为无法安全使用下面的路径。")
+    assert zh["detail"].splitlines()[-1] == cli_status["detail"].splitlines()[-1]
+    assert "path" not in zh
+    assert client.post("/api/control", json={"action": "status"}, headers=zh_headers).get_json()["status"]["detail"] == zh["detail"]
+
+    monkeypatch.setattr(runtime, "ensure_config", lambda: None)
+
+    def refuse_start():
+        runtime.record_service_start_failure("native_lease_unsafe", path=str(lock))
+        raise RuntimeError("refused")
+
+    monkeypatch.setattr(runtime, "start_service", refuse_start)
+    response = client.post("/api/control", json={"action": "start"}, headers=zh_headers)
+    assert response.status_code == 409
+    assert response.get_json()["error"] == response.get_json()["status"]["detail"] == zh["detail"]
+
+
 @pytest.mark.skipif(os.name != "posix", reason="simulate Windows on a real POSIX filesystem")
 def test_lease_does_not_repair_synthetic_windows_modes(tmp_path, monkeypatch):
     path = tmp_path / "native-takeover" / "codex.lock"

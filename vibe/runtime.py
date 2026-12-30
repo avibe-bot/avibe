@@ -89,10 +89,6 @@ DATABASE_DISK_FULL_UNCONFIRMED_DETAIL = (
     "Avibe couldn't update its database because the disk is full. "
     "Free some space on the disk that holds your Avibe data, then start Avibe again."
 )
-NATIVE_LEASE_UNSAFE_DETAIL_TEMPLATE = (
-    "Avibe cannot start: the path below is a link, not owned by you, or could not be made private. "
-    "Inspect it with:\n{inspect_cmd}"
-)
 INTERRUPTED_FIRST_START_DETAIL_TEMPLATE = (
     "The first start was cut off. The database is still empty, so nothing is lost. "
     "Move this file somewhere else, then start Avibe again: {path}"
@@ -328,18 +324,27 @@ def space_refusal_detail(refusal: dict, language: str = "en") -> str:
     return t(key, language, need=f"{tenths // 10}.{tenths % 10} GB", path=refusal["path"])
 
 
-def _native_lease_unsafe_detail(path: str) -> str:
+def native_lease_unsafe_detail(path: str, language: str = "en") -> str:
+    from vibe.i18n import t
+
     if os.name == "nt":
         clean = path.rstrip("\\/")
         escaped = re.sub(r"['\u2018\u2019\u201a\u201b]", lambda match: match.group(0) * 2, clean)
         inspect_cmd = f"Get-Item -LiteralPath '{escaped}' -Force"
+        key = "storage.startup.nativeLeaseUnsafeWindows"
     else:
         clean = path.rstrip("/")
         inspect_cmd = f"ls -ld {shlex.quote(clean)}"
-    return NATIVE_LEASE_UNSAFE_DETAIL_TEMPLATE.format(inspect_cmd=inspect_cmd)
+        key = "storage.startup.nativeLeaseUnsafe"
+    return t(key, language, inspect_cmd=inspect_cmd)
 
 
-def service_start_failure(pid: int | None = None, *, since: float | None = None) -> dict | None:
+def service_start_failure(
+    pid: int | None = None,
+    *,
+    since: float | None = None,
+    language: str = "en",
+) -> dict | None:
     """The recorded failure with its user-facing ``detail``.
 
     ``pid`` limits it to that service process; ``since`` to a start made at or
@@ -363,7 +368,7 @@ def service_start_failure(pid: int | None = None, *, since: float | None = None)
         unchanged = refusal.get("nothing_changed")
         if type(need) is not int or need <= 0 or not isinstance(path, str) or not path or type(unchanged) is not bool:
             return None
-        return {**record, "detail": space_refusal_detail(refusal), "receipt_reason": "runtime_not_ready"}
+        return {**record, "detail": space_refusal_detail(refusal, language), "receipt_reason": "runtime_not_ready"}
     if record.get("code") == SERVICE_START_FAILURE_NATIVE_LEASE_UNSAFE:
         path = record.get("path")
         directory = paths.get_state_dir() / "native-takeover"
@@ -374,7 +379,7 @@ def service_start_failure(pid: int | None = None, *, since: float | None = None)
             return None
         return {
             **record,
-            "detail": _native_lease_unsafe_detail(path),
+            "detail": native_lease_unsafe_detail(path, language),
             "receipt_reason": "runtime_not_ready",
         }
     if record.get("code") == SERVICE_START_FAILURE_INTERRUPTED_FIRST_START:
@@ -3013,7 +3018,7 @@ def _starting_record_outlived_its_start(status: dict) -> bool:
     return time.time() - written_at > SERVICE_SLOW_START_TIMEOUT_SECONDS
 
 
-def render_status(*, detect_extra_processes: bool = True):
+def render_status(*, detect_extra_processes: bool = True, language: str = "en"):
     status = read_status()
     resolved = resolve_service_state(detect_extra_processes=detect_extra_processes)
     owner_pid = resolved.owner_pid
@@ -3031,7 +3036,7 @@ def render_status(*, detect_extra_processes: bool = True):
         status["state"] = resolved.state
         status["detail"] = resolved.detail
         status["service_pid"] = resolved.service_pid
-    failure = service_start_failure() if not running else None
+    failure = service_start_failure(language=language) if not running else None
     if failure is not None:
         # The last start ended for a reason the service recorded; nothing has
         # started since (a start that did clears the record).
