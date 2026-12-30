@@ -159,8 +159,56 @@ def page(stop_asking, asked):
                 asked[0] += 1
             except Exception:  # noqa: BLE001 - not up yet, or not for us
                 pass
+        if os.environ.get("PRESS"):  # and somebody presses "install" while it comes up
+            try:
+                api("/api/models/runtime/install", {})
+                asked[0] += 1000
+            except Exception:  # noqa: BLE001 - not up yet, or busy
+                pass
         stop_asking.wait(0.3)
 
+
+def engine_pid():
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if "cli-proxy-api" in os.readlink(proc / "exe") and os.readlink(proc / "exe").startswith(str(HOME)):
+                return proc.name
+        except OSError:
+            continue
+    return None
+
+
+if os.environ.get("RESTART"):  # one machine, the engine is there; the service is restarted again and again
+    log = HOME / ".avibe/logs/vibe_remote.log"
+    subprocess.run(["vibe", "start", "--no-open-browser"], env=env(NEW), cwd=HOME, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+    assert wait(lambda: running() == new_sum, 120) is not None
+    for n in range(1, COUNT + 1):
+        time.sleep(4)
+        before, size, begin = engine_pid(), log.stat().st_size, time.monotonic()
+        done, asked = threading.Event(), [0]
+        if os.environ.get("PAGE"):
+            threading.Thread(target=page, args=(done, asked), daemon=True).start()
+        p = subprocess.Popen(["vibe", "restart"], env=env(NEW), cwd=HOME, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        up = wait(lambda: engine_pid() not in (None, before), LIMIT)
+        try:
+            p.wait(120)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        time.sleep(1)
+        done.set()
+        text = log.read_bytes()[size:].decode(errors="replace")
+        row = {"start": n, "engine up by itself after s": up, "crossings": text.count("install_already_running"), "resume failed": len(re.findall("runtime resume failed", text)),
+               "check failed": text.count("lifecycle check failed"), "restart command": p.returncode, "page asked": asked[0]}
+        rows.append(row)
+        print(json.dumps(row), flush=True)
+        (OUT / "rows.json").write_text(json.dumps(rows, indent=1))
+        if up is None or row["crossings"]:
+            (OUT / f"log-{n}.txt").write_text("\n".join(x for x in text.splitlines() if re.search("model_hub|engine|install|Traceback|Error|tartup phase|hutdown", x))[-200000:])
+        if up is None:  # somebody asks for it, as the next message would
+            api("/api/models/runtime/start", {})
+            wait(lambda: running() == new_sum, 60)
+    stop(NEW)
+    COUNT = 0
 
 for n in range(1, COUNT + 1):
     shutil.rmtree(HOME)

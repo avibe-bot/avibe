@@ -18,9 +18,9 @@ jobs:
       fail-fast: false
       matrix:
         arm: [now, repaired]
-        line: [fresh, page]
+        line: [press, restart, restartpage]
         shard: [1, 2]
-        count: [12]
+        count: [16]
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -56,7 +56,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/work"
-          export FRESH=1 LIMIT=60; if [ "${{ matrix.line }}" = page ]; then export PAGE=1; fi
+          export FRESH=1 LIMIT=60; case "${{ matrix.line }}" in press) export PAGE=1 PRESS=1;; restart) export RESTART=1;; restartpage) export RESTART=1 PAGE=1;; esac
           python3 diag/first-starts/first_starts.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/old" "$RUNNER_TEMP/new" ${{ matrix.count }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
