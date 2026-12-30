@@ -418,10 +418,7 @@ class _Attempt:
 
 @dataclass(frozen=True)
 class _PreparedConversation:
-    # The sent request owns measurement and cache observation. A checkpoint uses the regular
-    # conversation identity, even when this particular upload has a one-shot policy.
     request: ModelRequest
-    ordinary: ModelRequest
     tools: dict[str, Tool]
     view: ContextView
     budget: Budget | None
@@ -523,7 +520,6 @@ class Agent:
         # The ``context_seq`` of each input this run consumed, its first and every steer: a checkpoint inside the Turn
         # keeps them as they were (C-9 section 5).
         self._turn_inputs: set[int] = set()
-        self._opening: AgentInput | None = None
         self._legacy_omissions: tuple[str, ...] = ()
         self._pending_notice: tuple[str, RefusalNotice] | None = None
         # What a person typed, by input row id, as the host answered (None: not a person's message); a message never
@@ -935,7 +931,6 @@ class Agent:
     ) -> None:
         """One run of ``input`` or one transcript-only continuation."""
         loaded = False
-        self._opening = input if consume and input.opening_request else None
         try:
             try:
                 await emit(RunStarted)
@@ -1245,8 +1240,6 @@ class Agent:
                 prepared = None
                 if compose is None:
                     prepared = await self._compose(system, rendered, emit, ladder, steerable=steerable)
-                    # Rebudgeting may rebuild the opener. A retry or tool round is a new request.
-                    self._opening = None
                     request, tools, measured_tokens = prepared.request, prepared.tools, prepared.measured_tokens
                 else:
                     request, tools, measured_tokens = await compose(rendered)
@@ -1505,21 +1498,7 @@ class Agent:
                         if thinking_retried:
                             delay = None
                         thinking_retried = True
-                    # The hop advertised a weaker opening level but rejected it before output.
-                    # Leave the hop's declared menu and its ordinary effort policy intact. Recompose
-                    # through the existing path, with no opening policy left to apply a second time.
-                    retry_opening = (
-                        isinstance(terminal, ProviderError) and terminal.kind == "invalid_request" and terminal.status == 400
-                        and prepared is not None and request.reasoning_effort is not None
-                        and request.reasoning_effort != prepared.ordinary.reasoning_effort
-                        and not streamed and terminal.partial is None and not terminal.after_thinking and not terminal.continuable
-                        and terminal.refusal is None and not terminal.malformed_tool_calls and not terminal.pending_input_retry
-                        and not terminal.oversized_bytes and not terminal.silence_exhausted and not is_input_overflow(terminal)
-                        and not self.closed and not recovering and not batch and delay is None and rerender is None
-                        and not relieve and not drop_effort
-                    )
-                    if (delay is None and not batch and not relieve and rerender is None and not refusal_retry
-                            and not drop_effort and not retry_opening):
+                    if delay is None and not batch and not relieve and rerender is None and not refusal_retry and not drop_effort:
                         if refusal_retried:
                             outcome = (
                                 "failed"
@@ -1566,7 +1545,7 @@ class Agent:
                                 and not self._unanswered_cut(prepared.view.context_seq)):
                             await self._prefetch_typed(prepared.view)
                             self._outcome.overflow_relieved = await self._reduce_context(
-                                system, rendered, prepared.ordinary, prepared.view, prepared.budget, emit,
+                                system, rendered, prepared.request, prepared.view, prepared.budget, emit,
                                 refused=ladder, terminal=True,
                             )
                         return
@@ -1598,9 +1577,6 @@ class Agent:
                     selected = route
                     continue
                 terminal = replace(terminal, partial=None)
-                if retry_opening:
-                    selected = route
-                    continue
                 if drop_effort:
                     self._refuses_effort.add(_hop(route.endpoint))
                     logger.info(
@@ -2400,13 +2376,6 @@ class Agent:
         request, tools = await self._request(
             system, selected, owned_messages=(*clone_messages(self._rehydrated()), *history),
         )
-        # A dry preview has no ladder. A steer admitted during selection or a budget rebuild
-        # shares this call, so no one input can own it, even after a provisional drop.
-        ordinary = request
-        opening = self._opening
-        if (ladder is not None and opening is not None and opening.opening_request is not None
-                and len(self._turn_inputs) == 1 and self._inputs_unanswered(ladder.drop) == (opening.message_id,)):
-            request = opening.opening_request(request, selected.capabilities)
         image_sizes = await self._image_sizes(request) if self.context is not None else {}
         plan, measured_tokens = (
             budget_with_tokens(
@@ -2424,9 +2393,9 @@ class Agent:
             if (not isinstance(saved, Mapping) or saved.get("action") not in ("lower", "grow", "cool")
                     or type(saved.get("at")) not in (float, int)
                     or not now - CHECKPOINT_LENGTH_COOLDOWN_S < saved["at"] <= now
-                    or saved.get("key") != self._length_key(ordinary, selected, view, plan)):
+                    or saved.get("key") != self._length_key(request, selected, view, plan)):
                 self._checkpoint_lengths = None
-        return _PreparedConversation(request, ordinary, tools, view, plan, measured_tokens, image_sizes)
+        return _PreparedConversation(request, tools, view, plan, measured_tokens, image_sizes)
 
     def _normal_cut(
         self,
@@ -2498,7 +2467,7 @@ class Agent:
             if prepared.budget is None or not await self._stage(
                 system,
                 selected,
-                prepared.ordinary,
+                prepared.request,
                 prepared.view,
                 prepared.budget,
                 emit,

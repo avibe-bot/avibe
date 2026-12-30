@@ -8,10 +8,10 @@ chain. Mutable JSON state belongs to RunContext and is persisted at commit point
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Mapping, Optional
 
 from core.agent_core.agent.events import RunEndReason
-from core.agent_core.ai.provider import ModelCapabilities, ModelRequest
+from core.agent_core.ai.provider import ModelRequest
 from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import AssistantMessage, ToolCallBlock, UserMessage
 from core.agent_core.tools.base import Tool, ToolResult
@@ -24,10 +24,6 @@ class AgentInput:
     message_id: str
     message: UserMessage
     person_at: float | None = field(default=None, compare=False)  # Monotonic admission, not the message's creation.
-    # Pure host transformation for a sole opening input, applied before budgeting. Never persisted.
-    opening_request: Callable[[ModelRequest, ModelCapabilities], ModelRequest] | None = field(
-        default=None, compare=False, repr=False,
-    )
 
     def __post_init__(self) -> None:
         if not self.message_id:

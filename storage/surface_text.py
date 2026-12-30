@@ -81,21 +81,17 @@ def _origin(conn, row) -> tuple[str, str] | None:
     return (sid, rid) if saved == original else None
 
 
-def hardware_opening(conn, session_id: str, turn_id: str, delivery_id: str) -> bool:
-    """One original managed admission, never a merged leader, carry or dictated Web message."""
-    rows = deliveries.initial_deliveries_for_turn(conn, turn_id)
-    if len(rows) != 1:
-        return False
-    row = rows[0]
-    if row["id"] != delivery_id or row["session_id"] != session_id or deliveries.turn_carry(row):
+def is_original_hardware_input(conn, row, session_id: str) -> bool:
+    """Classify a delivered input using the original reservation, never display metadata."""
+    if row["session_id"] != session_id:
         return False
     event = deliveries.initial_delivery_event(row)
-    context = event.get("context")
+    context = event.get("context") if event.get("kind") == "admission" else None
     fact = context.get(FACT) if isinstance(context, dict) else None
     return (isinstance(fact, dict) and fact.get("kind") == fact.get("origin") == "voice_hardware"
             and fact.get("policy") == "can_act"
-            and all(isinstance(fact.get(key), str) and fact[key] for key in ("surface_id", "request_id", "launch_id"))
-            and _origin(conn, row) is not None)
+            and all(isinstance(fact.get(k), str) and fact[k] for k in ("surface_id", "request_id", "launch_id"))
+            and not deliveries.turn_carry(row) and _origin(conn, row) is not None)
 
 
 def _current_delivery(conn, original):

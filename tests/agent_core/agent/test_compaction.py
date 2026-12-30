@@ -1477,27 +1477,6 @@ def _length_stop(request):
     return [Done(replace(assistant("", stop_reason="length"), usage=usage))]
 
 
-async def test_opening_uses_normal_checkpoint_length_cooldown_in_both_directions():
-    store = InMemoryTranscriptStore()
-    size = await at_threshold(store, FABLE, 830_000, [100_000] * 8, max_tokens=128_000)
-    model = Model([[Done(assistant("ok"))]] * 4, [_length_stop, _length_stop, [Done(assistant(CHECKPOINT))]])
-
-    def opening(request, capabilities):
-        return replace(request, reasoning_effort="high", system=request.system + "\nSpoken only.")
-
-    for index in range(4):
-        agent = make_agent(model, store=store, tools=[reader("")], selection=FABLE, max_tokens=128_000,
-                           reasoning_effort="max", context=ContextConfig(clock=lambda: 10_000 + index))
-        row = input_row(f"input-{index}", tokens(size) if index == 0 else "next")
-        if index in (0, 2):
-            row = replace(row, opening_request=opening)
-        events = [event async for event in agent.run(row, turn_id=row.message_id)]
-        assert events[-1].reason == "completed"
-    assert [r.reasoning_effort for r in model.checkpoint_requests] == ["max", "xhigh"]
-    assert [r.reasoning_effort for r in model.conversation_requests] == ["high", "max", "high", "max"]
-    assert all("Spoken only." not in r.system for r in model.checkpoint_requests)
-
-
 @pytest.mark.parametrize("change", ["effort", "model", "source", "window", "expiry", "backwards", "overflow", "retry_error", "legacy"])
 async def test_two_checkpoint_lengths_survive_fresh_agents_but_not_a_new_route_or_window(change):
     store = InMemoryTranscriptStore()

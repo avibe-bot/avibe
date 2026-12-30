@@ -639,7 +639,6 @@ async def test_real_partner_admission_order_and_shared_turn_attribution(device_r
     from storage.models import messages
 
     runtime = device_runtime
-    runtime.harness.controller.hub_limits.update(supports_reasoning=True, reasoning_efforts=("low", "high"))
     clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T23:00:00", seconds=15)
     # Age the reservation on the same fixture clock that stamped its admission.
     monkeypatch.setattr(deliveries, "datetime", device_idle.datetime)
@@ -716,10 +715,17 @@ async def test_real_partner_admission_order_and_shared_turn_attribution(device_r
             runtime.release.set()
             await asyncio.wait_for(runtime.finished.wait(), 3)
             await _until(lambda: runtime.session_id not in manager.in_flight, "shared terminal committed", timeout=5)
-            # Neither the Web opening nor the subsequent hardware steer owns a voice-only opening.
-            assert len(runtime.harness.provider.requests) >= 2
-            assert all(req.reasoning_effort is None and "one short spoken sentence" not in req.system + str(req.messages)
-                       for req in runtime.harness.provider.requests)
+            from core.agent_core.messages import UserMessage
+
+            seen_hardware = False
+            for request in runtime.harness.provider.requests:
+                inputs = [m for m in request.messages if isinstance(m, UserMessage)]
+                assert request.reasoning_effort is None
+                assert "Earlier Web question" in str(inputs[0]) and "one short spoken sentence" not in str(inputs[0])
+                if len(inputs) > 1:
+                    assert len(inputs) == 2 and str(inputs[1]).count("one short spoken sentence") == 1
+                    seen_hardware = True
+            assert seen_hardware
             with runtime.engine.connect() as conn:
                 terminal = deliveries.get_turn(conn, turn["id"])
                 assert terminal["terminal_outcome"] == "completed"
