@@ -402,13 +402,13 @@ def _matches_helper_signing(exe_path: str, signing: CodeSigningInfo | None, bund
     # Lexically fence to our own bundle's Contents/ (outside runtime/) before
     # touching the filesystem so unrelated paths on protected/network volumes
     # are never stat'd or resolved.
-    contents_prefix = f"{bundle.contents_dir}/"
-    runtime_prefix = f"{bundle.runtime_dir}/"
+    contents_prefix = f"{bundle.contents_dir}{os.sep}"
+    runtime_prefix = f"{bundle.runtime_dir}{os.sep}"
     if (
         not exe_path.startswith(contents_prefix)
         or exe_path.startswith(runtime_prefix)
         or exe_path == str(bundle.runtime_dir)
-        or ".." in PurePosixPath(exe_path).parts
+        or ".." in Path(exe_path).parts
     ):
         return False
     try:

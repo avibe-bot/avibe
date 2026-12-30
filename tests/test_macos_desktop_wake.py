@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import plistlib
+import select
 import signal
 import subprocess
 import sys
@@ -851,9 +852,14 @@ def test_macos_native_injected_pa_susp_on_non_sstop_child_delivers_sigcont_once(
         stderr=subprocess.DEVNULL,
         text=True,
     )
+    def _read_line_bounded(stream, timeout: float = 5.0) -> str:
+        ready, _, _ = select.select([stream], [], [], timeout)
+        assert ready, f"timed out waiting {timeout}s for child marker"
+        return stream.readline().strip()
+
     try:
         assert child.stdout is not None
-        assert child.stdout.readline().strip() == "READY"
+        assert _read_line_bounded(child.stdout) == "READY"
         # Wait until the child is settled in signal.pause() with stable CPU time.
         deadline = time.monotonic() + 5.0
         prev_cpu: int | None = None
@@ -923,7 +929,7 @@ def test_macos_native_injected_pa_susp_on_non_sstop_child_delivers_sigcont_once(
         woken = wd.check(1.0)
         assert woken == [child.pid]
         assert sent_signals == [child.pid]
-        assert child.stdout.readline().strip() == "WOKEN"
+        assert _read_line_bounded(child.stdout) == "WOKEN"
 
         # Subsequent checks must not send another SIGCONT even while PROC_FLAG_PA_SUSP stays set.
         assert wd.check(2.0) == []
