@@ -13152,14 +13152,22 @@ class SessionTurnManager:
             logger.warning("Vibey settlement failed for session=%s", session_id, exc_info=True)
             return False
 
-    def _retry_restart_recovery(self, session_id: str, turn_id: str) -> None:
-        """Recover a cut Vibey Turn again while startup had to leave it open.
+    def _retry_restart_recovery(
+        self,
+        session_id: str,
+        turn_id: str | None = None,
+        *,
+        service_restart: bool = True,
+    ) -> None:
+        """Recover a cut Turn or queued Session again while startup had to leave it open.
 
-        It waits on a steer receipt still to be materialized, or on T2 handing its
-        running command to a Watch before its notice. Each pass is the ordinary
-        recovery of that Session; the retry ends once the Turn reruns or settles, and
-        survives a failed pass, since it is the Turn's only one. A Stop that settles
-        the waiting Turn has T2 end its command, as the Stop would have live.
+        It waits on a steer receipt still to be materialized, on T2 handing its
+        running command to a Watch before its notice, or on a transient per-Session
+        inspection/recovery failure. Each pass is the ordinary recovery of that
+        Session; the retry ends once the Turn reruns or settles (or the queued
+        backlog clears), and survives a failed pass, since it is the Session's only
+        retry owner. A Stop that settles a waiting Turn has T2 end its command, as
+        the Stop would have live.
         """
 
         existing = self._restart_recovery_retries.get(session_id)
@@ -13184,24 +13192,30 @@ class SessionTurnManager:
                     except asyncio.TimeoutError:
                         pass
                     wake.clear()
+                    if self._shutting_down:
+                        return
                     try:
                         with self._sqlite_engine().connect() as conn:
-                            turn = delivery_store.get_turn(conn, turn_id)
-                        if turn is None or turn["state"] not in delivery_store.TURN_OWNER_STATES:
-                            if turn is not None and turn.get("terminal_outcome") == "canceled":
-                                await self._settle_vibey_session(session_id)
-                            return
+                            if turn_id is not None:
+                                turn = delivery_store.get_turn(conn, turn_id)
+                                if turn is None or turn["state"] not in delivery_store.TURN_OWNER_STATES:
+                                    if turn is not None and turn.get("terminal_outcome") == "canceled":
+                                        await self._settle_vibey_session(session_id)
+                                    return
+                            elif not delivery_store.queued_session_ids_without_live_turns(conn, session_id):
+                                return
                         projected = self.in_flight.get(session_id)
                         if projected is not None and not projected.task.done():
                             return  # it reruns: its own runner owns it now
-                        await self.recover_durable_delivery_state(session_id, service_restart=True)
+                        await self.recover_durable_delivery_state(session_id, service_restart=service_restart)
                     except Exception:
                         logger.exception("restart recovery retry failed for Session=%s", session_id)
             finally:
                 if self._restart_recovery_retries.get(session_id) is asyncio.current_task():
                     self._restart_recovery_retries.pop(session_id, None)
                     self._restart_recovery_wakes.pop(session_id, None)
-                    self._final_failures.pop(turn_id, None)
+                    if turn_id is not None:
+                        self._final_failures.pop(turn_id, None)
 
         self._restart_recovery_wakes[session_id] = (loop, wake)
         self._restart_recovery_retries[session_id] = loop.create_task(
@@ -14194,9 +14208,14 @@ class SessionTurnManager:
                     if session_id is not None:
                         raise
                     logger.exception(
-                        "Failed to inspect recovery Turn=%s for session=%s; continuing other sessions",
+                        "Failed to inspect recovery Turn=%s for session=%s; scheduling retry and continuing other sessions",
                         turn_id,
                         target_session,
+                    )
+                    self._retry_restart_recovery(
+                        target_session,
+                        turn_id,
+                        service_restart=service_restart,
                     )
 
             for target_session, turn_id, attempt_id, backend, is_outage_trial in lost_active_turns:
@@ -14263,11 +14282,15 @@ class SessionTurnManager:
                     if session_id is not None:
                         raise
                     logger.exception(
-                        "Failed to recover lost active Turn=%s for session=%s; continuing other sessions",
+                        "Failed to recover lost active Turn=%s for session=%s; scheduling retry and continuing other sessions",
                         turn_id,
                         target_session,
                     )
-                    self._retry_restart_recovery(target_session, turn_id)
+                    self._retry_restart_recovery(
+                        target_session,
+                        turn_id,
+                        service_restart=service_restart,
+                    )
 
             for target_session, turn_id, attempt_id in unresolved_starts:
                 try:
@@ -14295,9 +14318,14 @@ class SessionTurnManager:
                     if session_id is not None:
                         raise
                     logger.exception(
-                        "Failed to recover unresolved start Turn=%s for session=%s; continuing other sessions",
+                        "Failed to recover unresolved start Turn=%s for session=%s; scheduling retry and continuing other sessions",
                         turn_id,
                         target_session,
+                    )
+                    self._retry_restart_recovery(
+                        target_session,
+                        turn_id,
+                        service_restart=service_restart,
                     )
 
             recovered.extend(await self._recover_steer_attempts(session_id, service_restart=service_restart))
@@ -14453,8 +14481,13 @@ class SessionTurnManager:
                     if session_id is not None:
                         raise
                     logger.exception(
-                        "Failed to resume queued backlog for session=%s during recovery; continuing other sessions",
+                        "Failed to resume queued backlog for session=%s during recovery; scheduling retry and continuing other sessions",
                         target_session,
+                    )
+                    self._retry_restart_recovery(
+                        target_session,
+                        None,
+                        service_restart=service_restart,
                     )
             for delivery_id in sorted(materialized_ids):
                 self._publish_materialized_delivery(delivery_id, *materialized_ids[delivery_id])

@@ -225,9 +225,13 @@ asyncio.run(main())
     assert counts == {pair: 1 for pair in pairs}
 
 
-@pytest.mark.parametrize("failure_phase", ["loop1_missing_delivery", "loop2_recover_raises"])
+@pytest.mark.parametrize(
+    "failure_phase",
+    ["loop1_missing_delivery", "loop1_transient_reconcile_error", "loop2_recover_raises"],
+)
 def test_one_failing_session_does_not_hold_back_other_31_sessions(engine, tmp_path: Path, monkeypatch, failure_phase: str):  # noqa: F811
-    """One Session whose recovery fails must never abort or hold back the other 31."""
+    """One Session whose recovery fails must never abort or hold back the other 31,
+    and transient Loop 1 / Loop 2 failures schedule a per-Session retry that recovers it."""
     pairs = _seed_active_vibey_turns(engine, tmp_path, 32)
     broken_sid, broken_tid = pairs[5]
     healthy_pairs = [pair for pair in pairs if pair[0] != broken_sid]
@@ -242,9 +246,39 @@ def test_one_failing_session_does_not_hold_back_other_31_sessions(engine, tmp_pa
         chat = _Chat(engine, tmp_path, _vibey_service(tmp_path, []))
         dispatched: list[tuple[str, str]] = []
         done = asyncio.Event()
-        _install_fake_dispatch(chat, dispatched, done_event=done, expected=len(healthy_pairs))
+        all_32_done = asyncio.Event()
+        orig_install = _install_fake_dispatch
 
-        if failure_phase == "loop2_recover_raises":
+        def install_with_32():
+            orig_install(chat, dispatched, done_event=done, expected=len(healthy_pairs))
+            orig_handle = chat.controller.message_handler.handle_user_message
+
+            async def wrapped(context, body, *, lifecycle_snapshot=None):
+                await orig_handle(context, body, lifecycle_snapshot=lifecycle_snapshot)
+                if len(dispatched) >= len(pairs):
+                    all_32_done.set()
+
+            chat.controller.message_handler = SimpleNamespace(
+                handle_user_message=wrapped,
+                handle_scheduled_message=wrapped,
+            )
+
+        install_with_32()
+
+        if failure_phase == "loop1_transient_reconcile_error":
+            from storage import browser_handover_receipts
+
+            orig_reconcile = browser_handover_receipts.reconcile
+            failed_once = {"done": False}
+
+            def flaky_reconcile(turn_id, *, engine=None):
+                if turn_id == broken_tid and not failed_once["done"]:
+                    failed_once["done"] = True
+                    raise RuntimeError("injected transient sqlite busy in reconcile")
+                return orig_reconcile(turn_id, engine=engine)
+
+            monkeypatch.setattr(browser_handover_receipts, "reconcile", flaky_reconcile)
+        elif failure_phase == "loop2_recover_raises":
             orig = chat.turns._recover_restart_cut_vibey_turn
 
             async def flaky(turn_id: str, attempt_id: str, **kwargs):
@@ -270,12 +304,17 @@ def test_one_failing_session_does_not_hold_back_other_31_sessions(engine, tmp_pa
                 ).all()
             )
         assert all(st == "running" for st in statuses.values())
-        if failure_phase == "loop2_recover_raises":
-            assert broken_sid in chat.turns._restart_recovery_retries
+        assert broken_sid in chat.turns._restart_recovery_retries
 
         # Release at ready: all 31 healthy Sessions go on once and complete.
         chat.turns.release_startup_dispatches()
         await asyncio.wait_for(done.wait(), timeout=15.0)
+        if failure_phase == "loop1_transient_reconcile_error":
+            # Wake the scheduled per-Session retry and verify the 32nd Session recovers cleanly.
+            wake_entry = chat.turns._restart_recovery_wakes.get(broken_sid)
+            assert wake_entry is not None
+            wake_entry[1].set()
+            await asyncio.wait_for(all_32_done.wait(), timeout=15.0)
         for task in list(chat.turns._restart_recovery_retries.values()):
             task.cancel()
         await asyncio.gather(*chat.turns._restart_recovery_retries.values(), return_exceptions=True)
@@ -285,7 +324,8 @@ def test_one_failing_session_does_not_hold_back_other_31_sessions(engine, tmp_pa
         return dispatched
 
     dispatched = asyncio.run(scenario())
-    assert Counter(dispatched) == {pair: 1 for pair in healthy_pairs}
+    expected_pairs = pairs if failure_phase == "loop1_transient_reconcile_error" else healthy_pairs
+    assert Counter(dispatched) == {pair: 1 for pair in expected_pairs}
 
 
 def test_stop_and_shutdown_while_held_at_startup_gate(engine, tmp_path: Path):  # noqa: F811
