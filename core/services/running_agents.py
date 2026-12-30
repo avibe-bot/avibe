@@ -1567,7 +1567,7 @@ async def _end_active_agent(
     elif backend == "claude" and isinstance(claude_pid, int):
         # The interrupt may have left its receiver running. Only mark that exact
         # client, synchronously after a signal succeeds and before the receiver runs.
-        from modules.agents.claude_process_reaper import _reap_pid_set, get_claude_client_process
+        from modules.agents.claude_process_reaper import _reap_pid_set, claude_tree_pids, get_claude_client_process
 
         handler = getattr(controller, "session_handler", None)
         key = composite_key or _find_claude_composite_for_base(handler, base_session_id)
@@ -1583,7 +1583,7 @@ async def _end_active_agent(
                 marked = True
 
         try:
-            if await _reap_pid_set({claude_pid}, terminate_timeout=2.0, logger=logger, on_signal=mark_stop):
+            if await _reap_pid_set(await claude_tree_pids(claude_pid), terminate_timeout=2.0, logger=logger, on_signal=mark_stop):
                 stop_result["process_killed"] = True
             # The reaper returns immediately after KILL, before the SDK observes exit.
             if marked and getattr(process, "returncode", None) is None:

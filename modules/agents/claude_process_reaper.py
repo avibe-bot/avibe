@@ -554,6 +554,16 @@ async def reap_duplicate_claude_resume_processes(
     return await _reap_pid_set(target_pids, terminate_timeout=terminate_timeout, logger=logger)
 
 
+async def claude_tree_pids(pid: int) -> set[int]:
+    """The CLI and what it runs. Its commands stand in groups of their own, so its end alone leaves them at work."""
+    try:
+        rows = _parse_process_table(await asyncio.to_thread(_process_table))
+    except Exception:
+        # No process table, as on Windows: the CLI alone.
+        rows = []
+    return _runtime_related_pids(rows, pid)
+
+
 async def stop_claude_process(
     process: object | None,
     *,
@@ -569,12 +579,7 @@ async def stop_claude_process(
     pid = _process_pid(process)
     if pid is None or _process_returncode(process) is not None:
         return True
-    try:
-        rows = _parse_process_table(await asyncio.to_thread(_process_table))
-    except Exception:
-        # No process table, as on Windows: the CLI alone.
-        rows = []
-    await _reap_pid_set(_runtime_related_pids(rows, pid), terminate_timeout=timeout, logger=logger)
+    await _reap_pid_set(await claude_tree_pids(pid), terminate_timeout=timeout, logger=logger)
     wait = getattr(process, "wait", None)
     if callable(wait):
         try:
@@ -582,6 +587,61 @@ async def stop_claude_process(
         except Exception:
             logger.debug("Claude CLI pid=%s did not report its exit", pid, exc_info=True)
     return _process_returncode(process) is not None
+
+
+async def claude_tool_processes(process: object | None) -> list[psutil.Process]:
+    """What a live Claude CLI has started and still has under it.
+
+    Read before the CLI is closed: its exit hands them to init, and nothing
+    names them any more. Each keeps its start time, so a reused pid is no match.
+    Empty when it cannot be read: the CLI is closed all the same.
+    """
+    pid = _process_pid(process)
+    if pid is None or _process_returncode(process) is not None:
+        return []
+    try:
+        return await asyncio.to_thread(lambda: psutil.Process(pid).children(recursive=True))
+    except Exception:
+        logging.getLogger(__name__).debug("Could not list the tools of Claude CLI pid=%s", pid, exc_info=True)
+        return []
+
+
+async def end_tools_of_killed_claude(
+    process: object | None,
+    tools: list[psutil.Process],
+    *,
+    logger: logging.Logger,
+    terminate_timeout: float = 2.0,
+) -> None:
+    """End what a killed CLI left running, for a person who stopped it.
+
+    A CLI that leaves by itself, also on SIGTERM, ends its own commands first.
+    One that hangs is killed and cannot, and its command would go on under a
+    Turn that counts as stopped.
+    """
+    if not tools or _process_returncode(process) in (0, 128 + signal.SIGTERM):
+        return
+
+    def signal_left(kill: bool, left: list[psutil.Process]) -> None:
+        for tool in left:
+            try:
+                tool.kill() if kill else tool.terminate()  # psutil refuses a reused pid.
+            except (psutil.Error, OSError):
+                logger.debug("Failed to signal Claude tool pid=%s", tool.pid, exc_info=True)
+
+    def end_left() -> int:
+        left = psutil.wait_procs(tools, timeout=0)[1]
+        signal_left(False, left)
+        signal_left(True, psutil.wait_procs(left, timeout=terminate_timeout)[1])
+        return len(left)
+
+    try:
+        count = await asyncio.to_thread(end_left)
+    except Exception:
+        logger.warning("Could not end the tools of a killed Claude CLI", exc_info=True)
+        return
+    if count:
+        logger.warning("Ended %d process(es) a killed Claude CLI had left running", count)
 
 
 async def _reap_pid_set(

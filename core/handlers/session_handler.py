@@ -18,6 +18,8 @@ from modules.agents.native_sessions.base import build_resume_preview
 from modules.agents.claude_process_reaper import (
     AVIBE_CLAUDE_PROCESS_OWNER_ENV,
     AVIBE_CLAUDE_SESSION_OWNER,
+    claude_tool_processes,
+    end_tools_of_killed_claude,
     get_claude_client_pid,
     get_claude_client_returncode,
     claude_stderr_tail_section,
@@ -2449,10 +2451,16 @@ class SessionHandler(BaseHandler):
         *,
         reason: str,
     ) -> None:
+        # Only a person's Stop or End takes the commands along. A restart or a
+        # renewal closes clients too, and one of their commands may be behind it.
+        by_person = reason in {"user_stop", "running_agent_end"}
+        process = get_claude_client_process(client) if by_person else None
+        tools = await claude_tool_processes(process)
         try:
             await client.disconnect()
         except Exception as e:
             logger.error(f"Error disconnecting Claude session {composite_key}: {e}")
+        await end_tools_of_killed_claude(process, tools, logger=logger)
         logger.info(
             "Cleaned up Claude session %s reason=%s client_identity=%s",
             composite_key,
