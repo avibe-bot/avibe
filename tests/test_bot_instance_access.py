@@ -251,10 +251,12 @@ def test_card_returns_only_current_visible_bot_facts(installed_state, role, monk
     with create_sqlite_engine().begin() as conn:  # What it has in hand by name takes the place of that line.
         matters.hold(conn, "ses_visible", "none", {"the quote": "with him since product/35584", "rc48": "being built"}, now)
         matters.hold(conn, "ses_visible", "none", {"the quote": "signed (d5f682d6)"}, now + timedelta(seconds=1))
+    stamp = card["line_set_at"]
     for row in (call(client, "GET", "/api/bots/visible/card").get_json()["card"],
                 next(r for r in call(client, "GET", "/api/bots").get_json()["bots"] if r["handle"] == "visible")):
         assert [(matter["name"], matter["line"]) for matter in row["matters"]] == [("the quote", "signed"), ("rc48", "being built")]
-        assert row["line"] == "the quote · rc48" and row["line_set_at"] == row["matters"][0]["set_at"]
+        assert row["line"] == "the quote · rc48"
+        assert row["line_set_at"] == stamp  # When it last said so, which can be later than any new word.
     assert ("directory" in card) == (role != "viewer")
     assert ("waits" in card) == (role != "viewer")
     assert card.get("running_count") is None

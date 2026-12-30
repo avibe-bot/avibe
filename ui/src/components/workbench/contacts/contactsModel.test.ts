@@ -118,6 +118,10 @@ describe('contactsModel: partner row secondary line (book-rows)', () => {
     expect(model?.matters?.items.map((item) => item.name)).toEqual(matters.map((item) => item.name));
     expect(model?.matters?.items[0]).toEqual({ name: 'a', line: 'a waits for him', when: '1 分钟前' });
     expect(card(matters.slice(-1))?.matters).toMatchObject({ shown: 1, items: [{ name: 'old', when: '1 天前' }] });
+    // Nor in the list, where the line holds their names.
+    const row = (list: typeof matters) =>
+      resolvePartnerRowLine(makeBot({ line: '报价', line_set_at: at(2 * ONE_DAY_MS), matters: list }), tZh, NOW)?.text;
+    expect([row(matters.slice(-1)), row([])]).toEqual(['报价', '版本发布与验收']);
     // With nothing in hand by name its own line stands there as before.
     expect(card([])).toMatchObject({ matters: null, doing: { text: 'a · b' } });
   });

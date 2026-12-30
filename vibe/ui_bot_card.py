@@ -68,7 +68,7 @@ def _add_activity(conn, rows):
         sid = row["session_id"]
         line, stamp, turn, outcome, at = facts.get(sid, (None,) * 5)
         if mine := in_hand.get(sid, []):  # Its line was made of these, for other Agents. In a list their names say enough.
-            line, stamp = " · ".join(matter["name"] for matter in mine), mine[0]["set_at"]
+            line, stamp = " · ".join(matter["name"] for matter in mine), stamp or mine[0]["set_at"]
         error = _failure(conn, sid, turn, at) if outcome == "failed" and sid not in pending else None
         row.update(line=line, line_set_at=stamp, matters=mine, last_turn_failed=error is not None,
                    last_turn_error=error)

@@ -334,7 +334,7 @@ function resolveVisiblePartnerRole(
  * 4. Nothing
  */
 export function resolvePartnerRowLine(
-  partner: Pick<Bot, 'role' | 'builtin' | 'line' | 'line_set_at' | 'last_turn_failed'>,
+  partner: Pick<Bot, 'role' | 'builtin' | 'line' | 'line_set_at' | 'matters' | 'last_turn_failed'>,
   t: TFunction,
   now: number,
   options?: { includeRole?: boolean },
@@ -347,8 +347,9 @@ export function resolvePartnerRowLine(
   }
 
   // Written more than a day ago, it is no longer what the partner is doing now: the row reads as if there were none.
+  // What it has in hand by name it has until it says otherwise.
   const ownLine = typeof partner.line === 'string' ? normalizeSingleLine(partner.line) : '';
-  if (ownLine && !isOlderThanOneDay(partner.line_set_at, now)) {
+  if (ownLine && (partner.matters?.length || !isOlderThanOneDay(partner.line_set_at, now))) {
     return { text: ownLine, tone: 'default' };
   }
 
