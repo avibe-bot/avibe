@@ -419,8 +419,6 @@ export const ChatPage: React.FC = () => {
   // before the Bot list has answered; the list supplies the face.
   const botsState = useBots();
   const { bots, listed: botsListed, canManage: canManageBots, displayName: botDisplayName, botForSession, botForHandle } = botsState;
-  const mainChat = isBotSessionId(sessionId) || Boolean(botForSession(sessionId));
-  const mainChatRef = useLatestRef(mainChat);
   const botForHandleRef = useLatestRef(botForHandle);
   const pendingStoreVersion = useSyncExternalStore(subscribePendingTopic, pendingTopicVersion, () => 0);
   const isPendingCreate = isPendingTopicId(sessionId);
@@ -567,6 +565,13 @@ export const ChatPage: React.FC = () => {
     sessionId,
   ]);
   const session = isPendingCreate ? optimisticPendingSession : (loadedSession ?? adoptedOnRender);
+  const sessionIsBotMain = Boolean(
+    session
+    && session.id === sessionId
+    && (session.metadata?.kind === 'bot' || session.metadata?.kind === 'main'),
+  );
+  const mainChat = isBotSessionId(sessionId) || Boolean(botForSession(sessionId)) || sessionIsBotMain;
+  const mainChatRef = useLatestRef(mainChat);
   const editedSessionIdRef = useRef<string | null>(null);
   const pendingAdoptedPatchRef = useRef<{
     sessionId: string;

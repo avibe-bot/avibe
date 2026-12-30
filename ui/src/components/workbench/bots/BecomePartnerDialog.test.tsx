@@ -113,28 +113,56 @@ describe('BecomePartnerDialog', () => {
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
-  it('shows the full-roster refusal banner and disables confirm on bot_limit_reached', async () => {
-    mocks.botsState.limit = { count: 8, max: 8 };
+  it('raises stale count on bot_limit_reached, blocks Enter, and clears once room frees up', async () => {
+    mocks.botsState.limit = { count: 7, max: 8 };
     const onBecome = vi.fn().mockRejectedValue(Object.assign(new Error('limit'), { code: 'bot_limit_reached' }));
-    await renderWithI18n(
-      <BecomePartnerDialog
-        session={{ id: 'sesabc1234567', project_id: 'proj_avibe' }}
-        onOpenChange={vi.fn()}
-        onBecome={onBecome}
-      />,
+    const i18n = createInstance();
+    await i18n.init({
+      lng: 'en',
+      resources: { en: { translation: en }, zh: { translation: zh } },
+      interpolation: { escapeValue: false },
+    });
+    const { rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <BecomePartnerDialog
+          session={{ id: 'sesabc1234567', project_id: 'proj_avibe' }}
+          onOpenChange={vi.fn()}
+          onBecome={onBecome}
+        />
+      </I18nextProvider>,
     );
 
-    fireEvent.change(screen.getByPlaceholderText('e.g. Chief Security Officer'), { target: { value: 'Designer' } });
+    const input = screen.getByPlaceholderText('e.g. Chief Security Officer');
+    fireEvent.change(input, { target: { value: 'Designer' } });
     const confirmBtn = screen.getByRole('button', { name: 'Turn into a Bot' }) as HTMLButtonElement;
     fireEvent.click(confirmBtn);
 
     await waitFor(() => expect(screen.getByRole('status').textContent).toContain('8/8'));
     expect(confirmBtn.disabled).toBe(true);
+    expect(mocks.botsState.afterWrite).toHaveBeenCalled();
+
+    // Pressing Enter while blocked must not submit again.
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onBecome).toHaveBeenCalledTimes(1);
+
+    // When a place is freed and BotsContext delivers a new limit object, refusal clears.
+    mocks.botsState.limit = { count: 6, max: 8 };
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <BecomePartnerDialog
+          session={{ id: 'sesabc1234567', project_id: 'proj_avibe' }}
+          onOpenChange={vi.fn()}
+          onBecome={onBecome}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(confirmBtn.disabled).toBe(false);
   });
 
-  it('shows an error alert when promotion fails with a generic error', async () => {
-    const onBecome = vi.fn().mockRejectedValue(new Error('Network down'));
-    await renderWithI18n(
+  it('shows approved fallback copy for generic server faults and server text for known bot_* codes', async () => {
+    const onBecome = vi.fn().mockRejectedValueOnce(new Error('Request failed: /api/bots/from-chat (500)'));
+    const { unmount } = await renderWithI18n(
       <BecomePartnerDialog
         session={{ id: 'sesabc1234567', project_id: null }}
         onOpenChange={vi.fn()}
@@ -145,7 +173,25 @@ describe('BecomePartnerDialog', () => {
     fireEvent.change(screen.getByPlaceholderText('e.g. Chief Security Officer'), { target: { value: 'Designer' } });
     fireEvent.click(screen.getByRole('button', { name: 'Turn into a Bot' }));
 
-    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Network down'));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('It did not work. Try again.'));
+    unmount();
+
+    const onCoded = vi.fn().mockRejectedValueOnce(
+      Object.assign(new Error('Only Vibey topics can become Bots.'), { code: 'bot_backend_unsupported' }),
+    );
+    await renderWithI18n(
+      <BecomePartnerDialog
+        session={{ id: 'sesabc1234567', project_id: null }}
+        onOpenChange={vi.fn()}
+        onBecome={onCoded}
+      />,
+    );
+    fireEvent.change(screen.getByPlaceholderText('e.g. Chief Security Officer'), { target: { value: 'Designer' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Turn into a Bot' }));
+
+    await waitFor(() =>
+      expect(screen.getByRole('alert').textContent).toContain('Only Vibey topics can become Bots.'),
+    );
   });
 });
 

@@ -523,10 +523,10 @@ def dispatch_failure_origin(turn_id: str, session_id: str, *, prewrite: bool = F
     clears the Delivery's own turn_id. A carry rebinds the Run to a different
     Delivery; never infer ownership from the previous attempt or a parent Run.
     """
-    from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, is_bot_session
+    from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, is_bot_session, is_bot_session_id
     from storage.db import get_cached_sqlite_engine
 
-    if not turn_id or not session_id or session_id == WORKSPACE_NOTICE_SESSION_ID:
+    if not turn_id or not session_id or is_bot_session_id(session_id) or session_id == WORKSPACE_NOTICE_SESSION_ID:
         return None
     with get_cached_sqlite_engine().connect() as conn:
         if is_bot_session(conn, session_id):

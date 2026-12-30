@@ -6,6 +6,7 @@ import os
 import secrets
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any, Mapping
 
 from sqlalchemy import Connection, and_, case, func, or_, select, update
@@ -332,6 +333,113 @@ def is_bot_session_id(session_id: Any) -> bool:
     return str(session_id or "").startswith(BOT_SESSION_ID_PREFIX)
 
 
+_promoted_bot_lock = Lock()
+_promoted_bot_ids: dict[str, set[str]] = {}
+_promoted_handle_to_sid: dict[str, dict[str, str]] = {}
+
+
+def _promoted_cache_key(engine_or_conn: Any) -> str | None:
+    engine = getattr(engine_or_conn, "engine", engine_or_conn)
+    url = getattr(engine, "url", None)
+    database = getattr(url, "database", None) if url is not None else None
+    if not database or database == ":memory:":
+        return f"mem:{id(engine)}"
+    try:
+        return str(Path(database).resolve())
+    except OSError:
+        return str(database)
+
+
+def _prime_promoted_bot_maps(engine_or_conn: Any, key: str) -> tuple[set[str], dict[str, str]]:
+    from storage.models import agents
+
+    engine = getattr(engine_or_conn, "engine", engine_or_conn)
+    found_sids: set[str] = set()
+    found_by_handle: dict[str, str] = {}
+    try:
+        with engine.connect() as conn:
+            valid = case((func.json_valid(agents.c.metadata_json) == 1, agents.c.metadata_json), else_="{}")
+            explicit = func.json_extract(valid, "$.bot.session_id")
+            handle = func.json_extract(valid, "$.bot.handle")
+            rows = conn.execute(
+                select(handle, explicit).where(agents.c.archived_at.is_(None), explicit.is_not(None))
+            ).all()
+            for h, sid in rows:
+                if isinstance(sid, str) and sid:
+                    found_sids.add(sid)
+                    if isinstance(h, str) and h:
+                        found_by_handle[h] = sid
+    except OperationalError:
+        found_sids, found_by_handle = set(), {}
+    with _promoted_bot_lock:
+        _promoted_bot_ids[key] = found_sids
+        _promoted_handle_to_sid[key] = found_by_handle
+        return set(found_sids), dict(found_by_handle)
+
+
+def may_be_bot_session(engine_or_conn: Any, session_id: Any) -> bool:
+    """Zero-SQL fast-path after initial prime: True for ``ses_*`` or any currently promoted chat id."""
+    text = str(session_id or "")
+    if not text or is_partner_topic(text):
+        return False
+    if is_bot_session_id(text):
+        return True
+    key = _promoted_cache_key(engine_or_conn)
+    if key is None:
+        return True
+    with _promoted_bot_lock:
+        known = _promoted_bot_ids.get(key)
+    if known is None:
+        known, _ = _prime_promoted_bot_maps(engine_or_conn, key)
+    return text in known
+
+
+def note_promoted_bot_committed(engine_or_conn: Any, session_id: str, handle: str = "") -> None:
+    if not session_id:
+        return
+    key = _promoted_cache_key(engine_or_conn)
+    if key is None:
+        return
+    with _promoted_bot_lock:
+        known = _promoted_bot_ids.get(key)
+        if known is not None:
+            known.add(session_id)
+        by_handle = _promoted_handle_to_sid.get(key)
+        if by_handle is not None and handle:
+            by_handle[handle] = session_id
+
+
+def forget_promoted_bot_committed(engine_or_conn: Any, session_id: str, handle: str = "") -> None:
+    if not session_id and not handle:
+        return
+    key = _promoted_cache_key(engine_or_conn)
+    if key is None:
+        return
+    with _promoted_bot_lock:
+        known = _promoted_bot_ids.get(key)
+        if known is not None and session_id:
+            known.discard(session_id)
+        by_handle = _promoted_handle_to_sid.get(key)
+        if by_handle is not None:
+            if handle:
+                by_handle.pop(handle, None)
+            elif session_id:
+                for k in [h for h, s in by_handle.items() if s == session_id]:
+                    by_handle.pop(k, None)
+
+
+def invalidate_promoted_bot_cache(engine_or_conn: Any = None) -> None:
+    with _promoted_bot_lock:
+        if engine_or_conn is None:
+            _promoted_bot_ids.clear()
+            _promoted_handle_to_sid.clear()
+            return
+        key = _promoted_cache_key(engine_or_conn)
+        if key is not None:
+            _promoted_bot_ids.pop(key, None)
+            _promoted_handle_to_sid.pop(key, None)
+
+
 def _bot_handle_column():
     from storage.models import agents
 
@@ -403,33 +511,23 @@ def bot_handle_for_session(conn: Connection, session_id: Any) -> str | None:
 def bot_session_id_for_handle(conn: Connection, handle: Any) -> str:
     """Resolve the permanent Session id for ``handle``, falling back to ``ses_<handle>``.
 
-    Seeks ``agents`` via the unique ``normalized_name`` index (promoted chats always name their Bot Agent
-    after their handle), avoiding any full scan of ``agents``.
+    Uses the in-process promoted-Bot map after initial prime so ordinary ``ses_<handle>`` lookups
+    issue zero SQL on ``agents``.
     """
-    from storage.models import agents
-
     text = str(handle or "").strip()
     if not text:
         return ""
     if text == "main":
         return MAIN_BOT_SESSION_ID
-    try:
-        row = conn.execute(
-            select(agents.c.metadata_json, agents.c.archived_at)
-            .where(agents.c.normalized_name == text)
-            .limit(1)
-        ).first()
-    except OperationalError:
-        row = None
-    if row and row[1] is None and isinstance(row[0], str) and row[0]:
-        try:
-            bot_record = json.loads(row[0]).get("bot")
-        except (TypeError, ValueError):
-            bot_record = None
-        if isinstance(bot_record, dict) and bot_record.get("handle") == text:
-            kept = str(bot_record.get("session_id") or "").strip()
-            if kept:
-                return kept
+    key = _promoted_cache_key(conn)
+    if key is not None:
+        with _promoted_bot_lock:
+            by_handle = _promoted_handle_to_sid.get(key)
+        if by_handle is None:
+            _, by_handle = _prime_promoted_bot_maps(conn, key)
+        kept = by_handle.get(text)
+        if kept:
+            return kept
     return f"{BOT_SESSION_ID_PREFIX}{text}"
 
 

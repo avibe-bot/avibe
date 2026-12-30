@@ -300,16 +300,15 @@ def bots_from_chat():
             )
     except Exception as exc:
         return _bot_error_response(exc)
+    # Omit ``project_id`` so TopicListStore treats the promoted chat as removed from
+    # ordinary topic lists (Project or root), while ``previous_project_id`` lets both
+    # Managers and Project Viewers drop it from its former place immediately.
     broker.publish(
         "session.activity",
         {
             "event": "moved",
             "session_id": bot.session_id,
-            "scope_id": None,
-            "previous_scope_id": transition.get("previous_scope_id"),
-            "title": bot.display_name,
-            "visibility": "foreground",
-            "pinned": bool(transition.get("pinned")),
+            "previous_project_id": transition.get("previous_project_id"),
         },
     )
     return jsonify({"ok": True, "bot": bot.to_payload()}), 201
@@ -393,16 +392,15 @@ def bots_remove(handle):
     except Exception as exc:
         return _bot_error_response(exc)
     if bot.returned_chat:
+        # Omit ``previous_project_id`` (it lived among Bots, not in the topic list) and supply
+        # the restored ``project_id`` (active Project id or None for root) + ``scope_id``.
         broker.publish(
             "session.activity",
             {
                 "event": "moved",
                 "session_id": bot.returned_chat["session_id"],
+                "project_id": bot.returned_chat["project_id"],
                 "scope_id": bot.returned_chat["scope_id"],
-                "previous_scope_id": None,
-                "title": bot.returned_chat["title"],
-                "visibility": bot.returned_chat["visibility"],
-                "pinned": bool(bot.returned_chat["pinned"]),
             },
         )
     response = {

@@ -56,8 +56,10 @@ from storage.agent_session_rows import (
     MAIN_SESSION_METADATA_KEY,
     SYSTEM_BOT_HANDLES,
     bot_session_id_for_handle,
+    forget_promoted_bot_committed,
     is_bot_session,
     is_bot_session_id,
+    note_promoted_bot_committed,
     reserve_write_lock,
     visible_bot_session_agent_id,
     visible_bot_session_ids,
@@ -1123,6 +1125,7 @@ class BotService:
             transition.update(
                 session_id=sid,
                 previous_scope_id=row["scope_id"],
+                previous_project_id=origin_project_id,
                 pinned=bool(row["pinned"]),
                 kept_workdir=kept_workdir,
                 session_anchor=str(row["session_anchor"] or "").strip() or sid,
@@ -1197,11 +1200,13 @@ class BotService:
         if transition.get("was_empty"):
             empty_topic.note_public_committed(self.engine, sid)
         bot = promoted["bot"]
+        note_promoted_bot_committed(self.engine, sid, bot.handle)
         ensure_bot_directory(bot.handle)
         publish_bots_changed(bot.handle)
         return bot, {
             "session_id": sid,
             "previous_scope_id": transition.get("previous_scope_id"),
+            "previous_project_id": transition.get("previous_project_id"),
             "pinned": bool(transition.get("pinned")),
             "was_empty": bool(transition.get("was_empty")),
         }
@@ -1226,9 +1231,14 @@ class BotService:
                 counts = removal_counts(conn, bot, pause_id=None)
                 origin = bot.from_chat
                 origin_project_id = str(origin.get("project_id") or "").strip() or None
-                restored_scope_id = (
-                    project_access_service.project_scope_id(origin_project_id)
+                restored_project_id = (
+                    origin_project_id
                     if origin_project_id and project_access_service.is_active_project(conn, origin_project_id)
+                    else None
+                )
+                restored_scope_id = (
+                    project_access_service.project_scope_id(restored_project_id)
+                    if restored_project_id
                     else None
                 )
                 restored_agent_id: Optional[str] = None
@@ -1296,6 +1306,7 @@ class BotService:
                     returned_chat = {
                         "session_id": bot.session_id,
                         "scope_id": restored_scope_id,
+                        "project_id": restored_project_id,
                         "title": restored_title,
                         "visibility": str(session_row["visibility"] or "foreground"),
                         "pinned": bool(session_row["pinned"]),
@@ -1340,6 +1351,8 @@ class BotService:
                 closed = mail_names.close_mailbox(conn, handle, now, removed=True)
         if closed:
             publish_mailboxes_updated()
+        if returned_chat is not None:
+            forget_promoted_bot_committed(self.engine, returned_chat["session_id"], handle)
         for kind, key in (("scheduled", "tasks"), ("watch", "watches")):
             if counts[key]:
                 publish_definitions_updated(definition_type=kind)

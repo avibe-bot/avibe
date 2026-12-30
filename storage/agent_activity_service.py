@@ -59,7 +59,7 @@ from core.tool_activity import (
     project_response_summary,
 )
 from storage import agent_events_service, context_visibility, messages_service, tool_activity_service
-from storage.agent_session_rows import is_bot_session
+from storage.agent_session_rows import is_bot_session, may_be_bot_session
 from storage.db import try_read_index
 from storage.models import agent_events, messages, session_turns
 from storage.rooms import TOPIC_INPUT, shown_id
@@ -1461,7 +1461,7 @@ def list_turn_groups(conn, *, session_id: str, authorization_context: Any = None
     items = _timeline(conn, session_id, include_text=False, topics=topics)
     groups = _build_groups(items, include_rows=False)
     loose = [group for group in groups if group["anchor_message_id"] is None]
-    if topics and loose and is_bot_session(conn, session_id):
+    if topics and loose and may_be_bot_session(conn.engine, session_id):
         # What topics began can fill the window alone. It follows the last words said here, however long ago.
         shown = next((item["id"] for item in items if item.get("is_transcript")), None)
         last: list[dict[str, Any]] = []

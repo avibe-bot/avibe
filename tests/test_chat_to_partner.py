@@ -602,3 +602,232 @@ def test_historical_partner_turn_privacy_survives_returning_chat_to_project(serv
         assert private_steps(conn, sid, viewer, (partner_turn_id,)) is True
         assert private_steps(conn, sid, owner, (partner_turn_id,)) is False
         assert private_steps(conn, sid, viewer, (later_ordinary_turn_id,)) is False
+
+
+def test_sse_moved_payload_delivery_on_promotion_and_return(home, monkeypatch):
+    """SSE moved events omit project_id on promotion (drop row) and previous_project_id on return."""
+    from storage import project_access_service
+    from storage.db import get_cached_sqlite_engine
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe import ui_server
+    from vibe.authorization import AuthorizationContext
+
+    engine = get_cached_sqlite_engine()
+    proj_dir = home / "sse-proj"
+    proj_dir.mkdir()
+    with engine.begin() as conn:
+        scope_id = _create_project(conn, "proj_sse", "avibe", str(proj_dir))
+        proj_id = project_access_service.project_id_from_scope_id(scope_id)
+        assert proj_id is not None
+        proj_sid = _create_chat(conn, scope_id=scope_id, workdir=str(proj_dir), title="Project chat")["id"]
+        root_sid = _create_chat(conn, scope_id=None, workdir=str(proj_dir), title="Root chat")["id"]
+        assert project_access_service.apply_project_access_intent(
+            conn,
+            {
+                "project_id": proj_id,
+                "revision": 1,
+                "mode": "restricted",
+                "bindings": [
+                    {"principal_kind": "email", "principal_value": "viewer@example.com", "access_role": "viewer"},
+                ],
+            },
+        )
+
+    from vibe.sse_broker import broker
+
+    broker_events: list[tuple[str, dict]] = []
+    orig_broker = broker.publish
+
+    def _capture_broker(event_type, payload):
+        if isinstance(payload, dict):
+            broker_events.append((event_type, dict(payload)))
+        return orig_broker(event_type, payload)
+
+    monkeypatch.setattr(broker, "publish", _capture_broker)
+
+    owner_ctx = AuthorizationContext(is_remote=False, subject="owner-1", instance_role="owner")
+    viewer_ctx = AuthorizationContext(
+        is_remote=True, subject="viewer-1", email="viewer@example.com", instance_role="viewer"
+    )
+    outsider_ctx = AuthorizationContext(
+        is_remote=True, subject="outsider-1", email="outsider@example.com", instance_role="viewer"
+    )
+
+    def _deliver(raw_event, ctx):
+        wire = json.dumps({"type": "session.activity", "data": raw_event})
+        out = ui_server._workbench_payload_for_delivery(ctx, "session.activity", wire)
+        return json.loads(out)["data"] if out is not None else None
+
+    client = ui_server.app.test_client()
+
+    # 1. Promote Project chat: Owner & Project Viewer get previous_project_id and NO project_id; outsider gets None.
+    broker_events.clear()
+    resp = client.post(
+        "/api/bots/from-chat",
+        json={"session_id": proj_sid, "display_name": "Design Lead"},
+        headers=csrf_headers(client),
+    )
+    assert resp.status_code == 201
+    handle_proj = resp.get_json()["bot"]["handle"]
+    [moved_ev] = [d for et, d in broker_events if et == "session.activity" and d.get("event") == "moved"]
+    assert _deliver(moved_ev, owner_ctx) == {
+        "event": "moved",
+        "session_id": proj_sid,
+        "previous_project_id": proj_id,
+    }
+    assert _deliver(moved_ev, viewer_ctx) == {
+        "event": "moved",
+        "session_id": proj_sid,
+        "previous_project_id": proj_id,
+    }
+    assert _deliver(moved_ev, outsider_ctx) is None
+
+    # 2. Promote no-Project chat: Owner gets previous_project_id=None and NO project_id; Viewers get None.
+    broker_events.clear()
+    resp_root = client.post(
+        "/api/bots/from-chat",
+        json={"session_id": root_sid, "display_name": "Ops Lead"},
+        headers=csrf_headers(client),
+    )
+    assert resp_root.status_code == 201
+    handle_root = resp_root.get_json()["bot"]["handle"]
+    [moved_root] = [d for et, d in broker_events if et == "session.activity" and d.get("event") == "moved"]
+    assert _deliver(moved_root, owner_ctx) == {
+        "event": "moved",
+        "session_id": root_sid,
+        "previous_project_id": None,
+    }
+    assert _deliver(moved_root, viewer_ctx) is None
+
+    # 3. Return Project partner: Owner & Project Viewer get project_id + scope_id and NO previous_project_id.
+    broker_events.clear()
+    resp_del = client.delete(f"/api/bots/{handle_proj}", headers=csrf_headers(client))
+    assert resp_del.status_code == 200
+    [back_ev] = [d for et, d in broker_events if et == "session.activity" and d.get("event") == "moved"]
+    assert _deliver(back_ev, owner_ctx) == {
+        "event": "moved",
+        "session_id": proj_sid,
+        "project_id": proj_id,
+        "scope_id": scope_id,
+    }
+    assert _deliver(back_ev, viewer_ctx) == {
+        "event": "moved",
+        "session_id": proj_sid,
+        "project_id": proj_id,
+        "scope_id": scope_id,
+    }
+    assert _deliver(back_ev, outsider_ctx) is None
+
+    # 4. Return no-Project partner: Owner gets project_id=None + scope_id=None and NO previous_project_id.
+    broker_events.clear()
+    resp_del_root = client.delete(f"/api/bots/{handle_root}", headers=csrf_headers(client))
+    assert resp_del_root.status_code == 200
+    [back_root] = [d for et, d in broker_events if et == "session.activity" and d.get("event") == "moved"]
+    assert _deliver(back_root, owner_ctx) == {
+        "event": "moved",
+        "session_id": root_sid,
+        "project_id": None,
+        "scope_id": None,
+    }
+    assert _deliver(back_root, viewer_ctx) is None
+
+
+def test_home_relocation_rebases_promoted_from_chat_workdir(tmp_path, monkeypatch):
+    """Moving AVIBE_HOME rebases agents.metadata_json.bot.from_chat.workdir alongside agent_sessions.workdir."""
+    import shutil
+
+    from config.home_record import note_service_home
+    from config.v2_config import V2Config
+    from core.bots import BotService
+    from core.system_prompt_injection import bot_for_turn
+    from core.vibe_agents import VibeAgentStore
+    from storage import home_relocation
+    from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
+    from storage.models import agent_sessions, agents
+
+    old_home = tmp_path.resolve() / "old"
+    monkeypatch.setenv("AVIBE_HOME", str(old_home))
+    ensure_sqlite_state()
+    cfg = V2Config.default()
+    chat_dir = old_home / "chats" / "work"
+    chat_dir.mkdir(parents=True)
+    cfg.runtime.default_cwd = str(chat_dir)
+    cfg.save()
+    note_service_home()
+
+    store = VibeAgentStore()
+    try:
+        store.ensure_builtin_default_agents([])
+    finally:
+        store.close()
+
+    with BotService() as bots:
+        with bots.engine.begin() as conn:
+            sid = _create_chat(conn, scope_id=None, workdir=str(chat_dir), title="Relocated chat")["id"]
+        bot, _ = bots.promote_chat(sid, display_name="Relocated Partner")
+
+    dispose_cached_sqlite_engines()
+    new_home = tmp_path.resolve() / "new"
+    shutil.move(str(old_home), str(new_home))
+    monkeypatch.setenv("AVIBE_HOME", str(new_home))
+    note_service_home()
+
+    home_relocation.relocate_home_stores(V2Config.load())
+
+    expected_workdir = str((new_home / "chats" / "work").resolve())
+    engine = get_cached_sqlite_engine()
+    with engine.connect() as conn:
+        meta_raw = conn.execute(select(agents.c.metadata_json).where(agents.c.normalized_name == bot.handle)).scalar()
+        meta = json.loads(meta_raw)
+        assert meta["bot"]["from_chat"]["workdir"] == expected_workdir
+        sess_wd = conn.execute(select(agent_sessions.c.workdir).where(agent_sessions.c.id == sid)).scalar()
+        assert sess_wd == expected_workdir
+
+    with BotService() as bots:
+        reloaded = bots.get_bot(bot.handle)
+        assert bot_for_turn(bots.store, agent_id=reloaded.agent.id, cwd=expected_workdir) is not None
+        home_session = bots.ensure_home(reloaded)
+        assert home_session["workdir"] == expected_workdir
+
+
+def test_todos_and_viewer_metadata_for_promoted_partner(service, home):
+    """todos.named/line use the handle for kept IDs, and Viewers still receive metadata.kind == 'bot'."""
+    from core import todos
+    from storage import message_todos, messages_service, workbench_sessions_service
+
+    workdir = str(home / "todos-work")
+    (home / "todos-work").mkdir()
+    with service.engine.begin() as conn:
+        sid = _create_chat(conn, scope_id=None, workdir=workdir, title="Todo chat")["id"]
+
+    bot, _ = service.promote_chat(sid, display_name="Planner")
+
+    with service.engine.begin() as conn:
+        assert todos.named(sid, 42, 0, conn=conn) == f"{bot.handle}/42"
+        assert todos.named(sid, None, 0, conn=conn) == bot.handle
+        msg = messages_service.append(
+            conn,
+            scope_id=None,
+            session_id=sid,
+            platform="avibe",
+            author="agent",
+            message_type="assistant",
+            text="Check the rollout",
+        )
+        message_todos.put(conn, sid, msg["id"], 0, by="agent", line="Check the rollout")
+        text = todos.line(conn, sid, {"id": msg["id"], "session_id": sid, "author": "agent"}, 0, "struck", "waits/")
+        assert f"{bot.handle}" in text
+        assert sid not in text
+
+        from vibe.authorization import AuthorizationContext
+
+        viewer_ctx = AuthorizationContext(is_remote=True, subject="viewer-1", instance_role="viewer")
+        with pytest.raises(LookupError):
+            workbench_sessions_service.get_session(conn, sid, authorization_context=viewer_ctx)
+        viewer_row = workbench_sessions_service.get_session(
+            conn, sid, authorization_context=viewer_ctx, bot_conversation=True
+        )
+        assert viewer_row is not None
+        assert viewer_row["metadata"] == {"kind": "bot"}
+        assert viewer_row["workdir"] is None
+

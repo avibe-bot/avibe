@@ -1,14 +1,17 @@
 // An ordinary chat becomes a partner in place: the dialog asks for the name alone. Face, role and
 // handle take their defaults and can be changed later in "Edit profile", as with every partner.
 // The shell matches `BotProfileDialog`, so the two read as one family. `stage` is for design frames.
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, Info, Loader2 } from 'lucide-react';
 
 import { useBots } from '../../../context/BotsContext';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkbenchProjectsTree } from '../../../context/WorkbenchProjectsContext';
+import type { BotLimit } from '@/lib/bots';
 import { errorMessage } from '@/lib/errorMessage';
+
+const DEFAULT_MAX_BOTS = 8;
 import { BotAvatar } from '../../ui/bot-avatar';
 import { Button } from '../../ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../../ui/dialog';
@@ -30,18 +33,34 @@ export const BecomePartnerDialog: React.FC<{
 }> = ({ session, onOpenChange, onBecome, stage }) => {
   const { t } = useTranslation();
   const { showToast } = useToast();
-  const { limit, mainBot, displayName } = useBots();
+  const { limit, atLimit, mainBot, displayName, afterWrite } = useBots();
   const { projects } = useWorkbenchProjectsTree();
   const [name, setName] = useState(stage?.name ?? '');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(stage?.failed ? t('bots.fromChat.failed') : null);
-  const [refused, setRefused] = useState(Boolean(stage?.refused));
+  // Server refused for want of a place while the roster still read as `refusedAt.limit`.
+  // Clears automatically once the next roster read arrives with room free (matching BotProfileDialog).
+  const [refusedAt, setRefusedAt] = useState<{ limit: BotLimit | null; fallback: BotLimit } | null>(null);
+  const limitRef = useRef(limit);
+  useEffect(() => {
+    limitRef.current = limit;
+  }, [limit]);
 
   const project = session?.project_id ? projects?.find((each) => each.id === session.project_id)?.display_name ?? null : null;
   const mainName = mainBot ? displayName(mainBot) : t('bots.mainDefaultName');
 
+  const refusalCurrent = refusedAt !== null && limit === refusedAt.limit;
+  const placesTaken: BotLimit | null = stage?.refused
+    ? { count: Math.max(limit?.count ?? DEFAULT_MAX_BOTS, limit?.max ?? DEFAULT_MAX_BOTS), max: limit?.max ?? DEFAULT_MAX_BOTS }
+    : limit && (atLimit || refusalCurrent)
+      ? { count: Math.max(limit.count, refusalCurrent ? limit.max : 0), max: limit.max }
+      : refusalCurrent
+        ? refusedAt.fallback
+        : null;
+  const blocked = placesTaken !== null;
+
   const submit = async () => {
-    if (submitting) return;
+    if (submitting || blocked) return;
     const trimmed = name.trim();
     setError(null);
     if (!trimmed) {
@@ -54,8 +73,18 @@ export const BecomePartnerDialog: React.FC<{
       showToast(t('bots.fromChat.done', { name: trimmed }), 'success');
       onOpenChange(false);
     } catch (err) {
-      if ((err as { code?: string } | null)?.code === 'bot_limit_reached') setRefused(true);
-      else setError(errorMessage(err) || t('bots.fromChat.failed'));
+      const coded = err as { code?: unknown; details?: Record<string, unknown> } | null;
+      const code = typeof coded?.code === 'string' ? coded.code : null;
+      if (code === 'bot_limit_reached') {
+        const rawMax = typeof coded?.details?.limit === 'number' ? coded.details.limit : (limitRef.current?.max ?? DEFAULT_MAX_BOTS);
+        const rawCount = typeof coded?.details?.count === 'number' ? coded.details.count : rawMax;
+        setRefusedAt({ limit: limitRef.current, fallback: { count: Math.max(rawCount, rawMax), max: rawMax } });
+        void afterWrite?.();
+      } else if (code && code.startsWith('bot_')) {
+        setError(errorMessage(err) || t('bots.fromChat.failed'));
+      } else {
+        setError(t('bots.fromChat.failed'));
+      }
     } finally {
       setSubmitting(false);
     }
@@ -71,12 +100,12 @@ export const BecomePartnerDialog: React.FC<{
           </DialogDescription>
         </div>
         <div className="flex flex-col gap-4 px-5 py-4">
-          {refused && limit && (
+          {placesTaken && (
             <p role="status" className="flex items-start gap-2 rounded-lg border border-edge bg-foreground/[0.03] px-3 py-2 text-[12px] leading-relaxed text-muted shadow-elevation-0">
               <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
               <span className="min-w-0 flex-1">
-                {t('bots.fromChat.full', { max: limit.max, main: mainName })}
-                <span className="ml-1.5 whitespace-nowrap font-mono">{t('bots.fromChat.places', { taken: limit.count, max: limit.max })}</span>
+                {t('bots.fromChat.full', { max: placesTaken.max, main: mainName })}
+                <span className="ml-1.5 whitespace-nowrap font-mono">{t('bots.fromChat.places', { taken: placesTaken.count, max: placesTaken.max })}</span>
               </span>
             </p>
           )}
@@ -105,11 +134,11 @@ export const BecomePartnerDialog: React.FC<{
           )}
         </div>
         <div className="flex items-center gap-2 border-t border-border px-5 py-3">
-          <p className="min-w-0 flex-1 text-[11px] leading-relaxed text-muted">{refused ? null : t('bots.fromChat.later')}</p>
+          <p className="min-w-0 flex-1 text-[11px] leading-relaxed text-muted">{blocked ? null : t('bots.fromChat.later')}</p>
           <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
             {t('common.cancel')}
           </Button>
-          <Button type="button" size="sm" onClick={() => void submit()} disabled={submitting || refused}>
+          <Button type="button" size="sm" onClick={() => void submit()} disabled={submitting || blocked}>
             {submitting ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}
             {t('bots.fromChat.confirm')}
           </Button>

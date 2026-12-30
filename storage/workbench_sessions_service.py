@@ -222,7 +222,8 @@ def _row_to_payload(
     speed = session_speed(metadata)
     edited = metadata.get("context_edited") is True
     if not include_local_details:
-        metadata = {}
+        kind = metadata.get(MAIN_SESSION_METADATA_KEY)
+        metadata = {MAIN_SESSION_METADATA_KEY: kind} if kind in (MAIN_SESSION_METADATA_VALUE, BOT_SESSION_METADATA_VALUE) else {}
     return {
         **({"context_edited": True} if edited else {}),
         "id": row["id"],

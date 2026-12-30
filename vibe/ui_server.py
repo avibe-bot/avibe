@@ -3540,7 +3540,7 @@ def enforce_project_role_capabilities():
     context = getattr(g, "authorization_context", None)
     resource = _project_access_resource(request.path)
     from storage import project_access_service
-    from storage.agent_session_rows import is_bot_session, is_bot_session_id
+    from storage.agent_session_rows import is_bot_session, may_be_bot_session
 
     keeping = request.method == 'PUT' and re.fullmatch(r'/api/sessions/[^/]+/messages/[^/]+/keep', request.path)
     if resource and resource[0] in {"session", "show_page"} and is_partner_topic(resource[1]):
@@ -3557,7 +3557,7 @@ def enforce_project_role_capabilities():
             return jsonify({'code': 'not_found'}), 404
         # A topic has what the partner's main chat has. Only a copy of the partner is not offered.
         return (jsonify({"code": TOPIC_NOT_RUNNABLE}), 409) if request.path.endswith("/fork") else None
-    if context is not None and resource is not None and resource[0] == "session":
+    if context is not None and resource is not None and resource[0] == "session" and may_be_bot_session(_projects_engine(), resource[1]):
         session_id = resource[1]
         suffix = "".join(f"/{rest}" for rest in request.path.split("/", 4)[4:])
         talk = suffix.split("/")[1] in _BOT_CONVERSATION if suffix else request.method in {"GET", "HEAD"}
@@ -17107,7 +17107,7 @@ def sessions_mark_read(session_id: str):
                 conn, platform="avibe", scope_ids=accessible_scope_ids,
                 topics=topics, include_marks=True,
                 hidden_session_ids=hidden_session_ids, only_session=session_id,
-                only_session_is_bot=_row_is_bot_session(conn, session_id),
+                only_session_is_bot=is_bot_session_id(session_id) or _row_is_bot_session(conn, session_id),
                 include_visible_bots=authorization_context.can_read_instance,
             )
             if marking and not before_target:
@@ -17970,6 +17970,8 @@ def _workbench_payload_for_delivery(context, event_type, payload):
             moved = {"event": "moved", "session_id": data["session_id"]}
             with _projects_engine().connect() as conn:
                 for key in ("previous_project_id", "project_id"):
+                    if key not in data:
+                        continue
                     pid = data.get(key)
                     if topic and not owner and (not pid or not project_access_service.is_active_project(conn, pid)):
                         continue
@@ -17979,6 +17981,8 @@ def _workbench_payload_for_delivery(context, event_type, payload):
                         moved[key] = pid
             if len(moved) == 2:
                 return None
+            if "project_id" in moved and "scope_id" in data:
+                moved["scope_id"] = data["scope_id"]
             return json.dumps({"type": event_type, "data": moved}, separators=(",", ":"))
     if not _workbench_event_visible_to_context(context, event_type, payload):
         return None

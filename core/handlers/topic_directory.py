@@ -178,7 +178,7 @@ def _todos(conn, rooms_: list[str]) -> dict[str, list[dict]]:
     out: dict[str, list[dict]] = {}
     for todo in message_todos.open_in(conn, rooms_):
         out.setdefault(todo['room'], []).append({
-            'ref': named(todo['room'], number_for(conn, todo['room'], todo['message_id']), todo['n']), 'line': todo['line'],
+            'ref': named(todo['room'], number_for(conn, todo['room'], todo['message_id']), todo['n'], conn=conn), 'line': todo['line'],
             'hurry': todo.get('hurry'), 'answered_at': todo.get('answered_at'), 'theirs': todo['by'] != message_reactions.AGENT})
     return out
 
