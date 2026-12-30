@@ -1022,7 +1022,7 @@ export function ThreadView({
   // What is said of a stranger is true of this one: he is not in Contacts, one that waits for proof is in Contacts and says why it lies here, a mail without a sender says so.
   if (strange && !warned) {
     if (waits) sentences.push(t('contacts.mailFriends.strangers.outside.facts.waits', { partner }));
-    else if (nobody) sentences.push(t('contacts.mailFriends.strangers.outside.facts.nobody', { partner }));
+    else if (about.nobody === true) sentences.push(t('contacts.mailFriends.strangers.outside.facts.nobody', { partner }));
     else if (oursIn) status.push(t('contacts.mail.thread.notInContacts')); // Whom our partner has written to may well wake it.
     else sentences.push(t('contacts.mail.thread.stranger'));
   }
