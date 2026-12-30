@@ -73,7 +73,7 @@ def trim(conn):
                                    (stays, c.thread_id, 500, 100 << 20), (stays, None, 5_000, 500 << 20)):
         order = dict(partition_by=each, order_by=(c.date.desc(), c.id.desc()))
         rows = select(c.id, func.row_number().over(**order).label("place"), func.sum(weight).over(**order).label("size")).join(
-            work, work.c.slot == c.id).filter_by(**_LOCAL).where(box).subquery().c
+            work, work.c.slot == c.id).where(box, *(work.c[key] == value for key, value in _LOCAL.items())).subquery().c
         while ids := list(conn.scalars(select(rows.id).where((rows.place > count) | (rows.size > size)).limit(500))):
             _delete(conn, ids)
 

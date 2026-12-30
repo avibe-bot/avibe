@@ -301,7 +301,7 @@ class PeerMailStore:
         k, who, scope = known.c, f"{name}@{peer.instance_id}", asdict(self.binding)
         # Until 12-29 the yes was written down by the Avibe. To whom it was is in the letter that left with it.
         o = outbox.c
-        before = select(letters.c.id).join(outbox, o.row_id == letters.c.id).filter_by(route="outgoing", from_bot=bot, to_bot=who, peer_instance_id=peer.instance_id).where(
+        before = select(letters.c.id).filter_by(route="outgoing", from_bot=bot, to_bot=who, peer_instance_id=peer.instance_id).join(outbox, o.row_id == letters.c.id).where(
             o.accepted_at.is_not(None) | o.attempted_at.is_not(None) | (o.state == "taken")).exists()
         wrote = conn.scalars(select(k.key_id).filter_by(**scope, bot=bot or "").where((k.who == who) | (k.who == peer.instance_id) & before)).all()
         return None if peer.key_id in wrote else "new_key" if wrote else "avibe"
@@ -928,8 +928,8 @@ class PeerMailStore:
     def _files_lie(self, conn: Connection, target) -> None:
         """The letter is settled, but whether its files are fetched shows only after their seven days. Until then somebody has to go on asking."""
         c = outbox.c
-        for letter_id, left in conn.execute(select(c.letter_id, func.coalesce(c.accepted_at, c.attempted_at)).join(letters, letters.c.id == c.row_id).filter_by(
-                **asdict(self.binding)).where(target, letters.c.enclosed.is_not(None), c.stranger.is_not(True))).all():
+        for letter_id, left in conn.execute(select(c.letter_id, func.coalesce(c.accepted_at, c.attempted_at)).filter_by(
+                **asdict(self.binding)).join(letters, letters.c.id == c.row_id).where(target, letters.c.enclosed.is_not(None), c.stranger.is_not(True))).all():
             if left:
                 self._keep_collecting(conn, letter_id, datetime.fromisoformat(left) + timedelta(days=8))
 
