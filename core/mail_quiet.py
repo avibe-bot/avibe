@@ -275,6 +275,22 @@ def _block_stranger(conn, book, uid, now):
     _hush(conn, book.scope, row.peer_instance_id)
 
 
+def reported(conn, book, uid):
+    """A stranger's letter as he reports it to avibe.bot, just blocked or not: what the page shows him of it. No file, and not whom it was for."""
+    from core.mail_outside import NOBODY
+
+    c = letters.c
+    row = conn.execute(_current(book.scope, c.from_addr, c.peer_instance_id, c.date, c.subject, c.body, c.outside,
+                                box=c.stranger.is_not(None)).where(c.id == uid)).first()
+    if not row:
+        raise mail.MailError("changed")
+    if row.peer_instance_id == NOBODY:
+        raise mail.MailError("invalid_request")  # Without a usable address it names nobody.
+    who = dict(address=row.from_addr) if row.outside else dict(instance_id=row.peer_instance_id, name=row.from_addr.partition("@")[0])
+    # Our own number for it. The one it came with is its writer's, and could be words of his.
+    return {"letter_id": uid, "received_at": row.date, "from": who, "subject": row.subject, "text": row.body}
+
+
 def _hush(conn, scope, peer, who=None):
     """What a stranger wrote goes with the block on him. ``who``: only this address of that Avibe."""
     c = letters.c
