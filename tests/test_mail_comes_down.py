@@ -150,6 +150,24 @@ def test_after_a_break_it_goes_on_where_it_was(down, small):
     assert down.states()["later"] == [] and len(down.up.gets) == 6
 
 
+def test_zeros_after_a_power_cut_are_found_and_the_file_comes_anew(down, small):
+    """The length was right and the bytes were nothing, in the last piece but one. Every piece had been the right one when it came."""
+    data = _data(4 * small)
+    down.write(("film.mov", data))
+    down.run(steps=3)
+    part, = down.files.rglob(".coming-0")
+    with open(part, "r+b") as file:
+        file.seek(2 * small)
+        file.write(bytes(small))
+    down.run()
+    file, = down.states()["later"]
+    assert (file["state"], file["here"]) == ("coming", 0) and down.states()["files"] == []  # Never handed over as whole.
+    down.up.homes.relay.advance(700)
+    down.run()
+    file, = down.states()["files"]
+    assert open(file["path"], "rb").read() == data and len(down.up.gets) == 8
+
+
 def test_what_is_not_that_piece_of_that_pair_is_refused(down, small):
     """Another piece, another file, another sender: three times, and it is gone for good and nothing of it stays."""
     letter = down.write(("a.bin", _data(2 * small)))
