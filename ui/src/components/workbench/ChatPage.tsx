@@ -567,7 +567,10 @@ export const ChatPage: React.FC = () => {
   const session = isPendingCreate ? optimisticPendingSession : (loadedSession ?? adoptedOnRender);
   const sessionIsBotMain = Boolean(
     session
+    && sessionId
+    && !isPartnerTopicId(sessionId)
     && session.id === sessionId
+    && session.visibility !== 'topic'
     && (session.metadata?.kind === 'bot' || session.metadata?.kind === 'main'),
   );
   const mainChat = isBotSessionId(sessionId) || Boolean(botForSession(sessionId)) || sessionIsBotMain;

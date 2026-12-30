@@ -699,7 +699,7 @@ def test_sse_moved_payload_delivery_on_promotion_and_return(home, monkeypatch):
     }
     assert _deliver(moved_root, viewer_ctx) is None
 
-    # 3. Return Project partner: Owner & Project Viewer get project_id + scope_id and NO previous_project_id.
+    # 3. Return Project partner: Owner & Project Viewer get project_id and NO previous_project_id.
     broker_events.clear()
     resp_del = client.delete(f"/api/bots/{handle_proj}", headers=csrf_headers(client))
     assert resp_del.status_code == 200
@@ -708,17 +708,15 @@ def test_sse_moved_payload_delivery_on_promotion_and_return(home, monkeypatch):
         "event": "moved",
         "session_id": proj_sid,
         "project_id": proj_id,
-        "scope_id": scope_id,
     }
     assert _deliver(back_ev, viewer_ctx) == {
         "event": "moved",
         "session_id": proj_sid,
         "project_id": proj_id,
-        "scope_id": scope_id,
     }
     assert _deliver(back_ev, outsider_ctx) is None
 
-    # 4. Return no-Project partner: Owner gets project_id=None + scope_id=None and NO previous_project_id.
+    # 4. Return no-Project partner: Owner gets project_id=None and NO previous_project_id.
     broker_events.clear()
     resp_del_root = client.delete(f"/api/bots/{handle_root}", headers=csrf_headers(client))
     assert resp_del_root.status_code == 200
@@ -727,7 +725,6 @@ def test_sse_moved_payload_delivery_on_promotion_and_return(home, monkeypatch):
         "event": "moved",
         "session_id": root_sid,
         "project_id": None,
-        "scope_id": None,
     }
     assert _deliver(back_root, viewer_ctx) is None
 
@@ -830,4 +827,117 @@ def test_todos_and_viewer_metadata_for_promoted_partner(service, home):
         assert viewer_row is not None
         assert viewer_row["metadata"] == {"kind": "bot"}
         assert viewer_row["workdir"] is None
+
+
+def test_cross_process_promotion_and_removal_immediately_visible(home):
+    """Another process promoting/removing a chat updates bot_session_id_for_handle and may_be_bot_session immediately."""
+    import os
+    import subprocess
+    import sys
+
+    from storage.agent_session_rows import bot_session_id_for_handle, is_bot_session, may_be_bot_session
+    from storage.db import get_cached_sqlite_engine
+
+    engine = get_cached_sqlite_engine()
+    chat_dir = home / "xproc"
+    chat_dir.mkdir()
+    with engine.begin() as conn:
+        sid = _create_chat(conn, scope_id=None, workdir=str(chat_dir), title="Cross-process chat")["id"]
+
+    # Prime the parent process's probe & lookup before the child process writes.
+    assert may_be_bot_session(engine, sid) is False
+    with engine.connect() as conn:
+        assert bot_session_id_for_handle(conn, "writer") == "ses_writer"
+        assert is_bot_session(conn, sid) is False
+
+    env = {**os.environ, "AVIBE_HOME": str(home)}
+    promote_code = (
+        "from core.bots import BotService\n"
+        f"with BotService() as b: bot, _ = b.promote_chat({sid!r}, display_name='Writer')\n"
+        "print(bot.handle)\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", promote_code], env=env, capture_output=True, text=True, check=True)
+    handle = proc.stdout.strip()
+    assert handle == "writer"
+
+    # Without any IPC event or cache clear, the already-primed parent process sees the promotion immediately.
+    assert may_be_bot_session(engine, sid) is True
+    with engine.connect() as conn:
+        assert bot_session_id_for_handle(conn, handle) == sid
+        assert is_bot_session(conn, sid) is True
+
+    # Removing the Bot in another process (e.g. `vibe bot remove`) clears both immediately.
+    remove_code = (
+        "from core.bots import BotService\n"
+        f"with BotService() as b: b.remove_bot({handle!r})\n"
+    )
+    subprocess.run([sys.executable, "-c", remove_code], env=env, capture_output=True, text=True, check=True)
+
+    assert may_be_bot_session(engine, sid) is False
+    with engine.connect() as conn:
+        assert bot_session_id_for_handle(conn, handle) == f"ses_{handle}"
+        assert is_bot_session(conn, sid) is False
+
+
+def test_ordinary_ses_underscore_chat_promoted_to_different_handle(service, home):
+    """Codex P2: an ordinary chat with id `ses_vibey` promoted to a new handle resolves to that handle, not `vibey`."""
+    from storage.agent_session_rows import (
+        bot_handle_for_session,
+        bot_session_id_for_handle,
+        is_bot_session,
+        is_reserved_bot_session,
+        visible_bot_session_agent_id,
+    )
+    from storage.models import agent_sessions
+
+    workdir = str(home / "ses-vibey-work")
+    (home / "ses-vibey-work").mkdir()
+    with service.engine.begin() as conn:
+        created = _create_chat(conn, scope_id=None, workdir=workdir, title="Legacy ses_vibey chat")
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == created["id"]).values(id="ses_vibey"))
+
+    bot, _ = service.promote_chat("ses_vibey", display_name="Designer")
+    assert bot.handle == "designer"
+    assert bot.session_id == "ses_vibey"
+
+    with service.engine.connect() as conn:
+        assert bot_handle_for_session(conn, "ses_vibey") == "designer"
+        assert bot_session_id_for_handle(conn, "designer") == "ses_vibey"
+        assert is_bot_session(conn, "ses_vibey") is True
+        assert is_reserved_bot_session(conn, "ses_vibey") is True
+        assert visible_bot_session_agent_id(conn, "ses_vibey") == bot.agent.id
+
+    service.remove_bot("designer")
+    with service.engine.connect() as conn:
+        assert is_bot_session(conn, "ses_vibey") is False
+        assert is_reserved_bot_session(conn, "ses_vibey") is False
+        assert bot_session_id_for_handle(conn, "designer") == "ses_designer"
+
+
+def test_cli_bot_remove_publishes_moved_event_via_bots_changed_bridge(service, home, monkeypatch):
+    """Removing a promoted Bot via BotService (including `vibe bot remove`) emits session.activity moved."""
+    from vibe.sse_broker import broker
+
+    events: list[tuple[str, dict]] = []
+    orig = broker.publish
+
+    def _capture(event_type, payload):
+        if isinstance(payload, dict):
+            events.append((event_type, dict(payload)))
+        return orig(event_type, payload)
+
+    monkeypatch.setattr(broker, "publish", _capture)
+    proj_dir = home / "cli-proj"
+    proj_dir.mkdir()
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, "proj_cli", "CLI Proj", str(proj_dir))
+        sid = _create_chat(conn, scope_id=scope_id, workdir=str(proj_dir), title="CLI chat")["id"]
+
+    bot, _ = service.promote_chat(sid, display_name="CliPartner")
+    events.clear()
+    service.remove_bot(bot.handle)
+    [moved] = [d for et, d in events if et == "session.activity" and d.get("event") == "moved"]
+    assert moved["session_id"] == sid
+    assert "project_id" in moved and moved["project_id"] is not None
+    assert "previous_project_id" not in moved
 

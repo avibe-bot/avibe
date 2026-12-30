@@ -1202,7 +1202,10 @@ class BotService:
         bot = promoted["bot"]
         note_promoted_bot_committed(self.engine, sid, bot.handle)
         ensure_bot_directory(bot.handle)
-        publish_bots_changed(bot.handle)
+        publish_bots_changed(
+            bot.handle,
+            moved={"session_id": sid, "previous_project_id": transition.get("previous_project_id")},
+        )
         return bot, {
             "session_id": sid,
             "previous_scope_id": transition.get("previous_scope_id"),
@@ -1356,7 +1359,14 @@ class BotService:
         for kind, key in (("scheduled", "tasks"), ("watch", "watches")):
             if counts[key]:
                 publish_definitions_updated(definition_type=kind)
-        publish_bots_changed(handle)
+        publish_bots_changed(
+            handle,
+            moved=(
+                {"session_id": returned_chat["session_id"], "project_id": returned_chat["project_id"]}
+                if returned_chat is not None
+                else None
+            ),
+        )
         return replace(bot, removal_counts=counts, returned_chat=returned_chat)
 
     def set_avatar_image(self, handle: str, data: bytes, *, authorization_context: Any = None) -> Bot:

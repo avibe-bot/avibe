@@ -275,7 +275,7 @@ describe('BotStrip', () => {
     render(
       <UnsavedChangesContext.Provider value={{ setRegistration: () => {}, authorizeRouteAction: () => null }}>
         <BotsContext.Provider value={value}>
-          <MemoryRouter initialEntries={['/sessions/sesabc1234567']}>
+          <MemoryRouter initialEntries={['/chat/sesabc1234567']}>
             <LocationEcho />
             <BotStrip unreadBySession={{}} />
           </MemoryRouter>
@@ -292,7 +292,7 @@ describe('BotStrip', () => {
     fireEvent.click(confirm);
 
     await waitFor(() => expect(api.removeBot).toHaveBeenCalledWith('designer'));
-    expect(screen.getByTestId('loc').textContent).toBe('/sessions/sesabc1234567');
+    expect(screen.getByTestId('loc').textContent).toBe('/chat/sesabc1234567');
   });
 
   // docs/plans/bots.md D12; ui/design: sidebar/bots/at-limit. The strip's room goes to the

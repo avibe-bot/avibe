@@ -177,7 +177,7 @@ describe('BecomePartnerDialog', () => {
     unmount();
 
     const onCoded = vi.fn().mockRejectedValueOnce(
-      Object.assign(new Error('Only Vibey topics can become Bots.'), { code: 'bot_backend_unsupported' }),
+      Object.assign(new Error('Only Vibey topics can become Bots.'), { code: 'bot_chat_backend' }),
     );
     await renderWithI18n(
       <BecomePartnerDialog

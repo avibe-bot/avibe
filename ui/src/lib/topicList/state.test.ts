@@ -189,16 +189,16 @@ it('drops a promoted chat and restores a returned chat on server moved payloads'
     expect(ids(latest, 'root')).toEqual([]);
     expect(latest.groups.root.total).toBe(0);
 
-    // Going back to Project: previous_project_id is absent, project_id & scope_id set -> row returns to Project.
+    // Going back to Project: previous_project_id is absent, project_id set -> row returns to Project.
     server.chats.set('sesproj1', projChat);
-    source.onActivity({ event: 'moved', session_id: 'sesproj1', project_id: 'a', scope_id: 'a' } as never);
+    source.onActivity({ event: 'moved', session_id: 'sesproj1', project_id: 'a' } as never);
     await vi.advanceTimersByTimeAsync(500);
     expect(ids(latest, 'a')).toEqual(['sesproj1']);
     expect(latest.groups.a.total).toBe(1);
 
-    // Going back to no-Project root: project_id: null, scope_id: null -> row returns to root.
+    // Going back to no-Project root: project_id: null -> row returns to root.
     server.chats.set('sesroot1', rootChat);
-    source.onActivity({ event: 'moved', session_id: 'sesroot1', project_id: null, scope_id: null } as never);
+    source.onActivity({ event: 'moved', session_id: 'sesroot1', project_id: null } as never);
     await vi.advanceTimersByTimeAsync(500);
     expect(ids(latest, 'root')).toEqual(['sesroot1']);
     expect(latest.groups.root.total).toBe(1);

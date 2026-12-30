@@ -17968,9 +17968,10 @@ def _workbench_payload_for_delivery(context, event_type, payload):
             topic = is_partner_topic(data["session_id"])
             owner = manages(context)
             moved = {"event": "moved", "session_id": data["session_id"]}
+            has_project_key = "previous_project_id" in data or "project_id" in data
             with _projects_engine().connect() as conn:
                 for key in ("previous_project_id", "project_id"):
-                    if key not in data:
+                    if has_project_key and key not in data:
                         continue
                     pid = data.get(key)
                     if topic and not owner and (not pid or not project_access_service.is_active_project(conn, pid)):
@@ -17981,8 +17982,6 @@ def _workbench_payload_for_delivery(context, event_type, payload):
                         moved[key] = pid
             if len(moved) == 2:
                 return None
-            if "project_id" in moved and "scope_id" in data:
-                moved["scope_id"] = data["scope_id"]
             return json.dumps({"type": event_type, "data": moved}, separators=(",", ":"))
     if not _workbench_event_visible_to_context(context, event_type, payload):
         return None

@@ -287,30 +287,18 @@ def bots_set():
 
 def bots_from_chat():
     from core.bots import BotService
-    from vibe.sse_broker import broker
 
     payload = request.json or {}
     try:
         context = _ui_server()._bot_manager_context()
         with BotService() as service:
-            bot, transition = service.promote_chat(
+            bot, _transition = service.promote_chat(
                 str(payload.get("session_id") or ""),
                 display_name=payload.get("display_name"),
                 authorization_context=context,
             )
     except Exception as exc:
         return _bot_error_response(exc)
-    # Omit ``project_id`` so TopicListStore treats the promoted chat as removed from
-    # ordinary topic lists (Project or root), while ``previous_project_id`` lets both
-    # Managers and Project Viewers drop it from its former place immediately.
-    broker.publish(
-        "session.activity",
-        {
-            "event": "moved",
-            "session_id": bot.session_id,
-            "previous_project_id": transition.get("previous_project_id"),
-        },
-    )
     return jsonify({"ok": True, "bot": bot.to_payload()}), 201
 
 
@@ -383,7 +371,6 @@ def bots_removal_preview(handle):
 
 def bots_remove(handle):
     from core.bots import BotService
-    from vibe.sse_broker import broker
 
     try:
         context = _ui_server()._bot_manager_context()
@@ -391,18 +378,6 @@ def bots_remove(handle):
             bot = service.remove_bot(handle, authorization_context=context)
     except Exception as exc:
         return _bot_error_response(exc)
-    if bot.returned_chat:
-        # Omit ``previous_project_id`` (it lived among Bots, not in the topic list) and supply
-        # the restored ``project_id`` (active Project id or None for root) + ``scope_id``.
-        broker.publish(
-            "session.activity",
-            {
-                "event": "moved",
-                "session_id": bot.returned_chat["session_id"],
-                "project_id": bot.returned_chat["project_id"],
-                "scope_id": bot.returned_chat["scope_id"],
-            },
-        )
     response = {
         "ok": True,
         "removed": bot.handle,

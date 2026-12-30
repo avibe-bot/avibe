@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import os
 import secrets
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
@@ -333,111 +335,260 @@ def is_bot_session_id(session_id: Any) -> bool:
     return str(session_id or "").startswith(BOT_SESSION_ID_PREFIX)
 
 
+_PROMOTED_BINDINGS_SQL = (
+    "SELECT json_extract(metadata_json, '$.bot.session_id'), json_extract(metadata_json, '$.bot.handle') "
+    "FROM agents "
+    "WHERE archived_at IS NULL AND json_valid(metadata_json) = 1 "
+    "AND json_extract(metadata_json, '$.bot.session_id') IS NOT NULL"
+)
+_PROBE_UNAVAILABLE = object()
+
+
+class _PromotedBotProbe:
+    """Lightweight read-only sqlite3 handle tracking promoted-chat Bot ``session_id -> handle`` via PRAGMA data_version.
+
+    Keeps hot-path checks (``before_request``, activity batching, ``ses_*`` explicit-binding checks) off the
+    SQLAlchemy pool and ``before_cursor_execute`` hooks while guaranteeing cross-process freshness on every commit.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        inode: tuple[int, int],
+        raw_conn: sqlite3.Connection,
+        version: int,
+        bindings: dict[str, str],
+    ):
+        self.path = path
+        self.inode = inode
+        self.raw_conn = raw_conn
+        self.data_version = version
+        self.bindings = bindings
+        self._lock = Lock()
+        self._closed = False
+
+    @classmethod
+    def open(cls, path: Path) -> "_PromotedBotProbe | None":
+        try:
+            st = path.stat()
+            inode = (st.st_dev, st.st_ino)
+            raw_conn = sqlite3.connect(
+                f"{path.as_uri()}?mode=ro",
+                uri=True,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+        except (OSError, sqlite3.Error):
+            return None
+        try:
+            raw_conn.execute("PRAGMA query_only = ON")
+            raw_conn.execute("PRAGMA cache_size = 0")
+            raw_conn.execute("PRAGMA busy_timeout = 0")
+            ver_row = raw_conn.execute("PRAGMA data_version").fetchone()
+            if ver_row is None:
+                raw_conn.close()
+                return None
+            version = int(ver_row[0])
+            bindings = cls._read_bindings(raw_conn)
+            return cls(path, inode, raw_conn, version, bindings)
+        except sqlite3.Error:
+            try:
+                raw_conn.close()
+            except Exception:
+                pass
+            return None
+
+    @staticmethod
+    def _read_bindings(raw_conn: sqlite3.Connection) -> dict[str, str]:
+        try:
+            rows = raw_conn.execute(_PROMOTED_BINDINGS_SQL).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return {}
+            raise
+        result: dict[str, str] = {}
+        for row in rows:
+            if not row or len(row) < 2:
+                continue
+            sid = row[0].strip() if isinstance(row[0], str) else ""
+            handle = row[1].strip() if isinstance(row[1], str) else ""
+            if sid and handle:
+                result[sid] = handle
+        return result
+
+    def lookup(self, session_id: str) -> Any:
+        """Return handle if promoted, ``None`` if not promoted, or ``_PROBE_UNAVAILABLE`` on lock/inode change."""
+        with self._lock:
+            if self._closed:
+                return _PROBE_UNAVAILABLE
+            try:
+                st = self.path.stat()
+                if (st.st_dev, st.st_ino) != self.inode:
+                    return _PROBE_UNAVAILABLE
+                ver_row = self.raw_conn.execute("PRAGMA data_version").fetchone()
+                if ver_row is None:
+                    return _PROBE_UNAVAILABLE
+                version = int(ver_row[0])
+                if version != self.data_version:
+                    self.bindings = self._read_bindings(self.raw_conn)
+                    self.data_version = version
+                return self.bindings.get(session_id)
+            except (OSError, sqlite3.Error):
+                return _PROBE_UNAVAILABLE
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self.raw_conn.close()
+            except Exception:
+                pass
+
+
 _promoted_bot_lock = Lock()
-_promoted_bot_ids: dict[str, set[str]] = {}
-_promoted_handle_to_sid: dict[str, dict[str, str]] = {}
+_promoted_probes: dict[str, _PromotedBotProbe] = {}
+_memory_promoted_bindings: dict[str, dict[str, str]] = {}
 
 
-def _promoted_cache_key(engine_or_conn: Any) -> str | None:
+def _promoted_file_path(engine_or_conn: Any) -> Path | None:
+    if isinstance(engine_or_conn, Path):
+        try:
+            return engine_or_conn.expanduser().resolve()
+        except OSError:
+            return engine_or_conn.expanduser().absolute()
     engine = getattr(engine_or_conn, "engine", engine_or_conn)
     url = getattr(engine, "url", None)
     database = getattr(url, "database", None) if url is not None else None
     if not database or database == ":memory:":
-        return f"mem:{id(engine)}"
+        return None
     try:
-        return str(Path(database).resolve())
+        return Path(database).expanduser().resolve()
     except OSError:
-        return str(database)
+        return Path(database).expanduser().absolute()
 
 
-def _prime_promoted_bot_maps(engine_or_conn: Any, key: str) -> tuple[set[str], dict[str, str]]:
+def _memory_cache_key(engine_or_conn: Any) -> str:
+    engine = getattr(engine_or_conn, "engine", engine_or_conn)
+    return f"mem:{id(engine)}"
+
+
+def _prime_memory_promoted_bindings(engine_or_conn: Any, key: str) -> dict[str, str]:
     from storage.models import agents
 
     engine = getattr(engine_or_conn, "engine", engine_or_conn)
-    found_sids: set[str] = set()
-    found_by_handle: dict[str, str] = {}
+    found: dict[str, str] = {}
     try:
         with engine.connect() as conn:
             valid = case((func.json_valid(agents.c.metadata_json) == 1, agents.c.metadata_json), else_="{}")
             explicit = func.json_extract(valid, "$.bot.session_id")
             handle = func.json_extract(valid, "$.bot.handle")
             rows = conn.execute(
-                select(handle, explicit).where(agents.c.archived_at.is_(None), explicit.is_not(None))
+                select(explicit, handle).where(agents.c.archived_at.is_(None), explicit.is_not(None))
             ).all()
-            for h, sid in rows:
-                if isinstance(sid, str) and sid:
-                    found_sids.add(sid)
-                    if isinstance(h, str) and h:
-                        found_by_handle[h] = sid
+            for sid, h in rows:
+                if isinstance(sid, str) and sid.strip() and isinstance(h, str) and h.strip():
+                    found[sid.strip()] = h.strip()
     except OperationalError:
-        found_sids, found_by_handle = set(), {}
+        found = {}
     with _promoted_bot_lock:
-        _promoted_bot_ids[key] = found_sids
-        _promoted_handle_to_sid[key] = found_by_handle
-        return set(found_sids), dict(found_by_handle)
+        _memory_promoted_bindings[key] = found
+        return dict(found)
+
+
+def _lookup_promoted_handle(engine_or_conn: Any, session_id: str) -> Any:
+    """Return promoted handle (str), ``None`` (definitely not promoted), or ``_PROBE_UNAVAILABLE``."""
+    path = _promoted_file_path(engine_or_conn)
+    if path is None:
+        key = _memory_cache_key(engine_or_conn)
+        with _promoted_bot_lock:
+            known = _memory_promoted_bindings.get(key)
+        if known is None:
+            known = _prime_memory_promoted_bindings(engine_or_conn, key)
+        return known.get(session_id)
+
+    key = str(path)
+    with _promoted_bot_lock:
+        probe = _promoted_probes.get(key)
+    if probe is not None:
+        hit = probe.lookup(session_id)
+        if hit is not _PROBE_UNAVAILABLE:
+            return hit
+        with _promoted_bot_lock:
+            if _promoted_probes.get(key) is probe:
+                _promoted_probes.pop(key, None)
+        probe.close()
+
+    if not path.is_file():
+        return _PROBE_UNAVAILABLE
+    opened = _PromotedBotProbe.open(path)
+    if opened is None:
+        return _PROBE_UNAVAILABLE
+    with _promoted_bot_lock:
+        prev = _promoted_probes.get(key)
+        _promoted_probes[key] = opened
+    if prev is not None and prev is not opened:
+        prev.close()
+    return opened.lookup(session_id)
 
 
 def may_be_bot_session(engine_or_conn: Any, session_id: Any) -> bool:
-    """Zero-SQL fast-path after initial prime: True for ``ses_*`` or any currently promoted chat id."""
+    """Fast cross-process check: True for ``ses_*`` or any currently promoted chat id, fail-closed on lock/error."""
     text = str(session_id or "")
     if not text or is_partner_topic(text):
         return False
     if is_bot_session_id(text):
         return True
-    key = _promoted_cache_key(engine_or_conn)
-    if key is None:
-        return True
-    with _promoted_bot_lock:
-        known = _promoted_bot_ids.get(key)
-    if known is None:
-        known, _ = _prime_promoted_bot_maps(engine_or_conn, key)
-    return text in known
+    hit = _lookup_promoted_handle(engine_or_conn, text)
+    return hit is _PROBE_UNAVAILABLE or hit is not None
 
 
 def note_promoted_bot_committed(engine_or_conn: Any, session_id: str, handle: str = "") -> None:
     if not session_id:
         return
-    key = _promoted_cache_key(engine_or_conn)
-    if key is None:
+    if _promoted_file_path(engine_or_conn) is not None:
         return
+    key = _memory_cache_key(engine_or_conn)
     with _promoted_bot_lock:
-        known = _promoted_bot_ids.get(key)
-        if known is not None:
-            known.add(session_id)
-        by_handle = _promoted_handle_to_sid.get(key)
-        if by_handle is not None and handle:
-            by_handle[handle] = session_id
+        known = _memory_promoted_bindings.get(key)
+        if known is not None and handle:
+            known[session_id] = handle
 
 
 def forget_promoted_bot_committed(engine_or_conn: Any, session_id: str, handle: str = "") -> None:
-    if not session_id and not handle:
+    if not session_id:
         return
-    key = _promoted_cache_key(engine_or_conn)
-    if key is None:
+    if _promoted_file_path(engine_or_conn) is not None:
         return
+    key = _memory_cache_key(engine_or_conn)
     with _promoted_bot_lock:
-        known = _promoted_bot_ids.get(key)
-        if known is not None and session_id:
-            known.discard(session_id)
-        by_handle = _promoted_handle_to_sid.get(key)
-        if by_handle is not None:
-            if handle:
-                by_handle.pop(handle, None)
-            elif session_id:
-                for k in [h for h, s in by_handle.items() if s == session_id]:
-                    by_handle.pop(k, None)
+        known = _memory_promoted_bindings.get(key)
+        if known is not None:
+            known.pop(session_id, None)
 
 
 def invalidate_promoted_bot_cache(engine_or_conn: Any = None) -> None:
+    """Close and evict cached read-only promoted-Bot probes (e.g. before offline DB move/restore)."""
+    to_close: list[_PromotedBotProbe] = []
     with _promoted_bot_lock:
         if engine_or_conn is None:
-            _promoted_bot_ids.clear()
-            _promoted_handle_to_sid.clear()
-            return
-        key = _promoted_cache_key(engine_or_conn)
-        if key is not None:
-            _promoted_bot_ids.pop(key, None)
-            _promoted_handle_to_sid.pop(key, None)
+            to_close.extend(_promoted_probes.values())
+            _promoted_probes.clear()
+            _memory_promoted_bindings.clear()
+        else:
+            path = _promoted_file_path(engine_or_conn)
+            if path is not None:
+                probe = _promoted_probes.pop(str(path), None)
+                if probe is not None:
+                    to_close.append(probe)
+            else:
+                _memory_promoted_bindings.pop(_memory_cache_key(engine_or_conn), None)
+    for probe in to_close:
+        probe.close()
+
+
+atexit.register(invalidate_promoted_bot_cache)
 
 
 def _bot_handle_column():
@@ -464,21 +615,14 @@ def bot_session_ids(conn: Connection) -> set[str]:
     return {MAIN_BOT_SESSION_ID} | {sid for sid in rows.scalars() if isinstance(sid, str) and sid}
 
 
-def bot_handle_for_session(conn: Connection, session_id: Any) -> str | None:
-    """Resolve the Bot handle for ``session_id``, supporting both ``ses_<handle>`` and promoted chat ids.
+def _explicit_bot_binding(conn: Connection, session_id: str) -> tuple[str, Any] | None:
+    """Resolve ``(handle, archived_at)`` from the Session row's own ``agent_id`` via PK lookups only.
 
-    Uses PK lookups only (``agent_sessions.id`` -> ``agents.id``) so ordinary Sessions never scan ``agents``
-    or break on minimal/pre-cut databases that lack the ``agents`` table.
+    Checked before any ``ses_<handle>`` prefix heuristic so an ordinary chat whose historical id
+    happened to start with ``ses_`` (e.g. ``ses_vibey``) resolves to its promoted partner handle.
     """
     from storage.models import agents
 
-    text = str(session_id or "")
-    if not text or is_partner_topic(text):
-        return None
-    if text == MAIN_BOT_SESSION_ID:
-        return "main"
-    if is_bot_session_id(text):
-        return text[len(BOT_SESSION_ID_PREFIX):] or None
     try:
         sess = conn.execute(
             select(
@@ -488,46 +632,85 @@ def bot_handle_for_session(conn: Connection, session_id: Any) -> str | None:
                     f"$.{MAIN_SESSION_METADATA_KEY}",
                 ),
             )
-            .where(agent_sessions.c.id == text)
+            .where(agent_sessions.c.id == session_id)
             .limit(1)
         ).first()
         if not sess or sess[1] != BOT_SESSION_METADATA_VALUE or not sess[0]:
             return None
-        meta_raw = conn.scalar(select(agents.c.metadata_json).where(agents.c.id == sess[0]).limit(1))
+        ag = conn.execute(
+            select(agents.c.metadata_json, agents.c.archived_at)
+            .where(agents.c.id == sess[0])
+            .limit(1)
+        ).first()
     except OperationalError:
         return None
-    if not isinstance(meta_raw, str) or not meta_raw:
+    if not ag or not isinstance(ag[0], str) or not ag[0]:
         return None
     try:
-        bot_record = json.loads(meta_raw).get("bot")
+        bot_record = json.loads(ag[0]).get("bot")
     except (TypeError, ValueError):
         return None
-    if isinstance(bot_record, dict) and bot_record.get("session_id") == text:
-        handle = str(bot_record.get("handle") or "").strip()
-        return handle or None
-    return None
+    if not isinstance(bot_record, dict):
+        return None
+    handle = str(bot_record.get("handle") or "").strip()
+    if not handle:
+        return None
+    expected_sid = str(bot_record.get("session_id") or "").strip() or f"{BOT_SESSION_ID_PREFIX}{handle}"
+    return (handle, ag[1]) if expected_sid == session_id else None
+
+
+def bot_handle_for_session(conn: Connection, session_id: Any) -> str | None:
+    """Resolve the Bot handle for ``session_id``, supporting both ``ses_<handle>`` and promoted chat ids.
+
+    Checks the cross-process promoted-Bot binding map first (zero SQLAlchemy queries on ``ses_*``)
+    before falling back to the ``ses_<handle>`` prefix, so promoted ``ses_*`` chats return their new
+    handle and ordinary Sessions never scan ``agents`` or break on minimal/pre-cut databases.
+    """
+    text = str(session_id or "")
+    if not text or is_partner_topic(text):
+        return None
+    if text == MAIN_BOT_SESSION_ID:
+        return "main"
+    promoted = _lookup_promoted_handle(conn, text)
+    if isinstance(promoted, str):
+        return promoted
+    if promoted is _PROBE_UNAVAILABLE:
+        binding = _explicit_bot_binding(conn, text)
+        if binding is not None:
+            return binding[0]
+    if is_bot_session_id(text):
+        return text[len(BOT_SESSION_ID_PREFIX):] or None
+    binding = _explicit_bot_binding(conn, text)
+    return binding[0] if binding is not None else None
 
 
 def bot_session_id_for_handle(conn: Connection, handle: Any) -> str:
     """Resolve the permanent Session id for ``handle``, falling back to ``ses_<handle>``.
 
-    Uses the in-process promoted-Bot map after initial prime so ordinary ``ses_<handle>`` lookups
-    issue zero SQL on ``agents``.
+    Reads ``agents`` directly via its unique ``normalized_name`` index so cross-process
+    promotions and removals are visible immediately without per-process cache staleness.
     """
+    from storage.models import agents
+
     text = str(handle or "").strip()
     if not text:
         return ""
     if text == "main":
         return MAIN_BOT_SESSION_ID
-    key = _promoted_cache_key(conn)
-    if key is not None:
-        with _promoted_bot_lock:
-            by_handle = _promoted_handle_to_sid.get(key)
-        if by_handle is None:
-            _, by_handle = _prime_promoted_bot_maps(conn, key)
-        kept = by_handle.get(text)
-        if kept:
-            return kept
+    try:
+        kept = conn.execute(
+            select(func.json_extract(agents.c.metadata_json, "$.bot.session_id"))
+            .where(
+                agents.c.normalized_name == text,
+                agents.c.archived_at.is_(None),
+                func.json_valid(agents.c.metadata_json) == 1,
+            )
+            .limit(1)
+        ).scalar_one_or_none()
+    except OperationalError:
+        kept = None
+    if isinstance(kept, str) and kept.strip():
+        return kept.strip()
     return f"{BOT_SESSION_ID_PREFIX}{text}"
 
 
@@ -683,7 +866,8 @@ def is_bot_session(conn: Connection, session_id: Any) -> bool:
 
     A removed Bot's Session still counts: it is kept, hidden, for the Bot to reconnect to. A promoted chat whose Bot
     went back to an ordinary chat drops its ``$.bot.session_id`` binding so it is no longer a Bot Session.
-    Uses PK lookups for non-``ses_`` ids so ordinary Sessions never scan ``agents`` or break on minimal DBs.
+    Checks cross-process promoted bindings first so promoted ``ses_*`` chats match their new handle with zero extra
+    SQL on ordinary ``ses_*`` paths, and ordinary Sessions never scan ``agents`` or break on minimal DBs.
     """
 
     from storage.models import agents
@@ -693,36 +877,18 @@ def is_bot_session(conn: Connection, session_id: Any) -> bool:
         return False
     if text == MAIN_BOT_SESSION_ID:
         return True
+    promoted = _lookup_promoted_handle(conn, text)
+    if isinstance(promoted, str):
+        return True
+    if promoted is _PROBE_UNAVAILABLE and _explicit_bot_binding(conn, text) is not None:
+        return True
     if is_bot_session_id(text):
         handle = text[len(BOT_SESSION_ID_PREFIX):]
         try:
             return conn.execute(select(agents.c.id).where(_bot_handle_column() == handle).limit(1)).first() is not None
         except OperationalError:
             return False
-    try:
-        sess = conn.execute(
-            select(
-                agent_sessions.c.agent_id,
-                func.json_extract(
-                    case((func.json_valid(agent_sessions.c.metadata_json) == 1, agent_sessions.c.metadata_json), else_="{}"),
-                    f"$.{MAIN_SESSION_METADATA_KEY}",
-                ),
-            )
-            .where(agent_sessions.c.id == text)
-            .limit(1)
-        ).first()
-        if not sess or sess[1] != BOT_SESSION_METADATA_VALUE or not sess[0]:
-            return False
-        meta_raw = conn.scalar(select(agents.c.metadata_json).where(agents.c.id == sess[0]).limit(1))
-    except OperationalError:
-        return False
-    if not isinstance(meta_raw, str) or not meta_raw:
-        return False
-    try:
-        bot_record = json.loads(meta_raw).get("bot")
-    except (TypeError, ValueError):
-        return False
-    return isinstance(bot_record, dict) and bool(bot_record.get("handle")) and bot_record.get("session_id") == text
+    return _explicit_bot_binding(conn, text) is not None
 
 
 def is_reserved_bot_session(conn: Connection, session_id: Any) -> bool:
@@ -739,6 +905,13 @@ def is_reserved_bot_session(conn: Connection, session_id: Any) -> bool:
         return False
     if text == MAIN_BOT_SESSION_ID:
         return True
+    promoted = _lookup_promoted_handle(conn, text)
+    if isinstance(promoted, str):
+        return True
+    if promoted is _PROBE_UNAVAILABLE:
+        binding = _explicit_bot_binding(conn, text)
+        if binding is not None:
+            return binding[1] is None
     if is_bot_session_id(text):
         handle = text[len(BOT_SESSION_ID_PREFIX):]
         try:
@@ -752,34 +925,8 @@ def is_reserved_bot_session(conn: Connection, session_id: Any) -> bool:
             )
         except OperationalError:
             return False
-    try:
-        sess = conn.execute(
-            select(
-                agent_sessions.c.agent_id,
-                func.json_extract(
-                    case((func.json_valid(agent_sessions.c.metadata_json) == 1, agent_sessions.c.metadata_json), else_="{}"),
-                    f"$.{MAIN_SESSION_METADATA_KEY}",
-                ),
-            )
-            .where(agent_sessions.c.id == text)
-            .limit(1)
-        ).first()
-        if not sess or sess[1] != BOT_SESSION_METADATA_VALUE or not sess[0]:
-            return False
-        ag = conn.execute(
-            select(agents.c.metadata_json, agents.c.archived_at)
-            .where(agents.c.id == sess[0])
-            .limit(1)
-        ).first()
-    except OperationalError:
-        return False
-    if not ag or ag[1] is not None or not isinstance(ag[0], str) or not ag[0]:
-        return False
-    try:
-        bot_record = json.loads(ag[0]).get("bot")
-    except (TypeError, ValueError):
-        return False
-    return isinstance(bot_record, dict) and bool(bot_record.get("handle")) and bot_record.get("session_id") == text
+    binding = _explicit_bot_binding(conn, text)
+    return binding is not None and binding[1] is None
 
 
 def session_is_runtime_owned(*, session_id: Any, visibility: Any = None) -> bool:
