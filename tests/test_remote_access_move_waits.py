@@ -1,4 +1,5 @@
 """Who comes from a version that cannot open the moved form is moved after a week, so that going back works until then."""
+from pathlib import Path
 import time
 
 import pytest
@@ -72,6 +73,32 @@ def test_the_week_begins_anew_after_a_version_that_cannot_read_it(ready, monkeyp
     assert system.maintain_config_credentials() and not _moved()
     left = system._move_from() - system.time.time()
     assert abs(left - (WEEK if older else 2 * 24 * 3600)) < 60
+
+
+def test_a_date_that_cannot_be_taken_back_does_not_stop_the_start(ready, monkeypatch):
+    assert system.maintain_config_credentials()
+    _run_once(older=True)
+    unlink = Path.unlink
+
+    def refuse(path, *args, **kwargs):
+        if path == paths.get_remote_access_move_path():
+            raise PermissionError(1, "refused", str(path))
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+    runtime.acquire_service_instance_lock()
+    assert runtime.current_process_owns_service_instance()
+
+
+def test_a_secret_renewed_in_that_week_moves_with_the_others(ready, monkeypatch):
+    from vibe import remote_access
+
+    assert system.maintain_config_credentials()
+    remote_access.rotate_session_secret(V2Config.load())
+    assert not _moved() and V2Config.load().remote_access.vibe_cloud.session_secret
+
+    _later(monkeypatch, WEEK + 60)
+    assert system.maintain_config_credentials() and _moved()
 
 
 def test_going_back_does_not_undo_a_move(ready):
